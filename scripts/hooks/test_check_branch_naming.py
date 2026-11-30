@@ -1632,6 +1632,42 @@ def test_twin_pre_push_refspec_parser_refuses_nonconforming(hook_path: Path) -> 
     assert code == 1, f"{hook_path}: expected refuse, got {code}"
 
 
+@pytest.mark.parametrize("hook_path", _HOOK_TWINS, ids=lambda p: p.as_posix())
+@pytest.mark.parametrize(
+    ("branch", "expected"),
+    [("feature/internal-37-foo", 0), ("feature/bad-name", 1), (None, 0)],
+    ids=["conforming", "nonconforming", "detached"],
+)
+def test_gate_push_checks_attached_head(hook_path, branch, expected, tmp_path, monkeypatch):
+    repo, _ = _init_repo_with_pre_push_hook(tmp_path, branch or "main")
+    if branch is None:
+        _git(repo, "checkout", "--detach", "-q")
+    monkeypatch.chdir(repo)
+    mod = _load_hook_module(hook_path)
+    branches = mod.collect_pre_push_branch_updates(f"HEAD {_SHA_A} refs/workbay/gate {_ZERO40}\n")
+    assert branches == ([branch] if branch else [])
+    assert mod.run_pre_push_refspecs(branches, env={}, stream=io.StringIO()) == expected
+
+
+@pytest.mark.parametrize("hook_path", _HOOK_TWINS, ids=lambda p: p.as_posix())
+@pytest.mark.parametrize("failure", ["not-a-repo", "timeout", "invalid-ref"])
+def test_gate_push_refuses_head_lookup_failure(hook_path, failure, tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("GIT_DIR", raising=False)
+    mod = _load_hook_module(hook_path)
+
+    if failure != "not-a-repo":
+        def symbolic_ref(argv, **kwargs):
+            if failure == "timeout":
+                raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+            return subprocess.CompletedProcess(argv, 0, stdout="refs/tags/not-a-branch\n", stderr="")
+
+        monkeypatch.setattr(mod.subprocess, "run", symbolic_ref)
+    monkeypatch.setattr(mod.sys, "stdin", io.StringIO(f"HEAD {_SHA_A} refs/workbay/gate {_ZERO40}\n"))
+    assert mod.main(["--trigger", "pre-push"]) == 1
+    assert "cannot resolve HEAD for refs/workbay/gate" in capsys.readouterr().err
+
+
 # ---------------------------------------------------------------------------
 # Fallback grammar force-load (kill unanchored / unpinned mutants)
 # ---------------------------------------------------------------------------
@@ -1678,6 +1714,7 @@ def test_fallback_grammar_force_loaded_boundary_pins(monkeypatch: pytest.MonkeyP
         "refs/workbay/remote-agent/lane_1-abc123",
         "refs/heads/feature/wbsa-namespace-20261010",
         "refs/heads/main",
+        "refs/workbay/gate",
         "refs/tags/v1.0.0",
     ],
 )

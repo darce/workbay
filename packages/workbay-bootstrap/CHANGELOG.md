@@ -3,6 +3,13 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.4.48] — 2026-11-30
+
+### Fixed
+- Forward `--with-codebase-graph` to plugin workflow generation for agy installs and harden inode-verified `bootstrap-writer.lock` retirement under `flock` (`internal`, F32574, RECLAIM-G2-02).
+- Record canonical agy activation and local workflow prompts in the reclaim ledger and fix plugin-relative hook coherence checks (`internal`, F32575).
+- Refresh protocol (`>=0.3.30`) and system (`>=0.4.54`) floors for WorkBay v0.1.107.
+
 ## [0.4.47] — 2026-11-26
 
 ### Changed

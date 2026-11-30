@@ -3,11 +3,11 @@
 
 ``classify_source_query(payload) -> Classification(kind, reason, spans)`` is a
 pure finite lexer. Kinds are ``source_query``, ``unrelated``, and
-``unknown_source``. Unsupported constructs fail loud as ``unknown_source``;
-enforced mode refuses them with ``unsupported_source_query``.
+``unknown_source``. With a fresh index, enforced mode refuses unsupported
+constructs with ``unsupported_source_query``.
 
-Hot path: no Git, no subprocess, no freshness probe, no ledger reread from
-the handler when the wrapper already passed a ``ModeRead``.
+Source-query decisions use bounded local reads of the freshness receipt and
+Git metadata. The handler spawns no subprocess and reuses a passed ``ModeRead``.
 """
 
 from __future__ import annotations
@@ -15,9 +15,12 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
+import stat
 import sys
 import zlib
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable, Literal
 
@@ -125,6 +128,10 @@ _BROKEN_MODE = frozenset(
     }
 )
 _POLICY_ENV = "WORKBAY_CODEMAP_MODE_READ"
+_RECEIPT_FAILURE_STATUSES = frozenset({"failed", "timeout", "cli_missing", "fenced", "pending_remaining", "unverified"})
+_REASON_TOKEN = re.compile(r"[a-zA-Z][a-zA-Z0-9_-]{0,127}")
+_DIRECT_SEARCH_ADVICE = "Check graph results against source. Direct search is appropriate."
+_UNRECEIPTED_ADVICE = f"codemap_index_unreceipted: {_DIRECT_SEARCH_ADVICE}"
 
 _LISTING_FLAGS = {
     "grep": frozenset(
@@ -205,6 +212,7 @@ class GuardDecision:
     status: DecisionStatus
     reason: str
     classification: Classification
+    additional_context: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1026,29 +1034,276 @@ def classify_source_query(payload: Any) -> Classification:
         return _cls("unrelated", "unrelated_command")
 
 
+# Keep these stdlib readers usable in standalone hook installations.
+# BEGIN portable codemap readers
+RECEIPT_NAME = "codemap-freshness.json"
+_SCHEMA_VERSION = 1
+_MAX_RECEIPT_BYTES = 64 * 1024
+_GIT_METADATA_BYTES = 4096
+_PACKED_REFS_BYTES = 1024 * 1024
+_MAX_SYMREF_HOPS = 4  # The edge from HEAD to its first ref counts.
+_OBJECT_ID = re.compile(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})")
+_FORBIDDEN_REF_CHAR = re.compile(r"[\x00-\x20\x7f~^:?*\[\\]")
+_FileStamp = tuple[int, int, int, int, int]
+_Stamps = list[_FileStamp | None]
+
+
+def object_id(value: object) -> str | None:
+    if isinstance(value, str) and _OBJECT_ID.fullmatch(value):
+        return value.lower()
+    return None
+
+
+def _file_stamp(info: os.stat_result) -> _FileStamp:
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _read_bounded(
+    path: Path | str,
+    limit: int,
+    *,
+    nofollow: bool = False,
+    dir_fd: int | None = None,
+    stamps: _Stamps | None = None,
+) -> bytes:
+    flags = os.O_RDONLY | os.O_NONBLOCK
+    if nofollow:
+        flags |= os.O_NOFOLLOW
+    fd = os.open(path, flags, dir_fd=dir_fd)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"expected a regular file: {path}")
+        raw = bytearray()
+        while len(raw) <= limit:
+            chunk = os.read(fd, limit + 1 - len(raw))
+            if not chunk:
+                if stamps is not None:
+                    stamp = _file_stamp(info)
+                    if stamp != _file_stamp(os.fstat(fd)):
+                        raise ValueError(f"file changed during read: {path}")
+                    stamps.append(stamp)
+                return bytes(raw)
+            raw.extend(chunk)
+        raise ValueError(f"file exceeds read limit: {path}")
+    finally:
+        os.close(fd)
+
+
+def _valid_ref(ref: str) -> bool:
+    return (
+        ref.startswith("refs/")
+        and not ref.endswith(".")
+        and ".." not in ref
+        and "@{" not in ref
+        and _FORBIDDEN_REF_CHAR.search(ref) is None
+        and all(part and not part.startswith(".") and not part.endswith(".lock") for part in ref.split("/"))
+    )
+
+
+def _read_loose_ref(git_dir: Path, ref: str, stamps: _Stamps | None) -> bytes:
+    *directories, filename = ref.split("/")
+    flags = os.O_RDONLY | os.O_NONBLOCK | os.O_DIRECTORY
+    fd = os.open(git_dir, flags)
+    try:
+        # Walk from the gitdir so a symlink inside refs/ cannot redirect a read.
+        try:
+            for name in directories:
+                child = os.open(name, flags | os.O_NOFOLLOW, dir_fd=fd)
+                os.close(fd)
+                fd = child
+            return _read_bounded(filename, _GIT_METADATA_BYTES, nofollow=True, dir_fd=fd, stamps=stamps)
+        except FileNotFoundError:
+            if stamps is not None:
+                # A loose ref can appear and disappear over a packed ref.
+                stamps.append(_file_stamp(os.fstat(fd)))
+            raise
+    finally:
+        os.close(fd)
+
+
+def _git_directory(root: Path, stamps: _Stamps | None = None) -> Path:
+    git_dir = root / ".git"
+    info = git_dir.lstat()
+    if stat.S_ISDIR(info.st_mode):
+        if stamps is not None:
+            # Unrelated files such as index.lock can change the directory's
+            # timestamps without affecting HEAD.
+            stamps.append((info.st_dev, info.st_ino, 0, 0, 0))
+        return git_dir
+    if stat.S_ISLNK(info.st_mode) and git_dir.is_dir():
+        if stamps is not None:
+            stamps.append(_file_stamp(info))
+        return git_dir
+    pointer = os.fsdecode(_read_bounded(git_dir, _GIT_METADATA_BYTES, stamps=stamps)).rstrip("\r\n")
+    prefix, _, location = pointer.partition(": ")
+    if prefix != "gitdir" or not location:
+        raise ValueError("invalid gitdir pointer")
+    return git_dir.parent / location
+
+
+def _stamp_reflog(path: Path, stamps: _Stamps) -> None:
+    try:
+        info = path.stat(follow_symlinks=False)
+    except FileNotFoundError:
+        stamps.append(None)
+    else:
+        stamps.append(_file_stamp(info))
+
+
+def resolve_head(root: Path, *, stamps: _Stamps | None = None) -> str | None:
+    """Read HEAD through at most four symbolic ref hops and one packed-refs scan."""
+    try:
+        git_dir = _git_directory(root, stamps)
+        if stamps is not None:
+            _stamp_reflog(git_dir / "logs" / "HEAD", stamps)
+        head = os.fsdecode(
+            _read_bounded(git_dir / "HEAD", _GIT_METADATA_BYTES, nofollow=True, stamps=stamps)
+        ).rstrip("\r\n")
+        if not head.startswith("ref: "):
+            return object_id(head)
+
+        try:
+            location = os.fsdecode(
+                _read_bounded(git_dir / "commondir", _GIT_METADATA_BYTES, stamps=stamps)
+            ).rstrip("\r\n")
+        except FileNotFoundError:
+            common_dir = git_dir
+        else:
+            if not location:
+                return None
+            common_dir = git_dir / location
+
+        seen: set[str] = set()
+        for _ in range(_MAX_SYMREF_HOPS):
+            ref = head.removeprefix("ref: ")
+            if ref in seen or not _valid_ref(ref):
+                return None
+            seen.add(ref)
+            # These namespaces are private to each linked worktree.
+            ref_dir = git_dir if ref.startswith(("refs/bisect/", "refs/worktree/", "refs/rewritten/")) else common_dir
+            if stamps is not None:
+                _stamp_reflog(ref_dir / "logs" / ref, stamps)
+            try:
+                head = os.fsdecode(_read_loose_ref(ref_dir, ref, stamps)).rstrip("\r\n")
+            except FileNotFoundError:
+                packed = os.fsdecode(
+                    _read_bounded(ref_dir / "packed-refs", _PACKED_REFS_BYTES, nofollow=True, stamps=stamps)
+                )
+                for line in packed.split("\n"):
+                    sha, _, ref_name = line.rstrip("\r").partition(" ")
+                    if ref_name == ref and not sha.startswith(("#", "^")):
+                        return object_id(sha)
+                return None
+            if not head.startswith("ref: "):
+                return object_id(head)
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def read_receipt(path: Path, *, strict_io: bool = False) -> dict[str, Any]:
+    """Return the previous receipt, if readable and on a supported schema."""
+    try:
+        receipt = json.loads(_read_bounded(path, _MAX_RECEIPT_BYTES, nofollow=True))
+    except (FileNotFoundError, ValueError, RecursionError):
+        return {}
+    except OSError:
+        if strict_io:
+            raise
+        return {}
+    if not isinstance(receipt, dict) or type(receipt.get("schema_version")) is not int:
+        return {}
+    if receipt["schema_version"] != _SCHEMA_VERSION:
+        return {}
+    return receipt
+
+# END portable codemap readers
+
+
+def _freshness_advice(root: Path) -> str | None:
+    """Return cautionary context, or None when the receipt matches HEAD."""
+    try:
+        root = root.resolve()
+    except (OSError, RuntimeError):
+        return _UNRECEIPTED_ADVICE
+    receipt = read_receipt(root / ".task-state" / RECEIPT_NAME)
+    status = receipt.get("status")
+    if status == "ok":
+        indexed = object_id(receipt.get("indexed_sha"))
+        generation = receipt.get("generation")
+        if (
+            receipt.get("verified_head") is not True
+            or receipt.get("repo_root") != str(root)
+            or indexed is None
+            or ("target_sha" in receipt and object_id(receipt["target_sha"]) is None)
+            or not _valid_recorded_at(receipt.get("recorded_at"))
+            or type(generation) is not int
+            or generation <= 0
+            or receipt.get("reason") is not None
+            or ("last_ok_indexed_sha" in receipt and object_id(receipt["last_ok_indexed_sha"]) != indexed)
+        ):
+            return _UNRECEIPTED_ADVICE
+        head = resolve_head(root)
+        if head is None:
+            return _UNRECEIPTED_ADVICE
+        if indexed == head:
+            return None
+        return f"codemap_index_stale: indexed {indexed[:7]}, HEAD {head[:7]}. {_DIRECT_SEARCH_ADVICE}"
+    if isinstance(status, str) and status in _RECEIPT_FAILURE_STATUSES:
+        reason = receipt.get("reason")
+        if reason is None:
+            reason = status
+        if isinstance(reason, str) and _REASON_TOKEN.fullmatch(reason):
+            return f"codemap_reindex_failed: {reason}. {_DIRECT_SEARCH_ADVICE}"
+    return _UNRECEIPTED_ADVICE
+
+
+_RECEIPT_TIMESTAMP = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?"
+    r"(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
+)
+
+
+def _valid_recorded_at(value: object) -> bool:
+    if not isinstance(value, str) or not _RECEIPT_TIMESTAMP.fullmatch(value):
+        return False
+    try:
+        datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return True
+
+
 def decide_guard(
-    classification: Classification, mode: ModeRead | None
+    classification: Classification,
+    mode: ModeRead | None,
+    *,
+    repo_root: str | os.PathLike[str] = ".",
 ) -> GuardDecision:
     if classification.kind == "unrelated":
         return GuardDecision("allow", classification.reason, classification)
-    if mode is None:
-        return GuardDecision("advise", "unknown_intent", classification)
-    if mode.status == "ok" and mode.value == "off":
-        return GuardDecision("allow", "codemap_mode_off", classification)
-    if mode.status in _BROKEN_MODE:
-        return GuardDecision("broken_enforcement", str(mode.status), classification)
-    enforced = mode.status == "ok" and mode.value == "enforced"
+    if mode is not None:
+        if mode.status == "ok" and mode.value == "off":
+            return GuardDecision("allow", "codemap_mode_off", classification)
+        if mode.status in _BROKEN_MODE:
+            return GuardDecision("broken_enforcement", str(mode.status), classification)
+    enforced = mode is not None and mode.status == "ok" and mode.value == "enforced"
+    reason = "unknown_intent" if mode is None else classification.reason
     if classification.kind == "unknown_source":
         if enforced:
-            return GuardDecision(
-                "refuse_source_query", "unsupported_source_query", classification
-            )
-        return GuardDecision("advise", classification.reason, classification)
+            return GuardDecision("refuse_source_query", "unsupported_source_query", classification)
+        return GuardDecision("advise", reason, classification)
+    context = _freshness_advice(Path(repo_root))
+    if context is not None:
+        if enforced:
+            context = f"codemap_enforcement_suspended: {context}"
+        return GuardDecision("advise", reason, classification, context)
     if enforced:
         return GuardDecision(
-            "refuse_source_query", classification.reason, classification
+            "refuse_source_query", reason, classification
         )
-    return GuardDecision("advise", classification.reason, classification)
+    return GuardDecision("advise", reason, classification)
 
 
 def decide_from_payload(
@@ -1066,22 +1321,21 @@ def decide_from_payload(
             mode_read = None
         else:
             mode_read = reader(repo_root or ".")
-    return decide_guard(classification, mode_read)
+    return decide_guard(classification, mode_read, repo_root=repo_root or ".")
 
 
 def emit_decision(decision: GuardDecision) -> int:
     if decision.status == "allow":
         return 0
     if decision.status == "advise":
-        # Advise only when the command reads source; an unclassifiable
-        # command gets no per-call context.
-        if decision.classification.kind != "source_query":
+        # Unclassified commands receive only explicit enforcement suspension advice.
+        if decision.classification.kind != "source_query" and decision.additional_context is None:
             return 0
         json.dump(
             {
                 "hookSpecificOutput": {
                     "hookEventName": "PreToolUse",
-                    "additionalContext": (
+                    "additionalContext": decision.additional_context or (
                         "codemap-first: this command reads source files; for a symbol "
                         "lookup, search_graph / get_code_snippet return symbol "
                         "definitions, callers and callees, and exact source ranges."

@@ -27,6 +27,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 
 # ``workbay_bootstrap.__init__`` re-exports the install *function*, which
@@ -42,13 +43,14 @@ from workbay_bootstrap.activation import (
     agy_plugin_surface_problems,
     grok_plugin_surface_problems,
     materialize_grok_plugin_symlink,
-    write_plugin_activation,
+    plugin_activation_row,
 )
 from workbay_bootstrap.harnesses import (
     CURSOR_HOOKS_PATH,
     PLUGIN_NAME,
     cursor_native_surface_problems,
     cursor_root_surface_dests,
+    write_plugin_activation,
 )
 from workbay_bootstrap.install import (
     GROK_PLUGIN_DEST,
@@ -320,9 +322,7 @@ def _link_drifts(
         if target_path.resolve(strict=False) == expected_src.resolve():
             return False
         raw = _raw_symlink_target_path(target_path)
-        return _is_repointable_bootstrap_symlink(
-            target_path, raw, clone_resolved, remote_subtree_prefix
-        )
+        return _is_repointable_bootstrap_symlink(target_path, raw, clone_resolved, remote_subtree_prefix)
     if target_path.exists():
         return False  # real local content — overlay precedence
     return True  # absent
@@ -376,10 +376,7 @@ def _compute_drift(target: Path, primary: Path, clone: Path) -> list[str]:
     # Consumer Makefile include sentinel.
     makefile = target / "Makefile"
     text = makefile.read_text() if makefile.exists() else ""
-    if not (
-        LIFECYCLE_INCLUDE_SENTINEL_BEGIN in text
-        or LEGACY_LIFECYCLE_INCLUDE_SENTINEL_BEGIN in text
-    ):
+    if not (LIFECYCLE_INCLUDE_SENTINEL_BEGIN in text or LEGACY_LIFECYCLE_INCLUDE_SENTINEL_BEGIN in text):
         drift.append("Makefile")
 
     # Managed overlay-ignore block (keeps git status clean). apply writes and
@@ -410,21 +407,22 @@ def _compute_drift(target: Path, primary: Path, clone: Path) -> list[str]:
         if not (target / ".cursor" / "mcp.json").is_file():
             drift.append(".cursor/mcp.json")
 
-    effective_agy = _plugin_tree_out(target, "effective") / "agy"
     if (
-        (target / AGY_PLUGINS_POINTER_PATH).is_file()
-        and (effective_agy.exists() or effective_agy.is_symlink())
+        _primary_has_effective_agy(primary)
+        and plugin_activation_row(clone, "agy-cli") is not None
         and agy_plugin_surface_problems(target)
     ):
-        agy_rel = f"{_RUNTIME}/generated/plugins/{PLUGIN_NAME}/effective/agy"
-        if agy_rel not in drift:
-            drift.append(agy_rel)
+        drift.append(AGY_PLUGINS_POINTER_PATH.as_posix())
 
     return drift
 
 
 def adopt_worktree(
-    *, target: Path, primary: Path | None = None, check: bool = False
+    *,
+    target: Path,
+    primary: Path | None = None,
+    check: bool = False,
+    agy_activation: Callable[[Path, Path], dict[str, str]] | None = None,
 ) -> dict[str, object]:
     """Adopt (or check) the bootstrap overlay into a linked worktree.
 
@@ -434,6 +432,7 @@ def adopt_worktree(
         primary: The primary overlay root. Resolved from ``target`` by marker when
             omitted (:func:`primary_overlay_root`).
         check: When True, report drift (``ok``/``drift``) without writing.
+        agy_activation: Optional repair callback that also reconciles the local ledger.
 
     Returns:
         A receipt dict with ``adopted``, ``check``, ``ok``, ``drift``, ``reason``,
@@ -458,9 +457,7 @@ def adopt_worktree(
             "surfaces": [],
         }
 
-    primary = (
-        primary_overlay_root(target) if primary is None else Path(primary).resolve()
-    )
+    primary = primary_overlay_root(target) if primary is None else Path(primary).resolve()
     if _manifest_source_kind(primary) == "package":
         try:
             _preflight_package_source(primary, "package", None)
@@ -473,9 +470,7 @@ def adopt_worktree(
                     "no shared overlay surfaces found; reinstall workbay-system"
                 )
         except (InstallPreflightError, OSError) as exc:
-            raise PackageSourceError(
-                f"cannot adopt from the workbay-system package: {exc}"
-            ) from exc
+            raise PackageSourceError(f"cannot adopt from the workbay-system package: {exc}") from exc
     else:
         if not overlay_is_materialized(primary):
             raise OverlayNotMaterializedError(
@@ -498,17 +493,37 @@ def adopt_worktree(
         }
 
     # Apply — order mirrors install() under profile=all + lifecycle.
-    for child in _WORKBAY_CHILDREN:
-        if child == "generated" and _primary_has_effective_agy(primary):
-            _materialize_generated_with_local_agy(target, primary)
+    configs: list[dict[str, str]] = []
+    has_agy = _primary_has_effective_agy(primary)
+    if has_agy and _materialize_generated_with_local_agy(target, primary):
+        if agy_activation is None:
+            activation = write_plugin_activation("agy-cli", target, clone=clone, agy_pointer_source=primary)
         else:
+            activation = agy_activation(target, clone)
+        configs.append(activation)
+        if activation["action"] == "failed":
+            # Leave the clone redirect absent on a fresh worktree so repair
+            # can retry adoption after the operator fixes the activation.
+            return {
+                "adopted": False,
+                "check": False,
+                "ok": False,
+                "drift": [activation["path"]],
+                "reason": activation.get("message", "agy activation failed"),
+                "target": str(target),
+                "primary": str(primary),
+                "clone": str(clone),
+                "surfaces": [],
+                "configs": configs,
+            }
+    for child in _WORKBAY_CHILDREN:
+        if child != "generated" or not has_agy:
             _materialize_workbay_child(target, primary, child)
 
     surfaces: list[dict[str, str]] = []
     surfaces.extend(_materialize_surfaces(target, clone))
     surfaces.extend(_prepare_generated_surfaces(target, clone))
     surfaces.extend(_install_lifecycle_profile(target, clone))
-    configs: list[dict[str, str]] = []
     effective_grok = _plugin_tree_out(target, "effective") / "grok"
     if effective_grok.is_dir():
         grok_surface, grok_config = materialize_grok_plugin_symlink(target)

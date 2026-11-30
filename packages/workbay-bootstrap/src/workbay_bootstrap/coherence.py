@@ -37,16 +37,20 @@ No network access anywhere; every probe is local stat/readlink/git-plumbing.
 from __future__ import annotations
 
 import json
+import os
 import re
 import shlex
 import subprocess
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
+from .harnesses import HARNESSES, PLUGIN_GENERATED_ROOT
 from .install import (
     BOOTSTRAP_MANIFEST_NAME,
     CLONE_RELPATH,
     CLONE_SUBDIR,
+    SCHEMA_VERSION,
     SHARED_SURFACES,
 )
 
@@ -83,17 +87,20 @@ _LEGACY_WHOLESALE_CLAUDE_SETTINGS = frozenset({".claude/settings.json", ".claude
 
 # Tokens we strip before treating command words as candidate paths.
 _INTERPRETERS = frozenset({"python", "python3", "bash", "sh", "uv", "uvx"})
-# Workspace-root env anchors: $CLAUDE_PROJECT_DIR/, ${GROK_WORKSPACE_ROOT}/,
-# and any sibling a future harness introduces — all substitute to the
-# workspace root, i.e. the assessment target.
-_ENV_ANCHOR_RE = re.compile(r"^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?/")
-# The portable ``{{consumer_root}}/`` template token (claude_settings
-# ``_CONSUMER_ROOT_TOKEN_RE``) also substitutes to the workspace root, i.e. the
-# assessment target. Slice-4 taught coherence to enumerate ``settings.local.json``
-# (where bootstrap-managed compact-session/reinject commands carry this token);
-# strip it here too so those managed commands resolve instead of false-firing
-# ``hook_command_unresolved`` on a literal ``{{consumer_root}}`` path segment.
-_CONSUMER_ROOT_ANCHOR_RE = re.compile(r"^\{\{consumer_root\}\}/")
+_PYTHON_EXECUTABLE = re.compile(r"python(?:3(?:\.[0-9]+)?)?")
+# Harness-provided workspace roots and the portable generator token work in
+# both script paths and standalone `cd` arguments.
+_WORKSPACE_ROOT_VARIABLES = frozenset(
+    {"CLAUDE_PROJECT_DIR", "GROK_WORKSPACE_ROOT", "WORKBAY_ROOT", "REPO_ROOT", "WORKSPACE_ROOT"}
+)
+_HOOK_PATH_ANCHOR = re.compile(
+    r"^(?:\$(?:\{(?P<braced>[A-Za-z_]\w*)\}|(?P<bare>[A-Za-z_]\w*))|\{\{consumer_root\}\})(?=/|$)"
+)
+_SHELL_SEPARATORS = frozenset({";", "&&", "||", "|", "&"})
+
+# Keep in sync with lane_reaping's _MAX_REGENERABLE_LEDGER_ROOTS. The cap
+# counts raw rows across both arrays, including duplicates.
+_MAX_PROJECTION_LEDGER_ROWS = 64
 
 
 def _clone_dir(target: Path) -> Path:
@@ -105,9 +112,6 @@ def _clone_dir(target: Path) -> Path:
 class CoherenceFinding:
     """One coherence gate outcome.
 
-    ``kind`` is one of ``hook_command_unresolved`` / ``hook_surface_skew`` /
-    ``clone_stale`` / ``orphan_hook_config`` / ``hybrid_receipt`` /
-    ``owner_repo_bare``.
     ``severity`` is ``error`` or ``warning``. ``path`` is target-relative
     where possible. ``detail`` is the human remediation line.
     """
@@ -140,6 +144,7 @@ def assess_hook_coherence(
     ``install._package_source_root``.
     """
     target = Path(target).resolve()
+    findings = assess_projection_ledger(target) if receipt is None else []
     if receipt is not None:
         receipt_available = True
     else:
@@ -150,7 +155,6 @@ def assess_hook_coherence(
         # config; absence of evidence of disowning is not disowning.
         receipt_available = loaded is not None
         receipt = loaded if loaded is not None else {}
-    findings: list[CoherenceFinding] = []
 
     configs = _enumerate_hook_configs(target)
     known = _receipt_known_paths(target, receipt, receipt_available=receipt_available)
@@ -202,6 +206,122 @@ def assess_hook_coherence(
     findings.extend(_hybrid_receipt_gate(target, receipt))
     findings.extend(_owner_repo_bare_gate(target))
     return findings
+
+
+def _projection_git(target: Path, *args: str, stdin: bytes | None = None) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(  # noqa: S603 -- offline Git plumbing with fixed commands
+        ["git", *args],  # noqa: S607 -- Git is selected from the normal bootstrap PATH
+        cwd=target,
+        input=stdin,
+        capture_output=True,
+        check=False,
+        timeout=10,
+    )
+
+
+def _committed_projection_ledger(target: Path) -> bytes | None:
+    if not (target / ".git").exists():
+        return None
+    revision = f"HEAD:{BOOTSTRAP_MANIFEST_NAME}"
+    committed = _projection_git(target, "show", revision)
+    if committed.returncode == 0:
+        return committed.stdout
+    if not (target / BOOTSTRAP_MANIFEST_NAME).exists():
+        # Only a successful tree query establishes the ledger is absent.
+        present = _projection_git(target, "ls-tree", "HEAD", "--", BOOTSTRAP_MANIFEST_NAME)
+        if present.returncode == 0 and not present.stdout:
+            return None
+    message = f"git show {revision} exited with status {committed.returncode}"
+    raise ValueError(message)
+
+
+def _projection_ledger_arrays(ledger: dict[str, object]) -> tuple[list[object], list[object]]:
+    version = ledger.get("schema_version")
+    if type(version) is not int or version != SCHEMA_VERSION:
+        message = f"unsupported bootstrap ledger schema version {version!r}"
+        raise ValueError(message)
+    surfaces, configs = ledger.get("surfaces"), ledger.get("configs")
+    if not isinstance(surfaces, list) or not isinstance(configs, list):
+        message = "bootstrap ledger surfaces and configs must be arrays"
+        raise TypeError(message)
+    _validate_projection_ledger_size(surfaces, configs)
+    return surfaces, configs
+
+
+def _validate_projection_ledger_size(surfaces: list[object], configs: list[object]) -> None:
+    count = len(surfaces) + len(configs)
+    if count > _MAX_PROJECTION_LEDGER_ROWS:
+        message = f"bootstrap ledger has {count} projection rows, exceeding the reclaim limit of {_MAX_PROJECTION_LEDGER_ROWS}"
+        raise ValueError(message)
+
+
+def _ignored_harness_projections(target: Path) -> list[str]:
+    paths: set[str] = set()
+    for adapter in HARNESSES.values():
+        paths.update(adapter.marketplace_paths())
+        paths.update(adapter.materialized_paths())
+        if adapter.activation_path is not None:
+            paths.add(adapter.activation_path.as_posix())
+    if not paths:
+        return []
+    stdin = ("\0".join(sorted(paths)) + "\0").encode()
+    ignored = _projection_git(target, "check-ignore", "--no-index", "-z", "--stdin", stdin=stdin)
+    if ignored.returncode not in (0, 1):
+        raise ValueError(ignored.stderr.decode(errors="replace").strip())
+    return ignored.stdout.decode().split("\0")
+
+
+def assess_projection_ledger(target: Path, *, ledger: dict[str, object] | None = None) -> list[CoherenceFinding]:
+    """Check ignored harness projections against the ledger used for reclaim.
+
+    By default inspect HEAD, as reclaim does. Tests may supply a candidate
+    ledger to check a proposed commit. Consumer installs with no committed
+    ledger are outside this check.
+    """
+    try:
+        if ledger is None:
+            committed = _committed_projection_ledger(target)
+            if committed is None:
+                return []
+            ledger = json.loads(committed)
+        if not isinstance(ledger, dict):
+            return [_projection_ledger_unchecked("bootstrap ledger must be a JSON object")]
+        surface_rows, config_rows = _projection_ledger_arrays(ledger)
+        if ledger.get("profile") in ("minimal", "lifecycle"):
+            return []
+        ignored = _ignored_harness_projections(target)
+    except (OSError, TypeError, ValueError, subprocess.SubprocessError) as exc:
+        return [_projection_ledger_unchecked(str(exc))]
+
+    def declared_paths(entries: list[object]) -> set[str]:
+        return {
+            row["path"].rstrip("/") for row in entries if isinstance(row, dict) and isinstance(row.get("path"), str)
+        }
+
+    # A group config such as .cursor names an activation receipt. Its on-disk
+    # members need their own declarations or coverage by a surface root.
+    configs = declared_paths(config_rows)
+    roots = declared_paths(surface_rows)
+    return [
+        CoherenceFinding(
+            "undeclared_ignored_projection",
+            "warning",
+            path,
+            f"ignored harness projection is missing from the committed {BOOTSTRAP_MANIFEST_NAME}; "
+            "refresh the bootstrap ledger and commit the declaration",
+        )
+        for path in ignored
+        if path and path not in configs and not any(path == root or path.startswith(root + "/") for root in roots)
+    ]
+
+
+def _projection_ledger_unchecked(reason: str) -> CoherenceFinding:
+    return CoherenceFinding(
+        "projection_ledger_unchecked",
+        "warning",
+        BOOTSTRAP_MANIFEST_NAME,
+        f"cannot check ignored harness projections: {reason}",
+    )
 
 
 # --- enumeration -----------------------------------------------------------
@@ -391,26 +511,73 @@ def _resolve_every_script(target: Path, config: Path, rel: str) -> list[Coherenc
     # Other harness configs are unchanged (full resolve).
     if _is_user_owned_claude_settings(rel):
         data = _filter_managed_hook_entries(data)
+    plugin_config = config.name == "hooks.json" and config.is_relative_to(target.joinpath(*PLUGIN_GENERATED_ROOT[:-1]))
+    plugin_root = config.parent if plugin_config else None
+    agy_runner = (
+        plugin_root / "hooks" / "run.py"
+        if plugin_root is not None and plugin_root.name == HARNESSES["agy-cli"].tree_dir_name
+        else None
+    )
     findings: list[CoherenceFinding] = []
     for command in _iter_command_strings(data):
-        for candidate in _command_path_tokens(command):
-            resolved = (target / candidate).resolve()
-            if not resolved.exists():
-                findings.append(
-                    CoherenceFinding(
-                        kind="hook_command_unresolved",
-                        severity="error",
-                        path=rel,
-                        detail=(
-                            f"command {command!r} names {candidate!r} which "
-                            f"does not resolve from the target "
-                            f"(checked {resolved}); the harness will "
-                            f"errno-2 this hook. Regenerate the config or "
-                            f"restore the script."
-                        ),
+        for args, cwd in _hook_invocations(command, workspace=target, initial_dir=plugin_root or target):
+            handler_index = None
+            first_script_path = True
+            for index, token in _command_path_tokens(args):
+                if index == handler_index:
+                    continue
+                explicit_python = index == 0 and _PYTHON_EXECUTABLE.fullmatch(Path(token).name) is not None
+                root = cwd
+                if root is None:
+                    in_plugin = explicit_python or agy_runner is not None or token.startswith(("./", "../"))
+                    root = plugin_root if plugin_root is not None and in_plugin else target
+                anchored = _hook_path_root(token, workspace=target, cwd=root)
+                if anchored is None:
+                    continue
+                root, candidate = anchored
+                command_path = root / candidate
+                if explicit_python:
+                    if not (os.access(command_path, os.X_OK) and command_path.is_file()):
+                        findings.append(
+                            _unresolved_hook_command(rel, command, f"cannot execute Python interpreter {command_path}")
+                        )
+                    continue
+                resolved = command_path.resolve()
+                if not resolved.exists():
+                    findings.append(
+                        _unresolved_hook_command(
+                            rel, command, f"names {candidate!r} which does not resolve from {root} (checked {resolved})"
+                        )
                     )
-                )
+                if first_script_path and resolved == agy_runner:
+                    handler_index = index + 1
+                    handler = args[handler_index] if handler_index < len(args) else ""
+                    problem = _agy_handler_lookup_problem(target, handler)
+                    if problem is not None:
+                        findings.append(_unresolved_hook_command(rel, command, problem))
+                first_script_path = False
     return findings
+
+
+def _unresolved_hook_command(rel: str, command: str, problem: str) -> CoherenceFinding:
+    return CoherenceFinding(
+        kind="hook_command_unresolved",
+        severity="error",
+        path=rel,
+        detail=f"command {command!r} {problem}. Regenerate the config or restore the script.",
+    )
+
+
+def _agy_handler_lookup_problem(target: Path, handler: str) -> str | None:
+    from workbay_system.payload.scripts.hooks._agy_hook_adapter import (  # type: ignore[import-untyped]
+        resolve_hook_script,
+    )
+
+    try:
+        resolve_hook_script(target, handler)
+    except (OSError, ValueError) as exc:
+        return f"cannot resolve agy handler {target / 'scripts' / 'hooks' / handler}: {exc}"
+    return None
 
 
 def _iter_command_strings(node: object) -> list[str]:
@@ -429,46 +596,64 @@ def _iter_command_strings(node: object) -> list[str]:
     return commands
 
 
-def _command_path_tokens(command: str) -> list[str]:
-    """Path-like tokens of ``command`` to resolve against the target.
+def _hook_path_root(token: str, *, workspace: Path, cwd: Path) -> tuple[Path, str] | None:
+    anchor = _HOOK_PATH_ANCHOR.match(token)
+    if anchor is None:
+        return cwd, token
+    name = anchor.group("braced") or anchor.group("bare")
+    suffix = token[anchor.end() :]
+    if name is None or name in _WORKSPACE_ROOT_VARIABLES:
+        return workspace, suffix.lstrip("/")
+    value = os.environ.get(name)
+    # The harness may supply its own environment when it runs the hook.
+    return (cwd, value + suffix) if value else None
 
-    Strips interpreter words and workspace-root env anchors
-    (``$CLAUDE_PROJECT_DIR``, ``${GROK_WORKSPACE_ROOT}``, …) — every harness
-    substitutes such anchors with the workspace root, which IS the target we
-    resolve against. Every remaining non-flag token that looks like a path is
-    resolved — including arguments after the first script, so the implementation note
-    two-path wrapper form (``_run_guard.py <handler-relpath>``) gets BOTH its
-    wrapper and its handler checked.
-    """
+
+def _hook_invocations(
+    command: str, *, workspace: Path, initial_dir: Path, cwd: Path | None = None
+) -> Iterator[tuple[list[str], Path | None]]:
+    """Read simple shell invocations, tracking literal or workspace-root `cd`."""
     try:
-        words = shlex.split(command)
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|")
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        words = list(lexer)
     except ValueError:
-        return []
-    if len(words) >= 3 and words[0] in {"sh", "bash"} and words[1] == "-c":
-        # Substitutions and cd only establish execution context; resolve paths
-        # in the remaining commands, including wrapper and handler arguments.
-        script = re.sub(r"\$\([^)]*\)", "", words[2])
-        tokens: list[str] = []
-        for segment in re.split(r"&&|;|\|", script):
-            try:
-                inner = shlex.split(segment)
-            except ValueError:
-                continue
-            if not inner or inner[0] == "cd":
-                continue
-            if inner[0] == "exec":
-                inner = inner[1:]
-            tokens.extend(_command_path_tokens(shlex.join(inner)))
-        return tokens
-    tokens: list[str] = []
-    for word in words:
-        word = _ENV_ANCHOR_RE.sub("", word)
-        word = _CONSUMER_ROOT_ANCHOR_RE.sub("", word)
-        if word in _INTERPRETERS or word.startswith("-"):
+        return
+    segment: list[str] = []
+    for index, word in enumerate([*words, ";"]):
+        if word not in _SHELL_SEPARATORS:
+            segment.append(word)
             continue
-        if "/" in word or word.endswith((".py", ".sh")):
-            tokens.append(word)
-    return tokens
+        if not segment:
+            continue
+        executable, *args = segment
+        segment = []
+        if executable == "cd":
+            if args[:1] == ["--"]:
+                args = args[1:]
+            # An exit arm leaves subsequent commands reachable only after cd succeeds.
+            exits_on_failure = word == "||" and words[index + 1 : index + 2] == ["exit"]
+            if len(args) == 1 and (word in {";", "&&"} or exits_on_failure):
+                anchored = _hook_path_root(args[0], workspace=workspace, cwd=cwd or initial_dir)
+                if anchored is not None:
+                    root, directory = anchored
+                    cwd = root / directory
+            continue
+        if executable == "exec" and args:
+            executable, *args = args
+        if executable in {"sh", "bash"} and len(args) >= 2 and args[0] == "-c":
+            script = re.sub(r"\$\([^)]*\)", "", args[1])
+            yield from _hook_invocations(script, workspace=workspace, initial_dir=initial_dir, cwd=cwd)
+        else:
+            yield [executable, *args], cwd
+
+
+def _command_path_tokens(args: list[str]) -> Iterator[tuple[int, str]]:
+    """Yield executable, script and wrapper argument paths with their original positions."""
+    for index, word in enumerate(args):
+        if word not in _INTERPRETERS and not word.startswith("-") and ("/" in word or word.endswith((".py", ".sh"))):
+            yield index, word
 
 
 # --- same-snapshot provenance gate ------------------------------------------

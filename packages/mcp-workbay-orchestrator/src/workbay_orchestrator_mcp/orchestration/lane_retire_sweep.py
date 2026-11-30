@@ -978,6 +978,8 @@ def _close_lane_cas(
     integration_tip: str | None = None,
 ) -> dict[str, Any]:
     """Close only the exact observed lane row revision and prune terminal inbox rows."""
+    from workbay_handoff_mcp.lane_status_edges import LANE_STATUS_EDGES  # noqa: PLC0415
+    from workbay_handoff_mcp.shared_primitives import TERMINAL_LANE_STATUSES  # noqa: PLC0415
     from workbay_handoff_mcp.shared_schema import HANDOFF_SQLITE_BUSY_TIMEOUT_MS, _get_db_connection  # noqa: PLC0415
 
     task_ref = str(row.get("task_ref") or "")
@@ -985,6 +987,7 @@ def _close_lane_cas(
     observed_id = row.get("id")
     observed_status = str(row.get("status") or "")
     observed_updated_at = row.get("updated_at")
+    observed_cycle_epoch = row.get("cycle_epoch")
     if not task_ref or not lane_id or type(observed_id) is not int:
         return {"ok": False, "reason": "lane_row_revision_unavailable"}
     if (rule is not None or disposition_kind is not None) and authorized_tip is None:
@@ -1040,6 +1043,7 @@ def _close_lane_cas(
             snapshot_keys = (
                 "id",
                 "status",
+                "cycle_epoch",
                 "updated_at",
                 "notes",
                 "worktree_path",
@@ -1056,9 +1060,13 @@ def _close_lane_cas(
             if current is None:
                 return {"ok": False, "reason": "lane_row_missing"}
             current_row = dict(current)
+            source = current_row["status"]
+            if source in TERMINAL_LANE_STATUSES and target_status in TERMINAL_LANE_STATUSES:
+                return {"ok": True, "reason": "already_terminal", "already_terminal": True, "status": source}
             if (
                 current_row.get("id") != observed_id
                 or current_row.get("status") != observed_status
+                or current_row.get("cycle_epoch") != observed_cycle_epoch
                 or current_row.get("updated_at") != observed_updated_at
                 or any(
                     current_row.get(key) != row.get(key)
@@ -1067,6 +1075,13 @@ def _close_lane_cas(
                 or ("identity_seq" in row and current_row.get("identity_seq") != row["identity_seq"])
             ):
                 return {"ok": False, "reason": "lane_row_revision_changed"}
+            tip_recovery = (
+                source in {"closed", "closed_stale"} and target_status == "blocked" and note == "moved_after_close"
+            )
+            if (source, target_status) not in LANE_STATUS_EDGES or (
+                target_status not in {"closed", "closed_stale"} and not tip_recovery
+            ):
+                return {"ok": False, "reason": "illegal_transition", "from": source, "to": target_status}
             prior_note = str(current_row.get("notes") or "").strip()
             if prior_note:
                 try:
@@ -1105,7 +1120,7 @@ def _close_lane_cas(
                 "UPDATE worktree_lanes SET status = ?, notes = ?, "
                 + ("branch_tip_sha = ?, " if authorized_tip is not None else "")
                 + "updated_at = datetime('now') "
-                "WHERE id = ? AND status = ? AND updated_at IS ?",
+                "WHERE id = ? AND status = ? AND updated_at IS ? AND cycle_epoch IS ?",
                 (
                     target_status,
                     notes,
@@ -1113,6 +1128,7 @@ def _close_lane_cas(
                     observed_id,
                     observed_status,
                     observed_updated_at,
+                    observed_cycle_epoch,
                 ),
             )
             if int(updated.rowcount or 0) != 1:
@@ -1616,7 +1632,10 @@ def retire_preserved_review_lane(
                     integration_tip=facts.get("integration_tip"),
                 )
                 if closed.get("ok") is not True:
-                    return keep(str(closed.get("reason") or "review_close_failed"))
+                    result = keep(str(closed.get("reason") or "review_close_failed"))
+                    return {**result, **{key: closed[key] for key in ("from", "to") if key in closed}}
+                if closed.get("already_terminal") is True:
+                    return closed
                 status = "closed"
             result = {"ok": True, "status": status, "reason": reason_code, "evidence": evidence}
             if retire:
@@ -3158,6 +3177,7 @@ def _close_absorbed_lane(row: dict[str, Any], landing: str) -> dict[str, Any]:
         lane_id=str(row["lane_id"]),
         landing_commit_sha=landing,
         notes="Superseded by a terminal dependent lane; branch absorbed into integration.",
+        _expected_close_row=row,
     )
 
 

@@ -106,6 +106,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -234,14 +235,6 @@ def _log_sqlite_error(exc: sqlite3.Error, *, site: str) -> None:
         f"task_finish: sqlite_error class={type(exc).__name__} site={site}",
         file=sys.stderr,
     )
-
-
-def _is_legacy_lane_schema_error(exc: sqlite3.Error) -> bool:
-    """True only when the rich lane UPDATE references a legacy-missing column."""
-    if not isinstance(exc, sqlite3.OperationalError):
-        return False
-    message = str(exc).lower()
-    return any(f"no such column: {column}" in message for column in ("notes", "updated_at"))
 
 
 def _read_active_task_ref(repo: Path) -> str | None:
@@ -690,47 +683,52 @@ def _close_lane_via_sql(
     task_ref: str,
     status: str,
     notes: str,
-) -> bool:
-    """Fallback: close an unproven finishing-task lane without claiming it merged."""
+) -> dict[str, Any]:
+    """Close the exact nonterminal row using the chart, including on old schemas."""
     if status != "closed":
-        return False
+        return {"ok": False, "reason": "unsupported_close_status", "to": status}
     canonical = resolver.canonical_workspace_root(repo) or repo
     db_path = canonical / ".task-state" / "handoff.db"
     if not db_path.is_file():
-        return False
+        return {"ok": False, "reason": "database_missing"}
     try:
-        with _connect(db_path) as conn:
-            # Scope by task_ref so we never force-close another task's lanes (T11).
-            # The SQL path has no landing receipt, so its only safe status is
-            # ``closed`` and the note makes the missing proof explicit.
-            fallback_notes = f"task-finish SQL fallback (no landing proof): {notes or ''}".strip()
+        from workbay_handoff_mcp.lane_status_edges import LANE_STATUS_EDGES
+    except ImportError:
+        return {"ok": False, "reason": "lane_status_edges_unavailable"}
+    try:
+        with closing(_connect(db_path)) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT status FROM worktree_lanes WHERE task_ref = ? AND lane_id = ?",
+                (task_ref, lane_id),
+            ).fetchone()
+            if row is None:
+                return {"ok": False, "reason": "lane_not_found"}
+            source = row[0]
+            if source in _TERMINAL_LANE_STATUSES:
+                return {"ok": True, "reason": "already_terminal", "already_terminal": True, "status": source}
+            if (source, status) not in LANE_STATUS_EDGES:
+                return {"ok": False, "reason": "illegal_transition", "from": source, "to": status}
+            columns = {column[1] for column in conn.execute("PRAGMA table_info(worktree_lanes)")}
+            assignments = ["status = ?"]
+            params = [status]
+            if "notes" in columns:
+                assignments.append("notes = ?")
+                params.append(f"task-finish SQL fallback (no landing proof): {notes or ''}".strip())
+            if "updated_at" in columns:
+                assignments.append("updated_at = datetime('now')")
             cursor = conn.execute(
-                "UPDATE worktree_lanes "
-                "SET status = ?, "
-                "    notes = COALESCE(?, notes), "
-                "    updated_at = datetime('now') "
-                "WHERE task_ref = ? AND lane_id = ? "
-                f"  AND COALESCE(status, '') NOT IN {_TERMINAL_LANE_STATUSES_SQL}",
-                ("closed", fallback_notes, task_ref, lane_id),
+                f"UPDATE worktree_lanes SET {', '.join(assignments)} "
+                "WHERE task_ref = ? AND lane_id = ? AND status IS ?",
+                (*params, task_ref, lane_id, source),
             )
-            conn.commit()
-            return cursor.rowcount > 0
+            if cursor.rowcount == 1:
+                return {"ok": True, "status": status}
+            conn.rollback()
+            return {"ok": False, "reason": "lane_status_conflict"}
     except sqlite3.Error as exc:
         _log_sqlite_error(exc, site="_close_lane_via_sql")
-        if not _is_legacy_lane_schema_error(exc):
-            return False
-        # Older schemas may lack notes/updated_at — try a minimal update.
-        try:
-            with _connect(db_path) as conn:
-                cursor = conn.execute(
-                    "UPDATE worktree_lanes SET status = ? WHERE task_ref = ? AND lane_id = ?",
-                    ("closed", task_ref, lane_id),
-                )
-                conn.commit()
-                return cursor.rowcount > 0
-        except sqlite3.Error as exc:
-            _log_sqlite_error(exc, site="_close_lane_via_sql")
-            return False
+        return {"ok": False, "reason": "sqlite_error"}
 
 
 def _review_lane_ids(repo: Path, task_ref: str) -> set[str]:

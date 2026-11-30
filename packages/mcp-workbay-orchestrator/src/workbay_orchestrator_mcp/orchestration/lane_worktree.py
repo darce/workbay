@@ -1000,6 +1000,7 @@ def _restore_failed_rematerialization(primary: Path, path: Path, claim: dict) ->
     listing does not name it. A failed or timed-out listing is not absence, so
     the claimed row stays put.
     """
+    from workbay_handoff_mcp.lane_status_edges import LANE_STATUS_EDGES
     from workbay_handoff_mcp.shared_schema import _get_db_connection
 
     if not claim:
@@ -1030,7 +1031,13 @@ def _restore_failed_rematerialization(primary: Path, path: Path, claim: dict) ->
         # All observed fields are compared, including identity_seq (delete/reinsert
         # and path/branch ABA), status, and concurrent metadata changes.
         columns = tuple(claim)
-        with _get_db_connection() as conn:
+        with _get_db_connection(begin_immediate=True) as conn:
+            current = conn.execute("SELECT status FROM worktree_lanes WHERE id=?", (claim["id"],)).fetchone()
+            if current is None:
+                return _RestoreAttempt(restored=False)
+            source = current[0]
+            if source != "planned" and (source, "planned") not in LANE_STATUS_EDGES:
+                return _RestoreAttempt(restored=False, refusal_cause=f"illegal_transition:{source}->planned")
             cursor = conn.execute(
                 "UPDATE worktree_lanes SET status='planned', updated_at=datetime('now') WHERE "
                 + " AND ".join(f'"{column}" IS ?' for column in columns),

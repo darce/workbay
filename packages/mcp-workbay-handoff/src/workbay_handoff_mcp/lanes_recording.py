@@ -6,16 +6,24 @@ import json
 import logging
 import re
 import sqlite3
+from collections.abc import Mapping
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, unquote
 
+from . import lane_landing_proof
 from .coordination_declaration import ExecutionDomain, declaration_errors
 from .lane_notes import REGISTRY_CORRECTION_KEY, ReservedLaneNotesError, merge_lane_notes, notes_envelope
 from .lane_resource_producer import LaneResourceConflict, execute_lane_change, prepare_lane_binding, replay_receipt
-from .lane_status_edges import direct_lane_status_error
+from .lane_status_edges import (
+    LANE_STATUS_CHART_ID,
+    LANE_STATUS_CHART_VERSION,
+    LANE_STATUS_EDGE_DIGEST,
+    LANE_STATUS_EDGES,
+)
 from .shared_primitives import (
     CLOSEABLE_LANE_STATUSES,
     TERMINAL_LANE_STATUSES,
@@ -34,9 +42,8 @@ _log = logging.getLogger(__name__)
 LANE_STATUSES = frozenset(
     {"planned", "active", "blocked", "review", "validated", "gated", "merged", "closed", "closed_stale"}
 )
-# Non-close writes must not set closed|merged: only close_lane runs the
-# lane_messages reclaimer (pruned_lane_messages). closed_stale remains for the
-# reaper CAS path via update/open round-trip [cs0166-r12-16].
+# The public open/update schema can round-trip closed_stale rows. New
+# transitions into closed_stale require the reaper's stale observation.
 OPENABLE_LANE_STATUSES = frozenset({"planned", "active", "blocked", "review", "validated", "gated", "closed_stale"})
 # SQL IN-list text for the lane terminal set, in sorted (process-stable) order.
 _TERMINAL_LANE_STATUS_SQL = ", ".join(f"'{status}'" for status in sorted(TERMINAL_LANE_STATUSES))
@@ -47,6 +54,30 @@ _UNSET = object()
 # Omitted update_lane expectation disables CAS; explicit None requires SQL NULL.
 _EXPECTED_TIP_UNSET = object()
 _EXPECTED_SOURCE_UNSET = object()
+_ROUTING_FIELDS = ("backend", "model", "reasoning_effort", "speed", "tier")
+_LANE_CLOSE_OBSERVATION = (
+    "id",
+    "identity_seq",
+    "cycle_epoch",
+    "status",
+    "worktree_path",
+    "branch",
+    "lane_kind",
+    "branch_tip_sha",
+    "branch_tip_source",
+    "branch_tip_observed_at",
+    "landing_commit_sha",
+)
+LANE_CENSUS_OBSERVATION = (
+    "id",
+    "identity_seq",
+    "cycle_epoch",
+    "branch_tip_sha",
+    "status",
+    "branch",
+    "worktree_path",
+    "notes",
+)
 
 # Machine-readable cause when the CURRENT_TASK side-effect fails after a
 # committed lane SQL write (FW2-WV04-F1 / OBS-04). Callers must not string-match
@@ -251,55 +282,75 @@ def repair_lane_receipt_identity(
         return LaneReceiptCASResult(cursor.rowcount == 1, "applied" if cursor.rowcount == 1 else "row_changed")
 
 
-def _merged_exit_refusal(tool: str, *, task_ref: str, lane_id: str, target: str) -> dict[str, Any]:
-    """``merged`` is terminal with no exit in ``child.lane_machine``; refuse, write nothing [GRPH-14].
-
-    Shaped like the orchestrator upsert's ``illegal_transition`` refusal so
-    callers read one contract. A ``merged`` re-close is not an exit and is not
-    refused here.
-    """
-    from datetime import UTC, datetime  # noqa: PLC0415
-
+def _illegal_lane_transition(tool: str, row: Any, target: str) -> dict[str, Any]:
+    source = row["status"]
     return _envelope(
         ok=False,
         tool=tool,
         entity="lane",
         data={
-            "error": (
-                f"Lane '{lane_id}' is merged, a terminal status with no outgoing edge; "
-                f"{target!r} would erase the landed outcome."
-            ),
+            "error": f"Lane status change {source!r} to {target!r} refused.",
             "error_kind": "illegal_transition",
-            # Callers that only need the lane terminal may treat this as done.
-            "already_terminal": True,
-            "terminal_status": "merged",
+            "reason": "illegal_transition",
+            "from": source,
+            "to": target,
             "receipt": {
                 "schema": "workbay/illegal-transition@1",
-                "task_ref": task_ref,
-                "lane_id": lane_id,
-                "from": "merged",
+                "task_ref": row["task_ref"],
+                "lane_id": row["lane_id"],
+                "from": source,
                 "to": target,
-                "chart_id": None,
-                "chart_version": None,
+                "chart_id": LANE_STATUS_CHART_ID,
+                "chart_version": LANE_STATUS_CHART_VERSION,
+                "edge_set_digest": LANE_STATUS_EDGE_DIGEST,
                 "enforced": True,
                 "caller": tool,
-                "reason": "merged_is_terminal",
+                "reason": "illegal_transition",
                 "at": datetime.now(UTC).isoformat(),
             },
         },
     )
 
 
-# A row whose landed outcome a reopen would erase: merged, stale-closed, or
-# carrying a landing commit. ``closed`` alone is not landed (gdnclose00 test_c_*).
-REOPEN_FORBIDDEN_LANE_STATUSES = frozenset({"merged", "closed_stale"})
+def _public_lane_transition_allowed(source: str | None, target: str) -> bool:
+    if source == target:
+        return True
+    # Stale close, tip-move recovery, and materialization release each require
+    # an observation from their generation-fenced writers.
+    return (
+        source != "closed"
+        and target != "closed_stale"
+        and (source, target) != ("closed_stale", "blocked")
+        and not (target == "planned" and source in {"active", "blocked"})
+        and (source, target) in LANE_STATUS_EDGES
+    )
+
+
+def _census_reset_allowed(
+    source: str | None,
+    target: str,
+    expected_row: Mapping[str, object] | None,
+    evidence: Mapping[str, object] | None,
+) -> bool:
+    if expected_row is None or evidence is None:
+        return False
+    commits = evidence.get("commit_count")
+    return (
+        (source, target) == ("active", "planned")
+        and (source, target) in LANE_STATUS_EDGES
+        and all(field in expected_row for field in LANE_CENSUS_OBSERVATION)
+        and all(type(expected_row[field]) is int for field in ("id", "identity_seq", "cycle_epoch"))
+        and all(evidence.get(field) is False for field in ("live_process", "fresh_marker", "dirty"))
+        and type(commits) is int
+        and commits == 0
+    )
 
 
 def lane_reopen_forbidden(row: Any) -> bool:
-    """True when ``row`` must stay where it is under a reopen (GDN-GATE-T163 R2, [GRPH-14])."""
+    """True when reopening would erase recorded landing evidence."""
     if row is None:
         return False
-    return row["status"] in REOPEN_FORBIDDEN_LANE_STATUSES or row["landing_commit_sha"] is not None
+    return row["status"] == "merged" or row["landing_commit_sha"] is not None
 
 
 def _lane_terminal_refusal(tool: str, row: Any) -> dict[str, Any]:
@@ -316,12 +367,37 @@ def _lane_terminal_refusal(tool: str, row: Any) -> dict[str, Any]:
     )
 
 
-def _lane_status_conflict(tool: str) -> dict[str, Any]:
+def _lane_status_conflict(tool: str, *, reason: str | None = None) -> dict[str, Any]:
     return _envelope(
         ok=False,
         tool=tool,
         entity="lane",
-        data={"error": "Lane status changed or the released row is terminal.", "error_kind": "lane_status_conflict"},
+        data={
+            "error": "Lane status changed or the released row is terminal.",
+            "error_kind": "lane_status_conflict",
+            **({"reason": reason} if reason is not None else {}),
+        },
+    )
+
+
+def _matches_lane_observation(row: Any, expected: Mapping[str, object]) -> bool:
+    return row is not None and all(key in row.keys() and row[key] == value for key, value in expected.items())
+
+
+def _merge_proof_refusal(tool: str, row: Any, probe: lane_landing_proof.LaneMergeProbe) -> dict[str, Any]:
+    return _envelope(
+        ok=False,
+        tool=tool,
+        entity="lane",
+        data={
+            "error": f"Lane '{row['lane_id']}' has no proved integration commit containing its tip.",
+            "error_kind": "unlanded_branch_tip",
+            "reason": probe.reason,
+            "lane_id": row["lane_id"],
+            "branch": row["branch"],
+            "branch_tip_sha": probe.tip,
+            "integration_ref": probe.integration_ref,
+        },
     )
 
 
@@ -361,6 +437,46 @@ def _lane_replay(conn, *, tool: str, task_ref: str, lane_id: str, event_id: str 
     return _envelope(ok=True, tool=tool, entity="lane", data=data)
 
 
+def _close_notes_refusal(exc: ReservedLaneNotesError) -> dict[str, Any]:
+    return _envelope(
+        ok=False,
+        tool="close_lane",
+        data={"error": str(exc), "error_kind": "reserved_engine_field", "fields": exc.fields},
+        entity="lane",
+    )
+
+
+def _already_terminal_close(
+    conn, row: Any, event_id: str | None, warnings: list[str], notes: str | None
+) -> dict[str, Any]:
+    lane = _row_to_dict(row)
+    replay = _lane_replay(conn, tool="close_lane", task_ref=row["task_ref"], lane_id=row["lane_id"], event_id=event_id)
+    if replay is not None and not replay["ok"]:
+        return replay
+    try:
+        merge_lane_notes(row["notes"], notes)
+    except ReservedLaneNotesError as exc:
+        return _close_notes_refusal(exc)
+    data = replay["data"] if replay is not None and replay["data"]["lane"] == lane else {}
+    return _envelope(
+        ok=True,
+        tool="close_lane",
+        entity="lane",
+        data={
+            **data,
+            "lane": lane,
+            "task_ref": row["task_ref"],
+            "already_terminal": True,
+            "terminal_status": row["status"],
+            "reason": "already_terminal",
+            "pruned_lane_messages": 0,
+            "current_task_md_written": None,
+            **_echo_identity_shas(lane),
+        },
+        warnings=warnings,
+    )
+
+
 @declaration_errors
 def open_lane(
     *,
@@ -390,6 +506,9 @@ def open_lane(
     execution_domain: ExecutionDomain | None = None,
     coordination_owner_proof: dict | None = None,
     refuse_landed: bool = False,
+    _insert_only: bool = False,
+    _expected_row: Mapping[str, object] | None = None,
+    _routing_values: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Insert or update a worktree lane row (upsert).
 
@@ -407,10 +526,9 @@ def open_lane(
     fields must not wipe stored values via bare ``excluded.*`` (NULL wins)
     [cs0166-r13-18]. Required path/branch and explicit status still overwrite.
 
-    A terminal row may be reopened only with ``reopen_reason``; the reason is
-    appended to notes as part of the guarded upsert. ``refuse_landed=True``
-    (the orchestrator reopen) withholds that override from a merged,
-    ``closed_stale`` or landing-stamped row: ``lane_terminal``, nothing written.
+    A charted reopen of a stale-closed row requires ``reopen_reason``, which
+    is appended to notes. ``refuse_landed=True`` additionally protects
+    landing-stamped rows on the explicit reopen path.
     """
     if status in {"validated", "gated"}:
         return _envelope(
@@ -463,6 +581,15 @@ def open_lane(
     opened_tip = parsed_tip
     opened_tip_source = parsed_source
     normalized_reopen_reason = _normalize_optional_text(reopen_reason)
+    if _routing_values is not None:
+        backend, model, reasoning_effort, speed, tier = (_routing_values[field] for field in _ROUTING_FIELDS)
+    routing_assignments = ", ".join(
+        f"{field} = excluded.{field}"
+        if _routing_values is not None
+        else f"{field} = COALESCE(excluded.{field}, worktree_lanes.{field})"
+        for field in _ROUTING_FIELDS
+    )
+    merge_probe = None
     with _get_db_connection() as conn:
         resolved_task_ref = _resolve_task_ref(conn, task_ref)
         warnings: list[str] = []
@@ -507,6 +634,21 @@ def open_lane(
         validation_fresh = (
             policy_source_current(conn, prepared_row) if status == "merged" and prepared_row is not None else False
         )
+        if (
+            status == "merged"
+            and prepared_row is not None
+            and prepared_row["status"] not in TERMINAL_LANE_STATUSES
+            and prepared_row["landing_commit_sha"] is not None
+            and normalized_reopen_reason is not None
+            and _public_lane_transition_allowed(prepared_row["status"], status)
+        ):
+            merge_probe = lane_landing_proof.prove_lane_merge(
+                conn,
+                prepared_row,
+                tip=opened_tip,
+                tip_source=opened_tip_source,
+                landing_commit=parsed_landing or prepared_row["landing_commit_sha"],
+            )
     binding = prepare_lane_binding(normalized_path, normalized_branch)
     adopting_retired = False
     if (
@@ -567,10 +709,17 @@ def open_lane(
                 )
             return replay
         existing_before_upsert = _get_lane_row(conn, resolved_task_ref, normalized_lane_id)
+        if _expected_row is not None and not _matches_lane_observation(existing_before_upsert, _expected_row):
+            return _lane_status_conflict("open_lane")
         if expected_status is not None and (
             existing_before_upsert is None or existing_before_upsert["status"] != expected_status
         ):
             return _lane_status_conflict("open_lane")
+        if existing_before_upsert is not None:
+            if _insert_only:
+                return _lane_status_conflict("open_lane")
+            if not _public_lane_transition_allowed(existing_before_upsert["status"], status):
+                return _illegal_lane_transition("open_lane", existing_before_upsert, status)
         if refuse_landed and lane_reopen_forbidden(existing_before_upsert):
             # Re-checked under the writer lock: a landing stamped after the
             # caller's own pre-check still refuses, writing nothing [FLOW-14].
@@ -597,10 +746,41 @@ def open_lane(
                     },
                     entity="lane",
                 )
-        if existing_before_upsert is not None and status == "merged" and not adopting_retired:
+        if existing_before_upsert is not None and status == "merged":
             from .validation_lane import transition_error
 
-            error = transition_error(conn, existing_before_upsert, status, source_current=validation_fresh)
+            if prepared_row is None or not _matches_lane_observation(
+                existing_before_upsert,
+                {key: prepared_row[key] for key in _LANE_CLOSE_OBSERVATION if key in prepared_row},
+            ):
+                return _lane_status_conflict("open_lane")
+            if (
+                normalized_branch != prepared_row["branch"]
+                or normalized_path != prepared_row["worktree_path"]
+                or lane_kind not in (None, prepared_row["lane_kind"])
+            ):
+                return _lane_status_conflict("open_lane")
+            if prepared_row["status"] == "merged":
+                if (
+                    parsed_landing not in (None, prepared_row["landing_commit_sha"])
+                    or opened_tip not in (None, prepared_row["branch_tip_sha"])
+                    or opened_tip_source not in (None, prepared_row["branch_tip_source"])
+                ):
+                    return _lane_status_conflict("open_lane")
+            elif merge_probe is None:
+                return _lane_status_conflict("open_lane")
+            elif merge_probe.landing_commit is None:
+                return _merge_proof_refusal("open_lane", prepared_row, merge_probe)
+            else:
+                if not lane_landing_proof.merge_registration_current(conn, resolved_task_ref, merge_probe):
+                    return _lane_status_conflict("open_lane", reason="integration_ref_changed")
+                parsed_landing = merge_probe.landing_commit
+                opened_tip, opened_tip_source = merge_probe.tip, merge_probe.tip_source
+            error = (
+                None
+                if adopting_retired
+                else transition_error(conn, existing_before_upsert, status, source_current=validation_fresh)
+            )
             if error:
                 return _envelope(
                     ok=False,
@@ -651,11 +831,7 @@ def open_lane(
                     worktree_path = excluded.worktree_path,
                     branch = excluded.branch,
                     owner_agent = COALESCE(excluded.owner_agent, worktree_lanes.owner_agent),
-                    model = COALESCE(excluded.model, worktree_lanes.model),
-                    backend = COALESCE(excluded.backend, worktree_lanes.backend),
-                    reasoning_effort = COALESCE(excluded.reasoning_effort, worktree_lanes.reasoning_effort),
-                    speed = COALESCE(excluded.speed, worktree_lanes.speed),
-                    tier = COALESCE(excluded.tier, worktree_lanes.tier),
+                    {routing_assignments},
                     test_cmd = COALESCE(excluded.test_cmd, worktree_lanes.test_cmd),
                     lane_kind = COALESCE(?, worktree_lanes.lane_kind),
                     status = excluded.status,
@@ -726,6 +902,8 @@ def open_lane(
         except LaneResourceConflict as exc:
             return _lane_resource_conflict("open_lane", exc)
         except sqlite3.IntegrityError as exc:
+            if "illegal_transition" in str(exc) and existing_before_upsert is not None:
+                return _illegal_lane_transition("open_lane", existing_before_upsert, status)
             if "worktree_lane_reclaim_fenced" in str(exc):
                 return _lane_reclaim_fenced("open_lane")
             if "released_no_work_row_is_terminal" not in str(exc):
@@ -740,6 +918,22 @@ def open_lane(
             ):
                 return _lane_status_conflict("open_lane")
             return _lane_terminal_refusal("open_lane", row)
+        if (
+            merge_probe is not None
+            and prepared_row["status"] == "gated"
+            and lifecycle_resource.get("knowledge") != "observed"
+        ):
+            conn.rollback()
+            return _envelope(
+                ok=False,
+                tool="open_lane",
+                entity="lane",
+                data={
+                    "error": "native merge source/custody observation is unknown",
+                    "error_kind": "native_validation_required",
+                    "lifecycle_resource": lifecycle_resource,
+                },
+            )
         if declaration is not None and lifecycle_resource.get("knowledge") != "observed":
             conn.rollback()
             return _envelope(
@@ -817,6 +1011,9 @@ def update_lane(
     expected_branch_tip_source: object = _EXPECTED_SOURCE_UNSET,
     event_id: str | None = None,
     _validation_permit: object = None,
+    _expected_row: Mapping[str, object] | None = None,
+    _census_no_work: Mapping[str, object] | None = None,
+    _routing_values: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Patch an existing worktree lane row.
 
@@ -824,6 +1021,9 @@ def update_lane(
     ``None`` requires the stored tip to be SQL NULL. ``expected_branch_tip_source``
     follows the same omitted-versus-NULL contract and is compared in the same
     update statement when supplied.
+
+    ``_census_no_work`` permits a census status-and-notes reset of an idle
+    remote lane when the observed generation still matches under the write lock.
     """
     parsed_landing, parsed_tip, parsed_source, identity_error = _parse_lane_identity(
         landing_commit_sha, branch_tip_sha, branch_tip_source
@@ -898,6 +1098,8 @@ def update_lane(
             "branch_tip_sha": parsed_tip,
             "branch_tip_source": parsed_source,
         }
+        if _routing_values is not None:
+            patch.update({field: _routing_values[field] for field in _ROUTING_FIELDS})
         fields: list[str] = []
         params: list[object] = []
 
@@ -932,7 +1134,7 @@ def update_lane(
             )
             params.append(parsed_tip)
         for column, value in patch.items():
-            if value is not None:
+            if value is not None or (_routing_values is not None and column in _ROUTING_FIELDS):
                 fields.append(f"{column} = ?")
                 params.append(value)
         if not fields:
@@ -993,22 +1195,39 @@ def update_lane(
         current = _get_lane_row(conn, resolved_task_ref, normalized_lane_id)
         if current is None:
             return _lane_status_conflict("update_lane")
-        if status is not None and current["status"] == "merged" and status != "merged":
-            # merged has no outgoing edge; a patch never erases the landed
-            # outcome (gdnclose03a writer audit, [GRPH-14]). Under the lock, so
-            # a row merged after a caller's snapshot also refuses.
-            return _lane_terminal_refusal("update_lane", current)
-        status_error = direct_lane_status_error(
-            task_ref=resolved_task_ref, lane_id=normalized_lane_id, source=current["status"], target=status
-        )
-        if status_error is not None:
+        if _expected_row is not None and not _matches_lane_observation(current, _expected_row):
+            return _lane_status_conflict("update_lane")
+        source = current["status"]
+        if status is not None and not (
+            _public_lane_transition_allowed(source, status)
+            or (
+                _census_reset_allowed(source, status, _expected_row, _census_no_work)
+                and _routing_values is None
+                and all(value is None for key, value in patch.items() if key not in {"status", "notes"})
+            )
+        ):
             if (
                 (expected_status is not None and current["status"] != expected_status)
                 or (expected_tip_supplied and current["branch_tip_sha"] != parsed_expected_tip)
                 or (expected_source_supplied and current["branch_tip_source"] != parsed_expected_source)
             ):
                 return cas_conflict(current)
-            return _envelope(ok=False, tool="update_lane", data=status_error, entity="lane")
+            if any(
+                current[key] != prepared_row[key]
+                for key in ("id", "identity_seq", "cycle_epoch", "worktree_path", "branch")
+            ):
+                return _lane_resource_conflict("update_lane", LaneResourceConflict("lane_resource_identity_changed"))
+            return _illegal_lane_transition("update_lane", current, status)
+        if source == "merged" and parsed_landing is not None and parsed_landing != current["landing_commit_sha"]:
+            return _envelope(
+                ok=False,
+                tool="update_lane",
+                data={
+                    "error": "The proved landing commit of a merged lane is immutable.",
+                    "error_kind": "landing_commit_immutable",
+                },
+                entity="lane",
+            )
         error = transition_error(conn, current, status, _validation_permit, source_current=validation_fresh)
         if error:
             return _envelope(
@@ -1034,6 +1253,8 @@ def update_lane(
         except LaneResourceConflict as exc:
             return _lane_resource_conflict("update_lane", exc)
         except sqlite3.IntegrityError as exc:
+            if "illegal_transition" in str(exc) and status is not None:
+                return _illegal_lane_transition("update_lane", current, status)
             if "worktree_lane_reclaim_fenced" in str(exc):
                 return _lane_reclaim_fenced("update_lane")
             if "released_no_work_row_is_terminal" not in str(exc):
@@ -1106,13 +1327,18 @@ def close_lane(
     branch_tip_sha: str | None = None,
     branch_tip_source: str | None = None,
     event_id: str | None = None,
+    _expected_row: Mapping[str, object] | None = None,
+    _integration_receipt: Mapping[str, object] | None = None,
+    _project_unrequested_tip: bool = True,
 ) -> dict[str, Any]:
     """Transition a lane to a closeable terminal status.
 
     ``landing_commit_sha`` and ``branch_tip_sha`` are omit-preserve: a
-    missing/blank value keeps the stored column via ``COALESCE``. A present
-    value must be a full 40-hex SHA; a short SHA is an envelope error and
-    does not mutate the row.
+    missing/blank value keeps a stored observation. A merged close can derive
+    its landing and fill an unobserved tip from the merge proof. Internal
+    receipt-driven callers can defer that tip projection. A present value
+    must be a full 40-hex SHA. A short SHA returns an envelope error without
+    mutating the row.
 
     Writing a new ``branch_tip_sha`` also stamps ``branch_tip_source``
     (``branch`` for a live ref, ``manifest`` for a caller-supplied value)
@@ -1140,25 +1366,14 @@ def close_lane(
             },
             entity="lane",
         )
-    parsed_landing, landing_error = _parse_full_commit_sha(landing_commit_sha, "landing_commit_sha")
-    parsed_tip, tip_error = _parse_full_commit_sha(branch_tip_sha, "branch_tip_sha")
-    sha_error = landing_error or tip_error
-    if sha_error is not None:
-        return _envelope(ok=False, tool="close_lane", data={"error": sha_error}, entity="lane")
-    parsed_source: str | None = None
-    if parsed_tip is not None:
-        normalized_source = _normalize_optional_text(branch_tip_source)
-        if normalized_source is None:
-            parsed_source = "manifest"
-        elif normalized_source not in WORKTREE_LANE_BRANCH_TIP_SOURCES:
-            return _envelope(
-                ok=False,
-                tool="close_lane",
-                data={"error": ("branch_tip_source must be one of: " + ", ".join(WORKTREE_LANE_BRANCH_TIP_SOURCES))},
-                entity="lane",
-            )
-        else:
-            parsed_source = normalized_source
+    parsed_landing, parsed_tip, parsed_source, identity_error = _parse_lane_identity(
+        landing_commit_sha, branch_tip_sha, branch_tip_source
+    )
+    if identity_error is not None:
+        return _envelope(ok=False, tool="close_lane", data={"error": identity_error}, entity="lane")
+    if parsed_tip is not None and parsed_source is None:
+        parsed_source = "manifest"
+    merge_probe = None
     with _get_db_connection() as conn:
         resolved_task_ref = _resolve_task_ref(conn, task_ref)
         warnings: list[str] = []
@@ -1166,6 +1381,8 @@ def close_lane(
             ctx = _resolve_write_actor(conn, actor, task_ref=resolved_task_ref)
             warnings = collect_target_context_warnings(conn, ctx, task_ref=resolved_task_ref)
         existing = _get_lane_row(conn, resolved_task_ref, normalized_lane_id)
+        if _expected_row is not None and not _matches_lane_observation(existing, _expected_row):
+            return _lane_status_conflict("close_lane")
         if existing is None:
             return _envelope(
                 ok=False,
@@ -1173,41 +1390,54 @@ def close_lane(
                 data={"error": f"Lane '{normalized_lane_id}' not found for task '{resolved_task_ref}'."},
                 entity="lane",
             )
-        if existing["status"] == "merged" and status != "merged":
-            return _merged_exit_refusal(
-                "close_lane", task_ref=resolved_task_ref, lane_id=normalized_lane_id, target=status
-            )
+        if existing["status"] in TERMINAL_LANE_STATUSES:
+            return _already_terminal_close(conn, existing, event_id, warnings, notes)
         from .validation_lane import policy_source_current
 
         validation_fresh = policy_source_current(conn, existing) if status == "merged" else False
         prepared_row = dict(existing)
-        # Landing proof runs Git, so it is observed here, before the writer
-        # lock, and fenced on the lane row under it ([CON-21]).
-        from .lane_landing_proof import lane_roster_fingerprint, unlanded_lane_tips
-
-        landing_fence = lane_roster_fingerprint(conn, resolved_task_ref, [normalized_lane_id])
-        unlanded = unlanded_lane_tips(
-            conn,
-            resolved_task_ref,
-            [normalized_lane_id],
-            extra_tips={normalized_lane_id: parsed_tip} if parsed_tip is not None else None,
-        )
+        # Compare this exact snapshot under the write lock after the Git proof.
+        observed_row = {key: prepared_row[key] for key in _LANE_CLOSE_OBSERVATION if key in prepared_row}
+        if status == "merged":
+            merge_probe = lane_landing_proof.prove_lane_merge(
+                conn,
+                prepared_row,
+                tip=parsed_tip,
+                tip_source=parsed_source,
+                landing_commit=parsed_landing or prepared_row["landing_commit_sha"],
+                integration_receipt=_integration_receipt,
+            )
+            unlanded = []
+        else:
+            landing_fence = lane_landing_proof.lane_roster_fingerprint(conn, resolved_task_ref, [normalized_lane_id])
+            unlanded = lane_landing_proof.unlanded_lane_tips(
+                conn,
+                resolved_task_ref,
+                [normalized_lane_id],
+                extra_tips={normalized_lane_id: parsed_tip} if parsed_tip is not None else None,
+            )
     binding = prepare_lane_binding(existing["worktree_path"], existing["branch"])
     with _get_db_connection(begin_immediate=True) as conn:
+        current = _get_lane_row(conn, resolved_task_ref, normalized_lane_id)
+        if _expected_row is not None and not _matches_lane_observation(current, _expected_row):
+            return _lane_status_conflict("close_lane")
+        if current is not None and current["status"] in TERMINAL_LANE_STATUSES:
+            if not _matches_lane_observation(
+                current, {key: prepared_row[key] for key in ("id", "identity_seq") if key in prepared_row}
+            ):
+                return _lane_status_conflict("close_lane")
+            return _already_terminal_close(conn, current, event_id, warnings, notes)
+        if not _matches_lane_observation(current, observed_row):
+            return _lane_status_conflict("close_lane")
         replay = _lane_replay(
             conn, tool="close_lane", task_ref=resolved_task_ref, lane_id=normalized_lane_id, event_id=event_id
         )
         if replay is not None:
-            return replay
+            return _lane_status_conflict("close_lane") if replay["ok"] else replay
+        if (current["status"], status) not in LANE_STATUS_EDGES:
+            return _illegal_lane_transition("close_lane", current, status)
         from .validation_lane import transition_error
 
-        current = _get_lane_row(conn, resolved_task_ref, normalized_lane_id)
-        if current is None:
-            return _lane_status_conflict("close_lane")
-        if current["status"] == "merged" and status != "merged":
-            return _merged_exit_refusal(
-                "close_lane", task_ref=resolved_task_ref, lane_id=normalized_lane_id, target=status
-            )
         error = transition_error(conn, current, status, source_current=validation_fresh)
         if error:
             return _envelope(
@@ -1216,8 +1446,29 @@ def close_lane(
                 data={"error": error, "error_kind": "native_validation_required"},
                 entity="lane",
             )
-        if lane_roster_fingerprint(conn, resolved_task_ref, [normalized_lane_id]) != landing_fence:
+        if merge_probe is not None:
+            if merge_probe.landing_commit is None:
+                return _merge_proof_refusal("close_lane", current, merge_probe)
+            if not lane_landing_proof.merge_registration_current(conn, resolved_task_ref, merge_probe):
+                return _lane_status_conflict("close_lane", reason="integration_ref_changed")
+            if (
+                parsed_tip is not None
+                or (parsed_landing is None and merge_probe.tip != current["branch_tip_sha"])
+                or (_project_unrequested_tip and current["branch_tip_sha"] is None)
+            ):
+                parsed_tip = merge_probe.tip
+                parsed_source = merge_probe.tip_source
+            parsed_landing = merge_probe.landing_commit
+        elif lane_landing_proof.lane_roster_fingerprint(conn, resolved_task_ref, [normalized_lane_id]) != landing_fence:
             return _lane_status_conflict("close_lane")
+        if parsed_tip == current["branch_tip_sha"] and (
+            current["branch_tip_source"] == "branch"
+            or (merge_probe is not None and parsed_source == current["branch_tip_source"])
+        ):
+            # The supplied tip was checked against the locked row and proof.
+            # Retain an existing observation of this exact tip.
+            parsed_tip = None
+            parsed_source = None
         if unlanded:
             tip_entry = unlanded[0]
             return _envelope(
@@ -1242,17 +1493,12 @@ def close_lane(
         try:
             merged_notes = merge_lane_notes(current["notes"], notes)
         except ReservedLaneNotesError as exc:
-            return _envelope(
-                ok=False,
-                tool="close_lane",
-                data={"error": str(exc), "error_kind": "reserved_engine_field", "fields": exc.fields},
-                entity="lane",
-            )
+            return _close_notes_refusal(exc)
         native_merge = status == "merged" and current["status"] == "gated"
         if native_merge:
             conn.execute("SAVEPOINT native_validation_merge")
         try:
-            _, lifecycle_resource = execute_lane_change(
+            cursor, lifecycle_resource = execute_lane_change(
                 conn,
                 """
                 UPDATE worktree_lanes
@@ -1263,7 +1509,7 @@ def close_lane(
                     branch_tip_source = CASE WHEN ? IS NOT NULL THEN ? ELSE branch_tip_source END,
                     branch_tip_observed_at = CASE WHEN ? IS NOT NULL THEN datetime('now') ELSE branch_tip_observed_at END,
                     updated_at = datetime('now')
-                WHERE task_ref = ? AND lane_id = ?
+                WHERE task_ref = ? AND lane_id = ? AND status IS ?
                 """,
                 (
                     status,
@@ -1275,6 +1521,7 @@ def close_lane(
                     parsed_tip,
                     resolved_task_ref,
                     normalized_lane_id,
+                    current["status"],
                 ),
                 binding=binding,
                 task_ref=resolved_task_ref,
@@ -1286,10 +1533,14 @@ def close_lane(
         except LaneResourceConflict as exc:
             return _lane_resource_conflict("close_lane", exc)
         except sqlite3.IntegrityError as exc:
+            if "illegal_transition" in str(exc):
+                return _illegal_lane_transition("close_lane", current, status)
             if "worktree_lane_reclaim_fenced" in str(exc):
                 return _lane_reclaim_fenced("close_lane")
             if "released_no_work_row_is_terminal" not in str(exc):
                 raise
+            return _lane_status_conflict("close_lane")
+        if cursor.rowcount == 0:
             return _lane_status_conflict("close_lane")
         if native_merge:
             if lifecycle_resource.get("knowledge") != "observed":

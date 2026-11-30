@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+import json
 import sqlite3
-from datetime import datetime
+from contextlib import closing, nullcontext
+from datetime import UTC, datetime
 from pathlib import Path
 from statistics import median
-from typing import TypedDict
+from typing import Any, TypedDict
+
+from .decision_influences import read_influence_metrics
+from .shared_schema import connect_handoff_db
 
 _WRITE_QUERIES = (
     (
@@ -22,8 +27,14 @@ _WRITE_QUERIES = (
 )
 
 
-def _parse_ts(value: str) -> datetime:
-    return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+def _parse_ts(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        timestamp = datetime.fromisoformat(value)
+        return timestamp.replace(tzinfo=UTC) if timestamp.tzinfo is None else timestamp.astimezone(UTC)
+    except (ValueError, OverflowError):
+        return None
 
 
 def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
@@ -31,40 +42,64 @@ def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
     return row is not None
 
 
+def _read_orientation_rows(conn: sqlite3.Connection, *, task_ref: str | None = None) -> dict[str, list[dict]]:
+    task_filter = " WHERE task_ref = ?" if task_ref is not None else ""
+    args = (task_ref,) if task_ref is not None else ()
+    reads = (
+        [
+            dict(row)
+            for row in conn.execute(
+                f"SELECT * FROM orientation_reads{task_filter} ORDER BY created_at ASC, id ASC", args
+            )
+        ]
+        if _table_exists(conn, "orientation_reads")
+        else []
+    )
+    reinjections = (
+        [
+            dict(row)
+            for row in conn.execute(f"SELECT * FROM session_reinjections{task_filter} ORDER BY created_at ASC", args)
+        ]
+        if _table_exists(conn, "session_reinjections")
+        else []
+    )
+    writes: list[dict] = []
+    for table, query in _WRITE_QUERIES:
+        if _table_exists(conn, table):
+            writes.extend(dict(row) for row in conn.execute(query + task_filter, args))
+    writes.sort(key=lambda row: (str(row.get("created_at") or ""), str(row.get("task_ref") or "")))
+    return {"reads": reads, "writes": writes, "reinjections": reinjections}
+
+
 def _rows_from_db(path: Path) -> dict[str, list[dict]]:
-    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-    conn.row_factory = sqlite3.Row
-    try:
+    with closing(connect_handoff_db(path, read_only=True)) as conn:
+        conn.execute("BEGIN DEFERRED")
         if not _table_exists(conn, "orientation_reads"):
             raise ValueError(f"{path}: no orientation_reads table (schema predates v21)")
-        reads = [dict(row) for row in conn.execute("SELECT * FROM orientation_reads ORDER BY created_at ASC, id ASC")]
-        reinjections = (
-            [dict(row) for row in conn.execute("SELECT * FROM session_reinjections ORDER BY created_at ASC")]
-            if _table_exists(conn, "session_reinjections")
-            else []
-        )
-        writes: list[dict] = []
-        for table, query in _WRITE_QUERIES:
-            if _table_exists(conn, table):
-                writes.extend(dict(row) for row in conn.execute(query))
-        writes.sort(key=lambda row: (str(row.get("created_at") or ""), str(row.get("task_ref") or "")))
-        return {"reads": reads, "writes": writes, "reinjections": reinjections}
-    finally:
-        conn.close()
+        return _read_orientation_rows(conn)
 
 
 def collect_orientation_rows(sources: list[Path], *, since: str | None = None) -> dict[str, object]:
+    cutoff = _parse_ts(since)
+    if since is not None and cutoff is None:
+        raise ValueError("since must be an ISO timestamp that can be represented in UTC")
+
+    def within_cutoff(rows: list[dict]) -> list[dict]:
+        if cutoff is None:
+            return rows
+        return [
+            row for row in rows if (timestamp := _parse_ts(row.get("created_at"))) is not None and timestamp >= cutoff
+        ]
+
     reads: list[dict] = []
     writes: list[dict] = []
     reinjections: list[dict] = []
     source_receipts: list[dict] = []
     for source in sources:
         packet = _rows_from_db(Path(source))
-        source_reads = [row for row in packet["reads"] if since is None or str(row.get("created_at") or "") >= since]
-        source_writes = [row for row in packet["writes"] if since is None or str(row.get("created_at") or "") >= since]
-        source_reinjections = [
-            row for row in packet["reinjections"] if since is None or str(row.get("created_at") or "") >= since
-        ]
+        source_reads = within_cutoff(packet["reads"])
+        source_writes = within_cutoff(packet["writes"])
+        source_reinjections = within_cutoff(packet["reinjections"])
         reads.extend(source_reads)
         writes.extend(source_writes)
         reinjections.extend(source_reinjections)
@@ -77,6 +112,60 @@ def collect_orientation_rows(sources: list[Path], *, since: str | None = None) -
             }
         )
     return {"reads": reads, "writes": writes, "reinjections": reinjections, "sources": source_receipts}
+
+
+def _semantic_reinjection_emitted(row: dict) -> bool:
+    encoded = row.get("semantic_detail_json")
+    if not encoded:
+        return False
+    try:
+        detail = json.loads(encoded)
+    except (TypeError, ValueError):
+        return False
+    # Same emission evidence used by compaction.session_reinjection_exists.
+    if not isinstance(detail, dict) or detail.get("status") != "selected":
+        return False
+    selected, chars_used = detail.get("selected"), detail.get("chars_used")
+    return (isinstance(selected, list) and bool(selected)) or (isinstance(chars_used, (int, float)) and chars_used > 0)
+
+
+def build_influence_and_telemetry_summary(db_path: Path, *, task_ref: str | None = None) -> dict[str, Any]:
+    """Combine decision and orientation metrics with workspace-wide Canon lint runs."""
+    try:
+        from workbay_canon_lint.telemetry import read_lint_telemetry
+    except ModuleNotFoundError as exc:
+        if exc.name not in {"workbay_canon_lint", "workbay_canon_lint.telemetry"}:
+            raise
+        lint_reader = None
+    else:
+        lint_reader = read_lint_telemetry
+
+    db_path = db_path.expanduser()
+    with closing(connect_handoff_db(db_path, read_only=True)) if db_path.exists() else nullcontext() as conn:
+        if conn is not None:
+            conn.execute("BEGIN DEFERRED")
+        influence = read_influence_metrics(conn, task_ref=task_ref)
+        lint_telemetry = lint_reader(conn) if lint_reader is not None else None
+        packet = _read_orientation_rows(conn, task_ref=task_ref) if conn is not None else {}
+    reads = packet.get("reads", [])
+    reinjections = packet.get("reinjections", [])
+    return {
+        "canon": influence,
+        "canon_lint": lint_telemetry,
+        "semantic_embeddings": {
+            "influenced_decisions": influence["influenced_by_kind"].get("semantic_embedding", 0),
+            "reversals": influence["reversals_by_kind"].get("semantic_embedding", 0),
+            "orientation_reads_count": sum(
+                row["tool"] in {"find_related_prior_work", "semantic_reinjection_packet"} for row in reads
+            ),
+            "reinjections_count": sum(_semantic_reinjection_emitted(row) for row in reinjections),
+        },
+        "orientation": {
+            **build_orientation_report(packet),
+            "orientation_reads_count": len(reads),
+            "reinjections_count": len(reinjections),
+        },
+    }
 
 
 # Session-window segmentation gap. Reads carry no session (only the reinject
@@ -117,13 +206,9 @@ def _events_by_task(packet: dict[str, object]) -> dict[str, list[_Event]]:
         for row in rows:
             if not isinstance(row, dict):
                 continue
-            raw_ts = row.get("created_at")
+            ts = _parse_ts(row.get("created_at"))
             task_ref = str(row.get("task_ref") or "")
-            if not raw_ts or not task_ref:
-                continue
-            try:
-                ts = _parse_ts(str(raw_ts))
-            except (ValueError, TypeError):
+            if ts is None or not task_ref:
                 continue
             by_task.setdefault(task_ref, []).append({"ts": ts, "kind": kind, "row": row})
 

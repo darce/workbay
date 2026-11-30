@@ -1292,6 +1292,8 @@ def close_review_lane(inputs: SweepInputs, state: SweepState, turn: CandidateTur
         deadline=inputs.budget_deadline,
         emit_event=functools.partial(emit_review_event, inputs, state),
     )
+    if review_result.get("already_terminal") is True:
+        return CONTINUE
     if review_result.get("ok") is not True:
         evidence = review_result.get("evidence") or {}
         detail = evidence.get("unknown_pass_outcome")
@@ -1503,6 +1505,8 @@ def close_work_complete(inputs: SweepInputs, state: SweepState, turn: CandidateT
         integration_tip=snapshot.integration_tip,
     )
     turn.candidate_phase_timings["handoff_row_writes_s"] += max(0.0, deps._monotonic() - close_started)
+    if close_result.get("already_terminal") is True:
+        return CONTINUE
     if close_result.get("ok") is not True:
         close_reason = str(close_result.get("reason") or "close_failed")
         keep_work_complete_candidate(
@@ -1540,6 +1544,8 @@ def close_absorbed(inputs: SweepInputs, state: SweepState, turn: CandidateTurn) 
         closed = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
     finally:
         turn.candidate_phase_timings["handoff_row_writes_s"] += max(0.0, deps._monotonic() - close_started)
+    if isinstance(closed, dict) and closed.get("already_terminal") is True:
+        return CONTINUE
     if not isinstance(closed, dict) or closed.get("ok") is not True:
         _refuse(inputs, state, turn, "absorbed_skip:close_failed")
         defer_refused(inputs, state, turn.key, turn.candidate_state)

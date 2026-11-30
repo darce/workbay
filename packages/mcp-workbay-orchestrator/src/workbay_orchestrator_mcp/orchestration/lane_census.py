@@ -56,6 +56,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -437,16 +438,28 @@ def _standalone_reap_custody_script(
     if keys and sandbox_root is not None:
         try:
             inventory, error = native._list_remote_sandboxes(
-                ssh_runner, sandbox_root, inventory_only=True, timeout=min(timeout, native.SSH_TIMEOUT_S),
+                ssh_runner,
+                sandbox_root,
+                inventory_only=True,
+                timeout=min(timeout, native.SSH_TIMEOUT_S),
             )
             authorized = frozenset(keys)
-            present = tuple(dict.fromkeys(
-                item.key for item in inventory
-                if isinstance(item, native._ListedSandbox) and item.key in authorized
-            )) if error is None else ()
+            present = (
+                tuple(
+                    dict.fromkeys(
+                        item.key
+                        for item in inventory
+                        if isinstance(item, native._ListedSandbox) and item.key in authorized
+                    )
+                )
+                if error is None
+                else ()
+            )
             if present:
                 listed, error = native._list_remote_sandboxes(
-                    ssh_runner, sandbox_root, target_keys=present,
+                    ssh_runner,
+                    sandbox_root,
+                    target_keys=present,
                     timeout=min(max(0.0, expires - time.monotonic()), native._remote_list_timeout(len(present))),
                 )
                 indexed = native._index_rows(rows, task_ref="") if error is None else []
@@ -457,8 +470,12 @@ def _standalone_reap_custody_script(
                         break
                     try:
                         verdict = native._classify(
-                            item, indexed, workspace, ssh_runner=ssh_runner,
-                            sandbox_root=sandbox_root, idle_seconds=idle_seconds,
+                            item,
+                            indexed,
+                            workspace,
+                            ssh_runner=ssh_runner,
+                            sandbox_root=sandbox_root,
+                            idle_seconds=idle_seconds,
                             rowless_proofs=proofs,
                         )
                     except Exception as exc:  # noqa: BLE001 — an unbuilt proof holds the key
@@ -481,22 +498,31 @@ def _standalone_reap_custody_script(
         if proof is None:
             continue
         values = {
-            "_proven_tree": proof.tree, "_proven_generation": proof.generation,
+            "_proven_tree": proof.tree,
+            "_proven_generation": proof.generation,
             "_proven_host_tip": proof.host_tip,
             "_proof_domain": "mapped" if proof.mapped_product else "rowless",
-            "_proven_key": proof.key, "_proven_tip": proof.tip,
-            "_proven_artifacts": proof.artifacts, "_proven_delta": proof.delta,
+            "_proven_key": proof.key,
+            "_proven_tip": proof.tip,
+            "_proven_artifacts": proof.artifacts,
+            "_proven_delta": proof.delta,
         }
         if proof.rescue:
             values["_proven_rescue"] = proof.rescue
         assignments = "\n".join(f"export {name}={_sh_single_quote(value)}" for name, value in values.items())
         cases.append(f"{_sh_single_quote(key)})\n{assignments}\n;;")
-        release_proof = json.dumps({
-            "key": proof.key, "proven_tree": proof.tree, "proven_tip": proof.tip,
-            "proven_generation": proof.generation, "proven_artifacts": proof.artifacts,
-            "proven_delta": proof.delta,
-            **({"proven_rescue": proof.rescue} if proof.rescue else {}),
-        }, separators=(",", ":"))
+        release_proof = json.dumps(
+            {
+                "key": proof.key,
+                "proven_tree": proof.tree,
+                "proven_tip": proof.tip,
+                "proven_generation": proof.generation,
+                "proven_artifacts": proof.artifacts,
+                "proven_delta": proof.delta,
+                **({"proven_rescue": proof.rescue} if proof.rescue else {}),
+            },
+            separators=(",", ":"),
+        )
         release_cases.append(f"{_sh_single_quote(key)}) printf '%s\\n' {_sh_single_quote(release_proof)} ;; ")
     # The function runs in a child inheriting the sweep's lane and lease FDs.
     # Native helpers stay in that child: they must not replace the sweep's
@@ -504,7 +530,7 @@ def _standalone_reap_custody_script(
     # the entire child, including shell opens, exactly as on the native path.
     checks = f"""# WORKBAY_STANDALONE_REAP_CUSTODY
 set -eu
-{native._remote_helpers(sandbox_root or 'workbay-sandbox', operation_timeout=max(0, expires - time.monotonic()), mapped_proof=True)}
+{native._remote_helpers(sandbox_root or "workbay-sandbox", operation_timeout=max(0, expires - time.monotonic()), mapped_proof=True)}
 {native._RESCUE_PRESENCE_SH}
 {native._rescue_custody_probe()}
 _sd="$ROOT/$_sk"
@@ -514,20 +540,31 @@ fi
 {native._locked_reap_custody_checks(idle_seconds, exclusion_receipt=True)}
 """
     bounded = native._bounded_native_script(checks, "content_deadline")
-    release_function = """_workbay_reap_release_proof() {
+    release_function = (
+        """_workbay_reap_release_proof() {
 case "$1" in
-""" + "\n".join(release_cases) + """
+"""
+        + "\n".join(release_cases)
+        + """
 *) return 1 ;;
 esac
 }
 """
-    return release_function + """_workbay_reap_custody_check() (
+    )
+    return (
+        release_function
+        + """_workbay_reap_custody_check() (
 export _sk="$1"
 case "$_sk" in
-""" + "\n".join(cases) + """
+"""
+        + "\n".join(cases)
+        + """
 *) echo "SKIPPED_CHANGED $_sk missing_source_proof:_proven_tree"; exit 0 ;;
 esac
-""" + bounded + ")\n"
+"""
+        + bounded
+        + ")\n"
+    )
 
 
 def run_remote_sandbox_reap(
@@ -599,12 +636,18 @@ def run_remote_sandbox_reap(
         # no VM path or environment sentinel can confer deletion authority.
         with tempfile.TemporaryDirectory(prefix="workbay-reap-custody-") as proof_dir:
             custody_file = Path(proof_dir) / "checks.sh"
-            custody_file.write_text(_standalone_reap_custody_script(
-                workspace, rows, eligible_keys, run_proof_ssh,
-                idle_seconds=max(0, int(idle_seconds if idle_seconds is not None else 21_600)),
-                timeout=max(0, deadline - time.monotonic()),
-                probe_refusals=probe_refusals,
-            ), encoding="utf-8")
+            custody_file.write_text(
+                _standalone_reap_custody_script(
+                    workspace,
+                    rows,
+                    eligible_keys,
+                    run_proof_ssh,
+                    idle_seconds=max(0, int(idle_seconds if idle_seconds is not None else 21_600)),
+                    timeout=max(0, deadline - time.monotonic()),
+                    probe_refusals=probe_refusals,
+                ),
+                encoding="utf-8",
+            )
             argv.extend(("--custody-checks-file", str(custody_file)))
             proc = command_runner(
                 argv,
@@ -766,7 +809,14 @@ def run_remote_sandbox_reap(
         return _default_sandbox_ssh_runner(script, timeout=effective_timeout, workspace_root=root)
 
     evidence_error = None
-    for status in ("reaped", "would_reap", "retained_unmarked", "retained_post_merge", "skipped_live", "skipped_unsafe"):
+    for status in (
+        "reaped",
+        "would_reap",
+        "retained_unmarked",
+        "retained_post_merge",
+        "skipped_live",
+        "skipped_unsafe",
+    ):
         summary[f"evidence_{status}"] = 0
     summary["evidence_candidates_remaining"] = 0
     try:
@@ -1326,6 +1376,7 @@ def report_payload(report: CensusReport, *, task_ref: str | None, apply: bool) -
                 item.evidence.get("update_error")
                 or item.evidence.get("decision_error")
                 or item.evidence.get("peek_error")
+                or item.evidence.get("reason") == "illegal_transition"
             )
             for item in report.verdicts
         )
@@ -1394,7 +1445,6 @@ def census_lanes(
         )
     )
     probe_fn = probe if probe is not None else _default_probe
-    update_fn = update_row if update_row is not None else _default_update_row
     decision_fn = record_decision if record_decision is not None else _default_record_decision
     reap_fn = reap_sandboxes if reap_sandboxes is not None else _default_reap_sandboxes
     log_fn = log if log is not None else _default_census_log
@@ -1700,7 +1750,7 @@ def census_lanes(
                         repair=repair,
                         row=row,
                         evidence=evidence,
-                        update_row=update_fn,
+                        update_row=update_row,
                         record_decision=decision_fn,
                         decision_exists=_decision_exists,
                     )
@@ -2508,16 +2558,26 @@ def _apply_repair(
     repair: str,
     row: Mapping[str, Any],
     evidence: dict[str, Any],
-    update_row: UpdateRowFn,
+    update_row: UpdateRowFn | None,
     record_decision: RecordDecisionFn,
     decision_exists: Callable[[str], bool] | None = None,
 ) -> bool:
     decision = repair_decision_id(task_ref, lane_id, dispatch_id)
+    from workbay_handoff_mcp.lane_status_edges import LANE_STATUS_EDGES  # noqa: PLC0415
+    from workbay_handoff_mcp.lanes_recording import LANE_CENSUS_OBSERVATION  # noqa: PLC0415
+
     retries = _retry_count(row.get("notes"))
     target_status, notes, blocked = _repair_target(repair, kind=kind, notes=row.get("notes"), retries=retries)
     evidence["retry_count"] = retries
     evidence["retry_exhausted"] = blocked
     evidence["target_status"] = target_status
+    source = row.get("status")
+    if source in TERMINAL_STATUSES and target_status in TERMINAL_STATUSES:
+        evidence["reason"] = "already_terminal"
+        return False
+    if source != target_status and (source == "closed" or (source, target_status) not in LANE_STATUS_EDGES):
+        evidence.update({"reason": "illegal_transition", "from": source, "to": target_status})
+        return False
     rationale = json.dumps(
         {
             "kind": kind,
@@ -2538,15 +2598,23 @@ def _apply_repair(
         evidence["peek_error"] = f"{type(exc).__name__}: {exc}"
         return False
     try:
-        updated = update_row(
+        writer = update_row if update_row is not None else partial(_default_update_row, census_evidence=evidence)
+        updated = writer(
             lane_id,
             status=target_status,
             notes=notes,
             task_ref=task_ref,
+            expected_status=source,
+            expected_row={key: row.get(key) for key in LANE_CENSUS_OBSERVATION},
         )
     except Exception as exc:  # noqa: BLE001 — per-row fail-closed
         evidence["update_error"] = f"{type(exc).__name__}: {exc}"
         return False
+    if isinstance(updated, dict):
+        data = updated.get("data", updated)
+        if isinstance(data, dict) and data.get("reason") in {"already_terminal", "illegal_transition"}:
+            evidence.update({key: data[key] for key in ("reason", "from", "to") if key in data})
+            return False
     if _envelope_failed(updated) and not _row_write_committed(updated):
         evidence["update_error"] = _envelope_error(updated)
         return False
@@ -3184,15 +3252,34 @@ printf 'dirty=%s\\n' "$dirty"
     return marker_mtime, live_process, commit_count, dirty
 
 
-def _default_update_row(lane_id: str, *, status: str, notes: str | None = None, task_ref: str, **_: Any) -> Any:
+def _default_update_row(
+    lane_id: str,
+    *,
+    status: str,
+    notes: str | None = None,
+    task_ref: str,
+    expected_status: str,
+    expected_row: Mapping[str, Any],
+    census_evidence: Mapping[str, object] | None = None,
+) -> Any:
+    if any(type(expected_row.get(key)) is not int for key in ("id", "identity_seq", "cycle_epoch")):
+        return {"ok": False, "data": {"error_kind": "lane_status_conflict", "reason": "lane_row_revision_unavailable"}}
     if status in {"closed", "merged"}:
         from workbay_handoff_mcp.lanes_api import close_lane  # noqa: PLC0415
 
-        result = close_lane(lane_id=lane_id, status=status, notes=notes, task_ref=task_ref)
+        result = close_lane(lane_id=lane_id, status=status, notes=notes, task_ref=task_ref, _expected_row=expected_row)
     else:
         from workbay_handoff_mcp.lanes_api import update_lane  # noqa: PLC0415
 
-        result = update_lane(lane_id=lane_id, status=status, notes=notes, task_ref=task_ref)
+        result = update_lane(
+            lane_id=lane_id,
+            status=status,
+            notes=notes,
+            task_ref=task_ref,
+            expected_status=expected_status,
+            _expected_row=expected_row,
+            _census_no_work=census_evidence,
+        )
     return result
 
 

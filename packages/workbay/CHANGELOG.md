@@ -3,6 +3,12 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.109] — 2026-11-30
+
+### Changed
+- Pin the WorkBay v0.1.107 runtime to `workbay-protocol==0.3.30`, `mcp-workbay-handoff==0.3.49`, `mcp-workbay-orchestrator==0.3.56`, `workbay-bootstrap==0.4.48`, `workbay-system==0.4.54`, and `workbay-canon-lint>=0.1.2`.
+- Ship canon-pin SSOT + VM canon sync (`internal`), SQLite lane state-machine guards & landing retirement fixes (`internal`), nonexecution recovery scoping (`internal`, `internal`), agy plugin/reclaim fixes (`internal`, `internal`), bounded hook reach & derived inert targets (`internal`, `internal`, `internal`), codemap freshness receipts (`internal`), and decision-influence telemetry (`internal`).
+
 ## [0.3.108] — 2026-11-27
 
 ### Fixed

@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Any, TypeVar, cast
 
 from workbay_handoff_mcp.enums import LaneStatus
+from workbay_handoff_mcp.lane_status_edges import LANE_STATUS_EDGES
 from workbay_handoff_mcp.shared_primitives import LIVE_ACTIVE_STATUSES
 from workbay_protocol.bootstrap_ledger_view import InvalidHostReceipt, InvalidLedgerShape, load_ledger_view
 
@@ -2445,12 +2446,15 @@ def _bootstrap_config_relpath(worktree_path: str, value: object) -> str | None:
 
 def _bootstrap_surface_root(worktree_path: str, entry: object) -> str | None:
     """Return a root only for a bootstrap-generated surface."""
-    if not isinstance(entry, Mapping) or entry.get("source") not in _REGENERABLE_SURFACE_SOURCES:
+    if not isinstance(entry, Mapping):
+        return None
+    source = entry.get("source")
+    if not isinstance(source, str) or source not in _REGENERABLE_SURFACE_SOURCES:
         return None
     normalized = _normalized_reclaim_relpath(entry.get("path"))
     if normalized is None or "/" not in normalized:
         return None
-    if entry.get("source") == "shared":
+    if source == "shared":
         # Older receipts also used shared for real copies. Only a current
         # payload link grants root authority; copies need current identity.
         target = _symlink_target_relpath(Path(worktree_path) / normalized, worktree_path)
@@ -2462,7 +2466,10 @@ def _bootstrap_surface_root(worktree_path: str, entry: object) -> str | None:
 
 def _bootstrap_config_root(worktree_path: str, entry: object) -> str | None:
     """Return a root only for a newly-created, path-shaped config."""
-    if not isinstance(entry, Mapping) or entry.get("action") not in _REGENERABLE_CONFIG_ACTIONS:
+    if not isinstance(entry, Mapping):
+        return None
+    action = entry.get("action")
+    if not isinstance(action, str) or action not in _REGENERABLE_CONFIG_ACTIONS:
         return None
     return _bootstrap_config_relpath(worktree_path, entry.get("path"))
 
@@ -2511,21 +2518,42 @@ def _validated_bootstrap_ledger(payload: object) -> tuple[list[object], list[obj
     return (surfaces, configs)
 
 
-def _load_bootstrap_ledger(worktree_path: str) -> _BootstrapLedgerView | None:
-    """Load host diagnostics; keep committed declarations as reaping authority.
-
-    A missing or malformed input retains the existing fail-closed ``None``
-    result. Receipt observations never replace the separately validated HEAD.
-    """
-    ledger = _run_reclaim_command(["git", "-C", worktree_path, "show", "HEAD:.workbay-bootstrap.json"])
+def _read_committed_bootstrap_ledger(repo_root: Path | str, ref: str) -> tuple[list[object], list[object]] | None:
+    ledger = _run_reclaim_command(
+        [
+            "git",
+            "-C",
+            str(repo_root),
+            "--no-replace-objects",
+            "show",
+            "--end-of-options",
+            f"{ref}^{{commit}}:.workbay-bootstrap.json",
+        ]
+    )
     if ledger is None or ledger.returncode != 0:
         return None
     try:
-        head = _validated_bootstrap_ledger(json.loads(ledger.stdout or ""))
+        return _validated_bootstrap_ledger(json.loads(ledger.stdout or ""))
+    except (ValueError, RecursionError):
+        return None
+
+
+def _load_bootstrap_ledger(worktree_path: str) -> _BootstrapLedgerView | None:
+    """Load host diagnostics alongside committed reaping authority.
+
+    An absent working-copy manifest falls back to the validated HEAD.
+    Malformed inputs fail closed. Receipt observations are diagnostic only.
+    """
+    head = _read_committed_bootstrap_ledger(worktree_path, "HEAD")
+    if head is None:
+        return None
+    try:
         observations = _validated_bootstrap_ledger(load_ledger_view(Path(worktree_path)))
+    except FileNotFoundError:
+        observations = head
     except (OSError, json.JSONDecodeError, UnicodeError, InvalidHostReceipt, InvalidLedgerShape):
         return None
-    if head is None or observations is None:
+    if observations is None:
         return None
     return _BootstrapLedgerView(observations, head)
 
@@ -2538,21 +2566,32 @@ def _roots_from_ledger_entries(
     return {root: root for root in roots if root is not None}
 
 
-def _bootstrap_regenerable_roots(worktree_path: str) -> dict[str, str]:
-    """Managed roots recorded by this worktree's tracked bootstrap ledger.
+def _bootstrap_regenerable_roots(
+    worktree_path: str,
+    *,
+    repo_root: Path | str | None = None,
+    integration_ref: str | None = None,
+) -> dict[str, str]:
+    """Collect managed roots from committed lane and integration ledgers.
 
-    A clean worktree cannot alter the ledger without tripping the earlier dirty
-    guard, making its ``surfaces`` and path-shaped ``configs`` entries the
-    authoritative provenance for exclusively generated, reproducible content.
-    A missing, unsupported, or malformed ledger contributes no allow-list
-    entries; classification remains default-deny.
+    The integration ledger can declare surfaces generated in a worktree
+    created before those declarations were committed. Validate each ledger
+    independently and grant no roots from missing or invalid inputs.
     """
     ledger_entries = _load_bootstrap_ledger(worktree_path)
-    if ledger_entries is None:
-        return {}
-    surfaces, configs = getattr(ledger_entries, "head", ledger_entries)
-    roots = _roots_from_ledger_entries(surfaces, lambda entry: _bootstrap_surface_root(worktree_path, entry))
-    roots.update(_roots_from_ledger_entries(configs, lambda entry: _bootstrap_config_root(worktree_path, entry)))
+    head = getattr(ledger_entries, "head", ledger_entries)
+    integration = (
+        _read_committed_bootstrap_ledger(repo_root, integration_ref)
+        if repo_root is not None and integration_ref is not None
+        else None
+    )
+    roots: dict[str, str] = {}
+    for ledger in (head, integration):
+        if ledger is None:
+            continue
+        surfaces, configs = ledger
+        roots.update(_roots_from_ledger_entries(surfaces, lambda entry: _bootstrap_surface_root(worktree_path, entry)))
+        roots.update(_roots_from_ledger_entries(configs, lambda entry: _bootstrap_config_root(worktree_path, entry)))
     return roots
 
 
@@ -3471,6 +3510,13 @@ def _harvest_sole_copy_audit_trails(worktree_path: str, repo_root: str | Path) -
     return preserve_audit_trails(worktree_path, repo_root, _SOLE_COPY_AUDIT_TRAILS)
 
 
+# Share the selected integration ref with the locked and tombstone probes
+# during reclaim. Standalone probes have only the worktree's HEAD authority.
+_RECLAIM_BOOTSTRAP_INTEGRATION: contextvars.ContextVar[tuple[Path, str] | None] = contextvars.ContextVar(
+    "reclaim_bootstrap_integration", default=None
+)
+
+
 def _probe_worktree_ignored(worktree_path: str) -> tuple[bool | None, str]:
     """Refuse only potentially-unique ignored content, with default-deny.
 
@@ -3489,7 +3535,9 @@ def _probe_worktree_ignored(worktree_path: str) -> tuple[bool | None, str]:
         return (None, enumeration_detail)
     if not ignored:
         return (True, "ignored_content:0")
-    managed_roots = _bootstrap_regenerable_roots(worktree_path)
+    bootstrap_integration = _RECLAIM_BOOTSTRAP_INTEGRATION.get()
+    repo_root, integration_ref = bootstrap_integration if bootstrap_integration is not None else (None, None)
+    managed_roots = _bootstrap_regenerable_roots(worktree_path, repo_root=repo_root, integration_ref=integration_ref)
     nested_verdict = _nested_repository_verdict(worktree_path, ignored)
     identity = _content_identity_context(worktree_path)
     # Sole-copy audit trails are copied under the primary checkout before
@@ -6187,6 +6235,8 @@ def _run_under_no_work_fence(
             )
             if error is not None:
                 _attach_reclaim_fence_release(error, release)
+    if release.startswith("illegal_transition:"):
+        return ("illegal_transition", release)
     return (result[0], f"{result[1]};{_REAP_FENCE_RELEASE_DETAIL}{release}")
 
 
@@ -7234,8 +7284,9 @@ def _no_work_cycle_envelope(notes: object, cycle: int, *, lane_id: str) -> str |
 def _release_reclaim_fence(
     *, row_id: int, holder_json: str, lane_id: str, held: _ReclaimFenceLock, no_work_epoch: int | None = None
 ) -> str:
-    """Clear our own fence once nothing spawned under it can still mutate. Returns ``released``,
-    ``not_ours`` or ``release_failed``; never raises.
+    """Clear our own fence once nothing spawned under it can still mutate.
+
+    Returns ``released``, ``not_ours``, ``release_failed`` or the refused status pair.
 
     For a successful no-work removal, ``no_work_epoch`` also sets status to
     planned and records the cycle in that same fence-clearing UPDATE: inside a
@@ -7289,22 +7340,26 @@ def _release_reclaim_fence(
                         ).rowcount
                     else:
                         current = conn.execute(
-                            "SELECT notes FROM worktree_lanes WHERE id=? AND reclaim_fence=?",
+                            "SELECT notes, status FROM worktree_lanes WHERE id=? AND reclaim_fence=?",
                             (row_id, holder_json),
                         ).fetchone()
                         if current is None:
                             released = 0
                         else:
+                            source = current[1]
+                            if source != "planned" and (source, "planned") not in LANE_STATUS_EDGES:
+                                return f"illegal_transition:{source}->planned"
                             # An object envelope records the cycle inside itself; other notes keep the marker.
                             released = conn.execute(
                                 "UPDATE worktree_lanes SET reclaim_fence=NULL, status='planned', "
                                 "notes=COALESCE(?, COALESCE(notes,'') || ?), updated_at=datetime('now') "
-                                "WHERE id=? AND reclaim_fence=?",
+                                "WHERE id=? AND reclaim_fence=? AND status IS ?",
                                 (
                                     _no_work_cycle_envelope(current[0], no_work_epoch, lane_id=lane_id),
                                     f" [released_no_work cycle={no_work_epoch}]",
                                     row_id,
                                     holder_json,
+                                    source,
                                 ),
                             ).rowcount
             except Exception:  # noqa: BLE001 — retried, then reported as release_failed
@@ -7765,7 +7820,11 @@ def _reclaim_lane_worktree(
             return _dirty_refusal_outcome(root, path, clean_detail)
         interrupted_removal_resumed = True
 
-    ignored_ok, ignored_detail = _probe_worktree_ignored(path)
+    bootstrap_token = _RECLAIM_BOOTSTRAP_INTEGRATION.set((root, integration_ref))
+    try:
+        ignored_ok, ignored_detail = _probe_worktree_ignored(path)
+    finally:
+        _RECLAIM_BOOTSTRAP_INTEGRATION.reset(bootstrap_token)
     if ignored_ok is None:
         if ignored_detail == "ignored_probe_timeout":
             return ("refused_ignored_timeout", ignored_detail)
@@ -7827,6 +7886,7 @@ def _reclaim_lane_worktree(
         own_lock = True
 
     primary_grants_token = _PRIMARY_COPY_GRANTS.set({})
+    bootstrap_token = _RECLAIM_BOOTSTRAP_INTEGRATION.set((root, integration_ref))
     try:
         # Re-read the authority under the lock, before any dry-run return, so a
         # dry run never reports would_reclaim for a row apply would refuse.
@@ -8034,31 +8094,54 @@ def _reclaim_lane_worktree(
         # A removal that ran under the row's fence but could not release it says so beside its success.
         return ("reclaimed", _with_fence_release_detail(f"{merged_detail};{ignored_detail}", remove_detail))
     finally:
+        _RECLAIM_BOOTSTRAP_INTEGRATION.reset(bootstrap_token)
         _PRIMARY_COPY_GRANTS.reset(primary_grants_token)
         if own_lock:
             _release_lane_worker_lock(lock_handle)
 
 
+@dataclass(frozen=True)
+class _StaleCloseResult:
+    applied: bool
+    reason: str
+    source: str | None = None
+    restore_snapshot: dict[str, object] | None = None
+
+    def __bool__(self) -> bool:
+        return self.applied
+
+
+STALE_DRAIN_SNAPSHOT_FIELDS = (
+    "id", "task_ref", "lane_id", "identity_seq", "cycle_epoch",
+    "branch", "worktree_path", "branch_tip_sha", "branch_tip_source", "branch_tip_observed_at", "status",
+)
+STALE_DRAIN_CLOSE_DECISION = "lane_stale_drain_closed"
+STALE_DRAIN_SESSION_PREFIX = "lane-status-drain:"
+
+
 def _close_blocked_lane_cas(
     conn: sqlite3.Connection,
     *,
-    lane_pk: int,
-    probed_updated_at: object,
+    expected_row: Mapping[str, object],
     note: str,
-    expected_status: str = _LANE_STATUS_BLOCKED,
-) -> bool:
-    """CAS: ``expected_status`` → ``closed_stale`` only if the row still has that
-    status with the probed ``updated_at`` (default ``blocked`` for the blocked-lane
-    reaper; the task-archived-orphan reaper passes the lane's actual status since
-    an orphan can sit in ``planned``/``active``/``review``)."""
-    existing_notes = conn.execute(
-        "SELECT notes FROM worktree_lanes WHERE id = ?",
+    drain_session: str | None = None,
+) -> _StaleCloseResult:
+    """Close the row observed by the probe and journal the drain's exact close."""
+    if drain_session is not None and not conn.in_transaction:
+        raise ValueError("drain_close_transaction_required")
+    lane_pk = expected_row["id"]
+    current = conn.execute(
+        "SELECT notes, status FROM worktree_lanes WHERE id = ?",
         (lane_pk,),
     ).fetchone()
-    prior = ""
-    if existing_notes is not None:
-        prior_raw = existing_notes["notes"] if isinstance(existing_notes, sqlite3.Row) else existing_notes[0]
-        prior = str(prior_raw or "").strip()
+    if current is None:
+        return _StaleCloseResult(False, "lane_row_missing")
+    source = current[1]
+    if source in TERMINAL_LANE_STATUSES:
+        return _StaleCloseResult(False, "already_terminal", source)
+    if (source, _LANE_STATUS_CLOSED_STALE) not in LANE_STATUS_EDGES:
+        return _StaleCloseResult(False, "illegal_transition", source)
+    prior = str(current[0] or "").strip()
     new_notes = f"{prior} [{note}]".strip() if prior else note
     cur = conn.execute(
         """
@@ -8067,19 +8150,45 @@ def _close_blocked_lane_cas(
             notes = ?,
             updated_at = datetime('now')
         WHERE id = ?
-          AND status = ?
-          AND ((updated_at IS NULL AND ? IS NULL) OR updated_at = ?)
+          AND task_ref IS ? AND lane_id IS ? AND status IS ? AND updated_at IS ?
+          AND identity_seq IS ? AND cycle_epoch IS ? AND branch_tip_sha IS ?
+          AND branch_tip_source IS ? AND branch_tip_observed_at IS ?
+          AND branch IS ? AND worktree_path IS ?
         """,
         (
             _LANE_STATUS_CLOSED_STALE,
             new_notes,
             lane_pk,
-            expected_status,
-            probed_updated_at,
-            probed_updated_at,
+            expected_row["task_ref"],
+            expected_row["lane_id"],
+            expected_row["status"],
+            expected_row["updated_at"],
+            expected_row["identity_seq"],
+            expected_row["cycle_epoch"],
+            expected_row["branch_tip_sha"],
+            expected_row["branch_tip_source"],
+            expected_row["branch_tip_observed_at"],
+            expected_row["branch"],
+            expected_row["worktree_path"],
         ),
     )
-    return int(cur.rowcount or 0) == 1
+    if cur.rowcount != 1:
+        return _StaleCloseResult(False, "lane_status_conflict", source)
+    if drain_session is None:
+        return _StaleCloseResult(True, "closed_stale", source)
+    closed_epoch = conn.execute("SELECT cycle_epoch FROM worktree_lanes WHERE id = ?", (lane_pk,)).fetchone()[0]
+    observation = {key: expected_row[key] for key in STALE_DRAIN_SNAPSHOT_FIELDS}
+    observation["closed_epoch"] = closed_epoch
+    receipt = conn.execute(
+        "INSERT INTO decisions (task_ref, lane_id, session, decision, rationale, decision_origin) "
+        "VALUES (?, ?, ?, ?, ?, 'system')",
+        (
+            observation["task_ref"], observation["lane_id"], drain_session,
+            f"{STALE_DRAIN_CLOSE_DECISION}:{lane_pk}", json.dumps(observation, sort_keys=True),
+        ),
+    )
+    snapshot = {**observation, "close_session": drain_session, "close_receipt_id": receipt.lastrowid}
+    return _StaleCloseResult(True, "closed_stale", source, snapshot)
 
 
 def _cas_liveness_raced_reason(
@@ -9425,6 +9534,7 @@ def reap_blocked_lanes(
                 f"""
                 SELECT id, task_ref, lane_id, title, objective, worktree_path, branch,
                        owner_agent, status, notes, created_at, updated_at,
+                       identity_seq, cycle_epoch, branch_tip_sha, branch_tip_source, branch_tip_observed_at,
                        (SELECT target_branch FROM handoff_state
                         WHERE handoff_state.task_ref = worktree_lanes.task_ref) AS target_branch
                 FROM worktree_lanes
@@ -9808,9 +9918,9 @@ def reap_blocked_lanes(
         # reaping claim stays held across the recency re-probe and the CAS
         # so rematerialize cannot land in that window.
         if apply:
+            drain_session = STALE_DRAIN_SESSION_PREFIX + uuid.uuid4().hex
             for index, (row, close_entry, note, claim_handle) in enumerate(pending_closes):
                 try:
-                    row_status = str(row["status"] or _LANE_STATUS_BLOCKED)
                     # Recency re-probe BEFORE the write txn, while the leased
                     # reaping claim is still held. A worktree recreated (or
                     # branch revived) after the probe phase must not CAS-close.
@@ -9833,19 +9943,26 @@ def reap_blocked_lanes(
                     # this seam so rematerialize cannot rebuild before CAS.
                     _reaping_close_window_barrier()
                     try:
-                        with _get_db_connection() as conn:
-                            ok = _close_blocked_lane_cas(
+                        with _get_db_connection(begin_immediate=True) as conn:
+                            close_result = _close_blocked_lane_cas(
                                 conn,
-                                lane_pk=int(cast(int, row["id"])),
-                                probed_updated_at=row["updated_at"],
+                                expected_row=row,
                                 note=note,
-                                expected_status=row_status,
+                                drain_session=drain_session,
                             )
                     except sqlite3.Error as exc:
                         failed.append({**close_entry, "stage": "close", "error": str(exc)})
                         continue
-                    if ok:
-                        closed.append({**close_entry, "status": _LANE_STATUS_CLOSED_STALE})
+                    if close_result:
+                        closed.append({
+                            **close_entry, "status": _LANE_STATUS_CLOSED_STALE,
+                            "restore_snapshot": close_result.restore_snapshot,
+                        })
+                    elif close_result.reason in {"illegal_transition", "already_terminal"}:
+                        ambiguous.append({
+                            **close_entry, "reason": close_result.reason,
+                            "from": close_result.source, "to": _LANE_STATUS_CLOSED_STALE,
+                        })
                     else:
                         ambiguous.append({**close_entry, "reason": "CAS miss: row changed since probe"})
                         triage.append(
@@ -10139,6 +10256,7 @@ def reap_task_archived_orphan_lanes(
             return conn.execute(
                 f"""
                 SELECT id, task_ref, lane_id, worktree_path, branch, status, created_at, updated_at,
+                       identity_seq, cycle_epoch, branch_tip_sha, branch_tip_source, branch_tip_observed_at,
                        EXISTS (SELECT 1 FROM handoff_state hs WHERE hs.task_ref = wl.task_ref) AS owner_live,
                        EXISTS (SELECT 1 FROM task_archives ta WHERE ta.task_ref = wl.task_ref) AS owner_archived,
                        {order_key_sql} AS scan_order_key
@@ -10303,9 +10421,11 @@ def reap_task_archived_orphan_lanes(
         # Write phase: claim stays held across the CAS transaction, then
         # released — mirror reap_blocked_lanes 1584-1589.
         if apply:
+            drain_session = STALE_DRAIN_SESSION_PREFIX + uuid.uuid4().hex
             for index, (row, close_entry, note, claim_handle) in enumerate(pending_closes):
                 try:
                     row_status = str(row["status"] or "")
+                    restore_snapshot = None
                     try:
                         if close_entry.get("stale_reason") == "absent_branch_live_abandoned":
                             from workbay_orchestrator_mcp.orchestration.lane_stale_close import (  # noqa: PLC0415
@@ -10321,24 +10441,34 @@ def reap_task_archived_orphan_lanes(
                                 expected_status=row_status,
                                 expected_updated_at=str(row["updated_at"] or ""),
                                 expected_row=dict(row),
+                                _drain_session=drain_session,
                             )
-                            ok = close_result.get("ok") is True
-                            close_error = close_result.get("error")
+                            ok = close_result.get("ok") is True and close_result.get("already_terminal") is not True
+                            restore_snapshot = close_result.get("restore_snapshot")
+                            close_error = close_result.get("error") or close_result.get("reason")
                         else:
-                            with _get_db_connection() as conn:
-                                ok = _close_blocked_lane_cas(
+                            with _get_db_connection(begin_immediate=True) as conn:
+                                cas_result = _close_blocked_lane_cas(
                                     conn,
-                                    lane_pk=int(cast(int, row["id"])),
-                                    probed_updated_at=row["updated_at"],
+                                    expected_row=row,
                                     note=note,
-                                    expected_status=row_status,
+                                    drain_session=drain_session,
                                 )
-                            close_error = None
+                            ok = bool(cas_result)
+                            restore_snapshot = cas_result.restore_snapshot
+                            close_error = (
+                                f"{cas_result.reason}:{cas_result.source}->{_LANE_STATUS_CLOSED_STALE}"
+                                if cas_result.reason in {"illegal_transition", "already_terminal"}
+                                else None
+                            )
                     except Exception as exc:  # noqa: BLE001 — retain the claim's best-effort CAS contract
                         failed.append({**close_entry, "error": str(exc)})
                         continue
                     if ok:
-                        closed.append({**close_entry, "status": _LANE_STATUS_CLOSED_STALE})
+                        closed.append({
+                            **close_entry, "status": _LANE_STATUS_CLOSED_STALE,
+                            **({"restore_snapshot": restore_snapshot} if restore_snapshot is not None else {}),
+                        })
                     elif close_error:
                         triage.append(
                             f"orphan lane {close_entry['lane_id']} task={close_entry['task_ref']}: {close_error}"

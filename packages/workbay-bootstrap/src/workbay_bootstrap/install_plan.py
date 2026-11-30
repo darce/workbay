@@ -45,6 +45,7 @@ def _write_abort_snapshot(receipt: InstallReceipt, target: Path, **kwargs: Any) 
 
 SURFACE_MODE_SYMLINK = "symlink"
 SURFACE_MODE_COPY = "copy"
+WORKTREE_WORKFLOW_PROMPTS = "packages/workbay-system/.github/prompts"
 
 
 @dataclass(frozen=True)
@@ -715,6 +716,10 @@ def _materialize_profile_all_surfaces(
     surfaces.extend(_prepare_generated_surfaces(target, clone))
     if source.kind != "package":
         surfaces.extend(_prepare_generator_ledger_surfaces(clone))
+    if source.kind == "worktree":
+        # The source-tree workflow generator writes these on demand. Reclaim
+        # must compare each file with the primary copy before deleting it.
+        surfaces.append({"path": WORKTREE_WORKFLOW_PROMPTS, "source": "local"})
     plugin_surfaces = _prepare_plugin_generated_surfaces(target, clone, override_root)
     surfaces.extend(plugin_surfaces)
 
@@ -818,7 +823,14 @@ def _execute_profile_all_generator_and_configs(
             configs,
             write_plugin_activation("claude-code", target, clone=clone),
         )
-        _append_config_entry(configs, write_plugin_activation("agy-cli", target, clone=clone))
+        agy_activation = write_plugin_activation("agy-cli", target, clone=clone)
+        if agy_activation["action"] == "applied":
+            # Both steps write the same pointer. Keep the canonical activation
+            # row so pin creation vs. no-op actions cannot churn the ledger.
+            configs[:] = [
+                entry for entry in configs if entry.get("path") != agy_activation["path"] or entry.get("kind")
+            ]
+        _append_config_entry(configs, agy_activation)
 
 
 def _finalize_install_plan_manifest(
@@ -836,8 +848,11 @@ def _finalize_install_plan_manifest(
     receipt: InstallReceipt,
 ) -> dict[str, object]:
     """Hooks path, package cleanup, gitignore, adapters, provenance, finalize."""
+    from workbay_bootstrap.coherence import _projection_ledger_arrays
     from workbay_bootstrap.install import (
+        BootstrapManifestValidationError,
         _annotate_surface_provenance,
+        _append_config_entry,
         _contract_orphaned_clone_homes,
         _enforce_hook_coherence_gate,
         _ensure_consumer_gitignore_block,
@@ -847,6 +862,7 @@ def _finalize_install_plan_manifest(
         _stabilize_ledger_config_actions,
         _walk_hook_adapters,
     )
+    from workbay_bootstrap.subcommands import _preview_hook_adapters
 
     hooks_entry = _set_git_hooks_path(target, receipt=receipt)
     if hooks_entry is not None:
@@ -856,19 +872,26 @@ def _finalize_install_plan_manifest(
         _contract_orphaned_clone_homes(target)
 
     if (target / ".git").exists():
-        configs.append(_ensure_consumer_gitignore_block(target))
+        _append_config_entry(configs, _ensure_consumer_gitignore_block(target))
 
-    configs.extend(
-        _walk_hook_adapters(
-            manifest=_load_portable_manifest(clone),
-            clone=clone,
-            target=target,
-            profile=request.profile,
-            active_flags=set(plan.active_flags),
-        )
-    )
+    def configs_with_hooks(hook_configs: list[dict[str, str]]) -> list[dict[str, str]]:
+        combined = [config.copy() for config in configs]
+        for config in hook_configs:
+            if config.get("kind") == "hook_adapter":
+                combined.append(config)
+            else:
+                # Multiple local adapters update the same .gitignore file.
+                _append_config_entry(combined, config)
+        return combined
 
-    configs = _stabilize_ledger_config_actions(target, configs)
+    hook_inputs: dict[str, Any] = {
+        "manifest": _load_portable_manifest(clone),
+        "clone": clone,
+        "target": target,
+        "profile": request.profile,
+        "active_flags": set(plan.active_flags),
+    }
+    prospective_hooks, _ = _preview_hook_adapters(**hook_inputs)
 
     manifest = _manifest_for_resolved_source(
         source=source,
@@ -876,10 +899,16 @@ def _finalize_install_plan_manifest(
         target=target,
         override_root=override_root,
         surfaces=surfaces,
-        configs=configs,
+        configs=configs_with_hooks(prospective_hooks),
         mcp_servers=plan.mcp_servers,
     )
+    try:
+        _projection_ledger_arrays(manifest)
+    except ValueError as exc:
+        raise BootstrapManifestValidationError(str(exc)) from exc
 
+    hook_configs = _walk_hook_adapters(**hook_inputs)
+    manifest["configs"] = _stabilize_ledger_config_actions(target, configs_with_hooks(hook_configs))
     _annotate_surface_provenance(target, manifest, package_root=clone)
     _enforce_hook_coherence_gate(target, manifest, package_root=clone)
     receipt.ok("finalize_manifest")

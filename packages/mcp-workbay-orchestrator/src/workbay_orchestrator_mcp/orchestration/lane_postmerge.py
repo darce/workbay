@@ -21,19 +21,12 @@ status and consumed tip, retires that lane's manifest ``owned_paths`` /
 then deletes the branch with ``git branch -d`` (git itself refuses unmerged
 tips), then records an idempotent decision. Failures never count as merged.
 
-If ownership retirement or a git step fails after that CAS close, a
-compensating CAS reopens the row to its pre-close status with a
-``reap_git_failed`` note so the next apply retries instead of treating
-the row as already reaped. A missing task manifest is a typed no-op.
-``postmerge_reap`` is recorded only when the worktree and branch are both
-gone. A recorder result is fail-closed the same way CAS close is: only
-an explicit ``ok is True`` mapping counts, and an unknown shape is a
-miss. After git has already removed the checkout and branch, a record
-miss restores the consumed ref so the closed row stays retry-classified
-until the decision exists. Raised ``_GitError`` (including timeout)
-after CAS is caught and routed through that compensation; a missed
-reopen is ``reopen_missed`` and the next apply retries git when close
-notes were written by this reaper.
+If ownership retirement or a git step fails after that CAS, the row stays
+closed with a pending cleanup note. The next apply retries the remaining
+work from the consumed tip in the close note. ``postmerge_reap`` is recorded
+only when the worktree and branch are both gone. A decision recorder must
+explicitly acknowledge success. The close commits a decision obligation, so
+retry can record it after the worktree and consumed ref are gone.
 
 A missing branch still names a checkout: dirty and shared probes refuse
 without CAS, and apply removes the tree before closing the row. Never
@@ -92,23 +85,27 @@ sibling files do not themselves refuse a remove.
 Tech-debt: ``git worktree remove`` is invoked without ``--force``.
 Tech-debt: terminal retry only parses ``post-merge reap of`` close notes.
 Tech-debt: missing-branch close does not record a ``postmerge_reap`` decision.
-Tech-debt: compensation reopen hardcodes expected_status ``closed``.
 """
 
 from __future__ import annotations
 
 import contextvars
+import hashlib
 import inspect
 import json
 import logging
 import os
+import re
 import secrets
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from workbay_handoff_mcp.lane_status_edges import LANE_STATUS_EDGES
 
 from workbay_orchestrator_mcp.lanes_support import TERMINAL_LANE_STATUSES
 
@@ -281,7 +278,6 @@ def reap_merged_lanes(
     record_decision: Callable[..., Any] | None = None,
     run_git: Callable[..., Any] | None = None,
     list_by_path: Callable[..., Any] | None = None,
-    reopen_row: Callable[..., Any] | None = None,
     max_batch: int = _DEFAULT_MAX_BATCH,
     orchestrator_root: Path | str | None = None,
     retire_ownership: Callable[[str], tuple[bool, str]] | None = None,
@@ -306,7 +302,6 @@ def reap_merged_lanes(
     closer = close_row if close_row is not None else _default_close_row(task_ref)
     recorder = record_decision if record_decision is not None else _default_record_decision(task_ref)
     path_fn = list_by_path if list_by_path is not None else _default_list_by_path()
-    reopener = reopen_row if reopen_row is not None else _default_reopen_row(task_ref)
     retirer = (
         retire_ownership
         if retire_ownership is not None
@@ -353,8 +348,8 @@ def reap_merged_lanes(
                     record_decision=recorder,
                     repo=repo,
                     batch=batch,
+                    list_rows=rows_fn,
                     list_by_path=path_fn,
-                    reopen_row=reopener,
                     retire_ownership=retirer,
                     state_dir=active_state_dir,
                 )
@@ -377,8 +372,8 @@ def _reap_one(
     record_decision: Callable[..., Any],
     repo: Path,
     batch: Sequence[object],
+    list_rows: Callable[..., Any],
     list_by_path: Callable[..., Any] | None,
-    reopen_row: Callable[..., Any],
     retire_ownership: Callable[[str], tuple[bool, str]],
     state_dir: Path | str | None = None,
 ) -> LaneVerdict:
@@ -389,6 +384,29 @@ def _reap_one(
 
     if status in TERMINAL_STATUSES:
         if apply:
+            intent = _postmerge_intent_for_closed_row(row)
+            if (
+                intent is not None
+                and "missing_branch_worktree" in intent
+                and not _worktree_is_absent(worktree_path, repo)
+            ):
+                return _close_missing_branch(
+                    row=row,
+                    lane_id=lane_id,
+                    branch=branch,
+                    status=status,
+                    worktree_path=worktree_path,
+                    apply=apply,
+                    close_row=close_row,
+                    git=git,
+                    repo=repo,
+                    batch=batch,
+                    list_rows=list_rows,
+                    list_by_path=list_by_path,
+                    task_ref=task_ref,
+                    detail="branch missing",
+                    pending=intent,
+                )
             refusal = _retry_missing_reap_decision(
                 row,
                 lane_id=lane_id,
@@ -402,33 +420,20 @@ def _reap_one(
                 batch=batch,
                 list_by_path=list_by_path,
                 state_dir=state_dir,
+                retire_ownership=retire_ownership,
+                intent=intent,
             )
             if refusal is not None:
                 return refusal
         return _verdict(lane_id, branch, None, KIND_ROW_ALREADY_TERMINAL, status or "terminal", applied=False)
 
-    if not branch:
-        return _close_missing_branch(
-            lane_id=lane_id,
-            branch=branch,
-            status=status,
-            worktree_path=worktree_path,
-            apply=apply,
-            close_row=close_row,
-            git=git,
-            repo=repo,
-            batch=batch,
-            list_by_path=list_by_path,
-            task_ref=task_ref,
-            detail="branch missing",
-        )
-
     try:
-        tip_sha = _probe_tip_sha(git, branch)
+        tip_sha = _probe_tip_sha(git, branch) if branch else None
     except _GitError as exc:
         return _verdict(lane_id, branch, None, KIND_PROBE_FAILED, exc.detail, applied=False)
     if tip_sha is None:
         return _close_missing_branch(
+            row=row,
             lane_id=lane_id,
             branch=branch,
             status=status,
@@ -438,6 +443,7 @@ def _reap_one(
             git=git,
             repo=repo,
             batch=batch,
+            list_rows=list_rows,
             list_by_path=list_by_path,
             task_ref=task_ref,
             detail="branch missing",
@@ -476,6 +482,7 @@ def _reap_one(
         )
 
     return _reap_merged(
+        row=row,
         lane_id=lane_id,
         branch=branch,
         tip_sha=tip_sha,
@@ -490,7 +497,6 @@ def _reap_one(
         repo=repo,
         batch=batch,
         list_by_path=list_by_path,
-        reopen_row=reopen_row,
         retire_ownership=retire_ownership,
         state_dir=state_dir,
     )
@@ -498,6 +504,7 @@ def _reap_one(
 
 def _reap_merged(
     *,
+    row: object,
     lane_id: str,
     branch: str,
     tip_sha: str,
@@ -512,7 +519,6 @@ def _reap_merged(
     repo: Path,
     batch: Sequence[object],
     list_by_path: Callable[..., Any] | None,
-    reopen_row: Callable[..., Any],
     retire_ownership: Callable[[str], tuple[bool, str]],
     state_dir: Path | str | None = None,
 ) -> LaneVerdict:
@@ -536,97 +542,67 @@ def _reap_merged(
     if not apply:
         return _verdict(lane_id, branch, tip_sha, KIND_MERGED_PLANNED, "dry-run", applied=False)
 
-    closed, close_detail = _cas_close(
+    try:
+        reap_intent = _plan_reap_cleanup(row, lane_id, retire_ownership)
+    except Exception as exc:  # noqa: BLE001 — unobserved ownership must stay intact
+        return _verdict(lane_id, branch, tip_sha, KIND_MANIFEST_RETIRE_FAILED, str(exc), applied=False)
+    token = reap_intent["token"] if reap_intent is not None else None
+    if reap_intent is not None:
+        reap_intent["consumed_tip"] = tip_sha
+    notes = _pending_reap_notes(_close_notes(branch, tip_sha), token)
+    closed, close_detail, _committed = _cas_close(
         close_row,
         lane_id=lane_id,
         expected_status=status,
-        notes=_close_notes(branch, tip_sha),
+        notes=notes,
         expected_tip_sha=tip_sha,
+        expected_row=row,
+        reap_intent=reap_intent,
     )
+    if close_detail == "already_terminal":
+        return _verdict(lane_id, branch, tip_sha, KIND_ROW_ALREADY_TERMINAL, close_detail, applied=False)
     if not closed:
         return _verdict(lane_id, branch, tip_sha, KIND_PROBE_FAILED, f"close_row: {close_detail}", applied=False)
 
-    try:
-        retired, retire_detail = retire_ownership(lane_id)
-    except Exception as exc:  # noqa: BLE001 — fail closed and compensate
-        retired, retire_detail = False, str(exc) or type(exc).__name__
-    if not retired:
-        return _compensate_git_failure(
-            reopen_row,
+    def pending(detail: str) -> LaneVerdict:
+        return _reap_cleanup_pending(
+            close_row,
             lane_id=lane_id,
             branch=branch,
             tip_sha=tip_sha,
-            restore_status=status,
-            kind=KIND_MANIFEST_RETIRE_FAILED,
-            detail=f"manifest: {retire_detail}",
+            detail=detail,
+            token=token,
         )
+
+    try:
+        retired, retire_detail = _retire_observed_ownership(retire_ownership, row, lane_id, token)
+    except Exception as exc:  # noqa: BLE001 — preserve the durable cleanup intent
+        retired, retire_detail = False, str(exc) or type(exc).__name__
+    if not retired:
+        return pending(f"manifest: {retire_detail}")
 
     try:
         if not absent:
             removed, remove_detail, remove_kind = _remove_worktree(git, worktree_path, repo=repo)
-            if remove_kind == KIND_MERGED_WORKTREE_DIRTY:
-                return _compensate_git_failure(
-                    reopen_row,
-                    lane_id=lane_id,
-                    branch=branch,
-                    tip_sha=tip_sha,
-                    restore_status=status,
-                    kind=KIND_MERGED_WORKTREE_DIRTY,
-                    detail=remove_detail,
-                )
-            if remove_kind in {KIND_PROBE_FAILED, KIND_REVIEW_STAGE_DEFERRED}:
-                return _compensate_git_failure(
-                    reopen_row,
-                    lane_id=lane_id,
-                    branch=branch,
-                    tip_sha=tip_sha,
-                    restore_status=status,
-                    kind=remove_kind,
-                    detail=f"worktree: {remove_detail}",
-                )
             if remove_kind == KIND_MERGED_WORKTREE_ABSENT:
                 absent = True
             elif not removed:
-                return _compensate_git_failure(
-                    reopen_row,
-                    lane_id=lane_id,
-                    branch=branch,
-                    tip_sha=tip_sha,
-                    restore_status=status,
-                    kind=KIND_PROBE_FAILED,
-                    detail=f"worktree: {remove_detail}",
-                )
-
+                return pending(f"worktree: {remove_detail}")
         deleted, branch_detail = _delete_branch(git, branch, tip_sha, integration_branch, repo=repo)
         if not deleted:
-            return _compensate_git_failure(
-                reopen_row,
-                lane_id=lane_id,
-                branch=branch,
-                tip_sha=tip_sha,
-                restore_status=status,
-                kind=KIND_PROBE_FAILED,
-                detail=branch_detail,
-            )
+            return pending(branch_detail)
     except _GitError as exc:
-        return _compensate_git_failure(
-            reopen_row,
-            lane_id=lane_id,
-            branch=branch,
-            tip_sha=tip_sha,
-            restore_status=status,
-            kind=KIND_PROBE_FAILED,
-            detail=exc.detail,
-        )
+        return pending(exc.detail)
 
     recorded, rec_detail = _record(
         record_decision,
-        decision_id=f"postmerge_reap:{task_ref}:{lane_id}:{tip_sha}",
+        decision_id=_postmerge_decision_id(task_ref, lane_id, tip_sha, token),
         rationale=_decision_rationale(lane_id, branch, tip_sha),
         task_ref=task_ref,
     )
     if not recorded:
-        _restore_consumed_branch(git, branch, tip_sha)
+        if token is None:
+            _restore_consumed_branch(git, branch, tip_sha)
         return _verdict(lane_id, branch, tip_sha, KIND_PROBE_FAILED, f"decision: {rec_detail}", applied=False)
 
     vm_marker = _write_vm_merged_marker(branch, tip_sha, repo=repo, state_dir=state_dir, task_ref=task_ref)
@@ -645,6 +621,7 @@ def _live_worktree_refusal(
     batch: Sequence[object],
     list_by_path: Callable[..., Any] | None,
     git: Callable[..., Any],
+    observed_row: object | None = None,
 ) -> tuple[bool, LaneVerdict | None]:
     """Probe absent / dirty / shared. Return ``(absent, refusal_or_none)``."""
     from workbay_orchestrator_mcp.lane_reaping import _generic_review_worktree_deferral  # noqa: PLC0415
@@ -678,6 +655,7 @@ def _live_worktree_refusal(
         repo=repo,
         batch=batch,
         list_by_path=list_by_path,
+        observed_row=observed_row,
     )
     if shared is not None:
         return False, shared
@@ -686,6 +664,7 @@ def _live_worktree_refusal(
 
 def _close_missing_branch(
     *,
+    row: object,
     lane_id: str,
     branch: str,
     status: str,
@@ -695,9 +674,11 @@ def _close_missing_branch(
     git: Callable[..., Any],
     repo: Path,
     batch: Sequence[object],
+    list_rows: Callable[..., Any],
     list_by_path: Callable[..., Any] | None,
     task_ref: str,
     detail: str,
+    pending: dict | None = None,
 ) -> LaneVerdict:
     from .review_stage_reap import review_stage_deferral  # noqa: PLC0415
 
@@ -713,51 +694,94 @@ def _close_missing_branch(
         batch=batch,
         list_by_path=list_by_path,
         git=git,
+        observed_row=row,
     )
     if refusal is not None:
         return refusal
     if not apply:
         return _verdict(lane_id, branch, None, KIND_BRANCH_MISSING, detail, applied=False)
 
+    committed = row
+    intent = pending
+    if pending is None:
+        if not absent:
+            fresh = _fresh_lane_row(list_rows, task_ref, lane_id)
+            if fresh is None or not _retry_snapshot_matches(row, fresh):
+                return _verdict(lane_id, branch, None, KIND_PROBE_FAILED, "lane_row_revision_changed", applied=False)
+            if _row_get(row, "id") is not None:
+                checkout = _missing_branch_worktree_identity(git, worktree_path, repo)
+                if checkout is None:
+                    return _verdict(
+                        lane_id, branch, None, KIND_PROBE_FAILED, "missing_branch_worktree_unproved", applied=False
+                    )
+                intent = {
+                    "token": secrets.token_hex(16),
+                    "decision_required": False,
+                    "missing_branch_worktree": checkout,
+                }
+        notes = f"branch missing: {branch}" if branch else "branch missing"
+        closed, close_detail, committed = _cas_close(
+            close_row, lane_id=lane_id, expected_status=status, notes=notes, expected_row=row, reap_intent=intent
+        )
+        if close_detail == "already_terminal":
+            return _verdict(lane_id, branch, None, KIND_ROW_ALREADY_TERMINAL, close_detail, applied=False)
+        if not closed:
+            return _verdict(lane_id, branch, None, KIND_PROBE_FAILED, f"close_row: {close_detail}", applied=False)
+
+    def cleanup_pending(reason: str, kind: str = KIND_PROBE_FAILED) -> LaneVerdict:
+        return _verdict(lane_id, branch, None, kind, f"reap_cleanup_pending: {reason}", applied=False)
+
     if not absent:
         try:
+            if intent is not None:
+                fresh = _fresh_lane_row(list_rows, task_ref, lane_id)
+                if committed is None or not _same_closed_reap_row(committed, fresh):
+                    return cleanup_pending("lane_row_revision_changed")
+                if pending is not None and not _intent_matches_checkout(pending, committed):
+                    return cleanup_pending("reap_cleanup_identity_changed")
+                if branch and _probe_tip_sha(git, branch) is not None:
+                    return cleanup_pending("branch_restored")
+                if _missing_branch_worktree_identity(git, worktree_path, repo) != intent["missing_branch_worktree"]:
+                    return cleanup_pending("missing_branch_worktree_changed")
+                shared = _shared_path_refusal(
+                    lane_id=lane_id,
+                    branch=branch,
+                    tip_sha=None,
+                    worktree_path=worktree_path,
+                    task_ref=task_ref,
+                    repo=repo,
+                    batch=batch,
+                    list_by_path=list_by_path,
+                    observed_row=row,
+                )
+                if shared is not None:
+                    return shared
             removed, remove_detail, remove_kind = _remove_worktree(git, worktree_path, repo=repo)
         except _GitError as exc:
-            return _verdict(lane_id, branch, None, KIND_PROBE_FAILED, exc.detail, applied=False)
+            return cleanup_pending(exc.detail)
         if remove_kind == KIND_MERGED_WORKTREE_DIRTY:
-            return _verdict(
-                lane_id,
-                branch,
-                None,
-                KIND_MERGED_WORKTREE_DIRTY,
-                remove_detail,
-                applied=False,
-            )
-        if remove_kind == KIND_PROBE_FAILED or not removed:
-            return _verdict(
-                lane_id,
-                branch,
-                None,
-                remove_kind or KIND_PROBE_FAILED,
-                f"worktree: {remove_detail}",
-                applied=False,
-            )
+            return cleanup_pending(remove_detail, remove_kind)
+        if remove_kind != KIND_MERGED_WORKTREE_ABSENT and not removed:
+            return cleanup_pending(f"worktree: {remove_detail}", remove_kind or KIND_PROBE_FAILED)
 
     if not _worktree_is_absent(worktree_path, repo):
-        return _verdict(
-            lane_id,
-            branch,
-            None,
-            KIND_PROBE_FAILED,
-            "worktree still present",
-            applied=False,
-        )
-
-    notes = f"branch missing: {branch}" if branch else "branch missing"
-    closed, close_detail = _cas_close(close_row, lane_id=lane_id, expected_status=status, notes=notes)
-    if not closed:
-        return _verdict(lane_id, branch, None, KIND_PROBE_FAILED, f"close_row: {close_detail}", applied=False)
+        return cleanup_pending("worktree still present")
     return _verdict(lane_id, branch, None, KIND_BRANCH_MISSING, detail, applied=True)
+
+
+def _missing_branch_worktree_identity(git: Callable[..., Any], worktree_path: str | None, repo: Path) -> dict | None:
+    if not worktree_path:
+        return None
+    tree = _resolve_worktree(worktree_path, repo)
+    try:
+        pointer = (tree / ".git").lstat()
+        head = _git(git, ["-C", str(tree), "rev-parse", "--verify", "HEAD"])
+    except (OSError, _GitError):
+        return None
+    tip = _coerce_commit_sha(head.stdout) if head.returncode == 0 else None
+    if tip is None:
+        return None
+    return {"git_pointer": [pointer.st_dev, pointer.st_ino, pointer.st_ctime_ns], "head": tip}
 
 
 def _probe_tip_sha(git: Callable[..., Any], branch: str) -> str | None:
@@ -858,6 +882,7 @@ def _shared_path_refusal(
     repo: Path,
     batch: Sequence[object],
     list_by_path: Callable[..., Any] | None,
+    observed_row: object | None = None,
 ) -> LaneVerdict | None:
     """Fail closed before remove if a live sibling still names this path."""
     key, key_err = _resolved_worktree_key(worktree_path, repo)
@@ -877,6 +902,7 @@ def _shared_path_refusal(
         path_key=key,
         repo=repo,
         batch=batch,
+        observed_row=observed_row,
     )
     if sibling_err:
         return _verdict(
@@ -938,7 +964,11 @@ def _shared_path_refusal(
                 applied=False,
             )
         owner_task = _text(_row_get(owner, "task_ref")) or task_ref
-        if owner_id == lane_id and owner_task == task_ref:
+        if (
+            owner_id == lane_id
+            and owner_task == task_ref
+            and (observed_row is None or _same_reap_incarnation(observed_row, owner))
+        ):
             continue
         status = _text(_row_get(owner, "status")) or ""
         if status in TERMINAL_STATUSES:
@@ -972,11 +1002,14 @@ def _same_batch_live_owner(
     path_key: str,
     repo: Path,
     batch: Sequence[object],
+    observed_row: object | None = None,
 ) -> tuple[str | None, str | None]:
     """Return another non-terminal batch row naming the same resolved path."""
     for row in batch:
         other_id = _text(_row_get(row, "lane_id")) or ""
-        if not other_id or other_id == lane_id:
+        if not other_id or (
+            other_id == lane_id and (observed_row is None or _same_reap_incarnation(observed_row, row))
+        ):
             continue
         status = _text(_row_get(row, "status")) or ""
         if status in TERMINAL_STATUSES:
@@ -987,6 +1020,13 @@ def _same_batch_live_owner(
         if other_key is not None and other_key == path_key:
             return other_id, None
     return None, None
+
+
+def _same_reap_incarnation(observed: object, other: object) -> bool:
+    return all(
+        _row_get(observed, field) == _row_get(other, field)
+        for field in ("task_ref", "id", "identity_seq", "cycle_epoch", "branch")
+    )
 
 
 def _resolved_worktree_key(worktree_path: str | None, repo: Path) -> tuple[str | None, str | None]:
@@ -1102,36 +1142,23 @@ def _delete_branch(
     return False, f"branch: {detail}"
 
 
-def _compensate_git_failure(
-    reopen_row: Callable[..., Any],
-    *,
-    lane_id: str,
-    branch: str,
-    tip_sha: str,
-    restore_status: str,
-    kind: str,
-    detail: str,
+def _reap_cleanup_pending(
+    close_row: Callable[..., Any], *, lane_id: str, branch: str, tip_sha: str, detail: str, token: str | None = None
 ) -> LaneVerdict:
-    """Reopen the CAS-closed row so a later apply retries git, not a false reap."""
     note = f"reap_git_failed: {detail}"
-    reopened, reopen_detail = _cas_reopen(
-        reopen_row,
+    saved, write_detail, _committed = _cas_close(
+        close_row,
         lane_id=lane_id,
         expected_status="closed",
-        restore_status=restore_status,
-        notes=note,
+        notes=_pending_reap_notes(f"{_close_notes(branch, tip_sha)}; {note}", token),
         expected_tip_sha=tip_sha,
+        cleanup_notes_only=True,
+        reap_intent={"token": token} if token else None,
     )
-    if not reopened:
-        return _verdict(
-            lane_id,
-            branch,
-            tip_sha,
-            KIND_REOPEN_MISSED,
-            f"{note}; reopen: {reopen_detail}",
-            applied=False,
-        )
-    return _verdict(lane_id, branch, tip_sha, kind, note, applied=False)
+    if not saved:
+        note = f"{note}; cleanup_note: {write_detail}"
+    # Preserve the serialized verdict for a closed lane with pending cleanup.
+    return _verdict(lane_id, branch, tip_sha, KIND_REOPEN_MISSED, note, applied=False)
 
 
 def _recorded_cas_tip(row: object) -> str | None:
@@ -1158,48 +1185,36 @@ def _cas_close(
     expected_status: str,
     notes: str,
     expected_tip_sha: str | None = None,
-) -> tuple[bool, str]:
+    cleanup_notes_only: bool = False,
+    expected_row: object | None = None,
+    reap_intent: dict | None = None,
+) -> tuple[bool, str, object | None]:
     kwargs: dict[str, Any] = {"expected_status": expected_status, "notes": notes}
     if expected_tip_sha is not None:
         kwargs["expected_tip_sha"] = expected_tip_sha
+    if cleanup_notes_only:
+        kwargs["cleanup_notes_only"] = True
+    if expected_row is not None:
+        kwargs["expected_row"] = expected_row
+    if reap_intent is not None:
+        kwargs["reap_intent"] = reap_intent
     try:
         result = close_row(lane_id, **kwargs)
     except TypeError:
+        if cleanup_notes_only:
+            return False, "cleanup_note_writer_unavailable", None
+        if reap_intent is not None or _row_get(expected_row, "id") is not None:
+            return False, "guarded_close_writer_unavailable", None
         try:
             result = close_row(lane_id, expected_status, notes)
         except Exception as exc:  # noqa: BLE001 — CAS close is fail-closed
-            return False, str(exc) or type(exc).__name__
+            return False, str(exc) or type(exc).__name__, None
     except Exception as exc:  # noqa: BLE001 — CAS close is fail-closed
-        return False, str(exc) or type(exc).__name__
-    return _interpret_cas_result(result)
-
-
-def _cas_reopen(
-    reopen_row: Callable[..., Any],
-    *,
-    lane_id: str,
-    expected_status: str,
-    restore_status: str,
-    notes: str,
-    expected_tip_sha: str | None = None,
-) -> tuple[bool, str]:
-    kwargs: dict[str, Any] = {
-        "expected_status": expected_status,
-        "restore_status": restore_status,
-        "notes": notes,
-    }
-    if expected_tip_sha is not None:
-        kwargs["expected_tip_sha"] = expected_tip_sha
-    try:
-        result = reopen_row(lane_id, **kwargs)
-    except TypeError:
-        try:
-            result = reopen_row(lane_id, expected_status, restore_status, notes)
-        except Exception as exc:  # noqa: BLE001 — CAS reopen is fail-closed
-            return False, str(exc) or type(exc).__name__
-    except Exception as exc:  # noqa: BLE001 — CAS reopen is fail-closed
-        return False, str(exc) or type(exc).__name__
-    return _interpret_cas_result(result)
+        return False, str(exc) or type(exc).__name__, None
+    if isinstance(result, Mapping) and result.get("already_terminal") is True:
+        return False, "already_terminal", None
+    closed, detail = _interpret_cas_result(result)
+    return closed, detail, _row_get(result, "lane") if closed else None
 
 
 def _interpret_cas_result(result: object) -> tuple[bool, str]:
@@ -1222,32 +1237,77 @@ def _sql_cas_close_lane(
     expected_status: str,
     notes: str | None,
     expected_tip_sha: str | None = None,
-) -> bool:
-    """Single UPDATE that closes only the row still at ``expected_status``.
+    expected_row: object | None = None,
+    reap_intent: dict | None = None,
+) -> dict[str, Any]:
+    """Close the observed nonterminal row inside the caller's transaction."""
+    if reap_intent is not None and not conn.in_transaction:
+        raise ValueError("postmerge_close_transaction_required")
+    row = conn.execute(
+        "SELECT status FROM worktree_lanes WHERE task_ref = ? AND lane_id = ?",
+        (task_ref, lane_id),
+    ).fetchone()
+    if row is None:
+        return {"ok": False, "error": "cas_failed"}
+    source = row[0]
+    if source in TERMINAL_STATUSES:
+        return {"ok": True, "already_terminal": True, "reason": "already_terminal", "status": source}
+    if source != expected_status:
+        return {"ok": False, "error": "cas_failed"}
+    if (source, "closed") not in LANE_STATUS_EDGES:
+        return {
+            "ok": False,
+            "error": f"illegal_transition:{source}->closed",
+            "reason": "illegal_transition",
+            "from": source,
+            "to": "closed",
+        }
+    changed = _sql_cas_reap_notes(
+        conn,
+        task_ref=task_ref,
+        lane_id=lane_id,
+        expected_status=expected_status,
+        notes=notes,
+        expected_tip_sha=expected_tip_sha,
+        close=True,
+        expected_row=expected_row,
+    )
+    if not changed:
+        return {"ok": False, "error": "cas_failed"}
+    if reap_intent is not None:
+        _record_postmerge_intent(conn, task_ref, lane_id, reap_intent)
+    return {"ok": True}
 
-    When ``expected_tip_sha`` is set, a recorded ``branch_tip_sha`` must match
-    (NULL recorded tip is treated as unconstrained). Rowcount 1 is success.
-    A notes-only write against an already-closed row keeps ``updated_at`` so
-    the terminal generation in a retry marker stays stable (REAP07RV-001).
-    A recorded close authority in the row's notes is carried into the written
-    notes, so the close never drops the tip the owner authorized. A merged
-    row is never closed over (lane_terminal) [GRPH-14].
-    """
-    if expected_status == "merged":
-        # lane_terminal: a merged row is never closed over (GDNCLOSE03A-CROSS-SESSION-MERGED).
-        return False
+
+def _sql_cas_reap_notes(
+    conn: Any,
+    *,
+    task_ref: str,
+    lane_id: str,
+    expected_status: str,
+    notes: str | None,
+    expected_tip_sha: str | None,
+    close: bool = False,
+    expected_row: object | None = None,
+) -> bool:
+    """Persist reap metadata. Cleanup retries update notes on the closed row."""
     notes, writable = _close_notes_keeping_authority(
         conn, task_ref=task_ref, lane_id=lane_id, expected_status=expected_status, notes=notes
     )
     if not writable:
         return False
+    status_assignment = "status = 'closed', updated_at = datetime('now'), " if close else ""
     sql = (
-        "UPDATE worktree_lanes "
-        "SET status = ?, notes = COALESCE(?, notes), "
-        "updated_at = CASE WHEN status = 'closed' THEN updated_at ELSE datetime('now') END "
-        "WHERE task_ref = ? AND lane_id = ? AND status = ? AND status <> 'merged'"
+        f"UPDATE worktree_lanes SET {status_assignment}notes = COALESCE(?, notes) "
+        "WHERE task_ref = ? AND lane_id = ? AND status = ?"
     )
-    params: list[object] = ["closed", notes, task_ref, lane_id, expected_status]
+    params: list[object] = [notes, task_ref, lane_id, expected_status]
+    if expected_row is not None:
+        observations = (*_REAP_GENERATION_FIELDS, "branch_tip_sha")
+        if isinstance(expected_row, Mapping):
+            observations += tuple(field for field in ("branch", "worktree_path") if field in expected_row)
+        sql += "".join(f" AND {field} IS ?" for field in observations)
+        params.extend(_row_get(expected_row, field) for field in observations)
     if expected_tip_sha:
         sql += " AND (branch_tip_sha IS NULL OR branch_tip_sha = ?)"
         params.append(expected_tip_sha)
@@ -1308,30 +1368,6 @@ def _close_notes_keeping_authority(
     else:
         close_notes = [notes] if prior_notes is None else [prior_notes, notes]
     return (json.dumps({**envelope, "close_notes": close_notes}, sort_keys=True), True)
-
-
-def _sql_cas_reopen_lane(
-    conn: Any,
-    *,
-    task_ref: str,
-    lane_id: str,
-    expected_status: str,
-    restore_status: str,
-    notes: str | None,
-    expected_tip_sha: str | None = None,
-) -> bool:
-    """Single UPDATE that restores status only while the row is still closed."""
-    sql = (
-        "UPDATE worktree_lanes "
-        "SET status = ?, notes = COALESCE(?, notes), updated_at = datetime('now') "
-        "WHERE task_ref = ? AND lane_id = ? AND status = ?"
-    )
-    params: list[object] = [restore_status, notes, task_ref, lane_id, expected_status]
-    if expected_tip_sha:
-        sql += " AND (branch_tip_sha IS NULL OR branch_tip_sha = ?)"
-        params.append(expected_tip_sha)
-    cur = conn.execute(sql, params)
-    return int(cur.rowcount or 0) == 1
 
 
 def _record(
@@ -1487,6 +1523,9 @@ def _default_close_row(task_ref: str) -> Callable[..., Any]:
         expected_status: str | None = None,
         notes: str | None = None,
         expected_tip_sha: str | None = None,
+        cleanup_notes_only: bool = False,
+        expected_row: object | None = None,
+        reap_intent: dict | None = None,
         **_kwargs: object,
     ) -> Any:
         if not expected_status:
@@ -1497,64 +1536,49 @@ def _default_close_row(task_ref: str) -> Callable[..., Any]:
 
             with _get_db_connection(begin_immediate=True) as conn:
                 resolved = _resolve_task_ref(conn, task_ref)
-                ok = _sql_cas_close_lane(
+                if cleanup_notes_only:
+                    if expected_status != "closed":
+                        return {"ok": False, "error": "cas_failed"}
+                    if (
+                        reap_intent is not None
+                        and _bound_postmerge_intent(conn, resolved, lane_id, reap_intent["token"]) is None
+                    ):
+                        return {"ok": False, "error": "reap_cleanup_identity_changed"}
+                    changed = _sql_cas_reap_notes(
+                        conn,
+                        task_ref=resolved,
+                        lane_id=lane_id,
+                        expected_status=expected_status,
+                        notes=notes,
+                        expected_tip_sha=expected_tip_sha,
+                        expected_row=expected_row,
+                    )
+                    return {"ok": True} if changed else {"ok": False, "error": "cas_failed"}
+                if expected_row is None or _row_get(expected_row, "id") is None:
+                    return {"ok": False, "error": "lane_observation_missing"}
+                result = _sql_cas_close_lane(
                     conn,
                     task_ref=resolved,
                     lane_id=lane_id,
                     expected_status=expected_status,
                     notes=notes,
                     expected_tip_sha=expected_tip_sha,
+                    expected_row=expected_row,
+                    reap_intent=reap_intent,
                 )
+                if result["ok"] and not result.get("already_terminal"):
+                    # Capture the new epoch before releasing this transaction.
+                    result["lane"] = dict(
+                        conn.execute(
+                            "SELECT * FROM worktree_lanes WHERE task_ref = ? AND lane_id = ?",
+                            (resolved, lane_id),
+                        ).fetchone()
+                    )
+                return result
         except Exception as exc:  # noqa: BLE001 — CAS close is fail-closed
             return {"ok": False, "error": str(exc) or type(exc).__name__}
-        if not ok:
-            return {"ok": False, "error": "cas_failed"}
-        return {"ok": True}
 
     return close_row
-
-
-def _default_reopen_row(task_ref: str) -> Callable[..., Any]:
-    def reopen_row(
-        lane_id: str,
-        expected_status: str | None = None,
-        notes: str | None = None,
-        restore_status: str | None = None,
-        expected_tip_sha: str | None = None,
-        **_kwargs: object,
-    ) -> Any:
-        if not expected_status or not restore_status:
-            return {"ok": False, "error": "cas_failed"}
-        try:
-            from workbay_handoff_mcp.shared_primitives import _resolve_task_ref  # noqa: PLC0415
-            from workbay_handoff_mcp.shared_schema import _get_db_connection  # noqa: PLC0415
-
-            with _get_db_connection(begin_immediate=True) as conn:
-                resolved = _resolve_task_ref(conn, task_ref)
-                ok = _sql_cas_reopen_lane(
-                    conn,
-                    task_ref=resolved,
-                    lane_id=lane_id,
-                    expected_status=expected_status,
-                    restore_status=restore_status,
-                    notes=notes,
-                    expected_tip_sha=expected_tip_sha,
-                )
-        except Exception as exc:  # noqa: BLE001 — CAS reopen is fail-closed
-            import sqlite3
-
-            if isinstance(exc, sqlite3.IntegrityError) and "released_no_work_row_is_terminal" in str(exc):
-                return {
-                    "ok": False,
-                    "error": "Lane status changed or the released row is terminal.",
-                    "error_kind": "lane_status_conflict",
-                }
-            return {"ok": False, "error": str(exc) or type(exc).__name__}
-        if not ok:
-            return {"ok": False, "error": "cas_failed"}
-        return {"ok": True}
-
-    return reopen_row
 
 
 def _default_record_decision(task_ref: str) -> Callable[..., Any]:
@@ -1656,10 +1680,6 @@ def _coerce_listing(result: object) -> tuple[list[Any], bool, object]:
     raise _ListingFailed("list_lanes malformed")
 
 
-def _coerce_rows(result: object) -> list[Any]:
-    return _coerce_listing(result)[0]
-
-
 def _page_postmerge_rows(
     list_rows: Callable[..., Any],
     task_ref: str,
@@ -1706,7 +1726,7 @@ def _page_postmerge_rows(
             collected.append(row)
             new_on_page += 1
             status = _text(_row_get(row, "status")) or ""
-            if status not in TERMINAL_STATUSES or _terminal_needs_retry(row, repo, git):
+            if status not in TERMINAL_STATUSES or _terminal_needs_retry(row, repo, git, cross_session=False):
                 live_retry += 1
         if work_limit > 0 and live_retry >= work_limit:
             return collected, True if has_more or live_retry > work_limit else False
@@ -1796,6 +1816,10 @@ _CLOSE_NOTES_MARKER = " at "
 
 
 _REAP_COMPLETE_MARKER = "reap_complete:"
+_REAP_PENDING_MARKER = "reap_decision_pending:"
+_REAP_INTENT_DECISION = "postmerge_cleanup_pending"
+_REAP_GENERATION_FIELDS = ("id", "identity_seq", "cycle_epoch")
+_REAP_CLOSURE_FIELDS = (*_REAP_GENERATION_FIELDS, "branch_tip_sha", "branch", "worktree_path")
 # Decision recorded, completion ack missed: retry intent stays durable and the pass fails loudly.
 _COMPLETION_UNACKNOWLEDGED = "reap_completion_unacknowledged"
 _RETRY_IDENTITY_MARKER = "reap_retry_identity:"
@@ -1835,6 +1859,97 @@ def _postmerge_notes(notes: str | None) -> str | None:
             if isinstance(entry, str) and entry.startswith("post-merge reap of "):
                 return entry
     return notes
+
+
+def _pending_reap_notes(notes: str, token: str | None) -> str:
+    return f"{notes}; {_REAP_PENDING_MARKER}{token}" if token is not None else notes
+
+
+def _pending_reap_token(notes: str | None) -> str | None:
+    match = re.search(rf"(?:^|; ){_REAP_PENDING_MARKER}([0-9a-f]{{32}})(?:$|;)", _postmerge_notes(notes) or "")
+    return match[1] if match else None
+
+
+def _postmerge_decision_id(task_ref: str, lane_id: str, tip_sha: str, token: str | None) -> str:
+    base = f"postmerge_reap:{task_ref}:{lane_id}:{tip_sha}"
+    return f"{base}:{token}" if token is not None else base
+
+
+def _record_postmerge_intent(conn: Any, task_ref: str, lane_id: str, intent: dict) -> None:
+    closed = conn.execute(
+        f"SELECT {', '.join(_REAP_CLOSURE_FIELDS)} FROM worktree_lanes "
+        "WHERE task_ref = ? AND lane_id = ? AND status = 'closed'",
+        (task_ref, lane_id),
+    ).fetchone()
+    if closed is None or not all(type(closed[field]) is int and closed[field] > 0 for field in _REAP_GENERATION_FIELDS):
+        raise ValueError("postmerge_close_generation_unproved")
+    conn.execute(
+        "INSERT INTO decisions (task_ref, lane_id, session, decision, rationale, decision_origin) "
+        "VALUES (?, ?, ?, ?, ?, 'system')",
+        (
+            task_ref,
+            lane_id,
+            intent["token"],
+            _REAP_INTENT_DECISION,
+            json.dumps({**intent, "closure": dict(closed)}, sort_keys=True),
+        ),
+    )
+
+
+def _bound_postmerge_intent(conn: Any, task_ref: str, lane_id: str, token: str | None = None) -> dict | None:
+    fields = ", ".join("lane." + field for field in _REAP_GENERATION_FIELDS)
+    sql = (
+        f"SELECT {fields}, decision.session, decision.rationale FROM worktree_lanes AS lane "
+        "JOIN decisions AS decision ON decision.task_ref = lane.task_ref AND decision.lane_id = lane.lane_id "
+        "WHERE lane.task_ref = ? AND lane.lane_id = ? AND lane.status = 'closed' "
+        "AND decision.decision = ? AND decision.decision_origin = 'system'"
+    )
+    args = (task_ref, lane_id, _REAP_INTENT_DECISION)
+    if token is not None:
+        sql += " AND decision.session = ?"
+        args += (token,)
+    for row in conn.execute(sql + " ORDER BY decision.id DESC", args):
+        try:
+            intent = json.loads(row["rationale"])
+        except (TypeError, ValueError):
+            continue
+        closure = intent.get("closure") if isinstance(intent, dict) else None
+        if (
+            isinstance(closure, dict)
+            and isinstance(row["session"], str)
+            and intent.get("token") == row["session"]
+            and all(
+                type(closure.get(field)) is int and closure[field] == row[field] for field in _REAP_GENERATION_FIELDS
+            )
+        ):
+            return intent
+    return None
+
+
+def _decision_acknowledged(row: object, tip_sha: str | None, token: str) -> bool:
+    from workbay_handoff_mcp.shared_schema import _get_db_connection  # noqa: PLC0415
+
+    task_ref, lane_id = _row_get(row, "task_ref"), _row_get(row, "lane_id")
+    try:
+        with _get_db_connection() as conn:
+            if tip_sha is not None:
+                found = conn.execute(
+                    "SELECT 1 FROM decisions WHERE task_ref = ? AND session = ? AND decision = 'postmerge_reap'",
+                    (task_ref, _postmerge_decision_id(str(task_ref), str(lane_id), tip_sha, token)),
+                )
+            else:
+                # Older close intents retain the token even when the consumed
+                # tip cannot be recovered. Acknowledgements still bind to it.
+                prefix = _postmerge_decision_id(str(task_ref), str(lane_id), "", None)
+                suffix = f":{token}"
+                found = conn.execute(
+                    "SELECT 1 FROM decisions WHERE task_ref = ? AND decision = 'postmerge_reap' "
+                    "AND substr(session, 1, ?) = ? AND substr(session, -?) = ? AND length(session) = ?",
+                    (task_ref, len(prefix), prefix, len(suffix), suffix, len(prefix) + 40 + len(suffix)),
+                )
+            return found.fetchone() is not None
+    except Exception:  # noqa: BLE001 — unavailable decision evidence leaves the obligation pending
+        return False
 
 
 def _tip_from_close_notes(notes: str | None) -> str | None:
@@ -1935,7 +2050,7 @@ def _select_postmerge_batch(
         if status not in TERMINAL_STATUSES:
             live.append(row)
             continue
-        if _terminal_needs_retry(row, repo, git):
+        if _terminal_needs_retry(row, repo, git, cross_session=False):
             retry.append(row)
         else:
             idle.append(row)
@@ -1993,8 +2108,10 @@ def _path_still_our_checkout(
     return False
 
 
-def _terminal_needs_retry(row: object, repo: Path, git: Callable[..., Any]) -> bool:
-    """Retry when close notes parse and git is still unfinished.
+def _terminal_needs_retry(
+    row: object, repo: Path, git: Callable[..., Any], *, cross_session: bool | None = None
+) -> bool:
+    """Retry an unacknowledged close intent or unfinished legacy Git cleanup.
 
     Unfinished means the branch still names the consumed tip, or the
     named path is still this row's leftover checkout. ``path.exists()``
@@ -2002,7 +2119,30 @@ def _terminal_needs_retry(row: object, repo: Path, git: Callable[..., Any]) -> b
     ``reap_retry_identity:`` marker stays retryable even when both
     artifacts are already gone (OBS-08).
     """
+    intent = _postmerge_intent_for_closed_row(row)
+    if intent is not None:
+        if "missing_branch_worktree" in intent:
+            worktree_path = _text(_row_get(row, "worktree_path"))
+            return (
+                cross_session is not True
+                and _intent_matches_checkout(intent, row)
+                and _missing_branch_worktree_identity(git, worktree_path, repo) == intent["missing_branch_worktree"]
+            )
+        if intent.get("decision_required", True):
+            matches_reaper = cross_session is None or bool(intent.get("cross_session")) == cross_session
+            if matches_reaper:
+                return not _decision_acknowledged(row, _coerce_commit_sha(intent.get("consumed_tip")), intent["token"])
+            if "consumed_tip" in intent or intent.get("cross_session"):
+                return False
+            # Legacy payload intents had the same shape as ordinary
+            # decisions. The cross-session reaper can still use their marker.
+        elif cross_session is False:
+            return False
     notes = _text(_row_get(row, "notes"))
+    pending_token = _pending_reap_token(notes)
+    if pending_token is not None:
+        tip = _tip_from_close_notes(notes)
+        return tip is not None and not _decision_acknowledged(row, tip, pending_token)
     if _notes_have_retry_identity(notes):
         return True
     tip_sha = _tip_from_close_notes(notes)
@@ -2019,6 +2159,18 @@ def _terminal_needs_retry(row: object, repo: Path, git: Callable[..., Any]) -> b
     if _worktree_is_absent(worktree_path, repo) or not worktree_path:
         return False
     return _path_still_our_checkout(git, worktree_path, branch, tip_sha)
+
+
+def _intent_consumed_tip(intent: Mapping[str, Any], row: object) -> str | None:
+    if "consumed_tip" in intent:
+        return _coerce_commit_sha(intent["consumed_tip"])
+    cross_session = intent.get("cross_session")
+    if isinstance(cross_session, Mapping):
+        return _coerce_commit_sha(_tip_from_close_notes(_text(cross_session.get("rationale"))))
+    notes = _text(_row_get(row, "notes"))
+    if _pending_reap_token(notes) == intent["token"]:
+        return _coerce_commit_sha(_tip_from_close_notes(notes))
+    return None
 
 
 def _restore_consumed_branch(git: Callable[..., Any], branch: str, tip_sha: str) -> bool:
@@ -2098,6 +2250,7 @@ def _retry_finish_and_record(
     lane_id: str,
     task_ref: str,
     state_dir: Path | str | None = None,
+    pending_token: str | None = None,
 ) -> LaneVerdict:
     """Delete the leftover consumed ref and record. Never removes a worktree.
 
@@ -2127,7 +2280,8 @@ def _retry_finish_and_record(
         )
     recorded, rec_detail = _record(record_decision, decision_id=decision_id, rationale=rationale, task_ref=task_ref)
     if not recorded:
-        _restore_consumed_branch(git, branch, tip_sha)
+        if pending_token is None:
+            _restore_consumed_branch(git, branch, tip_sha)
         return _verdict(
             lane_id,
             branch,
@@ -2162,11 +2316,13 @@ def _retry_missing_reap_decision(
     batch: Sequence[object],
     list_by_path: Callable[..., Any] | None,
     state_dir: Path | str | None = None,
+    retire_ownership: Callable[[str], tuple[bool, str]],
+    intent: dict | None = None,
 ) -> LaneVerdict | None:
     """Finish git and write the reap key if a prior apply closed the row.
 
     Close notes from this reaper (``post-merge reap of ... at <sha>``) mean
-    git may still be unfinished when reopen CAS missed. Retry is a no-op
+    git may still be unfinished after the close commits. Retry is a no-op
     unless ``_terminal_needs_retry`` is true; that no-op is the only path
     that returns ``None`` so ``_reap_one`` can report already-terminal.
     A retry that removes leftover git and records the reap key returns
@@ -2179,14 +2335,32 @@ def _retry_missing_reap_decision(
     """
     from .review_stage_reap import review_stage_deferral  # noqa: PLC0415
 
-    tip_sha = _tip_from_close_notes(_text(_row_get(row, "notes")))
-    if not tip_sha:
-        return None
-    if not _terminal_needs_retry(row, repo, git):
-        return None
+    notes = _text(_row_get(row, "notes"))
+    if intent is not None:
+        if intent.get("cross_session") or not intent.get("decision_required", True):
+            return None
+        token = intent["token"]
+        tip_sha = _intent_consumed_tip(intent, row)
+        if _decision_acknowledged(row, _coerce_commit_sha(intent.get("consumed_tip")), token):
+            return None
+        if tip_sha is None:
+            return _verdict(lane_id, branch, None, KIND_PROBE_FAILED, "reap_consumed_tip_unproved", applied=False)
+        if not _intent_matches_checkout(intent, row):
+            return _verdict(lane_id, branch, tip_sha, KIND_PROBE_FAILED, "reap_cleanup_identity_changed", applied=False)
+    else:
+        tip_sha = _tip_from_close_notes(notes)
+        if not tip_sha or not _terminal_needs_retry(row, repo, git):
+            return None
+        token = _pending_reap_token(notes)
     if hold := review_stage_deferral(repo, branch, tip_sha):
         return _verdict(lane_id, branch, tip_sha, KIND_REVIEW_STAGE_DEFERRED, hold, applied=False)
-    decision_id = f"postmerge_reap:{task_ref}:{lane_id}:{tip_sha}"
+    try:
+        retired, detail = _retire_observed_ownership(retire_ownership, row, lane_id, token)
+    except Exception as exc:  # noqa: BLE001 — retain the cleanup intent on failure
+        retired, detail = False, str(exc) or type(exc).__name__
+    if not retired:
+        return _verdict(lane_id, branch, tip_sha, KIND_MANIFEST_RETIRE_FAILED, detail, applied=False)
+    decision_id = _postmerge_decision_id(task_ref, lane_id, tip_sha, token)
     rationale = _decision_rationale(lane_id, branch, tip_sha)
 
     if _worktree_is_absent(worktree_path, repo):
@@ -2206,6 +2380,7 @@ def _retry_missing_reap_decision(
             lane_id=lane_id,
             task_ref=task_ref,
             state_dir=state_dir,
+            pending_token=token,
         )
 
     if worktree_path and not _path_still_our_checkout(git, worktree_path, branch, tip_sha):
@@ -2223,6 +2398,7 @@ def _retry_missing_reap_decision(
             lane_id=lane_id,
             task_ref=task_ref,
             state_dir=state_dir,
+            pending_token=token,
         )
 
     _absent, refusal = _live_worktree_refusal(
@@ -2287,6 +2463,7 @@ def _retry_missing_reap_decision(
         lane_id=lane_id,
         task_ref=task_ref,
         state_dir=state_dir,
+        pending_token=token,
     )
 
 
@@ -2571,7 +2748,7 @@ def reap_preserved_lanes_cross_session(
                 )
                 # Older interrupted closes have no fenced retry intent. Re-enter
                 # the ordinary claimed close to persist intent before any effect.
-                if _terminal_needs_retry(row, repo, git) and not legacy_payload_close:
+                if _terminal_needs_retry(row, repo, git, cross_session=True) and not legacy_payload_close:
                     applied_item = _resume_cross_session_terminal_retry(
                         item,
                         row=row,
@@ -2910,36 +3087,176 @@ def _locate_task_manifest(
     return None
 
 
+def _manifest_entry(path: Path | None, task_ref: str, lane_id: str) -> dict | None:
+    if path is None:
+        return None
+    document = json.loads(path.read_text(encoding="utf-8"))
+    if (
+        not isinstance(document, dict)
+        or document.get("task_ref") != task_ref
+        or not isinstance(document.get("lanes"), dict)
+    ):
+        raise ManifestResolutionError(f"manifest identity unavailable for {task_ref}")
+    entry = document["lanes"].get(lane_id)
+    if entry is not None and not isinstance(entry, dict):
+        raise ManifestResolutionError(f"manifest lane {lane_id!r} is not an object")
+    return entry
+
+
+def _manifest_entry_observation(path: Path | None, entry: dict | None) -> dict[str, str | None]:
+    def digest(value: dict) -> str:
+        return hashlib.sha256(json.dumps(value, sort_keys=True).encode("utf-8")).hexdigest()
+
+    # Retirement changes only ownership and its audit fields. A retry can
+    # recognize that cleared entry without clearing any paths again.
+    retirement_fields = {"owned_paths", "commit_paths", "ownership_retired_at", "ownership_retired_reason"}
+    return {
+        "path": str(path.resolve()) if path is not None else None,
+        "entry_digest": digest(entry) if entry is not None else None,
+        "retired_digest": (
+            digest({key: value for key, value in entry.items() if key not in retirement_fields})
+            if entry is not None
+            else None
+        ),
+    }
+
+
+@dataclass(frozen=True)
+class _ManifestRetirer:
+    task_ref: str
+    repo: Path
+    orchestrator_root: Path | str | None
+
+    def _path(self) -> Path | None:
+        return _locate_task_manifest(self.task_ref, repo=self.repo, orchestrator_root=self.orchestrator_root)
+
+    def observe(self, lane_id: str) -> dict[str, str | None]:
+        from .lane_manifest import manifest_write_lock
+
+        path = self._path()
+        with manifest_write_lock(path) if path is not None else nullcontext():
+            return _manifest_entry_observation(path, _manifest_entry(path, self.task_ref, lane_id))
+
+    def __call__(
+        self,
+        lane_id: str,
+        *,
+        token: str | None = None,
+        require_intent: bool = False,
+    ) -> tuple[bool, str]:
+        from workbay_handoff_mcp.shared_schema import _get_db_connection  # noqa: PLC0415
+
+        from .lane_manifest import manifest_write_lock, retire_lane_ownership
+
+        try:
+            path = self._path()
+            manifest_guard = manifest_write_lock(path) if path is not None else nullcontext()
+            row_guard = _get_db_connection(begin_immediate=True) if token is not None else nullcontext()
+            # Use the manifest → SQLite lock order. Re-entry into the same
+            # sidecar lock is local and cannot wait for a competing publisher.
+            with manifest_guard, row_guard as conn:
+                entry = _manifest_entry(path, self.task_ref, lane_id)
+                reason = "postmerge_reap"
+                if token is not None:
+                    intent = _bound_postmerge_intent(conn, self.task_ref, lane_id, token)
+                    row = conn.execute(
+                        "SELECT branch, worktree_path FROM worktree_lanes WHERE task_ref = ? AND lane_id = ?",
+                        (self.task_ref, lane_id),
+                    ).fetchone()
+                    if intent is None or row is None or not _intent_matches_checkout(intent, dict(row)):
+                        return False, "reap_cleanup_identity_changed"
+                    observed = _manifest_entry_observation(path, entry)
+                    original = intent.get("manifest") or {}
+                    if (
+                        entry is not None
+                        and entry.get("ownership_retired_reason") == reason
+                        and not entry.get("owned_paths")
+                        and not entry.get("commit_paths")
+                        and observed["path"] == original.get("path")
+                        and observed["retired_digest"] == original.get("retired_digest")
+                    ):
+                        return True, "retired"
+                    if observed != original:
+                        return False, "reap_cleanup_manifest_changed"
+                elif require_intent:
+                    if entry is not None and (entry.get("owned_paths") or entry.get("commit_paths")):
+                        return False, "reap_cleanup_intent_unproved"
+                    return True, "manifest_absent" if path is None else "ownership_already_clear"
+                if path is None:
+                    return True, "manifest_absent"
+                result = retire_lane_ownership(path, lane_id, reason=reason, missing_ok=True)
+                if result.get("retired") is False and result.get("reason") == "not_in_manifest":
+                    return True, "not_in_manifest"
+                return True, "retired"
+        except Exception as exc:  # noqa: BLE001 — keep pending cleanup on unreadable evidence
+            return False, str(exc) or type(exc).__name__
+
+
 def _default_retire_ownership(
     task_ref: str,
     *,
     repo: Path,
     orchestrator_root: Path | str | None,
-) -> Callable[[str], tuple[bool, str]]:
-    def retire(lane_id: str) -> tuple[bool, str]:
-        try:
-            path = _locate_task_manifest(task_ref, repo=repo, orchestrator_root=orchestrator_root)
-        except ManifestResolutionError as exc:
-            return False, str(exc)
-        if path is None:
-            return True, "manifest_absent"
-        try:
-            from workbay_orchestrator_mcp.orchestration.lane_manifest import (  # noqa: PLC0415
-                retire_lane_ownership,
-            )
+) -> _ManifestRetirer:
+    return _ManifestRetirer(task_ref, repo, orchestrator_root)
 
-            result = retire_lane_ownership(path, lane_id, reason="postmerge_reap", missing_ok=True)
-            if (
-                isinstance(result, dict)
-                and result.get("retired") is False
-                and result.get("reason") == "not_in_manifest"
+
+def _plan_reap_cleanup(row: object, lane_id: str, retirer: Callable[[str], tuple[bool, str]]) -> dict | None:
+    if type(_row_get(row, "id")) is not int:
+        return None
+    if type(_row_get(row, "identity_seq")) is not int:
+        raise ValueError("lane_incarnation_unproved")
+    return {
+        "token": secrets.token_hex(16),
+        "manifest": retirer.observe(lane_id) if isinstance(retirer, _ManifestRetirer) else None,
+    }
+
+
+def _retire_observed_ownership(
+    retirer: Callable[[str], tuple[bool, str]],
+    row: object,
+    lane_id: str,
+    token: str | None,
+) -> tuple[bool, str]:
+    if isinstance(retirer, _ManifestRetirer):
+        return retirer(lane_id, token=token, require_intent=type(_row_get(row, "id")) is int)
+    return retirer(lane_id)
+
+
+def _cleanup_token_for_closed_row(task_ref: str, lane_id: str, row: object) -> str | None:
+    intent = _postmerge_intent_for_closed_row(row, task_ref=task_ref, lane_id=lane_id)
+    return intent["token"] if intent is not None else None
+
+
+def _postmerge_intent_for_closed_row(
+    row: object, *, task_ref: str | None = None, lane_id: str | None = None
+) -> dict | None:
+    """Look up the durable intent by the closed row, independent of its notes."""
+    from workbay_handoff_mcp.runtime import RuntimeNotConfiguredError  # noqa: PLC0415
+    from workbay_handoff_mcp.shared_schema import _get_db_connection  # noqa: PLC0415
+
+    if _row_get(row, "status") != "closed" or any(
+        type(_row_get(row, key)) is not int for key in _REAP_GENERATION_FIELDS
+    ):
+        return None
+    task_ref = task_ref or _text(_row_get(row, "task_ref"))
+    lane_id = lane_id or _text(_row_get(row, "lane_id"))
+    if not task_ref or not lane_id:
+        return None
+    try:
+        with _get_db_connection() as conn:
+            intent = _bound_postmerge_intent(conn, task_ref, lane_id)
+            if intent is not None and all(
+                intent["closure"][field] == _row_get(row, field) for field in _REAP_GENERATION_FIELDS
             ):
-                return True, "not_in_manifest"
-            return True, "retired"
-        except Exception as exc:  # noqa: BLE001 — typed failure for compensation
-            return False, str(exc) or type(exc).__name__
+                return intent
+    except RuntimeNotConfiguredError:
+        return None
+    return None
 
-    return retire
+
+def _intent_matches_checkout(intent: Mapping[str, Any], row: object) -> bool:
+    return all(intent["closure"].get(field) == _row_get(row, field) for field in ("branch", "worktree_path"))
 
 
 def _read_manifest_integration_branch(
@@ -3226,6 +3543,35 @@ def _classify_cross_session_row(
             age_seconds=age_seconds,
         )
 
+    intent = _postmerge_intent_for_closed_row(row)
+    if intent is not None and (cross_session := intent.get("cross_session")):
+        consumed_tip = _intent_consumed_tip(intent, row)
+        if not _decision_acknowledged(row, consumed_tip, intent["token"]):
+            if consumed_tip is None or not _intent_matches_checkout(intent, row):
+                return _cross_session_item(
+                    lane_id=lane_id,
+                    branch=branch,
+                    verdict="keep:probe_failed",
+                    preservation="unintegrated",
+                    ownership="unowned",
+                    cleanliness="clean",
+                    reason="reap_consumed_tip_unproved" if consumed_tip is None else "reap_cleanup_identity_changed",
+                    age_seconds=age_seconds,
+                )
+            return _cross_session_item(
+                lane_id=lane_id,
+                branch=branch,
+                verdict="reclaim",
+                preservation=cross_session["preservation"],
+                ownership="unowned",
+                cleanliness="clean",
+                reason="terminal retry of committed postmerge obligation",
+                tip_sha=consumed_tip,
+                preserving_ref=cross_session["preserving_ref"],
+                preserving_sha=cross_session["preserving_sha"],
+                age_seconds=age_seconds,
+            )
+
     base_sha, base_error = _try_authoritative_lane_base_sha(
         row=row,
         task_ref=task_ref,
@@ -3244,7 +3590,7 @@ def _classify_cross_session_row(
             age_seconds=age_seconds,
         )
 
-    if _terminal_needs_retry(row, repo, git):
+    if _terminal_needs_retry(row, repo, git, cross_session=True):
         preservation, preserving_ref, preserving_sha, tip_sha, pres_failed, empty_reason = _probe_preservation(
             repo=repo,
             git=git,
@@ -4729,54 +5075,67 @@ def _fresh_lane_row(
 ) -> object | None:
     if list_rows is None or not lane_id:
         return None
+    after_id: object = None
+    offset = 0
+    use_keyset = True
     try:
-        raw = _call_list_rows(
-            list_rows,
-            task_ref or "",
-            status="all",
-            limit=_LIST_PAGE_LIMIT,
-        )
-        rows = _coerce_rows(raw)
+        for _ in range(_LIST_PAGE_CAP):
+            raw = _call_list_rows(
+                list_rows,
+                task_ref or "",
+                status="all",
+                limit=_LIST_PAGE_LIMIT,
+                after_id=after_id if use_keyset else _OMIT,
+                offset=offset if not use_keyset else _OMIT,
+            )
+            rows, has_more, next_after_id = _coerce_listing(raw)
+            for candidate in rows:
+                if _row_get(candidate, "lane_id") == lane_id and _row_get(candidate, "task_ref") in (None, task_ref):
+                    return candidate
+            if not has_more or not rows or (next_after_id is not None and next_after_id == after_id):
+                break
+            offset += len(rows)
+            use_keyset = next_after_id is not None
+            after_id = next_after_id
     except Exception:  # noqa: BLE001 — unverified persist is a miss
         return None
-    for candidate in rows:
-        if _text(_row_get(candidate, "lane_id")) == lane_id:
-            return candidate
     return None
 
 
-def _retry_notes_are_durable(row: object | None, tip_sha: str | None) -> bool:
-    if row is None:
-        return False
-    notes = _text(_row_get(row, "notes"))
-    if not _notes_have_retry_identity(notes):
-        return False
-    if tip_sha and tip_sha not in (notes or ""):
-        return False
-    return True
+def _same_closed_reap_row(expected: object, current: object | None) -> bool:
+    return (
+        current is not None
+        and _row_get(current, "status") == "closed"
+        and all(
+            _row_get(expected, key) == _row_get(current, key) for key in ("task_ref", "lane_id", *_REAP_CLOSURE_FIELDS)
+        )
+    )
 
 
-def _terminal_generation_after_close(
-    row: object,
+def _closed_reap_snapshot(
+    observed: object,
+    committed: object | None,
     list_rows: Callable[..., Any] | None,
     task_ref: str | None,
     lane_id: str,
-) -> str:
-    """Generation of the post-close terminal row, never the pre-close snapshot."""
+) -> object | None:
+    """Use the writer's committed generation for native rows."""
+    if committed is not None:
+        return committed
+    if _row_get(observed, "status") == "closed":
+        return observed
+    if _row_get(observed, "id") is not None:
+        return None
+    # Injected legacy row stores expose no storage generation.
     fresh = _fresh_lane_row(list_rows, task_ref, lane_id)
-    if fresh is not None:
-        gen = _row_generation(fresh)
-        if gen:
-            return gen
-    return _row_generation(row)
+    return fresh if _same_closed_reap_row(observed, fresh) else None
 
 
 def _fallback_persist_retry_notes(
     *,
-    row: object | None,
+    row: object,
     notes: str,
     lane_id: str,
-    tip_sha: str | None,
     task_ref: str | None = None,
     list_rows: Callable[..., Any] | None = None,
 ) -> bool:
@@ -4802,7 +5161,7 @@ def _fallback_persist_retry_notes(
     except Exception:  # noqa: BLE001 — telemetry miss does not ack
         pass
     fresh = _fresh_lane_row(list_rows, task_ref, lane_id)
-    if _retry_notes_are_durable(fresh, tip_sha):
+    if _same_closed_reap_row(row, fresh) and _postmerge_notes(_text(_row_get(fresh, "notes"))) == notes:
         _stamp_row_notes(row, notes)
         return True
     return False
@@ -4813,10 +5172,8 @@ def _persist_cross_session_closed_notes(
     *,
     lane_id: str,
     notes: str,
-    tip_sha: str | None,
-    row: object | None = None,
+    row: object,
     task_ref: str | None = None,
-    expected_status: str = "closed",
     list_rows: Callable[..., Any] | None = None,
     expected_tip_sha: str | None = None,
 ) -> bool:
@@ -4825,28 +5182,29 @@ def _persist_cross_session_closed_notes(
     A discarded CAS result looks like success while the retry marker is
     missing. Retry once, then fall back to the existing agent-error spool.
     The closer's boolean is never acknowledgement by itself.
-    ``expected_tip_sha`` is the row's recorded tip (NULL unconstrained);
-    ``tip_sha`` is the probed git tip that must remain in the notes.
+    Verify the exact marker on the observed closed generation even when
+    the recorded tip is NULL.
     """
     for _attempt in range(2):
-        closed, _detail = _cas_close(
+        closed, _detail, _committed = _cas_close(
             close_row,
             lane_id=lane_id,
-            expected_status=expected_status,
+            expected_status="closed",
             notes=notes,
             expected_tip_sha=expected_tip_sha,
+            cleanup_notes_only=True,
+            expected_row=row,
         )
         if not closed:
             continue
         fresh = _fresh_lane_row(list_rows, task_ref, lane_id)
-        if _retry_notes_are_durable(fresh, tip_sha):
+        if _same_closed_reap_row(row, fresh) and _postmerge_notes(_text(_row_get(fresh, "notes"))) == notes:
             _stamp_row_notes(row, notes)
             return True
     return _fallback_persist_retry_notes(
         row=row,
         notes=notes,
         lane_id=lane_id,
-        tip_sha=tip_sha,
         task_ref=task_ref,
         list_rows=list_rows,
     )
@@ -4876,9 +5234,12 @@ def _ack_payload_reclaim(
     lane_id: str,
     tip_sha: str,
     expected_tip_sha: str | None,
+    row: object,
 ) -> bool:
     """One durable notes update acknowledges recording and consumes retry intent."""
     fresh = _fresh_lane_row(list_rows, task_ref, lane_id)
+    if not _same_closed_reap_row(row, fresh):
+        return False
     notes = _text(_row_get(fresh, "notes")) or ""
     if _tip_from_close_notes(notes) != tip_sha or not _notes_have_retry_identity(notes):
         return False
@@ -4887,14 +5248,19 @@ def _ack_payload_reclaim(
         return False
     kind = _preservation_kind_from_notes(notes) or "review_output_preserved"
     completed = _payload_kept_notes(_cross_session_close_notes(lane_id, tip_sha, ref, sha, kind=kind), tip_sha)
-    closed, _detail = _cas_close(
+    closed, _detail, _committed = _cas_close(
         close_row,
         lane_id=lane_id,
         expected_status="closed",
         notes=completed,
         expected_tip_sha=expected_tip_sha,
+        cleanup_notes_only=True,
+        expected_row=row,
     )
-    return closed and _payload_reclaim_complete(_text(_row_get(_fresh_lane_row(list_rows, task_ref, lane_id), "notes")))
+    if not closed:
+        return False
+    written = _fresh_lane_row(list_rows, task_ref, lane_id)
+    return _same_closed_reap_row(row, written) and _postmerge_notes(_text(_row_get(written, "notes"))) == completed
 
 
 def _cross_session_retry_notes(
@@ -4954,6 +5320,7 @@ def _refuse_unauthoritative_retry_row(
     fresh: object | None,
     item: Mapping[str, Any],
     tip_sha: str | None,
+    durable_intent: bool = False,
 ) -> tuple[str, str] | None:
     """Refuse a retry whose fresh row is missing, unreadable, or no longer the claim."""
     if fresh is None:
@@ -4963,6 +5330,8 @@ def _refuse_unauthoritative_retry_row(
     status = _text(_row_get(fresh, "status")) or ""
     if status not in TERMINAL_STATUSES:
         return ("keep:identity_mismatch", "retry_row_changed_under_claim")
+    if durable_intent:
+        return None
     fresh_notes = _text(_row_get(fresh, "notes")) or ""
     if not _notes_have_retry_identity(fresh_notes) and not _notes_have_retry_identity(_text(_row_get(listed, "notes"))):
         # An old close note is not a fenced replay intent: it never authorizes
@@ -5132,23 +5501,27 @@ def _cas_retry_effect(
     lane_id: str,
     expected_status: str,
     notes: str,
-    tip_sha: str | None,
     effect: str,
-    expected_tip_sha: str | None = None,
+    expected_tip_sha: str | None,
+    expected_row: object,
 ) -> tuple[bool, str]:
     """CAS-fence one retry actuator on the terminal row (REAP08RV-001)."""
-    del tip_sha
+    if expected_status != "closed" or _row_get(expected_row, "branch_tip_sha") != expected_tip_sha:
+        return False, "retry_effect_cas_miss"
     fenced = _postmerge_notes(notes) or notes
     marker = f"{_RETRY_EFFECT_MARKER}{effect}"
     if marker not in fenced:
         fenced = f"{fenced}; {marker}"
-    return _cas_close(
+    closed, detail, _committed = _cas_close(
         close_row,
         lane_id=lane_id,
         expected_status=expected_status,
         notes=fenced,
         expected_tip_sha=expected_tip_sha,
+        cleanup_notes_only=True,
+        expected_row=expected_row,
     )
+    return closed, detail
 
 
 def _keep_after_persist(
@@ -5435,27 +5808,33 @@ def _apply_cross_session_reclaim_item(
                 preserving_sha,
                 kind=_text(item.get("preservation")),
             )
-            closed, close_detail = _cas_close(
+            closed, close_detail, committed = _cas_close(
                 close_row,
                 lane_id=lane_id,
                 expected_status=status or "active",
                 notes=notes,
                 expected_tip_sha=recorded_tip,
+                cleanup_notes_only=status == "closed",
+                expected_row=row,
             )
+            if close_detail == "already_terminal":
+                return _cross_session_keep(item, "keep:already_terminal", close_detail)
             if not closed:
                 return _cross_session_keep(
                     item,
                     "keep:probe_failed",
                     _cas_close_failure_reason(close_detail, recorded_tip=recorded_tip, probed_tip=tip_sha),
                 )
-            generation = _terminal_generation_after_close(row, list_rows, task_ref, lane_id)
+            closed_row = _closed_reap_snapshot(row, committed, list_rows, task_ref, lane_id)
+            if closed_row is None:
+                return _cross_session_keep(item, "keep:probe_failed", "closed_row_generation_unproved")
+            generation = _row_generation(closed_row)
             acked = _persist_cross_session_closed_notes(
                 close_row,
                 lane_id=lane_id,
                 notes=_cross_session_retry_notes(notes, extra, tip_sha, generation),
-                tip_sha=tip_sha,
                 expected_tip_sha=recorded_tip,
-                row=row,
+                row=closed_row,
                 task_ref=task_ref,
                 list_rows=list_rows,
             )
@@ -5484,30 +5863,54 @@ def _apply_cross_session_reclaim_item(
         )
         if payload_kept:
             notes = f"{notes}; {_PAYLOAD_BRANCH_KEPT}"
+        try:
+            reap_intent = _plan_reap_cleanup(row, lane_id, retire_ownership) if status != "closed" else None
+        except Exception as exc:  # noqa: BLE001 — retain ownership when its source is unknown
+            return _cross_session_keep(item, "keep:probe_failed", f"manifest: {exc}")
+        decision_token = None
+        if reap_intent is not None:
+            if payload_kept:
+                reap_intent["decision_required"] = False
+            else:
+                reap_intent["consumed_tip"] = tip_sha
+                reap_intent["cross_session"] = {
+                    "preservation": item["preservation"],
+                    "preserving_ref": preserving_ref,
+                    "preserving_sha": preserving_sha,
+                    "rationale": notes,
+                }
+                decision_token = reap_intent["token"]
         pending_notes = _cross_session_retry_notes(notes, "reclaim_pending", tip_sha) if payload_kept else notes
-        closed, close_detail = _cas_close(
+        closed, close_detail, committed = _cas_close(
             close_row,
             lane_id=lane_id,
             expected_status=status,
             notes=pending_notes,
             expected_tip_sha=recorded_tip,
+            cleanup_notes_only=status == "closed",
+            expected_row=row,
+            reap_intent=reap_intent,
         )
+        if close_detail == "already_terminal":
+            return _cross_session_keep(item, "keep:already_terminal", close_detail)
         if not closed:
             return _cross_session_keep(
                 item,
                 "keep:probe_failed",
                 _cas_close_failure_reason(close_detail, recorded_tip=recorded_tip, probed_tip=tip_sha),
             )
-        generation = _terminal_generation_after_close(row, list_rows, task_ref, lane_id)
+        closed_row = _closed_reap_snapshot(row, committed, list_rows, task_ref, lane_id)
+        if closed_row is None:
+            return _cross_session_keep(item, "keep:probe_failed", "closed_row_generation_unproved")
+        generation = _row_generation(closed_row)
 
         def persist_failure(extra: str) -> bool:
             return _persist_cross_session_closed_notes(
                 close_row,
                 lane_id=lane_id,
                 notes=_cross_session_retry_notes(notes, extra, tip_sha, generation),
-                tip_sha=tip_sha,
                 expected_tip_sha=recorded_tip,
-                row=row,
+                row=closed_row,
                 task_ref=task_ref,
                 list_rows=list_rows,
             )
@@ -5516,7 +5919,12 @@ def _apply_cross_session_reclaim_item(
             return _cross_session_keep(item, "keep:probe_failed", "reclaim_intent_unacknowledged")
 
         try:
-            retired, retire_detail = retire_ownership(lane_id)
+            token = (
+                reap_intent["token"]
+                if reap_intent is not None
+                else _cleanup_token_for_closed_row(task_ref, lane_id, closed_row)
+            )
+            retired, retire_detail = _retire_observed_ownership(retire_ownership, row, lane_id, token)
         except Exception as exc:  # noqa: BLE001 — fail closed, persist retry notes
             retired, retire_detail = False, str(exc) or type(exc).__name__
         if not retired:
@@ -5581,6 +5989,8 @@ def _apply_cross_session_reclaim_item(
                     )
                     if reopen_detail:
                         git_fail = f"{git_fail};{reopen_detail}"
+        decision_id = _postmerge_decision_id(task_ref, lane_id, tip_sha, decision_token)
+        decision_recorded = False
         # Payload tips retain their branch until a dedicated retention contract is available.
         if git_fail is None and branch and not payload_kept:
             moved = _cross_session_preservation_moved(
@@ -5616,6 +6026,20 @@ def _apply_cross_session_reclaim_item(
                     reclaim_outcome=guard_outcome,
                     reclaim_detail=guard_detail,
                 )
+            if decision_token is None:
+                # Older closes have no generation-bound decision obligation.
+                # Acknowledge the decision while the consumed ref still exists.
+                decision_recorded, rec_detail = _record(
+                    record_decision, decision_id=decision_id, rationale=notes, task_ref=task_ref
+                )
+                if not decision_recorded:
+                    return _keep_after_persist(
+                        item,
+                        persist_failure,
+                        f"record_failed: {rec_detail}",
+                        verdict="keep:probe_failed",
+                        reason=f"decision: {rec_detail}",
+                    )
             deleted, branch_detail = _delete_authorized_preserved_branch(
                 repo=repo,
                 task_ref=task_ref,
@@ -5635,24 +6059,16 @@ def _apply_cross_session_reclaim_item(
                 reason=git_fail,
             )
 
-        recorded, rec_detail = _record(
-            record_decision,
-            decision_id=f"postmerge_reap:{task_ref}:{lane_id}:{tip_sha}",
-            rationale=notes,
-            task_ref=task_ref,
-        )
-        if not recorded:
-            restored = _restore_consumed_branch(git, branch, tip_sha)
-            extra = f"record_failed: {rec_detail}"
-            if not restored:
-                extra = f"{extra}; restore_failed"
-            return _keep_after_persist(
-                item,
-                persist_failure,
-                extra,
-                verdict="keep:probe_failed",
-                reason=f"decision: {rec_detail}",
-            )
+        if not decision_recorded:
+            recorded, rec_detail = _record(record_decision, decision_id=decision_id, rationale=notes, task_ref=task_ref)
+            if not recorded:
+                return _keep_after_persist(
+                    item,
+                    persist_failure,
+                    f"record_failed: {rec_detail}",
+                    verdict="keep:probe_failed",
+                    reason=f"decision: {rec_detail}",
+                )
         if payload_kept and not _ack_payload_reclaim(
             close_row,
             list_rows=list_rows,
@@ -5660,6 +6076,7 @@ def _apply_cross_session_reclaim_item(
             lane_id=lane_id,
             tip_sha=tip_sha,
             expected_tip_sha=recorded_tip,
+            row=closed_row,
         ):
             return _keep_after_persist(
                 item,
@@ -5749,11 +6166,23 @@ def _resume_cross_session_terminal_retry_item(
         if kept is not None:
             return kept
         fresh = _fresh_lane_row(list_rows, task_ref, lane_id)
+        intent = _postmerge_intent_for_closed_row(fresh) if fresh is not None else None
+        cross_session = intent.get("cross_session") if intent is not None else None
+        if intent is not None and cross_session is not None:
+            tip_sha = _intent_consumed_tip(intent, fresh)
+            if tip_sha is None or tip_sha != item.get("tip_sha"):
+                return _cross_session_keep(item, "keep:identity_mismatch", "retry_tip_changed")
+            if not _intent_matches_checkout(intent, fresh):
+                return _cross_session_keep(item, "keep:identity_mismatch", "reap_cleanup_identity_changed")
+            preserving_ref = retry_item["preserving_ref"] = cross_session["preserving_ref"]
+            preserving_sha = retry_item["preserving_sha"] = cross_session["preserving_sha"]
+            retry_item["preservation"] = cross_session["preservation"]
         refused = _refuse_unauthoritative_retry_row(
             listed=listed,
             fresh=fresh,
             item=item,
             tip_sha=tip_sha,
+            durable_intent=cross_session is not None,
         )
         if refused is not None:
             verdict, reason = refused
@@ -5773,7 +6202,8 @@ def _resume_cross_session_terminal_retry_item(
         assert fresh is not None
         row = fresh
         notes = _text(_row_get(row, "notes")) or ""
-        tip_sha = _tip_from_close_notes(notes) or tip_sha
+        if cross_session is None:
+            tip_sha = _tip_from_close_notes(notes) or tip_sha
         recorded_tip = _recorded_cas_tip(row)
         worktree_path = _text(_row_get(row, "worktree_path"))
         status = _text(_row_get(row, "status")) or "closed"
@@ -5800,7 +6230,6 @@ def _resume_cross_session_terminal_retry_item(
                     generation,
                     nonce,
                 ),
-                tip_sha=tip_sha,
                 expected_tip_sha=recorded_tip,
                 row=row,
                 task_ref=task_ref,
@@ -5808,8 +6237,10 @@ def _resume_cross_session_terminal_retry_item(
             )
 
         # A payload-only tip keeps its branch: the payload commit is not on the integration ref.
-        payload_kept, payload_detail = _review_payload_proof(
-            git, repo, tip_sha, preserving_ref, integration_sha=preserving_sha
+        payload_kept, payload_detail = (
+            (False, "")
+            if cross_session is not None
+            else _review_payload_proof(git, repo, tip_sha, preserving_ref, integration_sha=preserving_sha)
         )
         if payload_kept is None:
             extra = f"preservation:probe_failed:{payload_detail}"
@@ -5822,7 +6253,8 @@ def _resume_cross_session_terminal_retry_item(
             )
 
         try:
-            retired, retire_detail = retire_ownership(lane_id)
+            token = intent["token"] if intent is not None else None
+            retired, retire_detail = _retire_observed_ownership(retire_ownership, row, lane_id, token)
         except Exception as exc:  # noqa: BLE001 — fail closed, persist retry notes
             retired, retire_detail = False, str(exc) or type(exc).__name__
         if not retired:
@@ -5840,13 +6272,40 @@ def _resume_cross_session_terminal_retry_item(
                 lane_id=lane_id,
                 expected_status=status,
                 notes=notes,
-                tip_sha=tip_sha,
                 expected_tip_sha=recorded_tip,
+                expected_row=row,
                 effect=effect,
             )
             if closed:
                 return None
             return _cross_session_keep(item, "keep:identity_mismatch", "retry_effect_cas_miss")
+
+        decision_token = token if cross_session is not None else None
+        decision_recorded = False
+
+        def record_reap() -> dict[str, Any] | None:
+            nonlocal decision_recorded
+            if missed := fence_effect("record_decision"):
+                return missed
+            rationale = cross_session["rationale"] if cross_session is not None else notes
+            decision_recorded, rec_detail = _record(
+                record_decision,
+                decision_id=_postmerge_decision_id(task_ref, lane_id, tip_sha, decision_token),
+                rationale=rationale
+                or _cross_session_close_notes(
+                    lane_id, tip_sha, preserving_ref, preserving_sha, kind=_text(item.get("preservation"))
+                ),
+                task_ref=task_ref,
+            )
+            if decision_recorded:
+                return None
+            return _keep_after_persist(
+                item,
+                persist_failure,
+                f"record_failed: {rec_detail}",
+                verdict="keep:probe_failed",
+                reason=f"decision: {rec_detail}",
+            )
 
         surviving_tree = bool(worktree_path) and not _worktree_is_absent(worktree_path, repo)
         surviving_branch = False
@@ -5861,6 +6320,8 @@ def _resume_cross_session_terminal_retry_item(
                     verdict="keep:probe_failed",
                     reason=exc.detail,
                 )
+            if cross_session is not None and live_tip not in (None, tip_sha):
+                return _cross_session_keep(item, "keep:identity_mismatch", "retry_tip_changed")
             surviving_branch = live_tip == tip_sha
 
         if surviving_tree or surviving_branch:
@@ -6022,6 +6483,8 @@ def _resume_cross_session_terminal_retry_item(
                 missed = fence_effect("delete_authorized_branch")
                 if missed is not None:
                     return missed
+                if decision_token is None and (failed := record_reap()) is not None:
+                    return failed
                 deleted, branch_detail = _delete_authorized_preserved_branch(
                     repo=repo,
                     task_ref=task_ref,
@@ -6039,34 +6502,8 @@ def _resume_cross_session_terminal_retry_item(
                         reason=f"branch: {branch_detail}",
                     )
 
-        missed = fence_effect("record_decision")
-        if missed is not None:
-            return missed
-        recorded, rec_detail = _record(
-            record_decision,
-            decision_id=f"postmerge_reap:{task_ref}:{lane_id}:{tip_sha}",
-            rationale=notes
-            or _cross_session_close_notes(
-                lane_id,
-                tip_sha,
-                preserving_ref,
-                preserving_sha,
-                kind=_text(item.get("preservation")),
-            ),
-            task_ref=task_ref,
-        )
-        if not recorded:
-            restored = _restore_consumed_branch(git, branch, tip_sha)
-            extra = f"record_failed: {rec_detail}"
-            if not restored:
-                extra = f"{extra}; restore_failed"
-            return _keep_after_persist(
-                item,
-                persist_failure,
-                extra,
-                verdict="keep:probe_failed",
-                reason=f"decision: {rec_detail}",
-            )
+        if not decision_recorded and (failed := record_reap()) is not None:
+            return failed
         if payload_kept and not _ack_payload_reclaim(
             close_row,
             list_rows=list_rows,
@@ -6074,6 +6511,7 @@ def _resume_cross_session_terminal_retry_item(
             lane_id=lane_id,
             tip_sha=tip_sha,
             expected_tip_sha=recorded_tip,
+            row=row,
         ):
             return _keep_after_persist(
                 item,

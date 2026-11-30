@@ -19,19 +19,39 @@ import json
 import os
 import pwd
 import re
+import stat
 import subprocess
 import sys
 import tempfile
-from contextlib import nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Literal
 
-from .invocation_disposition import _json, _pass_path, ensure_state_directory, regular_bytes
+from .invocation_disposition import (
+    _LIMIT,
+    DispositionHold,
+    _directory,
+    _identity,
+    _json,
+    _pass_path,
+    _private,
+    administrative_view,
+    ensure_state_directory,
+    regular_bytes,
+)
+from .offload_preflight import _canonical_branch_ref
 from .review_cycle_dispatch import authority, registered_lane
 
 
 class NonexecutionHold(ValueError):
     """Typed uncertainty; never interpreted as permission to omit history."""
+
+
+_SUPERSEDED_UNKNOWN = "nonexecution_superseded_execution_unknown"
+_ATTESTATION_REQUIRED = "trusted_attestation_required"
+_ADMITTED_CRASH = "admitted_crash"
+_ENGINE_REFUSAL_UNPROVEN = "nonexecution_engine_refusal_unproven"
 
 
 def _require(value, reason):
@@ -55,6 +75,16 @@ def _git(repo, *args):
 
 def _root(repo):
     return authority(repo) / "offload-nonexecution"
+
+
+def _entry_exists(path):
+    """Probe only through real directories, with no link following at the leaf."""
+    try:
+        with _directory(path.parent) as parent:
+            os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return True
 
 
 def _private_bytes(path):
@@ -273,9 +303,9 @@ def constructor_result(repo, *, pass_id, task_ref, lane_id, request, result, inv
     }
 
 
-def _require_no_execution(state, result, completion):
-    # These are disconfirmers, NOT affirmative nonexecution proof. Only the
-    # protected producer or trusted operator attestation supplies the fact.
+def _require_no_execution(state, result, completion, *, execution_receipt_fields: tuple[str, ...] = ()):
+    # These are disconfirmers. Affirmative proof comes from the producer's
+    # publication or a trusted operator attestation.
     for obj in (state, result, completion):
         _require(
             not any(
@@ -300,7 +330,10 @@ def _require_no_execution(state, result, completion):
             "nonexecution_execution_or_unknown_evidence",
         )
         _require(
-            all(key not in obj or obj[key] is False for key in ("model_started", "model_process_started")),
+            all(
+                key not in obj or obj[key] is False
+                for key in ("model_started", "model_process_started", "model_dispatched", "execution_admitted")
+            ),
             "nonexecution_execution_or_unknown_evidence",
         )
         receipt = obj.get("dispatch_receipt") or {}
@@ -313,6 +346,9 @@ def _require_no_execution(state, result, completion):
         )
         _require(
             ("process_ran" not in receipt or receipt["process_ran"] is False)
+            and receipt.get("tier") is None
+            and all(receipt.get(key) is None for key in execution_receipt_fields)
+            and (receipt.get("originating_tier") is None or receipt.get("escalated_from") is not None)
             and receipt.get("tokens_complete", True) is True
             and not any(receipt.get(k) for k in ("served_model", "observed_backend", "tokens_incomplete_reason")),
             "nonexecution_execution_or_unknown_evidence",
@@ -320,6 +356,7 @@ def _require_no_execution(state, result, completion):
         tokens = obj.get("tokens") or {}
         _require(
             isinstance(tokens, dict)
+            and tokens.get("tokens_complete", True) is True
             and not any(
                 tokens.get(k) for k in ("cumulative_total", "observed_tokens_lower_bound", "tokens_incomplete_reason")
             ),
@@ -334,10 +371,247 @@ def _require_no_execution(state, result, completion):
     )
 
 
-def _historical(repo, state_dir, pass_id):
-    path = _pass_path(state_dir, pass_id)
-    raw = regular_bytes(path)
-    state = _json(raw)
+_REFUSAL_REQUEST_FIELDS = {
+    "backend",
+    "model",
+    "reasoning_effort",
+    "speed",
+    "tier",
+    "token_budget",
+    "timeout_seconds",
+    "max_review_cycles",
+    "turn_timeout_seconds",
+    "session_mode",
+    "dry_run",
+    "pass_id",
+    "grok_max_turns",
+    "test_cmd",
+    "capability_receipt_id",
+    "capability_config_digest",
+    "dispatch_id",
+    "start_head_ref",
+    "native_validation_config",
+    "native_validation_digest",
+}
+_WORKTREE_REFUSAL_FIELDS = {
+    "outcome",
+    "pass_id",
+    "task_ref",
+    "lane_id",
+    "backend",
+    "model",
+    "reasoning_effort",
+    "tier",
+    "commit_landed",
+    "failed_stage",
+    "findings",
+    "error",
+    "failure_kind",
+}
+_REGISTRY_REFUSAL_FIELDS = (_WORKTREE_REFUSAL_FIELDS - {"tier", "failure_kind"}) | {
+    "remote_exec_selection",
+    "orchestrator_root",
+    "started_at",
+    "dispatch_id",
+    "agent_stream_path",
+    "worktree_path",
+    "completion_config",
+    "guidance_snapshot",
+    "routing_requested",
+    "routing_resolved",
+    "lane_spec",
+    "summary",
+    "tokens",
+    "token_governance",
+    "checkpoint_commits",
+    "production_history",
+    "slice_closure",
+    "wall_seconds",
+    "retry_policy",
+    "work_status",
+    "ceremony_status",
+    "ok",
+    "merge_status",
+    "producer_question_count",
+    "history_complete",
+    "doubtful_pass_ids",
+    "abandoned_pass_ids",
+    "style_debt",
+    "style_debt_reported",
+    "style_advisories",
+    "next_wave_style_debt",
+    "next_wave_style_debt_section",
+    "dispatch_receipt",
+    "resolved_model",
+    "reason",
+    "self_verify_gate",
+    "review_cycle_refusal",
+    "nonexecution_evidence_error",
+}
+_BARE_INVOCATION_FIELDS = {"status", "task_ref", "lane_id", "lane_cycle_binding", "invocation_token", "started_at"}
+
+
+def _thin_invocation_binding(state, reason):
+    binding = state.get("lane_cycle_binding")
+    token = state.get("invocation_token")
+    _require(
+        isinstance(token, str)
+        and re.fullmatch("[0-9a-f]{32}", token)
+        and isinstance(state.get("started_at"), str)
+        and bool(state["started_at"])
+        and isinstance(binding, dict)
+        and type(binding.get("v")) is int
+        and binding["v"] == 1
+        and all(
+            isinstance(state.get(key), str) and state[key] and state[key] == binding.get(key)
+            for key in ("task_ref", "lane_id")
+        )
+        and all(isinstance(binding.get(key), str) and binding[key] for key in ("branch", "worktree_path")),
+        reason,
+    )
+    return binding
+
+
+def _engine_refusal_candidate(state, pass_id):
+    """Check eligibility for attesting the two thin pre-admission publications."""
+    result = state.get("result")
+    if not isinstance(result, dict):
+        return False
+    registry_error = "review_cycle_registry_ambiguous"
+    registry = result.get("outcome") == "dispatch_refused" and (
+        result.get("nonexecution_evidence_error") == registry_error or result.get("error") == registry_error
+    )
+    shared_path = (
+        result.get("outcome") == "worktree_unrecoverable" and result.get("failure_kind") == "shared_path_owned"
+    )
+    if not (registry or shared_path):
+        return False
+
+    reason = _ENGINE_REFUSAL_UNPROVEN
+    binding = _thin_invocation_binding(state, reason)
+    flags = {"model_dispatched", "execution_admitted"}
+    _require(
+        state.get("status") == "done"
+        and set(state) == _BARE_INVOCATION_FIELDS | {"result"}
+        and all(state[key] == result.get(key) for key in ("task_ref", "lane_id"))
+        and result.get("pass_id") == pass_id
+        and result.get("commit_landed") is False
+        and "failed_stage" in result
+        and result["failed_stage"] is None
+        and result.get("findings") == []
+        and all(key not in result or result[key] is False for key in flags),
+        reason,
+    )
+
+    if shared_path:
+        # api.run_offload_pass publishes this typed worktree guard outcome
+        # directly, before calling the engine. Execution-bearing rewrites keep
+        # outer invocation fields or superseded_invocations, rejected above.
+        _require(
+            _WORKTREE_REFUSAL_FIELDS <= result.keys() <= _WORKTREE_REFUSAL_FIELDS | flags
+            and isinstance(result["error"], str)
+            and bool(result["error"]),
+            reason,
+        )
+    else:
+        # prepare refused before reserving a review cycle. The engine could
+        # publish that decision, but constructor_result could not seal it
+        # because the same registry lookup was ambiguous.
+        completion = result.get("completion_config")
+        receipt = result.get("dispatch_receipt")
+        tokens = result.get("tokens")
+        _require(
+            result.keys() <= _REGISTRY_REFUSAL_FIELDS | flags
+            and result.get("review_cycle_refusal") == dict(status="ledger_hold", reason=registry_error, row=None)
+            and result.get("reason") == "ledger_hold"
+            and result.get("error") == result.get("nonexecution_evidence_error") == registry_error
+            and result.get("self_verify_gate") == "not_reached"
+            and result.get("ok") is False
+            and result.get("checkpoint_commits") == []
+            and result.get("work_status") == "not_landed"
+            and result.get("ceremony_status") == "not_attempted"
+            and type(result.get("producer_question_count")) is int
+            and result["producer_question_count"] == 0
+            and result.get("worktree_path") == binding["worktree_path"]
+            and result.get("slice_closure") == {"recorded": False}
+            and isinstance(completion, dict)
+            and completion.keys() <= _REFUSAL_REQUEST_FIELDS
+            and completion.get("pass_id") == pass_id
+            and completion.get("dry_run") is False
+            and isinstance(completion.get("start_head_ref"), str)
+            and re.fullmatch("[0-9a-f]{40}", completion["start_head_ref"])
+            and all(completion.get(key) == result.get(key) for key in ("backend", "model", "reasoning_effort"))
+            and all(
+                completion.get(key) is None
+                for key in ("dispatch_id", "capability_receipt_id", "capability_config_digest")
+            )
+            and all(
+                key in result and result[key] is None for key in ("dispatch_id", "agent_stream_path", "resolved_model")
+            )
+            and isinstance(receipt, dict)
+            and receipt.keys()
+            <= {
+                "backend_id",
+                "resolved_model",
+                "served_model",
+                "tracked_pin",
+                "pin_source",
+                "gate_host",
+                "observed_backend",
+                "tier",
+                "originating_tier",
+                "routing_effective",
+                "turns",
+                "rounds",
+                "escalated_from",
+                "cost_per_accepted_output",
+                "high_finding_count",
+                "observed_tokens",
+                "routing_history",
+                "tokens_complete",
+                "pass_history",
+                "remote_exec_selection",
+                "process_ran",
+            }
+            and receipt.get("tokens_complete") is True
+            and all(receipt.get(key) is None for key in ("resolved_model", "gate_host", "escalated_from"))
+            and all(
+                type(receipt.get(key)) is int and receipt[key] == 0
+                for key in ("turns", "rounds", "observed_tokens", "high_finding_count")
+            )
+            and receipt.get("routing_history") == []
+            and receipt.get("pass_history") == dict(turns=0, rounds=0, high_finding_count=0, routing_history=[])
+            and isinstance(tokens, dict)
+            and tokens.get("usage_source") == "unavailable"
+            and tokens.get("token_telemetry") is False
+            and tokens.get("cumulative_total") is None
+            and isinstance(tokens.get("summary"), dict)
+            and tokens["summary"].get("observed_total") == 0,
+            reason,
+        )
+        _require_no_execution(state, result, completion)
+        production = result.get("production_history")
+        _require(
+            isinstance(production, dict)
+            and production.keys() == {"state", "production", "reason", "detail"}
+            and production.get("state") == "unrecorded"
+            and production.get("production") == "unavailable"
+            and production.get("reason") == "production_admission_absent"
+            and isinstance(production.get("detail"), dict)
+            and production["detail"].get("task_ref") == state["task_ref"]
+            and production["detail"].get("refusal_code") == "admission_absent",
+            reason,
+        )
+
+    return True
+
+
+def _require_clear_disposition(state_dir, pass_id, state, raw):
+    _require(administrative_view(state_dir, pass_id, state, raw) is None, "nonexecution_closed_unknown")
+    _require(not os.path.lexists(state_dir / f"review-receipt-{pass_id}.json"), "nonexecution_review_evidence_present")
+
+
+def _historical(repo, state_dir, pass_id, state):
     completion = state.get("completion_config") or {}
     result = state.get("result") or {}
     binding = state.get("lane_cycle_binding") or {}
@@ -347,6 +621,10 @@ def _historical(repo, state_dir, pass_id):
     )
     _require(
         state.get("status") == "done" and completion.get("pass_id") == pass_id, "nonexecution_not_terminal_constructor"
+    )
+    _require(
+        state.get("pass_id", pass_id) == result.get("pass_id", pass_id) == pass_id,
+        "nonexecution_result_contradiction",
     )
     refusal_shape = (
         completion.get("dry_run") is False
@@ -375,11 +653,12 @@ def _historical(repo, state_dir, pass_id):
         "completion_config",
         "lane_cycle_binding",
     ):
-        _require(k not in result or result[k] == state.get(k), "nonexecution_result_contradiction")
-    review_path = state_dir / f"review-receipt-{pass_id}.json"
-    _require(not os.path.lexists(review_path), "nonexecution_review_evidence_present")
+        _require(k not in result or _encoded(result[k]) == _encoded(state.get(k)), "nonexecution_result_contradiction")
     for key, current in (("row_id", "id"), ("cycle_epoch", "cycle_epoch")):
-        _require(binding.get(key) is None or binding[key] == live[current], "nonexecution_binding_mismatch")
+        _require(
+            binding.get(key) is None or _encoded(binding[key]) == _encoded(live[current]),
+            "nonexecution_binding_mismatch",
+        )
     head = completion.get("start_head_ref")
     _require(isinstance(head, str) and re.fullmatch("[0-9a-f]{40}", head), "nonexecution_source_unavailable")
     _require(_git(repo, "rev-parse", head + "^{commit}") == head, "nonexecution_source_mismatch")
@@ -388,20 +667,20 @@ def _historical(repo, state_dir, pass_id):
     if base is not None:
         _require(isinstance(base, str) and re.fullmatch("[0-9a-f]{40}", base), "nonexecution_source_unavailable")
         _git(repo, "merge-base", "--is-ancestor", base, head)
-    _require_no_execution(state, result, completion)
+    # The engine also copies the receipt's resolved model onto the result.
+    _require(result.get("resolved_model") is None, "nonexecution_execution_or_unknown_evidence")
+    _require_no_execution(state, result, completion, execution_receipt_fields=("resolved_model", "gate_host"))
     _require(state.get("tip_sha") in (None, head), "nonexecution_source_changed")
     _require(not completion.get("dispatch_id"), "nonexecution_execution_identity_present")
     if completion.get("dry_run") is True and result.get("outcome") == "needs_guidance":
         classification = "preview"
-    elif (
-        completion.get("dry_run") is False
-        and result.get("outcome") == "dispatch_refused"
-        and result.get("reason") == "ledger_hold"
-        and str(result.get("error", "")).startswith("review_ratchet_legacy_source_")
-    ):
+    elif refusal_shape:
         classification = "pre_model_refusal"
     else:
         raise NonexecutionHold("nonexecution_historical_shape_unproven")
+    _require_no_host_execution_artifacts(
+        repo, state_dir, pass_id, "nonexecution_historical_execution_unproven", subject_branch=branch
+    )
     identity = dict(
         pass_id=pass_id,
         task_ref=state["task_ref"],
@@ -414,7 +693,7 @@ def _historical(repo, state_dir, pass_id):
         completion_config=completion,
         started_at=state.get("started_at"),
     )
-    return raw, identity, classification
+    return identity, classification
 
 
 def _paths(repo, pass_id):
@@ -422,14 +701,389 @@ def _paths(repo, pass_id):
     return (_root(repo) / "attestations" / (key + ".json"), _root(repo) / "recoveries" / (key + ".json"))
 
 
+def _attestation_path(path, raw, classification):
+    # An admitted record can be superseded between attesting and applying.
+    # Keep its original proof without blocking a new exact-record attestation.
+    if classification == _ADMITTED_CRASH:
+        return path.with_name(f"{path.stem}-{_sha(raw)}.json")
+    return path
+
+
+def _host_record_bytes(dir_fd, name, reason):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_NOATIME", 0)
+    with os.fdopen(os.open(name, flags, dir_fd=dir_fd), "rb") as stream:
+        before = os.fstat(stream.fileno())
+        _require(
+            stat.S_ISREG(before.st_mode)
+            and before.st_uid == os.getuid()
+            and before.st_nlink == 1
+            and before.st_mode & 0o444
+            and not before.st_mode & 0o022
+            and before.st_size <= _LIMIT,
+            reason,
+        )
+        raw = stream.read(before.st_size + 1)
+        _require(
+            len(raw) == before.st_size
+            and _identity(before)
+            == _identity(os.fstat(stream.fileno()))
+            == _identity(os.stat(name, dir_fd=dir_fd, follow_symlinks=False)),
+            reason,
+        )
+        return raw
+
+
+def _history_ledger_bytes(path, reason="ledger_custody_invalid"):
+    with _directory(path.parent) as dir_fd:
+        return _host_record_bytes(dir_fd, path.name, reason)
+
+
+def _host_json_records(directory, reason, *, include_locks=False):
+    """Read a pinned directory, yielding None for any requested lock entries."""
+    with ExitStack() as stack:
+        try:
+            parent_fd = stack.enter_context(_directory(directory.parent))
+            dir_fd = os.open(directory.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+        except FileNotFoundError:
+            return
+        stack.callback(os.close, dir_fd)
+        before = os.fstat(dir_fd)
+        _require(
+            all(info.st_uid == os.getuid() and not info.st_mode & 0o022 for info in (before, os.fstat(parent_fd))),
+            reason,
+        )
+        for name in os.listdir(dir_fd):
+            if name.endswith(".json"):
+                yield name, _json(_host_record_bytes(dir_fd, name, reason))
+            elif include_locks and name.endswith(".lock"):
+                yield name, None
+        _require(_identity(before) == _identity(os.fstat(dir_fd)), reason)
+        # Verify that the protected path still names the directory we scanned.
+        with _directory(directory) as current:
+            _require(_identity(before) == _identity(os.fstat(current)), reason)
+
+
+def _decode_history_ledger(ledger, raw, *, project_corrections=True):
+    """Authenticate the same ledger envelope for recovery and charged history."""
+    from .review_cycle_ledger import _Hold
+
+    # The checksum covers decoded data. Reject duplicate keys before decoding it.
+    _json(raw)
+    data = ledger._decode(raw, project_corrections=project_corrections)
+    # The decoder already enforces unique issuance values in range. Each native
+    # producer increment is committed with its row, so a gap is damaged custody.
+    if sum("issued_sequence" in row for row in data["rows"].values()) != data.get("issuance_sequence", 0):
+        raise _Hold("ledger_issuance_integrity")
+    return data
+
+
+def _subject_ref(branch: object) -> str | None:
+    """Normalize retained short and fully qualified branch names for scoping."""
+    if not isinstance(branch, str):
+        return None
+    return _canonical_branch_ref(branch.removeprefix("refs/heads/"))[0]
+
+
+def _require_attributed_reservations(data, dispatches, pass_id, reason, *, subject_refs):
+    from .review_cycle_ledger import KINDS, LEGACY_PRODUCER, _legacy_order
+
+    rows = data["rows"]
+    _require(dispatches.keys() <= rows.keys(), reason)
+    for dispatch_id, row in rows.items():
+        branch = row.get("subject_branch")
+        ref = _subject_ref(branch)
+        _require(
+            dispatch_id
+            and dispatch_id != pass_id
+            and row.get("dispatch_id") == dispatch_id
+            and ref is not None
+            and row.get("kind") in KINDS
+            and row.get("activated_at") == data["activated_at"],
+            reason,
+        )
+        receipt = dispatches.get(dispatch_id)
+        legacy = row.get("legacy_source")
+        if row.get("decision") != "reserved":
+            _require(
+                row.get("decision") in ("approval_required", "ledger_hold", "cycle_budget_stop", "review_budget_exhausted")
+                and row.get("completion") is None
+                and legacy is None
+                and receipt is None,
+                reason,
+            )
+            continue
+        if legacy is not None:
+            record = legacy.get("record") if isinstance(legacy, dict) else None
+            _require(
+                receipt is None
+                and isinstance(legacy, dict)
+                and legacy.get("producer") == LEGACY_PRODUCER
+                and _legacy_order(record, branch) is not None
+                and record["dispatch_id"] == dispatch_id
+                and record["pass_id"] != pass_id,
+                reason,
+            )
+            continue
+
+        # The engine can commit a reservation before publishing its pass binding.
+        # That gap is ambiguous for every subject this pass could have charged.
+        if ref in subject_refs:
+            _require(receipt is not None and "managed_identity" in receipt, reason)
+        if receipt is None:
+            continue
+
+        decision = receipt.get("decision")
+        reserved = decision.get("row") if isinstance(decision, dict) else None
+        identity_keys = ("dispatch_id", "subject_branch", "kind")
+        stable_keys = (*identity_keys, "decision", "activated_at", "issued_sequence")
+        token = receipt.get("token")
+        _require(
+            receipt["identity"] == {key: row[key] for key in identity_keys}
+            and receipt.get("state") in ("prepared", "transport_started")
+            and receipt.get("settlement_owner") in ("engine", "adapter", "shell")
+            and isinstance(token, str)
+            and re.fullmatch("[0-9a-f]{48}", token)
+            and isinstance(reserved, dict)
+            and decision.get("status") == "reserved"
+            and _encoded({key: reserved[key] for key in stable_keys if key in reserved})
+            == _encoded({key: row[key] for key in stable_keys if key in row}),
+            reason,
+        )
+
+
+def _require_no_host_execution_artifacts(repo, state_dir, pass_id, reason, *, subject_branch=None):
+    """A host reservation, dispatch or job disconfirms pass-level recovery."""
+    from .lane_lifecycle_contracts import job_id_for
+    from .remote_job_ledger import RemoteJobLedgerError, plan_review_failure
+    from .review_cycle_dispatch import trusted_policy
+    from .review_cycle_ledger import ReviewCycleLedger, _Hold
+
+    target_ref = _subject_ref(subject_branch)
+    _require(target_ref is not None, reason)
+    subject_refs = {target_ref}
+    host = authority(repo)
+    dispatches = {}
+    dispatch_locks = set()
+    for name, dispatch in _host_json_records(host / "review_cycle_dispatch", reason, include_locks=True):
+        if dispatch is None:
+            dispatch_locks.add(name)
+            continue
+        identity = dispatch.get("identity")
+        _require(isinstance(identity, dict), reason)
+        dispatch_id = identity.get("dispatch_id")
+        ref = _subject_ref(identity.get("subject_branch"))
+        _require(
+            isinstance(dispatch_id, str)
+            and dispatch_id.strip()
+            and name == _sha(dispatch_id.encode()) + ".json"
+            and dispatch_id != pass_id
+            and ref is not None,
+            reason,
+        )
+        managed = dispatch.get("managed_identity")
+        if "managed_identity" in dispatch:
+            _require(
+                isinstance(managed, dict)
+                and all(
+                    isinstance(managed.get(key), str) and managed[key].strip()
+                    for key in ("task_ref", "lane_id", "pass_id", "worktree_path")
+                )
+                and Path(managed["worktree_path"]).is_absolute()
+                and managed["pass_id"] != pass_id,
+                reason,
+            )
+        # Protected source bindings identify review accounts this worktree branch
+        # could have charged. They can only extend the subjects requiring attribution.
+        source = dispatch.get("managed_source")
+        if _subject_ref(dispatch.get("source_branch")) == target_ref or (
+            isinstance(source, dict) and _subject_ref(source.get("branch")) == target_ref
+        ):
+            subject_refs.add(ref)
+        # The producer binds refusal evidence to the original managed pass.
+        # Contradictory copies cannot establish that a reservation belongs elsewhere.
+        for key in ("native_pre_model_refusal", "adapter_pre_dispatch_refusal"):
+            if key not in dispatch:
+                continue
+            proof = dispatch[key]
+            _require(
+                (managed is not None or dispatch.get("settlement_owner") != "engine")
+                and isinstance(proof, dict)
+                and "managed_identity" in proof
+                and _encoded(proof["managed_identity"]) == _encoded(managed),
+                reason,
+            )
+            if key == "native_pre_model_refusal":
+                _require(
+                    _encoded(proof.get("identity")) == _encoded(identity)
+                    and _encoded(proof.get("reservation")) == _encoded(dispatch.get("decision")),
+                    reason,
+                )
+                continue
+            envelope = proof.get("envelope_json")
+            _require(isinstance(envelope, str), reason)
+            try:
+                raw = envelope.encode()
+                payload = _json(raw).get("raw_payload")
+            except (DispositionHold, UnicodeEncodeError) as exc:
+                raise NonexecutionHold(reason) from exc
+            _require(
+                proof.get("schema") == "workbay/adapter-pre-dispatch-refusal@1"
+                and proof.get("envelope_sha256") == _sha(raw)
+                and isinstance(payload, dict)
+                and _encoded(payload.get("review_cycle")) == _encoded(dispatch.get("decision")),
+                reason,
+            )
+        dispatches[dispatch_id] = dispatch
+
+    # The pass's dispatch lock is durable evidence even if its ledger row and receipt are absent.
+    _require(f"{_sha(pass_id.encode())}.lock" not in dispatch_locks, reason)
+
+    for name, job in _host_json_records(state_dir / "remote-jobs" / "ledger", reason):
+        spec = job.get("spec")
+        _require(
+            isinstance(spec, dict)
+            and all(isinstance(spec.get(key), str) and spec[key].strip() for key in ("task_ref", "lane_id", "pass_id"))
+            and type(spec.get("attempt")) is int
+            and spec["attempt"] >= 0
+            and spec.get("job_id")
+            == name.removesuffix(".json")
+            == job_id_for(spec["task_ref"], spec["lane_id"], spec["pass_id"], spec["attempt"])
+            and spec["pass_id"] != pass_id,
+            reason,
+        )
+        if "plan_review_binding" in spec:
+            binding = spec["plan_review_binding"]
+            _require(
+                isinstance(binding, dict)
+                and binding.get("review_run_id") == spec["pass_id"]
+                and binding.get("job_id") == spec["job_id"],
+                "nonexecution_identity_conflict",
+            )
+        try:
+            plan_review_failure(job)
+        except (RemoteJobLedgerError, KeyError, TypeError) as exc:
+            raise NonexecutionHold("nonexecution_identity_conflict") from exc
+
+    # Prepare can commit the reservation before publishing the dispatch receipt.
+    # Durable producer locks distinguish that interrupted state from fresh absence.
+    ledger = host / "review_cycle_ledger.json"
+    if not _entry_exists(ledger):
+        _require(
+            not dispatches and not dispatch_locks and not _entry_exists(ledger.with_name(ledger.name + ".lock")),
+            reason,
+        )
+        return
+    ledger_raw = _history_ledger_bytes(ledger, reason)
+    try:
+        data = _decode_history_ledger(
+            ReviewCycleLedger(ledger, trusted_policy()), ledger_raw, project_corrections=False
+        )
+    except (DispositionHold, _Hold, RecursionError) as exc:
+        raise NonexecutionHold(reason) from exc
+    _require_attributed_reservations(data, dispatches, pass_id, reason, subject_refs=subject_refs)
+
+
+def _validate_superseded_invocations(prior, pass_id, current_token, reason):
+    _require(isinstance(prior, list), reason)
+    tokens = {current_token}
+    for invocation in prior:
+        _require(isinstance(invocation, dict) and set(invocation) == {"invocation_token", "completion_config"}, reason)
+        token, request = invocation["invocation_token"], invocation["completion_config"]
+        _require(
+            isinstance(token, str)
+            and re.fullmatch("[0-9a-f]{32}", token)
+            and token not in tokens
+            and (request is None or isinstance(request, dict) and request.get("pass_id") == pass_id),
+            reason,
+        )
+        tokens.add(token)
+
+
+def _attestation_subject(repo, state_dir, pass_id, state, raw, constructor):
+    if constructor is None:
+        _require_clear_disposition(state_dir, pass_id, state, raw)
+    prior = state.get("superseded_invocations", [])
+    if constructor is not None:
+        _require(prior, "nonexecution_already_authenticated")
+        _require(all(item["completion_config"] is None for item in prior), _SUPERSEDED_UNKNOWN)
+        _require_no_host_execution_artifacts(
+            repo, state_dir, pass_id, _SUPERSEDED_UNKNOWN, subject_branch=constructor.get("branch")
+        )
+        return {**constructor, "repository": str(authority(repo)), "superseded_invocations": prior}, _ADMITTED_CRASH
+
+    if state.get("status") == "admitted":
+        has_lineage = "superseded_invocations" in state
+        reason = _SUPERSEDED_UNKNOWN if has_lineage else "nonexecution_admitted_crash_unproven"
+        _require(
+            _BARE_INVOCATION_FIELDS
+            <= state.keys()
+            <= _BARE_INVOCATION_FIELDS | {"completion_config", "superseded_invocations"}
+            and state.get("completion_config") is None,
+            reason,
+        )
+        binding = _thin_invocation_binding(state, reason)
+        if has_lineage:
+            _validate_superseded_invocations(prior, pass_id, state["invocation_token"], reason)
+            _require(prior and all(item["completion_config"] is None for item in prior), reason)
+        _require_no_host_execution_artifacts(repo, state_dir, pass_id, reason, subject_branch=binding["branch"])
+        classification = _ADMITTED_CRASH
+        completion = None
+    elif prior:
+        raise NonexecutionHold(_SUPERSEDED_UNKNOWN)
+    elif _engine_refusal_candidate(state, pass_id):
+        binding = state["lane_cycle_binding"]
+        _require_no_host_execution_artifacts(
+            repo, state_dir, pass_id, _ENGINE_REFUSAL_UNPROVEN, subject_branch=binding["branch"]
+        )
+        classification = "pre_model_refusal"
+        completion = state["result"].get("completion_config")
+    else:
+        return _historical(repo, state_dir, pass_id, state)
+
+    # The two thin refusal producers and the initial admission record have no
+    # outer source identity. Bind to the retained worktree and Git common dir
+    # without borrowing a request or source head from today's lane.
+    _private(state_dir, directory=True)
+    _private(_pass_path(state_dir, pass_id))
+    worktree = binding["worktree_path"]
+    _constructor_source(repo, state_dir, worktree)
+    head = completion["start_head_ref"] if completion is not None else None
+    base = binding.get("source_base_sha")
+    if base is not None:
+        _require(isinstance(base, str) and re.fullmatch("[0-9a-f]{40}", base), "nonexecution_source_unavailable")
+        _require(_git(repo, "rev-parse", base + "^{commit}") == base, "nonexecution_source_mismatch")
+        if head is not None:
+            _git(repo, "merge-base", "--is-ancestor", base, head)
+    identity = dict(
+        repository=str(authority(repo)),
+        pass_id=pass_id,
+        task_ref=state["task_ref"],
+        lane_id=state["lane_id"],
+        branch=binding["branch"],
+        worktree_path=worktree,
+        invocation_token=state["invocation_token"],
+        source_head=head,
+        source_tree=_git(repo, "rev-parse", head + "^{tree}") if head is not None else None,
+        binding=binding,
+        completion_config=completion,
+        started_at=state["started_at"],
+    )
+    if prior:
+        identity["superseded_invocations"] = prior
+    return identity, classification
+
+
 def _validate_attestation(raw, identity, record_raw, classification):
     value = _json(raw)
+    # Canonical encoding preserves JSON types, including true versus 1.
+    declared_identity = _encoded(value.get("identity"))
     _require(
         value.get("schema") == "workbay/offload-nonexecution-attestation@1"
-        and value.get("identity") == identity
+        and declared_identity == _encoded(identity)
         and value.get("classification") == classification
         and value.get("record_sha256") == _sha(record_raw)
-        and value.get("request_sha256") == _sha(_encoded(identity))
+        and value.get("request_sha256") == _sha(declared_identity)
+        and type(value.get("operator_uid")) is int
         and value.get("operator_uid") == os.getuid()
         and value.get("approved_by") == pwd.getpwuid(os.getuid()).pw_name
         and isinstance(value.get("reason"), str)
@@ -439,43 +1093,93 @@ def _validate_attestation(raw, identity, record_raw, classification):
     )
     evidence = base64.b64decode(value["evidence_base64"], validate=True)
     _require(
-        bool(evidence) and value["evidence_sha256"] == _sha(evidence), "nonexecution_attestation_evidence_mismatch"
+        bool(evidence) and evidence != record_raw and value["evidence_sha256"] == _sha(evidence),
+        "nonexecution_attestation_evidence_mismatch",
     )
     return value
 
 
-def authenticated_nonexecution(repo, state_dir, pass_id, raw):
-    """Read-only, exact bytes + current subject + retained authority. No labels."""
-    attestation_path, custody_path = _paths(repo, pass_id)
-    if not os.path.lexists(custody_path):
-        return _authenticated_constructor(repo, state_dir, pass_id, raw)
-    record_raw, identity, classification = _historical(repo, state_dir, pass_id)
-    _require(record_raw == raw, "nonexecution_record_changed")
-    attestation = _private_bytes(attestation_path)
+def _recovery_record(raw, identity, classification, attestation):
+    return dict(
+        schema="workbay/offload-nonexecution-recovery@1",
+        identity=identity,
+        classification=classification,
+        record_sha256=_sha(raw),
+        original_base64=base64.b64encode(raw).decode(),
+        attestation_sha256=_sha(attestation),
+    )
+
+
+def _authenticated_recovery(repo, state_dir, pass_id, state, raw, paths):
+    """Verify committed custody, or return None if the commit marker is absent."""
+    attestation_path, custody_path = paths
+    try:
+        if not _entry_exists(custody_path):
+            return None
+        custody_raw = _private_bytes(custody_path)
+    except OSError as exc:
+        raise NonexecutionHold("nonexecution_custody_invalid") from exc
+    custody = _json(custody_raw)
+    _require(custody.get("record_sha256") == _sha(raw), "nonexecution_custody_mismatch")
+    constructor = _authenticated_constructor(repo, state_dir, pass_id, state, raw)
+    identity, classification = _attestation_subject(repo, state_dir, pass_id, state, raw, constructor)
+    attestation = _private_bytes(_attestation_path(attestation_path, raw, classification))
     _validate_attestation(attestation, identity, raw, classification)
-    custody = _json(_private_bytes(custody_path))
     _require(
-        custody
-        == dict(
-            schema="workbay/offload-nonexecution-recovery@1",
-            identity=identity,
-            classification=classification,
-            record_sha256=_sha(raw),
-            original_base64=base64.b64encode(raw).decode(),
-            attestation_sha256=_sha(attestation),
-        ),
+        custody_raw == _encoded(_recovery_record(raw, identity, classification, attestation)),
         "nonexecution_custody_mismatch",
     )
-    return True
+    _require(regular_bytes(_pass_path(state_dir, pass_id)) == raw, "nonexecution_record_changed")
+    return identity, classification
 
 
-def authenticated_current_invocation(repo, state_dir, pass_id, raw):
-    """Authenticate only the current constructor, never superseded execution.
+def authenticated_nonexecution(repo, state_dir, pass_id, raw):
+    """Read-only, exact bytes + current subject + retained authority. No labels."""
+    state = _json(raw)
+    if _authenticated_recovery(repo, state_dir, pass_id, state, raw, _paths(repo, pass_id)) is not None:
+        return True
+    constructor = _authenticated_constructor(repo, state_dir, pass_id, state, raw)
+    prior = state.get("superseded_invocations", [])
+    if constructor is not None:
+        _require(not prior, _SUPERSEDED_UNKNOWN)
+        return True
+    if state.get("status") == "done" and isinstance(prior, list):
+        _require(
+            not any(isinstance(item, dict) and item.get("completion_config") is None for item in prior),
+            _SUPERSEDED_UNKNOWN,
+        )
+    if _engine_refusal_candidate(state, pass_id):
+        _require_clear_disposition(state_dir, pass_id, state, raw)
+        _require_no_host_execution_artifacts(
+            repo, state_dir, pass_id, _ENGINE_REFUSAL_UNPROVEN, subject_branch=state["lane_cycle_binding"]["branch"]
+        )
+        raise NonexecutionHold(_ATTESTATION_REQUIRED)
+    return False
 
-    A true result is not permission to omit the pass from charged history.
-    Whole-pass consumers must use ``authenticated_nonexecution`` instead.
+
+def authenticated_current_invocation(repo, state_dir, pass_id, raw) -> bool:
+    """Authenticate the current invocation through committed recovery or a constructor.
+
+    A constructor proof covers the current invocation alone. Use
+    ``authenticated_nonexecution`` for whole-pass classification.
     """
-    return _authenticated_constructor(repo, state_dir, pass_id, raw, current_invocation=True)
+    return _authenticated_invocation_scope(repo, state_dir, pass_id, _json(raw), raw) is not None
+
+
+def _authenticated_invocation_scope(repo, state_dir, pass_id, state, raw) -> Literal["recovery", "constructor"] | None:
+    """Resolve committed whole-pass custody before current-only proof."""
+    if _authenticated_recovery(repo, state_dir, pass_id, state, raw, _paths(repo, pass_id)) is not None:
+        return "recovery"
+    constructor = _authenticated_constructor(repo, state_dir, pass_id, state, raw)
+    if constructor is None:
+        return None
+    # The native history join consumes complete predecessor requests.
+    # Whole-pass operator recovery uses its own proof for null requests.
+    _require(
+        not any(item["completion_config"] is None for item in state.get("superseded_invocations", [])),
+        _SUPERSEDED_UNKNOWN,
+    )
+    return "constructor"
 
 
 def _constructor_source(repo, state_dir, worktree):
@@ -521,17 +1225,16 @@ def _constructor_source(repo, state_dir, worktree):
         raise NonexecutionHold("nonexecution_constructor_source_unavailable") from exc
 
 
-def _authenticated_constructor(repo, state_dir, pass_id, raw, *, current_invocation=False):
+def _authenticated_constructor(repo, state_dir, pass_id, state, raw):
     """Positive host producer receipt for one invocation before admission.
 
     This mode can never be acquired by a historical execution. The producer
     seals the original invocation token, request, source, binding and result;
     the pass writer fences that terminal identity against subsequent reuse.
     """
-    state = _json(raw)
     result = state.get("result")
     if not isinstance(result, dict) or "nonexecution_receipt" not in result:
-        return False
+        return None
     path = Path(result["nonexecution_receipt"])
     root = _root(repo) / "refusals"
     _require(
@@ -573,7 +1276,7 @@ def _authenticated_constructor(repo, state_dir, pass_id, raw, *, current_invocat
         for k, v in result.items()
         if k not in ("mode", "nonexecution_receipt", "model_dispatched", "execution_admitted")
     }
-    _require(actual == proof["result"], "nonexecution_constructor_result_mismatch")
+    _require(_encoded(actual) == _encoded(proof["result"]), "nonexecution_constructor_result_mismatch")
     # Authenticate the original invocation, not permission for a new one.
     # v2 additionally sealed the retained state and incarnation cursor. v1
     # sealed the token/request/result/source and original lane binding; never
@@ -585,27 +1288,18 @@ def _authenticated_constructor(repo, state_dir, pass_id, raw, *, current_invocat
     )
     if v2:
         _require(
-            {k: v for k, v in state.items() if k not in ("status", "result")} == identity["pass_state"],
+            _encoded({k: v for k, v in state.items() if k not in ("status", "result")})
+            == _encoded(identity["pass_state"]),
             "nonexecution_constructor_record_mismatch",
         )
-    tokens = {identity["invocation_token"]}
-    for prior in superseded:
-        _require(
-            isinstance(prior, dict) and set(prior) == {"invocation_token", "completion_config"},
-            "nonexecution_constructor_history_unproven",
-        )
-        token, request = prior["invocation_token"], prior["completion_config"]
-        _require(
-            isinstance(token, str) and re.fullmatch("[0-9a-f]{32}", token) and token not in tokens
-            and isinstance(request, dict) and request.get("pass_id") == pass_id,
-            "nonexecution_constructor_history_unproven",
-        )
-        tokens.add(token)
+    _validate_superseded_invocations(
+        superseded, pass_id, identity["invocation_token"], "nonexecution_constructor_history_unproven"
+    )
     _require(
         isinstance(identity["request"], dict)
         and isinstance(identity["invocation_token"], str)
         and re.fullmatch("[0-9a-f]{32}", identity["invocation_token"])
-        and identity["request"] == actual.get("completion_config")
+        and _encoded(identity["request"]) == _encoded(actual.get("completion_config"))
         and identity["request"].get("pass_id") == pass_id,
         "nonexecution_constructor_request_mismatch",
     )
@@ -616,30 +1310,42 @@ def _authenticated_constructor(repo, state_dir, pass_id, raw, *, current_invocat
     original = identity["binding"]
     frozen = state.get("lane_cycle_binding") or {}
     _require(isinstance(original, dict) and isinstance(frozen, dict), "nonexecution_constructor_source_mismatch")
+    binding_fields = dict(
+        row_id="id",
+        cycle_epoch="cycle_epoch",
+        task_ref="task_ref",
+        lane_id="lane_id",
+        branch="branch",
+        worktree_path="worktree_path",
+    )
+    if v2:
+        binding_fields["source_base_sha"] = "source_base_sha"
     _require(
         config.state_dir.resolve() == state_dir.resolve()
         and all(original.get(k) == identity[k] for k in ("task_ref", "lane_id", "branch"))
         and all(type(original.get(k)) is int and original[k] > 0 for k in ("id", "cycle_epoch"))
         and (not v2 or type(original.get("identity_seq")) is int and original["identity_seq"] > 0)
-        and all(
-            frozen.get(k) == original.get(r)
-            for k, r in (
-                ("row_id", "id"),
-                ("cycle_epoch", "cycle_epoch"),
-                ("task_ref", "task_ref"),
-                ("lane_id", "lane_id"),
-                ("branch", "branch"),
-                ("worktree_path", "worktree_path"),
-            )
-        )
-        and (not v2 or frozen.get("source_base_sha") == original.get("source_base_sha"))
+        and _encoded({key: frozen.get(key) for key in binding_fields})
+        == _encoded({key: original.get(field) for key, field in binding_fields.items()})
         and identity["source_head"] == identity["request"]["start_head_ref"],
         "nonexecution_constructor_source_mismatch",
     )
     _constructor_source(repo, state_dir, original["worktree_path"])
     base = original["source_base_sha"] if v2 else frozen.get("source_base_sha")
+    # A route disagreement stops before reserving or executing. A v2 receipt
+    # can prove that fact even when the fresh lane had no pinned base, provided
+    # the absent base and source head are sealed and independent host records agree.
+    routing_without_base = (
+        v2
+        and base is None
+        and "source_base_sha" in frozen
+        and actual.get("outcome") == "dispatch_refused"
+        and actual.get("reason") == "tier_model_disagreement"
+        and actual.get("failure_class") == "routing"
+    )
     _require(
-        isinstance(base, str) and re.fullmatch("[0-9a-f]{40}", base), "nonexecution_constructor_source_unavailable"
+        routing_without_base or isinstance(base, str) and re.fullmatch("[0-9a-f]{40}", base),
+        "nonexecution_constructor_source_unavailable",
     )
     # Validate immutable Git objects from the original invocation. Today's
     # branch, base, cadence and incarnation are mutable execution eligibility,
@@ -653,15 +1359,39 @@ def _authenticated_constructor(repo, state_dir, pass_id, raw, *, current_invocat
             and _git(repo, "rev-parse", identity["source_head"] + "^{tree}") == identity["source_tree"],
             "nonexecution_constructor_source_mismatch",
         )
-        _git(repo, "merge-base", "--is-ancestor", base, identity["source_head"])
+        if base is not None:
+            _git(repo, "merge-base", "--is-ancestor", base, identity["source_head"])
     except subprocess.SubprocessError as exc:
         raise NonexecutionHold("nonexecution_constructor_source_mismatch") from exc
+    _require_clear_disposition(state_dir, pass_id, state, raw)
+    if routing_without_base:
+        _require_no_host_execution_artifacts(
+            repo, state_dir, pass_id, _ENGINE_REFUSAL_UNPROVEN, subject_branch=identity["branch"]
+        )
     _require(regular_bytes(_pass_path(state_dir, pass_id)) == raw, "nonexecution_record_changed")
-    if superseded and not current_invocation:
-        # Preserve the whole-pass publication fence. A current positive fact
-        # cannot exclude earlier UNKNOWN execution (DATA-14, DDIA ch. 11).
-        raise NonexecutionHold("nonexecution_superseded_execution_unknown")
-    return True
+    return identity
+
+
+@contextmanager
+def _recovery_lock(state_dir, pass_id):
+    from workbay_protocol.lifecycle_coordination import LifecycleLeaseTimeout, LifecycleOwnershipError
+
+    from .lane_publication_fence import LanePassPublicationRefused
+    from .offload_pass import _pass_publication_lock
+    from .wave_dispatch import pass_invocation_lease
+
+    path = _pass_path(state_dir, pass_id)
+    try:
+        # Same lock order as synchronous admission. A bare acceptance held by
+        # a live invocation can still proceed into execution.
+        with pass_invocation_lease(state_dir, pass_id) as lease:
+            _require(not lease.borrowed, "nonexecution_invocation_active")
+            with _pass_publication_lock(path):
+                yield
+    except (LifecycleLeaseTimeout, LifecycleOwnershipError) as exc:
+        raise NonexecutionHold("nonexecution_invocation_active") from exc
+    except LanePassPublicationRefused as exc:
+        raise NonexecutionHold(exc.reason) from exc
 
 
 def reconcile(
@@ -671,54 +1401,46 @@ def reconcile(
     result = dict(ok=False, status="hold", pass_id=pass_id, outcome="nonexecution_hold")
     try:
         _require(operation in ("inspect", "apply"), "nonexecution_invalid_operation")
-        from .offload_pass import _pass_publication_lock
-
-        # Same writer lock: no check/use gap between original observation and
-        # append-only classification. The legacy reader rechecks exact bytes.
-        lock = _pass_publication_lock(_pass_path(state_dir, pass_id)) if operation == "apply" else nullcontext()
+        path = _pass_path(state_dir, pass_id)
+        lock = _recovery_lock(state_dir, pass_id) if operation == "apply" else nullcontext()
         with lock:
-            current = regular_bytes(_pass_path(state_dir, pass_id))
-            if _authenticated_constructor(repo, state_dir, pass_id, current):
-                return {
-                    **result,
-                    "ok": True,
-                    "status": "nonexecution",
-                    "outcome": "nonexecution_classified",
-                    "classification": "admission_refusal",
-                    "record_sha256": _sha(current),
-                }
-            raw, identity, classification = _historical(repo, state_dir, pass_id)
+            raw = regular_bytes(path)
+            state = _json(raw)
+            paths = _paths(repo, pass_id)
+            recovered = _authenticated_recovery(repo, state_dir, pass_id, state, raw, paths)
+            if recovered is None:
+                constructor = _authenticated_constructor(repo, state_dir, pass_id, state, raw)
+                if constructor is not None and not state.get("superseded_invocations"):
+                    return {
+                        **result,
+                        "ok": True,
+                        "status": "nonexecution",
+                        "outcome": "nonexecution_classified",
+                        "classification": "admission_refusal",
+                        "record_sha256": _sha(raw),
+                    }
+                identity, classification = _attestation_subject(repo, state_dir, pass_id, state, raw, constructor)
+            else:
+                identity, classification = recovered
             result.update(
                 record_sha256=_sha(raw), request_sha256=_sha(_encoded(identity)), classification=classification
             )
-            attestation_path, custody_path = _paths(repo, pass_id)
-            if authenticated_nonexecution(repo, state_dir, pass_id, raw):
-                return {
-                    **result,
-                    "ok": True,
-                    "status": "reconciled",
-                    "outcome": "nonexecution_reconciled",
-                    "custody_path": str(custody_path),
-                }
-            _require(os.path.lexists(attestation_path), "trusted_attestation_required")
-            attestation = _private_bytes(attestation_path)
-            _validate_attestation(attestation, identity, raw, classification)
-            result["attestation_sha256"] = _sha(attestation)
-            if operation == "inspect":
-                return {**result, "ok": True, "status": "ready", "outcome": "nonexecution_recovery_ready"}
-            _require(
-                expected_record_sha256 == _sha(raw) and expected_attestation_sha256 == _sha(attestation),
-                "nonexecution_expected_digest_mismatch",
-            )
-            custody = dict(
-                schema="workbay/offload-nonexecution-recovery@1",
-                identity=identity,
-                classification=classification,
-                record_sha256=_sha(raw),
-                original_base64=base64.b64encode(raw).decode(),
-                attestation_sha256=_sha(attestation),
-            )
-            _append(custody_path, _encoded(custody))
+            attestation_path, custody_path = paths
+            if recovered is None:
+                attestation_path = _attestation_path(attestation_path, raw, classification)
+                hold = _SUPERSEDED_UNKNOWN if state.get("superseded_invocations") else _ATTESTATION_REQUIRED
+                _require(os.path.lexists(attestation_path), hold)
+                attestation = _private_bytes(attestation_path)
+                _validate_attestation(attestation, identity, raw, classification)
+                _require(regular_bytes(path) == raw, "nonexecution_record_changed")
+                result["attestation_sha256"] = _sha(attestation)
+                if operation == "inspect":
+                    return {**result, "ok": True, "status": "ready", "outcome": "nonexecution_recovery_ready"}
+                _require(
+                    expected_record_sha256 == _sha(raw) and expected_attestation_sha256 == _sha(attestation),
+                    "nonexecution_expected_digest_mismatch",
+                )
+                _append(custody_path, _encoded(_recovery_record(raw, identity, classification, attestation)))
             return {
                 **result,
                 "ok": True,
@@ -737,7 +1459,7 @@ def main(argv=None):
     parser.add_argument("--pass-id", required=True)
     parser.add_argument("--record-sha256", required=True)
     parser.add_argument("--request-sha256", required=True)
-    parser.add_argument("--classification", choices=["preview", "pre_model_refusal"], required=True)
+    parser.add_argument("--classification", choices=["preview", "pre_model_refusal", _ADMITTED_CRASH], required=True)
     parser.add_argument("--evidence", type=Path, required=True)
     parser.add_argument("--evidence-sha256", required=True)
     parser.add_argument("--reason", required=True)
@@ -750,10 +1472,19 @@ def main(argv=None):
         from workbay_handoff_mcp import RuntimeConfig
 
         config = RuntimeConfig.for_repo(args.repo)
-        from .offload_pass import _pass_publication_lock
-
-        with _pass_publication_lock(_pass_path(config.state_dir, args.pass_id)):
-            raw, identity, classification = _historical(args.repo, config.state_dir, args.pass_id)
+        with _recovery_lock(config.state_dir, args.pass_id):
+            pass_path = _pass_path(config.state_dir, args.pass_id)
+            raw = regular_bytes(pass_path)
+            state = _json(raw)
+            paths = _paths(args.repo, args.pass_id)
+            recovered = _authenticated_recovery(args.repo, config.state_dir, args.pass_id, state, raw, paths)
+            if recovered is None:
+                constructor = _authenticated_constructor(args.repo, config.state_dir, args.pass_id, state, raw)
+                identity, classification = _attestation_subject(
+                    args.repo, config.state_dir, args.pass_id, state, raw, constructor
+                )
+            else:
+                identity, classification = recovered
             _require(
                 (args.record_sha256, args.request_sha256, args.classification)
                 == (_sha(raw), _sha(_encoded(identity)), classification),
@@ -761,16 +1492,28 @@ def main(argv=None):
             )
             evidence_path = args.evidence.absolute()
             _require(
-                evidence_path.is_relative_to(authority(args.repo) / "nonexecution-evidence"),
+                ".." not in evidence_path.parts
+                and evidence_path.is_relative_to(authority(args.repo) / "nonexecution-evidence"),
                 "nonexecution_evidence_not_in_operator_custody",
             )
             evidence = _private_bytes(evidence_path)
             _require(
-                bool(evidence) and _sha(evidence) == args.evidence_sha256 and args.reason.strip(),
+                bool(evidence) and evidence != raw and _sha(evidence) == args.evidence_sha256 and args.reason.strip(),
                 "nonexecution_evidence_digest_mismatch",
             )
-            print("Attest no source/model access for this exact record; enter record SHA-256:", file=sys.stderr)
+            if classification == _ADMITTED_CRASH:
+                attempts = list(identity.get("superseded_invocations", []))
+                if state.get("status") == "admitted":
+                    attempts.append(identity)
+                tokens = ", ".join(attempt["invocation_token"] for attempt in attempts)
+                print(
+                    f"Verify the complete ordered invocation history and that each listed invocation stopped before "
+                    f"dispatch, job creation or model execution ({tokens}).",
+                    file=sys.stderr,
+                )
+            print("Confirm no source/model access for this exact record by entering its SHA-256.", file=sys.stderr)
             _require(sys.stdin.readline().strip() == args.record_sha256, "nonexecution_operator_confirmation_mismatch")
+            _require(regular_bytes(pass_path) == raw, "nonexecution_record_changed")
             value = dict(
                 schema="workbay/offload-nonexecution-attestation@1",
                 identity=identity,
@@ -785,7 +1528,7 @@ def main(argv=None):
                 reason=args.reason.strip(),
                 created_at=datetime.now(timezone.utc).isoformat(),
             )
-            path, _ = _paths(args.repo, args.pass_id)
+            path = _attestation_path(paths[0], raw, classification)
             if os.path.lexists(path):
                 _validate_attestation(_private_bytes(path), identity, raw, classification)
             else:

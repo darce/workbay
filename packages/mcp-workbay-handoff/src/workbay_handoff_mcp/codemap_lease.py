@@ -12,9 +12,9 @@ so there is no dead-holder detection, no pid liveness probe, no TTL-based
 reclaim for the crash case, and no SIGTERM path. Returning ``None`` from
 ``acquire_reindex_lease`` means "someone else is indexing" — it is not an error.
 
-On matching release, ``consumed_shas`` is subtracted from ``requested_shas``;
-an empty remainder deletes the row, otherwise the row is rewritten to a
-holder_pid=0 placeholder so mid-run queue entries survive.
+On matching release, requests at or below the attempt's sequence watermark
+can be consumed. An empty remainder deletes the row, otherwise the row is
+rewritten to a holder_pid=0 placeholder so mid-run requests survive.
 
 ``LEASE_TTL_SECONDS`` is retained only as a staleness *annotation* for
 observability (``expires_at``), never as a correctness mechanism.
@@ -41,6 +41,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import NamedTuple
 
 LEASE_TTL_SECONDS = 900
 RUNNER_TIMEOUT_SECONDS = 600
@@ -61,6 +62,13 @@ CREATE TABLE IF NOT EXISTS codemap_reindex_generation (
 )
 """
 
+_REQUEST_WATERMARK_DDL = """
+CREATE TABLE IF NOT EXISTS codemap_reindex_request_sequence (
+    repo_instance_id TEXT PRIMARY KEY,
+    last_seq INTEGER NOT NULL
+)
+"""
+
 
 class LeaseUnavailable(Exception):
     """Raised when a lease-related operation cannot proceed safely.
@@ -78,6 +86,11 @@ class ReindexLease:
     generation: int  # RES-10 fencing token; monotonic, never reused
     repo_instance_id: str
     lock_fd: int  # OS-owned; released by the kernel on process death
+
+
+class ReindexRequest(NamedTuple):
+    sha: str
+    seq: int
 
 
 def _connect(db_path: Path | str) -> sqlite3.Connection:
@@ -126,7 +139,7 @@ def _parse_requested_shas(
     *,
     repo_instance_id: str = "?",
     fail_closed: bool = False,
-) -> list[str] | None:
+) -> list[ReindexRequest] | None:
     """Parse the queue JSON.
 
     When ``fail_closed`` is False (read path), corrupt input yields ``[]`` after
@@ -137,13 +150,47 @@ def _parse_requested_shas(
         return []
     try:
         data = json.loads(raw)
-    except json.JSONDecodeError:
+        if not isinstance(data, list):
+            raise ValueError("expected a queue")
+        # A v1 queue was a list of bare SHAs. Its positions are stable until
+        # the first write upgrades it, including when a runner has a snapshot.
+        if all(isinstance(item, str) for item in data):
+            return [ReindexRequest(sha.strip().lower(), seq) for seq, sha in enumerate(data, 1)]
+        requests = []
+        last_seq = 0
+        for item in data:
+            if (
+                not isinstance(item, list)
+                or len(item) != 2
+                or not isinstance(item[0], str)
+                or type(item[1]) is not int
+                or item[1] <= last_seq
+            ):
+                raise ValueError("invalid queue entry")
+            sha, last_seq = item
+            requests.append(ReindexRequest(sha.strip().lower(), last_seq))
+        return requests
+    except (ValueError, RecursionError):
         _warn_corrupt_requested_shas(repo_instance_id, raw)
         return None if fail_closed else []
-    if not isinstance(data, list):
-        _warn_corrupt_requested_shas(repo_instance_id, raw)
-        return None if fail_closed else []
-    return [str(item) for item in data]
+
+
+def _next_request_seq(conn: sqlite3.Connection, repo_instance_id: str, queued_seq: int) -> int:
+    conn.execute(_REQUEST_WATERMARK_DDL)
+    row = conn.execute(
+        "SELECT last_seq FROM codemap_reindex_request_sequence WHERE repo_instance_id = ?",
+        (repo_instance_id,),
+    ).fetchone()
+    seq = max(queued_seq, int(row["last_seq"]) if row is not None else 0) + 1
+    conn.execute(
+        """
+        INSERT INTO codemap_reindex_request_sequence (repo_instance_id, last_seq)
+        VALUES (?, ?)
+        ON CONFLICT(repo_instance_id) DO UPDATE SET last_seq = excluded.last_seq
+        """,
+        (repo_instance_id, seq),
+    )
+    return seq
 
 
 def _placeholder_update_sql() -> str:
@@ -321,14 +368,14 @@ def release_reindex_lease(
     repo_instance_id: str,
     generation: int,
     consumed_shas: Sequence[str] | None = None,
+    consumed_through: int | None = None,
     lock_fd: int | None = None,
 ) -> bool:
     """Release the lease when ``generation`` matches; unlock ``lock_fd``.
 
-    Unchanged queue semantics: subtract ``consumed_shas`` from the pending queue.
-    Empty remainder deletes the row; otherwise rewrite to the holder_pid=0
-    placeholder so mid-run requests survive. ``consumed_shas=None`` means
-    'consumed nothing'.
+    Remove matching ``consumed_shas`` through ``consumed_through`` when supplied.
+    An empty remainder deletes the row. Otherwise rewrite to the holder_pid=0
+    placeholder so mid-run requests survive. ``consumed_shas=None`` consumes nothing.
 
     Returns False when fenced (generation mismatch) — caller must then leave
     the queue alone. Also returns False (and leaves the row untouched) when
@@ -356,8 +403,11 @@ def release_reindex_lease(
                 # in finally so a stuck holder process does not wedge forever.
                 conn.execute("COMMIT")
                 return False
-            consumed = set(consumed_shas or [])
-            remaining = [s for s in requested if s not in consumed]
+            consumed = {sha.strip().lower() for sha in consumed_shas or ()}
+            remaining = [
+                req for req in requested
+                if req.sha not in consumed or (consumed_through is not None and req.seq > consumed_through)
+            ]
             if not remaining:
                 conn.execute(
                     "DELETE FROM codemap_reindex_lease WHERE repo_instance_id = ? AND generation = ?",
@@ -388,20 +438,27 @@ def request_reindex(
     repo_instance_id: str,
     sha: str,
 ) -> None:
-    """Append-and-coalesce ``sha`` into ``requested_shas`` without acquiring.
+    """Queue ``sha`` as the newest request without acquiring the lease.
 
-    Works while another process holds the lease. Does not create a live holder
-    row that would block a subsequent acquire. Uses ``BEGIN IMMEDIATE``.
+    Coalesces earlier requests for the same SHA. Works while another process
+    holds the lease and uses ``BEGIN IMMEDIATE`` to serialize queue updates.
     """
+    sha = sha.strip().lower()
     conn = _connect(db_path)
     try:
         conn.execute("BEGIN IMMEDIATE")
         row = conn.execute(
-            "SELECT * FROM codemap_reindex_lease WHERE repo_instance_id = ?",
+            "SELECT requested_shas FROM codemap_reindex_lease WHERE repo_instance_id = ?",
             (repo_instance_id,),
         ).fetchone()
+        raw = row["requested_shas"] if row is not None else None
+        pending = _parse_requested_shas(raw, repo_instance_id=repo_instance_id) or []
+        seq = _next_request_seq(conn, repo_instance_id, pending[-1].seq if pending else 0)
+        pending = [request for request in pending if request.sha != sha]
+        pending.append(ReindexRequest(sha, seq))
+        # Keep the newest requests when arrivals outpace the singleton.
+        payload = json.dumps(pending[-_MAX_REQUESTED_SHAS:])
         if row is None:
-            pending = [sha]
             # Placeholder row: holder_pid=0 is never a live holder; the flock is
             # the mutual-exclusion gate. generation=0 is not a real fencing token.
             conn.execute(
@@ -411,24 +468,16 @@ def request_reindex(
                     acquired_at, expires_at, target_sha, requested_shas
                 ) VALUES (?, 0, 0, '0', '0', '', ?)
                 """,
-                (repo_instance_id, json.dumps(pending)),
+                (repo_instance_id, payload),
             )
         else:
-            pending = _parse_requested_shas(row["requested_shas"], repo_instance_id=repo_instance_id) or []
-            if sha not in pending:
-                pending.append(sha)
-            # Bound the queue: a hot repo can enqueue faster than the singleton
-            # drains. Consumption is newest-wins, so keep the newest and evict
-            # the oldest once the cap is exceeded.
-            if len(pending) > _MAX_REQUESTED_SHAS:
-                pending = pending[-_MAX_REQUESTED_SHAS:]
             conn.execute(
                 """
                 UPDATE codemap_reindex_lease
                 SET requested_shas = ?
                 WHERE repo_instance_id = ?
                 """,
-                (json.dumps(pending), repo_instance_id),
+                (payload, repo_instance_id),
             )
         conn.execute("COMMIT")
     except Exception:
@@ -443,6 +492,11 @@ def request_reindex(
 
 def read_requested_shas(db_path: Path | str, *, repo_instance_id: str) -> list[str]:
     """Return the pending SHA queue, oldest first. [] when no row / empty / corrupt."""
+    return [req.sha for req in read_reindex_requests(db_path, repo_instance_id=repo_instance_id)]
+
+
+def read_reindex_requests(db_path: Path | str, *, repo_instance_id: str) -> list[ReindexRequest]:
+    """Return one snapshot of the pending requests in sequence order."""
     conn = _connect(db_path)
     try:
         row = conn.execute(
@@ -457,15 +511,19 @@ def read_requested_shas(db_path: Path | str, *, repo_instance_id: str) -> list[s
         conn.close()
 
 
-def _resolve_git_common_dir(repo_path: Path) -> str | None:
+def _resolve_git_path(repo_path: Path, arg: str) -> Path | None:
+    env = dict(os.environ)
+    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"):
+        env.pop(key, None)
     try:
         proc = subprocess.run(
-            ["git", "-C", str(repo_path), "rev-parse", "--git-common-dir"],
+            ["git", "-C", str(repo_path), "rev-parse", arg],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=_GIT_TIMEOUT_SECONDS,
             check=False,
+            env=env,
         )
     except (FileNotFoundError, subprocess.SubprocessError):
         return None
@@ -474,12 +532,17 @@ def _resolve_git_common_dir(repo_path: Path) -> str | None:
     raw = proc.stdout.strip()
     if not raw:
         return None
-    candidate = Path(raw)
-    if not candidate.is_absolute():
-        candidate = (repo_path / candidate).resolve()
-    else:
-        candidate = candidate.resolve()
-    return str(candidate)
+    return (repo_path / raw).resolve()
+
+
+def resolve_reindex_root(path: Path) -> Path | None:
+    """Resolve a selected directory to the root of its indexed Git worktree."""
+    return _resolve_git_path(path, "--show-toplevel")
+
+
+def _resolve_git_common_dir(repo_path: Path) -> str | None:
+    path = _resolve_git_path(repo_path, "--git-common-dir")
+    return str(path) if path is not None else None
 
 
 def resolve_repo_instance_id(db_path: Path | str, *, repo_path: Path | str) -> str:
@@ -562,5 +625,7 @@ __all__ = [
     "release_reindex_lease",
     "request_reindex",
     "read_requested_shas",
+    "read_reindex_requests",
     "resolve_repo_instance_id",
+    "resolve_reindex_root",
 ]

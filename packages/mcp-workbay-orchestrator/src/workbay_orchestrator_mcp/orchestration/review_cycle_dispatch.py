@@ -24,20 +24,13 @@ from pathlib import Path
 from typing import Literal
 
 from workbay_protocol import reasoning_effort as model_routing
+from workbay_protocol.canon_pin import CANON_MANIFEST_FILENAME, CanonPin, CanonPinError, resolve_canon_pin
 
 from .review_cycle_holder_diagnostics import format_holder_diagnostics
 from .review_cycle_ledger import KINDS, LedgerDecision, ReviewCycleLedger, ReviewCycleRoutesError, TrustedPolicy, _Hold
 from .review_ratchet import at_review_source, review_source_ref
 from .transport_ref import is_transport_ref
 
-_PUBLISHED_CANON_LINK = Path("Development/heuristics-canon-current")
-_SEMVER_NUMBER = r"(?:0|[1-9][0-9]*)"
-_SEMVER_PRERELEASE_ID = rf"(?:{_SEMVER_NUMBER}|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*)"
-_SEMVER = re.compile(
-    rf"{_SEMVER_NUMBER}(?:\.{_SEMVER_NUMBER}){{2}}"
-    rf"(?:-{_SEMVER_PRERELEASE_ID}(?:\.{_SEMVER_PRERELEASE_ID})*)?"
-    r"(?:\+[0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*)?"
-)
 ACTIVE_DISPATCH: ContextVar[dict | None] = ContextVar("review_cycle_dispatch", default=None)
 # Gate-authored collection artifacts that exist before the model boundary. Any
 # other collected artifact (result, stream, debug, self-verify, remainder) is
@@ -384,32 +377,22 @@ def absent_source_report(repo: Path) -> dict:
     return dict(count=len(receipts), receipts=receipts)
 
 
-def _trusted_canon_root() -> Path:
-    """Deployment canon root: process environment, else the published host link.
-
-    An explicit value, even an empty or bad one, is final and never falls back.
-    Only an absent variable may use the documented deployment default, the
-    publish hook's link to its newest read-only verified release folder
-    (docs/upstream-requests/REQUEST-canon-pointer-must-reach-every-harness-
-    through-global-instructions-not-per-harness-user-files-20261004.md, item 4).
-    Spec env, tool arguments and proposals are never consulted.
-    """
-    configured = os.environ.get("WORKBAY_HEURISTICS_CANON_ROOT")
-    if configured is not None:
-        if not configured:
-            raise ValueError("trusted_canon_root_unavailable")
-        return Path(configured).resolve(strict=True)
+def _trusted_canon_pin() -> CanonPin:
+    """Use process deployment authority and retain the review-cycle error codes."""
     try:
-        link = Path.home() / _PUBLISHED_CANON_LINK
-        if not link.is_symlink():
-            raise ValueError("trusted_canon_root_unavailable")
-        root = link.resolve(strict=True)
-        published = (root, root / "meta/release-manifest.json")
-        if any(path.stat().st_mode & 0o222 for path in published):
-            raise ValueError("trusted_canon_published_link_writable")
-    except (OSError, RuntimeError) as exc:
-        raise ValueError("trusted_canon_root_unavailable") from exc
-    return root
+        return resolve_canon_pin()
+    except CanonPinError as exc:
+        if exc.reason == "version":
+            code = "trusted_canon_version_mismatch"
+        elif exc.code == "canon_root_permission_denied" or exc.reason == "unreadable":
+            code = "trusted_canon_root_unavailable"
+        else:
+            code = f"trusted_{exc.code}"
+        raise ValueError(code) from exc
+
+
+def _trusted_canon_root() -> Path:
+    return _trusted_canon_pin().root
 
 
 def _matches_canon_index(ids: list[str], entry: dict) -> bool:
@@ -420,23 +403,18 @@ def _matches_canon_index(ids: list[str], entry: dict) -> bool:
 
 
 def trusted_policy() -> TrustedPolicy:
-    # Only deployment authority (see _trusted_canon_root). Never read spec.env.
-    root = _trusted_canon_root()
-    raw = (root / "meta/release-manifest.json").read_bytes()
-    manifest_digest = hashlib.sha256(raw).hexdigest()
+    pin = _trusted_canon_pin()
+    root = pin.root
     expected_digest = os.environ.get("WORKBAY_HEURISTICS_CANON_DIGEST")
-    if expected_digest and manifest_digest != expected_digest:
+    if expected_digest and pin.manifest_sha256 != expected_digest:
         raise ValueError("trusted_canon_manifest_mismatch")
     try:
-        manifest = json.loads(raw)
-    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-        raise ValueError("trusted_canon_manifest_invalid") from exc
-    if not isinstance(manifest, dict):
-        raise ValueError("trusted_canon_manifest_invalid")
-    version = manifest.get("version")
-    if (manifest.get("schema") != "heuristics-canon/release@5"
-            or not isinstance(version, str) or not _SEMVER.fullmatch(version)):
-        raise ValueError("trusted_canon_version_mismatch")
+        raw = (root / CANON_MANIFEST_FILENAME).read_bytes()
+    except OSError as exc:
+        raise ValueError("trusted_canon_root_unavailable") from exc
+    if hashlib.sha256(raw).hexdigest() != pin.manifest_sha256:
+        raise ValueError("trusted_canon_manifest_mismatch")
+    manifest = json.loads(raw)
     lexicons = manifest.get("lexicons")
     if not isinstance(lexicons, dict):
         raise ValueError("trusted_canon_manifest_invalid")
@@ -457,7 +435,7 @@ def trusted_policy() -> TrustedPolicy:
         rules.extend(ids)
     if not rules or len(set(rules)) != len(rules) or not _matches_canon_index(rules, manifest):
         raise ValueError("trusted_canon_rule_index_mismatch")
-    return TrustedPolicy(version, manifest_digest, frozenset(rules))
+    return TrustedPolicy(pin.version, pin.manifest_sha256, frozenset(rules))
 
 
 def _configured_review_cycle(repo: Path) -> dict:

@@ -2108,43 +2108,63 @@ def record_lane_landing(
     task_branch: str,
     *,
     log: Any | None = None,
+    expected_row: Mapping[str, object] | None = None,
+    observed_tip: str | None = None,
+    tip_source: str | None = None,
 ) -> bool:
     """Record ``sha`` as the landing commit for ``lane_id``.
 
     Returns True when the ledger holds a landing row for this exact SHA
     (freshly inserted or already present), False when the write could not
-    be trusted. Callers SHOULD attempt MERGED only after this returns True
-    when a SHA is available; unresolved-SHA paths may still transition to
-    avoid permanently wedging a lane (see daemon intake failure policy).
+    be trusted. Tip projection belongs to the guarded close, which commits
+    the tip, provenance and merged status together against the original row.
     """
     from workbay_handoff_mcp import record_decision  # noqa: PLC0415
 
     try:
-        raw = record_decision(
-            # SHA-scoped session. The insert carries
-            # ON CONFLICT(task_ref, decision, session) DO NOTHING
-            # (decisions.py:275); task_ref and decision are fixed per lane,
-            # so the session is the only leg that can vary — each distinct
-            # landing SHA therefore inserts a NEW row instead of silently
-            # keeping a stale one.
-            session=f"lane-intake-{lane_id}-{sha[:12]}",
-            decision=f"lane_landed_{task_ref}_{lane_id}",
-            rationale=None,
-            # The SHA travels via actor.commit_sha — record_decision has no
-            # commit_sha kwarg (api.py:1254-1283) and no decision_origin
-            # kwarg (origin is stamped by trg_decisions_origin_default).
-            # event_id is deliberately OMITTED: a claimed event id returns
-            # at decisions.py:232-254, BEFORE _resolve_write_actor (:255),
-            # so the SHA would never reach the row while the envelope still
-            # reported ok=True.
-            actor={
-                "commit_sha": sha,
-                "branch": task_branch,
-                "agent": "orchestrator-daemon",
-                "lane_id": lane_id,
-            },
-            task_ref=task_ref,
-        )
+        session = f"lane-intake-{lane_id}-{sha[:12]}"
+        decision = f"lane_landed_{task_ref}_{lane_id}"
+        actor = {"commit_sha": sha, "branch": task_branch, "agent": "orchestrator-daemon", "lane_id": lane_id}
+        if expected_row is not None:
+            from workbay_handoff_mcp.decisions import _record_decision_with_conn  # noqa: PLC0415
+            from workbay_handoff_mcp.lanes_recording import (  # noqa: PLC0415
+                _get_lane_row,
+                _matches_lane_observation,
+            )
+            from workbay_handoff_mcp.shared_schema import _get_db_connection  # noqa: PLC0415
+            from workbay_handoff_mcp.shared_write_context import (  # noqa: PLC0415
+                _resolve_write_actor,
+                collect_target_context_warnings,
+            )
+
+            if not _is_full_commit_sha(observed_tip) or not tip_source:
+                return False
+            if not all(type(expected_row.get(field)) is int for field in ("id", "identity_seq", "cycle_epoch")):
+                return False
+            session += f"-{expected_row['identity_seq']}-{expected_row['cycle_epoch']}"
+            rationale = json.dumps(
+                {"expected_row": dict(expected_row), "tip": observed_tip, "tip_source": tip_source}, sort_keys=True
+            )
+            # Resolve Git attribution before taking the write lock.
+            with _get_db_connection() as conn:
+                ctx = _resolve_write_actor(conn, actor, task_ref=task_ref)
+                actor_warnings = collect_target_context_warnings(conn, ctx, task_ref=task_ref)
+            with _get_db_connection(begin_immediate=True) as conn:
+                row = _get_lane_row(conn, task_ref, lane_id)
+                if not _matches_lane_observation(row, expected_row):
+                    return False
+                raw = _record_decision_with_conn(
+                    conn,
+                    session=session,
+                    decision=decision,
+                    rationale=rationale,
+                    actor=actor,
+                    task_ref=task_ref,
+                    resolved_ctx=ctx,
+                    target_context_warnings=actor_warnings,
+                )
+        else:
+            raw = record_decision(session=session, decision=decision, actor=actor, task_ref=task_ref)
         if isinstance(raw, str):
             raw = json.loads(raw)
         payload = _require_dict_payload(
@@ -2201,83 +2221,16 @@ def record_lane_landing(
         # on the ledger (decisions.py:302-309). Idempotent replay, not failure.
         # PLAN0181-S2GATE-LOGRAISE-01: INFO sink must not escape either.
         _safe_log(log, "INFO", "lane_landing_already_recorded", lane=lane_id, sha=sha)
-    projection_tip: str | None = None
-    receipt_error: Exception | None = None
-    try:
-        from workbay_handoff_mcp.runtime import get_runtime_config  # noqa: PLC0415
+    if expected_row is None:
+        from workbay_orchestrator_mcp.lanes import _read_landing_receipt_tip  # noqa: PLC0415
 
-        from workbay_orchestrator_mcp.orchestration.landing_log import (  # noqa: PLC0415
-            receipt_tip_for_landing,
-        )
-
-        projection_tip = receipt_tip_for_landing(
-            get_runtime_config().workspace_root,
-            sha,
-            task_ref=task_ref,
-            lane_id=lane_id,
-        )
-    except Exception as exc:  # noqa: BLE001 — unreadable receipts cannot establish a lane tip
-        receipt_error = exc
-    if projection_tip is None:
-        pending_fields = {
-            "lane": lane_id,
-            "task_ref": task_ref,
-            "sha": sha,
-            "reason": "receipt_tip_unavailable",
-            "error": None if receipt_error is None else str(receipt_error),
-            "error_type": None if receipt_error is None else type(receipt_error).__name__,
-        }
-        if callable(log):
-            _safe_log(log, "WARNING", "lane_landing_tip_projection_pending", **pending_fields)
-        else:
-            try:
-                logger.warning(
-                    "lane_landing_tip_projection_pending lane_id=%s task_ref=%s sha=%s reason=%s",
-                    lane_id,
-                    task_ref,
-                    sha,
-                    pending_fields["reason"],
-                )
-            except Exception:  # noqa: BLE001 — diagnostic logging must not escape landing intake
-                pass
-        return True
-    try:
-        from workbay_handoff_mcp import lanes_api  # noqa: PLC0415
-
-        projection_raw = lanes_api.update_lane(
-            lane_id=lane_id,
-            task_ref=task_ref,
-            branch_tip_sha=projection_tip,
-            branch_tip_source="branch",
-        )
-        projection = _require_dict_payload(projection_raw, source=f"update_lane(lane_landing:{lane_id})")
-        projection_data = projection.get("data")
-        projection_lane = projection_data.get("lane") if isinstance(projection_data, dict) else None
-        if (
-            projection.get("ok") is not True
-            or not isinstance(projection_lane, dict)
-            or projection_lane.get("branch_tip_sha") != projection_tip
-        ):
-            _safe_log(
-                log,
-                "ERROR",
-                "lane_landing_tip_projection_rejected",
-                lane=lane_id,
-                sha=sha,
-                payload=projection,
+        if _read_landing_receipt_tip(lane_id, task_ref, sha) is None:
+            logger.warning(
+                "lane_landing_tip_projection_pending task_ref=%s lane=%s sha=%s reason=receipt_unavailable",
+                task_ref,
+                lane_id,
+                sha,
             )
-            return False
-    except Exception as exc:  # noqa: BLE001 — MERGED must follow a durable tip projection
-        _safe_log(
-            log,
-            "ERROR",
-            "lane_landing_tip_projection_failed",
-            lane=lane_id,
-            sha=sha,
-            error=str(exc),
-            error_type=type(exc).__name__,
-        )
-        return False
     return True
 
 

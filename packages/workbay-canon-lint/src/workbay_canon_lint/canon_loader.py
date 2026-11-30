@@ -11,13 +11,12 @@ from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 from typing import Literal, cast
 
-CANON_MANIFEST_FILENAME = "meta/release-manifest.json"
-CANON_MANIFEST_SCHEMA = "heuristics-canon/release@5"
+from workbay_protocol.canon_pin import CANON_MANIFEST_FILENAME, CANON_MANIFEST_GROUPS, CANON_MANIFEST_SCHEMA, CanonPin
+
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _RULE_ID = re.compile(r"[A-Z][A-Z0-9]*-[0-9]+")
 _RULE_ROW = re.compile(rb'^\|[ \t]*([A-Z][A-Z0-9]*-[0-9]+)(?:<a name="[a-z0-9-]+"></a>)?[ \t]*\|')
 _TIER_CELL = re.compile(rb"([BSJ])\xc2\xb7[a-z]+")
-_GROUPS = ("lexicons", "docs", "reasoning", "sources")
 Tier = Literal["B", "S", "J"]
 
 
@@ -122,8 +121,8 @@ def _read_manifest(root: Path, expected_version: str, expected_sha256: str) -> t
 def _verified_files(root: Path, manifest: dict) -> dict[str, bytes]:
     lexicons = {}
     seen = set()
-    for group in _GROUPS:
-        entries = manifest.get(group, {})
+    for group in CANON_MANIFEST_GROUPS:
+        entries = manifest.get(group)
         if not isinstance(entries, dict):
             raise CanonLoadError("manifest_invalid", f"Invalid manifest file index {group}")
         for relative, record in entries.items():
@@ -171,3 +170,7 @@ def load_canon(root: Path, *, expected_version: str, expected_manifest_sha256: s
     if rules.keys() != expected_rules:
         raise CanonLoadError("manifest_rule_index_invalid", "Parsed rows differ from the release rule index")
     return CanonRelease(expected_version, manifest_sha256, MappingProxyType(rules))
+
+
+def load_pinned_canon(pin: CanonPin) -> CanonRelease:
+    return load_canon(pin.root, expected_version=pin.version, expected_manifest_sha256=pin.manifest_sha256)

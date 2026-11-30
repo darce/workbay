@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any, Literal, Mapping
 
 import yaml
-from workbay_protocol import RUNTIME_ROOT_DIRNAME
+from workbay_protocol import LEGACY_WORKBAY_OVERLAY_MANIFEST_NAME, RUNTIME_ROOT_DIRNAME
 
 from workbay_bootstrap._mcp_pins import MCP_REGISTRATION
 from workbay_bootstrap.embedding_backfill_doctor import (
@@ -40,11 +40,15 @@ from workbay_bootstrap.harnesses import (
     CURSOR_HOOKS_PATH,
     CURSOR_SKILLS_DEST,
     LEGACY_CODEX_PLUGIN_SELECTOR,
+    agy_activation_receipt,
     agy_plugin_surface_problems,
     cursor_native_surface_problems,
-    write_agy_plugins_pointer,
+    plugin_activation_row,
+    write_plugin_activation,
 )
 from workbay_bootstrap.install import (
+    _CODEBASE_GRAPH_FLAG,
+    _CODEBASE_GRAPH_MCP,
     BOOTSTRAP_MANIFEST_NAME,
     CLAUDE_MARKETPLACE_PATH,
     CLONE_RELPATH,
@@ -63,6 +67,7 @@ from workbay_bootstrap.install import (
     PLUGIN_OVERRIDE_MANIFEST,
     PLUGIN_OVERRIDE_ROOT,
     RULES_DIR,
+    SCHEMA_VERSION,
     SURFACE_CHILD_EXCLUSIONS,
     BootstrapManifestValidationError,
     InvalidMcpJsonError,
@@ -71,6 +76,7 @@ from workbay_bootstrap.install import (
     _migrate_legacy_manifest,
     _names_clone_subtree,
     _persist_install_manifest_bytes,
+    _plugin_codebase_graph_args,
     _plugin_tree_out,
     _relative_plugin_tree_path,
     _resolve_in_clone,
@@ -78,6 +84,7 @@ from workbay_bootstrap.install import (
     self_host_payload_root,
     validate_stack_source,
 )
+from workbay_bootstrap.install_plan import WORKTREE_WORKFLOW_PROMPTS
 from workbay_bootstrap.surfaces import surfaces_for_kind
 from workbay_bootstrap.worktree import (
     WorktreeError,
@@ -178,7 +185,7 @@ def _selfhost_missing_surface_paths(target: Path) -> list[str]:
     has_agy_pointer = (target / AGY_PLUGINS_POINTER_PATH).is_file()
     if has_agy_pointer and (not effective_agy_plugin.is_file() or effective_agy.is_symlink()):
         missing.append(effective_agy_plugin.relative_to(target).as_posix())
-    elif effective_agy.is_dir() and not has_agy_pointer:
+    elif effective_agy.is_dir() and not has_agy_pointer and plugin_activation_row(target, "agy-cli") is not None:
         missing.append(AGY_PLUGINS_POINTER_PATH.as_posix())
     return missing
 
@@ -206,24 +213,51 @@ def _doctor_selfhost_worktree_missing_surfaces(target: Path) -> list[Finding]:
     ]
 
 
-def _load_manifest(target: Path) -> dict[str, object]:
-    _migrate_legacy_manifest(target)
-    manifest_path = target / BOOTSTRAP_MANIFEST_NAME
-    if not manifest_path.is_file():
-        raise FileNotFoundError(f"{manifest_path} not found. Run `workbay-bootstrap install --target {target}` first.")
+def _read_legacy_manifest(target: Path) -> dict[str, object] | None:
+    path = target / LEGACY_WORKBAY_OVERLAY_MANIFEST_NAME
+    if not path.is_file():
+        return None
     try:
-        payload = json.loads(manifest_path.read_text())
-    except json.JSONDecodeError as exc:
-        raise ValueError(
-            f"{manifest_path} is not valid JSON (torn or corrupt write); re-run "
-            "`workbay-bootstrap install` to regenerate it."
-        ) from exc
+        payload = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    # Match the migrator's shape check for consumer-owned legacy names.
+    return payload if isinstance(payload, dict) and isinstance(payload.get("surfaces"), list) else None
+
+
+def _validate_manifest_schema(payload: Mapping[str, object]) -> None:
+    version = payload.get("schema_version")
+    if type(version) is not int or version != SCHEMA_VERSION:
+        raise BootstrapManifestValidationError(f"unsupported bootstrap ledger schema version {version!r}")
+
+
+def _load_manifest(target: Path, *, check_schema: bool = False) -> dict[str, object]:
+    """Read either ledger name without changing the worktree or index."""
+    manifest_path = target / BOOTSTRAP_MANIFEST_NAME
+    has_canonical = manifest_path.exists()
+    legacy = _read_legacy_manifest(target) if check_schema or not has_canonical else None
+    if manifest_path.is_file():
+        try:
+            payload = json.loads(manifest_path.read_text())
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                f"{manifest_path} is not valid JSON (torn or corrupt write); re-run "
+                "`workbay-bootstrap install` to regenerate it."
+            ) from exc
+    elif legacy is not None and not has_canonical:
+        payload = legacy
+    else:
+        raise FileNotFoundError(f"{manifest_path} not found. Run `workbay-bootstrap install --target {target}` first.")
     if not isinstance(payload, dict):
         raise BootstrapManifestValidationError(
             f"{manifest_path} is not a JSON object "
             f"(got {type(payload).__name__}); re-run "
             "`workbay-bootstrap install` to regenerate it."
         )
+    if check_schema:
+        _validate_manifest_schema(payload)
+        if has_canonical and legacy is not None:
+            _validate_manifest_schema(legacy)
     if "stack_source" in payload:
         payload["stack_source"] = validate_stack_source(payload["stack_source"])
     return payload
@@ -379,6 +413,11 @@ def _preserved_mcp_servers(target: Path, manifest: Mapping[str, object]) -> Mapp
     return preserved
 
 
+def _installed_with_codebase_graph(manifest: Mapping[str, object]) -> bool:
+    names = manifest.get("mcp_servers")
+    return isinstance(names, list) and _CODEBASE_GRAPH_MCP in names
+
+
 def _mcp_servers_from_manifest(target: Path, manifest: Mapping[str, object]) -> Mapping[str, Mapping[str, Any]] | None:
     """Reconstruct the managed MCP mapping from abort-snapshot provenance.
 
@@ -387,18 +426,17 @@ def _mcp_servers_from_manifest(target: Path, manifest: Mapping[str, object]) -> 
     intersecting those names with the install-time default map resolved for
     this target/ref.
     """
-    from workbay_bootstrap.install import (
-        DEFAULT_MCP_SERVERS,
-        _resolve_install_mcp_servers,
-    )
+    from workbay_bootstrap.install import _resolve_install_mcp_servers
+    from workbay_bootstrap.mcp_resolve import resolve_managed_mcp_servers
 
     names = manifest.get("mcp_servers")
     if not isinstance(names, list) or not names:
         return None
+    active_flags = frozenset({_CODEBASE_GRAPH_FLAG}) if _installed_with_codebase_graph(manifest) else frozenset()
     resolved = _resolve_install_mcp_servers(
         target,
         str(manifest.get("remote_ref") or "main"),
-        DEFAULT_MCP_SERVERS,
+        resolve_managed_mcp_servers(active_flags),
     )
     if not resolved:
         return None
@@ -722,6 +760,12 @@ def _doctor_install_receipt_findings(manifest: dict[str, object]) -> list[Findin
     return findings
 
 
+def _is_worktree_workflow_prompts(manifest: Mapping[str, object], path: Path) -> bool:
+    # The source-tree generator emits these on demand. The row bounds
+    # reclaim's byte comparison against the primary copy.
+    return manifest.get("source_kind") == "worktree" and path.as_posix() == WORKTREE_WORKFLOW_PROMPTS
+
+
 def _doctor_ledger_surface_missing(target: Path, manifest: Mapping[str, object]) -> list[Finding]:
     """Report receipt surfaces expected in the consumer but absent on disk.
 
@@ -746,6 +790,8 @@ def _doctor_ledger_surface_missing(target: Path, manifest: Mapping[str, object])
         if rel.is_absolute() or ".." in rel.parts:
             continue
         surface = rel.as_posix()
+        if _is_worktree_workflow_prompts(manifest, rel):
+            continue
         if surface in seen or (surface in _GENERATOR_INPUT_SURFACES and not package_source):
             continue
         seen.add(surface)
@@ -2127,13 +2173,22 @@ def _doctor_ledger_baseline(target: Path) -> list[Finding]:
     from workbay_protocol.bootstrap_ledger_view import split_ledger
 
     try:
-        indexed = subprocess.run(
-            ["git", "ls-files", "--error-unmatch", "--", BOOTSTRAP_MANIFEST_NAME],
-            cwd=target, capture_output=True, check=False, timeout=30,
-        ).returncode == 0
+        indexed = (
+            subprocess.run(
+                ["git", "ls-files", "--error-unmatch", "--", BOOTSTRAP_MANIFEST_NAME],
+                cwd=target,
+                capture_output=True,
+                check=False,
+                timeout=30,
+            ).returncode
+            == 0
+        )
         committed = subprocess.run(
             ["git", "show", f"HEAD:{BOOTSTRAP_MANIFEST_NAME}"],
-            cwd=target, capture_output=True, check=False, timeout=30,
+            cwd=target,
+            capture_output=True,
+            check=False,
+            timeout=30,
         )
         if not indexed and committed.returncode != 0:
             return []
@@ -2152,33 +2207,37 @@ def _doctor_ledger_baseline(target: Path) -> list[Finding]:
         except (ValueError, UnicodeDecodeError):
             baseline = None
         if not isinstance(baseline, dict):
-            findings.append({
-                "kind": "ledger_policy_baseline_invalid",
-                "path": BOOTSTRAP_MANIFEST_NAME,
-                "severity": "error",
-                "detail": "Cannot check policy drift against an invalid committed ledger at HEAD.",
-            })
-        else:
-            missing = object()
-            keys = sorted(
-                key for key in LEDGER_POLICY_KEYS if baseline.get(key, missing) != manifest.get(key, missing)
-            )
-            if keys:
-                findings.append({
-                    "kind": "ledger_policy_drift",
+            findings.append(
+                {
+                    "kind": "ledger_policy_baseline_invalid",
                     "path": BOOTSTRAP_MANIFEST_NAME,
                     "severity": "error",
-                    "detail": f"Policy drift from committed HEAD: {', '.join(keys)}",
-                })
+                    "detail": "Cannot check policy drift against an invalid committed ledger at HEAD.",
+                }
+            )
+        else:
+            missing = object()
+            keys = sorted(key for key in LEDGER_POLICY_KEYS if baseline.get(key, missing) != manifest.get(key, missing))
+            if keys:
+                findings.append(
+                    {
+                        "kind": "ledger_policy_drift",
+                        "path": BOOTSTRAP_MANIFEST_NAME,
+                        "severity": "error",
+                        "detail": f"Policy drift from committed HEAD: {', '.join(keys)}",
+                    }
+                )
     tracked, _host = split_ledger(manifest)
     keys = sorted(key for key, value in manifest.items() if key not in tracked or tracked[key] != value)
     if keys:
-        findings.append({
-            "kind": "ledger_host_facts_in_tracked",
-            "path": BOOTSTRAP_MANIFEST_NAME,
-            "severity": "info",
-            "detail": f"host facts in tracked ledger: {', '.join(keys)}; installs also record these in .workbay/host-receipt.json; tracked removal follows reader migration",
-        })
+        findings.append(
+            {
+                "kind": "ledger_host_facts_in_tracked",
+                "path": BOOTSTRAP_MANIFEST_NAME,
+                "severity": "info",
+                "detail": f"host facts in tracked ledger: {', '.join(keys)}; installs also record these in .workbay/host-receipt.json; tracked removal follows reader migration",
+            }
+        )
     return findings
 
 
@@ -2315,15 +2374,16 @@ def doctor(
         )
 
     # implementation note: a self-host worktree (ships the in-tree payload, no clone) emits
-    # its surfaces locally instead of symlinking them from a clone. Short-circuit
-    # UNCONDITIONALLY: its health is purely whether those surfaces are present —
-    # one actionable finding when starved, else clean ([]). Either way the
-    # marker/clone/surface checks below never run their missing_clone +
-    # surface_drift storm against the (correctly) absent clone.
+    # its surfaces locally. Check those surfaces and their hook commands
+    # without running the consumer clone checks against the absent clone.
     if _is_selfhost_worktree(target):
         return _with_claude_permissions(
             target,
-            [*findings, *_doctor_selfhost_worktree_missing_surfaces(target)],
+            [
+                *findings,
+                *_doctor_selfhost_worktree_missing_surfaces(target),
+                *_doctor_hook_coherence(target),
+            ],
         )
 
     _migrate_legacy_manifest(target)
@@ -2442,7 +2502,7 @@ def doctor(
         # Whole-tree-missing subsumes per-pin plugin_source_drift noise.
         findings.extend(effective_missing)
     else:
-        findings.extend(_doctor_plugin_source_integrity(target))
+        findings.extend(_doctor_plugin_source_integrity(target, manifest))
     if not is_package_source and not is_worktree_source:
         findings.extend(_doctor_hidden_override_collisions(target, clone, override_root))
     findings.extend(_doctor_plugin_override_state(target, override_root))
@@ -3325,6 +3385,8 @@ def _doctor_local_surfaces(
     findings: list[Finding] = []
     for entry in local_entries:
         surface = entry.get("path", "")
+        if _is_worktree_workflow_prompts(manifest, Path(surface)):
+            continue
         local = target / surface
         if not local.exists():
             # Broken symlink or deleted path: name it instead of skipping
@@ -4246,6 +4308,7 @@ def _doctor_generated_surfaces(
                 plugin_surfaces,
                 override_root,
                 base_remote_sha,
+                with_codebase_graph=_installed_with_codebase_graph(manifest),
             )
         )
     return findings
@@ -4363,6 +4426,8 @@ def _doctor_plugin_generated_surfaces(
     generated_surfaces: list[str],
     override_root: Path | None,
     remote_sha: str | None = None,
+    *,
+    with_codebase_graph: bool = False,
 ) -> list[Finding]:
     import sys
 
@@ -4377,6 +4442,7 @@ def _doctor_plugin_generated_surfaces(
     findings: list[Finding] = []
     base_surface = Path(*PLUGIN_GENERATED_ROOT, "base").as_posix()
     effective_surface = Path(*PLUGIN_GENERATED_ROOT, "effective").as_posix()
+    graph_args = _plugin_codebase_graph_args(generator_script, with_codebase_graph)
 
     for surface in generated_surfaces:
         cmd = [
@@ -4390,6 +4456,7 @@ def _doctor_plugin_generated_surfaces(
             "--plugin-out",
             str(target / surface),
             "--check",
+            *graph_args,
         ]
 
         if surface == effective_surface:
@@ -4894,7 +4961,7 @@ def _doctor_effective_tree_missing(target: Path) -> list[Finding]:
     ]
 
 
-def _doctor_plugin_source_integrity(target: Path) -> list[Finding]:
+def _doctor_plugin_source_integrity(target: Path, manifest: Mapping[str, object]) -> list[Finding]:
     findings: list[Finding] = []
 
     claude_path = target / CLAUDE_MARKETPLACE_PATH
@@ -4973,19 +5040,46 @@ def _doctor_plugin_source_integrity(target: Path) -> list[Finding]:
 
     findings.extend(_doctor_grok_plugin_materialization(target))
     findings.extend(_doctor_cursor_native_surfaces(target))
-    findings.extend(_doctor_agy_plugin_surface(target))
+    findings.extend(_doctor_agy_plugin_surface(target, manifest))
     return findings
 
 
-def _doctor_agy_plugin_surface(target: Path) -> list[Finding]:
-    """Validate ``.agents/plugins.json`` pointer, real-dir containment, and ``effective/agy`` integrity."""
+def _canonical_agy_activation_configs(configs: list[object]) -> list[object]:
+    """Keep one activation row at the first managed agy config's position."""
+    activation = agy_activation_receipt()
+    updated: list[object] = []
+    inserted = False
+    for row in configs:
+        if (
+            isinstance(row, dict)
+            and row.get("path") == activation["path"]
+            and (
+                row.get("kind") == activation["kind"]
+                or (not row.get("kind") and row.get("action") in ("created", "updated", "unchanged"))
+            )
+        ):
+            if not inserted:
+                updated.append(activation)
+                inserted = True
+        else:
+            updated.append(row)
+    if not inserted:
+        updated.append(activation)
+    return updated
+
+
+def _doctor_agy_plugin_surface(target: Path, manifest: Mapping[str, object]) -> list[Finding]:
+    """Validate the agy pointer, plugin tree and recorded activation."""
     effective_agy = _plugin_tree_out(target, "effective") / "agy"
     has_pointer = (target / AGY_PLUGINS_POINTER_PATH).is_file()
     if not has_pointer and not effective_agy.exists() and not effective_agy.is_symlink():
         return []
     problems = agy_plugin_surface_problems(target)
     if not problems:
-        return []
+        configs = manifest.get("configs", [])
+        if isinstance(configs, list) and configs == _canonical_agy_activation_configs(configs):
+            return []
+        problems = ["bootstrap receipt needs a single canonical agy activation row"]
     return [
         {
             "kind": "agy_plugin_drift",
@@ -5295,6 +5389,142 @@ def _adopt_redundant_surfaces(target: Path) -> list[str]:
     return sorted(f["path"] for f in report["repaired"] if f["kind"] == "local_redundant")
 
 
+def _merge_hook_receipt(
+    manifest: dict[str, object], hook_configs: list[dict[str, str]], active_flags: set[str]
+) -> dict[str, object] | None:
+    """Merge adapter rows and keep the receipt of an unchanged reapply."""
+    configs = manifest.get("configs", [])
+    if not isinstance(configs, list):
+        raise BootstrapManifestValidationError("invalid ledger configs")
+    preserved: list[object] = []
+    previous_hooks: list[tuple[str, str]] = []
+    for entry in configs:
+        if isinstance(entry, dict) and entry.get("kind") == "hook_adapter":
+            flag = entry.get("opt_in_flag")
+            if isinstance(flag, str) and flag in active_flags:
+                previous_hooks.append((str(entry.get("path")), flag))
+                continue
+        preserved.append(entry)
+
+    declared_paths = {
+        entry["path"] for entry in preserved if isinstance(entry, dict) and isinstance(entry.get("path"), str)
+    }
+    fresh: list[dict[str, str]] = []
+    for row in hook_configs:
+        # Shared side effects such as .gitignore need only one declaration.
+        if row.get("kind") is None and row["path"] in declared_paths:
+            continue
+        fresh.append(row)
+        declared_paths.add(row["path"])
+
+    # Reapplying a recorded adapter returns `noop` even when the original
+    # receipt said `created` or `merged`. Keep the recorded receipt in place.
+    if all(row.get("kind") == "hook_adapter" and row["action"] == "noop" for row in fresh) and sorted(
+        (row["path"], row["opt_in_flag"]) for row in fresh
+    ) == sorted(previous_hooks):
+        return None
+    merged = [*preserved, *fresh]
+    return {**manifest, "configs": merged} if merged != configs else None
+
+
+def _preview_hook_adapters(
+    *, manifest: Mapping[str, Any], clone: Path, target: Path, profile: str, active_flags: set[str]
+) -> tuple[list[dict[str, str]], bool]:
+    """Calculate receipt rows and detect file changes without invoking adapter writers."""
+    from workbay_bootstrap.claude_settings import (
+        CLAUDE_SETTINGS_LOCAL_PATH,
+        SidecarSymlinkRefusalError,
+        _read_claude_file,
+    )
+    from workbay_bootstrap.install import _merge_array_document
+    from workbay_bootstrap.mcp_sync import SurfacePathRefusalError, _pin_consumer_root, _pin_contained_parent
+
+    hooks = manifest.get("hooks") if isinstance(manifest, Mapping) else None
+    if not isinstance(hooks, list):
+        return [], False
+
+    rows: list[dict[str, str]] = []
+    documents: dict[str, str] = {}
+    changed = False
+    needs_local_ignore = False
+    with _pin_consumer_root(target) as pinned:
+
+        def read_file(path: str) -> str | None:
+            try:
+                with _pin_contained_parent(pinned, path, create=False) as (fd, name, _, validate):
+                    content = _read_claude_file(fd, name)
+                    validate(require_dest=content is not None)
+                    return content
+            except SurfacePathRefusalError as exc:
+                if isinstance(exc.__cause__, FileNotFoundError):
+                    return None
+                raise SidecarSymlinkRefusalError(str(exc)) from exc
+
+        for hook in hooks:
+            if not isinstance(hook, Mapping):
+                continue
+            profiles = hook.get("profiles") or []
+            if profile not in profiles and "all" not in profiles:
+                continue
+            adapters = [
+                adapter
+                for adapter in hook.get("adapters") or []
+                if isinstance(adapter, Mapping) and adapter.get("opt_in_flag") in active_flags
+            ]
+            if not adapters:
+                continue
+            for artifact in hook.get("required_artifacts") or []:
+                path = artifact.get("consumer_path") if isinstance(artifact, Mapping) else None
+                if path and not (resolved := _resolve_in_clone(clone, path)).is_file():
+                    message = f"hook {hook.get('hook_id')!r}: required artifact {path!r} is missing in the overlay clone (expected at {resolved}). Cannot honour the opt-in."
+                    raise RuntimeError(message)
+            for adapter in adapters:
+                patch = adapter["patch"]
+                operation = patch["operation"]
+                if operation != "merge_array_entry":
+                    message = f"hook {hook.get('hook_id')!r}: unknown adapter patch operation {operation!r}"
+                    raise NotImplementedError(message)
+                relative = Path(adapter["target"])
+                if any(part.casefold() == ".claude" for part in relative.parts) and relative.parts[0] != ".claude":
+                    message = f"refusing non-canonical Claude adapter target: {relative}"
+                    raise SidecarSymlinkRefusalError(message)
+                path = relative.as_posix()
+                original = documents[path] if path in documents else read_file(path)
+                doc = json.loads(original) if original is not None else {}
+                matched = _merge_array_document(doc, patch, path)
+                documents[path] = json.dumps(doc, indent=2) + "\n"
+                changed |= original != documents[path]
+                rows.append(
+                    {
+                        "path": path,
+                        "action": "noop" if matched else "merged",
+                        "kind": "hook_adapter",
+                        "opt_in_flag": adapter["opt_in_flag"],
+                    }
+                )
+                needs_local_ignore |= (
+                    adapter.get("harness") == "claude-code" and adapter.get("write_kind") == "user_owned_local"
+                )
+
+        if needs_local_ignore:
+            patterns = {line.strip().lstrip("/") for line in (read_file(".gitignore") or "").splitlines()}
+            changed |= CLAUDE_SETTINGS_LOCAL_PATH.as_posix() not in patterns and ".claude/" not in patterns
+            rows.append({"path": ".gitignore", "action": "already_present"})
+    return rows, changed
+
+
+def _validate_hook_projection_rows(ledger: dict[str, object]) -> dict[str, object]:
+    """Validate the pending write with the v2 manifest's array defaults."""
+    from workbay_bootstrap.coherence import _projection_ledger_arrays
+
+    normalized = {"surfaces": [], "configs": [], **ledger}
+    try:
+        _projection_ledger_arrays(normalized)
+    except (TypeError, ValueError) as exc:
+        raise BootstrapManifestValidationError(str(exc)) from exc
+    return normalized
+
+
 def apply_hooks(
     *,
     target: Path,
@@ -5308,15 +5538,19 @@ def apply_hooks(
     install_grok_ensure_agent_surfaces_hook: bool = False,
 ) -> dict[str, object]:
     """Re-apply managed hook adapters without re-resolving the overlay source."""
+    from workbay_protocol import BootstrapManifest
+
+    from workbay_bootstrap.embedding_provision import _bootstrap_writer_lock
     from workbay_bootstrap.install import (
-        _finalize_install_manifest,
+        _default_codemap_mode,
+        _enforce_stack_member_convergence,
         _load_portable_manifest,
+        _record_consumer_venv_closure_skew,
         _walk_hook_adapters,
     )
 
     target = Path(target).resolve()
-    manifest = _load_manifest(target)
-    overlay_root = _resolve_installed_overlay_root(target, manifest)
+    manifest = _load_manifest(target, check_schema=True)
     active_flags: set[str] = set()
     flag_values = {
         "--install-claude-stop-hook-local": install_claude_stop_hook_local,
@@ -5333,30 +5567,48 @@ def apply_hooks(
             active_flags.add(flag)
     if not active_flags:
         raise ValueError("apply-hooks requires at least one --install-*-hook opt-in flag.")
-    profile = _recorded_profile(manifest)
-    hook_configs = _walk_hook_adapters(
-        manifest=_load_portable_manifest(overlay_root),
-        clone=overlay_root,
-        target=target,
-        profile=profile,
-        active_flags=active_flags,
-    )
-    updated = dict(manifest)
-    # Merge, do not replace: keep non-hook configs AND previously-managed hook
-    # adapters for flags we are NOT re-applying now, so an incremental
-    # `apply-hooks --install-X` does not silently de-manage earlier opt-ins
-    # (a later `update` re-derives managed hooks from these manifest rows).
-    preserved: list[object] = []
-    for entry in manifest.get("configs") or []:
-        if not isinstance(entry, dict) or entry.get("kind") != "hook_adapter":
-            preserved.append(entry)
-            continue
-        if entry.get("opt_in_flag") in active_flags:
-            # Re-applied this run; the fresh hook_configs row supersedes it.
-            continue
-        preserved.append(entry)
-    updated["configs"] = [*preserved, *hook_configs]
-    return _finalize_install_manifest(target, updated)
+
+    def hook_inputs(ledger: dict[str, object]) -> dict[str, Any]:
+        profile = _recorded_profile(ledger)
+        clone = _resolve_installed_overlay_root(target, ledger)
+        return {
+            "manifest": _load_portable_manifest(clone),
+            "clone": clone,
+            "target": target,
+            "profile": profile,
+            "active_flags": active_flags,
+        }
+
+    prospective_rows, changed = _preview_hook_adapters(**hook_inputs(manifest))
+    if not changed and _merge_hook_receipt(manifest, prospective_rows, active_flags) is None:
+        return manifest
+
+    with _bootstrap_writer_lock(target):
+        # Capacity and file writes use the same locked receipt snapshot.
+        latest = _load_manifest(target, check_schema=True)
+        inputs = hook_inputs(latest)
+        prospective_rows, changed = _preview_hook_adapters(**inputs)
+        pending = _merge_hook_receipt(latest, prospective_rows, active_flags)
+        if pending is None and not changed:
+            return latest
+        _validate_hook_projection_rows(pending if pending is not None else latest)
+
+        hook_configs = _walk_hook_adapters(**inputs)
+        updated = _merge_hook_receipt(latest, hook_configs, active_flags)
+        if updated is None:
+            return latest
+        updated = _validate_hook_projection_rows(updated)
+        _default_codemap_mode(updated)
+        _record_consumer_venv_closure_skew(target, updated)
+        try:
+            BootstrapManifest.model_validate(updated)
+        except ValueError as exc:
+            message = f"refusing to write {BOOTSTRAP_MANIFEST_NAME}: workbay_protocol.BootstrapManifest validation failed: {exc}"
+            raise BootstrapManifestValidationError(message) from exc
+        _enforce_stack_member_convergence(updated)
+        _migrate_legacy_manifest(target)
+        _persist_install_manifest_bytes(target, updated)
+    return updated
 
 
 def update(
@@ -5635,6 +5887,89 @@ def _finish_repair(
     return {"repaired": repaired, "skipped": skipped}
 
 
+def _repair_agy_activation(
+    target: Path,
+    *,
+    activation_source: Path,
+    selfhost: bool = False,
+    adoption_primary: Path | None = None,
+) -> dict[str, str]:
+    """Heal contract-backed activation and converge the receipt under one lock."""
+    from workbay_bootstrap.adopt import _materialize_generated_with_local_agy, _primary_has_effective_agy
+    from workbay_bootstrap.coherence import _validate_projection_ledger_size
+    from workbay_bootstrap.embedding_provision import _bootstrap_writer_lock
+
+    receipt = agy_activation_receipt()
+    unchanged = {**receipt, "action": "unchanged"}
+    no_contract = {**receipt, "action": "skipped_no_contract"}
+
+    def read_rows() -> tuple[dict[str, object] | None, list[object], list[object]]:
+        try:
+            latest = _load_manifest(target, check_schema=True)
+        except FileNotFoundError:
+            if adoption_primary is None:
+                raise
+            # Adoption can start from a fresh worktree with an ignored ledger.
+            return None, [], [receipt]
+        rows = latest.get("configs", [])
+        if not isinstance(rows, list):
+            raise BootstrapManifestValidationError("invalid ledger configs")
+        return latest, rows, _canonical_agy_activation_configs(rows)
+
+    try:
+        # Avoid a writer lock when the pointer and ledger already agree.
+        _, configs, updated = read_rows()
+        contract = plugin_activation_row(activation_source, "agy-cli")
+        if updated == configs and not agy_plugin_surface_problems(target):
+            return unchanged
+        if contract is None:
+            return no_contract
+
+        with _bootstrap_writer_lock(target):
+            latest, configs, updated = read_rows()
+            if plugin_activation_row(activation_source, "agy-cli") is None:
+                return no_contract
+            problems = agy_plugin_surface_problems(target)
+            changed = updated != configs
+            if not changed and not problems:
+                return unchanged
+
+            surfaces = latest.get("surfaces", []) if latest is not None else []
+            if not isinstance(surfaces, list):
+                raise BootstrapManifestValidationError("invalid ledger surfaces")
+            _validate_projection_ledger_size(surfaces, updated)
+
+            if problems:
+                pointer_source = adoption_primary
+                if adoption_primary is None and not selfhost and is_linked_worktree(target):
+                    pointer_source = primary_overlay_root(target)
+                    if _primary_has_effective_agy(pointer_source):
+                        _materialize_generated_with_local_agy(target, pointer_source)
+                activation = write_plugin_activation(
+                    "agy-cli", target, clone=activation_source, agy_pointer_source=pointer_source
+                )
+                if activation["action"] != "applied":
+                    return activation
+            if changed and latest is not None:
+                latest["configs"] = updated
+                _persist_install_manifest_bytes(target, latest)
+    except (OSError, ValueError, RuntimeError, yaml.YAMLError) as exc:
+        return {**receipt, "action": "failed", "message": str(exc)}
+    return receipt
+
+
+def _repair_selfhost_agy_activation(target: Path, payload_root: Path) -> dict[str, str]:
+    if (target / BOOTSTRAP_MANIFEST_NAME).is_file():
+        return _repair_agy_activation(target, activation_source=payload_root, selfhost=True)
+    return write_plugin_activation("agy-cli", target, clone=payload_root)
+
+
+def _skipped_agy_repair(finding: Finding, activation: dict[str, str]) -> Finding:
+    if activation["action"] == "failed":
+        return {**finding, "message": activation["message"]}
+    return {**finding, "detail": activation["action"]}
+
+
 def _flip_execution_mode(
     target: Path,
     *,
@@ -5655,7 +5990,7 @@ def _flip_execution_mode(
     if not with_remote and not no_remote:
         raise RepairModeError("repair: internal error — mode flip called without a flag")
 
-    manifest = _load_manifest(target)
+    manifest = _load_manifest(target, check_schema=True)
     if with_remote:
         result = probe_remote_gate(resolve_remote_gate_host(target))
         if not result.ok:
@@ -5755,6 +6090,13 @@ def repair(
 
     target = Path(target).resolve()
 
+    try:
+        _load_manifest(target, check_schema=True)
+    except FileNotFoundError:
+        # A fresh linked worktree can be repaired before it has a ledger.
+        pass
+    _migrate_legacy_manifest(target)
+
     mode_repairs: list[Finding] = []
     if with_remote or no_remote:
         mode_repairs.append(_flip_execution_mode(target, with_remote=with_remote, no_remote=no_remote))
@@ -5771,53 +6113,60 @@ def repair(
         # threaded here: adoption never force-removes local content (it honors
         # foreign-precedence), so the surface-drift force-overwrite path has no
         # analog for a bare unadopted worktree.
-        adopt_worktree(target=target, primary=unadopted_primary)
+        def activate_agy(worktree: Path, clone: Path) -> dict[str, str]:
+            return _repair_agy_activation(worktree, activation_source=clone, adoption_primary=unadopted_primary)
+
+        adoption = adopt_worktree(target=target, primary=unadopted_primary, agy_activation=activate_agy)
+        finding = {"kind": "unadopted_worktree", "path": str(unadopted_primary)}
+        if not adoption["ok"]:
+            finding["message"] = str(adoption["reason"])
+            return _finish_repair(target, no_embeddings=no_embeddings, repaired=mode_repairs, skipped=[finding])
         return _finish_repair(
             target,
             no_embeddings=no_embeddings,
-            repaired=[
-                *mode_repairs,
-                {"kind": "unadopted_worktree", "path": str(unadopted_primary)},
-            ],
+            repaired=[*mode_repairs, finding],
             skipped=[],
         )
 
     # implementation note: a self-host worktree (ships the payload, no clone) is healed by
     # emitting the surfaces locally via bootstrap-surfaces, not by the
     # surface-drift / clone path below (which would target the absent clone).
-    # Short-circuit UNCONDITIONALLY (mirrors doctor): a healed self-host worktree
-    # is a no-op rather than a fall-through to the clone repair path.
+    # Keep the self-host path independent of clone repair and reconcile the
+    # local receipt once agy is usable.
     if _is_selfhost_worktree(target):
+        selfhost_repaired = list(mode_repairs)
+        selfhost_skipped: list[Finding] = []
         missing = _selfhost_missing_surface_paths(target)
-        if not missing:
-            return _finish_repair(
-                target,
-                no_embeddings=no_embeddings,
-                repaired=list(mode_repairs),
-                skipped=[],
-            )
-        from workbay_bootstrap.bootstrap_surfaces import bootstrap_surfaces
+        if missing:
+            from workbay_bootstrap.bootstrap_surfaces import bootstrap_surfaces
 
-        finding: Finding = {
-            "kind": "selfhost_worktree_missing_surfaces",
-            "path": ", ".join(missing),
-        }
-        receipt = bootstrap_surfaces(target=target)
-        if receipt.get("ok"):
-            return _finish_repair(
-                target,
-                no_embeddings=no_embeddings,
-                repaired=[*mode_repairs, finding],
-                skipped=[],
-            )
-        return _finish_repair(
-            target,
-            no_embeddings=no_embeddings,
-            repaired=list(mode_repairs),
-            skipped=[finding],
-        )
+            finding = {"kind": "selfhost_worktree_missing_surfaces", "path": ", ".join(missing)}
+            receipt = bootstrap_surfaces(target=target, agy_activation=_repair_selfhost_agy_activation)
+            if receipt.get("ok"):
+                selfhost_repaired.append(finding)
+            else:
+                steps = receipt.get("steps")
+                if isinstance(steps, list):
+                    error = next(
+                        (step.get("error") for step in steps if isinstance(step, dict) and "error" in step), None
+                    )
+                    if isinstance(error, str):
+                        finding["message"] = error
+                selfhost_skipped.append(finding)
+        elif (
+            (target / BOOTSTRAP_MANIFEST_NAME).is_file()
+            and (target / AGY_PLUGINS_POINTER_PATH).is_file()
+            and (payload_root := self_host_payload_root(target)) is not None
+        ):
+            finding = {"kind": "agy_plugin_drift", "path": AGY_PLUGINS_POINTER_PATH.as_posix()}
+            activation = _repair_selfhost_agy_activation(target, payload_root)
+            if activation["action"] == "applied":
+                selfhost_repaired.append(finding)
+            elif activation["action"] != "unchanged":
+                selfhost_skipped.append(_skipped_agy_repair(finding, activation))
+        return _finish_repair(target, no_embeddings=no_embeddings, repaired=selfhost_repaired, skipped=selfhost_skipped)
 
-    manifest = _load_manifest(target)
+    manifest = _load_manifest(target, check_schema=True)
     if mcp_servers is None:
         mcp_servers = _preserved_mcp_servers(target, manifest)
     if mcp_servers is None:
@@ -5881,6 +6230,7 @@ def repair(
             mcp_sync_report = sync_mcp_configs(target, mcp_servers, surfaces=drifted_surfaces, check_only=False)
     mcp_sync_by_path = {s.path: s for s in (mcp_sync_report.surfaces if mcp_sync_report is not None else ())}
 
+    agy_findings: list[Finding] = []
     for finding in findings:
         kind = finding["kind"]
         path = finding["path"]
@@ -5888,6 +6238,10 @@ def repair(
         if finding.get("severity") == "info":
             # Informational notes (local_override) are never repair-eligible:
             # consumer-authored content in a managed path is respected.
+            continue
+
+        if kind == "agy_plugin_drift":
+            agy_findings.append(finding)
             continue
 
         if kind == "local_unprobed":
@@ -5908,10 +6262,10 @@ def repair(
 
             source_root = overlay_source_root
             payload = _resolve_in_clone(source_root, path)
-            if not payload.exists():
+            local = target / path
+            if payload == local or not payload.exists():
                 skipped.append(finding)
                 continue
-            local = target / path
             try:
                 backup = _backup_local_surface(target, path)
             except OSError:
@@ -6045,8 +6399,9 @@ def repair(
                 remote_sha = manifest.get("remote_sha")
                 if not isinstance(remote_sha, str):
                     raise ValueError("install manifest missing remote_sha")
-                _run_generator(target, clone, remote_sha, override_root)
-                _write_plugin_pins(target, override_root, clone=clone)
+                with_codebase_graph = _installed_with_codebase_graph(manifest)
+                _run_generator(target, clone, remote_sha, override_root, with_codebase_graph)
+                _write_plugin_pins(target, override_root, clone=clone, include_agy_pin=False)
             except Exception:
                 skipped.append(finding)
                 continue
@@ -6080,6 +6435,7 @@ def repair(
                     override_root,
                     clone=clone,
                     include_codex_activation=False,
+                    include_agy_pin=False,
                 )
             except SurfacePathRefusalError:
                 stamped = dict(finding)
@@ -6136,7 +6492,6 @@ def repair(
                 materialize_grok_plugin_symlink,
             )
             from workbay_bootstrap.install import _materialize_grok_plugin
-            from workbay_bootstrap.worktree import is_linked_worktree
 
             try:
                 dest = target / GROK_PLUGIN_DEST
@@ -6161,33 +6516,6 @@ def repair(
                 activate_grok_plugin(target)
             except Exception:
                 skipped.append(finding)
-                continue
-            repaired.append(finding)
-            continue
-
-        if kind == "agy_plugin_drift":
-            if any(f["kind"] == "agy_plugin_drift" for f in repaired):
-                repaired.append(finding)
-                continue
-            from workbay_bootstrap.adopt import (
-                _materialize_generated_with_local_agy,
-                _primary_has_effective_agy,
-            )
-
-            try:
-                if is_linked_worktree(target):
-                    primary = primary_overlay_root(target)
-                    if primary is not None and _primary_has_effective_agy(primary):
-                        _materialize_generated_with_local_agy(target, primary)
-                write_agy_plugins_pointer(target)
-                problems = agy_plugin_surface_problems(target)
-            except Exception:
-                skipped.append(finding)
-                continue
-            if problems:
-                stamped = dict(finding)
-                stamped["message"] = "; ".join(problems)
-                skipped.append(stamped)
                 continue
             repaired.append(finding)
             continue
@@ -6244,6 +6572,17 @@ def repair(
         # missing_clone / missing_manifest are out of scope here — caller
         # should run install/update instead. Surface as skipped.
         skipped.append(finding)
+
+    # Generator repair can add an effective agy tree. Its matching pointer and
+    # receipt go through the same locked validation as an ordinary agy repair.
+    if not agy_findings and any(f["kind"] in {"generated_drift", "plugin_source_drift"} for f in repaired):
+        agy_findings = _doctor_agy_plugin_surface(target, manifest)
+    if agy_findings:
+        activation = _repair_agy_activation(target, activation_source=overlay_source_root)
+        if activation["action"] in ("applied", "unchanged"):
+            repaired.extend(agy_findings)
+        else:
+            skipped.extend(_skipped_agy_repair(finding, activation) for finding in agy_findings)
 
     # Refresh git hooks path defensively when we touched anything.
     if repaired and (target / ".git").exists():

@@ -369,15 +369,9 @@ run)
     fi
     sha="$(git rev-parse HEAD)"
     echo "remote-gate: pushing ${sha} to ${REMOTE_HOST}:${REMOTE_DIR} (workdir ${WORKDIR})"
-    # Transport ref, deliberately OUTSIDE refs/heads/. The remote consumes the
-    # commit by SHA (git checkout -qf ${sha} below) and never reads this name,
-    # so the ref is a pure object anchor. Under refs/heads/ the branch-naming
-    # pre-push gate classifies it as a published branch and hard-blocks every
-    # gate run, because "remote-gate" cannot satisfy the feature/<task-ref>
-    # grammar. The audited override exists for genuine nonconforming branches;
-    # exporting it here would spam the audit log every run and mask real
-    # refusals. collect_pre_push_branch_updates() only names refs/heads/*, so a
-    # ref in another namespace is skipped rather than overridden.
+    # The remote checks out the commit by SHA. The branch-naming pre-push
+    # hook admits the exact refs/workbay/gate destination as a transport
+    # anchor and validates the branch attached to HEAD when one exists.
     git push --quiet --force "${REMOTE_HOST}:${REMOTE_DIR}" "HEAD:refs/workbay/gate"
     _ssh "set -u
         cd \"\$HOME/${REMOTE_DIR}\" || exit 1

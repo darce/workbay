@@ -26,9 +26,8 @@ _SUCCESS_OUTCOMES = frozenset({"landed", "already_landed", "contained_reaped", "
 _CLEANUP_COMPLETE = frozenset({"reclaimed", "already_retired", "skipped_no_worktree_path"})
 _PAGE_SIZE = 200
 _LOGGER = logging.getLogger(__name__)
-# Statuses a refused retirement may restore. The close compare-and-set returns
-# whichever of these the live row actually held; an earlier snapshot must not.
-_RESTORABLE_PREDECESSOR_STATUSES = frozenset({"planned", "active", "blocked", "review", "validated", "gated"})
+_PREDECESSOR_IDENTITY_FIELDS = ("id", "identity_seq", "cycle_epoch", "task_ref", "lane_id", "branch", "worktree_path")
+_OLDER_REFUSAL_SCAN_BUDGET_S = 5.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -418,294 +417,6 @@ def _is_ancestor(root: Path, ancestor: str, descendant: str) -> bool | None:
     return None
 
 
-@dataclass(frozen=True, slots=True)
-class _NativePredecessorClose:
-    """Live compensation context, never a deserialized milestone permit."""
-
-    before: dict[str, Any]
-    policy: dict[str, Any]
-    closed: dict[str, Any]
-    binding: Any
-
-
-_NATIVE_PREDECESSOR_STATUSES = frozenset({"validated", "gated"})
-_NATIVE_CLOSE_IDENTITY = (
-    "id",
-    "task_ref",
-    "lane_id",
-    "identity_seq",
-    "branch",
-    "worktree_path",
-    "branch_tip_sha",
-    "branch_tip_source",
-    "owner_agent",
-    "lane_kind",
-    "reclaim_fence",
-)
-
-
-def _native_predecessor_policy(conn: Any, row: Mapping[str, Any]) -> dict[str, Any] | None:
-    policy = conn.execute("SELECT * FROM lane_validation_state WHERE lane_row_id=?", (row["id"],)).fetchone()
-    return dict(policy) if policy is not None else None
-
-
-def _restore_native_predecessor(claim: object) -> bool:
-    """Compensate this close using retained policy, source and producer custody.
-
-    This reuses an already persisted milestone, without minting a permit or
-    appending another validation event. Git probes precede the writer lock;
-    the transaction fences the exact merged row and retained policy again.
-    """
-    if not isinstance(claim, _NativePredecessorClose):
-        return False
-    import sqlite3
-
-    from workbay_handoff_mcp import validation_lane
-    from workbay_handoff_mcp.lane_resource_producer import execute_lane_change, prepare_lane_binding
-
-    from workbay_orchestrator_mcp.lanes_support import _get_db_connection
-
-    before, closed = claim.before, claim.closed
-    prior_status = before.get("status")
-    if prior_status not in _NATIVE_PREDECESSOR_STATUSES or prior_status not in _RESTORABLE_PREDECESSOR_STATUSES:
-        return False
-    try:
-        with _get_db_connection() as conn:
-            current = conn.execute("SELECT * FROM worktree_lanes WHERE id=?", (before["id"],)).fetchone()
-            if current is None or dict(current) != closed or current["status"] != "merged":
-                return False
-            if _native_predecessor_policy(conn, before) != claim.policy:
-                return False
-            source_current = validation_lane.policy_source_current(conn, current)
-        if not source_current:
-            return False
-        binding = prepare_lane_binding(before["worktree_path"], before["branch"])
-        if binding != claim.binding:
-            return False
-        with _get_db_connection(begin_immediate=True) as conn:
-            current = conn.execute("SELECT * FROM worktree_lanes WHERE id=?", (before["id"],)).fetchone()
-            if current is None or dict(current) != closed:
-                return False
-            policy = _native_predecessor_policy(conn, before)
-            if (
-                policy != claim.policy
-                or policy is None
-                or (policy["task_ref"], policy["lane_id"], policy["milestone"])
-                != (before["task_ref"], before["lane_id"], prior_status)
-            ):
-                return False
-            # An immutable native event, not caller JSON, establishes the
-            # milestone being restored. Policy changes invalidate the claim.
-            event = conn.execute(
-                "SELECT result_json FROM lane_validation_events WHERE lane_row_id=? AND milestone=? ORDER BY id DESC LIMIT 1",
-                (before["id"], prior_status),
-            ).fetchone()
-            if event is None or event[0] != policy["result_json"]:
-                return False
-            result = json.loads(policy["result_json"])
-            if hashlib.sha256(Path(result["receipt_path"]).read_bytes()).hexdigest() != result["receipt_sha256"]:
-                return False
-            if result["source"]["tip"]["commit"] != before["branch_tip_sha"]:
-                return False
-            if prior_status == "gated":
-                # Reuse the canonical policy's source/custody/findings/blocker
-                # guard on the status this close replaced, never a new policy.
-                if validation_lane.transition_error(conn, before, "merged", source_current=source_current):
-                    return False
-            elif (
-                conn.execute(
-                    "SELECT 1 FROM blockers WHERE task_ref=? AND (lane_id=? OR lane_id IS NULL) AND status='open' LIMIT 1",
-                    (before["task_ref"], before["lane_id"]),
-                ).fetchone()
-                is not None
-            ):
-                return False
-            cursor, receipt = execute_lane_change(
-                conn,
-                "UPDATE worktree_lanes SET status=?, updated_at=datetime('now') WHERE id=? AND status='merged' AND cycle_epoch IS ?",
-                (prior_status, before["id"], closed["cycle_epoch"]),
-                binding=binding,
-                task_ref=before["task_ref"],
-                lane_id=before["lane_id"],
-                operation="restore_contained_predecessor",
-                expected_row=dict(current),
-            )
-            if cursor.rowcount != 1 or receipt.get("knowledge") != "observed":
-                # Do not commit a milestone when source/custody is UNKNOWN.
-                raise ValueError("native predecessor restoration custody unknown")
-        return True
-    except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
-        return False
-
-
-def _close_native_predecessor(
-    *,
-    root: Path,
-    task_ref: str,
-    lane_id: str,
-    lane_row: Mapping[str, object],
-    containing_sha: str,
-) -> tuple[bool, str | None, dict[str, object] | None]:
-    """Keep the native close on the existing guarded Handoff/Git authority.
-
-    Premarking merged defeats active-policy admission (which requires gated),
-    so only the legacy path uses that claim. A validated lane remains held.
-    """
-    from uuid import uuid4
-
-    from workbay_handoff_mcp import validation_lane
-    from workbay_handoff_mcp.lane_notes import merge_lane_notes, notes_envelope
-    from workbay_handoff_mcp.lane_resource_producer import prepare_lane_binding
-
-    from workbay_orchestrator_mcp.lanes_support import _get_db_connection
-
-    from . import offload_pass
-
-    with _get_db_connection() as conn:
-        row = conn.execute(
-            "SELECT * FROM worktree_lanes WHERE task_ref=? AND lane_id=?", (task_ref, lane_id)
-        ).fetchone()
-        if row is None:
-            return False, "contained_lane_close_failed:lane_missing", None
-        before = dict(row)
-        if any(before[k] != lane_row.get(k) for k in ("branch", "worktree_path", "branch_tip_sha")):
-            return False, "contained_lane_close_failed:predecessor_identity_changed", None
-        policy = _native_predecessor_policy(conn, before)
-        fresh = validation_lane.policy_source_current(conn, row)
-        error = validation_lane.transition_error(conn, row, "merged", source_current=fresh)
-        if policy is None or before["status"] not in _NATIVE_PREDECESSOR_STATUSES or error:
-            return False, f"contained_lane_close_failed:{error or 'native_policy_unavailable'}", None
-
-    binding = prepare_lane_binding(before["worktree_path"], before["branch"])
-    if binding.reason or binding.resource is None or binding.source is None:
-        return False, "contained_lane_close_failed:native_source_custody_unknown", None
-    # The existing close port persists notes atomically with its status write.
-    # Bind compensation to this invocation, including failures after commit;
-    # another actor's merge must never be adopted as this attempt's close.
-    before_notes = before["notes"]
-    attempt_line = f"Contained predecessor close attempt {uuid4().hex}."
-    if notes_envelope(before_notes) is not None:
-        close_notes = attempt_line
-    else:
-        close_notes = f"{before_notes or ''}\n{attempt_line}"
-    # The exact writer result proves the attempt line was recorded in the
-    # close audit and verifies the original envelope's other bytes.
-    expected_notes = merge_lane_notes(before_notes, close_notes)
-    close_error = None
-    try:
-        result = offload_pass.close_offload_lane_merged(
-            task_ref=task_ref,
-            lane_id=lane_id,
-            notes=close_notes,
-            force=True,
-            orchestrator_root=root,
-            lane_row=before,
-            landed_sha=containing_sha,
-        )
-        if not isinstance(result, Mapping) or result.get("ok") is not True:
-            close_error = (
-                str(result.get("error") or "unreadable_result") if isinstance(result, Mapping) else "unreadable_result"
-            )
-    except Exception as exc:
-        close_error = type(exc).__name__
-    with _get_db_connection() as conn:
-        row = conn.execute("SELECT * FROM worktree_lanes WHERE id=?", (before["id"],)).fetchone()
-        after = dict(row) if row is not None else {}
-    if after == before and close_error:
-        return False, f"contained_lane_close_failed:{close_error}", None
-    if (
-        any(after.get(k) != before[k] for k in _NATIVE_CLOSE_IDENTITY)
-        or after.get("status") != "merged"
-        or after.get("landing_commit_sha") != containing_sha
-        or after.get("notes") != expected_notes
-    ):
-        return False, "contained_lane_close_failed:predecessor_identity_changed", None
-    claim = _NativePredecessorClose(before, policy, after, binding)
-    replaced = dict(before, _native_close=claim)
-    if close_error:
-        if not _undo_contained_predecessor_merge(
-            task_ref=task_ref,
-            lane_id=lane_id,
-            prior_status=before["status"],
-            branch=before["branch"],
-            worktree_path=before["worktree_path"],
-            branch_tip_sha=before["branch_tip_sha"],
-            native_close=claim,
-        ):
-            return False, "contained_lane_close_failed:predecessor_open_row_restore_failed", None
-        return False, f"contained_lane_close_failed:{close_error}", None
-    return True, None, replaced
-
-
-def _undo_contained_predecessor_merge(
-    *,
-    task_ref: str,
-    lane_id: str,
-    prior_status: str,
-    branch: object,
-    worktree_path: object,
-    branch_tip_sha: object,
-    expected_cycle_epoch: int | None = None,
-    native_close: object = None,
-) -> bool:
-    """Put back the status a compare-and-set close claimed, if that claim is still merged."""
-
-    if prior_status in _NATIVE_PREDECESSOR_STATUSES:
-        if not isinstance(native_close, _NativePredecessorClose):
-            return False
-        expected = (task_ref, lane_id, prior_status, branch, worktree_path, branch_tip_sha)
-        observed = tuple(
-            native_close.before.get(k)
-            for k in (
-                "task_ref",
-                "lane_id",
-                "status",
-                "branch",
-                "worktree_path",
-                "branch_tip_sha",
-            )
-        )
-        return expected == observed and _restore_native_predecessor(native_close)
-
-    if prior_status not in _RESTORABLE_PREDECESSOR_STATUSES:
-        return False
-    if expected_cycle_epoch is None or isinstance(expected_cycle_epoch, bool) or not isinstance(expected_cycle_epoch, int):
-        return False
-
-    import sqlite3
-
-    from workbay_orchestrator_mcp.lanes_support import _get_db_connection
-
-    try:
-        with _get_db_connection(begin_immediate=True) as conn:
-            cursor = conn.execute(
-                """
-                UPDATE worktree_lanes
-                SET status = ?,
-                    updated_at = datetime('now')
-                WHERE task_ref = ? AND lane_id = ?
-                  AND status = 'merged'
-                  AND branch IS ?
-                  AND worktree_path IS ?
-                  AND branch_tip_sha IS ?
-                  AND cycle_epoch = ?
-                  AND landing_commit_sha IS NULL
-                """,
-                (
-                    prior_status,
-                    task_ref,
-                    lane_id,
-                    branch,
-                    worktree_path,
-                    branch_tip_sha,
-                    expected_cycle_epoch,
-                ),
-            )
-            return int(cursor.rowcount or 0) == 1
-    except sqlite3.Error:
-        return False
-
-
 def _cas_close_contained_predecessor(
     *,
     root: Path,
@@ -714,146 +425,66 @@ def _cas_close_contained_predecessor(
     lane_row: Mapping[str, object],
     containing_sha: str,
 ) -> tuple[bool, str | None, dict[str, object] | None]:
-    """Compare-and-set the live predecessor row to merged.
+    """Close through the Handoff transaction with the exact observed row."""
+    from uuid import uuid4
 
-    The expected status is the row's actual status at close time, never the
-    caller's earlier snapshot. On success the returned mapping's ``status`` is
-    the value that close replaced. A conflicting write leaves the row untouched.
-    """
-
-    import sqlite3
-
-    from workbay_orchestrator_mcp.lanes_support import _get_db_connection
+    from workbay_handoff_mcp import lanes_recording
+    from workbay_handoff_mcp.lane_notes import merge_lane_notes, notes_envelope
 
     from . import offload_pass
 
-    # Native policy requires the real gated row at its close port. Do not
-    # premark it merged or bypass the canonical transition/source guards.
+    before_notes = lane_row.get("notes")
+    native_close = lane_row.get("status") in {"validated", "gated"}
+    if native_close:
+        attempt = f"Contained predecessor close attempt {uuid4().hex}."
+        close_notes = attempt if notes_envelope(before_notes) is not None else f"{before_notes or ''}\n{attempt}"
+    else:
+        close_notes = "Closed after exact lane tip was verified inside the explicit feature integration ref."
     try:
-        with _get_db_connection() as conn:
-            native_row = conn.execute(
-                "SELECT * FROM worktree_lanes WHERE task_ref=? AND lane_id=?", (task_ref, lane_id)
-            ).fetchone()
-            native_policy = _native_predecessor_policy(conn, dict(native_row)) if native_row is not None else None
-    except sqlite3.Error as exc:
-        return False, f"contained_lane_close_failed:{type(exc).__name__}", None
-    if native_row is not None and (native_row["status"] in _NATIVE_PREDECESSOR_STATUSES or native_policy is not None):
-        try:
-            return _close_native_predecessor(
-                root=root,
-                task_ref=task_ref,
-                lane_id=lane_id,
-                lane_row=lane_row,
-                containing_sha=containing_sha,
-            )
-        except Exception as exc:
-            return False, f"contained_lane_close_failed:{type(exc).__name__}", None
-
-    expected_branch = lane_row.get("branch")
-    expected_worktree = lane_row.get("worktree_path")
-    expected_tip = lane_row.get("branch_tip_sha")
-    try:
-        with _get_db_connection(begin_immediate=True) as conn:
-            probed = conn.execute(
-                """
-                SELECT id, status, branch, worktree_path, branch_tip_sha, cycle_epoch
-                FROM worktree_lanes
-                WHERE task_ref = ? AND lane_id = ?
-                """,
-                (task_ref, lane_id),
-            ).fetchone()
-            if probed is None:
-                return False, "contained_lane_close_failed:lane_missing", None
-            replaced_status = probed["status"]
-            if replaced_status in _NATIVE_PREDECESSOR_STATUSES or _native_predecessor_policy(
-                conn, {"id": probed["id"]}
-            ):
-                return False, "contained_lane_close_failed:predecessor_status_changed", None
-            if not isinstance(replaced_status, str) or not replaced_status:
-                return False, "contained_lane_close_failed:status_unreadable", None
-            if (
-                probed["branch"] != expected_branch
-                or probed["worktree_path"] != expected_worktree
-                or probed["branch_tip_sha"] != expected_tip
-            ):
-                return False, "contained_lane_close_failed:predecessor_identity_changed", None
-            cursor = conn.execute(
-                """
-                UPDATE worktree_lanes
-                SET status = 'merged',
-                    updated_at = datetime('now')
-                WHERE task_ref = ? AND lane_id = ?
-                  AND status = ?
-                  AND branch IS ?
-                  AND worktree_path IS ?
-                  AND branch_tip_sha IS ?
-                  AND cycle_epoch IS ?
-                """,
-                (
-                    task_ref,
-                    lane_id,
-                    replaced_status,
-                    probed["branch"],
-                    probed["worktree_path"],
-                    probed["branch_tip_sha"],
-                    probed["cycle_epoch"],
-                ),
-            )
-            if int(cursor.rowcount or 0) != 1:
-                return False, "contained_lane_close_failed:predecessor_status_changed", None
-            after_cas = conn.execute(
-                "SELECT cycle_epoch FROM worktree_lanes WHERE id = ?",
-                (probed["id"],),
-            ).fetchone()
-            claimed_cycle_epoch = after_cas["cycle_epoch"] if after_cas is not None else None
-    except sqlite3.Error as exc:
-        return False, f"contained_lane_close_failed:{type(exc).__name__}", None
-
-    replaced = {
-        "status": replaced_status,
-        "branch": expected_branch,
-        "worktree_path": expected_worktree,
-        "branch_tip_sha": expected_tip,
-        "cycle_epoch": claimed_cycle_epoch,
-    }
-    live_row = dict(lane_row)
-    live_row["status"] = replaced_status
-    try:
-        close_result = offload_pass.close_offload_lane_merged(
+        result = offload_pass.close_offload_lane_merged(
             task_ref=task_ref,
             lane_id=lane_id,
-            notes="Closed after exact lane tip was verified inside the explicit feature integration ref.",
+            notes=close_notes,
             force=True,
             orchestrator_root=root,
-            lane_row=live_row,
+            lane_row=dict(lane_row),
             landed_sha=containing_sha,
+            # This is the exact containing commit already checked by the
+            # drain and recorded in its cleanup intent.
+            _integration_receipt=None,
         )
     except Exception as exc:
-        if not _undo_contained_predecessor_merge(
-            task_ref=task_ref,
-            lane_id=lane_id,
-            prior_status=replaced_status,
-            branch=expected_branch,
-            worktree_path=expected_worktree,
-            branch_tip_sha=expected_tip,
-            expected_cycle_epoch=claimed_cycle_epoch,
-        ):
-            return False, "contained_lane_close_failed:predecessor_open_row_restore_failed", None
         return False, f"contained_lane_close_failed:{type(exc).__name__}", None
-    if not isinstance(close_result, Mapping) or close_result.get("ok") is not True:
-        reason = close_result.get("error") if isinstance(close_result, Mapping) else None
-        if not _undo_contained_predecessor_merge(
-            task_ref=task_ref,
-            lane_id=lane_id,
-            prior_status=replaced_status,
-            branch=expected_branch,
-            worktree_path=expected_worktree,
-            branch_tip_sha=expected_tip,
-            expected_cycle_epoch=claimed_cycle_epoch,
-        ):
-            return False, "contained_lane_close_failed:predecessor_open_row_restore_failed", None
-        return False, f"contained_lane_close_failed:{reason or 'unreadable_result'}", None
-    return True, None, replaced
+    if not isinstance(result, Mapping):
+        return False, "contained_lane_close_failed:unreadable_result", None
+    if result.get("reason") == "illegal_transition":
+        return False, f"illegal_transition:{result.get('from')}->{result.get('to')}", None
+    if result.get("ok") is not True:
+        if native_close:
+            try:
+                data = _data(lanes_recording.get_lane(task_ref=task_ref, lane_id=lane_id)) or {}
+                current = data.get("lane")
+                expected_notes = merge_lane_notes(before_notes, close_notes)
+            except Exception as exc:
+                return False, f"contained_lane_close_failed:{type(exc).__name__}", None
+            if (
+                isinstance(current, dict)
+                and current.get("status") == "merged"
+                and (current.get("landing_commit_sha") != containing_sha or current.get("notes") != expected_notes)
+            ):
+                return False, "contained_lane_close_failed:predecessor_identity_changed", None
+        reason = result.get("error") or result.get("reason") or "unreadable_result"
+        return False, f"contained_lane_close_failed:{reason}", None
+    closed = result.get("lane")
+    if result.get("already_terminal") is True:
+        return True, "already_terminal", closed
+    if (
+        not isinstance(closed, dict)
+        or closed.get("status") != "merged"
+        or closed.get("landing_commit_sha") != containing_sha
+    ):
+        return False, "contained_lane_close_failed:predecessor_identity_changed", None
+    return True, None, closed
 
 
 def _prepare_contained_landing(
@@ -867,14 +498,8 @@ def _prepare_contained_landing(
     run_id: str,
     lane_row: Mapping[str, object],
     existing_containing_sha: str | None = None,
-    replaced_status: dict[str, object] | None = None,
 ) -> tuple[bool, str | None, str | None]:
-    """Persist containment, preflight retirement, then close before replay.
-
-    When ``replaced_status`` is supplied and the close commits, it receives the
-    status the compare-and-set replaced plus the branch and worktree that close
-    bound. Callers that reopen after a refused retirement must use that value.
-    """
+    """Persist containment, preflight retirement, then close before replay."""
 
     from .. import lane_reaping
     from . import landing_cleanup
@@ -978,18 +603,21 @@ def _prepare_contained_landing(
     except Exception as exc:
         return False, f"predecessor_retire_preflight_state_reset_failed:{type(exc).__name__}", containing_sha
 
-    closed, close_error, replaced = _cas_close_contained_predecessor(
+    closed, close_reason, terminal_row = _cas_close_contained_predecessor(
         root=root,
         task_ref=task_ref,
         lane_id=lane_id,
         lane_row=lane_row,
         containing_sha=containing_sha,
     )
-    if not closed or replaced is None:
-        return False, close_error or "contained_lane_close_failed:unreadable_result", containing_sha
-    if replaced_status is not None:
-        replaced_status.clear()
-        replaced_status.update(replaced)
+    if not closed or terminal_row is None:
+        return False, close_reason or "contained_lane_close_failed:unreadable_result", containing_sha
+    if close_reason == "already_terminal" and (
+        terminal_row.get("status") != "merged"
+        or terminal_row.get("landing_commit_sha") != containing_sha
+        or terminal_row.get("branch_tip_sha") != expected_tip
+    ):
+        return False, close_reason, containing_sha
     return True, None, containing_sha
 
 
@@ -1045,90 +673,6 @@ def _is_retire_preflight_refusal(intent: Mapping[str, object] | None) -> bool:
         return False
     error = intent.get("last_error")
     return isinstance(error, str) and error.startswith("predecessor_retire_preflight_")
-
-
-def _reopen_predecessor_after_refusal(
-    intent: Mapping[str, object],
-    *,
-    attempt_row: Mapping[str, object] | None,
-    task_ref: str,
-    lane_id: str,
-    reason: str,
-) -> tuple[bool, str | None]:
-    """Undo only this attempt's close, restoring the status that close replaced.
-
-    ``attempt_row["status"]`` is the value the compare-and-set close returned.
-    Restore it only while the row is still the merged identity that close
-    produced (same branch, worktree, and tip). Any other state fails closed.
-    """
-
-    if attempt_row is None:
-        return False, "predecessor_open_row_not_closed_by_attempt"
-    lane_row = attempt_row
-    prior_status = lane_row.get("status")
-    if prior_status not in _RESTORABLE_PREDECESSOR_STATUSES:
-        return True, None
-    worktree_path = lane_row.get("worktree_path")
-    branch = lane_row.get("branch")
-    if not isinstance(worktree_path, str) or not isinstance(branch, str) or not Path(worktree_path).exists():
-        if prior_status in _NATIVE_PREDECESSOR_STATUSES:
-            return False, "predecessor_open_row_native_source_unavailable"
-        return True, None
-
-    try:
-        from workbay_handoff_mcp import lanes_recording
-
-        current = _data(lanes_recording.get_lane(lane_id=lane_id, task_ref=task_ref))
-    except Exception as exc:
-        return False, f"predecessor_open_row_probe_failed:{type(exc).__name__}"
-    current_lane = current.get("lane") if isinstance(current, Mapping) else None
-    if not isinstance(current_lane, Mapping):
-        return False, "predecessor_open_row_probe_failed"
-    if current_lane.get("status") != "merged":
-        return False, "predecessor_open_row_status_changed"
-    identity = intent.get("identity")
-    if not isinstance(identity, Mapping):
-        return False, "predecessor_open_row_identity_unavailable"
-    if (
-        current_lane.get("branch") != branch
-        or current_lane.get("worktree_path") != worktree_path
-        or current_lane.get("branch_tip_sha") != identity.get("expected_tip")
-        or current_lane.get("landing_commit_sha") != identity.get("landing_commit")
-    ):
-        return False, "predecessor_open_row_identity_changed"
-
-    if prior_status in _NATIVE_PREDECESSOR_STATUSES:
-        if not _undo_contained_predecessor_merge(
-            task_ref=task_ref,
-            lane_id=lane_id,
-            prior_status=str(prior_status),
-            branch=branch,
-            worktree_path=worktree_path,
-            branch_tip_sha=identity.get("expected_tip"),
-            native_close=lane_row.get("_native_close"),
-        ):
-            return False, "predecessor_open_row_native_restore_held"
-        return True, None
-
-    try:
-        reopened = lanes_recording.open_lane(
-            lane_id=lane_id,
-            worktree_path=worktree_path,
-            branch=branch,
-            task_ref=task_ref,
-            status=str(prior_status),
-            expected_status="merged",
-            reopen_reason=f"contained predecessor retirement refused: {reason[:240]}",
-        )
-    except Exception as exc:
-        return False, f"predecessor_open_row_restore_failed:{type(exc).__name__}"
-    if not isinstance(reopened, Mapping) or reopened.get("ok") is not True:
-        return False, "predecessor_open_row_restore_failed"
-    return True, None
-
-
-_PREDECESSOR_IDENTITY_FIELDS = ("task_ref", "lane_id", "branch", "worktree_path")
-_OLDER_REFUSAL_SCAN_BUDGET_S = 5.0
 
 
 def _checked_predecessor_identity(row: Mapping[str, object]) -> dict[str, object]:
@@ -1306,7 +850,6 @@ def prepare_contained_predecessors(
             candidates.add(matching_base_tips[0])
 
     queued: dict[str, tuple[dict[str, object], dict[str, object]]] = {}
-    closed_by_attempt: dict[str, dict[str, object]] = {}
     retired: list[dict[str, object]] = []
     kept: dict[str, str] = {}
     # Lanes this landing has retired (or found already retired), with the identity checked for each.
@@ -1467,8 +1010,6 @@ def prepare_contained_predecessors(
                 continue
             from workbay_handoff_mcp import lanes_recording
 
-            # The compare-and-set fences task, lane, tip and source, not the branch or
-            # worktree this loop checked. Keep what was checked and refuse any drift.
             checked_identity = _checked_predecessor_identity(row)
             expected_source = row.get("branch_tip_source")
             refresh_result = lanes_recording.update_lane(
@@ -1478,6 +1019,7 @@ def prepare_contained_predecessors(
                 branch_tip_source="branch",
                 expected_branch_tip_sha=predecessor_tip,
                 expected_branch_tip_source=expected_source if isinstance(expected_source, str) else None,
+                _expected_row={**checked_identity, "status": row["status"]},
             )
             refresh_data = _data(refresh_result)
             refreshed_row = refresh_data.get("lane") if refresh_data is not None else None
@@ -1508,7 +1050,6 @@ def prepare_contained_predecessors(
                 queued[predecessor_id] = (identity, dict(row))
                 continue
 
-        replaced_status: dict[str, object] = {}
         prepared, prepare_error, containing_sha = _prepare_contained_landing(
             root=root,
             state_dir=Path(state_dir).expanduser().resolve(),
@@ -1519,7 +1060,6 @@ def prepare_contained_predecessors(
             run_id=run_id,
             lane_row=row,
             existing_containing_sha=landing_commit,
-            replaced_status=replaced_status,
         )
         if not prepared or containing_sha != landing_commit:
             reason = prepare_error or "contained_landing_unverified"
@@ -1542,10 +1082,6 @@ def prepare_contained_predecessors(
             kept[predecessor_id] = reason
             continue
         queued[predecessor_id] = (identity, dict(row))
-        # Recovery must restore the status this close replaced. The row captured
-        # at scan time can already be stale by the time the compare-and-set runs.
-        if replaced_status.get("status") in _RESTORABLE_PREDECESSOR_STATUSES:
-            closed_by_attempt[predecessor_id] = dict(replaced_status)
 
     try:
         drain = landing_cleanup.drain_pending_cleanup_intents(root, max_intents=10, budget_seconds=30)
@@ -1566,16 +1102,6 @@ def prepare_contained_predecessors(
         else:
             reason = _predecessor_reason(intent)
             if isinstance(intent, Mapping) and intent.get("local_status") == "pending":
-                reopened, reopen_error = _reopen_predecessor_after_refusal(
-                    intent,
-                    attempt_row=closed_by_attempt.get(predecessor_id),
-                    task_ref=task_ref,
-                    lane_id=predecessor_id,
-                    reason=reason,
-                )
-                if not reopened:
-                    reason = reopen_error or "predecessor_open_row_restore_failed"
-
                 last_error = intent.get("last_error")
                 if not isinstance(last_error, str) or not last_error.startswith("predecessor_retire_preflight_"):
                     last_error = f"predecessor_retire_preflight_refused:{last_error or reason}"
@@ -1589,8 +1115,7 @@ def prepare_contained_predecessors(
                             last_error=last_error,
                             next_attempt_at=None,
                         )
-                        if reopened:
-                            reason = _predecessor_reason(updated)
+                        reason = _predecessor_reason(updated)
                 except Exception as exc:
                     reason = f"predecessor_refusal_persist_failed:{type(exc).__name__}"
             kept[predecessor_id] = reason

@@ -1,6 +1,6 @@
 """One landing predicate for every writer that makes a lane or task terminal.
 
-``close_lane`` (closed and merged), the transition of a task to ``done``,
+``close_lane`` (closed), the transition of a task to ``done``,
 ``archive`` and ``reap_done`` all ask the same question: does any lane of the
 task hold work whose live branch tip is not on the registered integration ref?
 Each of them calls :func:`unlanded_lane_tips`; none carries a second
@@ -20,6 +20,9 @@ A not-landed lane is harmless only when
 A probe failure, an unresolvable integration ref or an unreadable ref is
 unlanded: unknown keeps the lane open [CAL-02][SECD-05]. A gone branch ref with
 a NULL row tip names no commit, so it is not unlanded.
+
+A newly merged lane requires positive proof of the tip and the integration
+commit. The ordinary-close exceptions are insufficient for a merge.
 
 The registered integration ref is the task's ``target_branch``, else the lane
 manifest's ``integration_branch``, else ``main``: one registration, answered by
@@ -183,13 +186,24 @@ def registered_integration_ref(
     the proof [SECD-05]. Without a named ref, an unreadable registration falls
     back to ``target_branch`` or ``main``, which only narrows it [CAL-02].
     """
+    ref, _target = _registered_integration(conn, task_ref, landed=landed)
+    return ref
+
+
+def _task_target_branch(conn: sqlite3.Connection, task_ref: str) -> str | None:
     row = conn.execute("SELECT target_branch FROM handoff_state WHERE task_ref = ?", (task_ref,)).fetchone()
-    target = _short_branch(row["target_branch"] if row is not None else None)
+    return _short_branch(row["target_branch"] if row is not None else None)
+
+
+def _registered_integration(
+    conn: sqlite3.Connection, task_ref: str, *, landed: LandedIntegration | None = None
+) -> tuple[str, str | None]:
+    target = _task_target_branch(conn, task_ref)
     if landed is None:
         landed = current_landed_integration(task_ref)
     named = _short_branch(landed.ref) if landed is not None else None
     if named is None and target is not None:
-        return target
+        return target, target
     # The predicate reads the manifest and may run git: never under RESERVED [CON-21].
     assert_no_write_lock_held("landing_registration")
     try:
@@ -209,8 +223,8 @@ def registered_integration_ref(
     if named is not None:
         if registered != named:
             raise UnregisteredIntegrationRefError(named, error or "integration_ref_not_task_registered")
-        return named
-    return registered or target or _RELEASE_LINE
+        return named, target
+    return registered or target or _RELEASE_LINE, target
 
 
 def _lane_rows(conn: sqlite3.Connection, task_ref: str, lane_ids: Iterable[str] | None) -> list[sqlite3.Row]:
@@ -286,6 +300,110 @@ def _discarded(conn: sqlite3.Connection, task_ref: str, lane_id: str, tip: str) 
         (task_ref, discard_decision_id(task_ref, lane_id, tip)),
     ).fetchone()
     return row is not None
+
+
+@dataclass(frozen=True)
+class LaneMergeProbe:
+    tip: str | None
+    tip_source: str | None
+    integration_ref: str | None
+    landing_commit: str | None = None
+    reason: str | None = None
+    target_branch: str | None = None
+
+
+def merge_registration_current(conn: sqlite3.Connection, task_ref: str, probe: LaneMergeProbe) -> bool:
+    """Recheck the SQL registration used by the Git proof under the write lock."""
+    target = _task_target_branch(conn, task_ref)
+    if target != probe.target_branch:
+        return False
+    if target is None or target == probe.integration_ref:
+        return True
+    # The registration predicate also admits a named release-line override.
+    landed = current_landed_integration(task_ref)
+    return landed is not None and _short_branch(landed.ref) == probe.integration_ref == _RELEASE_LINE
+
+
+def prove_lane_merge(
+    conn: sqlite3.Connection,
+    lane: Mapping[str, object],
+    *,
+    tip: str | None,
+    tip_source: str | None,
+    landing_commit: str | None,
+    integration_receipt: Mapping[str, object] | None = None,
+) -> LaneMergeProbe:
+    """Observe a commit that contains this lane's named tips before taking the write lock."""
+    from .import_export import _reap_contained, _reap_git, _resolve_integration_sha  # noqa: PLC0415
+
+    task_ref = str(lane["task_ref"])
+    branch = _short_branch(lane["branch"])
+    root = Path(get_runtime_config().git_workspace_root)
+    registered = None
+    try:
+        registered, target = _registered_integration(conn, task_ref)
+        state, live = read_branch_tip(root, branch)
+        stored = _text(lane["branch_tip_sha"])
+        if state == "unreadable":
+            return LaneMergeProbe(tip, tip_source, registered, reason="branch_ref_unreadable")
+        observed_tip = live or stored
+        if observed_tip is None:
+            return LaneMergeProbe(tip, tip_source, registered, reason="lane_tip_unobserved")
+        if tip is not None and tip != observed_tip:
+            return LaneMergeProbe(tip, tip_source, registered, reason="lane_tip_changed")
+        if live is None:
+            tip_source = _text(lane["branch_tip_source"])
+        elif tip_source is None:
+            tip_source = "branch"
+        tip = observed_tip
+        tips = tuple(dict.fromkeys(value for value in (tip, stored) if value is not None))
+        refs = [ref for ref in dict.fromkeys((registered, _RELEASE_LINE)) if ref != branch]
+        integration_shas = [sha for ref in refs if (sha := _resolve_integration_sha(root, ref)) is not None]
+        if not integration_shas:
+            return LaneMergeProbe(tip, tip_source, registered, reason="integration_ref_unresolved")
+
+        def is_commit(sha: str) -> bool:
+            if _HEX40.fullmatch(sha) is None:
+                return False
+            proc = _reap_git(root, "cat-file", "-t", sha)
+            return proc is not None and proc.returncode == 0 and proc.stdout.strip() == b"commit"
+
+        if not all(is_commit(candidate) for candidate in tips):
+            return LaneMergeProbe(tip, tip_source, registered, reason="lane_tip_not_commit")
+        candidate_commits = integration_shas
+        if landing_commit is not None:
+            candidate_commits = (
+                [landing_commit]
+                if is_commit(landing_commit)
+                and any(_reap_contained(root, landing_commit, head) is True for head in integration_shas)
+                else []
+            )
+        for commit in candidate_commits:
+            # A verified producer receipt can bind a squash landing. Both
+            # probes must succeed and the landing cannot predate the lane tip.
+            receipt_covers_tip = integration_receipt is not None and (
+                integration_receipt.get("task_ref") == task_ref
+                and integration_receipt.get("lane_id") == lane["lane_id"]
+                and _short_branch(integration_receipt.get("branch")) == branch
+                and integration_receipt.get("lane_kind") == lane["lane_kind"]
+                and integration_receipt.get("branch_tip") == tip
+                and integration_receipt.get("integration_rev") == commit
+                and integration_receipt.get("ancestral") is False
+                and _short_branch(integration_receipt.get("integration_ref")) in {*refs, "HEAD"}
+                and _reap_contained(root, tip, commit) is False
+                and _reap_contained(root, commit, tip) is False
+            )
+            if all(
+                (value == tip and receipt_covers_tip) or _reap_contained(root, value, commit) is True for value in tips
+            ):
+                return LaneMergeProbe(tip, tip_source, registered, landing_commit=commit, target_branch=target)
+        return LaneMergeProbe(tip, tip_source, registered, reason="tip_not_on_integration")
+    except UnregisteredIntegrationRefError as exc:
+        return LaneMergeProbe(tip, tip_source, exc.ref, reason=f"{UNREGISTERED_INTEGRATION_REF_REASON}:{exc.detail}")
+    except (sqlite3.Error, WriteLockHeldAcrossBlockingWorkError):
+        raise
+    except Exception as exc:  # noqa: BLE001 - an unknown probe cannot authorize a merge
+        return LaneMergeProbe(tip, tip_source, registered, reason=f"{PROBE_FAILED_REASON}:{type(exc).__name__}")
 
 
 def unlanded_lane_tips(

@@ -76,7 +76,7 @@ def _git(cwd: Path, args: list[str], *, timeout_s: float = _GIT_TIMEOUT_S) -> su
             check=False,
             timeout=max(0.01, timeout_s),
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, subprocess.TimeoutExpired, UnicodeError):
         return None
 
 
@@ -229,6 +229,20 @@ def _read_porcelain(path: Path, *, timeout_s: float = _GIT_TIMEOUT_S) -> str | N
     return (result.stdout or "").rstrip("\n")
 
 
+def _ignored_content_reason(checkout: Path) -> str | None:
+    try:
+        from workbay_orchestrator_mcp.lane_reaping import _probe_worktree_ignored  # noqa: PLC0415
+
+        ignored_ok, _ignored_detail = _probe_worktree_ignored(str(checkout))
+    except Exception:  # noqa: BLE001 — an unavailable ignored-content policy cannot authorize deletion
+        return "tombstone_guard_unavailable"
+    if ignored_ok is False:
+        return "tombstone_foreign_content"
+    if ignored_ok is not True:
+        return "tombstone_guard_unavailable"
+    return None
+
+
 def _foreign_content_reason(intent: dict[str, Any], tombstone: Path, *, timeout_s: float) -> str | None:
     if "landing_intent_id" in intent:
         return _landing_content_reason(intent, tombstone, timeout_s=timeout_s)
@@ -248,16 +262,8 @@ def _foreign_content_reason(intent: dict[str, Any], tombstone: Path, *, timeout_
     status = _read_porcelain(tombstone, timeout_s=timeout_s)
     if status is None:
         return "tombstone_guard_unavailable"
-    try:
-        from workbay_orchestrator_mcp.lane_reaping import _probe_worktree_ignored  # noqa: PLC0415
-
-        ignored_ok, _ignored_detail = _probe_worktree_ignored(str(tombstone))
-    except Exception:  # noqa: BLE001 — an unavailable ignored-content policy cannot authorize deletion
-        return "tombstone_guard_unavailable"
-    if ignored_ok is None:
-        return "tombstone_guard_unavailable"
-    if ignored_ok is False:
-        return "tombstone_foreign_content"
+    if reason := _ignored_content_reason(tombstone):
+        return reason
     if any(line and not (line.startswith(" D ") or line.startswith("!! ")) for line in status.splitlines()):
         return "tombstone_foreign_content"
     return None
@@ -276,7 +282,8 @@ def _landing_content_reason(intent: dict[str, Any], checkout: Path, *, timeout_s
         return "tombstone_foreign_identity"
     if refusal := _landing_admin_reason(intent):
         return refusal
-    if _entry_exists(dot_git):
+    has_git_pointer = _entry_exists(dot_git)
+    if has_git_pointer:
         observed = _admin_identity(checkout, timeout_s=timeout_s, linked_only=False)
         if observed is None:
             return "tombstone_guard_unavailable"
@@ -304,8 +311,18 @@ def _landing_content_reason(intent: dict[str, Any], checkout: Path, *, timeout_s
         return "tombstone_guard_unavailable"
     if any(entry and not entry.startswith("H ") for entry in tracked.split("\0")):
         return "tombstone_foreign_content"
-    if any(entry and not (redo and entry.startswith(" D ")) for entry in status.stdout.split("\0")):
-        return "tombstone_foreign_content"
+    has_ignored = False
+    for entry in status.stdout.split("\0"):
+        if entry.startswith("!! "):
+            has_ignored = True
+        elif entry and not (redo and entry.startswith(" D ")):
+            # Reject rename/copy records before reading their second NUL-delimited path.
+            return "tombstone_foreign_content"
+    if has_ignored:
+        if not has_git_pointer:
+            # Git discovery could select a parent repository without the checkout's pointer.
+            return "tombstone_guard_unavailable"
+        return _ignored_content_reason(checkout)
     return None
 
 
@@ -1233,7 +1250,15 @@ def resume_landing_retirement(root: Path, landing: Mapping[str, Any], *, deadlin
         or intent.get("original_worktree_path") != _resolved_text(row.get("worktree_path"))
     ):
         return False, "tombstone_foreign_identity"
-    return _finish_retirement(root, path, intent, landing_lock_held=True, deadline=deadline)
+    from ..lane_reaping import _RECLAIM_BOOTSTRAP_INTEGRATION  # noqa: PLC0415
+
+    # Replay reaches the tombstone before the ordinary reclaim path can supply this context.
+    integration = _RECLAIM_BOOTSTRAP_INTEGRATION.get() or (root, identity["integration_ref"])
+    token = _RECLAIM_BOOTSTRAP_INTEGRATION.set(integration)
+    try:
+        return _finish_retirement(root, path, intent, landing_lock_held=True, deadline=deadline)
+    finally:
+        _RECLAIM_BOOTSTRAP_INTEGRATION.reset(token)
 
 
 def _finish_retirement(

@@ -3,6 +3,17 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.56] — 2026-11-30
+
+### Added
+- Add `canon_vm_sync` portable read-only canon release publisher and wire `workbay_protocol.canon_pin` single-source-of-truth resolution across `lane_prompt` and `review_cycle_dispatch` (`internal`).
+- Authenticate host-owned pre-spawn refusals and `admitted_crash` operator recovery in `nonexecution_history` (`internal`).
+
+### Fixed
+- Scope `nonexecution_history` host-artifact and reservation checks by `subject_branch` and allow historical `review_budget_exhausted` non-reserved refusal rows (`internal`, F32582).
+- Honor explicit `integration_ref`, union committed `.workbay-bootstrap.json`, and allow regenerable ignored files during landing retirement (`internal`, F32583).
+- Bound hook-reach probes across launcher scripts, console scripts, and in-repo virtualenvs (`internal`, `internal`).
+
 ## [0.3.55] — 2026-11-27
 
 ### Fixed

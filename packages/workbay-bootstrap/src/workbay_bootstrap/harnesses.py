@@ -55,6 +55,7 @@ CLAUDE_SETTINGS_PATH = Path(".claude") / "settings.json"
 CODEX_MARKETPLACE_PATH = Path(".agents") / "plugins" / "marketplace.json"
 CODEX_CONFIG_PATH = Path(".codex") / "config.toml"
 AGY_PLUGINS_POINTER_PATH = Path(".agents") / "plugins.json"
+AGY_PLUGIN_ACTIVATION_KIND = "agy_plugin_activation"
 CURSOR_COMMANDS_DEST = Path(".cursor") / "commands"
 CURSOR_HOOKS_PATH = Path(".cursor") / "hooks.json"
 # Optional sibling of CURSOR_SKILLS_DEST: emitted skills link
@@ -98,6 +99,7 @@ class HarnessContext:
     clone: Path
     plugin_tree_kind: str = "effective"
     override_root: Path | None = None
+    agy_pointer_source: Path | None = None
 
 
 def resolve_in_clone(clone: Path, relpath: str) -> Path:
@@ -481,7 +483,7 @@ class GrokHarnessAdapter:
 class AgyCliHarnessAdapter:
     key: str = "agy-cli"
     tree_dir_name: str = "agy"
-    activation_kind: str = "agy_plugin_activation"
+    activation_kind: str = AGY_PLUGIN_ACTIVATION_KIND
     activation_path: Path = AGY_PLUGINS_POINTER_PATH
 
     def marketplace_paths(self) -> tuple[str, ...]:
@@ -494,15 +496,10 @@ class AgyCliHarnessAdapter:
         return plugin_tree_out(ctx.target, kind) / self.tree_dir_name
 
     def pin_surfaces(self, ctx: HarnessContext, *, write_json: Any, deep_merge: Any) -> list[dict[str, str]]:
-        del deep_merge
-        merged = merge_agy_plugins_pointer(ctx.target, plugin_tree_kind=ctx.plugin_tree_kind)
-        return [
-            write_json(
-                ctx.target / AGY_PLUGINS_POINTER_PATH,
-                merged,
-                manifest_path=AGY_PLUGINS_POINTER_PATH.as_posix(),
-            ),
-        ]
+        del write_json, deep_merge
+        if plugin_activation_row(ctx.clone, self.key) is None:
+            return []
+        return [write_agy_plugins_pointer(ctx.target, plugin_tree_kind=ctx.plugin_tree_kind)]
 
     def activation_step(self, ctx: HarnessContext) -> dict[str, str]:
         if plugin_activation_row(ctx.clone, self.key) is None:
@@ -511,20 +508,9 @@ class AgyCliHarnessAdapter:
                 "action": "skipped_no_contract",
                 "kind": self.activation_kind,
             }
-        write_agy_plugins_pointer(ctx.target, plugin_tree_kind=ctx.plugin_tree_kind)
-        problems = agy_plugin_surface_problems(ctx.target)
-        if problems:
-            return {
-                "path": self.activation_path.as_posix(),
-                "action": "failed",
-                "kind": self.activation_kind,
-                "message": "; ".join(problems),
-            }
-        return {
-            "path": self.activation_path.as_posix(),
-            "action": "applied",
-            "kind": self.activation_kind,
-        }
+        return activate_agy_plugin(
+            ctx.target, plugin_tree_kind=ctx.plugin_tree_kind, pointer_source=ctx.agy_pointer_source
+        )
 
     def materialization(self, ctx: HarnessContext) -> tuple[dict[str, str], dict[str, str]] | None:
         return None
@@ -680,6 +666,7 @@ def write_plugin_pins(
     override_root: Path | None = None,
     *,
     include_codex_activation: bool = True,
+    include_agy_pin: bool = True,
     clone: Path | None = None,
 ) -> list[dict[str, str]]:
     from workbay_bootstrap.fsutil import deep_merge, write_json_file
@@ -690,8 +677,9 @@ def write_plugin_pins(
         override_root=override_root,
     )
     entries: list[dict[str, str]] = []
-    for adapter in (HARNESSES["claude-code"], HARNESSES["codex"], HARNESSES["agy-cli"]):
-        entries.extend(adapter.pin_surfaces(ctx, write_json=write_json_file, deep_merge=deep_merge))
+    harness_keys = ("claude-code", "codex", "agy-cli") if include_agy_pin else ("claude-code", "codex")
+    for key in harness_keys:
+        entries.extend(HARNESSES[key].pin_surfaces(ctx, write_json=write_json_file, deep_merge=deep_merge))
     if include_codex_activation:
         entries.append(write_codex_plugin_activation_config(target))
     return entries
@@ -702,11 +690,12 @@ def write_plugin_activation(
     target: Path,
     *,
     clone: Path,
+    agy_pointer_source: Path | None = None,
 ) -> dict[str, str]:
     adapter = HARNESSES.get(harness_key)
     if adapter is None:
         raise ValueError(f"unsupported harness activation: {harness_key!r}")
-    return adapter.activation_step(HarnessContext(target=target, clone=clone))
+    return adapter.activation_step(HarnessContext(target=target, clone=clone, agy_pointer_source=agy_pointer_source))
 
 
 def materialize_grok_plugin(
@@ -1355,7 +1344,8 @@ def materialize_cursor_plugin(
         if not hooks_dest.exists():
             hooks_dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(hooks_source, hooks_dest)
-            surfaces.append({"path": CURSOR_HOOKS_PATH.as_posix(), "source": "generated"})
+    if hooks_dest.is_file():
+        surfaces.append({"path": CURSOR_HOOKS_PATH.as_posix(), "source": "generated"})
 
     config_action = (
         "updated" if "updated" in surface_actions else "created" if "created" in surface_actions else "unchanged"
@@ -1617,25 +1607,58 @@ def _is_managed_agy_entry_path(raw_path: object) -> bool:
     }
 
 
+def _read_agy_plugins_pointer(target: Path) -> tuple[dict[str, Any], bytes] | None:
+    """Read the agy pointer through pinned, no-follow directory descriptors."""
+    from workbay_bootstrap.mcp_sync import (
+        SurfacePathRefusalError,
+        _assert_pinned_root,
+        _pin_consumer_root,
+        _pin_contained_parent,
+    )
+
+    path = AGY_PLUGINS_POINTER_PATH
+    with _pin_consumer_root(target) as pinned:
+        try:
+            os.lstat(path.parent, dir_fd=pinned.fd)
+        except FileNotFoundError:
+            return None
+        with _pin_contained_parent(pinned, path.as_posix(), create=False) as contained:
+            parent_fd, name, _, validate = contained
+            try:
+                info = os.lstat(name, dir_fd=parent_fd)
+            except FileNotFoundError:
+                return None
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+                raise SurfacePathRefusalError(f"refusing symlink or non-regular destination: {path}")
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd)
+            with os.fdopen(fd, "rb") as stream:
+                opened = os.fstat(stream.fileno())
+                if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                    raise SurfacePathRefusalError(f"refusing changed destination: {path}")
+                content = stream.read()
+                validate(require_dest=True)
+                _assert_pinned_root(pinned)
+    payload = json.loads(content.decode("utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError(f"{path} must be a JSON object")  # noqa: TRY004 -- an invalid on-disk value
+    return payload, content
+
+
 def merge_agy_plugins_pointer(
     target: Path,
     *,
     plugin_tree_kind: str = "effective",
 ) -> dict[str, Any]:
-    """Render ``.agents/plugins.json`` preserving unrelated user entries and keys."""
-    expected = expected_agy_plugins_entry(plugin_tree_kind)
-    pointer_path = target / AGY_PLUGINS_POINTER_PATH
-    payload: dict[str, Any] = {}
-    if pointer_path.is_file():
-        try:
-            loaded = json.loads(pointer_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
-            loaded = {}
-        if isinstance(loaded, dict):
-            payload = dict(loaded)
+    """Render ``.agents/plugins.json`` or refuse existing, unmergeable content."""
+    pointer = _read_agy_plugins_pointer(target)
+    return _merge_agy_plugins_pointer(pointer[0] if pointer is not None else {}, plugin_tree_kind)
 
-    raw_entries = payload.get("entries")
-    existing_entries = list(raw_entries) if isinstance(raw_entries, list) else []
+
+def _merge_agy_plugins_pointer(payload: dict[str, Any], plugin_tree_kind: str) -> dict[str, Any]:
+    expected = expected_agy_plugins_entry(plugin_tree_kind)
+    existing_entries = payload.get("entries", [])
+    if not isinstance(existing_entries, list):
+        raise ValueError(f"{AGY_PLUGINS_POINTER_PATH} entries must be a list")  # noqa: TRY004 -- invalid on-disk value
     merged_entries: list[Any] = []
     updated_managed = False
 
@@ -1644,7 +1667,8 @@ def merge_agy_plugins_pointer(
             if updated_managed:
                 continue
             updated = dict(entry)
-            updated["path"] = expected["path"]
+            if _normalize_rel_pointer_path(updated["path"]) != _normalize_rel_pointer_path(expected["path"]):
+                updated["path"] = expected["path"]
             include_only = updated.get("include_only")
             if isinstance(include_only, list) and all(isinstance(item, str) for item in include_only):
                 if "agy" not in include_only:
@@ -1659,84 +1683,104 @@ def merge_agy_plugins_pointer(
     if not updated_managed:
         merged_entries.append(expected)
 
-    payload["entries"] = merged_entries
-    return payload
+    return {**payload, "entries": merged_entries}
+
+
+def _valid_agy_pointer_bytes(source: Path, plugin_tree_kind: str) -> bytes | None:
+    try:
+        pointer = _read_agy_plugins_pointer(source)
+    except (OSError, ValueError):
+        return None
+    if pointer is not None and not _agy_pointer_entry_problems(pointer[0], plugin_tree_kind):
+        return pointer[1]
+    return None
 
 
 def write_agy_plugins_pointer(
     target: Path,
     *,
     plugin_tree_kind: str = "effective",
+    pointer_source: Path | None = None,
 ) -> dict[str, str]:
-    """Write or merge ``.agents/plugins.json`` without clobbering user entries."""
-    from workbay_bootstrap.fsutil import write_json_file
+    """Merge the agy pointer, preserving both user entries and equivalent bytes."""
+    from workbay_bootstrap.mcp_sync import _replace_contained_regular_file
 
-    merged = merge_agy_plugins_pointer(target, plugin_tree_kind=plugin_tree_kind)
-    return write_json_file(
-        target / AGY_PLUGINS_POINTER_PATH,
-        merged,
-        manifest_path=AGY_PLUGINS_POINTER_PATH.as_posix(),
-    )
+    path = AGY_PLUGINS_POINTER_PATH.as_posix()
+    pointer = _read_agy_plugins_pointer(target)
+    existing = pointer[0] if pointer is not None else None
+    if existing is not None and not _agy_pointer_entry_problems(existing, plugin_tree_kind):
+        return {"path": path, "action": "unchanged"}
+
+    content = None
+    if existing is None and pointer_source is not None:
+        # Reclaim compares bytes with the primary, including JSON whitespace.
+        content = _valid_agy_pointer_bytes(pointer_source, plugin_tree_kind)
+    if content is None:
+        merged = _merge_agy_plugins_pointer(existing or {}, plugin_tree_kind)
+        if merged == existing:
+            return {"path": path, "action": "unchanged"}
+        content = (json.dumps(merged, indent=2) + "\n").encode("utf-8")
+    existed = _replace_contained_regular_file(target, path, content)
+    return {"path": path, "action": "updated" if existed else "created"}
+
+
+def agy_activation_receipt() -> dict[str, str]:
+    """Return the canonical config row for validated agy activation."""
+    return {"path": AGY_PLUGINS_POINTER_PATH.as_posix(), "action": "applied", "kind": AGY_PLUGIN_ACTIVATION_KIND}
+
+
+def activate_agy_plugin(
+    target: Path, *, plugin_tree_kind: str = "effective", pointer_source: Path | None = None
+) -> dict[str, str]:
+    """Write the agy pointer and return its validated activation receipt."""
+    receipt = agy_activation_receipt()
+    try:
+        write_agy_plugins_pointer(target, plugin_tree_kind=plugin_tree_kind, pointer_source=pointer_source)
+        problems = agy_plugin_surface_problems(target)
+    except (OSError, ValueError) as exc:
+        problems = [f"cannot activate {AGY_PLUGINS_POINTER_PATH}: {exc}"]
+    if problems:
+        receipt.update(action="failed", message="; ".join(problems))
+    return receipt
+
+
+def _agy_pointer_problems(target: Path) -> list[str]:
+    pointer = AGY_PLUGINS_POINTER_PATH.as_posix()
+    try:
+        payload = _read_agy_plugins_pointer(target)
+    except (OSError, ValueError) as exc:
+        return [f"cannot read {pointer}: {exc}"]
+    if payload is None:
+        return [f"{pointer} is missing"]
+    return _agy_pointer_entry_problems(payload[0], "effective")
+
+
+def _agy_pointer_entry_problems(payload: dict[str, Any], plugin_tree_kind: str) -> list[str]:
+    pointer = AGY_PLUGINS_POINTER_PATH.as_posix()
+    entries = payload.get("entries")
+    if not isinstance(entries, list):
+        return [f"{pointer} entries must be a list"]
+    expected_rel = Path(*PLUGIN_GENERATED_ROOT, plugin_tree_kind).as_posix()
+    for entry in entries:
+        raw_path = entry.get("path") if isinstance(entry, dict) else None
+        if not isinstance(raw_path, str):
+            continue
+        if Path(raw_path).is_absolute() and raw_path.rstrip("/").endswith((expected_rel, f"{expected_rel}/agy")):
+            return [f"{pointer} entry path must be workspace-relative (agy refuses absolute paths outside workspace)"]
+        if _normalize_rel_pointer_path(raw_path) != expected_rel:
+            continue
+        include_only = entry.get("include_only")
+        if include_only is not None and (not isinstance(include_only, list) or "agy" not in include_only):
+            return [f"{pointer} entry for {expected_rel} must include 'agy' in include_only"]
+        return []
+    return [f"{pointer} is missing {plugin_tree_kind} agy entry"]
 
 
 def agy_plugin_surface_problems(target: Path) -> list[str]:
     """Validate ``.agents/plugins.json`` and in-worktree ``effective/agy`` containment."""
     from workbay_bootstrap.subcommands import _plugin_tree_integrity_problems
 
-    problems: list[str] = []
-    pointer_path = target / AGY_PLUGINS_POINTER_PATH
-    expected_rel = Path(*PLUGIN_GENERATED_ROOT, "effective").as_posix()
-
-    if not pointer_path.is_file():
-        problems.append(f"{AGY_PLUGINS_POINTER_PATH.as_posix()} is missing")
-    else:
-        try:
-            payload = json.loads(pointer_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
-            problems.append(f"{AGY_PLUGINS_POINTER_PATH.as_posix()} is invalid JSON: {exc}")
-            payload = None
-        if payload is not None:
-            if not isinstance(payload, dict):
-                problems.append(f"{AGY_PLUGINS_POINTER_PATH.as_posix()} must be a JSON object")
-            else:
-                entries = payload.get("entries")
-                if not isinstance(entries, list):
-                    problems.append(f"{AGY_PLUGINS_POINTER_PATH.as_posix()} entries must be a list")
-                else:
-                    matched = False
-                    for entry in entries:
-                        if not isinstance(entry, dict):
-                            continue
-                        raw_path = entry.get("path")
-                        if not isinstance(raw_path, str):
-                            continue
-                        if Path(raw_path).is_absolute() and (
-                            raw_path.rstrip("/").endswith(expected_rel)
-                            or raw_path.rstrip("/").endswith(f"{expected_rel}/agy")
-                        ):
-                            problems.append(
-                                f"{AGY_PLUGINS_POINTER_PATH.as_posix()} entry path must be workspace-relative "
-                                "(agy refuses absolute paths outside workspace)"
-                            )
-                            matched = True
-                            break
-                        if _normalize_rel_pointer_path(raw_path) != expected_rel:
-                            continue
-                        include_only = entry.get("include_only")
-                        if include_only is not None and (
-                            not isinstance(include_only, list) or "agy" not in include_only
-                        ):
-                            problems.append(
-                                f"{AGY_PLUGINS_POINTER_PATH.as_posix()} entry for {expected_rel} "
-                                "must include 'agy' in include_only"
-                            )
-                        matched = True
-                        break
-                    if not matched:
-                        problems.append(
-                            f"{AGY_PLUGINS_POINTER_PATH.as_posix()} is missing effective agy entry"
-                        )
-
+    problems = _agy_pointer_problems(target)
     target_resolved = target.resolve()
     effective_agy = plugin_tree_out(target, "effective") / "agy"
     if not effective_agy.exists() and not effective_agy.is_symlink():
@@ -1766,9 +1810,7 @@ def agy_plugin_surface_problems(target: Path) -> list[str]:
                 "(agy refuses symlinks escaping worktree root)"
             )
         else:
-            problems.append(
-                f"effective/agy must be a real directory inside workspace, not symlink {anc_rel}"
-            )
+            problems.append(f"effective/agy must be a real directory inside workspace, not symlink {anc_rel}")
     elif not effective_agy.is_dir():
         problems.append("effective/agy is not a directory")
         return problems
@@ -1795,9 +1837,7 @@ def agy_plugin_surface_problems(target: Path) -> list[str]:
                             "(agy refuses symlinks escaping worktree root)"
                         )
                     else:
-                        problems.append(
-                            f"effective/agy/{entry_rel} must not be a symlink inside effective/agy"
-                        )
+                        problems.append(f"effective/agy/{entry_rel} must not be a symlink inside effective/agy")
                 else:
                     try:
                         entry.resolve(strict=False).relative_to(target_resolved)

@@ -3,6 +3,11 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.30] — 2026-11-30
+
+### Added
+- Add `workbay_protocol.canon_pin` single-source-of-truth resolver (`resolve_canon_pin`, `read_canon_pin`, `manifest_file_digests`, `release_folder_name`) enforcing read-only published canon release links, folder-version agreement, and indexed file digest verification (`internal`).
+
 ## [0.3.29] - 2026-11-27
 
 ### Added

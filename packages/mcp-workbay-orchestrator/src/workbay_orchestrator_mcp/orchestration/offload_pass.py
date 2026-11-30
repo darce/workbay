@@ -9314,14 +9314,16 @@ def _receipt_filename(task_ref: str, lane_id: str) -> str:
     return f"{_safe(task_ref)}__{_safe(lane_id)}.json"
 
 
-def _git_is_ancestor(orchestrator_root: Path, maybe_ancestor: str, tip: str) -> bool:
+def _git_is_ancestor(orchestrator_root: Path, maybe_ancestor: str, tip: str) -> bool | None:
     if not maybe_ancestor or not tip:
-        return False
+        return None
     result = subprocess.run(
         ["git", "-C", str(orchestrator_root), "merge-base", "--is-ancestor", maybe_ancestor, tip],
         capture_output=True,
         check=False,
     )
+    if result.returncode not in (0, 1):
+        return None
     return result.returncode == 0
 
 
@@ -9398,26 +9400,54 @@ def _increment_non_ancestral_count(orchestrator_root: Path, lane_kind: str) -> N
     _persist_non_ancestral_counts(path, counts)
 
 
+_UNREAD_INTEGRATION_RECEIPT = object()
+
+
 def _integration_receipt_matches(
-    orchestrator_root: Path | str,
+    receipt: object,
     *,
     task_ref: str,
     lane_id: str,
     branch: str | None,
     observed_tip: str | None,
+    lane_kind: object,
 ) -> bool:
     """True when a stored receipt names this lane branch at the observed tip."""
-    if not branch or not observed_tip:
-        return False
-    path = _integration_receipt_dir(Path(orchestrator_root)) / _receipt_filename(task_ref, lane_id)
-    receipt = _read_integration_receipt(path)
-    if receipt is None:
+    if not branch or not observed_tip or not isinstance(receipt, dict):
         return False
     return (
-        str(receipt.get("lane_id") or "") == lane_id
-        and str(receipt.get("task_ref") or "") == task_ref
-        and str(receipt.get("branch") or "") == branch
-        and str(receipt.get("branch_tip") or "") == observed_tip
+        receipt.get("lane_id") == lane_id
+        and receipt.get("task_ref") == task_ref
+        and receipt.get("branch") == branch
+        and receipt.get("branch_tip") == observed_tip
+        and lane_kind in ("implement", "review")
+        and receipt.get("lane_kind") == lane_kind
+        and isinstance(receipt.get("integration_ref"), str)
+        and bool(receipt["integration_ref"].strip())
+        and type(receipt.get("ancestral")) is bool
+    )
+
+
+def _integration_receipt_reaches(root: Path, receipt: dict[str, Any], landed_sha: str, *, integration_ref: str) -> bool:
+    from .orchestrator_lanes import _is_full_commit_sha
+
+    revision = receipt.get("integration_rev")
+    tip = receipt.get("branch_tip")
+    receipt_ref = receipt["integration_ref"].removeprefix("refs/heads/")
+    if (
+        receipt_ref not in {"HEAD", integration_ref.removeprefix("refs/heads/")}
+        or not _is_full_commit_sha(revision)
+        or not _is_full_commit_sha(tip)
+        or _git_stdout(root, "cat-file", "-t", revision) != "commit"
+        or _git_stdout(root, "cat-file", "-t", tip) != "commit"
+        or _git_is_ancestor(root, revision, landed_sha) is not True
+    ):
+        return False
+    ancestral = _git_is_ancestor(root, tip, revision)
+    return (
+        ancestral is not None
+        and ancestral is receipt["ancestral"]
+        and (ancestral or _git_is_ancestor(root, revision, tip) is False)
     )
 
 
@@ -9439,6 +9469,10 @@ def record_integration_landing(
     observed_tip = _git_stdout(root, "rev-parse", branch)
     integration_rev = _git_stdout(root, "rev-parse", integration_ref)
     ancestral = _git_is_ancestor(root, observed_tip, integration_rev)
+    if ancestral is None:
+        return {"ok": False, "reason": "ancestry_unreadable"}
+    if ancestral is False and _git_is_ancestor(root, integration_rev, observed_tip) is not False:
+        return {"ok": False, "reason": "non_ancestral_landing_unproved"}
     kind = _resolved_receipt_lane_kind(root, task_ref, lane_id, lane_kind)
     receipt = {
         "lane_id": lane_id,
@@ -9794,13 +9828,11 @@ def close_lanes_merged_into_integration(
 
         status = str(row.get("status") or "").strip().lower()
         if status in TERMINAL_LANE_STATUSES:
-            already_terminal.append(
-                {
-                    "lane_id": lane_id,
-                    "task_ref": row_task,
-                    "status": status,
-                }
-            )
+            terminal = close_offload_lane_merged(task_ref=row_task, lane_id=lane_id, lane_row=row)
+            if terminal.get("already_terminal") is True:
+                already_terminal.append({"lane_id": lane_id, "task_ref": row_task, "status": status})
+            else:
+                failed.append({"lane_id": lane_id, "task_ref": row_task, "reason": terminal.get("reason")})
             continue
 
         lane_branch = _resolve_lane_branch(
@@ -9820,12 +9852,14 @@ def close_lanes_merged_into_integration(
             continue
 
         observed_tip = _git_stdout(root, "rev-parse", lane_branch)
+        receipt = _read_integration_receipt(_integration_receipt_dir(root) / _receipt_filename(row_task, lane_id))
         receipt_matches = _integration_receipt_matches(
-            root,
+            receipt,
             task_ref=row_task,
             lane_id=lane_id,
             branch=lane_branch,
             observed_tip=observed_tip,
+            lane_kind=row.get("lane_kind"),
         )
         # Preliminary triage only: unknown continues to the never-produced
         # check and the strict authorship check below; it never authorises a
@@ -9837,6 +9871,11 @@ def close_lanes_merged_into_integration(
         timeout_contained: bool | str | None = None
         stale_handled = False
         for ref, tip in usable_tips:
+            receipt_reaches = (
+                receipt_matches
+                and receipt is not None
+                and _integration_receipt_reaches(root, receipt, tip, integration_ref=ref)
+            )
             contained = _lane_branch_contained_in(
                 root,
                 tip,
@@ -9844,9 +9883,9 @@ def close_lanes_merged_into_integration(
                 task_ref=row_task,
                 lane_id=lane_id,
             )
-            if contained is False and not receipt_matches:
+            if contained is False and not receipt_reaches:
                 continue
-            if receipt_matches:
+            if receipt_reaches:
                 containing_ref = ref
                 containing_tip = tip
                 break
@@ -9985,8 +10024,14 @@ def close_lanes_merged_into_integration(
             orchestrator_root=root,
             lane_row=row,
             landed_sha=containing_tip,
+            _integration_receipt=receipt,
+            _integration_ref=containing_ref,
         )
-        if close_result.get("ok") is True:
+        if close_result.get("already_terminal") is True:
+            already_terminal.append(
+                {"lane_id": lane_id, "task_ref": row_task, "status": close_result.get("status"), "branch": lane_branch}
+            )
+        elif close_result.get("ok") is True:
             closed.append(
                 {
                     "lane_id": lane_id,
@@ -10003,6 +10048,7 @@ def close_lanes_merged_into_integration(
                     "task_ref": row_task,
                     "error": str(close_result.get("error") or "close_offload_lane_merged failed"),
                     "containing_ref": containing_ref,
+                    **{key: close_result[key] for key in ("reason", "from", "to") if key in close_result},
                 }
             )
 
@@ -10036,6 +10082,8 @@ def close_offload_lane_merged(
     lane_row: dict[str, Any] | None = None,
     lane_created_at: object | None = None,
     landed_sha: str | None = None,
+    _integration_receipt: object = _UNREAD_INTEGRATION_RECEIPT,
+    _integration_ref: str | None = None,
 ) -> dict[str, Any]:
     """One-call gate close: terminal ``merged`` for a completed offload lane.
 
@@ -10055,13 +10103,12 @@ def close_offload_lane_merged(
     merge; the lane worktree tip is the worker branch), require the lane branch
     to be fully contained in that SHA before recording, refuse empty cuts that
     never produced commits, and withhold MERGED when a usable SHA is in hand
-    but the ledger write fails. No usable SHA still allows MERGED so a
-    pathologically git-less root does not wedge the lane.
+    but the ledger write fails. A usable integration SHA is required for the
+    containment check.
 
     *landed_sha* is an integration tip already resolved by the caller (the
-    batch binder passes its containing tip). When supplied, that exact evidence
-    is written as ``landing_commit_sha``; the root ``HEAD`` fallback remains
-    only for the legacy containment gate and is not recorded as landing proof.
+    batch binder passes its containing tip). A matching integration receipt
+    carries the earlier landing revision proven ancestral to that tip.
 
     *lane_row* / *lane_created_at*: optional facts from a caller that already
     listed the row (the batch binder). When supplied they are preferred over a
@@ -10069,6 +10116,8 @@ def close_offload_lane_merged(
     already authorised. They never override containment.
     """
     from workbay_handoff_mcp.enums import LaneStatus  # noqa: PLC0415
+    from workbay_handoff_mcp.lane_status_edges import LANE_STATUS_EDGES  # noqa: PLC0415
+    from workbay_handoff_mcp.lanes_api import get_lane  # noqa: PLC0415
 
     from workbay_orchestrator_mcp.lanes import manage_worktree_lane  # noqa: PLC0415
     from workbay_orchestrator_mcp.orchestration.lane_stale_close import (  # noqa: PLC0415
@@ -10092,8 +10141,57 @@ def close_offload_lane_merged(
             row = _lookup_worktree_lane(task_ref=task_ref, lane_id=lane_id) or row
     else:
         row = _lookup_worktree_lane(task_ref=task_ref, lane_id=lane_id)
+    if row is None:
+        return {"ok": False, "lane_id": lane_id, "task_ref": task_ref, "reason": "lane_not_found"}
+    current_status = row.get("status")
+    if current_status in TERMINAL_LANE_STATUSES:
+        if isinstance(lane_row, dict):
+            durable = _lane_payload_dict(get_lane(task_ref=task_ref, lane_id=lane_id)).get("lane")
+            identity = (
+                "id",
+                "identity_seq",
+                "cycle_epoch",
+                "task_ref",
+                "lane_id",
+                "branch",
+                "worktree_path",
+                "status",
+                "branch_tip_sha",
+                "branch_tip_source",
+            )
+            if (
+                not isinstance(durable, dict)
+                or any(row.get(key) is None for key in ("id", "identity_seq", "cycle_epoch"))
+                or any(durable.get(key) != row.get(key) for key in identity)
+            ):
+                return {
+                    "ok": False,
+                    "lane_id": lane_id,
+                    "task_ref": task_ref,
+                    "error_kind": "lane_status_conflict",
+                    "reason": "lane_status_conflict",
+                }
+            row = durable
+        return {
+            "ok": True,
+            "lane_id": lane_id,
+            "task_ref": task_ref,
+            "status": current_status,
+            "lane": row,
+            "already_terminal": True,
+            "reason": "already_terminal",
+        }
+    if (current_status, "merged") not in LANE_STATUS_EDGES:
+        return {
+            "ok": False,
+            "lane_id": lane_id,
+            "task_ref": task_ref,
+            "error_kind": "illegal_transition",
+            "reason": "illegal_transition",
+            "from": current_status,
+            "to": "merged",
+        }
     if not force:
-        current_status = str((row or {}).get("status") or "").strip() or None
         if current_status not in {"review", "gated"}:
             return {
                 "ok": False,
@@ -10140,6 +10238,17 @@ def close_offload_lane_merged(
         else:
             task_branch = "main"
 
+    if not landed_sha or repo_for_sha is None:
+        return {
+            "ok": False,
+            "lane_id": lane_id,
+            "task_ref": task_ref,
+            "reason": "landing_not_contained",
+            "error": "Integration commit unavailable for the containment check.",
+        }
+    proved_receipt = None
+    tip_provenance = None
+    observed_tip = None
     if landed_sha and repo_for_sha is not None:
         lane_branch = _resolve_lane_branch(
             repo_for_sha,
@@ -10151,14 +10260,31 @@ def close_offload_lane_merged(
         # row) over a second lookup that can collapse five failure modes into
         # "undecidable" and refuse an authorised close.
         created_at = lane_created_at if lane_created_at is not None else (row or {}).get("created_at")
-        observed_tip = _git_stdout(repo_for_sha, "rev-parse", lane_branch) if lane_branch else ""
+        observed_tip = _git_stdout(repo_for_sha, "rev-parse", lane_branch) if lane_branch else None
+        receipt = _integration_receipt
+        if receipt is _UNREAD_INTEGRATION_RECEIPT:
+            receipt = _read_integration_receipt(
+                _integration_receipt_dir(repo_for_sha) / _receipt_filename(task_ref, lane_id)
+            )
         receipt_matches = _integration_receipt_matches(
-            repo_for_sha,
+            receipt,
             task_ref=task_ref,
             lane_id=lane_id,
             branch=lane_branch,
             observed_tip=observed_tip,
+            lane_kind=row.get("lane_kind"),
         )
+        if (
+            receipt_matches
+            and isinstance(receipt, dict)
+            and _integration_receipt_reaches(
+                repo_for_sha, receipt, landed_sha, integration_ref=_integration_ref or task_branch
+            )
+        ):
+            proved_receipt = receipt
+            landed_sha = receipt["integration_rev"]
+        receipt_matches = proved_receipt is not None
+        tip_provenance = "branch" if _is_full_commit_sha(observed_tip) else None
         # Empty-cut refusal lives here so every path to MERGED passes through
         # it — not only the batch binder. force= does not override. A matching
         # integration receipt, written at landing, is alternate evidence for
@@ -10220,6 +10346,7 @@ def close_offload_lane_merged(
                     "lane": stale_lane if isinstance(stale_lane, dict) else None,
                     "landing_sha": None,
                     "reason": stale_reason,
+                    **({"already_terminal": True} if stale_result.get("already_terminal") is True else {}),
                 }
             return {
                 "ok": False,
@@ -10278,7 +10405,15 @@ def close_offload_lane_merged(
                 }
             # Package import path already resolved above; tests patch record_lane_landing
             # on orchestrator_lanes.
-            if not record_lane_landing(task_ref, lane_id, landed_sha, task_branch):
+            if not record_lane_landing(
+                task_ref,
+                lane_id,
+                landed_sha,
+                _integration_ref or task_branch,
+                expected_row=row,
+                observed_tip=observed_tip,
+                tip_source=tip_provenance,
+            ):
                 # H3: SHA in hand but ledger write failed — do not write MERGED.
                 return {
                     "ok": False,
@@ -10290,7 +10425,6 @@ def close_offload_lane_merged(
                     ),
                     "landing_sha": landed_sha,
                 }
-
     resolved_notes = notes if notes is not None else "Closed by offload review gate post-merge (implementation note S13 / T26)."
     payload = _lane_payload_dict(
         manage_worktree_lane(
@@ -10299,7 +10433,11 @@ def close_offload_lane_merged(
             status=LaneStatus.MERGED,
             notes=resolved_notes,
             task_ref=task_ref,
-            landing_commit_sha=provided_landed_sha,
+            landing_commit_sha=landed_sha,
+            branch_tip_sha=observed_tip if tip_provenance is not None else None,
+            branch_tip_source=tip_provenance,
+            _expected_close_row=row,
+            _integration_close_receipt=proved_receipt,
         )
     )
     if payload.get("ok") is True:
@@ -10312,6 +10450,9 @@ def close_offload_lane_merged(
             "status": str(lane.get("status") or LaneStatus.MERGED),
             "lane": lane or None,
         }
+        if payload.get("already_terminal") is True:
+            result.update(already_terminal=True, reason="already_terminal")
+            return result
         if landed_sha:
             result["landing_sha"] = landed_sha
         return result
@@ -10320,6 +10461,7 @@ def close_offload_lane_merged(
         "lane_id": lane_id,
         "task_ref": task_ref,
         "error": str(payload.get("error") or "close_offload_lane_merged failed"),
+        **{key: payload[key] for key in ("error_kind", "reason", "from", "to") if key in payload},
     }
 
 

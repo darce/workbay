@@ -3,7 +3,7 @@
     "implement": {
       "backend": "codex-remote",
       "model": "gpt-6.2-sol",
-      "effort": "medium"
+      "effort": "max"
     }
   }
 }

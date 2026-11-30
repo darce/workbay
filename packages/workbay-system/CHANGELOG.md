@@ -3,6 +3,12 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.4.54] — 2026-11-30
+
+### Fixed
+- Pin the bundled remote agent to orchestrator boundary runtime 0.3.56 for WorkBay v0.1.107.
+- Ship derived inert Makefile targets, freshness-aware codemap hooks, bounded launcher probes, and root/payload hook parity (`internal`, `internal`, `internal`).
+
 ## [0.4.53] — 2026-11-27
 
 ### Fixed

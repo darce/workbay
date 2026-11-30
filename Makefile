@@ -637,65 +637,50 @@ brand-check: ## Fail on forbidden prior-brand tokens in tracked source (implemen
 # for this repo's own check-all. Plain := so it wins regardless of include order.
 WORKBAY_CHECKALL_ENGINE := packages/workbay-system/workbay_system/payload/scripts/workbay/check_all_cache.py
 
-# Resolve the same published release as `workbay canon`. Skip before calling
-# the cache so a sandbox without the release cannot mint a passing stamp.
+# Verify the active release before consulting any cached canon receipt.
 define WORKBAY_CANON_GATE
-import hashlib
-import json
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 import tomllib
 from datetime import UTC, datetime
 
-workbay, verb, *cache = sys.argv[1:]
-config_path = Path(".workbay/canon-lint.toml")
-config = tomllib.loads(config_path.read_text(encoding="utf-8"))
-current = Path.home() / "Development/heuristics-canon-current"
-version = config.get("canon_version", "")
-configured = config.get("canon_root", os.environ.get("WORKBAY_HEURISTICS_CANON_ROOT"))
-if configured is None:
-    pinned = current.with_name(f"heuristics-canon-v{version}") if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version) else current
-    configured = pinned if os.path.isdir(pinned) else current
-root = Path(configured).expanduser()
-if not configured or not os.access(root, os.R_OK | os.X_OK) or not root.is_dir():
-    print(f"check-canon {verb}: skipping, published canon directory unavailable ({configured or 'empty root setting'})")
-    sys.exit(0)
+from workbay_canon_lint.canon_loader import CanonLoadError, load_pinned_canon
+from workbay_protocol.canon_pin import CanonPinError, resolve_canon_pin
 
-command = [workbay, "canon", verb, "--json", "--canon-root", str(root)]
-if not os.access(workbay, os.X_OK):
-    sys.exit(f"check-canon {verb}: {workbay} is unavailable")
-if cache:
-    try:
-        release = root.resolve(strict=True)
-        manifest = (release / "meta/release-manifest.json").read_bytes()
-        digest = hashlib.sha256(manifest)
-        if digest.hexdigest() != config.get("manifest_sha256"):
-            raise ValueError("unverified canon manifest")
-        index = json.loads(manifest)
-        for group in ("lexicons", "docs", "reasoning", "sources"):
-            for name in index.get(group, {}):
-                path = (release / name).resolve(strict=True)
-                if not path.is_relative_to(release) or not path.is_file():
-                    raise ValueError("invalid canon release file")
-                digest.update(hashlib.sha256(path.read_bytes()).digest())
+workbay, verb, *cache = sys.argv[1:]
+try:
+    pin = resolve_canon_pin()
+    if not os.access(workbay, os.X_OK):
+        raise CanonPinError("canon_gate_cli_unavailable", f"{workbay} is unavailable")
+    command = [workbay, "canon", verb, "--json", "--require-manifest-sha256", pin.manifest_sha256]
+    if cache:
+        # The manifest commits to each file digest. Check those bytes before
+        # a cache hit can skip the linter, even for a mutable explicit override.
+        load_pinned_canon(pin)
+        fingerprint = pin.manifest_sha256
+        config_path = Path(".workbay/canon-lint.toml")
         paths = [
             str(config_path), "packages/workbay-canon-lint", "Makefile",
             "packages/workbay-protocol/src/workbay_protocol/canon_lint.py",
+            "packages/workbay-protocol/src/workbay_protocol/canon_pin.py",
             "packages/workbay", "pyproject.toml", "uv.lock",
         ]
         if verb == "lint":
-            for route in config["routes"]:
+            config = tomllib.loads(config_path.read_text(encoding="utf-8"))
+            for route in config.get("routes", ()):
                 paths.extend(f":(top,glob){pattern}" for pattern in route["paths"])
             # A dated exemption can expire with no changes in Git.
             if config.get("exemptions"):
-                digest.update(datetime.now(UTC).date().isoformat().encode())
-        command = [*cache, "--fingerprint", digest.hexdigest(), "--paths", *paths, "--", *command]
-    except (OSError, ValueError, RuntimeError, TypeError, KeyError):
-        # Let the CLI diagnose an invalid release or configuration directly.
-        pass
+                fingerprint += ":" + datetime.now(UTC).date().isoformat()
+        command = [*cache, "--fingerprint", fingerprint, "--paths", *paths, "--", *command]
+except (CanonPinError, CanonLoadError) as exc:
+    print(f"check-canon {verb}: {exc.code}: {exc}", file=sys.stderr)
+    sys.exit(3)
+except (OSError, ValueError, RuntimeError, TypeError, KeyError) as exc:
+    print(f"check-canon {verb}: canon_gate_fingerprint_failed: {exc}", file=sys.stderr)
+    sys.exit(3)
 sys.exit(subprocess.call(command))
 endef
 

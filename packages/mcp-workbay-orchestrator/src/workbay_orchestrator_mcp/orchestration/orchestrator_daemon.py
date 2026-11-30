@@ -3833,6 +3833,17 @@ def _persist_pre_landing_tip(
         return False
 
 
+def _merged_close_matches(payload: dict[str, Any], landing_sha: str | None) -> bool:
+    lane = payload.get("lane")
+    return (
+        _is_full_commit_sha(landing_sha)
+        and payload.get("ok") is True
+        and isinstance(lane, dict)
+        and lane.get("status") == "merged"
+        and lane.get("landing_commit_sha") == landing_sha
+    )
+
+
 def _recover_stranded_landing_lanes(ctx: OrchestratorContext) -> list[str]:
     """Recover non-MERGED lanes stranded after a real merge ([DOM-06]).
 
@@ -3933,12 +3944,12 @@ def _recover_stranded_landing_lanes(ctx: OrchestratorContext) -> list[str]:
             status=LaneStatus.MERGED,
             notes=notes,
             task_ref=ctx.task_ref,
+            landing_commit_sha=sha,
         )
         if isinstance(close_raw, str):
             close_raw = json.loads(close_raw)
         close_payload = close_raw if isinstance(close_raw, dict) else {}
-        # H4: only count actual successful transitions as recovery progress.
-        if close_payload.get("ok") is not True:
+        if not _merged_close_matches(close_payload, sha):
             ctx.log(
                 "ERROR",
                 "landing_recovery_close_failed",
@@ -5003,9 +5014,8 @@ def _lane_intake_phase(ctx: OrchestratorContext, *, check_close: bool = True) ->
             # by ``_recover_stranded_landing_lanes`` no-record sub-arm.
             #
             # Failure arms (H3):
-            # - No usable SHA (git failed / invalid shape): skip the record and
-            #   still write MERGED — post-merge the lane has no unmerged commits
-            #   and can never re-enter ordered_ready; withholding MERGED wedges it.
+            # - No usable SHA: keep the close and report acknowledgement pending
+            #   until recovery can resolve and verify a landing commit.
             # - SHA in hand but containment fails: do NOT write MERGED; leave the
             #   merge_ready report unacked for poll re-entry (unmerged commits).
             # - Ledger write fails with a trusted SHA: do NOT write MERGED; the
@@ -5015,6 +5025,7 @@ def _lane_intake_phase(ctx: OrchestratorContext, *, check_close: bool = True) ->
             write_merged = True
             if landed_sha is None:
                 ctx.log("ERROR", "landing_sha_unresolved", lane=lane_id)
+                write_merged = False
             else:
                 # Snapshot the row before the branch-containment probe. If
                 # EMPTY is proven below, stale close must bind this same row
@@ -5119,12 +5130,12 @@ def _lane_intake_phase(ctx: OrchestratorContext, *, check_close: bool = True) ->
                     status=LaneStatus.MERGED,
                     notes="Auto-closed by orchestrator daemon post-intake.",
                     task_ref=ctx.task_ref,
+                    landing_commit_sha=landed_sha,
                 )
                 if isinstance(close_raw, str):
                     close_raw = json.loads(close_raw)
                 close_payload = close_raw if isinstance(close_raw, dict) else {}
-                # Mirror recovery: only claim terminal success when close ok.
-                if close_payload.get("ok") is True:
+                if _merged_close_matches(close_payload, landed_sha):
                     ctx.log("INFO", "lane_auto_merged", lane=lane_id)
                     # Close-cycle ack only after record + MERGED succeeded.
                     consume_lane_worker_reports(lane_id, task_ref=ctx.task_ref)

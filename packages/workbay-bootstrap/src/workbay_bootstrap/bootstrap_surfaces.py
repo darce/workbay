@@ -30,17 +30,18 @@ Tracked-vs-overlay ownership boundaries are declared in
 from __future__ import annotations
 
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 
 from workbay_bootstrap.activation import write_plugin_activation
 from workbay_bootstrap.adopt import _materialize_cursor_mcp_config
-from workbay_bootstrap.claude_settings import ClaudePermissionError, load_plugin_override_manifest
+from workbay_bootstrap.claude_settings import load_plugin_override_manifest
 from workbay_bootstrap.harnesses import (
     _file_has_bytes,
+    activate_agy_plugin,
     materialize_cursor_plugin,
     materialize_grok_plugin_symlink,
     plugin_tree_out,
-    write_agy_plugins_pointer,
 )
 from workbay_bootstrap.install import (
     CLONE_SUBDIR,
@@ -93,7 +94,13 @@ def _override_root(target: Path) -> Path | None:
     return None
 
 
-def bootstrap_surfaces(*, target: Path, primary: Path | None = None) -> dict[str, object]:
+def bootstrap_surfaces(
+    *,
+    target: Path,
+    primary: Path | None = None,
+    allow_legacy_agy_pointer: bool = True,
+    agy_activation: Callable[[Path, Path], dict[str, str]] | None = None,
+) -> dict[str, object]:
     """Emit generated agent surfaces locally inside a self-host worktree.
 
     Args:
@@ -103,6 +110,9 @@ def bootstrap_surfaces(*, target: Path, primary: Path | None = None) -> dict[str
         primary: Source of the materialized ``.cursor/mcp.json`` to copy in.
             Resolved by the ``.workbay-bootstrap.json`` marker when omitted,
             falling back to ``target`` itself.
+        allow_legacy_agy_pointer: Preserve standalone bootstrap's implicit
+            activation for older generators. Repair requires a declared contract.
+        agy_activation: Repair's receipt-aware activation, when supplied.
 
     Returns:
         A receipt dict with ``ok``, ``ran``, ``skipped``, ``target``,
@@ -204,27 +214,25 @@ def bootstrap_surfaces(*, target: Path, primary: Path | None = None) -> dict[str
 
         effective_agy = plugin_tree_out(target, "effective") / "agy"
         if effective_agy.is_dir():
-            configs.append(write_agy_plugins_pointer(target))
-            configs.append(write_plugin_activation("agy-cli", target, clone=payload_root))
-            steps.append({"step": "agy", "ok": True})
-    except (subprocess.SubprocessError, OSError, ClaudePermissionError) as exc:
+            if agy_activation is not None:
+                activation = agy_activation(target, payload_root)
+            else:
+                activation = write_plugin_activation("agy-cli", target, clone=payload_root)
+                if activation["action"] == "skipped_no_contract" and allow_legacy_agy_pointer:
+                    activation = activate_agy_plugin(target)
+            configs.append(activation)
+            step: dict[str, object] = {"step": "agy", "ok": activation["action"] != "failed"}
+            if not step["ok"]:
+                step["error"] = activation["message"]
+            steps.append(step)
+    except (subprocess.SubprocessError, OSError, ValueError) as exc:
         steps.append({"step": "emit", "ok": False, "error": f"{type(exc).__name__}: {exc}"})
-        return {
-            "ok": False,
-            "ran": True,
-            "skipped": "emit_failed",
-            "target": str(target),
-            "primary": str(primary),
-            "payload_root": str(payload_root),
-            "steps": steps,
-            "surfaces": surfaces,
-            "configs": configs,
-        }
 
+    ok = all(step["ok"] for step in steps)
     return {
-        "ok": True,
+        "ok": ok,
         "ran": True,
-        "skipped": None,
+        "skipped": None if ok else "emit_failed",
         "target": str(target),
         "primary": str(primary),
         "payload_root": str(payload_root),

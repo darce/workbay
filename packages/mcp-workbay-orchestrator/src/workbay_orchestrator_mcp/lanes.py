@@ -17,11 +17,17 @@ import sys
 import tempfile
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, TypedDict
 
 from pydantic import Field
 from workbay_handoff_mcp.coordination_declaration import ExecutionDomain
+from workbay_handoff_mcp.lane_status_edges import (
+    LANE_STATUS_CHART_ID,
+    LANE_STATUS_CHART_VERSION,
+    LANE_STATUS_EDGE_DIGEST,
+)
 
 from .lanes_support import (
     _BRANCH_PROBE_TIMEOUT_S,
@@ -2606,31 +2612,15 @@ def _lane_status_transition_receipt(
     *,
     task_ref: str,
     lane_id: str,
-    source: str,
+    source: str | None,
     target: str,
 ) -> dict[str, Any] | None:
-    """Phase1 observes legacy edges; new milestone edges and merged exits enforce."""
-    from datetime import UTC, datetime  # noqa: PLC0415
-
+    """Record an upsert refused by the same edge set that backs storage."""
+    from workbay_handoff_mcp.lanes_recording import _public_lane_transition_allowed  # noqa: PLC0415
     from workbay_handoff_mcp.runtime import get_runtime_config  # noqa: PLC0415
 
-    from .orchestration import statechart_conformance as statechart  # noqa: PLC0415
-
-    chart = None
-    reason = None
-    try:
-        loaded = statechart.load_runtime_chart()
-        if isinstance(loaded, statechart.ChartUnavailable):
-            raise loaded
-        chart = loaded
-        event = statechart.lane_status_requested_event(target)
-        statechart.assert_transition(chart["child"], source, event, target)
+    if _public_lane_transition_allowed(source, target):
         return None
-    except statechart.IllegalTransition:
-        pass  # An absent edge is a receipt, with enforcement scoped below.
-    except Exception as exc:  # noqa: BLE001 — chart failure must not crash upsert
-        reason = "chart_unavailable"
-        _logger.warning("chart_unavailable checking lane %s/%s: %s", task_ref, lane_id, exc)
 
     receipt = {
         "schema": "workbay/illegal-transition@1",
@@ -2638,14 +2628,14 @@ def _lane_status_transition_receipt(
         "lane_id": lane_id,
         "from": source,
         "to": target,
-        "chart_id": chart.get("id") if chart is not None else None,
-        "chart_version": chart.get("version") if chart is not None else None,
-        "enforced": source == "merged" or source in {"validated", "gated"} or target in {"validated", "gated"},
+        "chart_id": LANE_STATUS_CHART_ID,
+        "chart_version": LANE_STATUS_CHART_VERSION,
+        "edge_set_digest": LANE_STATUS_EDGE_DIGEST,
+        "enforced": True,
+        "reason": "illegal_transition",
         "caller": "upsert_worktree_lane",
         "at": datetime.now(UTC).isoformat(),
     }
-    if reason is not None:
-        receipt["reason"] = reason
     try:
         path = Path(get_runtime_config().state_dir) / "receipts" / "lane-illegal-transitions.jsonl"
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -2688,6 +2678,7 @@ def upsert_worktree_lane(
     review_tip_ref: str | None = None,
     update_review_subject: bool = False,
     event_id: str | None = None,
+    _insert_only: bool = False,
 ) -> dict:
     if execution_domain is not None and (
         execution_domain != "local_coordination" or backend is not None or model is not None
@@ -2754,8 +2745,7 @@ def upsert_worktree_lane(
                 "error": "coordination_execution_routing_present",
             }
         )
-    # Resolve the persisted status once; rows without one are effectively planned.
-    previous_status = str(previous.get("status") or "planned") if isinstance(previous, dict) else None
+    previous_status = previous.get("status") if previous is not None else None
     if status is None:
         status = previous_status if previous_status is not None else "planned"
     if status not in valid_statuses:
@@ -2796,16 +2786,28 @@ def upsert_worktree_lane(
                 )
             )
 
-    transition_receipt = None
-    if previous_status is not None and previous_status != status:
+    if previous is not None:
         transition_receipt = _lane_status_transition_receipt(
             task_ref=task_ref,
             lane_id=normalized_lane_id,
             source=previous_status,
             target=status,
         )
-        if transition_receipt is not None and transition_receipt["enforced"]:
-            return _json_response({"ok": False, "error_kind": "illegal_transition", "receipt": transition_receipt})
+        if transition_receipt is not None:
+            return _json_response(
+                {
+                    "ok": False,
+                    "error_kind": "illegal_transition",
+                    "reason": "illegal_transition",
+                    "from": previous_status,
+                    "to": status,
+                    "receipt": transition_receipt,
+                }
+            )
+        if _insert_only:
+            return _json_response(
+                {"ok": False, "error_kind": "lane_status_conflict", "reason": "lane_already_registered"}
+            )
 
     supplied = {"backend": backend, "lane_kind": lane_kind, "test_cmd": test_cmd, "tier": tier}
     defaults = {"backend": None, "lane_kind": "implement", "test_cmd": None, "tier": None}
@@ -2932,6 +2934,10 @@ def upsert_worktree_lane(
     if event_id is not None:
         open_lane_values["event_id"] = event_id
     lane_writer = open_lane
+    if previous is None:
+        open_lane_values["_insert_only"] = True
+    else:
+        open_lane_values["expected_status"] = previous_status
     if execution_domain is not None and previous_status in {"closed", "closed_stale"}:
         return _json_response(
             {
@@ -2966,30 +2972,21 @@ def upsert_worktree_lane(
                 reason="routing_switch_in_progress",
             )
         try:
-            route_result = _update_worktree_lane_routing_locked(
+            return _update_worktree_lane_routing_locked(
                 task_ref=task_ref,
                 lane_id=normalized_lane_id,
                 caller={},
                 intent_path=intent_path,
                 upsert_route_values=route_values,
                 upsert_values=open_lane_values,
-            )
-            if route_result.get("ok") is not True:
-                return route_result
-            # Route state has already gone through the guarded manifest/DB
-            # protocol. Keep the other upsert fields on their existing path.
-            for field in _ROUTING_MANIFEST_FIELDS:
-                open_lane_values[field] = None
-            result = _with_routing_recovery(
-                _adapt_lane_envelope(lane_writer(**open_lane_values)), route_result.get("routing_recovery")
+                upsert_writer=lane_writer,
+                upsert_observed_row=previous,
             )
         finally:
             _release_routing_guard(lock_path, lock_fd)
 
     else:
         result = _adapt_lane_envelope(lane_writer(**open_lane_values))
-    if transition_receipt is not None:
-        result["receipt"] = transition_receipt
     return result
 
 
@@ -3121,6 +3118,7 @@ def rebind_worktree_lane(
             task_ref=target_task,
             review_base_ref=subject[0] if subject else None,
             review_tip_ref=subject[1] if subject else None,
+            _insert_only=True,
         )
         if created.get("ok") is not True:
             return created
@@ -3231,7 +3229,9 @@ def _routing_upsert_rejection(*, values: dict[str, object], row: dict[str, objec
     """
     from workbay_handoff_mcp.lanes_recording import (  # noqa: PLC0415
         OPENABLE_LANE_STATUSES,
+        _illegal_lane_transition,
         _parse_lane_identity,
+        _public_lane_transition_allowed,
     )
 
     _, _, _, identity_error = _parse_lane_identity(
@@ -3243,6 +3243,8 @@ def _routing_upsert_rejection(*, values: dict[str, object], row: dict[str, objec
         return _json_response({"ok": False, "error": "Invalid lane_kind. Valid: implement, review"})
     status = values["status"]
     status_changed = status != row["status"]
+    if not _public_lane_transition_allowed(row["status"], status):
+        return _adapt_lane_envelope(_illegal_lane_transition("open_lane", row, status))
     released = row["status"] == "closed" and str(row.get("notes") or "").lower().startswith("released_no_work:")
     effective_notes = values.get("notes") if values.get("notes") is not None else row.get("notes")
     if released and (status_changed or not str(effective_notes or "").lower().startswith("released_no_work:")):
@@ -3956,6 +3958,8 @@ def _update_worktree_lane_routing_locked(
     intent_path: Path,
     upsert_route_values: dict[str, object] | None = None,
     upsert_values: dict[str, object] | None = None,
+    upsert_writer: Callable[..., Any] | None = None,
+    upsert_observed_row: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     manifest_path = _workspace_root() / "config" / "lane-orchestration" / f"{task_ref}.json"
     intent_written = False
@@ -3963,6 +3967,7 @@ def _update_worktree_lane_routing_locked(
     compensation_manifests: tuple[dict[str, Any], ...] = ()
     recovery: dict[str, object] | None = None
     recovered = False
+    upsert_result: dict[str, Any] | None = None
     try:
         recovery = _recover_interrupted_routing_update(
             task_ref=task_ref,
@@ -3979,6 +3984,11 @@ def _update_worktree_lane_routing_locked(
         if row is None:
             return _json_response({"ok": False, "error": f"Lane '{lane_id}' not found for task '{task_ref}'."})
         if upsert_values is not None:
+            fields = ("id", "identity_seq", "cycle_epoch", "status", "branch", "worktree_path", *_ROUTING_COLUMNS)
+            if upsert_observed_row is None or any(row[field] != upsert_observed_row.get(field) for field in fields):
+                return _with_routing_recovery(
+                    _json_response({"ok": False, "error_kind": "lane_status_conflict"}), recovery
+                )
             rejection = _routing_upsert_rejection(values=upsert_values, row=_row_to_dict(row))
             if rejection is not None:
                 return _with_routing_recovery(rejection, recovery)
@@ -4059,37 +4069,50 @@ def _update_worktree_lane_routing_locked(
             # publication even if a supported publisher ran before return.
             compensation_manifests = (published_manifest,)
 
-        with _get_db_connection(begin_immediate=True) as conn:
-            current = conn.execute(
-                "SELECT backend, model, reasoning_effort, speed, tier FROM worktree_lanes "
-                "WHERE task_ref = ? AND lane_id = ?",
-                (task_ref, lane_id),
-            ).fetchone()
-            if current is None or tuple(current) != previous_database_route:
-                raise RuntimeError(f"lane {lane_id!r} routing changed during routing switch")
-            cur = conn.execute(
-                """
-                UPDATE worktree_lanes
-                SET backend = ?, model = ?, reasoning_effort = ?, speed = ?, tier = ?,
-                    updated_at = datetime('now')
-                WHERE task_ref = ? AND lane_id = ?
-                """,
-                (
-                    resolved.backend,
-                    resolved.model,
-                    resolved.effort,
-                    resolved.speed,
-                    resolved.tier,
-                    task_ref,
-                    lane_id,
-                ),
+        if upsert_values is not None and upsert_writer is not None:
+            expected = {column: row[column] for column in fields}
+            database_route = {column: routing_values[key] for column, key in _ROUTING_MANIFEST_FIELDS.items()}
+            upsert_result = _adapt_lane_envelope(
+                upsert_writer(**upsert_values, _expected_row=expected, _routing_values=database_route)
             )
-            if cur.rowcount != 1:
-                raise RuntimeError(f"lane {lane_id!r} changed during routing switch")
-            row = conn.execute(
-                "SELECT * FROM worktree_lanes WHERE task_ref = ? AND lane_id = ?",
-                (task_ref, lane_id),
-            ).fetchone()
+            if upsert_result.get("ok") is not True:
+                raise RuntimeError(str(upsert_result.get("error") or "guarded upsert refused"))
+            if upsert_result.get("idempotent") is True:
+                upsert_result = _json_response({"ok": False, "error_kind": "lane_status_conflict"})
+                raise RuntimeError("guarded upsert replayed an earlier event")
+            row = upsert_result["lane"]
+        else:
+            with _get_db_connection(begin_immediate=True) as conn:
+                current = conn.execute(
+                    "SELECT backend, model, reasoning_effort, speed, tier FROM worktree_lanes "
+                    "WHERE task_ref = ? AND lane_id = ?",
+                    (task_ref, lane_id),
+                ).fetchone()
+                if current is None or tuple(current) != previous_database_route:
+                    raise RuntimeError(f"lane {lane_id!r} routing changed during routing switch")
+                cur = conn.execute(
+                    """
+                    UPDATE worktree_lanes
+                    SET backend = ?, model = ?, reasoning_effort = ?, speed = ?, tier = ?,
+                        updated_at = datetime('now')
+                    WHERE task_ref = ? AND lane_id = ?
+                    """,
+                    (
+                        resolved.backend,
+                        resolved.model,
+                        resolved.effort,
+                        resolved.speed,
+                        resolved.tier,
+                        task_ref,
+                        lane_id,
+                    ),
+                )
+                if cur.rowcount != 1:
+                    raise RuntimeError(f"lane {lane_id!r} changed during routing switch")
+                row = conn.execute(
+                    "SELECT * FROM worktree_lanes WHERE task_ref = ? AND lane_id = ?",
+                    (task_ref, lane_id),
+                ).fetchone()
         database_committed = True
         if intent_written:
             # Publication sets every routing key from routing_values and
@@ -4140,6 +4163,8 @@ def _update_worktree_lane_routing_locked(
                 )
             except Exception as rollback_exc:  # noqa: BLE001
                 compensation_error = f"; manifest compensation failed: {rollback_exc}"
+        if upsert_result is not None and upsert_result.get("ok") is False and compensation_error is None:
+            return _with_routing_recovery(upsert_result, recovery)
         return _with_routing_recovery(
             _json_response(
                 {
@@ -4152,7 +4177,7 @@ def _update_worktree_lane_routing_locked(
             ),
             recovery,
         )
-    return _with_routing_recovery(_json_response({"ok": True, "lane": _row_to_dict(row)}), recovery)
+    return _with_routing_recovery(upsert_result or _json_response({"ok": True, "lane": _row_to_dict(row)}), recovery)
 
 
 def update_worktree_lane_routing(
@@ -4668,7 +4693,7 @@ def _close_tip_source(resolved_tip: object, *, derived_tip: bool) -> str | None:
     return None
 
 
-def _receipt_tip_for_close(lane_id: str, task_ref: str | None, landing_commit_sha: str) -> str | None:
+def _read_landing_receipt_tip(lane_id: str, task_ref: str | None, landing_commit_sha: str) -> str | None:
     primary_repo = _merged_close_workspace_root()
     if primary_repo is None or task_ref is None:
         return None
@@ -4682,28 +4707,6 @@ def _receipt_tip_for_close(lane_id: str, task_ref: str | None, landing_commit_sh
         return None
 
 
-def _existing_close_tip_provenance(lane_id: str, task_ref: str | None) -> tuple[str | None, str | None]:
-    """Read the existing lane tip and provenance in the same lane scope."""
-    try:
-        from workbay_handoff_mcp.lanes_api import get_lane  # noqa: PLC0415
-
-        envelope = get_lane(lane_id=lane_id, task_ref=task_ref)
-    except Exception:  # noqa: BLE001 — failed reads cannot establish provenance
-        return None, None
-    if not isinstance(envelope, dict) or envelope.get("ok") is not True:
-        return None, None
-    data = envelope.get("data")
-    lane = data.get("lane") if isinstance(data, dict) else None
-    if not isinstance(lane, dict):
-        return None, None
-    tip = lane.get("branch_tip_sha")
-    source = lane.get("branch_tip_source")
-    return (
-        tip if isinstance(tip, str) and tip.strip() else None,
-        source if isinstance(source, str) and source.strip() else None,
-    )
-
-
 def _resolve_close_identity(
     *,
     lane_id: str,
@@ -4715,7 +4718,6 @@ def _resolve_close_identity(
     """Normalize caller identity and derive missing merged-close values."""
     resolved_landing = _omit_blank_sha(landing_commit_sha)
     resolved_tip = _omit_blank_sha(branch_tip_sha)
-    caller_supplied_tip = resolved_tip is not None
     extra_warnings: list[str] = []
     derived_tip = False
     if status == "merged":
@@ -4725,23 +4727,12 @@ def _resolve_close_identity(
                 task_ref=task_ref,
             )
         else:
-            maybe_tip = _receipt_tip_for_close(lane_id, task_ref, resolved_landing)
+            maybe_tip = _read_landing_receipt_tip(lane_id, task_ref, resolved_landing)
         if resolved_tip is None:
             resolved_tip = maybe_tip
             derived_tip = maybe_tip is not None
-        if resolved_tip is None and resolved_landing is not None and not caller_supplied_tip:
+        if resolved_tip is None and resolved_landing is not None:
             extra_warnings.append("branch_tip_sha_unverified:receipt_unavailable")
-    if isinstance(resolved_tip, str) and resolved_tip.strip():
-        existing_tip, existing_source = _existing_close_tip_provenance(lane_id, task_ref)
-        if (
-            isinstance(existing_tip, str)
-            and existing_tip.lower() == resolved_tip.lower()
-            and existing_source == "branch"
-        ):
-            # close_lane treats every newly supplied tip as a manifest by
-            # default. Omit an identical tip already proven from the branch so
-            # both its provenance and observation timestamp remain intact.
-            resolved_tip = None
     return resolved_landing, resolved_tip, _close_tip_source(resolved_tip, derived_tip=derived_tip), extra_warnings
 
 
@@ -4788,6 +4779,9 @@ def close_worktree_lane(
     landing_commit_sha: str | None = None,
     branch_tip_sha: str | None = None,
     event_id: str | None = None,
+    _expected_row: Mapping[str, object] | None = None,
+    _branch_tip_source: str | None = None,
+    _integration_receipt: Mapping[str, object] | None = None,
 ) -> dict:
     """Close a worktree lane in the handoff database.
     Merged closes derive omitted identity SHAs; other statuses never derive.
@@ -4809,13 +4803,21 @@ def close_worktree_lane(
                 "allowed": sorted(valid_close_statuses),
             }
         )
-    resolved_landing, resolved_tip, tip_source, extra_warnings = _resolve_close_identity(
-        lane_id=normalized_lane_id,
-        status=status,
-        task_ref=task_ref,
-        landing_commit_sha=landing_commit_sha,
-        branch_tip_sha=branch_tip_sha,
-    )
+    if _branch_tip_source is not None:
+        resolved_landing, resolved_tip, tip_source, extra_warnings = (
+            landing_commit_sha,
+            branch_tip_sha,
+            _branch_tip_source,
+            [],
+        )
+    else:
+        resolved_landing, resolved_tip, tip_source, extra_warnings = _resolve_close_identity(
+            lane_id=normalized_lane_id,
+            status=status,
+            task_ref=task_ref,
+            landing_commit_sha=landing_commit_sha,
+            branch_tip_sha=branch_tip_sha,
+        )
     from workbay_handoff_mcp.lanes_api import close_lane  # noqa: PLC0415
 
     close_kwargs = _close_lane_kwargs(
@@ -4829,9 +4831,16 @@ def close_worktree_lane(
     )
     if event_id is not None:
         close_kwargs["event_id"] = event_id
+    if _expected_row is not None:
+        close_kwargs["_expected_row"] = _expected_row
+    if _integration_receipt is not None:
+        close_kwargs["_integration_receipt"] = _integration_receipt
+    if status == "merged" and resolved_landing is not None and resolved_tip is None:
+        # The orchestrator only projects a missing tip from a scoped receipt.
+        close_kwargs["_project_unrequested_tip"] = False
     result = _adapt_lane_envelope(close_lane(**close_kwargs))
     result = _merge_close_warnings(result, extra_warnings)
-    if result.get("ok") is True:
+    if result.get("ok") is True and result.get("already_terminal") is not True:
         repo = _merged_close_workspace_root()
         if status == "merged":
             result["vm_marker"] = _write_close_vm_merged_marker(
@@ -4935,9 +4944,16 @@ def reopen_worktree_lane(
             branch = (_normalize_optional_text(row["branch"]) or "").removeprefix("refs/heads/") or None
     if row is None:
         return refuse("lane_not_found", f"Lane '{normalized_lane_id}' not found for task '{resolved_task_ref}'.")
+    if row["status"] in {"closed", "merged"}:
+        return refuse(
+            "illegal_transition",
+            f"Lane '{normalized_lane_id}' is {row['status']}. Use a new lane ID for fresh work.",
+            reason="illegal_transition",
+            **{"from": row["status"], "to": "active"},
+        )
     if lane_reopen_forbidden(row):
-        # GDN-GATE-T163 R2: a merged, closed_stale or landing-stamped row keeps
-        # its landed outcome; refuse before any Git or write [GRPH-14].
+        # Recorded landing evidence survives a stale-close reopen request.
+        # Refuse before any Git or write [GRPH-14].
         return _lane_terminal_response(_row_to_dict(row), lane_id=normalized_lane_id, task_ref=resolved_task_ref)
     if task_row is None:
         return refuse("task_not_live", f"Task '{resolved_task_ref}' has no live row; restore it first.")
@@ -5203,6 +5219,9 @@ def _repair_registration_branch_tip_cas(
     *,
     task_ref: str,
     lane_id: str,
+    expected_row_id: int,
+    expected_identity_seq: int,
+    expected_cycle_epoch: int,
     landing_commit_sha: str,
     expected_branch_tip_sha: str,
     expected_branch_tip_source: str,
@@ -5210,32 +5229,25 @@ def _repair_registration_branch_tip_cas(
 ) -> bool:
     """Migrate only the observed stale registration projection under SQL CAS."""
     try:
-        with _get_db_connection() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute(
-                "SELECT id FROM worktree_lanes WHERE task_ref = ? AND lane_id = ? ORDER BY id DESC LIMIT 1",
-                (task_ref, lane_id),
-            ).fetchone()
-            if row is None:
-                conn.rollback()
-                return False
-            lane_pk = row["id"] if isinstance(row, sqlite3.Row) else row[0]
+        with _get_db_connection(begin_immediate=True) as conn:
             updated = conn.execute(
                 "UPDATE worktree_lanes SET branch_tip_sha = ?, branch_tip_source = ?, updated_at = datetime('now') "
                 "WHERE id = ? AND task_ref = ? AND lane_id = ? AND status = 'merged' "
+                "AND identity_seq = ? AND cycle_epoch = ? "
                 "AND landing_commit_sha = ? AND branch_tip_sha IS ? AND branch_tip_source IS ?",
                 (
                     branch_tip_sha,
                     "backfill",
-                    lane_pk,
+                    expected_row_id,
                     task_ref,
                     lane_id,
+                    expected_identity_seq,
+                    expected_cycle_epoch,
                     landing_commit_sha,
                     expected_branch_tip_sha,
                     expected_branch_tip_source,
                 ),
             )
-            conn.commit()
             return int(updated.rowcount or 0) == 1
     except Exception:  # noqa: BLE001 — a failed CAS leaves the observed row untouched
         return False
@@ -5299,6 +5311,7 @@ def _retire_worktree_lane(
     task_ref: str | None,
     apply: bool = False,
     delete_merged_branch: bool = False,
+    requested_integration_ref: str | None = None,
     landing_integration_ref: str | None = None,
     landing_repo_root: str | Path | None = None,
     landing_manifest_root: str | Path | None = None,
@@ -5487,14 +5500,14 @@ def _retire_worktree_lane(
             **identity,
         )
 
-    integration_ref = landing_integration_ref or "main"
-    if landing_integration_ref is None:
+    integration_ref = landing_integration_ref
+    if integration_ref is None:
         from .orchestration.lane_land import _registered_integration_ref  # noqa: PLC0415
 
         integration_ref, registration_error = _registered_integration_ref(
             root=repo_root,
             task_ref=normalized_task_ref,
-            requested_ref=None,
+            requested_ref=requested_integration_ref,
         )
         if registration_error is not None or integration_ref is None:
             return envelope(
@@ -5613,6 +5626,42 @@ def _retire_worktree_lane(
             error="branch presence could not be probed",
             **identity,
         )
+
+    branch_name = branch.removeprefix("refs/heads/")
+    if (not gone or (present and delete_branch)) and integration_ref.removeprefix("refs/heads/") == branch_name:
+        # A task's target can be its own lane branch. A legacy retirement with
+        # no explicit ref can use main only when the durable landing reaches it.
+        durable_landing = _normalize_optional_text(lane.get("landing_commit_sha"))
+        main_ancestry = (
+            _run_reclaim_command(
+                [
+                    "git",
+                    "-C",
+                    str(repo_root),
+                    "--no-replace-objects",
+                    "merge-base",
+                    "--is-ancestor",
+                    durable_landing,
+                    "refs/heads/main",
+                ]
+            )
+            if requested_integration_ref is None
+            and landing_integration_ref is None
+            and branch_name != "main"
+            and status == "merged"
+            and durable_landing is not None
+            and _FULL_COMMIT_SHA_RE.fullmatch(durable_landing)
+            else None
+        )
+        if main_ancestry is None or main_ancestry.returncode != 0:
+            return envelope(
+                ok=False,
+                outcome="integration_ref_unresolved",
+                error_kind="integration_ref_unresolved",
+                error="lane_branch_matches_integration_ref",
+                **identity,
+            )
+        integration_ref = "refs/heads/main"
 
     def _delete_merged_ref(
         *,
@@ -6377,6 +6426,8 @@ def manage_worktree_lane(
     plan_digest: str | None = None,
     allow_main: bool = False,
     event_id: str | None = None,
+    _expected_close_row: Mapping[str, object] | None = None,
+    _integration_close_receipt: Mapping[str, object] | None = None,
 ) -> dict:
     """Discriminated wrapper for worktree lane upsert, close, list, retire, land, supersede and reopen operations."""
     valid_operations = {"close", "list", "update_routing", "upsert", "retire", "land", "supersede", "reopen"}
@@ -6438,6 +6489,9 @@ def manage_worktree_lane(
             landing_commit_sha=landing_commit_sha,
             branch_tip_sha=branch_tip_sha,
             **({"event_id": event_id} if event_id is not None else {}),
+            **({"_expected_row": _expected_close_row} if _expected_close_row is not None else {}),
+            **({"_branch_tip_source": branch_tip_source} if branch_tip_source is not None else {}),
+            **({"_integration_receipt": _integration_close_receipt} if _integration_close_receipt is not None else {}),
         )
     if operation == "reopen":
         return reopen_worktree_lane(
@@ -6452,6 +6506,7 @@ def manage_worktree_lane(
             task_ref=task_ref,
             apply=apply,
             delete_merged_branch=delete_merged_branch,
+            requested_integration_ref=integration_ref,
         )
     if operation == "land":
         from .orchestration import lane_land  # noqa: PLC0415

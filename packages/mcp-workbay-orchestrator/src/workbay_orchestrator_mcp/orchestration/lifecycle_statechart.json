@@ -1,7 +1,7 @@
 {
   "id": "orchestrator_lifecycle",
   "version": "1.1.0",
-  "description": "Hierarchical (Harel) lifecycle statechart: outer task machine with nested lane machine under the in-flight region. Static checker and phase-1 lane upsert edge guard; not a runtime interpreter.",
+  "description": "Hierarchical (Harel) lifecycle statechart: outer task machine with nested lane machine under the in-flight region. The child edge set is enforced on stored lane status changes.",
   "allowed_evidence_classes": [
     "commit_ancestry",
     "test_exit_code",
@@ -358,8 +358,86 @@
         "guard": {
           "predicate_id": "tip_moved_after_close",
           "evidence_class": "machine_observation",
-          "description": "lane_reaping.py:_reopen_moved_closed_row uses lane_retire_sweep.py:_close_lane_cas(target_status=blocked) when a closed or closed_stale lane's authorized tip moves."
+          "description": "lane_reaping.py:_reopen_moved_closed_row records a moved authorized tip on a stale-closed lane."
         }
+      },
+      {
+        "id": "t_lane_closed_to_blocked",
+        "event": "request_lane_blocked",
+        "from": "closed",
+        "to": "blocked",
+        "guards": [
+          {
+            "predicate_id": "tip_moved_after_close",
+            "evidence_class": "machine_observation",
+            "description": "lane_reaping.py:_reopen_moved_closed_row records a moved authorized tip on a closed lane."
+          }
+        ]
+      },
+      {
+        "id": "t_lane_active_to_planned",
+        "event": "request_lane_planned",
+        "from": "active",
+        "to": "planned",
+        "guards": [
+          {
+            "predicate_id": "lane_materialization_released",
+            "evidence_class": "machine_observation",
+            "description": "No-work reclaim released the materialization, rematerialization failed, or remote census observed an idle sandbox without commits or uncommitted work."
+          }
+        ]
+      },
+      {
+        "id": "t_lane_blocked_to_planned",
+        "event": "request_lane_planned",
+        "from": "blocked",
+        "to": "planned",
+        "guards": [
+          {
+            "predicate_id": "lane_materialization_released",
+            "evidence_class": "machine_observation",
+            "description": "No-work reclaim released the materialization of a blocked lane."
+          }
+        ]
+      },
+      {
+        "id": "t_lane_planned_to_merged",
+        "event": "request_lane_merged",
+        "from": "planned",
+        "to": "merged",
+        "guards": [
+          {
+            "predicate_id": "lane_tip_contained_in_integration",
+            "evidence_class": "commit_ancestry",
+            "description": "Ancestry proves a planned lane's tip is already contained in the landing."
+          }
+        ]
+      },
+      {
+        "id": "t_lane_active_to_merged",
+        "event": "request_lane_merged",
+        "from": "active",
+        "to": "merged",
+        "guards": [
+          {
+            "predicate_id": "lane_tip_contained_in_integration",
+            "evidence_class": "commit_ancestry",
+            "description": "Ancestry proves an active lane's tip is already contained in the landing."
+          }
+        ]
+      },
+      {
+        "id": "t_lane_blocked_to_merged",
+        "event": "request_lane_merged",
+        "from": "blocked",
+        "to": "merged",
+        "guards": [
+          {
+            "predicate_id": "lane_tip_contained_in_integration",
+            "evidence_class": "commit_ancestry",
+            "description": "Ancestry proves a blocked lane's tip is already contained in the landing."
+          }
+        ]
       },
       {
         "id": "t_lane_active_to_validated",
@@ -412,7 +490,7 @@
         "to": "merged",
         "guard": {
           "predicate_id": "lane_merged_to_task_branch",
-          "evidence_class": "machine_observation",
+          "evidence_class": "commit_ancestry",
           "description": "Existing landing/ancestry and custody checks still apply after gating."
         }
       },

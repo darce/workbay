@@ -101,7 +101,7 @@ def _default_upsert_row(**kwargs: Any) -> Any:
     # Deliberately local: importing lanes pulls in the database and handoff API.
     from workbay_orchestrator_mcp.lanes import upsert_worktree_lane
 
-    return upsert_worktree_lane(**kwargs)
+    return upsert_worktree_lane(**kwargs, _insert_only=True)
 
 
 def _default_materialize(
@@ -1029,17 +1029,26 @@ def _release_planned_row(
     *, task_ref: str, lane_id: str, row: Mapping[str, Any], replacement: str, relation: str = "replaced_by"
 ) -> bool:
     """Commit the release against the exact identity observed by the census."""
+    from workbay_handoff_mcp.lane_status_edges import LANE_STATUS_EDGES
     from workbay_handoff_mcp.shared_schema import _get_db_connection
 
-    with _get_db_connection() as conn:
+    if not {"id", "identity_seq", "cycle_epoch", "branch_tip_sha"} <= row.keys():
+        return False
+    with _get_db_connection(begin_immediate=True) as conn:
+        if ("planned", "closed") not in LANE_STATUS_EDGES:
+            return False
         cursor = conn.execute(
             "UPDATE worktree_lanes SET status='closed', notes=?, updated_at=datetime('now') "
             "WHERE task_ref=? AND lane_id=? AND status='planned' "
+            "AND id = ? AND identity_seq IS ? AND cycle_epoch IS ? "
             "AND branch IS ? AND worktree_path IS ? AND branch_tip_sha IS ?",
             (
                 f"released_no_work:{relation}={replacement}",
                 task_ref,
                 lane_id,
+                row["id"],
+                row["identity_seq"],
+                row["cycle_epoch"],
                 row.get("branch"),
                 row.get("worktree_path"),
                 row.get("branch_tip_sha"),

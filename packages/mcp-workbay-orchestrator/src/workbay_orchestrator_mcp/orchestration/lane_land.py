@@ -22,6 +22,15 @@ from uuid import uuid4
 
 _HEX40 = re.compile(r"^[0-9a-f]{40}$")
 _HEX32 = re.compile(r"^[0-9a-f]{32}$")
+_LANDING_INCARNATION_FIELDS = ("id", "identity_seq", "cycle_epoch", "task_ref", "lane_id", "branch", "worktree_path")
+_LANDING_OBSERVATION_FIELDS = (
+    *_LANDING_INCARNATION_FIELDS,
+    "status",
+    "branch_tip_sha",
+    "branch_tip_source",
+    "branch_tip_observed_at",
+    "landing_commit_sha",
+)
 _SUCCESS = frozenset({"landed", "already_landed", "landed_then_moved", "contained_reaped", "contained_retired"})
 EXIT_CODES = {
     "landed": 0,
@@ -78,6 +87,7 @@ def _envelope(
     pin_ref: str | None = None,
     bundle_path: str | None = None,
     projection_pending: bool = False,
+    projection: Mapping[str, object] | None = None,
     retire_outcome: str | None = None,
     retire_detail: str | None = None,
     error_kind: str | None = None,
@@ -144,6 +154,8 @@ def _envelope(
         "sweep_wake": sweep_wake,
         "supersede_tip_binding": supersede_tip_binding,
     }
+    if projection and projection.get("reason"):
+        response["projection"] = dict(projection)
     if waited_seconds is not None:
         response["waited_seconds"] = waited_seconds
     if fence_release:
@@ -192,9 +204,26 @@ def _cleanup_lane_snapshot(lane: Mapping[str, object], identity: Mapping[str, st
             "branch_tip_sha": identity["expected_tip"],
             "landing_commit_sha": identity["landing_commit"],
             "status": "merged",
+            "projection_observation": {key: lane.get(key) for key in _LANDING_OBSERVATION_FIELDS},
         }
     )
     return snapshot
+
+
+def _replay_row_observation(intent: Mapping[str, object] | None, lane: Mapping[str, object]) -> Mapping[str, object]:
+    row = intent.get("lane_row") if intent is not None else None
+    if not isinstance(row, Mapping):
+        return lane
+    original = row.get("projection_observation")
+    if isinstance(original, Mapping):
+        observed = dict(original)
+    else:
+        # Older intents stored the projected tip and status but kept the original generation.
+        observed = {**lane, **{key: row[key] for key in _LANDING_INCARNATION_FIELDS if key in row}}
+    local = intent.get("local_result")
+    if isinstance(local, Mapping) and type(local.get("closed_cycle_epoch")) is int:
+        observed["cycle_epoch"] = local["closed_cycle_epoch"]
+    return observed
 
 
 def _verified_test(raw: object, expected_tip: str) -> tuple[int | None, bool]:
@@ -245,15 +274,20 @@ def _blocking_review_hold(db_path: Path, task_ref: str, branch: str, tip: str) -
                          OR json_array_length(judgment.blocking_ids) > 0
                          OR judgment.projection_status = 'identity_mismatch')
                 LIMIT 1
-                """, identity,
+                """,
+                identity,
             ).fetchone()
             if row is not None:
                 return row["reason"]
             # Pre-journal producers recorded completed failures directly.
-            if conn.execute(
-                """SELECT 1 FROM review_runs WHERE task_ref = :task AND branch = :branch AND commit_sha = :tip
-                   AND subject_kind = 'branch' AND verdict = 'fail' LIMIT 1""", identity,
-            ).fetchone() is not None:
+            if (
+                conn.execute(
+                    """SELECT 1 FROM review_runs WHERE task_ref = :task AND branch = :branch AND commit_sha = :tip
+                   AND subject_kind = 'branch' AND verdict = 'fail' LIMIT 1""",
+                    identity,
+                ).fetchone()
+                is not None
+            ):
                 return "blocking_review_failed"
             unlinked = conn.execute(
                 """
@@ -470,9 +504,66 @@ def _project(
     replay: bool,
     root: Path,
     manifest_root: str | Path | None,
-) -> bool:
-    """Apply the idempotent handoff projection; return whether it remains pending."""
+    expected_row: Mapping[str, object] | None = None,
+) -> dict[str, object]:
+    """Project a proved landing onto the same nonterminal lane incarnation."""
+    from workbay_handoff_mcp.lane_status_edges import LANE_STATUS_EDGES
+    from workbay_handoff_mcp.shared_primitives import TERMINAL_LANE_STATUSES
+
+    def terminal(row: Mapping[str, object], observed: Mapping[str, object]) -> dict[str, object]:
+        if any(type(observed[key]) is not int for key in ("id", "identity_seq", "cycle_epoch")) or any(
+            row.get(key) != observed[key] for key in _LANDING_INCARNATION_FIELDS
+        ):
+            return {"pending": True, "reason": "lane_status_conflict"}
+        return {
+            "pending": not (
+                row.get("status") == "merged"
+                and row.get("landing_commit_sha") == landing_commit
+                and row.get("branch_tip_sha") == expected_tip
+            ),
+            "reason": "already_terminal",
+            "already_terminal": True,
+            "status": row.get("status"),
+        }
+
     try:
+        current = _lane_row(lanes_recording.get_lane(lane_id=lane_id, task_ref=task_ref))
+        if current is None:
+            return {"pending": True, "reason": "lane_not_found"}
+        original = expected_row if expected_row is not None else current
+        observed = {key: original.get(key) for key in _LANDING_OBSERVATION_FIELDS}
+        source = current.get("status")
+        if source in TERMINAL_LANE_STATUSES:
+            return terminal(current, observed)
+        if any(current.get(key) != value for key, value in observed.items()):
+            return {"pending": True, "reason": "lane_status_conflict"}
+        if (source, "merged") not in LANE_STATUS_EDGES:
+            return {"pending": True, "reason": "illegal_transition", "from": source, "to": "merged"}
+        branch = str(observed["branch"] or "").removeprefix("refs/heads/")
+        live_tip, live_error = _ref_oid(orchestrator_lanes, root, f"refs/heads/{branch}")
+        if live_error is not None or (live_tip is not None and live_tip != expected_tip):
+            return {"pending": True, "reason": "lane_tip_changed"}
+        stored_tip = observed["branch_tip_sha"]
+        if (
+            replay
+            and isinstance(stored_tip, str)
+            and stored_tip != expected_tip
+            and (
+                observed["branch_tip_source"] != "registration"
+                or orchestrator_lanes._run_no_ff_git(
+                    root, "merge-base", "--is-ancestor", stored_tip, expected_tip
+                ).returncode
+                != 0
+            )
+        ):
+            return {"pending": True, "reason": "lane_tip_changed"}
+        integration_tip, _ = _ref_oid(orchestrator_lanes, root, integration_ref)
+        if integration_tip is None or any(
+            orchestrator_lanes._run_no_ff_git(root, "merge-base", "--is-ancestor", tip, container).returncode != 0
+            for tip, container in ((expected_tip, landing_commit), (landing_commit, integration_tip))
+        ):
+            return {"pending": True, "reason": "landing_not_contained"}
+
         recorded = False
         if replay:
             try:
@@ -481,22 +572,16 @@ def _project(
             except Exception:
                 recorded = False
         if not recorded:
-            recorded = bool(orchestrator_lanes.record_lane_landing(task_ref, lane_id, landing_commit, integration_ref))
-        if not recorded:
-            return True
-
-        try:
-            current = lanes_recording.get_lane(lane_id=lane_id, task_ref=task_ref)
-            row = _lane_row(current)
-        except Exception:
-            row = None
-        if (
-            row
-            and row.get("status") == "merged"
-            and row.get("landing_commit_sha") == landing_commit
-            and row.get("branch_tip_sha") == expected_tip
-        ):
-            return False
+            if not orchestrator_lanes.record_lane_landing(
+                task_ref,
+                lane_id,
+                landing_commit,
+                integration_ref,
+                expected_row=observed,
+                observed_tip=expected_tip,
+                tip_source="branch",
+            ):
+                return {"pending": True, "reason": "landing_record_failed"}
 
         closed = lanes.close_worktree_lane(
             lane_id=lane_id,
@@ -504,11 +589,34 @@ def _project(
             task_ref=task_ref,
             landing_commit_sha=landing_commit,
             branch_tip_sha=expected_tip,
+            _branch_tip_source="branch",
+            _expected_row=observed,
         )
         payload = _raw_object(closed)
-        return payload is None or payload.get("ok") is not True
-    except Exception:
-        return True
+        if payload is None:
+            return {"pending": True, "reason": "unreadable_close_result"}
+        if payload.get("already_terminal") is True and isinstance(payload.get("lane"), dict):
+            return terminal(payload["lane"], observed)
+        projection = {
+            "pending": payload.get("ok") is not True,
+            **{key: payload[key] for key in ("reason", "from", "to") if key in payload},
+        }
+        if projection["pending"] and not projection.get("reason"):
+            projection["reason"] = payload.get("error_kind") or "close_failed"
+        committed = _lane_row(payload)
+        if (
+            not projection["pending"]
+            and committed is not None
+            and committed.get("status") == "merged"
+            and committed.get("branch_tip_sha") == expected_tip
+            and committed.get("landing_commit_sha") == landing_commit
+            and type(committed.get("cycle_epoch")) is int
+            and all(committed.get(key) == observed[key] for key in _LANDING_INCARNATION_FIELDS if key != "cycle_epoch")
+        ):
+            projection["closed_cycle_epoch"] = committed["cycle_epoch"]
+        return projection
+    except Exception as exc:
+        return {"pending": True, "reason": type(exc).__name__}
 
 
 def _registered_integration_ref(
@@ -632,6 +740,8 @@ def _repair_stale_registration_tip(
         current = _lane_row(lanes_recording.get_lane(lane_id=lane_id, task_ref=task_ref))
         if (
             current is None
+            or any(type(lane.get(key)) is not int for key in ("id", "identity_seq", "cycle_epoch"))
+            or any(current.get(key) != lane.get(key) for key in _LANDING_INCARNATION_FIELDS)
             or current.get("status") != "merged"
             or current.get("landing_commit_sha") != landing_commit
             or current.get("branch_tip_sha") != observed_tip
@@ -642,6 +752,9 @@ def _repair_stale_registration_tip(
             lanes._repair_registration_branch_tip_cas(
                 task_ref=task_ref,
                 lane_id=lane_id,
+                expected_row_id=lane["id"],
+                expected_identity_seq=lane["identity_seq"],
+                expected_cycle_epoch=lane["cycle_epoch"],
                 landing_commit_sha=landing_commit,
                 expected_branch_tip_sha=observed_tip,
                 expected_branch_tip_source="registration",
@@ -834,6 +947,10 @@ def _landed_marker_envelope_fields(cleanup_result: object) -> dict[str, object]:
 
 
 def _persist_intent(root: Path, landing_cleanup: object, intent: dict, **updates: object) -> dict | None:
+    current_local = intent.get("local_result")
+    updated_local = updates.get("local_result")
+    if isinstance(current_local, Mapping) and "closed_cycle_epoch" in current_local and isinstance(updated_local, dict):
+        updates["local_result"] = {**updated_local, "closed_cycle_epoch": current_local["closed_cycle_epoch"]}
     try:
         return landing_cleanup.update_intent(
             root,
@@ -933,11 +1050,24 @@ def _finish_cleanup(
     lane_reaping: object,
     projection_pending: bool,
     replay: bool,
+    closed_cycle_epoch: object = None,
     contained_landing: bool = False,
     manifest_root: str | Path | None = None,
     cleanup_deadline: float | None = None,
 ) -> dict[str, object]:
     """Update the ownership exemption only after guarded cleanup succeeds."""
+    if not projection_pending and type(closed_cycle_epoch) is int:
+        from . import landing_cleanup
+
+        local = intent.get("local_result")
+        local = local if isinstance(local, dict) else {}
+        if local.get("closed_cycle_epoch") != closed_cycle_epoch:
+            saved = _persist_intent(
+                root, landing_cleanup, intent, local_result={**local, "closed_cycle_epoch": closed_cycle_epoch}
+            )
+            if saved is None or saved["local_result"].get("closed_cycle_epoch") != closed_cycle_epoch:
+                return {"complete": False, "detail": "cleanup_projection_epoch_unacknowledged"}
+            intent = saved
     if replay and intent.get("remote_status") == "pending":
         attempts = intent.get("attempts", 0)
         created_at_ns = intent.get("created_at_ns")
@@ -2395,7 +2525,7 @@ def _land_once(
                     and getattr(parsed_receipt, "tip", None) == tip_value
                     and isinstance(getattr(parsed_receipt, "gate_id", None), int)
                 ):
-                    pending = _project(
+                    projection = _project(
                         root=root,
                         manifest_root=manifest_root,
                         lanes=lanes,
@@ -2407,8 +2537,9 @@ def _land_once(
                         landing_commit=landing_commit,
                         integration_ref=integration_value,
                         replay=True,
+                        expected_row=lane,
                     )
-                    if not pending:
+                    if projection["pending"] is False:
                         state, verdict, receipt_value = _find_natural_landing(
                             landing_log,
                             root,
@@ -2572,7 +2703,7 @@ def _land_once(
                     cleanup_error = f"cleanup_intent_write_failed:{type(exc).__name__}"
                 else:
                     cleanup_error = None
-                projection_pending = _project(
+                projection = _project(
                     root=root,
                     manifest_root=manifest_root,
                     lanes=lanes,
@@ -2584,7 +2715,9 @@ def _land_once(
                     landing_commit=landing_commit,
                     integration_ref=integration_value,
                     replay=True,
+                    expected_row=_replay_row_observation(cleanup_intent, lane),
                 )
+                projection_pending = projection["pending"] is True
                 cleanup_result = (
                     _finish_cleanup(
                         manifest_root=manifest_root,
@@ -2600,6 +2733,7 @@ def _land_once(
                         lane_reaping=lane_reaping,
                         projection_pending=projection_pending,
                         replay=True,
+                        closed_cycle_epoch=projection.get("closed_cycle_epoch"),
                         cleanup_deadline=_cleanup_deadline,
                     )
                     if cleanup_intent is not None
@@ -2621,6 +2755,7 @@ def _land_once(
                     if isinstance(cleanup_result.get("bundle_path"), str)
                     else None,
                     projection_pending=projection_pending,
+                    projection=projection,
                     retire_outcome=cleanup_result.get("retire_outcome")
                     if isinstance(cleanup_result.get("retire_outcome"), str)
                     else None,
@@ -3314,7 +3449,7 @@ def _land_once(
                 else:
                     cleanup_error = None
 
-                projection_pending = _project(
+                projection = _project(
                     root=root,
                     manifest_root=manifest_root,
                     lanes=lanes,
@@ -3326,7 +3461,9 @@ def _land_once(
                     landing_commit=landing_commit,
                     integration_ref=integration_value,
                     replay=False,
+                    expected_row=lane,
                 )
+                projection_pending = projection["pending"] is True
                 cleanup_result = (
                     _finish_cleanup(
                         manifest_root=manifest_root,
@@ -3342,6 +3479,7 @@ def _land_once(
                         lane_reaping=lane_reaping,
                         projection_pending=projection_pending,
                         replay=False,
+                        closed_cycle_epoch=projection.get("closed_cycle_epoch"),
                         cleanup_deadline=_cleanup_deadline,
                     )
                     if cleanup_intent is not None
@@ -3365,6 +3503,7 @@ def _land_once(
                         else bundle_path
                     ),
                     projection_pending=projection_pending,
+                    projection=projection,
                     retire_outcome=(
                         cleanup_result.get("retire_outcome")
                         if isinstance(cleanup_result.get("retire_outcome"), str)
@@ -3430,7 +3569,7 @@ def _land_once(
                             identity=recovery_identity,
                             lane_row=_cleanup_lane_snapshot(lane, recovery_identity),
                         )
-                        pending = _project(
+                        projection = _project(
                             root=root,
                             manifest_root=manifest_root,
                             lanes=lanes,
@@ -3442,7 +3581,9 @@ def _land_once(
                             landing_commit=value_after,
                             integration_ref=integration_value,
                             replay=True,
+                            expected_row=_replay_row_observation(recovery_intent, lane),
                         )
+                        pending = projection["pending"] is True
                         recovery_result = _finish_cleanup(
                             manifest_root=manifest_root,
                             root=root,
@@ -3457,6 +3598,7 @@ def _land_once(
                             lane_reaping=lane_reaping,
                             projection_pending=pending,
                             replay=True,
+                            closed_cycle_epoch=projection.get("closed_cycle_epoch"),
                             cleanup_deadline=_cleanup_deadline,
                         )
                         outcome = "already_landed" if recovery_result.get("complete") is True else "cleanup_pending"
@@ -3478,6 +3620,7 @@ def _land_once(
                             if isinstance(recovery_result.get("bundle_path"), str)
                             else None,
                             projection_pending=pending,
+                            projection=projection,
                             retire_outcome=recovery_result.get("retire_outcome")
                             if isinstance(recovery_result.get("retire_outcome"), str)
                             else None,

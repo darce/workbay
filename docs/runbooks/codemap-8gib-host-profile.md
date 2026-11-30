@@ -25,6 +25,52 @@ runbooks, source, and test inputs eligible. It takes effect on the next index.
 4. Require a nonzero edge count from `index_status` and use `search_graph` to
    verify that `_index_argv` resolves in `codemap_runner.py`.
 
+## Freshness receipt and retries
+
+The lifecycle runner records the last index attempt in
+`<db-path-parent>/codemap-freshness.json`, usually
+`<repo-root>/.task-state/codemap-freshness.json`. Run from the checkout root to
+refresh that receipt after a change.
+
+```bash
+.venv/bin/python scripts/workbay_lifecycle codemap-reindex --sha "$(git rev-parse HEAD)" --json
+```
+
+- `in_progress` suspends enforcement before the indexer starts. An interrupted
+  attempt leaves enforcement suspended until a verified reindex succeeds.
+- `ok` records the stable worktree HEAD observed on both sides of the indexer
+  call, using Git metadata and reflogs to detect changes that return to the
+  starting SHA. `target_sha` identifies the queue request. For supported source
+  queries, the hook enforces codemap-first when a verified receipt names this
+  worktree, the indexed SHA matches current HEAD, and the mode is `enforced`.
+  Legacy successes without verified HEAD are advisory until reindexing.
+- Unsupported source queries still return exit 2 in `enforced` mode. Use a
+  literal supported command.
+- `unverified` means the indexer completed with an unreadable or changed HEAD.
+  The request stays queued and the hook advises direct source search.
+- `failed` records a typed CLI reason when available. `timeout` can be retried.
+  `cli_missing` means the runner could not start the indexer. Failed attempts
+  carry forward the last successful SHA.
+- `retry_suppressed` (exit 5) means `deterministic_failures` records a failure
+  for this repository instance and lowercase target SHA. The receipt displays
+  up to 64 entries. The adjacent `codemap-retry-suppression.json` retains every
+  active failure. Successful reindexes clear the entry for the verified indexed
+  SHA.
+- The CLI reports `held` for a busy lease, `busy` when a receipt or graph lock
+  outlasts the wait, `empty` for an empty queue, `fenced` for lost lease
+  authority, and `pending_remaining` when queued work remains after
+  draining. A running indexer keeps its graph lock if the lifecycle process dies.
+
+Use a full Git object ID with `--sha`. With `--repo-path`, the default database
+is in the selected worktree. Supply `--db-path` to share state explicitly. The
+receipt still names the worktree that was scanned.
+
+For `over_memory_budget`, change the budget, ignore list, or CLI version first.
+Then request a reindex for a new SHA. To retry the same SHA, wait for the runner
+to go idle, delete `codemap-freshness.json` to clear its failure history, and
+re-request the SHA. A direct `index_repository` call leaves the last recorded
+attempt in the receipt.
+
 ## Verify selective docs coverage
 
 Moderate mode skips the entire `docs` directory. When the host has enough

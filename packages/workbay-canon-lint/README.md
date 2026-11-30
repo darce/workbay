@@ -11,18 +11,20 @@ The workspace installs the `workbay[canon]` extra. Consumer workspaces using
 the extra need Python 3.12 or later and access to a WorkBay source checkout
 that includes `workbay-canon-lint`.
 
-A tracked `.workbay/canon-lint.toml` selects the expected canon release,
-its manifest SHA-256, and the adapters and Git glob paths to check. An
-optional `canon_root` may point at a pinned local release. Override the
-location with `--canon-root`, or set `WORKBAY_HEURISTICS_CANON_ROOT` for a
-workspace whose configuration leaves the location open. The default is
-the matching immutable `~/Development/heuristics-canon-v<version>` directory
-when present, with the published `heuristics-canon-current` link as a fallback.
-The linter verifies the configured version and manifest digest before reading rule
-rows. Row hashes cover the exact UTF-8 table line without its line ending.
+A tracked `.workbay/canon-lint.toml` selects the adapters and Git glob paths
+to check. The published `~/Development/heuristics-canon-current` link selects
+the release. Set `WORKBAY_HEURISTICS_CANON_ROOT` to override the link, or pass
+`--canon-root` to select a release for a single invocation. The linter records
+the resolved version and manifest SHA-256 in its report. Each check binds to
+the SHA-256 of its rule row, computed over the exact UTF-8 table line without
+its line ending. Legacy `canon_root`, `canon_version`, and `manifest_sha256`
+keys are ignored with a diagnostic on stderr.
 
-`check-drift` checks every registered rule pin, and `lint` additionally
+`check-drift` checks every registered rule row, and `lint` additionally
 scans tracked paths selected by the repository adapter configuration.
+`bump` reads the workspace configuration when present and verifies all four
+manifest indexes. It reports each check's row status as `ok` or `drift` and
+exits nonzero if any row has drifted.
 Use `lint --files PATH ...` to scan named workspace files, including untracked
 and ignored files that match configured routes. `lint --staged` scans the
 Git index, and `lint --changed` scans working copies of staged, unstaged,
@@ -44,9 +46,6 @@ checks the decision and rationale for policy signals. It accepts associated
 file paths as context and evaluates only the supplied text. It works without
 a Git workspace or local Canon release. Advisories exit 0. Use `--json` for
 the structured report and `--quiet` to suppress output when it has no advisories.
-
-The decision checks and Python timeout check use Canon v0.26.2, pinned by
-`meta/release-manifest.json` (SHA-256 prefix `46636aa71f2e`).
 
 - [DATA-14] **No dual writes** (Designing Data-Intensive Applications, ch. 11)
   flags proposals to author the same change in two places.

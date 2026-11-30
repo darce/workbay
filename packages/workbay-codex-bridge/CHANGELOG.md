@@ -3,6 +3,11 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.23] — 2026-11-30
+
+### Changed
+- Advance the Codex bridge package version for the WorkBay v0.1.107 Git release.
+
 ## [0.3.22] — 2026-11-27
 
 ### Changed

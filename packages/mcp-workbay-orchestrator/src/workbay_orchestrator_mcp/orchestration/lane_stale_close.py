@@ -134,6 +134,7 @@ def _cas_stale_close(
     expected_status: str | None,
     expected_updated_at: str,
     expected_row: Mapping[str, Any],
+    drain_session: str | None = None,
 ) -> dict[str, Any]:
     expected = (
         expected_status.strip().lower()
@@ -160,10 +161,9 @@ def _cas_stale_close(
     note = f"{note} [stale_reason={reason.value}]"
     changed = _close_blocked_lane_cas(
         conn,
-        lane_pk=int(lane["id"]),
-        probed_updated_at=expected_updated_at,
+        expected_row=lane,
         note=note,
-        expected_status=expected,
+        drain_session=drain_session,
     )
     if not changed:
         latest_lane = _lookup_lane(conn, task_ref, lane_id)
@@ -179,12 +179,15 @@ def _cas_stale_close(
 
     closed_row = conn.execute("SELECT * FROM worktree_lanes WHERE id = ?", (lane["id"],)).fetchone()
     closed_lane = dict(closed_row) if closed_row is not None else None
-    return _envelope(
+    result = _envelope(
         ok=True,
         lane=closed_lane,
         status=str((closed_lane or {}).get("status") or LaneStatus.CLOSED_STALE.value).strip().lower(),
         stale_reason=reason,
     )
+    if changed.restore_snapshot is not None:
+        result["restore_snapshot"] = changed.restore_snapshot
+    return result
 
 
 def _envelope(
@@ -209,17 +212,12 @@ def _envelope(
 
 def _terminal_lane_result(lane: dict[str, Any], reason: StaleReason) -> dict[str, Any] | None:
     current_status = str(lane.get("status") or "").strip().lower()
-    if current_status == LaneStatus.CLOSED_STALE.value:
-        return _envelope(ok=True, lane=lane, status=current_status, stale_reason=reason)
-    if current_status in CLOSEABLE_LANE_STATUSES:
-        return _envelope(
-            ok=False,
-            lane=lane,
-            status=current_status,
-            error=f"Refusing stale close of already-terminal lane status {current_status!r}",
-            error_kind="lane_already_terminal",
-            stale_reason=reason,
-        )
+    if current_status == LaneStatus.CLOSED_STALE.value or current_status in CLOSEABLE_LANE_STATUSES:
+        return {
+            **_envelope(ok=True, lane=lane, status=current_status, stale_reason=reason),
+            "already_terminal": True,
+            "reason": "already_terminal",
+        }
     return None
 
 
@@ -399,6 +397,7 @@ def close_lane_stale(
     expected_status: str | None = None,
     expected_updated_at: str,
     expected_row: Mapping[str, Any],
+    _drain_session: str | None = None,
 ) -> dict[str, Any]:
     """CAS a proven stale lane to ``closed_stale``.
 
@@ -472,7 +471,10 @@ def close_lane_stale(
                 stale_reason=reason,
             )
         if lane["status"] == LaneStatus.CLOSED_STALE.value:
-            return _repair_closed_warning(lane, reason)
+            repaired = _repair_closed_warning(lane, reason)
+            if repaired["ok"] is True:
+                repaired.update(already_terminal=True, reason="already_terminal")
+            return repaired
         expected = expected_status.strip().lower() if isinstance(expected_status, str) else lane["status"]
         if (
             any(key in lane and lane[key] != value for key, value in expected_row.items())
@@ -538,8 +540,9 @@ def close_lane_stale(
                         expected_status=expected_status,
                         expected_updated_at=expected_updated_at,
                         expected_row=expected_row,
+                        drain_session=_drain_session,
                     )
-                    removed = close_result["ok"] is True and current["status"] != LaneStatus.CLOSED_STALE.value
+                    removed = close_result["ok"] is True and close_result.get("already_terminal") is not True
             except Exception as exc:  # noqa: BLE001 — preserve the existing typed CAS failure
                 close_result = _envelope(
                     ok=False,

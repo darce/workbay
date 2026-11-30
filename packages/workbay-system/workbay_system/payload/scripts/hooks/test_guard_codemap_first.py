@@ -4,7 +4,7 @@ One row per Finite classifier grammar clause, plus the C2 falsifiers:
 
 - a quoted/heredoc grep must NOT be classified ``source_query``
 - an unsupported construct must be ``unknown_source``
-- unsupported search is denied in enforced mode; unrelated commands run
+- unsupported search is denied in enforced mode
 - the wrapper performs one ledger read on a source query and zero on
   unrelated commands (and never rereads from the handler)
 """
@@ -563,7 +563,24 @@ def test_unrelated_does_not_read_policy(monkeypatch: pytest.MonkeyPatch) -> None
     assert decision.status == "allow"
 
 
-def test_source_query_reads_policy_once(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.fixture
+def fresh_codemap_root(tmp_path: Path) -> Path:
+    sha = "1" * 40
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".git" / "HEAD").write_text(sha + "\n", encoding="utf-8")
+    (tmp_path / ".task-state").mkdir()
+    (tmp_path / ".task-state" / "codemap-freshness.json").write_text(
+        json.dumps({
+            "schema_version": 1, "status": "ok", "indexed_sha": sha,
+            "recorded_at": "2026-11-28T00:00:00Z",
+            "repo_root": str(tmp_path.resolve()), "generation": 1, "verified_head": True,
+        }),
+        encoding="utf-8",
+    )
+    return tmp_path
+
+
+def test_source_query_reads_policy_once(monkeypatch: pytest.MonkeyPatch, fresh_codemap_root: Path) -> None:
     hook = _load_hook()
     reads: list[object] = []
 
@@ -576,30 +593,34 @@ def test_source_query_reads_policy_once(monkeypatch: pytest.MonkeyPatch) -> None
     monkeypatch.setattr(hook, "load_codemap_mode", _once)
     decision = hook.decide_from_payload(
         _bash("rg foo src/a.py"),
-        repo_root=".",
+        repo_root=fresh_codemap_root,
     )
     assert len(reads) == 1
     assert decision.status == "refuse_source_query"
 
 
-def test_enforced_unknown_source_refuses_unsupported_source_query() -> None:
+def test_enforced_unknown_source_refuses_unsupported_source_query(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
     hook = _load_hook()
     classification = hook.classify_source_query(_bash("rg foo $(echo src)"))
     mode = hook.ModeRead(
         status="ok", value="enforced", origin="explicit", intent="known"
     )
-    decision = hook.decide_guard(classification, mode)
+    decision = hook.decide_guard(classification, mode, repo_root=tmp_path)
     assert decision.status == "refuse_source_query"
     assert decision.reason == "unsupported_source_query"
+    assert hook.emit_decision(decision) == 2
+    assert "unsupported_source_query" in capsys.readouterr().err
 
 
-def test_enforced_source_query_refuses() -> None:
+def test_enforced_source_query_refuses(fresh_codemap_root: Path) -> None:
     hook = _load_hook()
     classification = hook.classify_source_query(_bash("rg foo src/a.py"))
     mode = hook.ModeRead(
         status="ok", value="enforced", origin="explicit", intent="known"
     )
-    decision = hook.decide_guard(classification, mode)
+    decision = hook.decide_guard(classification, mode, repo_root=fresh_codemap_root)
     assert decision.status == "refuse_source_query"
 
 
@@ -615,6 +636,7 @@ def test_available_source_query_advises() -> None:
 
 def test_advise_emits_context_only_for_source_queries(
     capsys: pytest.CaptureFixture[str],
+    fresh_codemap_root: Path,
 ) -> None:
     hook = _load_hook()
     mode = hook.ModeRead(
@@ -632,7 +654,9 @@ def test_advise_emits_context_only_for_source_queries(
     assert unrelated.classification.kind == "unrelated"
     assert hook.emit_decision(unrelated) == 0
     assert capsys.readouterr().out == ""
-    source = hook.decide_guard(hook.classify_source_query(_bash("rg foo src/a.py")), mode)
+    source = hook.decide_guard(
+        hook.classify_source_query(_bash("rg foo src/a.py")), mode, repo_root=fresh_codemap_root
+    )
     assert source.status == "advise"
     assert source.classification.kind == "source_query"
     assert hook.emit_decision(source) == 0
@@ -774,10 +798,16 @@ def test_wrapper_honors_explicit_off_when_handler_missing(tmp_path: Path) -> Non
     assert result.returncode == 0, result.stderr
 
 
-def test_wrapper_refuses_unsupported_search_when_enforced(tmp_path: Path) -> None:
+@pytest.mark.parametrize("receipted", [True, False])
+def test_wrapper_enforced_unsupported_search_refuses_regardless_of_freshness(
+    fresh_codemap_root: Path, receipted: bool
+) -> None:
+    tmp_path = fresh_codemap_root
     (tmp_path / "scripts" / "hooks").mkdir(parents=True)
     (tmp_path / ".github" / "hooks").mkdir(parents=True)
     _write_manifest(tmp_path, "enforced")
+    if not receipted:
+        (tmp_path / ".task-state" / "codemap-freshness.json").unlink()
     result = _run_wrapper(
         tmp_path,
         "--fail-mode=closed",
@@ -804,7 +834,7 @@ def test_wrapper_allows_unrelated_when_enforced(tmp_path: Path) -> None:
 
 
 def test_direct_handler_uses_passed_policy_and_does_not_reread(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    fresh_codemap_root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     hook = _load_hook()
     reads: list[object] = []
@@ -822,7 +852,7 @@ def test_direct_handler_uses_passed_policy_and_does_not_reread(
     decision = hook.decide_from_payload(
         _bash("rg foo src/a.py"),
         mode_read=passed,
-        repo_root=str(tmp_path),
+        repo_root=fresh_codemap_root,
     )
     assert reads == []
     assert decision.status == "refuse_source_query"

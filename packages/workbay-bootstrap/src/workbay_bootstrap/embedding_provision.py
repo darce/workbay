@@ -31,7 +31,7 @@ from workbay_protocol.embedding_policy import (
     load_embeddings_policy,
     require_readable_policy,
 )
-from workbay_protocol.paths import MANIFEST_NAME_PRECEDENCE
+from workbay_protocol.paths import MANIFEST_NAME_PRECEDENCE, RUNTIME_ROOT_DIRNAME
 
 _MAX_429_RETRIES = 3
 _BACKOFF_BASE_SEC = 1.0
@@ -554,18 +554,63 @@ def _manifest_path_for_write(root: Path) -> Path | None:
     return None
 
 
+def _is_unadopted_linked_worktree(root: Path) -> bool:
+    if not (root / ".git").is_file():
+        return False
+    from workbay_bootstrap.install import CLONE_SUBDIR
+    from workbay_bootstrap.worktree import WorktreeError, is_linked_worktree
+
+    if root.joinpath(*CLONE_SUBDIR).exists():
+        return False
+    try:
+        return is_linked_worktree(root)
+    except WorktreeError:
+        return False
+
+
+def _lock_matches_path(fd: int, path: Path) -> bool:
+    try:
+        return os.path.samestat(os.fstat(fd), path.lstat())
+    except FileNotFoundError:
+        return False
+
+
 @contextmanager
 def _bootstrap_writer_lock(root: Path) -> Iterator[None]:
-    lock_dir = Path(root) / ".workbay"
+    root = Path(root)
+    remove_created = _is_unadopted_linked_worktree(root)
+    lock_dir = root / RUNTIME_ROOT_DIRNAME
     lock_dir.mkdir(parents=True, exist_ok=True)
     lock_path = lock_dir / "bootstrap-writer.lock"
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
-    finally:
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        os.close(fd)
+    flags = os.O_RDWR | os.O_NOFOLLOW
+    while True:
+        try:
+            fd = os.open(lock_path, flags | os.O_CREAT | os.O_EXCL, 0o644)
+            created = True
+        except FileExistsError:
+            try:
+                fd = os.open(lock_path, flags)
+            except FileNotFoundError:
+                continue
+            created = False
+
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            # A waiter can hold a descriptor for an inode retired by its
+            # previous holder. Retry on the live path before writing. The
+            # native launcher and lifecycle writers likewise validate the
+            # lock path under flock before applying changes.
+            if not _lock_matches_path(fd, lock_path):
+                continue
+            try:
+                yield
+            finally:
+                # Only retire this call's own empty lock, while it is still held.
+                if remove_created and created and os.fstat(fd).st_size == 0 and _lock_matches_path(fd, lock_path):
+                    lock_path.unlink(missing_ok=True)
+            return
+        finally:
+            os.close(fd)
 
 
 def _atomic_write_json(path: Path, data: dict[str, object]) -> None:

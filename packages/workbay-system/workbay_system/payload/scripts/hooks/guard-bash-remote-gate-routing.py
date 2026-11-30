@@ -16,8 +16,8 @@ reader in ``guard-agent-remote-only-implementation.py``.
 
 It enforces pytest, py.test, ``run_named_tests.py`` and deny-by-default make
 routing. Make needs a parsed argv, implicit unproduced makefile and explicit
-goals from a fixed allowlist whose tracked recipe closure a test proves inert;
-the hook reads no recipe evidence at run time. Parsed dry runs retain their
+goals admitted by the existing tables or by a static recipe-closure proof.
+Parsed dry runs retain their
 allowance when no alternate source, fed input or test-runner text is present.
 JS runners, unittest, tox, nox, hatch and scripts invoked by path are not
 inspected, so a host run of those is not refused.
@@ -106,6 +106,7 @@ import subprocess
 import sys
 import uuid
 import zlib
+from functools import lru_cache
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Callable
@@ -1211,6 +1212,7 @@ class _MakeArgv:
         self.goals: list[str] = []
         self.directories: list[str] = []
         self.makefiles: list[str] = []
+        self.include_dirs = False
         self.assignments: list[str] = []
         self.environment_overrides = False
         self.touch = False
@@ -1295,6 +1297,8 @@ class _MakeArgv:
                     self.directories.append(value or "")
                 elif option in {"-f", "--file", "--makefile"}:
                     self.makefiles.append(value or "")
+                elif option in {"-I", "--include-dir"}:
+                    self.include_dirs = True
                 elif option in {"-E", "--eval"}:
                     self.eval = True
                 elif option in {"-n", "--just-print", "--dry-run", "--recon"}:
@@ -1846,6 +1850,7 @@ class _Scan:
 
     def __init__(self) -> None:
         self.findings: list[_Finding] = []
+        self.make_cwd: Path | None = None
         self.parse_errors: list[str] = []
         self.text_executor = False
         self.text_executor_via: str | None = None
@@ -2573,6 +2578,7 @@ def _classify_shell_text(
     scan: _Scan,
     *,
     fds: dict[int, _FdSource],
+    stdin_args: bool,
 ) -> bool:
     """Scan the script of a ``bash -c`` style command; False when it is not one.
 
@@ -2592,10 +2598,21 @@ def _classify_shell_text(
         _mark_text_executor(scan, via)
         return False
     stdin = _stdin_text(segment).replace(_PRIOR_STDIN, scan.prior_text)
+    # Shell startup and stripped launchers can change cwd or environment
+    # before the script runs. Only a plain shell -c inherits proven context.
+    inherits_context = (
+        not (local_ssh or assignments or stdin_args or segment.opaque)
+        and _system_command(command[0]) in {"bash", "dash", "sh"}
+        and _make_prefix_preserves_context(tokens, command, assignments)
+        and command[1:2] in (["-c"], ["--command"])
+        and not (os.environ.get("BASH_ENV") or os.environ.get("ENV"))
+        and not scan.prior.matches(_MAKE_CONTEXT_CHANGE)
+    )
     nested = _scan_command(
         shell_text, depth + 1, stdin=stdin, parent=scan,
         stdin_unprovable=segment.make_stdin_unprovable or bool(segment.upstream or segment.bodies),
         inherited_fds=dict(fds),
+        make_cwd=scan.make_cwd if inherits_context else None,
     )
     scan.findings.extend(
         (reason, target, nested_via or via, word) for reason, target, nested_via, word in nested.findings
@@ -2617,9 +2634,48 @@ def _classify_shell_text(
     return True
 
 
+@lru_cache(maxsize=1)
+def _make_goal_closure() -> Any:
+    path = Path(__file__).resolve().with_name("_make_goal_closure.py")
+    spec = importlib.util.spec_from_file_location("_workbay_make_goal_closure", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_MAKE_CONTEXT_CHANGE = re.compile(r"(?:^|[;&|\n])\s*(?:cd|pushd|popd|export|unset|source|\.)\s")
+_MAKE_CONTEXT_MUTATORS = frozenset({
+    "cd", "pushd", "popd", "export", "unset", "source", ".", "builtin", "eval", "declare", "typeset",
+    "local", "readonly", "read", "set", "alias", "unalias", "shopt", "enable", "hash", "trap",
+})
+
+
+def _system_command(word: str) -> str:
+    """Recognize ordinary PATH commands and their system-path spellings."""
+    prefix = "/usr/bin/" if word.startswith("/usr/bin/") else "/bin/"
+    return word.removeprefix(prefix)
+
+
+def _make_prefix_preserves_context(tokens: list[str], command: list[str], assignments: dict[str, str]) -> bool:
+    """The wrapper parser retains only explicit scalar assignments and plain env."""
+    return (
+        tokens[-len(command):] == command
+        and all(_ASSIGNMENT.fullmatch(word) or word == "env" for word in tokens[:-len(command)])
+        and all(
+            re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name)
+            and not _may_expand(value)
+            and not _may_glob(value)
+            and not any(char in value for char in "~{}")
+            for name, value in assignments.items()
+        )
+    )
+
+
 def _classify_make_call(
     segment: _Segment, command: list[str], stdin_args: bool, clean: bool, via: str | None, scan: _Scan,
-    *, prefix: tuple[str, ...] = (),
+    *, prefix: tuple[str, ...] = (), assignments: dict[str, str] | None = None, context_known: bool = False,
 ) -> bool:
     """Deny every make call unless one parse proves its explicit goals inert."""
     argv = _MakeArgv(command)
@@ -2666,11 +2722,33 @@ def _classify_make_call(
         _READ_ONLY_MAKE_ENV.search(" ".join(prefix)) or scan.prior.matches(_READ_ONLY_MAKE_EXPORT)
     ):
         return refuse("make_makefile_unprovable", "make")
-    blocked = [goal for goal in argv.goals if not _make_goal_allowed(goal, argv)]
+    blocked = [goal for goal in argv.goals if goal in _TEST_TARGETS or (
+        goal in _READ_ONLY_MAKE_ARGS and not _make_goal_allowed(goal, argv)
+    )]
     for goal in blocked:
         refuse("make_goal_not_allowlisted", goal)
-    if not blocked and any(goal not in _INERT_MAKE_GOALS for goal in argv.goals):
-        # Only the read-only table admitted this call; _read_only_invocation_word must prove the rest.
+    derived = [goal for goal in argv.goals if goal not in blocked and not _make_goal_allowed(goal, argv)]
+    if derived and not blocked:
+        if _system_command(command[0]) not in {"make", "gmake"}:
+            return refuse("make_goal_not_allowlisted", f"{derived[0]}: unproven make executable {command[0]}")
+        if not context_known or scan.make_cwd is None or scan.prior.matches(_MAKE_CONTEXT_CHANGE):
+            return refuse("make_makefile_unprovable", "working directory or environment changed before make")
+        try:
+            closure = _make_goal_closure()
+        except (ImportError, OSError, SyntaxError) as exc:
+            return refuse("make_makefile_unprovable", f"closure parser unavailable ({type(exc).__name__})")
+        source_error, errors = closure.prove(
+            argv, derived, scan.make_cwd, os.environ, prefix_env=assignments or {},
+            parse_argv=_MakeArgv, test_word=lambda text: _raw_test_word(text, deny_unlisted_make=False),
+            test_targets=_TEST_TARGETS, make_word=_MAKE_WORD,
+            produced=lambda path: _earlier_file(path, scan) or _may_alias_earlier_file(path, scan),
+        )
+        if source_error:
+            return refuse("make_makefile_unprovable", source_error)
+        for goal, error in errors.items():
+            refuse("make_goal_not_allowlisted", f"{goal}: {error}")
+        blocked.extend(errors)
+    if not blocked and any(goal in _READ_ONLY_MAKE_ARGS and goal not in _INERT_MAKE_GOALS for goal in argv.goals):
         scan.read_only_admissions.append(via)
     segment.read_only_make = not blocked and all(goal in _READ_ONLY_MAKE_ARGS for goal in argv.goals)
     return True
@@ -2761,6 +2839,9 @@ def _classify_segment(
         )
         return
     via = "inline" if assignments.get(_BYPASS_ENV) == "1" else ("export" if exported else None)
+    name = _command_name(command[0]) if command else None
+    if name in _MAKE_CONTEXT_MUTATORS or (not command and assignments):
+        scan.make_cwd = None
     if understood and command and _runs_host_tests(command):
         scan.findings.append(("test", "test-files", via, _basename(command[0])))
         return
@@ -2773,7 +2854,9 @@ def _classify_segment(
             _record_unknown(
                 scan, _segment_scan_text(segment, tokens), via, include_default_make=True, after_prior=True
             )
-        if _classify_shell_text(segment, tokens, command, assignments, depth, via, scan, fds=fds):
+        if _classify_shell_text(
+            segment, tokens, command, assignments, depth, via, scan, fds=fds, stdin_args=stdin_args,
+        ):
             return
         # A prefix assignment reaches make's recipes like a command-line one: its text can carry a make call.
         make_call = _is_make_word(command)
@@ -2790,11 +2873,13 @@ def _classify_segment(
             if _MAKE_SOURCE_ENV.search(" ".join(assignments)) is not None:
                 scan.findings.append(("make_makefile_unprovable", "test-files", via, "make"))
                 return
-            if _classify_make_call(segment, command, stdin_args, clean, via, scan, prefix=tuple(assignments)):
+            if _classify_make_call(
+                segment, command, stdin_args, clean, via, scan, prefix=tuple(assignments),
+                assignments=assignments, context_known=_make_prefix_preserves_context(tokens, command, assignments),
+            ):
                 return
         elif _is_proven_inert(command, stdin_args, clean, scan):
             return
-    name = _command_name(command[0]) if command else None
     if name in _TEXT_EXECUTORS and (name == "alias" or _may_expand(_segment_scan_text(segment, tokens))):
         _mark_text_executor(scan, via)
     text = _segment_scan_text(segment, tokens)
@@ -2823,7 +2908,7 @@ def _classify_segment(
             else:
                 _classify_make_call(
                     segment, make_command[index:], stdin_args, make_clean, via, scan,
-                    prefix=(*assignments, *make_command[:index]),
+                    prefix=(*assignments, *make_command[:index]), assignments=assignments,
                 )
     _record_unknown(
         scan, text, via, include_default_make=include_default_make, deny_unlisted_make=deny_unlisted_make,
@@ -2849,6 +2934,7 @@ def _scan_segments(
     persistent: dict[int, _FdSource] = dict(inherited_fds or {})
     scan.segments.extend(zip(segments, entries))
     outer_prior = scan.prior.mark()
+    outer_make_cwd = scan.make_cwd
     outer_words = scan.produced_words.copy()
     outer_names = _Names(scan.produced_names)
     outer_files = scan.file_production
@@ -2919,6 +3005,7 @@ def _scan_segments(
             outer_names.add(path)
         outer_aliases.update(scan.written_aliases)
         outer_files.protected_writer |= scan.file_production.protected_writer
+        scan.make_cwd = outer_make_cwd
     scan.prior.rewind(outer_prior)
     scan.produced_words = outer_words
     scan.produced_names = outer_names
@@ -3043,10 +3130,11 @@ def _oversized_direct_test(segments: list[_Segment]) -> _Finding | None:
 
 def _scan_command(
     command: str, depth: int = 0, *, stdin: str = "", parent: _Scan | None = None, stdin_unprovable: bool = False,
-    inherited_fds: dict[int, _FdSource] | None = None,
+    inherited_fds: dict[int, _FdSource] | None = None, make_cwd: Path | None = None,
 ) -> _Scan:
     """Scan shell text; ``stdin`` is data a ``-c`` script may read and run."""
     scan = _Scan()
+    scan.make_cwd = make_cwd if parent is not None or make_cwd is not None else Path.cwd()
     # Preserve the original command's targets even if it is later rewritten
     # or proved to contain only stores. Substitutions add their parsed writes.
     if ">" in command:
@@ -3181,7 +3269,7 @@ _REFUSAL_REASONS = (
     ("make_argv_unparsed", "the hook could not parse the whole make argv"),
     ("make_makefile_unprovable", "makefile source or parse-time text is unprovable"),
     ("make_goal_missing", "make requires an explicit inert goal; the default goal may run tests"),
-    ("make_goal_not_allowlisted", "make goal is not in the hook's fixed inert-goal allowlist"),
+    ("make_goal_not_allowlisted", "make goal lacked an inert admission or a test-free recipe closure"),
     (
         "make_companion_unproven",
         "a read-only make goal shares its shell invocation with a command the hook cannot prove read-only",
@@ -3217,13 +3305,7 @@ def _refusal_message(findings: list[_Finding]) -> str:
             if reason.startswith("make_"):
                 admission = ""
                 if reason == "make_goal_not_allowlisted":
-                    admission = (
-                        "The hook reads no recipe evidence at run time. A goal joins the allowlist only by a "
-                        "reviewed hook edit after its tracked recipe closure passes "
-                        "test_inert_make_allowlist_has_tracked_recipe_evidence and it is added to the "
-                        "test_make_allowlist_and_dry_run_controls allowance control. "
-                        "Route test runs through make check-remote.\n"
-                    )
+                    admission = "Route test runs through make check-remote.\n"
                 elif reason == "make_companion_unproven":
                     admission = (
                         "A read-only make goal is admitted only when every command in the same invocation is "
@@ -3233,7 +3315,7 @@ def _refusal_message(findings: list[_Finding]) -> str:
                     )
                 return (
                     f"BLOCKED ({reason}): {prefix}; refused word '{word}'. {admission}"
-                    "Use an explicit allowlisted goal from the lists below or the audited override.\n\n"
+                    "Use an explicit proven goal or the audited override.\n\n"
                     f"{_blocked_message(targets)}"
                 )
             return (
@@ -3499,7 +3581,7 @@ def main(raw_input: str | None = None) -> int:
     if mode not in {"remote_only", "ledger_unreadable"}:
         return 0
 
-    scan = _scan_command(command)
+    scan = _scan_command(command, make_cwd=(Path.cwd() / workdir) if workdir is not None else None)
     if not scan.findings:
         if ledger_error is not None:
             return _diagnostic(f"ALLOW: ledger_unreadable: {ledger_error}; no host test finding")

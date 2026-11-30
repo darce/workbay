@@ -5552,26 +5552,26 @@ def rescue_offload_pass(pass_id: str, apply: bool = False) -> dict:
         def close_lane(self, row: dict[str, Any], note: str) -> bool | dict[str, Any]:
             old_status = str(row.get("status") or "")
             if old_status in TERMINAL_LANE_STATUSES:
-                return True
-            from workbay_orchestrator_mcp.orchestration.lane_postmerge import (  # noqa: PLC0415
-                _cas_close,
-                _default_close_row,
-            )
+                return {"ok": True, "reason": "already_terminal", "already_terminal": True, "status": old_status}
+            from workbay_orchestrator_mcp.orchestration.lane_postmerge import _default_close_row  # noqa: PLC0415
 
             task_ref = str(row.get("task_ref") or "")
             lane_id = str(row.get("lane_id") or "")
             expected_tip_sha = str(row.get("branch_tip_sha") or row.get("commit_sha") or "").strip() or None
-            closed, detail = _cas_close(
-                _default_close_row(task_ref),
+            closed = _default_close_row(task_ref)(
                 lane_id=lane_id,
                 expected_status=old_status,
                 notes=note,
-                expected_tip_sha=expected_tip_sha,
+                expected_row=row,
+                **({"expected_tip_sha": expected_tip_sha} if expected_tip_sha is not None else {}),
             )
-            if not closed:
+            if closed.get("already_terminal") is True:
+                return {**closed, "ok": False, "outcome": "owner_changed"}
+            if closed.get("ok") is not True:
+                detail = closed.get("error")
                 if detail == "cas_failed":
                     return {"ok": False, "outcome": "owner_changed", "error": detail}
-                return {"ok": False, "error": detail}
+                return closed
 
             return _finish_rescue_owner_close(task_ref, lane_id)
 

@@ -6,6 +6,7 @@ import functools
 import hashlib
 import inspect
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -14,10 +15,12 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
 from contextlib import closing
 from contextvars import ContextVar
+from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from subprocess import TimeoutExpired as SubprocessTimeoutExpired
@@ -28,7 +31,7 @@ import anyio.to_thread
 from fastmcp import FastMCP
 from fastmcp.client import Client, PythonStdioTransport
 from fastmcp.tools import FunctionTool, ToolResult
-from pydantic import BaseModel, Field, TypeAdapter
+from pydantic import BaseModel, BeforeValidator, Field, TypeAdapter
 from workbay_protocol import BRAND_NAME, StructuredSummary, resolve_env_alias
 from workbay_protocol.reasoning_effort import WORKER_REASONING_EFFORT_CHOICES as WORKER_REASONING_EFFORT_CHOICES
 from workbay_protocol.tool_serving_index import HANDOFF_TOOL_NAMES
@@ -56,7 +59,9 @@ from .compaction import (
 )
 from .config import RuntimeConfig, _resolve_primary_worktree_root
 from .core import PromptMetrics, ResolvedWriteContext, TokenUsage
+from .decision_influences import ensure_decision_influences_schema
 from .enums import WorkerEventName
+from .lanes_recording import is_reclaim_candidate_decision_id
 from .orientation_reads import orientation_read_boundary, record_orientation_read_once
 from .read_budget import (
     DEFAULT_BARE_CALL_RESPONSE_BUDGET_BYTES,
@@ -138,7 +143,7 @@ from .slice_decision import (
 from .slice_decision import (
     validate_decision_id as _validate_decision_id_helper,
 )
-from .state_init import init_state
+from .state_init import init_state as _init_state
 from .terminal_telemetry import list_terminal_guard_events, record_terminal_guard_event, replay_terminal_guard_spool
 from .tool_roster import (
     BootRoster,
@@ -146,6 +151,8 @@ from .tool_roster import (
     resolve_handoff_boot_roster,
 )
 from .write_retry import LOCK_RETRY_WRITE_TOOLS, wrap_mcp_write_with_lock_retry
+
+_log = logging.getLogger(__name__)
 
 _core_record_agent_error = record_agent_error
 _core_record_decision = core.record_decision
@@ -252,6 +259,23 @@ audit_decision_ids = core.audit_decision_ids
 def configure_runtime(config: RuntimeConfig) -> RuntimeConfig:
     """Configure the API runtime without materializing state on disk."""
     return _configure_runtime(config)
+
+
+def init_state(
+    config: RuntimeConfig,
+    *,
+    check: bool = False,
+    force_reuse_state: bool = False,
+    expected_remote_url: str | None = None,
+) -> dict[str, Any]:
+    """Initialize handoff state and upgrade archive guards when reusing a database."""
+    result = _init_state(
+        config, check=check, force_reuse_state=force_reuse_state, expected_remote_url=expected_remote_url
+    )
+    if not check and not result["db_created"]:
+        with _get_db_connection(begin_immediate=True, existing_only=True) as conn:
+            ensure_decision_influences_schema(conn)
+    return result
 
 
 TOOL_DESCRIPTIONS: dict[str, str] = {
@@ -433,6 +457,30 @@ def _build_doctor_cli_env(module_file: str | Path, env: dict[str, str] | None = 
     return cli_env
 
 
+DecisionInfluencesParam = Annotated[
+    Sequence[Mapping[str, Any]] | None,
+    Field(
+        description=(
+            "Optional influence links with influence_kind, source_ref, and optional reversed and score. "
+            "Kinds are canon, semantic_embedding, canon_lint, review_gate, operator, and bug_evidence."
+        ),
+    ),
+]
+
+
+def _reject_boolean_parent(value: object) -> object:
+    if isinstance(value, bool):
+        raise ValueError("supersedes_decision_id must be an integer")
+    return value
+
+
+SupersedesDecisionParam = Annotated[
+    int | None,
+    BeforeValidator(_reject_boolean_parent),
+    Field(description="ID of the prior decision this reverses."),
+]
+
+
 class RecordDecisionEvent(BaseModel):
     event_kind: Literal["decision"]
     event_id: Annotated[
@@ -457,8 +505,9 @@ class RecordDecisionEvent(BaseModel):
     output_tokens: Annotated[int | None, Field(description="Optional completion token count for this slice.")] = None
     total_tokens: Annotated[int | None, Field(description="Optional total token count for this slice.")] = None
     changed_files: DecisionChangedFilesParam = None
-    supersedes_decision_id: Annotated[int | None, Field(description="ID of the prior decision this reverses.")] = None
+    supersedes_decision_id: SupersedesDecisionParam = None
     reversal_cause: Annotated[str | None, Field(description="Cause of the reversal, such as 'canon:DATA-14'.")] = None
+    influences: DecisionInfluencesParam = None
     fields: Annotated[
         str | None,
         Field(description="Optional comma-separated write-receipt projection."),
@@ -1177,7 +1226,12 @@ class ArchiveOpArchive(BaseModel):
     ] = False
     allow_destructive_clear: Annotated[
         bool,
-        Field(description="Permit destructive clear when prune_working_rows would otherwise refuse non-empty rows."),
+        Field(
+            description=(
+                "With prune_working_rows, permit pruning non-empty working rows. "
+                "On its own, replace the archive's previous decision history."
+            )
+        ),
     ] = False
     cascade_maint_review: Annotated[
         bool,
@@ -1374,48 +1428,42 @@ def _finish_write_echo(
         return read_budget_module.shaping_failure_envelope(result, exc, event_id=event_id)
 
 
+_COMPACT_EMBEDDING_FAILURE = {
+    "effect": "embed_concept_on_write",
+    "error_class": "application",  # Longest possible error class for the budget floor.
+    "detail": "embed_concept_on_write failed during record_decision",
+}
+
+
+def _with_decision_side_effect_failures(receipt: dict, failures: list[dict]) -> dict:
+    warnings = list(dict.fromkeys([*(receipt.get("warnings") or []), *(failure["detail"] for failure in failures)]))
+    return dict(receipt, warnings=warnings, data=dict(receipt["data"], side_effect_failures=failures, partial=True))
+
+
+def _decision_diagnostics_receipt(receipt: dict, event_id: str | None) -> dict:
+    identity = {key: receipt[key] for key in ("ok", "schema_version", "tool", "scope", "mutation", "task_ref")}
+    data = {
+        "idempotent": receipt["data"]["idempotent"],
+        "detail": "identity",
+        "truncation": {
+            "truncated": True,
+            "reason": "post_commit_diagnostics",
+            "scoped_fetch": read_budget_module._default_scoped_fetch(receipt),
+        },
+    }
+    if event_id is not None:
+        data["event_id"] = event_id
+    return dict(identity, data=data)
+
+
 def _record_event_receipt_preview(
-    event_payload: RecordDecisionEvent | RecordTestResultEvent | RecordErrorEvent | ReportBlockerEvent,
+    event_payload: RecordTestResultEvent | RecordErrorEvent | ReportBlockerEvent,
     *,
     actor: WriteActor | None,
 ) -> dict:
     """Build a receipt-shaped projection from caller inputs without writing."""
     task_ref = event_payload.task_ref
     actor_values = actor or {}
-    if isinstance(event_payload, RecordDecisionEvent):
-        changed_files = event_payload.changed_files or []
-        decision_row = {
-            "id": 1,
-            "task_ref": task_ref,
-            "lane_id": actor_values.get("lane_id"),
-            "session": event_payload.session,
-            "decision": event_payload.decision,
-            "rationale": event_payload.rationale,
-            "agent": actor_values.get("agent"),
-            "harness": None,
-            "model": actor_values.get("model"),
-            "model_label": actor_values.get("model_label"),
-            "reasoning_level": actor_values.get("reasoning_level"),
-            "input_tokens": event_payload.input_tokens,
-            "output_tokens": event_payload.output_tokens,
-            "total_tokens": event_payload.total_tokens,
-            "changed_files_json": json.dumps(changed_files, ensure_ascii=False),
-            "slice_number": None,
-            "branch": actor_values.get("branch"),
-            "commit_sha": actor_values.get("commit_sha"),
-            "decision_origin": None,
-            "created_at": "2000-01-01 00:00:00",
-            "supersedes_decision_id": event_payload.supersedes_decision_id,
-            "reversal_cause": event_payload.reversal_cause,
-        }
-        return _envelope(
-            ok=True,
-            tool="record_decision",
-            task_ref=task_ref,
-            data={"decision": decision_row, "idempotent": False},
-            mutation={"entity": "decision", "operation": "insert", "affected_ids": [1], "task_revision": 0},
-        )
-
     if isinstance(event_payload, RecordTestResultEvent):
         traces = event_payload.traces
         trace_count = len(traces) if traces is not None else (1 if event_payload.result else 0)
@@ -1868,8 +1916,9 @@ def record_decision(
         ),
     ] = False,
     deadline: Annotated[float | None, Field(description="Optional absolute monotonic deadline for this write.")] = None,
-    supersedes_decision_id: Annotated[int | None, Field(description="ID of the prior decision this reverses.")] = None,
+    supersedes_decision_id: SupersedesDecisionParam = None,
     reversal_cause: Annotated[str | None, Field(description="Cause of the reversal, such as 'canon:DATA-14'.")] = None,
+    influences: DecisionInfluencesParam = None,
 ) -> dict:
     return _core_record_decision(
         session=session,
@@ -1887,6 +1936,7 @@ def record_decision(
         refresh_rationale_on_conflict=refresh_rationale_on_conflict,
         supersedes_decision_id=supersedes_decision_id,
         reversal_cause=reversal_cause,
+        influences=influences,
         **({"deadline": deadline} if deadline is not None else {}),
     )
 
@@ -1975,18 +2025,50 @@ def record_event(
     if refusal is not None:
         return refusal
     resolved_actor = _dump_actor(event_payload.actor)
-    if projection_policy == "fail":
+    event_id = getattr(event_payload, "event_id", None)
+    budget = default_write_budget_bytes(projection_budget)
+    checked_projection: dict[str, object] | None = None
+    diagnostics_receipt: dict | None = None
+
+    def project_decision_receipt(receipt: dict) -> dict[str, object]:
+        # Include projection metadata and warnings in the exact transport size.
+        return read_budget_module.shape_committed_write_envelope(
+            receipt,
+            detail=projection_detail,
+            fields=projection_fields,
+            response_budget_bytes=sys.maxsize,
+            event_id=event_id,
+        )
+
+    def check_decision_receipt(receipt: dict) -> None:
+        nonlocal checked_projection, diagnostics_receipt
+        projection = project_decision_receipt(receipt)
+        size = read_budget_module.mcp_transport_envelope_bytes(projection)
+        if receipt["mutation"]["operation"] == "insert" and not is_reclaim_candidate_decision_id(
+            receipt["data"]["decision"]["decision"]
+        ):
+            diagnostics_receipt = _decision_diagnostics_receipt(receipt, event_id)
+            # Even a narrow requested projection must leave room for a receipt
+            # that identifies the committed write and reports an embedding failure.
+            with_failure = _with_decision_side_effect_failures(diagnostics_receipt, [_COMPACT_EMBEDDING_FAILURE])
+            size = max(size, read_budget_module.mcp_transport_envelope_bytes(with_failure))
+        if size > budget:
+            raise WriteReceiptExceedsBudgetError(budget, size)
+        checked_projection = deepcopy(projection)
+
+    if projection_policy == "fail" and not isinstance(event_payload, RecordDecisionEvent):
         preview = None
         if isinstance(event_payload, ReportBlockerEvent):
             preview = _record_existing_blocker_receipt_preview(event_payload, actor=resolved_actor)
         if preview is None:
             preview = _record_event_receipt_preview(event_payload, actor=resolved_actor)
-        budget = default_write_budget_bytes(projection_budget)
+        if not preview.get("ok"):
+            return preview
         projected_bytes = requested_write_receipt_bytes(
             preview,
             detail=projection_detail,
             fields=projection_fields,
-            event_id=getattr(event_payload, "event_id", None),
+            event_id=event_id,
         )
         if projected_bytes > budget:
             return _write_shape_refusal(
@@ -1995,20 +2077,25 @@ def record_event(
                 WriteReceiptExceedsBudgetError(budget, projected_bytes),
             )
     if isinstance(event_payload, RecordDecisionEvent):
-        result = _core_record_decision(
-            session=event_payload.session,
-            decision=event_payload.decision,
-            rationale=event_payload.rationale,
-            actor=resolved_actor,
-            task_ref=event_payload.task_ref,
-            event_id=event_payload.event_id,
-            input_tokens=event_payload.input_tokens,
-            output_tokens=event_payload.output_tokens,
-            total_tokens=event_payload.total_tokens,
-            changed_files=event_payload.changed_files,
-            supersedes_decision_id=event_payload.supersedes_decision_id,
-            reversal_cause=event_payload.reversal_cause,
-        )
+        try:
+            result = _core_record_decision(
+                session=event_payload.session,
+                decision=event_payload.decision,
+                rationale=event_payload.rationale,
+                actor=resolved_actor,
+                task_ref=event_payload.task_ref,
+                event_id=event_id,
+                input_tokens=event_payload.input_tokens,
+                output_tokens=event_payload.output_tokens,
+                total_tokens=event_payload.total_tokens,
+                changed_files=event_payload.changed_files,
+                supersedes_decision_id=event_payload.supersedes_decision_id,
+                reversal_cause=event_payload.reversal_cause,
+                influences=event_payload.influences,
+                **({"validate_receipt": check_decision_receipt} if projection_policy == "fail" else {}),
+            )
+        except WriteReceiptExceedsBudgetError as exc:
+            return _write_shape_refusal("record_event", event_payload.task_ref, exc)
     elif isinstance(event_payload, RecordTestResultEvent):
         result = _core_record_test_result(
             session=event_payload.session,
@@ -2042,13 +2129,34 @@ def record_event(
             lane_id=event_payload.lane_id,
         )
     if isinstance(result, dict) and result.get("ok"):
-        _attach_opportunistic_integrate_signal(result, event_payload.task_ref)
+        try:
+            _attach_opportunistic_integrate_signal(result, event_payload.task_ref)
+        except Exception:
+            _log.warning("Failed to attach post-commit integration signal", exc_info=True)
+    if checked_projection is not None:
+        failures = result["data"].get("side_effect_failures") or []
+        try:
+            projected = project_decision_receipt(result)
+            if failures:
+                projected = _with_decision_side_effect_failures(projected, failures)
+            if read_budget_module.mcp_transport_envelope_bytes(projected) <= budget:
+                return projected
+            if failures and diagnostics_receipt is not None:
+                compact = _with_decision_side_effect_failures(diagnostics_receipt, failures)
+                if read_budget_module.mcp_transport_envelope_bytes(compact) <= budget:
+                    return compact
+        except Exception:
+            _log.warning("Failed to finalize committed decision receipt", exc_info=True)
+        if failures and diagnostics_receipt is not None:
+            short = [dict(failure, detail=_COMPACT_EMBEDDING_FAILURE["detail"]) for failure in failures]
+            return _with_decision_side_effect_failures(diagnostics_receipt, short)
+        return checked_projection
     return _finish_write_echo(
         result,
         detail=projection_detail,
         fields=projection_fields,
         response_budget_bytes=projection_budget,
-        event_id=getattr(event_payload, "event_id", None),
+        event_id=event_id,
     )
 
 
@@ -2800,7 +2908,11 @@ def record_review_run(
 
 
 def link_review_run_findings(
-    conn: sqlite3.Connection, review_run_id: str, finding_ids: list[str], *, session: str,
+    conn: sqlite3.Connection,
+    review_run_id: str,
+    finding_ids: list[str],
+    *,
+    session: str,
 ) -> None:
     """Correlate this run's recorded open findings without replaying finding writes.
 
@@ -4425,9 +4537,10 @@ def _dispatch_attempt_rollup(conn: sqlite3.Connection, subject_key: str) -> dict
     # authority with no attempt table cannot attest to zero attempts.
     if not conn.in_transaction:
         conn.execute("BEGIN")  # Read completeness and counts at the same snapshot.
-    if conn.execute(
-        "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'dispatch_attempts'"
-    ).fetchone() is None:
+    if (
+        conn.execute("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'dispatch_attempts'").fetchone()
+        is None
+    ):
         return {"state": "unavailable", "reason": "dispatch_attempts_schema_missing"}
     counts = dict(
         conn.execute(

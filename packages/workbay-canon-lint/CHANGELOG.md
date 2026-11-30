@@ -3,6 +3,12 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.1.2] — 2026-11-30
+
+### Changed
+- Resolve the active canon release exclusively through `workbay_protocol.canon_pin.resolve_canon_pin` and remove hardcoded canon version/digest fallbacks (`internal`).
+- Record canon lint run telemetry (`internal`).
+
 ## [0.1.1] - 2026-11-27
 
 ### Added

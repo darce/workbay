@@ -12,11 +12,12 @@ from typing import Literal
 
 from pydantic import ValidationError
 from workbay_protocol.canon_lint import CanonAdapterConfig, CanonLintFinding, CanonLintReport
+from workbay_protocol.canon_pin import CanonPin
 from workbay_protocol.cli_contract import ExitCode
 
 from . import registry
 from .adapters import markdown, python_ast
-from .canon_loader import CanonRelease, load_canon
+from .canon_loader import CanonRelease, load_pinned_canon
 from .registry import CheckSpec
 
 _ADAPTERS = {
@@ -50,13 +51,17 @@ def workspace_root(directory: Path) -> Path:
     return Path(_git(directory, "rev-parse", "--show-toplevel").rstrip("\n")).resolve()
 
 
+def row_matches(canon: CanonRelease, check: CheckSpec) -> bool:
+    row = canon.rules.get(check.rule_id)
+    return row is not None and row.row_sha256 == check.row_sha256
+
+
 def _verified_checks(canon: CanonRelease) -> dict[str, CheckSpec]:
     checks = {}
     for check in registry.CHECKS:
-        row = canon.rules.get(check.rule_id)
-        if canon.version != check.canon_version or row is None or row.row_sha256 != check.row_sha256:
+        if not row_matches(canon, check):
             raise CanonRunError(
-                "check_stale_against_canon",
+                "check_row_drift",
                 f"Check {check.check_id} must be re-verified against {check.rule_id} in Canon {canon.version}",
             )
         checks[check.check_id] = check
@@ -250,17 +255,13 @@ def _scan_paths(
 def run(
     command: Literal["lint", "check-drift"],
     root: Path,
-    canon_root: Path,
+    pin: CanonPin,
     config: CanonAdapterConfig,
     *,
     mode: Literal["tracked", "staged", "changed"] = "tracked",
     files: Sequence[str] | None = None,
 ) -> tuple[ExitCode, CanonLintReport]:
-    canon = load_canon(
-        canon_root,
-        expected_version=config.canon_version,
-        expected_manifest_sha256=config.manifest_sha256,
-    )
+    canon = load_pinned_canon(pin)
     checks = _verified_checks(canon)
     if not config.routes:
         raise CanonRunError("no_enabled_routes", "Configure at least one canon adapter route")

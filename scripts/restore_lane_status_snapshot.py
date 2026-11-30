@@ -1,15 +1,9 @@
 #!/usr/bin/env python3
-"""Revert lane rows closed by a reaper drain back to a pre-drain status snapshot.
+"""Replay charted exits from ``closed_stale`` for a specific committed drain.
 
-Rollback arm for internal. The drain
-(``reap_blocked_lanes(apply=True)``) writes ``status``/``notes`` only, so restoring
-those two columns from the snapshot returns the registry to its pre-drain state.
-
-A row is reverted only when its *current* status is ``closed_stale`` and the snapshot
-disagrees. That guard keeps the restore from clobbering a lane a human legitimately
-closed or merged after the snapshot was taken.
-
-Dry-run by default; pass ``--apply`` to write.
+Supply a JSON object whose ``rows`` are the drain results' ``restore_snapshot``
+objects. Dry-run by default. ``--apply`` checks the committed receipt and
+the current row under the storage guard and exits 3 if any row is refused.
 """
 
 from __future__ import annotations
@@ -20,12 +14,94 @@ import sqlite3
 import sys
 from pathlib import Path
 
+from workbay_handoff_mcp.lane_status_edges import LANE_STATUS_EDGES
+from workbay_handoff_mcp.shared_schema import _ensure_lane_status_transition_trigger
+from workbay_orchestrator_mcp.lane_reaping import (
+    STALE_DRAIN_CLOSE_DECISION,
+    STALE_DRAIN_SESSION_PREFIX,
+    STALE_DRAIN_SNAPSHOT_FIELDS,
+)
+
 CLOSED_STALE = "closed_stale"
+
+
+def _refusal(conn: sqlite3.Connection, snapshot: dict, current: sqlite3.Row) -> str | None:
+    fields = (*STALE_DRAIN_SNAPSHOT_FIELDS, "closed_epoch")
+    if any(field not in snapshot for field in fields) or any(
+        type(snapshot.get(key)) is not int or snapshot[key] < 1
+        for key in ("id", "identity_seq", "cycle_epoch", "closed_epoch", "close_receipt_id")
+    ):
+        return "unproved_drain_close"
+    session = snapshot.get("close_session")
+    if not isinstance(session, str) or not session.startswith(STALE_DRAIN_SESSION_PREFIX):
+        return "unproved_drain_close"
+    if snapshot["closed_epoch"] <= snapshot["cycle_epoch"]:
+        return "unproved_drain_close"
+    identity = set(STALE_DRAIN_SNAPSHOT_FIELDS) - {"status", "cycle_epoch"}
+    if not (identity | {"cycle_epoch"}) <= set(current.keys()) or (
+        any(current[field] != snapshot[field] for field in identity)
+        or current["cycle_epoch"] != snapshot["closed_epoch"]
+    ):
+        return "lane_generation_changed"
+    receipt = conn.execute(
+        "SELECT rationale FROM decisions WHERE id = ? AND task_ref = ? AND lane_id = ? "
+        "AND session = ? AND decision = ? AND decision_origin = 'system'",
+        (
+            snapshot["close_receipt_id"], snapshot["task_ref"], snapshot["lane_id"], session,
+            f"{STALE_DRAIN_CLOSE_DECISION}:{snapshot['id']}",
+        ),
+    ).fetchone()
+    if receipt is not None:
+        try:
+            if json.loads(receipt["rationale"]) == {field: snapshot[field] for field in fields}:
+                return None
+        except (TypeError, ValueError):
+            pass
+    return "unproved_drain_close"
+
+
+def _process(conn: sqlite3.Connection, want: dict[int, dict], *, apply: bool) -> tuple[int, int, int, list[str]]:
+    reverted = skipped = refused = 0
+    messages = []
+    for lane_pk, snapshot in sorted(want.items()):
+        row = conn.execute("SELECT * FROM worktree_lanes WHERE id = ?", (lane_pk,)).fetchone()
+        if row is None:
+            skipped += 1
+            messages.append(f"lane {lane_pk}: skipped (row gone)")
+            continue
+        current, target = str(row["status"] or ""), str(snapshot.get("status") or "")
+        if current == target:
+            continue
+        if current != CLOSED_STALE:
+            skipped += 1
+            messages.append(f"lane {lane_pk}: skipped (current={current!r} has not been closed stale)")
+            continue
+        reason = _refusal(conn, snapshot, row)
+        if reason is None and not apply and (current, target) not in LANE_STATUS_EDGES:
+            reason = "illegal_transition"
+        if reason is None and apply:
+            _ensure_lane_status_transition_trigger(conn)
+            try:
+                conn.execute(
+                    "UPDATE worktree_lanes SET status = ?, updated_at = datetime('now') WHERE id = ?",
+                    (target, lane_pk),
+                )
+            except sqlite3.IntegrityError as exc:
+                if "illegal_transition" not in str(exc):
+                    raise
+                reason = "illegal_transition"
+        if reason is None:
+            reverted += 1
+            messages.append(f"lane {lane_pk}: {current} -> {target}")
+        else:
+            refused += 1
+            messages.append(f"lane {lane_pk}: refused {reason} {current} -> {target}")
+    return reverted, skipped, refused, messages
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("snapshot", type=Path, help="pre-drain snapshot JSON")
+    parser.add_argument("snapshot", type=Path, help="snapshot JSON including committed drain receipts")
     parser.add_argument(
         "--db",
         type=Path,
@@ -51,40 +127,16 @@ def main(argv: list[str] | None = None) -> int:
     conn = sqlite3.connect(str(args.db))
     conn.row_factory = sqlite3.Row
     try:
-        planned: list[tuple[int, str, str]] = []
-        skipped: list[tuple[int, str]] = []
-        for lane_pk, snap in sorted(want.items()):
-            cur = conn.execute("SELECT status FROM worktree_lanes WHERE id = ?", (lane_pk,)).fetchone()
-            if cur is None:
-                skipped.append((lane_pk, "row gone"))
-                continue
-            current = str(cur["status"] or "")
-            target = str(snap.get("status") or "")
-            if current == target:
-                continue
-            if current != CLOSED_STALE:
-                # Not a drain write — a human or another path moved this row.
-                skipped.append((lane_pk, f"current={current!r} not {CLOSED_STALE}"))
-                continue
-            planned.append((lane_pk, current, target))
-
-        for lane_pk, current, target in planned:
-            print(f"lane {lane_pk}: {current} -> {target}")
-        for lane_pk, why in skipped:
-            print(f"lane {lane_pk}: skipped ({why})")
-
-        if not args.apply:
-            print(f"\nDRY RUN — would revert {len(planned)} row(s), skip {len(skipped)}")
-            return 0
-
+        conn.execute("BEGIN IMMEDIATE" if args.apply else "BEGIN")
         with conn:
-            for lane_pk, _current, target in planned:
-                conn.execute(
-                    "UPDATE worktree_lanes SET status = ?, notes = ? WHERE id = ? AND status = ?",
-                    (target, "restored from pre-drain snapshot", lane_pk, CLOSED_STALE),
-                )
-        print(f"\nAPPLIED — reverted {len(planned)} row(s), skipped {len(skipped)}")
-        return 0
+            reverted, skipped, refused, messages = _process(conn, want, apply=args.apply)
+        for message in messages:
+            print(message)
+        if not args.apply:
+            print(f"\nDRY RUN — would revert {reverted} row(s), skip {skipped}, refuse {refused}")
+            return 0
+        print(f"\nAPPLIED — reverted {reverted} row(s), skipped {skipped}, refused {refused}")
+        return 3 if refused else 0
     finally:
         conn.close()
 

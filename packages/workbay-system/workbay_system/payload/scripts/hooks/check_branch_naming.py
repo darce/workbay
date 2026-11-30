@@ -50,6 +50,7 @@ _PROTECTED_BRANCH_PREFIXES: tuple[str, ...] = ("release/", "hotfix/")
 # start, only [A-Za-z0-9_-]; no dots, slashes, or path traversal). Any other
 # refs/workbay/... ref is refused by the pre-push guard.
 _WORKBAY_REF_PREFIX = "refs/workbay/"
+_GATE_TRANSPORT_REF = "refs/workbay/gate"
 _REMOTE_AGENT_TRANSPORT_PREFIX = "refs/workbay/remote-agent/"
 _REMOTE_AGENT_TRANSPORT_REF_RE = re.compile(
     r"^refs/workbay/remote-agent/[A-Za-z0-9][A-Za-z0-9_-]*$"
@@ -759,6 +760,40 @@ def _branch_name_from_ref(ref: str) -> str | None:
     return None
 
 
+class _GateHeadLookupError(RuntimeError):
+    """The gate transport source could not be classified as attached or detached."""
+
+    def __init__(self, *, cause: Exception | None = None, returncode: int | None = None):
+        detail = "invalid symbolic ref"
+        if cause is not None:
+            detail = type(cause).__name__
+        elif returncode is not None:
+            detail = f"git exited {returncode}"
+        super().__init__(f"cannot resolve HEAD for {_GATE_TRANSPORT_REF} ({detail})")
+
+
+def _gate_head_branch() -> str | None:
+    try:
+        proc = subprocess.run(
+            ["git", "symbolic-ref", "--quiet", "--no-recurse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+        raise _GateHeadLookupError(cause=exc) from exc
+    if proc.returncode == 1 and not (proc.stdout or proc.stderr):
+        return None
+    if proc.returncode != 0:
+        raise _GateHeadLookupError(returncode=proc.returncode)
+    ref = proc.stdout.removesuffix("\n")
+    branch = _branch_name_from_ref(ref)
+    if branch is None or any(char.isspace() for char in ref):
+        raise _GateHeadLookupError()
+    return branch
+
+
 def _is_valid_remote_agent_transport_ref(ref: str) -> bool:
     """True iff ``ref`` is a strictly well-formed remote-agent transport ref."""
     return _REMOTE_AGENT_TRANSPORT_REF_RE.match(ref) is not None
@@ -769,6 +804,7 @@ def validate_push_ref(ref: str) -> bool:
 
     Returns ``True`` when the ref is permitted without override, ``False``
     when it must be blocked:
+    - ``refs/workbay/gate`` -> ``True``
     - ``refs/workbay/remote-agent/<slug>`` matching the strict transport
       grammar -> ``True``
     - Any other ``refs/workbay/...`` ref (empty slug, ``..``, nested path,
@@ -779,7 +815,7 @@ def validate_push_ref(ref: str) -> bool:
     if not ref:
         return False
     if ref.startswith(_WORKBAY_REF_PREFIX):
-        return _is_valid_remote_agent_transport_ref(ref)
+        return ref == _GATE_TRANSPORT_REF or _is_valid_remote_agent_transport_ref(ref)
     branch = _branch_name_from_ref(ref)
     if branch is not None:
         return _is_conforming_or_protected(branch)
@@ -790,9 +826,10 @@ def collect_pre_push_branch_updates(stdin_text: str) -> list[str]:
     """Parse git pre-push stdin ref lines into ref/branch names to validate.
 
     Each line is ``<local_ref> <local_sha> <remote_ref> <remote_sha>``.
-    Deletes (local_sha all zeros) are allowed and omitted. Strictly
-    well-formed ``refs/workbay/remote-agent/<slug>`` transport destinations
-    are allowed (though any ``refs/heads/...`` source ref is still checked).
+    Deletes (local_sha all zeros) are allowed and omitted. The exact gate
+    transport ref and well-formed remote-agent transport destinations
+    are allowed with source branch validation. For the gate transport,
+    a source spelled ``HEAD`` supplies its attached branch.
     Malformed or forged ``refs/workbay/...`` refs are emitted verbatim so
     ``run_pre_push_refspecs`` blocks them. Other non-branch refs (tags,
     notes, etc.) are ignored. Order is preserved; duplicates are kept so
@@ -810,8 +847,10 @@ def collect_pre_push_branch_updates(stdin_text: str) -> list[str]:
         if _is_zero_sha(local_sha):
             continue
         local_branch = _branch_name_from_ref(local_ref)
+        if remote_ref == _GATE_TRANSPORT_REF and local_ref == "HEAD":
+            local_branch = _gate_head_branch()
         if remote_ref.startswith(_WORKBAY_REF_PREFIX):
-            if _is_valid_remote_agent_transport_ref(remote_ref):
+            if validate_push_ref(remote_ref):
                 if local_branch is not None:
                     branches.append(local_branch)
             else:
@@ -898,7 +937,11 @@ def main(argv: list[str] | None = None) -> int:
     # never falsely blocked by an unrelated local HEAD.
     stdin_text = _read_pre_push_stdin()
     if stdin_text.strip():
-        ref_branches = collect_pre_push_branch_updates(stdin_text)
+        try:
+            ref_branches = collect_pre_push_branch_updates(stdin_text)
+        except _GateHeadLookupError as exc:
+            _safe_stream_write(sys.stderr, f"BLOCKED: {exc}.\n")
+            return 1
         return run_pre_push_refspecs(ref_branches)
     return run_pre_push(_current_branch())
 

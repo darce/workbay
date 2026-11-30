@@ -12,31 +12,24 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Literal
 
-#: Quoted or unquoted path token in a hunk / rename header (git C-style quotes).
-#: Unquoted tokens stop at whitespace so a path cannot swallow a timestamp.
-_DIFF_PATH_TOKEN = r'(?:"(?:\\.|[^"\\])*"|[^\s]+)'
-#: ``diff --git`` with optional C-style quoting around each side. Surrounding
-#: / trailing whitespace is tolerated; an unquoted path still cannot contain
-#: an unescaped space (``_DIFF_PATH_TOKEN``).
-_DIFF_GIT_HEADER_RE = re.compile(
-    rf"^[ \t]*diff --git ({_DIFF_PATH_TOKEN}) ({_DIFF_PATH_TOKEN})[ \t]*$",
-    re.MULTILINE,
+_C_QUOTED_PATH = re.compile(r'"(?:\\.|[^"\\])*"')
+_UNIFIED_TIMESTAMP = re.compile(
+    r"[ \t](?:[0-9]{2})?[0-9]{2}-[0-9]{2}-[0-9]{2}"
+    r" [0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?: [+-][0-9]{2}:?[0-9]{2})?$"
 )
-#: ``---`` / ``+++`` unified headers, including custom / missing ``b/`` prefixes.
-#: Trailing metadata may be space- or tab-delimited (traditional timestamps);
-#: one-or-more spaces after ``+++``/``---`` covers doubled whitespace.
-_DIFF_UNIFIED_HEADER_RE = re.compile(
-    rf"^[ \t]*(?:\+\+\+|---)[ \t]+({_DIFF_PATH_TOKEN})(?:[ \t].*)?$",
-    re.MULTILINE,
+_UNIFIED_HEADER = re.compile(r"^(---|\+\+\+)[ \t]+(.*)$")
+_RENAME_COPY_HEADER = re.compile(r"^(rename|copy) (from|to) (.*)$")
+_FILE_CHANGE_HEADER = re.compile(
+    r"^(?:old mode|new mode|new file mode|deleted file mode|index|Binary files) |^GIT binary patch$"
 )
-#: Rename/copy detection headers (git emits these without a ``+++`` line).
-_DIFF_RENAME_COPY_RE = re.compile(
-    r"^(?:rename|copy) (?:from|to) (.+)$",
-    re.MULTILINE,
+# Each split copies and dequotes both operands. Bound the number of attempts.
+_MAX_GIT_HEADER_SPLITS = 128
+_MAX_GIT_HEADER_LENGTH = 32 * 1024
+# Counts default to 1. Bound numeric fields before converting them to int.
+_HUNK_HEADER_RE = re.compile(r"^@@\s+-[0-9]{1,10}(?:,([0-9]{1,10}))?\s+\+[0-9]{1,10}(?:,([0-9]{1,10}))?\s+@@")
+_SYMLINK_MODE_RE = re.compile(
+    r"(?:(new file mode|deleted file mode|new mode|old mode)|index [0-9a-f]+\.\.[0-9a-f]+) 120000",
 )
-#: Unified hunk header. Counts default to 1 when omitted. A line that starts
-#: with ``@@`` but does not match is fail-closed (treat as control-touching).
-_HUNK_HEADER_RE = re.compile(r"^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@")
 
 #: Paths a remote lane can poison now that ``.git`` is writable. A patch that
 #: touches any of these is quarantined on the host before ``git apply``.
@@ -59,6 +52,9 @@ _GIT_CONTROL_EXACT = frozenset(
         ".git",
         ".github/hooks",
         ".codex/hooks.json",
+        ".agents/plugins.json",
+        ".workbay/generated/plugins/workbay-system/effective/agy/hooks.json",
+        ".workbay/generated/plugins/workbay-system/effective/agy/mcp_config.json",
         "scripts/hooks",
         "scripts/hooks/git",
         "packages/workbay-system/workbay_system/payload/.github/hooks",
@@ -93,44 +89,73 @@ _C_STYLE_SIMPLE_ESCAPES = {
 }
 
 
-def _dequote_c_style(token: str) -> str:
+def _dequote_c_style(token: str) -> str | None:
     """Undo git's C-style path quoting (``quote.c`` / ``unquote_c_style``)."""
-    if len(token) < 2 or token[0] != '"' or token[-1] != '"':
-        return token
+    if not token.startswith('"'):
+        return token if token and not any(char in token for char in '"\t') else None
+    if not _C_QUOTED_PATH.fullmatch(token):
+        return None
     inner = token[1:-1]
-    out: list[str] = []
+    out = bytearray()
     i = 0
     n = len(inner)
     while i < n:
         ch = inner[i]
         if ch != "\\" or i + 1 >= n:
-            out.append(ch)
+            out.extend(ch.encode("utf-8", "surrogateescape"))
             i += 1
             continue
         nxt = inner[i + 1]
         simple = _C_STYLE_SIMPLE_ESCAPES.get(nxt)
         if simple is not None:
-            out.append(simple)
+            out.extend(simple.encode("ascii"))
             i += 2
             continue
-        if nxt in "01234567":
-            j = i + 1
-            while j < n and j < i + 4 and inner[j] in "01234567":
-                j += 1
-            out.append(chr(int(inner[i + 1 : j], 8) & 0xFF))
-            i = j
+        octal = inner[i + 1 : i + 4]
+        if re.fullmatch(r"[0-3][0-7]{2}", octal):
+            out.append(int(octal, 8))
+            i += 4
             continue
-        out.append(nxt)
-        i += 2
-    return "".join(out)
+        return None
+    return out.decode("utf-8", "surrogateescape")
 
 
-def _normalize_diff_path(path: str) -> str:
-    """Dequote C-style headers and normalize slashes on a hunk-header path."""
-    cleaned = _dequote_c_style(path.strip()).replace("\\", "/")
-    if cleaned.startswith("./"):
-        cleaned = cleaned[2:]
-    return cleaned
+def _git_header_pairs(header: str) -> list[tuple[str, str]]:
+    """Enumerate valid splits, since Git leaves spaces in filenames unquoted."""
+    if len(header) > _MAX_GIT_HEADER_LENGTH:
+        return []
+    pairs = []
+    quote = _C_QUOTED_PATH.match(header)
+    start = quote.end() if quote else 0
+    for count, separator in enumerate(re.finditer(r"[ \t]", header[start:]), start=1):
+        if count > _MAX_GIT_HEADER_SPLITS:
+            return []
+        split = start + separator.start()
+        left = _dequote_c_style(header[:split])
+        right = _dequote_c_style(header[split + 1 :])
+        if left and right and not left.startswith((" ", "\t")) and not right.startswith((" ", "\t")):
+            pairs.append((left, right))
+    return pairs
+
+
+def _unified_path(header: str, *, traditional: bool) -> str | None:
+    if header.startswith('"'):
+        quote = _C_QUOTED_PATH.match(header)
+        if quote and (quote.end() == len(header) or header[quote.end()] in " \t"):
+            return _dequote_c_style(quote.group())
+        return None
+    # Git's traditional parser recognizes a timestamp at the end of the line.
+    # Its space-delimited form strips every space preceding the date.
+    timestamp = _UNIFIED_TIMESTAMP.search(header) if traditional else None
+    if timestamp is not None:
+        path = header[: timestamp.start()]
+        if header[timestamp.start()] == " ":
+            path = path.rstrip(" ")
+    else:
+        path = header.partition("\t")[0]
+        if "\v" in path or "\f" in path:
+            return None
+    return _dequote_c_style(path)
 
 
 def _strip_p1_prefix(path: str) -> str:
@@ -177,8 +202,9 @@ def _parse_hunk_header(line: str) -> tuple[int, int] | None:
     match = _HUNK_HEADER_RE.match(line)
     if match is None:
         return None
-    old_count = int(match.group(2)) if match.group(2) is not None else 1
-    new_count = int(match.group(4)) if match.group(4) is not None else 1
+    old, new = match.groups()
+    old_count = int(old) if old is not None else 1
+    new_count = int(new) if new is not None else 1
     return old_count, new_count
 
 
@@ -212,10 +238,7 @@ def _is_git_control_path(path: str) -> bool:
     """
     if "\x00" in path:
         return True
-    cleaned = _normalize_diff_path(path.split("\x00", 1)[0])
-    if "\x00" in cleaned:
-        return True
-    cleaned = cleaned.split("\x00", 1)[0]
+    cleaned = path.replace("\\", "/").removeprefix("./")
     if not cleaned or cleaned == "/dev/null":
         return False
     candidates = [cleaned]
@@ -276,71 +299,6 @@ def _apply_hunk_body_counts(line: str, old_remaining: int, new_remaining: int) -
     return old_remaining, new_remaining
 
 
-def _patch_touches_static_control_paths(patch_text: str) -> bool:
-    """Return True when any file-header path targets a git control path.
-
-    Control paths: anything under ``scripts/hooks/`` (git entrypoints plus
-    sibling helpers the entrypoints exec), the payload twin under
-    ``packages/workbay-system/workbay_system/payload/scripts/hooks/``,
-    anything under ``.github/hooks/`` and its tracked payload source, root
-    ``.claude/settings*.json`` harness configuration, ``.codex/hooks.json``,
-    package source trees found by the runtime hook import probe, anything
-    under ``.git/``, ``.gitattributes``
-    (textconv driver injection), and ``.gitmodules``.
-    Headers inspected: ``diff --git`` (quoted or unquoted), ``---`` / ``+++``
-    (any ``-p1`` prefix, including a missing prefix), and ``rename`` / ``copy``
-    ``from`` / ``to`` lines.
-
-    Parsing is structural: a well-formed ``@@ -<old>[,<oldcount>]
-    +<new>[,<newcount>] @@`` header consumes body lines until both the old
-    and new counts are exhausted (leading ``+`` counts toward new, ``-``
-    toward old, space toward both; omitted counts default to 1). On the
-    line *after* that budget is exhausted, ``in_hunk`` is cleared so a
-    following traditional ``---`` / ``+++`` / ``diff --git`` / rename / copy
-    header is re-classified. A line that starts with ``@@`` but does not
-    parse as a hunk header is fail-closed (treated as control-touching). A
-    hunk body that merely *renders* like ``--- .gitattributes`` or
-    ``+++ b/.gitattributes`` is not a file header.
-    """
-    if not patch_text:
-        return False
-    patch_text = _normalize_patch_text_for_headers(patch_text)
-    in_hunk = False
-    old_remaining = 0
-    new_remaining = 0
-    for line in patch_text.split("\n"):
-        if in_hunk:
-            if _is_hunk_body_line(line):
-                old_remaining, new_remaining = _apply_hunk_body_counts(line, old_remaining, new_remaining)
-                if old_remaining <= 0 and new_remaining <= 0:
-                    in_hunk = False
-                continue
-            # Budget exhausted or a non-body line: leave the hunk and
-            # re-classify this line (traditional second-file headers live here).
-            in_hunk = False
-            old_remaining = 0
-            new_remaining = 0
-        git_match = _DIFF_GIT_HEADER_RE.match(line)
-        if git_match:
-            if _is_git_control_path(git_match.group(1)) or _is_git_control_path(git_match.group(2)):
-                return True
-            continue
-        if line.startswith("@@"):
-            parsed = _parse_hunk_header(line)
-            if parsed is None:
-                return True
-            old_remaining, new_remaining = parsed
-            in_hunk = old_remaining > 0 or new_remaining > 0
-            continue
-        uni_match = _DIFF_UNIFIED_HEADER_RE.match(line)
-        if uni_match and _is_git_control_path(uni_match.group(1)):
-            return True
-        rename_match = _DIFF_RENAME_COPY_RE.match(line)
-        if rename_match and _is_git_control_path(rename_match.group(1)):
-            return True
-    return False
-
-
 @dataclass(frozen=True)
 class PathReach:
     """Typed reach evidence for one patch path."""
@@ -374,59 +332,126 @@ class QuarantineVerdict:
         }
 
 
-def _patch_paths(patch_text: str) -> list[str]:
-    """Extract normalized file paths from structural diff headers."""
-    if not patch_text:
-        return []
-    patch_text = _normalize_patch_text_for_headers(patch_text)
-    found: list[str] = []
-    in_hunk = False
-    old_remaining = 0
-    new_remaining = 0
+def _patch_paths(patch_text: str) -> tuple[dict[str, bool], bool, bool]:
+    """Collect paths with their symlink modes and report ambiguous sections."""
+    paths: dict[str, bool] = {}
+    section_paths: dict[str, set[str]] = {}
+    symlink_sides: set[str] = set()
+    static_touch = False
+    ambiguous = False
+    git_header: str | None = None
+    unified: dict[str, str] = {}
+    extended: dict[tuple[str, str], str] = {}
+    file_change = False
+    remaining = (0, 0)
 
-    def add(raw: str) -> None:
-        normalized = _normalize_diff_path(raw)
-        if normalized == "/dev/null":
+    def add(raw: str, side: str, *, prefixed: bool = True) -> None:
+        nonlocal static_touch, ambiguous
+        static_touch |= _is_git_control_path(raw)
+        if "\x00" in raw:
+            ambiguous = True
             return
-        normalized = _collapse_dot_slash(normalized)
-        stripped = _strip_p1_prefix(normalized)
-        candidates = [normalized]
-        if stripped and stripped != normalized:
-            stripped = _collapse_dot_slash(stripped)
-            candidates = [stripped] if normalized.startswith(("a/", "b/")) else [normalized, stripped]
-        for candidate in candidates:
-            if candidate not in found:
-                found.append(candidate)
-
-    for line in patch_text.split("\n"):
-        if in_hunk:
-            if _is_hunk_body_line(line):
-                old_remaining, new_remaining = _apply_hunk_body_counts(line, old_remaining, new_remaining)
-                if old_remaining <= 0 and new_remaining <= 0:
-                    in_hunk = False
+        if raw == "/dev/null":
+            return
+        for spelling in dict.fromkeys((raw, raw.replace("\\", "/"))):
+            normalized = _collapse_dot_slash(spelling.removeprefix("./"))
+            if not normalized:
+                ambiguous = True
                 continue
-            in_hunk = False
-            old_remaining = 0
-            new_remaining = 0
-        git_match = _DIFF_GIT_HEADER_RE.match(line)
-        if git_match:
-            add(git_match.group(1))
-            add(git_match.group(2))
-            continue
-        if line.startswith("@@"):
+            if not prefixed or not normalized.startswith(("a/", "b/")):
+                section_paths.setdefault(normalized, set()).add(side)
+            if prefixed:
+                stripped = _collapse_dot_slash(_strip_p1_prefix(normalized))
+                section_paths.setdefault(stripped, set()).add(side)
+
+    def add_git_header_paths() -> None:
+        nonlocal ambiguous
+        if git_header is None:
+            ambiguous |= file_change and not (set(unified.values()) | set(extended.values())) - {"/dev/null"}
+            return
+        pairs = _git_header_pairs(git_header)
+        if len(pairs) > 1:
+            explicit = (
+                unified.get("---") or extended.get(("rename", "from")) or extended.get(("copy", "from")),
+                unified.get("+++") or extended.get(("rename", "to")) or extended.get(("copy", "to")),
+            )
+            if all(explicit):
+                pairs = [
+                    (left, right)
+                    for left, right in pairs
+                    if all(
+                        item in {"/dev/null", candidate, _strip_p1_prefix(candidate)}
+                        for item, candidate in zip(explicit, (left, right), strict=True)
+                    )
+                ]
+            else:
+                # Mode-only and binary changes normally repeat the same name
+                # with two different prefixes and have no unified headers.
+                pairs = [(left, right) for left, right in pairs if _strip_p1_prefix(left) == _strip_p1_prefix(right)]
+        if len(pairs) != 1:
+            ambiguous = True
+            return
+        for raw, side in zip(pairs[0], ("old", "new"), strict=True):
+            if raw == "/dev/null":
+                ambiguous = True
+            add(raw, side)
+
+    def finish_section() -> None:
+        add_git_header_paths()
+        for path, sides in section_paths.items():
+            paths[path] = paths.get(path, False) or not symlink_sides.isdisjoint(sides)
+        section_paths.clear()
+        symlink_sides.clear()
+
+    for line in _normalize_patch_text_for_headers(patch_text).split("\n"):
+        if any(remaining):
+            if _is_hunk_body_line(line):
+                remaining = _apply_hunk_body_counts(line, *remaining)
+                continue
+            remaining = (0, 0)
+        header = line.lstrip(" \t")
+        if header.startswith("diff --git "):
+            finish_section()
+            git_header = header.removeprefix("diff --git ")
+            unified.clear()
+            extended.clear()
+            file_change = False
+        elif header.startswith(("diff --", "diff --git")):
+            ambiguous = True
+        elif line.startswith("@@"):
             parsed = _parse_hunk_header(line)
-            if parsed is not None:
-                old_remaining, new_remaining = parsed
-                in_hunk = old_remaining > 0 or new_remaining > 0
-            continue
-        uni_match = _DIFF_UNIFIED_HEADER_RE.match(line)
-        if uni_match:
-            add(uni_match.group(1))
-            continue
-        rename_match = _DIFF_RENAME_COPY_RE.match(line)
-        if rename_match:
-            add(rename_match.group(1))
-    return found
+            if parsed is None:
+                ambiguous = True
+            else:
+                remaining = parsed
+            file_change = True
+        elif match := _UNIFIED_HEADER.fullmatch(header):
+            if (side := match.group(1)) == "---" and side in unified:
+                finish_section()
+                git_header = None
+                unified.clear()
+                extended.clear()
+                file_change = False
+            if (path := _unified_path(match.group(2), traditional=git_header is None)) is None:
+                ambiguous = True
+            else:
+                unified[side] = path
+                add(path, "old" if side == "---" else "new")
+        elif match := _RENAME_COPY_HEADER.fullmatch(header):
+            if (path := _dequote_c_style(match.group(3))) is None:
+                ambiguous = True
+            else:
+                extended[(match.group(1), match.group(2))] = path
+                add(path, "old" if match.group(2) == "from" else "new", prefixed=False)
+        elif _FILE_CHANGE_HEADER.match(header) or header in {"---", "+++"}:
+            file_change = True
+            if mode := _SYMLINK_MODE_RE.fullmatch(header):
+                if mode[1] in {None, "old mode", "deleted file mode"}:
+                    symlink_sides.add("old")
+                if mode[1] in {None, "new mode", "new file mode"}:
+                    symlink_sides.add("new")
+    finish_section()
+    return paths, static_touch, ambiguous
 
 
 def _is_package_source_path(path: str) -> bool:
@@ -438,14 +463,12 @@ def classify_patch_reach(patch_text: str, repo_root: str | Path | None = None) -
     """Classify patch paths as direct, hook-imported package, or benign.
 
     With no repository root, only the direct-path rules apply. With a root, reach is read from the current hook configs and
-    interpreter. A degraded probe similarly treats every package ``src`` path
-    as in reach.
+    interpreter. A degraded probe treats every package ``src`` path as in
+    reach and records the quarantine as fail-closed.
     """
     if not patch_text:
         return QuarantineVerdict(())
-    if _patch_touches_static_control_paths(patch_text) and not _patch_paths(patch_text):
-        sentinel = PathReach("<unparsed-patch>", "direct")
-        return QuarantineVerdict((sentinel,), fail_closed=True)
+    paths, static_touch, ambiguous = _patch_paths(patch_text)
 
     reach_result = None
     if repo_root is not None:
@@ -453,8 +476,28 @@ def classify_patch_reach(patch_text: str, repo_root: str | Path | None = None) -
 
         reach_result = hook_reach_set(repo_root)
     files: list[PathReach] = []
-    for path in _patch_paths(patch_text):
-        if _is_git_control_path(path):
+    fail_closed = False
+    symlink_paths = {path.casefold() for path, symlink in paths.items() if symlink}
+    direct_paths = {path.casefold() for path in reach_result.config_paths} if reach_result is not None else set()
+    direct_controls = direct_paths | _GIT_CONTROL_EXACT_FOLD | set(_GIT_CONTROL_ROOT_GLOBS_FOLD)
+
+    def has_symlink_component(folded: str) -> bool:
+        while folded:
+            if folded in symlink_paths:
+                return True
+            folded = folded.rpartition("/")[0]
+        return False
+
+    for path in paths:
+        folded_path = path.casefold()
+        path_prefix = folded_path.rstrip("/") + "/"
+        symlink = folded_path in symlink_paths
+        if (
+            _is_git_control_path(path)
+            or folded_path in direct_paths
+            or symlink
+            and any(control.startswith(path_prefix) for control in direct_controls)
+        ):
             files.append(PathReach(path, "direct", (path,)))
             continue
         if repo_root is None:
@@ -465,12 +508,19 @@ def classify_patch_reach(patch_text: str, repo_root: str | Path | None = None) -
             continue
         if reach_result.status == "degraded" and _is_package_source_path(path):
             files.append(PathReach(path, "package_via_hook_import", (path,)))
+            fail_closed = True
             continue
+        use_module_reach = folded_path.endswith(".py") and not has_symlink_component(folded_path)
         matching = [
             root
             for root in reach_result.paths
-            if path.casefold() == root.casefold()
-            or (root and path.casefold().startswith(root.rstrip("/").casefold() + "/"))
+            if (
+                folded_path == root.casefold()
+                or (root and folded_path.startswith(root.rstrip("/").casefold() + "/"))
+                or symlink
+                and root.casefold().startswith(path_prefix)
+            )
+            and not (use_module_reach and root in reach_result.package_data_roots)
         ]
         if matching:
             matched_root = max(matching, key=len)
@@ -483,14 +533,13 @@ def classify_patch_reach(patch_text: str, repo_root: str | Path | None = None) -
 
     # Preserve the old parser's fail-closed behavior for malformed hunk
     # headers and C-string control paths that do not produce ordinary tokens.
-    static_touch = _patch_touches_static_control_paths(patch_text)
     any_typed_touch = any(file.reach != "none" for file in files)
-    if static_touch and not any_typed_touch:
+    if ambiguous or (static_touch and not any_typed_touch):
         files.append(PathReach("<unparsed-patch>", "direct"))
-        return QuarantineVerdict(tuple(files), fail_closed=True)
+        return QuarantineVerdict(tuple(files), "degraded", "patch_paths_unparsed", fail_closed=True)
     status = "ok" if repo_root is None else (reach_result.status if reach_result else "ok")
     cause = "" if repo_root is None else (reach_result.cause if reach_result else "")
-    return QuarantineVerdict(tuple(files), status, cause)
+    return QuarantineVerdict(tuple(files), status, cause, fail_closed=fail_closed)
 
 
 def patch_touches_git_control_paths(patch_text: str, repo_root: str | Path | None = None) -> bool:

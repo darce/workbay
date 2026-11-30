@@ -27,6 +27,7 @@ from workbay_protocol import resolve_env_alias
 
 from . import lane_completion_production as production
 from . import task_supersession as supersession
+from .coordination_declaration import immutable_fact_condition
 from .current_task_rendering import (
     TaskSnapshot,
     _build_current_task_state_from_snapshot,
@@ -34,6 +35,30 @@ from .current_task_rendering import (
     _render_current_task_md,
     _write_workspace_current_task_json,
 )
+from .decision_influences import (
+    ARCHIVED_DECISION_IDENTITIES,
+    OPAQUE_DECISION_SOURCE,
+    DecisionSourceKey,
+    annotate_legacy_live_influence_sources,
+    archive_decision_dependencies,
+    archived_decision_keys,
+    archived_decision_references,
+    decision_evidence_condition,
+    decision_source_keys,
+    decode_decision_source_key,
+    delete_expired_archives,
+    delete_preserved_decisions,
+    encode_decision_source_key,
+    ensure_decision_influences_schema,
+    extract_canon_rule_ids,
+    formal_canon_rule,
+    freeze_archived_influence_sources,
+    influence_source_decision_id,
+    permit_archive_evidence_update,
+    reconcile_formal_influence,
+    restore_decision_influences,
+)
+from .decisions import _normalize_reversal_fields
 from .enums import LIVE_LANE_STATUSES, TERMINAL_LANE_STATUSES, HandoffStatus
 from .git_merge import branch_is_merged
 from .lane_close_evidence import OPENINGS as _PRIVATE_CLOSE_OPENINGS_TABLE
@@ -68,6 +93,7 @@ from .shared_primitives import (
 )
 from .shared_schema import (
     REVIEW_FINDINGS_MIRRORED_COLUMNS,
+    _add_column_if_missing,
     _get_db_connection,
     _open_bounded_roster_read_connection,
     _retained_registration_store,
@@ -455,41 +481,52 @@ def _persist_task_archive_snapshot(
     snapshot: TaskSnapshot | Mapping[str, object],
     ctx: ResolvedWriteContext,
     notes: str,
+    overwrite_decisions: bool = False,
 ) -> None:
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
     previous = conn.execute("SELECT snapshot_json FROM task_archives WHERE task_ref=?", (task_ref,)).fetchone()
-    if previous is not None and "worktree_lanes" in snapshot:
+    merge_history = previous is not None and not overwrite_decisions and "decisions" in snapshot
+    if previous is not None:
         earlier = _registration_json(previous[0])
-        retained = _archive_registrations(task_ref, earlier, require_lanes=False)
-        if "worktree_lanes" not in earlier:
-            _retain_registration_snapshot(conn, task_ref, {})
+        if merge_history:
+            snapshot = _merge_archived_snapshot(conn, snapshot, earlier)
+        if "worktree_lanes" in snapshot:
+            retained = _archive_registrations(task_ref, earlier, require_lanes=False)
+            if "worktree_lanes" not in earlier:
+                _retain_registration_snapshot(conn, task_ref, {})
 
-        for row in cast(list[dict], snapshot["worktree_lanes"]):
-            row_id = _registration_id(row, task_ref)
-            if row_id in retained and retained[row_id]["lane_id"] != row["lane_id"]:
-                raise ValueError("conflicting archived lane registration")
-            retained[row_id] = row
-        snapshot = dict(snapshot, worktree_lanes=list(retained.values()))
-    conn.execute(
-        """
-        INSERT INTO task_archives (task_ref, archived_at, archived_by, archived_branch, archived_commit_sha, notes, snapshot_json)
-        VALUES (?, datetime('now'), ?, ?, ?, ?, ?)
-        ON CONFLICT(task_ref) DO UPDATE SET
-            archived_at = datetime('now'),
-            archived_by = excluded.archived_by,
-            archived_branch = excluded.archived_branch,
-            archived_commit_sha = excluded.archived_commit_sha,
-            notes = excluded.notes,
-            snapshot_json = excluded.snapshot_json
-        """,
-        (
-            task_ref,
-            ctx.agent,
-            ctx.branch,
-            ctx.commit_sha,
-            notes,
-            json.dumps(snapshot, sort_keys=True),
-        ),
-    )
+            for row in cast(list[dict], snapshot["worktree_lanes"]):
+                row_id = _registration_id(row, task_ref)
+                if row_id in retained and retained[row_id]["lane_id"] != row["lane_id"]:
+                    raise ValueError("conflicting archived lane registration")
+                retained[row_id] = row
+            snapshot = dict(snapshot, worktree_lanes=list(retained.values()))
+    if "verified_tests" in snapshot and not merge_history:
+        tests = cast(list[dict], snapshot["verified_tests"])
+        snapshot = dict(snapshot, verified_tests=_merge_archived_tests((), tests))
+    with permit_archive_evidence_update(conn, task_ref):
+        conn.execute(
+            """
+            INSERT INTO task_archives (task_ref, archived_at, archived_by, archived_branch, archived_commit_sha, notes, snapshot_json)
+            VALUES (?, datetime('now'), ?, ?, ?, ?, ?)
+            ON CONFLICT(task_ref) DO UPDATE SET
+                archived_at = datetime('now'),
+                archived_by = excluded.archived_by,
+                archived_branch = excluded.archived_branch,
+                archived_commit_sha = excluded.archived_commit_sha,
+                notes = excluded.notes,
+                snapshot_json = excluded.snapshot_json
+            """,
+            (
+                task_ref,
+                ctx.agent,
+                ctx.branch,
+                ctx.commit_sha,
+                notes,
+                json.dumps(snapshot, sort_keys=True),
+            ),
+        )
 
 
 def _reap_task_tool_roster_after_archive(conn: sqlite3.Connection, task_ref: str) -> None:
@@ -533,6 +570,247 @@ def _history_columns(conn: sqlite3.Connection, table: str) -> list[str]:
     return [row["name"] for row in conn.execute(f"PRAGMA table_info({table})") if row["name"] != "id"]
 
 
+def _task_decision_influences(conn: sqlite3.Connection, task_ref: str) -> list[dict] | None:
+    if conn.execute("PRAGMA table_info(decision_influences)").fetchone() is None:
+        return None
+    links = [
+        dict(row)
+        for row in conn.execute(
+            """
+            SELECT i.* FROM decision_influences AS i
+            JOIN decisions AS d ON d.id = i.decision_id
+            WHERE d.task_ref = ? ORDER BY i.id
+            """,
+            (task_ref,),
+        )
+    ]
+    annotate_legacy_live_influence_sources(conn, links)
+    return links
+
+
+def _snapshot_decision_sources(
+    conn: sqlite3.Connection,
+    decisions: list[dict],
+    link_sections: Sequence[list[dict]],
+    retained_sources: Sequence[dict] = (),
+) -> tuple[list[dict], dict[int, int]]:
+    # The portable key survives local ID changes. Opaque numeric labels have
+    # no such key, even when a later decision is assigned the same number.
+    local_keys = {row["id"]: (row["task_ref"], *_decision_snapshot_key(row)) for row in decisions}
+    if len(local_keys) != len(decisions):
+        raise _DecisionInfluenceImportRefusal("Conflicting local decision IDs in archive history")
+    keys = local_keys.copy()
+
+    def add_key(source_id: int, key: DecisionSourceKey) -> None:
+        if keys.setdefault(source_id, key) != key:
+            raise _DecisionInfluenceImportRefusal(f"Conflicting portable identities for source decision {source_id}")
+
+    parents = set()
+    for row in decisions:
+        parent, cause = _snapshot_reversal_fields(row)
+        if "reversal_cause" in row:
+            row["reversal_cause"] = cause
+        if parent is not None:
+            parents.add(parent)
+    source_ids = parents.copy()
+    numeric_links = []
+    for section in link_sections:
+        for row in section:
+            ref_id = influence_source_decision_id(row["influence_kind"], row["source_ref"])
+            if ref_id is None:
+                continue
+            key_json = row.get("source_decision_key_json")
+            if key_json is None or key_json == OPAQUE_DECISION_SOURCE:
+                row["source_decision_key_json"] = OPAQUE_DECISION_SOURCE
+                continue
+            source_ids.add(ref_id)
+            numeric_links.append((ref_id, row))
+            add_key(ref_id, decode_decision_source_key(key_json))
+    for row in retained_sources:
+        add_key(row["id"], (row["task_ref"], *_decision_snapshot_key(row)))
+    keys.update(decision_source_keys(conn, parents - keys.keys()))
+
+    # The same portable key can have several local numbers across prune and
+    # recreate. Prefer the surviving local row or the newest referenced ID.
+    by_key = {key: source_id for source_id, key in local_keys.items()}
+    for source_id in sorted(source_ids & keys.keys(), reverse=True):
+        by_key.setdefault(keys[source_id], source_id)
+    canonical = {source_id: by_key[key] for source_id, key in keys.items() if key in by_key}
+    for row in decisions:
+        parent = row.get("supersedes_decision_id")
+        if parent is None:
+            continue
+        if parent not in canonical:
+            raise _DecisionInfluenceImportRefusal(f"Unresolved supersedes_decision_id {parent}")
+        if canonical[parent] == row["id"]:
+            raise _DecisionInfluenceImportRefusal(f"Decision {row['id']} cannot supersede itself")
+        row["supersedes_decision_id"] = canonical[parent]
+    for ref_id, row in numeric_links:
+        row["source_ref"] = f"decision:{canonical[ref_id]}"
+        row["source_decision_key_json"] = encode_decision_source_key(keys[ref_id])
+    for section in link_sections:
+        if len({_snapshot_influence_key(row) for row in section}) != len(section):
+            raise _DecisionInfluenceImportRefusal("Merging decision history would collapse influence links")
+
+    external = [
+        dict(id=source_id, task_ref=keys[source_id][0], decision=keys[source_id][1], session=keys[source_id][2])
+        for source_id in sorted(set(by_key.values()) - local_keys.keys())
+    ]
+    return external, canonical
+
+
+def _snapshot_influence_key(row: Mapping) -> tuple[int, str, str, int]:
+    return row["decision_id"], row["influence_kind"], row["source_ref"], row["reversed"]
+
+
+def _legacy_test_run_id(row: Mapping) -> str | None:
+    # Include the allocated row ID so identical runs in the same second stay distinct.
+    if type(row.get("id")) is int:
+        legacy = dict(row, traces=row.get("traces") or [])
+        legacy.pop("archive_run_id", None)
+        return f"legacy:{hashlib.sha256(json.dumps(legacy, sort_keys=True).encode()).hexdigest()}"
+    return None
+
+
+def _archived_test_run_id(row: Mapping) -> str | None:
+    run_id = row.get("archive_run_id")
+    if run_id is not None:
+        if not isinstance(run_id, str) or not re.fullmatch(r"[a-f0-9]{32}|legacy:[a-f0-9]{64}", run_id):
+            raise _DecisionInfluenceImportRefusal("Invalid verified test archive_run_id")
+        return run_id
+    return _legacy_test_run_id(row)
+
+
+def _merge_archived_tests(earlier: Sequence[dict], incoming: Sequence[dict]) -> list[dict]:
+    tests = {row["id"]: dict(row, archive_run_id=_archived_test_run_id(row)) for row in earlier}
+    origins = {row["archive_run_id"]: test_id for test_id, row in tests.items()}
+    # An older live export can omit the UUID already assigned in its archive.
+    for test_id, row in tests.items():
+        origins.setdefault(_legacy_test_run_id(row), test_id)
+    for row in incoming:
+        origin = _archived_test_run_id(row)
+        test_id = origins.get(origin, row["id"])
+        prior = tests.get(test_id)
+        if prior is None:
+            tests[test_id] = dict(row, archive_run_id=origin)
+            origins[origin] = test_id
+            continue
+        if origin not in origins or any(
+            key not in {"id", "traces", "archive_run_id"} and key in prior and prior[key] != value
+            for key, value in row.items()
+        ):
+            raise _DecisionInfluenceImportRefusal(f"Conflicting archived verified test {test_id}")
+        previous, current = prior.get("traces") or [], row.get("traces") or []
+        common = min(len(previous), len(current))
+        if previous[:common] != current[:common]:
+            raise _DecisionInfluenceImportRefusal(f"Conflicting archived traces for verified test {test_id}")
+        tests[test_id] = {
+            **prior,
+            **row,
+            "id": test_id,
+            "archive_run_id": prior["archive_run_id"],
+            "traces": max((previous, current), key=len),
+        }
+    return list(tests.values())
+
+
+def _merge_archived_snapshot(conn: sqlite3.Connection, snapshot: Mapping, earlier: dict) -> dict:
+    # When the working section was pruned, the archive is its source of record.
+    payload = dict(earlier)
+    payload.update({key: value for key, value in snapshot.items() if value or key not in earlier})
+    if "verified_tests" in payload:
+        payload["verified_tests"] = _merge_archived_tests(
+            earlier.get("verified_tests", ()), snapshot.get("verified_tests", ())
+        )
+    decisions = {_decision_snapshot_key(row): dict(row) for row in snapshot["decisions"]}
+    live_ids = {row["id"] for row in decisions.values()}
+    aliases = {row["id"]: dict(row) for row in earlier.get(ARCHIVED_DECISION_IDENTITIES, ())}
+    recreated_ids = set()
+    recreated_reversals = []
+    for row in earlier.get("decisions", []):
+        key = _decision_snapshot_key(row)
+        current = decisions.setdefault(key, dict(row))
+        if current["id"] == row["id"]:
+            continue
+        recreated_ids.add(current["id"])
+        aliases[row["id"]] = dict(id=row["id"], task_ref=row["task_ref"], decision=key[0], session=key[1])
+        parent, cause = _snapshot_reversal_fields(row)
+        if parent is not None or cause is not None:
+            if current.get("supersedes_decision_id") is None and current.get("reversal_cause") is None:
+                current.update(supersedes_decision_id=parent, reversal_cause=cause)
+            else:
+                recreated_reversals.append((current, parent, cause))
+    remapped = {old_id: decisions[_decision_snapshot_key(row)]["id"] for old_id, row in aliases.items()}
+
+    # Restoring a source can change its numeric ID between snapshots. Merge
+    # the two views of the same portable key before comparing their evidence.
+    decision_rows = list(decisions.values())
+    retained_links = [dict(row) for row in earlier.get("decision_influences", ())]
+    link_sections = (retained_links, [dict(row) for row in snapshot.get("decision_influences", ())])
+    freeze_archived_influence_sources(earlier, snapshot["task_ref"], retained_links)
+    retained_sources = [
+        *earlier.get("decision_source_identities", ()),
+        *snapshot.get("decision_source_identities", ()),
+        *aliases.values(),
+    ]
+    for section in link_sections:
+        for link in section:
+            owner = link["decision_id"]
+            link["decision_id"] = remapped.get(owner, owner)
+    sources, canonical = _snapshot_decision_sources(conn, decision_rows, link_sections, retained_sources)
+    for current, parent, cause in recreated_reversals:
+        if (current.get("supersedes_decision_id"), current.get("reversal_cause")) != (
+            canonical.get(parent, parent),
+            cause,
+        ):
+            raise _DecisionInfluenceImportRefusal(f"Conflicting archived reversal for decision {current['decision']!r}")
+
+    formal_rules = {
+        row["id"]: formal_canon_rule(row["id"], row.get("supersedes_decision_id"), row.get("reversal_cause"))
+        for row in decision_rows
+    }
+
+    links = {}
+    for section in link_sections:
+        for link in section:
+            key = _snapshot_influence_key(link)
+            formal = link.get("origin") == "formal_cause"
+            # Reconcile against a live owner when one exists. An archive-only
+            # owner can carry historical evidence even if its fields were lost.
+            if (
+                formal
+                and key[0] in live_ids
+                and (key[1:] != ("canon", formal_rules.get(key[0]), 1) or link.get("score") is not None)
+            ):
+                if section is retained_links and key[0] in recreated_ids:
+                    raise _DecisionInfluenceImportRefusal(
+                        f"Archived formal_cause {key[2]!r} cannot be reconciled with recreated decision {key[0]}"
+                    )
+                continue
+            prior = links.get(key)
+            if prior is None or (prior.get("origin") == "formal_cause" and not formal):
+                links[key] = link
+            elif not formal:
+                old_score, score = prior.get("score"), link.get("score")
+                if any(prior.get(field) != link.get(field) for field in ("origin", "source_decision_key_json")) or (
+                    old_score is not None and score is not None and old_score != score
+                ):
+                    raise _DecisionInfluenceImportRefusal(f"Conflicting archived influence evidence for {key!r}")
+                if old_score is None and score is not None:
+                    prior["score"] = score
+
+    payload["decisions"] = decision_rows
+    if aliases:
+        payload[ARCHIVED_DECISION_IDENTITIES] = [aliases[old_id] for old_id in sorted(aliases)]
+    if "decision_influences" in earlier or "decision_influences" in snapshot:
+        payload["decision_influences"] = list(links.values())
+    if sources:
+        payload["decision_source_identities"] = sources
+    else:
+        payload.pop("decision_source_identities", None)
+    return payload
+
+
 def _snapshot_with_test_traces(
     conn: sqlite3.Connection, snapshot: TaskSnapshot | Mapping[str, object]
 ) -> dict[str, object]:
@@ -545,6 +823,12 @@ def _snapshot_with_test_traces(
         ).fetchall()
     ]
     task_ref = snapshot["task_ref"]
+    links = _task_decision_influences(conn, task_ref)
+    if links is not None:
+        payload["decision_influences"] = links
+    sources, _ = _snapshot_decision_sources(conn, cast(list[dict], payload["decisions"]), (links or [],))
+    if sources:
+        payload["decision_source_identities"] = sources
     payload["lane_prep_metrics"] = [
         dict(row)
         for row in conn.execute(
@@ -567,8 +851,25 @@ def _snapshot_with_test_traces(
         return payload
     tests = [dict(row) for row in raw_tests if isinstance(row, Mapping)]
     trace_map = _load_test_trace_map(conn, [int(row["id"]) for row in tests if "id" in row])
+    retained_tests = {}
+    if any(row.get("archive_run_id") is None for row in tests):
+        prior = conn.execute(
+            "SELECT json_extract(snapshot_json, '$.verified_tests') FROM task_archives "
+            "WHERE task_ref = ? AND json_valid(snapshot_json)",
+            (task_ref,),
+        ).fetchone()
+        if prior is not None and prior[0] is not None:
+            archived = json.loads(prior[0])
+            if isinstance(archived, list):
+                retained_tests = {
+                    row["id"]: row for row in archived if isinstance(row, dict) and type(row.get("id")) is int
+                }
     for row in tests:
         row["traces"] = trace_map.get(int(row["id"]), [])
+        # Old archives assigned identities without updating the live rows. The
+        # same local row keeps that identity in both exports and archive retries.
+        source = retained_tests.get(row["id"], row) if row.get("archive_run_id") is None else row
+        row["archive_run_id"] = _archived_test_run_id(source)
     payload["verified_tests"] = tests
     return payload
 
@@ -579,14 +880,24 @@ def export_handoff_state(
     with _get_db_connection() as conn:
         conn.execute("BEGIN")  # Pin the findings, their runs and the attempt history to one read snapshot.
         resolved_task_ref = _resolve_task_ref(conn, task_ref)
-        snapshot = _snapshot_with_test_traces(conn, _collect_task_snapshot(conn, resolved_task_ref))
+        snapshot = _collect_task_snapshot(conn, resolved_task_ref)
+        try:
+            payload_snapshot = _snapshot_with_test_traces(conn, snapshot)
+        except ValueError as exc:
+            return _envelope(
+                ok=False,
+                tool="export_handoff_state",
+                task_ref=resolved_task_ref,
+                data={"error": str(exc), "error_kind": "decision_influences_export_refused"},
+            )
+    decision_influences = cast(list | None, payload_snapshot.get("decision_influences"))
     payload: dict[str, object] = {
         "export_version": 1,
         "task_ref": resolved_task_ref,
         "exported_at": _utcnow_iso(),
-        "snapshot": snapshot,
+        "snapshot": payload_snapshot,
     }
-    snapshot_typed = cast(TaskSnapshot, snapshot)
+    snapshot_typed = cast(TaskSnapshot, payload_snapshot)
     if include_markdown:
         render_state = _build_current_task_state_from_snapshot(snapshot_typed)
         payload["current_task_markdown"] = _render_current_task_md(render_state)
@@ -601,6 +912,7 @@ def export_handoff_state(
                 "blockers": len(snapshot_typed["blockers"]),
                 "next_actions": len(snapshot_typed["next_actions"]),
                 "decisions": len(snapshot_typed["decisions"]),
+                **({"decision_influences": len(decision_influences)} if decision_influences is not None else {}),
                 "verified_tests": len(snapshot_typed["verified_tests"]),
                 "review_findings": len(snapshot_typed["review_findings"]),
                 "review_findings_archive": len(snapshot.get("review_findings_archive", [])),
@@ -609,7 +921,7 @@ def export_handoff_state(
                 "lane_messages": len(snapshot_typed["lane_messages"]),
                 "plan_cursors": len(snapshot_typed.get("plan_cursors", [])),
                 "turn_metrics": len(snapshot_typed.get("turn_metrics", [])),
-                "lane_prep_metrics": len(cast(list, snapshot["lane_prep_metrics"])),
+                "lane_prep_metrics": len(cast(list, payload_snapshot["lane_prep_metrics"])),
                 "repo_instances": len(snapshot_typed.get("repo_instances", [])),
                 "terminal_guard_events": len(snapshot_typed.get("terminal_guard_events", [])),
             },
@@ -872,6 +1184,8 @@ class SnapshotImportData:
     blockers: list
     actions: list
     decisions: list
+    decision_influences: list[dict] | None
+    decision_source_identities: list[dict]
     tests: list
     findings: list
     archived_findings: list
@@ -891,6 +1205,8 @@ _SNAPSHOT_LIST_FIELDS: tuple[tuple[str, str], ...] = (
     ("blockers", "blockers"),
     ("next_actions", "actions"),
     ("decisions", "decisions"),
+    ("decision_influences", "decision_influences"),
+    ("decision_source_identities", "decision_source_identities"),
     ("verified_tests", "tests"),
     ("review_findings", "findings"),
     ("review_findings_archive", "archived_findings"),
@@ -924,6 +1240,8 @@ def _parse_import_snapshot(snapshot: dict) -> SnapshotImportData:
         blockers=extracted["blockers"],
         actions=extracted["actions"],
         decisions=extracted["decisions"],
+        decision_influences=extracted["decision_influences"] if "decision_influences" in snapshot else None,
+        decision_source_identities=extracted["decision_source_identities"],
         tests=extracted["tests"],
         findings=extracted["findings"],
         archived_findings=extracted["archived_findings"],
@@ -1589,6 +1907,458 @@ def _finish_review_history_import(conn, task_ref, state, inputs, snapshot):
     )
 
 
+class _DecisionInfluenceImportRefusal(ValueError):
+    pass
+
+
+def _validate_snapshot_utf8(value: str, field: str) -> None:
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise _DecisionInfluenceImportRefusal(f"Snapshot {field} must be valid UTF-8 text") from exc
+
+
+def _decision_snapshot_key(row: Mapping) -> tuple[str, str]:
+    decision, session = row.get("decision", ""), row.get("session", "import")
+    if not isinstance(decision, str) or not isinstance(session, str):
+        raise _DecisionInfluenceImportRefusal("Snapshot decision and session must be strings")
+    _validate_snapshot_utf8(decision, "decision")
+    _validate_snapshot_utf8(session, "decision session")
+    return decision, session
+
+
+def _snapshot_decision_id(row: Mapping) -> int | None:
+    decision_id = row.get("id")
+    if decision_id is not None and (type(decision_id) is not int or not 0 < decision_id <= 2**63 - 1):
+        raise _DecisionInfluenceImportRefusal(f"Invalid snapshot decision ID {decision_id!r}")
+    return decision_id
+
+
+def _snapshot_reversal_fields(row: Mapping) -> tuple[int | None, str | None]:
+    parent, cause, error = _normalize_reversal_fields(row.get("supersedes_decision_id"), row.get("reversal_cause"))
+    if error is not None:
+        raise _DecisionInfluenceImportRefusal(error)
+    return parent, cause
+
+
+def _validate_snapshot_decision_columns(row: Mapping) -> None:
+    for field in (
+        "task_ref",
+        "lane_id",
+        "rationale",
+        "agent",
+        "harness",
+        "model",
+        "model_label",
+        "reasoning_level",
+        "branch",
+        "commit_sha",
+        "created_at",
+        "canon_rules_cited_json",
+        "changed_files_json",
+        "reversal_cause",
+    ):
+        value = row.get(field, "[]" if field == "changed_files_json" else None)
+        if isinstance(value, str):
+            _validate_snapshot_utf8(value, f"decision {field}")
+        elif value is not None or field == "changed_files_json":
+            raise _DecisionInfluenceImportRefusal(f"Snapshot decision {field} must be a string")
+    for field in ("input_tokens", "output_tokens", "total_tokens", "slice_number"):
+        value = row.get(field)
+        if value is not None and (type(value) is not int or not -(2**63) <= value < 2**63):
+            raise _DecisionInfluenceImportRefusal(f"Snapshot decision {field} must be a signed 64-bit integer")
+    origin = row.get("decision_origin")
+    if origin is not None and origin not in ("system", "agent"):
+        raise _DecisionInfluenceImportRefusal("Snapshot decision_origin must be 'system', 'agent', or null")
+
+
+def _resolve_snapshot_decision_sources(
+    conn: sqlite3.Connection,
+    external_sources: list[dict],
+    source_ids: dict[int, int],
+    source_keys: dict[int, DecisionSourceKey],
+) -> None:
+    resolved = {source_keys[source_id]: target_id for source_id, target_id in source_ids.items()}
+    for source in external_sources:
+        source_id = _snapshot_decision_id(source)
+        source_task = source.get("task_ref")
+        if (
+            source_id is None
+            or not isinstance(source_task, str)
+            or not source_task
+            or "decision" not in source
+            or "session" not in source
+        ):
+            raise _DecisionInfluenceImportRefusal(f"Invalid external decision identity for source {source_id!r}")
+        if source_id in source_ids:
+            raise _DecisionInfluenceImportRefusal(f"Ambiguous source decision ID {source_id}")
+        _validate_snapshot_utf8(source_task, "decision source task_ref")
+        decision, session = _decision_snapshot_key(source)
+        key = (source_task, decision, session)
+        if key in resolved:
+            # Older snapshots can refer to several historical IDs for a key.
+            # Link restoration checks that coalescing IDs loses no evidence.
+            source_ids[source_id], source_keys[source_id] = resolved[key], key
+            continue
+        target = conn.execute(
+            "SELECT id FROM decisions WHERE task_ref = ? AND decision = ? AND session = ?",
+            key,
+        ).fetchone()
+        if target is not None:
+            target_id = target[0]
+        else:
+            archived_ids = {
+                old_id
+                for old_id, archived in archived_decision_keys(conn, task_ref=source_task, include_aliases=False)
+                if archived == key
+            }
+            if len(archived_ids) != 1:
+                raise _DecisionInfluenceImportRefusal(
+                    f"Unresolved source decision {source_id} in task {source_task!r}. "
+                    "Restore the source task or retain its archive in this database."
+                )
+            target_id = archived_ids.pop()
+            if decision_source_keys(conn, {target_id}).get(target_id) != key:
+                raise _DecisionInfluenceImportRefusal(
+                    f"Archived source decision {target_id} conflicts with a resident ID"
+                )
+        source_ids[source_id] = target_id
+        source_keys[source_id] = key
+        resolved[key] = target_id
+
+
+def _remove_displaced_decisions(conn: sqlite3.Connection, ids: set[int], *, preserve_links: bool) -> None:
+    if not ids:
+        return
+    encoded = json.dumps(sorted(ids))
+    parent = conn.execute(
+        """
+        SELECT id, supersedes_decision_id FROM decisions
+        WHERE supersedes_decision_id IN (SELECT value FROM json_each(:ids))
+          AND id NOT IN (SELECT value FROM json_each(:ids))
+        LIMIT 1
+        """,
+        {"ids": encoded},
+    ).fetchone()
+    if parent is not None:
+        raise _DecisionInfluenceImportRefusal(f"Decision {parent[0]} still reverses displaced decision {parent[1]}")
+    link = conn.execute(
+        """
+        SELECT decision_id, source_ref FROM decision_influences
+        WHERE (:preserve_links AND decision_id IN (SELECT value FROM json_each(:ids)))
+           OR (decision_id NOT IN (SELECT value FROM json_each(:ids))
+               AND source_decision_key_json IS NOT 'null'
+               AND source_ref IN (SELECT 'decision:' || value FROM json_each(:ids)))
+        LIMIT 1
+        """,
+        {"ids": encoded, "preserve_links": preserve_links},
+    ).fetchone()
+    if link is not None:
+        raise _DecisionInfluenceImportRefusal(f"replace_task would orphan influence {link[1]!r} on decision {link[0]}")
+    # Keep the event ID claimed so retries cannot recreate displaced decisions.
+    conn.execute(
+        """
+        UPDATE projection_event_dedupe SET target_id = NULL
+        WHERE target_table = 'decisions' AND target_id IN (SELECT value FROM json_each(?))
+        """,
+        (encoded,),
+    )
+    delete_preserved_decisions(conn, ids)
+
+
+def _rebind_archived_decision_references(
+    conn: sqlite3.Connection, task_ref: str, stored_ids: Mapping[tuple[str, str], int]
+) -> None:
+    # Only the resident archive can authorize changing local references to
+    # pruned IDs. A portable packet can use the same ID for a different row.
+    remapped = {}
+    for old_id, key in archived_decision_keys(conn, task_ref=task_ref):
+        _, decision, session = key
+        new_id = stored_ids.get((decision, session))
+        if (
+            new_id is not None
+            and old_id != new_id
+            and conn.execute("SELECT 1 FROM decisions WHERE id = ?", (old_id,)).fetchone() is None
+        ):
+            if remapped.setdefault(old_id, (new_id, encode_decision_source_key(key)))[0] != new_id:
+                raise _DecisionInfluenceImportRefusal(f"Ambiguous archived decision ID {old_id}")
+    if not remapped:
+        return
+    encoded = json.dumps(remapped)
+    try:
+        conn.execute(
+            """
+            UPDATE decision_influences
+            SET source_ref = 'decision:' || json_extract(change.value, '$[0]'),
+                source_decision_key_json = json_extract(change.value, '$[1]')
+            FROM json_each(:ids) AS change
+            WHERE source_ref = 'decision:' || change.key
+              AND (source_decision_key_json IS NULL OR source_decision_key_json = json_extract(change.value, '$[1]'))
+            """,
+            {"ids": encoded},
+        )
+    except sqlite3.IntegrityError as exc:
+        if exc.sqlite_errorcode != sqlite3.SQLITE_CONSTRAINT_UNIQUE:
+            raise
+        raise _DecisionInfluenceImportRefusal(
+            "Remapping archived decision sources would collapse influence links"
+        ) from exc
+    updated = conn.execute(
+        """
+        UPDATE decisions
+        SET supersedes_decision_id = (
+            SELECT json_extract(value, '$[0]') FROM json_each(:ids) WHERE CAST(key AS INTEGER) = supersedes_decision_id
+        )
+        WHERE supersedes_decision_id IN (SELECT CAST(key AS INTEGER) FROM json_each(:ids))
+        RETURNING id, supersedes_decision_id, reversal_cause, created_at
+        """,
+        {"ids": encoded},
+    ).fetchall()
+    for row in updated:
+        if row[0] == row[1]:
+            raise _DecisionInfluenceImportRefusal(f"Decision {row[0]} cannot supersede itself")
+        reconcile_formal_influence(conn, *row)
+    conn.execute(
+        """
+        UPDATE projection_event_dedupe
+        SET target_id = (SELECT json_extract(value, '$[0]') FROM json_each(:ids) WHERE CAST(key AS INTEGER) = target_id)
+        WHERE target_table = 'decisions' AND (task_ref = :task_ref OR task_ref IS NULL)
+          AND target_id IN (SELECT CAST(key AS INTEGER) FROM json_each(:ids))
+        """,
+        {"ids": encoded, "task_ref": task_ref},
+    )
+
+
+def _store_snapshot_decision(
+    conn: sqlite3.Connection,
+    task_ref: str,
+    row: dict,
+    existing: sqlite3.Row | None,
+    now: str,
+    fallback: tuple[str, str, str | None],
+) -> int:
+    decision, session = _decision_snapshot_key(row)
+    agent, harness, branch, commit_sha, model, model_label, reasoning_level = _resolve_import_actor_values(
+        row, fallback_agent=fallback[0], fallback_branch=fallback[1], fallback_commit=fallback[2]
+    )
+    values = {
+        "lane_id": _resolve_import_lane_id(row),
+        "rationale": row.get("rationale"),
+        "agent": agent,
+        "harness": harness,
+        "model": model,
+        "model_label": model_label,
+        "reasoning_level": reasoning_level,
+        "input_tokens": row.get("input_tokens"),
+        "output_tokens": row.get("output_tokens"),
+        "total_tokens": row.get("total_tokens"),
+        "changed_files_json": row.get("changed_files_json", "[]"),
+        "slice_number": row.get("slice_number"),
+        "branch": branch,
+        "commit_sha": commit_sha,
+        "created_at": _row_created_at(row, now),
+    }
+    if "decision_origin" in row:
+        values["decision_origin"] = row["decision_origin"]
+    if existing is not None:
+        if existing["immutable_fact"]:
+            # An exact native export includes explicit nulls. Keep those
+            # values rather than applying actor fallbacks to immutable facts.
+            if any(column in row and row[column] != existing[column] for column in values):
+                raise _NativeImportRefusal(f"Snapshot cannot change immutable decision {existing['id']}")
+        else:
+            changes = {column: value for column, value in values.items() if existing[column] != value}
+            if changes:
+                assignments = ", ".join(f"{column} = :{column}" for column in changes)
+                conn.execute(f"UPDATE decisions SET {assignments} WHERE id = :id", dict(changes, id=existing["id"]))
+        return existing["id"]
+    values.update(task_ref=task_ref, decision=decision, session=session)
+    placeholders = ", ".join(f":{column}" for column in values)
+    decision_id = conn.execute(
+        f"INSERT INTO decisions ({', '.join(values)}) VALUES ({placeholders}) RETURNING id",
+        values,
+    ).fetchone()[0]
+    if "decision_origin" in row and row["decision_origin"] is None:
+        # The insert trigger treats NULL as omitted. A native snapshot carries
+        # the explicit NULL and its existing system-GC eligibility.
+        conn.execute(
+            "UPDATE decisions SET decision_origin = NULL WHERE id = ? AND decision_origin IS NOT NULL",
+            (decision_id,),
+        )
+    return decision_id
+
+
+def _import_snapshot_decisions(
+    conn: sqlite3.Connection,
+    task_ref: str,
+    data: SnapshotImportData,
+    *,
+    replace: bool,
+    allow_destructive_clear: bool,
+    now: str,
+    fallback: tuple[str, str, str | None],
+) -> int:
+    influences = data.decision_influences
+    if not replace and not data.decisions and not data.decision_source_identities and influences is None:
+        return 0
+    existing = {
+        (row["decision"], row["session"]): row
+        for row in conn.execute(
+            f"SELECT *, {immutable_fact_condition()} AS immutable_fact FROM decisions WHERE task_ref = ?", (task_ref,)
+        )
+    }
+    ensure_decision_influences_schema(conn)
+    if replace and influences is not None:
+        # A formal row is derived from a decision's reversal fields. It
+        # cannot stand in for independent evidence in a replacement packet.
+        has_independent_input = any(row.get("origin") != "formal_cause" for row in influences)
+        if (
+            not has_independent_input
+            and not allow_destructive_clear
+            and conn.execute(
+                """
+            SELECT 1 FROM decision_influences AS i JOIN decisions AS d ON d.id = i.decision_id
+            WHERE d.task_ref = ? AND i.origin != 'formal_cause' LIMIT 1
+            """,
+                (task_ref,),
+            ).fetchone()
+            is not None
+        ):
+            raise _DecisionInfluenceImportRefusal(
+                "replace_task would clear decision_influences. Use allow_destructive_clear to confirm."
+            )
+        conn.execute(
+            "DELETE FROM decision_influences WHERE decision_id IN (SELECT id FROM decisions WHERE task_ref = ?)",
+            (task_ref,),
+        )
+
+    stored_ids: dict[tuple[str, str], int] = {}
+    snapshot_ids: dict[int, int] = {}
+    source_keys: dict[int, DecisionSourceKey] = {}
+    for row in data.decisions:
+        _validate_snapshot_decision_columns(row)
+        key = _decision_snapshot_key(row)
+        if key in stored_ids:
+            raise _DecisionInfluenceImportRefusal(f"Multiple snapshot decisions use key {key!r}")
+        source_id = _snapshot_decision_id(row)
+        if source_id is not None and source_id in snapshot_ids:
+            raise _DecisionInfluenceImportRefusal(f"Ambiguous source decision ID {source_id}")
+        current = existing.get(key)
+        dest_id = (
+            current["id"]
+            if current is not None and not replace
+            else _store_snapshot_decision(conn, task_ref, row, current, now, fallback)
+        )
+        stored_ids[key] = dest_id
+        if source_id is not None:
+            snapshot_ids[source_id] = dest_id
+            source_keys[source_id] = (task_ref, *key)
+
+    source_ids = snapshot_ids.copy()
+    try:
+        _resolve_snapshot_decision_sources(conn, data.decision_source_identities, source_ids, source_keys)
+    except ValueError as exc:
+        raise _DecisionInfluenceImportRefusal(str(exc)) from exc
+    snapshot_formal_rules: dict[int, str] = {}
+    for row in data.decisions:
+        if "supersedes_decision_id" not in row and "reversal_cause" not in row:
+            continue
+        key = _decision_snapshot_key(row)
+        parent, cause = _snapshot_reversal_fields(row)
+        if parent is not None and parent not in source_ids:
+            raise _DecisionInfluenceImportRefusal(f"Unresolved supersedes_decision_id {parent}")
+        parent_id = source_ids[parent] if parent is not None else None
+        decision_id = stored_ids[key]
+        if parent_id == decision_id:
+            raise _DecisionInfluenceImportRefusal(f"Decision {decision_id} cannot supersede itself")
+        if (rule := formal_canon_rule(decision_id, parent_id, cause)) is not None:
+            snapshot_formal_rules[decision_id] = rule
+        if replace or key not in existing:
+            current_parent, current_cause, immutable = conn.execute(
+                f"SELECT supersedes_decision_id, reversal_cause, {immutable_fact_condition()} FROM decisions WHERE id = ?",
+                (decision_id,),
+            ).fetchone()
+            if (parent_id, cause) == (current_parent, current_cause):
+                continue
+            if immutable:
+                raise _NativeImportRefusal(f"Snapshot cannot change immutable decision {decision_id}")
+            conn.execute(
+                "UPDATE decisions SET supersedes_decision_id = ?, reversal_cause = ? WHERE id = ?",
+                (parent_id, cause, decision_id),
+            )
+    _rebind_archived_decision_references(conn, task_ref, stored_ids)
+
+    try:
+        restored = restore_decision_influences(
+            conn, influences or [], snapshot_ids, source_ids, source_keys, snapshot_formal_rules
+        )
+    except ValueError as exc:
+        raise _DecisionInfluenceImportRefusal(str(exc)) from exc
+    if replace:
+        # Keep departing IDs visible during source resolution so a reference to
+        # one cannot be mistaken for opaque evidence and reimported dangling.
+        displaced = {}
+        for key in existing.keys() - stored_ids.keys():
+            row = existing[key]
+            if row["immutable_fact"]:
+                raise _NativeImportRefusal(f"replace_task cannot displace immutable decision {row['id']}")
+            displaced[row["id"]] = (task_ref, *key)
+        if not allow_destructive_clear and (archived_refs := archived_decision_references(conn, displaced)):
+            source_id, archived_task = next(iter(archived_refs.items()))
+            raise _DecisionInfluenceImportRefusal(
+                f"replace_task would orphan decision {source_id} referenced by archived task {archived_task!r}. "
+                "Use allow_destructive_clear to confirm."
+            )
+        _remove_displaced_decisions(conn, set(displaced), preserve_links=influences is None)
+    for decision_id in stored_ids.values():
+        rationale, parent, cause, created_at, immutable = conn.execute(
+            f"SELECT rationale, supersedes_decision_id, reversal_cause, created_at, {immutable_fact_condition()} "
+            "FROM decisions WHERE id = ?",
+            (decision_id,),
+        ).fetchone()
+        if not immutable:
+            cited_json = json.dumps(extract_canon_rule_ids(rationale or ""))
+            conn.execute(
+                "UPDATE decisions SET canon_rules_cited_json = ? WHERE id = ? AND canon_rules_cited_json IS NOT ?",
+                (cited_json, decision_id, cited_json),
+            )
+        restored += reconcile_formal_influence(conn, decision_id, parent, cause, created_at)
+    return restored
+
+
+class _ReplaceTaskClearRefusal(ValueError):
+    def __init__(self, sections: list[str], existing_counts: dict[str, int], incoming_counts: dict[str, int]):
+        super().__init__(
+            f"replace_task would clear existing handoff rows in sections: {', '.join(sections)}. "
+            "Re-run with allow_destructive_clear=true to confirm."
+        )
+        self.data = {"error": str(self), "existing_counts": existing_counts, "incoming_counts": incoming_counts}
+
+
+def _check_replace_task_clear(conn: sqlite3.Connection, task_ref: str, snapshot: dict) -> None:
+    existing_counts = _count_task_rows(conn, task_ref)
+    existing_counts["lane_prep_metrics"] = conn.execute(
+        "SELECT COUNT(*) FROM lane_prep_metrics WHERE task_ref = ?", (task_ref,)
+    ).fetchone()[0]
+    if "review_findings_archive" in snapshot:
+        existing_counts["review_findings_archive"] = conn.execute(
+            "SELECT COUNT(*) FROM review_findings_archive WHERE task_ref = ?", (task_ref,)
+        ).fetchone()[0]
+    incoming_counts = {key: len(snapshot.get(key, [])) for key, _ in _SNAPSHOT_LIST_FIELDS}
+    legacy_prep_count = sum(row.get("phase") == "lane_prep" for row in snapshot.get("turn_metrics", []))
+    incoming_counts["turn_metrics"] -= legacy_prep_count
+    incoming_counts["lane_prep_metrics"] += legacy_prep_count
+    incoming_counts["test_traces"] = sum(
+        isinstance(trace, str)
+        for row in snapshot.get("verified_tests", [])
+        if isinstance(traces := row.get("traces"), list)
+        for trace in traces
+    )
+    cleared = [key for key, count in existing_counts.items() if count > 0 and incoming_counts.get(key, 0) == 0]
+    if cleared:
+        raise _ReplaceTaskClearRefusal(cleared, existing_counts, incoming_counts)
+
+
 def _import_snapshot(
     conn: sqlite3.Connection,
     task_ref: str,
@@ -1642,13 +2412,14 @@ def _import_snapshot(
                     prepared.report_id = retained["id"]
     retained_live: set[tuple] = set()
     if mode == "replace_task":
+        if not allow_destructive_clear:
+            _check_replace_task_clear(conn, task_ref, snapshot)
         _check_native_import(snapshot, conn, task_ref, mode)
         _check_terminal_lane_import(conn, task_ref, lanes, mode)
         retained_live = _retain_displaced_lanes(conn, task_ref, lanes)
         for table in (
             "blockers",
             "next_actions",
-            "decisions",
             "test_traces",
             "verified_tests",
             "review_findings",
@@ -1724,36 +2495,17 @@ def _import_snapshot(
                 _row_updated_at(row, now),
             ),
         )
-    for row in decisions:
-        agent, harness, branch, commit_sha, model, model_label, reasoning_level = _resolve_import_actor_values(
-            row,
-            fallback_agent=fallback_agent,
-            fallback_branch=fallback_branch,
-            fallback_commit=fallback_commit,
-        )
-        conn.execute(
-            "INSERT INTO decisions (task_ref, lane_id, session, decision, rationale, agent, harness, model, model_label, reasoning_level, input_tokens, output_tokens, total_tokens, changed_files_json, slice_number, branch, commit_sha, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(task_ref, decision, session) DO NOTHING",
-            (
-                task_ref,
-                _resolve_import_lane_id(row),
-                row.get("session", "import"),
-                row.get("decision", ""),
-                row.get("rationale"),
-                agent,
-                harness,
-                model,
-                model_label,
-                reasoning_level,
-                row.get("input_tokens"),
-                row.get("output_tokens"),
-                row.get("total_tokens"),
-                row.get("changed_files_json", "[]"),
-                row.get("slice_number"),
-                branch,
-                commit_sha,
-                _row_created_at(row, now),
-            ),
-        )
+    restored_influences = _import_snapshot_decisions(
+        conn,
+        task_ref,
+        data,
+        replace=mode == "replace_task",
+        allow_destructive_clear=allow_destructive_clear,
+        now=now,
+        fallback=(fallback_agent, fallback_branch, fallback_commit),
+    )
+    if tests:
+        _add_column_if_missing(conn, "verified_tests", "archive_run_id", "TEXT")
     for row in tests:
         agent, _harness, branch, commit_sha, _model, _model_label, _reasoning_level = _resolve_import_actor_values(
             row,
@@ -1761,8 +2513,14 @@ def _import_snapshot(
             fallback_branch=fallback_branch,
             fallback_commit=fallback_commit,
         )
+        # Native snapshots carry explicit null provenance. Preserve that
+        # evidence so restoring a run keeps its archive identity.
         cursor = conn.execute(
-            "INSERT INTO verified_tests (task_ref, lane_id, command, passed, exit_code, result, session, agent, branch, commit_sha, verified_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            """
+            INSERT INTO verified_tests (task_ref, lane_id, command, passed, exit_code, result, session,
+                                        agent, branch, commit_sha, verified_at, archive_run_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
             (
                 task_ref,
                 _resolve_import_lane_id(row),
@@ -1771,10 +2529,11 @@ def _import_snapshot(
                 row.get("exit_code"),
                 row.get("result"),
                 row.get("session", "import"),
-                agent,
-                branch,
-                commit_sha,
+                None if "agent" in row and row["agent"] is None else agent,
+                None if "branch" in row and row["branch"] is None else branch,
+                None if "commit_sha" in row and row["commit_sha"] is None else commit_sha,
                 row.get("verified_at") or now,
+                _archived_test_run_id(row),
             ),
         )
         traces = row.get("traces")
@@ -1983,12 +2742,19 @@ def _import_snapshot(
     lane_prep_total = len(data.lane_prep_metrics) + legacy_prep_count
     if lane_prep_total > 0:
         counts["lane_prep_metrics"] = lane_prep_total
+    if data.decision_influences is not None:
+        counts["decision_influences"] = restored_influences
     return counts
 
 
 def import_handoff_state(
     input_path: str, mode: str = "merge", set_active: bool = False, allow_destructive_clear: bool = False
 ) -> dict:
+    """Restore decisions against active or archived source keys in the destination.
+
+    Mutually linked tasks can restore in either order from resident archives.
+    A standalone snapshot requires each external source to be present locally.
+    """
     if mode not in {"merge", "replace_task"}:
         return _envelope(
             ok=False, tool="import_handoff_state", data={"error": "Invalid mode. Valid: merge, replace_task."}
@@ -1998,7 +2764,18 @@ def import_handoff_state(
         source = _workspace_root() / source
     if not source.exists():
         return _envelope(ok=False, tool="import_handoff_state", data={"error": f"Input file not found: {source}"})
-    payload = json.loads(source.read_text())
+    try:
+        payload = json.loads(source.read_text())
+    except (ValueError, RecursionError) as exc:
+        return _envelope(
+            ok=False,
+            tool="import_handoff_state",
+            data={"error": f"Invalid snapshot JSON: {exc}", "error_kind": "decision_influences_import_refused"},
+        )
+    if not isinstance(payload, dict):
+        return _envelope(
+            ok=False, tool="import_handoff_state", data={"error": "Invalid import payload: expected an object."}
+        )
     snapshot = payload.get("snapshot")
     if not isinstance(snapshot, dict):
         return _envelope(
@@ -2012,8 +2789,16 @@ def import_handoff_state(
             data={"error": "Lane close evidence is private to the local handoff database."},
         )
     task_ref = payload.get("task_ref") or snapshot.get("task_ref")
-    if not task_ref:
+    if not isinstance(task_ref, str) or not task_ref:
         return _envelope(ok=False, tool="import_handoff_state", data={"error": "Missing task_ref in import payload."})
+    try:
+        _validate_snapshot_utf8(task_ref, "task_ref")
+    except _DecisionInfluenceImportRefusal as exc:
+        return _envelope(
+            ok=False,
+            tool="import_handoff_state",
+            data={"error": str(exc), "error_kind": "decision_influences_import_refused"},
+        )
     required_sections = (
         "blockers",
         "next_actions",
@@ -2025,6 +2810,8 @@ def import_handoff_state(
         "lane_messages",
     )
     optional_sections = (
+        "decision_influences",
+        "decision_source_identities",
         "plan_cursors",
         "turn_metrics",
         "lane_prep_metrics",
@@ -2075,44 +2862,14 @@ def import_handoff_state(
             _check_terminal_lane_import(conn, task_ref, snapshot.get("worktree_lanes", []), mode)
             if set_active and isinstance(snapshot.get("active"), dict):
                 custody_archive = supersession.archived_custody_snapshot(conn, task_ref)
+            if mode == "replace_task" and not allow_destructive_clear:
+                _check_replace_task_clear(conn, task_ref, snapshot)
     except _NativeImportRefusal as exc:
         return _native_import_refusal(task_ref, exc)
     except _TerminalLaneImportRefusal as exc:
         return _terminal_lane_import_refusal(task_ref, exc)
-    with _get_db_connection() as conn:
-        if mode == "replace_task" and not allow_destructive_clear:
-            existing_counts = _count_task_rows(conn, task_ref)
-            existing_counts["lane_prep_metrics"] = conn.execute(
-                "SELECT COUNT(*) FROM lane_prep_metrics WHERE task_ref = ?", (task_ref,)
-            ).fetchone()[0]
-            if "review_findings_archive" in snapshot:
-                existing_counts["review_findings_archive"] = conn.execute(
-                    "SELECT COUNT(*) FROM review_findings_archive WHERE task_ref = ?", (task_ref,)
-                ).fetchone()[0]
-            incoming_counts = {key: len(snapshot.get(key, [])) for key in (*required_sections, *optional_sections)}
-            legacy_prep_count = sum(row.get("phase") == "lane_prep" for row in snapshot.get("turn_metrics", []))
-            incoming_counts["turn_metrics"] -= legacy_prep_count
-            incoming_counts["lane_prep_metrics"] += legacy_prep_count
-            incoming_tests = snapshot.get("verified_tests") or []
-            incoming_counts["test_traces"] = sum(
-                len(row.get("traces") or []) for row in incoming_tests if isinstance(row, Mapping)
-            )
-            potentially_cleared = [
-                section
-                for section, existing_count in existing_counts.items()
-                if existing_count > 0 and incoming_counts.get(section, 0) == 0
-            ]
-            if potentially_cleared:
-                return _envelope(
-                    ok=False,
-                    tool="import_handoff_state",
-                    data={
-                        "error": f"replace_task would clear existing handoff rows in sections: {', '.join(potentially_cleared)}. Re-run with allow_destructive_clear=true to confirm.",
-                        "existing_counts": existing_counts,
-                        "incoming_counts": incoming_counts,
-                    },
-                    task_ref=task_ref,
-                )
+    except _ReplaceTaskClearRefusal as exc:
+        return _envelope(ok=False, tool="import_handoff_state", task_ref=task_ref, data=exc.data)
     production_imports = None
     try:
         with ExitStack() as custody:
@@ -2152,6 +2909,15 @@ def import_handoff_state(
         return _envelope(
             ok=False, tool="import_handoff_state", task_ref=task_ref, data={"error": str(exc), "error_kind": exc.code}
         )
+    except _DecisionInfluenceImportRefusal as exc:
+        return _envelope(
+            ok=False,
+            tool="import_handoff_state",
+            task_ref=task_ref,
+            data={"error": str(exc), "error_kind": "decision_influences_import_refused"},
+        )
+    except _ReplaceTaskClearRefusal as exc:
+        return _envelope(ok=False, tool="import_handoff_state", task_ref=task_ref, data=exc.data)
     except _NativeImportRefusal as exc:
         return _native_import_refusal(task_ref, exc)
     except _TerminalLaneImportRefusal as exc:
@@ -2322,8 +3088,9 @@ def gc_system_decisions(
     namespaced form stamped ``system`` is never reclaimed while the prefix
     form survives. Immutable coordination facts (dispatch observations,
     terminal authorizations, launch reservations, observation epochs) are
-    likewise never eligible: they are remote-obligation evidence, and their
-    protection trigger would otherwise abort the whole reclaim. When
+    likewise never eligible: they are remote-obligation evidence. Decisions
+    that own or are the source of influence or reversal evidence are also
+    retained for the task archive. When
     ``apply=True`` and at least one row is pruned, inserts a summary
     decision (``tasks_gc_system_decisions_prune_<UTC stamp>``) whose origin is stamped ``system`` by the S3a insert trigger. FTS cleanup
     is free via the existing ``decisions_fts_delete`` AFTER-DELETE trigger.
@@ -2331,21 +3098,32 @@ def gc_system_decisions(
     if cutoff_days < 1:
         cutoff_days = DEFAULT_SYSTEM_DECISION_GC_DAYS
 
-    from .coordination_declaration import immutable_fact_condition  # noqa: PLC0415
-
+    if apply and not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    influence_columns = {row[1] for row in conn.execute("PRAGMA table_info(decision_influences)")}
+    if apply and influence_columns:
+        ensure_decision_influences_schema(conn)
+        influence_columns.add("source_decision_key_json")
+    protected = decision_evidence_condition(
+        "d", has_influences=bool(influence_columns), has_source_keys="source_decision_key_json" in influence_columns
+    )
     age_sql = f"-{int(cutoff_days)} days"
     eligible = conn.execute(
         f"""
-        SELECT id FROM decisions
+        SELECT id, task_ref, decision, session FROM decisions AS d
         WHERE decision_origin = 'system'
           AND decision NOT GLOB 'lane_landed_*'
           AND decision NOT GLOB '*_lane_landed_*'
-          AND NOT {immutable_fact_condition()}
+          AND NOT {immutable_fact_condition("d.")}
+          AND NOT ({protected})
           AND datetime(created_at) < datetime('now', ?)
         """,
         (age_sql,),
     ).fetchall()
-    count = len(eligible)
+    candidates = {row[0]: (row[1], row[2], row[3]) for row in eligible}
+    archive_refs = archived_decision_references(conn, candidates)
+    ids = sorted(candidates.keys() - archive_refs.keys())
+    count = len(ids)
 
     if not apply:
         return {"would_prune": count}
@@ -2353,7 +3131,6 @@ def gc_system_decisions(
     if count == 0:
         return {"pruned": 0}
 
-    ids = [int(row["id"]) for row in eligible]
     placeholders = ",".join("?" for _ in ids)
     conn.execute(f"DELETE FROM decisions WHERE id IN ({placeholders})", ids)
 
@@ -4605,7 +5382,8 @@ def archives_retention_gc(
 
     Dry-run by default; pass ``apply=True`` to delete stale archive rows.
     Archives with registrations absent from the live roster, or unreadable
-    registration history, remain available to issuer resolution.
+    registration history, remain available to issuer resolution. Source
+    archives remain available to live decisions and retained snapshots.
     """
     if older_than_days < 1:
         return _envelope(
@@ -4618,7 +5396,9 @@ def archives_retention_gc(
     pruned: list[str] = []
 
     with _get_db_connection(begin_immediate=apply) as conn:
-        if not apply:
+        if apply:
+            ensure_decision_influences_schema(conn)
+        else:
             conn.execute("BEGIN")
         rows = conn.execute(
             """
@@ -4629,6 +5409,7 @@ def archives_retention_gc(
             """,
             (f"-{older_than_days} days",),
         ).fetchall()
+        eligible: dict[str, tuple[str, bool]] = {}
         for row in rows:
             ref = str(row["task_ref"])
             # GC cannot discard the only copy of a registration (or turn an
@@ -4645,19 +5426,35 @@ def archives_retention_gc(
                 live = dict(conn.execute("SELECT id, lane_id FROM worktree_lanes WHERE task_ref=?", (ref,)))
                 if any(live.get(key) != lane["lane_id"] for key, lane in archived.items()):
                     continue
-            if apply and "worktree_lanes" not in snapshot:
+            eligible[ref] = (row["archived_at"], "worktree_lanes" not in snapshot)
+
+        if eligible:
+            dependencies: dict[str | None, set[str]] = {}
+            for owner, source in archive_decision_dependencies(conn):
+                if source in eligible:
+                    dependencies.setdefault(owner, set()).add(source)
+            # Live dependencies have no archive owner and always survive GC.
+            # Follow those and retained archives to all their sources.
+            pending = list(dependencies.keys() - eligible.keys())
+            while pending:
+                for source in dependencies.get(pending.pop(), ()):
+                    if eligible.pop(source, None) is not None:
+                        pending.append(source)
+
+        for ref, (archived_at, missing_registrations) in eligible.items():
+            if apply and missing_registrations:
                 # Old task-only snapshots never asserted an empty roster. GC
                 # may retire the task while preserving that missing evidence.
                 _retain_registration_snapshot(conn, ref, {})
             would_prune.append(
                 {
                     "task_ref": ref,
-                    "archived_at": row["archived_at"],
+                    "archived_at": archived_at,
                 }
             )
-            if apply:
-                conn.execute("DELETE FROM task_archives WHERE task_ref = ?", (ref,))
-                pruned.append(ref)
+        if apply:
+            pruned = list(eligible)
+            delete_expired_archives(conn, pruned)
 
     return _envelope(
         ok=True,
@@ -5011,6 +5808,11 @@ def archive_task_state(
     completion_hold: Callable[[Mapping[str, object]], str | None] | None = None,
     _task_supersession: supersession.ArchiveBinding | None = None,
 ) -> dict:
+    """Preserve pruned decision history across archive retries.
+
+    Passing allow_destructive_clear by itself replaces the archived decision
+    history. Passing it with prune_working_rows only authorizes pruning.
+    """
     cascade_archived: list[str] = []
     exact_proof = None
     with ExitStack() as custody:
@@ -5299,22 +6101,35 @@ def archive_task_state(
             if status_flipped:
                 warnings = [*warnings, "archive auto-flipped non-done status to done before snapshot"]
         warnings.extend(_resource_warnings(lifecycle))
-        snapshot = _snapshot_with_test_traces(conn, _collect_task_snapshot(conn, resolved_task_ref))
-        if exact_proof is not None:
-            snapshot["task_supersession"] = exact_proof
-        # Restore the pre-clear target_branch/worktree into the snapshot so the
-        # deleted-worktree forensic trail survives an off-canonical close.
-        active_snapshot = snapshot.get("active")
-        if pre_clear_pointer and isinstance(active_snapshot, dict):
-            active_snapshot["target_branch"] = pre_clear_pointer.get("target_branch")
-            active_snapshot["target_worktree_path"] = pre_clear_pointer.get("target_worktree_path")
-        _persist_task_archive_snapshot(
-            conn,
-            task_ref=resolved_task_ref,
-            snapshot=snapshot,
-            ctx=ctx,
-            notes=archive_notes,
-        )
+        ensure_decision_influences_schema(conn)
+        try:
+            snapshot = _snapshot_with_test_traces(conn, _collect_task_snapshot(conn, resolved_task_ref))
+            if exact_proof is not None:
+                snapshot["task_supersession"] = exact_proof
+            # Restore the pre-clear target_branch/worktree into the snapshot so the
+            # deleted-worktree forensic trail survives an off-canonical close.
+            active_snapshot = snapshot.get("active")
+            if pre_clear_pointer and isinstance(active_snapshot, dict):
+                active_snapshot["target_branch"] = pre_clear_pointer.get("target_branch")
+                active_snapshot["target_worktree_path"] = pre_clear_pointer.get("target_worktree_path")
+            _persist_task_archive_snapshot(
+                conn,
+                task_ref=resolved_task_ref,
+                snapshot=snapshot,
+                ctx=ctx,
+                notes=archive_notes,
+                overwrite_decisions=allow_destructive_clear and not prune_working_rows,
+            )
+        except _DecisionInfluenceImportRefusal as exc:
+            conn.rollback()
+            return held_after_reap_flip(
+                _envelope(
+                    ok=False,
+                    tool="archive_task_state",
+                    task_ref=resolved_task_ref,
+                    data={"error": str(exc), "error_kind": "decision_influences_archive_refused"},
+                )
+            )
         # internal: replace severity-blind supersede with migrate.
         tombstoned_findings = 0
         migrated_findings = 0
@@ -5348,14 +6163,16 @@ def archive_task_state(
             active_cleared = deleted.rowcount > 0
         pruned = False
         if prune_working_rows:
-            from .coordination_declaration import immutable_fact_condition  # noqa: PLC0415
-
             # Immutable coordination facts outlive the task: they carry remote
             # obligations that a later declaration/cleanup must still see.
-            conn.execute(
-                f"DELETE FROM decisions WHERE task_ref = ? AND NOT {immutable_fact_condition()}",
-                (resolved_task_ref,),
-            )
+            deleted_ids = {
+                row[0]
+                for row in conn.execute(
+                    f"SELECT id FROM decisions WHERE task_ref = ? AND NOT {immutable_fact_condition()}",
+                    (resolved_task_ref,),
+                )
+            }
+            delete_preserved_decisions(conn, deleted_ids)
             # A task-finish annotation can replace the task archive after this
             # commit. Keep the state at removal independently of that snapshot.
             _retain_displaced_lanes(conn, resolved_task_ref, [])

@@ -33,6 +33,7 @@ from urllib.parse import parse_qs, unquote
 from workbay_protocol import resolve_env_alias
 
 from . import lane_close_evidence
+from .lane_status_edges import LANE_STATUS_EDGE_DIGEST, LANE_STATUS_EDGES
 from .review_findings_retention import (  # noqa: F401
     DEFAULT_REVIEW_FINDINGS_ARCHIVE_RETENTION_DAYS,
     REVIEW_FINDINGS_ARCHIVE_BATCH_LIMIT,
@@ -1778,8 +1779,8 @@ def _in_exclusive_bootstrap_transaction(conn: sqlite3.Connection) -> bool:
     """True while ``_bootstrap_handoff_schema`` holds ``BEGIN IMMEDIATE``.
 
     That helper sets ``isolation_level = None`` and then issues
-    ``BEGIN IMMEDIATE``. Rebuild migrations may call index ensures in that
-    window; ANALYZE and the schema-34 stamp must wait until after COMMIT.
+    ``BEGIN IMMEDIATE``. Creating and rebuilding tables can install indexes
+    in that window. ANALYZE runs after COMMIT.
     """
     return conn.isolation_level is None and conn.in_transaction
 
@@ -4265,13 +4266,13 @@ def _bootstrap_handoff_schema(conn: sqlite3.Connection) -> None:
     back a completed bootstrap by closing without committing (and the write
     lock is released here, not held across the caller's block).
 
-    ``idx_review_findings_finding_id`` is created *after* that COMMIT, while
-    ``isolation_level`` is still ``None`` so ``CREATE INDEX`` autocommits as
-    its own statement. Holding ``BEGIN IMMEDIATE`` across a btree build on
-    production-scale ``review_findings`` would block every other lane at
-    first open — the symptom this index exists to cure. ``CREATE INDEX IF
-    NOT EXISTS`` is idempotent, so a concurrent opener arriving mid-build
-    is safe.
+    A new ``review_findings`` table gets its empty finding-ID index in that
+    transaction, so the first commit publishes the current schema version
+    and the lane status guard together. On an existing populated table,
+    a standalone finding-ID index build still runs after COMMIT. Holding
+    ``BEGIN IMMEDIATE`` across that build would lengthen the migration's
+    write-lock window. ``CREATE INDEX IF NOT EXISTS`` is safe if a second
+    opener also tries to build the index.
 
     On database-lock contention — whether acquiring the ``BEGIN IMMEDIATE``
     write lock or during the migrations — roll back and return without
@@ -4307,6 +4308,7 @@ def _bootstrap_handoff_schema(conn: sqlite3.Connection) -> None:
             raise
         try:
             schema_version = handoff_schema_version(conn)
+            new_findings_table = not _sqlite_table_exists(conn, "review_findings")
             identity_gap = _bootstrap_identity_gap(conn)
             # Repair existing databases before validating v51 close-evidence upgrade eligibility.
             # Fresh databases get both nullable columns from the base DDL below.
@@ -4353,13 +4355,17 @@ def _bootstrap_handoff_schema(conn: sqlite3.Connection) -> None:
                 return
             if identity_gap:
                 _record_observation_epoch(conn, identity_gap)
+            # Publish the status guard with the table and version stamp.
+            # Raw SQLite writers can see the schema as soon as this commits.
+            _ensure_lane_status_transition_trigger(conn)
+            if new_findings_table:
+                _ensure_review_findings_finding_id_index(conn)
             # True version in schema_meta; user_version is the reader floor.
             # Do not stamp schema 34 until idx_review_findings_finding_id
             # exists: a post-COMMIT CREATE INDEX lock would otherwise leave
             # mixed-fleet readers serving a v34 file that still skip-scans.
-            # Rebuilds that already restored the btree inside this transaction
-            # may stamp 34 here; the hot v33→v34 path stamps 33 until the
-            # post-COMMIT ensure succeeds.
+            # Fresh tables and rebuilds can already have the index here.
+            # The hot v33→v34 path stamps 33 until the post-COMMIT ensure succeeds.
             schema_version_to_stamp = (
                 HANDOFF_SCHEMA_VERSION
                 if _review_findings_finding_id_index_present(conn)
@@ -4392,7 +4398,10 @@ def _bootstrap_handoff_schema(conn: sqlite3.Connection) -> None:
         # stamped only after the btree exists.
         try:
             _ensure_review_findings_finding_id_index(conn)
-            if _review_findings_finding_id_index_present(conn):
+            if (
+                schema_version_to_stamp != HANDOFF_SCHEMA_VERSION
+                and _review_findings_finding_id_index_present(conn)
+            ):
                 _stamp_handoff_schema_version(conn, HANDOFF_SCHEMA_VERSION)
         except sqlite3.OperationalError as exc:
             if "locked" in str(exc).lower():
@@ -5712,6 +5721,52 @@ def _purge_dropped_concept_embeddings(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
+_LANE_STATUS_TRIGGER_PREFIX = "worktree_lanes_status_transition_"
+_LANE_STATUS_TRIGGER_DIGEST = LANE_STATUS_EDGE_DIGEST
+_LANE_STATUS_TRIGGER_NAME = _LANE_STATUS_TRIGGER_PREFIX + _LANE_STATUS_TRIGGER_DIGEST
+_LANE_STATUS_EDGE_VALUES = ",\n            ".join(
+    "('" + source.replace("'", "''") + "', '" + target.replace("'", "''") + "')"
+    for source, target in sorted(LANE_STATUS_EDGES)
+)
+_LANE_STATUS_TRIGGER_SQL = f"""CREATE TRIGGER {_LANE_STATUS_TRIGGER_NAME}
+BEFORE UPDATE OF status ON worktree_lanes
+WHEN NEW.status COLLATE BINARY IS NOT OLD.status
+    AND NOT EXISTS (
+        SELECT 1 FROM (VALUES
+            {_LANE_STATUS_EDGE_VALUES}
+        ) AS edges
+        WHERE edges.column1 = OLD.status COLLATE BINARY
+          AND edges.column2 = NEW.status COLLATE BINARY
+    )
+BEGIN
+    SELECT RAISE(ABORT, 'illegal_transition');
+END"""
+
+
+def _ensure_lane_status_transition_trigger(conn: sqlite3.Connection) -> None:
+    """Replace a stale guard in the caller's transaction or in a warm-open repair."""
+    lookup = "SELECT name, sql FROM sqlite_master WHERE type='trigger' AND tbl_name='worktree_lanes' AND name GLOB ?"
+    params = (_LANE_STATUS_TRIGGER_PREFIX + "*",)
+    if dict(conn.execute(lookup, params)) == {_LANE_STATUS_TRIGGER_NAME: _LANE_STATUS_TRIGGER_SQL}:
+        return
+
+    def replace() -> None:
+        installed = dict(conn.execute(lookup, params))
+        for name, sql in installed.items():
+            if name != _LANE_STATUS_TRIGGER_NAME or sql != _LANE_STATUS_TRIGGER_SQL:
+                quoted_name = name.replace('"', '""')
+                conn.execute(f'DROP TRIGGER "{quoted_name}"')
+        if installed.get(_LANE_STATUS_TRIGGER_NAME) != _LANE_STATUS_TRIGGER_SQL:
+            conn.execute(_LANE_STATUS_TRIGGER_SQL)
+
+    if conn.in_transaction:
+        replace()
+    else:
+        conn.execute("BEGIN IMMEDIATE")
+        with conn:
+            replace()
+
+
 def _ensure_released_row_terminal_trigger(conn: sqlite3.Connection) -> None:
     conn.execute("""
         CREATE TRIGGER IF NOT EXISTS worktree_lanes_released_terminal
@@ -5862,8 +5917,11 @@ def _prepare_handoff_connection(conn: sqlite3.Connection) -> sqlite3.Connection:
                 "handoff schema bootstrap incomplete (lock contention or structure shortfall) -- "
                 "returning degraded connection; FTS ensure skipped, next open retries"
             )
+            if _sqlite_table_exists(conn, "worktree_lanes"):
+                _ensure_lane_status_transition_trigger(conn)
             return conn
     _assert_schema_version_compatible(conn)
+    _ensure_lane_status_transition_trigger(conn)
     _ensure_blocking_review_schema(conn)
     _ensure_released_row_terminal_trigger(conn)
     # Indexes are not in _HANDOFF_REQUIRED_*; a stamped-current DB missing

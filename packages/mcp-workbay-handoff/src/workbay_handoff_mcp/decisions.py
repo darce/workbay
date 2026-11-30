@@ -17,7 +17,7 @@ import sqlite3
 import subprocess
 import sys
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from importlib import import_module
 from pathlib import Path, PurePosixPath
@@ -28,6 +28,11 @@ from workbay_protocol.review_impact import is_blocking
 from .concept_embed_hook import embed_concept_on_write
 from .coordination_declaration import immutable_fact_condition, native_fact_provenance_issue
 from .current_task_rendering import _collect_task_snapshot
+from .decision_influences import (
+    ensure_decision_influences_schema,
+    normalize_canon_rule_id,
+    record_decision_influences,
+)
 from .enums import ActionStatus, BlockerStatus, FindingStatus
 from .lanes_recording import is_reclaim_candidate_decision_id
 from .projection_event_dedupe import (
@@ -63,7 +68,6 @@ from .slice_decision import classify_decision_id, is_slice_complete_decision
 
 _log = logging.getLogger(__name__)
 _DECISION_LINT_MODULE = "workbay_canon_lint.adapters.decision"
-_CANON_REVERSAL_CAUSE_RE = re.compile(r"^canon:([A-Za-z]+-[0-9]+)$", re.IGNORECASE)
 # These phrase matches raise questions for review when workbay-canon-lint is not
 # installed. Return shape matches workbay_canon_lint.adapters.decision.
 _DECISION_LINT_HINTS = (
@@ -180,6 +184,43 @@ def _current_task_revision(conn: sqlite3.Connection, task_ref: str) -> int | Non
     return int(row["revision"]) if row is not None else None
 
 
+def _idempotent_decision_envelope(
+    conn: sqlite3.Connection, existing_event: sqlite3.Row, *, task_ref: str | None
+) -> dict:
+    target_id = existing_event["target_id"]
+    decision = None
+    if existing_event["target_table"] == "decisions" and target_id is not None:
+        decision = conn.execute("SELECT * FROM decisions WHERE id = ?", (target_id,)).fetchone()
+    event_task_ref = existing_event["task_ref"] or task_ref
+    if decision is None or (existing_event["task_ref"] and decision["task_ref"] != existing_event["task_ref"]):
+        return _envelope(
+            ok=False,
+            tool="record_decision",
+            task_ref=event_task_ref,
+            data={
+                "error": "The event's decision is no longer available.",
+                "error_kind": "decision_event_target_unavailable",
+            },
+        )
+    return _decision_noop_envelope(conn, decision)
+
+
+def _decision_noop_envelope(conn: sqlite3.Connection, decision: sqlite3.Row) -> dict:
+    task_ref = decision["task_ref"]
+    return _envelope(
+        ok=True,
+        tool="record_decision",
+        data={"decision": _row_to_dict(decision), "idempotent": True},
+        task_ref=task_ref,
+        mutation={
+            "entity": "decision",
+            "operation": "noop",
+            "affected_ids": [int(decision["id"])],
+            "task_revision": _current_task_revision(conn, task_ref),
+        },
+    )
+
+
 def _normalize_test_traces_payload(
     traces: Sequence[object] | None,
     *,
@@ -203,9 +244,11 @@ def _normalize_reversal_fields(
     if supersedes_decision_id is not None and (
         isinstance(supersedes_decision_id, bool)
         or not isinstance(supersedes_decision_id, int)
-        or supersedes_decision_id <= 0
+        or not 0 < supersedes_decision_id <= 2**63 - 1
     ):
-        return None, None, f"supersedes_decision_id must be a positive integer; got {supersedes_decision_id!r}"
+        return None, None, f"supersedes_decision_id must be a positive SQLite integer; got {supersedes_decision_id!r}"
+    if reversal_cause is not None and not isinstance(reversal_cause, str):
+        return None, None, "reversal_cause must be a string"
     cleaned_cause = reversal_cause.strip() if isinstance(reversal_cause, str) else None
     if cleaned_cause == "":
         cleaned_cause = None
@@ -213,8 +256,8 @@ def _normalize_reversal_fields(
         if supersedes_decision_id is None:
             return None, None, "reversal_cause requires supersedes_decision_id to link the superseded decision"
         if cleaned_cause.lower().startswith("canon:"):
-            match = _CANON_REVERSAL_CAUSE_RE.match(cleaned_cause)
-            if match is None:
+            rule = normalize_canon_rule_id(cleaned_cause.partition(":")[2])
+            if rule is None:
                 return (
                     None,
                     None,
@@ -222,7 +265,7 @@ def _normalize_reversal_fields(
                         f"canon reversal_cause must match 'canon:<RULE-ID>' (e.g. 'canon:DATA-14'); got {cleaned_cause!r}"
                     ),
                 )
-            cleaned_cause = f"canon:{match.group(1).upper()}"
+            cleaned_cause = f"canon:{rule}"
     return supersedes_decision_id, cleaned_cause, None
 
 
@@ -250,6 +293,16 @@ def _lint_decision_text(decision: str, rationale: str = "") -> list[dict]:
     return list(adapter.lint_decision_text(decision, rationale))
 
 
+def _attach_decision_lint_advisories(receipt: dict) -> None:
+    try:
+        stored = receipt["data"]["decision"]
+        advisories = _lint_decision_text(stored["decision"], stored["rationale"] or "")
+        if advisories:
+            receipt["data"]["canon_lint_advisories"] = advisories
+    except Exception:
+        _log.warning("Canon decision lint failed", exc_info=True)
+
+
 def record_decision(
     session: str,
     decision: str,
@@ -267,6 +320,9 @@ def record_decision(
     deadline: float | None = None,
     supersedes_decision_id: int | None = None,
     reversal_cause: str | None = None,
+    influences: Sequence[Mapping[str, Any]] | None = None,
+    *,
+    validate_receipt: Callable[[dict], None] | None = None,
 ) -> dict:
     """Record a decision; bounded writes defer optional embedding to backfill.
 
@@ -315,6 +371,8 @@ def record_decision(
                 refresh_rationale_on_conflict=refresh_rationale_on_conflict,
                 supersedes_decision_id=supersedes_decision_id,
                 reversal_cause=reversal_cause,
+                influences=influences,
+                validate_receipt=validate_receipt,
             )
             if deadline is not None:
                 # Refresh immediately before commit, whose busy wait must use
@@ -330,14 +388,8 @@ def record_decision(
             if deadline is not None:
                 conn.set_progress_handler(None, 0)
     mutation = m if isinstance((m := result.get("mutation")), dict) else {}
-    if result.get("ok") and mutation.get("operation") in {"insert", "update"}:
-        try:
-            stored = result["data"]["decision"]
-            advisories = _lint_decision_text(stored["decision"], stored["rationale"] or "")
-            if advisories:
-                result["data"]["canon_lint_advisories"] = advisories
-        except Exception:
-            _log.warning("Post-commit Canon decision lint failed", exc_info=True)
+    if validate_receipt is None and result.get("ok") and mutation.get("operation") in {"insert", "update"}:
+        _attach_decision_lint_advisories(result)
     # Insert and DO UPDATE both change the stored rationale and must re-embed;
     # DO NOTHING (operation='noop') must not (PLAN0181-S2REFRESHIDEM-01).
     # Embed the rationale actually persisted on the row, not the caller's
@@ -448,6 +500,8 @@ def _record_decision_with_conn(
     precomputed_target_worktree_path: str | None = None,
     supersedes_decision_id: int | None = None,
     reversal_cause: str | None = None,
+    influences: Sequence[Mapping[str, Any]] | None = None,
+    validate_receipt: Callable[[dict], None] | None = None,
 ) -> dict:
     if decision_origin is not None and decision_origin not in {"agent", "system"}:
         return _envelope(
@@ -457,29 +511,12 @@ def _record_decision_with_conn(
         )
     resolved_task_ref = _resolve_task_ref(conn, task_ref)
 
-    def _idempotent_decision_envelope(existing_event: sqlite3.Row) -> dict:
-        existing_decision = None
-        if existing_event["target_table"] == "decisions" and existing_event["target_id"] is not None:
-            existing_decision = conn.execute(
-                "SELECT * FROM decisions WHERE id = ?",
-                (existing_event["target_id"],),
-            ).fetchone()
-        decision_row = _row_to_dict(existing_decision)
-        event_task_ref = existing_event["task_ref"] or resolved_task_ref
-        task_revision = _current_task_revision(conn, str(event_task_ref)) if event_task_ref else None
-        affected_id = int(existing_event["target_id"]) if existing_event["target_id"] is not None else None
-        return _envelope(
-            ok=True,
-            tool="record_decision",
-            data={"decision": decision_row, "idempotent": True},
-            task_ref=str(event_task_ref) if event_task_ref else None,
-            mutation={
-                "entity": "decision",
-                "operation": "noop",
-                "affected_ids": [affected_id] if affected_id is not None else [],
-                "task_revision": task_revision,
-            },
-        )
+    def checked_receipt(receipt: dict) -> dict:
+        if validate_receipt is not None and receipt["ok"]:
+            if not receipt["data"]["idempotent"]:
+                _attach_decision_lint_advisories(receipt)
+            validate_receipt(receipt)
+        return receipt
 
     # DURREV-HARM-03: pure-SQL idempotency short-circuit BEFORE actor resolve.
     # A replayed event_id must return ok=True/idempotent without git shell-out
@@ -488,7 +525,7 @@ def _record_decision_with_conn(
     if event_id is not None and not refresh_rationale_on_conflict:
         prior_event = fetch_projection_event(conn, event_id)
         if prior_event is not None:
-            return _idempotent_decision_envelope(prior_event)
+            return checked_receipt(_idempotent_decision_envelope(conn, prior_event, task_ref=resolved_task_ref))
 
     # [CON-18][internal]: claim_projection_event is INSERT OR IGNORE and
     # takes RESERVED; actor resolution shells out to git and must run first.
@@ -550,22 +587,23 @@ def _record_decision_with_conn(
     if deleted_note is not None:
         _LOG.warning(deleted_note)
         precomputed_target_warnings.append(deleted_note)
-    existing_event = claim_projection_event(
-        conn,
-        event_id=event_id,
-        tool_name="record_event.decision",
-        target_table="decisions",
-        task_ref=resolved_task_ref,
-    )
+    # Serialize the decision key, parent validation and receipt check with
+    # competing writers. Context probes finish before the writer lock.
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    existing_event = fetch_projection_event(conn, event_id)
     # Genuine event-id idempotency (no refresh asked) short-circuits. When the
     # caller opted into refresh_rationale_on_conflict, a reused event_id must
     # still reach the UPSERT so newest-wins content is applied — otherwise a
     # successful envelope silently keeps the stale rationale
     # (PLAN0181-S2GATE2-EVENTID-BYPASSES-REFRESH-01).
-    # Race: a concurrent claim may land between the pure-SQL pre-check and
-    # this claim; keep the post-claim short-circuit for that interleaving.
+    # A concurrent event may land while actor resolution runs.
     if existing_event is not None and not refresh_rationale_on_conflict:
-        return _idempotent_decision_envelope(existing_event)
+        return checked_receipt(_idempotent_decision_envelope(conn, existing_event, task_ref=resolved_task_ref))
+    existing_before = conn.execute(
+        "SELECT id FROM decisions WHERE task_ref = ? AND decision = ? AND session = ?",
+        (resolved_task_ref, decision, session),
+    ).fetchone()
     # Refresh still skips the short-circuit above, but only for *this* decision
     # row. complete_projection_event unconditionally rebinds target_id; without
     # an ownership check a reused event_id with refresh=True rebinds an event
@@ -573,17 +611,13 @@ def _record_decision_with_conn(
     # circuits to B's row as "idempotent" success
     # (PLAN0181-S2GATE3-EVENTID-REBINDS-TO-OTHER-DECISION-01).
     if existing_event is not None and refresh_rationale_on_conflict:
-        intended = conn.execute(
-            "SELECT id FROM decisions WHERE task_ref = ? AND decision = ? AND session = ?",
-            (resolved_task_ref, decision, session),
-        ).fetchone()
         event_target_table = existing_event["target_table"]
         event_target_id = existing_event["target_id"]
         owns_this_row = (
-            intended is not None
+            existing_before is not None
             and event_target_table == "decisions"
             and event_target_id is not None
-            and int(event_target_id) == int(intended["id"])
+            and int(event_target_id) == int(existing_before["id"])
         )
         if not owns_this_row:
             return _envelope(
@@ -598,7 +632,7 @@ def _record_decision_with_conn(
                     )
                 },
             )
-    # ctx and precomputed_target_warnings were resolved above the claim so
+    # ctx and precomputed_target_warnings were resolved above the lock so
     # git/subprocess work never runs under RESERVED ([CON-18], [internal]).
     warnings: list[str] = []
     rationale_warning = _decision_rationale_size_warning(decision, rationale)
@@ -656,16 +690,19 @@ def _record_decision_with_conn(
         if refresh_rationale_on_conflict
         else "ON CONFLICT(task_ref, decision, session) DO NOTHING"
     )
-    # Pre-read existence for insert-vs-conflict classification. Do NOT use
-    # cursor.lastrowid: SQLite retains last_insert_rowid() on DO UPDATE and
-    # DO NOTHING (connection-scoped). It can name an unrelated row from any
-    # prior INSERT on this connection (migrations, projection_event_dedupe,
-    # other tables), so `if cur.lastrowid:` misclassifies conflict as insert
-    # and returns a wrong/null decision receipt
-    # (PLAN0181-S2GATE2-LASTROWID-FALSE-ORACLE-01). rowcount is statement-
-    # scoped: 1 for INSERT or DO UPDATE, 0 for DO NOTHING. Combined with the
-    # pre-existence check that is sufficient (PLAN0181-S2REFRESHIDEM-01).
+    should_hydrate = bool(ctx.lane_id) and input_tokens is None and output_tokens is None and total_tokens is None
     if supersedes_decision_id is not None:
+        if (
+            refresh_rationale_on_conflict
+            and existing_before is not None
+            and supersedes_decision_id == existing_before[0]
+        ):
+            return _envelope(
+                ok=False,
+                tool="record_decision",
+                task_ref=resolved_task_ref,
+                data={"error": f"Decision {supersedes_decision_id} cannot supersede itself"},
+            )
         target = conn.execute("SELECT id FROM decisions WHERE id = ?", (supersedes_decision_id,)).fetchone()
         if target is None:
             return _envelope(
@@ -676,14 +713,6 @@ def _record_decision_with_conn(
                 },
                 task_ref=resolved_task_ref,
             )
-    should_hydrate = bool(ctx.lane_id) and input_tokens is None and output_tokens is None and total_tokens is None
-    if should_hydrate and not conn.in_transaction:
-        # Serialize the balance read and insert so two decisions cannot claim the same usage.
-        conn.execute("BEGIN IMMEDIATE")
-    existing_before = conn.execute(
-        "SELECT id FROM decisions WHERE task_ref = ? AND decision = ? AND session = ?",
-        (resolved_task_ref, decision, session),
-    ).fetchone()
     # Conflict refreshes keep the original token attribution.
     if should_hydrate and existing_before is None:
         input_tokens, output_tokens, total_tokens = _hydrate_decision_tokens_from_turn_metrics(
@@ -691,6 +720,10 @@ def _record_decision_with_conn(
         )
     elif total_tokens is None and input_tokens is not None and output_tokens is not None:
         total_tokens = input_tokens + output_tokens
+    if existing_before is None or refresh_rationale_on_conflict:
+        # Freeze legacy source identities before an insert can occupy an ID
+        # previously used only as an opaque label.
+        ensure_decision_influences_schema(conn)
     cur = conn.execute(
         f"""
         INSERT INTO decisions (
@@ -732,22 +765,25 @@ def _record_decision_with_conn(
     ).fetchone()
     decision_row = _row_to_dict(stored)
     affected_id = int(stored["id"]) if stored is not None else None
-    if existing_before is None:
-        mutation_operation = "insert"
-    elif cur.rowcount:
-        mutation_operation = "update"
-    else:
-        mutation_operation = "noop"
-    if affected_id is not None:
-        complete_projection_event(
+    if cur.rowcount and affected_id is not None and decision_row is not None:
+        decision_row["canon_rules_cited_json"] = record_decision_influences(
             conn,
-            event_id=event_id,
-            target_table="decisions",
-            target_id=affected_id,
-            task_ref=resolved_task_ref,
+            affected_id,
+            rationale=decision_row["rationale"] or "",
+            reversal_cause=decision_row["reversal_cause"],
+            supersedes_decision_id=decision_row["supersedes_decision_id"],
+            influences=influences,
+            created_at=decision_row["created_at"] if existing_before is None else None,
         )
+    # The statement's rowcount distinguishes DO NOTHING from a mutation.
+    if not cur.rowcount:
+        mutation_operation = "noop"
+    elif existing_before is None:
+        mutation_operation = "insert"
+    else:
+        mutation_operation = "update"
     task_revision = _current_task_revision(conn, resolved_task_ref)
-    return _envelope(
+    receipt = _envelope(
         ok=True,
         tool="record_decision",
         data={"decision": decision_row, "idempotent": mutation_operation == "noop"},
@@ -760,6 +796,22 @@ def _record_decision_with_conn(
         },
         warnings=warnings if warnings else None,
     )
+    # Validation can raise to roll back the decision and its influence links.
+    # Claim a new event ID only after the exact projected receipt fits.
+    checked_receipt(receipt)
+    if affected_id is not None:
+        if existing_event is None:
+            claim_projection_event(
+                conn,
+                event_id=event_id,
+                tool_name="record_event.decision",
+                target_table="decisions",
+                task_ref=resolved_task_ref,
+            )
+        complete_projection_event(
+            conn, event_id=event_id, target_table="decisions", target_id=affected_id, task_ref=resolved_task_ref
+        )
+    return receipt
 
 
 def get_canon_reversal_metrics(conn: sqlite3.Connection, task_ref: str | None = None) -> dict:
@@ -768,13 +820,13 @@ def get_canon_reversal_metrics(conn: sqlite3.Connection, task_ref: str | None = 
     groups = conn.execute(
         f"""
         SELECT CASE
-                   WHEN supersedes_decision_id IS NOT NULL
+                   WHEN supersedes_decision_id != id
                         AND LOWER(reversal_cause) LIKE 'canon:%'
                         AND LENGTH(TRIM(substr(reversal_cause, 7))) > 0
                    THEN UPPER(TRIM(substr(reversal_cause, 7)))
                END AS rule_id,
                COUNT(*) AS decisions_total,
-               COUNT(supersedes_decision_id) AS reversals_total
+               COUNT(CASE WHEN supersedes_decision_id != id THEN 1 END) AS reversals_total
         FROM decisions
         {task_filter}
         GROUP BY rule_id

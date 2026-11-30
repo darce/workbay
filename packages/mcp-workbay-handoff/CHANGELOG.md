@@ -3,6 +3,15 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.49] — 2026-11-30
+
+### Added
+- Enforce SQLite storage-level lane status state-machine transition guards (`SM-1`/`SM-2`, `internal`).
+- Add durable `codemap_freshness_receipt` and `decision_influences` telemetry tracking with Canon citation and semantic-embedding attribution (`internal`, `internal`).
+
+### Fixed
+- Harden codemap reindex lease locking, HEAD verification, and stale-receipt suppression.
+
 ## [0.3.48] — 2026-11-27
 
 ### Added

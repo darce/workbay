@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import re
+import sys
+from collections.abc import Mapping
 from datetime import date, datetime
 from enum import IntEnum
 from typing import Final, Literal, Protocol
@@ -14,6 +16,7 @@ from pydantic import (
     StrictStr,
     ValidationInfo,
     field_validator,
+    model_validator,
 )
 
 CANON_LINT_ADAPTER_SCHEMA: Final[str] = "workbay-canon-lint/adapter@1"
@@ -180,28 +183,20 @@ class CanonLintConfig(BaseModel):
         default=CANON_LINT_ADAPTER_SCHEMA,
         alias="schema",
     )
-    canon_version: StrictStr
-    manifest_sha256: StrictStr
-    canon_root: StrictStr | None = None
     routes: list[CanonAdapterRoute] = Field(default_factory=list)
     exemptions: list[CanonExemptionRecord] = Field(default_factory=list)
 
-    @field_validator("canon_version")
+    @model_validator(mode="before")
     @classmethod
-    def _validate_canon_version(cls, value: str) -> str:
-        return _require_nonblank(value, "canon_version")
-
-    @field_validator("manifest_sha256")
-    @classmethod
-    def _validate_manifest_sha256(cls, value: str) -> str:
-        return _require_sha256_hex(value, "manifest_sha256")
-
-    @field_validator("canon_root")
-    @classmethod
-    def _validate_canon_root(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        return _require_nonblank(value, "canon_root")
+    def _ignore_legacy_pin(cls, value: object) -> object:
+        if not isinstance(value, Mapping):
+            return value
+        config = dict(value)
+        for key in ("canon_version", "manifest_sha256", "canon_root"):
+            if key in config:
+                config.pop(key)
+                print(f"canon_pin_key_ignored: {key}", file=sys.stderr)
+        return config
 
 
 CanonAdapterConfig = CanonLintConfig

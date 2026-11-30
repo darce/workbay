@@ -40,6 +40,7 @@ import sys
 import tomllib
 import warnings
 from collections.abc import Iterable
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from importlib import metadata as importlib_metadata
@@ -2060,12 +2061,12 @@ def _detect_legacy_agentic_overlay(target: Path) -> str | None:
     return None
 
 
-def _generator_supports_onboard_router_markers(generator_script: Path) -> bool:
+def _generator_supports_flag(generator_script: Path, flag: str) -> bool:
     try:
         text = generator_script.read_text()
     except OSError:
         return False
-    return "--onboard-router-markers" in text
+    return flag in text
 
 
 def _resolve_git_overlay_remote_url(target: Path, remote_url: str | None) -> str:
@@ -3383,14 +3384,37 @@ def _append_config_entry(entries: list[dict[str, str]], entry: dict[str, str]) -
     entries.append(entry)
 
 
-def _run_generator(target: Path, clone: Path, remote_sha: str, override_root: Path | None = None) -> None:
+_CODEBASE_GRAPH_MCP = "codebase-graph-mcp"
+_CODEBASE_GRAPH_FLAG = "--with-codebase-graph"
+# The install plan calls the generator before writing its MCP configs or ledger.
+# Scope the request's opt-in to this install and target until the plan returns.
+_INSTALL_CODEBASE_GRAPH_TARGET: ContextVar[Path | None] = ContextVar("install_codebase_graph_target", default=None)
+
+
+def _plugin_codebase_graph_args(generator_script: Path, with_codebase_graph: bool) -> list[str]:
+    if with_codebase_graph and _generator_supports_flag(generator_script, _CODEBASE_GRAPH_FLAG):
+        return [_CODEBASE_GRAPH_FLAG]
+    return []
+
+
+def _run_generator(
+    target: Path,
+    clone: Path,
+    remote_sha: str,
+    override_root: Path | None = None,
+    with_codebase_graph: bool | None = None,
+) -> None:
     """Invoke the agent-workflow generator against the target.
 
     Uses the generator + manifest + skills source from the overlay
     clone. Writes per-agent surfaces into the target via the
     generator's ``--target`` convenience flag.
+    Plugin emission uses the install's MCP selection unless a caller supplies
+    ``with_codebase_graph`` explicitly.
     """
     resolved_target = target.resolve()
+    if with_codebase_graph is None:
+        with_codebase_graph = _INSTALL_CODEBASE_GRAPH_TARGET.get() == resolved_target
     generator_script = _resolve_in_clone(clone, GENERATOR_SCRIPT)
     manifest_path = _resolve_in_clone(clone, GENERATOR_MANIFEST)
     skills_source = _resolve_in_clone(clone, GENERATOR_SKILLS_SOURCE)
@@ -3410,7 +3434,7 @@ def _run_generator(target: Path, clone: Path, remote_sha: str, override_root: Pa
         "--target",
         str(resolved_target),
     ]
-    if _generator_supports_onboard_router_markers(generator_script):
+    if _generator_supports_flag(generator_script, "--onboard-router-markers"):
         cmd.append("--onboard-router-markers")
     if override_root is not None:
         cmd.extend(
@@ -3428,7 +3452,7 @@ def _run_generator(target: Path, clone: Path, remote_sha: str, override_root: Pa
     base_plugin_out = _plugin_tree_out(resolved_target, "base")
     effective_plugin_out = _plugin_tree_out(resolved_target, "effective")
 
-    base_plugin_cmd = [
+    plugin_cmd = [
         sys.executable,
         str(generator_script),
         "--mode=plugin",
@@ -3436,22 +3460,16 @@ def _run_generator(target: Path, clone: Path, remote_sha: str, override_root: Pa
         str(manifest_path),
         "--skills-source-root",
         str(skills_source),
-        "--plugin-out",
-        str(base_plugin_out),
+        *_plugin_codebase_graph_args(generator_script, with_codebase_graph),
     ]
+    base_plugin_cmd = [*plugin_cmd, "--plugin-out", str(base_plugin_out)]
     run_external(base_plugin_cmd, call_class="generator", check=True, cwd=str(clone))
 
     # internal always-effective: compose the effective tree on every run. With
     # an override root it composes base + overrides; without one it emits the
     # base tree unchanged plus a passthrough plugin-lock.json receipt.
     effective_plugin_cmd = [
-        sys.executable,
-        str(generator_script),
-        "--mode=plugin",
-        "--manifest",
-        str(manifest_path),
-        "--skills-source-root",
-        str(skills_source),
+        *plugin_cmd,
         "--plugin-out",
         str(effective_plugin_out),
         "--plugin-base-remote-sha",
@@ -4373,6 +4391,8 @@ def install(
     )
     from workbay_bootstrap.ledger_host_facts import refresh_host_receipt
 
+    with_codebase_graph = isinstance(mcp_servers, Mapping) and _CODEBASE_GRAPH_MCP in mcp_servers
+    graph_token = _INSTALL_CODEBASE_GRAPH_TARGET.set(Path(target).resolve() if with_codebase_graph else None)
     try:
         manifest = run_install(
             InstallRequest.from_install_kwargs(
@@ -4415,6 +4435,7 @@ def install(
             )
         return manifest
     finally:
+        _INSTALL_CODEBASE_GRAPH_TARGET.reset(graph_token)
         # Policy consent and abort snapshots have their own legacy writers.
         refresh_host_receipt(target)
 

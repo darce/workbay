@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import importlib
 import json
 import logging
@@ -86,7 +85,6 @@ def _artifact_search_available() -> bool:
 
 
 HEURISTICS_CANON_REL = "docs/workbay/rules/heuristics-canon.md"
-_BUNDLED_CANON_LABEL = "bundled workbay_orchestrator_mcp/_assets/rules/heuristics-canon.md"
 _CANON_PIN_BLOCK = re.compile(r"^```json heuristics-canon-pin[ \t]*\n(.*?)^```[ \t]*$", re.DOTALL | re.MULTILINE)
 _CANON_PIN_KEYS = ("repository", "release_tag", "manifest", "manifest_schema")
 _CANON_PIN_MAX_LENGTHS = {"repository": 256, "release_tag": 32, "manifest": 160, "manifest_schema": 80}
@@ -687,14 +685,14 @@ def _worker_cycle_marker(orchestrator_root: Path, lane_id: str) -> int | None:
     return cycle if isinstance(cycle, int) else None
 
 
-def _canon_pointer(worktree_path: str) -> tuple[Path, str] | None:
+def _canon_pointer(worktree_path: str) -> Path | None:
     """Locate the canon pointer doc: the worktree copy first, then the bundled twin."""
     worktree_copy = Path(worktree_path).expanduser() / HEURISTICS_CANON_REL
     if worktree_copy.is_file():
-        return worktree_copy, HEURISTICS_CANON_REL
+        return worktree_copy
     bundled_copy = bundled_rules_dir() / worktree_copy.name
     if bundled_copy.is_file():
-        return bundled_copy, _BUNDLED_CANON_LABEL
+        return bundled_copy
     return None
 
 
@@ -735,20 +733,10 @@ def _canon_unavailable(cause: str) -> list[str]:
 
 
 def _engineering_guidance_lines(worktree_path: str) -> list[str]:
-    """Render the live release; the pointer pin is the shipped fallback.
-
-    Canon 0.26.2 (immutable lane brief, Heuristics canon): live deployment
-    preference wins ([AGT-20] **Config precedence follows preference lifetime**);
-    detect the release
-    ([AGT-19] **Don't configure what you can detect** (The Art of UNIX
-    Programming, ch. 10)). A configured source that cannot be trusted degrades
-    loudly ([AGT-10] **Degrade loudly** (The Art of UNIX Programming, ch. 1)).
-    A broken pointer remains UNAVAILABLE, even when a live release exists.
-    """
-    pointer = _canon_pointer(worktree_path)
-    if pointer is None:
+    """Render provenance from the pointer and the release from the resolver."""
+    pointer_path = _canon_pointer(worktree_path)
+    if pointer_path is None:
         return _canon_unavailable("pointer_missing")
-    pointer_path, pointer_label = pointer
     try:
         text = pointer_path.read_text(encoding="utf-8", errors="replace")
     except OSError as exc:
@@ -757,74 +745,36 @@ def _engineering_guidance_lines(worktree_path: str) -> list[str]:
     pin, cause = _parse_canon_pin(text)
     if pin is None:
         return _canon_unavailable(cause)
-    commit_label = f" ({pin['release_commit'][:12]})" if "release_commit" in pin else ""
-    verification_label = "verify digests:" if commit_label else "verify file digests against"
-    lines = [
-        f"heuristics canon: pinned {pin['repository']} @ {pin['release_tag']}{commit_label}; "
-        f"{verification_label} {pin['manifest']} ({pin['manifest_schema']}).",
+    try:
+        from workbay_protocol.canon_pin import (
+            CANON_MANIFEST_FILENAME,
+            CANON_MANIFEST_SCHEMA,
+            CANON_ROOT_ENV,
+            PUBLISHED_CANON_LINK,
+            CanonPinError,
+            resolve_canon_pin,
+        )
+    except ImportError:
+        return _canon_unavailable("canon_pin_import_failed")
+    try:
+        live = resolve_canon_pin()
+    except CanonPinError as exc:
+        return _canon_unavailable(exc.code)
+
+    if pin["release_tag"] != "v" + live.version:
+        logger.warning("heuristics canon: pointer metadata lists %s while the active release is v%s",
+                       pin["release_tag"], live.version)
+    live_label = CANON_ROOT_ENV if CANON_ROOT_ENV in os.environ else f"~/{PUBLISHED_CANON_LINK}"
+    return [
+        f"heuristics canon: pinned {pin['repository']} @ v{live.version}; verify file digests "
+        f"against {CANON_MANIFEST_FILENAME} (sha256 {live.manifest_sha256[:12]}, {CANON_MANIFEST_SCHEMA}).",
         "apply: keep only rows whose trigger fires; apply the Verification of every card "
         "listing a kept ID; cite [FAM-NN] **Name** (Source) beside the decision; "
         "B blocks, S needs a named exemption, J escalates; stop when every applicable "
         "B and S rule is satisfied, exempted or escalated.",
-        f"pointer: {pointer_label}",
+        f"pointer: {live_label}",
         "access: without readable canon rows/cards, report unavailable; do not guess.",
     ]
-    try:
-        # Share the ledger's root authority (canon 0.26.2 [REF-45] **One authored
-        # token source** (Design Systems for Developers (Michael Mangialardi), ch. 4)).
-        from workbay_orchestrator_mcp.orchestration.review_cycle_dispatch import (
-            _PUBLISHED_CANON_LINK,
-            _trusted_canon_root,
-        )
-    except ImportError:
-        cause = "trusted_canon_import_failed"
-    else:
-        env_configured = "WORKBAY_HEURISTICS_CANON_ROOT" in os.environ
-        if not env_configured and not os.path.lexists(Path.home() / _PUBLISHED_CANON_LINK):
-            logger.debug("heuristics canon: live release unconfigured; using the pointer pin")
-            return lines
-        try:
-            root = _trusted_canon_root()
-        except ValueError as exc:
-            cause = str(exc)
-        except (OSError, RuntimeError):
-            cause = "trusted_canon_root_unavailable"
-        else:
-            try:
-                raw = (root / "meta/release-manifest.json").read_bytes()
-                manifest = json.loads(raw)
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-                cause = "live_manifest_unreadable"
-            else:
-                schema = manifest.get("schema") if isinstance(manifest, dict) else None
-                version = manifest.get("version") if isinstance(manifest, dict) else None
-                if (
-                    not isinstance(schema, str)
-                    or not schema.startswith("heuristics-canon/release@")
-                    or not isinstance(version, str)
-                    or re.fullmatch(r"\d+\.\d+\.\d+", version) is None
-                ):
-                    cause = "live_manifest_invalid"
-                else:
-                    digest = hashlib.sha256(raw).hexdigest()
-                    lines[0] = (
-                        f"heuristics canon: pinned {pin['repository']} @ v{version}; verify file digests "
-                        f"against {pin['manifest']} (sha256 {digest[:12]}, {schema})."
-                    )
-                    live_label = (
-                        "WORKBAY_HEURISTICS_CANON_ROOT" if env_configured else "~/Development/heuristics-canon-current"
-                    )
-                    lines[2] = f"pointer: {live_label}"
-                    if pin["release_tag"] != "v" + version:
-                        logger.warning(
-                            "heuristics canon: shipped pointer pin %s differs from live release v%s; "
-                            "the shipped pin is stale or the operator moved the link",
-                            pin["release_tag"],
-                            version,
-                        )
-                    return lines
-    logger.warning("heuristics canon: live release unavailable (%s); using the pointer pin", cause)
-    return lines
 
 
 def _relevant_concepts_section(

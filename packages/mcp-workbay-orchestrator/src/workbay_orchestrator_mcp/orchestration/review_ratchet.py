@@ -209,6 +209,15 @@ def _native_review_order(state: dict) -> tuple[str, str, int]:
     return row["activated_at"], row["subject_branch"], row["issued_sequence"]
 
 
+def _read_native_history_ledger(repo: Path) -> dict:
+    from .nonexecution_history import _decode_history_ledger, _history_ledger_bytes
+    from .review_cycle_dispatch import authority, trusted_policy
+    from .review_cycle_ledger import ReviewCycleLedger
+
+    path = authority(repo) / "review_cycle_ledger.json"
+    return _decode_history_ledger(ReviewCycleLedger(path, trusted_policy()), _history_ledger_bytes(path))
+
+
 def _offload_review_order(repo: Path, state: dict) -> tuple[str, str, int]:
     """Bind an offload clock to its protected managed dispatch and ledger.
 
@@ -220,15 +229,13 @@ def _offload_review_order(repo: Path, state: dict) -> tuple[str, str, int]:
     Hacker's Handbook): a real dispatch ID alone cannot authorize its clock.
     """
     from .offload_pass_recovery import EvidenceHold, read_dispatch_receipt
-    from .review_cycle_dispatch import authority, trusted_policy
-    from .review_cycle_ledger import ReviewCycleLedger, _Hold
+    from .review_cycle_ledger import _Hold
 
     try:
         dispatch_id = state.get("review_cycle_dispatch_id")
         if not isinstance(dispatch_id, str) or not dispatch_id:
             raise ValueError("dispatch_id_missing")
-        ledger = ReviewCycleLedger(authority(repo) / "review_cycle_ledger.json", trusted_policy())
-        row = ledger._read()["rows"].get(dispatch_id)
+        row = _read_native_history_ledger(repo)["rows"].get(dispatch_id)
         order = _native_review_order(
             {
                 "pass_id": dispatch_id,
@@ -374,7 +381,15 @@ def context_from_receipt(
             start, count = int(match[1]), int(match[2] or 1)
             ranges.setdefault(path, []).append((start, start + max(count, 1) - 1))
     return ReviewContext(
-        tuple(dict(item) for item in snapshots), prior, tip, baseline, delta, changed, ranges, identity["pass_id"], task_ref
+        tuple(dict(item) for item in snapshots),
+        prior,
+        tip,
+        baseline,
+        delta,
+        changed,
+        ranges,
+        identity["pass_id"],
+        task_ref,
     )
 
 
@@ -471,9 +486,12 @@ def _bind_original_subject(
                 raise RatchetRefused("review_ratchet_subject_base_mismatch")
             if _resolve_local_branch(repo, branch) != tip or _git(repo, "rev-parse", review_source_ref(repo)) != tip:
                 raise RatchetRefused("review_ratchet_subject_tip_mismatch")
-            if (not isinstance(original_tip, str) or not re.fullmatch("[0-9a-f]{40}", original_tip)
-                    or not _subject_is_ancestor(repo, base, original_tip)
-                    or not _subject_is_ancestor(repo, original_tip, tip)):
+            if (
+                not isinstance(original_tip, str)
+                or not re.fullmatch("[0-9a-f]{40}", original_tip)
+                or not _subject_is_ancestor(repo, base, original_tip)
+                or not _subject_is_ancestor(repo, original_tip, tip)
+            ):
                 raise RatchetRefused("review_ratchet_subject_history_mismatch")
             return branch
     for name, (_, item_base, identity) in history.items():
@@ -583,8 +601,15 @@ def archived_lane_row(task_ref: str, lane_id: str) -> dict | None:
     except (TypeError, ValueError):
         return None
     rows = snapshot.get("worktree_lanes") if isinstance(snapshot, dict) else None
-    matches = [row for row in rows if isinstance(row, dict) and row.get("task_ref") == task_ref
-               and row.get("lane_id") == lane_id] if isinstance(rows, list) else []
+    matches = (
+        [
+            row
+            for row in rows
+            if isinstance(row, dict) and row.get("task_ref") == task_ref and row.get("lane_id") == lane_id
+        ]
+        if isinstance(rows, list)
+        else []
+    )
     return matches[0] if len(matches) == 1 else None
 
 
@@ -614,7 +639,13 @@ def _owned_roots(entries: object) -> list[str] | None:
 
 
 def _task_source(
-    repo: Path, orchestrator_root: Path, *, task_ref: str, lane_id: str, branch: str, tip: str | None,
+    repo: Path,
+    orchestrator_root: Path,
+    *,
+    task_ref: str,
+    lane_id: str,
+    branch: str,
+    tip: str | None,
     historical_baseline: bool = False,
 ) -> dict | None:
     """Evidence that an unfinished canonical task owns ``base..tip`` on a landed baseline.
@@ -675,15 +706,22 @@ def _task_source(
 
 
 def _main_parent(task: dict, manifest: dict) -> bool:
-    return (task.get("status") == "in_progress" and _short_branch(task.get("target_branch")) == "main"
-            and _short_branch(manifest.get("integration_branch")) == "main")
+    return (
+        task.get("status") == "in_progress"
+        and _short_branch(task.get("target_branch")) == "main"
+        and _short_branch(manifest.get("integration_branch")) == "main"
+    )
 
 
 def _subject_worktree(orchestrator_root: Path, task: dict, task_ref: str, lane_id: str) -> object:
     located = _manifest_lane(orchestrator_root, task_ref, lane_id)
     if located and _main_parent(task, located[0]):
         value = located[1].get("worktree_path")
-        return worktree_root.expand_lane_path(value, orchestrator_root=orchestrator_root) if isinstance(value, str) else None
+        return (
+            worktree_root.expand_lane_path(value, orchestrator_root=orchestrator_root)
+            if isinstance(value, str)
+            else None
+        )
     return task.get("target_worktree_path")
 
 
@@ -862,8 +900,11 @@ def _binding_dispatched(repo: Path, binding: dict) -> bool:
         except (OSError, ValueError):
             return True
         identity = receipt.get("identity") if isinstance(receipt, dict) else None
-        if (not isinstance(identity, dict) or receipt.get("source_task_subject") == binding
-                or branch in (identity.get("subject_branch"), receipt.get("source_branch"))):
+        if (
+            not isinstance(identity, dict)
+            or receipt.get("source_task_subject") == binding
+            or branch in (identity.get("subject_branch"), receipt.get("source_branch"))
+        ):
             return True
     return False
 
@@ -882,8 +923,12 @@ def task_subject_reanchor_blocker(
     for the old binding.
     """
     base = pinned.get("base_sha")
-    if (not isinstance(base, str) or not re.fullmatch("[0-9a-f]{40}", base) or pinned.get("tip_sha") != base
-            or pinned.get("changed_files") != []):
+    if (
+        not isinstance(base, str)
+        or not re.fullmatch("[0-9a-f]{40}", base)
+        or pinned.get("tip_sha") != base
+        or pinned.get("changed_files") != []
+    ):
         return "pinned_delta_not_empty"
     landed = _commit(repo, f"refs/heads/{_short_branch(pinned.get('integration_branch')) or 'main'}")
     if landed is None:
@@ -955,16 +1000,19 @@ def _record_task_subject_correction(repo: Path, pinned: dict, binding: dict) -> 
                 if existing is None or existing.get("supersedes") != pinned:
                     raise RatchetRefused("review_ratchet_task_subject_correction_conflict")
                 return
-            _save(path, {
-                "schema": TASK_SUBJECT_CORRECTION_SCHEMA,
-                "task_ref": binding["task_ref"],
-                "lane_id": binding["lane_id"],
-                "supersedes": pinned,
-                "binding": binding,
-                "reason": REANCHOR_REASON,
-                "actor": "registry_producer",
-                "corrected_at": datetime.now(UTC).isoformat(timespec="seconds"),
-            })
+            _save(
+                path,
+                {
+                    "schema": TASK_SUBJECT_CORRECTION_SCHEMA,
+                    "task_ref": binding["task_ref"],
+                    "lane_id": binding["lane_id"],
+                    "supersedes": pinned,
+                    "binding": binding,
+                    "reason": REANCHOR_REASON,
+                    "actor": "registry_producer",
+                    "corrected_at": datetime.now(UTC).isoformat(timespec="seconds"),
+                },
+            )
             path.chmod(0o600)
     except RatchetRefused:
         raise
@@ -1012,8 +1060,10 @@ def pin_task_subject(
     # Do not turn mutation of base/branch/worktree/history into a fresh source.
     # The one exception is an empty-delta binding whose integration moved: it is
     # re-anchored only under every audited condition, with a recorded correction.
-    if task_subject_reanchor_blocker(repo, orchestrator_root, pinned=pinned, fresh=fresh,
-                                     worktree_path=worktree_path) is None:
+    if (
+        task_subject_reanchor_blocker(repo, orchestrator_root, pinned=pinned, fresh=fresh, worktree_path=worktree_path)
+        is None
+    ):
         _record_task_subject_correction(repo, pinned, fresh)
         _publish_scope(repo, fresh, worktree_path, fresh["owned_paths"])
         return fresh
@@ -1030,8 +1080,9 @@ def task_subject_binding(row: dict) -> dict | None:
     return binding if isinstance(binding, dict) else None
 
 
-def _proven_task_subject(repo: Path, orchestrator_root: Path, task_ref: str, *, branch: str | None = None,
-                         historical_baseline: bool = False) -> dict | None:
+def _proven_task_subject(
+    repo: Path, orchestrator_root: Path, task_ref: str, *, branch: str | None = None, historical_baseline: bool = False
+) -> dict | None:
     """The task's producer-pinned original subject, re-verified against canonical evidence.
 
     Absent, forged or stale bindings are unproven (``None``), so dispatch keeps
@@ -1071,7 +1122,9 @@ def _proven_task_subject(repo: Path, orchestrator_root: Path, task_ref: str, *, 
     return binding
 
 
-def proven_task_subject(repo: Path, orchestrator_root: Path, task_ref: str, *, branch: str | None = None) -> dict | None:
+def proven_task_subject(
+    repo: Path, orchestrator_root: Path, task_ref: str, *, branch: str | None = None
+) -> dict | None:
     return _proven_task_subject(repo, orchestrator_root, task_ref, branch=branch)
 
 
@@ -1093,22 +1146,30 @@ def _landed_source_time_scope(repo: Path, private: Path, binding: dict, lane: di
     roots = _owned_roots(binding.get("owned_paths"))
     scopes = _monotonic_scopes(record, binding)
     if (
-        roots is None or binding["owned_paths"] != roots or scopes is None
+        roots is None
+        or binding["owned_paths"] != roots
+        or scopes is None
         or _owned_roots(member.get("owned_paths")) != scopes[-1]
         or not _same_worktree(record.get("worktree_path"), lane.get("worktree_path"))
     ):
         return False
     base, tip = binding.get("base_sha"), binding.get("tip_sha")
-    if not all(isinstance(sha, str) and re.fullmatch("[0-9a-f]{40}", sha) and _commit(repo, sha) == sha
-               for sha in (base, tip)) or not _subject_is_ancestor(repo, base, tip):
+    if not all(
+        isinstance(sha, str) and re.fullmatch("[0-9a-f]{40}", sha) and _commit(repo, sha) == sha for sha in (base, tip)
+    ) or not _subject_is_ancestor(repo, base, tip):
         return False
     # At source time the merge base could already have moved beyond the lane's
     # pinned base. The protected publication records that delta as observed.
     changed = binding.get("changed_files")
-    return (isinstance(changed, list) and bool(changed) == (tip != base)
-            and all(isinstance(path, str) and any(path == root or path.startswith(root + "/") for root in roots)
-                    for path in changed)
-            and changed == sorted(set(changed)))
+    return (
+        isinstance(changed, list)
+        and bool(changed) == (tip != base)
+        and all(
+            isinstance(path, str) and any(path == root or path.startswith(root + "/") for root in roots)
+            for path in changed
+        )
+        and changed == sorted(set(changed))
+    )
 
 
 def source_task_subject_scope(repo: Path, orchestrator_root: Path, snapshot: dict) -> list[str] | None:
@@ -1189,13 +1250,19 @@ def source_task_subject_scope(repo: Path, orchestrator_root: Path, snapshot: dic
                     info = pass_path.lstat()
                     # Preserve this protected reader's path/owner/mode checks;
                     # only its size limit may use the foreign identity fallback.
-                    if (str(exc) != "authority_custody_invalid"
-                            or not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                            or info.st_mode & 0o022 or info.st_size <= 32 * 1024 * 1024):
+                    if (
+                        str(exc) != "authority_custody_invalid"
+                        or not stat.S_ISREG(info.st_mode)
+                        or info.st_uid != os.getuid()
+                        or info.st_mode & 0o022
+                        or info.st_size <= 32 * 1024 * 1024
+                    ):
                         raise
                     legacy_identity = legacy_pass_identity(pass_path, include_bindings=True)
-                    if (legacy_identity["task_ref"] != snapshot["task_ref"]
-                            and legacy_identity.get("review_cycle_dispatch_id") != identity["dispatch_id"]):
+                    if (
+                        legacy_identity["task_ref"] != snapshot["task_ref"]
+                        and legacy_identity.get("review_cycle_dispatch_id") != identity["dispatch_id"]
+                    ):
                         continue
                     raise
                 if state.get("review_cycle_dispatch_id") != identity["dispatch_id"]:
@@ -1235,12 +1302,38 @@ def authenticated_superseded_native_history(repo: Path, state_dir: Path, pass_id
     terminal result. Independently join each request to exactly one protected
     native reservation/source and the still-charged settled ledger row. No
     execution conclusion, source-scope release or current permission follows.
-    Canon v0.26.2 DATA-14 (lexicons/engineering.md:232, DDIA ch. 11).
+    Canon v0.27.1 DATA-14 No dual writes (Designing Data-Intensive Applications, ch. 11).
     """
+    _, records = _authenticated_superseded_history(repo, state_dir, pass_id, raw)
+    return records
+
+
+def _validate_settlement_sequences(data: dict) -> None:
+    """Verify the ledger-wide settlement clock used by the charged join."""
+    sequence = data.get("sequence")
+    if type(sequence) is not int or sequence < 0:
+        raise ValueError("native_settlement_order_invalid")
+    seen = set()
+    for row in data["rows"].values():
+        if "settled_sequence" not in row:
+            continue
+        settled = row["settled_sequence"]
+        if type(settled) is not int or not 1 <= settled <= sequence or settled in seen:
+            raise ValueError("native_settlement_order_invalid")
+        seen.add(settled)
+
+
+def _authenticated_superseded_history(repo: Path, state_dir: Path, pass_id: str, raw: bytes) -> tuple[bool, list[dict]]:
+    """Return committed recovery status and any authenticated charged predecessors."""
     import hashlib
 
     from .invocation_disposition import _json, regular_bytes
-    from .nonexecution_history import authenticated_current_invocation
+    from .nonexecution_history import (
+        _authenticated_invocation_scope,
+        _decode_history_ledger,
+        _encoded,
+        _history_ledger_bytes,
+    )
     from .offload_pass_recovery import EvidenceHold, regular_file_bytes
     from .review_cycle_dispatch import _matches_issuer_binding, _model_or_unknown_evidence, authority, trusted_policy
     from .review_cycle_ledger import ReviewCycleLedger, _Hold, effective_outcome_class, subject_accounting
@@ -1251,18 +1344,26 @@ def authenticated_superseded_native_history(repo: Path, state_dir: Path, pass_id
         state = _json(raw)
         prior = state.get("superseded_invocations", [])
         if prior == []:
-            return []
-        if not authenticated_current_invocation(repo, state_dir, pass_id, raw):
+            return False, []
+        scope = _authenticated_invocation_scope(repo, state_dir, pass_id, state, raw)
+        if scope == "recovery":
+            return True, []
+        if scope is None:
             raise ValueError("current_invocation_unproven")
         if not prior or (state_dir / f"review-receipt-{pass_id}.json").exists():
             raise ValueError("superseded_history_unproven")
         binding = state["lane_cycle_binding"]
-        managed = dict(task_ref=state["task_ref"], lane_id=state["lane_id"], pass_id=pass_id,
-                       worktree_path=binding["worktree_path"])
+        managed = dict(
+            task_ref=state["task_ref"],
+            lane_id=state["lane_id"],
+            pass_id=pass_id,
+            worktree_path=binding["worktree_path"],
+        )
         policy = trusted_policy()
         ledger_path = authority(repo) / "review_cycle_ledger.json"
-        ledger_raw = regular_bytes(ledger_path)
-        data = ReviewCycleLedger(ledger_path, policy)._decode(ledger_raw)
+        ledger_raw = _history_ledger_bytes(ledger_path)
+        data = _decode_history_ledger(ReviewCycleLedger(ledger_path, policy), ledger_raw)
+        _validate_settlement_sequences(data)
         candidates = []
         directory = authority(repo) / "review_cycle_dispatch"
         for path in sorted(directory.glob("*.json")):
@@ -1282,12 +1383,19 @@ def authenticated_superseded_native_history(repo: Path, state_dir: Path, pass_id
         for invocation in prior:
             request = invocation["completion_config"]
             head = request.get("start_head_ref")
-            if (request.get("dry_run") is not False or _model_or_unknown_evidence(request) is not None
-                    or not isinstance(head, str)
-                    or not re.fullmatch("[0-9a-f]{40}", head)):
+            if (
+                request.get("dry_run") is not False
+                or _model_or_unknown_evidence(request) is not None
+                or not isinstance(head, str)
+                or not re.fullmatch("[0-9a-f]{40}", head)
+            ):
                 raise ValueError("superseded_request_unproven")
-            matches = [(p, r, b) for p, r, b in candidates
-                       if r.get("managed_source", {}).get("head_sha") == head]
+            matches = [(p, r, b) for p, r, b in candidates if r.get("managed_source", {}).get("head_sha") == head]
+            expected_dispatch = request.get("dispatch_id")
+            if expected_dispatch is not None and matches:
+                matches = [(p, r, b) for p, r, b in matches if r["identity"]["dispatch_id"] == expected_dispatch]
+                if not matches:
+                    raise ValueError("native_dispatch_id_mismatch")
             if len(matches) > 1:
                 raise RatchetRefused(ambiguous)
             if not matches:
@@ -1296,37 +1404,61 @@ def authenticated_superseded_native_history(repo: Path, state_dir: Path, pass_id
             identity, decision = protected["identity"], protected["decision"]
             dispatch_id = identity["dispatch_id"]
             row = data["rows"][dispatch_id]
+            settled, issued = row.get("settled_sequence"), row.get("issued_sequence")
+            # Pending reservations advance issuance without advancing settlement.
+            if type(settled) is not int or type(issued) is not int:
+                raise ValueError("native_settlement_order_invalid")
             reserved = decision["row"]
             # A prepared producer is evidence of reserved source, not evidence
             # that execution did or did not occur. Other native producer shapes
             # retain their existing recovery protocol rather than being skipped.
-            if (set(protected) - {"source_issuer"} != {"identity", "decision", "token", "state", "settlement_owner",
-                                                       "managed_identity", "managed_source"}
-                    or ("source_issuer" in protected and not _matches_issuer_binding(
-                        protected["source_issuer"], managed["task_ref"], managed["lane_id"]))
-                    or protected["state"] != "prepared" or protected["settlement_owner"] != "engine"
-                    or not isinstance(protected["token"], str)
-                    or not re.fullmatch("[0-9a-f]{48}", protected["token"])
-                    or path.name != hashlib.sha256(dispatch_id.encode()).hexdigest() + ".json"
-                    or identity != dict(dispatch_id=dispatch_id, subject_branch=binding["branch"], kind="implement")
-                    or protected["managed_source"] != dict(branch=binding["branch"], head_sha=head,
-                        head_tree=_git(repo, "--no-replace-objects", "rev-parse", head + "^{tree}"))
-                    or decision["status"] != "reserved" or reserved["decision"] != "reserved"
-                    or reserved["outcome_class"] != "pending" or reserved["completion"] is not None
-                    or reserved["dispatch_id"] != dispatch_id or reserved["kind"] != "implement"
-                    or reserved["subject_branch"] != binding["branch"]
-                    or row != {**reserved, "completion": row.get("completion"),
-                               "outcome_class": "verdict", "settled_sequence": row.get("settled_sequence"),
-                               "settlement_status": "settled"}
-                    or not isinstance(row["completion"], dict) or row["completion"].get("outcome") != "error"
-                    or effective_outcome_class(data, row) != "verdict"
-                    or type(row.get("settled_sequence")) is not int or row["settled_sequence"] <= 0
-                    or type(row.get("issued_sequence")) is not int or row["issued_sequence"] <= previous_sequence
-                    or dispatch_id in used):
+            if (
+                set(protected) - {"source_issuer"}
+                != {"identity", "decision", "token", "state", "settlement_owner", "managed_identity", "managed_source"}
+                or (
+                    "source_issuer" in protected
+                    and not _matches_issuer_binding(protected["source_issuer"], managed["task_ref"], managed["lane_id"])
+                )
+                or protected["state"] != "prepared"
+                or protected["settlement_owner"] != "engine"
+                or not isinstance(protected["token"], str)
+                or not re.fullmatch("[0-9a-f]{48}", protected["token"])
+                or path.name != hashlib.sha256(dispatch_id.encode()).hexdigest() + ".json"
+                or identity != dict(dispatch_id=dispatch_id, subject_branch=binding["branch"], kind="implement")
+                or protected["managed_source"]
+                != dict(
+                    branch=binding["branch"],
+                    head_sha=head,
+                    head_tree=_git(repo, "--no-replace-objects", "rev-parse", head + "^{tree}"),
+                )
+                or decision["status"] != "reserved"
+                or reserved["decision"] != "reserved"
+                or reserved["outcome_class"] != "pending"
+                or reserved["completion"] is not None
+                or reserved["dispatch_id"] != dispatch_id
+                or reserved["kind"] != "implement"
+                or reserved["subject_branch"] != binding["branch"]
+                or _encoded(row)
+                != _encoded(
+                    {
+                        **reserved,
+                        "completion": row.get("completion"),
+                        "outcome_class": "verdict",
+                        "settled_sequence": settled,
+                        "settlement_status": "settled",
+                    }
+                )
+                or not isinstance(row["completion"], dict)
+                or row["completion"].get("outcome") != "error"
+                or effective_outcome_class(data, row) != "verdict"
+                or issued <= previous_sequence
+                or dispatch_id in used
+            ):
                 raise ValueError("native_reservation_source_mismatch")
             route = reserved.get("required_route")
-            if route is not None and route != dict(backend=request.get("backend"), model=request.get("model"),
-                                                   effort=request.get("reasoning_effort")):
+            if route is not None and route != dict(
+                backend=request.get("backend"), model=request.get("model"), effort=request.get("reasoning_effort")
+            ):
                 raise ValueError("native_route_mismatch")
             if _commit(repo, head) != head:
                 raise ValueError("native_source_missing")
@@ -1334,25 +1466,45 @@ def authenticated_superseded_native_history(repo: Path, state_dir: Path, pass_id
             account = subject_accounting(data, binding["branch"], policy)
             if data["subjects"][binding["branch"]]["fixes"] != account["fixes"] or account["fixes"] < 1:
                 raise ValueError("native_accounting_mismatch")
-            previous_sequence = row["issued_sequence"]
+            previous_sequence = issued
             used.add(dispatch_id)
-            records.append(dict(dispatch_id=dispatch_id, invocation_token=invocation["invocation_token"],
-                                completion_config=request, source_head=head,
-                                source_tree=protected["managed_source"]["head_tree"], charged=True,
-                                execution="UNKNOWN", reservation=row,
-                                producer=dict(path=str(path), sha256=hashlib.sha256(content).hexdigest())))
+            records.append(
+                dict(
+                    dispatch_id=dispatch_id,
+                    invocation_token=invocation["invocation_token"],
+                    completion_config=request,
+                    source_head=head,
+                    source_tree=protected["managed_source"]["head_tree"],
+                    charged=True,
+                    execution="UNKNOWN",
+                    reservation=row,
+                    producer=dict(path=str(path), sha256=hashlib.sha256(content).hexdigest()),
+                )
+            )
         if len(used) != len(candidates):
             raise RatchetRefused(ambiguous)
-        if (regular_bytes(state_dir / f"offload-pass-{pass_id}.json") != raw
-                or regular_bytes(ledger_path) != ledger_raw
-                or any(regular_file_bytes(path, root=directory) != content or regular_bytes(path) != content
-                       for path, _, content in candidates)):
+        if (
+            regular_bytes(state_dir / f"offload-pass-{pass_id}.json") != raw
+            or _history_ledger_bytes(ledger_path) != ledger_raw
+            or any(
+                regular_file_bytes(path, root=directory) != content or regular_bytes(path) != content
+                for path, _, content in candidates
+            )
+        ):
             raise ValueError("native_history_changed")
-        return records
+        return False, records
     except RatchetRefused:
         raise
-    except (EvidenceHold, _Hold, OSError, ValueError, KeyError, TypeError, AttributeError,
-            subprocess.SubprocessError) as exc:
+    except (
+        EvidenceHold,
+        _Hold,
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        AttributeError,
+        subprocess.SubprocessError,
+    ) as exc:
         if isinstance(exc, ValueError) and str(exc).startswith("trusted_canon_"):
             raise _nonexecution_proof_refusal(pass_id, exc) from exc
         raise RatchetRefused(unavailable, str(exc)) from exc
@@ -1369,7 +1521,8 @@ def _pass_nonexecution_proven(repo: Path, state_dir: Path, pass_id: str, raw: by
     from .nonexecution_history import authenticated_nonexecution
 
     try:
-        if authenticated_superseded_native_history(repo, state_dir, pass_id, raw):
+        recovered, charged = _authenticated_superseded_history(repo, state_dir, pass_id, raw)
+        if recovered or charged:
             return True  # charged native rows remain in their accounting authority
         return authenticated_nonexecution(repo, state_dir, pass_id, raw)
     except RatchetRefused:
@@ -1390,9 +1543,8 @@ def _historical_pass_branch(state: dict) -> str | None:
     if binding is not None and not isinstance(binding, dict):
         raise RatchetRefused("review_ratchet_pass_subject_unavailable")
     bound = (binding or {}).get("branch")
-    if (
-        any(value is not None and (not isinstance(value, str) or not value) for value in (branch, bound))
-        or (branch is not None and bound is not None and branch != bound)
+    if any(value is not None and (not isinstance(value, str) or not value) for value in (branch, bound)) or (
+        branch is not None and bound is not None and branch != bound
     ):
         raise RatchetRefused("review_ratchet_pass_subject_unavailable")
     return branch if branch is not None else bound
@@ -1416,8 +1568,8 @@ def verified_legacy_source_history(repo: Path, subject_branch: str) -> list[dict
     from .invocation_disposition import _json
     from .offload_pass import _detached_artifact_paths
     from .remote_job_ledger import RemoteJobLedger, RemoteJobLedgerError
-    from .review_cycle_dispatch import authority, enforce_route, registered_lane, trusted_policy
-    from .review_cycle_ledger import ReviewCycleLedger, _Hold
+    from .review_cycle_dispatch import enforce_route, registered_lane
+    from .review_cycle_ledger import _Hold
 
     unavailable = "review_ratchet_legacy_source_proof_unavailable"
     mismatch = "review_ratchet_legacy_source_identity_mismatch"
@@ -1434,7 +1586,9 @@ def verified_legacy_source_history(repo: Path, subject_branch: str) -> list[dict
         return []
     config, lane = registered
     with _get_db_connection() as conn:
-        known = conn.execute("SELECT 1 FROM review_runs WHERE branch = ? LIMIT 1", (subject_branch,)).fetchone() is not None
+        known = (
+            conn.execute("SELECT 1 FROM review_runs WHERE branch = ? LIMIT 1", (subject_branch,)).fetchone() is not None
+        )
     if lane.get("lane_kind") != "implement":
         return []
 
@@ -1463,45 +1617,64 @@ def verified_legacy_source_history(repo: Path, subject_branch: str) -> list[dict
         # ledger holds (SECD-05).
         dispatch_id = state["review_cycle_dispatch_id"]
         try:
-            row = ReviewCycleLedger(authority(repo) / "review_cycle_ledger.json", trusted_policy())._read()[
-                "rows"][dispatch_id]
+            row = _read_native_history_ledger(repo)["rows"][dispatch_id]
             reservation = state["review_cycle"]["row"]
-            if (row["kind"] != "implement" or row["dispatch_id"] != dispatch_id
-                    or (reservation["dispatch_id"], reservation["subject_branch"]) != (
-                        dispatch_id, row["subject_branch"])):
+            if (
+                row["kind"] != "implement"
+                or row["dispatch_id"] != dispatch_id
+                or (reservation["dispatch_id"], reservation["subject_branch"]) != (dispatch_id, row["subject_branch"])
+            ):
                 raise ValueError("review_cycle_reservation_mismatch")
         except (_Hold, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
             raise RatchetRefused(unavailable) from exc
 
     def authenticate(state, state_path, *, pass_id, dispatch_id, agent, provenance_path, started_at, job_path=None):
         completion = state.get("completion_config") or {}
-        if ((state.get("task_ref"), state.get("lane_id"), state.get("branch")) !=
-                (lane["task_ref"], lane["lane_id"], subject_branch)):
+        if (state.get("task_ref"), state.get("lane_id"), state.get("branch")) != (
+            lane["task_ref"],
+            lane["lane_id"],
+            subject_branch,
+        ):
             raise RatchetRefused(mismatch)
         head = completion.get("start_head_ref")
         tip = _commit(repo, f"refs/heads/{subject_branch}")
-        if (not isinstance(head, str) or not re.fullmatch("[0-9a-f]{40}", head)
-                or _commit(repo, head) != head or tip is None or not _subject_is_ancestor(repo, head, tip)):
+        if (
+            not isinstance(head, str)
+            or not re.fullmatch("[0-9a-f]{40}", head)
+            or _commit(repo, head) != head
+            or tip is None
+            or not _subject_is_ancestor(repo, head, tip)
+        ):
             raise RatchetRefused("review_ratchet_legacy_source_git_mismatch")
         tree = _git(repo, "rev-parse", head + "^{tree}")
         provenance, failure = _source_provenance_from_json(
-            provenance_path, branch=subject_branch, head_sha=head, head_tree=tree)
+            provenance_path, branch=subject_branch, head_sha=head, head_tree=tree
+        )
         if failure or not provenance or provenance.get("model_process_started") is not True:
             raise RatchetRefused(unavailable)
         executed, spec_hash = read(agent)
         argv_path = agent.with_suffix(".argv")
         argv_bytes = argv_path.read_bytes()
         argv = executed.get("argv")
-        if (not isinstance(argv, list) or not all(isinstance(arg, str) and "\0" not in arg for arg in argv)
-                or argv_bytes != b"".join(arg.encode() + b"\0" for arg in argv)):
+        if (
+            not isinstance(argv, list)
+            or not all(isinstance(arg, str) and "\0" not in arg for arg in argv)
+            or argv_bytes != b"".join(arg.encode() + b"\0" for arg in argv)
+        ):
             raise RatchetRefused("review_ratchet_legacy_source_route_unavailable")
         route = dict(model=state["model"], effort=state["reasoning_effort"])
         enforce_route(executed, {"required_route": route})
         if (executed.get("branch"), executed.get("head_sha"), executed.get("backend_id")) != (
-                subject_branch, head, state["backend"]):
+            subject_branch,
+            head,
+            state["backend"],
+        ):
             raise RatchetRefused(mismatch)
-        for key, value in (("backend", state["backend"]), ("model", route["model"]),
-                           ("reasoning_effort", route["effort"])):
+        for key, value in (
+            ("backend", state["backend"]),
+            ("model", route["model"]),
+            ("reasoning_effort", route["effort"]),
+        ):
             if key in completion and completion[key] != value:
                 raise RatchetRefused(mismatch)
         # Requested routing describes intent, which can differ from execution.
@@ -1510,13 +1683,16 @@ def verified_legacy_source_history(repo: Path, subject_branch: str) -> list[dict
         if "routing_requested" in executed:
             requested = executed["routing_requested"]
             if not isinstance(requested, dict) or any(
-                    requested.get(k) is not None and not isinstance(requested[k], str)
-                    for k in ("backend", "model", "effort")):
+                requested.get(k) is not None and not isinstance(requested[k], str)
+                for k in ("backend", "model", "effort")
+            ):
                 raise RatchetRefused(mismatch)
         if "routing_effective" in executed:
             effective = executed["routing_effective"]
-            if not isinstance(effective, dict) or any(effective.get(k) != v for k, v in
-                    (("backend", state["backend"]), ("model", route["model"]), ("effort", route["effort"]))):
+            if not isinstance(effective, dict) or any(
+                effective.get(k) != v
+                for k, v in (("backend", state["backend"]), ("model", route["model"]), ("effort", route["effort"]))
+            ):
                 raise RatchetRefused(mismatch)
         lane_spec = state.get("lane_spec") or {}
         for key, expected in (("backend", state["backend"]), ("model", route["model"]), ("effort", route["effort"])):
@@ -1530,33 +1706,60 @@ def verified_legacy_source_history(repo: Path, subject_branch: str) -> list[dict
             if _commit(repo, base) != base or not _subject_is_ancestor(repo, base, head):
                 raise RatchetRefused("review_ratchet_legacy_source_git_mismatch")
         result = state.get("result") or {}
-        for key, expected in (("dispatch_id", dispatch_id), ("pass_id", pass_id),
-                              ("task_ref", lane["task_ref"]), ("lane_id", lane["lane_id"]),
-                              ("branch", subject_branch), ("backend", state["backend"]),
-                              ("model", route["model"]), ("reasoning_effort", route["effort"])):
+        for key, expected in (
+            ("dispatch_id", dispatch_id),
+            ("pass_id", pass_id),
+            ("task_ref", lane["task_ref"]),
+            ("lane_id", lane["lane_id"]),
+            ("branch", subject_branch),
+            ("backend", state["backend"]),
+            ("model", route["model"]),
+            ("reasoning_effort", route["effort"]),
+        ):
             if key in result and result[key] != expected:
                 raise RatchetRefused(mismatch)
         checkpoint = state.get("tip_sha")
-        if checkpoint and (_commit(repo, checkpoint) != checkpoint or not _subject_is_ancestor(repo, head, checkpoint)
-                           or not _subject_is_ancestor(repo, checkpoint, tip)):
+        if checkpoint and (
+            _commit(repo, checkpoint) != checkpoint
+            or not _subject_is_ancestor(repo, head, checkpoint)
+            or not _subject_is_ancestor(repo, checkpoint, tip)
+        ):
             raise RatchetRefused("review_ratchet_legacy_source_git_mismatch")
         if not all(isinstance(x, str) and x for x in (pass_id, dispatch_id, started_at)):
             raise RatchetRefused(mismatch)
-        producer = dict(pass_state=str(state_path), pass_state_sha256=hashlib.sha256(state_path.read_bytes()).hexdigest(),
-                        provenance=str(provenance_path),
-                        provenance_sha256=hashlib.sha256(provenance_path.read_bytes()).hexdigest(),
-                        dispatch_nonce=provenance["dispatch_nonce"], agent_spec=str(agent), agent_spec_sha256=spec_hash,
-                        agent_argv=str(argv_path), agent_argv_sha256=hashlib.sha256(argv_bytes).hexdigest())
+        producer = dict(
+            pass_state=str(state_path),
+            pass_state_sha256=hashlib.sha256(state_path.read_bytes()).hexdigest(),
+            provenance=str(provenance_path),
+            provenance_sha256=hashlib.sha256(provenance_path.read_bytes()).hexdigest(),
+            dispatch_nonce=provenance["dispatch_nonce"],
+            agent_spec=str(agent),
+            agent_spec_sha256=spec_hash,
+            agent_argv=str(argv_path),
+            agent_argv_sha256=hashlib.sha256(argv_bytes).hexdigest(),
+        )
         if job_path is not None:
             producer["job"] = str(job_path)
             producer["job_sha256"] = hashlib.sha256(job_path.read_bytes()).hexdigest()
         if state.get("agent_stream_path"):
             producer["original_agent_stream"] = state["agent_stream_path"]
-        return dict(dispatch_id=dispatch_id, pass_id=pass_id, kind="implement", subject_branch=subject_branch,
-                    task_ref=lane["task_ref"], lane_id=lane["lane_id"], backend=state["backend"],
-                    required_route=route, charged=True, outcome=result.get("outcome", "remote_job_pending"),
-                    source_head=head, source_tree=tree, started_at=started_at,
-                    checkpoint_tip=checkpoint, producer=producer)
+        return dict(
+            dispatch_id=dispatch_id,
+            pass_id=pass_id,
+            kind="implement",
+            subject_branch=subject_branch,
+            task_ref=lane["task_ref"],
+            lane_id=lane["lane_id"],
+            backend=state["backend"],
+            required_route=route,
+            charged=True,
+            outcome=result.get("outcome", "remote_job_pending"),
+            source_head=head,
+            source_tree=tree,
+            started_at=started_at,
+            checkpoint_tip=checkpoint,
+            producer=producer,
+        )
 
     records = []
     detached_states = set()
@@ -1588,9 +1791,18 @@ def verified_legacy_source_history(repo: Path, subject_branch: str) -> list[dict
             if not agent.is_absolute():
                 agent = Path(state["worktree_path"]) / agent
             paths = _detached_artifact_paths(argv, Path(state["worktree_path"]))
-            records.append(authenticate(state, state_path, pass_id=spec["pass_id"],
-                dispatch_id=state.get("dispatch_id") or spec["job_id"], agent=agent,
-                provenance_path=paths["provenance"], started_at=state.get("started_at") or spec["created_at"], job_path=path))
+            records.append(
+                authenticate(
+                    state,
+                    state_path,
+                    pass_id=spec["pass_id"],
+                    dispatch_id=state.get("dispatch_id") or spec["job_id"],
+                    agent=agent,
+                    provenance_path=paths["provenance"],
+                    started_at=state.get("started_at") or spec["created_at"],
+                    job_path=path,
+                )
+            )
             detached_states.add(state_path)
         for path in sorted(config.state_dir.glob("offload-pass-*.json")):
             from .invocation_disposition import regular_bytes
@@ -1628,12 +1840,24 @@ def verified_legacy_source_history(repo: Path, subject_branch: str) -> list[dict
                 raise RatchetRefused(unavailable)
             completion = state.get("completion_config") or {}
             pass_id = completion["pass_id"]
-            if (path.name != f"offload-pass-{pass_id}.json" or not state.get("lane_cycle_binding")
-                    or completion.get("dispatch_id") != f"offload-pass:{state['task_ref']}:{state['lane_id']}:{pass_id}"):
+            if (
+                path.name != f"offload-pass-{pass_id}.json"
+                or not state.get("lane_cycle_binding")
+                or completion.get("dispatch_id") != f"offload-pass:{state['task_ref']}:{state['lane_id']}:{pass_id}"
+            ):
                 raise RatchetRefused(mismatch)
             spool = original_spool(state)
-            records.append(authenticate(state, path, pass_id=pass_id, dispatch_id=state["dispatch_id"],
-                agent=spool / "spec.json", provenance_path=spool / "source-provenance.json", started_at=state["started_at"]))
+            records.append(
+                authenticate(
+                    state,
+                    path,
+                    pass_id=pass_id,
+                    dispatch_id=state["dispatch_id"],
+                    agent=spool / "spec.json",
+                    provenance_path=spool / "source-provenance.json",
+                    started_at=state["started_at"],
+                )
+            )
     except RatchetRefused:
         raise
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RemoteJobLedgerError) as exc:
@@ -1649,13 +1873,20 @@ def _deduplicate_legacy_sources(records: list[dict]) -> list[dict]:
     unique = []
     for record in sorted(records, key=lambda row: (row["started_at"], row["dispatch_id"])):
         for prior in unique:
-            if (record["dispatch_id"] == prior["dispatch_id"] or record["pass_id"] == prior["pass_id"]
-                    or record["producer"]["dispatch_nonce"] == prior["producer"]["dispatch_nonce"]):
+            if (
+                record["dispatch_id"] == prior["dispatch_id"]
+                or record["pass_id"] == prior["pass_id"]
+                or record["producer"]["dispatch_nonce"] == prior["producer"]["dispatch_nonce"]
+            ):
                 facts = {k: v for k, v in record.items() if k != "producer"}
-                if (facts != {k: v for k, v in prior.items() if k != "producer"}
-                        or record["producer"]["dispatch_nonce"] != prior["producer"]["dispatch_nonce"]
-                        or any(record["producer"][k] != prior["producer"][k] for k in
-                               ("provenance_sha256", "agent_spec_sha256", "agent_argv_sha256"))):
+                if (
+                    facts != {k: v for k, v in prior.items() if k != "producer"}
+                    or record["producer"]["dispatch_nonce"] != prior["producer"]["dispatch_nonce"]
+                    or any(
+                        record["producer"][k] != prior["producer"][k]
+                        for k in ("provenance_sha256", "agent_spec_sha256", "agent_argv_sha256")
+                    )
+                ):
                     raise RatchetRefused("review_ratchet_legacy_source_identity_mismatch")
                 prior["producer"].setdefault("representations", []).append(record["producer"])
                 break
@@ -1665,7 +1896,11 @@ def _deduplicate_legacy_sources(records: list[dict]) -> list[dict]:
 
 
 def _exclude_unreadable_foreign_pass(
-    path: Path, task_ref: str, exc: OSError | ValueError, *, subject_branch: str | None = None,
+    path: Path,
+    task_ref: str,
+    exc: OSError | ValueError,
+    *,
+    subject_branch: str | None = None,
 ) -> None:
     """Only a complete bounded foreign identity may exclude an oversized pass."""
     import errno
@@ -1699,10 +1934,7 @@ def _exclude_unreadable_foreign_pass(
                 reason = "too_large_identity_unproven"
             else:
                 reason = "too_large_same_task"
-    detail = (
-        f"{path}: {reason}. Move the receipt to operator custody; "
-        "copy first and verify sha256 before moving it."
-    )
+    detail = f"{path}: {reason}. Move the receipt to operator custody; copy first and verify sha256 before moving it."
     # Existing callers render str(exc), so detail must travel in that text.
     refusal = RatchetRefused(f"review_ratchet_retained_pass_unreadable: {detail}", detail)
     refusal.reason_class = reason
@@ -1747,10 +1979,13 @@ def _load_context(
     from workbay_handoff_mcp import RuntimeConfig, configure_runtime
     from workbay_handoff_mcp.shared_schema import _get_db_connection
 
+    from .invocation_disposition import _json, read_record, regular_bytes
+    from .nonexecution_history import _encoded
     from .offload_pass import read_pass_state
-    from .review_cycle_dispatch import NONREVIEW_HISTORY, ReviewHistoryReader
+    from .offload_pass_recovery import EvidenceHold
+    from .review_cycle_dispatch import NONREVIEW_HISTORY, ReviewHistoryReader, _attached_unjudged
+    from .review_cycle_ledger import _Hold
 
-    history_reader = ReviewHistoryReader(repo, state_dir)
     configured = False
     cutoff = None
     if before_native is not None:
@@ -1775,6 +2010,112 @@ def _load_context(
             and (cutoff is not None or before is None or str(identity.get("started_at") or "") < before)
         )
 
+    unavailable = "review_ratchet_nonreview_proof_unavailable"
+
+    class ContextHistoryReader(ReviewHistoryReader):
+        _ledger: dict | None = None
+
+        def native_row(self, state: dict, *, for_order: bool = False) -> dict | None:
+            result = state.get("result")
+            final = result.get("review_cycle") if isinstance(result, dict) else None
+            decisions = [
+                decision
+                for decision in (
+                    state.get("review_cycle"),
+                    final.get("reservation") if isinstance(final, dict) else None,
+                )
+                if decision is not None
+            ]
+            dispatch_id = state.get("review_cycle_dispatch_id")
+            try:
+                if dispatch_id is None:
+                    if not decisions:
+                        return None
+                    dispatch_id = decisions[0]["row"]["dispatch_id"]
+                if not isinstance(dispatch_id, str) or not dispatch_id:
+                    raise ValueError("dispatch_id_missing")
+                if self._ledger is None:
+                    self._ledger = _read_native_history_ledger(self.repo)
+                row = self._ledger["rows"].get(dispatch_id)
+                if row is None:
+                    reason = "review_ratchet_previous_order_ambiguous" if for_order else unavailable
+                    raise RatchetRefused(reason)
+                subject = state.get("review_cycle_subject_branch")
+                if (
+                    row["dispatch_id"] != dispatch_id
+                    or row["decision"] != "reserved"
+                    or (subject is not None and row["subject_branch"] != subject)
+                ):
+                    raise ValueError("review_cycle_reservation_mismatch")
+                for decision in decisions:
+                    if decision["status"] != "reserved" or any(
+                        decision["row"][key] != row[key] for key in ("dispatch_id", "subject_branch", "kind")
+                    ):
+                        raise ValueError("review_cycle_reservation_mismatch")
+                return row
+            except RatchetRefused:
+                raise
+            except (_Hold, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+                raise RatchetRefused(unavailable) from exc
+
+        def classify(self, record: dict, *, source: str) -> str:
+            if source != "pass":
+                # The receipt classifier re-enters this reader with its retained pass.
+                return super().classify(record, source=source)
+            row = self.native_row(record)
+            result, harvest = record.get("result"), record.get("findings_harvest")
+            if (
+                isinstance(result, dict)
+                and result.get("provider_error_code") == "turn_failed"
+                and isinstance(harvest, dict)
+                and harvest.get("status") == "skipped"
+                and harvest.get("reason") == "no_review_turn"
+                and harvest.get("salvage_suppressed") == "dispatch_refusal"
+            ):
+                return self._classify_unjudged(record, result, row)
+            return super().classify(record, source=source)
+
+        def _classify_unjudged(self, record: dict, result: dict, row: dict | None) -> str:
+            verdict = result.get("harvest_verdict", record.get("harvest_verdict"))
+            if verdict == "not_attempted" or (
+                "harvest_verdict" in record and "harvest_verdict" in result and record["harvest_verdict"] != verdict
+            ):
+                raise RatchetRefused("review_ratchet_history_type_contradiction")
+            if row is None:
+                raise RatchetRefused(unavailable)
+            try:
+                proof = _attached_unjudged(self.repo, self.state_dir, row["dispatch_id"], row)
+                pass_id = proof["managed_identity"]["pass_id"]
+                if pass_id != record.get("pass_id"):
+                    raise ValueError("unjudged_pass_identity")
+                state, raw = read_record(self.state_dir / f"offload-pass-{pass_id}.json")
+                if hashlib.sha256(raw).hexdigest() != proof["pass_sha256"] or _encoded(
+                    review_pass_view(state)
+                ) != _encoded(record):
+                    raise ValueError("unjudged_pass_changed")
+                completion = row.get("completion")
+                if (
+                    not isinstance(completion, dict)
+                    or completion.get("outcome") != "review_incomplete"
+                    or completion.get("judgment") != "incomplete"
+                    or completion.get("usage") != "UNKNOWN"
+                    or completion.get("evidence") != proof
+                ):
+                    raise ValueError("unjudged_settlement_required")
+                return NONREVIEW_HISTORY
+            except (
+                EvidenceHold,
+                OSError,
+                ValueError,
+                KeyError,
+                TypeError,
+                AttributeError,
+                subprocess.SubprocessError,
+            ) as exc:
+                raise RatchetRefused(unavailable) from exc
+
+    history_reader = ContextHistoryReader(repo, state_dir)
+
     deferred_refusals: dict[str, RatchetRefused] = {}
     receipts = []
     for path in state_dir.glob("review-receipt-*.json"):
@@ -1794,8 +2135,6 @@ def _load_context(
             # Keep unprovable foreign history available for subject binding.
             receipts.append((str(identity.get("started_at") or ""), path, receipt))
     retained = []
-    from .invocation_disposition import _json, regular_bytes
-
     foreign_passes = []
     for path in state_dir.glob("offload-pass-*.json"):
         try:
@@ -1810,6 +2149,8 @@ def _load_context(
             if record_branch is None or record_branch == branch:
                 if _pass_nonexecution_proven(repo, state_dir, prior_pass_id, raw):
                     continue
+                if prior_pass_id != current_pass_id:
+                    history_reader.native_row(prior, for_order=cutoff is not None)
             else:
                 # A separate review branch can inherit this subject below.
                 # Keep its identity for binding; open protected proof only if
@@ -1820,7 +2161,8 @@ def _load_context(
                 # record if decoding itself refuses on a foreign branch.
                 prior = review_pass_view(prior)
                 if (
-                    record_branch in (None, branch) and eligible(prior)
+                    record_branch in (None, branch)
+                    and eligible(prior)
                     and history_reader.classify(prior, source="pass") == NONREVIEW_HISTORY
                 ):
                     continue
@@ -1904,6 +2246,8 @@ def _load_context(
         if _pass_nonexecution_proven(repo, state_dir, pass_id, raw):
             retained = [item for item in retained if item.get("pass_id") != pass_id]
             continue
+        if pass_id != current_pass_id:
+            history_reader.native_row(prior, for_order=cutoff is not None)
         prior = review_pass_view(prior)
         if eligible(prior) and history_reader.classify(prior, source="pass") == NONREVIEW_HISTORY:
             retained = [item for item in retained if item.get("pass_id") != pass_id]
@@ -2027,8 +2371,10 @@ def _load_context(
 
 def render_brief(context: ReviewContext, *, questions: bool = True) -> str:
     if not context.preceding_pass_id:
-        return ("\nINITIAL REVIEW\nNew findings require engine-executed assertion damage on the current tip "
-                "and a passing exact baseline. Model labels and changed lines alone are follow-ups.\n")
+        return (
+            "\nINITIAL REVIEW\nNew findings require engine-executed assertion damage on the current tip "
+            "and a passing exact baseline. Model labels and changed lines alone are follow-ups.\n"
+        )
     prompt = "\nD1 NAMED RE-REVIEW\n" + json.dumps(
         {"listed_finding_ids": context.listed_finding_ids, "prior_reviewed_tip": context.prior_reviewed_tip},
         sort_keys=True,
@@ -2073,9 +2419,9 @@ class DamageUnavailable:
 
 
 def _damage_key(finding: dict) -> tuple:
-    return tuple(str(finding.get(key) or "") for key in
-                 ("file_path", "description", "failure_scenario")) + (
-        str((finding.get("evidence") or {}).get("test_node_id")),)
+    return tuple(str(finding.get(key) or "") for key in ("file_path", "description", "failure_scenario")) + (
+        str((finding.get("evidence") or {}).get("test_node_id")),
+    )
 
 
 def execute_damage(repo: Path, context: ReviewContext, finding: dict) -> ExecutedDamage | DamageUnavailable | None:
@@ -2089,8 +2435,10 @@ def execute_damage(repo: Path, context: ReviewContext, finding: dict) -> Execute
     if load_execution_mode(repo) == "remote_only":
         return DamageUnavailable("remote_damage_executor_unavailable")
     try:
-        if (_git(repo, "rev-parse", "HEAD") != context.reviewed_tip
-                or _git(repo, "rev-parse", "main^{commit}") != context.baseline_tip):
+        if (
+            _git(repo, "rev-parse", "HEAD") != context.reviewed_tip
+            or _git(repo, "rev-parse", "main^{commit}") != context.baseline_tip
+        ):
             return DamageUnavailable("damage_source_changed")
     except RatchetRefused:
         return DamageUnavailable("damage_source_unavailable")
@@ -2153,19 +2501,31 @@ def execute_damage(repo: Path, context: ReviewContext, finding: dict) -> Execute
         # JUnit distinguishes assertion failures in the test call from fixture
         # setup/teardown errors. Exit 1 and a FAILED substring alone do not.
         import xml.etree.ElementTree as ET
+
         try:
             report = ET.parse(root / ".damage-junit.xml")
             cases = report.findall(".//testcase")
             failures = report.findall(".//failure")
-            if (len(cases) != 1 or report.findall(".//error") or report.findall(".//skipped")
-                    or (result.returncode == 1 and (len(failures) != 1 or not re.search(
-                        r"(?:\bassert\s|AssertionError)", failures[0].get("message", ""))))):
+            if (
+                len(cases) != 1
+                or report.findall(".//error")
+                or report.findall(".//skipped")
+                or (
+                    result.returncode == 1
+                    and (
+                        len(failures) != 1
+                        or not re.search(r"(?:\bassert\s|AssertionError)", failures[0].get("message", ""))
+                    )
+                )
+            ):
                 return None
         except (OSError, ET.ParseError):
             return None
         results.append((result.returncode, output))
-    if (_git(repo, "rev-parse", "HEAD") != context.reviewed_tip
-            or _git(repo, "rev-parse", "main^{commit}") != context.baseline_tip):
+    if (
+        _git(repo, "rev-parse", "HEAD") != context.reviewed_tip
+        or _git(repo, "rev-parse", "main^{commit}") != context.baseline_tip
+    ):
         return DamageUnavailable("damage_source_changed")
     proof = ExecutedDamage(
         context.reviewed_tip, context.baseline_tip, node, results[0][0], results[1][0], results[0][1], results[1][1]
@@ -2226,14 +2586,21 @@ def apply(
         return [{**item, "impact": "follow_up", "impact_reason": "execution_unavailable"} for item in findings]
     from workbay_handoff_mcp.review_findings_recording import _finding_content_fingerprint
     from workbay_handoff_mcp.shared_schema import _get_db_connection
+
     with _get_db_connection() as conn:
-        known = [dict(row) for row in conn.execute("SELECT * FROM review_findings WHERE task_ref = ?", (context.task_ref,))]
-    followups = {_finding_content_fingerprint(row["file_path"], row["description"]): row
-                 for row in known if row["impact"] == "follow_up"}
+        known = [
+            dict(row) for row in conn.execute("SELECT * FROM review_findings WHERE task_ref = ?", (context.task_ref,))
+        ]
+    followups = {
+        _finding_content_fingerprint(row["file_path"], row["description"]): row
+        for row in known
+        if row["impact"] == "follow_up"
+    }
     findings = [dict(item) for item in findings]
     for item in findings:
-        key = _finding_content_fingerprint(item.get("file_path", ""),
-                                          f"[{item.get('category') or 'GAP'}] {item.get('description') or ''}")
+        key = _finding_content_fingerprint(
+            item.get("file_path", ""), f"[{item.get('category') or 'GAP'}] {item.get('description') or ''}"
+        )
         if key in followups:
             row = followups[key]
             item.update(impact="follow_up", origin=row["origin"], impact_reason=row["impact_reason"])
@@ -2243,14 +2610,19 @@ def apply(
         if isinstance(proof, ExecutedDamage):
             executed[index] = proof
             if evidence_log is not None:
-                evidence_log.append({"finding_index": index, **{
-                    key: value for key, value in asdict(proof).items() if not key.startswith("_")}})
+                evidence_log.append(
+                    {
+                        "finding_index": index,
+                        **{key: value for key, value in asdict(proof).items() if not key.startswith("_")},
+                    }
+                )
         elif isinstance(proof, DamageUnavailable) and evidence_log is not None:
             evidence_log.append({"finding_index": index, **asdict(proof)})
     attributed = attribute(findings, context, executed=executed)
     for item in attributed:
-        key = _finding_content_fingerprint(item.get("file_path", ""),
-                                          f"[{item.get('category') or 'GAP'}] {item.get('description') or ''}")
+        key = _finding_content_fingerprint(
+            item.get("file_path", ""), f"[{item.get('category') or 'GAP'}] {item.get('description') or ''}"
+        )
         if key in followups:
             row = followups[key]
             item.update(impact="follow_up", origin=row["origin"], impact_reason=row["impact_reason"])
