@@ -3,6 +3,12 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.110] — 2026-11-30
+
+### Changed
+- Pin the WorkBay v0.1.108 runtime to `workbay-protocol==0.3.31`, `mcp-workbay-handoff==0.3.53`, `mcp-workbay-orchestrator==0.3.57`, `workbay-bootstrap==0.4.49`, `workbay-system==0.4.55`, and `workbay-canon-lint>=0.1.3`.
+- Ship fail-closed PreToolUse deny guards and launcher fallback (`F32570`, `F32572`), shared-deadline VM reaping and authenticated abandonment (`F32577`, `F32578`), control-plane review-cycle route and dual-ancestry hardening (`F32571`, `F32573`, `F32576`), configured-hooks AST/mode-drift repair, and implementation note S5b/S5d/S7 embeddings health, versioned compaction anchors, and signed taxonomy expansion.
+
 ## [0.3.109] — 2026-11-30
 
 ### Changed

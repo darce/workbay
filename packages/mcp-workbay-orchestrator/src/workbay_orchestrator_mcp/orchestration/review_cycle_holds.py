@@ -36,9 +36,11 @@ import re
 import sqlite3
 import subprocess
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal
+
+from workbay_handoff_mcp.enums import TERMINAL_LANE_STATUSES
 
 BLOCKS = Literal[True, False, "unknown", "retry"]
 REASONS = (
@@ -57,7 +59,6 @@ _UNREADABLE = "unreadable"
 _ABSENT = "absent"
 _REPLACED = "replaced"
 _EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
-# Lane statuses whose agent may still write (gdnclose01 vocabulary).
 _LIVE_LANE_STATUSES = frozenset({"planned", "active", "blocked", "review", "validated", "gated"})
 
 
@@ -104,6 +105,7 @@ class Incoming:
     proof_base: str | None = None
     proof_roots: tuple[str, ...] | None = None
     proof_subject: str | None = None
+    row_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -122,10 +124,17 @@ class Holder:
     in_flight: bool
     unreadable: bool = False  # a receipt naming this holder could not be decoded
     receipt_error: str | None = None
+    other_receipt_tips: tuple[str, ...] = ()
+    row_id: int | None = None
 
     @property
     def key(self) -> tuple[str, str, str]:
         return (self.task_ref or "", self.lane_id or "", self.branch)
+
+    @property
+    def recorded_tips(self) -> tuple[str, ...]:
+        head = () if self.receipt_head is None else (self.receipt_head,)
+        return (*head, *self.lane_tips, *self.other_receipt_tips)
 
 
 @dataclass(frozen=True)
@@ -147,6 +156,7 @@ class TipFacts:
 class HolderFacts:
     live: str | None  # sha, None (ref absent) or _UNREADABLE
     tips: tuple[TipFacts, ...]
+    subject_tips_ancestral: bool = False
 
 
 @dataclass(frozen=True)
@@ -159,7 +169,7 @@ class Snapshot:
     facts: dict = field(default_factory=dict)  # Holder.key -> HolderFacts
     discarded: frozenset[str] = frozenset()
     contended: bool = False
-    #: The incoming branch's own receipts (never holders), sorted by receipt name.
+    #: Receipts from the incoming branch for round accounting, sorted by receipt name.
     own_receipts: tuple[dict, ...] = ()
     #: Round accounting by git lineage (decision 48657); never read by holder_blocks.
     lineage: "Lineage | None" = None
@@ -670,15 +680,23 @@ def _binding_roots(row: dict) -> tuple[str, ...]:
     return _roots(binding.get("owned_paths")) if isinstance(binding, dict) else ()
 
 
-def _receipt_identity(receipt: dict) -> tuple[str | None, str | None]:
+def _receipt_issuer(receipt: dict, *, allow_subject: bool = True) -> tuple[str | None, str | None, int | None]:
     for key in ("source_issuer", "managed_identity"):
         value = receipt.get(key)
         if isinstance(value, dict) and isinstance(value.get("task_ref"), str) and isinstance(value.get("lane_id"), str):
-            return value["task_ref"], value["lane_id"]
-    stamp = receipt.get("source_task_subject")
+            row_id = value.get("row_id") if key == "source_issuer" else None
+            if row_id is not None and (type(row_id) is not int or row_id < 1):
+                return None, None, None
+            return value["task_ref"], value["lane_id"], row_id
+    stamp = receipt.get("source_task_subject") if allow_subject else None
     if isinstance(stamp, dict) and isinstance(stamp.get("task_ref"), str) and isinstance(stamp.get("lane_id"), str):
-        return stamp["task_ref"], stamp["lane_id"]
-    return None, None
+        return stamp["task_ref"], stamp["lane_id"], None
+    return None, None, None
+
+
+def _receipt_identity(receipt: dict, *, allow_subject: bool = True) -> tuple[str | None, str | None]:
+    task_ref, lane_id, _ = _receipt_issuer(receipt, allow_subject=allow_subject)
+    return task_ref, lane_id
 
 
 def _holders(root: Path, lanes: list[dict], receipts: list[tuple[str, dict]], unreadable: list[tuple[str, str]],
@@ -703,53 +721,78 @@ def _holders(root: Path, lanes: list[dict], receipts: list[tuple[str, dict]], un
     for branch, group in sorted(by_branch.items()):
         rows = group["lanes"]
 
+        def ledger_row(item):
+            name, receipt, identity = item
+            dispatch_id = identity.get("dispatch_id")
+            if not isinstance(dispatch_id, str) or not dispatch_id or name != receipt_name(dispatch_id):
+                return None
+            row = (ledger_rows or {}).get(dispatch_id)
+            if (not isinstance(row, dict) or row.get("decision") != "reserved"
+                    or row.get("kind") not in ("implement", "gate")
+                    or not isinstance(row.get("subject_branch"), str) or not row["subject_branch"]
+                    or identity != {key: row.get(key) for key in ("dispatch_id", "subject_branch", "kind")}):
+                return None
+            decision = receipt.get("decision")
+            original = decision.get("row") if isinstance(decision, dict) else None
+            if isinstance(original, dict) and "issued_sequence" in original and (
+                    row.get("issued_sequence") != original["issued_sequence"]):
+                return None
+            return row
+
         def sequence(item):
             _, _, identity = item
-            dispatch_id = identity.get("dispatch_id")
-            row = (ledger_rows or {}).get(dispatch_id) if isinstance(dispatch_id, str) else None
-            issued = row.get("issued_sequence") if isinstance(row, dict) else None
-            return (type(issued) is int, issued if type(issued) is int else -1, str(dispatch_id))
+            row = ledger_row(item)
+            issued = row.get("issued_sequence") if row is not None else None
+            return (type(issued) is int, issued if type(issued) is int else -1, str(identity.get("dispatch_id")))
 
-        latest = max(group["receipts"], key=sequence) if group["receipts"] else None
-        latest_identity = latest[2] if latest else {}
-        task_ref = lane_id = None
-        if latest is not None:
-            task_ref, lane_id = _receipt_identity(latest[1])
+        latest = max(group["receipts"], key=sequence, default=None)
+        unsettled = []
+        for item in group["receipts"]:
+            if item[1].get("state") != "transport_started":
+                continue
+            row = ledger_row(item)
+            if row is None or not isinstance(row.get("completion"), dict) or not row["completion"]:
+                unsettled.append(item)
+        # A lane close or a later receipt cannot settle a pending transport.
+        # The charged subject stamp can name a different lane from the issuer.
+        current = max(unsettled, key=sequence, default=latest)
+        identity = current[2] if current else {}
+        issuers = {_receipt_issuer(item[1], allow_subject=False) for item in unsettled}
+        if not unsettled and current is not None:
+            issuers.add(_receipt_issuer(current[1]))
+        task_ref, lane_id, row_id = next(iter(issuers)) if len(issuers) == 1 else (None, None, None)
         lane = None
         if task_ref is not None:
-            lane = next((row for row in reversed(rows) if (row.get("task_ref"), row.get("lane_id")) == (task_ref, lane_id)),
-                        None)
-        if lane is None and rows:
+            lane = next((row for row in reversed(rows) if (row.get("task_ref"), row.get("lane_id")) == (task_ref, lane_id)
+                         and (row_id is None or row.get("id") == row_id)), None)
+        elif not unsettled and rows:
             lane = rows[-1]
-        if lane is not None and task_ref is None:
             task_ref, lane_id = lane.get("task_ref"), lane.get("lane_id")
         roots = set()
         for row in rows:
             roots.update(_manifest_roots(root, row.get("task_ref"), row.get("lane_id")) or _binding_roots(row))
-        live_status = lane.get("status") if lane is not None else None
-        in_flight = False
-        for _, receipt, identity in group["receipts"]:
-            dispatch_id = identity.get("dispatch_id")
-            if receipt.get("state") != "transport_started" or not isinstance(dispatch_id, str):
-                continue
-            row = ledger_rows.get(dispatch_id) if isinstance(ledger_rows, dict) else None
-            # An unreadable ledger cannot prove the pass settled.
-            if ledger_rows is None or (isinstance(row, dict) and row.get("completion") is None):
-                in_flight = True
+        receipt_head = current[1]["source_head"] if current else None
+        receipt_tips = {receipt["source_head"] for _, receipt, _ in group["receipts"]}
+        receipt_tips.discard(receipt_head)
+        receipt_issuers = issuers | {_receipt_issuer(receipt, allow_subject=False)
+                                     for _, receipt, _ in group["receipts"]}
         holders.append(Holder(
-            branch=branch, task_ref=task_ref, lane_id=lane_id, lane_status=live_status,
+            branch=branch, task_ref=task_ref, lane_id=lane_id, lane_status=lane.get("status") if lane else None,
             owned_roots=tuple(sorted(roots)),
             lane_tips=tuple(sorted({row["branch_tip_sha"] for row in rows
                                     if isinstance(row.get("branch_tip_sha"), str)
                                     and _HEX.fullmatch(row["branch_tip_sha"])})),
             lane_identities=tuple(sorted({(row["task_ref"], row["lane_id"]) for row in rows
                                           if isinstance(row.get("task_ref"), str) and isinstance(row.get("lane_id"), str)}
-                                         | ({(task_ref, lane_id)} if task_ref and lane_id else set()))),
-            dispatch_id=latest_identity.get("dispatch_id"),
-            receipt=latest[0] if latest else None,
-            subject=latest_identity.get("subject_branch"),
-            receipt_head=latest[1].get("source_head") if latest else None,
-            in_flight=in_flight and live_status in _LIVE_LANE_STATUSES,
+                                         | {(task, issuer_lane) for task, issuer_lane, _ in receipt_issuers
+                                            if task and issuer_lane})),
+            dispatch_id=identity.get("dispatch_id"),
+            receipt=current[0] if current else None,
+            subject=identity.get("subject_branch"),
+            receipt_head=receipt_head,
+            in_flight=bool(unsettled),
+            other_receipt_tips=tuple(sorted(receipt_tips)),
+            row_id=row_id,
         ))
     for name, error in unreadable:
         # A receipt we cannot decode may be the only record of a holder's tip.
@@ -759,11 +802,33 @@ def _holders(root: Path, lanes: list[dict], receipts: list[tuple[str, dict]], un
     return holders
 
 
-def _is_self(incoming: Incoming, holder: Holder) -> bool:
-    if holder.branch and holder.branch in {incoming.branch, _short(incoming.subject_branch)}:
-        return True
-    return bool(incoming.task_ref and incoming.lane_id
-                and (holder.task_ref, holder.lane_id) == (incoming.task_ref, incoming.lane_id))
+def _same_terminal_subject(incoming: Incoming, holder: Holder) -> bool:
+    subject = _short(incoming.subject_branch)
+    return bool(subject and subject in (_short(holder.branch), _short(holder.subject))
+                and holder.lane_status in TERMINAL_LANE_STATUSES and not holder.in_flight)
+
+
+def _is_self(incoming: Incoming, holder: Holder, *, subject_tips_ancestral: bool = False) -> bool:
+    branch = _short(holder.branch)
+    same_branch = bool(branch and branch == _short(incoming.branch))
+    same_lane = bool(incoming.task_ref and incoming.lane_id
+                     and (holder.task_ref, holder.lane_id) == (incoming.task_ref, incoming.lane_id))
+    # An in-flight pass requires the exact issuer identity. Its subject name
+    # alone can be shared by distinct lanes with overlapping work.
+    if holder.in_flight:
+        return (same_branch and same_lane
+                and (holder.row_id is None or incoming.row_id is None or holder.row_id == incoming.row_id))
+    return same_branch or same_lane or (subject_tips_ancestral and _same_terminal_subject(incoming, holder))
+
+
+def _subject_tips_ancestral(repo: Path, holder: Holder, live: str | None, incoming_tip: str) -> bool:
+    recorded = set(holder.recorded_tips)
+    if not recorded:
+        return False
+    # A branch moved since close can still hold. Include its live tip when present.
+    if live is not None:
+        recorded.add(live)
+    return all(_HEX.fullmatch(tip) and _is_ancestor(repo, tip, incoming_tip) for tip in sorted(recorded))
 
 
 def _rev_count(repo: Path, spec: str) -> int | None:
@@ -816,7 +881,7 @@ def retained_subject_for(repo: Path, incoming: Incoming, incoming_tip: str | Non
     The incoming branch's own receipt whose ``source_head`` is not a SHA is
     unreadable lineage, never skipped (CAL-02). Ancestry and distance are
     probed once per distinct head (``memo``). Runs before any lock (CON-21);
-    never a hold input (rule R5): ``holder_blocks`` stays subject-free.
+    never a hold input (rule R5): ``holder_blocks`` uses its own tip proof.
     """
     tasks = tuple(sorted(set(incoming_tasks)))
     if incoming_tip is None:
@@ -960,6 +1025,12 @@ def take_snapshot(repo: Path, incoming: Incoming, *, orchestrator_root: Path | N
         return Snapshot(incoming=incoming, integration_sha=None, incoming_paths=(), incoming_unreadable=False,
                         holders=(), contended=True)
     holders = _holders(root, lanes, receipts, unreadable, ledger_rows)
+    if incoming.row_id is None and incoming.task_ref and incoming.lane_id:
+        # Resolve the supplied identity against the same registry snapshot as the holders.
+        registrations = [row for row in lanes if (_short(row.get("branch")), row.get("task_ref"), row.get("lane_id"))
+                         == (_short(incoming.branch), incoming.task_ref, incoming.lane_id)]
+        if len(registrations) == 1:
+            incoming = replace(incoming, row_id=registrations[0]["id"])
     registered = [row for row in lanes
                   if _short(row.get("branch")) == incoming.branch and row.get("lane_kind") != "review"]
     incoming_tasks = tuple(sorted({row["task_ref"] for row in registered if isinstance(row.get("task_ref"), str)}))
@@ -969,7 +1040,7 @@ def take_snapshot(repo: Path, incoming: Incoming, *, orchestrator_root: Path | N
         for row in registered:
             declared.update(_manifest_roots(root, row.get("task_ref"), row.get("lane_id")) or _binding_roots(row))
         if declared:
-            incoming = Incoming(**{**incoming.__dict__, "owned_roots": tuple(sorted(declared))})
+            incoming = replace(incoming, owned_roots=tuple(sorted(declared)))
     memo: dict = {}
 
     answer = _git(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{incoming.integration_branch}^{{commit}}")
@@ -1008,20 +1079,24 @@ def take_snapshot(repo: Path, incoming: Incoming, *, orchestrator_root: Path | N
             holder_live[holder.key] = live
             if live not in (None, _UNREADABLE):
                 candidate_shas.add(live)
-            for tip_sha in (holder.receipt_head, *holder.lane_tips):
-                if isinstance(tip_sha, str) and _HEX.fullmatch(tip_sha):
+            for tip_sha in holder.recorded_tips:
+                if _HEX.fullmatch(tip_sha):
                     candidate_shas.add(tip_sha)
         _batch_commit_states(repo, candidate_shas, memo)
         _batch_integration_ancestors(repo, integration, memo)
         for holder in holders:
-            if holder.unreadable or _is_self(incoming, holder):
+            if holder.key not in holder_live:
                 continue
             live = holder_live[holder.key]
+            if (incoming_tip is not None and _same_terminal_subject(incoming, holder)
+                    and _subject_tips_ancestral(repo, holder, live, incoming_tip)):
+                facts[holder.key] = HolderFacts(live=live, tips=(), subject_tips_ancestral=True)
+                continue
             known = []
             if live not in (None, _UNREADABLE):
                 known.append(live)
-            for tip_sha in (holder.receipt_head, *holder.lane_tips):
-                if isinstance(tip_sha, str) and _HEX.fullmatch(tip_sha) and tip_sha not in known:
+            for tip_sha in holder.recorded_tips:
+                if _HEX.fullmatch(tip_sha) and tip_sha not in known:
                     known.append(tip_sha)
             tips = []
             for tip_sha in known:
@@ -1086,11 +1161,11 @@ def holder_blocks(snapshot: Snapshot, incoming: Incoming, holder: Holder) -> Hol
         return result("retry", SNAPSHOT_CONTENDED)
     if holder.unreadable:
         return result("unknown", "holder_tip_unreadable")
-    if _is_self(incoming, holder):
+    facts = snapshot.facts.get(holder.key)
+    if _is_self(incoming, holder, subject_tips_ancestral=bool(facts and facts.subject_tips_ancestral)):
         return result(False, "self")
     if snapshot.integration_sha is None:
         return result("unknown", "integration_unreadable")
-    facts = snapshot.facts.get(holder.key)
     if facts is None:
         return result("unknown", "holder_tip_unreadable")
     incoming_set = (None if snapshot.incoming_unreadable or incoming.owned_roots is None
@@ -1114,7 +1189,9 @@ def holder_blocks(snapshot: Snapshot, incoming: Incoming, holder: Holder) -> Hol
             outcomes.append(("discarded", tip.tip, ()))
             continue
         paths = set(tip.paths)
-        if holder.in_flight:
+        # A live lane may still write within its declared scope. Transport
+        # settlement and issuer identity remain independent of lane status.
+        if holder.in_flight and holder.lane_status in _LIVE_LANE_STATUSES:
             paths |= set(holder.owned_roots)
         if incoming_set is None:
             # No proof, no declared roots (or an unreadable incoming diff): the

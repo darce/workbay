@@ -7,7 +7,7 @@ import numpy only when a numerical codec call runs, never at module import.
 from __future__ import annotations
 
 import hashlib
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, TypeGuard
 
 from workbay_handoff_mcp.embeddings.model_pin import EMBEDDING_DIM
 
@@ -99,6 +99,23 @@ def deserialize_vector(blob: bytes, dim: int | None = None) -> np.ndarray:
     raise ValueError(
         f"embedding payload length {n} does not match int8 ({dim}) or float32 ({dim * 4}) encoding for dimension {dim}"
     )
+
+
+def is_compaction_anchor_blob(blob: object, dim: int) -> TypeGuard[bytes]:
+    """Validate a stamped int8 anchor without loading the numerical runtime."""
+    return isinstance(blob, bytes) and dim > 0 and len(blob) == dim and blob.count(b"\x00") != dim
+
+
+def deserialize_compaction_anchor(blob: object, dim: int, *, legacy: bool = False) -> np.ndarray | None:
+    """Decode a usable anchor. Only anchors from legacy schemas can be float32."""
+    if is_compaction_anchor_blob(blob, dim):
+        return deserialize_vector(blob, dim=dim)
+    if not (legacy and isinstance(blob, bytes) and dim > 0 and len(blob) == dim * 4):
+        return None
+    vector = deserialize_vector(blob, dim=dim)
+    import numpy as np
+
+    return vector if np.isfinite(vector).all() and vector.any() else None
 
 
 def _l2_from_int8(data: bytes) -> np.ndarray:

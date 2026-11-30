@@ -373,16 +373,17 @@ def _semantic_concept_line(
 
     internal. Retained for historical tests; the primary semantic path under
     ``WORKBAY_REINJECT_SEMANTIC`` uses :func:`_readable_semantic_lines`.
+    The shared anchor loader checks the serving revision before composition.
     """
     try:
         from workbay_handoff_mcp.embeddings.ranking import (  # type: ignore[import-not-found]
             compose_anchor,
             rank_concepts_by_anchor,
         )
+        from workbay_handoff_mcp.embeddings.retrieval import load_compaction_anchor  # type: ignore[import-not-found]
         from workbay_handoff_mcp.embeddings.store import (  # type: ignore[import-not-found]
             CONCEPT_ENTITY_KINDS,
             _resolve_provider,
-            deserialize_vector,
         )
         from workbay_handoff_mcp.shared_schema import (  # type: ignore[import-not-found]
             _get_db_connection,
@@ -396,12 +397,9 @@ def _semantic_concept_line(
         with _get_db_connection() as conn:
             persisted = None
             if latest_compaction_id:
-                row = conn.execute(
-                    "SELECT anchor_vector FROM session_compactions WHERE compaction_id = ?",
-                    (latest_compaction_id,),
-                ).fetchone()
-                if row is not None and row[0] is not None:
-                    persisted = deserialize_vector(row[0])
+                persisted = load_compaction_anchor(
+                    conn, task_ref=task_ref, provider=provider, compaction_id=latest_compaction_id
+                )
             anchor = compose_anchor(
                 provider,
                 persisted_anchor=persisted,
@@ -549,6 +547,7 @@ def _readable_semantic_lines(
 ):
     """Build readable ``relevant:`` snippet lines via the package service.
 
+    Visible text supplies the anchor when the shared loader rejects a stored vector.
     Fail-open: any error degrades to no semantic lines and a typed skip result.
     """
     try:
@@ -558,10 +557,8 @@ def _readable_semantic_lines(
             build_semantic_reinjection_packet,
             render_readable_relevant_lines,
         )
-        from workbay_handoff_mcp.embeddings.store import (  # type: ignore[import-not-found]
-            _resolve_provider,
-            deserialize_vector,
-        )
+        from workbay_handoff_mcp.embeddings.retrieval import load_compaction_anchor  # type: ignore[import-not-found]
+        from workbay_handoff_mcp.embeddings.store import _resolve_provider  # type: ignore[import-not-found]
         from workbay_handoff_mcp.shared_schema import _get_db_connection  # type: ignore[import-not-found]
     except ImportError as exc:
         # [OBS-08] silence is not success — embeddings extra / model absent must
@@ -581,13 +578,10 @@ def _readable_semantic_lines(
         config = ReinjectionConfig.from_env()
         with _get_db_connection() as conn:
             persisted = None
-            if latest_compaction_id:
-                row = conn.execute(
-                    "SELECT anchor_vector FROM session_compactions WHERE compaction_id = ?",
-                    (latest_compaction_id,),
-                ).fetchone()
-                if row is not None and row[0] is not None:
-                    persisted = deserialize_vector(row[0])
+            if provider is not None and latest_compaction_id:
+                persisted = load_compaction_anchor(
+                    conn, task_ref=task_ref, provider=provider, compaction_id=latest_compaction_id
+                )
             result = build_semantic_reinjection_packet(
                 conn,
                 task_ref=task_ref,

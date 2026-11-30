@@ -639,6 +639,17 @@ def _monitor_refusal_reason(reason: str) -> str:
     return reason
 
 
+def _bind_review_branch_deletion(
+    root: Path, branch: str, tip: str, fallback_lane_id: str,
+) -> branch_reclaim_delete.CloseAuthorityBinding:
+    refusal, lane_task, lane_id = branch_reclaim_delete.lane_identity_for_branch(branch, repo_root=root, tip=tip)
+    if refusal:
+        return branch_reclaim_delete.CloseAuthorityBinding(refusal)
+    return branch_reclaim_delete.bind_close_authority(
+        task_ref=lane_task, lane_id=lane_id or fallback_lane_id, branch=branch, tip=tip, repo_root=root,
+    )
+
+
 def reap_review_stage_worktrees(
     repo: Path | str,
     *,
@@ -777,6 +788,9 @@ def reap_review_stage_worktrees(
 
             original_path = candidate.get("worktree_path")
             incarnation = None
+            checkout_binding = None
+            branch_binding = None
+            fallback_lane_id = f"rev{rev}-{candidate_slug}"
             if original_path:
                 incarnation, detail = lane_reaping._observe_registry_removal(
                     Path(original_path).resolve(), verify_links=True
@@ -785,18 +799,13 @@ def reap_review_stage_worktrees(
                     _keep(kept, candidate, "review_removal_incarnation_unverified", detail)
                     failures.append({**candidate, "reason": "review_removal_incarnation_unverified", "detail": detail})
                     continue
-
-            # A terminal lane row may still name this branch: act only as that lane, under its
-            # current close authority; a rowless branch acts on re-proved absence [SECD-01].
-            identity_refusal, lane_task, lane_id = branch_reclaim_delete.lane_identity_for_branch(branch)
-            if not identity_refusal:
-                binding = branch_reclaim_delete.bind_close_authority(
-                    task_ref=lane_task,
-                    lane_id=lane_id or f"rev{rev}-{candidate_slug}",
-                    branch=branch,
-                    tip=tip,
+                checkout_binding = branch_reclaim_delete.bind_worktree_close_authority(
+                    str(original_path), branch=branch, tip=tip, lane_id=fallback_lane_id, repo_root=root,
                 )
-                identity_refusal = binding.refusal
+                identity_refusal = checkout_binding.refusal
+            else:
+                branch_binding = _bind_review_branch_deletion(root, branch, tip, fallback_lane_id)
+                identity_refusal = branch_binding.refusal
             if identity_refusal:
                 _keep(kept, candidate, identity_refusal)
                 failures.append({**candidate, "reason": identity_refusal})
@@ -877,10 +886,11 @@ def reap_review_stage_worktrees(
                         payload.setdefault("cleanup_pending", refusal)
                     continue
                 if stage is not None:
+                    assert checkout_binding is not None
                     removed, remove_detail = branch_reclaim_delete.remove_worktree_under_close_authority(
                         root,
                         str(original_path),
-                        binding,
+                        checkout_binding,
                         review={**preservation, "stage": stage},
                         incarnation=incarnation,
                     )
@@ -911,16 +921,20 @@ def reap_review_stage_worktrees(
                     continue
 
                 try:
-                    monitor_result = branch_reclaim_delete.delete_authorized_branch(
-                        orchestrator_root=root,
-                        lane_id=str(binding.lane_id),
-                        branch=branch,
-                        authorized_sha=tip,
-                        apply=True,
-                        # A rowless branch keeps the monitor's task-less lookup; a bound lane names its task.
-                        **({"task_ref": binding.task_ref} if binding.task_ref else {}),
-                        integration_ref="main",
-                    )
+                    if branch_binding is None:
+                        branch_binding = _bind_review_branch_deletion(root, branch, tip, fallback_lane_id)
+                    if branch_binding.refusal:
+                        monitor_result = {"deleted": False, "reason": branch_binding.refusal}
+                    else:
+                        monitor_result = branch_reclaim_delete.delete_authorized_branch(
+                            orchestrator_root=root,
+                            lane_id=str(branch_binding.lane_id),
+                            branch=branch,
+                            authorized_sha=tip,
+                            apply=True,
+                            **({"task_ref": branch_binding.task_ref} if branch_binding.task_ref else {}),
+                            integration_ref="main",
+                        )
                 except Exception as exc:  # noqa: BLE001 - monitor failures preserve the ref
                     monitor_result = None
                     monitor_exception = f"{type(exc).__name__}: {exc}"[:400]

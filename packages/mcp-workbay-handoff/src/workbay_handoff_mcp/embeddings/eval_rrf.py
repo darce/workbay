@@ -6,7 +6,7 @@ This is a **simplified** RRF (k=60, original-query 2× weighting) fusing arm A
 C-underperformance verdict is therefore about *this* simplified RRF, not about
 hybrid retrieval as a class.
 
-Offline / batch only — never imported by the reinjection hot path.
+The score function also serves opt-in taxonomy search.
 """
 
 from __future__ import annotations

@@ -10,7 +10,8 @@ from __future__ import annotations
 
 import re
 import sqlite3
-from collections.abc import Collection
+from collections.abc import Collection, Iterator
+from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import replace
 from pathlib import Path
@@ -44,6 +45,7 @@ from .decisions import (  # noqa: F401
     report_blocker,
     update_next_actions,
 )
+from .embeddings.retrieval import DEFAULT_RELATED_PRIOR_WORK_MIN_SCORE as DEFAULT_RELATED_PRIOR_WORK_MIN_SCORE
 
 # Re-exports: domain modules (all accessed via api.py as core.X)
 from .handoff_state import _set_handoff_state_with_conn, set_handoff_state  # noqa: F401
@@ -477,6 +479,140 @@ def _execute_handoff_fts(conn: object, sql: str, params: object = ()) -> object:
         _allow_ranking_execute.reset(token)
 
 
+def _handoff_match_query(terms: Collection[str]) -> str:
+    return " OR ".join('"' + term.replace('"', '""') + '"' for term in terms)
+
+
+def _handoff_fts_hits(
+    conn: object,
+    fts_query: str,
+    *,
+    record_types: list[str],
+    task_ref: str | None,
+    lane_id: str | None,
+    include_system: bool,
+    limit: int,
+) -> list[dict]:
+    hits: list[dict] = []
+    for record_type in record_types:
+        fts_table, has_status = _RECORD_TYPE_FTS_MAP[record_type]
+        is_decision = record_type == "decision"
+        # Filter system rows in SQL so they cannot displace visible decisions.
+        params: list[object] = [int(include_system), fts_query] if is_decision else [fts_query]
+        if task_ref:
+            params.append(task_ref)
+        if lane_id:
+            params.append(lane_id)
+        sql = _handoff_fts_sql(
+            fts_table=fts_table,
+            is_decision=is_decision,
+            has_status=has_status,
+            scoped_task_ref=bool(task_ref),
+            scoped_lane=bool(lane_id),
+        )
+        for row in _execute_handoff_fts(conn, sql, (*params, limit)).fetchall():
+            hits.append(_handoff_search_hit(record_type, row))
+    hits.sort(key=lambda hit: hit["_rank"])
+    return hits
+
+
+def _handoff_search_hit(record_type: str, row: sqlite3.Row) -> dict:
+    return {
+        "record_type": record_type,
+        "record_id": int(row["record_id"]),
+        "task_ref": row["task_ref"],
+        "lane_id": row["lane_id"],
+        "status": row["status"],
+        "snippet": (row["snippet"] or "").strip(),
+        "_rank": float(row["rank"] or 0.0),
+    }
+
+
+_HANDOFF_IDENTIFIER = re.compile(r"\w+(?:[./:-]\w+)*")
+
+
+def _exact_handoff_identifiers(
+    conn: sqlite3.Connection,
+    queries: list[str],
+    *,
+    record_types: list[str],
+    task_ref: str,
+    lane_id: str | None,
+    include_system: bool,
+    limit: int,
+) -> list[dict]:
+    # Full identifier queries and structured identifiers within a prose query.
+    identifiers = dict.fromkeys(
+        token
+        for query in queries
+        for token in _HANDOFF_IDENTIFIER.findall(query)
+        if token == query or any(char.isdigit() or char in "_./:-" for char in token)
+    )
+    keys = tuple(identifiers)[:32]
+    if not keys:
+        return []
+    placeholders = ', '.join('?' for _ in keys)
+    params = (task_ref, *keys, *((lane_id,) if lane_id else ()), limit)
+    lane_filter = "AND lane_id = ?" if lane_id else ""
+    hits = []
+    if "decision" in record_types:
+        origin_filter = "" if include_system else "AND COALESCE(decision_origin, 'agent') != 'system'"
+        rows = conn.execute(
+            f"""SELECT id AS record_id, task_ref, lane_id, NULL AS status, 0 AS rank,
+                       substr(decision || ' ' || COALESCE(rationale, ''), 1, 240) AS snippet
+                FROM decisions WHERE task_ref = ? AND decision IN ({placeholders}) {lane_filter} {origin_filter}
+                ORDER BY id LIMIT ?""",
+            params,
+        )
+        hits.extend(_handoff_search_hit("decision", row) for row in rows)
+    if "finding" in record_types:
+        rows = conn.execute(
+            f"""SELECT id AS record_id, task_ref, lane_id, status, 0 AS rank,
+                       substr(description, 1, 240) AS snippet
+                FROM review_findings WHERE task_ref = ? AND finding_id IN ({placeholders}) {lane_filter}
+                ORDER BY id LIMIT ?""",
+            params,
+        )
+        hits.extend(_handoff_search_hit("finding", row) for row in rows)
+    return hits
+
+
+def _merge_handoff_hits(exact: list[dict], baseline: list[dict], expanded: list[dict]) -> list[dict]:
+    from .embeddings.eval_rrf import rrf_score_map
+
+    def by_id(hits: list[dict]) -> dict[tuple[str, int], dict]:
+        return {(hit["record_type"], hit["record_id"]): hit for hit in hits}
+
+    exact_by_id, baseline_by_id, expanded_by_id = by_id(exact), by_id(baseline), by_id(expanded)
+    scores = rrf_score_map((tuple(baseline_by_id), tuple(expanded_by_id)))
+    # FTS5 BM25 adds the contributions of matching phrases. Use the same
+    # relevance signal for both arms when their reciprocal ranks tie.
+    def rank_key(ref: tuple[str, int]) -> tuple[float, float, tuple[str, int]]:
+        bm25 = sum(arm[ref]["_rank"] for arm in (baseline_by_id, expanded_by_id) if ref in arm)
+        return -scores[ref], bm25, ref
+
+    candidates = expanded_by_id | baseline_by_id
+    ranked = (
+        candidates[ref]
+        for ref in sorted(scores, key=rank_key)
+        if ref not in exact_by_id
+    )
+    return [*exact_by_id.values(), *ranked]
+
+
+_handoff_search_connection: ContextVar[sqlite3.Connection | None] = ContextVar("handoff_search_connection", default=None)
+
+
+@contextmanager
+def _use_handoff_search_connection(conn: sqlite3.Connection) -> Iterator[None]:
+    """Run the normal search on a caller-owned snapshot or transaction."""
+    token = _handoff_search_connection.set(conn)
+    try:
+        yield
+    finally:
+        _handoff_search_connection.reset(token)
+
+
 def search_handoff(
     queries: list[str] | None = None,
     task_ref: str | None = None,
@@ -489,6 +625,7 @@ def search_handoff(
     include_system: bool = False,
     *,
     scope: str | None = None,
+    use_taxonomy_expansion: bool = False,
 ) -> dict:
     """Search canonical handoff records by keyword with optional scope filters.
 
@@ -505,7 +642,8 @@ def search_handoff(
 
     `scope` defaults to ``"task"``, preserving implicit active-task
     resolution when `task_ref` is omitted. Pass ``"all"`` to search across
-    task refs without invoking the active-task resolver.
+    task refs without invoking the active-task resolver. Set
+    `use_taxonomy_expansion=True` to add approved synonyms from a resolved task.
     """
     effective_scope = "task" if scope is None else scope
     if effective_scope not in {"task", "all"}:
@@ -551,19 +689,21 @@ def search_handoff(
         validated_types = list(dict.fromkeys(record_types))
 
     clamped_limit = max(1, min(int(limit), 200))
-    fts_terms: list[str] = []
-    for q in queries:
-        stripped = _FTS5_CONTROL_RE.sub(" ", q).strip()
-        if stripped:
-            fts_terms.append('"' + stripped.replace('"', '""') + '"')
-    if not fts_terms:
+    search_terms = [term for q in queries if (term := _FTS5_CONTROL_RE.sub(" ", q).strip())]
+    if not search_terms:
         return _envelope(
             ok=False, tool="search_handoff", data={"error": "All query strings are empty after stripping."}
         )
-    fts_query = " OR ".join(fts_terms)
+    fts_query = _handoff_match_query(search_terms)
+    taxonomy_rev_id: int | None = None
+    expansions: dict[str, None] = {}
+    connection = _handoff_search_connection.get()
+    database = _get_db_connection() if connection is None else nullcontext(connection)
+    with database as raw_conn, ExitStack() as stack:
+        if use_taxonomy_expansion:
+            from .embeddings.taxonomy import _read_snapshot
 
-    results: list[dict] = []
-    with _get_db_connection() as raw_conn:
+            stack.enter_context(_read_snapshot(raw_conn))
         conn = _guard_search_ranking_execute(raw_conn)
         tables_exist = (
             conn.execute(
@@ -602,45 +742,43 @@ def search_handoff(
 
         scope_applied = "task" if effective_task_ref else "all"
 
-        for rtype in validated_types:
-            fts_table, has_status = _RECORD_TYPE_FTS_MAP[rtype]
-            # Decision origin filter must live in the FTS SQL *before* LIMIT so
-            # system-dominated rank cannot under-fill agent result pages.
-            # COALESCE is mandatory: SQL three-valued logic would drop NULL origins.
-            is_decision = rtype == "decision"
-            if is_decision:
-                params: list[object] = [1 if include_system else 0, fts_query]
-            else:
-                params = [fts_query]
-            if effective_task_ref:
-                params.append(effective_task_ref)
-            if lane_id:
-                params.append(lane_id)
-            sql = _handoff_fts_sql(
-                fts_table=fts_table,
-                is_decision=is_decision,
-                has_status=has_status,
-                scoped_task_ref=bool(effective_task_ref),
-                scoped_lane=bool(lane_id),
+        taxonomy_active = use_taxonomy_expansion and bool(effective_task_ref)
+        if taxonomy_active and effective_task_ref:
+            from .embeddings.taxonomy import (
+                DEFAULT_QUERY_EXPANSIONS,
+                TaxonomyError,
+                expand_query_with_approved_taxonomy,
             )
-            try:
-                rows = _execute_handoff_fts(conn, sql, (*params, clamped_limit)).fetchall()
-            except sqlite3.OperationalError as exc:
-                return _envelope(ok=False, tool="search_handoff", data={"error": f"FTS5 query error: {exc}"})
-            for row in rows:
-                results.append(
-                    {
-                        "record_type": rtype,
-                        "record_id": int(row["record_id"]),
-                        "task_ref": row["task_ref"],
-                        "lane_id": row["lane_id"],
-                        "status": row["status"],
-                        "snippet": (row["snippet"] or "").strip(),
-                        "_rank": float(row["rank"] or 0.0),
-                    }
-                )
 
-        results.sort(key=lambda r: r["_rank"])
+            try:
+                for term in dict.fromkeys(search_terms):
+                    expansion = expand_query_with_approved_taxonomy(
+                        raw_conn, term, scope=effective_task_ref, enabled=True,
+                        max_expansions=DEFAULT_QUERY_EXPANSIONS - len(expansions),
+                    )
+                    taxonomy_rev_id = expansion.rev_id
+                    expansions.update(dict.fromkeys(expansion.expansions))
+                    if len(expansions) == DEFAULT_QUERY_EXPANSIONS:
+                        break
+            except TaxonomyError as exc:
+                return _envelope(ok=False, tool="search_handoff", data={"error": str(exc)})
+
+        candidate_limit = clamped_limit * 2 if expansions else clamped_limit
+        fts_options = dict(
+            record_types=validated_types, task_ref=effective_task_ref, lane_id=lane_id,
+            include_system=include_system, limit=candidate_limit,
+        )
+        try:
+            results = _handoff_fts_hits(conn, fts_query, **fts_options)
+            if taxonomy_active and effective_task_ref:
+                exact = _exact_handoff_identifiers(
+                    raw_conn, search_terms, record_types=validated_types, task_ref=effective_task_ref,
+                    lane_id=lane_id, include_system=include_system, limit=clamped_limit,
+                )
+                expanded = _handoff_fts_hits(conn, _handoff_match_query(expansions), **fts_options) if expansions else []
+                results = _merge_handoff_hits(exact, results, expanded)
+        except sqlite3.OperationalError as exc:
+            return _envelope(ok=False, tool="search_handoff", data={"error": f"FTS5 query error: {exc}"})
         ranked = results[:clamped_limit]
 
         decision_extras_by_id: dict[int, dict[str, object]] = {}
@@ -678,6 +816,9 @@ def search_handoff(
         "scope_applied": scope_applied,
         "scoped_task_ref": effective_task_ref,
     }
+    if taxonomy_active:
+        response_data["taxonomy_rev_id"] = taxonomy_rev_id
+        response_data["taxonomy_expansions"] = list(expansions)
     if scope_degraded_reason is not None:
         response_data["scope_degraded_reason"] = scope_degraded_reason
     return _envelope(
@@ -2189,9 +2330,29 @@ def close_slice(
     )
 
 
-# Keep this literal in sync with embeddings.related_prior_work so the typed
-# fallback can return the normal threshold when numpy is unavailable.
-DEFAULT_RELATED_PRIOR_WORK_MIN_SCORE: float = 0.35
+def _related_prior_work_without_embeddings(
+    exc: ImportError, *, text: str | None, finding_id: str | None, min_score: float | None,
+) -> dict:
+    """Project optional-runtime failure into the legacy response."""
+    note = "embeddings_extra_not_installed"
+    if exc.name:
+        note = f"{note}:{exc.name}"
+    return {
+        "status": "provider_unavailable",
+        "results": [],
+        "min_score": DEFAULT_RELATED_PRIOR_WORK_MIN_SCORE if min_score is None else min_score,
+        "query_mode": "finding_id" if finding_id else "text" if text else None,
+        "query_model_id": None,
+        "note": note,
+        "coverage": {
+            "status": "unknown",
+            "model_id": None,
+            "total": None,
+            "current": None,
+            "pending": None,
+            "scope": "all_source_concepts",
+        },
+    }
 
 
 def find_related_prior_work(
@@ -2207,39 +2368,15 @@ def find_related_prior_work(
 ) -> dict:
     """Keyword-only prior-art retrieval over concept_embeddings (advisory only).
 
-    Lazy-imports the embeddings subpackage so the core module stays importable
-    without numpy. See ``embeddings.related_prior_work`` for full semantics and
-    typed empty states (AXI-5). Similarity is ranking-only (CAL-03): never a gate.
+    The numerical runtime loads lazily. The typed status distinguishes an
+    unavailable provider from a search with no similar results ([OBS-08]).
+    Similarity is used for ranking alone and can skip probability calibration ([CAL-03]).
     """
 
     try:
-        from .embeddings.related_prior_work import (
-            DEFAULT_RELATED_PRIOR_WORK_MIN_SCORE as embeddings_default_min_score,
-        )
-        from .embeddings.related_prior_work import (
-            find_related_prior_work_public,
-        )
+        from .embeddings.related_prior_work import find_related_prior_work_public
     except ImportError as exc:
-        missing_module = getattr(exc, "name", None)
-        note = "embeddings_extra_not_installed"
-        if missing_module:
-            note = f"{note}:{missing_module}"
-        return {
-            "status": "provider_unavailable",
-            "results": [],
-            "min_score": DEFAULT_RELATED_PRIOR_WORK_MIN_SCORE if min_score is None else min_score,
-            "query_mode": "finding_id" if finding_id else "text" if text else None,
-            "query_model_id": None,
-            "note": note,
-            "coverage": {
-                "status": "unknown",
-                "model_id": None,
-                "total": None,
-                "current": None,
-                "pending": None,
-                "scope": "all_source_concepts",
-            },
-        }
+        return _related_prior_work_without_embeddings(exc, text=text, finding_id=finding_id, min_score=min_score)
 
     return find_related_prior_work_public(
         text=text,
@@ -2249,5 +2386,5 @@ def find_related_prior_work(
         include_plan_paths=include_plan_paths,
         include_statuses=include_statuses,
         limit=limit,
-        min_score=embeddings_default_min_score if min_score is None else min_score,
+        min_score=DEFAULT_RELATED_PRIOR_WORK_MIN_SCORE if min_score is None else min_score,
     )

@@ -132,6 +132,11 @@ retrieval-eval: ## implementation note offline retrieval-eval harness → markdo
 		--fixture "$(RETRIEVAL_EVAL_FIXTURE)" \
 		--out "$(RETRIEVAL_EVAL_OUT)"
 
+.PHONY: retrieval-eval-ci
+retrieval-eval-ci: ## Gate offline retrieval regressions and write synthetic smoke Markdown and JSON reports
+	@PYTHONPATH="$(RETRIEVAL_EVAL_PKG_SRC)$(if $(PYTHONPATH),:$(PYTHONPATH),)" \
+		$(RETRIEVAL_EVAL_PYTHON) -m workbay_handoff_mcp.embeddings.retrieval_eval_cli --ci-gate
+
 # ----- gates ----------------------------------------------------------------
 
 .PHONY: sync

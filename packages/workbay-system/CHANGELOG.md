@@ -3,6 +3,12 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.4.55] — 2026-11-30
+
+### Fixed
+- Enforce `fail_mode: closed` across all `pre_tool_use` deny guards and ensure missing or non-executable `_launch_python.sh` fails closed with exit `2` across Claude, Codex, Grok, and VS Code hook configs (`F32570`, `[SECD-05]`).
+- Eliminate all root/payload hook divergences (`F32572`) and ship matching cursor-paginated `workbay_vm_reap` and boundary runtime `0.3.57` pins for WorkBay v0.1.108.
+
 ## [0.4.54] — 2026-11-30
 
 ### Fixed

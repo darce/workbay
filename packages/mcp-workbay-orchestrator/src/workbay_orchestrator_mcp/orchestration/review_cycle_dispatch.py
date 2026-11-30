@@ -63,13 +63,13 @@ def _git(repo: Path, *args: str) -> str:
     return _subject_probe(repo, *args, check=True).stdout.strip()
 
 
-def _subject_probe(repo: Path, *args: str, input: str | None = None, check: bool = False):
+def _subject_probe(repo: Path, *args: str, input: str | None = None, check: bool = False, text_mode: bool = True):
     """Every subject probe shares the no-fetch, bounded, typed fault boundary."""
     env = {key: value for key, value in os.environ.items()
            if key not in {"GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"}}
     env["GIT_NO_LAZY_FETCH"] = "1"
     try:
-        return subprocess.run(["git", "-C", str(repo), *args], input=input, text=True,
+        return subprocess.run(["git", "-C", str(repo), *args], input=input, text=text_mode,
                               capture_output=True, check=check, timeout=5, env=env)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise ValueError(SUBJECT_PROBE_TIMEOUT) from exc
@@ -438,25 +438,86 @@ def trusted_policy() -> TrustedPolicy:
     return TrustedPolicy(pin.version, pin.manifest_sha256, frozenset(rules))
 
 
+def _read_optional_review_cycle_routes(path: Path, *, dir_fd: int | None = None) -> bytes | None:
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise OSError(f"review cycle route file must be regular: {path}")
+        with os.fdopen(descriptor, "rb", closefd=False) as stream:
+            return stream.read()
+    finally:
+        os.close(descriptor)
+
+
+def _read_checkout_review_cycle_routes(path: Path) -> bytes | None:
+    try:
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    try:
+        return _read_optional_review_cycle_routes(Path(path.name), dir_fd=directory)
+    finally:
+        os.close(directory)
+
+
+def _repository_review_cycle_routes(repo: Path) -> bytes | None:
+    relative = "config/review-cycle-routes.json"
+    main_ref = "refs/heads/main"
+    main = _subject_probe(repo, "show-ref", "--verify", "--quiet", main_ref)
+    if main.returncode != 1:
+        main.check_returncode()
+        # Pin the commit and read its blob regardless of checkout or Git storage layout.
+        commit = _git(repo, "show-ref", "--verify", "--hash", main_ref)
+        entry = _git(repo, "ls-tree", "--full-tree", commit, "--", relative)
+        if entry:
+            mode, _, blob = entry.split("\t", 1)[0].split()
+            if mode not in {"100644", "100755"}:
+                raise OSError(f"committed review cycle route file must be regular: {relative}")
+            return _subject_probe(repo, "cat-file", "blob", blob, check=True, text_mode=False).stdout
+
+    root = Path(_git(repo, "rev-parse", "--show-toplevel"))
+    common_dir = authority(repo).parent
+    if Path(_git(repo, "rev-parse", "--absolute-git-dir")) != common_dir:
+        # Git derives the first worktree-list entry from the common directory
+        # even for separate Git storage. Require an explicit primary checkout.
+        worktree = _subject_probe(repo, f"--git-dir={common_dir}", "config", "--local", "--get", "core.worktree")
+        if worktree.returncode != 1:
+            worktree.check_returncode()
+            candidate = common_dir / worktree.stdout.removesuffix("\n")
+            checkout = _subject_probe(candidate, "rev-parse", "--show-toplevel", "--absolute-git-dir")
+            suffix = f"\n{common_dir}\n"
+            if checkout.returncode == 0 and checkout.stdout.endswith(suffix):
+                primary = Path(checkout.stdout.removesuffix(suffix))
+                routes = _read_checkout_review_cycle_routes(primary / relative)
+                if routes is not None:
+                    return routes
+    return _read_checkout_review_cycle_routes(root / relative)
+
+
 def _configured_review_cycle(repo: Path) -> dict:
-    """Deployment env file, else this repo's committed config, else defaults.
+    """Load the deployment env file, repository control-plane config, or defaults.
 
     An explicit env value is final, including an empty or unreadable path.
     Dispatch requests, AgentSpec.env and routing receipts have no authority here.
     The selected file replaces the route configuration; files are never merged.
     """
     configured = os.environ.get("WORKBAY_REVIEW_CYCLE_ROUTES")
-    if configured is not None:
-        if not configured.strip():
-            raise ReviewCycleRoutesError("review_cycle_routes_unavailable")
-        path = Path(configured)
-    else:
-        path = Path(_git(repo, "rev-parse", "--show-toplevel")) / "config/review-cycle-routes.json"
-        if not path.exists() and not path.is_symlink():
-            return {}
+    if configured is not None and not configured.strip():
+        raise ReviewCycleRoutesError("review_cycle_routes_unavailable")
     try:
-        value = json.loads(path.read_bytes())
-    except (OSError, ValueError) as exc:
+        if configured is None:
+            raw = _repository_review_cycle_routes(repo)
+        else:
+            raw = _read_optional_review_cycle_routes(Path(configured))
+            if raw is None:
+                raise FileNotFoundError(configured)
+        if raw is None:
+            return {}
+        value = json.loads(raw)
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         raise ReviewCycleRoutesError("review_cycle_routes_unreadable_or_malformed") from exc
     if (not isinstance(value, dict) or "routes" not in value
             or set(value) - {"routes", "approval_thresholds"}):
@@ -3029,7 +3090,13 @@ def retained_subject_resolution(repo: Path, branch: str, proof: dict | None = No
     holding = subject_hold_report(repo, branch, proof, orchestrator_root=orchestrator_root, evaluation=sink)
     expected = proof["subject_branch"] if proof else branch
     root = orchestrator_root or repo
-    if holding:
+    lineage = sink.get("lineage")
+    # A pending transport can also be the unreadable own receipt. Preserve its
+    # source diagnostic when there are no independent holds to report.
+    unreadable_own = {
+        row["receipt"] for row in lineage.receipts if row.get("predicates_tried") == ["direct_match"]
+    } if lineage is not None and lineage.status == "unknown" else set()
+    if any(row.get("receipt") not in unreadable_own for row in holding):
         named = _named_subject_holders(repo, root, holding)
         unknown = any(row.get("blocks") == "unknown" for row in holding)
         missing = ("readable holder tip, integration ref and incoming scope" if unknown else
@@ -3039,9 +3106,11 @@ def retained_subject_resolution(repo: Path, branch: str, proof: dict | None = No
         held = {row.get("subject") for row in holding}
         return SubjectResolution("held_missing_proof", held.pop() if len(held) == 1 else None, tuple(holding),
                                  missing, holders=tuple(named), reason="holder_blocks")
-    lineage = sink.get("lineage")
     if lineage is None or lineage.status == "unknown":
         rows = tuple(lineage.receipts) if lineage is not None else ()
+        if holding:
+            held_receipts = {row.get("receipt") for row in holding}
+            rows = tuple(dict(row, blocks="unknown") if row.get("receipt") in held_receipts else row for row in rows)
         return SubjectResolution("held_missing_proof", None, rows, "readable incoming tip and receipt ancestry",
                                  holders=tuple(_named_subject_holders(repo, root, list(rows))),
                                  reason="subject_lineage_unreadable")

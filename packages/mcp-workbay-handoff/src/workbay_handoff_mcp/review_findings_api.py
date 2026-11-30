@@ -36,6 +36,11 @@ from .review_findings import (
 from .review_findings import (
     update_review_finding as _update_review_finding,
 )
+from .review_findings_queries import (
+    apply_reviewer_scratch_findings_gc,
+    collect_stale_nonscratch_open_findings,
+    reconcile_reviewer_scratch_findings_gc,
+)
 from .review_findings_recording import load_stored_batch_receipt
 from .shared_primitives import (
     MAX_RESOLUTION_NOTES_LENGTH,
@@ -501,6 +506,33 @@ class ReviewFindingsListOp(BaseModel):
     ] = "full"
 
 
+class _ReviewFindingsGcOp(BaseModel):
+    apply: Annotated[
+        bool,
+        Field(strict=True, description="Apply the cleanup. Defaults to previewing the eligible findings."),
+    ] = False
+    dry_run: Annotated[
+        bool,
+        Field(strict=True, description="Preview the cleanup even when apply is true."),
+    ] = False
+
+
+class ReviewFindingsScratchGcOp(_ReviewFindingsGcOp):
+    """Preview or retire eligible open reviewer-scratch findings."""
+
+    operation: Literal["gc_scratch"]
+
+
+class ReviewFindingsStaleGcOp(_ReviewFindingsGcOp):
+    """Preview or supersede stale non-scratch findings and skip stale next actions."""
+
+    operation: Literal["gc_stale"]
+    batch_size: Annotated[
+        int,
+        Field(description="Maximum number of stale findings to collect or apply in one call.", ge=1),
+    ] = 200
+
+
 ReviewFindingsParam = Annotated[
     ReviewFindingsRecordOp
     | ReviewFindingsBatchRecordOp
@@ -511,7 +543,9 @@ ReviewFindingsParam = Annotated[
     | ReviewFindingsIntegrateOp
     | ReviewFindingsDispositionOp
     | ReviewFindingsReanchorOp
-    | ReviewFindingsListOp,
+    | ReviewFindingsListOp
+    | ReviewFindingsScratchGcOp
+    | ReviewFindingsStaleGcOp,
     Field(discriminator="operation"),
 ]
 
@@ -526,6 +560,8 @@ _ValidatedReviewFindingOp = (
     | ReviewFindingsDispositionOp
     | ReviewFindingsReanchorOp
     | ReviewFindingsListOp
+    | ReviewFindingsScratchGcOp
+    | ReviewFindingsStaleGcOp
 )
 
 _REVIEW_FINDINGS_ADAPTER: TypeAdapter[_ValidatedReviewFindingOp] = TypeAdapter(ReviewFindingsParam)
@@ -626,12 +662,28 @@ def review_findings(
         Field(
             description=(
                 "Typed review-findings payload. operation selects one of the record, batch_record, "
-                "update, resolve, repair_provenance, merge, integrate, disposition, reanchor, or list variants."
+                "update, resolve, repair_provenance, merge, integrate, disposition, reanchor, list, "
+                "gc_scratch, or gc_stale variants."
             )
         ),
     ],
 ) -> dict:
     review_payload = _validate_review_findings(review)
+    if isinstance(review_payload, (ReviewFindingsScratchGcOp, ReviewFindingsStaleGcOp)):
+        apply = review_payload.apply and not review_payload.dry_run
+        if isinstance(review_payload, ReviewFindingsScratchGcOp):
+            report = apply_reviewer_scratch_findings_gc() if apply else reconcile_reviewer_scratch_findings_gc()
+        else:
+            report = collect_stale_nonscratch_open_findings(apply=apply, batch_size=review_payload.batch_size)
+        ok = report.pop("ok")
+        warnings = report.pop("warnings", None)
+        return _envelope(
+            ok=ok,
+            tool="review_findings",
+            data={"operation": review_payload.operation, **report},
+            entity="finding",
+            warnings=warnings,
+        )
     if isinstance(review_payload, ReviewFindingsRecordOp):
         return record_review_finding(
             session=review_payload.session,

@@ -1724,7 +1724,7 @@ def coordinate_wave(
                     "pass_id": _pass_id_for(s),
                     "status": "deferred",
                     "reason": REASON_NOT_READY,
-                    "error": "lane_manifest_missing: run materialize_offload_lane_manifest",
+                    "error": "lane_manifest_missing: run materialize_offload_manifest",
                 }
             )
         else:

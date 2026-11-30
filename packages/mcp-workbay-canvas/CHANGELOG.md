@@ -3,6 +3,11 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.1.39] — 2026-11-30
+
+### Changed
+- Refresh dependency floors to the WorkBay v0.1.108 handoff (`>=0.3.53`) and orchestrator (`>=0.3.57`) versions.
+
 ## [0.1.38] — 2026-11-30
 
 ### Changed

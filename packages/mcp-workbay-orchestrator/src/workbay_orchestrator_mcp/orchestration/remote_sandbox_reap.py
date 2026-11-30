@@ -129,10 +129,32 @@ _REAP_LINE_RE = re.compile(
     r"^(?P<status>RELEASE_READY|REAPED|SKIPPED_LIVE|SKIPPED_LOCK|SKIPPED_GONE_FAILED|SKIPPED_UNMARKED|SKIPPED_CHANGED) (?P<key>\S+)(?: (?P<detail>[A-Za-z0-9_.:-]+))?$"
 )
 _REAP_HOLD_REASONS = frozenset({"held_lock", "held_live_lease", "held_live_process"})
+_REAP_DEADLINE_REASONS = frozenset({"content_deadline", "delta_deadline", "deadline", "deadline_exhausted"})
 _HEADER_LIST = "# WORKBAY_REMOTE_SANDBOX_REAP op=list"
 _HEADER_PROBE_PREFIX = "# WORKBAY_REMOTE_SANDBOX_REAP op=probe key="
 _HEADER_REAP_PREFIX = "# WORKBAY_REMOTE_SANDBOX_REAP op=reap keys="
+_REAP_PROBE_BATCH_HEADER = "# WORKBAY_STANDALONE_REAP_PROBES"
 DEFAULT_IDLE_SECONDS = 21_600
+
+
+class _ReapDeadlineExhausted(TimeoutError):
+    """The caller has no time left to start the next operation."""
+
+
+def _reap_remaining(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining < 1.0:
+        raise _ReapDeadlineExhausted("remote sandbox reap deadline exhausted")
+    return remaining
+
+
+def _git_timeout(deadline: float | None) -> float:
+    if deadline is None:
+        return GIT_TIMEOUT_S
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise _ReapDeadlineExhausted("remote sandbox reap deadline exhausted")
+    return min(GIT_TIMEOUT_S, remaining)
 
 LANE_OCCUPANT_LIVE_FUNCTION = """_lane_occupant_live() {
   _lk="${1:-}"
@@ -232,6 +254,9 @@ class RemoteSandboxReapReport:
     probe_error: str | None = None
     skipped: bool = False
     skip_reason: str | None = None
+    partial: bool = False
+    next_cursor: str | None = None
+    partial_reason: str | None = None
     gauge: dict[str, int | None] = field(
         default_factory=lambda: {
             "sandbox_count": 0,
@@ -328,6 +353,87 @@ class _RemoteSandboxListing(list[_ListedSandbox | _ListedEvidence]):
         self.invalid_keys: list[str] = []
 
 
+class _ReapProbePending(Exception):
+    """Classification needs a remote reply before it can continue."""
+
+
+def _run_reap_probe_batch(ssh_runner: SshRunner, requests: Sequence[str], *, deadline: float) -> dict[str, str]:
+    remaining = _reap_remaining(deadline)
+    script = [
+        _REAP_PROBE_BATCH_HEADER,
+        "set -eu",
+        # Both probe rounds inherit the operation deadline. Each native probe
+        # still owns its own locks and returns its full proof.
+        "_guard_deadline=$(python3 -c 'import sys,time; "
+        "print(time.monotonic() + max(0, min(float(sys.argv[1]), float(sys.argv[2]) - time.time())))' "
+        f"{remaining!r} {time.time() + remaining!r})",
+        "export _guard_deadline",
+    ]
+    for index, request in enumerate(requests):
+        script.extend(
+            (
+                "bash -s <<'WORKBAY_REAP_PAGE_PROBE'",
+                request.rstrip("\n"),
+                "WORKBAY_REAP_PAGE_PROBE",
+                f"printf '\\nWORKBAY_REAP_PROBE_END {index}\\n'",
+            )
+        )
+    output, error = _run_ssh(ssh_runner, "\n".join(script) + "\n", timeout=_reap_remaining(deadline))
+    if error is not None:
+        raise RuntimeError(f"reap probe batch failed: {error}")
+    replies = {}
+    for index, request in enumerate(requests):
+        reply, marker, output = output.partition(f"\nWORKBAY_REAP_PROBE_END {index}\n")
+        if not marker:
+            raise RuntimeError("incomplete reap probe batch receipt")
+        failure = reply.strip().removeprefix("PROBE_FAILED ")
+        if failure in _REAP_DEADLINE_REASONS:
+            raise _ReapDeadlineExhausted(failure)
+        replies[request] = reply
+    if output:
+        raise RuntimeError("unexpected reap probe batch output")
+    return replies
+
+
+def _classify_reap_page(
+    items: Sequence[_ListedSandbox],
+    classify: Callable[[_ListedSandbox, SshRunner], SandboxVerdict],
+    *,
+    ssh_runner: SshRunner,
+    deadline: float,
+) -> list[SandboxVerdict]:
+    replies: dict[str, str] = {}
+    verdicts: dict[int, SandboxVerdict] = {}
+
+    def reply_to_probe(script: str, *, timeout: float | None = None) -> str:
+        # Only the deadline changes on replay. Keep proof kind, key and
+        # expected Git identities in the request used to bind replies.
+        request = re.sub(r"(?m)^_guard_deadline=.*\n", "", script, count=1)
+        if request not in replies:
+            raise _ReapProbePending(request)
+        return replies[request]
+
+    pending = list(enumerate(items))
+    # A rescue check can be followed by one ordinary source proof.
+    for probe_round in range(3):
+        requests: dict[str, None] = {}
+        retry = []
+        for index, item in pending:
+            _reap_remaining(deadline)
+            try:
+                verdicts[index] = classify(item, reply_to_probe)
+            except _ReapProbePending as exc:
+                requests[exc.args[0]] = None
+                retry.append((index, item))
+        _reap_remaining(deadline)
+        if not retry:
+            return [verdicts[index] for index in range(len(items))]
+        if probe_round < 2:
+            replies.update(_run_reap_probe_batch(ssh_runner, tuple(requests), deadline=deadline))
+            pending = retry
+    raise RuntimeError("reap proof changed during page classification")
+
+
 @dataclass(frozen=True)
 class _MappedRow:
     lane_id: str | None
@@ -393,28 +499,73 @@ def reap_remote_sandboxes(
     ref_lister: RefLister | None = None,
     target_keys: Sequence[str] | None = None,
     target_tip_sha: str | None = None,
+    deadline: float | None = None,
+    limit: int | None = None,
+    cursor: str | None = None,
 ) -> RemoteSandboxReapReport:
     """Reap harvested marker-gated remote VM sandboxes.
 
     Only ``sandbox_harvested`` and ``sandbox_retired_ours`` keys are sent to
     the remote delete script.
-    A probe/parse failure refuses the whole pass: ``probe_error`` is set
-    and ``reaped`` is empty. Call ``plan_remote_sandboxes`` to preview.
+    Transport or framing failures refuse the pass. A per-key deadline
+    keeps the input cursor for retry. Call ``plan_remote_sandboxes`` to preview.
     """
-    return _reap_remote_sandbox_pass(
-        task_ref,
-        ssh_runner=ssh_runner,
-        primary_repo=primary_repo,
-        rows=rows,
-        sandbox_root=sandbox_root,
-        dry_run=False,
-        actor=actor,
-        exclude_keys=exclude_keys,
-        idle_seconds=idle_seconds,
-        ref_lister=ref_lister,
-        target_keys=target_keys,
-        target_tip_sha=target_tip_sha,
-    )
+    next_cursor = None
+    try:
+        if limit is not None:
+            root = _resolve_sandbox_root(sandbox_root)
+            if (
+                not root or deadline is None or limit < 1 or target_keys is not None
+                or (cursor and not _LANE_KEY_RE.fullmatch(cursor))
+            ):
+                return _fail(RemoteSandboxReapReport(dry_run=False), "invalid reap page parameters")
+            sandbox_root = root
+            inventory, error = _list_remote_sandboxes(
+                ssh_runner,
+                root,
+                inventory_only=True,
+                inventory_limit=limit + 1,
+                inventory_cursor=cursor,
+                timeout=min(SSH_TIMEOUT_S, _reap_remaining(deadline)),
+            )
+            if error is not None:
+                _reap_remaining(deadline)
+                return _fail(
+                    RemoteSandboxReapReport(dry_run=False, partial=True, next_cursor=cursor or ""), error
+                )
+            keys = sorted({
+                item.key for item in inventory
+                if isinstance(item, _ListedSandbox) and _LANE_KEY_RE.fullmatch(item.key) and item.key > (cursor or "")
+            })
+            target_keys = keys[:limit]
+            if len(keys) > limit:
+                next_cursor = target_keys[-1]
+        report = _reap_remote_sandbox_pass(
+            task_ref,
+            ssh_runner=ssh_runner,
+            primary_repo=primary_repo,
+            rows=rows,
+            sandbox_root=sandbox_root,
+            dry_run=False,
+            actor=actor,
+            exclude_keys=exclude_keys,
+            idle_seconds=idle_seconds,
+            ref_lister=ref_lister,
+            target_keys=target_keys,
+            target_tip_sha=target_tip_sha,
+            deadline=deadline,
+        )
+    except _ReapDeadlineExhausted as exc:
+        return RemoteSandboxReapReport(
+            dry_run=False, probe_error=str(exc), partial=True, next_cursor=cursor or "",
+            partial_reason="deadline_exhausted",
+        )
+    if deadline is not None and deadline - time.monotonic() < 1.0 and report.probe_error:
+        report.partial_reason = "deadline_exhausted"
+    if limit is not None or report.partial_reason == "deadline_exhausted":
+        report.next_cursor = (cursor or "") if report.probe_error else next_cursor
+        report.partial = report.next_cursor is not None
+    return report
 
 
 # Strict reader for an existing ``.merged/<key>.json``. The marker mtime is the
@@ -638,14 +789,17 @@ def write_merged_marker(
 
 
 def reap_remote_evidence(
-    *, ssh_runner: SshRunner, dry_run: bool = True, sandbox_root: str | None = None
+    *, ssh_runner: SshRunner, dry_run: bool = True, sandbox_root: str | None = None, deadline: float | None = None
 ) -> RemoteSandboxReapReport:
     """Evidence-only maintenance using the same listing and retention policy."""
     report = RemoteSandboxReapReport(dry_run=dry_run)
     root = _resolve_sandbox_root(sandbox_root)
     if root is None:
         return _fail(report, "sandbox_root is empty or unsafe")
-    listed, error = _list_remote_sandboxes(ssh_runner, root, timeout=None)
+    listed, error = _list_remote_sandboxes(
+        ssh_runner, root, timeout=None if deadline is None else _reap_remaining(deadline),
+        evidence_only=deadline is not None,
+    )
     if error:
         return _fail(report, error)
     report.evidence_truncated = listed.evidence_truncated
@@ -659,13 +813,11 @@ def reap_remote_evidence(
         SandboxVerdict(key, None, None, KIND_SANDBOX_UNHARVESTED, None, "invalid_key_spelling")
         for key in listed.invalid_keys
     )
-    report.evidence = _purge_evidence(
-        [item for item in listed if isinstance(item, _ListedEvidence)],
-        ssh_runner,
-        root,
-        dry_run=dry_run,
-        timeout=None,
-    )
+    evidence = [item for item in listed if isinstance(item, _ListedEvidence)]
+    report.evidence = _purge_evidence(evidence, ssh_runner, root, dry_run=dry_run, timeout=None, deadline=deadline)
+    if len(report.evidence) < len(evidence):
+        report.evidence_candidates_remaining += len(evidence) - len(report.evidence)
+        report.evidence_truncated = True
     return report
 
 
@@ -676,6 +828,7 @@ def _purge_evidence(
     *,
     dry_run: bool,
     timeout: float | None = SSH_TIMEOUT_S,
+    deadline: float | None = None,
 ) -> list[EvidenceVerdict]:
     verdicts: list[EvidenceVerdict] = []
     for item in evidence:
@@ -686,7 +839,16 @@ def _purge_evidence(
         elif dry_run:
             verdict = EvidenceVerdict(item.key, "would_reap")
         else:
-            output, error = _run_ssh(ssh_runner, _build_evidence_reap_script(root, item.key), timeout=timeout)
+            call_timeout = timeout
+            if deadline is not None:
+                try:
+                    call_timeout = min(SSH_TIMEOUT_S, _reap_remaining(deadline))
+                except _ReapDeadlineExhausted:
+                    break
+            script = _build_evidence_reap_script(
+                root, item.key, operation_timeout=call_timeout if deadline is not None else None
+            )
+            output, error = _run_ssh(ssh_runner, script, timeout=call_timeout)
             status = output.strip()
             if error or status not in {"reaped", "retained_unmarked", "retained_post_merge_attempt", "skipped_unsafe", "skipped_live"}:
                 verdict = EvidenceVerdict(
@@ -712,6 +874,7 @@ def _reap_remote_sandbox_pass(
     ref_lister: RefLister | None,
     target_keys: Sequence[str] | None,
     target_tip_sha: str | None,
+    deadline: float | None = None,
 ) -> RemoteSandboxReapReport:
     """Classify sandboxes and, when ``dry_run`` is false, delete harvested keys."""
     report = RemoteSandboxReapReport(dry_run=dry_run)
@@ -729,12 +892,14 @@ def _reap_remote_sandbox_pass(
         scoped_target_keys = tuple(dict.fromkeys(str(key) for key in target_keys if str(key)))
         if any(not _LANE_KEY_RE.fullmatch(key) for key in scoped_target_keys):
             return _fail(report, "refusing to reap unsafe target sandbox key")
+        if not scoped_target_keys and deadline is not None:
+            return report
 
     if scoped_target_keys is None:
         inventory, inventory_error = _list_remote_sandboxes(
             ssh_runner,
             root,
-            timeout=SSH_TIMEOUT_S,
+            timeout=SSH_TIMEOUT_S if deadline is None else min(SSH_TIMEOUT_S, _reap_remaining(deadline)),
             inventory_only=True,
         )
         if inventory_error is not None:
@@ -750,10 +915,13 @@ def _reap_remote_sandbox_pass(
     else:
         listing_count = len(scoped_target_keys)
         sandbox_keys = scoped_target_keys
+    list_timeout = _remote_list_timeout(listing_count)
+    if deadline is not None:
+        list_timeout = min(list_timeout, _reap_remaining(deadline))
     listed, list_error = _list_remote_sandboxes(
         ssh_runner,
         root,
-        timeout=_remote_list_timeout(listing_count),
+        timeout=list_timeout,
         target_keys=scoped_target_keys,
         directory_keys=sandbox_keys if scoped_target_keys is None else None,
     )
@@ -784,12 +952,13 @@ def _reap_remote_sandbox_pass(
     ref_branches: list[str] = []
     retired_pins: list[_ReclaimedPin] = []
     if any(_map_key(item.key, mapped_rows) is None for item in actionable):
+        git_budget = {"deadline": deadline} if deadline is not None else {}
         try:
-            ref_branches = list((ref_lister or _list_repo_branches)(repo))
+            ref_branches = list(ref_lister(repo) if ref_lister is not None else _list_repo_branches(repo, **git_budget))
         except Exception as exc:  # noqa: BLE001 — ownership ambiguity must fail closed
             return _fail(report, f"known branch listing failed: {exc}")
         try:
-            retired_pins = _list_repo_reclaimed_pins(repo)
+            retired_pins = _list_repo_reclaimed_pins(repo, **git_budget)
         except Exception as exc:  # noqa: BLE001 — ownership ambiguity must fail closed
             return _fail(report, f"reclaimed branch listing failed: {exc}")
     known_keys = _known_branch_keys(repo, rows, ref_lister=lambda _repo: ref_branches)
@@ -821,13 +990,13 @@ def _reap_remote_sandbox_pass(
 
     harvested_keys: list[str] = []
     rowless_proofs: dict[str, _RowlessProof] = {}
-    for item in actionable:
+    def classify(item: _ListedSandbox, probe: SshRunner) -> SandboxVerdict:
         branch_candidates = branches_by_key.get(item.key, [])
-        verdict = _classify(
+        return _classify(
             item,
             mapped_rows,
             repo,
-            ssh_runner=ssh_runner,
+            ssh_runner=probe,
             sandbox_root=root,
             rowless_branch=branch_candidates[0] if len(branch_candidates) == 1 else None,
             rowless_ours=item.key in known_keys,
@@ -843,10 +1012,20 @@ def _reap_remote_sandbox_pass(
             idle_seconds=max(0, int(idle_seconds)),
             rowless_proofs=rowless_proofs,
             target_tip_sha=target_tip_sha,
+            deadline=deadline,
         )
+
+    if deadline is None:
+        verdicts = [classify(item, ssh_runner) for item in actionable]
+    else:
+        try:
+            verdicts = _classify_reap_page(actionable, classify, ssh_runner=ssh_runner, deadline=deadline)
+        except RuntimeError as exc:
+            return _fail(report, str(exc))
+    for verdict in verdicts:
         report.verdicts.append(verdict)
         if verdict.kind in {KIND_SANDBOX_HARVESTED, KIND_SANDBOX_RETIRED_OURS}:
-            harvested_keys.append(item.key)
+            harvested_keys.append(verdict.sandbox_key)
 
     retired_key_set = {verdict.sandbox_key for verdict in report.verdicts if verdict.kind == KIND_SANDBOX_RETIRED_OURS}
     for item in listed:
@@ -865,7 +1044,8 @@ def _reap_remote_sandbox_pass(
         return report
 
     reap_lines, reap_error = _reap_remote_sandboxes(
-        ssh_runner, root, harvested_keys, rowless_proofs=rowless_proofs, idle_seconds=max(0, int(idle_seconds))
+        ssh_runner, root, harvested_keys, rowless_proofs=rowless_proofs,
+        idle_seconds=max(0, int(idle_seconds)), deadline=deadline,
     )
     if reap_error is not None:
         report.verdicts = [
@@ -899,6 +1079,8 @@ def _reap_remote_sandbox_pass(
                 )
             )
         report.probe_error = reap_error
+        if reap_error in _REAP_DEADLINE_REASONS:
+            report.partial_reason = "deadline_exhausted"
         report.reaped = []
         return report
 
@@ -979,6 +1161,10 @@ def _reap_remote_sandbox_pass(
                 )
             )
         elif status == "SKIPPED_CHANGED":
+            detail = match.group("detail")
+            if detail in _REAP_DEADLINE_REASONS:
+                report.probe_error = detail
+                report.partial_reason = "deadline_exhausted"
             updated.append(
                 SandboxVerdict(
                     sandbox_key=key,
@@ -986,12 +1172,12 @@ def _reap_remote_sandbox_pass(
                     branch=branch,
                     kind=(
                         KIND_PROBE_FAILED
-                        if match.group("detail") in {"content_deadline", "content_unknown", "content_unsafe_path"}
+                        if detail in _REAP_DEADLINE_REASONS or detail in {"content_unknown", "content_unsafe_path"}
                         else KIND_SANDBOX_UNHARVESTED
                     ),
                     tip_sha=tip_sha,
                     reason="remote re-probe: rowless generation, tree, cleanliness or idle proof changed"
-                    + (f": {match.group('detail')}" if match.group("detail") else ""),
+                    + (f": {detail}" if detail else ""),
                 )
             )
         elif status == "SKIPPED_LIVE":
@@ -1274,7 +1460,7 @@ def _index_rows(
     return indexed
 
 
-def _list_repo_branches(primary_repo: Path) -> list[str]:
+def _list_repo_branches(primary_repo: Path, *, deadline: float | None = None) -> list[str]:
     """List every local, salvage, and remote branch known to this repository."""
     try:
         proc = subprocess.run(
@@ -1291,7 +1477,7 @@ def _list_repo_branches(primary_repo: Path) -> list[str]:
             capture_output=True,
             text=True,
             check=False,
-            timeout=GIT_TIMEOUT_S,
+            timeout=_git_timeout(deadline),
             stdin=subprocess.DEVNULL,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -1302,7 +1488,7 @@ def _list_repo_branches(primary_repo: Path) -> list[str]:
     return [line.strip() for line in proc.stdout.splitlines() if len(line.split()) == 1]
 
 
-def _list_repo_reclaimed_pins(primary_repo: Path) -> list[_ReclaimedPin]:
+def _list_repo_reclaimed_pins(primary_repo: Path, *, deadline: float | None = None) -> list[_ReclaimedPin]:
     """Return branch identities and resolvable commits encoded by reclaimed refs.
 
     Landed feature branches use refs/reclaimed/<prefix>-<lane>; older pins may
@@ -1322,7 +1508,7 @@ def _list_repo_reclaimed_pins(primary_repo: Path) -> list[_ReclaimedPin]:
             capture_output=True,
             text=True,
             check=False,
-            timeout=GIT_TIMEOUT_S,
+            timeout=_git_timeout(deadline),
             stdin=subprocess.DEVNULL,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -1348,7 +1534,7 @@ def _list_repo_reclaimed_pins(primary_repo: Path) -> list[_ReclaimedPin]:
             continue
         seen.add(branch)
         commit_output, commit_error = _run_local_git(
-            primary_repo, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"
+            primary_repo, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}", deadline=deadline
         )
         commit_sha = commit_output.strip().lower() if commit_error is None else ""
         if re.fullmatch(r"[0-9a-f]{40}", commit_sha) is None:
@@ -1417,6 +1603,7 @@ def _classify(
     idle_seconds: int = DEFAULT_IDLE_SECONDS,
     rowless_proofs: dict[str, _RowlessProof] | None = None,
     target_tip_sha: str | None = None,
+    deadline: float | None = None,
 ) -> SandboxVerdict:
     mapped = _map_key(item.key, indexed_rows)
     if mapped is None and not rowless_ours and not retired_branches:
@@ -1484,13 +1671,13 @@ def _classify(
             return SandboxVerdict(item.key, row.lane_id if row else None, branch, KIND_SANDBOX_UNHARVESTED,
                                   item.tip_sha, "rescue_pending")
     if isinstance(mapped, _AmbiguousRows):
-        alias = _terminal_alias_product(mapped.rows, item, repo, target_tip_sha)
+        alias = _terminal_alias_product(mapped.rows, item, repo, target_tip_sha, deadline=deadline)
         if alias is not None:
             branch, tip = alias
             # A preserved ancestor need not carry its host's later commits.
             # Authenticate complete host custody locally, then revalidate the
             # exact remote witness rather than requiring host descendants there.
-            probe_tip = item.tip_sha if item.tip_sha and _tip_is_ancestor(repo, item.tip_sha, tip) else tip
+            probe_tip = item.tip_sha if item.tip_sha and _tip_is_ancestor(repo, item.tip_sha, tip, deadline=deadline) else tip
             raw, error = _run_ssh(
                 ssh_runner, _build_rowless_probe_script(sandbox_root, item.key, host_tip=probe_tip, mapped_product=True)
             )
@@ -1506,7 +1693,7 @@ def _classify(
                     and proof.key == item.key
                     and proof.tip == item.tip_sha
                 ):
-                    preserved, detail = _mapped_product_custody(repo, entries or {}, proof, tip)
+                    preserved, detail = _mapped_product_custody(repo, entries or {}, proof, tip, deadline=deadline)
                     if preserved:
                         if rowless_proofs is not None:
                             rowless_proofs[item.key] = replace(proof, host_tip=probe_tip, mapped_product=True)
@@ -1607,6 +1794,7 @@ def _classify(
             ssh_runner=ssh_runner,
             sandbox_root=sandbox_root,
             rowless_proofs=rowless_proofs,
+            deadline=deadline,
         )
     status = (row.status or "").strip().lower()
     if target_tip_sha is not None:
@@ -1616,6 +1804,7 @@ def _classify(
             expected_tip=target_tip_sha,
             landing_commit=row.landing_commit_sha,
             allow_transition_probe=True,
+            deadline=deadline,
         )
         if not preserved:
             return SandboxVerdict(
@@ -1631,12 +1820,14 @@ def _classify(
         host_tip = target_tip_sha or row.branch_tip_sha
         if host_tip is not None:
             preserved, detail = _remote_lane_product_preserved(
-                item, repo, expected_tip=host_tip, landing_commit=row.landing_commit_sha, allow_transition_probe=True
+                item, repo, expected_tip=host_tip, landing_commit=row.landing_commit_sha,
+                allow_transition_probe=True, deadline=deadline,
             )
         else:
-            host_tip, _entries, error = _host_branch_blobs(repo, row.branch or "")
+            host_tip, _entries, error = _host_branch_blobs(repo, row.branch or "", deadline=deadline)
             preserved = (
-                error is None and item.tip_sha is not None and _tip_is_ancestor(repo, item.tip_sha, host_tip or "")
+                error is None and item.tip_sha is not None
+                and _tip_is_ancestor(repo, item.tip_sha, host_tip or "", deadline=deadline)
             )
             detail = error or "remote tip is not preserved on the local lane branch"
         if not preserved:
@@ -1649,7 +1840,9 @@ def _classify(
                 f"lane row status {status}: source proof unavailable: {detail}",
             )
         probe_tip = (
-            item.tip_sha if item.tip_sha and _tip_is_ancestor(repo, item.tip_sha, host_tip or "") else host_tip or ""
+            item.tip_sha
+            if item.tip_sha and _tip_is_ancestor(repo, item.tip_sha, host_tip or "", deadline=deadline)
+            else host_tip or ""
         )
         raw, error = _run_ssh(
             ssh_runner, _build_rowless_probe_script(sandbox_root, item.key, host_tip=probe_tip, mapped_product=True)
@@ -1674,7 +1867,7 @@ def _classify(
                 probe_refusal=_parse_dirty_probe(raw),
             )
         preserved, detail = _mapped_product_custody(
-            repo, _entries or {}, proof, host_tip or "", transition_tip=row.branch_tip_sha
+            repo, _entries or {}, proof, host_tip or "", transition_tip=row.branch_tip_sha, deadline=deadline
         )
         if not preserved:
             return SandboxVerdict(
@@ -1713,8 +1906,9 @@ def _classify_rowless_ours(
     ssh_runner: SshRunner,
     sandbox_root: str,
     rowless_proofs: dict[str, _RowlessProof] | None = None,
+    deadline: float | None = None,
 ) -> SandboxVerdict:
-    host_tip, host_entries, host_error = _host_branch_blobs(repo, branch)
+    host_tip, host_entries, host_error = _host_branch_blobs(repo, branch, deadline=deadline)
     if host_error is not None:
         return _rowless_verdict(item, branch, KIND_PROBE_FAILED, host_error)
 
@@ -1769,6 +1963,8 @@ def _classify_reclaimed_pin(
         )
     try:
         raw, probe_error = _run_ssh(ssh_runner, _build_rowless_probe_script(sandbox_root, item.key, host_tip=pin_sha))
+    except _ReapProbePending:
+        raise
     except Exception as exc:  # noqa: BLE001 — failed content proof is never reap authority
         return _rowless_verdict(item, branch, KIND_SANDBOX_UNHARVESTED, f"reclaimed pin proof failed: {exc}")
     if probe_error is not None:
@@ -1813,19 +2009,23 @@ def _rowless_verdict(
     )
 
 
-def _host_branch_blobs(repo: Path, branch: str) -> tuple[str | None, TreeEntries | None, str | None]:
+def _host_branch_blobs(
+    repo: Path, branch: str, *, deadline: float | None = None
+) -> tuple[str | None, TreeEntries | None, str | None]:
     if not branch or branch.startswith("-") or ".." in branch or "\n" in branch or "\r" in branch:
         return None, None, f"unsafe known branch name: {branch!r}"
     # This proof reads the branch tip and its tree directly. A shallow host
     # clone can still prove exact content equality when that tip is available;
     # ancestry traversal is not part of this rowless content check.
-    tip_proc, tip_error = _run_local_git(repo, "rev-parse", "--verify", "--end-of-options", f"{branch}^{{commit}}")
+    tip_proc, tip_error = _run_local_git(
+        repo, "rev-parse", "--verify", "--end-of-options", f"{branch}^{{commit}}", deadline=deadline
+    )
     if tip_error is not None:
         return None, None, f"host tip probe failed for {branch}: {tip_error}"
     tip = tip_proc.strip().lower()
     if not re.fullmatch(r"[0-9a-f]{40}", tip):
         return None, None, f"host tip probe returned malformed sha for {branch}"
-    tree_output, tree_error = _run_local_git(repo, "ls-tree", "-rz", "--full-tree", tip)
+    tree_output, tree_error = _run_local_git(repo, "ls-tree", "-rz", "--full-tree", tip, deadline=deadline)
     if tree_error is not None:
         return None, None, f"host tree probe failed for {branch}: {tree_error}"
     entries, parse_error = _parse_ls_tree(tree_output)
@@ -1839,7 +2039,7 @@ def _host_branch_blobs(repo: Path, branch: str) -> tuple[str | None, TreeEntries
                 ["git", "-C", str(repo), "archive", "--format=tar", tip],
                 stdout=archive,
                 stderr=subprocess.PIPE,
-                timeout=GIT_TIMEOUT_S,
+                timeout=_git_timeout(deadline),
                 stdin=subprocess.DEVNULL,
                 check=False,
             )
@@ -1847,7 +2047,12 @@ def _host_branch_blobs(repo: Path, branch: str) -> tuple[str | None, TreeEntries
                 return None, None, f"host export failed for {branch}: git exited {proc.returncode}"
             archive.seek(0)
             with tarfile.open(fileobj=archive, mode="r|") as exported:
-                paths = {member.name for member in exported if not member.isdir()}
+                paths = set()
+                for member in exported:
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise _ReapDeadlineExhausted("remote sandbox reap deadline exhausted")
+                    if not member.isdir():
+                        paths.add(member.name)
         if not paths <= entries.keys():
             return None, None, f"host export contains unknown paths for {branch}"
     except (OSError, subprocess.TimeoutExpired, tarfile.TarError) as exc:
@@ -1855,13 +2060,13 @@ def _host_branch_blobs(repo: Path, branch: str) -> tuple[str | None, TreeEntries
     return tip, {path: entries[path] for path in paths}, None
 
 
-def _run_local_git(repo: Path, *args: str) -> tuple[str, str | None]:
+def _run_local_git(repo: Path, *args: str, deadline: float | None = None) -> tuple[str, str | None]:
     try:
         proc = subprocess.run(
             ["git", "-C", str(repo), *args],
             capture_output=True,
             check=False,
-            timeout=GIT_TIMEOUT_S,
+            timeout=_git_timeout(deadline),
             stdin=subprocess.DEVNULL,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -1985,7 +2190,7 @@ def _parse_mapped_delta(raw: str) -> _MappedDelta | None:
 
 
 def _mapped_transition_preserved(
-    repo: Path, entries: TreeEntries, proof: _RowlessProof, host_tip: str
+    repo: Path, entries: TreeEntries, proof: _RowlessProof, host_tip: str, *, deadline: float | None = None
 ) -> tuple[bool, str]:
     delta = _parse_mapped_delta(proof.delta)
     if delta is None:
@@ -1994,7 +2199,7 @@ def _mapped_transition_preserved(
         return False, "delta_host_tip_unverified"
     # Preserve the existing host completeness and provenance authentication.
     if not proof.translated_source_commit or not _mapped_history_preserved(
-        repo, replace(proof, tree=delta.base_tree), host_tip
+        repo, replace(proof, tree=delta.base_tree), host_tip, deadline=deadline
     ):
         return False, "delta_base_unpreserved"
     resulting = dict(entries)
@@ -2011,7 +2216,7 @@ def _mapped_transition_preserved(
     def local(*args: str, data: str | None = None) -> str:
         proc = subprocess.run(
             ["git", "-C", str(repo), "--no-replace-objects", *args], input=data.encode() if data is not None else None,
-            capture_output=True, check=True, timeout=GIT_TIMEOUT_S, env=env,
+            capture_output=True, check=True, timeout=_git_timeout(deadline), env=env,
         )
         return proc.stdout.decode("utf-8", "surrogateescape")
 
@@ -2056,7 +2261,8 @@ def _mapped_transition_preserved(
 
 
 def _mapped_product_custody(
-    repo: Path, entries: TreeEntries, proof: _RowlessProof, host_tip: str, *, transition_tip: str | None = None
+    repo: Path, entries: TreeEntries, proof: _RowlessProof, host_tip: str, *,
+    transition_tip: str | None = None, deadline: float | None = None,
 ) -> tuple[bool, str]:
     """The one mapped-product custody invariant shared by every mapped caller.
 
@@ -2064,8 +2270,8 @@ def _mapped_product_custody(
     ancestry alone can never retire it; only the exact landed transition can.
     """
     if proof.delta:
-        return _mapped_transition_preserved(repo, entries, proof, transition_tip or host_tip)
-    if _mapped_history_preserved(repo, proof, host_tip):
+        return _mapped_transition_preserved(repo, entries, proof, transition_tip or host_tip, deadline=deadline)
+    if _mapped_history_preserved(repo, proof, host_tip, deadline=deadline):
         return True, "mapped_history_preserved"
     return False, "mapped reachable_history or synthetic-base translation is unpreserved"
 
@@ -2109,7 +2315,7 @@ def _map_key(key: str, indexed_rows: Sequence[tuple[_MappedRow, str]]) -> _Mappe
 
 
 def _terminal_alias_product(
-    rows: Sequence[_MappedRow], item: _ListedSandbox, repo: Path, target_tip: str | None
+    rows: Sequence[_MappedRow], item: _ListedSandbox, repo: Path, target_tip: str | None, *, deadline: float | None = None
 ) -> tuple[str, str] | None:
     """Require all aliases to belong to one landed history, without choosing a row."""
     branches = {row.branch for row in rows}
@@ -2127,17 +2333,17 @@ def _terminal_alias_product(
     # cannot hide malformed or unlanded evidence on another alias.
     for row in receipts:
         if not _remote_lane_product_preserved(
-            item, repo, expected_tip=row.branch_tip_sha or "", landing_commit=row.landing_commit_sha
+            item, repo, expected_tip=row.branch_tip_sha or "", landing_commit=row.landing_commit_sha, deadline=deadline
         )[0]:
             return None
     products = {
         row.branch_tip_sha
         for row in receipts
-        if all(_tip_is_ancestor(repo, tip, row.branch_tip_sha or "") for tip in tips)
+        if all(_tip_is_ancestor(repo, tip, row.branch_tip_sha or "", deadline=deadline) for tip in tips)
         and (
             target_tip is None
             or _remote_lane_product_preserved(
-                item, repo, expected_tip=target_tip, landing_commit=row.landing_commit_sha
+                item, repo, expected_tip=target_tip, landing_commit=row.landing_commit_sha, deadline=deadline
             )[0]
         )
     }
@@ -2166,7 +2372,7 @@ def _row_text(row: Mapping[str, Any] | Any, key: str) -> str | None:
     return value or None
 
 
-def _tip_is_ancestor(repo: Path, tip_sha: str, branch: str) -> bool:
+def _tip_is_ancestor(repo: Path, tip_sha: str, branch: str, *, deadline: float | None = None) -> bool:
     if not _SHA_RE.fullmatch(tip_sha):
         return False
     if not branch or branch.startswith("-") or ".." in branch or "\n" in branch:
@@ -2179,7 +2385,7 @@ def _tip_is_ancestor(repo: Path, tip_sha: str, branch: str) -> bool:
             capture_output=True,
             text=True,
             check=False,
-            timeout=GIT_TIMEOUT_S,
+            timeout=_git_timeout(deadline),
             stdin=subprocess.DEVNULL,
             env=env,
         )
@@ -2188,7 +2394,9 @@ def _tip_is_ancestor(repo: Path, tip_sha: str, branch: str) -> bool:
     return proc.returncode == 0
 
 
-def _mapped_history_preserved(repo: Path, proof: _RowlessProof, host_tip: str) -> bool:
+def _mapped_history_preserved(
+    repo: Path, proof: _RowlessProof, host_tip: str, *, deadline: float | None = None
+) -> bool:
     """Authenticate exact ancestry or the unchanged parentless native base.
 
     The remote guard permits translation only for HEAD == sandbox_base_commit;
@@ -2197,22 +2405,26 @@ def _mapped_history_preserved(repo: Path, proof: _RowlessProof, host_tip: str) -
     """
     # A shallow/partial/grafted host tip is not complete object custody even
     # when the remote HEAD object happens to be present there.
-    shallow, error = _run_local_git(repo, "rev-parse", "--is-shallow-repository")
+    shallow, error = _run_local_git(repo, "rev-parse", "--is-shallow-repository", deadline=deadline)
     if error is not None or shallow.strip() != "false":
         return False
-    grafts, error = _run_local_git(repo, "rev-parse", "--path-format=absolute", "--git-path", "info/grafts")
+    grafts, error = _run_local_git(
+        repo, "rev-parse", "--path-format=absolute", "--git-path", "info/grafts", deadline=deadline
+    )
     if error is not None or not grafts.strip() or os.path.lexists(grafts.strip()):
         return False
     source = proof.translated_source_commit or proof.tip
-    if not _tip_is_ancestor(repo, source, host_tip):
+    if not _tip_is_ancestor(repo, source, host_tip, deadline=deadline):
         return False
     _objects, error = _run_local_git(
-        repo, "--no-replace-objects", "rev-list", "--objects", "--missing=error", "--quiet", source, "--"
+        repo, "--no-replace-objects", "rev-list", "--objects", "--missing=error", "--quiet", source, "--",
+        deadline=deadline,
     )
     if error is not None:
         return False
     tree, error = _run_local_git(
-        repo, "--no-replace-objects", "rev-parse", "--verify", "--end-of-options", f"{source}^{{tree}}"
+        repo, "--no-replace-objects", "rev-parse", "--verify", "--end-of-options", f"{source}^{{tree}}",
+        deadline=deadline,
     )
     return error is None and tree.strip() == proof.tree
 
@@ -2224,6 +2436,7 @@ def _remote_lane_product_preserved(
     expected_tip: str,
     landing_commit: str | None,
     allow_transition_probe: bool = False,
+    deadline: float | None = None,
 ) -> tuple[bool, str]:
     """Establish mapped product eligibility, before complete history proof.
 
@@ -2241,7 +2454,7 @@ def _remote_lane_product_preserved(
         return False, "host landing ancestry evidence is unavailable"
     if item.tip_sha is None:
         return False, "remote sandbox tip is unavailable"
-    if not _tip_is_ancestor(repo, expected_tip, landing_commit or ""):
+    if not _tip_is_ancestor(repo, expected_tip, landing_commit or "", deadline=deadline):
         return False, "registered host lane tip is not preserved in the landing history"
     if item.tip_sha == expected_tip:
         return True, "exact remote commit is preserved in host landing history"
@@ -2264,7 +2477,7 @@ def _remote_lane_product_preserved(
             capture_output=True,
             text=True,
             check=False,
-            timeout=GIT_TIMEOUT_S,
+            timeout=_git_timeout(deadline),
             stdin=subprocess.DEVNULL,
             env=env,
         )
@@ -2292,6 +2505,9 @@ def _list_remote_sandboxes(
     target_keys: Sequence[str] | None = None,
     inventory_only: bool = False,
     directory_keys: Sequence[str] | None = None,
+    inventory_limit: int | None = None,
+    inventory_cursor: str | None = None,
+    evidence_only: bool = False,
 ) -> tuple[_RemoteSandboxListing, str | None]:
     result, error = _run_ssh(
         ssh_runner,
@@ -2300,6 +2516,9 @@ def _list_remote_sandboxes(
             target_keys=target_keys,
             inventory_only=inventory_only,
             directory_keys=directory_keys,
+            inventory_limit=inventory_limit,
+            inventory_cursor=inventory_cursor,
+            evidence_only=evidence_only,
             operation_timeout=timeout,
         ),
         timeout=timeout,
@@ -2372,13 +2591,16 @@ def _reap_remote_sandboxes(
     *,
     rowless_proofs: Mapping[str, _RowlessProof] | None = None,
     idle_seconds: int = DEFAULT_IDLE_SECONDS,
+    deadline: float | None = None,
 ) -> tuple[list[str], str | None]:
     safe_keys = [key for key in keys if _LANE_KEY_RE.fullmatch(key)]
     if len(safe_keys) != len(keys):
         return [], "refusing to reap unsafe sandbox key"
-    result, error = _run_ssh(
-        ssh_runner, _build_reap_script(root, safe_keys, rowless_proofs=rowless_proofs, idle_seconds=idle_seconds)
+    timeout = SSH_TIMEOUT_S if deadline is None else min(SSH_TIMEOUT_S, _reap_remaining(deadline))
+    script = _build_reap_script(
+        root, safe_keys, rowless_proofs=rowless_proofs, idle_seconds=idle_seconds, operation_timeout=timeout
     )
+    result, error = _run_ssh(ssh_runner, script, timeout=timeout)
     if error is not None:
         return [], error
     lines = [line.strip() for line in result.splitlines() if line.strip()]
@@ -2393,6 +2615,10 @@ def _reap_remote_sandboxes(
             return [], f"unexpected reap output: {line!r}"
         response_keys.append(match.group("key"))
     if len(response_keys) != len(safe_keys) or set(response_keys) != set(safe_keys):
+        # The timeout wrapper can append its full fallback after an emitted
+        # prefix. Treat that page as deferred without trusting the prefix.
+        if safe_keys and lines[-len(safe_keys):] == [f"SKIPPED_CHANGED {key} content_deadline" for key in safe_keys]:
+            return [], "content_deadline"
         expected = ",".join(safe_keys)
         received = ",".join(response_keys)
         return [], f"response_keys_mismatch: expected={expected} received={received}"
@@ -3528,7 +3754,7 @@ _writer_exclusions() {
     )
 
 
-def _bounded_native_script(payload: str, failure: str) -> str:
+def _bounded_native_script(payload: str, failure: str, *, inherit_deadline: bool = False) -> str:
     """Bound the entire lock-owning process group, including shell opens.
 
     RES-02/RES-03 (Release It!, ch. 5): a checked path can be replaced before
@@ -3538,6 +3764,8 @@ def _bounded_native_script(payload: str, failure: str) -> str:
     """
     deadline_line = next(line for line in payload.splitlines() if line.startswith("_guard_deadline="))
     payload = payload.replace(deadline_line + "\n", "", 1)
+    if inherit_deadline:
+        deadline_line = ""
     delimiter = "WORKBAY_BOUNDED_NATIVE_PAYLOAD"
     assert delimiter not in payload
     return f"""{payload.splitlines()[0]}
@@ -4131,8 +4359,28 @@ def _build_list_script(
     inventory_only: bool = False,
     directory_keys: Sequence[str] | None = None,
     operation_timeout: float | None = None,
+    inventory_limit: int | None = None,
+    inventory_cursor: str | None = None,
+    evidence_only: bool = False,
 ) -> str:
     if inventory_only:
+        if inventory_limit is not None:
+            return f"""{_HEADER_LIST}
+set -eu
+export LC_ALL=C
+ROOT={_sh_single_quote(root)}
+_cursor={_sh_single_quote(inventory_cursor or "")}
+_left={inventory_limit}
+for _sd in "$ROOT"/*; do
+  _sk="${{_sd##*/}}"
+  [[ "$_sk" =~ {_LANE_KEY_RE.pattern} && "$_sk" > "$_cursor" ]] || continue
+  [ -d "$_sd" ] && [ -f "$_sd/.workbay-lane-sandbox" ] || continue
+  [ ! -f "$_sd/.workbay-attempt-evidence" ] || continue
+  printf 'SANDBOX %s tip=MISSING occupant=idle lock=free tree=MISSING idle=0\\n' "$_sk"
+  _left=$((_left - 1))
+  [ "$_left" -ne 0 ] || break
+done
+"""
         return f"""{_HEADER_LIST}
 set -eu
 ROOT={_sh_single_quote(root)}
@@ -4198,19 +4446,25 @@ done
         if directory_keys is None
         else (" ".join(f'"$ROOT"/{_sh_single_quote(key)}' for key in directory_keys) or "''")
     )
+    # Evidence retention needs marker status and cheap sandbox exclusion
+    # receipts, so it can omit the Git and process inventory.
+    rescue_helpers = "" if evidence_only else _RESCUE_PRESENCE_SH
     return f"""{_HEADER_LIST}
 set -eu
 {helpers}
-{_RESCUE_PRESENCE_SH}
+{rescue_helpers}
+_evidence_only={int(evidence_only)}
 _evidence_candidates=$(mktemp "${{TMPDIR:-/tmp}}/workbay-evidence-candidates.XXXXXX")
 _evidence_sorted="$_evidence_candidates.sorted"
 _process_snapshot=$(mktemp /tmp/workbay-process-cwds.XXXXXX)
 trap 'rm -f "$_evidence_candidates" "$_evidence_sorted" "$_process_snapshot"' EXIT
-for _cwd in /proc/[0-9]*/cwd; do
-  [ -L "$_cwd" ] || continue
-  _target=$(readlink "$_cwd" 2>/dev/null) || continue
-  printf '%s\\n' "$_target" >> "$_process_snapshot"
-done
+if [ "$_evidence_only" -eq 0 ]; then
+  for _cwd in /proc/[0-9]*/cwd; do
+    [ -L "$_cwd" ] || continue
+    _target=$(readlink "$_cwd" 2>/dev/null) || continue
+    printf '%s\\n' "$_target" >> "$_process_snapshot"
+  done
+fi
 _evidence_now=$(date +%s)
 for _sd in {directory_loop}; do
   [ -d "$_sd" ] || continue
@@ -4231,6 +4485,10 @@ for _sd in {directory_loop}; do
     continue
   fi
   [ -f "$_sd/.workbay-lane-sandbox" ] || continue
+  if [ "$_evidence_only" -eq 1 ]; then
+    printf 'SANDBOX %s tip=MISSING occupant=idle lock=free tree=MISSING idle=0\\n' "$_sk"
+    continue
+  fi
   _tip=MISSING
   if _git_admin_shape_safe "$_sd" && _rev=$(git -C "$_sd" --work-tree="$_sd" --git-dir="$_sd/.git" rev-parse HEAD 2>/dev/null); then
     _tip="$_rev"
@@ -4271,7 +4529,7 @@ fi
 """
 
 
-def _build_evidence_reap_script(root: str, key: str) -> str:
+def _build_evidence_reap_script(root: str, key: str, *, operation_timeout: float | None = None) -> str:
     if not _SANDBOX_KEY_RE.fullmatch(key) or not _EVIDENCE_KEY_RE.fullmatch(key):
         raise ValueError("unsafe evidence key")
     lane_key = key.removeprefix("attempt-evidence-").rsplit("-", 2)[0]
@@ -4283,9 +4541,9 @@ def _build_evidence_reap_script(root: str, key: str) -> str:
         for prefix in ("workbay-lane", "grok-lane")
         for suffix in ("", "-sv")
     )
-    return f"""# WORKBAY_REMOTE_SANDBOX_REAP op=evidence key={key}
+    payload = f"""# WORKBAY_REMOTE_SANDBOX_REAP op=evidence key={key}
 set -eu
-{_remote_helpers(root)}
+{_remote_helpers(root, operation_timeout=operation_timeout)}
 exec 8>"$ROOT/.reap.lock"
 flock -n 8 || {{ echo skipped_unsafe; exit 0; }}
 _sd="$ROOT/{key}"
@@ -4332,6 +4590,7 @@ else
   echo skipped_unsafe
 fi
 """
+    return payload if operation_timeout is None else _bounded_native_script(payload, "skipped_unsafe")
 
 
 def _build_rowless_probe_script(
@@ -4511,8 +4770,9 @@ def _build_reap_script(
     *,
     rowless_proofs: Mapping[str, _RowlessProof] | None = None,
     idle_seconds: int = DEFAULT_IDLE_SECONDS,
+    operation_timeout: float | None = None,
 ) -> str:
-    helpers = _remote_helpers(root, mapped_proof=True)
+    helpers = _remote_helpers(root, operation_timeout=operation_timeout, mapped_proof=True)
     header = _HEADER_REAP_PREFIX + ",".join(keys)
     calls_list: list[str] = []
     for key in keys:

@@ -4,67 +4,67 @@
       {
         "matcher": "Edit|Write|apply_patch|create_file|replace_string_in_file|multi_replace_string_in_file",
         "type": "command",
-        "command": "scripts/hooks/_launch_python.sh scripts/hooks/_run_guard.py .github/hooks/guard-worktree-drift.py 1",
+        "command": "scripts/hooks/_launch_python.sh scripts/hooks/_run_guard.py --fail-mode=closed .github/hooks/guard-worktree-drift.py 1 || exit 2",
         "timeout": 5
       },
       {
         "matcher": "Edit|Write|apply_patch|create_file|replace_string_in_file|multi_replace_string_in_file",
         "type": "command",
-        "command": "scripts/hooks/_launch_python.sh scripts/hooks/_run_guard.py .github/hooks/guard-main-branch.py",
+        "command": "scripts/hooks/_launch_python.sh scripts/hooks/_run_guard.py --fail-mode=closed .github/hooks/guard-main-branch.py || exit 2",
         "timeout": 5
       },
       {
         "matcher": "Bash",
         "type": "command",
-        "command": "scripts/hooks/_launch_python.sh scripts/hooks/_run_guard.py scripts/hooks/guard-bash-main-branch.py",
+        "command": "scripts/hooks/_launch_python.sh scripts/hooks/_run_guard.py --fail-mode=closed scripts/hooks/guard-bash-main-branch.py || exit 2",
         "timeout": 5
       },
       {
         "matcher": "Bash",
         "type": "command",
-        "command": "scripts/hooks/_launch_python.sh scripts/hooks/_run_guard.py scripts/hooks/guard-bash-lifecycle-primitives.py",
+        "command": "scripts/hooks/_launch_python.sh scripts/hooks/_run_guard.py --fail-mode=closed scripts/hooks/guard-bash-lifecycle-primitives.py || exit 2",
         "timeout": 5
       },
       {
         "matcher": "Bash|run_in_terminal",
         "type": "command",
-        "command": "scripts/hooks/_launch_python.sh scripts/hooks/_run_guard.py scripts/hooks/guard-bash-remote-gate-routing.py",
+        "command": "scripts/hooks/_launch_python.sh scripts/hooks/_run_guard.py --fail-mode=closed scripts/hooks/guard-bash-remote-gate-routing.py || exit 2",
         "timeout": 5
       },
       {
         "matcher": "Bash|Grep|Glob",
         "type": "command",
-        "command": "scripts/hooks/_launch_python.sh scripts/hooks/_run_guard.py --fail-mode=closed --policy-aware scripts/hooks/guard-codemap-first.py",
+        "command": "scripts/hooks/_launch_python.sh scripts/hooks/_run_guard.py --fail-mode=closed --policy-aware scripts/hooks/guard-codemap-first.py || exit 2",
         "timeout": 5
       },
       {
         "matcher": "Edit|Write",
         "type": "command",
-        "command": "scripts/hooks/_launch_python.sh scripts/hooks/_run_guard.py scripts/hooks/guard-task-plan-findings.py",
+        "command": "scripts/hooks/_launch_python.sh scripts/hooks/_run_guard.py --fail-mode=closed scripts/hooks/guard-task-plan-findings.py || exit 2",
         "timeout": 5
       },
       {
         "matcher": "Edit|Write",
         "type": "command",
-        "command": "scripts/hooks/_launch_python.sh scripts/hooks/_run_guard.py scripts/hooks/guard-generated-render-write.py",
+        "command": "scripts/hooks/_launch_python.sh scripts/hooks/_run_guard.py --fail-mode=closed scripts/hooks/guard-generated-render-write.py || exit 2",
         "timeout": 5
       },
       {
         "matcher": "mcp_workbay-handoff-mcp_record_event|mcp_workbay-handoff-mcp_close_slice|mcp__workbay-handoff-mcp__record_event|mcp__workbay-handoff-mcp__close_slice",
         "type": "command",
-        "command": "scripts/hooks/_launch_python.sh scripts/hooks/_run_guard.py scripts/hooks/guard-rationale-size.py",
+        "command": "scripts/hooks/_launch_python.sh scripts/hooks/_run_guard.py --fail-mode=closed scripts/hooks/guard-rationale-size.py || exit 2",
         "timeout": 5
       },
       {
         "matcher": "mcp_workbay-handoff-mcp_record_event|mcp_workbay-handoff-mcp_review_findings|mcp_workbay-handoff-mcp_review_runs|mcp__workbay-handoff-mcp__record_event|mcp__workbay-handoff-mcp__review_findings|mcp__workbay-handoff-mcp__review_runs",
         "type": "command",
-        "command": "scripts/hooks/_launch_python.sh scripts/hooks/_run_guard.py scripts/hooks/validate-mcp-dict-params.py",
+        "command": "scripts/hooks/_launch_python.sh scripts/hooks/_run_guard.py --fail-mode=closed scripts/hooks/validate-mcp-dict-params.py || exit 2",
         "timeout": 5
       },
       {
         "matcher": "mcp_workbay-handoff-mcp_review_findings|mcp__workbay-handoff-mcp__review_findings",
         "type": "command",
-        "command": "scripts/hooks/_launch_python.sh scripts/hooks/_run_guard.py scripts/hooks/guard-review-finding-resolve.py",
+        "command": "scripts/hooks/_launch_python.sh scripts/hooks/_run_guard.py --fail-mode=closed scripts/hooks/guard-review-finding-resolve.py || exit 2",
         "timeout": 5
       }
     ],

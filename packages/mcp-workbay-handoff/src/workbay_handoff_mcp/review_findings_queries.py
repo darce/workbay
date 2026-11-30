@@ -6,6 +6,7 @@ import json
 import os
 import sqlite3
 import subprocess
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -13,6 +14,7 @@ from typing import Any, Literal
 from workbay_protocol.review_impact import is_blocking
 
 from . import review_subject
+from .current_task_rendering import _write_current_task_md_from_state
 from .enums import FindingSeverity, FindingStatus, HandoffStatus
 from .review_findings_recording import _retire_merged_source_rows
 from .review_findings_support import (
@@ -991,22 +993,22 @@ def reconcile_review_findings(task_ref: str | None = None, apply: bool = False) 
     )
 
 
-def reconcile_reviewer_scratch_findings_gc(*, apply: bool = False) -> dict:
-    """Bulk-retire open reviewer-scratch findings by looping per-coordinator reconcile."""
-    with _get_db_connection() as conn:
-        scratch_refs = [
-            str(row["task_ref"])
-            for row in conn.execute(
-                """
-                SELECT DISTINCT task_ref
-                FROM review_findings
-                WHERE task_ref LIKE ? AND status = ?
-                ORDER BY task_ref
-                """,
-                (f"%{_REVIEWER_SCRATCH_MARKER}%", FindingStatus.OPEN.value),
-            ).fetchall()
-        ]
+def _open_scratch_refs(conn: sqlite3.Connection) -> list[str]:
+    return [
+        str(row["task_ref"])
+        for row in conn.execute(
+            """
+            SELECT DISTINCT task_ref
+            FROM review_findings
+            WHERE task_ref LIKE ? AND status = ?
+            ORDER BY task_ref
+            """,
+            (f"%{_REVIEWER_SCRATCH_MARKER}%", FindingStatus.OPEN.value),
+        ).fetchall()
+    ]
 
+
+def _scratch_gc_report(scratch_refs: list[str], *, apply: bool, collect_drift: Callable[[str], dict]) -> dict:
     coordinators = sorted(
         {
             coordinator
@@ -1022,8 +1024,7 @@ def reconcile_reviewer_scratch_findings_gc(*, apply: bool = False) -> dict:
     orphaned_items: list[dict[str, object]] = []
 
     for coordinator in coordinators:
-        result = reconcile_review_findings(task_ref=coordinator, apply=apply)
-        drift = result["checks"]["reviewer_scratch_drift"]
+        drift = collect_drift(coordinator)
         orphaned = [item for item in drift.get("items", []) if not item.get("eligible_for_retirement")]
         orphaned_items.extend(orphaned)
         total_retired += int(drift["retired"])
@@ -1053,6 +1054,46 @@ def reconcile_reviewer_scratch_findings_gc(*, apply: bool = False) -> dict:
             "per_coordinator": per_coordinator,
         }
     )
+
+
+def reconcile_reviewer_scratch_findings_gc(*, apply: bool = False) -> dict:
+    """Bulk-retire open reviewer-scratch findings by looping per-coordinator reconcile."""
+    with _get_db_connection() as conn:
+        scratch_refs = _open_scratch_refs(conn)
+
+    def collect_drift(coordinator: str) -> dict:
+        result = reconcile_review_findings(task_ref=coordinator, apply=apply)
+        return result["checks"]["reviewer_scratch_drift"]
+
+    return _scratch_gc_report(scratch_refs, apply=apply, collect_drift=collect_drift)
+
+
+def apply_reviewer_scratch_findings_gc() -> dict:
+    """Apply the whole scratch GC report in one retryable transaction."""
+    projection_task_ref: str | None = None
+    with _get_db_connection(begin_immediate=True) as conn:
+
+        def collect_drift(coordinator: str) -> dict:
+            nonlocal projection_task_ref
+            task_ref = _canonical_task_ref(conn, coordinator)
+            deduped = _dedupe_review_findings(conn, task_ref)
+            drift = _collect_reviewer_scratch_drift(conn, task_ref, apply=True)
+            if projection_task_ref is None and (deduped or drift["retired"]):
+                live_row = conn.execute("SELECT 1 FROM handoff_state WHERE task_ref = ?", (task_ref,)).fetchone()
+                if live_row is not None:
+                    projection_task_ref = task_ref
+            return drift
+
+        report = _scratch_gc_report(_open_scratch_refs(conn), apply=True, collect_drift=collect_drift)
+
+    # The projection is advisory and runs after commit. A projection failure
+    # must not trigger another GC pass or discard the committed counts.
+    if projection_task_ref is not None:
+        try:
+            _write_current_task_md_from_state(projection_task_ref)
+        except (OSError, sqlite3.Error):
+            report["warnings"] = ["projection_stale"]
+    return report
 
 
 def _collect_stale_nonscratch_open_finding_items(
@@ -1131,7 +1172,7 @@ def apply_stale_findings_gc(*, apply: bool = False, batch_size: int = 200) -> di
     """Collect or supersede stale non-scratch open findings; never delete content."""
     from .review_findings_recording import _supersede_review_findings
 
-    with _get_db_connection() as conn:
+    with _get_db_connection(begin_immediate=apply) as conn:
         # Compute the TRUE total of stale findings (unbounded) as well as the
         # bounded batch actually dispositioned this run. Reporting only the batch
         # ``count`` let doctor undercount ~933 stale rows to the 200 batch cap and

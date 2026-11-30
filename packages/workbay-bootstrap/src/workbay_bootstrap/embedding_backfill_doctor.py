@@ -84,22 +84,16 @@ class StoreBackfillContract:
 _EMBEDDINGS_EXTRA_RUNTIMES = frozenset({"numpy", "onnxruntime", "tokenizers"})
 
 
-def _doctor_backfill_model_id() -> BackfillModelPin:
-    """Pinned write-path model identity.
-
-    ``import_error`` is set when the pin module cannot be imported — that is
-    *not* "no pin configured" and must not fall back to hash-only matching.
-    ``model_id is None`` with no error means hash-only is the intended gate.
-    """
+def _doctor_backfill_model_id(target: Path) -> BackfillModelPin:
+    """Read the write-path model identity from the target's merged embedding env."""
     try:
-        from workbay_handoff_mcp.embeddings.model_pin import MODEL_ID
-    except Exception as exc:  # noqa: BLE001 — distinguish fail from unconfigured
+        from workbay_handoff_mcp.embeddings.store import resolve_embedding_model_id
+
+        return BackfillModelPin(resolve_embedding_model_id(_doctor_embedding_env_map(target)))
+    except Exception as exc:  # noqa: BLE001 — a failed identity read makes coverage unmeasurable
         return BackfillModelPin(
-            None, f"MODEL_ID import failed: {type(exc).__name__}: {exc}"
+            None, f"Embedding model ID resolution failed: {type(exc).__name__}: {exc}"
         )
-    if MODEL_ID is None or not str(MODEL_ID).strip():
-        return BackfillModelPin(None)
-    return BackfillModelPin(str(MODEL_ID))
 
 
 def _load_store_backfill_contract() -> tuple[StoreBackfillContract | None, str | None]:
@@ -188,12 +182,11 @@ class _EmbeddingEnvUnavailable(Exception):
 
 
 def _doctor_embedding_env_map(target: Path) -> dict[str, str]:
-    """File pins with nonempty-process-overlay (empty process values lose).
+    """File pins and nonempty process settings, including endpoint configuration.
 
     Delegates to ``workbay_handoff_mcp.embedding_env.merge_embedding_env`` —
     the same helper the backfill CLI applies via ``apply_embedding_env`` —
-    so file-only vs process-only cannot drift. This is not the hook
-    presence-wins set-if-unset rule.
+    so process settings and file pins resolve with the same precedence.
 
     ``mcp-workbay-handoff`` is only a ``dev`` dependency of
     workbay-bootstrap: guard the import so an interpreter that lacks the
@@ -568,14 +561,14 @@ def _measure_embedding_backfill_gap(target: Path) -> BackfillGapOutcome:
     db_path = target / ".task-state" / "handoff.db"
     if not db_path.is_file():
         return BackfillGapOutcome(BackfillGapStatus.MEASURED_CLEAN)
-    pin = _doctor_backfill_model_id()
+    loaded = _aligned_store_contract()
+    if isinstance(loaded, BackfillGapOutcome):
+        return loaded
+    pin = _doctor_backfill_model_id(target)
     if pin.import_error:
         return BackfillGapOutcome(
             BackfillGapStatus.UNMEASURABLE, reason=pin.import_error
         )
-    loaded = _aligned_store_contract()
-    if isinstance(loaded, BackfillGapOutcome):
-        return loaded
     try:
         conn = _connect_sqlite_readonly(db_path)
         try:

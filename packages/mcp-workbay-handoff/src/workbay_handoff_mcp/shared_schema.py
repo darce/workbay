@@ -33,6 +33,12 @@ from urllib.parse import parse_qs, unquote
 from workbay_protocol import resolve_env_alias
 
 from . import lane_close_evidence
+from .embeddings.sources import (
+    CONCEPT_BACKFILL_SOURCES,
+    CONCEPT_ENTITY_KINDS,
+    TAXONOMY_TOMBSTONE_ASSIGNMENTS,
+    archive_text_sql,
+)
 from .lane_status_edges import LANE_STATUS_EDGE_DIGEST, LANE_STATUS_EDGES
 from .review_findings_retention import (  # noqa: F401
     DEFAULT_REVIEW_FINDINGS_ARCHIVE_RETENTION_DAYS,
@@ -358,7 +364,15 @@ _REVIEW_FINDINGS_FINDING_ID_INDEX = "idx_review_findings_finding_id"
 #         floor: older writers do not enforce active-policy gating.
 #   v52 — package version 0.3.32: additive private close evidence.
 #         Existing readers and writers keep the v51 floor.
-HANDOFF_SCHEMA_VERSION = 52
+#   v53 — package version 0.3.49: additive embedding outbox and workspace health.
+#         Source triggers also cover writes from readers at the v51 floor.
+#   v54 — package version 0.3.51: versioned compaction anchors and backfill health.
+#         Legacy vector updates invalidate anchor provenance; reader floor stays 51.
+#   v55 — package version 0.3.52: additive handoff taxonomy. Reader floor stays 51.
+HANDOFF_SCHEMA_VERSION = 55
+_EMBED_DIRTY_SCHEMA_VERSION = 53
+_COMPACTION_ANCHOR_STAMP_SCHEMA_VERSION = 54
+TAXONOMY_SCHEMA_VERSION = 55
 
 # Minimum compatible reader version stamped into ``PRAGMA user_version``.
 #
@@ -419,6 +433,9 @@ SCHEMA_VERSION_PACKAGE_INTRODUCED: tuple[tuple[int, str], ...] = (
     (50, "0.3.21"),
     (51, "0.3.24"),
     (52, "0.3.32"),
+    (53, "0.3.49"),
+    (54, "0.3.51"),
+    (55, "0.3.52"),
 )
 
 # Allocated schema numbers deliberately retired by a written migration decision,
@@ -1168,7 +1185,11 @@ CREATE TABLE IF NOT EXISTS session_compactions (
     prose_residual TEXT,
     tokens_saved_estimate INTEGER,
     anchor_vector BLOB,
-    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    anchor_model_id TEXT,
+    versioned_anchor_vector BLOB,
+    anchor_source_hash TEXT,
+    anchor_row_generation TEXT
 );
 
 CREATE TABLE IF NOT EXISTS session_reinjections (
@@ -1413,7 +1434,9 @@ CREATE VIRTUAL TABLE IF NOT EXISTS verified_tests_fts USING fts5(
 
 _HANDOFF_FTS_TRIGGERS_SQL = """
 -- decisions triggers
-CREATE TRIGGER IF NOT EXISTS decisions_fts_insert AFTER INSERT ON decisions BEGIN
+DROP TRIGGER IF EXISTS decisions_fts_insert;
+CREATE TRIGGER decisions_fts_insert AFTER INSERT ON decisions BEGIN
+    DELETE FROM decisions_fts WHERE rowid = new.id;
     INSERT INTO decisions_fts(rowid, body, record_id, task_ref, lane_id)
     VALUES (new.id,
             new.decision || ' ' || COALESCE(new.rationale, ''),
@@ -1424,8 +1447,9 @@ END;
 -- trigger may UPDATE decision_origin, and a full AFTER UPDATE FTS rebuild can
 -- race the FTS insert trigger (duplicate rowid) depending on trigger creation
 -- order after migrations re-DROP/CREATE the origin trigger (implementation note S3a).
-CREATE TRIGGER IF NOT EXISTS decisions_fts_update
-AFTER UPDATE OF decision, rationale, task_ref, lane_id ON decisions
+DROP TRIGGER IF EXISTS decisions_fts_update;
+CREATE TRIGGER decisions_fts_update
+AFTER UPDATE OF id, decision, rationale, task_ref, lane_id ON decisions
 BEGIN
     DELETE FROM decisions_fts WHERE rowid = old.id;
     INSERT INTO decisions_fts(rowid, body, record_id, task_ref, lane_id)
@@ -1477,7 +1501,9 @@ END;
 -- CREATE TRIGGER IF NOT EXISTS alone would leave its unrestricted rebuild in
 -- place. The schema migration below performs the same replacement for v33
 -- databases while bootstrap holds its migration transaction.
-CREATE TRIGGER IF NOT EXISTS findings_fts_insert AFTER INSERT ON review_findings BEGIN
+DROP TRIGGER IF EXISTS findings_fts_insert;
+CREATE TRIGGER findings_fts_insert AFTER INSERT ON review_findings BEGIN
+    DELETE FROM findings_fts WHERE rowid = new.id;
     INSERT INTO findings_fts(rowid, body, record_id, task_ref, lane_id, status)
     VALUES (new.id,
             new.description || ' ' || COALESCE(new.fix, ''),
@@ -1486,7 +1512,7 @@ END;
 
 DROP TRIGGER IF EXISTS findings_fts_update;
 CREATE TRIGGER findings_fts_update
-AFTER UPDATE OF description, fix ON review_findings
+AFTER UPDATE OF id, description, fix ON review_findings
 BEGIN
     DELETE FROM findings_fts WHERE rowid = old.id;
     INSERT INTO findings_fts(rowid, body, record_id, task_ref, lane_id, status)
@@ -1498,6 +1524,7 @@ END;
 DROP TRIGGER IF EXISTS findings_fts_filter_columns_update;
 CREATE TRIGGER findings_fts_filter_columns_update
 AFTER UPDATE OF task_ref, lane_id, status ON review_findings
+WHEN old.id IS new.id
 BEGIN
     -- Keep the UNINDEXED filter columns current via a rowid-preserving
     -- UPDATE on the virtual table itself; direct writes to the
@@ -1514,7 +1541,9 @@ CREATE TRIGGER IF NOT EXISTS findings_fts_delete AFTER DELETE ON review_findings
 END;
 
 -- blockers triggers
-CREATE TRIGGER IF NOT EXISTS blockers_fts_insert AFTER INSERT ON blockers BEGIN
+DROP TRIGGER IF EXISTS blockers_fts_insert;
+CREATE TRIGGER blockers_fts_insert AFTER INSERT ON blockers BEGIN
+    DELETE FROM blockers_fts WHERE rowid = new.id;
     INSERT INTO blockers_fts(rowid, body, record_id, task_ref, lane_id, status)
     VALUES (new.id, new.description, new.id, new.task_ref, new.lane_id, new.status);
 END;
@@ -1566,6 +1595,358 @@ CREATE TRIGGER IF NOT EXISTS verified_tests_fts_delete AFTER DELETE ON verified_
 END;
 """
 
+_EMBED_DIRTY_PENDING_SQL = "(lexical_epoch < marker_epoch OR semantic_epoch < marker_epoch)"
+_EMBED_DIRTY_CLOCK_SQL = "CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)"
+
+_EMBED_DIRTY_SCHEMA_SQL = f"""
+CREATE TABLE IF NOT EXISTS embed_dirty (
+    entity_kind TEXT NOT NULL, entity_id TEXT NOT NULL,
+    marker_epoch INTEGER NOT NULL DEFAULT 1, changed_at_ms INTEGER NOT NULL,
+    lexical_epoch INTEGER NOT NULL DEFAULT 0, semantic_epoch INTEGER NOT NULL DEFAULT 0,
+    CHECK(lexical_epoch <= marker_epoch AND semantic_epoch <= marker_epoch),
+    PRIMARY KEY(entity_kind, entity_id)
+);
+CREATE INDEX IF NOT EXISTS idx_embed_dirty_changed_at
+    ON embed_dirty(changed_at_ms, entity_kind, entity_id) WHERE {_EMBED_DIRTY_PENDING_SQL};
+
+CREATE TABLE IF NOT EXISTS embed_health (
+    owner TEXT PRIMARY KEY CHECK(owner IN ('drain','reconcile')),
+    instance_nonce TEXT NOT NULL, heartbeat_at_ms INTEGER NOT NULL,
+    last_progress_at_ms INTEGER, last_sweep_at_ms INTEGER, counters_json TEXT NOT NULL,
+    artifact_state TEXT NOT NULL CHECK(artifact_state IN ('verified','missing','invalid','unknown')),
+    runtime_state TEXT NOT NULL CHECK(runtime_state IN ('ready','cold','unavailable','failed','unknown')),
+    served_revision TEXT, coverage_state TEXT NOT NULL CHECK(coverage_state IN ('unknown','complete','partial','empty')),
+    query_eligible INTEGER NOT NULL CHECK(query_eligible IN (0,1)),
+    health_state TEXT NOT NULL CHECK(health_state IN ('unknown','ok','stale','degraded','disabled')),
+    error_code TEXT, updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS embed_source_lexical (
+    doc_id INTEGER PRIMARY KEY, entity_kind TEXT NOT NULL, entity_id TEXT NOT NULL,
+    task_ref TEXT NOT NULL, body TEXT NOT NULL, UNIQUE(entity_kind, entity_id)
+);
+"""
+
+_EMBED_SOURCE_FTS_SCHEMA_SQL = """
+CREATE VIRTUAL TABLE IF NOT EXISTS embed_source_fts USING fts5(
+    body, content='embed_source_lexical', content_rowid='doc_id'
+);
+CREATE TRIGGER IF NOT EXISTS embed_source_lexical_insert AFTER INSERT ON embed_source_lexical BEGIN
+    INSERT INTO embed_source_fts(rowid, body) VALUES(new.doc_id, new.body);
+END;
+CREATE TRIGGER IF NOT EXISTS embed_source_lexical_delete AFTER DELETE ON embed_source_lexical BEGIN
+    INSERT INTO embed_source_fts(embed_source_fts, rowid, body) VALUES('delete', old.doc_id, old.body);
+END;
+CREATE TRIGGER IF NOT EXISTS embed_source_lexical_update AFTER UPDATE ON embed_source_lexical BEGIN
+    INSERT INTO embed_source_fts(embed_source_fts, rowid, body) VALUES('delete', old.doc_id, old.body);
+    INSERT INTO embed_source_fts(rowid, body) VALUES(new.doc_id, new.body);
+END;
+"""
+
+# Uniqueness constraints that can displace a different concept identity. A
+# REPLACE on the concept key itself is covered by the ordinary insert trigger.
+_EMBED_REPLACE_CONFLICTS = {
+    "handoff_state": ("id", "displaced.id = new.id"),
+    "decisions": (
+        "task_ref, decision, session",
+        "displaced.task_ref = new.task_ref AND displaced.decision = new.decision AND displaced.session = new.session",
+    ),
+    "review_findings": ("task_ref, finding_id", "displaced.task_ref = new.task_ref AND displaced.finding_id = new.finding_id"),
+}
+
+
+def _embed_dirty_trigger_specs():
+    """Generate source SQL without runtime UDFs so raw SQLite writers participate."""
+    for kind, table, key, column in CONCEPT_BACKFILL_SOURCES:
+        yield kind, table, key, column, f"old.{column}", f"new.{column}"
+        if table == "handoff_state":
+            yield (
+                kind, "task_archives", key, "snapshot_json",
+                archive_text_sql("old.snapshot_json", column), archive_text_sql("new.snapshot_json", column),
+            )
+
+
+def _embed_dirty_triggers() -> dict[str, str]:
+    triggers = {}
+    for kind, table, key, column, old_text, new_text in _embed_dirty_trigger_specs():
+        prefix = f"embed_dirty_{table}_{kind.split('.')[-1]}"
+        upsert = """
+            ON CONFLICT(entity_kind, entity_id) DO UPDATE SET
+                marker_epoch = embed_dirty.marker_epoch + 1,
+                changed_at_ms = excluded.changed_at_ms;
+        """
+        replace_events = []
+        conflict_spec = _EMBED_REPLACE_CONFLICTS.get(table)
+        if conflict_spec is not None:
+            columns, conflict = conflict_spec
+            replace_events.append(("insert", "INSERT", f"{conflict} AND displaced.{key} IS NOT new.{key}"))
+            if table != "decisions":
+                replace_events.append((
+                    "update", f"UPDATE OF {key}, {columns}",
+                    f"(({conflict}) OR displaced.{key} = new.{key}) AND displaced.{key} IS NOT old.{key}",
+                ))
+        elif table == "session_compactions":
+            replace_events.append((
+                "update", f"UPDATE OF {key}", f"displaced.{key} = new.{key} AND displaced.{key} IS NOT old.{key}",
+            ))
+        for event, action, conflict in replace_events:
+            name = f"{prefix}_before_{event}"
+            triggers[name] = f"""
+                CREATE TRIGGER IF NOT EXISTS {name} BEFORE {action} ON {table}
+                BEGIN
+                    INSERT INTO embed_dirty(entity_kind, entity_id, changed_at_ms)
+                    SELECT '{kind}', CAST(displaced.{key} AS TEXT), {_EMBED_DIRTY_CLOCK_SQL}
+                    FROM {table} AS displaced WHERE {conflict}
+                    {upsert}
+                END;
+            """
+        for event, row in (("INSERT", "new"), ("UPDATE", "new"), ("DELETE", "old")):
+            # An identity move affects both keys, even if the text is identical.
+            action = event
+            when = ""
+            old_key = ""
+            if event == "UPDATE":
+                columns = dict.fromkeys((column, key, "task_ref"))
+                eligibility_change = ""
+                if kind == "decision.rationale":
+                    columns["decision"] = None
+                    eligibility_change = " OR old.decision IS NOT new.decision"
+                action = f"UPDATE OF {', '.join(columns)}"
+                when = (
+                    f"WHEN ({old_text}) IS NOT ({new_text}) "
+                    f"OR old.{key} IS NOT new.{key} OR old.task_ref IS NOT new.task_ref"
+                    f"{eligibility_change}"
+                )
+                old_key = f"""
+                    INSERT INTO embed_dirty(entity_kind, entity_id, changed_at_ms)
+                    SELECT '{kind}', CAST(old.{key} AS TEXT), {_EMBED_DIRTY_CLOCK_SQL}
+                    WHERE old.{key} IS NOT new.{key}
+                    {upsert}
+                """
+            name = f"{prefix}_{event.lower()}"
+            triggers[name] = f"""
+                CREATE TRIGGER IF NOT EXISTS {name} AFTER {action} ON {table}
+                {when}
+                BEGIN
+                    {old_key}
+                    INSERT INTO embed_dirty(entity_kind, entity_id, changed_at_ms)
+                    VALUES ('{kind}', CAST({row}.{key} AS TEXT), {_EMBED_DIRTY_CLOCK_SQL})
+                    {upsert}
+                END;
+            """
+    return triggers
+
+
+_EMBED_DIRTY_TRIGGER_DEFINITIONS = _embed_dirty_triggers()
+_EMBED_DIRTY_TRIGGERS_SQL = "\n".join(_EMBED_DIRTY_TRIGGER_DEFINITIONS.values())
+_EMBED_REQUIRED_TABLES = frozenset({"embed_dirty", "embed_health", "embed_source_lexical"})
+_ANCHOR_HEALTH_COLUMNS = {"anchor_backfill_json": "TEXT", "anchor_last_progress_at_ms": "INTEGER"}
+_EMBED_SOURCE_FTS_TRIGGERS = frozenset({
+    "embed_source_lexical_insert", "embed_source_lexical_update", "embed_source_lexical_delete",
+})
+
+
+_TAXONOMY_TABLES = (
+    "taxonomy_observations",
+    "taxonomy_aliases",
+    "taxonomy_terms",
+    "taxonomy_approvals",
+    "taxonomy_revisions",
+)
+_TAXONOMY_DECISION_DELETE_TRIGGER = "taxonomy_decisions_delete"
+_CONCEPT_PAYLOAD_OWNER_INDEX = "idx_concept_embeddings_payload_owner"
+_TAXONOMY_SCHEMA_SQL = f"""
+CREATE INDEX IF NOT EXISTS {_CONCEPT_PAYLOAD_OWNER_INDEX}
+    ON concept_embeddings(text_hash, model_id, dim) WHERE length(vector) > 0;
+
+CREATE TABLE IF NOT EXISTS taxonomy_revisions (
+    rev_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS taxonomy_approvals (
+    approval_id TEXT PRIMARY KEY,
+    grant_id TEXT NOT NULL UNIQUE,
+    subject_kind TEXT NOT NULL CHECK (subject_kind IN ('term', 'alias')),
+    subject_id TEXT NOT NULL,
+    subject_rev INTEGER NOT NULL,
+    operator TEXT NOT NULL,
+    signature BLOB NOT NULL,
+    approved_at TEXT NOT NULL,
+    supersedes_subject_id TEXT,
+    supersedes_subject_rev INTEGER
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS taxonomy_observations (
+    obs_id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL,
+    raw_phrase TEXT,
+    norm_phrase TEXT NOT NULL,
+    source_table TEXT NOT NULL CHECK (source_table IN ('decisions', 'review_findings', 'handoff_state')),
+    source_id TEXT NOT NULL,
+    source_rev TEXT NOT NULL,
+    mapped_term_id TEXT,
+    mapped_alias_id TEXT,
+    status TEXT NOT NULL CHECK (status IN ('open', 'mapped', 'ignored', 'deleted')),
+    observed_at TEXT NOT NULL,
+    UNIQUE (source_table, source_id, source_rev, norm_phrase)
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_taxonomy_observations_active_source
+    ON taxonomy_observations(scope, source_table, source_id) WHERE status <> 'deleted';
+CREATE INDEX IF NOT EXISTS idx_taxonomy_observations_term
+    ON taxonomy_observations(mapped_term_id) WHERE mapped_term_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS taxonomy_terms (
+    term_id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL,
+    canonical TEXT NOT NULL,
+    norm_name TEXT NOT NULL,
+    category TEXT NOT NULL CHECK (category IN ('invariant', 'failure_mode', 'lifecycle', 'component')),
+    definition TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('proposed', 'approved', 'deprecated')),
+    canon_ref TEXT,
+    approval_id TEXT REFERENCES taxonomy_approvals(approval_id),
+    revision INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT NOT NULL,
+    UNIQUE (term_id, scope),
+    CHECK (status <> 'approved' OR approval_id IS NOT NULL)
+) STRICT;
+CREATE UNIQUE INDEX IF NOT EXISTS ux_term_appr ON taxonomy_terms(scope, norm_name) WHERE status = 'approved';
+
+CREATE TABLE IF NOT EXISTS taxonomy_aliases (
+    alias_id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL,
+    alias TEXT NOT NULL,
+    norm_alias TEXT NOT NULL,
+    term_id TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('proposed', 'approved', 'rejected')),
+    provenance TEXT NOT NULL,
+    approval_id TEXT REFERENCES taxonomy_approvals(approval_id),
+    revision INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (term_id, scope) REFERENCES taxonomy_terms(term_id, scope) ON DELETE RESTRICT,
+    CHECK (status <> 'approved' OR approval_id IS NOT NULL)
+) STRICT;
+CREATE UNIQUE INDEX IF NOT EXISTS ux_alias_appr ON taxonomy_aliases(scope, norm_alias) WHERE status = 'approved';
+"""
+_TAXONOMY_COLLISION_TRIGGERS = {
+    f"{table}_reject_collision_{operation.lower()}": f"""
+        BEFORE {operation} ON {table}
+        WHEN NEW.status = 'approved' AND EXISTS (
+            SELECT 1 FROM {other_table}
+            WHERE status = 'approved' AND scope = NEW.scope AND {other_column} = NEW.{column}
+        )
+        BEGIN
+            SELECT RAISE(ABORT, 'approved taxonomy term and alias collide');
+        END;
+    """
+    for table, column, other_table, other_column in (
+        ("taxonomy_terms", "norm_name", "taxonomy_aliases", "norm_alias"),
+        ("taxonomy_aliases", "norm_alias", "taxonomy_terms", "norm_name"),
+    )
+    for operation in ("INSERT", "UPDATE")
+}
+
+
+def _install_taxonomy_schema(conn: sqlite3.Connection) -> None:
+    """Install the same projection schema for bootstrap and host rebuilds."""
+    _execute_sql_script(conn, _TAXONOMY_SCHEMA_SQL)
+    for trigger, body in _TAXONOMY_COLLISION_TRIGGERS.items():
+        conn.execute(f"CREATE TRIGGER IF NOT EXISTS {trigger} {body}")
+    if not _sqlite_objects_exist(conn, "trigger", frozenset({_TAXONOMY_DECISION_DELETE_TRIGGER})):
+        # Redact observations left by decision deletes on earlier v55 builds.
+        conn.execute(
+            f"""UPDATE taxonomy_observations AS o SET {TAXONOMY_TOMBSTONE_ASSIGNMENTS}
+                WHERE o.source_table = 'decisions' AND o.status <> 'deleted' AND NOT EXISTS (
+                    SELECT 1 FROM decisions AS d WHERE d.id = o.source_id AND d.task_ref = o.scope
+                )"""
+        )
+        conn.execute(
+            f"""CREATE TRIGGER IF NOT EXISTS {_TAXONOMY_DECISION_DELETE_TRIGGER} AFTER DELETE ON decisions
+                BEGIN
+                    UPDATE taxonomy_observations SET {TAXONOMY_TOMBSTONE_ASSIGNMENTS}
+                    WHERE source_table = 'decisions' AND source_id = CAST(OLD.id AS TEXT)
+                      AND scope = OLD.task_ref AND status <> 'deleted';
+                END"""
+        )
+    _ensure_taxonomy_supersession_columns(conn)
+    _add_column_if_missing(conn, "session_compactions", "taxonomy_rev_id", "INTEGER")
+
+
+def _ensure_taxonomy_supersession_columns(conn: sqlite3.Connection) -> None:
+    _add_column_if_missing(conn, "taxonomy_approvals", "supersedes_subject_id", "TEXT")
+    _add_column_if_missing(conn, "taxonomy_approvals", "supersedes_subject_rev", "INTEGER")
+
+
+def _taxonomy_metadata_present(conn: sqlite3.Connection) -> bool:
+    return HANDOFF_SCHEMA_VERSION < TAXONOMY_SCHEMA_VERSION or (
+        {"supersedes_subject_id", "supersedes_subject_rev"}.issubset(
+            row[1] for row in conn.execute("PRAGMA table_info(taxonomy_approvals)")
+        )
+        and any(row[1] == "taxonomy_rev_id" for row in conn.execute("PRAGMA table_info(session_compactions)"))
+        and _sqlite_objects_exist(conn, "index", frozenset({_CONCEPT_PAYLOAD_OWNER_INDEX}))
+        and _sqlite_objects_exist(conn, "trigger", frozenset({_TAXONOMY_DECISION_DELETE_TRIGGER}))
+    )
+
+
+def _taxonomy_schema_present(conn: sqlite3.Connection) -> bool:
+    return HANDOFF_SCHEMA_VERSION < TAXONOMY_SCHEMA_VERSION or (
+        _sqlite_objects_exist(conn, "table", frozenset(_TAXONOMY_TABLES))
+        and _sqlite_objects_exist(conn, "index", frozenset({"ux_term_appr", "ux_alias_appr"}))
+        and _sqlite_objects_exist(conn, "trigger", frozenset(_TAXONOMY_COLLISION_TRIGGERS))
+    )
+
+
+def _embed_dirty_schema_present(conn: sqlite3.Connection) -> bool:
+    return (
+        HANDOFF_SCHEMA_VERSION < _EMBED_DIRTY_SCHEMA_VERSION
+        or (
+            _sqlite_objects_exist(conn, "table", _EMBED_REQUIRED_TABLES)
+            and _sqlite_objects_exist(conn, "trigger", frozenset(_EMBED_DIRTY_TRIGGER_DEFINITIONS))
+        )
+    )
+
+
+def _migrate_embed_dirty(conn: sqlite3.Connection) -> None:
+    if HANDOFF_SCHEMA_VERSION < _EMBED_DIRTY_SCHEMA_VERSION:
+        return
+    seed = not _sqlite_table_exists(conn, "embed_dirty")
+    _execute_sql_script(conn, _EMBED_DIRTY_SCHEMA_SQL)
+    if HANDOFF_SCHEMA_VERSION >= _COMPACTION_ANCHOR_STAMP_SCHEMA_VERSION:
+        for name, column_type in _ANCHOR_HEALTH_COLUMNS.items():
+            _add_column_if_missing(conn, "embed_health", name, column_type)
+    conn.execute("DROP TRIGGER IF EXISTS embed_dirty_decisions_rationale_update")
+    _execute_sql_script(conn, _EMBED_DIRTY_TRIGGERS_SQL)
+    _ensure_embed_source_fts(conn)
+    if _sqlite_objects_exist(conn, "table", _HANDOFF_REQUIRED_FTS_TABLES):
+        try:
+            _install_handoff_fts_triggers(conn, _execute_sql_script)
+        except sqlite3.OperationalError as exc:
+            if not _fts5_module_missing(exc):
+                raise
+    if seed:
+        for kind, table, key, _column, _old_text, new_text in _embed_dirty_trigger_specs():
+            archive_only = (
+                "AND NOT EXISTS (SELECT 1 FROM handoff_state WHERE task_ref = new.task_ref)"
+                if table == "task_archives" else ""
+            )
+            conn.execute(
+                f"""INSERT INTO embed_dirty(entity_kind, entity_id, changed_at_ms)
+                    SELECT ?, CAST(new.{key} AS TEXT), {_EMBED_DIRTY_CLOCK_SQL} FROM {table} AS new
+                    WHERE trim({new_text}) <> '' {archive_only}
+                    ON CONFLICT(entity_kind, entity_id) DO NOTHING""",
+                (kind,),
+            )
+        # Old writers could leave a vector behind after deleting its source.
+        kinds = ",".join("?" for _ in CONCEPT_ENTITY_KINDS)
+        conn.execute(
+            f"""INSERT INTO embed_dirty(entity_kind, entity_id, changed_at_ms)
+                SELECT entity_kind, entity_id, {_EMBED_DIRTY_CLOCK_SQL} FROM concept_embeddings
+                WHERE entity_kind IN ({kinds})
+                ON CONFLICT(entity_kind, entity_id) DO NOTHING""",
+            CONCEPT_ENTITY_KINDS,
+        )
+
 # ---------------------------------------------------------------------------
 # Schema probe helpers (used only by _apply_handoff_migrations)
 # ---------------------------------------------------------------------------
@@ -1581,7 +1962,7 @@ def _sqlite_table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
 
 def _has_column(conn: sqlite3.Connection, table_name: str, column_name: str) -> bool:
     rows = conn.execute(f"PRAGMA table_info({table_name})").fetchall()
-    return any(str(row["name"]) == column_name for row in rows)
+    return any(row[1] == column_name for row in rows)
 
 
 def _add_column_if_missing(conn: sqlite3.Connection, table_name: str, column_name: str, column_def: str) -> bool:
@@ -1797,7 +2178,7 @@ def _sqlite_objects_exist(conn: sqlite3.Connection, object_type: str, names: fro
         f"SELECT name FROM sqlite_master WHERE type = ? AND name IN ({','.join('?' for _ in names)})",
         (object_type, *sorted(names)),
     ).fetchall()
-    return {str(row["name"]) for row in rows} == names
+    return {str(row[0]) for row in rows} == names
 
 
 def _required_columns_present(conn: sqlite3.Connection) -> bool:
@@ -1852,6 +2233,16 @@ def _handoff_schema_bootstrapped(conn: sqlite3.Connection) -> bool:
         and _sqlite_table_exists(conn, "lane_prep_metrics")
         and _native_validation_schema_present(conn)
         and lane_close_evidence.schema_present(conn)
+        and _embed_dirty_schema_present(conn)
+        and _taxonomy_schema_present(conn)
+        and _taxonomy_metadata_present(conn)
+        and (
+            HANDOFF_SCHEMA_VERSION < _COMPACTION_ANCHOR_STAMP_SCHEMA_VERSION
+            or (
+                _compaction_anchor_stamp_schema_present(conn)
+                and _compaction_anchor_health_schema_present(conn)
+            )
+        )
     )
 
 
@@ -1868,7 +2259,7 @@ def _handoff_fts_bootstrapped(conn: sqlite3.Connection) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def _backfill_handoff_fts(conn: sqlite3.Connection) -> None:
+def _backfill_handoff_fts(conn: sqlite3.Connection, *, rebuild: bool = False) -> None:
     """Populate FTS tables for rows that existed before triggers were created."""
     pairs: list[tuple[str, str, str]] = [
         (
@@ -1914,6 +2305,10 @@ def _backfill_handoff_fts(conn: sqlite3.Connection) -> None:
     for source_table, fts_table, backfill_sql in pairs:
         if fts_table not in existing_fts:
             continue
+        if rebuild:
+            conn.execute(f"DELETE FROM {fts_table}")
+            conn.execute(backfill_sql)
+            continue
         # Bounded existence probes, not COUNT(*). Measured 2026-08 on the live
         # 284 MB operator DB (treat as given):
         #   decisions n=9922 COUNT=17.59ms | decisions_fts COUNT=244.13ms | LIMIT 1: 0.05/0.02ms
@@ -1935,19 +2330,104 @@ def _backfill_handoff_fts(conn: sqlite3.Connection) -> None:
                 conn.execute(backfill_sql)
 
 
+def _fts5_module_missing(exc: sqlite3.OperationalError) -> bool:
+    return "no such module: fts5" in str(exc).lower()
+
+
+def _fts5_available(conn: sqlite3.Connection) -> bool:
+    return any(row[0] == "fts5" for row in conn.execute("PRAGMA module_list"))
+
+
+_HANDOFF_FTS_REBUILD_KEY = "handoff_fts_rebuild"
+
+
+def _detach_unavailable_fts(conn: sqlite3.Connection) -> None:
+    installed = _installed_triggers(conn, tuple(_HANDOFF_REQUIRED_FTS_TRIGGERS | _EMBED_SOURCE_FTS_TRIGGERS))
+    if not installed:
+        return
+    # The module is needed to drop its virtual tables. Detach the write
+    # triggers and rebuild the preserved indexes when FTS5 returns.
+    conn.execute("SAVEPOINT detach_handoff_fts")
+    try:
+        for name in installed:
+            conn.execute(f"DROP TRIGGER IF EXISTS {name}")
+        if _HANDOFF_REQUIRED_FTS_TRIGGERS.intersection(installed):
+            conn.execute("INSERT OR IGNORE INTO schema_meta(key, value) VALUES (?, 1)", (_HANDOFF_FTS_REBUILD_KEY,))
+    except BaseException:
+        conn.execute("ROLLBACK TO detach_handoff_fts")
+        raise
+    finally:
+        conn.execute("RELEASE detach_handoff_fts")
+
+
+def _install_handoff_fts_triggers(
+    conn: sqlite3.Connection, execute_script: Callable[[sqlite3.Connection, str], None]
+) -> None:
+    if not _fts5_available(conn):
+        return
+    try:
+        execute_script(conn, _HANDOFF_FTS_TRIGGERS_SQL)
+    except sqlite3.OperationalError as exc:
+        if "shadow table" not in str(exc).lower():
+            raise
+        _log.warning("FTS shadow-write trigger rejected (%s); using virtual-table fallback.", exc)
+        execute_script(
+            conn,
+            _HANDOFF_FTS_TRIGGERS_SQL.replace(
+                "UPDATE findings_fts_content\n    SET c2 = new.task_ref,\n        c3 = new.lane_id,\n        c4 = new.status\n    WHERE id = new.id;",
+                "UPDATE findings_fts\n    SET task_ref = new.task_ref,\n        lane_id = new.lane_id,\n        status = new.status\n    WHERE rowid = new.id;",
+            ),
+        )
+
+
+def _ensure_embed_source_fts(conn: sqlite3.Connection) -> None:
+    """Install optional FTS for the content table and index any existing docs."""
+    if not _fts5_available(conn):
+        return
+    existing = _sqlite_table_exists(conn, "embed_source_fts")
+    if existing and _sqlite_objects_exist(conn, "trigger", _EMBED_SOURCE_FTS_TRIGGERS):
+        return
+    conn.execute("SAVEPOINT embed_source_fts_setup")
+    try:
+        _execute_sql_script(conn, _EMBED_SOURCE_FTS_SCHEMA_SQL)
+        if existing or conn.execute("SELECT 1 FROM embed_source_lexical LIMIT 1").fetchone() is not None:
+            conn.execute("INSERT INTO embed_source_fts(embed_source_fts) VALUES('rebuild')")
+    except sqlite3.OperationalError as exc:
+        conn.execute("ROLLBACK TO embed_source_fts_setup")
+        if _fts5_module_missing(exc):
+            _log.debug("Embedding source FTS5 unavailable on this SQLite build.")
+        elif is_lock_contention_error(exc):
+            _log.warning("Embedding source FTS setup skipped (%s); will retry on next connection.", exc)
+        else:
+            raise
+    finally:
+        conn.execute("RELEASE embed_source_fts_setup")
+
+
 def _ensure_handoff_fts(conn: sqlite3.Connection) -> None:
     """Create FTS5 virtual tables, insert/update/delete triggers, and backfill existing rows."""
+    if not _fts5_available(conn):
+        _detach_unavailable_fts(conn)
+        return
+    rebuild_sql = "SELECT 1 FROM schema_meta WHERE key = ?"
+    if conn.execute(rebuild_sql, (_HANDOFF_FTS_REBUILD_KEY,)).fetchone() is not None:
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute(rebuild_sql, (_HANDOFF_FTS_REBUILD_KEY,)).fetchone() is not None:
+                _execute_sql_script(conn, HANDOFF_FTS_SCHEMA_SQL)
+                _install_handoff_fts_triggers(conn, _execute_sql_script)
+                _backfill_handoff_fts(conn, rebuild=True)
+                conn.execute("DELETE FROM schema_meta WHERE key = ?", (_HANDOFF_FTS_REBUILD_KEY,))
+        return
     if _handoff_fts_bootstrapped(conn):
         # Existing installations can end up with empty FTS tables after manual
         # cleanup or partial recovery. Re-run the idempotent backfill so search
         # remains self-healing without requiring a schema rebuild.
-        _backfill_handoff_fts(conn)
-        return
-    try:
-        conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS _fts5_handoff_probe USING fts5(body)")
-        conn.execute("DROP TABLE IF EXISTS _fts5_handoff_probe")
-    except sqlite3.OperationalError:
-        _log.debug("Handoff FTS5 unavailable on this SQLite build; structured search disabled.")
+        try:
+            _backfill_handoff_fts(conn)
+        except sqlite3.OperationalError as exc:
+            if not _fts5_module_missing(exc):
+                raise
         return
     try:
         _execute_handoff_setup_script(conn, HANDOFF_FTS_SCHEMA_SQL)
@@ -1966,28 +2446,13 @@ def _ensure_handoff_fts(conn: sqlite3.Connection) -> None:
                 len(_fts_expected),
             )
             return
-        try:
-            _execute_handoff_setup_script(conn, _HANDOFF_FTS_TRIGGERS_SQL)
-        except sqlite3.OperationalError as exc:
-            if "shadow table" not in str(exc).lower():
-                raise
-            # Older SQLite (e.g. 3.43) rejects shadow-table writes in
-            # trigger bodies at CREATE time. Fall back to the
-            # rowid-preserving virtual-table UPDATE for the filter
-            # columns; it costs FTS write amplification on filter-only
-            # churn but keeps init working on every supported SQLite.
-            _log.warning("FTS shadow-write trigger rejected (%s); using virtual-table fallback.", exc)
-            _execute_handoff_setup_script(
-                conn,
-                _HANDOFF_FTS_TRIGGERS_SQL.replace(
-                    "UPDATE findings_fts_content\n    SET c2 = new.task_ref,\n        c3 = new.lane_id,\n        c4 = new.status\n    WHERE id = new.id;",
-                    "UPDATE findings_fts\n    SET task_ref = new.task_ref,\n        lane_id = new.lane_id,\n        status = new.status\n    WHERE rowid = new.id;",
-                ),
-            )
+        _install_handoff_fts_triggers(conn, _execute_handoff_setup_script)
         _backfill_handoff_fts(conn)
     except sqlite3.OperationalError as exc:
         errstr = str(exc).lower()
-        if "locked" in errstr or "no such table" in errstr:
+        if _fts5_module_missing(exc):
+            _log.debug("Handoff FTS5 unavailable on this SQLite build; structured search disabled.")
+        elif "locked" in errstr or "no such table" in errstr:
             _log.warning("Handoff FTS setup skipped (%s); will retry on next connection.", exc)
         elif "vtable constructor failed" in errstr:
             _log.warning("Handoff FTS5 vtable corrupt (%s); dropping and recreating FTS tables.", exc)
@@ -2877,7 +3342,7 @@ def _migrate_finding_lifecycle_states(conn: sqlite3.Connection) -> None:
         # COMMIT, which would break the atomicity of the surrounding
         # ``_bootstrap_handoff_schema`` BEGIN IMMEDIATE transaction.
         try:
-            _execute_sql_script(conn, _HANDOFF_FTS_TRIGGERS_SQL)
+            _install_handoff_fts_triggers(conn, _execute_sql_script)
         except sqlite3.OperationalError:
             # No FTS — fine, triggers only matter when the virtual tables exist.
             pass
@@ -2986,7 +3451,7 @@ def _migrate_review_findings_superseded_status(conn: sqlite3.Connection) -> None
         conn.execute("CREATE INDEX idx_review_findings_lane_status ON review_findings(lane_id, status)")
     _ensure_review_findings_finding_id_index(conn)
     try:
-        _execute_sql_script(conn, _HANDOFF_FTS_TRIGGERS_SQL)
+        _install_handoff_fts_triggers(conn, _execute_sql_script)
     except sqlite3.OperationalError:
         pass
 
@@ -3082,6 +3547,148 @@ def _migrate_add_compaction_anchor_vector(conn: sqlite3.Connection) -> None:
     semantic reinjection; the column writer/reader lands in internal.
     """
     _add_column_if_missing(conn, "session_compactions", "anchor_vector", "BLOB")
+
+
+_COMPACTION_ANCHOR_COLUMNS = {
+    "anchor_model_id": "TEXT",
+    "versioned_anchor_vector": "BLOB",
+    "anchor_source_hash": "TEXT",
+    "anchor_row_generation": "TEXT",
+}
+_COMPACTION_ANCHOR_TRIGGERS = frozenset(
+    {
+        "session_compactions_assign_anchor_generation",
+        "session_compactions_mark_anchor_stamp",
+        "session_compactions_mark_versioned_anchor",
+        "session_compactions_finish_anchor_write",
+        "session_compactions_clear_stale_anchor_stamp",
+        "session_compactions_invalidate_prose_anchor",
+    }
+)
+
+
+def _compaction_anchor_stamp_schema_present(conn: sqlite3.Connection) -> bool:
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(session_compactions)")}
+    return (
+        "anchor_vector" in columns
+        and _COMPACTION_ANCHOR_COLUMNS.keys() <= columns
+        and _sqlite_table_exists(conn, "_anchor_stamp_write_guard")
+        and _sqlite_objects_exist(conn, "trigger", _COMPACTION_ANCHOR_TRIGGERS)
+    )
+
+
+def _compaction_anchor_health_schema_present(conn: sqlite3.Connection) -> bool:
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(embed_health)")}
+    return _ANCHOR_HEALTH_COLUMNS.keys() <= columns
+
+
+def _migrate_compaction_anchor_stamp(conn: sqlite3.Connection) -> None:
+    """Install the v54 columns and mixed-version fence in the bootstrap transaction."""
+    if HANDOFF_SCHEMA_VERSION < _COMPACTION_ANCHOR_STAMP_SCHEMA_VERSION or _compaction_anchor_stamp_schema_present(conn):
+        return
+    for name, column_type in _COMPACTION_ANCHOR_COLUMNS.items():
+        _add_column_if_missing(conn, "session_compactions", name, column_type)
+    from .embeddings.model_pin import EMBEDDING_DIM, PRODUCTION_ANCHOR_MODEL_ID
+
+    for name in (
+        *sorted(_COMPACTION_ANCHOR_TRIGGERS),
+        "session_compactions_mark_anchor_vector",
+        "session_compactions_finish_anchor_stamp",
+    ):
+        conn.execute(f"DROP TRIGGER IF EXISTS {name}")
+
+    # SQLite runs these AFTER triggers in reverse creation order. Mark the
+    # explicit SET targets on a successful row, apply the vector write, then
+    # discard its marks and invalidate any anchor derived from edited prose.
+    _execute_sql_script(conn, f"""
+        DROP TABLE IF EXISTS _anchor_stamp_write_guard;
+        CREATE TABLE _anchor_stamp_write_guard (
+            compaction_rowid INTEGER PRIMARY KEY,
+            stamp_written INTEGER NOT NULL DEFAULT 0,
+            versioned_written INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TRIGGER session_compactions_assign_anchor_generation
+        AFTER INSERT ON session_compactions
+        BEGIN
+            UPDATE session_compactions SET anchor_row_generation = lower(hex(randomblob(16)))
+            WHERE rowid = NEW.rowid;
+        END;
+        CREATE TRIGGER session_compactions_invalidate_prose_anchor
+        AFTER UPDATE OF prose_residual ON session_compactions
+        WHEN OLD.anchor_source_hash IS NOT NULL AND NEW.prose_residual IS NOT OLD.prose_residual
+        BEGIN
+            UPDATE session_compactions
+            SET anchor_vector = NULL, versioned_anchor_vector = NULL, anchor_model_id = NULL, anchor_source_hash = NULL
+            WHERE rowid = NEW.rowid;
+        END;
+        CREATE TRIGGER session_compactions_finish_anchor_write
+        AFTER UPDATE OF anchor_model_id, versioned_anchor_vector ON session_compactions
+        BEGIN
+            DELETE FROM _anchor_stamp_write_guard WHERE compaction_rowid = NEW.rowid;
+        END;
+        CREATE TRIGGER session_compactions_clear_stale_anchor_stamp
+        AFTER UPDATE OF anchor_vector ON session_compactions
+        BEGIN
+            UPDATE session_compactions
+            SET anchor_model_id = NULL, versioned_anchor_vector = NULL, anchor_source_hash = NULL
+            WHERE rowid = NEW.rowid
+              AND (NEW.anchor_model_id IS NOT NULL OR NEW.versioned_anchor_vector IS NOT NULL
+                   OR NEW.anchor_source_hash IS NOT NULL)
+              AND NOT EXISTS (
+                  SELECT 1 FROM _anchor_stamp_write_guard WHERE compaction_rowid = NEW.rowid AND stamp_written = 1
+              );
+            UPDATE session_compactions
+            SET versioned_anchor_vector = NEW.anchor_vector, anchor_model_id = NEW.anchor_model_id,
+                anchor_vector = CASE WHEN NEW.anchor_model_id = '{PRODUCTION_ANCHOR_MODEL_ID}'
+                                          AND length(NEW.anchor_vector) = {EMBEDDING_DIM}
+                                     THEN NEW.anchor_vector END
+            WHERE rowid = NEW.rowid
+              AND EXISTS (
+                  SELECT 1 FROM _anchor_stamp_write_guard
+                  WHERE compaction_rowid = NEW.rowid AND stamp_written = 1 AND versioned_written = 0
+              );
+        END;
+        CREATE TRIGGER session_compactions_mark_anchor_stamp
+        AFTER UPDATE OF anchor_model_id ON session_compactions
+        WHEN NEW.anchor_model_id IS NOT NULL
+        BEGIN
+            INSERT INTO _anchor_stamp_write_guard(compaction_rowid, stamp_written) VALUES (NEW.rowid, 1)
+            ON CONFLICT(compaction_rowid) DO UPDATE SET stamp_written = 1;
+        END;
+        CREATE TRIGGER session_compactions_mark_versioned_anchor
+        AFTER UPDATE OF versioned_anchor_vector ON session_compactions
+        BEGIN
+            INSERT INTO _anchor_stamp_write_guard(compaction_rowid, versioned_written) VALUES (NEW.rowid, 1)
+            ON CONFLICT(compaction_rowid) DO UPDATE SET versioned_written = 1;
+        END;
+        UPDATE session_compactions SET anchor_row_generation = lower(hex(randomblob(16)))
+        WHERE anchor_row_generation IS NULL;
+    """)
+    # Move alternate anchors written by the original v54 implementation out of
+    # the column consumed by v51–v53 readers. Keep their existing provenance.
+    conn.execute(
+        """UPDATE session_compactions
+           SET versioned_anchor_vector = COALESCE(versioned_anchor_vector, anchor_vector),
+               anchor_vector = NULL, anchor_model_id = anchor_model_id
+           WHERE anchor_vector IS NOT NULL AND anchor_model_id IS NOT NULL
+             AND (anchor_model_id <> ? OR length(anchor_vector) <> ?)""",
+        (PRODUCTION_ANCHOR_MODEL_ID, EMBEDDING_DIM),
+    )
+
+
+def _read_compaction_anchor_identity(
+    conn: sqlite3.Connection, compaction_id: str, task_ref: str
+) -> tuple[int, str, str | None] | None:
+    """Fingerprint the persisted source and row incarnation, including on pre-v54 databases."""
+    generation = "anchor_row_generation" if _has_column(conn, "session_compactions", "anchor_row_generation") else "NULL"
+    row = conn.execute(
+        f"""SELECT rowid, prose_residual, structured_summary_json, {generation}
+            FROM session_compactions WHERE compaction_id = ? AND task_ref = ?""",
+        (compaction_id, task_ref),
+    ).fetchone()
+    if row is None:
+        return None
+    return int(row[0]), hashlib.sha256(json.dumps(tuple(row)[1:]).encode("utf-8")).hexdigest(), row[3]
 
 
 def _migrate_add_agent_errors(conn: sqlite3.Connection) -> None:
@@ -3523,6 +4130,7 @@ def _apply_handoff_migrations(conn: sqlite3.Connection) -> None:
     _migrate_add_session_reinjection_semantic_detail(conn)
     _migrate_add_concept_embeddings(conn)
     _migrate_add_compaction_anchor_vector(conn)
+    _migrate_compaction_anchor_stamp(conn)
     _migrate_review_findings_superseded_status(conn)
     _ensure_review_findings_unique_index(conn)
     # Do not create idx_review_findings_finding_id here: this helper runs
@@ -3639,7 +4247,7 @@ def _migrate_findings_fts_write_amplification(conn: sqlite3.Connection) -> None:
         conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'findings_fts' LIMIT 1").fetchone()
         is not None
     )
-    if not fts_present:
+    if not fts_present or not _fts5_available(conn):
         return
 
     conn.execute("DROP TRIGGER IF EXISTS findings_fts_update")
@@ -4288,6 +4896,8 @@ def _bootstrap_handoff_schema(conn: sqlite3.Connection) -> None:
     partial upgrade as current and the next 0.2.19 open retries bootstrap
     plus the idempotent ``CREATE INDEX IF NOT EXISTS``.
     """
+    if HANDOFF_SCHEMA_VERSION >= TAXONOMY_SCHEMA_VERSION:
+        _enable_handoff_foreign_keys(conn)
     saved_isolation = conn.isolation_level
     conn.isolation_level = None
     # Migration helpers (_has_index / _has_column / required-table probes) index
@@ -4333,16 +4943,34 @@ def _bootstrap_handoff_schema(conn: sqlite3.Connection) -> None:
             # columns before replaying their CREATE INDEX statements as well
             # as through the normal migration entry point.
             _migrate_lane_completion_evidence_columns(conn)
+            if not _sqlite_table_exists(conn, "taxonomy_observations"):
+                # Schema repair can leave a source trigger whose projection was dropped.
+                conn.execute(f"DROP TRIGGER IF EXISTS {_TAXONOMY_DECISION_DELETE_TRIGGER}")
             _execute_sql_script(conn, HANDOFF_SCHEMA_SQL)
+            if not _fts5_available(conn):
+                _detach_unavailable_fts(conn)
             _apply_handoff_migrations(conn)
             _migrate_lane_prep_metrics(conn)
             _ensure_released_row_terminal_trigger(conn)
             lane_close_evidence.migrate(conn, eligible_upgrade=eligible_close_upgrade)
+            _migrate_embed_dirty(conn)
+            if HANDOFF_SCHEMA_VERSION >= TAXONOMY_SCHEMA_VERSION:
+                _install_taxonomy_schema(conn)
             if (
                 not _sqlite_objects_exist(conn, "table", _HANDOFF_REQUIRED_TABLES)
                 or not _required_columns_present(conn)
                 or not _worker_reports_delivery_id_index_present(conn)
                 or not lane_close_evidence.schema_present(conn)
+                or not _embed_dirty_schema_present(conn)
+                or not _taxonomy_schema_present(conn)
+                or not _taxonomy_metadata_present(conn)
+                or (
+                    HANDOFF_SCHEMA_VERSION >= _COMPACTION_ANCHOR_STAMP_SCHEMA_VERSION
+                    and not (
+                        _compaction_anchor_stamp_schema_present(conn)
+                        and _compaction_anchor_health_schema_present(conn)
+                    )
+                )
             ):
                 try:
                     conn.execute("ROLLBACK")
@@ -4436,7 +5064,7 @@ def _assert_schema_version_compatible(conn: sqlite3.Connection) -> None:
         raise SchemaVersionMismatchError(floor, HANDOFF_SCHEMA_VERSION)
 
 
-def assert_boot_schema_compatible(db_path: "os.PathLike[str] | str") -> None:
+def assert_boot_schema_compatible(db_path: "os.PathLike[str] | str", *, read_only: bool = False) -> None:
     """Fail-closed BOOT gate for the serving MCP ([OBS-08], [DBG-05], [DATA-03]).
 
     Moves the per-call :func:`_assert_schema_version_compatible` refusal forward
@@ -4444,14 +5072,10 @@ def assert_boot_schema_compatible(db_path: "os.PathLike[str] | str") -> None:
     into a "connected but every tool errors" state against a newer DB — the
     copy-editable schema-skew failure class (internal).
 
-    Non-mutating: it issues only ``PRAGMA`` reads — it never bootstraps,
-    migrates, writes, or creates the file. Open uses a non-creating
-    read-write URI (``mode=rw``, not ``rwc``) so a racing unlink cannot make
-    ``connect()`` materialize an empty DB. A read-write handle with a bounded
-    ``busy_timeout`` is used deliberately (not ``mode=ro``): the live handoff
-    DB is WAL, which a read-only open cannot always attach, and a PRAGMA read
-    takes no write lock — this mirrors the sibling ``user_version`` guard in
-    ``agent_errors`` ([RES-02]). Exempt — pass through to normal lazy
+    The probe issues only PRAGMA reads and uses a non-creating URI. Serving
+    uses a read-write handle to attach to WAL databases. Diagnostic probes
+    use a read-only handle so closing it cannot checkpoint the caller's WAL.
+    Exempt — pass through to normal lazy
     bootstrap / warm-start migration / per-call guard — are an absent DB, an
     unstamped DB (``user_version`` 0), a DB whose reader floor is at or below
     this package, and any DB that cannot be opened or read (locked past the
@@ -4468,10 +5092,8 @@ def assert_boot_schema_compatible(db_path: "os.PathLike[str] | str") -> None:
     path = os.fspath(db_path)
     if not os.path.exists(path):
         return
-    # Non-creating RW URI open: mode=rw (not rwc) refuses to create the file
-    # if a racing unlink removed it between exists() and connect(). Path.as_uri
-    # percent-encodes special chars (?, #) so they cannot break the query string.
-    uri = f"{Path(os.path.abspath(path)).as_uri()}?mode=rw"
+    mode = "ro" if read_only else "rw"
+    uri = f"{Path(os.path.abspath(path)).as_uri()}?mode={mode}"
     try:
         conn = sqlite3.connect(uri, uri=True, timeout=5.0)
     except sqlite3.OperationalError as exc:
@@ -5049,12 +5671,12 @@ def _lock_retry_sleep(attempt: int) -> None:
     time.sleep(delay_ms / 1000.0)
 
 
-def _handoff_deadline_timeout_ms(deadline: float) -> int:
+def _handoff_deadline_timeout_ms(deadline: float, *, min_busy_timeout_ms: int = 0) -> int:
     """Return remaining SQLite patience, refusing an expired monotonic deadline."""
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise TimeoutError("handoff connection deadline exceeded")
-    return min(HANDOFF_SQLITE_BUSY_TIMEOUT_MS, int(remaining * 1000))
+    return min(HANDOFF_SQLITE_BUSY_TIMEOUT_MS, max(min_busy_timeout_ms, int(remaining * 1000)))
 
 
 def _apply_journal_mode_wal(conn: sqlite3.Connection, *, deadline: float | None = None) -> None:
@@ -5128,7 +5750,9 @@ def _apply_handoff_session_pragmas(conn: sqlite3.Connection) -> None:
     conn.execute(f"PRAGMA cache_size={HANDOFF_SQLITE_CACHE_SIZE};")
 
 
-def _apply_readonly_cache_size(conn: sqlite3.Connection, *, deadline: float | None = None) -> None:
+def _apply_readonly_cache_size(
+    conn: sqlite3.Connection, *, deadline: float | None = None, min_busy_timeout_ms: int = 0
+) -> None:
     """Set ``cache_size`` on a ``mode=ro`` handle without burning busy_timeout.
 
     Setting ``PRAGMA cache_size`` (and ``synchronous``) takes a pager lock.
@@ -5159,7 +5783,10 @@ def _apply_readonly_cache_size(conn: sqlite3.Connection, *, deadline: float | No
             "PRAGMA cache_size skipped on read-only connect (pager locked); leaving SQLite default cache [OBS-08]"
         )
     finally:
-        timeout_ms = HANDOFF_SQLITE_BUSY_TIMEOUT_MS if deadline is None else _handoff_deadline_timeout_ms(deadline)
+        timeout_ms = (
+            HANDOFF_SQLITE_BUSY_TIMEOUT_MS if deadline is None
+            else _handoff_deadline_timeout_ms(deadline, min_busy_timeout_ms=min_busy_timeout_ms)
+        )
         conn.execute(f"PRAGMA busy_timeout={timeout_ms};")
 
 
@@ -5362,6 +5989,13 @@ if forbidden_handoff_db_paths_from_env():
     install_forbidden_handoff_db_guard()
 
 
+def _enable_handoff_foreign_keys(conn: sqlite3.Connection) -> None:
+    conn.execute("PRAGMA foreign_keys = ON")
+    row = conn.execute("PRAGMA foreign_keys").fetchone()
+    if row is None or row[0] != 1:
+        raise sqlite3.OperationalError("handoff writer requires foreign key enforcement")
+
+
 def _connect_handoff_sqlite(
     db_path, *, deadline: float | None = None, existing_only: bool = False
 ) -> sqlite3.Connection:
@@ -5387,7 +6021,7 @@ def _connect_handoff_sqlite(
     try:
         conn._handoff_deadline = deadline
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys=ON;")
+        _enable_handoff_foreign_keys(conn)
         # busy_timeout before journal_mode so the connection carries configured
         # patience from the earliest possible statement. Ordering does NOT fix the
         # journal_mode race (exclusive-access statements bypass the busy handler);
@@ -5425,7 +6059,12 @@ def _close_unpublished_connection(conn: sqlite3.Connection) -> None:
 
 
 def connect_handoff_db(
-    db_path, *, read_only: bool = False, deadline: float | None = None, existing_only: bool = False
+    db_path,
+    *,
+    read_only: bool = False,
+    deadline: float | None = None,
+    existing_only: bool = False,
+    min_busy_timeout_ms: int = 0,
 ) -> sqlite3.Connection:
     """Public handoff.db connection factory ([ARCH-13], [RES-02]).
 
@@ -5453,7 +6092,8 @@ def connect_handoff_db(
     temporary writes as well as main-file writes.
     Use ``bounded_handoff_read`` for an absolute end-to-end deadline on
     open/read/close, including delayed statements and non-SQLite stalls. Ordinary
-    callers retain their default 30-second policy. ([NAME-03])
+    callers retain their default 30-second policy. Callers may set a minimum
+    busy timeout for a read-only open that starts before its deadline. ([NAME-03])
     An existing-only writer opens with ``mode=rw`` and can supply a deadline.
     This factory does not bootstrap schema.
     """
@@ -5462,11 +6102,12 @@ def connect_handoff_db(
     if deadline is not None:
         if not read_only:
             raise ValueError("explicit-path deadline requires read_only=True")
-        conn = _open_bounded_roster_read_connection(db_path, busy_timeout_ms=_handoff_deadline_timeout_ms(deadline))
+        timeout_ms = _handoff_deadline_timeout_ms(deadline, min_busy_timeout_ms=min_busy_timeout_ms)
+        conn = _open_bounded_roster_read_connection(db_path, busy_timeout_ms=timeout_ms)
         try:
             conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
             conn.execute("PRAGMA query_only=ON")
-            _apply_readonly_cache_size(conn, deadline=deadline)
+            _apply_readonly_cache_size(conn, deadline=deadline, min_busy_timeout_ms=min_busy_timeout_ms)
             return conn
         except BaseException:
             conn.close()
@@ -5640,7 +6281,7 @@ def _transfer_interned_embedding_payload(conn: sqlite3.Connection, entity_kind: 
     """
     row = conn.execute(
         """
-        SELECT text_hash, model_id, vector
+        SELECT text_hash, model_id, vector, dim
         FROM concept_embeddings
         WHERE entity_kind = ? AND entity_id = ?
         """,
@@ -5655,12 +6296,12 @@ def _transfer_interned_embedding_payload(conn: sqlite3.Connection, entity_kind: 
         """
         SELECT entity_kind, entity_id
         FROM concept_embeddings
-        WHERE text_hash = ? AND model_id = ?
+        WHERE text_hash = ? AND model_id = ? AND dim = ?
           AND NOT (entity_kind = ? AND entity_id = ?)
           AND LENGTH(vector) = 0
         LIMIT 1
         """,
-        (str(row[0]), str(row[1]), entity_kind, entity_id),
+        (str(row[0]), str(row[1]), row[3], entity_kind, entity_id),
     ).fetchone()
     if other is None:
         return False
@@ -5936,7 +6577,11 @@ def _prepare_handoff_connection(conn: sqlite3.Connection) -> sqlite3.Connection:
     # retry turn this DDL into a hard open failure.
     try:
         _ensure_review_findings_finding_id_index(conn)
-        if _review_findings_finding_id_index_present(conn) and handoff_schema_version(conn) < HANDOFF_SCHEMA_VERSION:
+        if (
+            handoff_schema_version(conn) < HANDOFF_SCHEMA_VERSION
+            and _review_findings_finding_id_index_present(conn)
+            and _taxonomy_schema_present(conn)
+        ):
             _stamp_handoff_schema_version(conn, HANDOFF_SCHEMA_VERSION)
     except sqlite3.OperationalError as exc:
         if is_lock_contention_error(exc):
@@ -5966,6 +6611,8 @@ def _prepare_handoff_connection(conn: sqlite3.Connection) -> sqlite3.Connection:
     # (supersedes design 1d).
     _ensure_concept_embeddings_hash_model_index(conn)
     _ensure_handoff_fts(conn)
+    if HANDOFF_SCHEMA_VERSION >= _EMBED_DIRTY_SCHEMA_VERSION and _sqlite_table_exists(conn, "embed_source_lexical"):
+        _ensure_embed_source_fts(conn)
     # implementation note S2: drop unresolvable path embeddings without a version bump.
     # Purge commits its own short transaction when it has work; FTS backfill
     # (and any future prep step) may still leave an uncommitted write.

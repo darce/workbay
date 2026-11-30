@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import ast
 import csv
-import fcntl
 import importlib.metadata as metadata
 import io
 import json
@@ -22,7 +21,9 @@ from pathlib import Path
 from workbay_protocol.bootstrap_ledger_view import HOST_RECEIPT_REL, overlay_ledger_view, parse_host_receipt
 
 from .configured_hooks import _executable_ast
+from .embedding_provision import _bootstrap_writer_lock
 from .lifecycle_surfaces import (
+    _LOCK,
     _consumer_identity,
     _git_root,
     _json,
@@ -39,7 +40,6 @@ _SURFACE = "scripts/hooks"
 _MANIFEST = ".workbay-bootstrap.json"
 _JOURNAL = ".workbay/native-launcher-refresh.json"
 _BACKUPS = ".workbay/native-launcher-refresh-backups"
-_LOCK = ".workbay/bootstrap-writer.lock"
 _PREFIX = "workbay_system/payload/"
 _MANAGED = (f"{_SURFACE}/_native_runtime.py", f"{_SURFACE}/mcp_launch.py")
 _ENVFILE = f"{_SURFACE}/_envfile.py"
@@ -283,19 +283,13 @@ def refresh_native_launchers(*, target: Path, check: bool = False) -> dict[str, 
                     status="interrupted" if pending else "stale" if different else "ready",
                 )
                 return receipt
-            workbay = tree.directory(".workbay", create=True)
-            if lock_state is None:
-                tree.write_new(_LOCK, b"")
+            try:
+                lock = stack.enter_context(_bootstrap_writer_lock(target, nonblocking=True))
+            except BlockingIOError as exc:
+                raise _Refused("writer_lock_busy: another bootstrap writer or reclaim is active") from exc
             lock_state = tree.read(_LOCK)
-            lock = os.open("bootstrap-writer.lock", os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=workbay)
-            stack.callback(os.close, lock)
             if _signature(os.fstat(lock)) != lock_state[1]:
                 raise _Refused("lock_changed: bootstrap writer lock replaced")
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as exc:
-                raise _Refused("writer_lock_busy: another bootstrap writer is active") from exc
-            stack.callback(fcntl.flock, lock, fcntl.LOCK_UN)
             validate()
             if not pending:
                 transaction, changes = uuid.uuid4().hex, []

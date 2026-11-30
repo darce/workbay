@@ -14,9 +14,10 @@ import importlib.metadata as metadata
 import json
 import os
 import re
+import secrets
 import stat
 import sys
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from pathlib import Path
 
 from . import hook_helpers as fs
@@ -29,12 +30,13 @@ _Refused = fs._Refused
 # it from the closure when the installed payload changes.
 _IMPORTS = {
     "_active_task_context.py": ("_worktree_identity.py",),
-    "_bash_isolation_guard.py": ("_branch_isolation_guard.py", "_harness_protocol.py"),
+    "_bash_isolation_guard.py": ("_branch_isolation_guard.py", "_harness_protocol.py", "_shell_tool_payload.py"),
     "_branch_isolation_guard.py": ("_harness_protocol.py",),
     "_guard_main_branch_inline.py": ("_branch_isolation_guard.py", "_harness_protocol.py", "_interp.py"),
     "_harness_protocol.py": (),
     "_hook_failure_sink.py": (),
     "_interp.py": (),
+    "_make_goal_closure.py": (),
     "_protocol.py": ("_interp.py",),
     "_run_guard.py": (),
     "_shell_tool_payload.py": (),
@@ -70,29 +72,30 @@ _IMPORTS = {
 # build scrubs internal references from comments and docstrings, so docstring
 # text is elided while its slot stays. All other constants are fingerprinted.
 _PYTHON_AST = {
-    '_active_task_context.py': '8e582982153645037ced10e4194953044605a3b1cb56f0b56b7f6485df7895f8',
-    '_bash_isolation_guard.py': '652df082f7a7b627c027be6fa50d8f41d2afc2a84a6b8bff7b2538ddae73d324',
-    '_branch_isolation_guard.py': 'ac7f192ce28aa1e3884a83d31f65e5705bce451ae5d56bba6cd09a04ea53e682',
+    '_active_task_context.py': '14aa9b10611a2567f36d5c66a67f1a944b36657491fa8f0afc3528b71de7f0f8',
+    '_bash_isolation_guard.py': '2f73dbad2c2ada560e17361cd454c8a3ae397d7565a561bc37fabb527271f282',
+    '_branch_isolation_guard.py': 'fb7e89facfaa071e55fd1b3b2d68fc14f918d530eee4c9eadb82e3170cf98e8d',
     '_guard_main_branch_inline.py': '078d97a2de9c1253e2b99823508d2fb5543c54d2210dd8ed596230d36fd29015',
     '_harness_protocol.py': '24d768090bcfd01cc53686591a396222ba18c2271d7f28f2637d3388c60264bf',
     '_hook_failure_sink.py': '3365ce251ba017b15ec00ec51b7e08b38ceaf53a6f901b3e025f270b8676d827',
     '_interp.py': '15466f3436c46ca08a4fde61db49a5b940b33705b9b46b64b9e5b2f52a194675',
+    '_make_goal_closure.py': 'cadd991ea860fbcc68e1fe91446210f140dd69318712467dd2418671268ac910',
     '_protocol.py': 'e7a18c1a2c4de3484311b5a79df4d6b6b0752b42fb6f18148fab22bd4eb3ab48',
-    '_run_guard.py': '7201d5cd612bddcf40ec49c9b3433b9980d06884908d5db7d7ec5f03aa12cedd',
-    '_shell_tool_payload.py': 'e63a9d724c0e72c747f760c670edefa3107fc2b757d6af48b6a24e54bc1ed3f0',
-    '_worktree_drift.py': '562921f5bb1fc429c8a06e3adaa2a9cfddc647b9bd5038995b0d52ab600a59e8',
+    '_run_guard.py': '680dbf078ab4ed1c65c492700b1b09767a84d9e7442f449bf1148db7e2b57e97',
+    '_shell_tool_payload.py': '42c67883b3c399f2e80a31316d604d5828ef20882f0a011788d2ec3ba87a4cf3',
+    '_worktree_drift.py': 'a54252bbd433d1372f423810f55052aa24199a886f2fc1d94729b2e46da0026f',
     '_worktree_identity.py': '2e536f49d0420e04bb3affdde6088ee0e52860b3b1f4d8add2ecb5316edd9213',
     'ace-detect.py': 'd3b9372d53cf3bb290f1941ba7ceddd51456c68743277cc42a0b5495f3df8ad2',
     'advise-worktree-cd.py': '7e5616d16afac53148ac12c3435518a47ddd44a84581cf84aacf4e21c24ea346',
-    'capture-agent-errors.py': 'c5b63a043e2fe14d613b0fb8c7bc8c2fb161310bb8a89b78249919f399b65322',
-    'coherence-self-check.py': 'd6e63d07499904be812104094821400dab70b9ed9f01feb1cb90ec80c77cb423',
+    'capture-agent-errors.py': '9204a682302911ae8ee49f71ab2815833403d4335015a840d81ca417f1ad0884',
+    'coherence-self-check.py': '1f6407350456c046ecab950d92194aae78ed8d750aacc0512fd60318b6551fad',
     'filter-test-output.py': '2c2f918a400624a762ba59f1995698b48792da6e56c8fdf36534a6864891a6b8',
     'guard-agent-remote-only-implementation.py': '50a6fd8207093ebf972766025370faf10a4010d5cc6e25048983958255386763',
     'guard-bash-lifecycle-primitives.py': '7cea79dc0ad53bb234fad2053972952465d09e691ca1b4d2c8e17f538a450d98',
     'guard-bash-main-branch.py': '7bef349ec2aa96566373131372be80491e340f0ca039a0136b0c1ba43f109e7b',
-    'guard-bash-remote-gate-routing.py': '688a4d025f8dd31736ed0efcf2a3cc4c1a0314a82579b6c9726d398eafe31fb2',
-    'guard-codemap-first.py': '023458859958e34652b8f2bcd8ecd9c16563fcc00b1cab71060349bf1e53da79',
-    'guard-generated-render-write.py': '2bdb377082c7df94d039791cfc6cecf210839b9c3918acd924f44e228bb0b654',
+    'guard-bash-remote-gate-routing.py': '4910b12cd62d6f4a9d529dfcf7067fee8c0c64d85742b2ce060dc8dbeaf0fd58',
+    'guard-codemap-first.py': '9d9ed4b56eb5c7b05f60bc4baca6ff024dcacdb59e110b6f5c0d69840f3dd893',
+    'guard-generated-render-write.py': '8fc1e326afe2e373b7b97f7533e29c1cc1732aafd6fc9c255157d4c24cbfcd73',
     'guard-network-sourced-authority.py': '2f79fb43efe929517a41cbc415d8442c35b8346b42d66d0fdf1d88d7aad2449c',
     'guard-rationale-size.py': 'b1338f9a429e852349ac9ded156fa94d9cb497ee389615efbba74544405a98ef',
     'guard-review-finding-resolve.py': '541613007c91b8e24164e4d5ae59b89cf4707f9c67a8d1ca03278a96b1f5f3c7',
@@ -110,36 +113,40 @@ _PATH_DEPS = {
     "filter-test-output.py": ("_shell_tool_payload.py",),
     "guard-bash-lifecycle-primitives.py": ("_shell_tool_payload.py", "_harness_protocol.py"),
     "guard-bash-main-branch.py": ("_shell_tool_payload.py",),
-    "guard-bash-remote-gate-routing.py": ("_shell_tool_payload.py",),
+    "guard-bash-remote-gate-routing.py": ("_make_goal_closure.py", "_shell_tool_payload.py"),
     "guard-codemap-first.py": ("_shell_tool_payload.py",),
     "guard-main-branch.sh": ("_resolve_repo_root.sh", "_guard_main_branch_inline.py", "_active_task_context.py"),
     "guard-worktree-drift.sh": ("_resolve_repo_root.sh", "_worktree_drift.py"),
 }
 _SHELL_DIGESTS = {
-    "_launch_python.sh": "0496b391fc05309b7f84b214793653418b606f79a4b183e6e0588bac3f9e569b",
+    "_launch_python.sh": "e9761f15d086529a224794ebd3356aae60866a3a8239e6c6a3dd73c477000e78",
     "_resolve_repo_root.sh": "d5a5c8005f59fc3137515a908fceac340b18f70e42ff3ac32b13afdcf0421cde",
-    "guard-main-branch.sh": "26cba9ed908b1102167549c58f2d8fc4398d356fc8276dab0478829e4c386d06",
-    "guard-worktree-drift.sh": "25572ab304e991ef2469dd203db0eb66dcd4ca4e113f68ee9d982fde41ab939a",
+    "guard-main-branch.sh": "0c6c610ce3410a196745df88e54f7f92d261af57c6b210c81654ca385134979d",
+    "guard-worktree-drift.sh": "6df4312d69dda7df0a4263151e55c8e9f21e617737884aef2bfc540087e0303f",
 }
-_ENTRYPOINTS = frozenset({
-    "_launch_python.sh", "_run_guard.py", "ace-detect.py", "advise-worktree-cd.py",
-    "capture-agent-errors.py", "coherence-self-check.py", "ensure-agent-surfaces.sh",
-    "filter-test-output.py", "guard-agent-remote-only-implementation.py",
+_TASK_PROBE_GUARDS = frozenset({"guard-main-branch.sh", "guard-worktree-drift.sh"})
+_CLOSED_GUARDS = _TASK_PROBE_GUARDS | {
+    "guard-agent-remote-only-implementation.py",
     "guard-bash-lifecycle-primitives.py", "guard-bash-main-branch.py",
     "guard-bash-remote-gate-routing.py", "guard-codemap-first.py",
-    "guard-generated-render-write.py", "guard-main-branch.sh",
+    "guard-generated-render-write.py",
     "guard-network-sourced-authority.py", "guard-rationale-size.py",
     "guard-review-finding-resolve.py", "guard-task-plan-findings.py",
-    "guard-worktree-drift.sh", "record-file-touch.py", "slim-handoff-response.py",
     "validate-mcp-dict-params.py",
-})
+}
+_ENTRYPOINTS = _CLOSED_GUARDS | {
+    "ace-detect.py", "advise-worktree-cd.py", "capture-agent-errors.py", "coherence-self-check.py",
+    "ensure-agent-surfaces.sh", "filter-test-output.py", "record-file-touch.py", "slim-handoff-response.py",
+}
 _EXTERNAL = {"workbay_protocol": "workbay-protocol", "workbay_handoff_mcp": "mcp-workbay-handoff", "yaml": "PyYAML"}
 _CONFIG_NAMES = ("settings.json", "settings.local.json")
 _ANCHOR = '"$CLAUDE_PROJECT_DIR/scripts/hooks/'
 _COMMAND = re.compile(r'(bash|python3) "\$CLAUDE_PROJECT_DIR/scripts/hooks/([A-Za-z0-9_-]+\.(?:sh|py))"')
-_WRAPPED = (
-    _ANCHOR + '_launch_python.sh" ' + _ANCHOR + '_run_guard.py" '
-    '--fail-mode=closed --policy-aware ' + _ANCHOR + 'guard-codemap-first.py"'
+_WRAPPED_PREFIX = _ANCHOR + '_launch_python.sh" ' + _ANCHOR + '_run_guard.py" --fail-mode=closed '
+_LEGACY_WRAPPED = _WRAPPED_PREFIX + '--policy-aware ' + _ANCHOR + 'guard-codemap-first.py"'
+_WRAPPED = re.compile(
+    re.escape(_WRAPPED_PREFIX) + r'(--policy-aware )?' + re.escape(_ANCHOR)
+    + r'([A-Za-z0-9_-]+\.(?:sh|py))"( [0-9]+(?:\.[0-9]+)?(?:e[+-][0-9]+)?)? \|\| exit 2'
 )
 
 
@@ -160,6 +167,24 @@ def _unique_object(pairs):
     return result
 
 
+def _wrapped_handler(command: str) -> str | None:
+    # Preserve the original consumer codemap binding. New bindings must match
+    # the rendered wrapper and name a reviewed guard with its supported arguments.
+    if command == _LEGACY_WRAPPED:
+        return "guard-codemap-first.py"
+    match = _WRAPPED.fullmatch(command)
+    if match is None:
+        return None
+    policy_flag, name, deadline = match.groups()
+    if (
+        name not in _CLOSED_GUARDS
+        or bool(policy_flag) != (name == "guard-codemap-first.py")
+        or (deadline is not None and name not in _TASK_PROBE_GUARDS)
+    ):
+        return None
+    return name
+
+
 def _commands(data: bytes, path: str) -> set[str]:
     try:
         config = json.loads(data, object_pairs_hook=_unique_object)
@@ -178,14 +203,14 @@ def _commands(data: bytes, path: str) -> set[str]:
                 if not isinstance(hook, dict) or hook.get("type") != "command" or not isinstance(hook.get("command"), str):
                     raise _Refused(f"config_command: only bounded native command hooks are supported: {path}: {event}")
                 command = hook["command"]
-                if command == _WRAPPED:
-                    selected.update({"_launch_python.sh", "_run_guard.py", "guard-codemap-first.py"})
+                if (name := _wrapped_handler(command)) is not None:
+                    selected.update(("_launch_python.sh", "_run_guard.py", name))
                     continue
                 match = _COMMAND.fullmatch(command)
                 if match is None:
                     raise _Refused(f"config_command: unsupported command syntax: {path}: {event}")
                 interpreter, name = match.groups()
-                if name not in _ENTRYPOINTS or name in {"_launch_python.sh", "_run_guard.py"} or (
+                if name not in _ENTRYPOINTS or (
                     interpreter != ("bash" if name.endswith(".sh") else "python3")
                 ):
                     raise _Refused(f"config_command: unknown native command/path: {name}")
@@ -553,12 +578,32 @@ def _recheck_sources(loaded) -> None:
         raise _Refused(f"source_changed: {exc}") from exc
 
 
+def _repair_hook_mode(hooks: int, name: str, data: bytes, info: os.stat_result, mode: int) -> None:
+    # A replacement confines the new mode to the target's directory entry.
+    temporary = f".{name}.{secrets.token_hex(8)}.tmp"
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                         0o600, dir_fd=hooks)
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fchmod(stream.fileno(), mode)
+        current = os.stat(name, dir_fd=hooks, follow_symlinks=False)
+        if _stamp(current) != _stamp(info):
+            raise _Refused(f"target_changed: scripts/hooks/{name}")
+        os.replace(temporary, name, src_dir_fd=hooks, dst_dir_fd=hooks)
+    finally:
+        with suppress(FileNotFoundError):
+            os.unlink(temporary, dir_fd=hooks)
+
+
 def provision_configured_hooks(*, target: Path, check: bool = False) -> dict[str, object]:
     """Return a single ready/missing/refused receipt; never execute hooks.
 
-    Check is read-only. Apply creates only missing files and needed directories
-    after complete preflight. Exclusive creates never overwrite a concurrent
-    writer. Rollback removes only this call's unchanged inodes and bytes.
+    Check is read-only. After complete preflight, apply creates missing files
+    and needed directories and restores execute bits on byte-identical shipped
+    shell executables. Exclusive creates never overwrite a concurrent writer.
+    Rollback removes only this call's unchanged new files and directories.
     Concurrent mutation is detected at bounded checkpoints; no claim of a
     filesystem-wide transaction or qualified package runtime is made.
     """
@@ -587,9 +632,11 @@ def provision_configured_hooks(*, target: Path, check: bool = False) -> dict[str
                                  for name, value in snapshots.items() if value is not None]
             loaded = _load_sources(selected, source, stack)
             sources, modes = loaded[4], loaded[6]
+            # Python handlers run through Python regardless of their payload mode.
+            execute_bits = {name: mode & 0o111 for name, mode in modes.items() if name.endswith(".sh")}
             scripts = fs._existing_directory(root, "scripts", stack)
             hooks = fs._existing_directory(scripts, "hooks", stack) if scripts is not None else None
-            files = fs._actions(hooks, sources)
+            files = fs._actions(hooks, sources, execute_bits)
             receipt["files"] = files
 
             def stable():
@@ -599,9 +646,10 @@ def provision_configured_hooks(*, target: Path, check: bool = False) -> dict[str
 
             stable()
             if check:
-                missing = any(entry["action"] == "missing" for entry in files)
+                missing = any(entry["action"] != "identical" for entry in files)
                 receipt.update(ok=not missing, status="missing" if missing else "ready",
-                               reason="hooks_missing: apply provision-configured-hooks to materialize missing files" if missing else None)
+                               reason="hooks_missing: apply provision-configured-hooks to install files or restore execute bits"
+                               if missing else None)
                 return receipt
             if not files:
                 receipt.update(ok=True, status="ready")
@@ -618,10 +666,16 @@ def provision_configured_hooks(*, target: Path, check: bool = False) -> dict[str
             for entry in files:
                 stable()
                 name = Path(entry["path"]).name
-                if entry["action"] == "identical":
-                    data, _ = fs._read_file(hooks, name)
-                    if data != sources[name]:
-                        raise _Refused(f"target_changed: {entry['path']}")
+                if entry["action"] != "missing":
+                    with fs._opened_file(hooks, name) as (_, data, info):
+                        if data != sources[name]:
+                            raise _Refused(f"target_changed: {entry['path']}")
+                        required_bits = execute_bits.get(name, 0)
+                        if required_bits and not info.st_mode & stat.S_IXUSR:
+                            _repair_hook_mode(hooks, name, data, info, stat.S_IMODE(info.st_mode) | required_bits)
+                            entry["action"] = "mode_repaired"
+                        else:
+                            entry["action"] = "identical"
                     continue
                 descriptor = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
                                      modes[name], dir_fd=hooks)
@@ -641,8 +695,8 @@ def provision_configured_hooks(*, target: Path, check: bool = False) -> dict[str
                     os.close(descriptor)
                 entry["action"] = "created"
             stable()
-            if any(entry["action"] != "identical" for entry in fs._actions(hooks, sources)):
-                raise _Refused("target_changed: hook disappeared after creation")
+            if any(entry["action"] != "identical" for entry in fs._actions(hooks, sources, execute_bits)):
+                raise _Refused("target_changed: hook file or executable mode changed during apply")
             receipt.update(ok=True, status="ready", reason=None)
         except (OSError, ValueError, RecursionError, _Refused) as exc:
             retained = fs._rollback(hooks, created, directories)

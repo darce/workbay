@@ -231,12 +231,18 @@ def _read_porcelain(path: Path, *, timeout_s: float = _GIT_TIMEOUT_S) -> str | N
 
 def _ignored_content_reason(checkout: Path) -> str | None:
     try:
-        from workbay_orchestrator_mcp.lane_reaping import _probe_worktree_ignored  # noqa: PLC0415
+        from workbay_orchestrator_mcp.lane_reaping import (  # noqa: PLC0415
+            _BOOTSTRAP_WRITER_LOCK_BUSY,
+            _BOOTSTRAP_WRITER_LOCK_UNAVAILABLE,
+            _probe_worktree_ignored,
+        )
 
-        ignored_ok, _ignored_detail = _probe_worktree_ignored(str(checkout))
+        ignored_ok, ignored_detail = _probe_worktree_ignored(str(checkout))
     except Exception:  # noqa: BLE001 — an unavailable ignored-content policy cannot authorize deletion
         return "tombstone_guard_unavailable"
     if ignored_ok is False:
+        if ignored_detail in {_BOOTSTRAP_WRITER_LOCK_BUSY, _BOOTSTRAP_WRITER_LOCK_UNAVAILABLE}:
+            return ignored_detail
         return "tombstone_foreign_content"
     if ignored_ok is not True:
         return "tombstone_guard_unavailable"
@@ -975,7 +981,12 @@ def _drain_one_locked(
         def delete() -> tuple[bool, str]:
             if not landing_removal:
                 return _delete_tombstone(repo_root, intent, timeout_s=remaining)
-            return _delete_landing_checkout(path, intent, tombstone)
+            from ..lane_reaping import _bootstrap_writer_reclaim_guard  # noqa: PLC0415
+
+            with _bootstrap_writer_reclaim_guard(tombstone) as refusal:
+                if refusal:
+                    return False, refusal
+                return _delete_landing_checkout(path, intent, tombstone)
 
         state, reason, removed = run_actuator(delete, affected_path=tombstone)
         if state:

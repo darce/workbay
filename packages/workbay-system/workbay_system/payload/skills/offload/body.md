@@ -185,7 +185,7 @@ and frozen results; preserve original counters and custody.
    On any error, stop with the Fail-Fast reason (zero dispatch spend).
 4. `manage_worktree_lane(operation="upsert", backend=<agent>, ...)` for the lane row.
 5. **Materialize lane manifest**: call
-   `materialize_offload_lane_manifest(task_ref, lane_id, worktree_path, branch,
+   `materialize_offload_manifest(task_ref, lane_id, worktree_path, branch,
    preferred_backend=<agent>, preferred_model=<selected model or None>,
    preferred_reasoning_effort=<pinned effort or None>)` — it always pins `preferred_backend`
    (and pins effort only when concrete) as defense-in-depth for any review path that would

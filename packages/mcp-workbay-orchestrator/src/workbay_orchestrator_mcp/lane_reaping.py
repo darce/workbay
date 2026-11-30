@@ -35,6 +35,7 @@ from workbay_handoff_mcp.enums import LaneStatus
 from workbay_handoff_mcp.lane_status_edges import LANE_STATUS_EDGES
 from workbay_handoff_mcp.shared_primitives import LIVE_ACTIVE_STATUSES
 from workbay_protocol.bootstrap_ledger_view import InvalidHostReceipt, InvalidLedgerShape, load_ledger_view
+from workbay_protocol.paths import RUNTIME_ROOT_DIRNAME
 
 from .lanes_support import (
     _BRANCH_PROBE_TIMEOUT_S,
@@ -854,6 +855,11 @@ _MAX_IDENTITY_COMPARE_BYTES = 8 * 1024 * 1024
 _IDENTITY_COMPARE_CHUNK = 65536
 _HEARTBEAT_FINAL_RE = re.compile(r"[A-Za-z0-9_.@+\-]{1,120}__[0-9a-f]{16}\.json\Z")
 _HEARTBEAT_TEMP_RE = re.compile(r"(?P<final>.+\.json)\.\d+\.\d+\.tmp\Z")
+_BOOTSTRAP_WRITER_LOCK_NAME = "bootstrap-writer.lock"
+_BOOTSTRAP_WRITER_LOCK_PATH = f"{RUNTIME_ROOT_DIRNAME}/{_BOOTSTRAP_WRITER_LOCK_NAME}"
+_BOOTSTRAP_WRITER_STAGING_RE = re.compile(rf"\.{re.escape(_BOOTSTRAP_WRITER_LOCK_NAME)}\.[0-9a-f]{{32}}\.tmp")
+_BOOTSTRAP_WRITER_LOCK_BUSY = "bootstrap_writer_lock_busy"
+_BOOTSTRAP_WRITER_LOCK_UNAVAILABLE = "bootstrap_writer_lock_unavailable"
 #: Durable claim kind written into the worker lock while a reaper holds it
 #: from the authorizing liveness sample through CAS close. Dispatch
 #: rematerialize takes the same flock and must refuse while this claim is live.
@@ -901,6 +907,7 @@ def _run_reclaim_command(
     if mutating is None:
         mutating = _is_reclaim_git_mutation(command)
     if mutating:
+        checkout: Path | None = None
         # Tombstone removal also reaches this boundary, after its own final
         # checks. Its candidate root may have moved since the original grant.
         if any(command[index : index + 2] == ["worktree", "remove"] for index in range(len(command) - 1)):
@@ -910,10 +917,18 @@ def _run_reclaim_command(
             # The older tombstone drain also enters this actuator, including
             # on retries of intents written before native review retirement.
             root = command[command.index("-C") + 1] if "-C" in command else Path.cwd()
-            target = Path(root) / command[-1]
-            review_hold = _generic_review_worktree_deferral(root, str(target))
+            checkout = Path(root) / command[-1]
+            review_hold = _generic_review_worktree_deferral(root, str(checkout))
             if review_hold:
                 return subprocess.CompletedProcess(command, 1, stdout="", stderr=review_hold)
+        elif any(command[index : index + 2] == ["worktree", "move"] for index in range(len(command) - 1)):
+            root = command[command.index("-C") + 1] if "-C" in command else Path.cwd()
+            checkout = Path(root) / command[-2]
+        if checkout is not None:
+            with _bootstrap_writer_reclaim_guard(checkout, inherit=True) as refusal:
+                if refusal:
+                    return subprocess.CompletedProcess(command, 1, stdout="", stderr=refusal)
+                return _run_reclaim_mutation(command, timeout=timeout, stdin_text=stdin_text, env=env)
         return _run_reclaim_mutation(command, timeout=timeout, stdin_text=stdin_text, env=env)
     try:
         return subprocess.run(  # noqa: S603 — fixed argv, no shell
@@ -1115,10 +1130,10 @@ _MUTATION_OWNERSHIP_SIGNALS = frozenset({signal.SIGALRM, signal.SIGINT, signal.S
 
 
 @contextmanager
-def _inherit_reclaim_lock(descriptor: int) -> Iterator[None]:
-    """Give supported Git mutations the caller's held actuator lock."""
-    descriptors = _ACTIVE_RECLAIM_FENCE_LOCK_FDS.get()
-    fds_token = _ACTIVE_RECLAIM_FENCE_LOCK_FDS.set((*descriptors, descriptor))
+def _inherit_reclaim_lock(*descriptors: int) -> Iterator[None]:
+    """Give supported Git mutations the caller's held actuator locks."""
+    inherited = _ACTIVE_RECLAIM_FENCE_LOCK_FDS.get()
+    fds_token = _ACTIVE_RECLAIM_FENCE_LOCK_FDS.set((*inherited, *descriptors))
     thread_token = _ACTIVE_RECLAIM_FENCE_THREAD.set(threading.get_ident())
     try:
         yield
@@ -3102,6 +3117,86 @@ def _runtime_state_roots() -> list[str]:
     return roots
 
 
+class _ForeignBootstrapWriterStaging(OSError):
+    """A staging name contains something other than an empty runtime lock."""
+
+
+def _open_bootstrap_writer_locks(root_fd: int, stack: ExitStack) -> list[int]:
+    """Pin the public and staging writer inodes under the checkout flock."""
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        workbay_fd = os.open(RUNTIME_ROOT_DIRNAME, directory_flags, dir_fd=root_fd)
+    except FileNotFoundError:
+        return []
+    stack.callback(os.close, workbay_fd)
+    staging = [name for name in os.listdir(workbay_fd) if _BOOTSTRAP_WRITER_STAGING_RE.fullmatch(name)]
+    locks: dict[tuple[int, int], tuple[int, list[str]]] = {}
+    flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC
+    for name in (*staging, _BOOTSTRAP_WRITER_LOCK_NAME):
+        try:
+            named = os.stat(name, dir_fd=workbay_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        is_staging = name != _BOOTSTRAP_WRITER_LOCK_NAME
+        if not stat.S_ISREG(named.st_mode) or (is_staging and named.st_size != 0):
+            error = _ForeignBootstrapWriterStaging if is_staging else OSError
+            raise error(f"bootstrap writer lock is not an empty regular file: {name}")
+        identity = (named.st_dev, named.st_ino)
+        if identity in locks:
+            # A crash after link leaves two names for a single flock.
+            locks[identity][1].append(name)
+            continue
+        lock_fd = os.open(name, flags, dir_fd=workbay_fd)
+        stack.callback(os.close, lock_fd)
+        if not os.path.samestat(named, os.fstat(lock_fd)):
+            raise OSError("bootstrap writer lock changed")
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        locks[identity] = (lock_fd, [name])
+
+    for lock_fd, names in locks.values():
+        info = os.fstat(lock_fd)
+        for name in names:
+            if not os.path.samestat(info, os.stat(name, dir_fd=workbay_fd, follow_symlinks=False)):
+                raise OSError("bootstrap writer lock changed")
+        # Every hard link must be accounted for inside this directory. The only
+        # two-name layout is the public name and one staging name.
+        max_links = 2 if _BOOTSTRAP_WRITER_LOCK_NAME in names else 1
+        if not stat.S_ISREG(info.st_mode) or info.st_size != 0 or info.st_nlink != len(names) or len(names) > max_links:
+            error = OSError if names == [_BOOTSTRAP_WRITER_LOCK_NAME] else _ForeignBootstrapWriterStaging
+            raise error("bootstrap writer lock is not an empty file with verified names")
+    named_parent = os.stat(RUNTIME_ROOT_DIRNAME, dir_fd=root_fd, follow_symlinks=False)
+    if not os.path.samestat(os.fstat(workbay_fd), named_parent):
+        raise OSError("bootstrap writer lock directory changed")
+    return [lock_fd for lock_fd, _ in locks.values()]
+
+
+@contextmanager
+def _bootstrap_writer_reclaim_guard(checkout: Path, *, inherit: bool = False) -> Iterator[str]:
+    """Pin an idle checkout against bootstrap writers through a reclaim step."""
+    with ExitStack() as stack:
+        try:
+            root_fd = os.open(checkout, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            stack.callback(os.close, root_fd)
+            # Bootstrap writers take a shared directory lock before opening
+            # the file. This also fences writers when no lock file exists.
+            fcntl.flock(root_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock_fds = _open_bootstrap_writer_locks(root_fd, stack)
+            if not os.path.samestat(os.fstat(root_fd), checkout.lstat()):
+                raise OSError("bootstrap writer lock checkout changed")
+        except BlockingIOError:
+            yield _BOOTSTRAP_WRITER_LOCK_BUSY
+            return
+        except _ForeignBootstrapWriterStaging:
+            yield "tombstone_foreign_content"
+            return
+        except OSError:
+            yield _BOOTSTRAP_WRITER_LOCK_UNAVAILABLE
+            return
+        if inherit:
+            stack.enter_context(_inherit_reclaim_lock(root_fd, *lock_fds))
+        yield ""
+
+
 def _contained_worktree_path(worktree_path: str, normalized: str) -> Path | None:
     """Join ``normalized`` onto the worktree only if it resolves inside it.
 
@@ -3448,14 +3543,33 @@ def _classification_verdict(
     harvested: frozenset[str] = frozenset(),
 ) -> _IgnoredContentVerdict:
     """Combine per-path authority rules into one auditable verdict."""
+    # Git omits some non-regular entries, so verify writer names on disk even
+    # when the ignored listing is empty.
+    if worktree_path is not None:
+        with _bootstrap_writer_reclaim_guard(Path(worktree_path)) as refusal:
+            if refusal:
+                return _IgnoredContentVerdict(False, refusal)
+    if not ignored:
+        return _IgnoredContentVerdict(True, "ignored_content:0")
+
     package_virtualenv_cache: dict[str, bool] = {}
     package_metadata_cache: dict[str, bool] = {}
     classified: list[tuple[str, str | None]] = []
     for path in ignored:
+        relative = _normalized_reclaim_relpath(path)
+        parent, _, name = (relative or "").rpartition("/")
+        if (
+            worktree_path is not None
+            and parent == RUNTIME_ROOT_DIRNAME
+            and (name == _BOOTSTRAP_WRITER_LOCK_NAME or _BOOTSTRAP_WRITER_STAGING_RE.fullmatch(name))
+        ):
+            # Both names are covered by the filesystem and flock checks above.
+            classified.append((path, f"runtime_state:{_BOOTSTRAP_WRITER_LOCK_PATH}"))
+            continue
         try:
             rule = (
                 "audit_trail_harvested"
-                if _normalized_reclaim_relpath(path) in harvested
+                if relative in harvested
                 else _ignored_path_regenerable_rule(
                     path,
                     managed_roots=managed_roots,
@@ -3526,6 +3640,8 @@ def _probe_worktree_ignored(worktree_path: str) -> tuple[bool | None, str]:
     The task-start heartbeat and direct ``.task-state/*.stamp`` files are also
     reconstructible, as are the allowlisted runtime-state roots -- locks,
     breaker state, scheduling stamps and daemon logs the next run re-derives.
+    The bootstrap writer lock and staging names are exact exceptions backed by
+    a live flock probe on the empty runtime files.
     Every other task-state or authored review file is potentially unique and
     therefore still blocks removal. ``None`` means the recursive probe could
     not answer and also fails closed.
@@ -3534,7 +3650,8 @@ def _probe_worktree_ignored(worktree_path: str) -> tuple[bool | None, str]:
     if ignored is None:
         return (None, enumeration_detail)
     if not ignored:
-        return (True, "ignored_content:0")
+        verdict = _classification_verdict(ignored, {}, worktree_path=worktree_path)
+        return (verdict.safe, verdict.detail)
     bootstrap_integration = _RECLAIM_BOOTSTRAP_INTEGRATION.get()
     repo_root, integration_ref = bootstrap_integration if bootstrap_integration is not None else (None, None)
     managed_roots = _bootstrap_regenerable_roots(worktree_path, repo_root=repo_root, integration_ref=integration_ref)
@@ -4940,6 +5057,10 @@ def _finish_detached_review_removal(
     if replay_stack is not None:
         if attached_guard is None and not _detached_review_authority_matches(intent_path, intent):
             return False
+        if "worktree" in populated:
+            checkout = targets["worktree"].holder / "candidate"
+            if replay_stack.enter_context(_bootstrap_writer_reclaim_guard(checkout)):
+                return False
         if "admin" in populated:
             admin = targets["admin"]
             assert admin.holder_fd is not None
@@ -5243,9 +5364,12 @@ def _remove_preserved_review_worktree(
             observed, _ = _observe_registry_removal(original, verify_links=True)
             if observed != incarnation or os.path.lexists(admin / "locked"):
                 return False, "review_removal_topology_changed_before_remove"
-            retired, detail = _retire_review_removal_directories(intent)
-            if not retired:
-                return False, detail
+            with _bootstrap_writer_reclaim_guard(original) as refusal:
+                if refusal:
+                    return False, refusal
+                retired, detail = _retire_review_removal_directories(intent)
+                if not retired:
+                    return False, detail
         state, detail = _settle_registry_removal_intent_locked(path, intent)
         return (True, "") if state == "completed" else (False, detail)
 

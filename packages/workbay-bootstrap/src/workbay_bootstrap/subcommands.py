@@ -78,6 +78,7 @@ from workbay_bootstrap.install import (
     _persist_install_manifest_bytes,
     _plugin_codebase_graph_args,
     _plugin_tree_out,
+    _read_mcp_surface_servers,
     _relative_plugin_tree_path,
     _resolve_in_clone,
     _stack_member_drift_findings,
@@ -85,6 +86,8 @@ from workbay_bootstrap.install import (
     validate_stack_source,
 )
 from workbay_bootstrap.install_plan import WORKTREE_WORKFLOW_PROMPTS
+from workbay_bootstrap.mcp_sync import _MCP_OWNERSHIP_KEY, SurfacePathRefusalError
+from workbay_bootstrap.mcp_sync import _SURFACE_PATHS as _CONFIG_PATH_BY_MANAGED_SURFACE
 from workbay_bootstrap.surfaces import surfaces_for_kind
 from workbay_bootstrap.worktree import (
     WorktreeError,
@@ -374,43 +377,141 @@ def _preserved_hook_opt_ins(manifest: Mapping[str, object]) -> dict[str, bool]:
     return kwargs
 
 
-def _preserved_mcp_servers(target: Path, manifest: Mapping[str, object]) -> Mapping[str, Mapping[str, Any]] | None:
-    """Return the currently registered managed MCP mapping, if any.
+class _ManagedMcpSpecUnavailable(ValueError):
+    def __init__(self, path: str, detail: str) -> None:
+        self.path = path
+        super().__init__(f"{path}: {detail}. Pass --mcp-servers PATH with the original managed MCP spec.")
 
-    Updates inherit the existing managed registration by default. This keeps
-    `.mcp.json` / `.vscode/mcp.json` / `.codex/config.toml` listed in the
-    refreshed manifest and ensures init-state still runs after a managed
-    install when the caller omits ``mcp_servers``.
-    """
-    configs = manifest.get("configs", []) or []
-    registered_mcp = any(isinstance(entry, dict) and entry.get("path") == ".mcp.json" for entry in configs)
-    if not registered_mcp:
-        return None
+    def finding(self) -> Finding:
+        return {"kind": "mcp_spec_unavailable", "path": self.path, "detail": str(self)}
 
-    mcp_path = target / ".mcp.json"
-    if not mcp_path.is_file():
-        raise FileNotFoundError(f"{mcp_path} missing for managed update; re-run install or pass --mcp-servers.")
 
-    try:
-        doc = json.loads(mcp_path.read_text())
-    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-        raise InvalidMcpJsonError(mcp_path, f"invalid JSON ({exc})") from exc
-    if not isinstance(doc, dict):
-        raise InvalidMcpJsonError(mcp_path, f"root must be a JSON object, not {type(doc).__name__}")
+def _server_env(spec: object) -> Mapping[str, str]:
+    env = spec.get("env") if isinstance(spec, Mapping) else None
+    return env if isinstance(env, Mapping) else {}
 
-    servers = doc.get("mcpServers")
-    if not isinstance(servers, dict):
-        raise InvalidMcpJsonError(mcp_path, "mcpServers must be a JSON object")
 
+def _recover_mcp_env(
+    name: str,
+    snapshot: Mapping[str, Any],
+    projections: Mapping[str, Mapping[str, Any]],
+    ownership: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Resolve withheld values only from a surface known to project that value."""
+
+    def recover(values: Mapping[str, str | None], harness: str | None = None) -> dict[str, str]:
+        recovered: dict[str, str] = {}
+        for key, value in values.items():
+            if value is None:
+                candidates = set()
+                for surface, entries in ownership.items():
+                    entry = entries.get(name, {})
+                    scoped = key in entry.get("scoped_env_keys", ())
+                    if (harness is None and not scoped) or (harness == surface and scoped):
+                        if key in entry.get("env_keys", ()):
+                            candidate = _server_env(projections.get(surface, {}).get(name)).get(key)
+                            if isinstance(candidate, str):
+                                candidates.add(candidate)
+                if len(candidates) != 1:
+                    path = _CONFIG_PATH_BY_MANAGED_SURFACE.get(harness or "", BOOTSTRAP_MANIFEST_NAME)
+                    scope = harness or "shared"
+                    raise _ManagedMcpSpecUnavailable(path, f"cannot recover {scope} env key {key} for {name}")
+                value = candidates.pop()
+            recovered[key] = value
+        return recovered
+
+    env = recover(snapshot.get("env", {}))
+    overrides = {harness: recover(values, harness) for harness, values in snapshot.get("env_by_harness", {}).items()}
+    return ({"env": env} if env else {}) | ({"env_by_harness": overrides} if overrides else {})
+
+
+def _legacy_mcp_env_snapshot(
+    name: str, source: str, projections: Mapping[str, Mapping[str, Any]], ownership: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Lift legacy scoped keys back into declarations using the surviving projections."""
+    scoped_keys = {
+        harness: entries.get(name, {}).get("scoped_env_keys", ()) for harness, entries in ownership.items()
+    }
+    shared = {key: value for key, value in _server_env(projections[source][name]).items() if key not in scoped_keys.get(source, ())}
+    for key in scoped_keys.get(source, ()):
+        siblings = {
+            env[key]
+            for harness, servers in projections.items()
+            if key not in scoped_keys.get(harness, ()) and key in (env := _server_env(servers.get(name)))
+            and isinstance(env[key], str)
+        }
+        if len(siblings) == 1:
+            shared[key] = siblings.pop()
+        elif siblings:
+            raise _ManagedMcpSpecUnavailable(BOOTSTRAP_MANIFEST_NAME, f"conflicting shared env key {key} for {name}")
+    return {
+        "env": shared,
+        "env_by_harness": {harness: dict.fromkeys(keys) for harness, keys in scoped_keys.items() if keys},
+    }
+
+
+def _preserved_mcp_servers(
+    target: Path,
+    manifest: Mapping[str, object],
+    *,
+    recover_missing: bool = False,
+    require_ownership: bool = False,
+) -> Mapping[str, Mapping[str, Any]] | None:
+    """Inherit managed launch wiring and the ledger's unprojected env spec."""
+    from workbay_bootstrap.install import _load_claude_mcp_document
+    from workbay_bootstrap.mcp_sync import (
+        _assert_contained_surface_path,
+        _lock_mcp_configs,
+        _pin_consumer_root,
+        _preflight_ledger,
+        _read_mcp_ownership,
+    )
+
+    registered = _registered_managed_surfaces(manifest)
     managed_names = {name for name in (manifest.get("mcp_servers") or []) if isinstance(name, str)}
-    preserved: dict[str, Mapping[str, Any]] = {}
-    for name, spec in servers.items():
-        if not (isinstance(name, str) and isinstance(spec, dict)):
-            continue
-        if name not in managed_names:
-            continue
-        preserved[name] = spec
-    return preserved
+    if not registered and not managed_names:
+        return None
+    with _pin_consumer_root(target) as pinned, _lock_mcp_configs(pinned, shared=True):
+        ownership = _read_mcp_ownership(pinned, _preflight_ledger(pinned, tracked_only=True))
+        if require_ownership and ownership.env_specs is None and not ownership.surfaces:
+            return None
+        if not registered and not ownership.surfaces:
+            return None  # Fresh abort snapshot: defaults are resolved by repair.
+
+        projections: dict[str, Mapping[str, Any]] = {}
+        if "claude" in registered and not recover_missing:
+            path = _CONFIG_PATH_BY_MANAGED_SURFACE["claude"]
+            _assert_contained_surface_path(target, path)
+            if not (target / path).is_file():
+                raise FileNotFoundError(f"{target / path} missing for managed update; re-run repair or pass --mcp-servers.")
+            doc = _load_claude_mcp_document(target / path)
+            if not isinstance(doc.get("mcpServers"), dict):
+                raise InvalidMcpJsonError(target / path, "mcpServers must be a JSON object")
+            projections["claude"] = doc["mcpServers"]
+
+        for harness, path in _CONFIG_PATH_BY_MANAGED_SURFACE.items():
+            if harness in projections or (harness not in registered and harness not in ownership.surfaces):
+                continue
+            try:
+                _assert_contained_surface_path(target, path)
+            except SurfacePathRefusalError:
+                continue  # The sync preflight reports unusable destinations.
+            projections[harness] = _read_mcp_surface_servers(target, path)
+
+        preserved: dict[str, Mapping[str, Any]] = {}
+        for harness, servers in projections.items():
+            for name, spec in servers.items():
+                if name not in managed_names or name in preserved or not isinstance(spec, Mapping):
+                    continue
+                snapshot = (
+                    _legacy_mcp_env_snapshot(name, harness, projections, ownership.surfaces)
+                    if ownership.env_specs is None else ownership.env_specs.get(name, {})
+                )
+                wiring = {key: value for key, value in spec.items() if key not in {"env", "env_by_harness"}}
+                preserved[name] = wiring | _recover_mcp_env(name, snapshot, projections, ownership.surfaces)
+        if missing := sorted(managed_names - preserved.keys()):
+            raise _ManagedMcpSpecUnavailable(BOOTSTRAP_MANIFEST_NAME, f"cannot recover launch wiring for {', '.join(missing)}")
+        return preserved
 
 
 def _installed_with_codebase_graph(manifest: Mapping[str, object]) -> bool:
@@ -2277,9 +2378,10 @@ def doctor(
       by re-running the generator in ``--check`` mode against the target.
         - ``stale_override`` — a warn-mode replacement override still composes, but
             its recorded upstream digest no longer matches the current base skill.
-    - ``config_drift`` — a managed MCP server in ``mcp_servers`` is no longer
-      present (or no longer matches) in ``.mcp.json`` / ``.vscode/mcp.json``.
-      Only checked when ``mcp_servers`` is provided.
+    - ``config_drift`` — an installed MCP projection or its ownership differs
+      from the supplied or recorded managed MCP spec.
+    - ``mcp_spec_unavailable`` — the recorded registration needs a launcher or
+      env value that could not be recovered from the surviving surfaces.
         - ``pin_target_drift`` — a plugin marketplace pin no longer points at the
             expected base/effective generated tree for the current override state.
         - ``plugin_source_drift`` — a plugin marketplace pin resolves to a missing
@@ -2471,6 +2573,13 @@ def doctor(
     if not is_package_source and not is_worktree_source:
         findings.extend(_doctor_generated_surfaces(target, clone, manifest, override_root))
 
+    if mcp_servers is None:
+        try:
+            mcp_servers = _preserved_mcp_servers(target, manifest, recover_missing=True, require_ownership=True)
+        except _ManagedMcpSpecUnavailable as exc:
+            findings.append(exc.finding())
+        except SurfacePathRefusalError as exc:
+            findings.append({"kind": "config_drift", "path": BOOTSTRAP_MANIFEST_NAME, "detail": str(exc)})
     if mcp_servers:
         findings.extend(_doctor_mcp_config_drift(target, manifest, mcp_servers))
 
@@ -3482,13 +3591,7 @@ def _doctor_local_surfaces(
 
 
 _MANAGED_SURFACE_BY_CONFIG_PATH: dict[str, str] = {
-    ".mcp.json": "claude",
-    ".vscode/mcp.json": "vscode",
-    ".codex/config.toml": "codex",
-    ".cursor/mcp.json": "cursor",
-}
-_CONFIG_PATH_BY_MANAGED_SURFACE: dict[str, str] = {
-    surface: path for path, surface in _MANAGED_SURFACE_BY_CONFIG_PATH.items()
+    path: surface for surface, path in _CONFIG_PATH_BY_MANAGED_SURFACE.items()
 }
 
 
@@ -3507,6 +3610,12 @@ def _registered_managed_surfaces(manifest: Mapping[str, object]) -> list[str]:
         surface = _MANAGED_SURFACE_BY_CONFIG_PATH.get(str(path))
         if surface is not None and surface not in registered:
             registered.append(surface)
+    ownership = manifest.get(_MCP_OWNERSHIP_KEY)
+    if manifest.get("mcp_servers") and isinstance(ownership, dict) and isinstance(ownership.get("surfaces"), dict):
+        registered.extend(
+            surface for surface in _CONFIG_PATH_BY_MANAGED_SURFACE
+            if surface in ownership["surfaces"] and surface not in registered
+        )
     return registered
 
 
@@ -4436,13 +4545,16 @@ def _doctor_plugin_generated_surfaces(
     generator_script = _resolve_in_clone(clone, GENERATOR_SCRIPT)
     manifest_path = _resolve_in_clone(clone, GENERATOR_MANIFEST)
     skills_source = _resolve_in_clone(clone, GENERATOR_SKILLS_SOURCE)
+    try:
+        graph_args = _plugin_codebase_graph_args(generator_script, with_codebase_graph)
+    except ValueError as exc:
+        return [{"kind": "generated_drift", "path": surface, "detail": str(exc)} for surface in generated_surfaces]
     if not generator_script.is_file() or not manifest_path.is_file():
         return []
 
     findings: list[Finding] = []
     base_surface = Path(*PLUGIN_GENERATED_ROOT, "base").as_posix()
     effective_surface = Path(*PLUGIN_GENERATED_ROOT, "effective").as_posix()
-    graph_args = _plugin_codebase_graph_args(generator_script, with_codebase_graph)
 
     for surface in generated_surfaces:
         cmd = [
@@ -6168,7 +6280,10 @@ def repair(
 
     manifest = _load_manifest(target, check_schema=True)
     if mcp_servers is None:
-        mcp_servers = _preserved_mcp_servers(target, manifest)
+        try:
+            mcp_servers = _preserved_mcp_servers(target, manifest, recover_missing=True)
+        except _ManagedMcpSpecUnavailable as exc:
+            raise RepairMcpSyncRefusedError({"repaired": mode_repairs, "skipped": [exc.finding()]}, str(exc)) from exc
     if mcp_servers is None:
         mcp_servers = _mcp_servers_from_manifest(target, manifest)
     presync_repairs, presync_skips = _repair_failed_presync_install(target, manifest, mcp_servers)
@@ -6220,7 +6335,7 @@ def repair(
     clone = target if is_worktree_source else target.joinpath(*CLONE_SUBDIR)
     overlay_source_root = _resolve_installed_overlay_root(target, manifest)
 
-    config_drift_paths = {f["path"] for f in findings if f["kind"] == "config_drift"}
+    config_drift_paths = dict.fromkeys(f["path"] for f in findings if f["kind"] == "config_drift")
     mcp_sync_report = None
     if config_drift_paths and mcp_servers:
         drifted_surfaces = [
@@ -6526,11 +6641,9 @@ def repair(
                 stamped = dict(finding)
                 stamped["detail"] = surface.action
                 skipped.append(stamped)
-            elif surface is not None and surface.action in ("created", "merged"):
-                repaired.append(finding)
-            elif mcp_sync_report is not None and mcp_sync_report.exit_code:
-                skipped.append(finding)
-            elif mcp_servers and path in _MANAGED_SURFACE_BY_CONFIG_PATH:
+            elif surface is not None and (
+                surface.action in {"created", "merged"} or (mcp_sync_report is not None and not mcp_sync_report.exit_code)
+            ):
                 repaired.append(finding)
             else:
                 skipped.append(finding)

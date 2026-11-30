@@ -38,6 +38,7 @@ import re
 import shlex
 import shutil
 import signal
+import socket
 import sqlite3
 import stat
 import subprocess
@@ -61,6 +62,7 @@ from workbay_protocol import reasoning_effort as model_routing
 
 logger = logging.getLogger(__name__)
 
+_PROCESS_OWNED_ACCEPTANCE_STATUSES = ("admitted", "submitted")
 _ACTIVE_PRODUCTION_HISTORY: ContextVar[Any] = ContextVar("offload_production_history", default=None)
 
 _ACTIVE_OFFLOAD_PASS_SWEEP_STATE: ContextVar[dict[str, Any] | None] = ContextVar(
@@ -107,7 +109,7 @@ from workbay_handoff_mcp.bounded_call import run_with_daemon_timeout
 from workbay_handoff_mcp.runtime import get_runtime_config
 from workbay_handoff_mcp.shared_schema import connect_handoff_db
 from workbay_handoff_mcp.shared_write_context import assert_no_write_lock_held
-from workbay_protocol.lifecycle_coordination import LifecycleLease, LifecycleLeaseTimeout
+from workbay_protocol.lifecycle_coordination import LifecycleLease, LifecycleLeaseTimeout, LifecycleOwnershipError
 from workbay_protocol.review_impact import is_blocking
 
 from workbay_orchestrator_mcp.lanes import BRIEF_ACK_SUCCESS_OUTCOMES
@@ -1069,6 +1071,7 @@ def _merge_pass_state(
 ) -> dict[str, Any]:
     previous = previous_record or {}
     payload = dict(payload)
+    payload.pop("acceptance_owner", None)
     # These fields are generated only here, never accepted from a callback.
     payload.pop("lane_cycle_binding", None)
     payload.pop("invocation_token", None)
@@ -1362,6 +1365,117 @@ def _publish_pass_record(path: Path, record: dict[str, Any]) -> None:
         tmp.unlink(missing_ok=True)
 
 
+def _pass_acceptance_path(path: Path) -> Path:
+    return path.with_name(f".{path.name}.acceptance")
+
+
+def _pass_acceptance_digest(record: dict[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(record, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+
+def _read_pass_acceptance_receipt(path: Path, record: dict[str, Any]) -> dict[str, Any] | None:
+    from .invocation_disposition import _private, read_record
+
+    try:
+        receipt_path = _pass_acceptance_path(path)
+        _private(receipt_path.parent, directory=True)
+        _private(receipt_path)
+        receipts, _ = read_record(receipt_path)
+        receipt = receipts.get(_pass_acceptance_digest(record))
+    except (OSError, ValueError):
+        return None
+    return receipt if isinstance(receipt, dict) else None
+
+
+def _read_pass_acceptance_owner(path: Path, record: dict[str, Any]) -> dict[str, Any] | None:
+    receipt = _read_pass_acceptance_receipt(path, record)
+    if receipt is None:
+        return None
+    # Older companions stored the owner directly at the matching digest.
+    owner = receipt.get("owner", receipt)
+    return owner if isinstance(owner, dict) else None
+
+
+def _acceptance_lineage_matches(record: dict[str, Any], predecessors: list[dict[str, Any]]) -> bool:
+    prior = record.get("superseded_invocations", [])
+    if not isinstance(prior, list) or len(prior) != len(predecessors):
+        return False
+    current = record.get("invocation_token")
+    if current is not None and (not isinstance(current, str) or re.fullmatch(r"[0-9a-f]{32}", current) is None):
+        return False
+    seen = {current}
+    for attempt, proof in zip(prior, predecessors, strict=True):
+        if not isinstance(attempt, dict) or not isinstance(proof, dict):
+            return False
+        token = attempt.get("invocation_token")
+        if (
+            not isinstance(token, str)
+            or re.fullmatch(r"[0-9a-f]{32}", token) is None
+            or token in seen
+            or attempt != {"invocation_token": token, "completion_config": None}
+            or proof.get("invocation_token") != token
+            or proof.get("process_evidence") not in ("pid_dead", "pid_start_time_mismatch")
+            or not proof.get("pid_namespace")
+            or not re.fullmatch(r"[0-9a-f]{64}", str(proof.get("record_sha256")))
+        ):
+            return False
+        seen.add(token)
+    return True
+
+
+def _publish_pass_acceptance_owner(
+    path: Path, published: dict[str, Any], previous: dict[str, Any] | None, owner: dict[str, Any]
+) -> None:
+    predecessors: list[dict[str, Any]] = []
+    receipts = {}
+    if previous is not None and _unstarted_acceptance(previous):
+        receipt = _read_pass_acceptance_receipt(path, previous)
+        if receipt is not None:
+            # Keep the visible version readable if the pass rename fails.
+            receipts[_pass_acceptance_digest(previous)] = receipt
+            prior_proofs = receipt.get("predecessors", [])
+            if isinstance(prior_proofs, list) and _acceptance_lineage_matches(previous, prior_proofs):
+                if previous.get("invocation_token") == published.get("invocation_token"):
+                    predecessors = prior_proofs
+                elif (evidence := _exited_acceptance_owner(path, previous)) is not None:
+                    # The locked retry can only vouch for the exact thin row it replaces.
+                    predecessors = [*prior_proofs, evidence]
+    receipts[_pass_acceptance_digest(published)] = {"owner": owner, "predecessors": predecessors}
+    _publish_pass_record(_pass_acceptance_path(path), receipts)
+
+
+def _authenticated_abandoned_nonexecution(state_dir: Path, pass_id: str, record: dict[str, Any]) -> bool:
+    if record.get("status") != "abandoned":
+        return False
+    receipt = _read_pass_acceptance_receipt(_pass_state_path(state_dir, pass_id), record)
+    if not receipt or receipt.get("schema") != "workbay/offload-abandoned-nonexecution@1":
+        return False
+    attempts = receipt.get("attempts")
+    result = record.get("result")
+    if (
+        receipt.get("pass_id") != pass_id
+        or not isinstance(result, dict)
+        or result.get("outcome") != "abandoned"
+        or result.get("model_dispatched") is not False
+        or not isinstance(attempts, list)
+        or not attempts
+        or not isinstance(attempts[-1], dict)
+    ):
+        return False
+    evidence = attempts[-1]
+    accepted = {key: value for key, value in record.items() if key not in ("result", "terminal_at")}
+    accepted["status"] = evidence.get("prior_status")
+    return (
+        evidence == result.get("abandonment_evidence")
+        and evidence.get("record_sha256") == _pass_acceptance_digest(accepted)
+        and evidence.get("invocation_token") == record.get("invocation_token")
+        and evidence.get("process_evidence") in ("pid_dead", "pid_start_time_mismatch")
+        and bool(evidence.get("pid_namespace"))
+        and _unstarted_acceptance(accepted)
+        and _acceptance_lineage_matches(accepted, attempts[:-1])
+    )
+
+
 def write_pass_state(
     state_dir: Path,
     pass_id: str,
@@ -1372,6 +1486,7 @@ def write_pass_state(
     expected_record: dict[str, Any] | None = None,
     enqueue_intent: dict[str, Any] | None = None,
     queue_claim: str | None = None,
+    abandonment_attempts: list[dict[str, Any]] | None = None,
 ) -> bool:
     """Publish one pass record under lane SH + per-pass EX (CON-11).
 
@@ -1488,6 +1603,17 @@ def write_pass_state(
                     # Decided on the locked record: no supersession history,
                     # rebinding or index refresh for a consumed reservation.
                     return False
+                acceptance_owner = payload.get("acceptance_owner")
+                # A bare wave submission has no API invocation token or
+                # durable queue claim. Its executor lives in this process.
+                if (
+                    previous_record is None
+                    and enqueue_intent is None
+                    and invocation_token is None
+                    and payload.get("status") == "submitted"
+                    and payload.keys() == {"status", "task_ref", "lane_id"}
+                ):
+                    acceptance_owner = _offload_acceptance_identity()
                 published = _merge_pass_state(
                     pass_id, payload, previous_record, invocation_token, hint, validated_completion, not path.exists()
                 )
@@ -1496,7 +1622,43 @@ def write_pass_state(
                 if queue_claim is not None:
                     published["queue_claim"] = queue_claim
                 _terminal_attempt_facts(state_dir, published, previous_record)
+                if abandonment_attempts is not None:
+                    if previous_record is None or expected_record is None or not abandonment_attempts:
+                        return False
+                    previous_digest = _pass_acceptance_digest(previous_record)
+                    receipt = _read_pass_acceptance_receipt(path, previous_record)
+                    if (
+                        receipt is None
+                        or receipt.get("predecessors", []) != abandonment_attempts[:-1]
+                        or abandonment_attempts[-1].get("record_sha256") != previous_digest
+                    ):
+                        return False
+                    _publish_pass_record(
+                        _pass_acceptance_path(path),
+                        {
+                            previous_digest: receipt,
+                            _pass_acceptance_digest(published): {
+                                "schema": "workbay/offload-abandoned-nonexecution@1",
+                                "pass_id": pass_id,
+                                "attempts": abandonment_attempts,
+                            },
+                        },
+                    )
+                elif (
+                    isinstance(acceptance_owner, dict)
+                    and published.get("status") in _PROCESS_OWNED_ACCEPTANCE_STATUSES
+                    and "queue_intent" not in published
+                ):
+                    _publish_pass_acceptance_owner(path, published, previous_record, acceptance_owner)
                 _publish_pass_record(path, published)
+                if (
+                    abandonment_attempts is None
+                    and previous_record is not None
+                    and previous_record.get("status") in _PROCESS_OWNED_ACCEPTANCE_STATUSES
+                    and published.get("status") not in _PROCESS_OWNED_ACCEPTANCE_STATUSES
+                ):
+                    with contextlib.suppress(OSError):
+                        _pass_acceptance_path(path).unlink(missing_ok=True)
                 if enqueue_intent is not None:
                     # Lock-free readers can see a rename before its directory
                     # sync. Publish proof in the same record only after the
@@ -7776,10 +7938,9 @@ def _matching_terminal_passes(
     record files so recoverable history is not silently omitted. Unreadable or
     non-dict source files remain excluded using the same semantics as
     ``read_pass_state`` and make the returned history incomplete. Session
-    identity is checked before pass status: legacy ``session: null`` records
-    remain wildcard matches. A same-session ``running`` record is always
-    doubtful here; only the engine, while holding the worker lock, may finalize
-    it as terminal ``abandoned`` and account for its persisted progress.
+    identity is checked before pass status. Legacy ``session: null`` records
+    remain wildcard matches. An unfinished same-session receipt remains
+    doubtful here. The engine owns abandonment under the lane worker lock.
     """
 
     records: list[tuple[float, str, dict[str, Any]]] = []
@@ -7829,7 +7990,7 @@ def _matching_terminal_passes(
             host_repo = Path(orchestrator_root) if orchestrator_root is not None else Path(state_dir).parent
             if (host_repo / ".git").exists() and authenticated_nonexecution(
                 host_repo, Path(state_dir), pass_id, _pass_state_path(state_dir, pass_id).read_bytes()
-            ):
+            ) and persisted.get("status") != "abandoned":
                 continue
         except (OSError, ValueError, KeyError, TypeError):
             complete = False
@@ -7838,15 +7999,15 @@ def _matching_terminal_passes(
         record_session = persisted.get("session")
         if record_session is not None and record_session != session:
             continue
-        if "nonexecution_evidence_error" in (persisted.get("result") or {}):
+        result = persisted.get("result")
+        if isinstance(result, dict) and "nonexecution_evidence_error" in result:
             complete = False
             doubtful_pass_ids.add(pass_id)
             continue
         status = persisted.get("status")
         if status != "done":
             if isinstance(status, str) and status in _TERMINAL_NON_DONE_PASS_STATUSES:
-                result = persisted.get("result")
-                if not isinstance(result, dict) or not _PASS_HISTORY_RESULT_FIELDS.intersection(result):
+                if result is None or (isinstance(result, dict) and not _PASS_HISTORY_RESULT_FIELDS.intersection(result)):
                     # Preserve the legacy treatment of terminal status-only records.
                     # A terminal record that has history facts below must not be
                     # silently dropped from the pass-ledger aggregations.
@@ -7861,6 +8022,10 @@ def _matching_terminal_passes(
                 complete = False
                 doubtful_pass_ids.add(pass_id)
                 continue
+        if not isinstance(result, dict):
+            complete = False
+            doubtful_pass_ids.add(pass_id)
+            continue
         completed_at = _history_timestamp(persisted.get("terminal_at"))
         if status == "done":
             # History readers see the approved enrichment of a thin native receipt,
@@ -7906,6 +8071,178 @@ def _abandoned_pass_candidates(state_dir: Path, task_ref: str, lane_id: str) -> 
         if isinstance(persisted, dict):
             candidates.append((pass_id, persisted))
     return candidates
+
+
+def _offload_pid_namespace() -> str | None:
+    if sys.platform == "darwin":
+        # Darwin has a boot-wide PID table. A kernel boot-session UUID
+        # distinguishes that table across boots and same-named hosts.
+        try:
+            reply = subprocess.run(
+                ["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=1.0,
+            )
+            boot = uuid.UUID(reply.stdout.strip())
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return None
+        return f"darwin:{boot}" if boot.int else None
+    try:
+        # The numeric procfs PID view has to agree with kill(2)'s PID view.
+        if os.readlink("/proc/self") != str(os.getpid()):
+            return None
+        if sys.platform.startswith("linux"):
+            status = Path("/proc/self/status").read_bytes()
+            # A procfs mount in an ancestor namespace can coincidentally show
+            # the same numeric PID. NSpid includes every level from that mount.
+            namespace_pids = next((line.split()[1:] for line in status.splitlines() if line.startswith(b"NSpid:")), [])
+            if namespace_pids != [str(os.getpid()).encode()]:
+                return None
+        namespace = os.readlink("/proc/self/ns/pid")
+    except OSError:
+        return None
+    return namespace if re.fullmatch(r"pid:\[[0-9]+\]", namespace) else None
+
+
+def _offload_linux_boot_id() -> str | None:
+    try:
+        value = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+        boot = uuid.UUID(value)
+    except (OSError, ValueError):
+        return None
+    return str(boot) if boot.int and str(boot) == value.lower() else None
+
+
+def _offload_acceptance_identity() -> dict[str, Any]:
+    """Record the process that owns a foreground or in-process submission."""
+    from .wave_executor import _proc_start_identity
+
+    pid = os.getpid()
+    owner = {
+        "pid": pid,
+        "pid_start_time": _proc_start_identity(pid),
+        "pid_namespace": _offload_pid_namespace(),
+        "host": socket.gethostname(),
+        "admitted_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+    }
+    if sys.platform.startswith("linux"):
+        owner["boot_id"] = _offload_linux_boot_id()
+    return owner
+
+
+def _exited_acceptance_owner(path: Path, record: dict[str, Any]) -> dict[str, Any] | None:
+    """Prove the exit of the owner bound to this exact acceptance."""
+    from .wave_executor import _proc_start_identity
+
+    owner = _read_pass_acceptance_owner(path, record)
+    if owner is None:
+        return None
+    host, pid, namespace = owner.get("host"), owner.get("pid"), owner.get("pid_namespace")
+    if (
+        host != socket.gethostname()
+        or not namespace
+        or namespace != _offload_pid_namespace()
+        or not isinstance(pid, int)
+        or isinstance(pid, bool)
+        or pid <= 0
+    ):
+        return None
+    boot_id = None
+    if sys.platform.startswith("linux"):
+        boot_id = _offload_linux_boot_id()
+        if boot_id is None or owner.get("boot_id") != boot_id:
+            return None
+    recorded_start = owner.get("pid_start_time")
+    observed_start = None
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        reason = "pid_dead"
+    except (OSError, OverflowError):
+        return None
+    else:
+        if not isinstance(recorded_start, str) or not recorded_start.isdecimal():
+            return None
+        observed_start = _proc_start_identity(pid)
+        if not observed_start or not observed_start.isdecimal() or observed_start == recorded_start:
+            return None
+        reason = "pid_start_time_mismatch"
+    return {
+        "prior_status": record["status"],
+        "invocation_lease": "free",
+        "record_sha256": _pass_acceptance_digest(record),
+        "invocation_token": record.get("invocation_token"),
+        "process_evidence": reason,
+        "host": host,
+        "pid": pid,
+        "pid_namespace": namespace,
+        "pid_start_time": recorded_start,
+        "observed_pid_start_time": observed_start,
+        "admitted_at": owner.get("admitted_at"),
+        **({"boot_id": boot_id} if boot_id is not None else {}),
+    }
+
+
+def _unstarted_acceptance(record: dict[str, Any]) -> bool:
+    # These are the thin producer rows before the engine publishes execution
+    # inputs. A queue claim, progress write or unknown field leaves history doubtful.
+    return (
+        record.get("status") in _PROCESS_OWNED_ACCEPTANCE_STATUSES
+        and record.get("completion_config") is None
+        and record.keys() <= {
+            "status", "task_ref", "lane_id", "started_at", "session", "lane_cycle_binding",
+            "invocation_token", "superseded_invocations", "completion_config",
+        }
+    )
+
+
+def _finalize_abandoned_acceptance(state_dir: Path, pass_id: str, candidate: dict[str, Any]) -> bool:
+    from .wave_dispatch import pass_invocation_lease
+
+    if not _unstarted_acceptance(candidate):
+        return False
+    try:
+        with pass_invocation_lease(state_dir, pass_id, timeout=0.0) as lease:
+            if lease.borrowed or read_pass_state(state_dir, pass_id) != candidate:
+                return False
+            path = _pass_state_path(state_dir, pass_id)
+            receipt = _read_pass_acceptance_receipt(path, candidate)
+            if receipt is None or os.path.lexists(state_dir / f"review-receipt-{pass_id}.json"):
+                return False
+            predecessors = receipt.get("predecessors", [])
+            if not isinstance(predecessors, list) or not _acceptance_lineage_matches(candidate, predecessors):
+                return False
+            evidence = _exited_acceptance_owner(path, candidate)
+            if evidence is None:
+                return False
+            terminal_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            result = {
+                "ok": False,
+                "outcome": "abandoned",
+                "pass_id": pass_id,
+                "task_ref": candidate["task_ref"],
+                "lane_id": candidate["lane_id"],
+                "abandoned_at": terminal_at,
+                "abandonment_evidence": evidence,
+                "model_dispatched": False,
+                "commit_landed": False,
+                "failed_stage": None,
+                "findings": [],
+                "producer_question_count": 0,
+                "tokens": {"cumulative_total": 0},
+                "dispatch_receipt": {"turns": 0, "rounds": 0, "tokens_complete": True},
+            }
+            return write_pass_state(
+                state_dir,
+                pass_id,
+                {**candidate, "status": "abandoned", "terminal_at": terminal_at, "result": result},
+                expected_record=candidate,
+                abandonment_attempts=[*predecessors, evidence],
+            )
+    except (OSError, LifecycleLeaseTimeout, LifecycleOwnershipError, LanePassPublicationRefused, PassStateUnreadable):
+        return False
 
 
 def _validated_abandoned_pass_current(
@@ -8068,13 +8405,22 @@ def _finalize_abandoned_passes(
     current_pass_id: str,
     orchestrator_root: Path,
 ) -> tuple[str, ...]:
-    """Finalize orphaned same-session running passes while the lane lock is held."""
+    """Finalize orphaned same-session passes while the lane worker lock is held."""
     state_dir = Path(state_dir)
     if _worker_driver_lock_is_live(Path(orchestrator_root), lane_id, excluding_pid=os.getpid(), state_dir=state_dir):
         return ()
     finalized: list[str] = []
     for pass_id, candidate in _abandoned_pass_candidates(state_dir, task_ref, lane_id):
         if pass_id == current_pass_id:
+            continue
+        if candidate.get("status") in _PROCESS_OWNED_ACCEPTANCE_STATUSES:
+            if (
+                candidate.get("task_ref") == task_ref
+                and candidate.get("lane_id") == lane_id
+                and candidate.get("session") in (None, session)
+                and _finalize_abandoned_acceptance(state_dir, pass_id, candidate)
+            ):
+                finalized.append(pass_id)
             continue
         expected_dispatch_id = candidate.get("dispatch_id")
         current = _validated_abandoned_pass_current(
@@ -8346,12 +8692,14 @@ def _persisted_escalation_receipt_history(
             escalation_rows=rows,
         )
         missing = covered - active_ids
+        counts_complete = recovered["history_counts_complete"] and not missing
         for key in ("turns", "rounds", "high_findings"):
             cumulative_history[key] = recovered[key]
         if not missing and recovered["tokens_complete"]:
             cumulative_history["tokens"] = recovered["tokens"]
-        if (not missing and recovered["history_complete"]) or not cumulative_history["routing_history"]:
+        if counts_complete or not cumulative_history["routing_history"]:
             cumulative_history["routing_history"] = recovered["routing_history"]
+        cumulative_history["history_counts_complete"] = counts_complete
         cumulative_history["history_complete"] = bool(recovered["history_complete"]) and not missing
         cumulative_history["tokens_complete"] = (
             bool(cumulative_history["tokens_complete"]) and bool(recovered["tokens_complete"]) and not missing
@@ -8558,25 +8906,22 @@ def _fold_terminal_receipt_records(
     escalation_rows: list[_EscalationReceiptRow] | None = None,
 ) -> dict[str, Any]:
     """Fold an already selected source scan, including escalation coverage."""
+    sources_complete = records.complete and not records.doubtful_pass_ids
     history: dict[str, Any] = {
         "turns": 0,
         "rounds": 0,
         "tokens": 0,
-        "tokens_complete": True,
+        "tokens_complete": sources_complete,
         "high_findings": 0,
         "pass_ids": [],
         "routing_history": [],
         "tier": None,
         "escalated_from": None,
-        "history_complete": True,
-        "doubtful_pass_ids": [],
-        "abandoned_pass_ids": [],
+        "history_counts_complete": sources_complete,
+        "doubtful_pass_ids": list(records.doubtful_pass_ids),
+        "abandoned_pass_ids": list(records.abandoned_pass_ids),
     }
-    history["history_complete"] = records.complete
-    history["doubtful_pass_ids"] = list(records.doubtful_pass_ids)
-    history["abandoned_pass_ids"] = list(records.abandoned_pass_ids)
-    if not records.complete:
-        history["tokens_complete"] = False
+    used_abandonment_ceiling = False
     accepted_boundary = _latest_accepted_output_boundary(records)
     closed_pass_ids = {
         pass_id
@@ -8602,7 +8947,7 @@ def _fold_terminal_receipt_records(
             continue
         if not isinstance(result, dict):
             if not excluded:
-                history["history_complete"] = False
+                history["history_counts_complete"] = False
                 history["doubtful_pass_ids"] = sorted({*history["doubtful_pass_ids"], pass_id})
                 history["tokens_complete"] = False
                 history["pass_ids"].append(pass_id)
@@ -8611,7 +8956,7 @@ def _fold_terminal_receipt_records(
         tokens = result.get("tokens")
         if not isinstance(receipt, dict) or not isinstance(tokens, dict):
             if not excluded:
-                history["history_complete"] = False
+                history["history_counts_complete"] = False
                 history["doubtful_pass_ids"] = sorted({*history["doubtful_pass_ids"], pass_id})
                 history["tokens_complete"] = False
                 history["pass_ids"].append(pass_id)
@@ -8686,7 +9031,7 @@ def _fold_terminal_receipt_records(
         if own is None or not own[2]:
             # Unknown counts must not certify zero work. Keep supported routes,
             # turns and token observations while refusing complete history.
-            history["history_complete"] = False
+            history["history_counts_complete"] = False
             history["tokens_complete"] = False
             history["doubtful_pass_ids"] = sorted({*history["doubtful_pass_ids"], pass_id})
         earlier_receipts.append(stored)
@@ -8696,13 +9041,17 @@ def _fold_terminal_receipt_records(
             history["turns"] += own_counts["turns"]
             history["rounds"] += own_counts["rounds"]
             history["high_findings"] += own_counts["high_finding_count"]
-        if _terminal_pass_receipt_tokens_incomplete(persisted) or (
-            persisted.get("status") == "abandoned" and _abandoned_pass_tokens_incomplete(persisted)
-        ):
+        abandoned = persisted.get("status") == "abandoned"
+        tokens_incomplete = _terminal_pass_receipt_tokens_incomplete(persisted) or (
+            abandoned and _abandoned_pass_tokens_incomplete(persisted)
+        )
+        if tokens_incomplete:
             history["tokens_complete"] = False
         token_accounting = result.get("token_accounting")
         if token_accounting == "ceiling":
             token_total = _pass_admitted_token_budget(persisted)
+            if abandoned:
+                used_abandonment_ceiling = True
         elif token_accounting == "unknown":
             token_total = None
         else:
@@ -8743,6 +9092,9 @@ def _fold_terminal_receipt_records(
         if isinstance(tier, str):
             history["tier"] = tier
         history["pass_ids"].append(pass_id)
+    # A charged ceiling covers spend. It still leaves the receipt history
+    # incomplete, even when the available counts can govern the next turn.
+    history["history_complete"] = history["history_counts_complete"] and not used_abandonment_ceiling
     return history
 
 
@@ -12512,7 +12864,7 @@ def run_offload_pass_engine(
         except Exception as exc:  # noqa: BLE001 — never crash the pass on preflight glue
             return _payload(
                 "error",
-                error=f"no manifest for {lane_id}; run materialize_offload_lane_manifest ({exc})",
+                error=f"no manifest for {lane_id}; run materialize_offload_manifest ({exc})",
                 failed_stage="execute",
             )
         if not manifest_ensure.get("ok"):
@@ -12526,9 +12878,7 @@ def run_offload_pass_engine(
                 _ensure_outcome = "dispatch_refused"
             return _payload(
                 _ensure_outcome,
-                error=str(
-                    manifest_ensure.get("error") or f"no manifest for {lane_id}; run materialize_offload_lane_manifest"
-                ),
+                error=str(manifest_ensure.get("error") or f"no manifest for {lane_id}; run materialize_offload_manifest"),
                 failed_stage="execute" if _ensure_outcome == "error" else None,
                 **refusal_details,
             )
@@ -12746,6 +13096,9 @@ def run_offload_pass_engine(
         persisted_escalation_history["tokens_complete"] = bool(
             persisted_escalation_history.get("tokens_complete", True)
         ) and bool(prior_terminal_history.get("tokens_complete", True))
+        history_counts_complete = bool(
+            persisted_escalation_history.get("history_counts_complete", persisted_escalation_history["history_complete"])
+        ) and bool(prior_terminal_history["history_counts_complete"])
         persisted_escalation_history["history_complete"] = bool(
             persisted_escalation_history.get("history_complete", True)
         ) and bool(prior_terminal_history.get("history_complete", True))
@@ -12844,7 +13197,7 @@ def run_offload_pass_engine(
                 excluded_pass_ids=covered_pass_ids,
                 orchestrator_root=Path(orchestrator_root),
             )
-            if not prior_terminal.get("history_complete", True):
+            if not prior_terminal["history_counts_complete"]:
                 doubtful_pass_ids = prior_terminal.get("doubtful_pass_ids", ())
                 source_detail = ", ".join(str(pass_id) for pass_id in doubtful_pass_ids)
                 if not source_detail:
@@ -12904,12 +13257,12 @@ def run_offload_pass_engine(
                 "a legacy abandoned pass has no persisted producer-question count; "
                 "review its context before explicitly redispatching the lane"
             )
-        history_complete = bool(persisted_escalation_history.get("history_complete", True)) and bool(
-            producer_question_count.complete
+        history_counts_complete = (
+            history_counts_complete and producer_question_count.complete and not unknown_question_pass_ids
         )
-        if unknown_question_pass_ids:
-            history_complete = False
-        persisted_escalation_history["history_complete"] = history_complete
+        persisted_escalation_history["history_complete"] = (
+            persisted_escalation_history["history_complete"] and history_counts_complete
+        )
         persisted_escalation_history["doubtful_pass_ids"] = sorted(
             set(persisted_escalation_history.get("doubtful_pass_ids", ()))
             | set(producer_question_count.doubtful_pass_ids)
@@ -12919,7 +13272,7 @@ def run_offload_pass_engine(
             | set(producer_question_count.abandoned_pass_ids)
         )
         producer_question_count = int(producer_question_count)
-        if not history_complete and not unknown_question_pass_ids:
+        if not history_counts_complete and not unknown_question_pass_ids:
             persisted_escalation_history["tokens_complete"] = False
             doubtful_pass_ids = persisted_escalation_history["doubtful_pass_ids"]
             source_detail = (
@@ -12943,7 +13296,7 @@ def run_offload_pass_engine(
         post_review_gate: Any = None
         review_output: dict[str, Any] | None = None
         review_residual: dict[str, Any] | None = None
-        for cycle in range(max_review_cycles if history_complete else 0):
+        for cycle in range(max_review_cycles if history_counts_complete else 0):
             # A prior cycle's proof remains durable in the ledger, but cannot
             # be surfaced as evidence for a later product in this pass.
             verified_gate_evidence = None
@@ -14182,7 +14535,7 @@ def run_offload_pass_engine(
                     outcome = "handoff_ready"
                 break
         else:
-            if history_complete:
+            if history_counts_complete:
                 outcome = OffloadOutcome.REVIEW_INCOMPLETE.value
                 failed_stage = "review"
                 error_reason = f"review did not converge after {max_review_cycles} cycles"

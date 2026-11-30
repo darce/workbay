@@ -265,6 +265,31 @@ def bound_smoke_cases() -> list[dict[str, Any]]:
     ]
 
 
+def bound_smoke_ci_cases() -> list[dict[str, Any]]:
+    """Fixed CI split with answerable cases, unrelated input and abstention controls."""
+    return [
+        *bound_smoke_cases(),
+        {
+            "query_id": "smoke-q-unrelated",
+            "query": "quartz spectroscopy",
+            "task_ref": SMOKE_TASK_REF,
+            "relevant": [],
+        },
+        {
+            "query_id": "smoke-q-blank",
+            "query": "",
+            "task_ref": SMOKE_TASK_REF,
+            "relevant": [],
+        },
+        {
+            "query_id": "smoke-q-outside-task",
+            "query": _DECISION_MARKER,
+            "task_ref": "SMOKE-RETRIEVAL-EMPTY",
+            "relevant": [],
+        },
+    ]
+
+
 def bound_smoke_ids() -> dict[str, str]:
     if not _BOUND_IDS:
         raise RuntimeError("build_smoke_runtime_corpus must run before bound_smoke_ids()")

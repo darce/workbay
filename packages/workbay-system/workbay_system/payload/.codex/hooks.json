@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh -c 'cd \"$(git rev-parse --show-toplevel 2>/dev/null || pwd)\" && exec scripts/hooks/_launch_python.sh scripts/hooks/_run_guard.py .github/hooks/guard-worktree-drift.py 1'",
+            "command": "sh -c 'cd \"$(git rev-parse --show-toplevel 2>/dev/null || pwd)\" && scripts/hooks/_launch_python.sh scripts/hooks/_run_guard.py --fail-mode=closed .github/hooks/guard-worktree-drift.py 1 || exit 2'",
             "timeout": 5,
             "statusMessage": "Guarding worktree drift"
           }
@@ -17,7 +17,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh -c 'cd \"$(git rev-parse --show-toplevel 2>/dev/null || pwd)\" && exec scripts/hooks/_launch_python.sh scripts/hooks/_run_guard.py .github/hooks/guard-main-branch.py'",
+            "command": "sh -c 'cd \"$(git rev-parse --show-toplevel 2>/dev/null || pwd)\" && scripts/hooks/_launch_python.sh scripts/hooks/_run_guard.py --fail-mode=closed .github/hooks/guard-main-branch.py || exit 2'",
             "timeout": 5,
             "statusMessage": "Guarding main branch edits"
           }
@@ -28,7 +28,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh -c 'cd \"$(git rev-parse --show-toplevel 2>/dev/null || pwd)\" && exec scripts/hooks/_launch_python.sh scripts/hooks/_run_guard.py scripts/hooks/guard-bash-main-branch.py'",
+            "command": "sh -c 'cd \"$(git rev-parse --show-toplevel 2>/dev/null || pwd)\" && scripts/hooks/_launch_python.sh scripts/hooks/_run_guard.py --fail-mode=closed scripts/hooks/guard-bash-main-branch.py || exit 2'",
             "timeout": 5,
             "statusMessage": "Guarding main branch"
           }
@@ -39,7 +39,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh -c 'cd \"$(git rev-parse --show-toplevel 2>/dev/null || pwd)\" && exec scripts/hooks/_launch_python.sh scripts/hooks/_run_guard.py scripts/hooks/guard-bash-lifecycle-primitives.py'",
+            "command": "sh -c 'cd \"$(git rev-parse --show-toplevel 2>/dev/null || pwd)\" && scripts/hooks/_launch_python.sh scripts/hooks/_run_guard.py --fail-mode=closed scripts/hooks/guard-bash-lifecycle-primitives.py || exit 2'",
             "timeout": 5,
             "statusMessage": "Guarding lifecycle primitives"
           }
@@ -50,7 +50,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh -c 'cd \"$(git rev-parse --show-toplevel 2>/dev/null || pwd)\" && exec scripts/hooks/_launch_python.sh scripts/hooks/_run_guard.py scripts/hooks/guard-bash-remote-gate-routing.py'",
+            "command": "sh -c 'cd \"$(git rev-parse --show-toplevel 2>/dev/null || pwd)\" && scripts/hooks/_launch_python.sh scripts/hooks/_run_guard.py --fail-mode=closed scripts/hooks/guard-bash-remote-gate-routing.py || exit 2'",
             "timeout": 5,
             "statusMessage": "Guarding remote-only test routing"
           }
@@ -61,7 +61,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh -c 'cd \"$(git rev-parse --show-toplevel 2>/dev/null || pwd)\" && exec scripts/hooks/_launch_python.sh scripts/hooks/_run_guard.py --fail-mode=closed --policy-aware scripts/hooks/guard-codemap-first.py'",
+            "command": "sh -c 'cd \"$(git rev-parse --show-toplevel 2>/dev/null || pwd)\" && scripts/hooks/_launch_python.sh scripts/hooks/_run_guard.py --fail-mode=closed --policy-aware scripts/hooks/guard-codemap-first.py || exit 2'",
             "timeout": 5,
             "statusMessage": "Guarding source discovery through codemap"
           }
@@ -72,7 +72,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh -c 'cd \"$(git rev-parse --show-toplevel 2>/dev/null || pwd)\" && exec scripts/hooks/_launch_python.sh scripts/hooks/_run_guard.py scripts/hooks/guard-task-plan-findings.py'",
+            "command": "sh -c 'cd \"$(git rev-parse --show-toplevel 2>/dev/null || pwd)\" && scripts/hooks/_launch_python.sh scripts/hooks/_run_guard.py --fail-mode=closed scripts/hooks/guard-task-plan-findings.py || exit 2'",
             "timeout": 5,
             "statusMessage": "Guarding task plan findings"
           }
@@ -83,7 +83,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh -c 'cd \"$(git rev-parse --show-toplevel 2>/dev/null || pwd)\" && exec scripts/hooks/_launch_python.sh scripts/hooks/_run_guard.py scripts/hooks/guard-generated-render-write.py'",
+            "command": "sh -c 'cd \"$(git rev-parse --show-toplevel 2>/dev/null || pwd)\" && scripts/hooks/_launch_python.sh scripts/hooks/_run_guard.py --fail-mode=closed scripts/hooks/guard-generated-render-write.py || exit 2'",
             "timeout": 5,
             "statusMessage": "Guarding generated render writes"
           }
@@ -94,7 +94,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh -c 'cd \"$(git rev-parse --show-toplevel 2>/dev/null || pwd)\" && exec scripts/hooks/_launch_python.sh scripts/hooks/_run_guard.py scripts/hooks/guard-rationale-size.py'",
+            "command": "sh -c 'cd \"$(git rev-parse --show-toplevel 2>/dev/null || pwd)\" && scripts/hooks/_launch_python.sh scripts/hooks/_run_guard.py --fail-mode=closed scripts/hooks/guard-rationale-size.py || exit 2'",
             "timeout": 5,
             "statusMessage": "Checking rationale size"
           }
@@ -105,7 +105,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh -c 'cd \"$(git rev-parse --show-toplevel 2>/dev/null || pwd)\" && exec scripts/hooks/_launch_python.sh scripts/hooks/_run_guard.py scripts/hooks/validate-mcp-dict-params.py'",
+            "command": "sh -c 'cd \"$(git rev-parse --show-toplevel 2>/dev/null || pwd)\" && scripts/hooks/_launch_python.sh scripts/hooks/_run_guard.py --fail-mode=closed scripts/hooks/validate-mcp-dict-params.py || exit 2'",
             "timeout": 5,
             "statusMessage": "Validating MCP dict params"
           }
@@ -116,7 +116,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh -c 'cd \"$(git rev-parse --show-toplevel 2>/dev/null || pwd)\" && exec scripts/hooks/_launch_python.sh scripts/hooks/_run_guard.py scripts/hooks/guard-review-finding-resolve.py'",
+            "command": "sh -c 'cd \"$(git rev-parse --show-toplevel 2>/dev/null || pwd)\" && scripts/hooks/_launch_python.sh scripts/hooks/_run_guard.py --fail-mode=closed scripts/hooks/guard-review-finding-resolve.py || exit 2'",
             "timeout": 5,
             "statusMessage": "Redirecting finding closure"
           }

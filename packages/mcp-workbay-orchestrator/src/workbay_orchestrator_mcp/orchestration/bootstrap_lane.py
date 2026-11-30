@@ -50,7 +50,7 @@ from lane_manifest import get_lane_config
 
 # implementation note S3 [OBS-08]: named missing-manifest cause (never bare exit-code-1).
 # Callers that swallow stdout still surface this string via RuntimeError.
-MISSING_LANE_MANIFEST_HINT = "run materialize_offload_lane_manifest"
+MISSING_LANE_MANIFEST_HINT = "run materialize_offload_manifest"
 
 
 def format_missing_lane_manifest_error(task_ref: str, lane_id: str) -> str:

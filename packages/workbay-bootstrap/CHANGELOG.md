@@ -3,6 +3,13 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.4.49] — 2026-11-30
+
+### Fixed
+- Align `--with-codebase-graph` ledger parity and explicit missing-flag diagnostics in `bootstrap_surfaces` (`F32574`).
+- Refresh `configured_hooks` Python 3.12 AST and shell digests, accept rendered fail-closed guard bindings, detect executable mode drift (`0644` vs `0755`), and repair hardlinked hook files atomically without mutating external aliases.
+- Refresh `workbay-protocol` (`>=0.3.31`) and `workbay-system` (`>=0.4.55`) floors for WorkBay v0.1.108.
+
 ## [0.4.48] — 2026-11-30
 
 ### Fixed

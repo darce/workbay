@@ -2998,7 +2998,7 @@ def ensure_lane_manifest_for_offload(
       - lane_config: dict | None
       - materialized: bool
       - manifest_path: str | None
-      - error: str | None (named cause mentioning materialize_offload_lane_manifest)
+      - error: str | None (missing-manifest errors recommend materialize_offload_manifest)
       - outcome/reason: typed dispatch refusal fields when scope or branch safety
         cannot be established
     """

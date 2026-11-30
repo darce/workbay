@@ -1626,12 +1626,10 @@ def _require_codex_optout(item: dict, stage: str) -> None:
         )
 
 
-# internal: fail-open wrapper injection. Every rendered tool-guard
-# command is prefixed with the payload wrapper so a missing/unspawnable
-# handler exits 0 (with hook_infra_failure telemetry) instead of fail-closing
-# the harness. Contract entries may opt out of fail-open via
-# ``fail_mode: closed`` (rendered as --fail-mode=closed; the wrapper then
-# blocks on a missing handler). The transform lives in the stdlib-only
+# PreToolUse deny guards declare ``fail_mode: closed``. The payload runner
+# denies on missing handlers and unexpected exits for these guards. Workflow
+# hooks use the runner's open behavior when the contract omits the mode.
+# The transform lives in the stdlib-only
 # sibling module ``_guard_wrap.py`` so ``check_harness_sync.py`` can import
 # the SAME implementation without this module's pydantic dependency.
 
@@ -1779,9 +1777,7 @@ def render_claude_hooks_config(hooks_spec: dict) -> dict:
     ``matcher`` (empty string when the contract omits one). Legacy commands stay
     RAW so ``check_harness_sync`` membership stays aligned with
     ``claude_command`` literals (implementation note / internal). Entries with
-    ``fail_mode: closed`` are policy-aware wrapped — a raw flag does not
-    implement blocking (implementation note C3). The wrap is idempotent on an already
-    wrapped command.
+    ``fail_mode: closed`` use the same runner as the other harnesses.
     """
     config: dict[str, list[dict]] = {}
     for stage, config_stage in _HOOK_STAGE_KEYS:
@@ -1881,6 +1877,9 @@ def _expected_hooks_outputs(repo_root: Path) -> dict[Path, str]:
     hooks_spec = contract.get("hooks")
     if not isinstance(hooks_spec, dict) or not hooks_spec:
         return {}
+    fail_mode_errors = _guard_wrap_module.pre_tool_use_fail_mode_errors(hooks_spec)
+    if fail_mode_errors:
+        raise ValueError("\n".join(fail_mode_errors))
     outputs = {
         repo_root
         / ".github"
@@ -2114,7 +2113,21 @@ def _load_mcp_servers_manifest(path: Path) -> dict:
                 "the `registration` ownership table; every server harness must "
                 "declare root|plugin ownership (implementation note)"
             )
+        if "env_by_harness" in server:
+            _validate_mcp_server_env(path, location, server, harnesses)
     return payload
+
+
+def _validate_mcp_server_env(path: Path, location: str, server: dict, harnesses: list[str]) -> None:
+    # Like the protocol source fallback, this also supports an unpacked source
+    # tree before the package is installed. Older manifests need no new import.
+    system_src = Path(__file__).resolve().parents[3]
+    if (system_src / "workbay_system" / "overlay_tooling").is_dir() and str(system_src) not in sys.path:
+        sys.path.insert(0, str(system_src))
+    from workbay_system.overlay_tooling.mcp_manifest import env_by_harness_error
+
+    if error := env_by_harness_error(server["env_by_harness"], harnesses=harnesses):
+        raise SystemExit(f"{path}: {location}.{error}")
 
 
 def _select_optional_mcp_servers(mcp_manifest: dict, with_codebase_graph: bool) -> dict:
@@ -2149,9 +2162,11 @@ def _render_mcp_servers_json(servers: list[dict], harness: str) -> str:
                 "command": server["command"],
                 "args": list(server.get("args", [])),
             }
-        env = server.get("env")
-        if isinstance(env, dict) and env:
-            entry["env"] = dict(env)
+        base_env = server.get("env")
+        env = dict(base_env) if isinstance(base_env, dict) else {}
+        env.update(server.get("env_by_harness", {}).get(harness, {}))
+        if env:
+            entry["env"] = env
         entries[server["name"]] = entry
     if harness in {"agy", "claude", "cursor", "grok"}:
         payload: dict[str, object] = {"mcpServers": entries}

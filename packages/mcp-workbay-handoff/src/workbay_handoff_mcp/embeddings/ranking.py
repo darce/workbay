@@ -95,7 +95,7 @@ def rank_candidate_vectors_by_anchor(
     anchor = anchor / norm
 
     sql = (
-        "SELECT c.entity_kind, c.entity_id, c.vector, c.model_id, c.text_hash, d.decision "
+        "SELECT c.entity_kind, c.entity_id, c.vector, c.model_id, c.text_hash, d.decision, c.dim "
         "FROM concept_embeddings c LEFT JOIN decisions d "
         "ON c.entity_kind IN ('decision.title', 'decision.rationale') "
         "AND d.id = c.entity_id AND d.task_ref = c.task_ref WHERE c.task_ref = ?"
@@ -110,17 +110,19 @@ def rank_candidate_vectors_by_anchor(
     rows = conn.execute(sql, params).fetchall()
     intern_keys = [(str(row[4]), str(row[3])) for row in rows if not bytes(row[2] or b"")]
     owned_cache = prefetch_owned_vector_blobs(conn, intern_keys)
-    for row in rows:
-        entity_kind, entity_id, vector_blob, row_model_id = row[0], row[1], row[2], row[3]
-        if row[5] is not None and is_reclaim_candidate_decision_id(str(row[5])):
+    for entity_kind, entity_id, vector_blob, row_model_id, text_hash, decision, dim in rows:
+        if decision is not None and is_reclaim_candidate_decision_id(str(decision)):
             continue
         if model_id is not None and str(row_model_id) != model_id:
             continue
-        blob = resolve_vector_blob(conn, vector_blob, str(row[4]), str(row_model_id), owned_cache=owned_cache)
+        if dim != anchor.shape[0]:
+            continue
+        blob = resolve_vector_blob(conn, vector_blob, str(text_hash), str(row_model_id), owned_cache=owned_cache)
         if not blob:
             continue
-        vec = deserialize_vector(blob)
-        if vec.shape[0] != anchor.shape[0]:
+        try:
+            vec = deserialize_vector(blob, dim=int(dim))
+        except ValueError:
             continue
         score = float(np.dot(anchor, vec))
         scored.append(ScoredConceptVector(str(entity_kind), str(entity_id), score, vec))

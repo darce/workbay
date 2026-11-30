@@ -3,15 +3,17 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import subprocess
+import sqlite3
 import sys
 import threading
+from contextlib import closing
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Literal, cast
 
 from . import __version__
 from .api import (
+    TOOL_DESCRIPTIONS,
     ArchiveParam,
     ArgSpec,
     ArtifactsParam,
@@ -29,6 +31,7 @@ from .api import (
     archive,
     artifacts,
     build_handoff_mcp,
+    collect_stale_nonscratch_open_findings,
     compaction,
     configure_runtime,
     continuation,
@@ -40,6 +43,7 @@ from .api import (
     init_state,
     integrity_check,
     next_actions,
+    reconcile_reviewer_scratch_findings_gc,
     record_event,
     render_handoff,
     resource_history,
@@ -56,7 +60,7 @@ from .api import (
     validate,
 )
 from .config import RuntimeConfig
-from .embedding_env import apply_embedding_env
+from .embedding_env import apply_embedding_env, embedding_workspace_root
 from .orientation_reads import resolve_harness
 from .review_findings_api import (
     ReviewFindingsBatchRecordOp,
@@ -857,6 +861,7 @@ def _dispatch_compaction(args: argparse.Namespace) -> Any:
         payload["task_ref"] = args.task_ref
         payload["harness"] = args.harness
         payload["session_id"] = args.session_id
+        payload["use_taxonomy_expansion"] = args.use_taxonomy_expansion
     elif args.operation == "get":
         if args.compaction_id is None:
             raise SystemExit("--compaction-id is required when --operation=get")
@@ -1208,12 +1213,35 @@ def _resource_query_cli_entries() -> list[ToolEntry]:
     return result
 
 
+def _review_gc_cli_entries() -> list[ToolEntry]:
+    """Preserve the legacy CLI commands after retiring their MCP names."""
+    return [
+        ToolEntry(
+            "reconcile_reviewer_scratch_findings_gc",
+            reconcile_reviewer_scratch_findings_gc,
+            TOOL_DESCRIPTIONS["reconcile_reviewer_scratch_findings_gc"],
+            cli_name="reconcile-scratch-gc",
+            cli_args=[ArgSpec("--apply", action="store_true")],
+            surface_class="action",
+            entity_family="review",
+        ),
+        ToolEntry(
+            "collect_stale_nonscratch_open_findings",
+            collect_stale_nonscratch_open_findings,
+            TOOL_DESCRIPTIONS["collect_stale_nonscratch_open_findings"],
+            cli_name="collect-stale-findings",
+            cli_args=[ArgSpec("--apply", action="store_true"), ArgSpec("--batch-size", type=int, default=200)],
+            surface_class="query",
+            entity_family="review",
+        ),
+    ]
+
+
 def _build_cli_registry() -> list[CliEntry]:
     from .api import _build_tool_registry  # noqa: PLC0415
 
-    # Build entries for MCP tools that declare a cli_name.
     registry: list[CliEntry] = []
-    for tool_entry in [*_build_tool_registry(), *_resource_query_cli_entries()]:
+    for tool_entry in [*_build_tool_registry(), *_resource_query_cli_entries(), *_review_gc_cli_entries()]:
         if tool_entry.cli_name is None:
             continue
         override = _CLI_DISPATCH_OVERRIDES.get(tool_entry.name)
@@ -1369,7 +1397,8 @@ def _build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="subcommand", required=True)
 
     # Special-case commands not in the generic registry
-    subparsers.add_parser("serve-stdio")
+    stdio_parser = subparsers.add_parser("serve-stdio")
+    stdio_parser.add_argument("--startup-probe", action="store_true", help=argparse.SUPPRESS)
     http_parser = subparsers.add_parser("serve-http")
     http_parser.add_argument(
         "--host",
@@ -1383,6 +1412,19 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Port to bind to (default: 8741)",
     )
     subparsers.add_parser("doctor")
+    anchor_backfill = subparsers.add_parser(
+        "backfill-compaction-anchors", help="Embed eligible retained compaction prose in an initialized v54 database."
+    )
+    anchor_backfill.add_argument("--dry-run", action="store_true", help="Count eligible rows without embedding.")
+    anchor_backfill.add_argument("--batch-size", type=int, default=32, help="Rows per inference batch.")
+    anchor_backfill.add_argument("--max-rows", type=int, help="Maximum eligible rows selected for this run.")
+    taxonomy_extract = subparsers.add_parser(
+        "taxonomy-extract", help="Reconcile taxonomy observations from handoff evidence."
+    )
+    taxonomy_extract.add_argument("--scope", help="Restrict extraction to one task reference.")
+    taxonomy_status = subparsers.add_parser("taxonomy-status", help="Read taxonomy revision and status counts.")
+    taxonomy_status.add_argument("--scope", help="Restrict counts to one task reference.")
+    subparsers.add_parser("taxonomy-rebuild", help="Rebuild an unpublished taxonomy projection from handoff evidence.")
     scope = subparsers.add_parser(
         "plan-acceptance-scope", help="Inspect native scope evidence or record an independently signed decision."
     )
@@ -1625,29 +1667,15 @@ _EMBEDDING_CLI_COMMANDS: frozenset[str] = frozenset(
         "find-related-prior-work",
         "semantic-reinjection-packet",
         "compaction",
+        "backfill-compaction-anchors",
     }
 )
 
 
 def _apply_embedding_env_for_config(config: RuntimeConfig) -> None:
     """Load ``.workbay/embedding.env`` using the git-toplevel of the caller workspace."""
-    # Shared state uses the primary checkout; pins belong to this worktree.
-    # git_workspace_root preserves the caller path, which may be nested.
-    embedding_root = config.git_workspace_root or config.workspace_root
     try:
-        probe = subprocess.run(
-            ["git", "-C", str(embedding_root), "rev-parse", "--show-toplevel"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            env={key: value for key, value in os.environ.items() if not key.startswith("GIT_")},
-        )
-        if probe.returncode == 0 and probe.stdout.strip():
-            embedding_root = Path(probe.stdout.strip()).resolve()
-    except (OSError, subprocess.SubprocessError):
-        pass  # Like the launcher, fall back to the resolved caller path.
-    try:
-        apply_embedding_env(embedding_root)
+        apply_embedding_env(embedding_workspace_root(config.git_workspace_root or config.workspace_root))
     except Exception as exc:
         print(f"Warning: could not load .workbay/embedding.env: {exc!r}", file=sys.stderr)
 
@@ -1663,7 +1691,10 @@ def main(argv: list[str] | None = None) -> None:
 
     # Special-case commands
     if args.subcommand == "serve-stdio":
-        build_handoff_mcp(config).run(transport="stdio")
+        if args.startup_probe:
+            build_handoff_mcp(config, startup_probe=True).run(transport="stdio")
+        else:
+            build_handoff_mcp(config).run(transport="stdio")
         return
     if args.subcommand == "serve-http":
         build_handoff_mcp(config).run(
@@ -1674,6 +1705,19 @@ def main(argv: list[str] | None = None) -> None:
         return
     if args.subcommand == "doctor":
         _print_json(run_doctor(config))
+        return
+    if args.subcommand == "backfill-compaction-anchors":
+        from .embeddings.store import backfill_compaction_anchors
+
+        if args.batch_size < 1:
+            parser.error("--batch-size must be >= 1")
+        if args.max_rows is not None and args.max_rows < 0:
+            parser.error("--max-rows must be >= 0")
+        _print_json(
+            backfill_compaction_anchors(
+                config.db_path, dry_run=args.dry_run, batch_size=args.batch_size, max_rows=args.max_rows
+            )
+        )
         return
     if args.subcommand == "plan-acceptance-scope":
         from .plan_acceptance_scope import ScopeRefusal, Selection, inspect_scope, record_scope
@@ -1687,6 +1731,30 @@ def main(argv: list[str] | None = None) -> None:
             _print_json({"ok": False, "error": str(exc)})
             return
         _print_json({"ok": True, "data": data})
+        return
+    if args.subcommand in ("taxonomy-extract", "taxonomy-status", "taxonomy-rebuild"):
+        from .embeddings.taxonomy import (
+            TaxonomyError,
+            extract_taxonomy_observations,
+            rebuild_taxonomy,
+            taxonomy_status,
+        )
+        from .shared_schema import connect_handoff_db
+
+        read_only = args.subcommand == "taxonomy-status"
+        taxonomy_result: dict[str, object] | dict[str, int]
+        try:
+            with closing(connect_handoff_db(config.db_path, read_only=read_only, existing_only=not read_only)) as conn:
+                if read_only:
+                    taxonomy_result = taxonomy_status(conn, scope=args.scope)
+                elif args.subcommand == "taxonomy-extract":
+                    taxonomy_result = extract_taxonomy_observations(conn, scope=args.scope)
+                else:
+                    taxonomy_result = rebuild_taxonomy(conn)
+        except (sqlite3.Error, TaxonomyError) as exc:
+            _print_json({"ok": False, "error": str(exc)})
+            return
+        _print_json({"ok": True, "data": taxonomy_result})
         return
     entry = getattr(args, "_cli_entry", None)
     if isinstance(entry, CliEntry):

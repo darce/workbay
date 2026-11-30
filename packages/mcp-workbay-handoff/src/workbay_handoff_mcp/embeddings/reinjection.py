@@ -6,15 +6,36 @@ import json
 import os
 import re
 import sqlite3
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
-from typing import Literal, TypedDict, cast
+from threading import Event
+from typing import Literal, cast
 
 import numpy as np
 
-from ..lanes_recording import is_reclaim_candidate_decision_id
-from .ranking import ScoredConceptVector, compose_anchor, rank_candidate_vectors_by_anchor
-from .store import SupportsEmbed, text_hash
+from .ranking import ScoredConceptVector, compose_anchor
+from .retrieval import (
+    DEFAULT_RELATED_PRIOR_WORK_MIN_SCORE,
+    MemoryQuery,
+    MemoryRanking,
+    rank_memory,
+    resolve_memory_source,
+)
+from .retrieval import (
+    REFRESH_BUDGET_CHARS_MAX as REFRESH_BUDGET_CHARS_MAX,
+)
+from .retrieval import (
+    REFRESH_BUDGET_CHARS_MIN as REFRESH_BUDGET_CHARS_MIN,
+)
+from .retrieval import (
+    ResolvedConceptSource as ResolvedConceptSource,
+)
+from .retrieval import (
+    resolve_related_task_ref_for_reinjection as resolve_related_task_ref_for_reinjection,
+)
+from .scan import check_cancelled
+from .store import SupportsEmbed
+from .store import text_hash as text_hash
 
 SkipReason = Literal[
     "disabled",
@@ -75,15 +96,6 @@ _REF_KINDS = {
     "compaction.prose_residual": "compaction",
 }
 
-_RESOLVER_SPECS: dict[str, tuple[str, str, str, str | None]] = {
-    "decision.rationale": ("decisions", "id", "rationale", "decision"),
-    "finding.description": ("review_findings", "id", "description", "finding_id"),
-    "finding.fix": ("review_findings", "id", "fix", "finding_id"),
-    "finding.resolution_notes": ("review_findings", "id", "resolution_notes", "finding_id"),
-    "blocker.description": ("blockers", "id", "description", None),
-    "compaction.prose_residual": ("session_compactions", "compaction_id", "prose_residual", "compaction_id"),
-}
-
 
 def _clamp_int(value: str | None, *, default: int, lo: int, hi: int) -> int:
     if value is None or not str(value).strip():
@@ -105,18 +117,11 @@ def _clamp_float(value: str | None, *, default: float, lo: float, hi: float) -> 
     return parsed if lo <= parsed <= hi else default
 
 
-# Bounds for the semantic refresh char budget. Shared by ``ReinjectionConfig.from_env``
-# and any caller-supplied budget override (e.g. the ``semantic_reinjection_packet`` MCP
-# tool) so an explicit override cannot bypass the env-derived clamp.
-REFRESH_BUDGET_CHARS_MIN: int = 0
-REFRESH_BUDGET_CHARS_MAX: int = 10000
-
-
 @dataclass(frozen=True)
 class ReinjectionConfig:
     max_concepts: int = 8
     candidate_pool: int = 32
-    min_score: float = 0.35
+    min_score: float = DEFAULT_RELATED_PRIOR_WORK_MIN_SCORE
     max_score_drop: float = 0.20
     mmr_relevance_weight: float = 0.70
     max_redundancy: float = 0.92
@@ -134,7 +139,12 @@ class ReinjectionConfig:
         return cls(
             max_concepts=max_concepts,
             candidate_pool=candidate_pool,
-            min_score=_clamp_float(source.get("WORKBAY_REINJECT_SEMANTIC_MIN_SCORE"), default=0.35, lo=-1.0, hi=1.0),
+            min_score=_clamp_float(
+                source.get("WORKBAY_REINJECT_SEMANTIC_MIN_SCORE"),
+                default=DEFAULT_RELATED_PRIOR_WORK_MIN_SCORE,
+                lo=-1.0,
+                hi=1.0,
+            ),
             max_score_drop=_clamp_float(
                 source.get("WORKBAY_REINJECT_SEMANTIC_MAX_SCORE_DROP"), default=0.20, lo=0.0, hi=2.0
             ),
@@ -155,14 +165,6 @@ class ReinjectionConfig:
                 hi=REFRESH_BUDGET_CHARS_MAX,
             ),
         )
-
-
-@dataclass(frozen=True)
-class ResolvedConceptSource:
-    entity_kind: str
-    entity_id: str
-    text: str
-    label: str
 
 
 @dataclass(frozen=True)
@@ -199,66 +201,6 @@ class SemanticReinjectionResult:
         )
 
 
-def resolve_related_task_ref_for_reinjection(conn: sqlite3.Connection, task_ref: str) -> str | None:
-    """Deterministic related-task lookup for cold-start reinjection (PR-0105-03).
-
-    Order:
-      1. task's ``task_plan_path`` → planning ``review_runs`` for that
-         ``subject_path`` (``reviewed_at DESC, id DESC`` — same as
-         ``list_review_runs``) → first non-self ``task_ref``;
-      2. else any other ``handoff_state`` row with the same ``task_plan_path``
-         (``updated_at DESC, task_ref ASC``);
-      3. else ``None`` (caller returns ``no_embeddings``).
-    """
-    row = conn.execute(
-        "SELECT task_plan_path FROM handoff_state WHERE task_ref = ?",
-        (task_ref,),
-    ).fetchone()
-    if row is None:
-        return None
-    raw_plan = row[0] if row[0] is not None else None
-    plan_path = str(raw_plan).strip() if raw_plan is not None else ""
-    if not plan_path:
-        return None
-
-    # (1) planning-review MAINT (or other) row for this plan document.
-    for run in conn.execute(
-        """
-        SELECT task_ref FROM review_runs
-        WHERE subject_path = ?
-          AND review_mode = 'planning'
-          AND task_ref IS NOT NULL
-        ORDER BY reviewed_at DESC, id DESC
-        """,
-        (plan_path,),
-    ):
-        candidate = str(run[0]).strip() if run[0] is not None else ""
-        if candidate and candidate != task_ref:
-            return candidate
-
-    # (2) sibling task sharing the same plan path.
-    other = conn.execute(
-        """
-        SELECT task_ref FROM handoff_state
-        WHERE task_plan_path = ? AND task_ref != ?
-        ORDER BY updated_at DESC, task_ref ASC
-        LIMIT 1
-        """,
-        (plan_path, task_ref),
-    ).fetchone()
-    if other is None or other[0] is None:
-        return None
-    sibling = str(other[0]).strip()
-    return sibling or None
-
-
-class _ResultMetadata(TypedDict):
-    """Shape of the shared keyword args splatted into ``SemanticReinjectionResult``."""
-
-    anchor_sources: list[str]
-    effective_config: dict[str, object]
-
-
 def _ref_kind(entity_kind: str) -> str:
     return _REF_KINDS.get(entity_kind, entity_kind.split(".", 1)[0])
 
@@ -269,38 +211,12 @@ def resolve_concept_sources(
     task_ref: str,
     keys: Sequence[tuple[str, str]],
 ) -> list[ResolvedConceptSource]:
-    resolved: list[ResolvedConceptSource] = []
-    for entity_kind, entity_id in keys:
-        spec = _RESOLVER_SPECS.get(entity_kind)
-        if spec is None:
-            continue
-        table, id_col, text_col, label_col = spec
-        row = conn.execute(
-            f"SELECT {text_col}, {label_col if label_col else id_col} AS label_col "
-            f"FROM {table} WHERE {id_col} = ? AND task_ref = ?",
-            (entity_id, task_ref),
-        ).fetchone()
-        if row is None:
-            continue
-        if table == "decisions" and is_reclaim_candidate_decision_id(str(row[1])):
-            continue
-        raw_text = row[0]
-        if raw_text is None or not str(raw_text).strip():
-            continue
-        text = str(raw_text)
-        embed_row = conn.execute(
-            "SELECT text_hash FROM concept_embeddings WHERE entity_kind = ? AND entity_id = ?",
-            (entity_kind, entity_id),
-        ).fetchone()
-        if embed_row is None or str(embed_row[0]) != text_hash(text):
-            continue
-        if label_col is None:
-            label = f"blocker-{entity_id}"
-        else:
-            label_val = row[1]
-            label = str(label_val) if label_val is not None else entity_id
-        resolved.append(ResolvedConceptSource(entity_kind, entity_id, text, label))
-    return resolved
+    return [
+        source
+        for entity_kind, entity_id in keys
+        if entity_kind in _REF_KINDS
+        and (source := resolve_memory_source(conn, entity_kind, entity_id, task_ref, require_fresh=True)) is not None
+    ]
 
 
 def sanitize_snippet(text: str) -> str:
@@ -347,7 +263,7 @@ def select_concepts(
     seed_vectors: Sequence[np.ndarray],
     config: ReinjectionConfig,
     chars_budget: int,
-    provider: SupportsEmbed,
+    provider: SupportsEmbed | None = None,
 ) -> list[SelectedConcept]:
     del provider  # reserved for future seed embedding in packet builder
     if not candidates:
@@ -484,21 +400,19 @@ _DEGRADE_SKIP_REASONS: frozenset[str] = frozenset(
 def render_readable_relevant_lines(
     selected: Sequence[SelectedConcept],
     skip_reason: SkipReason | None = None,
+    *,
+    budget_chars: int | None = None,
 ) -> list[str]:
-    """Render readable ``relevant:`` lines, or a stated degrade.
-
-    ``skip_reason`` defaults to ``None`` so the four existing call sites stay
-    byte-identical. When ``selected`` is empty and ``skip_reason`` names a
-    degrade (provider-down / unembedded), return a skip line rather than
-    impersonating "nothing relevant" as an absent block.
-    """
+    """Render packed concepts, or a degradation line if it fits the budget."""
     if selected:
         lines = [RELEVANT_HEADER_LINE]
         for item in selected:
             lines.append(f"- {render_concept_label(item.label)}: {item.snippet}")
         return lines
     if skip_reason in _DEGRADE_SKIP_REASONS:
-        return [f"{RELEVANT_HEADER_LINE} skipped ({skip_reason})"]
+        line = f"{RELEVANT_HEADER_LINE} skipped ({skip_reason})"
+        if budget_chars is None or len(line) <= budget_chars:
+            return [line]
     return []
 
 
@@ -514,129 +428,120 @@ def build_semantic_reinjection_packet(
     entity_kinds: tuple[str, ...] | None = None,
     provider_unavailable_reason: SkipReason | None = None,
 ) -> SemanticReinjectionResult:
-    budget = max(0, int(semantic_content_budget_chars))
-    effective_config = asdict(config)
+    """Adapt a legacy refresh anchor and its rendering preferences to shared retrieval."""
     anchor_sources: list[str] = []
-    if provider is not None:
-        if persisted_anchor is not None and np.asarray(persisted_anchor).reshape(-1).shape[0] == provider.dim:
+    if provider is None:
+        query = MemoryQuery("task_ref", config.min_score, empty_status="provider_unavailable")
+    else:
+        if persisted_anchor is not None and np.asarray(persisted_anchor).size == provider.dim:
             anchor_sources.append("persisted_compaction")
         if any(str(text).strip() for text in visible_texts):
             anchor_sources.append("visible_text")
-    result_metadata: _ResultMetadata = {
-        "anchor_sources": anchor_sources,
-        "effective_config": effective_config,
-    }
-    if provider is None:
-        return SemanticReinjectionResult(
-            status="skipped",
-            skip_reason=provider_unavailable_reason or "provider_unavailable",
-            model_id=None,
-            chars_budget=budget,
-            **result_metadata,
-        )
-    anchor = compose_anchor(provider, persisted_anchor=persisted_anchor, texts=list(visible_texts))
-    if anchor is None:
-        return SemanticReinjectionResult(
-            status="skipped",
-            skip_reason="anchor_unavailable",
-            model_id=provider.model_id,
-            chars_budget=budget,
-            **result_metadata,
-        )
-    fetch_pool = min(256, max(config.candidate_pool, config.candidate_pool * 8))
-    kinds = entity_kinds or tuple(_RESOLVER_SPECS)
-    ranked_candidates = rank_candidate_vectors_by_anchor(
+        anchor = compose_anchor(provider, persisted_anchor=persisted_anchor, texts=list(visible_texts))
+        query = MemoryQuery("task_ref", config.min_score, anchor, provider.model_id)
+    fetch_pool = min(256, config.candidate_pool * 8)
+    ranking = rank_memory(
         conn,
-        anchor,
-        task_ref,
-        candidate_pool=fetch_pool,
-        entity_kinds=kinds,
-        model_id=provider.model_id,
+        query,
+        scope="related",
+        task_ref=task_ref,
+        limit=fetch_pool,
+        include_vectors=True,
+        entity_kinds=entity_kinds or tuple(_REF_KINDS),
+        residual_max_chars=None,
     )
-    source_task_ref = task_ref
-    fallback_scope: str | None = None
-    # Cold-start: zero ranked candidates for the target task → related-task
-    # concepts (planning-review / shared plan path) before no_embeddings.
-    if not ranked_candidates:
-        related_ref = resolve_related_task_ref_for_reinjection(conn, task_ref)
-        if related_ref is not None:
-            related_ranked = rank_candidate_vectors_by_anchor(
-                conn,
-                anchor,
-                related_ref,
-                candidate_pool=fetch_pool,
-                entity_kinds=kinds,
-                model_id=provider.model_id,
-            )
-            if related_ranked:
-                ranked_candidates = related_ranked
-                source_task_ref = related_ref
-                fallback_scope = "related_tasks"
-        if not ranked_candidates:
-            return SemanticReinjectionResult(
-                status="skipped",
-                skip_reason="no_embeddings",
-                model_id=provider.model_id,
-                chars_budget=budget,
-                fallback_scope=None,
-                **result_metadata,
-            )
-    resolved_list = resolve_concept_sources(
+    return pack_ranked_memory(
         conn,
-        task_ref=source_task_ref,
-        keys=[(c.entity_kind, c.entity_id) for c in ranked_candidates],
+        ranking,
+        config=config,
+        budget=max(0, int(semantic_content_budget_chars)),
+        anchor_sources=anchor_sources,
+        visible_texts=visible_texts,
+        seed_provider=provider,
+        provider_unavailable_reason=provider_unavailable_reason,
+        renderable_kinds=_REF_KINDS,
     )
-    resolved_map = {(r.entity_kind, r.entity_id): r for r in resolved_list}
-    candidates = [
-        candidate for candidate in ranked_candidates if (candidate.entity_kind, candidate.entity_id) in resolved_map
-    ][: config.candidate_pool]
+
+
+def pack_ranked_memory(
+    conn: sqlite3.Connection,
+    ranking: MemoryRanking,
+    *,
+    config: ReinjectionConfig,
+    budget: int,
+    anchor_sources: list[str],
+    visible_texts: Sequence[str] = (),
+    seed_provider: SupportsEmbed | None = None,
+    provider_unavailable_reason: SkipReason | None = None,
+    renderable_kinds: Collection[str] | None = None,
+    cancel: Event | None = None,
+) -> SemanticReinjectionResult:
+    """Diversify and pack ranked concepts whose current source can be verified."""
+    check_cancelled(cancel)
+    result = SemanticReinjectionResult(
+        status="skipped",
+        skip_reason=None,
+        model_id=ranking.query.model_id,
+        chars_budget=budget,
+        fallback_scope=ranking.fallback_scope,
+        anchor_sources=anchor_sources,
+        effective_config=asdict(config),
+    )
+    if ranking.status == "provider_unavailable":
+        result.skip_reason = provider_unavailable_reason or "provider_unavailable"
+        return result
+    if ranking.query.anchor is None:
+        result.skip_reason = "anchor_unavailable"
+        return result
+    if not ranking.candidates:
+        result.skip_reason = "below_threshold" if ranking.scorable else "no_embeddings"
+        return result
+
+    ranked = [
+        ScoredConceptVector(row.entity_kind, row.entity_id, row.score, row.vector)
+        for row in ranking.candidates
+        if row.vector is not None
+    ]
+    resolved: dict[tuple[str, str], ResolvedConceptSource] = {}
+    for row in ranking.candidates:
+        if renderable_kinds is not None and row.entity_kind not in renderable_kinds:
+            continue
+        check_cancelled(cancel)
+        source = resolve_memory_source(conn, row.entity_kind, row.entity_id, row.task_ref, require_fresh=True)
+        if source is not None:
+            resolved[(row.entity_kind, row.entity_id)] = source
+    check_cancelled(cancel)
+    candidates = [item for item in ranked if (item.entity_kind, item.entity_id) in resolved][: config.candidate_pool]
     seed_vectors: list[np.ndarray] = []
-    for text in visible_texts:
-        if not text or not str(text).strip():
-            continue
-        try:
-            vec = np.asarray(provider.embed([str(text)])[0], dtype="<f4").reshape(-1)
-        except Exception:
-            continue
-        if vec.shape[0] != provider.dim:
-            continue
-        seed_vectors.append(vec)
+    if seed_provider is not None:
+        for text in visible_texts:
+            if not text or not str(text).strip():
+                continue
+            try:
+                vector = np.asarray(seed_provider.embed([str(text)])[0], dtype="<f4").reshape(-1)
+            except Exception:
+                continue
+            if vector.size == seed_provider.dim:
+                seed_vectors.append(vector)
     selected = select_concepts(
         candidates,
-        resolved=resolved_map,
+        resolved=resolved,
         seed_vectors=seed_vectors,
         config=config,
         chars_budget=budget,
-        provider=provider,
     )
     if not selected:
-        reason_candidates = candidates if candidates else ranked_candidates
-        return SemanticReinjectionResult(
-            status="skipped",
-            skip_reason=_infer_skip_reason(
-                reason_candidates,
-                resolved_map,
-                config=config,
-                chars_budget=budget,
-                seed_vectors=seed_vectors,
-            ),
-            model_id=provider.model_id,
+        result.skip_reason = _infer_skip_reason(
+            candidates or ranked,
+            resolved,
+            config=config,
             chars_budget=budget,
-            fallback_scope=fallback_scope,
-            **result_metadata,
+            seed_vectors=seed_vectors,
         )
-    scores = [item.score for item in selected]
-    rendered = render_readable_relevant_lines(selected)
-    chars_used = len("\n".join(rendered)) if rendered else 0
-    return SemanticReinjectionResult(
-        status="selected",
-        skip_reason=None,
-        model_id=provider.model_id,
-        selected=selected,
-        chars_used=chars_used,
-        chars_budget=budget,
-        score_hi=max(scores),
-        score_lo=min(scores),
-        fallback_scope=fallback_scope,
-        **result_metadata,
-    )
+        return result
+    result.status = "selected"
+    result.selected = selected
+    result.chars_used = sum(item.emitted_chars for item in selected)
+    result.score_hi = max(item.score for item in selected)
+    result.score_lo = min(item.score for item in selected)
+    return result

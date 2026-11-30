@@ -176,27 +176,26 @@ workbay-bootstrap adopt-worktree [--target /path/to/worktree] [--primary /path/t
   root. The bounded shipped catalog and all source and destination paths are
   preflighted before writes. Unknown or unsafe commands, changing source or
   configuration, symlinks, escaping paths, special files, and existing different
-  files are refused. Identical files are accepted. Apply exclusively creates
-  missing files and necessary directories without overwriting existing files
-  or changing their modes; newly created wrappers receive the shipped executable
-  mode they require. Rollback removes only this call's unchanged files and
-  directories, preserving unknown concurrent writes.
+  files are refused. Apply creates missing files and directories exclusively.
+  It restores shipped execute bits on byte-identical shell executables that
+  lack owner execute permission. Rollback removes unchanged files and
+  directories created by this call, preserving concurrent writes.
   `--check` writes nothing, including cache directories. `--json` emits exactly
   one receipt with `ok`, `status` (`ready`, `missing`, or `refused`), `target`,
   `source` (installed payload origin, package version, file digests, and native
   runtime requirements/provenance), `config` (selected paths and SHA-256), sorted
-  `files` (relative path, SHA-256, and `missing`/`identical`/`created` action),
-  and `reason`. Exit codes are `0` for `ready`, `1` for `missing`, and `2` for
-  `refused`.
+  `files` (relative path, SHA-256, and `missing`, `identical`, `created`,
+  `mode_drift`, or `mode_repaired` action), and `reason`. Exit codes are `0`
+  for `ready`, `1` when files or execute bits are missing, and `2` for `refused`.
   This command does not run hooks, install Python packages, invoke generators,
   or change settings, manifests, harness/plugin registrations, authentication,
-  trust, existing permissions, or Git refs. `ready` describes the configured
+  trust, or Git refs. `ready` describes the configured
   file closure; it does not qualify Python dependency versions, Claude startup,
   source/model identity, or session readiness. Neutral-event and safe
   SessionStart subprocess qualification must be performed separately against the
   actual consumer runtime.
 
-  Check first, then create missing files:
+  Check readiness before applying changes.
 
   ```bash
   workbay-bootstrap provision-configured-hooks --target /absolute/path/to/repo --check --json

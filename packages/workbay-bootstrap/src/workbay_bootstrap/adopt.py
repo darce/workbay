@@ -24,6 +24,7 @@ Isolation is safe-by-construction rather than via a runtime allow-list (decision
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -285,21 +286,96 @@ def _materialize_cursor_mcp_config(target: Path, primary: Path) -> dict[str, str
         return None
     dest = target / ".cursor" / "mcp.json"
     existed = dest.exists() or dest.is_symlink()
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    if dest.is_symlink() or dest.is_file():
-        dest.unlink()
-    elif dest.exists():
+    if not dest.is_symlink() and dest.exists() and not dest.is_file():
         return {
             "path": ".cursor/mcp.json",
             "action": "skipped_foreign_content",
             "kind": "cursor_mcp_config",
         }
-    dest.write_bytes(source.read_bytes())
+    if not _adopt_cursor_mcp_ownership(target, primary):
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if existed:
+            dest.unlink()
+        dest.write_bytes(source.read_bytes())
     return {
         "path": ".cursor/mcp.json",
         "action": "updated" if existed else "created",
         "kind": "cursor_mcp_config",
     }
+
+
+def _adopt_cursor_mcp_ownership(target: Path, primary: Path) -> bool:
+    """Copy Cursor with its ownership, installing Grok's shielding first."""
+    from workbay_bootstrap.mcp_sync import (
+        _SURFACE_PATHS,
+        _evaluate_surface,
+        _lock_mcp_configs,
+        _open_relative_regular_file,
+        _pin_consumer_root,
+        _pin_contained_parent,
+        _plan_mcp_surfaces,
+        _preflight_ledger,
+        _publish_mcp_surface,
+        _read_mcp_ownership,
+        _rewrite_ledger_mcp_servers,
+        _snapshot_mcp_env,
+        _SurfacePlan,
+    )
+    from workbay_bootstrap.subcommands import _preserved_mcp_servers
+
+    path = _SURFACE_PATHS["cursor"]
+    with _pin_consumer_root(primary) as source, _lock_mcp_configs(source, shared=True):
+        primary_ledger = _preflight_ledger(source, tracked_only=True) or {}
+        primary_state = _read_mcp_ownership(source, primary_ledger)
+        cursor_entries = primary_state.surfaces.get("cursor", {})
+        native_entries = primary_state.surfaces.get("grok", {})
+        env_specs = primary_state.env_specs
+        if env_specs is None and not (cursor_entries or native_entries):
+            return False
+        with os.fdopen(_open_relative_regular_file(source.fd, path), "rb") as stream:
+            rendered = stream.read()
+        try:
+            cursor_servers = json.loads(rendered)["mcpServers"]
+        except (ValueError, KeyError, TypeError) as exc:
+            raise WorktreeError(f"cannot adopt {path} from {primary}: invalid managed MCP config") from exc
+        if not isinstance(cursor_servers, dict):
+            raise WorktreeError(f"cannot adopt {path} from {primary}: mcpServers must be an object")
+
+        native_specs = {}
+        scoped_cursor = {name for name, entry in cursor_entries.items() if entry.get("scoped_env_keys")}
+        if native_entries or scoped_cursor or env_specs is None:
+            try:
+                managed = _preserved_mcp_servers(primary, primary_ledger, recover_missing=True) or {}
+            except ValueError as exc:
+                raise WorktreeError(str(exc)) from exc
+            # A selective sync in the primary can leave its Cursor projection
+            # scoped until the next pass. Use the same retirement rules here.
+            for plan in _plan_mcp_surfaces(("grok",), managed, primary_state.surfaces, ()):
+                native_specs.update(plan.specs)
+            if env_specs is None:
+                env_specs = _snapshot_mcp_env(managed)
+        if unprotected := scoped_cursor - native_specs.keys():
+            raise WorktreeError(
+                f"cannot adopt scoped Cursor MCP servers {', '.join(sorted(unprotected))} without native Grok specs. "
+                f"Run repair with --mcp-servers PATH in {primary} first."
+            )
+
+    with _pin_consumer_root(target) as pinned, _lock_mcp_configs(pinned):
+        ledger = _preflight_ledger(pinned, tracked_only=True) or {}
+        state = _read_mcp_ownership(pinned, ledger)
+        copied_names = set(primary_ledger.get("mcp_servers") or []).intersection(cursor_servers) | native_specs.keys()
+        adopted_env = dict(state.env_specs or {})
+        for name in copied_names:
+            adopted_env.pop(name, None)
+            if name in env_specs:
+                adopted_env[name] = env_specs[name]
+        if native_specs:
+            _evaluate_surface(pinned, _SurfacePlan("grok", native_specs), state, adopted_env, check_only=False)
+        with _pin_contained_parent(pinned, path, create=True) as contained:
+            _publish_mcp_surface(pinned, "cursor", contained, rendered, state, (cursor_entries, adopted_env))
+        names = set(ledger.get("mcp_servers") or []) | copied_names
+        _rewrite_ledger_mcp_servers(pinned, sorted(names))
+    return True
 
 
 def _link_drifts(

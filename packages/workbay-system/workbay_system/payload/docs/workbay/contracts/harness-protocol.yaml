@@ -591,6 +591,7 @@ hooks:
   #     non-empty `unsupported_reason`; the renderer and check-harness-sync
   #     reject silent omission, and reject `codex_enabled: false` combined
   #     with a codex_command.
+  # PreToolUse entries are deny guards and require an explicit closed mode.
   pre_tool_use:
     - id: worktree-drift
       matcher: Edit|Write|apply_patch|create_file|replace_string_in_file|multi_replace_string_in_file
@@ -598,11 +599,13 @@ hooks:
       agy_matcher: write_to_file|replace_file_content|multi_replace_file_content
       status_message: Guarding worktree drift
       timeout: 5
+      fail_mode: closed
       # A cold identity probe that expires is unknown and blocks drift checks.
       task_probe: &edit_task_probe
         deadline_seconds: 1.0
         expired_outcome: handoff_probe_deadline_exceeded
       claude_command: bash "$CLAUDE_PROJECT_DIR/scripts/hooks/guard-worktree-drift.sh"
+      # The edit adapters are provisioned by bootstrap. Closed mode blocks on absence.
       vscode_command: python3 .github/hooks/guard-worktree-drift.py
       codex_command: python3 .github/hooks/guard-worktree-drift.py
       cursor_command: bash scripts/hooks/guard-worktree-drift.sh
@@ -614,6 +617,7 @@ hooks:
       agy_matcher: write_to_file|replace_file_content|multi_replace_file_content
       status_message: Guarding main branch edits
       timeout: 5
+      fail_mode: closed
       # The shell guard's task probe is advisory. The Python adapter has no advisory probe.
       task_probe: *edit_task_probe
       claude_command: bash "$CLAUDE_PROJECT_DIR/scripts/hooks/guard-main-branch.sh"
@@ -629,6 +633,7 @@ hooks:
       agy_matcher: run_command
       status_message: Guarding main branch
       timeout: 5
+      fail_mode: closed
       claude_command: python3 "$CLAUDE_PROJECT_DIR/scripts/hooks/guard-bash-main-branch.py"
       vscode_command: python3 scripts/hooks/guard-bash-main-branch.py
       codex_command: python3 scripts/hooks/guard-bash-main-branch.py
@@ -642,6 +647,7 @@ hooks:
       agy_matcher: run_command
       status_message: Guarding lifecycle primitives
       timeout: 5
+      fail_mode: closed
       claude_command: python3 "$CLAUDE_PROJECT_DIR/scripts/hooks/guard-bash-lifecycle-primitives.py"
       vscode_command: python3 scripts/hooks/guard-bash-lifecycle-primitives.py
       codex_command: python3 scripts/hooks/guard-bash-lifecycle-primitives.py
@@ -656,6 +662,7 @@ hooks:
       agy_matcher: run_command
       status_message: Guarding remote-only test routing
       timeout: 5
+      fail_mode: closed
       claude_command: python3 "$CLAUDE_PROJECT_DIR/scripts/hooks/guard-bash-remote-gate-routing.py"
       vscode_command: python3 scripts/hooks/guard-bash-remote-gate-routing.py
       codex_command: python3 scripts/hooks/guard-bash-remote-gate-routing.py
@@ -682,6 +689,7 @@ hooks:
       agy_matcher: write_to_file|replace_file_content|multi_replace_file_content
       status_message: Guarding task plan findings
       timeout: 5
+      fail_mode: closed
       claude_command: python3 "$CLAUDE_PROJECT_DIR/scripts/hooks/guard-task-plan-findings.py"
       vscode_command: python3 scripts/hooks/guard-task-plan-findings.py
       codex_command: python3 scripts/hooks/guard-task-plan-findings.py
@@ -694,6 +702,7 @@ hooks:
       agy_matcher: write_to_file|replace_file_content|multi_replace_file_content
       status_message: Guarding generated render writes
       timeout: 5
+      fail_mode: closed
       claude_command: python3 "$CLAUDE_PROJECT_DIR/scripts/hooks/guard-generated-render-write.py"
       vscode_command: python3 scripts/hooks/guard-generated-render-write.py
       codex_command: python3 scripts/hooks/guard-generated-render-write.py
@@ -704,6 +713,7 @@ hooks:
       matcher: Edit|Write
       status_message: Guarding network-sourced authority
       timeout: 5
+      fail_mode: closed
       claude_command: python3 "$CLAUDE_PROJECT_DIR/scripts/hooks/guard-network-sourced-authority.py"
       # Claude-only: a fail-closed guard that inspects the Claude Code session
       # transcript for network-fetched content before a write to an
@@ -723,6 +733,7 @@ hooks:
       matcher: Agent|Task
       status_message: Guarding remote-only implementation lanes
       timeout: 5
+      fail_mode: closed
       claude_command: python3 "$CLAUDE_PROJECT_DIR/scripts/hooks/guard-agent-remote-only-implementation.py"
       # Claude-only: `Agent` is Claude Code's in-process subagent tool. Under
       # execution_mode=remote_only (--with-remote) the guard refuses
@@ -748,6 +759,7 @@ hooks:
       cursor_matcher: "MCP: workbay-handoff-mcp"
       status_message: Checking rationale size
       timeout: 5
+      fail_mode: closed
       claude_command: python3 "$CLAUDE_PROJECT_DIR/scripts/hooks/guard-rationale-size.py"
       vscode_command: python3 scripts/hooks/guard-rationale-size.py
       codex_command: python3 scripts/hooks/guard-rationale-size.py
@@ -761,6 +773,7 @@ hooks:
       cursor_matcher: "MCP: workbay-handoff-mcp"
       status_message: Validating MCP dict params
       timeout: 5
+      fail_mode: closed
       claude_command: python3 "$CLAUDE_PROJECT_DIR/scripts/hooks/validate-mcp-dict-params.py"
       vscode_command: python3 scripts/hooks/validate-mcp-dict-params.py
       codex_command: python3 scripts/hooks/validate-mcp-dict-params.py
@@ -774,6 +787,7 @@ hooks:
       cursor_matcher: "MCP: workbay-handoff-mcp"
       status_message: Redirecting finding closure
       timeout: 5
+      fail_mode: closed
       claude_command: python3 "$CLAUDE_PROJECT_DIR/scripts/hooks/guard-review-finding-resolve.py"
       vscode_command: python3 scripts/hooks/guard-review-finding-resolve.py
       codex_command: python3 scripts/hooks/guard-review-finding-resolve.py

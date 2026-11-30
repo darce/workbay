@@ -377,7 +377,7 @@
         "confirm active feature-branch task and a bounded lane contract with inputs, owned paths, scoped TEST_CMD, known-red evidence, and structured output",
         "require an explicit agent and requested effort; use list_available_backends and capability evidence for supported backend/model/effort choices without an implicit default",
         "run offload_preflight with requested routing, budget, and worktree; preserve optional-dependency refusals and use receipt-resolved model, effort, execution mode, and timeout bounds",
-        "manage_worktree_lane upsert and materialize_offload_lane_manifest with explicit backend and requested routing policy; preserve receipt/AgentSpec effective values without recomputing defaults",
+        "manage_worktree_lane upsert and materialize_offload_manifest with explicit backend and requested routing policy; preserve receipt/AgentSpec effective values without recomputing defaults",
         "dispatch_lane_work with the bounded brief, dispatch_id idempotency key, admitted routing, and start_worker=false",
         "run_offload_pass with caller-owned token_budget and receipt-supported timeout_seconds/turn_timeout_seconds; native remote execution uses the existing scripts/remote_agent.sh AgentSpec transport",
         "branch only on the typed outcome; on still_running or client disconnect use bounded await_offload_pass continuation without polling or background monitors",

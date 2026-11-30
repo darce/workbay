@@ -15,7 +15,8 @@ import os
 import stat
 import subprocess
 import sys
-from contextlib import ExitStack
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 # Every local dependency is explicit, including optional imports. A payload
@@ -69,7 +70,8 @@ def _absolute_directory(path: Path) -> int:
         raise
 
 
-def _read_file(directory: int, name: str, *, limit: int = _MAX_SOURCE_BYTES) -> tuple[bytes, os.stat_result]:
+@contextmanager
+def _opened_file(directory: int, name: str, *, limit: int = _MAX_SOURCE_BYTES) -> Iterator[tuple[int, bytes, os.stat_result]]:
     info = os.stat(name, dir_fd=directory, follow_symlinks=False)
     if not stat.S_ISREG(info.st_mode):
         raise _Refused(f"unsafe_file: regular non-symlink file required: {name}")
@@ -95,9 +97,14 @@ def _read_file(directory: int, name: str, *, limit: int = _MAX_SOURCE_BYTES) -> 
             != (after.st_size, after.st_mtime_ns, after.st_ctime_ns)
         ):
             raise _Refused(f"file_changed: {name}")
-        return bytes(chunks), after
+        yield descriptor, bytes(chunks), after
     finally:
         os.close(descriptor)
+
+
+def _read_file(directory: int, name: str, *, limit: int = _MAX_SOURCE_BYTES) -> tuple[bytes, os.stat_result]:
+    with _opened_file(directory, name, limit=limit) as (_, data, info):
+        return data, info
 
 
 def _validate_imports(name: str, data: bytes) -> None:
@@ -193,19 +200,23 @@ def _existing_directory(parent: int, name: str, stack: ExitStack) -> int | None:
         return None
 
 
-def _actions(hooks: int | None, sources: dict[str, bytes]) -> list[dict[str, str]]:
+def _actions(
+    hooks: int | None, sources: dict[str, bytes], execute_bits: dict[str, int] | None = None
+) -> list[dict[str, str]]:
     files = []
     for name, data in sources.items():
         action = "missing"
         if hooks is not None:
             try:
-                current, _ = _read_file(hooks, name)
+                current, info = _read_file(hooks, name)
             except FileNotFoundError:
                 pass
             else:
                 if current != data:
                     raise _Refused(f"target_conflict: preserve existing different file scripts/hooks/{name}")
                 action = "identical"
+                if execute_bits and execute_bits.get(name) and not info.st_mode & stat.S_IXUSR:
+                    action = "mode_drift"
         files.append({"path": f"scripts/hooks/{name}", "sha256": hashlib.sha256(data).hexdigest(), "action": action})
     return files
 

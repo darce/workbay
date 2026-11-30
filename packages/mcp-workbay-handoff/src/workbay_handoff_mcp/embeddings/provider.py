@@ -17,10 +17,9 @@ Design constraints (from the plan / scope):
   (not recreated per call); CPU arena is left enabled but the session is
   constructed with explicit ``SessionOptions``.
 
-The pure helpers (`l2_normalize`, `cls_pool`, `sha256_file`, `verify_artifact`)
-depend only on numpy and are unit-tested without the model. onnxruntime and
-tokenizers are imported lazily inside `_ensure_loaded` so importing this module
-needs only the (optional) numpy dependency.
+Artifact configuration and verification use the standard library. Numerical
+work imports numpy on demand, and `_ensure_loaded` imports onnxruntime and
+tokenizers only when it loads the model.
 """
 
 from __future__ import annotations
@@ -37,20 +36,25 @@ from collections.abc import Mapping
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, Literal, cast
 from urllib.parse import urlsplit
 
-import numpy as np
-
 from workbay_handoff_mcp.bounded_call import run_with_daemon_timeout, validate_timeout_seconds
-from workbay_handoff_mcp.embeddings.model_pin import EMBEDDING_DIM, MODEL_ID, OpenAIEmbeddingDescriptor
+from workbay_handoff_mcp.embedding_env import ENV_API_DIM, ENV_API_KEY, ENV_API_MODEL, ENV_API_TIMEOUT, ENV_API_URL
+from workbay_handoff_mcp.embeddings.model_pin import (
+    EMBEDDING_DIM,
+    MAX_EMBED_CHARS,
+    MAX_SEQUENCE_TOKENS,
+    MODEL_ID,
+    MODEL_PIN,
+    SUPPORTED_RECIPE_VERSION,
+    OpenAIEmbeddingDescriptor,
+    canonical_revision,
+)
 
-# Bound measured corpus comfortably: concept + compaction texts peak ~1.4k
-# tokens; 2048 is lossless for every observed row with headroom.
-MAX_SEQUENCE_TOKENS = 2048
-# ~4 chars/token rough pre-tokenizer proxy. Applied to raw strings before
-# tokenization so callers / stub providers never see unbounded text.
-MAX_EMBED_CHARS = MAX_SEQUENCE_TOKENS * 4  # 8192
+if TYPE_CHECKING:
+    import numpy as np
+
 # Sub-batch size for embed(): keeps tensors off the "one huge list" path.
 EMBED_SUB_BATCH_SIZE = 16
 # gte-base-en-v1.5 attention head count (base BERT-family geometry).
@@ -62,17 +66,13 @@ _HASH_CHUNK = 1 << 20
 
 # Opt-in artifact configuration (offline; operator points these at a locally
 # installed model — never fetched by the provider).
+ENV_MODEL_DIR = "WORKBAY_EMBEDDING_MODEL_DIR"
 ENV_MODEL = "WORKBAY_HANDOFF_EMBEDDING_MODEL"
 ENV_TOKENIZER = "WORKBAY_HANDOFF_EMBEDDING_TOKENIZER"
 ENV_MODEL_SHA256 = "WORKBAY_HANDOFF_EMBEDDING_MODEL_SHA256"
 ENV_TOKENIZER_SHA256 = "WORKBAY_HANDOFF_EMBEDDING_TOKENIZER_SHA256"
 ENV_EMBEDDINGS_DISABLED = "WORKBAY_HANDOFF_EMBEDDINGS_DISABLED"
 ENV_EMBEDDING_THREADS = "WORKBAY_HANDOFF_EMBEDDING_THREADS"
-ENV_API_URL = "WORKBAY_HANDOFF_EMBEDDING_API_URL"
-ENV_API_MODEL = "WORKBAY_HANDOFF_EMBEDDING_API_MODEL"
-ENV_API_KEY = "WORKBAY_HANDOFF_EMBEDDING_API_KEY"
-ENV_API_DIM = "WORKBAY_HANDOFF_EMBEDDING_API_DIM"
-ENV_API_TIMEOUT = "WORKBAY_HANDOFF_EMBEDDING_TIMEOUT_S"
 DEFAULT_API_TIMEOUT_SECONDS = 5.0
 MAX_API_TIMEOUT_SECONDS = 60.0
 _MAX_API_RESPONSE_BYTES = 8 * 1024 * 1024
@@ -202,10 +202,26 @@ def _embeddings_disabled(env: Mapping[str, str]) -> bool:
     return raw.strip().lower() in _TRUE_VALUES
 
 
+def _artifact_env(env: Mapping[str, str]) -> Mapping[str, str]:
+    """A model directory supplies the packaged filenames and pins as defaults."""
+    raw_dir = env.get(ENV_MODEL_DIR)
+    if not raw_dir or all(key in env for key in _ONNX_REQUIRED_KEYS):
+        return env
+    directory = Path(raw_dir).expanduser()
+    return {
+        ENV_MODEL: str(directory / MODEL_PIN.model_filename),
+        ENV_TOKENIZER: str(directory / MODEL_PIN.tokenizer_filename),
+        ENV_MODEL_SHA256: MODEL_PIN.model_sha256,
+        ENV_TOKENIZER_SHA256: MODEL_PIN.tokenizer_sha256,
+        **env,
+    }
+
+
 def _missing_provider_keys(env: Mapping[str, str]) -> tuple[str, ...]:
     if any(env.get(key, "").strip() for key in _API_REQUIRED_KEYS):
         return tuple(key for key in _API_REQUIRED_KEYS if not env.get(key, "").strip())
-    return tuple(key for key in _ONNX_REQUIRED_KEYS if not env.get(key))
+    artifacts = _artifact_env(env)
+    return tuple(key for key in _ONNX_REQUIRED_KEYS if not artifacts.get(key))
 
 
 class EmbeddingArtifactError(RuntimeError):
@@ -383,6 +399,8 @@ def configure_tokenizer_bounds(tokenizer: object, *, max_length: int = MAX_SEQUE
 
 def l2_normalize(matrix: np.ndarray) -> np.ndarray:
     """Row-wise L2 normalization. Zero rows stay zero (no divide-by-zero)."""
+    import numpy as np
+
     arr = np.asarray(matrix, dtype=np.float32)
     if arr.ndim != 2:
         raise ValueError(f"expected a 2D (batch, dim) matrix, got shape {arr.shape}")
@@ -396,6 +414,8 @@ def cls_pool(last_hidden_state: np.ndarray) -> np.ndarray:
 
     ``(batch, seq, hidden) -> (batch, hidden)``.
     """
+    import numpy as np
+
     arr = np.asarray(last_hidden_state, dtype=np.float32)
     if arr.ndim != 3:
         raise ValueError(f"expected (batch, seq, hidden), got shape {arr.shape}")
@@ -462,6 +482,48 @@ class ArtifactSpec:
     tokenizer_sha256: str
     dim: int = EMBEDDING_DIM
 
+    @property
+    def revision(self) -> str:
+        return canonical_revision(
+            schema_version=1,
+            model_sha256=self.model_sha256,
+            tokenizer_sha256=self.tokenizer_sha256,
+            source_repo=MODEL_PIN.source_repo,
+            source_revision=MODEL_PIN.source_revision,
+            dim=self.dim,
+            recipe_version=SUPPORTED_RECIPE_VERSION,
+            max_sequence_tokens=MAX_SEQUENCE_TOKENS,
+            max_embed_chars=MAX_EMBED_CHARS,
+        )
+
+    @property
+    def model_id(self) -> str:
+        """Persist the original pin under its historical ID and repins under their revision."""
+        from workbay_handoff_mcp.embeddings.sidecar import _unversioned_model_revision
+
+        revision = self.revision
+        if revision == _unversioned_model_revision(MODEL_ID, self.dim):
+            return MODEL_ID
+        return f"{MODEL_ID}@{revision}"
+
+
+_EmbeddingSpec = ArtifactSpec | OpenAIEmbeddingDescriptor
+
+
+def _provider_spec(env: Mapping[str, str]) -> _EmbeddingSpec | None:
+    """Read provider identity and artifact locations without loading a runtime."""
+    if _embeddings_disabled(env) or _missing_provider_keys(env):
+        return None
+    if env.get(ENV_API_URL, "").strip():
+        return _api_descriptor_from_env(env)
+    artifacts = _artifact_env(env)
+    return ArtifactSpec(
+        Path(artifacts[ENV_MODEL]).absolute(),
+        Path(artifacts[ENV_TOKENIZER]).absolute(),
+        artifacts[ENV_MODEL_SHA256],
+        artifacts[ENV_TOKENIZER_SHA256],
+    )
+
 
 class EmbeddingProvider:
     """CLS-pooled, L2-normalized gte-base-en-v1.5 embeddings via onnxruntime (CPU).
@@ -471,8 +533,8 @@ class EmbeddingProvider:
     - ``InferenceSession`` is created **once** in ``_ensure_loaded`` and cached
       with its tokenizer as one loaded state. Subsequent ``embed`` calls reuse
       it; it is **not** recreated per call.
-    - The process-level provider cache in ``embeddings.store`` further ensures
-      a single provider (and thus a single session) per MCP server process.
+    - ``embeddings.store`` keeps one active provider per MCP server process
+      and reuses it for repeated calls with the same configuration.
     - ``SessionOptions.enable_cpu_mem_arena`` remains **True** (ORT default):
       ORT does not expose a portable max-arena-bytes knob on the CPU EP that we
       can set without version-private config keys. Disabling the arena trades
@@ -482,12 +544,13 @@ class EmbeddingProvider:
 
     def __init__(
         self,
-        spec: ArtifactSpec | OpenAIEmbeddingDescriptor,
+        spec: _EmbeddingSpec,
         *,
         max_attention_bytes: int | None = None,
         embedding_threads: int | None = None,
     ) -> None:
         self._spec = spec
+        self._model_id: str = MODEL_ID
         self._load_lock = threading.Lock()
         self._load_attempt_lock = threading.Lock()
         self._load_attempt: tuple[threading.Event, list[BaseException]] | None = None
@@ -506,8 +569,27 @@ class EmbeddingProvider:
 
     @property
     def model_id(self) -> str:
-        """Stable model identity stored with vectors; reporting it never loads the artifact."""
-        return MODEL_ID
+        """Model identity used by the sidecar handshake or bound to the store index."""
+        return self._model_id
+
+    @property
+    def revision(self) -> str:
+        """Canonical identity of the configured embedding space, without loading it."""
+        return self._spec.revision
+
+    @property
+    def model_revision(self) -> str:
+        """Expose the same revision through the sidecar's provider interface."""
+        return self.revision
+
+    @property
+    def index_model_id(self) -> str:
+        """Return the persisted vector key for this provider's configuration."""
+        return self._spec.model_id
+
+    def _use_index_model_id(self) -> None:
+        """Bind this provider to the persisted vector key for its configuration."""
+        self._model_id = self.index_model_id
 
     @property
     def max_attention_bytes(self) -> int:
@@ -528,22 +610,25 @@ class EmbeddingProvider:
         """Build from the opt-in env configuration, or ``None`` (clean degrade) if unset.
 
         A URL and model select the API provider. Otherwise the offline provider
-        requires both artifacts and their hashes. Provider resolution performs no I/O.
+        uses explicitly pinned artifact paths or a packaged model directory.
+        Provider resolution does not open artifacts or contact the endpoint.
         """
         source = os.environ if env is None else env
-        if _embeddings_disabled(source) or _missing_provider_keys(source):
-            return None
-        if source.get(ENV_API_URL, "").strip():
-            return _api_provider_from_env(source)
+        spec = _provider_spec(source)
+        return None if spec is None else cls._from_spec(spec, source)
+
+    @classmethod
+    def _from_spec(cls, spec: _EmbeddingSpec, env: Mapping[str, str]) -> EmbeddingProvider:
+        if isinstance(spec, OpenAIEmbeddingDescriptor):
+            return OpenAIEmbeddingProvider(
+                spec,
+                api_key=env.get(ENV_API_KEY, "").strip(),
+                timeout_seconds=env.get(ENV_API_TIMEOUT, "").strip() or DEFAULT_API_TIMEOUT_SECONDS,
+            )
         return cls(
-            ArtifactSpec(
-                Path(source[ENV_MODEL]),
-                Path(source[ENV_TOKENIZER]),
-                source[ENV_MODEL_SHA256],
-                source[ENV_TOKENIZER_SHA256],
-            ),
-            max_attention_bytes=resolve_max_attention_bytes(source),
-            embedding_threads=resolve_embedding_threads(source),
+            spec,
+            max_attention_bytes=resolve_max_attention_bytes(env),
+            embedding_threads=resolve_embedding_threads(env),
         )
 
     def verify_artifacts(self) -> None:
@@ -666,6 +751,8 @@ class EmbeddingProvider:
 
     def _embed_sub_batch(self, texts: list[str]) -> np.ndarray:
         """Run inference for one sub-batch (already character-capped)."""
+        import numpy as np
+
         self._ensure_loaded()
         loaded_state = self._loaded_state
         assert loaded_state is not None  # _ensure_loaded set the complete state
@@ -713,6 +800,8 @@ class EmbeddingProvider:
         or ``EmbeddingBudgetExceeded`` if a sub-batch would exceed the attention
         ceiling.
         """
+        import numpy as np
+
         if not texts:
             return np.zeros((0, self._spec.dim), dtype=np.float32)
         capped = [truncate_embed_text(t) for t in texts]
@@ -739,6 +828,8 @@ class EmbeddingProvider:
         survive a later singleton refusal. Each input is either completed once
         or reported over ceiling once; non-budget failures still propagate.
         """
+        import numpy as np
+
         if not texts:
             return EmbeddingBatchOutcome(
                 vectors=np.zeros((0, self._spec.dim), dtype=np.float32),
@@ -781,7 +872,7 @@ class EmbeddingProvider:
         )
 
 
-def _api_provider_from_env(env: Mapping[str, str]) -> OpenAIEmbeddingProvider:
+def _api_descriptor_from_env(env: Mapping[str, str]) -> OpenAIEmbeddingDescriptor:
     try:
         url = urlsplit(env[ENV_API_URL].strip())
         port = url.port
@@ -810,12 +901,7 @@ def _api_provider_from_env(env: Mapping[str, str]) -> OpenAIEmbeddingProvider:
         raise ValueError(f"{ENV_API_DIM} must be a positive integer") from None
     if dim <= 0:
         raise ValueError(f"{ENV_API_DIM} must be a positive integer")
-    descriptor = OpenAIEmbeddingDescriptor(url._replace(path=path).geturl(), env[ENV_API_MODEL].strip(), dim)
-    return OpenAIEmbeddingProvider(
-        descriptor,
-        api_key=env.get(ENV_API_KEY, "").strip(),
-        timeout_seconds=env.get(ENV_API_TIMEOUT, "").strip() or DEFAULT_API_TIMEOUT_SECONDS,
-    )
+    return OpenAIEmbeddingDescriptor(url._replace(path=path).geturl(), env[ENV_API_MODEL].strip(), dim)
 
 
 class OpenAIEmbeddingProvider(EmbeddingProvider):
@@ -837,21 +923,35 @@ class OpenAIEmbeddingProvider(EmbeddingProvider):
         super().__init__(descriptor, embedding_threads=1)
         self._model_id = descriptor.model_id
         self._model = descriptor.model
+        self._max_embed_chars = descriptor.max_embed_chars
         self._endpoint = urlsplit(descriptor.url)
         self._api_key = api_key
         self._timeout_seconds = min(
             validate_timeout_seconds(timeout_seconds, name=ENV_API_TIMEOUT), MAX_API_TIMEOUT_SECONDS
         )
         self._request_lock = threading.Lock()
-
-    @property
-    def model_id(self) -> str:
-        return self._model_id
+        self._observation_lock = threading.Lock()
+        self._last_request: tuple[float, bool] | None = None
 
     @property
     def is_loaded(self) -> bool:
         """The API backend requires no local runtime initialization."""
         return True
+
+    def runtime_observation_state(self, *, freshness_window_s: float) -> Literal["ready", "unavailable", "unknown"]:
+        """Report the last completed request without contacting the endpoint."""
+        observation = self._last_request
+        if observation is None:
+            return "unknown"
+        observed_at, succeeded = observation
+        if not succeeded:
+            return "unavailable"
+        return "ready" if time.monotonic() - observed_at <= freshness_window_s else "unknown"
+
+    def _record_request_result(self, completed_at: float, succeeded: bool) -> None:
+        with self._observation_lock:
+            if self._last_request is None or completed_at >= self._last_request[0]:
+                self._last_request = (completed_at, succeeded)
 
     def verify_artifacts(self) -> None:
         """Endpoint configuration was validated at construction."""
@@ -883,6 +983,8 @@ class OpenAIEmbeddingProvider(EmbeddingProvider):
         return self._decode_vectors(payload, len(texts))
 
     def _decode_vectors(self, payload: bytes, batch_size: int) -> np.ndarray:
+        import numpy as np
+
         try:
             if len(payload) > _MAX_API_RESPONSE_BYTES:
                 raise ValueError
@@ -912,11 +1014,15 @@ class OpenAIEmbeddingProvider(EmbeddingProvider):
         return l2_normalize(matrix / np.where(scale == 0, 1.0, scale))
 
     def embed(self, texts: list[str]) -> np.ndarray:
+        import numpy as np
+
         if not texts:
             return np.empty((0, self.dim), dtype=np.float32)
         deadline = time.monotonic() + self._timeout_seconds
+        completed_at = deadline
 
         def request_batch() -> np.ndarray:
+            nonlocal completed_at
             # Bound the number of workers that can remain in DNS or a socket
             # operation after their caller's deadline has expired.
             if not self._request_lock.acquire(blocking=False):
@@ -925,19 +1031,30 @@ class OpenAIEmbeddingProvider(EmbeddingProvider):
                 return np.vstack(
                     [
                         self._request(
-                            [truncate_embed_text(text) for text in texts[start : start + EMBED_SUB_BATCH_SIZE]],
+                            [
+                                truncate_embed_text(text, self._max_embed_chars)
+                                for text in texts[start : start + EMBED_SUB_BATCH_SIZE]
+                            ],
                             deadline,
                         )
                         for start in range(0, len(texts), EMBED_SUB_BATCH_SIZE)
                     ]
                 )
             finally:
+                completed_at = time.monotonic()
                 self._request_lock.release()
 
         try:
-            return run_with_daemon_timeout(request_batch, timeout_seconds=self._timeout_seconds)
+            vectors = run_with_daemon_timeout(request_batch, timeout_seconds=self._timeout_seconds)
         except TimeoutError:
+            self._record_request_result(min(completed_at, deadline), False)
             raise EmbeddingAPIError("embedding API request timed out", kind="api_timeout") from None
+        except EmbeddingAPIError as exc:
+            if exc.kind != "api_busy":
+                self._record_request_result(completed_at, False)
+            raise
+        self._record_request_result(completed_at, True)
+        return vectors
 
     def embed_with_budget_isolation(self, texts: list[str]) -> EmbeddingBatchOutcome:
         return EmbeddingBatchOutcome(self.embed(texts), tuple(range(len(texts))), ())
@@ -961,7 +1078,8 @@ def probe_embedding_provider(
 
     Reasons: ``disabled``, ``unconfigured``, ``artifact_missing``,
     ``artifact_sha_mismatch``, ``artifact_unreadable``. ``reason is None``
-    means provider configuration passed. API reachability is checked on embed.
+    means the provider is ready for index selection by ``model_id``.
+    API reachability is checked on embed.
     """
     source = os.environ if env is None else env
     env_dict = dict(source)
@@ -986,4 +1104,5 @@ def probe_embedding_provider(
         return EmbeddingProviderProbe(None, "artifact_unreadable", path=path, error=error)
     except Exception as exc:  # noqa: BLE001 — fail closed on any artifact probe
         return EmbeddingProviderProbe(None, "artifact_unreadable", error=f"{type(exc).__name__}: {exc}")
+    provider._use_index_model_id()
     return EmbeddingProviderProbe(provider, None)

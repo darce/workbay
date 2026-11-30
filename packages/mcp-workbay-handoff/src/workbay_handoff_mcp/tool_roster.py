@@ -23,6 +23,7 @@ from .shared_schema import bounded_handoff_read
 ALWAYS_SERVE = frozenset(
     {
         "continuation",
+        "retrieve_memory",
         "semantic_reinjection_packet",
         "run_structured_turn",
         "list_available_backends",
@@ -43,11 +44,9 @@ DEFAULT_PROFILE_DEMOTED_TOOL_NAMES = frozenset(
         "audit_decision_ids",
         "terminal_guard_telemetry",
         "touched_files",
-        "reconcile_reviewer_scratch_findings_gc",
     }
 )
 DEFAULT_HANDOFF_TOOL_NAMES = HANDOFF_TOOL_NAMES - DEFAULT_PROFILE_DEMOTED_TOOL_NAMES
-
 _log = logging.getLogger("workbay_handoff_mcp.roster")
 
 

@@ -7,7 +7,7 @@ import logging
 import re
 import sqlite3
 from collections.abc import Mapping
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -24,6 +24,7 @@ from .lane_status_edges import (
     LANE_STATUS_EDGE_DIGEST,
     LANE_STATUS_EDGES,
 )
+from .runtime import get_runtime_config
 from .shared_primitives import (
     CLOSEABLE_LANE_STATUSES,
     TERMINAL_LANE_STATUSES,
@@ -32,7 +33,7 @@ from .shared_primitives import (
     _resolve_task_ref,
     _row_to_dict,
 )
-from .shared_schema import WORKTREE_LANE_BRANCH_TIP_SOURCES, _get_db_connection
+from .shared_schema import WORKTREE_LANE_BRANCH_TIP_SOURCES, _get_db_connection, connect_handoff_db
 from .shared_write_context import WriteActor, _resolve_write_actor, collect_target_context_warnings
 
 _log = logging.getLogger(__name__)
@@ -1901,6 +1902,7 @@ def list_lanes(
     limit: int = 100,
     offset: int = 0,
     after_id: int | None = _UNSET,  # type: ignore[assignment]
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     """List lane rows for a task with optional status filter.
 
@@ -1919,6 +1921,7 @@ def list_lanes(
 
     Keyset pages fetch limit+1 so ``has_more`` / ``next_after_id`` are
     cursor-derived. Offset paging remains available for existing callers.
+    A deadline uses an existing read-only database with bounded lock patience.
     """
     limit = max(1, limit)
     offset = max(0, offset)
@@ -1930,7 +1933,17 @@ def list_lanes(
             data={"error": f"Invalid status. Valid: {', '.join(sorted(valid_statuses))}"},
             entity="lane",
         )
-    with _get_db_connection() as conn:
+    connection = (
+        _get_db_connection()
+        if deadline is None
+        else closing(
+            connect_handoff_db(get_runtime_config().db_path, read_only=True, deadline=deadline, min_busy_timeout_ms=50)
+        )
+    )
+    with connection as conn:
+        if deadline is not None:
+            # Keep the count and the page in one read snapshot.
+            conn.execute("BEGIN")
         if all_tasks and task_ref is not None:
             return _envelope(
                 ok=False,

@@ -30,6 +30,7 @@ import json
 import re
 import subprocess
 import sys
+import tomllib
 from datetime import date
 from pathlib import Path
 
@@ -79,24 +80,32 @@ class ReleasePlanningError(ValueError):
 def cascade_bumps(repo_root: Path, drifted: list[str]) -> list[str]:
     """Order the floor-rewrite closure upstream first, including private packages.
 
-    Graph edges match release_prepare's floor writer. Manifest order breaks
-    ties between ready packages; publication flags do not affect versioning.
+    Required floors constrain preparation order. All dependency floor rewrites
+    by release_prepare, including optional floors, contribute to the bump closure.
+    Manifest order breaks ties between ready packages.
     """
     manifest = json.loads((repo_root / "config/release/packages.json").read_text(encoding="utf-8"))["packages"]
     sources = {
         p["name"]: prepare_mod.read_pyproject_version(repo_root / p["path"] / "pyproject.toml") for p in manifest
     }
-    edges = {name: [] for name in sources}
+    required_dependencies = {
+        name: tomllib.loads(source).get("project", {}).get("dependencies", [])
+        for name, (_, source) in sources.items()
+    }
+    required_edges = {name: [] for name in sources}
     rewrites = {name: [] for name in sources}
     for package in manifest:
         name = package["name"]
         version = prepare_mod.compute_version(sources[name][0], "patch")
-        pattern = re.compile(rf'({re.escape(package["distribution"])}>=)(\d+\.\d+\.\d+)(,[^"]+")')
+        floor_prefix = rf'({re.escape(package["distribution"])}>=)(\d+\.\d+\.\d+)'
+        required_floor = re.compile(rf"{floor_prefix},")
+        # Use the same source match as release_prepare.update_dependency_floors.
+        rewrite_floor = re.compile(rf'{floor_prefix}(,[^"]+")')
         for dependent, (_, source) in sources.items():
-            if dependent != name and pattern.search(source):
-                edges[name].append(dependent)
-                if pattern.sub(rf"\g<1>{version}\g<3>", source) != source:
-                    rewrites[name].append(dependent)
+            if any(required_floor.match(requirement.strip()) for requirement in required_dependencies[dependent]):
+                required_edges[name].append(dependent)
+            if dependent != name and any(match[2] != version for match in rewrite_floor.finditer(source)):
+                rewrites[name].append(dependent)
 
     # Diagnose an actual cycle before computing even an empty bump plan.
     visited = set()
@@ -109,7 +118,7 @@ def cascade_bumps(repo_root: Path, drifted: list[str]) -> list[str]:
         if name in visited:
             return
         active.append(name)
-        for dependent in edges[name]:
+        for dependent in required_edges[name]:
             visit(dependent)
         active.pop()
         visited.add(name)
@@ -118,7 +127,7 @@ def cascade_bumps(repo_root: Path, drifted: list[str]) -> list[str]:
         visit(name)
 
     incoming = {name: 0 for name in sources}
-    for dependents in edges.values():
+    for dependents in required_edges.values():
         for dependent in dependents:
             incoming[dependent] += 1
     order = []
@@ -126,13 +135,17 @@ def cascade_bumps(repo_root: Path, drifted: list[str]) -> list[str]:
         name = next(name for name, count in incoming.items() if count == 0)
         order.append(name)
         del incoming[name]
-        for dependent in edges[name]:
+        for dependent in required_edges[name]:
             incoming[dependent] -= 1
 
     planned = set(drifted)
-    for name in order:
-        if name in planned:
-            planned.update(rewrites[name])
+    # An optional rewrite can reach a package earlier in the preparation order.
+    pending = [name for name in order if name in planned]
+    while pending:
+        for dependent in rewrites[pending.pop()]:
+            if dependent not in planned:
+                planned.add(dependent)
+                pending.append(dependent)
     return [name for name in order if name in planned]
 
 

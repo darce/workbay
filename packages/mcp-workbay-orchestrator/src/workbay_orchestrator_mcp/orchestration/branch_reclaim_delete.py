@@ -27,6 +27,7 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
+from workbay_handoff_mcp.enums import TERMINAL_LANE_STATUSES
 from workbay_handoff_mcp.shared_write_context import assert_no_write_lock_held
 
 from workbay_orchestrator_mcp.orchestration import lane_disposition
@@ -39,6 +40,7 @@ if TYPE_CHECKING:
 
 _ZERO_SHA = "0" * 40
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+_DEFAULT_INTEGRATION_REF = "refs/heads/main"
 GIT_SUBPROCESS_TIMEOUT_S = 20.0
 _TERMINAL_DISPOSE_ENABLED_ENV = "WORKBAY_TERMINAL_DISPOSE_ENABLED"
 _TERMINAL_DISPOSE_APPLY_ENV = "WORKBAY_TERMINAL_DISPOSE_APPLY"
@@ -175,6 +177,10 @@ class CloseAuthorityBinding:
     authority: Mapping[str, Any] | None = None
     generation: tuple[object, ...] | None = None
     payload_branch_kept: bool = False
+    repo_root: Path | None = None
+    tip: str | None = None
+    integration_ref: str = _DEFAULT_INTEGRATION_REF
+    worktree_path: str | None = None
 
 
 def _short_branch_name(branch: object) -> str:
@@ -185,49 +191,126 @@ def _row_generation(row: Mapping[str, Any] | None) -> tuple[object, ...] | None:
     return None if row is None else tuple(row.get(key) for key in _ROW_GENERATION_KEYS)
 
 
-def _branch_owner_refusal(branch: str | None, *, task_ref: str | None, lane_id: str) -> str:
-    """``""`` unless another lane's close-authorized row names ``branch``.
+def _branch_owners(name: str, *, worktree_path: str | None = None) -> list[dict[str, Any]]:
+    from workbay_orchestrator_mcp import lane_reaping  # noqa: PLC0415
 
-    Such a branch is that row's to retire under its own reclaim fence; acting
-    on it under this identity would bypass the fence, so it is ambiguous. An
-    unreadable registry never proves absence.
-    """
+    where = "branch IN (?, ?)"
+    params: tuple[str, ...] = (name, f"refs/heads/{name}")
+    if worktree_path is not None:
+        where += " OR worktree_path = ?"
+        params += (worktree_path,)
+    with lane_reaping._get_db_connection() as conn:
+        return [dict(row) for row in conn.execute(
+            "SELECT id, task_ref, lane_id, status, branch, branch_tip_sha, identity_seq, notes, reclaim_fence, worktree_path "
+            f"FROM worktree_lanes WHERE {where} ORDER BY identity_seq DESC",
+            params,
+        )]
+
+
+def _latest_terminal_owner(owners: list[dict[str, Any]], tip: str | None) -> dict[str, Any] | None:
+    """Resolve competing rows that agree on one terminal branch tip."""
+    from workbay_orchestrator_mcp import lane_reaping  # noqa: PLC0415
+
+    newest, *older = owners
+    sequence = newest["identity_seq"]
+    recorded_tip = newest["branch_tip_sha"]
+    if (type(sequence) is not int or sequence < 1 or sequence == older[0]["identity_seq"]
+            or not isinstance(recorded_tip, str) or not _SHA_RE.fullmatch(recorded_tip)
+            or (tip is not None and tip != recorded_tip)):
+        return None
+    if any(row["status"] not in TERMINAL_LANE_STATUSES or row["branch_tip_sha"] != recorded_tip for row in owners):
+        return None
+    for row in older:
+        authority, malformed = lane_reaping._parse_close_authority(row["notes"])
+        if (row["reclaim_fence"] is not None or malformed
+                or (authority is not None and authority["authorized_tip"] != recorded_tip)):
+            return None
+    return newest
+
+
+def _latest_landed_owner(
+    name: str,
+    owners: list[dict[str, Any]],
+    *,
+    repo_root: Path | None,
+    tip: str | None,
+    integration_ref: str,
+) -> dict[str, Any] | None:
+    """Tie the agreeing terminal rows to the live ref and its integration."""
+    from workbay_orchestrator_mcp import lane_reaping  # noqa: PLC0415
+
+    newest = _latest_terminal_owner(owners, tip)
+    if newest is None:
+        return None
+    recorded_tip = newest["branch_tip_sha"]
+    root = repo_root if repo_root is not None else lane_reaping._workspace_root()
+    env = {
+        key: value for key, value in os.environ.items()
+        if key not in {"GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_SHALLOW_FILE"}
+    }
+    env.update(GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1", GIT_GRAFT_FILE=os.devnull)
+    try:
+        if _resolve_ref(root, f"refs/heads/{name}", env=env).sha != recorded_tip:
+            return None
+        integration = _resolve_ref(root, integration_ref, env=env).sha
+        if integration is None or _git(root, "merge-base", "--is-ancestor", recorded_tip, integration, env=env).returncode:
+            return None
+    except OSError:
+        return None
+    return newest
+
+
+def _branch_owner_refusal(
+    branch: str | None,
+    *,
+    task_ref: str | None,
+    lane_id: str,
+    repo_root: Path | None = None,
+    tip: str | None = None,
+    integration_ref: str = _DEFAULT_INTEGRATION_REF,
+    settled_absence: bool = False,
+) -> str:
+    """Refuse another lane's authority unless the requested lane owns the landed tip."""
     name = _short_branch_name(branch)
     if not name:
         return ""
     from workbay_orchestrator_mcp import lane_reaping  # noqa: PLC0415
 
     try:
-        with lane_reaping._get_db_connection() as conn:
-            owners = conn.execute(
-                "SELECT task_ref, lane_id, notes FROM worktree_lanes WHERE branch = ? OR branch = ?",
-                (name, f"refs/heads/{name}"),
-            ).fetchall()
+        owners = _branch_owners(name)
     except Exception:  # noqa: BLE001 — an unreadable registry never proves absence
         return "lane_row_read_failed"
-    for owner_task, owner_lane, notes in (tuple(owner) for owner in owners):
-        if owner_lane == lane_id and (task_ref is None or owner_task == task_ref):
+    if settled_absence and any(
+        owner["status"] not in TERMINAL_LANE_STATUSES or owner["branch_tip_sha"] != tip for owner in owners
+    ):
+        return "lane_identity_ambiguous"
+    if len(owners) > 1:
+        newest = (
+            _latest_terminal_owner(owners, tip) if settled_absence else
+            _latest_landed_owner(name, owners, repo_root=repo_root, tip=tip, integration_ref=integration_ref)
+        )
+        if newest is not None and (newest["task_ref"], newest["lane_id"]) == (task_ref, lane_id):
+            return ""
+        return "lane_identity_ambiguous"
+    for owner in owners:
+        if owner["lane_id"] == lane_id and (task_ref is None or owner["task_ref"] == task_ref):
             continue
-        authority, malformed = lane_reaping._parse_close_authority(notes)
+        authority, malformed = lane_reaping._parse_close_authority(owner["notes"])
         if authority is not None or malformed:
             return "lane_identity_ambiguous"
     return ""
 
 
-def bind_close_authority(
+def _read_close_authority(
     *,
     task_ref: str | None,
     lane_id: str | None,
     branch: str | None = None,
     tip: str | None = None,
+    repo_root: Path | None = None,
+    integration_ref: str = _DEFAULT_INTEGRATION_REF,
 ) -> CloseAuthorityBinding:
-    """Bind a destructive request to the lane's actual durable row and its current close authority.
-
-    Refuses an unreadable, ambiguous, malformed or changed row; a request whose
-    branch or tip disagrees with the close authority (``authority_mismatch``);
-    and a branch that another lane's row names. A row without close authority,
-    or no row at all, binds to what was observed, re-proved before the act.
-    """
+    """Read the lane generation and verify its close authority against the requested branch and tip."""
     from workbay_orchestrator_mcp import lane_reaping  # noqa: PLC0415
 
     lane = str(lane_id or "").strip()
@@ -243,9 +326,6 @@ def bind_close_authority(
             branch is not None and _short_branch_name(branch) != _short_branch_name(identity.get("branch"))
         ):
             return CloseAuthorityBinding("authority_mismatch")
-    owner_refusal = _branch_owner_refusal(branch, task_ref=bound_task, lane_id=lane)
-    if owner_refusal:
-        return CloseAuthorityBinding(owner_refusal)
     return CloseAuthorityBinding(
         "",
         task_ref=bound_task,
@@ -256,25 +336,118 @@ def bind_close_authority(
         payload_branch_kept=(
             row is not None and "branch kept: review_payload_only_over_preserved_base" in str(row.get("notes") or "")
         ),
+        repo_root=repo_root,
+        tip=tip,
+        integration_ref=integration_ref,
     )
 
 
+def bind_close_authority(
+    *,
+    task_ref: str | None,
+    lane_id: str | None,
+    branch: str | None = None,
+    tip: str | None = None,
+    repo_root: Path | None = None,
+    integration_ref: str = _DEFAULT_INTEGRATION_REF,
+) -> CloseAuthorityBinding:
+    """Bind a destructive request to the durable lane row and verify branch ownership."""
+    binding = _read_close_authority(
+        task_ref=task_ref, lane_id=lane_id, branch=branch, tip=tip, repo_root=repo_root, integration_ref=integration_ref,
+    )
+    if binding.refusal:
+        return binding
+    refusal = _branch_owner_refusal(
+        branch, task_ref=binding.task_ref, lane_id=str(binding.lane_id),
+        repo_root=repo_root, tip=tip, integration_ref=integration_ref,
+    )
+    return CloseAuthorityBinding(refusal) if refusal else binding
+
+
+def _resolved_worktree_path(raw: object) -> str | None:
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        return str(Path(raw).expanduser().resolve())
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def bind_worktree_close_authority(
+    worktree_path: str,
+    *,
+    branch: str | None,
+    tip: str | None,
+    lane_id: str | None,
+    repo_root: Path | None = None,
+    integration_ref: str = _DEFAULT_INTEGRATION_REF,
+) -> CloseAuthorityBinding:
+    """Bind removal to the row that closed this checkout, or prove it is rowless."""
+    checkout = _resolved_worktree_path(worktree_path)
+    if checkout is None or not (name := _short_branch_name(branch)):
+        return CloseAuthorityBinding("authority_mismatch")
+    try:
+        owners = _branch_owners(name, worktree_path=checkout)
+    except Exception:  # noqa: BLE001 — an unreadable registry never proves absence
+        return CloseAuthorityBinding("lane_row_read_failed")
+    if not owners:
+        binding = _read_close_authority(
+            task_ref=None, lane_id=lane_id, branch=branch, tip=tip, repo_root=repo_root, integration_ref=integration_ref,
+        )
+        if binding.refusal:
+            return binding
+        if binding.generation is not None:
+            return CloseAuthorityBinding("row_changed_after_close")
+        return replace(binding, worktree_path=checkout)
+
+    matches = [row for row in owners if _resolved_worktree_path(row["worktree_path"]) == checkout]
+    if len(matches) > 1:
+        return CloseAuthorityBinding("lane_identity_ambiguous")
+    if not matches or _short_branch_name(matches[0]["branch"]) != name:
+        return CloseAuthorityBinding("authority_mismatch")
+    owner = matches[0]
+    scoped = _read_close_authority(
+        task_ref=owner["task_ref"], lane_id=owner["lane_id"], branch=branch,
+        tip=tip, repo_root=repo_root, integration_ref=integration_ref,
+    )
+    if scoped.refusal:
+        return scoped
+    identity = scoped.authority["closed_identity"] if scoped.authority is not None else None
+    if (identity is None or identity["id"] != owner["id"]
+            or _resolved_worktree_path(identity["worktree_path"]) != checkout):
+        return CloseAuthorityBinding("authority_mismatch")
+    return replace(scoped, worktree_path=checkout)
+
+
 def reprove_close_authority(binding: CloseAuthorityBinding) -> str:
-    """Re-prove an unfenced binding immediately before its act; ``""`` when it still holds.
-
-    A fenced binding needs no re-proof: the claim re-reads the row against its
-    authority and the guard triggers refuse every other write while it holds.
-    """
-    if binding.refusal or binding.authority is not None:
+    """Re-prove ownership and the generation needed for the pending act."""
+    if binding.refusal:
         return binding.refusal
-    from workbay_orchestrator_mcp import lane_reaping  # noqa: PLC0415
+    if binding.worktree_path is not None:
+        current = bind_worktree_close_authority(
+            binding.worktree_path, branch=binding.branch, tip=binding.tip, lane_id=binding.lane_id,
+            repo_root=binding.repo_root, integration_ref=binding.integration_ref,
+        )
+        if current.refusal:
+            return current.refusal
+        if current.generation != binding.generation:
+            return "row_changed_after_close"
+        if binding.authority is not None:
+            return ""
+    if binding.authority is None:
+        from workbay_orchestrator_mcp import lane_reaping  # noqa: PLC0415
 
-    row, authority, refusal = lane_reaping._durable_close_authority(task_ref=binding.task_ref, lane_id=binding.lane_id)
-    if refusal:
-        return refusal
-    if authority is not None or _row_generation(row) != binding.generation:
-        return "row_changed_after_close"
-    return _branch_owner_refusal(binding.branch, task_ref=binding.task_ref, lane_id=str(binding.lane_id))
+        row, authority, refusal = lane_reaping._durable_close_authority(
+            task_ref=binding.task_ref, lane_id=binding.lane_id,
+        )
+        if refusal:
+            return refusal
+        if authority is not None or _row_generation(row) != binding.generation:
+            return "row_changed_after_close"
+    return _branch_owner_refusal(
+        binding.branch, task_ref=binding.task_ref, lane_id=str(binding.lane_id),
+        repo_root=binding.repo_root, tip=binding.tip, integration_ref=binding.integration_ref,
+    )
 
 
 def run_under_close_authority(binding: CloseAuthorityBinding, actuator: Callable[[], _T]) -> tuple[str, _T | None, str]:
@@ -319,32 +492,33 @@ def run_under_close_authority(binding: CloseAuthorityBinding, actuator: Callable
     return (refusal, result, release)
 
 
-def lane_identity_for_branch(branch: str | None) -> tuple[str, str | None, str | None]:
-    """``(refusal, task_ref, lane_id)`` of the one lane whose durable rows name ``branch``.
+def lane_identity_for_branch(
+    branch: str | None,
+    *,
+    repo_root: Path | None = None,
+    tip: str | None = None,
+    integration_ref: str = _DEFAULT_INTEGRATION_REF,
+) -> tuple[str, str | None, str | None]:
+    """``(refusal, task_ref, lane_id)`` of the lane whose durable row owns ``branch``.
 
-    ``("", None, None)`` when no row names it. More than one lane is
-    ``lane_identity_ambiguous``; an unreadable registry is ``lane_row_read_failed``.
+    With competing rows, only the newest identity can stand for a branch whose
+    rows are all terminal at its landed tip. An unreadable registry refuses.
     """
     name = _short_branch_name(branch)
     if not name:
         return ("", None, None)
-    from workbay_orchestrator_mcp import lane_reaping  # noqa: PLC0415
-
     try:
-        with lane_reaping._get_db_connection() as conn:
-            owners = conn.execute(
-                "SELECT DISTINCT task_ref, lane_id FROM worktree_lanes WHERE branch = ? OR branch = ?",
-                (name, f"refs/heads/{name}"),
-            ).fetchall()
+        owners = _branch_owners(name)
     except Exception:  # noqa: BLE001 — an unreadable registry never proves absence
         return ("lane_row_read_failed", None, None)
-    identities = {(str(owner[0]), str(owner[1])) for owner in owners}
-    if len(identities) > 1:
-        return ("lane_identity_ambiguous", None, None)
-    if not identities:
+    if not owners:
         return ("", None, None)
-    task, lane = identities.pop()
-    return ("", task, lane)
+    owner = owners[0] if len(owners) == 1 else _latest_landed_owner(
+        name, owners, repo_root=repo_root, tip=tip, integration_ref=integration_ref,
+    )
+    if owner is None:
+        return ("lane_identity_ambiguous", None, None)
+    return ("", str(owner["task_ref"]), str(owner["lane_id"]))
 
 
 def remove_worktree_under_close_authority(
@@ -357,11 +531,13 @@ def remove_worktree_under_close_authority(
 ) -> tuple[bool, str]:
     """Remove a linked worktree bound to ``binding`` through the core authority-bound removal.
 
-    A row with close authority is removed by ``lane_reaping._remove_lane_worktree``
-    under its reclaim fence, held to the bound tip; a successful removal whose fence
-    was not released returns ``(True, "reap_fence_release:<state>")``. A legacy or
+    A row with close authority is removed under its reclaim fence and held to its
+    bound branch, path and tip. A successful removal whose fence was not released returns
+    ``(True, "reap_fence_release:<state>")``. A legacy or
     rowless binding is re-proved immediately before the safe ``git worktree remove``.
     """
+    if binding.worktree_path is not None and _resolved_worktree_path(worktree_path) != binding.worktree_path:
+        return False, "authority_mismatch"
     refusal = reprove_close_authority(binding)
     if refusal:
         return (False, refusal)
@@ -394,10 +570,45 @@ def remove_worktree_under_close_authority(
     deferred = review_stage_deferral(Path(repo_root), str(binding.branch or ""))
     if deferred:
         return False, deferred
+    if binding.authority is not None:
+        from . import worktree_tombstone  # noqa: PLC0415
+        from .orchestrator_lanes import _landing_mutation_lock  # noqa: PLC0415
+
+        root = Path(repo_root).resolve()
+        with _landing_mutation_lock(root, operation="orphan_worktree_remove", lane=binding.lane_id) as locked:
+            if locked is not True:
+                return False, "tombstone_landing_lock_busy" if locked is False else "tombstone_guard_unavailable"
+            refusal = reprove_close_authority(binding)
+            if refusal:
+                return False, refusal
+            deferred = lane_reaping._generic_review_worktree_deferral(root, worktree_path)
+            if deferred:
+                return False, deferred
+            changed = lane_reaping._primary_copy_changed_detail(worktree_path)
+            if changed:
+                return False, changed
+            authority = binding.authority
+            identity = authority["closed_identity"]
+            tip = authority["authorized_tip"]
+            try:
+                path, intent = worktree_tombstone._new_intent(
+                    root, worktree_path, str(binding.lane_id), str(binding.task_ref),
+                    expected_tip=tip, close_authority=authority,
+                )
+            except (OSError, RuntimeError):
+                return False, "worktree_identity_unavailable"
+            # Validate the exact observation that the drain will recheck before removal.
+            if (intent["branch"], intent["original_worktree_path"], intent["head_sha"]) != (
+                _short_branch_name(identity["branch"]),
+                binding.worktree_path or _resolved_worktree_path(identity["worktree_path"]),
+                tip,
+            ):
+                return False, "authority_mismatch"
+            worktree_tombstone._write_intent(path, intent)
+            return worktree_tombstone._finish_retirement(root, path, intent, landing_lock_held=True)
     return lane_reaping._remove_lane_worktree(
         repo_root,
         worktree_path,
-        expected_tip=None if binding.authority is None else str(binding.authority["authorized_tip"]),
         lane_id=binding.lane_id,
         task_ref=binding.task_ref,
     )
@@ -612,8 +823,8 @@ class _RefProbe:
         return self.sha is None and not self.missing
 
 
-def _resolve_ref(root: Path, ref: str) -> _RefProbe:
-    proc = _git(root, "rev-parse", "--verify", f"{ref}^{{commit}}")
+def _resolve_ref(root: Path, ref: str, *, env: dict[str, str] | None = None) -> _RefProbe:
+    proc = _git(root, "rev-parse", "--verify", f"{ref}^{{commit}}", env=env)
     value = (proc.stdout or "").strip().lower()
     sha = value if proc.returncode == 0 and _SHA_RE.fullmatch(value) else None
     return _RefProbe(sha, proc)
@@ -1114,7 +1325,7 @@ def _recheck_authorized_sha(root: Path, plan: _AuthorizedDeletePlan) -> BranchDe
 
 
 def _act_refusal(plan: _AuthorizedDeletePlan) -> BranchDeleteResult | None:
-    """Refuse the delete when the plan's unfenced binding no longer holds, immediately before the act."""
+    """Recheck the plan's branch ownership immediately before the act."""
     if plan.binding is None:
         return None
     refusal = reprove_close_authority(plan.binding)
@@ -1317,8 +1528,12 @@ def _replay_absence(
             raise ValueError("invalid settled absence")
     except (OSError, KeyError, TypeError, ValueError) as exc:
         return _delete_result(plan, deleted=False, reason="probe_failed", detail=f"effect_receipt: {exc}")
-    binding = bind_close_authority(task_ref=task_ref, lane_id=lane_id, branch=plan.short_branch, tip=plan.sha)
-    refusal = binding.refusal or reprove_close_authority(binding)
+    # The receipt has already bound the SHA. Prove the same terminal owners
+    # against that recorded tip, then independently verify the ref is gone.
+    binding = _read_close_authority(task_ref=task_ref, lane_id=lane_id, branch=plan.short_branch, tip=plan.sha)
+    refusal = binding.refusal or _branch_owner_refusal(
+        plan.short_branch, task_ref=binding.task_ref, lane_id=lane_id, tip=plan.sha, settled_absence=True,
+    )
     if not refusal and record.get("binding") != _effect_binding(binding):
         refusal = "row_changed_after_close"
     if refusal:
@@ -1502,7 +1717,7 @@ def _delete_supersession_branch(
     refusal = _pre_mutation_guards(root, plan) or _refuse_if_repo_hook(root, plan)
     if refusal is not None:
         return refusal
-    binding = bind_close_authority(task_ref=task_ref, lane_id=lane_id, branch=branch, tip=tip)
+    binding = bind_close_authority(task_ref=task_ref, lane_id=lane_id, branch=branch, tip=tip, repo_root=root)
     plan.binding = binding
     refused, result, released = run_under_close_authority(binding, lambda: _delete_guarded_branch(root, plan))
     if result is None:
@@ -1560,7 +1775,10 @@ def _decide_and_act_bound(
     custody = _task_target_refusal(root, plan)
     if custody is not None:
         return custody
-    binding = bind_close_authority(task_ref=task_ref, lane_id=lane_id, branch=plan.short_branch, tip=plan.sha)
+    binding = bind_close_authority(
+        task_ref=task_ref, lane_id=lane_id, branch=plan.short_branch, tip=plan.sha,
+        repo_root=root, integration_ref=integration_ref,
+    )
     if binding.refusal:
         return _delete_result(plan, deleted=False, reason=binding.refusal, detail=binding.refusal)  # type: ignore[arg-type]
     plan.binding = binding
@@ -1669,6 +1887,7 @@ __all__ = [
     "DeleteReason",
     "GIT_SUBPROCESS_TIMEOUT_S",
     "bind_close_authority",
+    "bind_worktree_close_authority",
     "delete_authorized_branch",
     "exception_fence_release",
     "fence_release_of",

@@ -25,8 +25,9 @@ unbudgeted reads or pathologically large rationale rows.
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
+from functools import partial
 
 from .read_profiles import (
     REQUIRED_SECTIONS_BY_PROFILE,
@@ -729,17 +730,22 @@ def mcp_transport_envelope_bytes(
 ) -> int:
     """UTF-8 size of the actual MCP CallToolResult transport envelope.
 
-    Counts escaped text content, the structured duplicate, wrappers, and
-    metadata together. Independent of the test serializer (which uses
-    ``Tool.from_function`` on the public entrypoint).
+    Match FastMCP's default conversion of a dict, including text-only fallback
+    when structured content cannot be serialized.
     """
+    from fastmcp.tools.base import default_serializer
     from mcp.types import CallToolResult, TextContent
+    from pydantic_core import PydanticSerializationError, to_jsonable_python
 
     as_dict = dict(payload)
-    text = json.dumps(as_dict, ensure_ascii=False, separators=(",", ":"), default=str)
+    text = default_serializer(as_dict)
+    try:
+        structured = to_jsonable_python(as_dict)
+    except (PydanticSerializationError, UnicodeDecodeError):
+        structured = None
     result = CallToolResult(
         content=[TextContent(type="text", text=text)],
-        structuredContent=as_dict,
+        structuredContent=structured,
         isError=is_error,
     )
     return len(result.model_dump_json(by_alias=True, exclude_none=True).encode("utf-8"))
@@ -747,6 +753,7 @@ def mcp_transport_envelope_bytes(
 
 MCP_CONTENT_CARRIER_BOTH = "both"
 MCP_CONTENT_CARRIER_STRUCTURED = "structured"
+STRUCTURED_CARRIER_TEXT_STUB = "result in structuredContent"
 _MCP_CONTENT_CARRIERS = frozenset({MCP_CONTENT_CARRIER_BOTH, MCP_CONTENT_CARRIER_STRUCTURED})
 
 
@@ -755,10 +762,15 @@ def mcp_structured_envelope_bytes(
     *,
     is_error: bool = False,
 ) -> int:
-    """UTF-8 size of the structured-only CallToolResult (no text carrier)."""
-    from mcp.types import CallToolResult
+    """UTF-8 size of the CallToolResult with structured content and pointer text."""
+    from mcp.types import CallToolResult, TextContent
+    from pydantic_core import to_jsonable_python
 
-    result = CallToolResult(content=[], structuredContent=dict(payload), isError=is_error)
+    result = CallToolResult(
+        content=[TextContent(type="text", text=STRUCTURED_CARRIER_TEXT_STUB)],
+        structuredContent=to_jsonable_python(dict(payload)),
+        isError=is_error,
+    )
     return len(result.model_dump_json(by_alias=True, exclude_none=True).encode("utf-8"))
 
 
@@ -1436,18 +1448,21 @@ def enforce_final_serialized_budget(
 
 
 def _stamp_final_bytes(
-    envelope: dict[str, object], *, content_carrier: str = MCP_CONTENT_CARRIER_BOTH
+    envelope: dict[str, object],
+    *,
+    content_carrier: str = MCP_CONTENT_CARRIER_BOTH,
+    measure_bytes: Callable[[], int] | None = None,
 ) -> dict[str, object]:
     """Set self-inclusive transport counters after all other envelope mutations.
 
-    Planner estimates and requested budgets retain their original meanings;
-    ``final_bytes`` measures the complete CallToolResult for the explicit
-    ``content_carrier`` supplied by MCP registration: structured-only
-    (the default registration) or text plus structured (``both``). A direct,
-    non-MCP call has no registration and measures the dual ``both`` carrier.
-    Callers still cap the dual carrier, the larger of the two. Inserting or
-    changing the counters can change their own digit counts, so remeasure to
-    a bounded fixed point rather than reporting a pre-insertion size.
+    Planner estimates and requested budgets retain their original meanings.
+    ``final_bytes`` measures the complete CallToolResult for the carrier
+    supplied by MCP registration. The default ``both`` sends JSON text and
+    structured content. The ``structured`` mode replaces the JSON text with a
+    short pointer. Direct calls measure the dual carrier, which callers also
+    use as a conservative cap. Updating the counters can change their own
+    digit counts, so remeasure to a bounded fixed point. Registration can
+    pass its own measurement to include the converted tool's wire metadata.
     """
     data = envelope.get("data")
     if not isinstance(data, dict):
@@ -1455,10 +1470,12 @@ def _stamp_final_bytes(
     metadata = [data[key] for key in ("truncation", "read_budget") if isinstance(data.get(key), dict)]
     if not metadata:
         return envelope
+    if measure_bytes is None:
+        measure_bytes = partial(registered_carrier_envelope_bytes, envelope, content_carrier=content_carrier)
     for _attempt in range(3):
-        final_bytes = registered_carrier_envelope_bytes(envelope, content_carrier=content_carrier)
+        final_bytes = measure_bytes()
         for counters in metadata:
             counters["final_bytes"] = final_bytes
-        if registered_carrier_envelope_bytes(envelope, content_carrier=content_carrier) == final_bytes:
+        if measure_bytes() == final_bytes:
             return envelope
     raise ValueError("Final response byte metadata did not converge after 3 passes.")

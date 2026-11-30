@@ -11,12 +11,16 @@ import fcntl
 import hashlib
 import json
 import os
+import re
+import stat
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
-from contextlib import contextmanager
+import uuid
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator, Literal
@@ -329,19 +333,11 @@ def write_embedding_env_file(
     """
     pin = model_pin if model_pin is not None else _load_model_pin()
     content = render_embedding_env_content(artifacts, pin)
-    dest = embedding_env_path(worktree_root)
-    if dest.is_file() and dest.read_text(encoding="utf-8") == content:
-        return False
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".embedding.env-", dir=dest.parent)
-    os.close(fd)
-    tmp_path = Path(tmp_name)
-    try:
-        tmp_path.write_text(content, encoding="utf-8")
-        os.replace(tmp_path, dest)
-    finally:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
+    with _bootstrap_writer_lock(worktree_root):
+        dest = embedding_env_path(worktree_root)
+        if dest.is_file() and dest.read_text(encoding="utf-8") == content:
+            return False
+        _atomic_write_embedding_env(dest, content)
     return True
 
 
@@ -479,43 +475,37 @@ def _upsert_embedding_env_lines(
     return out
 
 
-def _atomic_write_embedding_env_lines(path: Path, lines: list[str]) -> None:
-    content = "\n".join(lines)
-    if lines:
-        content += "\n"
-    path.parent.mkdir(parents=True, exist_ok=True)
+def _atomic_write_embedding_env(path: Path, content: str) -> None:
+    """Replace the env file while the caller holds the checkout's writer lock."""
     fd, tmp_name = tempfile.mkstemp(prefix=".embedding.env-", dir=path.parent)
-    os.close(fd)
     tmp_path = Path(tmp_name)
     try:
-        tmp_path.write_text(content, encoding="utf-8")
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
         os.replace(tmp_path, path)
     finally:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
+        tmp_path.unlink(missing_ok=True)
+
+
+def _atomic_write_embedding_env_lines(path: Path, lines: list[str]) -> None:
+    _atomic_write_embedding_env(path, "".join(f"{line}\n" for line in lines))
 
 
 def set_embeddings_gate(worktree_root: Path, *, enabled: bool) -> None:
     """Persist the SSOT disable gate in ``.workbay/embedding.env``."""
-    path = embedding_env_path(worktree_root)
-    if enabled:
-        if not path.is_file():
+    with _bootstrap_writer_lock(worktree_root):
+        path = embedding_env_path(worktree_root)
+        exists = path.is_file()
+        if enabled and not exists:
             return
-        lines = path.read_text(encoding="utf-8").splitlines()
-        new_lines = _upsert_embedding_env_lines(lines, EMBEDDINGS_DISABLED_ENV_KEY, value=None)
+        lines = path.read_text(encoding="utf-8").splitlines() if exists else []
+        new_lines = _upsert_embedding_env_lines(lines, EMBEDDINGS_DISABLED_ENV_KEY, value=None if enabled else "1")
         if new_lines == lines:
             return
-        if not new_lines or all(not ln.strip() for ln in new_lines):
+        if enabled and all(not line.strip() for line in new_lines):
             path.unlink(missing_ok=True)
             return
         _atomic_write_embedding_env_lines(path, new_lines)
-        return
-
-    lines = path.read_text(encoding="utf-8").splitlines() if path.is_file() else []
-    new_lines = _upsert_embedding_env_lines(lines, EMBEDDINGS_DISABLED_ENV_KEY, value="1")
-    if path.is_file() and new_lines == lines:
-        return
-    _atomic_write_embedding_env_lines(path, new_lines)
 
 
 def embeddings_gate_status(worktree_root: Path) -> dict[str, object]:
@@ -554,63 +544,151 @@ def _manifest_path_for_write(root: Path) -> Path | None:
     return None
 
 
-def _is_unadopted_linked_worktree(root: Path) -> bool:
-    if not (root / ".git").is_file():
-        return False
-    from workbay_bootstrap.install import CLONE_SUBDIR
-    from workbay_bootstrap.worktree import WorktreeError, is_linked_worktree
+_BOOTSTRAP_WRITER_LOCK_NAME = "bootstrap-writer.lock"
+_BOOTSTRAP_WRITER_STAGING_RE = re.compile(rf"\.{re.escape(_BOOTSTRAP_WRITER_LOCK_NAME)}\.[0-9a-f]{{32}}\.tmp")
+_BOOTSTRAP_WRITER_LOCKS = threading.local()
 
-    if root.joinpath(*CLONE_SUBDIR).exists():
-        return False
+
+def _lock_matches_path(fd: int, name: str, directory: int) -> bool:
     try:
-        return is_linked_worktree(root)
-    except WorktreeError:
-        return False
-
-
-def _lock_matches_path(fd: int, path: Path) -> bool:
-    try:
-        return os.path.samestat(os.fstat(fd), path.lstat())
+        return os.path.samestat(os.fstat(fd), os.stat(name, dir_fd=directory, follow_symlinks=False))
     except FileNotFoundError:
         return False
 
 
 @contextmanager
-def _bootstrap_writer_lock(root: Path) -> Iterator[None]:
-    root = Path(root)
-    remove_created = _is_unadopted_linked_worktree(root)
-    lock_dir = root / RUNTIME_ROOT_DIRNAME
-    lock_dir.mkdir(parents=True, exist_ok=True)
-    lock_path = lock_dir / "bootstrap-writer.lock"
-    flags = os.O_RDWR | os.O_NOFOLLOW
-    while True:
+def _bootstrap_writer_lock(
+    root: Path, *, locked_root_fd: int | None = None, nonblocking: bool = False
+) -> Iterator[int]:
+    """Serialize bootstrap writers under the directory lock used by reclaim.
+
+    Nested calls on the same thread reuse the lock for the checkout inode.
+    Install can supply its already-locked MCP configuration directory
+    descriptor. The caller retains ownership of that lock.
+    """
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    lock_mode = fcntl.LOCK_NB if nonblocking else 0
+    with ExitStack() as stack:
+        root_fd = locked_root_fd
+        if root_fd is None:
+            root_fd = os.open(root, directory_flags)
+            stack.callback(os.close, root_fd)
+        root_info = os.fstat(root_fd)
+        # A forked child must acquire its own lock.
+        key = (os.getpid(), root_info.st_dev, root_info.st_ino)
+        held_locks: dict[tuple[int, int, int], tuple[int, int]] = vars(_BOOTSTRAP_WRITER_LOCKS).setdefault("held", {})
+        held = held_locks.get(key)
+        if held is None:
+            if locked_root_fd is None:
+                # Reclaim locks this inode even before the writer's named file exists.
+                fcntl.flock(root_fd, fcntl.LOCK_SH | lock_mode)
+            if not os.path.samestat(root_info, os.stat(root, follow_symlinks=False)):
+                raise OSError(f"lock_changed: bootstrap root changed: {root}")
+            with suppress(FileExistsError):
+                os.mkdir(RUNTIME_ROOT_DIRNAME, 0o700, dir_fd=root_fd)
+            directory = os.open(RUNTIME_ROOT_DIRNAME, directory_flags, dir_fd=root_fd)
+            stack.callback(os.close, directory)
+            lock = stack.enter_context(_lock_bootstrap_writer_file(directory, lock_mode))
+            held_locks[key] = (directory, lock)
+            stack.callback(held_locks.pop, key)
+        else:
+            directory, lock = held
+            if not _lock_matches_path(lock, _BOOTSTRAP_WRITER_LOCK_NAME, directory):
+                raise OSError(f"lock_changed: bootstrap writer file changed: {root}")
+
+        if not os.path.samestat(root_info, os.stat(root, follow_symlinks=False)):
+            raise OSError(f"lock_changed: bootstrap root changed: {root}")
+        if not _lock_matches_path(directory, RUNTIME_ROOT_DIRNAME, root_fd):
+            raise OSError(f"lock_changed: bootstrap state directory changed: {root}")
+        yield lock
+
+
+def _retire_bootstrap_writer_file(fd: int, name: str, directory: int, *, links: int = 1) -> bool:
+    info = os.fstat(fd)
+    if (
+        stat.S_ISREG(info.st_mode)
+        and info.st_size == 0
+        and info.st_nlink == links
+        and _lock_matches_path(fd, name, directory)
+    ):
+        os.unlink(name, dir_fd=directory)
+        return True
+    return False
+
+
+def _recover_bootstrap_writer_staging(directory: int, public_fd: int, stack: ExitStack) -> None:
+    """Clear abandoned staging names while holding the public writer flock."""
+    public_info = os.fstat(public_fd)
+    for name in os.listdir(directory):
+        if not _BOOTSTRAP_WRITER_STAGING_RE.fullmatch(name):
+            continue
         try:
-            fd = os.open(lock_path, flags | os.O_CREAT | os.O_EXCL, 0o644)
-            created = True
-        except FileExistsError:
+            info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(info.st_mode) or info.st_size != 0:
+            continue
+        if os.path.samestat(info, public_info):
+            # A crash left both names for the inode whose flock we already hold.
+            if _retire_bootstrap_writer_file(public_fd, name, directory, links=2):
+                stack.callback(_retire_bootstrap_writer_file, public_fd, _BOOTSTRAP_WRITER_LOCK_NAME, directory)
+        elif info.st_nlink == 1:
             try:
-                fd = os.open(lock_path, flags)
+                staging_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory)
             except FileNotFoundError:
                 continue
-            created = False
-
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            # A waiter can hold a descriptor for an inode retired by its
-            # previous holder. Retry on the live path before writing. The
-            # native launcher and lifecycle writers likewise validate the
-            # lock path under flock before applying changes.
-            if not _lock_matches_path(fd, lock_path):
-                continue
             try:
-                yield
+                if os.path.samestat(info, os.fstat(staging_fd)):
+                    # A live creator must be able to finish publication or back off.
+                    fcntl.flock(staging_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    _retire_bootstrap_writer_file(staging_fd, name, directory)
             finally:
-                # Only retire this call's own empty lock, while it is still held.
-                if remove_created and created and os.fstat(fd).st_size == 0 and _lock_matches_path(fd, lock_path):
-                    lock_path.unlink(missing_ok=True)
+                os.close(staging_fd)
+
+
+@contextmanager
+def _lock_bootstrap_writer_file(directory: int, lock_mode: int) -> Iterator[int]:
+    name = _BOOTSTRAP_WRITER_LOCK_NAME
+    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    while True:
+        with ExitStack() as stack:
+            try:
+                fd = os.open(name, flags, dir_fd=directory)
+            except FileNotFoundError:
+                # A contender can only open the public name after its creator has the flock.
+                private_name = f".{name}.{uuid.uuid4().hex}.tmp"
+                fd = os.open(private_name, flags | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
+                stack.callback(os.close, fd)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                # A competing writer may have removed the name before our flock.
+                if not _lock_matches_path(fd, private_name, directory):
+                    continue
+                try:
+                    # Retire only our publication, with the flock still held.
+                    stack.callback(_retire_bootstrap_writer_file, fd, name, directory)
+                    os.link(private_name, name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+                except FileExistsError:
+                    continue
+                finally:
+                    if _lock_matches_path(fd, private_name, directory):
+                        os.unlink(private_name, dir_fd=directory)
+            else:
+                stack.callback(os.close, fd)
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode):
+                    raise OSError(f"unsafe_file: regular file required: {name}")
+                # A writer in the two-name publication window is retryable contention.
+                mode = fcntl.LOCK_NB if info.st_size == 0 and info.st_nlink == 2 else lock_mode
+                fcntl.flock(fd, fcntl.LOCK_EX | mode)
+
+            # A waiter may have opened the previous holder's retired inode.
+            if not _lock_matches_path(fd, name, directory):
+                continue
+            _recover_bootstrap_writer_staging(directory, fd, stack)
+            if os.fstat(fd).st_nlink != 1:
+                raise OSError(f"unsafe_file: single-link file required: {name}")
+            yield fd
             return
-        finally:
-            os.close(fd)
 
 
 def _atomic_write_json(path: Path, data: dict[str, object]) -> None:

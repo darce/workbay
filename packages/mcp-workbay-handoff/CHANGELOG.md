@@ -3,6 +3,17 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.53] — 2026-11-30
+
+### Added
+- Add `embed_dirty` and `embed_health` SQLite schema (v53) with authoritative dirty triggers, O(1) pending probes, dirty-first inference, and WAL-safe doctor checks (`implementation note S5b`).
+- Add versioned compaction anchor storage (`anchor_model_id`, `versioned_anchor_vector`, `anchor_source_hash`) with mixed-version fence triggers and `backfill-compaction-anchors` CLI (`implementation note S5d`, schema v54).
+- Add `STRICT` handoff.db taxonomy tables, Ed25519 signed operator approval gates, lineage extraction, standalone `--judgments` evaluation support, and default-off snapshot-deterministic query expansion (`implementation note S7`, schema v55).
+
+### Fixed
+- Harden checkout-locked embedding writers with `flock`-before-publish synchronization and abandoned staging link/unlink recovery (`RECLAIM-G2-02`).
+- Prevent default offline retrieval-eval CI gate reports from dirtying repository working trees.
+
 ## [0.3.49] — 2026-11-30
 
 ### Added

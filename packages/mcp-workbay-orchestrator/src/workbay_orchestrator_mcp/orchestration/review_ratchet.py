@@ -1346,7 +1346,7 @@ def _authenticated_superseded_history(repo: Path, state_dir: Path, pass_id: str,
         if prior == []:
             return False, []
         scope = _authenticated_invocation_scope(repo, state_dir, pass_id, state, raw)
-        if scope == "recovery":
+        if scope in {"recovery", "abandonment"}:
             return True, []
         if scope is None:
             raise ValueError("current_invocation_unproven")

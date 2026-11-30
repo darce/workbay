@@ -38,6 +38,9 @@ except ImportError:  # optional embeddings extra absent
         "stored",
         "skipped_no_provider",
         "skipped_empty",
+        "row_changed",
+        "policy_disabled",
+        "revision_changed",
         "failed",
     ]
 
@@ -79,8 +82,15 @@ def embed_concept_on_write(entity_kind: str, entity_id: object, task_ref: str, t
     return outcome
 
 
-def embed_compaction_anchor_on_write(compaction_id: object, task_ref: str, text: str | None) -> AnchorStoreOutcome:
-    """Best-effort: embed transcript text + persist it as the compaction's anchor_vector.
+def embed_compaction_anchor_on_write(
+    compaction_id: object,
+    task_ref: str,
+    text: str | None,
+    *,
+    expected_rowid: int | None = None,
+    expected_source_hash: str | None = None,
+) -> AnchorStoreOutcome:
+    """Best-effort: embed transcript text and persist the compaction anchor.
 
     internal. Called *after* the ``session_compactions`` row committed;
     the store opens its own connection. A missing embeddings extra (numpy) makes
@@ -96,7 +106,9 @@ def embed_compaction_anchor_on_write(compaction_id: object, task_ref: str, text:
         from .embeddings.store import store_compaction_anchor_best_effort
     except ImportError:
         return "skipped_no_provider"  # optional embeddings extra absent -> semantic feature off
-    return store_compaction_anchor_best_effort(compaction_id, task_ref, text)
+    return store_compaction_anchor_best_effort(
+        compaction_id, task_ref, text, expected_rowid=expected_rowid, expected_source_hash=expected_source_hash
+    )
 
 
 def _as_text(value: object) -> str | None:

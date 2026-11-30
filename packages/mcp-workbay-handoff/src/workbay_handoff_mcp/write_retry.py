@@ -11,7 +11,8 @@ bounded by an *inter-attempt* wall-clock budget, then returns a typed
 ``db_busy`` failure naming the best-effort lock holder. That budget is a
 design target for sleep/elapsed between attempts ([RES-02] aspiration), not
 proof that every allowlisted path is already fully RES-01/RES-02 compliant —
-membership still requires a verified idempotency guard (see below).
+membership requires a verified idempotency guard or a rollback boundary
+before every retryable failure (see below).
 
 **Budget vs busy_timeout (honest ceiling):** the 120s default bounds only
 elapsed time measured when ``fn()`` returns and inter-attempt sleep. Each
@@ -23,24 +24,22 @@ final attempt that starts with budget remaining may still block another
 full busy_timeout. Shrinking per-attempt busy_timeout to remaining budget
 requires a connect-path change outside this module's allowlist.
 
-Whole-call retry is safe **only** for handlers with a verified idempotency
-guard on identical re-invocation — **not** merely because a tool might take
-the write lock via ``BEGIN IMMEDIATE`` (that historical premise was false for
-most candidates and is not used as a safety argument here). A lock error can
-also escape from post-commit projection work after a successful mutation;
-retrying that call must not double-apply, mint a new identity, or invert
-success into a revision conflict. Surviving allowlist members and the guard
-each relies on:
+Whole-call retry requires a verified idempotency guard on identical
+re-invocation or proof that any escaping lock error rolls back the entire
+attempt. A lock error can escape from post-commit projection work after a
+successful mutation. Retrying that call must not double-apply, mint a new
+identity, or invert success into a revision conflict. The allowlist uses these
+guards:
 
 * ``close_slice`` — early-return idempotency on ``(task_ref, decision, session)``;
   post-commit projection lock errors are degraded in-core to
   ``projection_stale`` warnings on an ``ok:true`` envelope so they do not
   re-enter this wrapper after a committed mutation.
-* ``review_findings`` — only the operations listed in
-  :data:`LOCK_RETRY_WRITE_OPERATIONS` (``record`` / ``batch_record`` upserts
-  on ``(task_ref, finding_id)``). Other operations of this multiplexed tool
-  (``reanchor``, ``repair_provenance``, reopen ``update``, …) invert
-  ok:true into ok:false on identical replay and must execute once.
+* ``review_findings`` — ``record`` / ``batch_record`` upsert on
+  ``(task_ref, finding_id)``. ``gc_scratch`` / ``gc_stale`` apply within one
+  transaction, with scratch projection errors degraded after commit. Preview
+  requests and operations outside :data:`LOCK_RETRY_WRITE_OPERATIONS` execute
+  once.
 * ``artifacts`` — only the operations listed in
   :data:`LOCK_RETRY_WRITE_OPERATIONS` (``record`` upserts on
   ``(task_ref, lane_id, source_kind, source_label)`` with stable
@@ -101,7 +100,7 @@ _db_path_resolver_failure_count: int = 0
 _db_path_resolver_failure_warned: bool = False
 
 # Allowlisted MCP write tools only. Do not blanket-wrap every tool: membership
-# requires a verified idempotency guard (see module docstring). Auditable
+# requires a verified replay or rollback boundary (see module docstring). Auditable
 # module-level constant; pin via behavioural double-call probes in tests.
 LOCK_RETRY_WRITE_TOOLS: frozenset[str] = frozenset(
     {
@@ -133,11 +132,6 @@ LOCK_RETRY_EXCLUDED_TOOLS: dict[str, str] = {
     ),
     "import_handoff_state": ("identical merge re-import grows next_actions row count"),
     "next_actions": ("identical add re-invocation inserts a second next_actions row"),
-    "reconcile_reviewer_scratch_findings_gc": (
-        "unprobed: bulk multi-coordinator apply without a call-level identity "
-        "key; empty-DB double-call is a no-op and eligibility retirement was "
-        "not driven in-process"
-    ),
     "review_runs": ("identical record re-invocation returns ok:false (review_run_id already exists)"),
     "terminal_guard_telemetry": (
         "identical record kwargs without created_at mint a new event_key "
@@ -151,16 +145,14 @@ LOCK_RETRY_EXCLUDED_TOOLS: dict[str, str] = {
 # of that tool that may be whole-call retried.
 #
 # review_findings: record / batch_record are upserts keyed on
-# (task_ref, finding_id) and are the only verified-idempotent operations of
-# that tool. Every other operation (reanchor, repair_provenance, reopen
-# update, resolve, merge, integrate, disposition, list, …) falls through
-# unretried — identical replay can invert ok:true into ok:false.
+# (task_ref, finding_id). GC applies have a single rollback boundary.
 #
 # artifacts: record is an upsert on
 # (task_ref, lane_id, source_kind, source_label). purge/search/get are not
 # on this set (purge is delete-if-matches; reads need no write-lock retry).
+_REVIEW_FINDINGS_GC_OPERATIONS = frozenset({"gc_scratch", "gc_stale"})
 LOCK_RETRY_WRITE_OPERATIONS: dict[str, frozenset[str]] = {
-    "review_findings": frozenset({"record", "batch_record"}),
+    "review_findings": frozenset({"record", "batch_record"}) | _REVIEW_FINDINGS_GC_OPERATIONS,
     "artifacts": frozenset({"record"}),
 }
 
@@ -1194,35 +1186,30 @@ def call_with_write_lock_retry(
     )
 
 
-def _extract_payload_operation(
+def _extract_operation_payload(
     tool: str,
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
     signature: inspect.Signature,
-) -> str | None:
-    """Return the payload ``operation`` string for an operation-scoped tool call.
-
-    Fails closed: missing payload, non-mapping / no-attribute payload, or a
-    missing/non-string ``operation`` yields ``None`` (caller must not retry).
-    """
+) -> Any:
     param_name = _LOCK_RETRY_OPERATION_PAYLOAD_PARAM.get(tool)
     if param_name is None:
         return None
-    payload: Any = kwargs.get(param_name, _MISSING)
-    if payload is _MISSING:
-        try:
-            bound = signature.bind_partial(*args, **kwargs)
-            payload = bound.arguments.get(param_name, _MISSING)
-        except TypeError:
-            payload = _MISSING
-    if payload is _MISSING:
+    payload = kwargs.get(param_name, _MISSING)
+    if payload is not _MISSING:
+        return payload
+    try:
+        bound = signature.bind_partial(*args, **kwargs)
+    except TypeError:
         return None
+    return bound.arguments.get(param_name)
+
+
+def _payload_field(payload: Any, field: str, default: object = None) -> object:
     if isinstance(payload, Mapping):
-        op = payload.get("operation")
-    else:
-        # MCP may pass a validated pydantic model (has .operation attribute).
-        op = getattr(payload, "operation", None)
-    return op if isinstance(op, str) and op else None
+        return payload.get(field, default)
+    # MCP may pass a validated Pydantic model.
+    return getattr(payload, field, default)
 
 
 def call_is_lock_retryable(
@@ -1237,17 +1224,21 @@ def call_is_lock_retryable(
     Tools not listed in :data:`LOCK_RETRY_WRITE_OPERATIONS` are fully
     retryable under tool-name allowlist membership alone. Tools listed there
     are retryable only when the payload ``operation`` is a member of the
-    allowlisted set. Unresolvable operations fail closed (not retryable).
+    allowlisted set. GC operations also require an explicit apply with dry_run
+    false or omitted. Unresolvable operations execute once.
     """
     allowed_ops = LOCK_RETRY_WRITE_OPERATIONS.get(tool)
     if allowed_ops is None:
         return True
     kw = kwargs if kwargs is not None else {}
     sig = signature if signature is not None else inspect.Signature()
-    op = _extract_payload_operation(tool, args, kw, sig)
-    if op is None:
+    payload = _extract_operation_payload(tool, args, kw, sig)
+    operation = _payload_field(payload, "operation")
+    if not isinstance(operation, str) or operation not in allowed_ops:
         return False
-    return op in allowed_ops
+    if tool == "review_findings" and operation in _REVIEW_FINDINGS_GC_OPERATIONS:
+        return _payload_field(payload, "apply") is True and _payload_field(payload, "dry_run", False) is False
+    return True
 
 
 def wrap_mcp_write_with_lock_retry(
@@ -1264,8 +1255,8 @@ def wrap_mcp_write_with_lock_retry(
     Application-level ``ok:false`` dicts pass through unchanged (no retry).
     Non-lock ``OperationalError`` propagates immediately.
 
-    When ``tool`` is listed in :data:`LOCK_RETRY_WRITE_OPERATIONS`, only the
-    allowlisted operations are retried; every other operation executes once.
+    When ``tool`` is listed in :data:`LOCK_RETRY_WRITE_OPERATIONS`, the call
+    must pass :func:`call_is_lock_retryable` before retrying.
 
     Async handlers are refused at wrap time (HARM-10): a sync ``_wrapped``
     around ``async def`` would return an un-awaited coroutine, skip the except

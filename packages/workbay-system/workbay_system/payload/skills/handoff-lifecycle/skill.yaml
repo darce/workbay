@@ -8,6 +8,7 @@ mcp_tools:
 - load_session
 - get_handoff_state
 - record_event
+- review_findings
 - close_slice
 - validate
 - compaction

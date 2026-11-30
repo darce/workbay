@@ -65,6 +65,9 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Session id to record. Defaults to a fresh UUID.",
     )
+    parser.add_argument(
+        "--use-taxonomy-expansion", action="store_true", help="Include decisions found through approved task synonyms."
+    )
     return parser
 
 
@@ -134,6 +137,7 @@ def main(argv: list[str] | None = None) -> int:
         task_ref=args.task_ref,
         harness=args.harness,
         session_id=session_id,
+        use_taxonomy_expansion=args.use_taxonomy_expansion,
     )
     for line in format_compaction_record_receipt_lines(receipt):
         print(line)

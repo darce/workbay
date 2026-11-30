@@ -1,23 +1,17 @@
 #!/usr/bin/env python3
-"""Fail-open guard runner (internal, D2 graft).
+"""Run hook handlers with the failure mode declared by the contract.
 
 Rendered tool-guard hook commands are prefixed with this wrapper:
 ``python3 scripts/hooks/_run_guard.py [--fail-mode=closed] <handler> [args...]``.
 
 Semantics:
 
-- Handler resolves + spawns -> **byte-transparent passthrough** of stdout,
-  stderr, AND exit code. Both verified block mechanisms survive untouched:
-  the stdout-JSON ``permissionDecision=block`` + exit-0 shape and the
-  exit-2 shape. The wrapper never parses or rewrites handler output, and
-  stdin (the hook payload) is inherited by the handler process.
-- Handler missing/unspawnable (errno 2 et al.) -> exit 0, no block, and a
-  best-effort ``hook_infra_failure`` record through the implementation note
-  errors-record channel. Fail-open applies to *infra-absence of workflow
-  guards* only.
-- ``--fail-mode=closed`` (rendered from a contract entry's
-  ``fail_mode: closed``) opts a security-classified guard out of
-  fail-open: a missing handler exits 2 with an explanatory stderr line.
+- The handler inherits stdin, stdout and stderr. Exit 0 (including a JSON
+  permission decision) and exit 2 pass through unchanged.
+- ``--fail-mode=closed`` makes missing, unspawnable or crashing handlers
+  deny the tool call with exit 2 and a diagnostic.
+- Open mode preserves handler exit codes. Missing or unspawnable handlers
+  exit 0 and emit a best-effort ``hook_infra_failure`` record.
 
 Workspace-root resolution (per-harness anchor, verified 2026-06-06):
 
@@ -528,17 +522,17 @@ def _record_infra_failure(handler: str, detail: str) -> None:
     A synchronous errors-record write (cold-MCP/DB contention can exceed 10s)
     is therefore detached and never awaited (REV-A-001).
     """
-    argv = _errors_record_argv() + [
-        "--error-class",
-        "hook_infra_failure",
-        "--summary",
-        f"hook handler missing/unspawnable: {handler}",
-        "--detail",
-        detail,
-        "--tool-name",
-        "hook",
-    ]
     try:
+        argv = _errors_record_argv() + [
+            "--error-class",
+            "hook_infra_failure",
+            "--summary",
+            f"hook handler missing/unspawnable: {handler}",
+            "--detail",
+            detail,
+            "--tool-name",
+            "hook",
+        ]
         subprocess.Popen(
             argv,
             stdin=subprocess.DEVNULL,
@@ -550,30 +544,47 @@ def _record_infra_failure(handler: str, detail: str) -> None:
         pass
 
 
+def _handler_exit_code(returncode: int, fail_mode: str, handler: str) -> int:
+    if fail_mode == "closed" and returncode not in (0, 2):
+        sys.stderr.write(f"_run_guard: fail-closed handler {handler} exited with status {returncode}; blocking.\n")
+        return 2
+    return returncode
+
+
 def main(argv: list[str]) -> int:
     args = list(argv)
     fail_mode = "open"
     policy_aware = False
     while args and args[0].startswith("--"):
         flag = args.pop(0)
-        if flag.startswith("--fail-mode="):
-            fail_mode = flag.split("=", 1)[1]
+        if flag == "--fail-mode" or flag.startswith("--fail-mode="):
+            _, _, fail_mode = flag.partition("=")
+            if fail_mode not in ("open", "closed"):
+                sys.stderr.write(f"_run_guard: invalid {flag!r}. Use --fail-mode=open or --fail-mode=closed.\n")
+                return 2
         elif flag == "--policy-aware":
             policy_aware = True
 
     if not args:
-        # Malformed rendered command: nothing to run. Workflow guards fail
-        # open; there is no handler identity to fail closed on.
         _record_infra_failure("<missing>", "wrapper invoked without a handler argument")
+        if fail_mode == "closed":
+            sys.stderr.write("_run_guard: fail-closed handler argument missing.\n")
+            return 2
         return 0
 
     handler, *handler_args = args
     root = _workspace_root()
     if policy_aware or _codemap_handler_name(handler):
-        outcome = _policy_interpreter_outcome(argv, fail_mode, root)
-        if outcome is not None:
-            return outcome
-        return _run_codemap_policy(fail_mode, root)
+        try:
+            outcome = _policy_interpreter_outcome(argv, fail_mode, root)
+            if outcome is None:
+                outcome = _run_codemap_policy(fail_mode, root)
+        except Exception as exc:
+            if fail_mode != "closed":
+                raise
+            sys.stderr.write(f"_run_guard: fail-closed handler {handler} raised {type(exc).__name__}; blocking.\n")
+            return 2
+        return _handler_exit_code(outcome, fail_mode, handler)
     resolved = _resolve_handler(root, handler)
 
     if resolved is None:
@@ -603,7 +614,7 @@ def main(argv: list[str]) -> int:
             sys.stderr.write(f"_run_guard: fail-closed handler unspawnable: {handler}: {exc}\n")
             return 2
         return 0
-    return completed.returncode
+    return _handler_exit_code(completed.returncode, fail_mode, handler)
 
 
 if __name__ == "__main__":

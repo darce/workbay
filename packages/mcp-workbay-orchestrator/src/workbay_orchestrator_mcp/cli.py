@@ -1436,8 +1436,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Sweep remote VM lane sandboxes repo-wide (dry-run by default).",
     )
     remote_reap_p.add_argument("--task-ref", required=False, help="Decision task (default: active task).")
+    remote_reap_p.add_argument("--owner-task-ref", help="Limit sandbox selection to this owner task.")
     remote_reap_p.add_argument("--apply", action="store_true", default=False, help="Delete eligible sandboxes.")
     remote_reap_p.add_argument("--idle-seconds", type=int, default=None, help="Override the VM idle threshold.")
+    remote_reap_p.add_argument("--limit", type=_positive_int_arg, help="Maximum sandboxes per page.")
+    remote_reap_p.add_argument("--cursor", help="Resume with the previous page's next_cursor.")
     remote_reap_p.add_argument("--json", dest="json_output", action="store_true", default=False)
 
     lane_reclaim_scan_p = subparsers.add_parser(
@@ -2092,18 +2095,25 @@ def main() -> None:
         if args.task_ref is not None and args.task_ref.strip() == "":
             _emit_lane_payload({"ok": False, "error": "blank_task_ref: omit --task-ref or pass a real task_ref."})
             return
+        if args.owner_task_ref is not None and not args.owner_task_ref.strip():
+            _emit_lane_payload({"ok": False, "error": "--owner-task-ref must be non-blank."})
+            return
         if args.idle_seconds is not None and args.idle_seconds < 0:
             _emit_lane_payload({"ok": False, "error": "--idle-seconds must be non-negative."})
             return
         from workbay_orchestrator_mcp.orchestration.lane_census import (  # noqa: PLC0415
+            REMOTE_REAP_PAGE_LIMIT,
             run_remote_sandbox_reap,
         )
 
         payload = run_remote_sandbox_reap(
             root=config.workspace_root,
             task_ref=args.task_ref,
+            owner_task_ref=args.owner_task_ref,
             apply=args.apply,
             idle_seconds=args.idle_seconds,
+            limit=args.limit if args.limit is not None else REMOTE_REAP_PAGE_LIMIT,
+            cursor=args.cursor,
         )
         if args.apply:
             summary = payload.get("summary", {})
@@ -2122,7 +2132,7 @@ def main() -> None:
                 f"free_after={summary.get('free_after', 0)}",
                 file=sys.stderr,
             )
-            if summary.get("bytes_freed", 0) == 0 and released == 0 and held_count:
+            if not payload.get("partial") and summary.get("bytes_freed", 0) == 0 and released == 0 and held_count:
                 _print_json(payload)
                 raise SystemExit(1)
         _emit_lane_payload(payload)

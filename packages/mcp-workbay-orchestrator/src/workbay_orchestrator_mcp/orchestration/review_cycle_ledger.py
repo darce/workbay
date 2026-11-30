@@ -11,9 +11,10 @@ and rule index, canonicalize logical subjects across branch renames, emit loud
 proposal decisions, enforce returned routes/scope, and cover common submit|build
 plus run_offload_pass exactly once. No caller threshold arguments are accepted.
 Proposal files are JSON: rule_ids: nonempty list[str], change_from_previous:
-nonempty str. Their bytes, digest, pin and correction are retained. A new attempt
-needs a new correction, including after infrastructure failure. Runtime alone
-asserts Claude exhaustion at construction; this module never chooses a fallback.
+nonempty str. Their bytes, digest, pin and correction are retained. Effective
+infrastructure stops leave the correction and exact-round grant available for
+retry. Runtime alone asserts Claude exhaustion at construction; this module
+never chooses a fallback.
 
 Kinds: ``implement`` (source), ``gate`` (merge judgment) and ``analysis``, a
 read-only classification/diagnosis role whose native consumer must refuse any
@@ -113,6 +114,7 @@ def read_approvals(ledger_dir: Path) -> list[dict]:
                 or set(value) != {"approval_id", "subject_branch", "kind", "round", "reason", "approved_by", "created_at"}
                 or not all(isinstance(value[key], str) and value[key].strip()
                            for key in ("approval_id", "subject_branch", "reason", "approved_by", "created_at"))
+                or value["approval_id"] != path.stem
                 or not isinstance(value["kind"], str) or value["kind"] not in KINDS
                 or type(value["round"]) is not int or value["round"] < 1):
             raise ValueError("review_cycle_approval_invalid")
@@ -647,13 +649,17 @@ class ReviewCycleLedger:
         self.repo = Path(repo).resolve() if repo is not None else None
 
     def _approval(self, data: dict, subject: str, kind: str, number: int) -> dict | None:
-        # Called under the same ledger lock that persists consumption on the row.
-        # Outcome refunds never refund a grant, and edited bytes cannot reuse an ID.
-        consumed = {row["operator_approval"]["approval_id"] for row in data["rows"].values()
-                    if row.get("operator_approval")}
+        # The ledger lock serializes reservations. Only effective infrastructure
+        # stops allow retrying a used grant, and the grant bytes must still match.
+        uses: dict[str, list[dict]] = {}
+        for row in data["rows"].values():
+            if approval := row.get("operator_approval"):
+                uses.setdefault(approval["approval_id"], []).append(row)
         return next((record for record in read_approvals(self.path.parent)
-                     if record["approval_id"] not in consumed
-                     and (record["subject_branch"], record["kind"], record["round"]) == (subject, kind, number)), None)
+                     if (record["subject_branch"], record["kind"], record["round"]) == (subject, kind, number)
+                     and all(row["operator_approval"] == record
+                             and effective_outcome_class(data, row) == PassOutcomeClass.INFRA_STOP.value
+                             for row in uses.get(record["approval_id"], []))), None)
 
     def _announcement(self, data: dict, subject: str, kind: str, number: int) -> dict:
         account = subject_accounting(data, subject, self.policy)
@@ -801,7 +807,7 @@ class ReviewCycleLedger:
             },
         )
 
-    def _proposal(self, path: Path | None, rows: list[dict]) -> dict | None:
+    def _proposal(self, path: Path | None, data: dict, rows: list[dict]) -> dict | None:
         if path is None:
             return None
         try:
@@ -818,7 +824,9 @@ class ReviewCycleLedger:
             ):
                 return None
             correction = " ".join(change.casefold().split())
-            if any(row.get("proposal", {}).get("correction") == correction for row in rows):
+            if any(row.get("proposal", {}).get("correction") == correction
+                   and effective_outcome_class(data, row) != PassOutcomeClass.INFRA_STOP.value
+                   for row in rows):
                 return None
             return {
                 "path": str(path),
@@ -895,7 +903,7 @@ class ReviewCycleLedger:
             elif state["repeated"] and state["continuation"] is not None and kind == "implement":
                 status, reason = "cycle_budget_stop", "continuation_awaits_gate"
             elif kind == "implement" and (number >= threshold or state["repeated"]):
-                proposal = self._proposal(canon_proposal_path, rows)
+                proposal = self._proposal(canon_proposal_path, data, rows)
                 if proposal is None:
                     status, reason = "cycle_budget_stop", "new_verified_canon_correction_required"
             elif kind == "gate" and state["repeated"] and not ((repeated_gate or incomparable) and approval is not None):

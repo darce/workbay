@@ -20,9 +20,8 @@ residuals. Code and path search belong to codemap, not embeddings.
 cosine can use. Existing vectors of that kind are purged at DB open (idempotent
 DELETE; no schema-version bump).
 
-This module imports numpy and therefore belongs to the optional ``embeddings``
-subpackage; the core server's write paths import it lazily and treat an
-``ImportError`` (numpy/extra absent) as a no-op.
+Numerical paths import NumPy lazily. Dry-run coverage needs only the stored
+embedding metadata and blob bytes.
 """
 
 from __future__ import annotations
@@ -33,31 +32,82 @@ import math
 import os
 import sqlite3
 import threading
-from collections.abc import Callable, Iterable
-from typing import Literal, NotRequired, Protocol, TypedDict, overload
-
-import numpy as np
+import time
+from collections import Counter
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import closing, nullcontext
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal, NotRequired, Protocol, TypedDict, cast, overload
 
 from workbay_handoff_mcp.bounded_call import run_with_daemon_timeout
+from workbay_handoff_mcp.embeddings.health import (
+    embedding_policy_disabled,
+    read_embed_health,
+    record_anchor_backfill_health,
+)
+from workbay_handoff_mcp.embeddings.model_pin import (
+    MODEL_ID,
+    canonical_anchor_model_id,
+    is_anchor_model_stamp,
+    is_production_anchor,
+)
 from workbay_handoff_mcp.embeddings.provider import (
     EMBEDDING_DIM,
+    ENV_API_KEY,
+    ENV_API_TIMEOUT,
+    ENV_EMBEDDING_THREADS,
+    ENV_MAX_ATTENTION_BYTES,
+    ArtifactSpec,
     EmbeddingArtifactError,
     EmbeddingBatchOutcome,
     EmbeddingBudgetExceeded,
+    EmbeddingProvider,
+    _EmbeddingSpec,
+    _provider_spec,
+    embedding_unavailable_reason,
     truncate_embed_text,
 )
 from workbay_handoff_mcp.embeddings.scan import iter_source_concepts
+from workbay_handoff_mcp.embeddings.sources import (
+    CONCEPT_BACKFILL_SOURCES as CONCEPT_BACKFILL_SOURCES,
+)
+from workbay_handoff_mcp.embeddings.sources import (
+    CONCEPT_ENTITY_KINDS as CONCEPT_ENTITY_KINDS,
+)
+from workbay_handoff_mcp.embeddings.sources import (
+    CONCEPT_SOURCES,
+    archive_text_sql,
+    read_source_row,
+    retire_taxonomy_observations,
+)
+from workbay_handoff_mcp.embeddings.sources import source_key as _source_key
+from workbay_handoff_mcp.embeddings.sources import source_row_eligibility_sql as source_row_eligibility_sql
 from workbay_handoff_mcp.embeddings.vector_codec import (
     classify_coverage_row,
     deserialize_vector,
+    is_compaction_anchor_blob,
     serialize_vector,
     text_hash,
 )
-from workbay_handoff_mcp.lanes_recording import is_reclaim_candidate_decision_id
+from workbay_handoff_mcp.runtime import get_runtime_config
 from workbay_handoff_mcp.shared_schema import (
+    _EMBED_DIRTY_PENDING_SQL,
+    HANDOFF_SQLITE_BUSY_TIMEOUT_MS,
+    SchemaVersionMismatchError,
+    _assert_schema_version_compatible,
+    _compaction_anchor_health_schema_present,
+    _compaction_anchor_stamp_schema_present,
+    _fts5_module_missing,
     _get_db_connection,
+    _has_column,
+    _read_compaction_anchor_identity,
     _transfer_interned_embedding_payload,
+    connect_handoff_db,
 )
+
+if TYPE_CHECKING:
+    import numpy as np
 
 _EMPTY_VECTOR_BLOB = b""
 
@@ -106,14 +156,20 @@ def resolve_embed_load_timeout_seconds() -> float:
 interned_payload_missing_owner_count = 0
 _interned_payload_lock = threading.Lock()
 
-# Observable outcomes for store_compaction_anchor_best_effort (AXI-5).
+# Observable anchor outcomes (Canon v0.27.1 [OBS-08], Observability Engineering, ch. 18).
 # Counters distinguish "no anchor needed" from "anchor failed N times".
-AnchorStoreOutcome = Literal["stored", "skipped_no_provider", "skipped_empty", "failed"]
+AnchorTargetError = Literal["policy_disabled", "revision_changed"]
+AnchorStoreOutcome = Literal[
+    "stored", "skipped_no_provider", "skipped_empty", "row_changed", "failed", AnchorTargetError
+]
 
 _ANCHOR_STORE_COUNTS: dict[str, int] = {
     "stored": 0,
     "skipped_no_provider": 0,
     "skipped_empty": 0,
+    "row_changed": 0,
+    "policy_disabled": 0,
+    "revision_changed": 0,
     "failed": 0,
 }
 
@@ -130,45 +186,13 @@ _CONCEPT_EMBED_COUNTS: dict[str, int] = {
     "failed": 0,
 }
 
-# The fixed enumeration of embeddable concept kinds (single source of truth for
-# what gets embedded). Each value is "<entity>.<field>". Prose only — paths and
-# code belong to codemap (implementation note S2).
-CONCEPT_ENTITY_KINDS: tuple[str, ...] = (
-    "decision.title",
-    "decision.rationale",
-    "finding.description",
-    "finding.fix",
-    "finding.resolution_notes",
-    "blocker.description",
-    "handoff_state.objective",
-    "handoff_state.focus",
-    "compaction.prose_residual",
-)
-
-# Row-identity half of the backfill contract: (entity_kind, table, id_column,
-# text_column). Doctor and other read-only counters must use this instead of a
-# local SQL projection so a column/table rename cannot silently diverge from
-# the gather. The streamed gather (scan.iter_source_concepts) iterates this
-# tuple, grouping consecutive entries of one table, so its order is the gather
-# order: per source row, kinds in the order listed here.
-CONCEPT_BACKFILL_SOURCES: tuple[tuple[str, str, str, str], ...] = (
-    ("decision.title", "decisions", "id", "decision"),
-    ("decision.rationale", "decisions", "id", "rationale"),
-    ("finding.description", "review_findings", "id", "description"),
-    ("finding.fix", "review_findings", "id", "fix"),
-    ("finding.resolution_notes", "review_findings", "id", "resolution_notes"),
-    ("blocker.description", "blockers", "id", "description"),
-    ("handoff_state.objective", "handoff_state", "task_ref", "objective"),
-    ("handoff_state.focus", "handoff_state", "task_ref", "focus"),
-    ("compaction.prose_residual", "session_compactions", "compaction_id", "prose_residual"),
-)
-
 
 class SupportsEmbed(Protocol):
-    """The slice-1 EmbeddingProvider surface the store depends on.
+    """The embedding and index surface shared by production providers and fakes.
 
-    Test fakes implement this protocol. Artifact verification is a separate
-    ``VerifyArtifacts`` surface on the production ``EmbeddingProvider``.
+    Provider resolution keys on the configured revision. Callers can still
+    supply providers with only this surface. Artifact verification uses the
+    separate ``VerifyArtifacts`` protocol.
     """
 
     @property
@@ -200,6 +224,8 @@ def _note_missing_interned_owner(text_hash: str, model_id: str) -> None:
 def prefetch_owned_vector_blobs(
     conn: sqlite3.Connection,
     keys: Iterable[tuple[str, str]],
+    *,
+    expected_dim: int | None = None,
 ) -> dict[tuple[str, str], bytes]:
     """Resolve interned payloads keyed by ``(text_hash, model_id)``.
 
@@ -213,14 +239,17 @@ def prefetch_owned_vector_blobs(
 
     unique = list(dict.fromkeys((str(text_hash_value), str(model_id)) for text_hash_value, model_id in keys))
     owned: dict[tuple[str, str], bytes] = {}
-    for part in split_for_in_list(unique, max_in_list_items(conn, arity=2)):
+    parts = split_for_in_list(unique, max_in_list_items(conn, arity=2))
+    dimension_sql = "AND dim = ?" if expected_dim is not None else ""
+    dimension_params = () if expected_dim is None else (expected_dim,)
+    for part in cast(Iterable[Sequence[tuple[str, str]]], parts):
         rows = conn.execute(
             f"""
             SELECT text_hash, model_id, vector
             FROM concept_embeddings
-            WHERE LENGTH(vector) > 0 AND (text_hash, model_id) IN ({values_placeholders(len(part), 2)})
+            WHERE LENGTH(vector) > 0 {dimension_sql} AND (text_hash, model_id) IN ({values_placeholders(len(part), 2)})
             """,
-            [value for pair in part for value in pair],
+            (*dimension_params, *(value for pair in part for value in pair)),
         ).fetchall()
         for text_hash_value, model_id, vector in rows:
             key = (str(text_hash_value), str(model_id))
@@ -236,6 +265,7 @@ def resolve_vector_blob(
     model_id: str,
     *,
     owned_cache: dict[tuple[str, str], bytes] | None = None,
+    expected_dim: int | None = None,
 ) -> bytes:
     """Return the physical payload for a row, following interned empty blobs."""
     data = bytes(blob or _EMPTY_VECTOR_BLOB)
@@ -247,13 +277,15 @@ def resolve_vector_blob(
         if not cached:
             _note_missing_interned_owner(text_hash, model_id)
         return cached
+    dimension_sql = "AND dim = ?" if expected_dim is not None else ""
+    dimension_params = () if expected_dim is None else (expected_dim,)
     row = conn.execute(
-        """
+        f"""
         SELECT vector FROM concept_embeddings
-        WHERE text_hash = ? AND model_id = ? AND LENGTH(vector) > 0
+        WHERE text_hash = ? AND model_id = ? AND length(vector) > 0 {dimension_sql}
         LIMIT 1
         """,
-        (text_hash, model_id),
+        (text_hash, model_id, *dimension_params),
     ).fetchone()
     if row is None or row[0] is None:
         _note_missing_interned_owner(text_hash, model_id)
@@ -278,16 +310,18 @@ def _interned_payload_dim(
     *,
     entity_kind: str,
     entity_id: str,
+    expected_dim: int,
 ) -> int | None:
     """Return dim of an already-stored payload for ``(text_hash, model_id)``."""
     row = conn.execute(
         """
         SELECT dim FROM concept_embeddings
-        WHERE text_hash = ? AND model_id = ? AND LENGTH(vector) > 0
+        WHERE text_hash = ? AND model_id = ? AND dim = ? AND length(vector) > 0
+          AND length(vector) IN (dim, dim * 4)
           AND NOT (entity_kind = ? AND entity_id = ?)
         LIMIT 1
         """,
-        (new_hash, model_id, entity_kind, entity_id),
+        (new_hash, model_id, expected_dim, entity_kind, entity_id),
     ).fetchone()
     if row is None:
         return None
@@ -389,9 +423,11 @@ def _upsert_concept_embedding_row(
     if blob is None:
         if vector is None:
             raise ValueError("vector is required when blob is not provided")
-        interned = _interned_payload_dim(conn, new_hash, model_id, entity_kind=entity_kind, entity_id=entity_id)
-        blob = _EMPTY_VECTOR_BLOB if interned is not None else serialize_vector(vector)
         dim = int(vector.shape[0]) if dim is None else dim
+        interned = _interned_payload_dim(
+            conn, new_hash, model_id, entity_kind=entity_kind, entity_id=entity_id, expected_dim=dim
+        )
+        blob = _EMPTY_VECTOR_BLOB if interned is not None else serialize_vector(vector)
     elif dim is None:
         dim = int(vector.shape[0]) if vector is not None else EMBEDDING_DIM
     conn.execute(
@@ -418,6 +454,8 @@ def store_concept_embedding(
     entity_id: object,
     task_ref: str,
     text: str | None,
+    *,
+    _target: SemanticTarget | None = None,
 ) -> str:
     """Embed and upsert one concept within ``conn`` (caller owns the transaction).
 
@@ -431,101 +469,284 @@ def store_concept_embedding(
     if text is None or not text.strip():
         return "empty"
     new_hash = text_hash(text)
-    existing = _existing_hash_and_model(conn, entity_kind, entity_id)
-    if existing == (new_hash, provider.model_id):
+    model_id = provider.model_id if _target is None else _target.model_id
+    dim = provider.dim if _target is None else _target.dim
+    if _concept_vector_is_current(conn, entity_kind, entity_id, task_ref, new_hash, model_id, dim):
         return "skipped"
-    intern_dim = _interned_payload_dim(conn, new_hash, provider.model_id, entity_kind=entity_kind, entity_id=entity_id)
-    if intern_dim is not None:
+    intern_dim = _interned_payload_dim(
+        conn, new_hash, model_id, entity_kind=entity_kind, entity_id=entity_id, expected_dim=dim
+    )
+    vector = None
+    if intern_dim is None:
+        vectors = _provider_embed_batch(
+            provider,
+            [truncate_embed_text(text)],
+            timeout_seconds=resolve_onwrite_embed_timeout_seconds(),
+        )
+        if vectors.shape != (1, dim):
+            raise RuntimeError(f"provider returned unexpected shape {vectors.shape} for {entity_kind}/{entity_id}")
+        vector = vectors[0]
+    if _target is not None:
+        conn.execute("BEGIN IMMEDIATE")
+    with conn if _target is not None else nullcontext():
+        if _target is not None:
+            if not _target.is_current() or not _source_matches(conn, entity_kind, entity_id, task_ref, new_hash):
+                return "embedding_deferred"
+            if vector is None and _interned_payload_dim(
+                conn, new_hash, model_id, entity_kind=entity_kind, entity_id=entity_id, expected_dim=dim
+            ) is None:
+                # The pre-inference check saw an owner that has since disappeared.
+                return "embedding_deferred"
         _upsert_concept_embedding_row(
             conn,
             entity_kind=entity_kind,
             entity_id=entity_id,
             task_ref=task_ref,
             new_hash=new_hash,
-            vector=None,
-            model_id=provider.model_id,
-            blob=_EMPTY_VECTOR_BLOB,
-            dim=intern_dim,
+            vector=vector,
+            model_id=model_id,
+            blob=_EMPTY_VECTOR_BLOB if vector is None else None,
+            dim=dim,
         )
-        return "stored"
-    # Cap before the provider so stub providers and the real path see bounded text.
-    vectors = _provider_embed_batch(
-        provider,
-        [truncate_embed_text(text)],
-        timeout_seconds=resolve_onwrite_embed_timeout_seconds(),
-    )
-    if vectors.shape[0] != 1:
-        # Non-blank text that fails to yield a singleton batch is a real embed
-        # failure — do not alias it to the empty-text no-op (which never records
-        # embedding_failed via best-effort's except path).
-        raise RuntimeError(f"provider returned unexpected batch size {vectors.shape[0]} for {entity_kind}/{entity_id}")
-    _upsert_concept_embedding_row(
-        conn,
-        entity_kind=entity_kind,
-        entity_id=entity_id,
-        task_ref=task_ref,
-        new_hash=new_hash,
-        vector=vectors[0],
-        model_id=provider.model_id,
-    )
     return "stored"
 
 
 # --- provider resolution + after-commit hook -------------------------------
 
-# Cache sentinel: empty list = unresolved; [provider] / [None] = resolved.
-_PROVIDER_CACHE: list[SupportsEmbed | None] = []
+
+@dataclass(frozen=True)
+class _ProviderCacheKey:
+    route: Literal["sidecar", "inprocess", "empty", "unrecognized"]
+    spec: _EmbeddingSpec | None = None
+    revision: str | None = None
+    state_dir: Path | None = None
+    load_timeout_seconds: float | None = None
+    options: tuple[str | int | float | None, ...] = field(default=(), repr=False)
 
 
-def _resolve_provider() -> SupportsEmbed | None:
-    """Opt-in provider from the env config, cached. ``None`` => clean degrade."""
-    if not _PROVIDER_CACHE:
-        from workbay_handoff_mcp.embeddings.provider import EmbeddingProvider
+# Retain only the latest configuration so earlier ONNX sessions can be released.
+# A None key pins an explicit test override, including an override to None.
+_PROVIDER_CACHE: list[tuple[_ProviderCacheKey | None, SupportsEmbed | None]] = []
+_PROVIDER_CACHE_LOCK = threading.Lock()
+_WARNED_INVALID_SIDECAR_FLAGS: set[str] = set()
 
-        raw = os.environ.get(ENV_EMBED_SIDECAR_DISABLED)
-        disabled = raw is not None and raw.casefold() in ("1", "true", "yes")
-        if raw is not None and not disabled and raw != "0":
-            # Describe the value class, never arbitrary env text or secrets.
-            _log.warning(
-                "%s has %s value; embedding provider unavailable",
-                ENV_EMBED_SIDECAR_DISABLED,
-                "empty" if not raw else "unrecognized",
+
+def _provider_route(env: Mapping[str, str]) -> Literal["sidecar", "inprocess", "empty", "unrecognized"]:
+    raw = env.get(ENV_EMBED_SIDECAR_DISABLED)
+    if raw is None or raw == "0":
+        return "sidecar"
+    if raw.casefold() in ("1", "true", "yes"):
+        return "inprocess"
+    return "unrecognized" if raw else "empty"
+
+
+@dataclass(frozen=True)
+class SemanticTarget:
+    model_id: str
+    dim: int
+    revision: str | None
+    unconfigured: bool = False
+    provider: SupportsEmbed | None = field(default=None, compare=False, repr=False)
+
+    @property
+    def model_revision(self) -> str | None:
+        return self.revision
+
+    def is_current(self, *, env: Mapping[str, str] | None = None) -> bool:
+        """Re-evaluate the policy, requested revision and provider at publication."""
+        return self == semantic_target(self.provider, env=env)
+
+
+def semantic_target(provider: SupportsEmbed | None, *, env: Mapping[str, str] | None = None) -> SemanticTarget | None:
+    """Capture the enabled index contract without loading, pinging or inferring."""
+    environment = os.environ.copy() if env is None else dict(env)
+    if embedding_policy_disabled(environment) or _provider_route(environment) in ("empty", "unrecognized"):
+        return None
+    try:
+        spec = _provider_spec(environment)
+        configured = SemanticTarget(spec.model_id, spec.dim, spec.revision) if spec is not None else None
+        if provider is None:
+            return configured
+        # Library callers can explicitly supply a provider on an unconfigured
+        # workspace. Preserve that contract only while it stays unconfigured.
+        if configured is None:
+            return SemanticTarget(
+                provider.model_id, provider.dim, getattr(provider, "model_revision", None), True, provider
             )
-            _PROVIDER_CACHE.append(None)
-        else:
-            provider = EmbeddingProvider.from_env()
-            if provider is None or disabled:
-                _PROVIDER_CACHE.append(provider)
-            else:
-                from workbay_handoff_mcp.embeddings.sidecar_adapter import SidecarEmbeddingAdapter
-                from workbay_handoff_mcp.embeddings.sidecar_client import EmbeddingClient
-                from workbay_handoff_mcp.runtime import RuntimeNotConfiguredError, get_runtime_config
+        if provider.dim != configured.dim or canonical_anchor_model_id(provider) != canonical_anchor_model_id(
+            configured
+        ):
+            return None
+        return SemanticTarget(configured.model_id, configured.dim, configured.revision, provider=provider)
+    except (ValueError, OSError):
+        return None
 
-                try:
-                    state_dir = get_runtime_config().state_dir
-                except RuntimeNotConfiguredError:
-                    # Standalone hooks retain the client's env/cwd resolution.
-                    state_dir = None
-                try:
-                    client = EmbeddingClient(state_dir, model_id=provider.model_id, dim=provider.dim)
-                    _PROVIDER_CACHE.append(SidecarEmbeddingAdapter(client))
-                except (OSError, RuntimeError, ValueError):
-                    _log.warning("embedding sidecar configuration unavailable", exc_info=True)
-                    _PROVIDER_CACHE.append(None)
-    return _PROVIDER_CACHE[0]
+
+def resolve_embedding_model_id(env: Mapping[str, str] | None = None) -> str:
+    """Read the configured index identity without constructing or warming a provider."""
+    if env is None:
+        with _PROVIDER_CACHE_LOCK:
+            if _PROVIDER_CACHE and _PROVIDER_CACHE[0][0] is None:
+                override = _PROVIDER_CACHE[0][1]
+                return override.model_id if override is not None else MODEL_ID
+        env = os.environ.copy()
+    if _provider_route(env) in ("empty", "unrecognized"):
+        return MODEL_ID
+    try:
+        spec = _provider_spec(env)
+        return spec.model_id if spec is not None else MODEL_ID
+    except ValueError:
+        return MODEL_ID
+
+
+def _numeric_cache_option(raw: str | None, parse: Callable[[str], int | float]) -> str | int | float | None:
+    token = (raw or "").strip()
+    if not token:
+        return None
+    try:
+        value = parse(token)
+    except ValueError:
+        return token
+    if isinstance(value, float) and not math.isfinite(value):
+        return token
+    return value
+
+
+def _provider_cache_key(env: Mapping[str, str]) -> _ProviderCacheKey:
+    route = _provider_route(env)
+    if route in ("empty", "unrecognized"):
+        return _ProviderCacheKey(route)
+
+    spec = _provider_spec(env)
+    if spec is None:
+        return _ProviderCacheKey(route)
+    if not isinstance(spec, ArtifactSpec):
+        # The HTTP client has no local model to share and must see the current credentials and deadline.
+        return _ProviderCacheKey(
+            "inprocess",
+            spec,
+            spec.revision,
+            options=(env.get(ENV_API_KEY, "").strip(), _numeric_cache_option(env.get(ENV_API_TIMEOUT), float)),
+        )
+    try:
+        revision = spec.revision
+    except ValueError:
+        return _ProviderCacheKey(route, spec)
+
+    options = (
+        _numeric_cache_option(env.get(ENV_EMBEDDING_THREADS), int),
+        _numeric_cache_option(env.get(ENV_MAX_ATTENTION_BYTES), int),
+    )
+    if route == "inprocess":
+        return _ProviderCacheKey(route, spec, revision, options=options)
+
+    from workbay_handoff_mcp.embeddings.sidecar import ENV_IDLE_SECONDS, resolve_load_timeout_seconds, resolve_state_dir
+    from workbay_handoff_mcp.runtime import RuntimeNotConfiguredError, get_runtime_config
+
+    try:
+        state_dir = get_runtime_config().state_dir
+    except RuntimeNotConfiguredError:
+        # Standalone hooks retain the client's env/cwd resolution.
+        state_dir = None
+    return _ProviderCacheKey(
+        route,
+        spec,
+        revision,
+        state_dir=resolve_state_dir(state_dir),
+        load_timeout_seconds=resolve_load_timeout_seconds(env),
+        options=(*options, _numeric_cache_option(env.get(ENV_IDLE_SECONDS), float), env.get("HOME")),
+    )
+
+
+def _provider_from_key(key: _ProviderCacheKey, env: Mapping[str, str]) -> SupportsEmbed | None:
+    if key.route in ("empty", "unrecognized"):
+        if key.route not in _WARNED_INVALID_SIDECAR_FLAGS:
+            _WARNED_INVALID_SIDECAR_FLAGS.add(key.route)
+            _log.warning("%s has %s value; embedding provider unavailable", ENV_EMBED_SIDECAR_DISABLED, key.route)
+        return None
+    spec = key.spec
+    if spec is None:
+        return None
+    if key.revision is None:
+        _log.warning("embedding provider unavailable: invalid artifact pin")
+        return None
+    if isinstance(spec, ArtifactSpec):
+        try:
+            if not (spec.model_path.is_file() and spec.tokenizer_path.is_file()):
+                return None
+        except OSError:
+            _log.warning("embedding artifact unavailable", exc_info=True)
+            return None
+
+    import numpy  # noqa: F401 - the configured semantic provider needs the numerical extra
+
+    provider = EmbeddingProvider._from_spec(spec, env)
+    if key.route == "inprocess":
+        provider._use_index_model_id()
+        return provider
+
+    from workbay_handoff_mcp.embeddings.sidecar_adapter import SidecarEmbeddingAdapter
+    from workbay_handoff_mcp.embeddings.sidecar_client import EmbeddingClient
+
+    try:
+        client = EmbeddingClient(
+            key.state_dir,
+            model_id=provider.model_id,
+            dim=provider.dim,
+            load_timeout_seconds=key.load_timeout_seconds,
+            model_revision=key.revision,
+        )
+        return SidecarEmbeddingAdapter(client)
+    except (OSError, RuntimeError, ValueError):
+        _log.warning("embedding sidecar configuration unavailable", exc_info=True)
+        return None
+
+
+def _resolve_provider(*, inprocess: bool = False, env: Mapping[str, str] | None = None) -> SupportsEmbed | None:
+    """Reuse the provider for the effective configuration and embedding revision."""
+    return _resolve_provider_with_env(inprocess=inprocess, env=env)[0]
+
+
+def _resolve_provider_with_env(
+    *, inprocess: bool = False, env: Mapping[str, str] | None = None
+) -> tuple[SupportsEmbed | None, dict[str, str] | None]:
+    """Return the configuration snapshot for artifact diagnostics when the env selects a provider."""
+    with _PROVIDER_CACHE_LOCK:
+        if _PROVIDER_CACHE and _PROVIDER_CACHE[0][0] is None:
+            return _PROVIDER_CACHE[0][1], None
+        environment = os.environ.copy() if env is None else dict(env)
+        if inprocess:
+            environment[ENV_EMBED_SIDECAR_DISABLED] = "1"
+        try:
+            key = _provider_cache_key(environment)
+        except (OSError, RuntimeError):
+            _log.warning("embedding provider configuration unavailable", exc_info=True)
+            return None, None
+        if _PROVIDER_CACHE and _PROVIDER_CACHE[0][0] == key:
+            return _PROVIDER_CACHE[0][1], environment
+        try:
+            provider = _provider_from_key(key, environment)
+        except ImportError:
+            _log.debug("embedding provider unavailable: optional numerical runtime missing")
+            return None, environment
+        _PROVIDER_CACHE[:] = [(key, provider)] if provider is not None else []
+        return provider, environment if key.spec is not None else None
 
 
 def set_provider_for_testing(provider: SupportsEmbed | None) -> None:
-    """Override the cached provider (tests only)."""
-    _PROVIDER_CACHE[:] = [provider]
+    """Pin a test provider or explicit absence until reset."""
+    with _PROVIDER_CACHE_LOCK:
+        _PROVIDER_CACHE[:] = [(None, provider)]
 
 
 def reset_provider_cache() -> None:
     """Drop the cached provider so the next resolve re-reads the env."""
-    _PROVIDER_CACHE.clear()
+    with _PROVIDER_CACHE_LOCK:
+        _PROVIDER_CACHE.clear()
+        _WARNED_INVALID_SIDECAR_FLAGS.clear()
 
 
-# Observable outcomes for embed_concept_best_effort (AXI-5 / RES-02).
+# Observable concept outcomes ([OBS-08], Observability Engineering, ch. 18, and [RES-02]).
 # Callers that surface degrade (e.g. close_slice) must treat ``failed`` and
 # ``deferred`` as typed non-success signals — never infer success from silence.
 ConceptEmbedOutcome = Literal[
@@ -627,6 +848,8 @@ def embed_concept_best_effort(
     :func:`get_concept_embed_counts`.
     """
     try:
+        if embedding_policy_disabled(os.environ):
+            return _record_concept_outcome("skipped_no_provider")
         prov = provider if provider is not None else _resolve_provider()
         if prov is None:
             return _record_concept_outcome("skipped_no_provider")
@@ -637,6 +860,9 @@ def embed_concept_best_effort(
                 entity_id,
                 task_ref,
             )
+            return _record_concept_outcome("embedding_deferred")
+        target = semantic_target(prov)
+        if target is None:
             return _record_concept_outcome("embedding_deferred")
         with _get_db_connection() as conn:
             results: list[str] = []
@@ -654,11 +880,14 @@ def embed_concept_best_effort(
                             entity_id,
                             task_ref,
                             decision_row[0],
+                            _target=target,
                         )
                     )
-            results.append(store_concept_embedding(conn, prov, entity_kind, entity_id, task_ref, text))
+            results.append(store_concept_embedding(conn, prov, entity_kind, entity_id, task_ref, text, _target=target))
         if "stored" in results:
             return _record_concept_outcome("stored")
+        if "embedding_deferred" in results:
+            return _record_concept_outcome("embedding_deferred")
         if "skipped" in results:
             return _record_concept_outcome("skipped")
         return _record_concept_outcome("skipped_empty")
@@ -726,32 +955,80 @@ def _record_anchor_outcome(outcome: AnchorStoreOutcome) -> AnchorStoreOutcome:
     return outcome
 
 
+def _serialize_compaction_anchor(vector: np.ndarray, dim: int) -> bytes:
+    import numpy as np
+
+    if vector.shape != (dim,) or not np.isfinite(vector).all() or not vector.any():
+        raise ValueError(f"compaction anchor must be a finite, nonzero vector of dimension {dim}")
+    return serialize_vector(vector)
+
+
+def _write_stamped_compaction_anchor(
+    conn: sqlite3.Connection,
+    rowid: int,
+    blob: bytes,
+    stamp: str,
+    dim: int,
+    *,
+    source_hash: str | None = None,
+) -> None:
+    legacy_blob = blob if is_production_anchor(stamp, dim) else None
+    cursor = conn.execute(
+        """UPDATE session_compactions
+           SET anchor_vector = ?, versioned_anchor_vector = ?, anchor_model_id = ?, anchor_source_hash = ?
+           WHERE rowid = ?""",
+        (legacy_blob, blob, stamp, source_hash, rowid),
+    )
+    if cursor.rowcount != 1:
+        raise sqlite3.IntegrityError("compaction anchor publication did not update its source row")
+
+
 def store_compaction_anchor_best_effort(
     compaction_id: object,
     task_ref: str,
     text: str | None,
     provider: SupportsEmbed | None = None,
     timeout_seconds: float | None = None,
+    *,
+    expected_rowid: int | None = None,
+    expected_source_hash: str | None = None,
 ) -> AnchorStoreOutcome:
-    """Embed transcript text + persist it as ``session_compactions.anchor_vector``.
+    """Embed transcript text and persist its anchor with the serving revision.
 
-    internal. Best-effort, post-commit (own short-lived connection): a
-    ``None`` provider (artifact/extra absent) or blank text is a no-op,
-    leaving ``anchor_vector`` NULL so the reinjection read path degrades to
-    today's selection. Failures never raise — but they are **observable**:
-    returns a typed outcome, increments :func:`get_anchor_store_counts`,
+    Best-effort on a short-lived connection after inference. Pre-v54 databases
+    can store unstamped anchors from the production pin. Failures return a
+    typed outcome, leaving the row available for backfill. The store
+    increments :func:`get_anchor_store_counts`,
     records a deduped ``agent_errors.embedding_failed`` row with a named
     reason class, and logs a WARNING with the exception class so a silent
-    permanent failure (e.g. 87/87 anchors NULL) is no longer invisible (AXI-5).
+    permanent failure (e.g. 87/87 anchors NULL) is visible ([OBS-08],
+    Observability Engineering, ch. 18).
     ``timeout_seconds`` defaults to the same configured on-write bound as
     concept embeddings; expiry is a typed ``failed`` outcome.
     """
     try:
+        if embedding_policy_disabled(os.environ):
+            return _record_anchor_outcome("skipped_no_provider")
         prov = provider if provider is not None else _resolve_provider()
-        if prov is None:
+        target = semantic_target(prov) if prov is not None else None
+        if prov is None or target is None:
+            return _record_anchor_outcome("skipped_no_provider")
+        try:
+            stamp = canonical_anchor_model_id(target)
+        except ValueError:
             return _record_anchor_outcome("skipped_no_provider")
         if text is None or not str(text).strip():
             return _record_anchor_outcome("skipped_empty")
+        source_id = str(compaction_id)
+        with closing(connect_handoff_db(get_runtime_config().db_path, read_only=True)) as reader:
+            identity = _read_compaction_anchor_identity(reader, source_id, task_ref)
+        if identity is None:
+            return _record_anchor_outcome("row_changed")
+        rowid, source_fingerprint, generation = identity
+        if (expected_rowid is not None and rowid != expected_rowid) or (
+            expected_source_hash is not None and source_fingerprint != expected_source_hash
+        ):
+            return _record_anchor_outcome("row_changed")
         # Cap before the provider so stub providers receive bounded text.
         capped = truncate_embed_text(str(text))
         embed_timeout_seconds = (
@@ -773,12 +1050,30 @@ def store_compaction_anchor_best_effort(
                 vectors.shape[0],
             )
             return _record_anchor_outcome("failed")
-        blob = serialize_vector(vectors[0])
-        with _get_db_connection() as conn:
-            conn.execute(
-                "UPDATE session_compactions SET anchor_vector = ? WHERE compaction_id = ? AND task_ref = ?",
-                (blob, str(compaction_id), task_ref),
-            )
+        blob = _serialize_compaction_anchor(vectors[0], target.dim)
+        with _get_db_connection(begin_immediate=True) as conn:
+            if error := _anchor_target_error(target, os.environ):
+                return _record_anchor_outcome(error)
+            if _read_compaction_anchor_identity(conn, source_id, task_ref) != identity:
+                return _record_anchor_outcome("row_changed")
+            if _has_column(conn, "session_compactions", "anchor_model_id"):
+                if generation is None:
+                    return _record_anchor_outcome("row_changed")
+                if not _compaction_anchor_stamp_schema_present(conn):
+                    raise sqlite3.OperationalError("compaction anchor stamp fence unavailable")
+                _write_stamped_compaction_anchor(conn, rowid, blob, stamp, target.dim)
+            elif is_production_anchor(stamp, target.dim):
+                cursor = conn.execute(
+                    "UPDATE session_compactions SET anchor_vector = ? WHERE rowid = ?",
+                    (blob, rowid),
+                )
+                if cursor.rowcount != 1:
+                    raise LookupError("compaction row disappeared before anchor publication")
+            else:
+                return _record_anchor_outcome("skipped_no_provider")
+            if error := _anchor_target_error(target, os.environ):
+                conn.rollback()
+                return _record_anchor_outcome(error)
             conn.commit()
         return _record_anchor_outcome("stored")
     except TimeoutError as exc:
@@ -838,25 +1133,6 @@ def store_compaction_anchor_best_effort(
 
 
 # --- backfill --------------------------------------------------------------
-
-
-def source_row_eligibility_sql(conn: sqlite3.Connection, table: str, *, alias: str | None = None) -> str:
-    """SQL eligibility for a source table, shared by gather and read-only probes.
-
-    Table and alias are trusted schema identifiers, never user input. Older
-    stores without this contract exclude no source rows. Registering the UDF
-    changes only connection-local state; it does not write the database.
-    """
-    if table != "decisions":
-        return "1"
-    conn.create_function(
-        "workbay_is_reclaim_candidate",
-        1,
-        lambda decision: is_reclaim_candidate_decision_id(str(decision)),
-        deterministic=True,
-    )
-    column = f"{alias}.decision" if alias else "decision"
-    return f"NOT workbay_is_reclaim_candidate({column})"
 
 
 def _gather_concepts(conn: sqlite3.Connection, task_ref: str | None) -> list[tuple[str, str, str, str | None]]:
@@ -951,7 +1227,8 @@ def _existing_hash_and_model_many(
     unique = list(dict.fromkeys((str(kind), str(entity_id)) for kind, entity_id in keys))
     found: dict[tuple[str, str], tuple[str, str]] = {}
     model_sql = " AND model_id = ?" if model_id is not None else ""
-    for part in split_for_in_list(unique, max_in_list_items(conn, arity=2)):
+    parts = split_for_in_list(unique, max_in_list_items(conn, arity=2))
+    for part in cast(Iterable[Sequence[tuple[str, str]]], parts):
         params: list[object] = [value for pair in part for value in pair]
         if model_id is not None:
             params.append(model_id)
@@ -973,7 +1250,8 @@ def _coverage_rows_for_keys(
     from .scan import max_in_list_items, split_for_in_list, values_placeholders
 
     found: dict[tuple[str, str], tuple[object, ...]] = {}
-    for part in split_for_in_list(keys, max_in_list_items(conn, arity=2)):
+    parts = split_for_in_list(keys, max_in_list_items(conn, arity=2))
+    for part in cast(Iterable[Sequence[tuple[str, str]]], parts):
         params: list[object] = [model_id, *(value for pair in part for value in pair)]
         for row in conn.execute(
             "SELECT entity_kind, entity_id, task_ref, text_hash, model_id, vector, dim FROM concept_embeddings "
@@ -990,6 +1268,8 @@ def concept_embedding_coverage(
     *,
     cancel: threading.Event | None = None,
     batch: int | None = None,
+    task_ref: str | None = None,
+    expected_dim: int | None = None,
 ) -> dict[str, object]:
     """Census of all source concepts, independent of query membership filters.
 
@@ -1008,7 +1288,7 @@ def concept_embedding_coverage(
     from .scan import DEFAULT_SOURCE_BATCH_ROWS, check_cancelled, iter_source_concepts
 
     total = current = 0
-    for page in iter_source_concepts(conn, None, batch=batch or DEFAULT_SOURCE_BATCH_ROWS, cancel=cancel):
+    for page in iter_source_concepts(conn, task_ref, batch=batch or DEFAULT_SOURCE_BATCH_ROWS, cancel=cancel):
         live = [concept for concept in page if concept[3] is not None and str(concept[3]).strip()]
         total += len(live)
         if model_id is None or not live:
@@ -1016,17 +1296,19 @@ def concept_embedding_coverage(
         check_cancelled(cancel)
         index = _coverage_rows_for_keys(conn, [(kind, entity_id) for kind, entity_id, _tref, _text in live], model_id)
         owner_keys = [(str(r[3]), str(r[4])) for r in index.values() if not r[5]]
-        owners = prefetch_owned_vector_blobs(conn, owner_keys) if owner_keys else {}
-        for kind, entity_id, task_ref, text in live:
+        owners = prefetch_owned_vector_blobs(conn, owner_keys, expected_dim=expected_dim) if owner_keys else {}
+        for kind, entity_id, source_task_ref, text in live:
             row = index.get((kind, entity_id))
-            if row is None or str(row[2]) != task_ref:
+            if row is None or str(row[2]) != source_task_ref:
+                continue
+            dim = int(row[6])  # type: ignore[call-overload]
+            if dim <= 0 or (expected_dim is not None and dim != expected_dim):
                 continue
             outcome, _ = classify_coverage_row(text, (str(row[3]), str(row[4])), model_id)
             if outcome != "skipped":
                 continue
             blob = resolve_vector_blob(conn, row[5], str(row[3]), str(row[4]), owned_cache=owners)  # type: ignore[arg-type]
-            dim = int(row[6])  # type: ignore[call-overload]
-            if dim > 0 and len(blob) in (dim, dim * 4):
+            if len(blob) in (dim, dim * 4):
                 current += 1
     return {
         "status": "unknown" if model_id is None else "pending" if current < total else "complete",
@@ -1034,7 +1316,7 @@ def concept_embedding_coverage(
         "total": total,
         "current": current if model_id is not None else None,
         "pending": total - current if model_id is not None else None,
-        "scope": "all_source_concepts",
+        "scope": "all_source_concepts" if task_ref is None else "task_source_concepts",
     }
 
 
@@ -1060,12 +1342,296 @@ def _concept_hash_or_none(text: object) -> str | None:
     return text_hash(str(text))
 
 
+def read_concept_source(conn: sqlite3.Connection, kind: str, entity_id: str) -> tuple[str, str | None] | None:
+    """Look up the authoritative task/text through the source's indexed primary key."""
+    spec = CONCEPT_SOURCES.get(kind)
+    if spec is None:
+        return None
+    table, key, column = spec
+    bound = _source_key(key, entity_id)
+    if bound is None:
+        return None
+    source = read_source_row(conn, table, key, bound, (column,))
+    return (source[0], cast("str | None", source[1][0])) if source is not None else None
+
+
+def _purge_concept_embedding(conn: sqlite3.Connection, kind: str, entity_id: str, *, source_missing: bool) -> int:
+    _transfer_owned_payload(conn, kind, entity_id)
+    deleted = conn.execute(
+        "DELETE FROM concept_embeddings WHERE entity_kind = ? AND entity_id = ? RETURNING task_ref", (kind, entity_id)
+    ).fetchone()
+    spec = CONCEPT_SOURCES.get(kind)
+    if source_missing and deleted is not None and spec and spec[0] in {"decisions", "review_findings", "handoff_state"}:
+        if conn.execute("SELECT 1 FROM sqlite_schema WHERE name = 'taxonomy_observations' AND type = 'table'").fetchone():
+            retire_taxonomy_observations(conn, spec[0], entity_id, deleted[0])
+    return int(deleted is not None)
+
+
+def _source_matches(conn: sqlite3.Connection, kind: str, entity_id: str, task_ref: str, source_hash: str) -> bool:
+    source = read_concept_source(conn, kind, entity_id)
+    return source is not None and source[0] == task_ref and _concept_hash_or_none(source[1]) == source_hash
+
+
+@dataclass(frozen=True)
+class DirtyMarker:
+    kind: str
+    entity_id: str
+    epoch: int
+    changed_at_ms: int
+    lexical_epoch: int
+    semantic_epoch: int
+
+    @property
+    def order_key(self) -> tuple[int, str, str]:
+        return self.changed_at_ms, self.kind, self.entity_id
+
+
+_DIRTY_COLUMNS = "entity_kind, entity_id, marker_epoch, changed_at_ms, lexical_epoch, semantic_epoch"
+
+
+def pending_dirty_markers(
+    conn: sqlite3.Connection, *, limit: int, after: tuple[int, str, str] | None = None, newest: bool = False
+) -> list[DirtyMarker]:
+    order = "DESC" if newest else "ASC"
+    comparison = "<" if newest else ">"
+    bounds = f"AND (changed_at_ms, entity_kind, entity_id) {comparison} (?, ?, ?)" if after is not None else ""
+    rows = conn.execute(
+        f"""SELECT {_DIRTY_COLUMNS} FROM embed_dirty WHERE {_EMBED_DIRTY_PENDING_SQL} {bounds}
+            ORDER BY changed_at_ms {order}, entity_kind {order}, entity_id {order} LIMIT ?""",
+        (*(after or ()), limit),
+    )
+    return [DirtyMarker(*row) for row in rows]
+
+
+def read_dirty_marker(conn: sqlite3.Connection, kind: str, entity_id: str) -> DirtyMarker | None:
+    row = conn.execute(
+        f"SELECT {_DIRTY_COLUMNS} FROM embed_dirty WHERE entity_kind = ? AND entity_id = ?",
+        (kind, entity_id),
+    ).fetchone()
+    return DirtyMarker(*row) if row is not None else None
+
+
+def dirty_vector_is_current(
+    conn: sqlite3.Connection, marker: DirtyMarker, task_ref: str, source_hash: str, target: SemanticTarget
+) -> bool:
+    return _concept_vector_is_current(
+        conn, marker.kind, marker.entity_id, task_ref, source_hash, target.model_id, target.dim,
+    )
+
+
+def _concept_vector_is_current(
+    conn: sqlite3.Connection, kind: str, entity_id: str, task_ref: str, source_hash: str, model_id: str, expected_dim: int
+) -> bool:
+    row = conn.execute(
+        """SELECT vector FROM concept_embeddings
+           WHERE entity_kind = ? AND entity_id = ? AND task_ref = ? AND text_hash = ? AND model_id = ? AND dim = ?""",
+        (kind, entity_id, task_ref, source_hash, model_id, expected_dim),
+    ).fetchone()
+    if row is None:
+        return False
+    payload = resolve_vector_blob(conn, row[0], source_hash, model_id, expected_dim=expected_dim)
+    return expected_dim > 0 and len(payload) in (expected_dim, expected_dim * 4)
+
+
+_LEGACY_LEXICAL = {
+    "decision.title": ("decisions_fts", "s.decision || ' ' || COALESCE(s.rationale, '')", ""),
+    "decision.rationale": ("decisions_fts", "s.decision || ' ' || COALESCE(s.rationale, '')", ""),
+    "finding.description": ("findings_fts", "s.description || ' ' || COALESCE(s.fix, '')", "AND f.status IS s.status"),
+    "finding.fix": ("findings_fts", "s.description || ' ' || COALESCE(s.fix, '')", "AND f.status IS s.status"),
+    "blocker.description": ("blockers_fts", "s.description", "AND f.status IS s.status"),
+}
+LEXICAL_INDEXES = frozenset({"embed_source_fts", *(fts for fts, _, _ in _LEGACY_LEXICAL.values())})
+
+
+def available_lexical_indexes(conn: sqlite3.Connection) -> frozenset[str]:
+    present = set()
+    for fts in LEXICAL_INDEXES:
+        try:
+            conn.execute(f"SELECT rowid FROM {fts} LIMIT 0")
+        except sqlite3.OperationalError as exc:
+            if not _fts5_module_missing(exc) and f"no such table: {fts}" not in str(exc):
+                raise
+        else:
+            present.add(fts)
+    return frozenset(present)
+
+
+def _reconcile_dirty_lexical(
+    conn: sqlite3.Connection, marker: DirtyMarker, source: tuple[str, str | None] | None, *,
+    blank: bool, indexes: frozenset[str],
+) -> bool:
+    legacy = _LEGACY_LEXICAL.get(marker.kind)
+    if legacy is not None:
+        fts, body, extra = legacy
+        if fts not in indexes:
+            return False
+        table, key, _column = CONCEPT_SOURCES[marker.kind]
+        bound = _source_key(key, marker.entity_id)
+        # Existing FTS projects the full source row, including its other fields
+        # if this concept was cleared. Its trigger effects must be visible now.
+        row = conn.execute(
+            f"""SELECT f.rowid IS NOT NULL AND f.body IS ({body})
+                      AND f.task_ref IS s.task_ref AND f.record_id IS s.id AND f.lane_id IS s.lane_id {extra}
+                FROM {table} AS s LEFT JOIN {fts} AS f ON f.rowid = s.{key}
+                WHERE s.{key} = ?""",
+            (bound,),
+        ).fetchone()
+        if row is not None and row[0]:
+            return True
+        # Older triggers could miss a moved rowid or the DELETE in REPLACE.
+        conn.execute(f"DELETE FROM {fts} WHERE rowid = ?", (bound,))
+        if row is not None:
+            status = ", status" if extra else ""
+            conn.execute(
+                f"""INSERT INTO {fts}(rowid, body, record_id, task_ref, lane_id{status})
+                    SELECT id, {body}, id, task_ref, lane_id{status} FROM {table} AS s WHERE {key} = ?""",
+                (bound,),
+            )
+        return True
+    if "embed_source_fts" not in indexes:
+        return False
+    if source is None or blank:
+        conn.execute(
+            "DELETE FROM embed_source_lexical WHERE entity_kind = ? AND entity_id = ?",
+            (marker.kind, marker.entity_id),
+        )
+    else:
+        conn.execute(
+            """INSERT INTO embed_source_lexical(entity_kind, entity_id, task_ref, body) VALUES (?, ?, ?, ?)
+               ON CONFLICT(entity_kind, entity_id) DO UPDATE SET task_ref = excluded.task_ref, body = excluded.body
+               WHERE task_ref IS NOT excluded.task_ref OR body IS NOT excluded.body""",
+            (marker.kind, marker.entity_id, *source),
+        )
+    return True
+
+
+def publish_dirty_concept(
+    conn: sqlite3.Connection,
+    marker: DirtyMarker,
+    source: tuple[str, str | None] | None,
+    *,
+    target: SemanticTarget | None,
+    lexical_indexes: frozenset[str],
+    source_hash: str | None,
+    vector: np.ndarray | None = None,
+    should_stop: Callable[[], bool],
+) -> tuple[int, bool]:
+    """Commit projection effects and epoch CAS under one short writer lock."""
+    stored = 0
+    conn.execute("BEGIN IMMEDIATE")
+    with conn:
+        current = read_dirty_marker(conn, marker.kind, marker.entity_id)
+        if (
+            should_stop()
+            or current is None
+            or current.epoch != marker.epoch
+            or read_concept_source(conn, marker.kind, marker.entity_id) != source
+        ):
+            return 0, False
+        lexical, semantic = current.lexical_epoch, current.semantic_epoch
+        if lexical < marker.epoch and _reconcile_dirty_lexical(
+            conn, marker, source, blank=source_hash is None, indexes=lexical_indexes,
+        ):
+            lexical = marker.epoch
+        if source is None or source_hash is None:
+            _purge_concept_embedding(conn, marker.kind, marker.entity_id, source_missing=source is None)
+            semantic = marker.epoch
+        elif target is not None and target.is_current():
+            if dirty_vector_is_current(conn, marker, source[0], source_hash, target):
+                semantic = marker.epoch
+            elif vector is not None:
+                _upsert_concept_embedding_row(
+                    conn,
+                    entity_kind=marker.kind,
+                    entity_id=marker.entity_id,
+                    task_ref=source[0],
+                    new_hash=source_hash,
+                    vector=vector,
+                    model_id=target.model_id,
+                )
+                semantic = marker.epoch
+                stored = 1
+            elif lexical == semantic == marker.epoch:
+                semantic -= 1  # An earlier lexical deferral can outlive its vector's revision.
+        elif lexical == semantic == marker.epoch:
+            semantic -= 1  # Keep live work pending until the semantic fence can be proved.
+        if should_stop():
+            conn.rollback()
+            return 0, False
+        progressed = (lexical, semantic) != (current.lexical_epoch, current.semantic_epoch)
+        if progressed:
+            conn.execute(
+                """UPDATE embed_dirty SET lexical_epoch = ?, semantic_epoch = ?
+                   WHERE entity_kind = ? AND entity_id = ? AND marker_epoch = ?""",
+                (lexical, semantic, marker.kind, marker.entity_id, marker.epoch),
+            )
+        if lexical == semantic == marker.epoch:
+            conn.execute(
+                """DELETE FROM embed_dirty WHERE entity_kind = ? AND entity_id = ?
+                   AND marker_epoch = ? AND lexical_epoch = ? AND semantic_epoch = ?""",
+                (marker.kind, marker.entity_id, marker.epoch, marker.epoch, marker.epoch),
+            )
+            progressed = True
+    return stored, progressed
+
+
+ProjectionTable = Literal["concept_embeddings", "embed_source_lexical"]
+ProjectionKey = tuple[str, str]
+
+
+def clean_projection_orphans(
+    conn: sqlite3.Connection,
+    table: ProjectionTable,
+    *,
+    limit: int,
+    after: ProjectionKey | None,
+    should_stop: Callable[[], bool],
+) -> tuple[ProjectionKey | None, int]:
+    """Visit one indexed reverse page and recheck deletions under the writer lock."""
+    bounds = "WHERE (entity_kind, entity_id) > (?, ?)" if after is not None else ""
+    keys: list[ProjectionKey] = [
+        (kind, entity_id) for kind, entity_id in conn.execute(
+            f"SELECT entity_kind, entity_id FROM {table} {bounds} ORDER BY entity_kind, entity_id LIMIT ?",
+            (*(after or ()), limit),
+        )
+    ]
+
+    def orphan(source: tuple[str, str | None] | None) -> bool:
+        return source is None or source[1] is None or not source[1].strip()
+
+    orphans = []
+    for kind, entity_id in keys:
+        if should_stop():
+            return after, 0
+        if kind in CONCEPT_SOURCES and orphan(read_concept_source(conn, kind, entity_id)):
+            orphans.append((kind, entity_id))
+    deleted = 0
+    if orphans:
+        conn.execute("BEGIN IMMEDIATE")
+        with conn:
+            for kind, entity_id in orphans:
+                if should_stop():
+                    conn.rollback()
+                    return after, 0
+                source = read_concept_source(conn, kind, entity_id)
+                if not orphan(source):
+                    continue
+                if table == "concept_embeddings":
+                    deleted += _purge_concept_embedding(conn, kind, entity_id, source_missing=source is None)
+                else:
+                    deleted += conn.execute(
+                        "DELETE FROM embed_source_lexical WHERE entity_kind = ? AND entity_id = ?", (kind, entity_id)
+                    ).rowcount
+    return (keys[-1] if len(keys) == limit else None), deleted
+
+
 def reconciliation_candidates(
     conn: sqlite3.Connection,
     entity_kind: str,
     model_id: str,
     *,
     limit: int,
+    expected_dim: int = EMBEDDING_DIM,
     above: object = None,
     below: object = None,
     changed_since: str | None = None,
@@ -1081,17 +1647,18 @@ def reconciliation_candidates(
     stale vector, newest update first. Hash equality decides currency even for
     same-second edits; vector creation time is not source authority.
     """
-    table, key, column = next((t, k, c) for kind, t, k, c in CONCEPT_BACKFILL_SOURCES if kind == entity_kind)
+    table, key, column = CONCEPT_SOURCES[entity_kind]
     conn.create_function("workbay_concept_hash", 1, _concept_hash_or_none, deterministic=True)
     if changed_since is not None:
         sql = f"""
             SELECT s.{key}, s.task_ref, s.{column} FROM {table} AS s
             WHERE s.updated_at >= ? AND workbay_concept_hash(s.{column}) IS NOT NULL AND NOT EXISTS (
                 SELECT 1 FROM concept_embeddings AS e
-                WHERE e.entity_kind = ? AND e.entity_id = CAST(s.{key} AS TEXT) AND e.model_id = ?
+                WHERE e.entity_kind = ? AND e.entity_id = CAST(s.{key} AS TEXT) AND e.model_id = ? AND e.dim = ?
+                  AND e.task_ref = s.task_ref
                   AND e.text_hash = workbay_concept_hash(s.{column}))
             ORDER BY s.updated_at DESC, s.{key} DESC LIMIT ?"""
-        return conn.execute(sql, (changed_since, entity_kind, model_id, limit)).fetchall()
+        return conn.execute(sql, (changed_since, entity_kind, model_id, expected_dim, limit)).fetchall()
     # Apply before LIMIT so bookkeeping cannot starve eligible prose.
     bounds = " AND " + source_row_eligibility_sql(conn, table, alias="s")
     params: list[object] = []
@@ -1107,11 +1674,30 @@ def reconciliation_candidates(
         SELECT s.{key}, s.task_ref, s.{column} FROM {table} AS s
         WHERE s.{column} IS NOT NULL{bounds} AND NOT EXISTS (
             SELECT 1 FROM concept_embeddings AS e
-            WHERE e.entity_kind = ? AND e.entity_id = CAST(s.{key} AS TEXT) AND e.model_id = ?
+            WHERE e.entity_kind = ? AND e.entity_id = CAST(s.{key} AS TEXT) AND e.model_id = ? AND e.dim = ?
+              AND e.task_ref = s.task_ref
               AND e.text_hash = workbay_concept_hash(s.{column}))
           AND workbay_concept_hash(s.{column}) IS NOT NULL
         ORDER BY s.{order} DESC{tiebreak} LIMIT ?"""
-    return conn.execute(sql, (*params, entity_kind, model_id, limit)).fetchall()
+    rows: list[tuple[object, object, object]] = conn.execute(
+        sql, (*params, entity_kind, model_id, expected_dim, limit)
+    ).fetchall()
+    if table == "handoff_state" and len(rows) < limit:
+        text = archive_text_sql("a.snapshot_json", column)
+        rows.extend(
+            conn.execute(
+                f"""SELECT a.task_ref, a.task_ref, {text} FROM task_archives AS a
+                WHERE NOT EXISTS (SELECT 1 FROM handoff_state WHERE task_ref = a.task_ref)
+                  AND workbay_concept_hash({text}) IS NOT NULL AND NOT EXISTS (
+                    SELECT 1 FROM concept_embeddings AS e
+                    WHERE e.entity_kind = ? AND e.entity_id = a.task_ref AND e.model_id = ? AND e.dim = ?
+                      AND e.task_ref = a.task_ref
+                      AND e.text_hash = workbay_concept_hash({text}))
+                ORDER BY a.archived_at DESC, a.task_ref DESC LIMIT ?""",
+                (entity_kind, model_id, expected_dim, limit - len(rows)),
+            ).fetchall()
+        )
+    return rows
 
 
 def _end_deferred_read_txn(conn: sqlite3.Connection) -> None:
@@ -1165,11 +1751,12 @@ def _provider_embed_batch(
     discarded, matching the prior future-based path: no later operation can
     safely claim a timed-out result.
     """
-    embed = provider.embed
+    embed: Callable[[list[str]], np.ndarray | EmbeddingBatchOutcome] = provider.embed
     if budget_isolated:
-        embed = getattr(provider, "embed_with_budget_isolation", None)
-        if not callable(embed):
+        isolated_embed = getattr(provider, "embed_with_budget_isolation", None)
+        if not callable(isolated_embed):
             raise TypeError("provider does not support adaptive budget isolation")
+        embed = isolated_embed
 
     if not _provider_is_warm(provider):
         loader = getattr(provider, "_ensure_loaded", None)
@@ -1268,34 +1855,369 @@ def _provider_embed_backfill_rows(
     return [(index, vectors[position]) for position, (index, _text) in enumerate(indexed_texts)], []
 
 
+_ANCHOR_PROSE_SQL = "prose_residual IS NOT NULL AND TRIM(prose_residual, char(9, 10, 11, 12, 13, 32)) <> ''"
+_ANCHOR_VALUES_SQL = "anchor_vector, versioned_anchor_vector, anchor_model_id, anchor_source_hash"
+
+
+@dataclass(frozen=True)
+class _CompactionAnchorSource:
+    rowid: int
+    compaction_id: str
+    task_ref: str
+    session_id: str
+    created_at: str
+    generation: str | None
+    source_hash: str
+    text: str
+    previous_anchor: tuple[object, ...]
+
+    @classmethod
+    def from_row(cls, row: sqlite3.Row) -> _CompactionAnchorSource:
+        prose = row["prose_residual"]
+        return cls(
+            row["rowid"],
+            row["compaction_id"],
+            row["task_ref"],
+            row["session_id"],
+            row["created_at"],
+            row["anchor_row_generation"],
+            text_hash(prose),
+            truncate_embed_text(prose),
+            (row["anchor_vector"], row["versioned_anchor_vector"], row["anchor_model_id"], row["anchor_source_hash"]),
+        )
+
+
+def _compaction_anchor_census(
+    conn: sqlite3.Connection, stamp: str, dim: int, *, limit: int | None = 0
+) -> tuple[dict[str, int], int, list[_CompactionAnchorSource]]:
+    """Classify and select from the same snapshot without decoding vector blobs."""
+    total = int(conn.execute("SELECT COUNT(*) FROM session_compactions").fetchone()[0])
+    coverage = dict(eligible=0, covered=0, pending=0, skipped_foreign_revision=0)
+    sources: list[_CompactionAnchorSource] = []
+    for row in conn.execute(
+        f"""SELECT rowid, compaction_id, task_ref, session_id, created_at, anchor_row_generation,
+                   prose_residual, {_ANCHOR_VALUES_SQL}
+            FROM session_compactions WHERE {_ANCHOR_PROSE_SQL} ORDER BY compaction_id"""
+    ):
+        prose = row["prose_residual"]
+        if not isinstance(prose, str) or not prose.strip():
+            continue
+        vector = row["versioned_anchor_vector"]
+        if vector is None:
+            vector = row["anchor_vector"]
+        stored_stamp = row["anchor_model_id"]
+        if vector is not None and stored_stamp != stamp and is_anchor_model_stamp(stored_stamp):
+            coverage["skipped_foreign_revision"] += 1
+            continue
+        coverage["eligible"] += 1
+        source_hash = row["anchor_source_hash"]
+        if (
+            stored_stamp == stamp
+            and is_compaction_anchor_blob(vector, dim)
+            and (source_hash is None or source_hash == text_hash(prose))
+        ):
+            coverage["covered"] += 1
+        else:
+            coverage["pending"] += 1
+            if limit is None or len(sources) < limit:
+                sources.append(_CompactionAnchorSource.from_row(row))
+    empty = total - coverage["eligible"] - coverage["skipped_foreign_revision"]
+    return coverage, empty, sources
+
+
+def _anchor_target_error(target: SemanticTarget, env: Mapping[str, str]) -> AnchorTargetError | None:
+    if embedding_policy_disabled(env):
+        return "policy_disabled"
+    return None if target.is_current(env=env) else "revision_changed"
+
+
+def _publish_compaction_anchor_batch(
+    path: Path,
+    db_identity: os.stat_result,
+    *,
+    batch: list[_CompactionAnchorSource],
+    encoded: dict[int, bytes],
+    outcomes: dict[int, str],
+    previous_failures: Counter[str],
+    target: SemanticTarget,
+    stamp: str,
+    env: Mapping[str, str],
+) -> tuple[dict[int, str], str | None]:
+    """Publish the verified batch while the source, prior anchor, and serving target still match."""
+    if not os.path.samestat(db_identity, path.stat()):
+        return {}, "database_replaced"
+    deadline = time.monotonic() + HANDOFF_SQLITE_BUSY_TIMEOUT_MS / 1000.0
+    with closing(connect_handoff_db(path, existing_only=True, deadline=deadline)) as conn, conn:
+        while True:
+            # Take the cohort snapshot with other writers free to proceed.
+            # A concurrent commit can change coverage or source eligibility.
+            data_version = conn.execute("PRAGMA data_version").fetchone()[0]
+            conn.execute("BEGIN")
+            _assert_schema_version_compatible(conn)
+            if not (_compaction_anchor_stamp_schema_present(conn) and _compaction_anchor_health_schema_present(conn)):
+                return {}, "anchor_schema_unavailable"
+            coverage, _, _ = _compaction_anchor_census(conn, stamp, target.dim)
+            conn.commit()
+
+            conn.execute("BEGIN IMMEDIATE")
+            if not os.path.samestat(db_identity, path.stat()):
+                return {}, "database_replaced"
+            if conn.execute("PRAGMA data_version").fetchone()[0] == data_version:
+                break
+            conn.rollback()
+            if time.monotonic() >= deadline:
+                return {}, "database_write_failed"
+
+        def record_health(batch_outcomes: dict[int, str]) -> None:
+            backfilled = sum(outcome == "backfilled" for outcome in batch_outcomes.values())
+            failures = Counter(outcome for outcome in batch_outcomes.values() if outcome != "backfilled")
+            record_anchor_backfill_health(
+                conn,
+                stamp=stamp,
+                coverage={
+                    **coverage,
+                    "covered": coverage["covered"] + backfilled,
+                    "pending": coverage["pending"] - backfilled,
+                },
+                failures=previous_failures + failures,
+                made_progress=backfilled > 0,
+            )
+
+        error: str | None = _anchor_target_error(target, env) if encoded else None
+        if encoded and error is None:
+            conn.execute("SAVEPOINT anchor_batch")
+            try:
+                outcomes = {**outcomes, **_apply_compaction_anchor_batch(conn, batch, encoded, stamp, target.dim)}
+                record_health(outcomes)
+                error = _anchor_target_error(target, env)
+                if error is None:
+                    return outcomes, None
+            except sqlite3.Error:
+                error = "database_write_failed"
+            conn.execute("ROLLBACK TO anchor_batch")
+        if error is not None:
+            outcomes = {**outcomes, **dict.fromkeys(encoded, error)}
+        record_health(outcomes)
+        return outcomes, error
+
+
+def _apply_compaction_anchor_batch(
+    conn: sqlite3.Connection, batch: list[_CompactionAnchorSource], encoded: dict[int, bytes], stamp: str, dim: int
+) -> dict[int, str]:
+    outcomes: dict[int, str] = {}
+    for index, blob in encoded.items():
+        source = batch[index]
+        current = conn.execute(
+            f"""SELECT prose_residual, {_ANCHOR_VALUES_SQL} FROM session_compactions
+                WHERE rowid = ? AND compaction_id = ? AND task_ref = ? AND session_id = ? AND created_at = ?
+                  AND anchor_row_generation = ?""",
+            (
+                source.rowid,
+                source.compaction_id,
+                source.task_ref,
+                source.session_id,
+                source.created_at,
+                source.generation,
+            ),
+        ).fetchone()
+        if current is None or not isinstance(current[0], str) or text_hash(current[0]) != source.source_hash:
+            outcomes[index] = "source_changed"
+        elif tuple(current)[1:] != source.previous_anchor:
+            outcomes[index] = "anchor_changed"
+        else:
+            _write_stamped_compaction_anchor(conn, source.rowid, blob, stamp, dim, source_hash=source.source_hash)
+            outcomes[index] = "backfilled"
+    return outcomes
+
+
+def _run_compaction_anchor_backfill(
+    path: Path,
+    *,
+    provider: SupportsEmbed | None,
+    dry_run: bool,
+    batch_size: int,
+    max_rows: int | None,
+    env: Mapping[str, str] | None,
+    receipt: dict[str, Any],
+) -> None:
+    environment = os.environ if env is None else env
+    if embedding_policy_disabled(environment):
+        receipt["error_code"] = "policy_disabled"
+        return
+    # Dry runs can classify a configured revision without an installed model.
+    target = semantic_target(provider, env=environment) if dry_run or provider is not None else None
+    if target is None and provider is None:
+        try:
+            provider = _resolve_provider() if env is None else _resolve_provider(env=env)
+        except ValueError:
+            _log.warning("Compaction anchor backfill could not resolve the provider configuration")
+        if provider is not None:
+            target = semantic_target(provider, env=environment)
+    if target is None:
+        receipt["error_code"] = "provider_unavailable"
+        return
+
+    try:
+        stamp = canonical_anchor_model_id(target)
+    except ValueError:
+        receipt["error_code"] = "provider_unavailable"
+        return
+    receipt["anchor_model_id"] = stamp
+    db_identity = path.stat()
+    deadline = time.monotonic() + HANDOFF_SQLITE_BUSY_TIMEOUT_MS / 1000.0
+    with closing(connect_handoff_db(path, read_only=True, deadline=deadline)) as conn:
+        conn.execute("BEGIN")
+        _assert_schema_version_compatible(conn)
+        if not (_compaction_anchor_stamp_schema_present(conn) and _compaction_anchor_health_schema_present(conn)):
+            receipt["error_code"] = "anchor_schema_unavailable"
+            return
+        # Detach the audited cohort and release the snapshot before inference.
+        coverage, empty, sources = _compaction_anchor_census(
+            conn, stamp, target.dim, limit=0 if dry_run or provider is None else max_rows
+        )
+        eligible = coverage["pending"]
+        selected = eligible if max_rows is None else min(max_rows, eligible)
+        receipt.update(
+            eligible=eligible,
+            already_current=coverage["covered"],
+            skipped_empty=empty,
+            selected=selected,
+            skipped_foreign_revision=coverage["skipped_foreign_revision"],
+        )
+    if not sources or provider is None:
+        return
+    previous_failures: Counter[str] = Counter()
+    for start in range(0, len(sources), batch_size):
+        if target_error := _anchor_target_error(target, environment):
+            receipt["error_code"] = target_error
+            return
+        batch = sources[start : start + batch_size]
+        error: str | None = None
+        encoded: dict[int, bytes] = {}
+        try:
+            embedded, over_ceiling = _provider_embed_backfill_rows(
+                provider,
+                [(index, source.text) for index, source in enumerate(batch)],
+                timeout_seconds=DEFAULT_BACKFILL_EMBED_TIMEOUT_SECONDS,
+            )
+        except Exception as exc:  # noqa: BLE001 - provider failures are reported in the receipt
+            _log.warning("Compaction anchor backfill inference failed (%s)", type(exc).__name__)
+            error = "timeout" if isinstance(exc, TimeoutError) else embedding_unavailable_reason(exc=exc) or "error"
+            outcomes = dict.fromkeys(range(len(batch)), error)
+        else:
+            outcomes = dict.fromkeys(over_ceiling, "over_ceiling")
+            for index, vector in embedded:
+                try:
+                    encoded[index] = _serialize_compaction_anchor(vector, target.dim)
+                except ValueError:
+                    outcomes[index] = "invalid_vector"
+        try:
+            published, apply_error = _publish_compaction_anchor_batch(
+                path,
+                db_identity,
+                batch=batch,
+                encoded=encoded,
+                outcomes=outcomes,
+                previous_failures=previous_failures,
+                target=target,
+                stamp=stamp,
+                env=environment,
+            )
+        except (OSError, sqlite3.Error, TimeoutError):
+            published, apply_error = {}, "database_write_failed"
+        if apply_error is not None:
+            outcomes.update(dict.fromkeys(encoded, apply_error))
+        outcomes.update(published)
+
+        previous_failures.update(outcome for outcome in outcomes.values() if outcome != "backfilled")
+        for index, outcome in sorted(outcomes.items()):
+            source = batch[index]
+            receipt["rows"].append(
+                {
+                    "compaction_id": source.compaction_id,
+                    "task_ref": source.task_ref,
+                    "source_hash": source.source_hash,
+                    "outcome": outcome,
+                }
+            )
+            receipt["backfilled" if outcome == "backfilled" else "failed"] += 1
+        if apply_error is not None or error is not None:
+            receipt["error_code"] = apply_error or error
+            return
+
+
+def backfill_compaction_anchors(
+    db_path: str | Path,
+    *,
+    provider: SupportsEmbed | None = None,
+    dry_run: bool = False,
+    batch_size: int = 32,
+    max_rows: int | None = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Backfill missing or stale v54 anchors from their retained prose.
+
+    The read-only census reports the full cohort and the selected subset after
+    applying ``max_rows``. Real runs report each attempted row and its retained
+    prose hash. Dry runs and empty cohorts use only read-only database handles.
+    """
+    if batch_size < 1:
+        raise ValueError("batch_size must be >= 1")
+    if max_rows is not None and max_rows < 0:
+        raise ValueError("max_rows must be >= 0")
+    path = Path(db_path).expanduser().resolve()
+    receipt: dict[str, Any] = {
+        "dry_run": dry_run,
+        "eligible": 0,
+        "selected": 0,
+        "already_current": 0,
+        "backfilled": 0,
+        "skipped_empty": 0,
+        "skipped_foreign_revision": 0,
+        "failed": 0,
+        "anchor_model_id": None,
+        "error_code": None,
+        "rows": [],
+    }
+    try:
+        _run_compaction_anchor_backfill(
+            path, provider=provider, dry_run=dry_run, batch_size=batch_size, max_rows=max_rows, env=env, receipt=receipt
+        )
+    except SchemaVersionMismatchError:
+        receipt["error_code"] = "schema_incompatible"
+    except (OSError, sqlite3.Error, TimeoutError):
+        receipt["error_code"] = "database_unavailable"
+    receipt["ok"] = receipt["error_code"] is None and receipt["failed"] == 0
+    receipt["embed_health"] = read_embed_health(path, env=env)
+    return receipt
+
+
 def _write_backfill_rows(
     conn: sqlite3.Connection,
-    model_id: str,
     to_store: list[tuple[str, str, str, str, str]],
     embedded_rows: list[tuple[int, np.ndarray]],
     *,
+    target: SemanticTarget,
     should_stop: Callable[[], bool] | None = None,
 ) -> int:
-    """Publish derived vectors only while their source identity/hash is current.
+    """Publish derived vectors while the target and source identity/hash are current.
 
     Shared by offline backfill and the automatic drain. Inference has already
     finished outside a transaction. Source revalidation under IMMEDIATE also
     prevents a concurrent source edit/delete from publishing an obsolete vector.
     """
-    sources = {kind: (table, key, column) for kind, table, key, column in CONCEPT_BACKFILL_SOURCES}
     stored = 0
     conn.execute("BEGIN IMMEDIATE")
     try:
+        if not target.is_current():
+            conn.rollback()
+            return 0
         for row_index, vector in embedded_rows:
             if should_stop is not None and should_stop():
                 conn.rollback()
                 return 0
             kind, entity_id, task_ref, _text, new_hash = to_store[row_index]
-            table, key, column = sources[kind]
-            source = conn.execute(
-                f"SELECT {column} FROM {table} WHERE {key} = ? AND task_ref = ?", (entity_id, task_ref)
-            ).fetchone()
-            if source is None or source[0] is None or text_hash(str(source[0])) != new_hash:
+            if not _source_matches(conn, kind, entity_id, task_ref, new_hash):
                 continue
             _upsert_concept_embedding_row(
                 conn,
@@ -1304,7 +2226,7 @@ def _write_backfill_rows(
                 task_ref=task_ref,
                 new_hash=new_hash,
                 vector=vector,
-                model_id=model_id,
+                model_id=target.model_id,
             )
             stored += 1
         if should_stop is not None and should_stop():
@@ -1380,7 +2302,6 @@ def backfill_concept_embeddings(
     # Lazy imports: keep the optional embeddings import graph free of the
     # always-on liveness module at module load; reaper/runtime are cheap.
     from workbay_handoff_mcp.db_writer_liveness import db_writer_heartbeat
-    from workbay_handoff_mcp.runtime import get_runtime_config
 
     # RES-01 / RES-06: never silently end a transaction the caller began.
     # Guard sits above every connection touch (including gather).
@@ -1388,6 +2309,11 @@ def backfill_concept_embeddings(
         raise RuntimeError(
             "backfill_concept_embeddings refused an open transaction on the caller connection; commit or rollback first"
         )
+
+    counts: BackfillCounts = {"stored": 0, "skipped": 0, "empty": 0}
+    target = semantic_target(provider)
+    if target is None:
+        return counts
 
     # Requantize leftover float32 rows from stored bytes (no provider) so a
     # resumed backfill reclaims the live corpus instead of skipping it as
@@ -1399,13 +2325,10 @@ def backfill_concept_embeddings(
 
     label = f"concept_embedding_backfill task_ref={task_ref}" if task_ref else "concept_embedding_backfill"
     db_path = get_runtime_config().db_path
-    counts: BackfillCounts = {"stored": 0, "skipped": 0, "empty": 0}
     remaining = limit
     with db_writer_heartbeat(db_path, label=label):
         concepts = itertools.chain.from_iterable(iter_source_concepts(conn, task_ref, kinds=kinds, batch=commit_every))
-        while True:
-            if remaining is not None and remaining <= 0:
-                break
+        while (remaining is None or remaining > 0) and target.is_current():
             chunk = list(itertools.islice(concepts, commit_every))
             if not chunk:
                 break
@@ -1431,7 +2354,7 @@ def backfill_concept_embeddings(
                     outcome, new_hash = classify_coverage_row(
                         text,
                         existing_by_key.get((entity_kind, entity_id)),
-                        provider.model_id,
+                        target.model_id,
                     )
                     if outcome == "empty":
                         counts["empty"] += 1
@@ -1464,5 +2387,5 @@ def backfill_concept_embeddings(
                     continue
 
                 # --- write + commit under BEGIN IMMEDIATE ([RES-02], HARM-A-06) --
-                counts["stored"] += _write_backfill_rows(conn, provider.model_id, to_store, embedded_rows)
+                counts["stored"] += _write_backfill_rows(conn, to_store, embedded_rows, target=target)
     return counts

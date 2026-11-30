@@ -30,6 +30,7 @@ implemented in adjacent modules and are deliberately out of scope here.
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import re
@@ -39,13 +40,14 @@ import subprocess
 import sys
 import tomllib
 import warnings
-from collections.abc import Iterable
+from collections.abc import Iterable, MutableMapping
 from contextvars import ContextVar
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from importlib import metadata as importlib_metadata
 from pathlib import Path
-from typing import Any, Literal, Mapping, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Literal, Mapping, TypedDict, cast
 
 import tomlkit
 from workbay_protocol import (
@@ -84,6 +86,9 @@ from workbay_bootstrap.surfaces import (
     path_resolves_under,
     surfaces_for_kind,
 )
+
+if TYPE_CHECKING:
+    from workbay_bootstrap.mcp_sync import _McpOwnership, _PinnedRoot
 
 # Manifest-name constants + precedence are the single source of truth in
 # workbay_protocol.paths (shared with mcp-workbay-handoff's state_init). They are
@@ -317,7 +322,8 @@ def _preserve_existing_manifest_keys(
     ``_build_install_manifest`` rebuilds a known key set and historically
     dropped ``embeddings_operator_policy`` / ``embeddings_inference_receipt``
     plus any extra top-level keys. Reinstall and update must not clobber an
-    explicit operator opt-out (NW-0227-01R2RV-001).
+    explicit operator opt-out (NW-0227-01R2RV-001). The same merge carries
+    forward MCP ownership published by the config writers.
     """
     path = target / BOOTSTRAP_MANIFEST_NAME
     if not path.is_file():
@@ -454,8 +460,13 @@ def _write_install_manifest(
 ) -> None:
     """Persist a success manifest or an intentionally incomplete abort snapshot."""
     from workbay_bootstrap.embedding_provision import _bootstrap_writer_lock
+    from workbay_bootstrap.mcp_sync import _lock_mcp_configs, _pin_consumer_root
 
-    with _bootstrap_writer_lock(target):
+    with (
+        _pin_consumer_root(target) as pinned,
+        _lock_mcp_configs(pinned),
+        _bootstrap_writer_lock(target, locked_root_fd=pinned.fd),
+    ):
         _record_installed_gitonly_closure_pin(manifest, installed_gitonly_mcp_tools)
         _preserve_existing_manifest_keys(target, manifest, installed_gitonly_mcp_tools=installed_gitonly_mcp_tools)
         _default_codemap_mode(manifest)
@@ -482,8 +493,13 @@ def _finalize_install_manifest(
     mandatory.
     """
     from workbay_bootstrap.embedding_provision import _bootstrap_writer_lock
+    from workbay_bootstrap.mcp_sync import _lock_mcp_configs, _pin_consumer_root
 
-    with _bootstrap_writer_lock(target):
+    with (
+        _pin_consumer_root(target) as pinned,
+        _lock_mcp_configs(pinned),
+        _bootstrap_writer_lock(target, locked_root_fd=pinned.fd),
+    ):
         _record_installed_gitonly_closure_pin(manifest, installed_gitonly_mcp_tools)
         _preserve_existing_manifest_keys(target, manifest, installed_gitonly_mcp_tools=installed_gitonly_mcp_tools)
         _default_codemap_mode(manifest)
@@ -964,9 +980,10 @@ def _build_local_default_mcp_servers(target: Path, base: Path | None = None) -> 
             return None
         project, cli_name = resolved
         spec = dict(_local_mcp_spec(server_id, project, cli_name))
-        pinned_env = DEFAULT_MCP_SERVERS[server_id].get("env")
-        if isinstance(pinned_env, dict) and pinned_env:
-            spec["env"] = dict(pinned_env)
+        for field in ("env", "env_by_harness"):
+            pinned_env = DEFAULT_MCP_SERVERS[server_id].get(field)
+            if isinstance(pinned_env, dict) and pinned_env:
+                spec[field] = deepcopy(pinned_env)
         servers[server_id] = spec
     return servers
 
@@ -2062,11 +2079,18 @@ def _detect_legacy_agentic_overlay(target: Path) -> str | None:
 
 
 def _generator_supports_flag(generator_script: Path, flag: str) -> bool:
+    """Recognize an exact argparse option, excluding comments and help text."""
     try:
-        text = generator_script.read_text()
-    except OSError:
+        tree = ast.parse(generator_script.read_bytes(), filename=str(generator_script))
+    except (OSError, SyntaxError, ValueError):
         return False
-    return flag in text
+    return any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "add_argument"
+        and any(isinstance(arg, ast.Constant) and arg.value == flag for arg in node.args)
+        for node in ast.walk(tree)
+    )
 
 
 def _resolve_git_overlay_remote_url(target: Path, remote_url: str | None) -> str:
@@ -3392,9 +3416,11 @@ _INSTALL_CODEBASE_GRAPH_TARGET: ContextVar[Path | None] = ContextVar("install_co
 
 
 def _plugin_codebase_graph_args(generator_script: Path, with_codebase_graph: bool) -> list[str]:
-    if with_codebase_graph and _generator_supports_flag(generator_script, _CODEBASE_GRAPH_FLAG):
-        return [_CODEBASE_GRAPH_FLAG]
-    return []
+    if not with_codebase_graph:
+        return []
+    if not _generator_supports_flag(generator_script, _CODEBASE_GRAPH_FLAG):
+        raise ValueError(f"{generator_script} does not declare {_CODEBASE_GRAPH_FLAG}, required to emit {_CODEBASE_GRAPH_MCP}")
+    return [_CODEBASE_GRAPH_FLAG]
 
 
 def _run_generator(
@@ -3418,6 +3444,7 @@ def _run_generator(
     generator_script = _resolve_in_clone(clone, GENERATOR_SCRIPT)
     manifest_path = _resolve_in_clone(clone, GENERATOR_MANIFEST)
     skills_source = _resolve_in_clone(clone, GENERATOR_SKILLS_SOURCE)
+    graph_args = _plugin_codebase_graph_args(generator_script, with_codebase_graph)
 
     if not generator_script.is_file():
         # Older overlays don't ship the generator. That's acceptable when
@@ -3460,7 +3487,7 @@ def _run_generator(
         str(manifest_path),
         "--skills-source-root",
         str(skills_source),
-        *_plugin_codebase_graph_args(generator_script, with_codebase_graph),
+        *graph_args,
     ]
     base_plugin_cmd = [*plugin_cmd, "--plugin-out", str(base_plugin_out)]
     run_external(base_plugin_cmd, call_class="generator", check=True, cwd=str(clone))
@@ -4465,6 +4492,22 @@ _MCP_CONFIG_SURFACE_PATHS: dict[str, str] = {
     "config_codex": ".codex/config.toml",
     "config_cursor": ".cursor/mcp.json",
 }
+_GROK_MCP_CONFIG_PATH = ".grok/config.toml"
+_GROK_COMPAT_SURFACES = frozenset({"claude", "cursor"})
+
+
+def _grok_mcp_servers(
+    mcp_servers: Mapping[str, Mapping[str, Any]],
+) -> dict[str, Mapping[str, Any]]:
+    """Select servers that need a native TOML entry over Grok's compat inputs."""
+    if MCP_REGISTRATION.get("grok") != "root" or not isinstance(mcp_servers, Mapping):
+        return {}
+    selected = {}
+    for name, spec in mcp_servers.items():
+        overrides = spec.get("env_by_harness") if isinstance(spec, Mapping) else None
+        if isinstance(overrides, Mapping) and any(overrides.get(h) for h in (*_GROK_COMPAT_SURFACES, "grok")):
+            selected[name] = spec
+    return selected
 
 
 class _McpEnvFanout(TypedDict):
@@ -4481,13 +4524,13 @@ def _read_mcp_surface_servers(target: Path, path: str) -> Mapping[str, Any]:
     if not config_path.is_file():
         return {}
     try:
-        if path == ".codex/config.toml":
+        if path.endswith(".toml"):
             doc = tomllib.loads(config_path.read_text(encoding="utf-8"))
             servers = doc.get("mcp_servers", {})
         else:
             doc = json.loads(config_path.read_text(encoding="utf-8"))
             container = "servers" if path == ".vscode/mcp.json" else "mcpServers"
-            servers = doc.get(container, {})
+            servers = doc.get(container, {}) if isinstance(doc, dict) else {}
     except (
         OSError,
         UnicodeDecodeError,
@@ -4605,52 +4648,40 @@ def _write_configs(
     The MCP config file writers run only when ``mcp_servers`` is provided. The git
     ``core.hooksPath`` writer runs whenever the target looks like a git repo.
 
-    internal (S6-01): when an :class:`InstallReceipt` is supplied,
-    each MCP config writer records a per-surface ``config_<harness>``
-    StepReceipt and a single writer failure no longer aborts the remaining
-    surfaces (bulkhead) — the failure lands in ``install_steps`` where
-    doctor's existing receipt path surfaces it. Without a receipt the legacy
-    raise-through behavior is preserved.
+    Standalone config writers record failures in the install receipt.
+    Scoped projections use sync's coordinated publication so the native
+    Grok registration shields changes to its compatibility inputs.
     """
     entries: list[dict[str, str]] = []
 
-    if mcp_servers:
+    if mcp_servers is not None:
         # Validate the existing Claude document and the complete incoming map
         # once so a typed refusal never publishes a partial harness set
         # (NW-0226-01R2RV-001 / -003).
         _load_claude_mcp_document(target / ".mcp.json")
         _validate_managed_mcp_servers(mcp_servers)
         fanout_rows = _mcp_env_override_fanout(target, mcp_servers) if receipt is not None else []
-        successful_paths: set[str] = set()
-        writers: tuple[tuple[str, Any], ...] = (
-            ("config_claude", _write_mcp_json),
-            ("config_vscode", _write_vscode_mcp_json),
-            ("config_codex", _write_codex_config),
-            ("config_cursor", _write_cursor_mcp_json),
+        from workbay_bootstrap.mcp_sync import (
+            _lock_mcp_configs,
+            _pin_consumer_root,
+            _preflight_ledger,
+            _read_mcp_ownership,
         )
-        for step_name, writer in writers:
-            if receipt is None:
-                entries.append(writer(target, mcp_servers))
-                continue
-            try:
-                entry = writer(target, mcp_servers)
-                entries.append(entry)
-                successful_paths.add(entry["path"])
-            except (InvalidMcpJsonError, InvalidManagedMcpSpecError):
-                raise
-            except Exception as exc:  # bulkhead: classify, record, continue
-                receipt.failed(
-                    step_name,
-                    reason=str(exc),
-                    failure_class="system" if isinstance(exc, OSError) else "application",
-                    criticality="continue",
-                )
-            else:
-                receipt.ok(step_name)
+
+        with _pin_consumer_root(target) as pinned, _lock_mcp_configs(pinned):
+            ownership = _read_mcp_ownership(pinned, _preflight_ledger(pinned, tracked_only=True))
+            scoped = ownership.surfaces.get("grok") or any(
+                entry.get("scoped_env_keys") for scoped_servers in ownership.surfaces.values()
+                for entry in scoped_servers.values()
+            ) or any(any(spec.get("env_by_harness", {}).values()) for spec in mcp_servers.values())
+            if scoped:
+                entries.extend(_write_scoped_mcp_configs(pinned, mcp_servers, ownership, receipt=receipt))
+            elif mcp_servers or ownership.surfaces:
+                entries.extend(_write_unscoped_mcp_configs(pinned, mcp_servers, ownership, receipt=receipt))
         _report_mcp_env_override_fanout(
             fanout_rows,
             receipt=receipt,
-            successful_paths=successful_paths,
+            successful_paths={entry["path"] for entry in entries},
         )
 
     if include_hooks:
@@ -4658,6 +4689,97 @@ def _write_configs(
         if hooks_entry is not None:
             entries.append(hooks_entry)
 
+    return entries
+
+
+def _write_unscoped_mcp_configs(
+    pinned: _PinnedRoot,
+    mcp_servers: Mapping[str, Mapping[str, Any]],
+    ownership: _McpOwnership,
+    *,
+    receipt: Any | None,
+) -> list[dict[str, str]]:
+    from workbay_bootstrap.mcp_sync import (
+        _evaluate_surface,
+        _preflight_ledger,
+        _read_mcp_ownership,
+        _snapshot_mcp_env,
+        _SurfacePlan,
+        _write_mcp_scope_state,
+    )
+
+    entries = []
+    env_specs = _snapshot_mcp_env(mcp_servers)
+    for name, writer in (
+        ("claude", _write_mcp_json),
+        ("vscode", _write_vscode_mcp_json),
+        ("codex", _write_codex_config),
+        ("cursor", _write_cursor_mcp_json),
+    ):
+        step_name = f"config_{name}"
+        try:
+            if ownership.needs_write:
+                _write_mcp_scope_state(pinned, ownership)
+            report = _evaluate_surface(
+                pinned, _SurfacePlan(name, mcp_servers), ownership, env_specs, check_only=False, writer=writer
+            )
+        except (InvalidMcpJsonError, InvalidManagedMcpSpecError):
+            raise
+        except Exception as exc:  # bulkhead: classify, record, continue
+            if receipt is None:
+                raise
+            receipt.failed(
+                step_name,
+                reason=str(exc),
+                failure_class="system" if isinstance(exc, OSError) else "application",
+                criticality="continue",
+            )
+            # A failure after the replace can leave a pending ownership record.
+            ownership = _read_mcp_ownership(pinned, _preflight_ledger(pinned, tracked_only=True))
+        else:
+            entries.append({"path": report.path, "action": report.action})
+            if receipt is not None:
+                receipt.ok(step_name)
+    return entries
+
+
+def _write_scoped_mcp_configs(
+    pinned: _PinnedRoot,
+    mcp_servers: Mapping[str, Mapping[str, Any]],
+    ownership: _McpOwnership,
+    *,
+    receipt: Any | None,
+) -> list[dict[str, str]]:
+    from workbay_bootstrap.install_receipt import InstallExecutionError
+    from workbay_bootstrap.mcp_sync import (
+        SurfacePathRefusalError,
+        _format_refusal_detail,
+        _sync_mcp_configs_pinned,
+    )
+
+    try:
+        report = _sync_mcp_configs_pinned(
+            pinned,
+            mcp_servers,
+            requested=("claude", "vscode", "codex", "cursor"),
+            check_only=False,
+            prune_removed_managed=False,
+            update_ledger=False,
+            ownership=ownership,
+        )
+    except (OSError, SurfacePathRefusalError) as exc:
+        raise InstallExecutionError(
+            str(exc), failure_class="system" if isinstance(exc, OSError) else "application"
+        ) from exc
+    if report.exit_code:
+        raise InstallExecutionError(_format_refusal_detail(report.surfaces), failure_class="application")
+    entries = []
+    keep_grok = bool(_grok_mcp_servers(mcp_servers))
+    for surface in report.surfaces:
+        if receipt is not None:
+            receipt.ok(f"config_{surface.name}")
+        if surface.name != "grok" or keep_grok:
+            entries.append({"path": surface.path, "action": surface.action})
     return entries
 
 
@@ -4789,7 +4911,7 @@ def _init_state_error(exc: subprocess.CalledProcessError) -> RuntimeError:
 def _validate_managed_mcp_servers(
     mcp_servers: Mapping[str, Mapping[str, Any]],
 ) -> Mapping[str, Mapping[str, Any]]:
-    """Refuse a managed map that cannot be published identically on every surface.
+    """Refuse a managed map that cannot be published on every surface.
 
     Shared composer for install/update/repair/mcp-sync. A scalar or otherwise
     non-object ``env`` used to render on JSON surfaces and raise untyped
@@ -4803,22 +4925,39 @@ def _validate_managed_mcp_servers(
             raise InvalidManagedMcpSpecError("mcp server names must be non-empty strings")
         if not isinstance(spec, Mapping):
             raise InvalidManagedMcpSpecError(f"{name}: server spec must be an object, not {type(spec).__name__}")
-        env = spec.get("env") if "env" in spec else None
-        if env is None:
-            continue
-        if not isinstance(env, Mapping) or not all(
-            isinstance(key, str) and isinstance(value, str) for key, value in env.items()
+        env = spec.get("env")
+        if env is not None and (
+            not isinstance(env, Mapping)
+            or not all(isinstance(key, str) and isinstance(value, str) for key, value in env.items())
         ):
             raise InvalidManagedMcpSpecError(
                 f"{name}: env must be a mapping[str, str], not {type(env).__name__}",
                 kind="mcp_env_invalid",
             )
+        if "env_by_harness" in spec:
+            from workbay_system.overlay_tooling.mcp_manifest import env_by_harness_error
+
+            if error := env_by_harness_error(spec["env_by_harness"]):
+                raise InvalidManagedMcpSpecError(f"{name}: {error}")
     return mcp_servers
+
+
+def _project_mcp_env(spec: Mapping[str, Any], harness: str) -> Mapping[str, Any]:
+    """Project a validated spec to one harness's public launch config."""
+    if "env_by_harness" not in spec:
+        return spec
+    projected = dict(spec)
+    overrides = projected.pop("env_by_harness").get(harness)
+    if overrides:
+        projected["env"] = {**(spec.get("env") or {}), **overrides}
+    return projected
 
 
 def _canonicalize_managed_servers(
     target: Path,
     mcp_servers: Mapping[str, Mapping[str, Any]],
+    *,
+    harness: str,
 ) -> dict[str, Mapping[str, Any]]:
     """Enforce launch invariants at the render seam, independent of how the
     server map was resolved (install/update/repair/mcp-sync all funnel
@@ -4829,7 +4968,8 @@ def _canonicalize_managed_servers(
     mcp_servers = _validate_managed_mcp_servers(mcp_servers)
     canonical: dict[str, Mapping[str, Any]] = {}
     target_root = target.resolve()
-    for name, spec in mcp_servers.items():
+    for name, unprojected in mcp_servers.items():
+        spec = _project_mcp_env(unprojected, harness)
         args = spec.get("args")
         if not (
             spec.get("command") == "uv"
@@ -4866,6 +5006,12 @@ def _canonicalize_managed_servers(
 _MCP_WIRING_KEYS = frozenset({"command", "args", "url", "type", "transport", "env"})
 
 
+@dataclass(frozen=True)
+class _McpRenderContext:
+    consumer_root: Path
+    previous_env_keys: Mapping[str, list[str]]
+
+
 def _compose_managed_server(previous: Mapping[str, Any], spec: Mapping[str, Any]) -> dict[str, Any]:
     """Replace installer-owned wiring, merge env, keep operator keys.
 
@@ -4887,11 +5033,43 @@ def _compose_managed_server(previous: Mapping[str, Any], spec: Mapping[str, Any]
     return composed
 
 
+def _retire_managed_mcp_env(
+    servers: Mapping[str, Any],
+    specs: Mapping[str, Mapping[str, Any]],
+    previous_env_keys: Mapping[str, list[str]],
+) -> None:
+    for name, keys in previous_env_keys.items():
+        existing = servers.get(name)
+        env = existing.get("env") if isinstance(existing, MutableMapping) else None
+        if isinstance(env, MutableMapping):
+            incoming = specs.get(name, {}).get("env") or {}
+            for key in set(keys).difference(incoming):
+                env.pop(key, None)
+            if not env:
+                del existing["env"]
+
+
+def _prepare_mcp_merge(
+    target: Path,
+    servers: Mapping[str, Any],
+    specs: Mapping[str, Mapping[str, Any]],
+    *,
+    harness: str,
+    context: _McpRenderContext | None,
+) -> dict[str, Mapping[str, Any]]:
+    launch_root = context.consumer_root if context is not None else target
+    projected = _canonicalize_managed_servers(launch_root, specs, harness=harness)
+    if context is not None:
+        _retire_managed_mcp_env(servers, projected, context.previous_env_keys)
+    return projected
+
+
 def _render_mcp_json(
     target: Path,
     mcp_servers: Mapping[str, Mapping[str, Any]],
     *,
     prune_names: Iterable[str] = (),
+    context: _McpRenderContext | None = None,
 ) -> bytes:
     """Pure render half of the .mcp.json seam: read the existing file
     (if any), compose managed servers under ``mcpServers``, and return
@@ -4912,7 +5090,7 @@ def _render_mcp_json(
     drop_names = tuple(prune_names)
     for name in drop_names:
         servers.pop(name, None)
-    mcp_servers = _canonicalize_managed_servers(target, mcp_servers)
+    mcp_servers = _prepare_mcp_merge(target, servers, mcp_servers, harness="claude", context=context)
     for name, spec in mcp_servers.items():
         previous = servers.get(name, {})
         if not isinstance(previous, Mapping):
@@ -4963,12 +5141,13 @@ def _write_mcp_json(
     mcp_servers: Mapping[str, Mapping[str, Any]],
     *,
     prune_names: Iterable[str] = (),
+    context: _McpRenderContext | None = None,
 ) -> dict[str, str]:
     """Deep-merge managed servers into ``<target>/.mcp.json`` under
     ``mcpServers``. Preserves all other keys and other servers."""
     path = target / ".mcp.json"
     existed = path.exists()
-    rendered = _render_mcp_json(target, mcp_servers, prune_names=prune_names)
+    rendered = _render_mcp_json(target, mcp_servers, prune_names=prune_names, context=context)
     path.write_bytes(rendered)
     return {"path": ".mcp.json", "action": "merged" if existed else "created"}
 
@@ -4978,6 +5157,7 @@ def _render_cursor_mcp_json(
     mcp_servers: Mapping[str, Mapping[str, Any]],
     *,
     prune_names: Iterable[str] = (),
+    context: _McpRenderContext | None = None,
 ) -> bytes:
     path = target / ".cursor" / "mcp.json"
     doc: dict[str, Any] = _load_json_or_empty(path)
@@ -4988,7 +5168,7 @@ def _render_cursor_mcp_json(
     drop_names = tuple(prune_names)
     for name in drop_names:
         servers.pop(name, None)
-    mcp_servers = _canonicalize_managed_servers(target, mcp_servers)
+    mcp_servers = _prepare_mcp_merge(target, servers, mcp_servers, harness="cursor", context=context)
     for name, spec in mcp_servers.items():
         previous = servers.get(name, {})
         if not isinstance(previous, Mapping):
@@ -5002,11 +5182,12 @@ def _write_cursor_mcp_json(
     mcp_servers: Mapping[str, Mapping[str, Any]],
     *,
     prune_names: Iterable[str] = (),
+    context: _McpRenderContext | None = None,
 ) -> dict[str, str]:
     """Deep-merge managed servers into ``<target>/.cursor/mcp.json``."""
     path = target / ".cursor" / "mcp.json"
     existed = path.exists()
-    rendered = _render_cursor_mcp_json(target, mcp_servers, prune_names=prune_names)
+    rendered = _render_cursor_mcp_json(target, mcp_servers, prune_names=prune_names, context=context)
     if _file_has_bytes(path, rendered):
         return {"path": ".cursor/mcp.json", "action": "unchanged"}
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -5019,6 +5200,7 @@ def _render_vscode_mcp_json(
     mcp_servers: Mapping[str, Mapping[str, Any]],
     *,
     prune_names: Iterable[str] = (),
+    context: _McpRenderContext | None = None,
 ) -> bytes:
     """Pure render half of the .vscode/mcp.json seam: read the existing
     file (if any), compose managed servers under ``servers``, and
@@ -5037,7 +5219,7 @@ def _render_vscode_mcp_json(
     drop_names = tuple(prune_names)
     for name in drop_names:
         servers.pop(name, None)
-    mcp_servers = _canonicalize_managed_servers(target, mcp_servers)
+    mcp_servers = _prepare_mcp_merge(target, servers, mcp_servers, harness="vscode", context=context)
     for name, spec in mcp_servers.items():
         previous = servers.get(name, {})
         if not isinstance(previous, Mapping):
@@ -5051,36 +5233,43 @@ def _write_vscode_mcp_json(
     mcp_servers: Mapping[str, Mapping[str, Any]],
     *,
     prune_names: Iterable[str] = (),
+    context: _McpRenderContext | None = None,
 ) -> dict[str, str]:
     """Deep-merge managed servers into ``<target>/.vscode/mcp.json`` under
     ``servers``. Creates the ``.vscode`` directory if absent."""
     path = target / ".vscode" / "mcp.json"
     existed = path.exists()
-    rendered = _render_vscode_mcp_json(target, mcp_servers, prune_names=prune_names)
+    rendered = _render_vscode_mcp_json(target, mcp_servers, prune_names=prune_names, context=context)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(rendered)
     return {"path": ".vscode/mcp.json", "action": "merged" if existed else "created"}
 
 
 def _load_codex_config(path: Path) -> Any:
+    return _load_mcp_toml_config(path, harness="codex")
+
+
+def _load_mcp_toml_config(path: Path, *, harness: str) -> Any:
+    error = f"Invalid {harness.capitalize()} config: {path}"
     if path.exists():
         try:
             doc = tomlkit.parse(path.read_text())
         except (tomlkit.exceptions.TOMLKitError, UnicodeDecodeError) as exc:
-            raise InvalidCodexConfigError(f"Invalid Codex config: {path}") from exc
+            raise InvalidCodexConfigError(error) from exc
     else:
         doc = tomlkit.document()
 
-    for key in ("mcp_servers", "marketplaces", "plugins"):
+    keys = ("mcp_servers", "marketplaces", "plugins") if harness == "codex" else ("mcp_servers",)
+    for key in keys:
         if key not in doc:
             continue
         if not isinstance(doc[key], Mapping):
-            raise InvalidCodexConfigError(f"Invalid Codex config: {path}: {key} must be a table")
+            raise InvalidCodexConfigError(f"{error}: {key} must be a table")
         for name, value in doc[key].items():
             if not isinstance(value, Mapping):
-                raise InvalidCodexConfigError(f"Invalid Codex config: {path}: {key}.{name} must be a table")
+                raise InvalidCodexConfigError(f"{error}: {key}.{name} must be a table")
             if key == "mcp_servers" and "env" in value and not isinstance(value["env"], Mapping):
-                raise InvalidCodexConfigError(f"Invalid Codex config: {path}: {key}.{name}.env must be a table")
+                raise InvalidCodexConfigError(f"{error}: {key}.{name}.env must be a table")
     return doc
 
 
@@ -5089,6 +5278,7 @@ def _render_codex_config(
     mcp_servers: Mapping[str, Mapping[str, Any]],
     *,
     prune_names: Iterable[str] = (),
+    context: _McpRenderContext | None = None,
 ) -> bytes:
     """Pure render half of the .codex/config.toml seam: read the existing
     TOML (if any), replace the ``[mcp_servers.<name>]`` tables for each
@@ -5101,8 +5291,29 @@ def _render_codex_config(
     the managed tables are added; see ``_render_mcp_json`` for the
     contract. Line endings normalize to LF; comments inside replaced managed
     tables are not guaranteed to survive."""
-    path = target / ".codex" / "config.toml"
-    doc = _load_codex_config(path)
+    return _render_mcp_toml_config(target, mcp_servers, harness="codex", prune_names=prune_names, context=context)
+
+
+def _render_grok_config(
+    target: Path,
+    mcp_servers: Mapping[str, Mapping[str, Any]],
+    *,
+    prune_names: Iterable[str] = (),
+    context: _McpRenderContext | None = None,
+) -> bytes:
+    return _render_mcp_toml_config(target, mcp_servers, harness="grok", prune_names=prune_names, context=context)
+
+
+def _render_mcp_toml_config(
+    target: Path,
+    mcp_servers: Mapping[str, Mapping[str, Any]],
+    *,
+    harness: str,
+    prune_names: Iterable[str],
+    context: _McpRenderContext | None,
+) -> bytes:
+    path = target / f".{harness}/config.toml"
+    doc = _load_mcp_toml_config(path, harness=harness)
     # Shared with the plugins/marketplaces roots: an absent root is created,
     # an inline root becomes a super-table, a standard table is returned as is.
     servers_table = _codex_activation_root(doc, "mcp_servers")
@@ -5112,7 +5323,7 @@ def _render_codex_config(
         if name in servers_table:
             del servers_table[name]
 
-    mcp_servers = _canonicalize_managed_servers(target, mcp_servers)
+    mcp_servers = _prepare_mcp_merge(target, servers_table, mcp_servers, harness=harness, context=context)
     for name, spec in mcp_servers.items():
         new_table = tomlkit.table()
         # Commands and transport are generated; preferences and unknown keys
@@ -5138,6 +5349,7 @@ def _write_codex_config(
     mcp_servers: Mapping[str, Mapping[str, Any]],
     *,
     prune_names: Iterable[str] = (),
+    context: _McpRenderContext | None = None,
 ) -> dict[str, str]:
     """Replace the ``[mcp_servers.<name>]`` tables in
     ``<target>/.codex/config.toml`` for each managed server, leaving every
@@ -5145,10 +5357,25 @@ def _write_codex_config(
     inside replaced managed tables are not guaranteed to survive."""
     path = target / ".codex" / "config.toml"
     existed = path.exists()
-    rendered = _render_codex_config(target, mcp_servers, prune_names=prune_names)
+    rendered = _render_codex_config(target, mcp_servers, prune_names=prune_names, context=context)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(rendered)
     return {"path": ".codex/config.toml", "action": "merged" if existed else "created"}
+
+
+def _write_grok_config(
+    target: Path,
+    mcp_servers: Mapping[str, Mapping[str, Any]],
+    *,
+    prune_names: Iterable[str] = (),
+    context: _McpRenderContext | None = None,
+) -> dict[str, str]:
+    path = target / _GROK_MCP_CONFIG_PATH
+    existed = path.exists()
+    rendered = _render_grok_config(target, mcp_servers, prune_names=prune_names, context=context)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(rendered)
+    return {"path": _GROK_MCP_CONFIG_PATH, "action": "merged" if existed else "created"}
 
 
 def _set_git_hooks_path(

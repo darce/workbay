@@ -3,6 +3,11 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.31] — 2026-11-30
+
+### Changed
+- Enforce harness-bound tool-serving carrier clamping for unprobed and Antigravity harnesses and retire legacy over-64-character MCP tool identifiers from the serving index.
+
 ## [0.3.30] — 2026-11-30
 
 ### Added

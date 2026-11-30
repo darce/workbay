@@ -411,7 +411,7 @@ def _load_agy_plugin_hook_pairs(repo_root: Path) -> set[tuple[str, str]]:
 
 def _load_guard_wrap_module(repo_root: Path = REPO_ROOT):
     """Import the renderer's ``wrap_guard_command`` so checker and renderer
-    classify the internal fail-open wrapper prefix identically
+    classify the guard wrapper prefix identically
     (single-sourced from the stdlib-only payload module ``_guard_wrap.py`` —
     a local reimplementation would be a second opinion).
     """
@@ -778,12 +778,8 @@ def _check_hooks(contract: dict, *, repo_root: Path = REPO_ROOT) -> CheckFinding
                 errors.append(
                     f"hook `{item['id']}` ({stage}) declares `cursor_enabled: false` but still sets cursor_command"
                 )
-            # VS Code / Codex / Grok configs are generated with the fail-open
-            # wrapper prefix (internal); membership is checked against
-            # the wrapped form. Legacy Claude settings stay verify-only on raw
-            # commands; ``fail_mode: closed`` entries are policy-aware wrapped
-            # (implementation note C3) so a raw flag cannot pass as blocking. Wholesale-
-            # managed settings compare the managed subtree.
+            # Check the runner and declared failure mode together. Claude
+            # wraps closed guards and runs legacy workflow commands directly.
             fail_mode = item.get("fail_mode")
             claude_expected = claude_command
             if has_claude_command and fail_mode == "closed":
@@ -1509,16 +1505,19 @@ def _check_branch_isolation(
         {},
     )
     claude_command = _render_hook_command(main_guard, "claude_command", repo_root)
+    fail_mode = main_guard.get("fail_mode")
+    wrap = _load_wrap_guard_command()
     if claude_payload is not None:
+        expected_claude_main_guard = claude_command or 'bash "$CLAUDE_PROJECT_DIR/scripts/hooks/guard-main-branch.sh"'
+        if fail_mode == "closed":
+            expected_claude_main_guard = wrap(expected_claude_main_guard, fail_mode=fail_mode)
         claude_main_guard_entry = next(
             (
                 entry
                 for entry in claude_payload.get("hooks", {}).get("PreToolUse", [])
                 if any(
                     isinstance(hook, dict)
-                    and hook.get("command") == (
-                        claude_command or 'bash "$CLAUDE_PROJECT_DIR/scripts/hooks/guard-main-branch.sh"'
-                    )
+                    and hook.get("command") == expected_claude_main_guard
                     for hook in entry.get("hooks", [])
                 )
             ),
@@ -1528,9 +1527,7 @@ def _check_branch_isolation(
             errors.append("branch_isolation: Claude PreToolUse missing `guard-main-branch.sh` entry")
         elif claude_main_guard_entry.get("matcher") != EDIT_TOOL_MATCHER:
             errors.append(f"branch_isolation: Claude `guard-main-branch.sh` entry must scope to `{EDIT_TOOL_MATCHER}`")
-    # The generated VS Code config carries the internal fail-open
-    # wrapper prefix; expectation is derived through the same transform.
-    expected_vscode_main_guard = _load_wrap_guard_command()("python3 .github/hooks/guard-main-branch.py")
+    expected_vscode_main_guard = wrap("python3 .github/hooks/guard-main-branch.py", fail_mode=fail_mode)
     main_guard_entry = next(
         (
             entry
@@ -2017,6 +2014,7 @@ def run_checks(
     packages_root: Path = PACKAGES_ROOT,
 ) -> CheckFindings:
     errors = CheckFindings()
+    errors.extend(_load_guard_wrap_module().pre_tool_use_fail_mode_errors(contract.get("hooks") or {}))
     errors.extend(_check_hooks(contract, repo_root=repo_root))
     # internal: real-contract completeness gate. Lives here (not in
     # _check_hooks) so fixture/legacy contracts passed to _check_hooks by

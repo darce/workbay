@@ -329,6 +329,47 @@ mcp-workbay-handoff --workspace-root /path/to/workspace review-findings --operat
 mcp-workbay-handoff --workspace-root /path/to/workspace integrity-check --kind close
 ```
 
+### Handoff taxonomy
+
+Run these host commands against an initialized v55 database.
+
+```bash
+mcp-workbay-handoff --workspace-root /path/to/workspace taxonomy-extract
+mcp-workbay-handoff --workspace-root /path/to/workspace taxonomy-status --scope TASK-REF
+mcp-workbay-handoff --workspace-root /path/to/workspace taxonomy-rebuild
+```
+
+Each scope is a task reference within the workspace database. Extraction
+reconciles live and archived evidence in batches. Rebuild discards unpublished
+proposals and reconstructs observations from the same source rows and vectors.
+Once the database contains signed approvals, use extract to refresh evidence and
+retain the consumed grants.
+
+The host pipeline stages proposals with observation IDs. Use
+`taxonomy_approval_payload` to obtain the exact bytes for operator review and
+signing. Configure `WORKBAY_TAXONOMY_VERIFY_KEY` on the host with the hex-encoded
+raw Ed25519 public key. Pass the signature and the same grant fields to
+`approve_taxonomy_subject`. Approval checks the source and model lineage again
+inside the write transaction. For a replacement, pass the previous approved
+subject's ID and revision as `supersedes_subject_id` and `supersedes_subject_rev`
+when generating and consuming the grant.
+
+Query expansion defaults to off. Pass `use_taxonomy_expansion=True` to
+`search_handoff` in a resolved task scope. The result includes `taxonomy_rev_id`.
+The same option on a compaction recording includes decisions found through
+approved synonyms and records the revision used in the receipt.
+
+Compare `taxonomy_lexical` with `lexical` on a snapshot using held-out resume
+queries. The judgments file is a JSON array of objects with `query_id`, `query`,
+`task_ref`, and `relevant`. Each `relevant` array contains `[record_type, record_id]`
+pairs and can be empty for a query with no relevant records.
+
+```bash
+WORKBAY_RETRIEVAL_EVAL_SNAPSHOT=/path/to/snapshot/handoff.db \
+  python -m workbay_handoff_mcp.embeddings.retrieval_eval_cli \
+  --fixture snapshot --taxonomy-expansion --judgments /path/to/judgments.json
+```
+
 ## Slice-complete Decision IDs
 
 Do not hard-code the slice-complete regex in client prompts or scripts. Treat `get_handoff_state(sections="identity").data.limits.write.slice_complete_decision_id` as the authoritative registry, and use `validate_decision_id(decision=..., decision_kind="slice_complete")` for side-effect-free preflight when composing ids outside `close_slice(author_tag=..., work_ref=..., slug=...)`.

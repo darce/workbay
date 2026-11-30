@@ -73,8 +73,11 @@ from workbay_orchestrator_mcp.orchestration.offload_timeout_ssot import (
 from workbay_orchestrator_mcp.orchestration.openrouter_lane_config import OPENROUTER_TIMEOUT_CAP
 from workbay_orchestrator_mcp.orchestration.remote_exec_staging_reaper import STAGING_DIR_PREFIX
 from workbay_orchestrator_mcp.orchestration.remote_sandbox_reap import (
+    _REAP_PROBE_BATCH_HEADER,
     LANE_OCCUPANT_LIVE_FUNCTION,
     SSH_TIMEOUT_S,
+    _reap_remaining,
+    _ReapDeadlineExhausted,
     _resolve_sandbox_root,
     _sh_single_quote,
 )
@@ -106,8 +109,8 @@ REAP_LIST_CAP = 50
 REMOTE_REAP_HOLDS_LIMIT = 50
 REMOTE_REAP_RECEIPT_MAX_BYTES = 32 * 1024
 REMOTE_REAP_TIMEOUT_S = 120.0
-# ur-rp-23: evidence retention runs after the reap returns, on the same deadline. Its
-# listing call normally gets SSH_TIMEOUT_S, so the wait stated to the VM leaves that out.
+REMOTE_REAP_PAGE_LIMIT = 16
+# Leave time to return the VM receipt and retain evidence on the same deadline.
 REMOTE_REAP_EVIDENCE_RESERVE_S = SSH_TIMEOUT_S
 REMOTE_REAP_INTERVAL_S = 1800.0
 REMOTE_DISK_FLOOR_MB = 8192
@@ -187,6 +190,7 @@ REMOTE_REAP_SUMMARY_KEYS = (
 # tuple, so every field the shell emits MUST be listed here or every real reap
 # fails with `invalid_reap_summary` (VMREAP-TMP-SCRATCH-UNSWEPT-01).
 REMOTE_REAP_OPTIONAL_SUMMARY_KEYS = (
+    "sweep_budget_exhausted",
     "released_to_reclaim",
     "release_pending_bytes",
     "free_after",
@@ -411,6 +415,52 @@ def _fit_reap_receipt(summary: Mapping[str, Any], limit: int) -> str:
     return json.dumps(receipt, separators=(",", ":"), sort_keys=True)
 
 
+def _standalone_reap_page_proofs(
+    workspace: Path,
+    rows: Sequence[Mapping[str, Any]],
+    keys: Sequence[str],
+    ssh_runner: Callable[..., Any],
+    sandbox_root: str,
+    *,
+    idle_seconds: int,
+    deadline: float,
+    probe_refusals: dict[str, tuple[str, tuple[str, ...]]] | None,
+) -> dict[str, Any]:
+    from . import remote_sandbox_reap as native
+
+    listed, error = native._list_remote_sandboxes(
+        ssh_runner, sandbox_root, target_keys=keys, timeout=_reap_remaining(deadline)
+    )
+    if error is not None:
+        logger.warning("standalone reap page listing failed: %s", _cap_reap_error(error))
+        return {}
+    indexed = {key: [] for key in keys}
+    for row, key in native._index_rows(rows, task_ref=""):
+        if key in indexed:
+            indexed[key].append((row, key))
+    items = [item for item in listed if isinstance(item, native._ListedSandbox) and item.key in indexed]
+    proofs: dict[str, native._RowlessProof] = {}
+
+    def classify(item: native._ListedSandbox, probe: native.SshRunner) -> native.SandboxVerdict:
+        return native._classify(
+            item,
+            indexed[item.key],
+            workspace,
+            ssh_runner=probe,
+            sandbox_root=sandbox_root,
+            idle_seconds=idle_seconds,
+            rowless_proofs=proofs,
+            deadline=deadline,
+        )
+
+    for verdict in native._classify_reap_page(items, classify, ssh_runner=ssh_runner, deadline=deadline):
+        if verdict.kind != native.KIND_SANDBOX_HARVESTED:
+            proofs.pop(verdict.sandbox_key, None)
+            if probe_refusals is not None and verdict.probe_refusal is not None:
+                probe_refusals[verdict.sandbox_key] = verdict.probe_refusal
+    return proofs
+
+
 def _standalone_reap_custody_script(
     workspace: Path,
     rows: Sequence[Mapping[str, Any]],
@@ -418,77 +468,36 @@ def _standalone_reap_custody_script(
     ssh_runner: Callable[..., Any],
     *,
     idle_seconds: int,
-    timeout: float,
+    timeout: float = REMOTE_REAP_TIMEOUT_S,
+    deadline: float | None = None,
     probe_refusals: dict[str, tuple[str, tuple[str, ...]]] | None = None,
 ) -> str:
     """Carry the native per-key proof and its unchanged locked checks to the sweep.
 
-    Terminal status selects ownership candidates only. No proof is minted for
-    a failed classification, missing key, or an out-of-selection response.
-    Proofs are built only for authorized keys with a present sandbox: the
-    key-free inventory names them, so the terminal history never reaches the
-    VM and its size never bounds the sweep. A key left unproved by an error or
-    the deadline has no case below and is held; the sweep itself still runs.
+    Each authorized key in this page still needs the native source proof. A
+    key left unproved has no case below and is held by the sweep.
     """
     from . import remote_sandbox_reap as native
 
-    expires = time.monotonic() + timeout
+    expires = time.monotonic() + timeout if deadline is None else deadline
     sandbox_root = native._resolve_sandbox_root(None)
-    proofs: dict[str, native._RowlessProof] = {}
+    proofs = {}
     if keys and sandbox_root is not None:
         try:
-            inventory, error = native._list_remote_sandboxes(
+            proofs = _standalone_reap_page_proofs(
+                workspace,
+                rows,
+                keys,
                 ssh_runner,
                 sandbox_root,
-                inventory_only=True,
-                timeout=min(timeout, native.SSH_TIMEOUT_S),
+                idle_seconds=idle_seconds,
+                deadline=expires,
+                probe_refusals=probe_refusals,
             )
-            authorized = frozenset(keys)
-            present = (
-                tuple(
-                    dict.fromkeys(
-                        item.key
-                        for item in inventory
-                        if isinstance(item, native._ListedSandbox) and item.key in authorized
-                    )
-                )
-                if error is None
-                else ()
-            )
-            if present:
-                listed, error = native._list_remote_sandboxes(
-                    ssh_runner,
-                    sandbox_root,
-                    target_keys=present,
-                    timeout=min(max(0.0, expires - time.monotonic()), native._remote_list_timeout(len(present))),
-                )
-                indexed = native._index_rows(rows, task_ref="") if error is None else []
-                for item in listed if error is None else ():
-                    if not isinstance(item, native._ListedSandbox) or item.key not in present:
-                        continue
-                    if time.monotonic() >= expires:
-                        break
-                    try:
-                        verdict = native._classify(
-                            item,
-                            indexed,
-                            workspace,
-                            ssh_runner=ssh_runner,
-                            sandbox_root=sandbox_root,
-                            idle_seconds=idle_seconds,
-                            rowless_proofs=proofs,
-                        )
-                    except Exception as exc:  # noqa: BLE001 — an unbuilt proof holds the key
-                        logger.warning("standalone reap proof for %s not built: %s", item.key, _cap_reap_error(exc))
-                        proofs.pop(item.key, None)
-                        continue
-                    if verdict.kind != native.KIND_SANDBOX_HARVESTED:
-                        proofs.pop(item.key, None)
-                        if probe_refusals is not None and verdict.probe_refusal is not None:
-                            probe_refusals[item.key] = verdict.probe_refusal
+        except _ReapDeadlineExhausted:
+            raise
         except Exception as exc:  # noqa: BLE001 — every key stays held; the sweep still runs
             logger.warning("standalone reap proofs not built: %s", _cap_reap_error(exc))
-            proofs.clear()
             if probe_refusals is not None:
                 probe_refusals.clear()
     cases = []
@@ -530,7 +539,7 @@ def _standalone_reap_custody_script(
     # the entire child, including shell opens, exactly as on the native path.
     checks = f"""# WORKBAY_STANDALONE_REAP_CUSTODY
 set -eu
-{native._remote_helpers(sandbox_root or "workbay-sandbox", operation_timeout=max(0, expires - time.monotonic()), mapped_proof=True)}
+{native._remote_helpers(sandbox_root or "workbay-sandbox", mapped_proof=True)}
 {native._RESCUE_PRESENCE_SH}
 {native._rescue_custody_probe()}
 _sd="$ROOT/$_sk"
@@ -539,7 +548,7 @@ if [ -L "$ROOT/.lane-live-$_sk" ] || {{ [ -e "$ROOT/.lane-live-$_sk" ] && [ ! -f
 fi
 {native._locked_reap_custody_checks(idle_seconds, exclusion_receipt=True)}
 """
-    bounded = native._bounded_native_script(checks, "content_deadline")
+    bounded = native._bounded_native_script(checks, "content_deadline", inherit_deadline=True)
     release_function = (
         """_workbay_reap_release_proof() {
 case "$1" in
@@ -579,10 +588,23 @@ def run_remote_sandbox_reap(
     timeout_seconds: float | None = None,
     eligible_keys: Iterable[str] | None = None,
     evidence_runner: Callable[..., Any] | None = None,
+    limit: int = REMOTE_REAP_PAGE_LIMIT,
+    cursor: str | None = None,
+    owner_task_ref: str | None = None,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
-    """Run the VM sweep with exact per-key native custody authorization."""
-    effective_timeout = REMOTE_REAP_TIMEOUT_S if timeout_seconds is None else timeout_seconds
-    deadline = time.monotonic() + effective_timeout
+    """Sweep one page of terminal sandboxes, optionally scoped by ownership."""
+    from . import remote_sandbox_reap as native
+
+    if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+        return {"ok": False, "applied": False, "task_ref": task_ref, "error": "invalid_reap_limit"}
+    if cursor is not None and (not isinstance(cursor, str) or (cursor and not native._LANE_KEY_RE.fullmatch(cursor))):
+        return {"ok": False, "applied": False, "task_ref": task_ref, "error": "invalid_reap_cursor"}
+    if owner_task_ref is not None and (not isinstance(owner_task_ref, str) or not owner_task_ref.strip()):
+        return {"ok": False, "applied": False, "task_ref": task_ref, "error": "invalid_reap_owner_task_ref"}
+    if deadline is None:
+        effective_timeout = REMOTE_REAP_TIMEOUT_S if timeout_seconds is None else timeout_seconds
+        deadline = time.monotonic() + effective_timeout
     workspace = Path(root)
     command_runner = runner if runner is not None else subprocess.run
     argv = [str(workspace / "scripts" / "remote_agent.sh"), "reap"]
@@ -593,11 +615,9 @@ def run_remote_sandbox_reap(
     rows_fn = list_rows if list_rows is not None else lambda: _authorized_reap_rows(root)
     try:
         rows = list(rows_fn())
-        terminal_keys = _terminal_reap_allowlist(rows)
+        terminal_keys = set(_terminal_reap_allowlist(rows, task_ref=owner_task_ref))
         if eligible_keys is not None:
-            requested_keys = set(eligible_keys)
-            terminal_keys = [key for key in terminal_keys if key in requested_keys]
-        eligible_keys = terminal_keys
+            terminal_keys.intersection_update(eligible_keys)
     except Exception as exc:  # noqa: BLE001 — missing authority must fail closed
         # Both cases stay fail-closed; only the label differs. An unreadable
         # runtime is a wiring bug and must not hide inside the string a denied
@@ -611,27 +631,48 @@ def run_remote_sandbox_reap(
             "authorization_error_kind": "runtime_not_configured" if unconfigured else "authorization_failed",
             "authorization_error": _cap_reap_error(exc),
         }
-    argv.append("--authorized-only")
-    argv.append("--eligible-keys-stdin")
-    # ur-rp-23: state the reap's share of the wait, so the VM's /tmp accounting window ends
-    # before the evidence reserve. Only the stated wait shrinks; the subprocess timeout does not.
-    stated_budget = max(0, math.floor(effective_timeout - REMOTE_REAP_EVIDENCE_RESERVE_S))
-    argv.extend(("--caller-budget-seconds", str(stated_budget)))
-    eligible_payload = "\n".join(eligible_keys)
-    if eligible_payload:
-        eligible_payload += "\n"
+    argv.extend(("--authorized-only", "--eligible-keys-stdin"))
 
-    def run_proof_ssh(script: str, *, timeout: float | None = None) -> Any:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError("source authorization budget exhausted")
-        probe_timeout = min(remaining, timeout if timeout is not None else SSH_TIMEOUT_S)
+    def run_reap_ssh(script: str, *, timeout: float | None = None) -> Any:
+        remaining = _reap_remaining(deadline)
+        wait = remaining if timeout is None else min(remaining, timeout)
         if evidence_runner is not None:
-            return evidence_runner(script, timeout=probe_timeout)
-        return _default_sandbox_ssh_runner(script, timeout=probe_timeout, workspace_root=root)
+            return evidence_runner(script, timeout=wait)
+        return _default_sandbox_ssh_runner(script, timeout=wait, workspace_root=root)
 
+    page_keys: list[str] = []
+    continuation: dict[str, Any] = {}
     probe_refusals: dict[str, tuple[str, tuple[str, ...]]] = {}
     try:
+        # Intersect the key-free VM inventory with repository authority before
+        # paging. Archived rows for absent sandboxes never fill a page.
+        sandbox_root = native._resolve_sandbox_root(None)
+        if sandbox_root is not None and any(key > (cursor or "") for key in terminal_keys):
+            try:
+                inventory, inventory_error = native._list_remote_sandboxes(
+                    run_reap_ssh, sandbox_root, inventory_only=True, timeout=_reap_remaining(deadline)
+                )
+            except RuntimeError as exc:
+                inventory, inventory_error = native._RemoteSandboxListing(), _cap_reap_error(exc)
+            if inventory_error is None:
+                present = sorted(
+                    {
+                        item.key
+                        for item in inventory
+                        if isinstance(item, native._ListedSandbox)
+                        and item.key in terminal_keys
+                        and item.key > (cursor or "")
+                    }
+                )
+                page_keys = present[:limit]
+                if len(present) > limit:
+                    continuation = {"partial": True, "next_cursor": page_keys[-1]}
+            else:
+                continuation = {
+                    "partial": True,
+                    "next_cursor": cursor or "",
+                    "inventory_error": _cap_reap_error(inventory_error),
+                }
         # A private, short-lived host script is streamed with the remote body;
         # no VM path or environment sentinel can confer deletion authority.
         with tempfile.TemporaryDirectory(prefix="workbay-reap-custody-") as proof_dir:
@@ -640,22 +681,30 @@ def run_remote_sandbox_reap(
                 _standalone_reap_custody_script(
                     workspace,
                     rows,
-                    eligible_keys,
-                    run_proof_ssh,
+                    page_keys,
+                    run_reap_ssh,
                     idle_seconds=max(0, int(idle_seconds if idle_seconds is not None else 21_600)),
-                    timeout=max(0, deadline - time.monotonic()),
+                    deadline=deadline,
                     probe_refusals=probe_refusals,
                 ),
                 encoding="utf-8",
             )
+            reap_timeout = _reap_remaining(deadline)
+            # The VM's acting and accounting windows share this budget.
+            # Reserve time for receipt transport and evidence retention.
+            evidence_reserve = min(REMOTE_REAP_EVIDENCE_RESERVE_S, reap_timeout / 2)
+            stated_budget = math.floor(reap_timeout - evidence_reserve)
+            if stated_budget < 1:
+                raise _ReapDeadlineExhausted("remote sandbox reap deadline exhausted")
+            argv.extend(("--caller-budget-seconds", str(stated_budget)))
             argv.extend(("--custody-checks-file", str(custody_file)))
             proc = command_runner(
                 argv,
                 capture_output=True,
                 text=True,
                 check=False,
-                timeout=effective_timeout,
-                input=eligible_payload,
+                timeout=reap_timeout,
+                input="".join(f"{key}\n" for key in page_keys),
             )
     except subprocess.TimeoutExpired as exc:
         payload: dict[str, Any] = {
@@ -670,6 +719,17 @@ def run_remote_sandbox_reap(
         if apply:
             payload["reconciliation_evidence"] = "$REMOTE_AGENT_ROOT/.reap-outcomes.jsonl"
         return payload
+    except _ReapDeadlineExhausted:
+        return {
+            "ok": True,
+            "applied": False,
+            "application_state": "not_applied",
+            "task_ref": task_ref,
+            "partial": True,
+            "next_cursor": cursor or "",
+            "partial_reason": "deadline_exhausted",
+            "authorized_key_count": len(terminal_keys),
+        }
     except OSError as exc:
         return {"ok": False, "applied": False, "task_ref": task_ref, "error": f"{type(exc).__name__}: {exc}"}
     stdout = str(getattr(proc, "stdout", "") or "")
@@ -796,18 +856,19 @@ def run_remote_sandbox_reap(
             "error": "reap_lock_held" if returncode == 75 else f"remote_agent exited {returncode}",
             "stderr": stderr[:REAP_ERROR_CAP] or None,
         }
+    applied: bool | None = bool(apply)
+    if summary.get("sweep_budget_exhausted"):
+        continuation.update(partial=True, next_cursor=cursor or "", partial_reason="deadline_exhausted")
+        if apply and summary.get("degraded_reason") == "sweep_deadline":
+            applied = None
+            continuation.update(
+                application_state="indeterminate",
+                partial_application_possible=True,
+                reconciliation_evidence="$REMOTE_AGENT_ROOT/.reap-outcomes.jsonl",
+            )
+        elif summary.get("degraded_reason") == "deadline_exhausted":
+            applied = False
     # Sandbox reap owns sandbox authorization; Python owns evidence retention.
-    from .remote_sandbox_reap import reap_remote_evidence
-
-    def run_evidence_ssh(script: str, *, timeout: float | None = None) -> Any:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError("evidence maintenance budget exhausted")
-        effective_timeout = min(remaining, timeout) if timeout is not None else remaining
-        if evidence_runner is not None:
-            return evidence_runner(script, timeout=effective_timeout)
-        return _default_sandbox_ssh_runner(script, timeout=effective_timeout, workspace_root=root)
-
     evidence_error = None
     for status in (
         "reaped",
@@ -820,12 +881,12 @@ def run_remote_sandbox_reap(
         summary[f"evidence_{status}"] = 0
     summary["evidence_candidates_remaining"] = 0
     try:
-        evidence_report = reap_remote_evidence(ssh_runner=run_evidence_ssh, dry_run=not apply)
+        evidence_report = native.reap_remote_evidence(ssh_runner=run_reap_ssh, dry_run=not apply, deadline=deadline)
         evidence_error = evidence_report.probe_error
         holds = list(summary.get("holds", []))
         reported_keys = {hold["key"] for hold in holds}
         for hold in evidence_report.holds:
-            if hold["key"] and hold["key"] not in eligible_keys and hold["key"] not in reported_keys:
+            if hold["key"] and hold["key"] not in terminal_keys and hold["key"] not in reported_keys:
                 holds.append(hold)
                 reported_keys.add(hold["key"])
         summary["holds"] = holds
@@ -850,7 +911,7 @@ def run_remote_sandbox_reap(
             type(exc).__name__,
             exc,
         )
-    rationale = _fit_reap_receipt(summary, RATIONALE_HARD_LIMIT_CHARS)
+    rationale = _fit_reap_receipt({**summary, **continuation}, RATIONALE_HARD_LIMIT_CHARS)
     try:
         decision_result = decision_fn(
             session="remote-sandbox-reap",
@@ -861,11 +922,12 @@ def run_remote_sandbox_reap(
     except Exception as exc:  # noqa: BLE001 — deletion cannot be rolled back
         return {
             "ok": False,
-            "applied": bool(apply),
+            "applied": applied,
             "task_ref": task_ref,
             "summary": summary,
             "error": "decision_record_failed",
             "decision_error": _cap_reap_error(f"{type(exc).__name__}: {exc}"),
+            **continuation,
         }
     decision_ok = not isinstance(decision_result, Mapping) or decision_result.get("ok") is not False
     resolved_task = task_ref
@@ -875,14 +937,15 @@ def run_remote_sandbox_reap(
             resolved_task = str(scope.get("task_ref") or "") or None
     payload: dict[str, Any] = {
         "ok": decision_ok,
-        "applied": bool(apply),
+        "applied": applied,
         "task_ref": resolved_task,
         "summary": summary,
         # An empty allowlist is a legitimate authorized sweep that reclaims
         # nothing; it is not the authority read failing. Report the count so the
         # two are distinguishable from the receipt alone.
-        "authorized_key_count": len(eligible_keys),
+        "authorized_key_count": len(terminal_keys),
         "evidence_error": evidence_error,
+        **continuation,
     }
     if not decision_ok:
         payload["error"] = "decision_record_failed"
@@ -1025,6 +1088,12 @@ def record_remote_sandbox_reap_run(
             last_outcome=str(report.get("outcome") or report.get("skip_reason") or "completed"),
             reap_requested=bool(stamp.get("reap_requested")) and generation > observed,
         )
+        for key in ("next_cursor", "harvest_next_cursor"):
+            if key in report:
+                if report[key]:
+                    stamp[key] = report[key]
+                else:
+                    stamp.pop(key, None)
         _atomic_write_remote_reap_stamp(state_dir, stamp)
 
 
@@ -1131,14 +1200,16 @@ def run_remote_sandbox_reap_maintenance(
             return _maintenance_payload(skipped=True, skip_reason="stamp_unreadable")
         budget = _env_nonnegative_float("WORKBAY_REMOTE_REAP_BUDGET_SEC", REMOTE_REAP_TIMEOUT_S)
         budget = budget if budget > 0 else REMOTE_REAP_TIMEOUT_S
+        deadline = time.monotonic() + budget
         try:
             report = run_remote_sandbox_reap(
                 root=root,
                 task_ref=task_ref,
                 apply=apply,
-                timeout_seconds=budget,
+                deadline=deadline,
                 runner=runner,
                 evidence_runner=evidence_runner,
+                cursor=stamp.get("next_cursor"),
             )
         except Exception as exc:  # noqa: BLE001 - remote maintenance is a daemon bulkhead
             payload = _maintenance_payload(skipped=True, skip_reason="reap_failed", error=str(exc))
@@ -1164,14 +1235,27 @@ def run_remote_sandbox_reap_maintenance(
                 )
             payload.update({key: value for key, value in summary.items() if key.startswith("evidence_")})
             payload["evidence_error"] = report.get("evidence_error") if isinstance(report, Mapping) else None
-        if apply:
+            if not payload["skipped"] and report.get("partial"):
+                for key in ("partial", "next_cursor", "partial_reason", "inventory_error"):
+                    if key in report:
+                        payload[key] = report[key]
+        if apply and payload.get("error") == "reap_timeout":
+            payload["harvest_deferred"] = "deadline_exhausted"
+        if apply and not payload["skipped"] and not payload.get("partial"):
             try:
+                _reap_remaining(deadline)
                 harvest_report = _default_reap_sandboxes(
                     task_ref,
                     rows=(),
                     root=root,
                     apply=True,
+                    deadline=deadline,
+                    limit=REMOTE_REAP_PAGE_LIMIT,
+                    cursor=stamp.get("harvest_next_cursor"),
+                    ssh_runner=evidence_runner,
                 )
+            except _ReapDeadlineExhausted:
+                payload["harvest_deferred"] = "deadline_exhausted"
             except Exception as exc:  # noqa: BLE001 — row-aware reap is a daemon bulkhead
                 payload["harvest_error"] = _cap_reap_error(exc)
             else:
@@ -1184,14 +1268,23 @@ def run_remote_sandbox_reap_maintenance(
                 payload["harvest_reaped"] = len(reaped) if isinstance(reaped, (list, tuple, set)) else 0
                 if harvest_error:
                     payload["harvest_error"] = _cap_reap_error(harvest_error)
+                if harvest_report is not None:
+                    payload["harvest_next_cursor"] = getattr(harvest_report, "next_cursor", None)
+                    if getattr(harvest_report, "partial", False):
+                        payload["harvest_partial"] = True
+                        payload["harvest_partial_reason"] = getattr(harvest_report, "partial_reason", None)
         # Preview runs must neither consume a post-merge request nor postpone
         # the next acting pass. Only an apply attempt advances the shared clock.
         if apply:
             receipt = {
                 "last_run_at": clock_now,
                 "gauge": _remote_reap_gauge(payload),
-                "outcome": payload.get("skip_reason") or "completed",
+                "outcome": payload.get("skip_reason") or ("partial" if payload.get("partial") else "completed"),
             }
+            if not payload["skipped"]:
+                receipt["next_cursor"] = payload.get("next_cursor")
+            if "harvest_next_cursor" in payload:
+                receipt["harvest_next_cursor"] = payload["harvest_next_cursor"]
             try:
                 record_remote_sandbox_reap_run(
                     state_dir, receipt, observed_request_generation=observed_request_generation
@@ -1292,7 +1385,7 @@ def remote_disk_floor_check(*, root: Path | str, floor_mb: int, log: LogFn) -> d
     }
 
 
-def _terminal_reap_allowlist(rows: Sequence[Mapping[str, Any]]) -> list[str]:
+def _terminal_reap_allowlist(rows: Sequence[Mapping[str, Any]], *, task_ref: str | None = None) -> list[str]:
     """Return keys whose every repository mapping is terminal.
 
     Absence from this repository is not global ownership proof because the VM
@@ -1304,14 +1397,17 @@ def _terminal_reap_allowlist(rows: Sequence[Mapping[str, Any]]) -> list[str]:
     )
 
     statuses_by_key: dict[str, set[str]] = {}
+    scoped_keys: set[str] = set()
     for row in rows:
         branch = str(row.get("branch") or "").strip()
         if not branch:
             continue
         key = _derive_lane_key(branch)
         statuses_by_key.setdefault(key, set()).add(str(row.get("status") or "").strip().lower())
+        if task_ref is None or row.get("task_ref") == task_ref:
+            scoped_keys.add(key)
     return sorted(
-        key for key, statuses in statuses_by_key.items() if statuses and statuses.issubset(TERMINAL_ROW_STATUSES)
+        key for key in scoped_keys if statuses_by_key[key].issubset(TERMINAL_ROW_STATUSES)
     )
 
 
@@ -2107,6 +2203,8 @@ def _default_sandbox_ssh_runner(
         raise RuntimeError("remote_sandbox_reap_unconfigured: remote gate host is unset")
     if _remote_host_is_malformed(host):
         raise RuntimeError(f"remote_sandbox_reap_host_refused: malformed host {host!r}")
+    # A batch can exceed the system's per-argument size limit.
+    batch = script.startswith(_REAP_PROBE_BATCH_HEADER)
     return (runner or subprocess.run)(
         [
             "ssh",
@@ -2116,12 +2214,13 @@ def _default_sandbox_ssh_runner(
             "ConnectTimeout=5",
             "--",
             host,
-            script,
+            "bash -s" if batch else script,
         ],
         capture_output=True,
         text=True,
         timeout=timeout,
         check=False,
+        **({"input": script} if batch else {}),
     )
 
 
@@ -2130,29 +2229,39 @@ def _default_reap_sandboxes(
     *,
     rows: Sequence[Mapping[str, Any] | Any],
     root: Path | str,
+    deadline: float | None = None,
+    limit: int | None = None,
+    cursor: str | None = None,
+    ssh_runner: Callable[..., Any] | None = None,
     **_: Any,
 ) -> Any:
     from workbay_orchestrator_mcp.orchestration.remote_sandbox_reap import (  # noqa: PLC0415
+        RemoteSandboxReapReport,
         _exclusion_keys_for_rows,
         reap_remote_sandboxes,
     )
 
-    if os.environ.get("PYTEST_CURRENT_TEST"):
+    if os.environ.get("PYTEST_CURRENT_TEST") and ssh_runner is None:
         raise RuntimeError("default remote sandbox reaper is forbidden under pytest")
     # Rowless means absent from a successfully loaded repository-wide registry,
     # never merely absent from the invoking task's slice. Fail closed if the
     # ownership registry cannot be loaded or is legitimately empty.
-    listed = _default_list_rows(None, include_terminal=True)
+    listed = _default_list_rows(None, include_terminal=True, deadline=deadline)
+    if not listed:
+        return RemoteSandboxReapReport(dry_run=False, skipped=True, skip_reason="registry_empty")
 
     def _runner(script: str, *, timeout: float | None = None) -> subprocess.CompletedProcess[str]:
         return _default_sandbox_ssh_runner(script, timeout=timeout, workspace_root=root)
 
     return reap_remote_sandboxes(
         task_ref,
-        ssh_runner=_runner,
+        ssh_runner=ssh_runner if ssh_runner is not None else _runner,
         primary_repo=Path(root),
         rows=listed,
         exclude_keys=_exclusion_keys_for_rows(listed),
+        deadline=deadline,
+        limit=limit,
+        cursor=cursor,
     )
 
 
@@ -2896,12 +3005,17 @@ def _unwrap_list_page(envelope: Any) -> dict[str, Any]:
     return data
 
 
-def _default_list_rows(task_ref: str | None, *, include_terminal: bool = False) -> list[dict[str, Any]]:
+def _default_list_rows(
+    task_ref: str | None, *, include_terminal: bool = False, deadline: float | None = None
+) -> list[dict[str, Any]]:
     from workbay_handoff_mcp.lanes_api import list_lanes  # noqa: PLC0415
 
     collected: list[dict[str, Any]] = []
     after_id: int | None = None
+    deadline_kwargs = {"deadline": deadline} if deadline is not None else {}
     while True:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise _ReapDeadlineExhausted("remote sandbox reap registry deadline exhausted")
         try:
             envelope = list_lanes(
                 task_ref=task_ref,
@@ -2909,10 +3023,13 @@ def _default_list_rows(task_ref: str | None, *, include_terminal: bool = False) 
                 status="all",
                 limit=100,
                 after_id=after_id,
+                **deadline_kwargs,
             )
         except CensusListError:
             raise
         except Exception as exc:  # noqa: BLE001 — failed list is not an empty census
+            if deadline is not None and (isinstance(exc, TimeoutError) or time.monotonic() >= deadline):
+                raise _ReapDeadlineExhausted("remote sandbox reap registry deadline exhausted") from exc
             raise CensusListError(f"{type(exc).__name__}: {exc}") from exc
         data = _unwrap_list_page(envelope)
         lanes = data.get("lanes") if isinstance(data.get("lanes"), list) else []
@@ -2923,7 +3040,7 @@ def _default_list_rows(task_ref: str | None, *, include_terminal: bool = False) 
         if not isinstance(next_after, int):
             raise CensusListError("unusable_page_shape: has_more without int next_after_id")
         after_id = next_after
-    dispatches = _latest_dispatch_ids(task_ref)
+    dispatches = _latest_dispatch_ids(task_ref, **deadline_kwargs)
     for row in collected:
         identity = _row_identity(row, str(task_ref or ""))
         if identity[1] and not row.get("dispatch_id") and identity in dispatches:
@@ -2933,8 +3050,10 @@ def _default_list_rows(task_ref: str | None, *, include_terminal: bool = False) 
     return [row for row in collected if str(row.get("status") or "") not in TERMINAL_STATUSES]
 
 
-def _latest_dispatch_ids(task_ref: str | None) -> dict[RowIdentity, str]:
+def _latest_dispatch_ids(task_ref: str | None, *, deadline: float | None = None) -> dict[RowIdentity, str]:
     try:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("deadline exhausted before dispatch lookup")
         from workbay_handoff_mcp.runtime import get_runtime_config  # noqa: PLC0415
         from workbay_handoff_mcp.shared_schema import connect_handoff_db  # noqa: PLC0415
 
@@ -2942,7 +3061,7 @@ def _latest_dispatch_ids(task_ref: str | None) -> dict[RowIdentity, str]:
         if not db_path.is_file():
             return {}
         found: dict[RowIdentity, str] = {}
-        with closing(connect_handoff_db(db_path, read_only=True)) as conn:
+        with closing(connect_handoff_db(db_path, read_only=True, deadline=deadline, min_busy_timeout_ms=50)) as conn:
             if task_ref:
                 rows = conn.execute(
                     """
@@ -2967,7 +3086,9 @@ def _latest_dispatch_ids(task_ref: str | None) -> dict[RowIdentity, str]:
             if key[1] and key not in found:
                 found[key] = str(dispatch_id).strip()
         return found
-    except Exception:  # noqa: BLE001 — default join is best-effort
+    except Exception as exc:  # noqa: BLE001 — default join is best-effort
+        if deadline is not None and (isinstance(exc, TimeoutError) or time.monotonic() >= deadline):
+            raise _ReapDeadlineExhausted("remote sandbox reap dispatch deadline exhausted") from exc
         return {}
 
 
@@ -3326,3 +3447,47 @@ def _default_record_decision(
         task_ref=task_ref,
         decision_origin="system",
     )
+
+
+def _remote_reap_main(argv: Sequence[str] | None = None) -> int:
+    import argparse
+
+    from workbay_handoff_mcp.config import RuntimeConfig
+
+    from workbay_orchestrator_mcp.api import configure_runtime
+
+    parser = argparse.ArgumentParser(description="Sweep a page of remote VM lane sandboxes. Dry-run by default.")
+    parser.add_argument("--workspace-root", type=Path, default=Path.cwd())
+    parser.add_argument("--state-dir", type=Path)
+    parser.add_argument("--task-ref", help="Decision task (default: active task).")
+    parser.add_argument("--owner-task-ref", help="Limit sandbox selection to this owner task.")
+    parser.add_argument("--apply", action="store_true")
+    parser.add_argument("--idle-seconds", type=int)
+    parser.add_argument("--limit", type=int, default=REMOTE_REAP_PAGE_LIMIT, help="Maximum sandboxes per page.")
+    parser.add_argument("--cursor", help="Resume with the previous page's next_cursor.")
+    args = parser.parse_args(argv)
+    if args.task_ref is not None and not args.task_ref.strip():
+        parser.error("--task-ref must be non-blank")
+    if args.owner_task_ref is not None and not args.owner_task_ref.strip():
+        parser.error("--owner-task-ref must be non-blank")
+    if args.idle_seconds is not None and args.idle_seconds < 0:
+        parser.error("--idle-seconds must be non-negative")
+    if args.limit < 1:
+        parser.error("--limit must be positive")
+    config = RuntimeConfig.for_repo(args.workspace_root, state_dir=args.state_dir)
+    configure_runtime(config)
+    report = run_remote_sandbox_reap(
+        root=config.workspace_root,
+        task_ref=args.task_ref,
+        owner_task_ref=args.owner_task_ref,
+        apply=args.apply,
+        idle_seconds=args.idle_seconds,
+        limit=args.limit,
+        cursor=args.cursor,
+    )
+    print(json.dumps(report))
+    return 0 if report.get("ok") is True else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(_remote_reap_main())

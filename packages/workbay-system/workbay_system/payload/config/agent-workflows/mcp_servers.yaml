@@ -1,12 +1,16 @@
-# packages/workbay-system/config/agent-workflows/mcp_servers.yaml
+# packages/workbay-system/workbay_system/payload/config/agent-workflows/mcp_servers.yaml
 #
 # Canonical MCP server registration manifest. Single source for every MCP
 # registration surface: the plugin distribution generator reads it directly,
 # and the bootstrap-side root-surface pins in
-# packages/workbay-bootstrap/src/workbay_bootstrap/install.py are
+# packages/workbay-bootstrap/src/workbay_bootstrap/_mcp_pins.py are
 # generated from it.
 # Declared loading tiers must agree with docs/workbay/maps/mcp-tool-routing.yaml
 # wherever that policy lists a catalog server.
+#
+# Each server may declare env_by_harness: dict[str, dict[str, str]]. Each key
+# must name a supported harness listed in that server's harnesses. Its string
+# env entries override matching keys in the base env for that harness only.
 #
 # Git-only delivery (internal S2): launch through the stdlib
 # ``mcp_launch.py`` shim, which execs the git-installed / workspace ``.venv``
@@ -43,6 +47,12 @@ mcp_servers:
       - workbay-handoff-mcp
     env:
       WORKBAY_TOOL_ROSTER_POLICY: all
+    env_by_harness:
+      agy:
+        WORKBAY_HARNESS: agy
+      codex:
+        WORKBAY_HARNESS: codex
+        WORKBAY_HANDOFF_MCP_CONTENT_CARRIER: structured
     harnesses: [agy, claude, codex, cursor, grok, vscode]
   - name: workbay-orchestrator-mcp
     loading_tier: on_demand
@@ -54,6 +64,9 @@ mcp_servers:
       - workbay-orchestrator-mcp
     env:
       WORKBAY_TOOL_ROSTER_POLICY: all
+    env_by_harness:
+      agy:
+        WORKBAY_HARNESS: agy
     harnesses: [agy, claude, codex, cursor, grok, vscode]
 
 # Opt-in managed servers. Kept under a DISTINCT top-level key (not `mcp_servers`)

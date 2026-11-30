@@ -7,6 +7,7 @@ import json
 import math
 import os
 import re
+import secrets
 import socket
 import subprocess
 import sys
@@ -20,16 +21,42 @@ import numpy as np
 from workbay_handoff_mcp.embeddings.model_pin import EMBEDDING_DIM, MODEL_ID
 from workbay_handoff_mcp.embeddings.sidecar import (
     _MAX_FRAME_BYTES,
+    MAX_LOAD_TIMEOUT_SECONDS,
+    PROTOCOL_VERSION,
+    SidecarStartupError,
+    _configured_provider,
+    _control_directory,
+    _model_revision,
     _PeerUntrusted,
     _read_frame,
+    _unversioned_model_revision,
     _verify_peer_uid,
     _write_frame,
     resolve_load_timeout_seconds,
     resolve_socket_path,
     resolve_state_dir,
 )
+from workbay_handoff_mcp.embeddings.worker_supervisor import (
+    BOOT_MARKER_ENV,
+    HEALTH_FILENAME,
+    LOCK_BUSY_EXIT_STATUS,
+    LOCK_FILENAME,
+    TERMINATION_GRACE_SECONDS,
+    LockBusy,
+    boot_id,
+    lock_available,
+    open_control_file,
+    read_handoff,
+    read_health,
+    reserve_handoff,
+    valid_nonce,
+)
 
 _REASON_RE = re.compile(r"^[a-z][a-z0-9_]{0,127}$")
+_TRANSPORT_ABSENCE = ("socket_missing", "connection_refused", "unavailable")
+_REPLACEABLE_MISMATCH = ("protocol_mismatch", "revision_mismatch")
+_STARTUP_REFUSALS = ("peer_untrusted", "model_mismatch", "dimension_mismatch", "invalid_response")
+_STARTUP_POLL_SECONDS = 0.05
 
 
 @dataclass(frozen=True)
@@ -37,6 +64,10 @@ class SidecarUnavailable:
     """Typed, machine-readable result for a sidecar refusal or transport failure."""
 
     reason: str
+
+
+def _startup_failure(reason: str) -> SidecarUnavailable:
+    return SidecarUnavailable("load_deadline" if reason == "load_timeout" else reason)
 
 
 class EmbeddingClient:
@@ -49,6 +80,7 @@ class EmbeddingClient:
         model_id: str = MODEL_ID,
         dim: int = EMBEDDING_DIM,
         load_timeout_seconds: float | None = None,
+        model_revision: str | None = None,
     ) -> None:
         if not isinstance(model_id, str) or not model_id:
             raise ValueError("model_id must be a non-empty string")
@@ -59,14 +91,34 @@ class EmbeddingClient:
         self.state_dir = resolve_state_dir(state_dir)
         self.embedding_dir = self.state_dir / "embeddings"
         self.socket_path = resolve_socket_path(self.embedding_dir)
-        self.log_path = self.embedding_dir / "sidecar.log"
-        self.model_id = model_id
+        self.control_dir = self.socket_path.parent
+        self.log_path = self.control_dir / "sidecar.log"
+        self.health_path = self.control_dir / HEALTH_FILENAME
+        self.lock_path = self.control_dir / LOCK_FILENAME
+        self._wire_model_id = model_id
         self.dim = dim
+        if model_revision is not None and (not isinstance(model_revision, str) or not model_revision):
+            raise ValueError("model_revision must be a non-empty string")
+        self.model_revision: str | None
+        try:
+            configured_revision = _model_revision(model_id, dim)
+        except SidecarStartupError:
+            self.model_revision = None
+        else:
+            self.model_revision = configured_revision if model_revision is None else model_revision
+        # The wire name authenticates the provider. Callers use model_id to
+        # key persisted vectors, so only the pinned contract keeps the bare ID.
+        self.model_id = model_id
+        if self.model_revision is not None and self.model_revision != _unversioned_model_revision(model_id, dim):
+            self.model_id = f"{model_id}@{self.model_revision}"
         self.load_timeout_seconds = (
-            resolve_load_timeout_seconds() if load_timeout_seconds is None else float(load_timeout_seconds)
+            resolve_load_timeout_seconds()
+            if load_timeout_seconds is None
+            else min(float(load_timeout_seconds), MAX_LOAD_TIMEOUT_SECONDS)
         )
         self._startup_lock = threading.Lock()
         self._process: subprocess.Popen[bytes] | None = None
+        self._startup_nonce: str | None = None
 
     def _remaining(self, deadline: float) -> float:
         remaining = deadline - time.monotonic()
@@ -78,7 +130,10 @@ class EmbeddingClient:
         if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
             raise TimeoutError("deadline")
         deadline = time.monotonic() + timeout_seconds
-        payload = json.dumps(request, separators=(",", ":")).encode("utf-8")
+        payload = json.dumps(
+            {"protocol_version": PROTOCOL_VERSION, "model_revision": self.model_revision, **request},
+            separators=(",", ":"),
+        ).encode("utf-8")
         if len(payload) <= 0 or len(payload) > _MAX_FRAME_BYTES:
             raise ValueError("request_too_large")
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
@@ -87,8 +142,7 @@ class EmbeddingClient:
             _verify_peer_uid(connection)
             connection.settimeout(self._remaining(deadline))
             _write_frame(connection, payload)
-            connection.settimeout(self._remaining(deadline))
-            response_payload = _read_frame(connection)
+            response_payload = _read_frame(connection, deadline=deadline)
         response = json.loads(response_payload)
         if not isinstance(response, dict):
             raise ValueError("invalid_response")
@@ -98,18 +152,25 @@ class EmbeddingClient:
         model_id = response.get("model_id")
         if not isinstance(model_id, str):
             return SidecarUnavailable("invalid_response")
-        if model_id != self.model_id:
+        if model_id != self._wire_model_id:
             return SidecarUnavailable("model_mismatch")
         dim = response.get("dim")
         if isinstance(dim, bool) or not isinstance(dim, int):
             return SidecarUnavailable("invalid_response")
         if dim != self.dim:
             return SidecarUnavailable("dimension_mismatch")
+        version = response.get("protocol_version")
+        if type(version) is not int or version != PROTOCOL_VERSION:
+            return SidecarUnavailable("protocol_mismatch")
+        if response.get("model_revision") != self.model_revision:
+            return SidecarUnavailable("revision_mismatch")
         return None
 
     def _attempt(
         self, request: dict[str, object], timeout_seconds: float
     ) -> tuple[dict[str, object] | None, SidecarUnavailable | None]:
+        if self.model_revision is None:
+            return None, SidecarUnavailable("invalid_artifact_pin")
         try:
             response = self._exchange(request, timeout_seconds)
         except _PeerUntrusted:
@@ -134,36 +195,39 @@ class EmbeddingClient:
             return None, SidecarUnavailable("request_refused")
         return response, None
 
-    def _launch(self, *, detached_load_deadline: bool = False) -> SidecarUnavailable | None:
+    def _launch(self, dir_fd: int, env: dict[str, str], revision: str, nonce: str) -> SidecarUnavailable | None:
         command = [
             sys.executable,
             "-m",
             "workbay_handoff_mcp.embeddings.sidecar",
+            "--load-timeout-seconds",
+            str(self.load_timeout_seconds),
+            "--startup-nonce",
+            nonce,
+            "--startup-revision",
+            revision,
             "--state-dir",
             str(self.state_dir),
         ]
-        if detached_load_deadline:
-            command = [
-                sys.executable,
-                "-c",
-                "import sys; from workbay_handoff_mcp.embeddings.sidecar_client import _serve_detached; "
-                "_serve_detached(sys.argv[1], float(sys.argv[2]))",
-                str(self.state_dir),
-                str(self.load_timeout_seconds),
-            ]
         try:
-            self.embedding_dir.mkdir(parents=True, exist_ok=True)
-            with self.log_path.open("ab") as log_file:
-                self._process = subprocess.Popen(
+            fd = open_control_file(self.log_path.name, os.O_WRONLY | os.O_CREAT | os.O_APPEND, dir_fd=dir_fd)
+            with os.fdopen(fd, "ab") as log_file:
+                process = subprocess.Popen(
                     command,
                     stdin=subprocess.DEVNULL,
                     stdout=log_file,
                     stderr=log_file,
                     start_new_session=True,
                     close_fds=True,
+                    env={**env, BOOT_MARKER_ENV: boot_id()},
                 )
         except OSError:
             return SidecarUnavailable("spawn_failed")
+        self._process = process
+        self._startup_nonce = nonce
+        # Wait off the caller's deadline, even when this client is discarded
+        # and no future request is available to poll the detached supervisor.
+        threading.Thread(target=process.wait, name="embedding-sidecar-reaper", daemon=True).start()
         return None
 
     def _ping_attempt(self, timeout_seconds: float) -> SidecarUnavailable | None:
@@ -171,92 +235,161 @@ class EmbeddingClient:
         return error
 
     def ensure_started(self) -> SidecarUnavailable | None:
-        """Start one detached process if needed and wait a bounded load interval for ping."""
-        with self._startup_lock:
-            initial = self._ping_attempt(min(0.25, self.load_timeout_seconds))
-            if initial is None:
-                return None
-            if initial.reason in ("peer_untrusted", "model_mismatch", "dimension_mismatch", "invalid_response"):
-                return initial
-            launch_error = self._launch()
-            if launch_error is not None:
-                return launch_error
-            deadline = time.monotonic() + self.load_timeout_seconds
-            while time.monotonic() < deadline:
-                process = self._process
-                if process is not None and process.poll() not in (None, 0):
-                    return SidecarUnavailable("startup_failed")
-                remaining = deadline - time.monotonic()
-                ping_error = self._ping_attempt(min(0.25, remaining))
-                if ping_error is None:
-                    return None
-                if ping_error.reason in ("peer_untrusted", "model_mismatch", "dimension_mismatch", "invalid_response"):
-                    return ping_error
-                time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
-            process = self._process
-            self._stop_stuck_start(process)
-            return SidecarUnavailable("load_deadline")
+        """Wait for readiness or the watchdog's bounded startup and reaping."""
+        budget = min(self.load_timeout_seconds, MAX_LOAD_TIMEOUT_SECONDS)
+        return self._ensure_started(budget + 2 * TERMINATION_GRACE_SECONDS + 0.25, "load_deadline")
 
     def ensure_started_detached(self, *, timeout_seconds: float) -> SidecarUnavailable | None:
-        """Wait only the caller's budget, leaving a healthy child loading.
+        """Wait only the caller's budget while the independent watchdog runs."""
+        return self._ensure_started(timeout_seconds, "deadline")
 
-        The detached entry point bounds a stuck load inside the child itself;
-        neither caller expiry nor startup-lock contention kills that child.
-        Existing orchestrator ensure_started/reaping behavior is unchanged.
-        """
-        if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
-            return SidecarUnavailable("deadline")
-        deadline = time.monotonic() + timeout_seconds
-        if not self._startup_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
-            return SidecarUnavailable("deadline")
-        refusals = ("peer_untrusted", "model_mismatch", "dimension_mismatch", "invalid_response")
+    def _launch_config_error(self, env: dict[str, str], revision: str) -> SidecarUnavailable | None:
         try:
-            initial = self._ping_attempt(min(0.25, max(0.0, deadline - time.monotonic())))
-            if initial is None or initial.reason in refusals:
-                return initial
-            if time.monotonic() >= deadline:
-                return SidecarUnavailable("deadline")
-            process = self._process
-            if process is None or process.poll() is not None:
-                launch_error = self._launch(detached_load_deadline=True)
-                if launch_error is not None:
-                    return launch_error
-            while time.monotonic() < deadline:
-                process = self._process
-                if process is not None and process.poll() not in (None, 0):
-                    return SidecarUnavailable("startup_failed")
-                remaining = max(0.0, deadline - time.monotonic())
-                error = self._ping_attempt(min(0.25, remaining))
-                if error is None or error.reason in refusals:
-                    return error
-                time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
-            return SidecarUnavailable("deadline")
+            provider = _configured_provider(env)
+            if provider.model_id != self._wire_model_id or provider.dim != self.dim:
+                return SidecarUnavailable("revision_mismatch")
+            if _model_revision(provider.model_id, provider.dim, provider) != revision:
+                return SidecarUnavailable("revision_mismatch")
+            provider.verify_artifacts()
+        except SidecarStartupError as exc:
+            return SidecarUnavailable(exc.reason)
+        except (OSError, RuntimeError, ValueError):
+            return SidecarUnavailable("invalid_artifact_pin")
+        return None
+
+    def _retire(
+        self, dir_fd: int, deadline: float, env: dict[str, str], revision: str, requester_nonce: str
+    ) -> SidecarUnavailable | None:
+        """Reserve the successor's permit before asking a verified owner to stop."""
+        try:
+            hello = self._exchange({"op": "ping"}, min(0.25, self._remaining(deadline)))
+            mismatch = self._metadata_error(hello)
+            if mismatch is None or mismatch.reason not in _REPLACEABLE_MISMATCH:
+                return mismatch
+            nonce = hello.get("startup_nonce")
+            receipt = read_health(dir_fd)
+            if (
+                not isinstance(nonce, str)
+                or not valid_nonce(nonce)
+                or receipt is None
+                or receipt.get("state") != "ready"
+                or receipt.get("startup_nonce") != nonce
+            ):
+                return mismatch
+            config_error = self._launch_config_error(env, revision)
+            if config_error is not None:
+                return config_error
+            self._remaining(deadline)
+            reserve_handoff(dir_fd, revision, requester_nonce)
+            self._startup_nonce = requester_nonce
+            ack = self._exchange(
+                {
+                    "op": "retire",
+                    "startup_nonce": nonce,
+                    "target_revision": revision,
+                    "requester_nonce": requester_nonce,
+                },
+                min(0.25, self._remaining(deadline)),
+            )
+            if ack.get("startup_nonce") != nonce:
+                return mismatch
+            if ack.get("ok") is False and ack.get("reason") == "handoff_busy":
+                return SidecarUnavailable("handoff_busy")
+            if ack.get("ok") is not True or ack.get("op") != "retire":
+                return mismatch
+        except _PeerUntrusted:
+            return SidecarUnavailable("peer_untrusted")
+        except (LockBusy, TimeoutError, FileNotFoundError, ConnectionRefusedError):
+            return None
+        except (OSError, ValueError):
+            return SidecarUnavailable("handoff_failed")
+        return None
+
+    def _ensure_started(self, timeout_seconds: float, timeout_reason: str) -> SidecarUnavailable | None:
+        if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+            return SidecarUnavailable(timeout_reason)
+        revision = self.model_revision
+        if revision is None:
+            return SidecarUnavailable("invalid_artifact_pin")
+        deadline = time.monotonic() + timeout_seconds
+        if not self._startup_lock.acquire(timeout=min(timeout_seconds, threading.TIMEOUT_MAX)):
+            return SidecarUnavailable(timeout_reason)
+        try:
+            if self._process is not None and self._process.poll() is not None:
+                self._process = None
+                self._startup_nonce = None
+            with _control_directory(self.control_dir) as dir_fd:
+                return self._wait_for_startup(dir_fd, deadline, timeout_reason, revision)
+        except SidecarStartupError as exc:
+            return SidecarUnavailable(exc.reason)
         finally:
             self._startup_lock.release()
 
-    @staticmethod
-    def _stop_stuck_start(process: subprocess.Popen[bytes] | None) -> None:
-        """Reap a child that still owns the lock after missing its load deadline."""
-        if process is None or process.poll() is not None:
-            return
-        try:
-            process.terminate()
+    def _wait_for_startup(
+        self, dir_fd: int, deadline: float, timeout_reason: str, revision: str
+    ) -> SidecarUnavailable | None:
+        env = os.environ.copy()
+        nonce = self._startup_nonce or secrets.token_hex(16)
+        yielded = False
+        while (remaining := deadline - time.monotonic()) > 0:
+            error = self._ping_attempt(min(0.25, remaining))
+            if error is None or error.reason in _STARTUP_REFUSALS:
+                return error
+            exitcode = self._process.poll() if self._process is not None else None
+            receipt = read_health(dir_fd) or {}
+            if (
+                receipt.get("boot_id") == boot_id()
+                and receipt.get("startup_nonce") == nonce
+                and receipt.get("state") == "failed"
+                and isinstance(reason := receipt.get("reason"), str)
+            ):
+                return _startup_failure(reason)
+            if exitcode is not None:
+                if exitcode not in (0, LOCK_BUSY_EXIT_STATUS):
+                    return SidecarUnavailable("startup_failed")
+                self._process = None  # A losing admission attempt may retry.
+
+            pending = read_handoff(dir_fd)
+            if pending is not None and pending != (revision, nonce):
+                yielded = True
+            elif error.reason in _REPLACEABLE_MISMATCH:
+                if self._process is not None or yielded:
+                    return error
+                refusal = self._retire(dir_fd, deadline, env, revision, nonce)
+                if refusal is not None:
+                    return refusal
+            elif error.reason in _TRANSPORT_ABSENCE and self._process is None:
+                if lock_available(LOCK_FILENAME, dir_fd=dir_fd):
+                    if time.monotonic() < deadline:
+                        launch_error = self._launch(dir_fd, env, revision, nonce)
+                        if launch_error is not None:
+                            return launch_error
+                elif pending is None:
+                    yielded = True
+            time.sleep(min(_STARTUP_POLL_SECONDS, max(0.0, deadline - time.monotonic())))
+        return SidecarUnavailable(timeout_reason)
+
+    def _observed_error(self, error: SidecarUnavailable | None) -> SidecarUnavailable | None:
+        if error is not None and error.reason in _TRANSPORT_ABSENCE:
             try:
-                process.wait(timeout=1.0)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                try:
-                    process.wait(timeout=1.0)
-                except subprocess.TimeoutExpired:
-                    pass
-        except OSError:
-            return
+                with _control_directory(self.control_dir) as dir_fd:
+                    receipt = read_health(dir_fd) or {}
+                    if receipt.get("boot_id") == boot_id():
+                        state, reason = receipt.get("state"), receipt.get("reason")
+                        if state == "failed" and receipt.get("startup_nonce") == self._startup_nonce:
+                            if isinstance(reason, str):
+                                return _startup_failure(reason)
+                        if state == "starting" and not lock_available(LOCK_FILENAME, dir_fd=dir_fd):
+                            return SidecarUnavailable("loading")
+            except SidecarStartupError as exc:
+                return SidecarUnavailable(exc.reason)
+        return error
 
     def _request(
         self, request: dict[str, object], deadline_seconds: float
     ) -> tuple[dict[str, object] | None, SidecarUnavailable | None]:
         response, error = self._attempt(request, deadline_seconds)
-        if error is None or error.reason not in ("socket_missing", "connection_refused", "unavailable"):
+        if error is None or error.reason not in (*_TRANSPORT_ABSENCE, *_REPLACEABLE_MISMATCH):
             return response, error
         startup_error = self.ensure_started()
         if startup_error is not None:
@@ -278,7 +411,7 @@ class EmbeddingClient:
         request = self._request if start_if_missing else self._attempt
         response, error = request({"op": "embed", "texts": texts}, deadline_seconds)
         if error is not None or response is None:
-            return error or SidecarUnavailable("unavailable")
+            return self._observed_error(error) or SidecarUnavailable("unavailable")
         vectors_b64 = response.get("vectors_b64")
         if not isinstance(vectors_b64, list) or len(vectors_b64) != len(texts):
             return SidecarUnavailable("invalid_response")
@@ -302,7 +435,7 @@ class EmbeddingClient:
     def ping(self, *, timeout_seconds: float = 1.0) -> bool | SidecarUnavailable:
         response, error = self._attempt({"op": "ping"}, timeout_seconds)
         if error is not None:
-            return error
+            return self._observed_error(error) or error
         if response is None:
             return SidecarUnavailable("unavailable")
         return True
@@ -310,36 +443,16 @@ class EmbeddingClient:
     def stats(self, *, timeout_seconds: float = 1.0) -> dict[str, object] | SidecarUnavailable:
         response, error = self._attempt({"op": "stats"}, timeout_seconds)
         if error is not None:
-            return error
+            return self._observed_error(error) or error
         if response is None:
             return SidecarUnavailable("unavailable")
         return response
 
 
 def _serve_detached(state_dir: str, load_timeout_seconds: float) -> None:
-    """Child entry point: bound startup even when the launching parent exits.
+    """Compatibility entry point for the prior detached launch command."""
+    from .sidecar import main
 
-    sidecar.py loads synchronously before binding and has no startup watchdog
-    on this base. Keep its flock, idle reclaimer and signal cleanup; add only
-    the load deadline here for the new detached-start path.
-    """
-    from .sidecar import EmbeddingSidecar, _install_signal_handlers, _restore_signal_handlers
-
-    server = EmbeddingSidecar(state_dir)
-
-    def load_expired() -> None:
-        if not server.ready:
-            print("embedding sidecar refused startup: load_deadline", file=sys.stderr, flush=True)
-            # A native model loader cannot be interrupted by a Python signal
-            # handler. Process exit releases its flock and native allocations.
-            os._exit(1)
-
-    watchdog = threading.Timer(load_timeout_seconds, load_expired)
-    watchdog.daemon = True
-    installed, previous = _install_signal_handlers(server)
-    watchdog.start()
-    try:
-        server.serve_forever()
-    finally:
-        watchdog.cancel()
-        _restore_signal_handlers(installed, previous)
+    result = main(["--state-dir", state_dir, "--load-timeout-seconds", str(load_timeout_seconds)])
+    if result:
+        raise SystemExit(result)

@@ -196,19 +196,14 @@ def _resolve_backfill_provider() -> tuple[object | None, str | None]:
     the ONNX file. A missing or unreadable model must not advertise
     ``ok: true`` / ``classify_gate: text_hash_and_model_id``.
     """
-    from workbay_handoff_mcp.embeddings.provider import (
-        EmbeddingProvider,
-        probe_embedding_provider,
-    )
+    from workbay_handoff_mcp.embeddings.provider import probe_embedding_provider
 
-    cached = store._resolve_provider()
-    if cached is None:
-        return None, None
-    if not isinstance(cached, EmbeddingProvider):
+    cached, env = store._resolve_provider_with_env()
+    if env is None:
         return cached, None
-    probe = probe_embedding_provider()
+    probe = probe_embedding_provider(env)
     if probe.provider is not None:
-        return probe.provider, None
+        return cached, None
     if probe.reason in (None, "disabled", "unconfigured"):
         return None, None
     # Preserve the typed probe reason (artifact_missing / artifact_sha_mismatch

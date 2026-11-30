@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import argparse
 import base64
-import errno
-import fcntl
+import hashlib
 import json
+import math
 import os
 import signal
 import socket
@@ -15,23 +15,43 @@ import struct
 import sys
 import threading
 import time
-from collections.abc import Mapping
-from contextlib import ExitStack
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import numpy as np
+from .model_pin import MODEL_PIN, SUPPORTED_RECIPE_VERSION, canonical_revision
+from .worker_supervisor import (
+    ADMISSION_LOCK_FILENAME,
+    HANDOFF_FILENAME,
+    LOCK_BUSY_EXIT_STATUS,
+    LOCK_FILENAME,
+    LockBusy,
+    exclusive_lock,
+    read_handoff,
+    valid_nonce,
+    valid_revision,
+)
 
-from workbay_handoff_mcp.embeddings.provider import EMBED_SUB_BATCH_SIZE, EmbeddingProvider
+if TYPE_CHECKING:
+    import numpy as np
+
+    from .provider import EmbeddingProvider
 
 ENV_LOAD_TIMEOUT_SECONDS = "WORKBAY_EMBED_SIDECAR_LOAD_TIMEOUT_SECONDS"
 ENV_IDLE_SECONDS = "WORKBAY_EMBED_SIDECAR_IDLE_SECONDS"
 DEFAULT_LOAD_TIMEOUT_SECONDS = 60.0
+MAX_LOAD_TIMEOUT_SECONDS = 300.0
 DEFAULT_IDLE_SECONDS = 900.0
+PROTOCOL_VERSION = 1
+# The bare model ID already keys stored rows for this exact artifact and
+# recipe. Updating MODEL_PIN must not move that existing index key.
+_LEGACY_ONNX_REVISION = "c1096ebf0077cd1e7e3bb836413dc1d567db2a4b86f4065911cb5bb0cd7b6616"
 _HEADER = struct.Struct("!I")
 _MAX_FRAME_BYTES = 16 * 1024 * 1024
 _ACCEPT_TIMEOUT_SECONDS = 0.2
 _CONNECTION_TIMEOUT_SECONDS = 60.0
+_HANDOFF_FIRST_BATCH_GRACE_SECONDS = 5.0
 
 
 _SUN_PATH_MAX = 100  # AF_UNIX sun_path usable bytes (macOS 104 incl. NUL)
@@ -87,32 +107,13 @@ def _ensure_private_socket_dir(path: Path, *, strict: bool = True) -> None:
 
 
 def _private_socket_base() -> Path:
-    """Per-user base nobody else can write: XDG_RUNTIME_DIR, else ~/.cache.
-
-    Trust is never derived from a shared TMPDIR. Every component is
-    created 0700 and fd-verified; a candidate that fails verification is
-    skipped, not repaired.
-    """
-    candidates: list[Path] = []
-    xdg = os.environ.get("XDG_RUNTIME_DIR")
-    if xdg:
-        candidates.append(Path(xdg) / "workbay")
-    candidates.append(Path.home() / ".cache" / "workbay" / "run")
-    for base in candidates:
-        try:
-            if xdg and base == Path(xdg) / "workbay":
-                # XDG itself is a private boundary, not merely an ancestor.
-                fd = _open_socket_dir(Path(xdg))
-                try:
-                    if stat.S_IMODE(os.fstat(fd).st_mode) != 0o700:
-                        raise RuntimeError("XDG runtime directory is not exactly 0700")
-                finally:
-                    os.close(fd)
-            _ensure_private_socket_dir(base)
-            return base
-        except (OSError, RuntimeError):
-            continue
-    raise RuntimeError("no owner-private socket base available")
+    """Use the same private cache for clients and detached supervisors."""
+    base = Path.home() / ".cache" / "workbay" / "run"
+    try:
+        _ensure_private_socket_dir(base)
+    except (OSError, RuntimeError) as exc:
+        raise RuntimeError("no owner-private socket base available") from exc
+    return base
 
 
 def resolve_socket_path(embedding_dir: Path) -> Path:
@@ -131,22 +132,22 @@ def resolve_socket_path(embedding_dir: Path) -> Path:
             return candidate
         except (OSError, RuntimeError):
             pass  # untrusted/short-parent: fall through to relocated base
-    import hashlib
-
     digest = hashlib.sha256(str(embedding_dir).encode()).hexdigest()[:16]
-    private_dir = _private_socket_base() / f"wb-{digest}"
-    sock = private_dir / "embed.sock"
-    if len(str(sock).encode()) <= _SUN_PATH_MAX:
-        _ensure_private_socket_dir(private_dir)
-        return sock
-    # Deep HOME: shortest verified fallback — a 0700 owner dir directly
-    # under sticky /tmp (sticky bit + ownership prevent content swap).
-    tmp_dir = Path("/tmp") / f"wb-{os.geteuid()}-{digest}"
-    _ensure_private_socket_dir(tmp_dir)
-    sock = tmp_dir / "embed.sock"
-    if len(str(sock).encode()) <= _SUN_PATH_MAX:
-        return sock
-    raise RuntimeError("owner-private socket path still exceeds AF_UNIX limit")
+    try:
+        private_dir = _private_socket_base() / f"wb-{digest}"
+        sock = private_dir / "embed.sock"
+        if len(str(sock).encode()) <= _SUN_PATH_MAX:
+            _ensure_private_socket_dir(private_dir)
+            return sock
+        # Deep HOME: a 0700 owner dir directly under the trusted sticky /tmp.
+        tmp_dir = Path("/tmp").resolve(strict=True) / f"wb-{os.geteuid()}-{digest}"
+        sock = tmp_dir / "embed.sock"
+        if len(str(sock).encode()) <= _SUN_PATH_MAX:
+            _ensure_private_socket_dir(tmp_dir)
+            return sock
+    except (OSError, RuntimeError) as exc:
+        raise SidecarStartupError("unsafe_control_dir") from exc
+    raise SidecarStartupError("unsafe_control_dir")
 
 
 class SidecarStartupError(RuntimeError):
@@ -157,8 +158,16 @@ class SidecarStartupError(RuntimeError):
         super().__init__(reason)
 
 
-class _LockHeld(Exception):
-    pass
+@contextmanager
+def _control_directory(path: Path) -> Iterator[int]:
+    try:
+        fd = _open_socket_dir(path)
+    except (OSError, RuntimeError) as exc:
+        raise SidecarStartupError("unsafe_control_dir") from exc
+    try:
+        yield fd
+    finally:
+        os.close(fd)
 
 
 class _PeerUntrusted(RuntimeError):
@@ -167,22 +176,23 @@ class _PeerUntrusted(RuntimeError):
 
 def _peer_uid(connection: socket.socket) -> int:
     """Read kernel peer credentials, never infer identity from a pathname."""
+    platform = sys.platform
     try:
-        if sys.platform.startswith("linux"):
+        if platform.startswith("linux"):
             creds = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
             _pid, uid, _gid = struct.unpack("3i", creds)
-            return uid
-        if sys.platform.startswith(("darwin", "freebsd", "openbsd", "netbsd", "dragonfly")):
+            return int(uid)
+        if platform.startswith(("darwin", "freebsd", "openbsd", "netbsd", "dragonfly")):
             import ctypes
 
             getpeereid = ctypes.CDLL(None, use_errno=True).getpeereid
             getpeereid.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint)]
             getpeereid.restype = ctypes.c_int
-            uid = ctypes.c_uint()
-            gid = ctypes.c_uint()
-            if getpeereid(connection.fileno(), ctypes.byref(uid), ctypes.byref(gid)) != 0:
+            peer_uid = ctypes.c_uint()
+            peer_gid = ctypes.c_uint()
+            if getpeereid(connection.fileno(), ctypes.byref(peer_uid), ctypes.byref(peer_gid)) != 0:
                 raise OSError(ctypes.get_errno(), "getpeereid failed")
-            return uid.value
+            return peer_uid.value
     except (AttributeError, ImportError, OSError, struct.error) as exc:
         raise _PeerUntrusted("peer_untrusted") from exc
     raise _PeerUntrusted("peer_untrusted")
@@ -200,19 +210,23 @@ def resolve_state_dir(state_dir: str | Path | None = None) -> Path:
     return Path(state_dir).expanduser().resolve()
 
 
-def _positive_seconds(raw: object, default: float) -> float:
+def _positive_seconds(raw: str | float | None, default: float) -> float:
+    if raw is None:
+        return default
     try:
         seconds = float(raw)
     except (TypeError, ValueError):
         return default
-    if not np.isfinite(seconds) or seconds <= 0:
+    if not math.isfinite(seconds) or seconds <= 0:
         return default
     return seconds
 
 
 def resolve_load_timeout_seconds(env: Mapping[str, str] | None = None) -> float:
     source = os.environ if env is None else env
-    return _positive_seconds(source.get(ENV_LOAD_TIMEOUT_SECONDS), DEFAULT_LOAD_TIMEOUT_SECONDS)
+    return min(
+        _positive_seconds(source.get(ENV_LOAD_TIMEOUT_SECONDS), DEFAULT_LOAD_TIMEOUT_SECONDS), MAX_LOAD_TIMEOUT_SECONDS
+    )
 
 
 def resolve_idle_seconds(env: Mapping[str, str] | None = None) -> float:
@@ -220,10 +234,15 @@ def resolve_idle_seconds(env: Mapping[str, str] | None = None) -> float:
     return _positive_seconds(source.get(ENV_IDLE_SECONDS), DEFAULT_IDLE_SECONDS)
 
 
-def _recv_exact(connection: socket.socket, size: int) -> bytes:
+def _recv_exact(connection: socket.socket, size: int, deadline: float | None) -> bytes:
     chunks: list[bytes] = []
     received = 0
     while received < size:
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("deadline")
+            connection.settimeout(remaining)
         chunk = connection.recv(size - received)
         if not chunk:
             raise ConnectionError("incomplete frame")
@@ -232,12 +251,12 @@ def _recv_exact(connection: socket.socket, size: int) -> bytes:
     return b"".join(chunks)
 
 
-def _read_frame(connection: socket.socket) -> bytes:
-    header = _recv_exact(connection, _HEADER.size)
+def _read_frame(connection: socket.socket, *, deadline: float | None = None) -> bytes:
+    header = _recv_exact(connection, _HEADER.size, deadline)
     (size,) = _HEADER.unpack(header)
     if size <= 0 or size > _MAX_FRAME_BYTES:
         raise ValueError("invalid frame size")
-    return _recv_exact(connection, size)
+    return _recv_exact(connection, size, deadline)
 
 
 def _write_frame(connection: socket.socket, payload: bytes) -> None:
@@ -246,11 +265,85 @@ def _write_frame(connection: socket.socket, payload: bytes) -> None:
     connection.sendall(_HEADER.pack(len(payload)) + payload)
 
 
-def _load_provider() -> EmbeddingProvider:
-    provider = EmbeddingProvider.from_env()
+def _artifact_pins(env: Mapping[str, str]) -> tuple[str, str]:
+    from .provider import ENV_MODEL, ENV_MODEL_SHA256, ENV_TOKENIZER, ENV_TOKENIZER_SHA256
+
+    hashes = (
+        env.get(ENV_MODEL_SHA256, MODEL_PIN.model_sha256),
+        env.get(ENV_TOKENIZER_SHA256, MODEL_PIN.tokenizer_sha256),
+    )
+    if not all(valid_revision(value) for value in hashes):
+        raise SidecarStartupError("invalid_artifact_pin")
+    for key in (ENV_MODEL, ENV_TOKENIZER):
+        if key not in env:
+            continue
+        value = env[key]
+        try:
+            if value.strip() and Path(value).is_file() and os.access(value, os.R_OK):
+                continue
+        except (OSError, ValueError) as exc:
+            raise SidecarStartupError("invalid_artifact_pin") from exc
+        raise SidecarStartupError("invalid_artifact_pin")
+    return hashes
+
+
+def _configured_provider(env: Mapping[str, str]) -> EmbeddingProvider:
+    from .provider import ENV_API_URL, ENV_MODEL_SHA256, ENV_TOKENIZER_SHA256, EmbeddingProvider, _embeddings_disabled
+
+    source = dict(env)
+    if not _embeddings_disabled(source) and not source.get(ENV_API_URL, "").strip():
+        source[ENV_MODEL_SHA256], source[ENV_TOKENIZER_SHA256] = _artifact_pins(source)
+
+    provider = EmbeddingProvider.from_env(source)
     if provider is None:
         raise SidecarStartupError("provider_unconfigured")
     return provider
+
+
+def _load_provider() -> EmbeddingProvider:
+    return _configured_provider(os.environ)
+
+
+def _onnx_revision(dim: int, model_sha256: str, tokenizer_sha256: str) -> str:
+    from .provider import MAX_EMBED_CHARS, MAX_SEQUENCE_TOKENS
+
+    try:
+        return canonical_revision(
+            schema_version=1,
+            model_sha256=model_sha256,
+            tokenizer_sha256=tokenizer_sha256,
+            source_repo=MODEL_PIN.source_repo,
+            source_revision=MODEL_PIN.source_revision,
+            dim=dim,
+            recipe_version=SUPPORTED_RECIPE_VERSION,
+            max_sequence_tokens=MAX_SEQUENCE_TOKENS,
+            max_embed_chars=MAX_EMBED_CHARS,
+        )
+    except ValueError as exc:
+        raise SidecarStartupError("invalid_artifact_pin") from exc
+
+
+def _unversioned_model_revision(model_id: str, dim: int) -> str:
+    if model_id == MODEL_PIN.model_id:
+        return _LEGACY_ONNX_REVISION
+    # Endpoint IDs already bind URL, width, and remote model name.
+    return hashlib.sha256(f"workbay.embedding.endpoint.v1\0{model_id}\0{dim}".encode()).hexdigest()
+
+
+def _model_revision(model_id: str, dim: int, provider: Any | None = None) -> str:
+    """Identify the actual artifact contract, including configured ONNX pins."""
+    reported_revision = getattr(provider, "model_revision", None)
+    if isinstance(reported_revision, str) and reported_revision:
+        return reported_revision
+    if model_id != MODEL_PIN.model_id:
+        return _unversioned_model_revision(model_id, dim)
+
+    from .provider import ArtifactSpec
+
+    spec = getattr(provider, "_spec", None)
+    if isinstance(spec, ArtifactSpec):
+        return _onnx_revision(dim, spec.model_sha256, spec.tokenizer_sha256)
+    return _onnx_revision(dim, *_artifact_pins(os.environ))
 
 
 class EmbeddingSidecar:
@@ -267,8 +360,7 @@ class EmbeddingSidecar:
         self.embedding_dir = self.state_dir / "embeddings"
         self.socket_path = resolve_socket_path(self.embedding_dir)
         self._socket_dir_fd: int | None = None
-        self._socket_parent_fd: int | None = None
-        self.lock_path = self.embedding_dir / "sidecar.lock"
+        self.lock_path = self.socket_path.parent / LOCK_FILENAME
         self._provided_provider = provider
         self._provider: Any | None = None
         self.idle_seconds = _positive_seconds(idle_seconds, resolve_idle_seconds())
@@ -277,6 +369,10 @@ class EmbeddingSidecar:
         self._listener: socket.socket | None = None
         self._request_count = 0
         self._started_at: float | None = None
+        self._startup_nonce: str | None = None
+        self._revision: str | None = None
+        self._handoff_successor = False
+        self._exit_reason = "stopped"
 
     @property
     def ready(self) -> bool:
@@ -286,14 +382,29 @@ class EmbeddingSidecar:
         self._stop_event.set()
 
     def _prepare_provider(self) -> None:
-        provider = self._provided_provider if self._provided_provider is not None else _load_provider()
-        load = getattr(provider, "_ensure_loaded", None)
-        if callable(load):
-            try:
+        try:
+            from .provider import EmbeddingArtifactError
+        except ImportError as exc:
+            raise SidecarStartupError("provider_runtime_missing") from exc
+        try:
+            provider = self._provided_provider if self._provided_provider is not None else _load_provider()
+            load = getattr(provider, "_ensure_loaded", None)
+            if callable(load):
                 load()
-            except Exception as exc:
-                raise SidecarStartupError("provider_load_failed") from exc
+        except SidecarStartupError:
+            raise
+        except EmbeddingArtifactError as exc:
+            if exc.kind in ("missing", "sha_mismatch"):
+                raise SidecarStartupError("invalid_artifact_pin") from exc
+            reason = "provider_runtime_missing" if isinstance(exc.__cause__, ImportError) else "model_unreadable"
+            raise SidecarStartupError(reason) from exc
+        except OSError as exc:
+            raise SidecarStartupError("model_unreadable") from exc
+        except Exception as exc:
+            raise SidecarStartupError("provider_load_failed") from exc
         self._provider = provider
+        model_id, dim = self._identity()
+        self._revision = _model_revision(model_id, dim, provider)
 
     def _identity(self) -> tuple[str, int]:
         provider = self._provider
@@ -333,30 +444,37 @@ class EmbeddingSidecar:
             except FileNotFoundError:
                 pass
 
-    def _remove_socket_directory(self) -> None:
-        """Reclaim only this relocated digest, through its held parent fd."""
-        parent_fd, fd = self._socket_parent_fd, self._socket_dir_fd
-        if parent_fd is None or fd is None:
-            return
-        if not self._directory_matches(self.socket_path.parent.parent, parent_fd, private=False):
-            return
-        try:
-            current = os.lstat(self.socket_path.parent.name, dir_fd=parent_fd)
-            held = os.fstat(fd)
-            if (current.st_dev, current.st_ino) != (held.st_dev, held.st_ino):
-                return
-            _check_socket_dir(current, private=True)
-            os.rmdir(self.socket_path.parent.name, dir_fd=parent_fd)
-        except OSError as exc:
-            if exc.errno not in (errno.ENOENT, errno.ENOTEMPTY, errno.EEXIST):
-                raise
-
     def _handle_request(self, payload: bytes) -> dict[str, object]:
         try:
             request = json.loads(payload)
             if not isinstance(request, dict):
                 raise ValueError("request must be an object")
             op = request.get("op")
+            if op == "retire":
+                if self._startup_nonce is None or request.get("startup_nonce") != self._startup_nonce:
+                    return self._failure("ownership_mismatch")
+                dir_fd = self._socket_dir_fd
+                requested = (request.get("target_revision"), request.get("requester_nonce"))
+                if dir_fd is None or read_handoff(dir_fd) != requested:
+                    return self._failure("handoff_unreserved")
+                if (
+                    self._handoff_successor
+                    and self._request_count == 0
+                    and self._started_at is not None
+                    and time.monotonic() - self._started_at < _HANDOFF_FIRST_BATCH_GRACE_SECONDS
+                ):
+                    return self._failure("handoff_busy")
+                self._exit_reason = "revision_handoff"
+                self.stop()
+                return self._success(op="retire")
+            version = request.get("protocol_version", PROTOCOL_VERSION)
+            if type(version) is not int or version != PROTOCOL_VERSION:
+                return self._failure("protocol_mismatch")
+            if "model_revision" not in request:
+                if self._revision != _unversioned_model_revision(*self._identity()):
+                    return self._failure("revision_rebuild_required")
+            elif request["model_revision"] != self._revision:
+                return self._failure("revision_mismatch")
             if op == "ping":
                 return self._success(op="ping")
             if op == "stats":
@@ -371,29 +489,35 @@ class EmbeddingSidecar:
             if not isinstance(texts, list) or any(not isinstance(text, str) for text in texts):
                 return self._failure("invalid_texts")
             vectors = self._embed(texts)
-            model_id, dim = self._identity()
             vectors_b64 = [base64.b64encode(row.tobytes()).decode("ascii") for row in vectors]
             self._request_count += 1
-            return {
-                "ok": True,
-                "model_id": model_id,
-                "dim": dim,
-                "vectors_b64": vectors_b64,
-            }
+            return self._success(op="embed", vectors_b64=vectors_b64)
         except (ValueError, TypeError, json.JSONDecodeError):
             return self._failure("invalid_request")
         except Exception:
             return self._failure("inference_failed")
 
-    def _success(self, *, op: str, **extra: object) -> dict[str, object]:
+    def _metadata(self) -> dict[str, object]:
         model_id, dim = self._identity()
-        return {"ok": True, "op": op, "model_id": model_id, "dim": dim, **extra}
+        return {
+            "model_id": model_id,
+            "dim": dim,
+            "protocol_version": PROTOCOL_VERSION,
+            "model_revision": self._revision,
+            "startup_nonce": self._startup_nonce,
+        }
+
+    def _success(self, *, op: str, **extra: object) -> dict[str, object]:
+        return {"ok": True, "op": op, **self._metadata(), **extra}
 
     def _failure(self, reason: str) -> dict[str, object]:
-        model_id, dim = self._identity()
-        return {"ok": False, "model_id": model_id, "dim": dim, "reason": reason}
+        return {"ok": False, **self._metadata(), "reason": reason}
 
     def _embed(self, texts: list[str]) -> list[np.ndarray]:
+        import numpy as np
+
+        from .provider import EMBED_SUB_BATCH_SIZE
+
         provider = self._provider
         if provider is None:
             raise SidecarStartupError("provider_unavailable")
@@ -408,66 +532,103 @@ class EmbeddingSidecar:
             vectors.extend(output)
         return vectors
 
-    def _serve_connection(self, connection: socket.socket) -> None:
+    def _serve_connection(
+        self, connection: socket.socket, on_request: Callable[[float | None], None] | None = None
+    ) -> None:
         try:
             _verify_peer_uid(connection)
         except _PeerUntrusted:
             return
-        connection.settimeout(_CONNECTION_TIMEOUT_SECONDS)
+        deadline = time.monotonic() + _CONNECTION_TIMEOUT_SECONDS
+        if on_request is not None:
+            on_request(deadline)
         try:
-            request_payload = _read_frame(connection)
-            response = self._handle_request(request_payload)
-        except (OSError, ValueError, ConnectionError, json.JSONDecodeError):
-            response = self._failure("invalid_request")
-        try:
+            try:
+                request_payload = _read_frame(connection, deadline=deadline)
+                response = self._handle_request(request_payload)
+            except (OSError, ValueError):
+                response = self._failure("invalid_request")
             response_payload = json.dumps(response, separators=(",", ":")).encode("utf-8")
-            _write_frame(connection, response_payload)
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                connection.settimeout(remaining)
+                _write_frame(connection, response_payload)
         except OSError:
             # The caller may have reached its socket deadline and closed the fd.
             return
+        finally:
+            if on_request is not None:
+                on_request(None)
 
-    def serve_forever(self) -> bool:
-        """Hold the host lock until idle or stopped; false means another owner exists."""
-        with ExitStack() as resources:
+    @contextmanager
+    def _socket_directories(self) -> Iterator[int]:
+        with _control_directory(self.socket_path.parent) as dir_fd:
+            self._socket_dir_fd = dir_fd
             try:
-                self._socket_dir_fd = _open_socket_dir(self.socket_path.parent, create=True)
-                resources.callback(os.close, self._socket_dir_fd)
-                if self.socket_path.parent != self.embedding_dir:
-                    self._socket_parent_fd = _open_socket_dir(self.socket_path.parent.parent, private=False)
-                    resources.callback(os.close, self._socket_parent_fd)
-                return self._serve_with_directory()
+                yield dir_fd
             finally:
                 self._socket_dir_fd = None
-                self._socket_parent_fd = None
 
-    def _serve_with_directory(self) -> bool:
-        self.embedding_dir.mkdir(parents=True, exist_ok=True)
-        with self.lock_path.open("a+b") as lock_file:
-            return self._serve_with_lock(lock_file)
+    @contextmanager
+    def _lifetime_lock(self, revision: str | None = None, nonce: str | None = None) -> Iterator[int]:
+        dir_fd = self._socket_dir_fd
+        if dir_fd is None or not self._directory_matches(self.socket_path.parent, dir_fd):
+            raise SidecarStartupError("unsafe_control_dir")
+        with ExitStack() as permit:
+            # Claim and consume the reservation under the same admission lock
+            # used by clients to publish it. Keep the lifetime lock through exit.
+            with exclusive_lock(ADMISSION_LOCK_FILENAME, dir_fd):
+                pending = read_handoff(dir_fd)
+                if pending is not None and pending != (revision, nonce):
+                    raise LockBusy
+                lock_fd = permit.enter_context(exclusive_lock(LOCK_FILENAME, dir_fd))
+                self._handoff_successor = pending is not None
+                try:
+                    os.unlink(HANDOFF_FILENAME, dir_fd=dir_fd)
+                except FileNotFoundError:
+                    pass
+            yield lock_fd
 
-    def _serve_with_lock(self, lock_file: Any) -> bool:
-        owns_lock = False
+    def serve_forever(self) -> bool:
+        """Serve an in-process provider until idle, stopped, or the lock is held."""
         try:
-            try:
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as exc:
-                raise _LockHeld from exc
-            owns_lock = True
-            self._unlink_socket()
-            self._prepare_provider()
-            self._identity()
+            with self._socket_directories(), self._lifetime_lock():
+                self._serve_owned()
+        except LockBusy:
+            return False
+        return True
+
+    def _bind_listener(self) -> socket.socket:
+        try:
             listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             self._listener = listener
             listener.settimeout(_ACCEPT_TIMEOUT_SECONDS)
             if self._socket_dir_fd is None or not self._directory_matches(self.socket_path.parent, self._socket_dir_fd):
-                raise SidecarStartupError("socket_directory_untrusted")
+                raise SidecarStartupError("unsafe_control_dir")
             listener.bind(str(self.socket_path))
             listener.listen(8)
+        except OSError as exc:
+            raise SidecarStartupError("bind_failed") from exc
+        return listener
+
+    def _serve_owned(
+        self,
+        *,
+        on_ready: Callable[[], None] | None = None,
+        on_request: Callable[[float | None], None] | None = None,
+    ) -> None:
+        try:
+            self._unlink_socket()
+            self._prepare_provider()
+            listener = self._bind_listener()
+            if on_ready is not None:
+                on_ready()
             self._started_at = time.monotonic()
             last_activity = self._started_at
             self._ready_event.set()
             while not self._stop_event.is_set():
                 if time.monotonic() - last_activity >= self.idle_seconds:
+                    self._exit_reason = "idle_exit"
                     break
                 try:
                     connection, _ = listener.accept()
@@ -475,23 +636,19 @@ class EmbeddingSidecar:
                     continue
                 with connection:
                     last_activity = time.monotonic()
-                    self._serve_connection(connection)
+                    self._serve_connection(connection, on_request)
                     last_activity = time.monotonic()
-            return True
-        except _LockHeld:
-            return False
         finally:
             self._ready_event.clear()
-            listener = self._listener
+            owned_listener = self._listener
             self._listener = None
-            if listener is not None:
-                listener.close()
-            if owns_lock:
-                try:
-                    self._unlink_socket()
-                    self._remove_socket_directory()
-                finally:
-                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+            if owned_listener is not None:
+                owned_listener.close()
+            self._cleanup_socket()
+
+    def _cleanup_socket(self) -> None:
+        # Retain the control directory and permit inode across owners.
+        self._unlink_socket()
 
 
 def _install_signal_handlers(server: EmbeddingSidecar) -> tuple[bool, dict[int, Any]]:
@@ -514,25 +671,35 @@ def _restore_signal_handlers(installed: bool, previous: Mapping[int, Any]) -> No
 
 
 def main(argv: list[str] | None = None) -> int:
+    from .worker_supervisor import run_worker, supervise
+
     parser = argparse.ArgumentParser(description="Resident embedding model sidecar")
     parser.add_argument("--state-dir", required=True, help="shared Workbay state directory")
+    parser.add_argument("--load-timeout-seconds", type=float, default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--startup-nonce", help=argparse.SUPPRESS)
+    parser.add_argument("--startup-revision", help=argparse.SUPPRESS)
+    parser.add_argument("--worker-fds", type=int, nargs=4, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
-    server = EmbeddingSidecar(args.state_dir)
-    installed, previous = _install_signal_handlers(server)
+    timeout = min(
+        _positive_seconds(args.load_timeout_seconds, resolve_load_timeout_seconds()), MAX_LOAD_TIMEOUT_SECONDS
+    )
+    if args.worker_fds is not None:
+        return run_worker(args.state_dir, timeout, *args.worker_fds)
     try:
-        server.serve_forever()
-        return 0
+        if args.startup_nonce is not None and not valid_nonce(args.startup_nonce):
+            raise SidecarStartupError("invalid_startup_nonce")
+        if args.startup_revision is not None and not valid_revision(args.startup_revision):
+            raise SidecarStartupError("invalid_artifact_pin")
+        server = EmbeddingSidecar(args.state_dir)
+        return supervise(server, timeout, nonce=args.startup_nonce, revision=args.startup_revision)
+    except LockBusy:
+        return LOCK_BUSY_EXIT_STATUS
     except SidecarStartupError as exc:
         print(f"embedding sidecar refused startup: {exc.reason}", file=sys.stderr)
         return 1
-    except OSError as exc:
-        reason = (
-            "socket_unavailable" if exc.errno in (errno.EADDRINUSE, errno.EACCES, errno.ENOENT) else "startup_failed"
-        )
-        print(f"embedding sidecar refused startup: {reason}", file=sys.stderr)
+    except (OSError, RuntimeError):
+        print("embedding sidecar refused startup: bind_failed", file=sys.stderr)
         return 1
-    finally:
-        _restore_signal_handlers(installed, previous)
 
 
 if __name__ == "__main__":

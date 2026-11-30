@@ -31,7 +31,8 @@ import anyio.to_thread
 from fastmcp import FastMCP
 from fastmcp.client import Client, PythonStdioTransport
 from fastmcp.tools import FunctionTool, ToolResult
-from pydantic import BaseModel, BeforeValidator, Field, TypeAdapter
+from mcp.types import TextContent
+from pydantic import BaseModel, BeforeValidator, Field, PrivateAttr, TypeAdapter
 from workbay_protocol import BRAND_NAME, StructuredSummary, resolve_env_alias
 from workbay_protocol.reasoning_effort import WORKER_REASONING_EFFORT_CHOICES as WORKER_REASONING_EFFORT_CHOICES
 from workbay_protocol.tool_serving_index import HANDOFF_TOOL_NAMES
@@ -60,11 +61,13 @@ from .compaction import (
 from .config import RuntimeConfig, _resolve_primary_worktree_root
 from .core import PromptMetrics, ResolvedWriteContext, TokenUsage
 from .decision_influences import ensure_decision_influences_schema
+from .embeddings import retrieval as _retrieval_module
 from .enums import WorkerEventName
 from .lanes_recording import is_reclaim_candidate_decision_id
 from .orientation_reads import orientation_read_boundary, record_orientation_read_once
 from .read_budget import (
     DEFAULT_BARE_CALL_RESPONSE_BUDGET_BYTES,
+    STRUCTURED_CARRIER_TEXT_STUB,
     VALID_POLICIES,
     InvalidWriteProjectionError,
     UnknownBudgetPolicyError,
@@ -319,8 +322,20 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
     "get_verified_tests": "List verified test rows from the handoff ledger with optional task, lane, branch, commit, pass/fail, trace, and changed-file correlation filters.",
     "touched_files": "Record or list task-scoped file-touch rows through one typed surface. Set operation to 'record' (returns the new touch row envelope) or 'list' (returns task-scoped touches with deterministic newest-first ordering and a bounded limit). For 'record', change_kind is one of edit (modified content / git M), add (new file / git A), or delete (removed / git D) — use 'edit' for any in-place modification.",
     "compaction": "Persist, dereference, or fetch the newest session compaction row through one typed surface. Set operation to 'record' (returns the new compaction_id), 'get' (returns a CompactionRecord: the parsed StructuredSummary plus tokens_saved_estimate), 'get_latest' (returns the newest CompactionRecord or None), 'disable' / 'enable' (toggle the compaction advisory and Stop-hook prompt at runtime, for the task when task_ref is given and the workspace otherwise; returns a status receipt), or 'status' (reports the current toggle).",
-    "semantic_reinjection_packet": "Build a slice-anchored semantic reinjection packet for a task. Pass anchor_texts (changed_files snippets or rationale excerpts) and optional semantic_content_budget_chars; returns relevant_lines plus status/skip_reason and the full semantic_reinjection payload. Degrades cleanly when the embedding provider is unavailable.",
+    "retrieve_memory": (
+        "Retrieve advisory cosine-ranked handoff concepts using one text, finding_id, or task_ref compaction anchor. "
+        "Scope prior searches across tasks, excluding the anchor task when supplied. Scope task searches the "
+        "selected or active task. Scope related tries that task first, then a linked task if it has no scorable "
+        "candidates. Read status before interpreting results. Mode packet also selects diverse snippets within "
+        "budget_chars and returns relevant_lines."
+    ),
+    "semantic_reinjection_packet": (
+        "Use retrieve_memory(mode='packet', scope='related', task_ref=...) for persisted compaction anchors. "
+        "This legacy tool also accepts anchor_texts and semantic_content_budget_chars and returns relevant_lines "
+        "with status, skip_reason, and the full semantic_reinjection payload."
+    ),
     "find_related_prior_work": (
+        "Use retrieve_memory(mode='hits', scope='prior') for new calls. "
         "Find advisory cosine neighbors of one raw phrase or one finding_id. "
         "Exactly one of text or finding_id is required. "
         "task_ref excludes the current task so results are prior work, not siblings. "
@@ -333,12 +348,14 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
     "reconcile_reviewer_scratch_findings_gc": (
         "Bulk-retire open reviewer-scratch findings by deriving coordinators from %-REV-% "
         "task_refs and looping reconcile_review_findings per coordinator. Dry-run by default; "
-        "pass apply=True to retire eligible rows."
+        "pass apply=True to retire eligible rows. "
+        'Use review_findings(review={"operation": "gc_scratch"}).'
     ),
     "collect_stale_nonscratch_open_findings": (
         "Report open findings on non-scratch task_refs with no live handoff row or with "
         "status=done. Use before admin disposition or reap_done sweeps to surface orphan/stale "
-        "refs that need triage."
+        "refs that need triage. "
+        'Use review_findings(review={"operation": "gc_stale"}).'
     ),
     "load_session": "Load session context: get_handoff_state + review_findings(list open) + touched_files in one call. Pass sections to shape the nested state payload, detail to shape both state and findings, and top_n_touched_files (default 20, max 200) to bound the additive touched_files list. The compaction advisory mirrored from get_handoff_state is exposed at data.compaction_advisory and data.compaction_recommended for cold-start consumers. Pass include_context_refresh=True to attach an opt-in same-session refresh packet for the latest compaction; pass last_injected_compaction_id to dedupe a packet the caller already injected. Auto-attaches the newest continuation packet at data.continuation when present (compact: packet_id, saved_at, lane_id, sections); pass last_injected_continuation_id to dedupe (matching id -> {packet_id, deduped:true} only). Continuation is a session add-on: budget/zero-omit records it under data.read_shape.session.omitted_sections. Pass read_profile to apply a named shape across the compound payload (open_findings, touched_files, state); pass open_findings_limit=0 or top_n_touched_files=0 to omit the additive section entirely (the response records the omission under data.read_shape.session.omitted_sections). Pass response_budget_bytes plus budget_policy='warn'|'auto_summary'|'fail' to opt into compound-payload budget planning: 'auto_summary' (default when a budget is supplied) reduces the nested state shape first and then trims add-ons; 'fail' rejects with a structured retry_with hint before fetching; 'warn' preserves the shape and only attaches budget metadata. Compound budget metadata is returned at data.read_budget. Pass include_write_schemas=True to opt into the nested state's limits.write.tools registry (~13KB); default False omits the tools map on the compound payload ([T23]). Bare calls with neither read_profile nor response_budget_bytes nor an explicit sections= selection apply the server default budget (DEFAULT_BARE_CALL_RESPONSE_BUDGET_BYTES, currently 16000, aligned with the client hook hard-truncate via CANONICAL_RESPONSE_BUDGET_BYTES) with budget_policy=auto_summary ([DATA-14]); explicit caller args (including sections=) always win.",
     "close_slice": "Record a slice-complete decision and always regenerate DASHBOARD.txt; CURRENT_TASK.json is regenerated only when current_task_auto_regen is enabled (otherwise refresh it on demand with render_handoff(kind='current_task')). Non-done tasks stay in_progress; an existing done status is preserved (status_preserved: done). Idempotent revision conflicts auto-retry up to 3 times (revision_retries). Requires expected_revision when the target task is currently active. Pass changed_files to persist structured review scope on the nested decision write. Pass slice_number to bind the completion to a plan checklist slice structurally (independent of the decision slug).",
@@ -350,7 +367,7 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
         "fetch the newest packet for the task/lane key or a specific packet by id. Absent load "
         "returns ok with packet=null. Packets reuse the artifacts sidecar (source_kind=continuation)."
     ),
-    "search_handoff": "Search decisions, findings, blockers, actions, and verified tests by keyword with BM25 ranking. The default scope='task' filters to an explicit task_ref or the implicitly resolved active task; pass scope='all' to opt out and search across all task refs. If implicit active-task resolution is ambiguous, search degrades to scope='all' and reports scope_degraded_reason. Every successful payload reports scope_applied and scoped_task_ref so an empty result reveals where the tool searched. Pass detail='summary' to truncate snippets and fields='record_type,snippet' to project per-result fields. Pass decision_fields=['decision','branch','commit_sha','lane_id',...] to merge decision-table columns onto decision rows for discovery use cases (allowlist; non-decision rows unchanged). Pass include_system=True to include decision rows with decision_origin='system' (default False filters them out in FTS before LIMIT; NULL origins remain searchable). Keyword/ID only. On zero hits do not invent synonyms; pass the original phrase to find_related_prior_work.",
+    "search_handoff": "Search decisions, findings, blockers, actions, and verified tests by keyword with BM25 ranking. The default scope='task' filters to an explicit task_ref or the implicitly resolved active task; pass scope='all' to opt out and search across all task refs. If implicit active-task resolution is ambiguous, search degrades to scope='all' and reports scope_degraded_reason. Every successful payload reports scope_applied and scoped_task_ref so an empty result reveals where the tool searched. Pass detail='summary' to truncate snippets and fields='record_type,snippet' to project per-result fields. Pass decision_fields=['decision','branch','commit_sha','lane_id',...] to merge decision-table columns onto decision rows for discovery use cases (allowlist; non-decision rows unchanged). Pass include_system=True to include decision rows with decision_origin='system' (default False filters them out in FTS before LIMIT; NULL origins remain searchable). Pass use_taxonomy_expansion=True to query approved synonyms and return taxonomy_rev_id for the resolved task. On zero hits, pass the original phrase to find_related_prior_work.",
     "list_tool_domains": "List this server's declarative tool domains without parameter schemas.",
     "activate_tool_domain": (
         "Persist domain activation onto the live task for the next server boot. "
@@ -1007,6 +1024,9 @@ class CompactionRecordOp(BaseModel):
         ),
     ]
     session_id: Annotated[str, Field(description="Harness session identifier for the compacted transcript.")]
+    use_taxonomy_expansion: Annotated[
+        bool, Field(description="Use approved task synonyms to include related decisions and record the taxonomy revision.")
+    ] = False
 
 
 class CompactionGetOp(BaseModel):
@@ -2369,6 +2389,57 @@ def _related_prior_semantic_degrade_reason(
     return "provider_unavailable"
 
 
+def retrieve_memory(
+    *,
+    mode: _retrieval_module.RetrievalMode = "hits",
+    scope: _retrieval_module.RetrievalScope = "prior",
+    text: Annotated[str | None, Field(description="Free text to embed as the query.")] = None,
+    finding_id: Annotated[str | None, Field(description="Review finding whose stored embedding supplies the query.")] = None,
+    task_ref: Annotated[str | None, Field(description="Task whose latest persisted compaction anchor supplies the query.")] = None,
+    include_task_refs: Annotated[list[str] | None, Field(description="Restrict candidates to these task refs.")] = None,
+    include_plan_paths: Annotated[list[str] | None, Field(description="Restrict candidates to these plan paths.")] = None,
+    include_statuses: Annotated[list[str] | None, Field(description="Restrict candidates to these task statuses.")] = None,
+    limit: Annotated[int, Field(ge=1, description="Maximum cosine-ranked results in either mode.")] = (
+        _retrieval_module.DEFAULT_RELATED_PRIOR_WORK_LIMIT
+    ),
+    min_score: Annotated[float, Field(description="Inclusive cosine similarity floor.")] = (
+        _retrieval_module.DEFAULT_RELATED_PRIOR_WORK_MIN_SCORE
+    ),
+    budget_chars: Annotated[int | None, Field(description="Character budget for packet mode only.")] = None,
+    _cancel: threading.Event | None = None,
+) -> dict[str, object]:
+    """Return ranked handoff memory and, in packet mode, a budgeted selection."""
+    try:
+        data = _retrieval_module.retrieve_memory(
+            mode=mode,
+            scope=scope,
+            text=text,
+            finding_id=finding_id,
+            task_ref=task_ref,
+            include_task_refs=include_task_refs,
+            include_plan_paths=include_plan_paths,
+            include_statuses=include_statuses,
+            limit=limit,
+            min_score=min_score,
+            budget_chars=budget_chars,
+            cancel=_cancel,
+        )
+    except _retrieval_module.RetrievalValidationError as exc:
+        return _envelope(
+            ok=False,
+            tool="retrieve_memory",
+            data={"error": {"kind": "validation_error", "field": exc.field, "message": str(exc)}},
+        )
+    except _retrieval_module.RetrievalBusyError as exc:
+        return _envelope(ok=False, tool="retrieve_memory", data={"error": {"kind": "busy", "message": str(exc)}})
+    return _envelope(ok=True, tool="retrieve_memory", task_ref=data.pop("task_ref"), data=data)
+
+
+retrieve_memory.__signature__ = inspect.signature(retrieve_memory).replace(  # type: ignore[attr-defined]
+    parameters=[p for p in inspect.signature(retrieve_memory).parameters.values() if p.name != "_cancel"],
+)
+
+
 def find_related_prior_work(
     *,
     text: Annotated[
@@ -2413,10 +2484,10 @@ def find_related_prior_work(
     Free-text mode requires a configured provider and degrades to the typed
     empty state ``provider_unavailable`` when absent.
 
-    Results never gate, filter, auto-close, or auto-link anything (CAL-03).
+    Results are advisory and never gate, filter, auto-close, or auto-link records.
     Inspect ``status`` and ``coverage``: successful ranking can have pending
-    source concepts. Never treat an empty ``results`` list alone as "nothing
-    similar" (AXI-5 typed empty states).
+    source concepts. The typed status distinguishes an empty index from an
+    unavailable provider and from a search with no similar results ([OBS-08]).
     """
     embeddings_mode = _compaction_module._embeddings_mode_from_ledger()
     try:
@@ -2435,32 +2506,12 @@ def find_related_prior_work(
             else:
                 try:
                     from .embeddings.related_prior_work import (
-                        DEFAULT_RELATED_PRIOR_WORK_MIN_SCORE as embeddings_default_min_score,
-                    )
-                    from .embeddings.related_prior_work import (
                         find_related_prior_work_public,
                     )
                 except ImportError as exc:
-                    missing_module = getattr(exc, "name", None)
-                    note = "embeddings_extra_not_installed"
-                    if missing_module:
-                        note = f"{note}:{missing_module}"
-                    result = {
-                        "status": "provider_unavailable",
-                        "results": [],
-                        "min_score": core.DEFAULT_RELATED_PRIOR_WORK_MIN_SCORE if min_score is None else min_score,
-                        "query_mode": "finding_id" if finding_id else "text" if text else None,
-                        "query_model_id": None,
-                        "note": note,
-                        "coverage": {
-                            "status": "unknown",
-                            "model_id": None,
-                            "total": None,
-                            "current": None,
-                            "pending": None,
-                            "scope": "all_source_concepts",
-                        },
-                    }
+                    result = core._related_prior_work_without_embeddings(
+                        exc, text=text, finding_id=finding_id, min_score=min_score,
+                    )
                 else:
                     result = find_related_prior_work_public(
                         text=text,
@@ -2470,7 +2521,7 @@ def find_related_prior_work(
                         include_plan_paths=include_plan_paths,
                         include_statuses=include_statuses,
                         limit=limit,
-                        min_score=embeddings_default_min_score if min_score is None else min_score,
+                        min_score=core.DEFAULT_RELATED_PRIOR_WORK_MIN_SCORE if min_score is None else min_score,
                         semantic_mode=semantic_mode,
                     )
     except ValueError as exc:
@@ -2479,7 +2530,7 @@ def find_related_prior_work(
         result = {
             "status": "no_results_above_threshold",
             "results": [],
-            "min_score": 0.35 if min_score is None else min_score,
+            "min_score": core.DEFAULT_RELATED_PRIOR_WORK_MIN_SCORE if min_score is None else min_score,
             "query_mode": None,
             "query_model_id": None,
             "note": "exactly_one_of_text_or_finding_id",
@@ -2541,6 +2592,7 @@ def compaction(
             task_ref=op.task_ref,
             harness=op.harness,
             session_id=op.session_id,
+            use_taxonomy_expansion=op.use_taxonomy_expansion,
         )
         return receipt.model_dump(mode="json")
     if isinstance(op, CompactionGetOp):
@@ -3856,29 +3908,6 @@ def _lifecycle_tool_entries() -> list[ToolEntry]:
             entity_family="lifecycle",
         ),
         ToolEntry(
-            "reconcile_reviewer_scratch_findings_gc",
-            reconcile_reviewer_scratch_findings_gc,
-            TOOL_DESCRIPTIONS["reconcile_reviewer_scratch_findings_gc"],
-            profile="extended",
-            cli_name="reconcile-scratch-gc",
-            cli_args=[ArgSpec("--apply", action="store_true")],
-            surface_class="action",
-            entity_family="review",
-        ),
-        ToolEntry(
-            "collect_stale_nonscratch_open_findings",
-            collect_stale_nonscratch_open_findings,
-            TOOL_DESCRIPTIONS["collect_stale_nonscratch_open_findings"],
-            profile="extended",
-            cli_name="collect-stale-findings",
-            cli_args=[
-                ArgSpec("--apply", action="store_true"),
-                ArgSpec("--batch-size", type=int, default=200),
-            ],
-            surface_class="query",
-            entity_family="review",
-        ),
-        ToolEntry(
             "get_verified_tests",
             get_verified_tests,
             TOOL_DESCRIPTIONS["get_verified_tests"],
@@ -3935,6 +3964,7 @@ def _lifecycle_tool_entries() -> list[ToolEntry]:
                 ArgSpec("--task-ref"),
                 ArgSpec("--harness", choices=list(COMPACTION_HARNESS_INPUT_CHOICES)),
                 ArgSpec("--session-id", dest="session_id"),
+                ArgSpec("--use-taxonomy-expansion", action="store_true", help="Expand decisions for a compaction recording."),
                 ArgSpec("--compaction-id", dest="compaction_id"),
             ],
             surface_class="action",
@@ -3960,9 +3990,16 @@ def _lifecycle_tool_entries() -> list[ToolEntry]:
             entity_family="artifacts",
         ),
         ToolEntry(
+            "retrieve_memory",
+            retrieve_memory,
+            TOOL_DESCRIPTIONS["retrieve_memory"],
+            surface_class="query",
+        ),
+        ToolEntry(
             "semantic_reinjection_packet",
             semantic_reinjection_packet,
             TOOL_DESCRIPTIONS["semantic_reinjection_packet"],
+            deprecated_since="0.3.48",
             profile="extended",
             cli_name="semantic-reinjection-packet",
             cli_args=[
@@ -3977,6 +4014,7 @@ def _lifecycle_tool_entries() -> list[ToolEntry]:
             "find_related_prior_work",
             find_related_prior_work,
             TOOL_DESCRIPTIONS["find_related_prior_work"],
+            deprecated_since="0.3.48",
             profile="extended",
             cli_name="find-related-prior-work",
             cli_args=[
@@ -4195,6 +4233,7 @@ def _artifact_tool_entries() -> list[ToolEntry]:
                 ArgSpec("--limit", type=int, default=20, help="Max results (default 20, max 100)."),
                 ArgSpec("--detail", default="full", choices=["full", "summary"], help="Detail level: full or summary"),
                 ArgSpec("--fields", help="Comma-separated fields to keep in each result row."),
+                ArgSpec("--use-taxonomy-expansion", action="store_true", help="Search approved synonyms in the task."),
                 ArgSpec(
                     "--decision-fields",
                     nargs="+",
@@ -4223,8 +4262,6 @@ _HANDOFF_OPS_TOOL_NAMES = frozenset(
     {
         "archive",
         "audit_decision_ids",
-        "collect_stale_nonscratch_open_findings",
-        "reconcile_reviewer_scratch_findings_gc",
         "terminal_guard_telemetry",
         "touched_files",
     }
@@ -4250,7 +4287,9 @@ def _domain_tool_map() -> dict[str, list[str]]:
 def list_tool_domains(*, include_ops: bool = False) -> dict:
     domain_map = _domain_tool_map()
     names = list(domain_map) if include_ops else [name for name in domain_map if name != "ops"]
-    boot = _PUBLISHED_BOOT_ROSTER.get() or BootRoster("all", None, False, HANDOFF_TOOL_NAMES)
+    boot = _PUBLISHED_BOOT_ROSTER.get()
+    if boot is None:
+        boot = BootRoster("all", None, False, HANDOFF_TOOL_NAMES)
     return core._envelope(
         ok=True,
         tool="list_tool_domains",
@@ -5468,36 +5507,64 @@ _PUBLISHED_BOOT_ROSTER: ContextVar[BootRoster | None] = ContextVar("handoff_publ
 _MCP_CONTENT_CARRIER_ENV = "WORKBAY_HANDOFF_MCP_CONTENT_CARRIER"
 _MCP_CONTENT_CARRIER_BOTH = "both"
 _MCP_CONTENT_CARRIER_STRUCTURED = "structured"
+# Kept in sync with tests/baselines/mcp_content_carrier_probe_matrix.json.
+_PROVEN_STRUCTURED_CONTENT_HARNESSES = frozenset({"codex"})
 MCPContentCarrier = Literal["both", "structured"]
 
 
 def _resolve_mcp_content_carrier(content_carrier: str | None = None) -> MCPContentCarrier:
     """Resolve the registration-time MCP result-carrier policy.
 
-    MCP 2025-11-25, server/tools, says: "For backwards compatibility, a tool
-    that returns structured content SHOULD also return the serialized JSON in
-    a TextContent block." FastMCP 3.4.2 implements that recommendation in
-    ``Tool.convert_result``: ``content = _convert_to_content(raw_value,
-    serializer=self.serializer)`` is followed by ``return ToolResult(
-    content=content, structured_content=structured)``. Default to structured content to avoid spending the context budget twice
-    (FM-02 lexicons/ml-systems.md:579). Text-only clients can opt back into
-    the dual carrier with WORKBAY_HANDOFF_MCP_CONTENT_CARRIER=both.
+    An explicit argument takes precedence over WORKBAY_HANDOFF_MCP_CONTENT_CARRIER.
+    An unset or blank environment value defaults to ``both``, which sends JSON
+    text and structured content for compatibility with text-only clients.
+    A harness proven to consume structured content can request ``structured``
+    to replace the duplicate JSON text with a short pointer. All other
+    harnesses, including unspecified ones, require ``both``.
     """
     raw = (
         content_carrier
         if content_carrier is not None
-        else resolve_env_alias(_MCP_CONTENT_CARRIER_ENV, default=_MCP_CONTENT_CARRIER_STRUCTURED)
+        else resolve_env_alias(_MCP_CONTENT_CARRIER_ENV, default=_MCP_CONTENT_CARRIER_BOTH)
     )
     if not isinstance(raw, str):
         raise ValueError(f"{_MCP_CONTENT_CARRIER_ENV} must be 'both' or 'structured'; got {raw!r}")
     normalized = raw.strip().lower()
     if normalized not in {_MCP_CONTENT_CARRIER_BOTH, _MCP_CONTENT_CARRIER_STRUCTURED}:
         raise ValueError(f"{_MCP_CONTENT_CARRIER_ENV} must be 'both' or 'structured'; got {raw!r}")
+    harness = os.environ.get("WORKBAY_HARNESS", "").strip().lower()
+    if normalized == _MCP_CONTENT_CARRIER_STRUCTURED and harness not in _PROVEN_STRUCTURED_CONTENT_HARNESSES:
+        _log.warning(
+            "%s=structured requires a harness proven to read structuredContent. WORKBAY_HARNESS=%r uses both.",
+            _MCP_CONTENT_CARRIER_ENV,
+            harness,
+        )
+        return _MCP_CONTENT_CARRIER_BOTH
     return cast(MCPContentCarrier, normalized)
 
 
+def _structured_only_result(result: object) -> object:
+    if isinstance(result, ToolResult):
+        if result.structured_content is None:
+            return result
+        return ToolResult(
+            content=[TextContent(type="text", text=STRUCTURED_CARRIER_TEXT_STUB)],
+            structured_content=result.structured_content,
+            meta=result.meta,
+            is_error=result.is_error,
+        )
+    if isinstance(result, BaseModel):
+        result = result.model_dump(mode="json")
+    if isinstance(result, dict):
+        return ToolResult(
+            content=[TextContent(type="text", text=STRUCTURED_CARRIER_TEXT_STUB)],
+            structured_content=result,
+        )
+    return result
+
+
 def _wrap_structured_only_result(handler: Callable[..., Any]) -> Callable[..., Any]:
-    """Return an MCP-only wrapper that omits the duplicate text carrier.
+    """Return an MCP-only wrapper that replaces duplicate JSON with a pointer.
 
     ``ToolResult`` is FastMCP's public result type. Returning it from a
     registration wrapper bypasses the library's automatic ``_convert_to_content``
@@ -5507,33 +5574,17 @@ def _wrap_structured_only_result(handler: Callable[..., Any]) -> Callable[..., A
     """
     signature = inspect.signature(handler)
 
-    def _convert(result: object) -> object:
-        if isinstance(result, ToolResult):
-            if result.structured_content is None:
-                return result
-            return ToolResult(
-                content=[],
-                structured_content=result.structured_content,
-                meta=result.meta,
-                is_error=result.is_error,
-            )
-        if isinstance(result, BaseModel):
-            result = result.model_dump(mode="json")
-        if isinstance(result, dict):
-            return ToolResult(content=[], structured_content=result)
-        return result
-
     if inspect.iscoroutinefunction(handler):
 
         @functools.wraps(handler)
         async def _wrapped(*args: object, **kwargs: object) -> object:
-            return _convert(await handler(*args, **kwargs))
+            return _structured_only_result(await handler(*args, **kwargs))
 
     else:
 
         @functools.wraps(handler)
         def _wrapped(*args: object, **kwargs: object) -> object:
-            return _convert(handler(*args, **kwargs))
+            return _structured_only_result(handler(*args, **kwargs))
 
     _wrapped.__signature__ = signature  # type: ignore[attr-defined]
     return _wrapped
@@ -5576,18 +5627,23 @@ def _bind_registered_content_carrier(
             return result
         emitted_bytes = _wire_bytes(converted)
         if any(counter.get("final_bytes") != emitted_bytes for counter in counters):
-            read_budget_module._stamp_final_bytes(payload, content_carrier=content_carrier)
-            if isinstance(result, ToolResult):
-                result = ToolResult(
-                    content=[] if content_carrier == _MCP_CONTENT_CARRIER_STRUCTURED else payload,
+
+            def _rebuild_result() -> object:
+                if not isinstance(result, ToolResult):
+                    return payload
+                # Only the dual carrier embeds counters in its text.
+                return ToolResult(
+                    content=converted.content if content_carrier == _MCP_CONTENT_CARRIER_STRUCTURED else payload,
                     structured_content=payload,
                     meta=converted.meta,
                     is_error=converted.is_error,
                 )
-            else:
-                result = payload
-            converted = convert_result(result)
-            emitted_bytes = _wire_bytes(converted)
+
+            read_budget_module._stamp_final_bytes(
+                payload, measure_bytes=lambda: _wire_bytes(convert_result(_rebuild_result()))
+            )
+            result = _rebuild_result()
+            emitted_bytes = _wire_bytes(convert_result(result))
             if any(counter.get("final_bytes") != emitted_bytes for counter in counters):
                 raise ValueError("Final response byte metadata did not converge after 3 passes.")
         read_budget = data.get("read_budget")
@@ -5770,18 +5826,24 @@ def _instructions_for_roster(roster: BootRoster) -> str:
 class _UnknownArgumentFunctionTool(FunctionTool):
     """Return a typed hint when an MCP call includes an unknown argument."""
 
+    _content_carrier: MCPContentCarrier = PrivateAttr(default=_MCP_CONTENT_CARRIER_BOTH)
+
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
         properties = self.parameters.get("properties", {})
         unknown = sorted(set(arguments) - set(properties))
         if unknown:
-            return self.convert_result(
-                _unknown_argument_envelope(
-                    tool=self.name,
-                    argument=unknown[0],
-                    allowed_arguments=properties,
-                    aliases={"include_archived": "exclude_archived"},
-                )
+            payload = _unknown_argument_envelope(
+                tool=self.name,
+                argument=unknown[0],
+                allowed_arguments=properties,
+                aliases={"include_archived": "exclude_archived"},
             )
+            result = (
+                _structured_only_result(payload)
+                if self._content_carrier == _MCP_CONTENT_CARRIER_STRUCTURED
+                else payload
+            )
+            return self.convert_result(result)
         return await super().run(arguments)
 
 
@@ -5790,7 +5852,7 @@ class _UnknownArgumentFunctionTool(FunctionTool):
 # notifications/cancelled left the worker scanning to completion and then
 # answering an already-answered request. These tools bridge the request's
 # cancellation into the worker ([CON-03]) without patching fastmcp/mcp.
-_CANCELLABLE_SYNC_TOOL_NAMES = frozenset({"find_related_prior_work"})
+_CANCELLABLE_SYNC_TOOL_NAMES = frozenset({"find_related_prior_work", "retrieve_memory"})
 
 # True only while _CancellableFunctionTool.run dispatches the call. Direct
 # calls of the published ``fn`` (tests, in-process callers) stay synchronous.
@@ -5938,19 +6000,22 @@ def _publishable_tool(
         )
     else:
         published = function_tool_type.from_function(tool, name=entry.name, description=description)
-    if entry.name == "list_handoff_rows":
+    if isinstance(published, _UnknownArgumentFunctionTool):
+        published._content_carrier = content_carrier
         published.parameters = {**published.parameters, "additionalProperties": True}
     return published
 
 
-def build_handoff_mcp(config: RuntimeConfig, *, content_carrier: str | None = None) -> FastMCP:
+def build_handoff_mcp(
+    config: RuntimeConfig, *, content_carrier: str | None = None, startup_probe: bool = False
+) -> FastMCP:
     resolved_content_carrier = _resolve_mcp_content_carrier(content_carrier)
     # Fail-closed BOOT gate ([OBS-08], [DBG-05]): refuse to build the serving MCP
     # when the on-disk DB is AHEAD of this package (stale copy-editable schema
     # skew) instead of booting into a "connected but every tool errors" state.
     # build_handoff_mcp is the serve-only choke point (cli.py serve-stdio/http);
-    # doctor / init-state / migrate never call it, so recovery stays unblocked.
-    assert_boot_schema_compatible(config.db_path)
+    # doctor reaches it only through the read-only startup probe.
+    assert_boot_schema_compatible(config.db_path, read_only=startup_probe)
     configure_runtime(config)
     roster = resolve_handoff_boot_roster(
         policy=config.tool_roster_policy,
@@ -5962,7 +6027,7 @@ def build_handoff_mcp(config: RuntimeConfig, *, content_carrier: str | None = No
     mcp = FastMCP(
         f"{BRAND_NAME} Handoff MCP",
         instructions=_instructions_for_roster(roster),
-        lifespan=_embedding_reconciliation_lifespan(config),
+        lifespan=None if startup_probe else _embedding_reconciliation_lifespan(config),
     )
     _apply_tool_descriptions()
     for entry in _build_tool_registry():
@@ -5983,7 +6048,8 @@ def build_handoff_mcp(config: RuntimeConfig, *, content_carrier: str | None = No
         # miss from a live peer is retried with jittered backoff; exhaustion
         # returns typed db_busy naming the registry holder (write_retry.py).
         mcp.add_tool(_publishable_tool(entry, roster, content_carrier=resolved_content_carrier))
-    _emit_semantic_reinjection_startup_probe()
+    if not startup_probe:
+        _emit_semantic_reinjection_startup_probe()
     # T13: surface src↔installed skew at startup (observability only; no reinstall).
     try:
         from .package_skew import emit_src_installed_skew_startup_log
@@ -5995,12 +6061,8 @@ def build_handoff_mcp(config: RuntimeConfig, *, content_carrier: str | None = No
 
 
 def _embedding_reconciliation_lifespan(config: RuntimeConfig):
-    # Embeddings are optional. Import only on the serving path, and let a core
-    # install start normally when the numerical extra is absent.
-    try:
-        from .embeddings.reconciliation import embedding_reconciliation_lifespan
-    except ImportError:
-        return None
+    from .embeddings.reconciliation import embedding_reconciliation_lifespan
+
     return embedding_reconciliation_lifespan(config)
 
 
@@ -6076,9 +6138,15 @@ async def _check_stdio_startup(
         timeout_s = _resolve_doctor_stdio_timeout()
 
     async def _probe() -> dict[str, Any]:
+        harness = os.environ.get("WORKBAY_HARNESS")
         transport = PythonStdioTransport(
             script_path=launcher,
-            args=["--workspace-root", str(config.workspace_root), "serve-stdio"],
+            args=[
+                "--workspace-root", str(config.workspace_root), "--state-dir", str(config.state_dir),
+                "serve-stdio", "--startup-probe",
+            ],
+            # The MCP SDK overlays this on the default inherited environment.
+            env={"WORKBAY_HARNESS": harness} if harness else None,
             cwd=str(config.workspace_root),
             python_cmd=sys.executable,
             log_file=log_dir / "doctor-stdio.log",
@@ -6121,10 +6189,14 @@ def _check_cli_startup(
     *,
     timeout: float | None = None,
 ) -> dict[str, Any]:
-    """Run the CLI `state` subcommand as a subprocess health probe."""
+    """Run the read-only CLI initialization check as a subprocess health probe."""
     try:
         probe = subprocess.run(
-            [sys.executable, "-m", "workbay_handoff_mcp", "--workspace-root", str(config.workspace_root), "state"],
+            [
+                sys.executable, "-m", "workbay_handoff_mcp",
+                "--workspace-root", str(config.workspace_root), "--state-dir", str(config.state_dir),
+                "init-state", "--check",
+            ],
             cwd=str(config.workspace_root),
             env=cli_env,
             capture_output=True,
@@ -6140,7 +6212,7 @@ def _check_cli_startup(
             "ok": False,
             "error": f"CLI startup probe timed out after {budget}",
             "remediation": (
-                "The `mcp-workbay-handoff state` CLI command did not finish within the "
+                "The `mcp-workbay-handoff init-state --check` CLI command did not finish within the "
                 f"doctor deadline ({budget}). Check package install and workspace health, or "
                 "raise WORKBAY_DOCTOR_DEADLINE_SECONDS."
             ),
@@ -6150,7 +6222,7 @@ def _check_cli_startup(
             "ok": False,
             "error": f"{type(exc).__name__}: {exc}",
             "remediation": (
-                "The `mcp-workbay-handoff state` CLI command failed to start. "
+                "The `mcp-workbay-handoff init-state --check` CLI command failed to start. "
                 "Check that the package is installed and the workspace root exists: "
                 f"{config.workspace_root}"
             ),
@@ -6178,26 +6250,15 @@ def _check_fts5_available() -> dict[str, Any]:
 
 
 def _check_state_dir_writable(state_dir: Path) -> dict[str, Any]:
-    """Probe write access to state_dir.
-
-    Returns ``{"ok": True}`` on success, or ``{"ok": False, "error": ...,
-    "remediation": ...}`` when the probe write fails so callers can surface
-    actionable guidance rather than a bare exception.
-    """
-    probe = state_dir / ".write-test"
-    try:
-        probe.write_text("ok")
-        probe.unlink()
+    """Check permissions on the state directory or its nearest existing parent."""
+    existing = next((path for path in (state_dir, *state_dir.parents) if path.exists()), state_dir)
+    if existing.is_dir() and os.access(existing, os.W_OK | os.X_OK):
         return {"ok": True}
-    except OSError as exc:
-        return {
-            "ok": False,
-            "error": str(exc),
-            "remediation": (
-                f"Ensure the state directory is writable: "
-                f"`chmod u+w {state_dir}` or check disk space and filesystem mounts."
-            ),
-        }
+    return {
+        "ok": False,
+        "error": f"directory is not writable: {existing}",
+        "remediation": f"Check permissions and filesystem mounts for the state directory at {state_dir}.",
+    }
 
 
 _FTS_TABLES = ("decisions_fts", "findings_fts", "blockers_fts", "actions_fts")
@@ -6383,6 +6444,8 @@ def _check_embedding_provider() -> dict[str, Any]:
             ),
         }
     try:
+        import numpy  # noqa: F401 - optional numerical runtime probe
+
         from .embeddings.ort_runtime import import_onnxruntime
 
         import_onnxruntime()  # lazy runtime probe (internal); telemetry off before load
@@ -6454,7 +6517,7 @@ def _emit_semantic_reinjection_startup_probe() -> None:
 
 
 def _check_embedding_backfill_coverage(db_path: Path) -> dict[str, Any]:
-    """Report source coverage for the pinned model and vector inventory.
+    """Report source coverage for the configured model and vector inventory.
 
     ``status`` is the coverage verdict, using the same census as lookup.
     ``ok`` retains its informational probe meaning for existing consumers.
@@ -6485,17 +6548,18 @@ def _check_embedding_backfill_coverage(db_path: Path) -> dict[str, Any]:
                 block["note"] = f"concept_embeddings unavailable ({exc}); pre-v15 DB or feature unused"
                 return block
             try:
-                block["anchor_vectors"] = int(
-                    conn.execute("SELECT COUNT(*) FROM session_compactions WHERE anchor_vector IS NOT NULL").fetchone()[
-                        0
-                    ]
-                )
+                columns = {row[1] for row in conn.execute("PRAGMA table_info(session_compactions)")}
+                vector = "anchor_vector"
+                if "versioned_anchor_vector" in columns:
+                    vector = "COALESCE(versioned_anchor_vector, anchor_vector)"
+                block["anchor_vectors"] = int(conn.execute(
+                    f"SELECT COUNT(*) FROM session_compactions WHERE {vector} IS NOT NULL"
+                ).fetchone()[0])
             except _sqlite3.OperationalError:
                 block["anchor_vectors"] = 0
-            from .embeddings.model_pin import MODEL_ID
-            from .embeddings.store import concept_embedding_coverage
+            from .embeddings.store import concept_embedding_coverage, resolve_embedding_model_id
 
-            block.update(concept_embedding_coverage(conn, MODEL_ID))
+            block.update(concept_embedding_coverage(conn, resolve_embedding_model_id()))
     except (_sqlite3.Error, ImportError) as exc:
         block["note"] = f"coverage probe failed ({exc})"
     return block
@@ -6684,9 +6748,10 @@ def _worker_jsonl_has_event(log_dir: Path, event_name: str) -> bool:
 
 
 def run_doctor(config: RuntimeConfig) -> dict[str, Any]:
+    from .embedding_env import embedding_workspace_root, merge_embedding_env
+    from .embeddings.health import read_embed_health
+
     configure_runtime(config)
-    config.state_dir.mkdir(parents=True, exist_ok=True)
-    config.exports_dir.mkdir(parents=True, exist_ok=True)
 
     fts5_check = _check_fts5_available()
     if not fts5_check["ok"]:
@@ -6769,7 +6834,7 @@ def run_doctor(config: RuntimeConfig) -> dict[str, Any]:
                         f"({_resolve_doctor_deadline_seconds():.0f}s doctor deadline exhausted)"
                     ),
                     "remediation": (
-                        "The `mcp-workbay-handoff state` CLI probe did not return within "
+                        "The `mcp-workbay-handoff init-state --check` CLI probe did not return within "
                         "the doctor deadline. Check package install and workspace health, "
                         "or raise WORKBAY_DOCTOR_DEADLINE_SECONDS."
                     ),
@@ -6872,6 +6937,12 @@ def run_doctor(config: RuntimeConfig) -> dict[str, Any]:
         config.db_path,
         embeddings_enabled=embedding_provider_check.get("configured") is True,
     )
+    embedding_env = dict(os.environ)
+    try:
+        root = embedding_workspace_root(config.git_workspace_root or config.workspace_root)
+        embedding_env.update(merge_embedding_env(root, embedding_env))
+    except (OSError, UnicodeError) as exc:
+        _log.warning("could not load .workbay/embedding.env: %s", exc)
 
     # internal / T13: src↔installed skew (surfacing only).
     from .package_skew import detect_src_installed_skew
@@ -6901,6 +6972,7 @@ def run_doctor(config: RuntimeConfig) -> dict[str, Any]:
             "embedding_provider": embedding_provider_check,
             "embedding_backfill_coverage": embedding_coverage_check,
             "embedding_failed_signal": embedding_failed_check,
+            "embed_health": read_embed_health(config.db_path, env=embedding_env),
             "src_installed_skew": src_installed_skew_check,
             "mcp_protocol": mcp_protocol_check,
         },

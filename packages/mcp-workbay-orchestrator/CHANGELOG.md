@@ -3,6 +3,15 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.57] — 2026-11-30
+
+### Fixed
+- Bound VM inventory, batched host probes, SQLite harvest reads, and zero-floor Git proofs under a shared deadline with cursor pagination (`F32577`).
+- Authenticate abandoned pass companion receipts with Linux `boot_id`, PID namespace, and free-flock verification, holding unauthenticated abandonment under custody (`F32578`).
+- Exclude `INFRA_STOP` from duplicate-correction and grant deduplication, align `ReviewCycleHolder` dual-ancestry settlement, and enforce shared scan/apply owner proofs under lock (`F32571`, `F32573`, `F32576`).
+- Resolve authoritative control-plane `config/review-cycle-routes.json` from committed `main` or verified primary worktree checkout before linked-worktree fallback, rejecting symlinks and FIFOs fail-closed.
+- Preserve `tokens_complete=True` on ceiling-accounted abandoned passes when no doubtful/unaccounted passes exist while marking malformed non-dict `done` or terminal results as doubtful and incomplete.
+
 ## [0.3.56] — 2026-11-30
 
 ### Added

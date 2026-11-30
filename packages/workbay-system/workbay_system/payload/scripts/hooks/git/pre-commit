@@ -46,7 +46,12 @@ if [ -x .venv/bin/workbay ]; then
         canon_stderr=$(cat "$canon_stderr_file" 2>/dev/null || true)
         rm -f "$canon_stderr_file"
         case "$canon_status" in
-            0|2|4|6) ;;  # Clean, unsupported staged mode, or unavailable.
+            0)
+                if [ -n "$canon_stderr" ]; then
+                    printf '%s\n' "$canon_stderr" >&2
+                fi
+                ;;
+            2|4|6) ;;  # Unsupported staged mode or unavailable.
             1)  # Block only on verified Tier-B findings; warn on CLI crash.
                 if printf '%s\n' "$report" | .venv/bin/python -c '
 import json

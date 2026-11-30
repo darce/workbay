@@ -14,11 +14,43 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass
+from typing import Protocol
 
 from workbay_protocol import reasoning_effort as model_routing
 
 MODEL_ID = model_routing.ModelId.EMBEDDING
 EMBEDDING_DIM = 768
+
+# The measured corpus peaks at about 1.4k tokens per item. Bound raw text as
+# well, before tokenization or submission to an endpoint.
+MAX_SEQUENCE_TOKENS = 2048
+MAX_EMBED_CHARS = 8192
+
+
+class _AnchorModelIdentity(Protocol):
+    @property
+    def model_id(self) -> str: ...
+
+    @property
+    def dim(self) -> int: ...
+
+
+def canonical_anchor_model_id(provider: _AnchorModelIdentity) -> str:
+    """Stamp a verified model revision once, whether given a wire name or an index key."""
+    model_id = _require_nonempty_str("model_id", provider.model_id)
+    revision = _require_hex64("model_revision", getattr(provider, "model_revision", None))
+    name, separator, suffix = model_id.rpartition("@")
+    if not separator or _is_endpoint_identity(model_id, provider.dim, revision):
+        return f"{model_id}@{revision}"
+    if not name or suffix != revision or ("@" in name and not _is_endpoint_identity(name, provider.dim, revision)):
+        raise ValueError("model_id suffix must match model_revision")
+    return model_id
+
+
+def is_production_anchor(stamp: str, dim: int) -> bool:
+    """Identify the embedding space supported by legacy compaction readers."""
+    return stamp == PRODUCTION_ANCHOR_MODEL_ID and dim == EMBEDDING_DIM
+
 
 SOURCE_REPO = f"Alibaba-NLP/{MODEL_ID}"
 SOURCE_REVISION = "a829fd0e060bb84554da0dfd354d0de0f7712b7f"
@@ -55,6 +87,9 @@ MODEL_PIN = ModelPin(
     source_revision=SOURCE_REVISION,
 )
 
+# The v1 sidecar endpoint identity commits to this character cap via its domain.
+_ENDPOINT_V1_MAX_EMBED_CHARS = 8192
+
 
 @dataclass(frozen=True)
 class OpenAIEmbeddingDescriptor:
@@ -63,17 +98,51 @@ class OpenAIEmbeddingDescriptor:
     url: str
     model: str
     dim: int = EMBEDDING_DIM
+    max_embed_chars: int = MAX_EMBED_CHARS
+
+    def __post_init__(self) -> None:
+        _require_positive_int("max_embed_chars", self.max_embed_chars)
+        if self.max_embed_chars > MAX_EMBED_CHARS:
+            raise ValueError(f"max_embed_chars must be at most {MAX_EMBED_CHARS}")
 
     @property
     def model_id(self) -> str:
-        """Keep persisted vectors scoped to the endpoint, model and width."""
+        """Keep persisted vectors scoped to the endpoint, model, width and input limit."""
         endpoint = hashlib.sha256(self.url.encode("utf-8")).hexdigest()
-        return f"openai-compatible:{endpoint}:{self.dim}:{self.model}"
+        if self.max_embed_chars == _ENDPOINT_V1_MAX_EMBED_CHARS:
+            return f"openai-compatible:{endpoint}:{self.dim}:{self.model}"
+        # Put the cap before the endpoint hash so it cannot collide with a model name.
+        return f"openai-compatible:chars={self.max_embed_chars}:{endpoint}:{self.dim}:{self.model}"
+
+    @property
+    def revision(self) -> str:
+        """Identify the endpoint, model, vector width, and input limit."""
+        return _endpoint_config_revision(self.model_id, self.dim)
+
+    @property
+    def model_revision(self) -> str:
+        return self.revision
+
+
+def _endpoint_config_revision(model_id: str, dim: int) -> str:
+    cap, _, _ = model_id.removeprefix("openai-compatible:").partition(":")
+    if cap.startswith("chars="):
+        preimage = f"workbay.embedding.endpoint.v2\0{cap.removeprefix('chars=')}\0{model_id}\0{dim}"
+    else:
+        preimage = f"workbay.embedding.endpoint.v1\0{model_id}\0{dim}"
+    return hashlib.sha256(preimage.encode("utf-8")).hexdigest()
+
+
+def _is_endpoint_identity(model_id: str, dim: int, revision: str) -> bool:
+    # An endpoint's wire model can itself contain '@'. Its config digest
+    # distinguishes those names from an already-stamped index key.
+    return model_id.startswith("openai-compatible:") and _endpoint_config_revision(model_id, dim) == revision
 
 
 REVISION_DOMAIN = "workbay.embedding.revision.v1"
 SUPPORTED_RECIPE_VERSION = "workbay-cls-l2-f32-v1"
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
+_ENDPOINT_MODEL_KEY = re.compile(r"openai-compatible:(?:chars=[1-9][0-9]*:)?[0-9a-f]{64}:([1-9][0-9]*):.+", re.DOTALL)
 _CANONICAL_FIELDS = (
     "schema_version",
     "model_sha256",
@@ -85,6 +154,24 @@ _CANONICAL_FIELDS = (
     "max_sequence_tokens",
     "max_embed_chars",
 )
+
+
+def is_anchor_model_stamp(stamp: object) -> bool:
+    """Recognize canonical revision stamps, including endpoint model names with '@'."""
+    if not isinstance(stamp, str):
+        return False
+    name, _, revision = stamp.rpartition("@")
+    if not name.strip() or _HEX64.fullmatch(revision) is None:
+        return False
+    if not name.startswith("openai-compatible:"):
+        return "@" not in name
+    endpoint = _ENDPOINT_MODEL_KEY.fullmatch(name)
+    if endpoint is None:
+        return False
+    try:
+        return _is_endpoint_identity(name, int(endpoint[1]), revision)
+    except ValueError:
+        return False
 
 
 def _require_hex64(name: str, value: object) -> str:
@@ -137,3 +224,17 @@ def canonical_revision(**kwargs: object) -> str:
     canonical_json = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     preimage = REVISION_DOMAIN.encode("ascii") + b"\x00" + canonical_json.encode("utf-8")
     return hashlib.sha256(preimage).hexdigest()
+
+
+MODEL_REVISION = canonical_revision(
+    schema_version=1,
+    model_sha256=MODEL_SHA256,
+    tokenizer_sha256=TOKENIZER_SHA256,
+    source_repo=SOURCE_REPO,
+    source_revision=SOURCE_REVISION,
+    dim=EMBEDDING_DIM,
+    recipe_version=SUPPORTED_RECIPE_VERSION,
+    max_sequence_tokens=MAX_SEQUENCE_TOKENS,
+    max_embed_chars=MAX_EMBED_CHARS,
+)
+PRODUCTION_ANCHOR_MODEL_ID = f"{MODEL_ID}@{MODEL_REVISION}"

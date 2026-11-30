@@ -368,7 +368,11 @@ def test_reinject_notify_claude_emits_json_envelope(workspace: Path) -> None:
     result = _run_hook(
         _payload("compact"),
         workspace=workspace,
-        extra_env={"WORKBAY_HANDOFF_HARNESS": "claude-code"},
+        extra_env={
+            "WORKBAY_HANDOFF_HARNESS": "claude-code",
+            "WORKBAY_HANDOFF_COMPACTION_NOTIFY": "1",
+            "WORKBAY_REINJECT_SEMANTIC": "0",
+        },
     )
     assert result.returncode == 0, result.stderr
     envelope = json.loads(result.stdout)
@@ -376,12 +380,8 @@ def test_reinject_notify_claude_emits_json_envelope(workspace: Path) -> None:
     block = envelope["hookSpecificOutput"]["additionalContext"]
     assert block.startswith("```workbay-reinject")
     assert compaction_id in block
-    # The one-result floor keeps the semantic arm from being starved here, so
-    # the notify line carries semantic telemetry rather than the legacy
-    # "re-fed compaction" fallback that a starved arm produced.
     message = envelope["systemMessage"]
-    assert message.startswith("workbay: reinject ")
-    assert "semantic=selected" in message
+    assert message.startswith("workbay: re-fed compaction ")
     assert compaction_id in message
     assert TASK_REF in message
 
@@ -851,8 +851,11 @@ class _FakeProvider:
     """Deterministic one-hot provider (no ONNX artifact); in-process injection."""
 
     def __init__(self, dim: int = 768, model_id: str = "gte-base-en-v1.5") -> None:
+        from workbay_handoff_mcp.embeddings.model_pin import EMBEDDING_DIM, MODEL_ID, MODEL_REVISION
+
         self._dim = dim
         self._model_id = model_id
+        self.model_revision = MODEL_REVISION if (model_id, dim) == (MODEL_ID, EMBEDDING_DIM) else "a" * 64
 
     @property
     def dim(self) -> int:
@@ -1137,8 +1140,10 @@ def _seed_semantic_ranking_fixture(
     concept_id: str = "777",
     noise_id: str = "999",
     decision_label: str | None = None,
-) -> None:
+    stamped: bool = True,
+) -> str:
     """Seed compaction anchor + decision source row + ranked/noise embeddings."""
+    from workbay_handoff_mcp.embeddings.model_pin import canonical_anchor_model_id
     from workbay_handoff_mcp.embeddings.store import (
         serialize_vector,
         store_concept_embedding,
@@ -1146,12 +1151,14 @@ def _seed_semantic_ranking_fixture(
     from workbay_handoff_mcp.shared_schema import _get_db_connection
 
     compaction_id = _seed_compaction_row(workspace)
-    anchor = provider.embed([concept_text])[0]
+    blob = serialize_vector(provider.embed([concept_text])[0])
     label = decision_label if decision_label is not None else f"dec-{concept_id}"
     with _get_db_connection() as conn:
         conn.execute(
-            "UPDATE session_compactions SET anchor_vector = ? WHERE compaction_id = ?",
-            (serialize_vector(anchor), compaction_id),
+            """UPDATE session_compactions
+               SET anchor_vector = ?, versioned_anchor_vector = ?, anchor_model_id = ?
+               WHERE compaction_id = ?""",
+            (blob, blob if stamped else None, canonical_anchor_model_id(provider) if stamped else None, compaction_id),
         )
         conn.execute(
             """
@@ -1170,6 +1177,35 @@ def _seed_semantic_ranking_fixture(
             "utterly unrelated noise",
         )
         conn.commit()
+    return compaction_id
+
+
+def test_reinject_ignores_unstamped_v54_anchor_for_alternate_provider(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from workbay_handoff_mcp.embeddings import store
+    from workbay_handoff_mcp.embeddings.model_pin import EMBEDDING_DIM
+
+    provider = _FakeProvider(dim=EMBEDDING_DIM, model_id="alternate-model")
+    concept_text = "older compaction anchor with no model stamp"
+    compaction_id = _seed_semantic_ranking_fixture(workspace, provider, concept_text=concept_text, stamped=False)
+    monkeypatch.setattr(store, "_resolve_provider", lambda: provider)
+    mod = _load_reinject_module()
+    query = {
+        "task_ref": TASK_REF,
+        "latest_compaction_id": compaction_id,
+        "focus": "",
+        "action_texts": [],
+    }
+
+    lines, result = mod._readable_semantic_lines(**query, objective="", semantic_content_budget_chars=1500)
+    assert lines == []
+    assert result.skip_reason == "anchor_unavailable"
+    assert result.anchor_sources == []
+    assert mod._semantic_concept_line(**query, objective="", top_k=1) is None
+
+    _, fallback = mod._readable_semantic_lines(**query, objective=concept_text, semantic_content_budget_chars=1500)
+    assert fallback.anchor_sources == ["visible_text"]
 
 
 def test_reinject_semantic_emits_ranked_concepts(
@@ -1727,7 +1763,7 @@ def test_reinject_notify_renders_semantic_band_and_budget(
             status="in_progress",
             expected_revision=identity["data"]["active"]["revision"],
         )
-        _seed_semantic_ranking_fixture(workspace, provider, concept_text=concept_text)
+        compaction_id = _seed_semantic_ranking_fixture(workspace, provider, concept_text=concept_text)
         mod._reinject(
             repo_root=str(workspace),
             budget_chars=1500,
@@ -1741,6 +1777,10 @@ def test_reinject_notify_renders_semantic_band_and_budget(
 
     envelope = json.loads(out)
     notify = envelope["systemMessage"]
+    assert notify.startswith("workbay: reinject ")
+    assert "semantic=selected" in notify
+    assert compaction_id in notify
+    assert TASK_REF in notify
     assert "rel~" in notify
     assert "chars=" in notify
     assert len(notify) <= 220

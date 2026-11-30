@@ -26,6 +26,11 @@ from pathlib import Path
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+# Allow `make mcp-pins-sync` in a fresh checkout with PyYAML installed.
+_SYSTEM_SRC = str(REPO_ROOT / "packages" / "workbay-system")
+if _SYSTEM_SRC not in sys.path:
+    sys.path.insert(0, _SYSTEM_SRC)
+
 MANIFEST = (
     REPO_ROOT
     / "packages"
@@ -84,11 +89,11 @@ def _literal(value: object, indent: int = 0) -> str:
     if isinstance(value, str):
         # json.dumps gives double-quoted strings, keeping the rendered
         # module byte-stable under `ruff format`.
-        return json.dumps(value)
+        return json.dumps(value, ensure_ascii=False)
     return repr(value)
 
 
-def _launch_entry(server: dict) -> dict[str, object]:
+def _launch_entry(server: dict, manifest_path: Path) -> dict[str, object]:
     """Bootstrap ``type: stdio`` launch spec for one manifest server entry."""
     entry: dict[str, object] = {
         "type": "stdio",
@@ -98,11 +103,22 @@ def _launch_entry(server: dict) -> dict[str, object]:
     env = server.get("env")
     if isinstance(env, dict) and env:
         entry["env"] = dict(env)
+    if "env_by_harness" in server:
+        from workbay_system.overlay_tooling.mcp_manifest import env_by_harness_error
+
+        harnesses = server.get("harnesses", [])
+        if not isinstance(harnesses, list) or not all(isinstance(name, str) for name in harnesses):
+            raise SystemExit(f"{manifest_path}: {server['name']}: harnesses must be a list of strings")
+        overrides = server["env_by_harness"]
+        if error := env_by_harness_error(overrides, harnesses=harnesses):
+            raise SystemExit(f"{manifest_path}: {server['name']}: {error}")
+        if overrides:
+            entry["env_by_harness"] = overrides
     return entry
 
 
 def render(manifest_path: Path = MANIFEST) -> str:
-    payload = yaml.safe_load(manifest_path.read_text())
+    payload = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
     if payload.get("version") != 2:
         raise SystemExit(
             f"{manifest_path}: expected version=2; found {payload.get('version')!r}"
@@ -110,14 +126,14 @@ def render(manifest_path: Path = MANIFEST) -> str:
     registration = payload["registration"]
     servers: dict[str, dict[str, object]] = {}
     for server in payload["mcp_servers"]:
-        servers[server["name"]] = _launch_entry(server)
+        servers[server["name"]] = _launch_entry(server, manifest_path)
     # Optional servers live under a distinct manifest key so pre-opt-in
     # consumers exclude them by default (forward-compatible). They carry only
     # flag metadata — the capability probe + binary name stay in the launch
     # shim, never in the manifest or the generated pins (§6).
     optional_servers: dict[str, dict[str, object]] = {}
     for server in payload.get("optional_mcp_servers", []):
-        entry = _launch_entry(server)
+        entry = _launch_entry(server, manifest_path)
         meta: dict[str, object] = {"optional": True}
         opt_in_flag = server.get("opt_in_flag")
         if isinstance(opt_in_flag, str) and opt_in_flag:
@@ -150,7 +166,7 @@ def _validate_optional_metadata(manifest_path: Path = MANIFEST) -> list[str]:
     capability probe and binary name live in the shim, never the manifest (§6),
     so they are intentionally not required (or permitted) here.
     """
-    payload = yaml.safe_load(manifest_path.read_text())
+    payload = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
     errors: list[str] = []
     for server in payload.get("optional_mcp_servers", []):
         name = server.get("name", "<unnamed>")
@@ -170,12 +186,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     rendered = render()
-    current = PINS_MODULE.read_text() if PINS_MODULE.exists() else None
+    current = PINS_MODULE.read_text(encoding="utf-8") if PINS_MODULE.exists() else None
     if args.command == "sync":
         if current == rendered:
             print(f"mcp-pins: {PINS_MODULE.relative_to(REPO_ROOT)} already in sync")
             return 0
-        PINS_MODULE.write_text(rendered)
+        PINS_MODULE.write_text(rendered, encoding="utf-8")
         print(f"mcp-pins: wrote {PINS_MODULE.relative_to(REPO_ROOT)}")
         return 0
     if current != rendered:

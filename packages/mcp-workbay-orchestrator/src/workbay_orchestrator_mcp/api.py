@@ -151,9 +151,7 @@ LOCK_RETRY_EXCLUDED_TOOLS: dict[str, str] = {
     "lane_status": "read path; persistent census window is not advanced",
     "fleet_tree": "read path; bounded host observations without write-lock retry",
     "offload_preflight": "preflight probe; not a verified write-lock retry candidate",
-    "materialize_offload_lane_manifest": (
-        "materializes files outside SQLite; identical replay is not verified idempotent"
-    ),
+    "materialize_offload_manifest": "materializes files outside SQLite; identical replay is not verified idempotent",
     "list_available_backends": "read path; whole-call write-lock retry is unnecessary",
     "get_metrics_summary": "read path; whole-call write-lock retry is unnecessary",
 }
@@ -647,6 +645,13 @@ def _bind_run_offload_pass_contract(fn: Callable[..., Any]) -> Callable[..., Any
     return fn
 
 
+_MATERIALIZE_OFFLOAD_MANIFEST_DESCRIPTION = (
+    "Write/patch lane-manifest backend/model/effort/speed pins. "
+    "Effort pins must be concrete; auto/inherit resolve at execution. "
+    "preferred_speed=standard|fast is codex-remote only; an empty string clears it; null or omission preserves it."
+)
+
+
 TOOL_DESCRIPTIONS: dict[str, str] = {
     "rebind_worktree_lane": (
         "Correct a lane's task registration using canonical task/manifest/source proof and exact row identity "
@@ -759,7 +764,10 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
         "never rerouted to another backend; any capacity fallback must be an operator-authorised policy rule "
         "(default deny). The result carries execution_mode and execution_location (remote_vm | local_host)."
     ),
-    "materialize_offload_lane_manifest": "Write/patch lane-manifest backend/model/effort/speed pins. Effort pins must be concrete; auto/inherit resolve at execution. preferred_speed=standard|fast is codex-remote only; an empty string clears it; null or omission preserves it.",
+    "materialize_offload_manifest": _MATERIALIZE_OFFLOAD_MANIFEST_DESCRIPTION,
+    "materialize_offload_lane_manifest": (
+        f"{_MATERIALIZE_OFFLOAD_MANIFEST_DESCRIPTION} Use materialize_offload_manifest instead."
+    ),
 }
 
 _CONTRACT_RELATIVE_PATH = HARNESS_CONTRACT_RELPATH
@@ -1065,9 +1073,9 @@ def _orchestrator_domain_tool_entries() -> list[ToolEntry]:
         ToolEntry("fleet_tree", fleet_tree, TOOL_DESCRIPTIONS["fleet_tree"]),
         ToolEntry("offload_preflight", offload_preflight, TOOL_DESCRIPTIONS["offload_preflight"]),
         ToolEntry(
-            "materialize_offload_lane_manifest",
-            materialize_offload_lane_manifest,
-            TOOL_DESCRIPTIONS["materialize_offload_lane_manifest"],
+            "materialize_offload_manifest",
+            materialize_offload_manifest,
+            TOOL_DESCRIPTIONS["materialize_offload_manifest"],
         ),
         ToolEntry("list_available_backends", list_available_backends, TOOL_DESCRIPTIONS["list_available_backends"]),
         ToolEntry("get_metrics_summary", get_metrics_summary, TOOL_DESCRIPTIONS["get_metrics_summary"]),
@@ -3377,7 +3385,7 @@ def dispatch_lane_work(
                 {
                     "ok": False,
                     "outcome": "error",
-                    "error": f"no manifest for {lane_id}; run materialize_offload_lane_manifest ({exc})",
+                    "error": f"no manifest for {lane_id}; run materialize_offload_manifest ({exc})",
                     "failed_stage": "execute",
                 }
             )
@@ -3389,9 +3397,7 @@ def dispatch_lane_work(
                 {
                     "ok": False,
                     "outcome": str(ensure.get("outcome") or "error"),
-                    "error": str(
-                        ensure.get("error") or f"no manifest for {lane_id}; run materialize_offload_lane_manifest"
-                    ),
+                    "error": str(ensure.get("error") or f"no manifest for {lane_id}; run materialize_offload_manifest"),
                     "failed_stage": "execute" if not ensure.get("outcome") else None,
                 }
             )
@@ -4930,6 +4936,7 @@ def _run_offload_pass_synchronous(run_args: dict) -> dict:
     from workbay_orchestrator_mcp.orchestration.lane_publication_fence import (  # noqa: PLC0415
         LanePassPublicationRefused,
     )
+    from workbay_orchestrator_mcp.orchestration.offload_pass import _offload_acceptance_identity  # noqa: PLC0415
 
     # Mandatory input refusals stay ahead of any acceptance or runtime access.
     budget, cycles = run_args["token_budget"], run_args["max_review_cycles"]
@@ -4968,7 +4975,12 @@ def _run_offload_pass_synchronous(run_args: dict) -> dict:
                     offload_pass.write_pass_state(
                         paths["state_dir"],
                         run_args["pass_id"],
-                        {"status": "admitted", "task_ref": task_ref, "lane_id": run_args["lane_id"]},
+                        {
+                            "status": "admitted",
+                            "task_ref": task_ref,
+                            "lane_id": run_args["lane_id"],
+                            "acceptance_owner": _offload_acceptance_identity(),
+                        },
                         invocation_token=accepted_token,
                     )
                     run_args["task_ref"] = task_ref
@@ -5179,6 +5191,7 @@ def _submit_offload_pass(run_args: dict, wait_window: float) -> dict:
     from workbay_orchestrator_mcp.orchestration.lane_publication_fence import (  # noqa: PLC0415
         LanePassPublicationRefused,
     )
+    from workbay_orchestrator_mcp.orchestration.offload_pass import _offload_acceptance_identity  # noqa: PLC0415
 
     normalized_pass_id = str(pass_id or "").strip() or str(uuid.uuid4())
     run_args["pass_id"] = normalized_pass_id
@@ -5204,7 +5217,12 @@ def _submit_offload_pass(run_args: dict, wait_window: float) -> dict:
                     if not offload_pass.write_pass_state(
                         paths["state_dir"],
                         normalized_pass_id,
-                        {"status": "submitted", "task_ref": resolved_task_ref, "lane_id": lane_id},
+                        {
+                            "status": "submitted",
+                            "task_ref": resolved_task_ref,
+                            "lane_id": lane_id,
+                            "acceptance_owner": _offload_acceptance_identity(),
+                        },
                         invocation_token=accepted_token,
                     ):
                         raise _OffloadAdmissionRefused("refused_pass_foreign_invocation")
@@ -5697,6 +5715,7 @@ _MULTIPASS_NONTERMINAL_OUTCOMES = frozenset(
 )
 _MULTIPASS_JOIN_ONLY_FAILURE_OUTCOMES = frozenset(
     {
+        "abandoned",
         "empty_result",
         "unknown_pass",
         "task_mismatch",
@@ -5819,14 +5838,14 @@ def _multipass_pass_entry(
     wake_queued: bool = False,
     observe_only: bool = False,
 ) -> dict:
-    if state.get("status") == "done":
+    if state.get("status") in ("done", "abandoned"):
         result = state.get("result")
         # Empty / non-dict / outcome-less result: wrapper-lie failure, not success and not absent.
         if not isinstance(result, dict) or not result or not str(result.get("outcome") or "").strip():
             return {
                 "pass_id": normalized,
                 "outcome": "empty_result",
-                "error": "pass status is done but result is empty or missing outcome",
+                "error": f"pass status is {state['status']} but result is empty or missing outcome",
                 "commit_landed": False,
                 "failed_stage": None,
                 "findings": [],
@@ -6577,6 +6596,48 @@ def materialize_offload_lane_manifest(
     )
 
 
+def materialize_offload_manifest(
+    *,
+    task_ref: str,
+    lane_id: str,
+    worktree_path: str,
+    branch: str,
+    preferred_backend: str | None = None,
+    preferred_model: str | None = None,
+    preferred_reasoning_effort: str | None = None,
+    preferred_speed: Annotated[
+        str | None,
+        Field(
+            description=(
+                "Codex-remote only lane pin: standard uses the default tier; fast uses the fast tier; "
+                "an empty string clears it; null or omission preserves it."
+            )
+        ),
+    ] = None,
+    preferred_tier: Annotated[
+        str | None,
+        Field(
+            description=(
+                "Codex-remote only model tier pin: senior or junior; an empty string clears it; "
+                "null or omission preserves it."
+            )
+        ),
+    ] = None,
+) -> dict:
+    """Write or patch routing pins in an offload lane manifest."""
+    return materialize_offload_lane_manifest(
+        task_ref=task_ref,
+        lane_id=lane_id,
+        worktree_path=worktree_path,
+        branch=branch,
+        preferred_backend=preferred_backend,
+        preferred_model=preferred_model,
+        preferred_reasoning_effort=preferred_reasoning_effort,
+        preferred_speed=preferred_speed,
+        preferred_tier=preferred_tier,
+    )
+
+
 # REQUEST 2026-08-23: bounded availability probing. A cold probe=True call was
 # observed blocking >12 minutes (remote probes SSH to the gate VM; the
 # openrouter-remote probe additionally makes an HTTPS key-info call). Defaults
@@ -7135,6 +7196,7 @@ def run_tools_snapshot(
     phase: str = "current",
     output_path: Path | None = None,
 ) -> dict[str, Any]:
+    """Capture the served tool registry, including metadata for deprecated entries."""
     configure_runtime(config)
     registry = _snapshot_registry(phase)
     mcp = _build_mcp_from_registry(registry)

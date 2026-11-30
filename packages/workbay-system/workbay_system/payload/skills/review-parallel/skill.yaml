@@ -18,7 +18,7 @@ mcp_tools:
 - reconcile_review_findings
 - search_handoff
 - semantic_reinjection_packet
-- materialize_offload_lane_manifest
+- materialize_offload_manifest
 - list_available_backends
 - run_structured_turn
 tdd_gate: false

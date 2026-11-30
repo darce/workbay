@@ -308,7 +308,7 @@ The gate host is also what `make check-remote` uses to run suites remotely.
 lane, then presents the result behind a review gate, so an expensive
 orchestrator model does not spend tokens on work a cheaper backend can do. It
 ships with the orchestrator server (no extra install). The skill declares eight
-MCP tools (`offload_preflight`, `materialize_offload_lane_manifest`,
+MCP tools (`offload_preflight`, `materialize_offload_manifest`,
 `manage_worktree_lane`, `dispatch_lane_work`, `run_offload_pass`,
 `await_offload_pass`, `list_available_backends`, `turn_metrics`); the first two
 are the offload-specific additions beyond the shared lane surface.

@@ -1133,10 +1133,25 @@ def _authenticated_recovery(repo, state_dir, pass_id, state, raw, paths):
     return identity, classification
 
 
+def _authenticated_abandonment(state_dir, pass_id, state, raw) -> bool:
+    from .offload_pass import _authenticated_abandoned_nonexecution
+
+    if not _authenticated_abandoned_nonexecution(Path(state_dir), pass_id, state):
+        result = state.get("result")
+        if state.get("status") == "abandoned" and isinstance(result, dict) and "abandonment_evidence" in result:
+            raise NonexecutionHold("nonexecution_abandonment_unproven")
+        return False
+    _require_clear_disposition(state_dir, pass_id, state, raw)
+    _require(regular_bytes(_pass_path(state_dir, pass_id)) == raw, "nonexecution_record_changed")
+    return True
+
+
 def authenticated_nonexecution(repo, state_dir, pass_id, raw):
     """Read-only, exact bytes + current subject + retained authority. No labels."""
     state = _json(raw)
     if _authenticated_recovery(repo, state_dir, pass_id, state, raw, _paths(repo, pass_id)) is not None:
+        return True
+    if _authenticated_abandonment(state_dir, pass_id, state, raw):
         return True
     constructor = _authenticated_constructor(repo, state_dir, pass_id, state, raw)
     prior = state.get("superseded_invocations", [])
@@ -1166,10 +1181,14 @@ def authenticated_current_invocation(repo, state_dir, pass_id, raw) -> bool:
     return _authenticated_invocation_scope(repo, state_dir, pass_id, _json(raw), raw) is not None
 
 
-def _authenticated_invocation_scope(repo, state_dir, pass_id, state, raw) -> Literal["recovery", "constructor"] | None:
+def _authenticated_invocation_scope(
+    repo, state_dir, pass_id, state, raw
+) -> Literal["recovery", "abandonment", "constructor"] | None:
     """Resolve committed whole-pass custody before current-only proof."""
     if _authenticated_recovery(repo, state_dir, pass_id, state, raw, _paths(repo, pass_id)) is not None:
         return "recovery"
+    if _authenticated_abandonment(state_dir, pass_id, state, raw):
+        return "abandonment"
     constructor = _authenticated_constructor(repo, state_dir, pass_id, state, raw)
     if constructor is None:
         return None

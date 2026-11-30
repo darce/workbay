@@ -48,7 +48,7 @@ from .compaction_contract import (
 from .concept_embed_hook import embed_compaction_anchor_on_write, embed_concept_on_write
 from .review_findings import list_review_findings
 from .shared_primitives import _resolve_task_ref
-from .shared_schema import _get_db_connection
+from .shared_schema import _get_db_connection, _read_compaction_anchor_identity
 from .touched_files import get_touched_files
 from .verified_tests import get_verified_tests
 
@@ -290,6 +290,7 @@ class CompactionRecord(BaseModel):
 
     summary: StructuredSummary
     tokens_saved_estimate: int | None = None
+    taxonomy_rev_id: int | None = None
 
 
 class CompactionRecordReceipt(BaseModel):
@@ -330,6 +331,7 @@ class CompactionRecordReceipt(BaseModel):
     tokens_saved_estimate: int
     db_row_id: int
     transcript_bytes_omitted: int = Field(default=0, ge=0)
+    taxonomy_rev_id: int | None = None
 
 
 class CompactionAdvisoryThresholds(BaseModel):
@@ -405,6 +407,8 @@ def format_compaction_record_receipt_lines(receipt: CompactionRecordReceipt) -> 
         lines.append(f"{field}={getattr(receipt, field)}")
     if receipt.transcript_bytes_omitted:
         lines.append(f"transcript_bytes_omitted={receipt.transcript_bytes_omitted}")
+    if receipt.taxonomy_rev_id is not None:
+        lines.append(f"taxonomy_rev_id={receipt.taxonomy_rev_id}")
     return lines
 
 
@@ -1431,6 +1435,29 @@ def _build_structured_summary(
     )
 
 
+def _expand_compaction_decisions(
+    conn: sqlite3.Connection, task_ref: str, transcript: str, extracted: dict[str, object]
+) -> int | None:
+    from .core import _use_handoff_search_connection, search_handoff
+    from .embeddings.taxonomy import expand_query_with_approved_taxonomy
+
+    expansion = expand_query_with_approved_taxonomy(conn, transcript, scope=task_ref, enabled=True)
+    if not expansion.expansions:
+        return None
+    with _use_handoff_search_connection(conn):
+        result = search_handoff(
+            queries=list(expansion.expansions), task_ref=task_ref, record_types=["decision"],
+            decision_fields=["decision"], limit=10,
+        )
+    if not result["ok"]:
+        raise ValueError(result["data"]["error"])
+    decisions = cast(list[str], extracted["decisions"])
+    for row in result["data"]["results"]:
+        decisions.append(json.dumps({"decision_id": row["decision"], "slug": row["decision"]}, sort_keys=True))
+    extracted["decisions"] = _ordered_unique(decisions)
+    return expansion.rev_id
+
+
 def _compute_tokens_saved_estimate(
     *,
     input_chars: int,
@@ -1447,14 +1474,15 @@ def _persist_session_compaction(
     *,
     created_at: datetime,
     tokens_saved_estimate: int,
+    taxonomy_rev_id: int | None,
 ) -> int | None:
     cursor = conn.execute(
         """
         INSERT INTO session_compactions (
             compaction_id, session_id, harness, task_ref, turn_range,
             structured_summary_json, prose_residual, tokens_saved_estimate,
-            created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            created_at, taxonomy_rev_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             summary.compaction_id,
@@ -1466,6 +1494,7 @@ def _persist_session_compaction(
             summary.prose_residual,
             tokens_saved_estimate,
             created_at.strftime("%Y-%m-%d %H:%M:%S"),
+            taxonomy_rev_id,
         ),
     )
     return cursor.lastrowid
@@ -1479,6 +1508,7 @@ def _build_record_receipt(
     transcript_bytes_omitted: int,
     db_row_id: int,
     tokens_saved_estimate: int,
+    taxonomy_rev_id: int | None,
 ) -> CompactionRecordReceipt:
     summary_chars = len(summary.model_dump_json())
     prose_residual_chars = len(summary.prose_residual or "")
@@ -1492,6 +1522,7 @@ def _build_record_receipt(
         prose_residual_chars=prose_residual_chars,
         tokens_saved_estimate=tokens_saved_estimate,
         db_row_id=db_row_id,
+        taxonomy_rev_id=taxonomy_rev_id,
     )
 
 
@@ -1504,6 +1535,7 @@ def compact_session(
     *,
     transcript_text: str | None = None,
     turn_range: TurnRange | None = None,
+    use_taxonomy_expansion: bool = False,
 ) -> CompactionRecordReceipt:
     """Persist a ``session_compactions`` row and return the typed receipt.
 
@@ -1558,6 +1590,10 @@ def compact_session(
             transcript=transcript,
             turn_range=turn_range,
         )
+        taxonomy_rev_id = (
+            _expand_compaction_decisions(conn, resolved_task_ref, transcript, extracted)
+            if use_taxonomy_expansion and transcript else None
+        )
         summary = _build_structured_summary(
             compaction_id=compaction_id,
             session_id=session_id,
@@ -1575,11 +1611,13 @@ def compact_session(
             summary,
             created_at=now,
             tokens_saved_estimate=tokens_saved_estimate,
+            taxonomy_rev_id=taxonomy_rev_id,
         )
+        anchor_identity = _read_compaction_anchor_identity(conn, summary.compaction_id, summary.task_ref)
         conn.commit()
 
-    if db_row_id is None:
-        raise RuntimeError("session_compactions INSERT returned no lastrowid; cannot build receipt")
+    if db_row_id is None or anchor_identity is None:
+        raise RuntimeError("session_compactions INSERT did not yield a readable source row")
 
     # Embed the prose residual after the compaction row committed (best-effort;
     # None residual is a no-op). Keyed by compaction_id, matching backfill.
@@ -1607,7 +1645,13 @@ def compact_session(
     )
     # Observe AnchorStoreOutcome rather than discarding it ([ARCH-13], [OBS-08]).
     # The store already logs WARNING + increments process-local counters on fail.
-    _anchor_outcome = embed_compaction_anchor_on_write(summary.compaction_id, summary.task_ref, anchor_source_text)
+    _anchor_outcome = embed_compaction_anchor_on_write(
+        summary.compaction_id,
+        summary.task_ref,
+        anchor_source_text,
+        expected_rowid=anchor_identity[0],
+        expected_source_hash=anchor_identity[1],
+    )
     if _anchor_outcome == "failed":
         _log.warning(
             "compaction anchor embed failed for compaction_id=%s task_ref=%s",
@@ -1622,6 +1666,7 @@ def compact_session(
         transcript_bytes_omitted=transcript_bytes_omitted,
         db_row_id=db_row_id,
         tokens_saved_estimate=tokens_saved_estimate,
+        taxonomy_rev_id=taxonomy_rev_id,
     )
 
 
@@ -1631,6 +1676,7 @@ def _row_to_compaction_record(row: sqlite3.Row) -> CompactionRecord:
     return CompactionRecord(
         summary=StructuredSummary.model_validate_json(str(row["structured_summary_json"])),
         tokens_saved_estimate=tokens_saved_estimate,
+        taxonomy_rev_id=row["taxonomy_rev_id"],
     )
 
 
@@ -1642,7 +1688,7 @@ def get_compaction(compaction_id: str) -> CompactionRecord:
     with _get_db_connection() as conn:
         row = conn.execute(
             """
-            SELECT structured_summary_json, tokens_saved_estimate
+            SELECT structured_summary_json, tokens_saved_estimate, taxonomy_rev_id
             FROM session_compactions WHERE compaction_id = ?
             """,
             (normalized_compaction_id,),
@@ -1697,7 +1743,7 @@ def get_latest_compaction(task_ref: str | None = None) -> CompactionRecord | Non
         resolved_task_ref = _resolve_task_ref(conn, task_ref)
         row = conn.execute(
             """
-            SELECT structured_summary_json, tokens_saved_estimate
+            SELECT structured_summary_json, tokens_saved_estimate, taxonomy_rev_id
             FROM session_compactions
             WHERE task_ref = ?
             ORDER BY created_at DESC, compaction_id DESC
@@ -1719,7 +1765,7 @@ def get_latest_compaction_for_session(
         resolved_task_ref = _resolve_task_ref(conn, task_ref)
         row = conn.execute(
             """
-            SELECT structured_summary_json, tokens_saved_estimate
+            SELECT structured_summary_json, tokens_saved_estimate, taxonomy_rev_id
             FROM session_compactions
             WHERE task_ref = ? AND session_id = ?
             ORDER BY created_at DESC, compaction_id DESC
@@ -1842,7 +1888,8 @@ def _build_semantic_reinjection_for_refresh(
             SkipReason,
             build_semantic_reinjection_packet,
         )
-        from .embeddings.store import _resolve_provider, deserialize_vector
+        from .embeddings.retrieval import load_compaction_anchor
+        from .embeddings.store import _resolve_provider
     except ImportError as exc:
         # The embeddings subpackage imports numpy et al.; an ImportError here means
         # the optional runtime is absent — a deps-missing condition, not an opaque error.
@@ -1859,13 +1906,11 @@ def _build_semantic_reinjection_for_refresh(
     # When no provider is constructible, distinguish env-off (disabled) from
     # unset artifact pins (unconfigured) instead of the generic provider_unavailable.
     provider_unavailable_reason = embedding_unavailable_reason() if provider is None else None
-    row = conn.execute(
-        "SELECT anchor_vector FROM session_compactions WHERE compaction_id = ?",
-        (compaction_id,),
-    ).fetchone()
-    persisted = None
-    if row is not None and row[0] is not None:
-        persisted = deserialize_vector(row[0])
+    persisted = (
+        load_compaction_anchor(conn, task_ref=task_ref, provider=provider, compaction_id=compaction_id)
+        if provider is not None
+        else None
+    )
     try:
         result = build_semantic_reinjection_packet(
             conn,

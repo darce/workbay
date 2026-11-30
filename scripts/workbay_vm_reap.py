@@ -138,7 +138,13 @@ def human(value):
         size /= 1024
 
 
-def verdict(workspace, apply, runner, task_ref=None):
+def _writer_selection(task_ref, owner_task_ref, limit, cursor):
+    return [arg for flag, value in (("--task-ref", task_ref), ("--owner-task-ref", owner_task_ref),
+                                    ("--limit", limit), ("--cursor", cursor))
+            if value is not None for arg in (flag, str(value))]
+
+
+def verdict(workspace, apply, runner, task_ref=None, *, owner_task_ref=None, limit=None, cursor=None):
     started_at = datetime.now(timezone.utc)
     host = resolve_host(workspace, runner=runner)
     # Keep the configured host a single destination, never an SSH option.
@@ -149,8 +155,7 @@ def verdict(workspace, apply, runner, task_ref=None):
     argv = ["mcp-workbay-orchestrator", "--workspace-root", str(workspace), "remote-sandbox-reap", "--json"]
     if apply:
         argv.append("--apply")
-    if task_ref is not None:
-        argv.extend(["--task-ref", task_ref])
+    argv.extend(_writer_selection(task_ref, owner_task_ref, limit, cursor))
     writer = json_object(run_step(runner, "writer", argv, timeout=180, cwd=workspace,
                                   writer_receipt=True), "writer")
     if writer.get("ok") is not True:
@@ -159,6 +164,16 @@ def verdict(workspace, apply, runner, task_ref=None):
         if decision_error:
             detail += f": {decision_error}"
         raise StepFailure("writer", detail)
+    result = {
+        "workspace_root": str(workspace), "mode": "apply" if apply else "dry-run", "writer": writer,
+        "partial": writer.get("partial") is True, "next_cursor": writer.get("next_cursor"),
+    }
+    if "partial_reason" in writer:
+        result["partial_reason"] = writer["partial_reason"]
+    if result["next_cursor"] is not None and not isinstance(result["next_cursor"], str):
+        raise StepFailure("writer", "invalid next_cursor")
+    if result["partial"] and "summary" not in writer:
+        return result
     summary = writer.get("summary")
     if not isinstance(summary, dict):
         raise StepFailure("writer", "missing summary object")
@@ -216,14 +231,14 @@ def verdict(workspace, apply, runner, task_ref=None):
     starved = ("yes" if reclaimer.get("health") == "starved" or isinstance(starvation, dict) and starvation
                else "no" if "health" in reclaimer else "unknown")
     return {
-        "workspace_root": str(workspace), "mode": "apply" if apply else "dry-run",
+        **result,
         "freed_bytes": freed, "df_delta_bytes": after - before, "free_before_bytes": before, "free_after_bytes": after,
         "released": released, "reclaimed": reclaimed, "held": held, "holds": holds,
         "top_reasons": top_reasons, "starved": starved,
         "last_run_age_seconds": reclaimer.get("last_run_age_seconds") if not apply else None,
         "vm_idle_retention": (last_run if apply else reclaimer).get("idle_retention"),
         "host_idle_retention": host_idle,
-        "writer": writer, "reclaimer": reclaimer,
+        "reclaimer": reclaimer,
     }
 
 
@@ -234,21 +249,36 @@ def main(argv=None, *, runner=None):
     parser.add_argument("--apply", action="store_true",
                         help="write releases, start the VM service, and reclaim host scratch (default: dry run)")
     parser.add_argument("--task-ref", help="task that owns the writer decision receipt (make vm-reap TASK=<ref>)")
+    parser.add_argument("--owner-task-ref", help="limit sandbox selection to this owner task")
+    parser.add_argument("--limit", type=int, help="maximum sandboxes per page")
+    parser.add_argument("--cursor", help="resume with the previous page's next_cursor")
     parser.add_argument("--json", action="store_true", help="print one JSON object including the original step receipts")
     args = parser.parse_args(argv)
+    if args.limit is not None and args.limit < 1:
+        parser.error("--limit must be positive")
     apply = args.apply or os.environ.get("APPLY") == "1"
     try:
-        result = verdict(args.workspace_root.resolve(), apply, runner or subprocess.run, args.task_ref)
+        result = verdict(args.workspace_root.resolve(), apply, runner or subprocess.run, args.task_ref,
+                         owner_task_ref=args.owner_task_ref, limit=args.limit, cursor=args.cursor)
     except StepFailure as exc:
         next_command = exc.next_command or f"make vm-reap TASK={shlex.quote(args.task_ref) if args.task_ref else '<task-ref>'}"
         if args.json:
             print(json.dumps({"ok": False, "step": exc.step, "error": str(exc), "next": next_command}))
         print(f"vm-reap failed step={exc} next={next_command}", file=sys.stderr)
         return 2
+    page = f" partial=true next_cursor={shlex.quote(result['next_cursor'] or '')}" if result["partial"] else ""
+    if "host_idle_retention" not in result:
+        if args.json:
+            print(json.dumps(result, sort_keys=True))
+        else:
+            print(f"vm-reap mode={result['mode']}{page}")
+        return 0
     if result["host_idle_retention"].get("errors"):
         rc = 2
         for failure in result["host_idle_retention"]["errors"]:
             print(f"host idle retention failed for {failure['path']}: {failure['reason']}", file=sys.stderr)
+    elif result["partial"]:
+        rc = 0
     elif apply:
         rc = 0 if result["reclaimed"] >= 1 or result["freed_bytes"] > 0 else 3
     else:
@@ -258,8 +288,7 @@ def main(argv=None, *, runner=None):
         # starting the service. Keep the selected workspace and task explicit.
         inspect = ["mcp-workbay-orchestrator", "--workspace-root", result["workspace_root"],
                    "remote-sandbox-reap", "--json"]
-        if args.task_ref is not None:
-            inspect.extend(["--task-ref", args.task_ref])
+        inspect.extend(_writer_selection(args.task_ref, args.owner_task_ref, args.limit, args.cursor))
         result["next"] = shlex.join(inspect)
     if args.json:
         print(json.dumps(result, sort_keys=True))
@@ -271,7 +300,7 @@ def main(argv=None, *, runner=None):
               f"df_delta={'+' if delta >= 0 else '-'}{human(abs(delta))} free_before={human(result['free_before_bytes'])} "
               f"free_after={human(result['free_after_bytes'])} released={result['released']} "
               f"reclaimed={result['reclaimed']} held={result['held']}({','.join(result['top_reasons'])}) "
-              f"starved={result['starved']} mode={result['mode']}{age}{next_step}")
+              f"starved={result['starved']} mode={result['mode']}{age}{page}{next_step}")
         for row in result["holds"][:20]:
             print(f"held {row['key']} {row['reason']} owner={row.get('owner') or 'unknown'}")
         for report in (result["vm_idle_retention"], result["host_idle_retention"]):

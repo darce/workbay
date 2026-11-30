@@ -159,26 +159,36 @@ _TEST_TARGETS = frozenset(
     }
 )
 
-# Explicit non-host-test goals. Lifecycle handlers own their execution policy,
-# including slice-start's remote-only check before measuring a test command.
+# Evidence: root help prints an awk listing; package help recipes only echo
+# their command lists. Root check-remote invokes remote_gate.sh, with no local
+# test prerequisite. Decision 34038 also admits the five documented lifecycle
+# facades below, and decision 40139 adds the plan-done facade: each has tracked
+# recipe-closure evidence and an allowance control. plan-accept stays refused:
+# its recipe's `test -n` guard fails the closure check. The recipe-closure guard
+# tests every tracked definition.
+# slice-commit and task-start pass the same closure check; the shipped Git
+# pre-commit hook runs branch/checklist guards, not tests. maint-start's two
+# `test -n` guards fail that check, so its refusal names the metadata CLI.
+# A missing goal is an availability cost; adding an unproven goal is a bypass.
 _INERT_MAKE_GOALS = frozenset({
     "help", "check-remote", "lane-land", "finalize-plan", "handoff-write",
-    "offload-flock", "lane-reap", "vm-reap",
-    "maint-start", "task-start", "task-finish", "task-reap",
-    "slice-start", "slice-commit", "plan-accept", "plan-done",
-    "context", "handoff-close-check", "review-ready", "close-check",
-    "doctor", "check-harness-coherence",
+    "offload-flock", "lane-reap", "plan-done", "slice-commit", "task-start", "vm-reap", "doctor",
 })
 
 # Shipped orientation and readiness commands. Their recipes also accept
 # arguments and Make variable overrides, so admission is limited to the
-# documented read-only forms.
+# documented read-only forms. In particular, task-reap has an apply mode.
 # A goal belongs here only when its whole recipe, handler body and any child
 # dispatch included, is proven to write nothing; an unproven goal stays refused.
+# handoff-close-check and context are withdrawn (gate rel93g140): the first
+# dispatches a child close-check that runs the full maintenance cadence, and the
+# context handler replays the error and terminal-guard spools and reaps scratch.
 _READ_ONLY_MAKE_ARGS = MappingProxyType({
     "compaction-status": {"TASK"},
     "crap-report": {"COVERAGE", "PATHS", "INCLUDE_UNMEASURED"},
+    "review-ready": {"LIFECYCLE_ARGS"},
     "status": {"LIFECYCLE_ARGS"},
+    "task-reap": {"LIFECYCLE_ARGS", "TASK", "REAP_ARGS"},
     "tasks": {"LIFECYCLE_ARGS"},
 })
 _READ_ONLY_MAKE_VALUES = MappingProxyType({
@@ -187,6 +197,7 @@ _READ_ONLY_MAKE_VALUES = MappingProxyType({
     "INCLUDE_UNMEASURED": r"1?",
     "TASK": r"[A-Za-z0-9][A-Za-z0-9_.-]*",
     "LIFECYCLE_ARGS": r"(?:--json)?",
+    "REAP_ARGS": r"",
 })
 _READ_ONLY_MAKE_ENV = re.compile(
     r"(?<![\w${])(?:LIFECYCLE(?:_ARGS|_PYTHON|_RUNNER)?|REAP_ARGS|TASK|"
@@ -566,6 +577,7 @@ class _Segment:
 
 _Heredoc = tuple[_Segment, str, bool, bool]
 _AMBIGUOUS_QUOTE = re.compile(r"\$(?:'|\\\n)")
+_DOUBLE_QUOTE_BOUNDARY = re.compile(r'["\\$`]')
 # Stands in for the earlier text where a shell reads a produced file on stdin. The scan merges the earlier
 # text itself, so copying it into every reader's text would make a run of readers quadratic.
 _PRIOR_STDIN = "\x01prior-stdin\x01"
@@ -720,15 +732,6 @@ class _Lexer:
             return False
         return self._operator()
 
-    def _add_quoted(self, char: str) -> None:
-        """Add one character of quoted text; the matching quote character closes the quote."""
-        self.current.add(char)
-        if char == self.quote:
-            self.quote = None
-        else:
-            self.quoted_characters += len(char)
-        self.index += 1
-
     def _escape(self) -> None:
         """Keep a backslash pair verbatim; a backslash-newline continuation adds nothing."""
         following = self.command[self.index + 1 : self.index + 2]
@@ -770,7 +773,16 @@ class _Lexer:
             self.word_started = True
             return True
         if self.quote == '"':
-            self._add_quoted(char)
+            end = self.index + 1
+            if char == '"':
+                self.quote = None
+            else:
+                # Scan a literal run together. Revisit each escape and expansion boundary.
+                boundary = _DOUBLE_QUOTE_BOUNDARY.search(command, end)
+                end = boundary.start() if boundary else len(command)
+                self.quoted_characters += end - self.index
+            self.current.add(command[self.index:end])
+            self.index = end
             return True
         if char == "#" and not self.word_started:
             newline = command.find("\n", self.index)
@@ -3308,6 +3320,17 @@ def _refusal_message(findings: list[_Finding]) -> str:
                     f"BLOCKED (unverified_size): {prefix}. "
                     "Move large data into a quoted heredoc (cat > file <<'EOF') or a separate file, "
                     f"or route test runs through make check-remote.\n\n{_blocked_message(targets)}"
+                )
+            if reason == "make_goal_not_allowlisted" and word == "maint-start":
+                return (
+                    f"BLOCKED ({reason}): {prefix}; refused word '{word}'.\n"
+                    "For on-main maintenance in the primary checkout, use maint-start's metadata registration:\n"
+                    '  WORKBAY_HANDOFF_DEFAULT_AGENT=${WORKBAY_HANDOFF_DEFAULT_AGENT:-operator} '
+                    'mcp-workbay-handoff set --task-ref MAINT-... --objective "..." '
+                    '--target-branch main --target-worktree-path "$(git rev-parse --show-toplevel)"\n'
+                    "Replace MAINT-... and the objective with the maintenance task and objective. "
+                    "Then run make slice-commit TASK=<task-ref> MSG=\"<message>\" PATHS=\"<owned paths>\" "
+                    "and make plan-done TASK=<task-ref>.\n"
                 )
             word = _bounded_text(word, _MAX_WORD_BYTES)
             if reason.startswith("make_"):

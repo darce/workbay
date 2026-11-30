@@ -16,8 +16,8 @@ from .sidecar_client import EmbeddingClient, SidecarUnavailable
 SIDECAR_PING_TIMEOUT_SECONDS = 0.25
 # store.py records up to 51.46s for bounded-text ONNX inference. Allow that
 # request to finish, with margin, while bounding abandoned best-effort workers
-# independently of their callers' shorter budgets (Canon v0.26.2 RES-02,
-# Release It!, ch. 5). Startup has a separate child-owned load deadline.
+# independently of their callers' shorter budgets. Startup has its own
+# process watchdog and load deadline.
 SIDECAR_EMBED_TIMEOUT_SECONDS = 60.0
 
 
@@ -30,11 +30,21 @@ class SidecarEmbeddingError(EmbeddingArtifactError):
 
 
 class SidecarEmbeddingAdapter:
-    """Satisfy SupportsEmbed and its existing bounded-loader/warmth protocol."""
+    """Expose the resident model's index key through SupportsEmbed.
+
+    The S5b hook in store._resolve_provider passes the provider's bare model ID
+    to the transport client. Use this adapter's model_id for stored rows,
+    payload interning, backfill and scan filters. Each alternate artifact
+    revision needs its own rebuild before that revision has search coverage.
+    """
 
     def __init__(self, client: EmbeddingClient) -> None:
         self._client = client
         self.dim = client.dim
+        revision = client.model_revision
+        if revision is None:
+            raise SidecarEmbeddingError("invalid_artifact_pin")
+        self.model_revision = revision
         self.model_id = client.model_id
 
     @property

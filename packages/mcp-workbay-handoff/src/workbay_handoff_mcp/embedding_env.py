@@ -1,7 +1,7 @@
 """Stdlib-only loader for ``.workbay/embedding.env``.
 
-Shared by the backfill CLI and bootstrap doctor so file-only vs process-only
-cannot drift. Known keys only, no workbay imports.
+Shared by serving, backfill, and doctor. The loader accepts known keys and
+uses only the standard library.
 
 Overlay rule — nonempty-process-overlay: a process env entry overlays the
 file pin only when the key is present *and* its value is non-empty after
@@ -17,8 +17,15 @@ file. An explicit disable uses the documented disable values (for example,
 from __future__ import annotations
 
 import os
+import subprocess
 from collections.abc import Mapping
 from pathlib import Path
+
+ENV_API_URL = "WORKBAY_HANDOFF_EMBEDDING_API_URL"
+ENV_API_MODEL = "WORKBAY_HANDOFF_EMBEDDING_API_MODEL"
+ENV_API_KEY = "WORKBAY_HANDOFF_EMBEDDING_API_KEY"
+ENV_API_DIM = "WORKBAY_HANDOFF_EMBEDDING_API_DIM"
+ENV_API_TIMEOUT = "WORKBAY_HANDOFF_EMBEDDING_TIMEOUT_S"
 
 _EMBEDDING_ENV_REL = Path(".workbay/embedding.env")
 
@@ -32,11 +39,35 @@ _EMBEDDING_ENV_KEYS: frozenset[str] = frozenset(
         "WORKBAY_HANDOFF_EMBEDDINGS_DISABLED",
     }
 )
+_EMBEDDING_PROCESS_ENV_KEYS = _EMBEDDING_ENV_KEYS | {
+    ENV_API_URL,
+    ENV_API_MODEL,
+    ENV_API_KEY,
+    ENV_API_DIM,
+    ENV_API_TIMEOUT,
+}
 
 
 def embedding_env_path(repo_root: str | Path) -> Path:
     """Absolute path to the per-worktree embedding env file."""
     return Path(repo_root) / _EMBEDDING_ENV_REL
+
+
+def embedding_workspace_root(caller_path: Path) -> Path:
+    """Locate the caller's worktree, which owns pins even when state is shared."""
+    try:
+        probe = subprocess.run(
+            ["git", "-C", str(caller_path), "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            env={key: value for key, value in os.environ.items() if not key.startswith("GIT_")},
+        )
+        if probe.returncode == 0 and probe.stdout.strip():
+            return Path(probe.stdout.strip()).resolve()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return caller_path
 
 
 def _parse_line(line: str) -> tuple[str, str] | None:
@@ -95,11 +126,11 @@ def merge_embedding_env(
 
     Same contract as the hook loader: a non-empty process value is not
     replaced; unset and empty-string process values do not outrank the file
-    pin.
+    pin. Endpoint settings come from the process environment.
     """
     source = os.environ if process_env is None else process_env
     merged = parse_embedding_env_file(repo_root)
-    for key in _EMBEDDING_ENV_KEYS:
+    for key in _EMBEDDING_PROCESS_ENV_KEYS:
         overlay = _nonempty_process_overlay(source, key)
         if overlay is not None:
             merged[key] = overlay

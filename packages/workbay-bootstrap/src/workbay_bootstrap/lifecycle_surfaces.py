@@ -12,7 +12,6 @@ from __future__ import annotations
 import base64
 import csv
 import email.parser
-import fcntl
 import hashlib
 import importlib.metadata as metadata
 import io
@@ -26,6 +25,7 @@ from pathlib import Path, PurePosixPath
 
 from workbay_protocol.bootstrap_ledger_view import HOST_RECEIPT_REL, overlay_ledger_view, parse_host_receipt
 
+from .embedding_provision import _bootstrap_writer_lock
 from .hook_helpers import (
     _DIR_FLAGS,
     _absolute_directory,
@@ -38,6 +38,7 @@ from .hook_helpers import (
 _SURFACE = "scripts/workbay_lifecycle"
 _MANIFEST = ".workbay-bootstrap.json"
 _JOURNAL = ".workbay/lifecycle-refresh.json"
+_LOCK = ".workbay/bootstrap-writer.lock"
 _PREFIX = "workbay_system/payload/"
 _MAX_SOURCE_ENTRIES = 4096
 
@@ -411,7 +412,7 @@ def refresh_lifecycle(*, target: Path, check: bool = False) -> dict[str, object]
                 tree.directory(".workbay")
             except FileNotFoundError:
                 pass
-            lock_state = tree.optional(".workbay/bootstrap-writer.lock")
+            tree.optional(_LOCK)
             journal_state = tree.optional(_JOURNAL)
             journal = _json(journal_state[0]) if journal_state else None
             if journal is not None:
@@ -443,21 +444,13 @@ def refresh_lifecycle(*, target: Path, check: bool = False) -> dict[str, object]
                     status="interrupted" if pending else "stale" if different else "ready",
                 )
                 return receipt
-            workbay = tree.directory(".workbay", create=True)
-            # The same inode/flock protocol as embedding_provision's bootstrap
-            # writer lock, with no-follow safety and prompt competition refusal.
-            if lock_state is None:
-                tree.write_new(".workbay/bootstrap-writer.lock", b"")
-            lock_state = tree.read(".workbay/bootstrap-writer.lock")
-            lock = os.open("bootstrap-writer.lock", os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=workbay)
-            stack.callback(os.close, lock)
+            try:
+                lock = stack.enter_context(_bootstrap_writer_lock(target, nonblocking=True))
+            except BlockingIOError as exc:
+                raise _Refused("writer_lock_busy: another bootstrap writer or reclaim is active") from exc
+            lock_state = tree.read(_LOCK)
             if _signature(os.fstat(lock)) != lock_state[1]:
                 raise _Refused("lock_changed: bootstrap writer lock replaced")
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as exc:
-                raise _Refused("writer_lock_busy: another bootstrap writer is active") from exc
-            stack.callback(fcntl.flock, lock, fcntl.LOCK_UN)
 
             def validate():
                 tree.bound()
@@ -468,7 +461,7 @@ def refresh_lifecycle(*, target: Path, check: bool = False) -> dict[str, object]
                     or tree.optional(_JOURNAL) != journal_state
                 ):
                     raise _Refused("consumer_changed: ownership ledger or refresh journal changed")
-                if tree.read(".workbay/bootstrap-writer.lock") != lock_state:
+                if tree.read(_LOCK) != lock_state:
                     raise _Refused("lock_changed: bootstrap writer lock replaced")
                 if _load_source()[1] != source:
                     raise _Refused("source_changed: installed provider changed")

@@ -22,6 +22,7 @@ from workbay_orchestrator_mcp.lanes_support import TERMINAL_LANE_STATUSES
 
 from .branch_reclaim_delete import (
     bind_close_authority,
+    bind_worktree_close_authority,
     delete_authorized_branch,
     fence_release_of,
     lane_identity_for_branch,
@@ -31,7 +32,6 @@ from .branch_reclaim_delete import (
 _DEFAULT_GIT_TIMEOUT_S = 20.0
 _LOCK_MAX_AGE_S = 24 * 60 * 60
 _FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
-_INTEGRATION_NAMES = frozenset({"main", "master"})
 
 
 @dataclass(frozen=True)
@@ -397,7 +397,7 @@ def scan_orphan_branches(repo_root: Path | str, integration_ref: str = "main") -
     integration_name = _integration_name(integration_ref)
     branches, error = _local_branches(root)
     if branches is None:
-        return OrphanScan(str(root), integration_name, error=error, state_dir=str(_runtime_state_dir(root)))
+        return OrphanScan(str(root), integration_ref, error=error, state_dir=str(_runtime_state_dir(root)))
     merged, merged_error = _merged_branches(root, integration_ref)
     worktrees, worktree_error = _worktree_index(root)
     rows: list[OrphanBranch] = []
@@ -406,7 +406,7 @@ def scan_orphan_branches(repo_root: Path | str, integration_ref: str = "main") -
             if branch == integration_name:
                 continue
             rows.append(OrphanBranch(branch, None, None, merged_error, (f"git branch --merged probe: {merged_error}",)))
-        return OrphanScan(str(root), integration_name, tuple(rows), state_dir=str(_runtime_state_dir(root)))
+        return OrphanScan(str(root), integration_ref, tuple(rows), state_dir=str(_runtime_state_dir(root)))
     if worktrees is None:
         # Worktree identity is required only for otherwise merged candidates,
         # but retaining a row for each branch keeps degraded output complete.
@@ -414,7 +414,7 @@ def scan_orphan_branches(repo_root: Path | str, integration_ref: str = "main") -
 
     registry: tuple[list[dict[str, Any]], list[dict[str, Any]], str | None] | None = None
     for branch in branches:
-        if branch == integration_name or branch in _INTEGRATION_NAMES and branch == integration_name:
+        if branch == integration_name:
             continue
         sha, tip_error, tip_detail = _branch_tip(root, branch)
         if sha is None:
@@ -473,6 +473,12 @@ def scan_orphan_branches(repo_root: Path | str, integration_ref: str = "main") -
         if owner_class is not None:
             rows.append(OrphanBranch(branch, sha, None, owner_class, owner_evidence))
             continue
+        owner_refusal, _, _ = lane_identity_for_branch(
+            branch, repo_root=root, tip=sha, integration_ref=integration_ref,
+        )
+        if owner_refusal:
+            rows.append(OrphanBranch(branch, sha, None, f"unknown_{owner_refusal}", (owner_refusal,)))
+            continue
 
         checked_out = None if worktrees is None else worktrees.get(branch, [])
         classification, worktree_evidence, worktree = _worktree_classification(root, checked_out)
@@ -495,7 +501,7 @@ def scan_orphan_branches(repo_root: Path | str, integration_ref: str = "main") -
                 ),
             )
         )
-    return OrphanScan(str(root), integration_name, tuple(rows), state_dir=str(_runtime_state_dir(root)))
+    return OrphanScan(str(root), integration_ref, tuple(rows), state_dir=str(_runtime_state_dir(root)))
 
 
 def _resolve_ref(root: Path, ref: str) -> tuple[str | None, str | None]:
@@ -617,7 +623,7 @@ def apply_orphan_reclaim(
 ) -> dict[str, object]:
     """Apply only eligible rows, recording a reversible receipt before deletion."""
 
-    root = Path(scan.repo_root)
+    root = Path(scan.repo_root).resolve()
     eligible = [row for row in scan.rows if row.classification == "eligible"]
     result: dict[str, object] = {
         "ok": scan.error is None,
@@ -667,15 +673,29 @@ def apply_orphan_reclaim(
             continue
         # A terminal lane row may still name this branch: act only as that lane, under its
         # current close authority; a rowless branch acts on re-proved absence [SECD-01].
-        identity_refusal, lane_task, lane_id = lane_identity_for_branch(row.branch)
-        if not identity_refusal:
-            binding = bind_close_authority(
-                task_ref=lane_task,
-                lane_id=lane_id or f"orphan-{row.sha[:12]}",
-                branch=row.branch,
-                tip=row.sha if lane_id else None,
+        identity_refusal, lane_task, lane_id = lane_identity_for_branch(
+            row.branch, repo_root=root, tip=current_sha, integration_ref=scan.integration_ref,
+        )
+        if identity_refusal:
+            result["ok"] = False
+            errors.append({"branch": row.branch, "reason": identity_refusal})
+            continue
+        binding = bind_close_authority(
+            task_ref=lane_task,
+            lane_id=lane_id or f"orphan-{row.sha[:12]}",
+            branch=row.branch,
+            tip=current_sha,
+            repo_root=root,
+            integration_ref=scan.integration_ref,
+        )
+        worktree_binding = None
+        identity_refusal = binding.refusal
+        if not identity_refusal and row.worktree is not None:
+            worktree_binding = bind_worktree_close_authority(
+                row.worktree, branch=row.branch, tip=current_sha, lane_id=binding.lane_id,
+                repo_root=root, integration_ref=scan.integration_ref,
             )
-            identity_refusal = binding.refusal
+            identity_refusal = worktree_binding.refusal
         if identity_refusal:
             result["ok"] = False
             errors.append({"branch": row.branch, "reason": identity_refusal})
@@ -695,8 +715,8 @@ def apply_orphan_reclaim(
             errors.append({"branch": row.branch, "reason": pin_result})
             continue
 
-        if row.worktree is not None:
-            removed, remove_detail = remove_worktree_under_close_authority(root, row.worktree, binding)
+        if row.worktree is not None and worktree_binding is not None:
+            removed, remove_detail = remove_worktree_under_close_authority(root, row.worktree, worktree_binding)
             note_release(row.branch, "worktree_remove", fence_release_of(remove_detail))
             if not removed:
                 result["ok"] = False

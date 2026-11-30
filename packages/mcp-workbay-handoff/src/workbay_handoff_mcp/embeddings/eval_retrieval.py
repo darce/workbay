@@ -1,15 +1,16 @@
 """implementation note retrieval-eval harness: S0 corpus intersection + S2 arms/metrics.
 
-Offline, deterministic, batch-only. Compares three arms over one query set on
+Offline, deterministic, batch-only. Compares ranking arms over one query set on
 the **record-level corpus intersection** (decisions + findings + blockers):
 
+  Zero-rule  — query-independent recency (CI regression baseline)
   A semantic  — ``rank_candidate_vectors_by_anchor`` + ``compose_anchor``,
                 projected concept → owning record before scoring
   B lexical   — FTS5/BM25 over the intersection tables (``search_handoff`` SQL shape)
   C hybrid    — simplified RRF (k=60, original-query 2×) fusing A+B
 
-Metrics: Recall@5/@10 (:func:`recall_at_k`), MRR (:func:`mrr`), and a cost
-column (artifact MB / native deps / failure modes). Arm D (Model2Vec) is out
+Metrics: Recall@5/@10 (:func:`recall_at_k`), MRR (:func:`mrr`), no-answer
+false-positive rate, retrieval latency and deployment cost. Arm D (Model2Vec) is out
 of scope (concept_embeddings PK collision). Ground truth is operator-authored
 (S1); this module only consumes the fixture interface.
 
@@ -20,15 +21,20 @@ do not mine anchors as labels; [EVAL-15] private-corpus eval stays private.
 
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
+from functools import partial
+from hashlib import sha256
+from math import ceil, fsum
 from pathlib import Path
+from time import perf_counter_ns
 from typing import Any
 
 from ..shared_schema import connect_handoff_db
-from .eval_recall import RecordRef, apply_recall_gate_values, mrr, recall_at_k
+from .eval_recall import RecordRef, apply_recall_gate_values, mrr, recall_at_k, select_current_recency
 from .eval_rrf import (
     ORIGINAL_QUERY_WEIGHT,
     RRF_K,
@@ -38,6 +44,12 @@ from .eval_rrf import (
 from .model_pin import MODEL_ID, MODEL_PIN
 from .ranking import compose_anchor, rank_candidate_vectors_by_anchor
 from .store import SupportsEmbed
+
+REPORT_SCHEMA = "workbay/retrieval-eval@1"
+# rank_candidate_vectors_by_anchor scans the stored vectors and scores each
+# eligible vector by cosine. Update this field with any ANN backend change.
+INDEX_MODE = "exact_cosine"
+SYNTHETIC_SMOKE_MODE = "synthetic_smoke"
 
 # ---------------------------------------------------------------------------
 # S0 — corpus intersection + concept→record projection
@@ -116,6 +128,13 @@ class ArmCost:
 # Pinned cost table — not measured per-run; documents fragility of each arm.
 # Semantic artifact size is the published ~147 MB int8 ONNX (model_pin / guide).
 ARM_COST_TABLE: dict[str, ArmCost] = {
+    "recency": ArmCost(
+        arm="recency",
+        artifact_mb=0.0,
+        native_deps="sqlite3",
+        failure_modes="Requires stored concepts to order by recency",
+        notes="Query-independent zero-rule baseline",
+    ),
     "semantic": ArmCost(
         arm="semantic",
         artifact_mb=147.0,
@@ -132,6 +151,13 @@ ARM_COST_TABLE: dict[str, ArmCost] = {
         native_deps="sqlite3 FTS5 (stdlib / system SQLite)",
         failure_modes="FTS5 virtual tables unavailable; MATCH syntax error after sanitize",
         notes="BM25 baseline; no embedding provider required ([EVAL-01])",
+    ),
+    "taxonomy_lexical": ArmCost(
+        arm="taxonomy_lexical",
+        artifact_mb=0.0,
+        native_deps="sqlite3 FTS5 (stdlib / system SQLite)",
+        failure_modes="Baseline FTS5 failures or missing taxonomy schema",
+        notes="Production handoff search with exact identifiers first and approved synonyms fused by rank.",
     ),
     "hybrid_rrf": ArmCost(
         arm="hybrid_rrf",
@@ -187,6 +213,25 @@ def project_scored_concepts_to_records(
 # ---------------------------------------------------------------------------
 # S2 — arms
 # ---------------------------------------------------------------------------
+
+
+def _run_recency_arm(
+    conn: sqlite3.Connection,
+    *,
+    task_ref: str,
+    top_k: int,
+    model_id: str | None,
+) -> list[RecordRef]:
+    """Project the implementation note recency list to unique records in recency order."""
+    concepts = select_current_recency(
+        conn,
+        task_ref,
+        top_k=top_k * _SEMANTIC_POOL_MULTIPLIER,
+        entity_kinds=INTERSECTION_ENTITY_KINDS,
+        model_id=model_id,
+    )
+    records = (project_concept_to_record(*concept) for concept in concepts)
+    return list(dict.fromkeys(ref for ref in records if ref is not None))[:top_k]
 
 
 def run_semantic_arm(
@@ -253,6 +298,7 @@ def run_lexical_arm(
     task_ref: str,
     top_k: int,
     record_types: Sequence[str] = INTERSECTION_RECORD_TYPES,
+    strict: bool = False,
 ) -> list[RecordRef]:
     """Arm B: FTS5/BM25 over intersection tables (token-OR MATCH, SQL shape of search_handoff).
 
@@ -260,6 +306,7 @@ def run_lexical_arm(
     Does not require an embedding provider ([EVAL-01] offline baseline).
     Query construction is a fair token baseline via :func:`_fts_match_query`, not
     production whole-query phrase quoting.
+    ``strict`` propagates FTS query errors to the CI gate.
     """
     if top_k <= 0:
         return []
@@ -283,7 +330,7 @@ def run_lexical_arm(
                   AND (0 OR COALESCE(decisions.decision_origin, 'agent') != 'system')
                 WHERE {fts_table} MATCH ?
                   AND {fts_table}.task_ref = ?
-                ORDER BY rank
+                ORDER BY rank, CAST({fts_table}.record_id AS TEXT)
                 LIMIT ?
             """
             params: tuple[object, ...] = (fts_query, task_ref, top_k)
@@ -293,7 +340,7 @@ def run_lexical_arm(
                 FROM {fts_table}
                 WHERE {fts_table} MATCH ?
                   AND task_ref = ?
-                ORDER BY rank
+                ORDER BY rank, CAST(record_id AS TEXT)
                 LIMIT ?
             """
             params = (fts_query, task_ref, top_k)
@@ -302,6 +349,8 @@ def run_lexical_arm(
         try:
             rows = conn.execute(sql, params).fetchall()
         except sqlite3.OperationalError:
+            if strict:
+                raise
             continue
         for row in rows:
             record_id = str(row[0])
@@ -357,6 +406,7 @@ class ArmResult:
     recall_at_10: float
     mrr: float
     cost: ArmCost
+    latency_ms: float
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -366,12 +416,13 @@ class ArmResult:
             "recall_at_10": self.recall_at_10,
             "mrr": self.mrr,
             "cost": self.cost.as_dict(),
+            "latency_ms": self.latency_ms,
         }
 
 
 @dataclass(frozen=True)
 class QueryEvalResult:
-    """Per-query three-arm evaluation (task-scoped)."""
+    """Task-scoped evaluation for one answerable or no-answer query."""
 
     query_id: str
     query: str
@@ -380,6 +431,8 @@ class QueryEvalResult:
     arms: dict[str, ArmResult]
     gate_semantic_vs_lexical: dict[str, object]
     gate_hybrid_vs_lexical: dict[str, object]
+    taxonomy_revision: int | None = None
+    taxonomy_expansions: tuple[str, ...] = ()
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -387,9 +440,15 @@ class QueryEvalResult:
             "query": self.query,
             "task_ref": self.task_ref,
             "relevant": list(self.relevant),
+            "answerable": bool(self.relevant),
             "arms": {name: arm.as_dict() for name, arm in self.arms.items()},
             "gate_semantic_vs_lexical": self.gate_semantic_vs_lexical,
             "gate_hybrid_vs_lexical": self.gate_hybrid_vs_lexical,
+            **(
+                {"taxonomy": {"rev_id": self.taxonomy_revision, "expansions": list(self.taxonomy_expansions)}}
+                if "taxonomy_lexical" in self.arms
+                else {}
+            ),
         }
 
 
@@ -398,18 +457,35 @@ def _score_arm(
     ranked: Sequence[RecordRef],
     relevant: Sequence[RecordRef],
     *,
-    list_top_k: int = 10,
+    elapsed_ns: int,
 ) -> ArmResult:
-    selected = tuple(ranked[:list_top_k])
     cost = ARM_COST_TABLE[arm_name]
     return ArmResult(
         arm=arm_name,
-        selected=selected,
-        recall_at_5=recall_at_k(list(ranked[:5]), list(relevant)),
-        recall_at_10=recall_at_k(list(ranked[:10]), list(relevant)),
-        mrr=mrr(list(ranked), list(relevant)),
+        selected=tuple(ranked[:10]),
+        recall_at_5=recall_at_k(ranked[:5], relevant),
+        recall_at_10=recall_at_k(ranked[:10], relevant),
+        mrr=mrr(ranked, relevant),
         cost=cost,
+        latency_ms=elapsed_ns / 1_000_000,
     )
+
+
+def _run_handoff_search_arm(
+    conn: sqlite3.Connection, *, query: str, task_ref: str, top_k: int, use_taxonomy_expansion: bool = False
+) -> tuple[list[RecordRef], int | None, tuple[str, ...]]:
+    from ..core import _use_handoff_search_connection, search_handoff
+
+    with _use_handoff_search_connection(conn):
+        response = search_handoff(
+            queries=[query], task_ref=task_ref, limit=top_k, record_types=list(INTERSECTION_RECORD_TYPES),
+            use_taxonomy_expansion=use_taxonomy_expansion,
+        )
+    data = response["data"]
+    if not response["ok"]:
+        raise ValueError(data["error"])
+    hits = [(row["record_type"], str(row["record_id"])) for row in data["results"]]
+    return hits, data.get("taxonomy_rev_id"), tuple(data.get("taxonomy_expansions", ()))
 
 
 def evaluate_retrieval_query(
@@ -422,8 +498,11 @@ def evaluate_retrieval_query(
     relevant: Sequence[RecordRef],
     top_k: int = 10,
     model_id: str | None = None,
+    include_recency: bool = False,
+    strict_lexical: bool = False,
+    taxonomy_expansion: bool = False,
 ) -> QueryEvalResult:
-    """Run arms A/B/C for one query and attach inherited gate comparisons.
+    """Run the retrieval arms for one query and attach inherited gate comparisons.
 
     ``provider`` may be None only when the caller supplies precomputed semantic
     rankings via a later extension; today a provider is required for arm A/C.
@@ -435,6 +514,7 @@ def evaluate_retrieval_query(
     # genuine measurement even when the caller passes top_k < 10 ([EVAL-01]).
     # _score_arm still slices ranked[:5]/[:10] for honesty at each @k.
     metric_depth = max(10, top_k)
+    start = perf_counter_ns()
     if provider is not None:
         semantic = run_semantic_arm(
             conn,
@@ -446,8 +526,18 @@ def evaluate_retrieval_query(
         )
     else:
         semantic = []
+    semantic_ns = perf_counter_ns() - start
 
-    lexical = run_lexical_arm(conn, query=query, task_ref=task_ref, top_k=metric_depth)
+    run_legacy_lexical = partial(run_lexical_arm, strict=True) if strict_lexical else run_lexical_arm
+
+    def run_lexical(*, depth: int) -> list[RecordRef]:
+        if taxonomy_expansion:
+            return _run_handoff_search_arm(conn, query=query, task_ref=task_ref, top_k=depth)[0]
+        return run_legacy_lexical(conn, query=query, task_ref=task_ref, top_k=depth)
+
+    start = perf_counter_ns()
+    lexical = run_lexical(depth=metric_depth)
+    lexical_ns = perf_counter_ns() - start
 
     # Hybrid path only: fuse deeper A/B candidate pools, then cut to the same
     # metric_depth as standalone A/B so Recall@10 is depth-honest when the
@@ -456,6 +546,7 @@ def evaluate_retrieval_query(
     # already-truncated top_k lists cannot surface a record ranked 11..N on
     # both arms (PLAN0141-REVIEW-M1).
     pool = rrf_pool_depth(metric_depth)
+    start = perf_counter_ns()
     if provider is not None:
         semantic_pool = run_semantic_arm(
             conn,
@@ -467,14 +558,32 @@ def evaluate_retrieval_query(
         )
     else:
         semantic_pool = []
-    lexical_pool = run_lexical_arm(conn, query=query, task_ref=task_ref, top_k=pool)
+    lexical_pool = run_lexical(depth=pool)
     hybrid = run_hybrid_arm(semantic_pool, lexical_pool, top_k=metric_depth)
+    hybrid_ns = perf_counter_ns() - start
 
     arms = {
-        "semantic": _score_arm("semantic", semantic, rel),
-        "lexical": _score_arm("lexical", lexical, rel),
-        "hybrid_rrf": _score_arm("hybrid_rrf", hybrid, rel),
+        "semantic": _score_arm("semantic", semantic, rel, elapsed_ns=semantic_ns),
+        "lexical": _score_arm("lexical", lexical, rel, elapsed_ns=lexical_ns),
+        "hybrid_rrf": _score_arm("hybrid_rrf", hybrid, rel, elapsed_ns=hybrid_ns),
     }
+    taxonomy_revision = None
+    taxonomy_expansions: tuple[str, ...] = ()
+    if taxonomy_expansion:
+        start = perf_counter_ns()
+        ranked, taxonomy_revision, taxonomy_expansions = _run_handoff_search_arm(
+            conn, query=query, task_ref=task_ref, top_k=metric_depth, use_taxonomy_expansion=True,
+        )
+        arms["taxonomy_lexical"] = _score_arm("taxonomy_lexical", ranked, rel, elapsed_ns=perf_counter_ns() - start)
+    if include_recency:
+        start = perf_counter_ns()
+        recency = _run_recency_arm(
+            conn,
+            task_ref=task_ref,
+            top_k=metric_depth,
+            model_id=provider.model_id if model_id is None and provider is not None else model_id,
+        )
+        arms["recency"] = _score_arm("recency", recency, rel, elapsed_ns=perf_counter_ns() - start)
 
     # Inherit pre-registered gate: BM25 is the baseline challengers must beat
     # ([EVAL-01], [EVAL-07]). Cost proxy = artifact_mb from the cost column.
@@ -506,6 +615,8 @@ def evaluate_retrieval_query(
         arms=arms,
         gate_semantic_vs_lexical=gate_sem,
         gate_hybrid_vs_lexical=gate_hyb,
+        taxonomy_revision=taxonomy_revision,
+        taxonomy_expansions=taxonomy_expansions,
     )
 
 
@@ -516,6 +627,8 @@ class PooledArmMetrics:
     mean_recall_at_10: float
     mean_mrr: float
     cost: ArmCost
+    no_answer_false_positive_rate: float | None
+    p95_latency_ms: float
 
 
 @dataclass
@@ -531,46 +644,59 @@ class RetrievalEvalReport:
     # Operator snapshot path fills via compute_verdict / run_snapshot_eval.
     verdict: str | None = None
     verdict_detail: dict[str, Any] = field(default_factory=dict)
+    mode: str = "offline_retrieval"
+    index_mode: str = INDEX_MODE
+    top_k: int = 10
+
+    @property
+    def answerable_queries(self) -> int:
+        return sum(bool(case.relevant) for case in self.cases)
+
+    @property
+    def split_sha256(self) -> str:
+        """Fingerprint the ordered query IDs, inputs, task scopes and labels."""
+        split = [(case.query_id, case.query, case.task_ref, sorted(case.relevant)) for case in self.cases]
+        return sha256(json.dumps(split, separators=(",", ":")).encode("utf-8")).hexdigest()
 
     def as_dict(self) -> dict[str, Any]:
         return {
+            "schema": REPORT_SCHEMA,
+            "mode": self.mode,
+            "index_mode": self.index_mode,
+            "top_k": self.top_k,
+            "split_sha256": self.split_sha256,
+            "answerable_queries": self.answerable_queries,
+            "no_answer_queries": len(self.cases) - self.answerable_queries,
             "fixture_label": self.fixture_label,
             "task_refs": list(self.task_refs),
             "notes": list(self.notes),
             "verdict": self.verdict,
             "verdict_detail": self.verdict_detail,
-            "pooled": {
-                name: {
-                    "arm": m.arm,
-                    "mean_recall_at_5": m.mean_recall_at_5,
-                    "mean_recall_at_10": m.mean_recall_at_10,
-                    "mean_mrr": m.mean_mrr,
-                    "cost": m.cost.as_dict(),
-                }
-                for name, m in self.pooled.items()
-            },
+            "pooled": {name: asdict(metrics) for name, metrics in self.pooled.items()},
             "cases": [c.as_dict() for c in self.cases],
             "simplified_rrf_disclaimer": SIMPLIFIED_RRF_DISCLAIMER,
         }
 
 
 def pool_arm_metrics(cases: Sequence[QueryEvalResult]) -> dict[str, PooledArmMetrics]:
-    """Mean Recall@5/@10 and MRR across queries, per arm."""
+    """Pool answerable quality, no-answer false positives and all-query latency."""
     if not cases:
         return {}
-    arm_names = ("semantic", "lexical", "hybrid_rrf")
+    answerable = [case for case in cases if case.relevant]
+    no_answer = [case for case in cases if not case.relevant]
     out: dict[str, PooledArmMetrics] = {}
-    n = float(len(cases))
-    for name in arm_names:
-        r5 = sum(c.arms[name].recall_at_5 for c in cases) / n
-        r10 = sum(c.arms[name].recall_at_10 for c in cases) / n
-        mm = sum(c.arms[name].mrr for c in cases) / n
+    n = len(answerable) or 1
+    for name in cases[0].arms:
+        latencies = sorted(case.arms[name].latency_ms for case in cases)
+        false_positives = sum(bool(case.arms[name].selected) for case in no_answer)
         out[name] = PooledArmMetrics(
             arm=name,
-            mean_recall_at_5=r5,
-            mean_recall_at_10=r10,
-            mean_mrr=mm,
+            mean_recall_at_5=fsum(case.arms[name].recall_at_5 for case in answerable) / n,
+            mean_recall_at_10=fsum(case.arms[name].recall_at_10 for case in answerable) / n,
+            mean_mrr=fsum(case.arms[name].mrr for case in answerable) / n,
             cost=ARM_COST_TABLE[name],
+            no_answer_false_positive_rate=false_positives / len(no_answer) if no_answer else None,
+            p95_latency_ms=latencies[ceil(0.95 * len(latencies)) - 1],
         )
     return out
 
@@ -631,6 +757,9 @@ def run_retrieval_eval(
     top_k: int = 10,
     model_id: str | None = None,
     fixture_label: str = "unspecified",
+    include_recency: bool = False,
+    strict_lexical: bool = False,
+    taxonomy_expansion: bool = False,
 ) -> RetrievalEvalReport:
     """Evaluate a list of query-case mappings (fixture interface).
 
@@ -656,20 +785,36 @@ def run_retrieval_eval(
                 relevant=relevant,
                 top_k=top_k,
                 model_id=model_id,
+                include_recency=include_recency,
+                strict_lexical=strict_lexical,
+                taxonomy_expansion=taxonomy_expansion,
             )
         )
     notes = [
         "Offline batch harness (implementation note S0+S2). No hot path, no daemon.",
+        "Recall and MRR score answerable queries only. Any selection on a no-answer query counts as a false positive.",
+        "Latency is measured per arm across all queries (nearest-rank p95). Hybrid latency includes both candidate lists.",
+        "This report evaluates retrieval. Generation requires a separate evaluation.",
         SIMPLIFIED_RRF_DISCLAIMER,
         "Arm D (Model2Vec) is out of scope (concept_embeddings PK has no model_id).",
         "S3 verdict requires operator S1 ground truth — not produced by this run.",
-        f"Embedding model pin: {MODEL_ID} @ {MODEL_PIN.source_revision} ([EMB-05]).",
     ]
-    if "smoke" in fixture_label.lower() or "synthetic" in fixture_label.lower():
+    synthetic = "smoke" in fixture_label.lower() or "synthetic" in fixture_label.lower()
+    if synthetic:
         notes.insert(
             0,
-            "FIXTURE IS SYNTHETIC / non-authoritative / machinery-test-only — not real ground truth ([DBG-05]).",
+            "Synthetic smoke results are for CI regression checks only. "
+            "implementation note E4 requires a real-provider held-out evaluation.",
         )
+        notes.insert(1, "Semantic and hybrid arms use synthetic one-hot vectors. Cost estimates describe deployment.")
+    else:
+        active_model_id = model_id if model_id is not None else getattr(provider, "model_id", MODEL_ID)
+        if active_model_id == MODEL_ID:
+            notes.append(f"Embedding model pin: {MODEL_ID} @ {MODEL_PIN.source_revision} ([EMB-05]).")
+        else:
+            notes.append(f"Embedding model ID: {active_model_id}.")
+    if taxonomy_expansion:
+        notes.append("Both lexical arms use production handoff search on the same split and snapshot.")
     return RetrievalEvalReport(
         cases=results,
         pooled=pool_arm_metrics(results),
@@ -677,6 +822,9 @@ def run_retrieval_eval(
         fixture_label=fixture_label,
         notes=notes,
         verdict=None,
+        mode=SYNTHETIC_SMOKE_MODE if synthetic else "offline_retrieval",
+        index_mode=INDEX_MODE,
+        top_k=top_k,
     )
 
 
@@ -765,13 +913,12 @@ def run_snapshot_eval(
     provider: SupportsEmbed | None,
     cases: Sequence[Mapping[str, Any]] | None = None,
     top_k: int = 10,
+    taxonomy_expansion: bool = False,
 ) -> RetrievalEvalReport:
     """Operator path: evaluate an out-of-tree handoff.db snapshot with a real verdict.
 
     Opens ``snapshot_path`` directly (does not use the process-global DB).
-    Requires operator ground-truth ``cases`` (caller supplies them — CLI loads
-    from the tests fixture; tests pass ``bound_smoke_cases()``). Does not
-    import the tests package from src.
+    Requires caller-supplied operator ground-truth ``cases``.
 
     Fails closed on a missing/typo path ([RLSE-05]/[DBG-05]): refuses to let
     the connect create an empty DB that would score zero-recall hold.
@@ -795,13 +942,19 @@ def run_snapshot_eval(
 
     conn = connect_handoff_db(str(path))
     try:
+        if taxonomy_expansion:
+            conn.execute("PRAGMA query_only = ON")
+            conn.execute("BEGIN")  # Both arms and all queries read the same taxonomy and source snapshot.
         report = run_retrieval_eval(
             conn,
             provider,
             cases,
             top_k=top_k,
             fixture_label="operator-snapshot",
+            strict_lexical=taxonomy_expansion,
+            taxonomy_expansion=taxonomy_expansion,
         )
+        report.mode = "operator_snapshot"
         report.verdict = compute_verdict(report)
         return report
     finally:
@@ -819,12 +972,20 @@ def render_retrieval_eval_markdown(report: RetrievalEvalReport) -> str:
     Shape mirrors ``ace_metrics._render_retrieval_activity``: section headers
     and bullet lines, not a hot-path UI.
     """
+    arm_names: tuple[str, ...] = ("lexical", "semantic", "hybrid_rrf")
+    if "recency" in report.pooled:
+        arm_names = ("recency", *arm_names)
+    if "taxonomy_lexical" in report.pooled:
+        arm_names = (*arm_names, "taxonomy_lexical")
     lines: list[str] = [
         "# Retrieval Eval Report (implementation note)",
         "",
         f"- Fixture: `{report.fixture_label}`",
+        f"- Mode: `{report.mode}`",
+        f"- Index mode: `{report.index_mode}`",
+        f"- Split SHA-256: `{report.split_sha256}`",
         f"- Task refs: {', '.join(f'`{t}`' for t in report.task_refs) or '_none_'}",
-        f"- Queries: {len(report.cases)}",
+        f"- Queries: {report.answerable_queries} answerable, {len(report.cases) - report.answerable_queries} no-answer",
         f"- Verdict: {report.verdict or '_deferred (S1 ground truth + S3 decision record)_'}",
         "",
         "## Notes",
@@ -833,7 +994,7 @@ def render_retrieval_eval_markdown(report: RetrievalEvalReport) -> str:
         lines.append(f"- {note}")
 
     lines.extend(["", "## Cost Column (quality-per-fragility)"])
-    for name in ("lexical", "semantic", "hybrid_rrf"):
+    for name in arm_names:
         cost = ARM_COST_TABLE[name]
         lines.append(
             f"- **{name}**: artifact_mb={cost.artifact_mb}  "
@@ -845,13 +1006,17 @@ def render_retrieval_eval_markdown(report: RetrievalEvalReport) -> str:
     if not report.pooled:
         lines.append("_No cases evaluated._")
     else:
-        lines.append("| arm | mean Recall@5 | mean Recall@10 | mean MRR | artifact_mb |")
-        lines.append("| --- | ---: | ---: | ---: | ---: |")
-        for name in ("lexical", "semantic", "hybrid_rrf"):
+        lines.append(
+            "| Arm | Mean Recall@5 | Mean Recall@10 | Mean MRR | No-answer false-positive rate | p95 latency (ms) | Artifact MB |"
+        )
+        lines.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: |")
+        for name in arm_names:
             m = report.pooled[name]
+            fpr = m.no_answer_false_positive_rate
+            false_positive_rate = f"{fpr:.3f}" if fpr is not None else "—"
             lines.append(
                 f"| {name} | {m.mean_recall_at_5:.3f} | {m.mean_recall_at_10:.3f} | "
-                f"{m.mean_mrr:.3f} | {m.cost.artifact_mb:.1f} |"
+                f"{m.mean_mrr:.3f} | {false_positive_rate} | {m.p95_latency_ms:.3f} | {m.cost.artifact_mb:.1f} |"
             )
 
     lines.extend(["", "## Per-Query Results"])
@@ -860,13 +1025,15 @@ def render_retrieval_eval_markdown(report: RetrievalEvalReport) -> str:
     for case in report.cases:
         lines.append("")
         lines.append(f"### `{case.query_id}` (task `{case.task_ref}`)")
-        lines.append(f"- Query: {case.query}")
+        lines.append(f"- Query: {case.query or '_blank_'}")
         lines.append(f"- Relevant: `{list(case.relevant)}`")
-        for name in ("lexical", "semantic", "hybrid_rrf"):
+        if "taxonomy_lexical" in case.arms:
+            lines.append(f"- Taxonomy revision `{case.taxonomy_revision}` with {len(case.taxonomy_expansions)} expansions.")
+        for name in arm_names:
             arm = case.arms[name]
             lines.append(
                 f"- **{name}**: R@5={arm.recall_at_5:.3f}  R@10={arm.recall_at_10:.3f}  "
-                f"MRR={arm.mrr:.3f}  selected=`{list(arm.selected[:5])}`"
+                f"MRR={arm.mrr:.3f}  latency_ms={arm.latency_ms:.3f}  selected=`{list(arm.selected[:5])}`"
             )
         lines.append(f"- Gate semantic vs lexical: `{case.gate_semantic_vs_lexical.get('recommendation')}`")
         lines.append(f"- Gate hybrid vs lexical: `{case.gate_hybrid_vs_lexical.get('recommendation')}`")

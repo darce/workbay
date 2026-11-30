@@ -42,6 +42,15 @@ DEFAULT_MCP_SERVERS: dict[str, dict[str, Any]] = {
         "env": {
             "WORKBAY_TOOL_ROSTER_POLICY": "all",
         },
+        "env_by_harness": {
+            "agy": {
+                "WORKBAY_HARNESS": "agy",
+            },
+            "codex": {
+                "WORKBAY_HARNESS": "codex",
+                "WORKBAY_HANDOFF_MCP_CONTENT_CARRIER": "structured",
+            },
+        },
     },
     "workbay-orchestrator-mcp": {
         "type": "stdio",
@@ -54,6 +63,11 @@ DEFAULT_MCP_SERVERS: dict[str, dict[str, Any]] = {
         ],
         "env": {
             "WORKBAY_TOOL_ROSTER_POLICY": "all",
+        },
+        "env_by_harness": {
+            "agy": {
+                "WORKBAY_HARNESS": "agy",
+            },
         },
     },
 }

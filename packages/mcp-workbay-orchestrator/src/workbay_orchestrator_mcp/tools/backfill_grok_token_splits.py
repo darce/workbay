@@ -34,6 +34,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from workbay_handoff_mcp.shared_schema import connect_handoff_db
+
 from workbay_orchestrator_mcp.orchestration.adapters.grok_session_tokens import (
     DEFAULT_SESSIONS_ROOT,
     encode_cwd_for_session_dir,
@@ -255,12 +257,7 @@ def run_backfill(
     result = BackfillResult(applied=apply)
     counts = result.counts
 
-    # Immutable when dry-run: open read-only via URI when possible.
-    if apply:
-        conn = sqlite3.connect(str(db))
-    else:
-        conn = sqlite3.connect(f"file:{db.resolve()}?mode=ro", uri=True)
-    conn.row_factory = sqlite3.Row
+    conn = connect_handoff_db(db, read_only=not apply, existing_only=True)
     try:
         lane_paths, ambiguous_lanes = _lane_worktree_paths(conn)
         rows = conn.execute(

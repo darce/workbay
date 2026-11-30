@@ -15,7 +15,7 @@ makefile_target: null
 mcp_tools:
 - get_handoff_state
 - offload_preflight
-- materialize_offload_lane_manifest
+- materialize_offload_manifest
 - manage_worktree_lane
 - dispatch_lane_work
 - semantic_reinjection_packet

@@ -194,11 +194,14 @@ _load_probe_trust_pruner() {
 _probe_trust_remote_sh=$(cat <<'PROBE_TRUST_SH'
 _prune_probe_trust() {
     local _prune_rc=0
+    local _prune_budget="${1:-10}"
+    [ "$_prune_budget" -gt 0 ] || return 0
+    [ "$_prune_budget" -le 10 ] || _prune_budget=10
     if ! command -v timeout >/dev/null 2>&1; then
         echo "remote_agent: probe_trust_prune_skipped: timeout unavailable" >&2
         return 1
     fi
-    timeout -k 1 10 python3 - "${CODEX_HOME:-$HOME/.codex}/config.toml" "$ROOT" "$HOME/grok-sandbox" <<'PROBE_TRUST_PY' || _prune_rc=$?
+    timeout --signal=KILL "$_prune_budget" python3 - "${CODEX_HOME:-$HOME/.codex}/config.toml" "$ROOT" "$HOME/grok-sandbox" <<'PROBE_TRUST_PY' || _prune_rc=$?
 import copy
 import errno
 import os
@@ -422,7 +425,7 @@ PROBE_TRUST_SH
 
 # The mcp-workbay-orchestrator release this transport renders against. It must
 # equal packages/mcp-workbay-orchestrator/pyproject.toml at the same tag.
-_BOUNDARY_RUNTIME_VERSION=0.3.56
+_BOUNDARY_RUNTIME_VERSION=0.3.57
 # One resolver for every WorkBay control-plane import on the VM: the codex
 # model-boundary handshake, analysis classifier and harvest, and self-verify.
 # Dispatch and doctor ship this same text, so both select the same interpreter.
@@ -4915,6 +4918,7 @@ DOCTOR_RECLAIM_EOF
     fi
     ;;
 reap)
+    _reap_host_started=$SECONDS
     REAP_IDLE="$SANDBOX_IDLE_SEC"
     REAP_DRY=0
     REAP_ELIGIBLE=""
@@ -4930,7 +4934,7 @@ reap)
                 cat <<'REAP_USAGE_EOF'
 usage: remote_agent.sh reap [--idle-seconds N] [--caller-budget-seconds N] [--dry-run] [--authorized-only] [--eligible-keys-stdin] [--eligible-key K]...
   --idle-seconds N       inspect sandboxes idle for more than N seconds
-  --caller-budget-seconds N  the caller's wait; the /tmp accounting window ends inside it (absent: default window)
+  --caller-budget-seconds N  bound the VM sweep and /tmp accounting (absent: default windows)
   --dry-run              run read-only custody checks and report release readiness
   --authorized-only      act only on keys named by --eligible-key or --eligible-keys-stdin
   --eligible-keys-stdin  select lane keys from stdin, one per line (empty input is a valid sweep)
@@ -5068,7 +5072,47 @@ REAP_LIST_EOF
     esac
     # The remote mutex serialises the entire check/act pass. Per-lane locks are
     # then held across the final lease/pid re-probe and deletion [CON-11].
+    case "$REAP_CALLER_BUDGET" in
+        ''|??????????*) ;;
+        *) REAP_CALLER_BUDGET=$((10#$REAP_CALLER_BUDGET - (SECONDS - _reap_host_started)))
+           [ "$REAP_CALLER_BUDGET" -gt 0 ] || REAP_CALLER_BUDGET=0 ;;
+    esac
     {
+        cat <<'REAP_SUPERVISOR_EOF'
+# Keep a stalled glob, filesystem test or shell redirection inside the same
+# bounded process group as the sweep. The supervisor alone emits a receipt
+# if the worker is killed before it can report its counters.
+_reap_supervise() {
+    local _budget="${5:-}" _vm_budget="${REAP_BUDGET_SEC:-90}" _reply _rc=0 _degraded
+    case "$_budget" in
+        ''|*[!0-9]*|??????????*) bash -s -- "$@"; return $? ;;
+    esac
+    if ! command -v flock >/dev/null 2>&1; then
+        bash -s -- "$@"
+        return $?
+    fi
+    case "$_vm_budget" in ''|*[!0-9]*|??????????*) _vm_budget=90 ;; esac
+    _budget=$((10#$_budget))
+    _vm_budget=$((10#$_vm_budget))
+    [ "$_budget" -le "$_vm_budget" ] || _budget=$_vm_budget
+    _degraded=deadline_exhausted
+    if [ "$_budget" -gt 0 ] && command -v timeout >/dev/null 2>&1; then
+        # Nested timers must stay in the supervised group with the lock FDs.
+        timeout() { command timeout --foreground "$@"; }
+        export -f timeout
+        _reply=$(command timeout --signal=KILL "$_budget" bash -s -- "$@") || _rc=$?
+        case "$_rc" in
+            124|137) _degraded=sweep_deadline ;;
+            *)
+                if [ -n "$_reply" ]; then printf '%s\n' "$_reply"; fi
+                return "$_rc"
+                ;;
+        esac
+    fi
+    printf '{"reaped":0,"would_reap":0,"skipped_live":0,"skipped_locked":0,"bytes_freed":0,"would_free_bytes":0,"sandbox_count_after":0,"sweep_budget_exhausted":1,"degraded_reason":"%s"}\n' "$_degraded"
+}
+_reap_supervise "$@" <<'WORKBAY_REAP_SWEEP'
+REAP_SUPERVISOR_EOF
         printf '%s\n' "$_probe_trust_remote_sh"
         printf 'eligible_keys=%s\n' "$_eligible_keys_csv"
         printf 'reap_mode=%s\n' "$reap_mode"
@@ -5083,8 +5127,7 @@ agent_root="$1"
 idle_limit="$2"
 dry_run="$3"
 _reap_arg4="${4:-}"
-# ur-rp-23: the caller's wait, as the 5th positional. Digits up to 9 places are kept, and
-# anything else is absent. A budget that large never shrinks the window anyway.
+# The fifth positional carries the caller's remaining VM budget.
 _reap_caller_budget="${5:-}"
 case "$_reap_caller_budget" in ''|*[!0-9]*|??????????*) _reap_caller_budget= ;; *) _reap_caller_budget=$((10#$_reap_caller_budget)) ;; esac
 authorized_only="${_reap_arg4%%:*}"
@@ -5161,7 +5204,7 @@ _sandbox_count() {
         [ -f "${_candidate%/}/.workbay-lane-sandbox" ] || continue
         _candidate_key="${_candidate%/}"
         _candidate_key="${_candidate_key##*/}"
-        printf '%s\n' "$_candidate_key" | LC_ALL=C grep -Eq '^attempt-evidence-[A-Za-z0-9][A-Za-z0-9._-]*-[0-9a-f]{8}-[0-9]+-[0-9a-f]{16}$' && continue
+        [[ "$_candidate_key" =~ ^attempt-evidence-[A-Za-z0-9][A-Za-z0-9._-]*-[0-9a-f]{8}-[0-9]+-[0-9a-f]{16}$ ]] && continue
         [ ! -f "${_candidate%/}/.workbay-attempt-evidence" ] || continue
         _count=$((_count + 1))
     done
@@ -5289,7 +5332,7 @@ _reap_write_release() {
     local _release_key="$1" _release_proof
     declare -F _workbay_reap_release_proof >/dev/null || return 1
     _release_proof=$(_workbay_reap_release_proof "$_release_key") || return 1
-    python3 - "$ROOT" "$_release_key" "$_release_proof" "$_sweep_run_id" "$2" <<'PYRELEASE'
+    _reap_command "$reap_budget" python3 - "$ROOT" "$_release_key" "$_release_proof" "$_sweep_run_id" "$2" <<'PYRELEASE'
 # WORKBAY_LANE_RELEASE_RECORD
 import datetime
 import json
@@ -5441,6 +5484,33 @@ command -v flock >/dev/null 2>&1 || { echo 'remote_agent: reap_flock_unavailable
 # It comes after the flock preflight so a host without tools still reports 78, not a
 # missing `date`; the body before it only parses arguments and defines functions.
 _reap_body_start=$(date +%s)
+reap_budget="${REAP_BUDGET_SEC:-90}"
+case "$reap_budget" in *[!0-9]*|""|??????????*) reap_budget=90 ;; esac
+reap_budget=$((10#$reap_budget))
+if [ -n "$_reap_caller_budget" ] && [ "$_reap_caller_budget" -lt "$reap_budget" ]; then
+    reap_budget=$_reap_caller_budget
+fi
+reap_deadline=$((_reap_body_start + reap_budget))
+_reap_end_seconds=$((SECONDS + reap_budget))
+
+_reap_has_time() {
+    [ "$SECONDS" -lt "$_reap_end_seconds" ]
+}
+
+_reap_command() {
+    local _cap="$1" _remaining=$((_reap_end_seconds - SECONDS))
+    shift
+    [ "$_remaining" -gt 0 ] || return 124
+    [ "$_remaining" -le "$_cap" ] || _remaining=$_cap
+    if command -v timeout >/dev/null 2>&1; then
+        timeout --signal=KILL "$_remaining" "$@"
+    elif [ -z "$_reap_caller_budget" ]; then
+        "$@"
+    else
+        return 124
+    fi
+}
+
 reap_lock_fd=7
 exec 7>>"$ROOT/.reap.lock"
 if ! flock -n "$reap_lock_fd"; then
@@ -5456,23 +5526,22 @@ fi
 # The host resolved the cap from its environment and passed it in the metadata.
 REAP_OUTCOMES_MAX_BYTES="${_reap_outcomes_cap:-8388608}"
 _reap_outcomes="$ROOT/.reap-outcomes.jsonl"
-if [ -e "$_reap_outcomes" ]; then
+if _reap_has_time && [ -e "$_reap_outcomes" ]; then
     _rotation_failure=
     if ! [ "$REAP_OUTCOMES_MAX_BYTES" -ge 0 ] 2>/dev/null; then
         _rotation_failure='invalid size cap'
     elif ! command -v timeout >/dev/null 2>&1; then
         _rotation_failure='timeout unavailable'
     else
-        # Escalate TERM to KILL so a stalled tool cannot monopolise the mutex.
         # Children need no copy of fd 7: the parent holds it through rotation.
         _rotation_rc=0
-        _reap_outcomes_bytes=$(timeout -k 1 2 stat -c %s "$_reap_outcomes" 7>&- 2>/dev/null) || _rotation_rc=$?
+        _reap_outcomes_bytes=$(_reap_command 2 stat -c %s "$_reap_outcomes" 7>&- 2>/dev/null) || _rotation_rc=$?
         # Retry the BSD dialect only on ordinary errors, never on a timeout.
         case "$_rotation_rc" in
             0|124|137) ;;
             *)
                 _rotation_rc=0
-                _reap_outcomes_bytes=$(timeout -k 1 2 stat -f %z "$_reap_outcomes" 7>&- 2>/dev/null) || _rotation_rc=$?
+                _reap_outcomes_bytes=$(_reap_command 2 stat -f %z "$_reap_outcomes" 7>&- 2>/dev/null) || _rotation_rc=$?
                 ;;
         esac
         if [ "$_rotation_rc" -eq 124 ] || [ "$_rotation_rc" -eq 137 ]; then
@@ -5489,7 +5558,7 @@ if [ -e "$_reap_outcomes" ]; then
                 _rotation_failure='rotated path is a directory'
             else
                 _rotation_rc=0
-                timeout -k 1 2 mv -f -- "$_reap_outcomes" "$_reap_outcomes.1" 7>&- 2>/dev/null || _rotation_rc=$?
+                _reap_command 2 mv -f -- "$_reap_outcomes" "$_reap_outcomes.1" 7>&- 2>/dev/null || _rotation_rc=$?
                 case "$_rotation_rc" in
                     0) ;;
                     124|137) _rotation_failure='mv timed out' ;;
@@ -5541,7 +5610,7 @@ fi
 
 _maintenance_systemctl() {
     if command -v timeout >/dev/null 2>&1; then
-        timeout 10 systemctl --user "$@" 2>/dev/null
+        _reap_command 10 systemctl --user "$@" 2>/dev/null
     else
         printf '{"outcome":"systemctl_unbounded_skipped","reason":"timeout_unavailable","operation":"%s","at":%s}\n' \
             "${1:-unknown}" "$(date +%s)" >>"$ROOT/.reap-outcomes.jsonl" || \
@@ -5577,6 +5646,7 @@ _maintenance_reap_evidence() {
     local _evidence_dir _evidence_key _lane_key _marker _mtime _age _now
     _now=$(date +%s)
     for _evidence_dir in "$ROOT"/attempt-evidence-*/; do
+        _reap_has_time || break
         _evidence_dir="${_evidence_dir%/}"
         [ -d "$_evidence_dir" ] && [ ! -L "$_evidence_dir" ] || continue
         _evidence_key="${_evidence_dir##*/}"
@@ -5628,7 +5698,7 @@ _maintenance_reap_evidence() {
             exec 9>&-
             continue
         fi
-        rm -rf -- "$_evidence_dir" 2>/dev/null || true
+        _reap_command "$reap_budget" rm -rf -- "$_evidence_dir" 2>/dev/null || true
         if [ ! -e "$_evidence_dir" ]; then
             printf '{"key":"%s","outcome":"reaped","reason":"evidence_ttl","age":%s,"actor":"maintenance","at":%s}\n' \
                 "$_evidence_key" "$_age" "$(date +%s)" >>"$ROOT/.reap-outcomes.jsonl" || \
@@ -5646,6 +5716,7 @@ _maintenance_gc_lease_locks() {
     [ "$dry_run" -eq 0 ] || return 0
     local _lease_lock _lease_key _sandbox
     for _lease_lock in "$ROOT"/.lane-lease-*.lock; do
+        _reap_has_time || break
         [ -f "$_lease_lock" ] && [ ! -L "$_lease_lock" ] || continue
         _lease_key="${_lease_lock##*/.lane-lease-}"
         _lease_key="${_lease_key%.lock}"
@@ -5741,6 +5812,7 @@ _maintenance_stop_overage_scopes() {
     _now_usec=$(awk '{printf "%.0f", $1 * 1000000}' "$_proc_root/uptime" 2>/dev/null) || return 0
     case "$_now_usec" in ''|*[!0-9]*) return 0 ;; esac
     while IFS= read -r _line || [ -n "$_line" ]; do
+        _reap_has_time || break
         read -r _unit _ <<<"$_line"
         if [[ "$_unit" =~ ^(workbay-lane|grok-lane)-([A-Za-z0-9][A-Za-z0-9._-]*-[0-9a-f]{8})(-r[0-9]+)?(-sv)?\.scope$ ]]; then
             _lane_key="${BASH_REMATCH[2]}"
@@ -5833,6 +5905,7 @@ _maintenance_reset_failed_units() {
     local _failed_units _line _unit _lane_key _skip_reason _reset_status
     _failed_units=$(_maintenance_systemctl list-units --state=failed --plain --no-legend 'workbay-*' 'grok-*' 'workbay-proof-*') || return 0
     while IFS= read -r _line || [ -n "$_line" ]; do
+        _reap_has_time || break
         read -r _unit _ <<<"$_line"
         [[ "$_unit" == workbay-* || "$_unit" == grok-* ]] || continue
         if [[ "$_unit" =~ ^workbay-proof-[0-9a-f]{32}\.(service|scope|target)$ ]]; then
@@ -6289,21 +6362,23 @@ _stat_uid() {
 }
 
 _stat_mtime() {
-    _sm_path="${1:-}"
+    local _sm_path="${1:-}" _sm_rc=0 _sm_value
     [ -n "$_sm_path" ] || return 1
-    _sm_value=
-    if _sm_value="$(stat -c %Y -- "$_sm_path" 2>/dev/null)"; then
-        case "$_sm_value" in ''|*[!0-9]*) _sm_value= ;; *) printf '%s' "$_sm_value"; return 0 ;; esac
-    fi
-    if _sm_value="$(stat -f %m "$_sm_path" 2>/dev/null)"; then
+    _sm_value="$(_reap_command "$reap_budget" stat -c %Y -- "$_sm_path" 2>/dev/null)" || _sm_rc=$?
+    case "$_sm_rc" in
+        124|137) return 124 ;;
+        0) case "$_sm_value" in ''|*[!0-9]*) ;; *) printf '%s' "$_sm_value"; return 0 ;; esac ;;
+    esac
+    if _sm_value="$(_reap_command "$reap_budget" stat -f %m "$_sm_path" 2>/dev/null)"; then
         case "$_sm_value" in ''|*[!0-9]*) return 1 ;; *) printf '%s' "$_sm_value"; return 0 ;; esac
+    else
+        return $?
     fi
-    return 1
 }
 
 _du_bytes() {
     [ "$#" -gt 0 ] || return 1
-    _db_output="$(du -sb "$@" 2>/dev/null || true)"
+    _db_output="$(_reap_command "$reap_budget" du -sb "$@" 2>/dev/null || true)"
     _db_bytes="$(printf '%s\n' "$_db_output" | awk '
         NF == 0 { next }
         $1 !~ /^[0-9]+$/ { invalid = 1; next }
@@ -6311,7 +6386,7 @@ _du_bytes() {
         END { if (invalid || count == 0) exit 1; printf "%.0f", sum }
     ')" || _db_bytes=
     case "$_db_bytes" in ''|*[!0-9]*)
-        _db_output="$(du -sk "$@" 2>/dev/null || true)"
+        _db_output="$(_reap_command "$reap_budget" du -sk "$@" 2>/dev/null || true)"
         _db_bytes="$(printf '%s\n' "$_db_output" | awk '
             NF == 0 { next }
             $1 !~ /^[0-9]+$/ { invalid = 1; next }
@@ -7340,12 +7415,11 @@ _pid_in_sandbox() {
     _pid_in_sandbox_live "$_sandbox"
 }
 
-# A stalled mount under the agent root must not hang the probe: bound df when
-# timeout exists. A killed df prints nothing, which reads as unmeasured below.
-_df_tw=''; command -v timeout >/dev/null 2>&1 && _df_tw='timeout -k 2 10'
+# A stalled mount must leave time to return the receipt.
+_df_tw=''; command -v timeout >/dev/null 2>&1 && _df_tw='timeout --signal=KILL 2'
 _disk_used_pct() {
     _path="${1:-.}"
-    _pct=$($_df_tw df -P "$_path" 2>/dev/null | awk 'NR==2 { gsub(/%/,"",$5); print $5+0 }')
+    _pct=$(_reap_command 10 df -P "$_path" 2>/dev/null | awk 'NR==2 { gsub(/%/,"",$5); print $5+0 }') || _pct=
     case "$_pct" in
         ''|*[!0-9]*) printf '%s' 0 ;;
         *) printf '%s' "$_pct" ;;
@@ -7402,12 +7476,10 @@ _tmp_skip_fresh=()
 _tmp_skip_live=()
 _tmp_skip_foreign_owner=()
 now=$(date +%s)
-reap_budget="${REAP_BUDGET_SEC:-90}"
-case "$reap_budget" in *[!0-9]*|"") reap_budget=90 ;; esac
-reap_deadline=$((now + reap_budget))
 _reap_probe_unknown_reason=
 _reap_probe_unknown_rows=0
 _reap_probe_budget_deferred=0
+_guard_deadline=
 _pressure_pct="${WORKBAY_REMOTE_AGENT_DISK_PRESSURE_PCT:-85}"
 case "$_pressure_pct" in *[!0-9]*|"") _pressure_pct=85 ;; esac
 _used_pct=$(_disk_used_pct "$ROOT")
@@ -7423,7 +7495,7 @@ fi
 # stdout whenever any pass had run in the preceding interval, with the reason
 # visible only on stderr. The caller reads "would_reap": 0 and concludes there
 # is nothing to reclaim.
-if ! _snapshot_proc_cwds; then
+if _reap_has_time && ! _snapshot_proc_cwds; then
     _reap_probe_unknown_reason="proc_probe_unknown:${_PROC_CWD_PROBE_REASON:-proc_probe_failed}"
     echo "remote_agent: explicit reap occupancy probe unknown (${_PROC_CWD_PROBE_REASON:-proc_probe_failed}); sandbox candidates will be retained" >&2
 fi
@@ -7446,13 +7518,17 @@ skipped_not_allowlisted=0
 _unmerged_lines=""
 _glob_keys=""
 for _sd in "$ROOT"/*/; do
+    if ! _reap_has_time; then
+        _reap_probe_budget_deferred=1
+        break
+    fi
     _sd="${_sd%/}"
-    printf '%s\n' "${_sd##*/}" | LC_ALL=C grep -Eq '^attempt-evidence-[A-Za-z0-9][A-Za-z0-9._-]*-[0-9a-f]{8}-[0-9]+-[0-9a-f]{16}$' && continue
+    [[ "${_sd##*/}" =~ ^attempt-evidence-[A-Za-z0-9][A-Za-z0-9._-]*-[0-9a-f]{8}-[0-9]+-[0-9a-f]{16}$ ]] && continue
     [ ! -f "$_sd/.workbay-attempt-evidence" ] || continue
     _marker="$_sd/.workbay-lane-sandbox"
     [ -f "$_marker" ] || continue
     _key="${_sd##*/}"
-    # Skip non-allowlisted keys before lock/lease/proc-scan so a 90 s budget
+    # Skip non-allowlisted keys before lock/lease/proc-scan so the shared budget
     # can still reach later eligible sandboxes [COST-06].
     if [ "$_reap_has_custody" -eq 1 ] && { [ "$authorized_only" -eq 1 ] || [ -n "$eligible_keys" ]; }; then
         case ",$eligible_keys," in
@@ -7479,7 +7555,7 @@ if [ "$pressured" -eq 1 ]; then
     _order_keys="${_merged_keys} ${_unmerged_sorted}"
 fi
 for _key in $_order_keys; do
-    if [ "$(date +%s)" -ge "$reap_deadline" ]; then
+    if ! _reap_has_time; then
         echo "remote_agent: reap budget exhausted; remaining sandboxes deferred" >&2
         _reap_probe_budget_deferred=1
         break
@@ -7579,9 +7655,16 @@ for _key in $_order_keys; do
     fi
     _custody="SKIPPED_CHANGED $_key standalone_no_custody_proof"
     if [ "$_reap_has_custody" -eq 1 ]; then
+        if [ -z "$_guard_deadline" ]; then
+            _guard_deadline=$(python3 -c 'import sys,time; print(time.monotonic() + max(0, int(sys.argv[1])))' "$((_reap_end_seconds - SECONDS))") || _guard_deadline=0
+        fi
         _custody=$(_workbay_reap_custody_check "$_key" && printf '.') || _custody=$'SKIPPED_CHANGED '"$_key"$' source_proof_changed\n.'
         _custody=${_custody%.}
         _custody=${_custody%$'\n'}
+    fi
+    if ! _reap_has_time; then
+        _custody="SKIPPED_CHANGED $_key content_deadline"
+        _reap_probe_budget_deferred=1
     fi
     # Decode only the native writer's three release verdicts. Missing or
     # malformed detail cannot confer release authority or forge journal JSON.
@@ -7606,8 +7689,15 @@ for _key in $_order_keys; do
         _release_reason=
         if [ -L "$ROOT/.workbay-release" ] || { [ -e "$ROOT/.workbay-release" ] && [ ! -d "$ROOT/.workbay-release" ]; }; then
             _release_reason=release_directory_unsafe
+        elif ! _reap_has_time; then
+            _release_reason=content_deadline
+            _reap_probe_budget_deferred=1
         elif ! _reap_write_release "$_key" "$dry_run"; then
             _release_reason=release_record_failed
+            if ! _reap_has_time; then
+                _release_reason=content_deadline
+                _reap_probe_budget_deferred=1
+            fi
         fi
         if [ -z "$_release_reason" ]; then
             if [ "$dry_run" -eq 0 ]; then
@@ -7632,6 +7722,9 @@ for _key in $_order_keys; do
             "SKIPPED_CHANGED $_key "*|"SKIPPED_LIVE $_key "*|"SKIPPED_LOCK $_key "*)
                 _custody_reason="${_custody##* }" ;;
         esac
+        if [ "$_custody_reason" = content_deadline ]; then
+            _reap_probe_budget_deferred=1
+        fi
         case "$_custody" in
             "SKIPPED_LIVE "*) skipped_live=$((skipped_live + 1)) ;;
             "SKIPPED_LOCK "*) skipped_locked=$((skipped_locked + 1)) ;;
@@ -7657,11 +7750,11 @@ if [ -n "$_reap_probe_unknown_reason" ] && \
         echo "remote_agent: sweep_deferred journal failed for $_reap_probe_unknown_reason" >&2
 fi
 orphans_killed=0
-if [ "$dry_run" -eq 0 ]; then
+if [ "$dry_run" -eq 0 ] && _reap_has_time; then
     orphans_killed="$(_lane_reap_deleted_cwd_orphans)"
     case "$orphans_killed" in ''|*[!0-9]*) orphans_killed=0 ;; esac
 fi
-if [ "$dry_run" -eq 0 ]; then
+if [ "$dry_run" -eq 0 ] && _reap_has_time; then
     _maintenance_stop_overage_scopes
     _maintenance_reap_evidence
     _maintenance_gc_lease_locks
@@ -7673,12 +7766,23 @@ if [ "$pressured" -eq 1 ]; then
 else
     _pressured_json=false
 fi
-if ! printf '{"at":%s,"pressured":%s,"candidates":%s,"reaped":%s,"freed_kb":%s,"orphans_killed":%s}\n' \
-    "$(date +%s)" "$_pressured_json" "$candidates" "$reaped" "$_freed_kb" "$orphans_killed" \
-    >"$ROOT/.reap-last.json.tmp" || ! mv -f "$ROOT/.reap-last.json.tmp" "$ROOT/.reap-last.json"; then
-    echo "remote_agent: cannot persist .reap-last.json" >&2
-    rm -f "$ROOT/.reap-last.json.tmp" 2>/dev/null || true
-    exit 75
+if _reap_has_time; then
+    _stamp_row=$(printf '{"at":%s,"pressured":%s,"candidates":%s,"reaped":%s,"freed_kb":%s,"orphans_killed":%s}' \
+        "$(date +%s)" "$_pressured_json" "$candidates" "$reaped" "$_freed_kb" "$orphans_killed")
+    _stamp_rc=0
+    _reap_command "$reap_budget" bash -c '
+        printf "%s\n" "$2" >"$1/.reap-last.json.tmp" &&
+        mv -f -- "$1/.reap-last.json.tmp" "$1/.reap-last.json"
+    ' bash "$ROOT" "$_stamp_row" || _stamp_rc=$?
+    case "$_stamp_rc" in
+        0) ;;
+        124|137) _reap_probe_budget_deferred=1 ;;
+        *)
+            echo "remote_agent: cannot persist .reap-last.json" >&2
+            _reap_command "$reap_budget" rm -f "$ROOT/.reap-last.json.tmp" 2>/dev/null || true
+            exit 75
+            ;;
+    esac
 fi
 
 # RVUVC5-H-02: shared scratch roots are not owned by this pass. Only a
@@ -7699,7 +7803,7 @@ _scratch_pid_live() {
 _scratch_newest_mtime() {
     _scratch_dir="$1"
     _scratch_files="$(mktemp "${TMPDIR:-/tmp}/workbay-mtime.XXXXXX")" || return 1
-    if ! find -P "$_scratch_dir" \
+    if ! _reap_command "$reap_budget" find -P "$_scratch_dir" \
         ! -name '.workbay-scratch' \
         ! -name 'owner.pid' \
         ! -name '.owner.pid' \
@@ -7711,6 +7815,10 @@ _scratch_newest_mtime() {
     _scratch_mtimes=
     _scratch_mtime_failed=0
     while IFS= read -r -d '' _scratch_entry; do
+        if ! _reap_has_time; then
+            _scratch_mtime_failed=1
+            break
+        fi
         _scratch_base="${_scratch_entry##*/}"
         case "$_scratch_base" in
             .workbay-scratch|owner.pid|.owner.pid|.workbay-owner.pid) continue ;;
@@ -7794,7 +7902,7 @@ _tmp_account_path() {
         tmp_skipped_bytes_truncated=1
         return 0
     fi
-    _tap_out="$(exec timeout -k 1 "$_tap_left" du -sb -- "$_tap_path" 2>/dev/null)" || _tap_rc=$?
+    _tap_out="$(timeout -k 1 "$_tap_left" du -sb -- "$_tap_path" 2>/dev/null)" || _tap_rc=$?
     case "$_tap_rc" in
         124|137)
             # The timeout is the accounting window cutting this measurement short (CARD-06).
@@ -7901,8 +8009,7 @@ _tmp_account_skipped() {
     tmp_unowned_bytes=$((tmp_scratch_skipped_unnamed_bytes + tmp_scratch_skipped_no_owner_bytes))
 }
 
-# Translate the epoch deadline once to avoid forking date for every entry.
-_scratch_scan_deadline=$((SECONDS + reap_deadline - $(date +%s)))
+_scratch_scan_deadline=$_reap_end_seconds
 for _scratch_path in "$tmp_root"/*/; do
     if [ "$SECONDS" -ge "$_scratch_scan_deadline" ]; then
         tmp_scratch_scan_truncated=1
@@ -8132,7 +8239,7 @@ for _scratch_path in "$tmp_root"/*/; do
             "$_scratch" "$_scratch_before" "$(date +%s)" >>"$ROOT/.reap-outcomes.jsonl"; then
             echo "remote_agent: cannot persist scratch reap intent for $_scratch; deletion refused" >&2
         else
-            rm -rf -- "$_scratch" 2>/dev/null || true
+            _reap_command "$reap_budget" rm -rf -- "$_scratch" 2>/dev/null || true
             if [ ! -e "$_scratch" ]; then
                 tmp_scratch_reaped=$((tmp_scratch_reaped + 1))
                 tmp_scratch_bytes=$((tmp_scratch_bytes + _scratch_before))
@@ -8155,7 +8262,10 @@ done
 # directory once, and pass the stable directory fd to uv. A later replacement
 # of the public cache name can therefore not redirect native deletion.
 _reap_cwd="$PWD"
-_uv_tmp_real="$(cd -P -- "$tmp_root" 2>/dev/null && pwd -P)" || _uv_tmp_real=
+_uv_tmp_real=
+if _reap_has_time; then
+    _uv_tmp_real="$(cd -P -- "$tmp_root" 2>/dev/null && pwd -P)" || _uv_tmp_real=
+fi
 _uv_expected_root="$_uv_tmp_real/workbay-uv-cache"
 if [ -n "$_uv_tmp_real" ] && [ ! -L "$uv_tmp_root" ] && [ -d "$uv_tmp_root" ] &&
     find -P "$uv_tmp_root" -maxdepth 0 -type d -exec test ! -L {} \; 2>/dev/null &&
@@ -8206,9 +8316,14 @@ if [ -n "$_uv_tmp_real" ] && [ ! -L "$uv_tmp_root" ] && [ -d "$uv_tmp_root" ] &&
         exec 6>&-
     fi
 fi
-if [ "$dry_run" -eq 0 ]; then _prune_probe_trust || true; fi
+if [ "$dry_run" -eq 0 ] && _reap_has_time; then _prune_probe_trust "$((_reap_end_seconds - SECONDS))" || true; fi
 cd -- "$_reap_cwd"
-sandbox_count_after=$(_sandbox_count)
+sandbox_count_after=0
+if _reap_has_time; then
+    sandbox_count_after=$(_sandbox_count)
+else
+    _reap_probe_budget_deferred=1
+fi
 # ur-rp-23: every reclaim action above has finished. Accounting only reads (du -sb), so
 # drop the reap mutex first: holding it would defer the dispatch-side LRU reclaim and
 # turn concurrent reaps away (exit 75) for the whole window, when /tmp is already full.
@@ -8216,9 +8331,12 @@ sandbox_count_after=$(_sandbox_count)
 flock -u "$reap_lock_fd" || true
 exec 7>&-
 _tmp_account_skipped
-_free_after=$($_df_tw df -Pk "$ROOT" 2>/dev/null | awk 'NR==2 {printf "%.0f\n", $4 * 1024}')
+_free_after=
+if [ -n "$_df_tw" ] || [ -z "$_reap_caller_budget" ]; then
+    _free_after=$($_df_tw df -Pk "$ROOT" 2>/dev/null | awk 'NR==2 {printf "%.0f\n", $4 * 1024}') || _free_after=
+fi
 case "$_free_after" in ''|*[!0-9]*) _free_after=0 ;; esac
-printf '{"released_to_reclaim":%s,"release_pending_bytes":%s,"free_after":%s,"reaped":%s,"would_reap":%s,"skipped_live":%s,"skipped_locked":%s,"bytes_freed":%s,"would_free_bytes":%s,"sandbox_count_after":%s,"uv_cache_bytes":%s,"tmp_scratch_bytes":%s,"tmp_scratch_reaped":%s,"would_uv_cache_bytes":%s,"would_tmp_scratch_bytes":%s,"would_tmp_scratch_reaped":%s,"tmp_scratch_candidates_seen":%s,"tmp_scratch_scan_truncated":%s,"tmp_scratch_skipped_unnamed":%s,"tmp_scratch_skipped_no_owner":%s,"tmp_scratch_skipped_live":%s,"tmp_scratch_skipped_fresh":%s,"tmp_scratch_skipped_unmeasurable":%s,"tmp_scratch_skipped_foreign_owner":%s,"tmp_scratch_skipped_unnamed_bytes":%s,"tmp_scratch_skipped_no_owner_bytes":%s,"tmp_scratch_skipped_fresh_bytes":%s,"tmp_scratch_skipped_live_bytes":%s,"tmp_scratch_skipped_foreign_owner_bytes":%s,"tmp_unowned_bytes":%s,"tmp_skipped_bytes_unmeasured":%s,"tmp_skipped_bytes_partial":%s,"tmp_skipped_bytes_truncated":%s,"liveness_examined":%s,"liveness_unreadable":%s,"skipped_not_allowlisted":%s,"holds":[%s],"holds_truncated":%s,"candidates":[%s],"candidates_truncated":%s,"mode":"%s"%s%s%s%s}\n' \
+printf '{"released_to_reclaim":%s,"release_pending_bytes":%s,"free_after":%s,"reaped":%s,"would_reap":%s,"skipped_live":%s,"skipped_locked":%s,"bytes_freed":%s,"would_free_bytes":%s,"sandbox_count_after":%s,"uv_cache_bytes":%s,"tmp_scratch_bytes":%s,"tmp_scratch_reaped":%s,"would_uv_cache_bytes":%s,"would_tmp_scratch_bytes":%s,"would_tmp_scratch_reaped":%s,"tmp_scratch_candidates_seen":%s,"tmp_scratch_scan_truncated":%s,"tmp_scratch_skipped_unnamed":%s,"tmp_scratch_skipped_no_owner":%s,"tmp_scratch_skipped_live":%s,"tmp_scratch_skipped_fresh":%s,"tmp_scratch_skipped_unmeasurable":%s,"tmp_scratch_skipped_foreign_owner":%s,"tmp_scratch_skipped_unnamed_bytes":%s,"tmp_scratch_skipped_no_owner_bytes":%s,"tmp_scratch_skipped_fresh_bytes":%s,"tmp_scratch_skipped_live_bytes":%s,"tmp_scratch_skipped_foreign_owner_bytes":%s,"tmp_unowned_bytes":%s,"tmp_skipped_bytes_unmeasured":%s,"tmp_skipped_bytes_partial":%s,"tmp_skipped_bytes_truncated":%s,"liveness_examined":%s,"liveness_unreadable":%s,"skipped_not_allowlisted":%s,"sweep_budget_exhausted":%s,"holds":[%s],"holds_truncated":%s,"candidates":[%s],"candidates_truncated":%s,"mode":"%s"%s%s%s%s}\n' \
     "$released_to_reclaim" "$release_pending_bytes" "$_free_after" "$reaped" "$would_reap" "$skipped_live" "$skipped_locked" "$bytes_freed" "$would_free_bytes" "$sandbox_count_after" \
     "$uv_cache_bytes" "$tmp_scratch_bytes" "$tmp_scratch_reaped" "$would_uv_cache_bytes" "$would_tmp_scratch_bytes" "$would_tmp_scratch_reaped" \
     "$tmp_scratch_candidates_seen" "$tmp_scratch_scan_truncated" "$tmp_scratch_skipped_unnamed" "$tmp_scratch_skipped_no_owner" \
@@ -8227,11 +8345,12 @@ printf '{"released_to_reclaim":%s,"release_pending_bytes":%s,"free_after":%s,"re
     "$tmp_scratch_skipped_fresh_bytes" "$tmp_scratch_skipped_live_bytes" "$tmp_scratch_skipped_foreign_owner_bytes" \
     "$tmp_unowned_bytes" "$tmp_skipped_bytes_unmeasured" "$tmp_skipped_bytes_partial" "$tmp_skipped_bytes_truncated" \
     "$_reap_liveness_examined" "$_reap_liveness_unreadable" \
-    "$skipped_not_allowlisted" "$_reap_holds_json" "$_reap_holds_truncated" \
+    "$skipped_not_allowlisted" "$_reap_probe_budget_deferred" "$_reap_holds_json" "$_reap_holds_truncated" \
     "$_reap_candidates_json" "$_reap_candidates_truncated" "$reap_mode" "$_reap_degraded_field" "$_reap_script_sha_field" \
     "$_reap_liveness_coverage_field" "$_reap_refusal_field"
 [ "$_standalone_unsupported" -eq 0 ] || exit 1
 REAP_EOF
+        printf '%s\n' WORKBAY_REAP_SWEEP
     } | "${SSH[@]}" bash -s -- "$AGENT_ROOT" "$REAP_IDLE" "$REAP_DRY" \
         "$REAP_AUTHORIZED_ONLY::/tmp:${_reap_script_sha256}:${WORKBAY_REMOTE_AGENT_UNBOUNDED_CEILING_S}:${_reap_outcomes_cap}" \
         "$REAP_CALLER_BUDGET"

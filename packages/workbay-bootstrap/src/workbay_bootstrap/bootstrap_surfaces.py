@@ -47,6 +47,7 @@ from workbay_bootstrap.install import (
     CLONE_SUBDIR,
     PLUGIN_OVERRIDE_MANIFEST,
     PLUGIN_OVERRIDE_ROOT,
+    BootstrapManifestValidationError,
     _materialize_surfaces,
     _run_generator,
     self_host_payload_root,
@@ -150,6 +151,18 @@ def bootstrap_surfaces(
     # stays healable via doctor --apply / a later task-start) rather than
     # tracebacking out into the CLI or the task-start runner.
     try:
+        from workbay_bootstrap.subcommands import _installed_with_codebase_graph, _load_manifest
+
+        # A linked worktree's ledger takes precedence when it has been installed
+        # separately. An uninstalled worktree inherits the primary's selection.
+        manifest = {}
+        for root in dict.fromkeys((target, primary)):
+            try:
+                manifest = _load_manifest(root)
+            except FileNotFoundError:
+                continue
+            break
+
         # The generator strips bootstrap-owned components. Validate before any
         # emission so malformed declarations cannot become successful receipts.
         load_plugin_override_manifest(_override_root(target))
@@ -174,7 +187,7 @@ def bootstrap_surfaces(
         # Prong 1 steps 1+2 — prompt gen + base + effective plugin emission.
         override_root = _override_root(target)
         remote_sha = _git_head_sha(target) or _ZERO_BASE_SHA
-        _run_generator(target, payload_root, remote_sha, override_root)
+        _run_generator(target, payload_root, remote_sha, override_root, _installed_with_codebase_graph(manifest))
         steps.append({"step": "generate", "ok": True})
 
         # Prong 1 step 3 — Cursor + Grok native materialization. Gated on the
@@ -225,7 +238,7 @@ def bootstrap_surfaces(
             if not step["ok"]:
                 step["error"] = activation["message"]
             steps.append(step)
-    except (subprocess.SubprocessError, OSError, ValueError) as exc:
+    except (subprocess.SubprocessError, OSError, ValueError, BootstrapManifestValidationError) as exc:
         steps.append({"step": "emit", "ok": False, "error": f"{type(exc).__name__}: {exc}"})
 
     ok = all(step["ok"] for step in steps)
