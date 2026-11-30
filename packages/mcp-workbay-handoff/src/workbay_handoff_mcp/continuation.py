@@ -164,9 +164,7 @@ def _packet_from_row(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, An
     return _packet_from_source(dict(artifact_index._source_with_chunks(conn, row)))
 
 
-def _head_row(
-    conn: sqlite3.Connection, task_ref: str, lane_id: str | None, source_label: str
-) -> sqlite3.Row | None:
+def _head_row(conn: sqlite3.Connection, task_ref: str, lane_id: str | None, source_label: str) -> sqlite3.Row | None:
     return conn.execute(
         """
         SELECT * FROM artifact_sources
@@ -298,7 +296,42 @@ def save_continuation(
         with artifact_index._immediate_write(config.artifact_db_path, deadline=deadline) as conn:
             phase = "read"
             head = _head_row(conn, resolved_task_ref, normalized_lane, source_label)
-            prior_packet = _read_head(conn, head) if head is not None else None
+            quarantined_corrupt_head: dict[str, Any] | None = None
+            try:
+                prior_packet = _read_head(conn, head) if head is not None else None
+            except ValueError as exc:
+                # Train 4 P2 ([AGT-10] Degrade loudly): quarantine a corrupt head
+                # under a distinct archive label instead of permanently wedging
+                # future saves for (task_ref, lane_id).
+                assert head is not None
+                corrupt_id = int(head["id"])
+                quarantine_label = f"corrupt-head:{corrupt_id}:{_new_packet_id()}"
+                try:
+                    raw_source = dict(artifact_index._source_with_chunks(conn, head))
+                    raw_chunks = raw_source.get("chunks") or []
+                except Exception:  # noqa: BLE001 — preserve whatever raw head metadata exists
+                    raw_chunks = []
+                quarantined_corrupt_head = {
+                    "prior_source_id": corrupt_id,
+                    "quarantine_label": quarantine_label,
+                    "reason": str(exc),
+                    "prior_metadata_json": head["metadata_json"],
+                    "prior_chunks": raw_chunks,
+                }
+                phase = "quarantine"
+                artifact_index._upsert_source_in(
+                    conn,
+                    task_ref=resolved_task_ref,
+                    lane_id=normalized_lane,
+                    app_root=None,
+                    source_kind=ARCHIVE_SOURCE_KIND,
+                    source_label=quarantine_label,
+                    content_type=CONTENT_TYPE,
+                    summary=f"quarantined corrupt continuation head {corrupt_id}",
+                    content=json.dumps(quarantined_corrupt_head, ensure_ascii=False, separators=(",", ":")),
+                    metadata=quarantined_corrupt_head,
+                )
+                prior_packet = None
             prior_source_id = int(head["id"]) if head is not None else None
             prior_packet_id = prior_packet.get("packet_id") if isinstance(prior_packet, dict) else None
             if prior_packet_id is not None and not isinstance(prior_packet_id, str):
@@ -398,6 +431,11 @@ def save_continuation(
                 "superseded": prior_packet_id is not None,
                 "dropped_sections": dropped_sections,
                 "archive_retention": retention,
+                **(
+                    {"quarantined_corrupt_head": quarantined_corrupt_head}
+                    if quarantined_corrupt_head is not None
+                    else {}
+                ),
             },
             task_ref=resolved_task_ref,
             mutation={"entity": "continuation_packet", "operation": "upsert"},
@@ -465,7 +503,9 @@ def load_continuation(
                 else:
                     assert resolved_task_ref is not None
                     normalized_lane = _normalize_optional_text(lane_id)
-                    row = _head_row(conn, resolved_task_ref, normalized_lane, continuation_source_label(normalized_lane))
+                    row = _head_row(
+                        conn, resolved_task_ref, normalized_lane, continuation_source_label(normalized_lane)
+                    )
                     if row is not None:
                         packet = _read_head(conn, row)
                         packet["source_id"] = int(row["id"])

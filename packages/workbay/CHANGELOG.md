@@ -3,6 +3,11 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.112] — 2026-11-30
+
+### Changed
+- Update stack pins for `v0.1.110` (`mcp-workbay-handoff==0.3.55`, `mcp-workbay-orchestrator==0.3.59`, `workbay-bootstrap==0.4.51`, `workbay-system==0.4.57`).
+
 ## [0.3.111] — 2026-11-30
 
 ### Changed

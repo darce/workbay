@@ -3,6 +3,12 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.59] — 2026-11-30
+
+### Fixed
+- Fix `v0.1.109` cross-repo `legacy_source_history_unavailable` (`nonexecution_engine_refusal_unproven`) deadlock by recognizing exact pre-`v0.1.109` 4/5-key `shared_path_owned` refusals in `nonexecution_history.py`, hoisting opaque `scan_authority(repo)` once per legacy scan (`RES-05`), and adding TLC-verified `docs/specs/tla/NonexecutionHistory.tla`.
+- Harden detached `rc=4` settlement and engine admission, serialize `review_cycle_dispatch` `.lock` across reserve/save, surface `unpinned_task_subject` upsert/reconciliation guidance, parse tab-delimited `agy models`, and cull dead modules (`review_cycle_terminal_source.py`, `lane_event_log.py`).
+
 ## [0.3.58] — 2026-11-30
 
 ### Changed

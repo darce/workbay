@@ -3,6 +3,11 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.1.41] — 2026-11-30
+
+### Changed
+- Bump handoff (`>=0.3.55`) and orchestrator (`>=0.3.59`) dependency floors for `v0.1.110`.
+
 ## [0.1.40] — 2026-11-30
 
 ### Changed

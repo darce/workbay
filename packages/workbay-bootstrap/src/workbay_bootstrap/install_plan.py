@@ -963,6 +963,12 @@ def execute_install_plan(plan: InstallPlan, *, receipt: InstallReceipt | None = 
     gitonly_abort: InstallExecutionError | None = None
 
     if plan.run_profile_all:
+        # [SECD-05] Pre-flight validate Claude settings policy in memory BEFORE
+        # mutating agent workflows, plugin trees, or .claude/ so a permission
+        # error aborts atomically without leaving a consumer half-upgraded.
+        from workbay_bootstrap.claude_settings import preflight_validate_claude_settings
+
+        preflight_validate_claude_settings(target, clone, override_root=override_root)
         # [REF-18] deep modules: cohesive install steps own their imports/side effects.
         # ROUND 5 / D1 bulkhead + R13 dependency order:
         #   prep → surfaces → configs → gitonly → init-state → finalize

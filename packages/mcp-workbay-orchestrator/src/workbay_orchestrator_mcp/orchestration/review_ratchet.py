@@ -1517,14 +1517,21 @@ def _nonexecution_proof_refusal(pass_id: str, exc: Exception) -> RatchetRefused:
     return RatchetRefused(f"review_ratchet_nonexecution_proof_unavailable: {detail}", detail)
 
 
-def _pass_nonexecution_proven(repo: Path, state_dir: Path, pass_id: str, raw: bytes) -> bool:
-    from .nonexecution_history import authenticated_nonexecution
+def _pass_nonexecution_proven(
+    repo: Path, state_dir: Path, pass_id: str, raw: bytes, *, _scan_cache: list | None = None
+) -> bool:
+    from .nonexecution_history import authenticated_nonexecution, scan_authority
 
     try:
         recovered, charged = _authenticated_superseded_history(repo, state_dir, pass_id, raw)
         if recovered or charged:
             return True  # charged native rows remain in their accounting authority
-        return authenticated_nonexecution(repo, state_dir, pass_id, raw)
+        scan_auth = None
+        if _scan_cache is not None:
+            if not _scan_cache:
+                _scan_cache.append(scan_authority(repo))
+            scan_auth = _scan_cache[0]
+        return authenticated_nonexecution(repo, state_dir, pass_id, raw, _scan_authority=scan_auth)
     except RatchetRefused:
         raise
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
@@ -1804,6 +1811,7 @@ def verified_legacy_source_history(repo: Path, subject_branch: str) -> list[dict
                 )
             )
             detached_states.add(state_path)
+        scan_cache: list = []
         for path in sorted(config.state_dir.glob("offload-pass-*.json")):
             from .invocation_disposition import regular_bytes
 
@@ -1819,7 +1827,7 @@ def verified_legacy_source_history(repo: Path, subject_branch: str) -> list[dict
             # Exact-record host recovery authority, never an untrusted label,
             # absent dispatch or inferred outcome. Invalid custody holds.
             recovered_pass_id = path.name.removeprefix("offload-pass-").removesuffix(".json")
-            if _pass_nonexecution_proven(repo, config.state_dir, recovered_pass_id, raw):
+            if _pass_nonexecution_proven(repo, config.state_dir, recovered_pass_id, raw, _scan_cache=scan_cache):
                 continue
             if state.get("branch") != subject_branch:
                 continue
@@ -2136,6 +2144,7 @@ def _load_context(
             receipts.append((str(identity.get("started_at") or ""), path, receipt))
     retained = []
     foreign_passes = []
+    context_scan_cache: list = []
     for path in state_dir.glob("offload-pass-*.json"):
         try:
             raw = regular_bytes(path)
@@ -2147,7 +2156,7 @@ def _load_context(
             record_branch = _historical_pass_branch(prior)
             prior_pass_id = path.name.removeprefix("offload-pass-").removesuffix(".json")
             if record_branch is None or record_branch == branch:
-                if _pass_nonexecution_proven(repo, state_dir, prior_pass_id, raw):
+                if _pass_nonexecution_proven(repo, state_dir, prior_pass_id, raw, _scan_cache=context_scan_cache):
                     continue
                 if prior_pass_id != current_pass_id:
                     history_reader.native_row(prior, for_order=cutoff is not None)

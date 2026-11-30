@@ -733,33 +733,54 @@ def _reserve_resolved(repo: Path, *, dispatch_id: str, subject_branch: str, kind
                       close_releases: list | None = None) -> dict:
     request = dict(operation="reserve", dispatch_id=dispatch_id, subject_branch=subject_branch,
                    kind=kind, canon_proposal_path=canon_proposal_path)
-    if close_releases:
-        from .lane_close_release import close_admission_verifier
-
-        try:
-            with close_admission_verifier(repo, close_releases) as verify:
-                decision = dispatch(request, repo=repo, _verify_close=verify)
-        except _Hold as exc:
-            decision = LedgerDecision("ledger_hold", str(exc))
-    else:
-        decision = dispatch(request, repo=repo)
-        for attempt in range(1, _LEDGER_RETRY_ATTEMPTS):
-            if not (decision.status == "ledger_hold" and decision.reason == "ledger_busy"):
-                break
-            # Bounded retry with jitter; persistent contention is a typed retry.
-            time.sleep(secrets.randbelow(100) / 1000 * attempt)
-            decision = dispatch(request, repo=repo)
-        if decision.status == "ledger_hold" and decision.reason == "ledger_busy":
-            decision = _retry_decision("ledger_busy")
-    receipt = {"decision": asdict(decision), "identity": dict(dispatch_id=dispatch_id,
-                subject_branch=subject_branch, kind=kind)}
-    if decision.status != "reserved" or decision.reason == "replay":
-        if decision.reason == "replay":
-            receipt["decision"] = asdict(LedgerDecision("ledger_hold", "dispatch_already_reserved", decision.row))
-        return receipt
     path = _receipt_path(repo, dispatch_id)
     with path.with_suffix(".lock").open("a+b") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        if close_releases:
+            from .lane_close_release import close_admission_verifier
+
+            try:
+                with close_admission_verifier(repo, close_releases) as verify:
+                    decision = dispatch(request, repo=repo, _verify_close=verify)
+            except _Hold as exc:
+                decision = LedgerDecision("ledger_hold", str(exc))
+        else:
+            decision = dispatch(request, repo=repo)
+            for attempt in range(1, _LEDGER_RETRY_ATTEMPTS):
+                if not (decision.status == "ledger_hold" and decision.reason == "ledger_busy"):
+                    break
+                # Bounded retry with jitter; persistent contention is a typed retry.
+                time.sleep(secrets.randbelow(100) / 1000 * attempt)
+                decision = dispatch(request, repo=repo)
+            if decision.status == "ledger_hold" and decision.reason == "ledger_busy":
+                decision = _retry_decision("ledger_busy")
+        receipt = {"decision": asdict(decision), "identity": dict(dispatch_id=dispatch_id,
+                    subject_branch=subject_branch, kind=kind)}
+        if decision.status != "reserved":
+            return receipt
+        if decision.reason == "replay":
+            row = decision.row
+            recoverable = (
+                not path.exists()
+                and isinstance(row, dict)
+                and row.get("decision") == "reserved"
+                and row.get("outcome_class") == "pending"
+                and row.get("completion") is None
+                and row.get("dispatch_id") == dispatch_id
+                and row.get("subject_branch") == subject_branch
+                and row.get("kind") == kind
+            )
+            if not recoverable:
+                receipt["decision"] = asdict(
+                    LedgerDecision("ledger_hold", "dispatch_already_reserved", decision.row)
+                )
+                return receipt
+            receipt["recovered_missing_receipt"] = True
+        elif path.exists():
+            receipt["decision"] = asdict(
+                LedgerDecision("ledger_hold", "dispatch_already_reserved", decision.row)
+            )
+            return receipt
         receipt.update(token=secrets.token_hex(24), state="prepared", settlement_owner=settlement_owner)
         if registered is not None:
             # The row used to admit this dispatch is the issuer, even if it
@@ -3120,6 +3141,18 @@ def retained_subject_resolution(repo: Path, branch: str, proof: dict | None = No
     if lineage.status == "ambiguous":
         error = SubjectAmbiguous(list(rows))
         named = _named_subject_holders(repo, root, list(rows), error)
+        if proof is None and bool(lineage.incoming_tasks):
+            error.unpinned_task_subject = True
+            fallback = (
+                f" If ambiguity persists after pinning, run review_cycle_reconciliation preview for dispatch_id {named[0]['dispatch_id']}."
+                if named
+                else ""
+            )
+            error.next_action = (
+                "No active git holds; incoming registered lane has no pinned task_subject. "
+                "Re-run manage_worktree_lane(operation='upsert') after ensuring the worktree/branch "
+                f"exists and manifest base_sha is on the integration branch.{fallback}"
+            )
         return SubjectResolution("held_missing_proof", None, rows, error.missing_proof, error, tuple(named),
                                  reason="subject_lineage_ambiguous")
     # Finding 31645: a registered incoming lane whose task differs from (or
@@ -3141,7 +3174,11 @@ def _require_resolved_subject(result: SubjectResolution) -> str:
         if result.error is not None:
             if isinstance(result.error, (SubjectAmbiguous, SubjectScopeUnauthenticated)):
                 result.error.holders = list(result.holders)
-            if isinstance(result.error, SubjectAmbiguous) and result.holders:
+            if (
+                isinstance(result.error, SubjectAmbiguous)
+                and result.holders
+                and not getattr(result.error, "unpinned_task_subject", False)
+            ):
                 result.error.next_action = f"Run review_cycle_reconciliation preview for dispatch_id {result.holders[0]['dispatch_id']}."
             raise result.error
         raise SubjectResolutionHeld(result)
@@ -3188,11 +3225,17 @@ def subject_resolution_details(repo: Path, error: ValueError, *, kind: str, orch
     except (_Hold, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         accounts = [dict(subject_branch=subject, round=None) for subject in sorted(subjects)]
     action = getattr(error, "next_action", "")
-    if isinstance(error, (SubjectResolutionHeld, SubjectAmbiguous)) and holders:
+    if (
+        isinstance(error, (SubjectResolutionHeld, SubjectAmbiguous))
+        and holders
+        and not getattr(error, "unpinned_task_subject", False)
+    ):
         action = f"Run review_cycle_reconciliation preview for dispatch_id {holders[0]['dispatch_id']}."
     detail = dict(status="held_missing_proof", reason=str(error), holders=holders, subjects=accounts,
                   missing_proof=getattr(error, "missing_proof", None) or "authenticated source lineage",
                   next_action=action, holder_diagnostics=diagnostics)
+    if getattr(error, "unpinned_task_subject", False):
+        detail["incoming_unpinned_task_subject"] = True
     if len(accounts) == 1:
         detail.update(accounts[0])
     return detail

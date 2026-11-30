@@ -3,6 +3,11 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.55] — 2026-11-30
+
+### Fixed
+- Quarantine corrupt continuation heads on save and align archive schema drift checks for `v0.1.110`.
+
 ## [0.3.54] — 2026-11-30
 
 ### Fixed

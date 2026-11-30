@@ -1370,7 +1370,9 @@ def _pass_acceptance_path(path: Path) -> Path:
 
 
 def _pass_acceptance_digest(record: dict[str, Any]) -> str:
-    return hashlib.sha256(json.dumps(record, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+    return hashlib.sha256(
+        json.dumps(record, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    ).hexdigest()
 
 
 def _read_pass_acceptance_receipt(path: Path, record: dict[str, Any]) -> dict[str, Any] | None:
@@ -7988,9 +7990,13 @@ def _matching_terminal_passes(
 
         try:
             host_repo = Path(orchestrator_root) if orchestrator_root is not None else Path(state_dir).parent
-            if (host_repo / ".git").exists() and authenticated_nonexecution(
-                host_repo, Path(state_dir), pass_id, _pass_state_path(state_dir, pass_id).read_bytes()
-            ) and persisted.get("status") != "abandoned":
+            if (
+                (host_repo / ".git").exists()
+                and authenticated_nonexecution(
+                    host_repo, Path(state_dir), pass_id, _pass_state_path(state_dir, pass_id).read_bytes()
+                )
+                and persisted.get("status") != "abandoned"
+            ):
                 continue
         except (OSError, ValueError, KeyError, TypeError):
             complete = False
@@ -8007,7 +8013,9 @@ def _matching_terminal_passes(
         status = persisted.get("status")
         if status != "done":
             if isinstance(status, str) and status in _TERMINAL_NON_DONE_PASS_STATUSES:
-                if result is None or (isinstance(result, dict) and not _PASS_HISTORY_RESULT_FIELDS.intersection(result)):
+                if result is None or (
+                    isinstance(result, dict) and not _PASS_HISTORY_RESULT_FIELDS.intersection(result)
+                ):
                     # Preserve the legacy treatment of terminal status-only records.
                     # A terminal record that has history facts below must not be
                     # silently dropped from the pass-ledger aggregations.
@@ -8191,9 +8199,17 @@ def _unstarted_acceptance(record: dict[str, Any]) -> bool:
     return (
         record.get("status") in _PROCESS_OWNED_ACCEPTANCE_STATUSES
         and record.get("completion_config") is None
-        and record.keys() <= {
-            "status", "task_ref", "lane_id", "started_at", "session", "lane_cycle_binding",
-            "invocation_token", "superseded_invocations", "completion_config",
+        and record.keys()
+        <= {
+            "status",
+            "task_ref",
+            "lane_id",
+            "started_at",
+            "session",
+            "lane_cycle_binding",
+            "invocation_token",
+            "superseded_invocations",
+            "completion_config",
         }
     )
 
@@ -12878,7 +12894,9 @@ def run_offload_pass_engine(
                 _ensure_outcome = "dispatch_refused"
             return _payload(
                 _ensure_outcome,
-                error=str(manifest_ensure.get("error") or f"no manifest for {lane_id}; run materialize_offload_manifest"),
+                error=str(
+                    manifest_ensure.get("error") or f"no manifest for {lane_id}; run materialize_offload_manifest"
+                ),
                 failed_stage="execute" if _ensure_outcome == "error" else None,
                 **refusal_details,
             )
@@ -13097,7 +13115,9 @@ def run_offload_pass_engine(
             persisted_escalation_history.get("tokens_complete", True)
         ) and bool(prior_terminal_history.get("tokens_complete", True))
         history_counts_complete = bool(
-            persisted_escalation_history.get("history_counts_complete", persisted_escalation_history["history_complete"])
+            persisted_escalation_history.get(
+                "history_counts_complete", persisted_escalation_history["history_complete"]
+            )
         ) and bool(prior_terminal_history["history_counts_complete"])
         persisted_escalation_history["history_complete"] = bool(
             persisted_escalation_history.get("history_complete", True)
@@ -14085,6 +14105,26 @@ def run_offload_pass_engine(
             )
             review_defer_terminal = False
             try:
+                if detached_completion_record is not None and detached_completion_record.get("rc") == 4:
+                    detached_spec_rc4 = detached_completion_record.get("spec")
+                    detached_paths_rc4 = _detached_artifact_paths(
+                        detached_spec_rc4.get("argv") if isinstance(detached_spec_rc4, dict) else None,
+                        Path(worktree_path),
+                    )
+                    if not review_lane:
+                        if not (
+                            exec_probe.get("handoff_action") == "needs_guidance"
+                            and _detached_rc4_has_typed_needs_guidance(detached_paths_rc4.get("result"))
+                        ):
+                            outcome = "transport_failure"
+                            failed_stage = "execute"
+                            error_reason = "detached remote job exited rc=4 without a typed needs_guidance handoff"
+                            break
+                        wd._handoff_phase(run_ctx, False)
+                        raise StopIteration("needs_guidance")
+                    if exec_probe.get("handoff_action") == "needs_guidance":
+                        wd._handoff_phase(run_ctx, False)
+                        raise StopIteration("needs_guidance")
                 while True:
                     try:
                         review_output = wd._review_phase(run_ctx)
@@ -15227,17 +15267,43 @@ def run_offload_pass_engine(
                         )
                     if existing_job is not None:
                         stage = existing_job.get("stage")
+                        job_rc = existing_job.get("rc")
                         job_is_open = stage in {"intent", "submitted"} or (
-                            stage == "done" and existing_job.get("rc") == 0
+                            stage == "done" and job_rc == 0
                         )
+                        rc4_admitted = False
+                        if is_requested_completion and stage in {"done", "completed"} and job_rc == 4:
+                            lane_kind_for_rc4, lane_kind_confirmed = _lane_kind(
+                                Path(orchestrator_root), task_ref, lane_id
+                            )
+                            is_review_gate_rc4 = previous_pass.get("kind") == "review_gate" and isinstance(
+                                previous_pass.get("review_gate_context"), dict
+                            )
+                            if is_review_gate_rc4 or (lane_kind_confirmed and lane_kind_for_rc4 == "review"):
+                                rc4_admitted = True
+                            elif lane_kind_confirmed and lane_kind_for_rc4 == "implement":
+                                job_spec = existing_job.get("spec")
+                                job_argv = job_spec.get("argv") if isinstance(job_spec, dict) else None
+                                rc4_paths = _detached_artifact_paths(job_argv, Path(worktree_path))
+                                rc4_admitted = _detached_rc4_has_typed_needs_guidance(rc4_paths.get("result"))
                         if (
                             is_requested_completion
                             and stage in {"done", "completed"}
-                            and (stage == "completed" or existing_job.get("rc") == 0)
+                            and ((stage == "completed" and job_rc != 4) or job_rc == 0 or rc4_admitted)
                         ):
                             detached_completion_record = existing_job
                             detached_job_id = previous_job_id
                             detached_job_attempt = previous_attempt
+                        elif is_requested_completion and stage in {"done", "completed"} and job_rc == 4:
+                            return _finish(
+                                _payload(
+                                    "transport_failure",
+                                    error="detached remote job exited rc=4 without a typed needs_guidance handoff",
+                                    failed_stage="execute",
+                                    job_id=previous_job_id,
+                                    attempt=previous_attempt,
+                                )
+                            )
                         elif job_is_open and (previous_pass.get("status") == "running" or previous_is_pending):
                             detached_job_id = previous_job_id
                             detached_job_attempt = previous_attempt
@@ -15410,6 +15476,27 @@ def _detached_collection_manifest(paths: dict[str, Path]) -> dict[str, Any]:
             os.close(directory_fd)
         manifest[name] = {"path": str(path), "sha256": digest.hexdigest(), "bytes": size}
     return manifest
+
+
+def _detached_rc4_has_typed_needs_guidance(result_path: Path | None) -> bool:
+    """Return True iff ``result_path`` holds a completed ``needs_guidance`` handoff.
+
+    ``remote_agent.sh`` exits ``rc=4`` when the agent made no committed changes.
+    For an implement lane, ``rc=4`` is only a typed non-commit handoff when a
+    valid, completed ``needs_guidance`` ``result.json`` was collected; missing
+    or malformed ``result.json`` stays ``transport_failure`` ([SECD-05], SSHG-HD-20).
+    """
+    if result_path is None or not result_path.is_file():
+        return False
+    try:
+        payload = json.loads(result_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return (
+        isinstance(payload, dict)
+        and payload.get("turn_completed") is True
+        and payload.get("handoff_action") == "needs_guidance"
+    )
 
 
 def complete_remote_pass(
@@ -16625,7 +16712,9 @@ def _complete_remote_pass_owned(
         )
     except OSError as exc:
         return custody_hold("detached_artifact_persistence_retryable", error=str(exc))
-    review_gate_success_rc = is_review_gate and vm_rc in (0, 4)
+    lane_kind, lane_kind_confirmed = (None, False) if is_review_gate else _lane_kind(root, task_ref, lane_id)
+    is_review_lane = lane_kind_confirmed and lane_kind == "review"
+    review_gate_success_rc = (is_review_gate or is_review_lane) and vm_rc in (0, 4)
     if not retained and not reharvest_open:
         # collect propagates the VM exit status, so a failed execution's receive
         # uses fresh destinations. Old artifacts can never certify a failed fetch.
@@ -16836,7 +16925,13 @@ def _complete_remote_pass_owned(
                 "review_cycle": {"reservation": receipt["decision"], "settlement": asdict(settled)},
             }
         )
-    if vm_rc != 0 and not review_gate_success_rc:
+    implement_rc4_typed_handoff = (
+        vm_rc == 4
+        and lane_kind_confirmed
+        and lane_kind == "implement"
+        and _detached_rc4_has_typed_needs_guidance(paths.get("result"))
+    )
+    if vm_rc != 0 and not review_gate_success_rc and not implement_rc4_typed_handoff:
         # The exit code alone certifies nothing: keep every AVAILABLE authentic
         # fact of a paid attempt at first publication (same derivation as repair).
         return persist_terminal(

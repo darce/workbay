@@ -24,6 +24,7 @@ import subprocess
 import sys
 import tempfile
 from contextlib import ExitStack, contextmanager, nullcontext
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
@@ -73,7 +74,23 @@ def _git(repo, *args):
     ).stdout.strip()
 
 
-def _root(repo):
+@dataclass(frozen=True)
+class _ScanAuthority:
+    """Opaque scan-scoped trust root minted exclusively by ``scan_authority``."""
+
+    root: Path
+
+
+def scan_authority(repo) -> _ScanAuthority:
+    """Mint a scan-scoped handle so multi-pass scans resolve ``authority(repo)`` once ([RES-05])."""
+    return _ScanAuthority(root=authority(repo))
+
+
+def _root(repo, scan_auth: _ScanAuthority | None = None):
+    if scan_auth is not None:
+        if not isinstance(scan_auth, _ScanAuthority):
+            raise TypeError("scan_auth must be minted by nonexecution_history.scan_authority")
+        return scan_auth.root / "offload-nonexecution"
     return authority(repo) / "offload-nonexecution"
 
 
@@ -449,6 +466,64 @@ _REGISTRY_REFUSAL_FIELDS = (_WORKTREE_REFUSAL_FIELDS - {"tier", "failure_kind"})
     "nonexecution_evidence_error",
 }
 _BARE_INVOCATION_FIELDS = {"status", "task_ref", "lane_id", "lane_cycle_binding", "invocation_token", "started_at"}
+_LEGACY_SHARED_PATH_STATE_REQUIRED = {"status", "task_ref", "lane_id", "result"}
+_LEGACY_SHARED_PATH_STATE_ALLOWED = _LEGACY_SHARED_PATH_STATE_REQUIRED | {"started_at"}
+_LEGACY_SHARED_PATH_RESULT_REQUIRED = {
+    "outcome",
+    "pass_id",
+    "task_ref",
+    "lane_id",
+    "commit_landed",
+    "failed_stage",
+    "findings",
+    "error",
+    "failure_kind",
+}
+_LEGACY_SHARED_PATH_RESULT_ALLOWED = _WORKTREE_REFUSAL_FIELDS | {"model_dispatched", "execution_admitted"}
+
+
+def _is_legacy_pre_binding_shared_path_refusal(state, pass_id) -> bool:
+    """Return True iff ``state`` is a well-formed pre-v0.1.109 4/5-key
+    ``shared_path_owned`` refusal written before ``lane_cycle_binding`` existed.
+
+    Canon v0.27.1 [DATA-03] (Schema evolution compat) / [DATA-04]
+    (Expand->migrate->contract): pre-v0.1.109 shared-path refusals were written
+    before ``lane_cycle_binding`` / ``invocation_token`` existed and must not
+    deadlock dispatches with ``nonexecution_engine_refusal_unproven``. Any extra
+    field, execution marker, mismatched identity, or binding field returns False
+    so the record still fails closed ([SECD-05]).
+    """
+    if not isinstance(state, dict):
+        return False
+    if not (_LEGACY_SHARED_PATH_STATE_REQUIRED <= state.keys() <= _LEGACY_SHARED_PATH_STATE_ALLOWED):
+        return False
+    if state.get("status") != "done":
+        return False
+    if not (isinstance(state.get("task_ref"), str) and bool(state["task_ref"].strip())):
+        return False
+    if not (isinstance(state.get("lane_id"), str) and bool(state["lane_id"].strip())):
+        return False
+    if "started_at" in state and not (isinstance(state["started_at"], str) and bool(state["started_at"].strip())):
+        return False
+    result = state.get("result")
+    if not isinstance(result, dict):
+        return False
+    if not (_LEGACY_SHARED_PATH_RESULT_REQUIRED <= result.keys() <= _LEGACY_SHARED_PATH_RESULT_ALLOWED):
+        return False
+    return (
+        result.get("outcome") == "worktree_unrecoverable"
+        and result.get("failure_kind") == "shared_path_owned"
+        and result.get("pass_id") == pass_id
+        and result.get("task_ref") == state["task_ref"]
+        and result.get("lane_id") == state["lane_id"]
+        and result.get("commit_landed") is False
+        and "failed_stage" in result
+        and result["failed_stage"] is None
+        and result.get("findings") == []
+        and isinstance(result.get("error"), str)
+        and bool(result["error"].strip())
+        and all(key not in result or result[key] is False for key in ("model_dispatched", "execution_admitted"))
+    )
 
 
 def _thin_invocation_binding(state, reason):
@@ -485,6 +560,8 @@ def _engine_refusal_candidate(state, pass_id):
         result.get("outcome") == "worktree_unrecoverable" and result.get("failure_kind") == "shared_path_owned"
     )
     if not (registry or shared_path):
+        return False
+    if shared_path and _is_legacy_pre_binding_shared_path_refusal(state, pass_id):
         return False
 
     reason = _ENGINE_REFUSAL_UNPROVEN
@@ -696,9 +773,10 @@ def _historical(repo, state_dir, pass_id, state):
     return identity, classification
 
 
-def _paths(repo, pass_id):
+def _paths(repo, pass_id, scan_auth: _ScanAuthority | None = None):
     key = _sha(pass_id.encode())
-    return (_root(repo) / "attestations" / (key + ".json"), _root(repo) / "recoveries" / (key + ".json"))
+    root = _root(repo, scan_auth=scan_auth)
+    return (root / "attestations" / (key + ".json"), root / "recoveries" / (key + ".json"))
 
 
 def _attestation_path(path, raw, classification):
@@ -1146,14 +1224,19 @@ def _authenticated_abandonment(state_dir, pass_id, state, raw) -> bool:
     return True
 
 
-def authenticated_nonexecution(repo, state_dir, pass_id, raw):
+def authenticated_nonexecution(repo, state_dir, pass_id, raw, *, _scan_authority: _ScanAuthority | None = None):
     """Read-only, exact bytes + current subject + retained authority. No labels."""
     state = _json(raw)
-    if _authenticated_recovery(repo, state_dir, pass_id, state, raw, _paths(repo, pass_id)) is not None:
+    if (
+        _authenticated_recovery(
+            repo, state_dir, pass_id, state, raw, _paths(repo, pass_id, scan_auth=_scan_authority)
+        )
+        is not None
+    ):
         return True
     if _authenticated_abandonment(state_dir, pass_id, state, raw):
         return True
-    constructor = _authenticated_constructor(repo, state_dir, pass_id, state, raw)
+    constructor = _authenticated_constructor(repo, state_dir, pass_id, state, raw, scan_auth=_scan_authority)
     prior = state.get("superseded_invocations", [])
     if constructor is not None:
         _require(not prior, _SUPERSEDED_UNKNOWN)
@@ -1244,7 +1327,7 @@ def _constructor_source(repo, state_dir, worktree):
         raise NonexecutionHold("nonexecution_constructor_source_unavailable") from exc
 
 
-def _authenticated_constructor(repo, state_dir, pass_id, state, raw):
+def _authenticated_constructor(repo, state_dir, pass_id, state, raw, *, scan_auth: _ScanAuthority | None = None):
     """Positive host producer receipt for one invocation before admission.
 
     This mode can never be acquired by a historical execution. The producer
@@ -1255,7 +1338,7 @@ def _authenticated_constructor(repo, state_dir, pass_id, state, raw):
     if not isinstance(result, dict) or "nonexecution_receipt" not in result:
         return None
     path = Path(result["nonexecution_receipt"])
-    root = _root(repo) / "refusals"
+    root = _root(repo, scan_auth=scan_auth) / "refusals"
     _require(
         path.parent == root and re.fullmatch("[0-9a-f]{64}\\.json", path.name),
         "nonexecution_constructor_locator_invalid",

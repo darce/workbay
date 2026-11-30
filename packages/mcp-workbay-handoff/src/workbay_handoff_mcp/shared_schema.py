@@ -729,12 +729,12 @@ REVIEW_FINDINGS_MIRRORED_COLUMNS: tuple[str, ...] = (
     "integrated_at_ref",
     "integrated_at_ts",
     "impact",
-    "origin",
     "failure_scenario",
     "impact_reason",
     "reproduced_on_sha",
     "damage_kind",
     "human_label",
+    "origin",
     "created_at",
     "updated_at",
 )
@@ -6460,6 +6460,11 @@ def _ensure_blocking_review_schema(conn: sqlite3.Connection) -> None:
         # wording. Gate settlement compares identities within one subject.
         (
             "review_findings",
+            "fingerprint",
+            "TEXT GENERATED ALWAYS AS (json_array(task_ref, branch, file_path, finding_id)) VIRTUAL",
+        ),
+        (
+            "review_findings_archive",
             "fingerprint",
             "TEXT GENERATED ALWAYS AS (json_array(task_ref, branch, file_path, finding_id)) VIRTUAL",
         ),

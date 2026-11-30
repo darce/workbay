@@ -235,6 +235,18 @@ def _advise_optional_mcp_availability(
                 # non-zero); call_class=probe applies the 30s class timeout.
                 _before_advisory_spawn()
                 if child_dir_fd is not None:
+                    # Descriptor launch (/dev/fd/<n>) puts /dev/fd on sys.path[0],
+                    # hiding sibling helpers (_native_runtime.py) next to the shim.
+                    # Put the relative shim dir on PYTHONPATH; os.fchdir(child_dir_fd)
+                    # anchors it at the pinned consumer root with no pathname fallback.
+                    shim_dir = Path(_MCP_LAUNCH_SHIM).parent.as_posix()
+                    prior_pythonpath = os.environ.get("PYTHONPATH", "")
+                    spawn_env = {
+                        **os.environ,
+                        "PYTHONPATH": (
+                            f"{shim_dir}{os.pathsep}{prior_pythonpath}" if prior_pythonpath else shim_dir
+                        ),
+                    }
                     orig_popen = subprocess.Popen
                     subprocess.Popen = _popen_with_dir_fd(orig_popen, extra_fds, child_dir_fd)
                     try:
@@ -245,6 +257,7 @@ def _advise_optional_mcp_availability(
                             capture_output=True,
                             text=True,
                             cwd=spawn_cwd,
+                            env=spawn_env,
                         )
                     finally:
                         subprocess.Popen = orig_popen

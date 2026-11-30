@@ -1016,6 +1016,30 @@ def _settings_hooks_receipt_known(target: Path) -> bool:
     return False
 
 
+def preflight_validate_claude_settings(
+    target: Path,
+    clone: Path,
+    *,
+    override_root: Path | None,
+) -> None:
+    """Validate ``managed_claude_settings_document()`` in memory before any writes.
+
+    Fails atomically on ``ClaudePermissionError`` or malformed existing
+    ``.claude/settings.json`` before the install plan materializes agent
+    workflows, plugin trees, or ``.claude/`` directories ([SECD-05]).
+    """
+    if not claude_generator_available(clone):
+        return
+    settings_path = target / CLAUDE_SETTINGS_PATH
+    existing_project: dict[str, Any] | None = None
+    if settings_path.is_file():
+        doc = json.loads(settings_path.read_text(encoding="utf-8"))
+        if not isinstance(doc, dict):
+            raise ValueError(f"{CLAUDE_SETTINGS_PATH.name} must contain a JSON object")
+        existing_project = doc
+    managed_claude_settings_document(clone, existing_project, override_root=override_root)
+
+
 def write_wholesale_claude_settings(
     target: Path,
     clone: Path,

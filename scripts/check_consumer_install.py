@@ -81,6 +81,129 @@ def build_pip_install_argv(
     ]
 
 
+_BOOTSTRAP_REPLAY_REQUIRED_MEMBERS = frozenset({"workbay-bootstrap", "workbay-system"})
+
+
+def build_bootstrap_replay_argv(*, workbay_bin: Path, target: Path) -> list[str]:
+    """``workbay install --source package --profile all`` argv for consumer replay.
+
+    Uses ``--no-remote --no-embeddings --no-mcp-servers`` so the release gate
+    stays offline and deterministic while still executing the full overlay,
+    workflow-generator, plugin-tree, Claude permission-policy, and manifest
+    pipeline against a fresh consumer Git repository ([RLSE-12], [TEST-22]).
+    """
+    return [
+        str(workbay_bin),
+        "install",
+        "--source",
+        "package",
+        "--target",
+        str(target),
+        "--profile",
+        "all",
+        "--no-remote",
+        "--no-embeddings",
+        "--no-mcp-servers",
+        "--json",
+    ]
+
+
+def _resolve_venv_workbay_bin(venv_dir: Path) -> Path | None:
+    for bindir in (venv_dir / "bin", venv_dir / "Scripts"):
+        for name in ("workbay", "workbay-bootstrap", "workbay.exe", "workbay-bootstrap.exe"):
+            candidate = bindir / name
+            if candidate.is_file():
+                return candidate
+    return None
+
+
+def _run_bootstrap_install_replay(
+    venv_dir: Path,
+    *,
+    scratch_root: Path,
+    timeout_s: int,
+) -> tuple[int, str]:
+    """Execute ``workbay install --source package --profile all`` in a scratch repo."""
+    workbay_bin = _resolve_venv_workbay_bin(venv_dir)
+    if workbay_bin is None:
+        return (
+            1,
+            "workbay install replay failed: neither workbay nor workbay-bootstrap "
+            f"console script was installed in {venv_dir}\n",
+        )
+
+    consumer_repo = scratch_root / "consumer-repo"
+    consumer_repo.mkdir(parents=True, exist_ok=True)
+    isolated_env = {
+        **os.environ,
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
+    git_steps = (
+        ["git", "-C", str(consumer_repo), "init", "-q"],
+        ["git", "-C", str(consumer_repo), "config", "user.email", "gate@workbay.local"],
+        ["git", "-C", str(consumer_repo), "config", "user.name", "WorkBay Release Gate"],
+    )
+    for step in git_steps:
+        proc = subprocess.run(
+            step,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            env=isolated_env,
+        )
+        if proc.returncode != 0:
+            return proc.returncode, f"scratch consumer git setup failed: {proc.stdout}{proc.stderr}"
+
+    (consumer_repo / "README.md").write_text("# scratch consumer repo\n", encoding="utf-8")
+    for step in (
+        ["git", "-C", str(consumer_repo), "add", "README.md"],
+        ["git", "-C", str(consumer_repo), "commit", "-q", "-m", "init scratch consumer"],
+    ):
+        proc = subprocess.run(
+            step,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            env=isolated_env,
+        )
+        if proc.returncode != 0:
+            return proc.returncode, f"scratch consumer initial commit failed: {proc.stdout}{proc.stderr}"
+
+    sys.stderr.write(
+        "[check-consumer-install] replaying "
+        f"{workbay_bin.name} install --source package --profile all against scratch consumer repo\n"
+    )
+    replay_argv = build_bootstrap_replay_argv(workbay_bin=workbay_bin, target=consumer_repo)
+    replay_proc = subprocess.run(
+        replay_argv,
+        capture_output=True,
+        text=True,
+        timeout=timeout_s,
+        cwd=str(consumer_repo),
+        env=isolated_env,
+    )
+    combined = (replay_proc.stdout or "") + (replay_proc.stderr or "")
+    if replay_proc.returncode != 0:
+        return (
+            replay_proc.returncode,
+            f"workbay install --source package --profile all failed (rc={replay_proc.returncode}):\n" + combined,
+        )
+
+    expected_outputs = (
+        consumer_repo / ".claude" / "settings.json",
+        consumer_repo / ".workbay-bootstrap.json",
+    )
+    missing = [str(p.relative_to(consumer_repo)) for p in expected_outputs if not p.is_file()]
+    if missing:
+        return (
+            1,
+            "workbay install --source package --profile all exited 0 but did not "
+            f"materialize required outputs: {', '.join(missing)}\n{combined}",
+        )
+    return 0, combined
+
+
 # Markers that distinguish an infrastructure (network/index) failure in uv's
 # output from a genuine resolution regression in the export tree itself.
 _NETWORK_FAILURE_MARKERS = (
@@ -103,19 +226,14 @@ def classify_failure_output(output: str) -> str:
     """
     lowered = output.lower()
     if any(marker in lowered for marker in _NETWORK_FAILURE_MARKERS):
-        return (
-            "gate infrastructure failure (network/index), not necessarily an "
-            "export regression\n" + output
-        )
+        return "gate infrastructure failure (network/index), not necessarily an export regression\n" + output
     return output
 
 
 def _which_uv() -> str:
     uv = shutil.which("uv")
     if uv is None:
-        raise RuntimeError(
-            "uv not found on PATH; install uv to run the consumer-install gate"
-        )
+        raise RuntimeError("uv not found on PATH; install uv to run the consumer-install gate")
     return uv
 
 
@@ -173,13 +291,22 @@ def run_consumer_install(
         combined = (install_proc.stdout or "") + (install_proc.stderr or "")
         if install_proc.returncode != 0:
             return install_proc.returncode, classify_failure_output(combined)
+
+        member_names = {path.name for path in members}
+        if _BOOTSTRAP_REPLAY_REQUIRED_MEMBERS.issubset(member_names):
+            replay_rc, replay_out = _run_bootstrap_install_replay(
+                venv_dir,
+                scratch_root=Path(tmp),
+                timeout_s=timeout_s,
+            )
+            combined = combined + ("\n" if combined and not combined.endswith("\n") else "") + replay_out
+            if replay_rc != 0:
+                return replay_rc, classify_failure_output(combined)
         return install_proc.returncode, combined
     except subprocess.TimeoutExpired as exc:
         out = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
         err = (exc.stderr or "") if isinstance(exc.stderr, str) else ""
-        return 1, classify_failure_output(
-            f"consumer-install gate timed out after {timeout_s}s\n{out}{err}"
-        )
+        return 1, classify_failure_output(f"consumer-install gate timed out after {timeout_s}s\n{out}{err}")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -221,10 +348,7 @@ def main(argv: list[str] | None = None) -> int:
                 sys.stderr.write("\n")
         return rc if rc != 0 else 1
 
-    sys.stderr.write(
-        "[check-consumer-install] pass: full local-path recipe resolved "
-        f"({args.export_tree})\n"
-    )
+    sys.stderr.write(f"[check-consumer-install] pass: full local-path recipe resolved ({args.export_tree})\n")
     return 0
 
 

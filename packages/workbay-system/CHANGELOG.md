@@ -3,6 +3,11 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.4.57] — 2026-11-30
+
+### Changed
+- Bump `remote_agent.sh` boundary runtime pin to `0.3.59` for `v0.1.110`.
+
 ## [0.4.56] — 2026-11-30
 
 ### Fixed

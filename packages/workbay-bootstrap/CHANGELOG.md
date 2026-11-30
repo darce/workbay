@@ -3,6 +3,11 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.4.51] — 2026-11-30
+
+### Fixed
+- Preflight `.claude/settings.json` permission validation in memory before install writes and fix `/dev/fd` optional MCP probe `PYTHONPATH`.
+
 ## [0.4.50] — 2026-11-30
 
 ### Fixed

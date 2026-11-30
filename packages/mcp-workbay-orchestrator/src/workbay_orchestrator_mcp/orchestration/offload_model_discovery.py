@@ -274,9 +274,10 @@ def _slugs_from_json(data: Any) -> list[str]:
 def _slug_from_listing_line(line: str) -> str | None:
     """Return one published slug, or None for prose, headers, and comments.
 
-    Accepts a bare slug, a ``*`` / ``-`` / ``•`` marker row, and ``Default model:``.
+    Accepts a bare slug, a ``*`` / ``-`` / ``•`` marker row, tab-delimited
+    ``<slug>\\t<Display Name>`` rows (``agy models``), and ``Default model:``.
     A trailing ``(default)`` is stripped. A prose line is never tokenised: the
-    whole remainder must be the slug.
+    whole remainder (or the tab-separated first column) must be the slug.
     """
     text = line.strip()
     if not text or text.startswith("#"):
@@ -289,6 +290,11 @@ def _slug_from_listing_line(line: str) -> str | None:
             return None
         return candidate if _looks_like_model_slug(candidate) else None
     unmarked = _LISTING_MARKER_RE.sub("", text, count=1)
+    if "\t" in unmarked:
+        tab_candidate = _LISTING_DEFAULT_TAG_RE.sub("", unmarked.split("\t", 1)[0]).strip()
+        if _looks_like_model_slug(tab_candidate):
+            return tab_candidate
+        return None
     unmarked = _LISTING_DEFAULT_TAG_RE.sub("", unmarked).strip()
     if _looks_like_model_slug(unmarked):
         return unmarked
