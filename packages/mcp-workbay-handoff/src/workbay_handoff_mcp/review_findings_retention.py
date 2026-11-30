@@ -38,9 +38,11 @@ REVIEW_FINDINGS_ARCHIVE_TABLE = "review_findings_archive"
 REVIEW_FINDINGS_ARCHIVE_OPERATOR_VACUUM_SQL = "VACUUM;"
 
 # Re-export so SQL placeholders and the enum cannot drift: the set is derived
-# in shared_primitives as FindingStatus minus OPEN and FIXED.
+# in shared_primitives as FindingStatus minus OPEN, FIXED, and RESOLVED_ON_BRANCH.
 assert TERMINAL_REVIEW_FINDING_STATUSES == frozenset(
-    status.value for status in FindingStatus if status not in {FindingStatus.OPEN, FindingStatus.FIXED}
+    status.value
+    for status in FindingStatus
+    if status not in {FindingStatus.OPEN, FindingStatus.FIXED, FindingStatus.RESOLVED_ON_BRANCH}
 )
 
 _MOVE_SAVEPOINT = "rf_archive_move"

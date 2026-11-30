@@ -3,6 +3,12 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.54] — 2026-11-30
+
+### Fixed
+- Exclude `resolved_on_branch` from `TERMINAL_REVIEW_FINDING_STATUSES` so `archive_terminal_review_findings` never strands unmerged branch-resolved findings before integration (`SMPLAN-R1-12`, Finding `#18973`).
+- Extend `integrate_review_findings` to also promote historically archived `resolved_on_branch` rows in `review_findings_archive` whose anchor commit is reachable from `integration_ref`, blocking premature latch advancement until archive rows are reconciled.
+
 ## [0.3.53] — 2026-11-30
 
 ### Added

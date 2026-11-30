@@ -109,11 +109,14 @@ LIVE_ACTIVE_STATUSES: tuple[str, ...] = ("in_progress", "review", "blocked")
 BLOCKER_STATUSES = frozenset(status.value for status in BlockerStatus)
 ACTION_STATUSES = frozenset(status.value for status in ActionStatus)
 REVIEW_FINDING_STATUSES = frozenset(status.value for status in FindingStatus)
-# Archival terminal set: every FindingStatus except still-live OPEN and
-# pre-integration FIXED. SQL placeholders import this set so they cannot
-# drift from the enum.
+# Archival terminal set: every FindingStatus except still-live OPEN,
+# pre-integration FIXED, and unmerged RESOLVED_ON_BRANCH (SMPLAN-R1-12:
+# resolved_on_branch awaits integrate promotion). SQL placeholders import
+# this set so they cannot drift from the enum.
 TERMINAL_REVIEW_FINDING_STATUSES = frozenset(
-    status.value for status in FindingStatus if status not in {FindingStatus.OPEN, FindingStatus.FIXED}
+    status.value
+    for status in FindingStatus
+    if status not in {FindingStatus.OPEN, FindingStatus.FIXED, FindingStatus.RESOLVED_ON_BRANCH}
 )
 REVIEW_FINDING_SEVERITIES = frozenset(status.value for status in FindingSeverity)
 REVIEW_MODES = frozenset(mode.value for mode in ReviewMode)

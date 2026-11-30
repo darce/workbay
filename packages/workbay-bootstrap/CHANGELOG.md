@@ -3,6 +3,11 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.4.50] — 2026-11-30
+
+### Fixed
+- Share SSOT `is_allowed_workbay_query_wildcard_rule()` between `permission_audit.py` and `claude_settings._validate_command_executing_allow_rules()` so shipped query-only `Bash(workbay <noun> <verb> *)` rules pass consumer `workbay install` without crashing while all action verbs, shell metacharacters, `?`/`[`, and variable overrides continue failing closed (`F32541`, `SSHG-HD-09`, `internal`).
+
 ## [0.4.49] — 2026-11-30
 
 ### Fixed

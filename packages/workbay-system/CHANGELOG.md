@@ -3,6 +3,12 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.4.56] — 2026-11-30
+
+### Fixed
+- Add `"validated"` and `"gated"` to `_LIVE_LANE_STATUSES` in `check_branch_naming.py` and `slice_commit.py` (root and payload twins) to align with the 6-state live lane contract (`SMPLAN-R1-06`).
+- Sync the 5 missing exact `Bash(make check-*)` rules (`check-boundary-runtime-pin`, `check-canon-drift`, `check-canon-lint`, `check-shipped-privacy`, `check-tech-debt-index`) in shipped `claude-permissions/policy.json` and pin boundary runtime `0.3.58` for WorkBay v0.1.109.
+
 ## [0.4.55] — 2026-11-30
 
 ### Fixed

@@ -3152,6 +3152,14 @@ class _IntegrateScanResult:
     reachable_by_sha: dict[str, bool]
     ancestry_failures: dict[str, str]
     ancestry_fatals: dict[str, str]
+    to_promote_archive: list[tuple[int, str, str]] = field(default_factory=list)
+
+
+def _has_review_findings_archive_table(conn: sqlite3.Connection) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'review_findings_archive' LIMIT 1"
+    ).fetchone()
+    return row is not None
 
 
 def _load_resolved_on_branch_page(
@@ -3159,13 +3167,18 @@ def _load_resolved_on_branch_page(
     *,
     after_id: int,
     limit: int,
+    table: str = "review_findings",
 ) -> list[dict[str, object]]:
     """Keyset page of ``resolved_on_branch`` rows, ordered by id."""
+    if table not in {"review_findings", "review_findings_archive"}:
+        raise ValueError(f"Unsupported review findings table: {table!r}")
     with _get_db_connection() as conn:
+        if table == "review_findings_archive" and not _has_review_findings_archive_table(conn):
+            return []
         rows = conn.execute(
-            """
+            f"""
             SELECT id, finding_id, resolved_on_branch_at_commit
-            FROM review_findings
+            FROM {table}
             WHERE task_ref = ? AND status = 'resolved_on_branch' AND id > ?
             ORDER BY id ASC
             LIMIT ?
@@ -3198,6 +3211,7 @@ def _collect_integrate_scan(
     """
     max_per_pass = INTEGRATE_REVIEW_FINDINGS_MAX_PER_PASS
     to_promote: list[tuple[int, str, str]] = []
+    to_promote_archive: list[tuple[int, str, str]] = []
     skipped_unreachable: list[dict[str, str | None]] = []
     errors: list[str] = []
     hold_debounce = False
@@ -3205,87 +3219,95 @@ def _collect_integrate_scan(
     ancestry_failures: dict[str, str] = {}
     ancestry_fatals: dict[str, str] = {}
     cap_applied = False
-    after_id = 0
-    use_seed = seed_page is not None
 
-    while len(to_promote) < max_per_pass:
-        room = max_per_pass - len(to_promote)
-        if use_seed:
-            page = list(seed_page or [])
-            use_seed = False
-        else:
-            page = _load_resolved_on_branch_page(
-                resolved_task_ref,
-                after_id=after_id,
-                limit=room + 1,
-            )
-        if not page:
-            break
-        after_id = int(page[-1]["id"])
-        page_full = len(page) >= room + 1
-
-        anchored: list[tuple[int, str, str]] = []
-        for row in page:
-            finding_id = str(row["finding_id"])
-            anchor_commit = _normalize_optional_text(row["resolved_on_branch_at_commit"])
-            if not anchor_commit:
-                skipped_unreachable.append(
-                    {"finding_id": finding_id, "anchor_commit": None, "reason": "missing_anchor"}
-                )
-                continue
-            anchored.append((int(row["id"]), finding_id, anchor_commit))
-
-        new_anchors = [
-            anchor
-            for _, _, anchor in anchored
-            if anchor not in reachable_by_sha and anchor not in ancestry_failures and anchor not in ancestry_fatals
-        ]
-        new_reach, new_fail, new_fatal = _precompute_integration_ancestry(new_anchors, head_sha)
-        reachable_by_sha.update(new_reach)
-        ancestry_failures.update(new_fail)
-        ancestry_fatals.update(new_fatal)
-
-        discarded_eligible = False
-        for row_id, finding_id, anchor_commit in anchored:
-            fatal = ancestry_fatals.get(anchor_commit)
-            if fatal is not None:
-                _LOG.warning(
-                    "integrate_review_findings: determinate ancestry fatal for %s (task=%s): %s",
-                    finding_id,
+    for table, target_list, initial_seed in (
+        ("review_findings", to_promote, seed_page),
+        ("review_findings_archive", to_promote_archive, None),
+    ):
+        after_id = 0
+        use_seed = initial_seed is not None
+        while len(to_promote) + len(to_promote_archive) < max_per_pass:
+            room = max_per_pass - (len(to_promote) + len(to_promote_archive))
+            if use_seed:
+                page = list(initial_seed or [])
+                use_seed = False
+            else:
+                page = _load_resolved_on_branch_page(
                     resolved_task_ref,
-                    fatal,
+                    after_id=after_id,
+                    limit=room + 1,
+                    table=table,
                 )
-                errors.append(f"{finding_id}: {fatal}")
-                continue
-            failure = ancestry_failures.get(anchor_commit)
-            if failure is not None:
-                _LOG.warning(
-                    "integrate_review_findings: ancestry check failed for %s (task=%s): %s",
-                    finding_id,
-                    resolved_task_ref,
-                    failure,
-                )
-                errors.append(f"{finding_id}: {failure}")
-                hold_debounce = True
-                continue
-            if not reachable_by_sha.get(anchor_commit):
-                skipped_unreachable.append(
-                    {"finding_id": finding_id, "anchor_commit": anchor_commit, "reason": "not_ancestor"}
-                )
-                continue
-            if len(to_promote) >= max_per_pass:
-                discarded_eligible = True
-                continue
-            to_promote.append((row_id, finding_id, anchor_commit))
+            if not page:
+                break
+            after_id = int(page[-1]["id"])
+            page_full = len(page) >= room + 1
 
-        if discarded_eligible or (len(to_promote) >= max_per_pass and page_full):
-            cap_applied = True
-            break
-        if not page_full:
+            anchored: list[tuple[int, str, str]] = []
+            for row in page:
+                finding_id = str(row["finding_id"])
+                anchor_commit = _normalize_optional_text(row["resolved_on_branch_at_commit"])
+                if not anchor_commit:
+                    skipped_unreachable.append(
+                        {"finding_id": finding_id, "anchor_commit": None, "reason": "missing_anchor"}
+                    )
+                    continue
+                anchored.append((int(row["id"]), finding_id, anchor_commit))
+
+            new_anchors = [
+                anchor
+                for _, _, anchor in anchored
+                if anchor not in reachable_by_sha and anchor not in ancestry_failures and anchor not in ancestry_fatals
+            ]
+            new_reach, new_fail, new_fatal = _precompute_integration_ancestry(new_anchors, head_sha)
+            reachable_by_sha.update(new_reach)
+            ancestry_failures.update(new_fail)
+            ancestry_fatals.update(new_fatal)
+
+            discarded_eligible = False
+            for row_id, finding_id, anchor_commit in anchored:
+                fatal = ancestry_fatals.get(anchor_commit)
+                if fatal is not None:
+                    _LOG.warning(
+                        "integrate_review_findings: determinate ancestry fatal for %s (task=%s): %s",
+                        finding_id,
+                        resolved_task_ref,
+                        fatal,
+                    )
+                    errors.append(f"{finding_id}: {fatal}")
+                    continue
+                failure = ancestry_failures.get(anchor_commit)
+                if failure is not None:
+                    _LOG.warning(
+                        "integrate_review_findings: ancestry check failed for %s (task=%s): %s",
+                        finding_id,
+                        resolved_task_ref,
+                        failure,
+                    )
+                    errors.append(f"{finding_id}: {failure}")
+                    hold_debounce = True
+                    continue
+                if not reachable_by_sha.get(anchor_commit):
+                    skipped_unreachable.append(
+                        {"finding_id": finding_id, "anchor_commit": anchor_commit, "reason": "not_ancestor"}
+                    )
+                    continue
+                if len(to_promote) + len(to_promote_archive) >= max_per_pass:
+                    discarded_eligible = True
+                    continue
+                target_list.append((row_id, finding_id, anchor_commit))
+
+            if discarded_eligible or (len(to_promote) + len(to_promote_archive) >= max_per_pass and page_full):
+                cap_applied = True
+                break
+            if not page_full:
+                break
+        if cap_applied:
             break
 
     return _IntegrateScanResult(
         to_promote=to_promote,
+        to_promote_archive=to_promote_archive,
         skipped_unreachable=skipped_unreachable,
         errors=errors,
         hold_debounce=hold_debounce,
@@ -3300,6 +3322,7 @@ def _write_integrate_promotions(
     conn: sqlite3.Connection,
     *,
     to_promote: list[tuple[int, str, str]],
+    to_promote_archive: list[tuple[int, str, str]] = (),
     head_sha: str,
     integration_ref: str,
     resolved_task_ref: str,
@@ -3316,15 +3339,22 @@ def _write_integrate_promotions(
     abort envelope next to RELEASE semantics, with ``promoted`` already
     naming landed rows.
     """
-    for row_id, finding_id, anchor_commit in to_promote:
+    staged: list[tuple[str, int, str, str]] = [
+        *[("review_findings", row_id, finding_id, anchor_commit) for row_id, finding_id, anchor_commit in to_promote],
+        *[
+            ("review_findings_archive", row_id, finding_id, anchor_commit)
+            for row_id, finding_id, anchor_commit in to_promote_archive
+        ],
+    ]
+    for table, row_id, finding_id, anchor_commit in staged:
         # Outermost savepoint: isolation_level='' with no BEGIN, so
         # RELEASE commits this finding immediately. Sibling writes
         # do not share a batch transaction.
         conn.execute("SAVEPOINT integrate_row")
         try:
             updated = conn.execute(
-                """
-                UPDATE review_findings
+                f"""
+                UPDATE {table}
                 SET status = 'integrated',
                     integrated_at_commit = ?,
                     integrated_at_ref = ?,
@@ -3417,6 +3447,36 @@ def _advance_integrate_latch(
     # without force-advancing: last_observed means this HEAD was
     # fully processed, not that we gave up. Fail-fast lives on the
     # circuit, matching head_open.
+    if _has_review_findings_archive_table(conn):
+        conn.execute(
+            """
+            UPDATE handoff_state
+            SET last_observed_integration_sha = ?
+            WHERE task_ref = ?
+              AND NOT EXISTS (
+                SELECT 1 FROM review_findings
+                WHERE task_ref = ?
+                  AND status = 'resolved_on_branch'
+                  AND resolved_on_branch_at_commit IS NOT NULL
+                  AND TRIM(resolved_on_branch_at_commit) != ''
+                  AND resolved_on_branch_at_commit NOT IN (
+                    SELECT value FROM json_each(?)
+                  )
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM review_findings_archive
+                WHERE task_ref = ?
+                  AND status = 'resolved_on_branch'
+                  AND resolved_on_branch_at_commit IS NOT NULL
+                  AND TRIM(resolved_on_branch_at_commit) != ''
+                  AND resolved_on_branch_at_commit NOT IN (
+                    SELECT value FROM json_each(?)
+                  )
+              )
+            """,
+            (head_sha, resolved_task_ref, resolved_task_ref, ineligible_json, resolved_task_ref, ineligible_json),
+        )
+        return
     conn.execute(
         """
         UPDATE handoff_state
@@ -3592,6 +3652,7 @@ def integrate_review_findings(
             hold_debounce = _write_integrate_promotions(
                 conn,
                 to_promote=scan.to_promote,
+                to_promote_archive=scan.to_promote_archive,
                 head_sha=head_sha,
                 integration_ref=integration_ref,
                 resolved_task_ref=resolved_task_ref,

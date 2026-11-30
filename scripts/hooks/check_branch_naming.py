@@ -52,9 +52,7 @@ _PROTECTED_BRANCH_PREFIXES: tuple[str, ...] = ("release/", "hotfix/")
 _WORKBAY_REF_PREFIX = "refs/workbay/"
 _GATE_TRANSPORT_REF = "refs/workbay/gate"
 _REMOTE_AGENT_TRANSPORT_PREFIX = "refs/workbay/remote-agent/"
-_REMOTE_AGENT_TRANSPORT_REF_RE = re.compile(
-    r"^refs/workbay/remote-agent/[A-Za-z0-9][A-Za-z0-9_-]*$"
-)
+_REMOTE_AGENT_TRANSPORT_REF_RE = re.compile(r"^refs/workbay/remote-agent/[A-Za-z0-9][A-Za-z0-9_-]*$")
 
 # implementation note — bounded override audit. The 2 s wall-clock timeout is the
 # load-bearing invariant: the override path NEVER blocks the commit.
@@ -174,7 +172,7 @@ def _is_conforming_or_protected(branch: str) -> bool:
 # interpreter, so they are literals rather than imports; the repo test
 # packages/workbay-system/tests/test_lane_terminal_status_pins.py fails the
 # moment LaneStatus gains, loses or renames a status [ARCH-13].
-_LIVE_LANE_STATUSES = frozenset({"planned", "active", "blocked", "review"})
+_LIVE_LANE_STATUSES = frozenset({"planned", "active", "blocked", "review", "validated", "gated"})
 _TERMINAL_LANE_STATUSES = frozenset({"merged", "closed", "closed_stale"})
 
 

@@ -50,9 +50,11 @@ _SHARED_CONSUMER_VALUE_VALIDATORS = {
     "attribution": (lambda value: isinstance(value, dict), "a JSON object"),
     "enableAllProjectMcpServers": (lambda value: isinstance(value, bool), "a bool"),
     "disabledMcpjsonServers": (
-        lambda value: isinstance(value, list)
-        and all(isinstance(item, str) and item.strip() for item in value)
-        and len(value) == len(set(value)),
+        lambda value: (
+            isinstance(value, list)
+            and all(isinstance(item, str) and item.strip() for item in value)
+            and len(value) == len(set(value))
+        ),
         "a list of non-empty strings with no duplicates",
     ),
 }
@@ -288,6 +290,8 @@ def _permission_pattern_shadows(allow_rule: str, restricted_rule: str) -> bool:
 
 
 def _validate_command_executing_allow_rules(allow_rules: list[str]) -> None:
+    from workbay_bootstrap.permission_audit import is_allowed_workbay_query_wildcard_rule
+
     for name in allow_rules:
         if not name.startswith("Bash(") or not name.endswith(")"):
             continue
@@ -298,6 +302,8 @@ def _validate_command_executing_allow_rules(allow_rules: list[str]) -> None:
         # or after backslashes. Reject every class opener, including malformed
         # classes and literal bracket escapes, to keep exact grants fail-closed.
         if any(marker in command for marker in "*?[") or has_make_variable_override:
+            if not has_make_variable_override and is_allowed_workbay_query_wildcard_rule(name):
+                continue
             raise ClaudePermissionError(
                 f"claude permission effective allow rule {name!r} admits a wildcard argument or command variable override"
             )
@@ -750,9 +756,7 @@ def migrate_residual_claude_settings(
     if "permissions" not in managed:
         # The lower-level builder remains usable by older callers that only
         # manage hooks/plugin pins; they do not own the permissions subtree.
-        managed_keys = frozenset(
-            key for key in managed_keys if key not in {"permissions", "_permission_overrides"}
-        )
+        managed_keys = frozenset(key for key in managed_keys if key not in {"permissions", "_permission_overrides"})
     residual_top = _extract_non_managed_top_level(existing_project, managed_keys=managed_keys)
     migrated_hooks = _migrate_residual_hooks(existing_project, managed, existing_local=pruned_local)
     if not residual_top and not migrated_hooks and existing_local is None:

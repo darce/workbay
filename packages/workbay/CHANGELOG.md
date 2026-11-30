@@ -3,6 +3,12 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.111] — 2026-11-30
+
+### Changed
+- Pin the WorkBay v0.1.109 runtime to `workbay-protocol==0.3.32`, `mcp-workbay-handoff==0.3.54`, `mcp-workbay-orchestrator==0.3.58`, `workbay-bootstrap==0.4.50`, `workbay-system==0.4.56`, and `workbay-canon-lint>=0.1.4`.
+- Ship the release-blocking consumer install fix for shipped query-only `Bash(workbay <query-verb> *)` Claude permission rules (`F32541`, `SSHG-HD-09`), `SMPLAN-R1-06` live lane status alignment (`validated`/`gated` in `check_branch_naming.py` and `slice_commit.py`), and `SMPLAN-R1-12` `resolved_on_branch` retention protection + historical archive promotion in `integrate_review_findings` (`F18973`).
+
 ## [0.3.110] — 2026-11-30
 
 ### Changed

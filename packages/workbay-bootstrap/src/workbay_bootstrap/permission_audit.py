@@ -78,6 +78,21 @@ _FALLBACK_WORKBAY_ACTION_VERBS: tuple[tuple[str, str], ...] = (
 _FALLBACK_WORKBAY_ACTION_FLAGS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("lane", "reclaim-scan", ("--lane-id",)),
 )
+_FALLBACK_WORKBAY_QUERY_VERBS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("continuation", "load"),
+        ("finding", "list"),
+        ("handoff", "load-session"),
+        ("handoff", "search"),
+        ("lane", "list"),
+        ("lane", "reclaim-scan"),
+        ("lane", "status"),
+        ("search", "prior-work"),
+        ("task", "state"),
+    }
+)
+_WORKBAY_VERB_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+_WORKBAY_QUERY_FORBIDDEN_CHARS = frozenset("?[]=;&|$`<>()\n\r'\"\\")
 
 # Longest first so ``python3`` and ``.venv/bin/python`` win over ``python``.
 _BROAD_TOOLS = (
@@ -993,6 +1008,50 @@ def _workbay_action_grant_reason(rule: str) -> str | None:
                         return f"Bash grant on workbay enables action flag '{flag}' on 'workbay {noun} {verb}'"
 
     return None
+
+
+def _workbay_query_surfaces() -> frozenset[tuple[str, str]]:
+    """Return registered query-only ``(noun, verb)`` surfaces from ``workbay.cli`` or fallback."""
+    try:
+        from workbay.cli import collect_commands_manifest
+
+        query_verbs: set[tuple[str, str]] = set()
+        for entry in collect_commands_manifest():
+            if entry.get("surface_class") != "query":
+                continue
+            noun = str(entry.get("noun") or "").strip()
+            verb = str(entry.get("verb") or "").strip()
+            if noun and verb:
+                query_verbs.add((noun, verb))
+        if query_verbs:
+            return frozenset(query_verbs)
+    except Exception:
+        pass
+    return _FALLBACK_WORKBAY_QUERY_VERBS
+
+
+def is_allowed_workbay_query_wildcard_rule(rule: str) -> bool:
+    """Return True iff ``rule`` is a strict trailing-wildcard allow for a registered query verb.
+
+    Fail-closed SSOT shared by ``claude_settings._validate_command_executing_allow_rules``
+    and ``permission_audit``: only ``Bash(workbay <noun> <verb> *)`` with plain
+    identifier tokens, zero shell metacharacters or bracket/question globs, and a
+    registered ``surface_class == "query"`` command passes.
+    """
+    body = _bash_body(rule)
+    if body is None or any(ch in _WORKBAY_QUERY_FORBIDDEN_CHARS for ch in body):
+        return False
+    tokens = body.split()
+    if len(tokens) < 4 or tokens[0] != "workbay" or tokens[-1] != "*":
+        return False
+    command_tokens = tokens[1:-1]
+    if any("*" in tok or not _WORKBAY_VERB_TOKEN_RE.fullmatch(tok) for tok in command_tokens):
+        return False
+    noun = command_tokens[0]
+    verb = " ".join(command_tokens[1:])
+    if (noun, verb) not in _workbay_query_surfaces():
+        return False
+    return _workbay_action_grant_reason(rule) is None
 
 
 def _is_fixed_cap_env(key: str) -> bool:

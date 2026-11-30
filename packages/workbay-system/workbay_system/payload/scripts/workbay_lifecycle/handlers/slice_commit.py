@@ -78,7 +78,7 @@ _DEFAULT_TASK_CHECKOUT_READ_TIMEOUT_S = 30.0
 # Handlers run on the consumer's interpreter, so these are literals; the repo
 # test packages/workbay-system/tests/test_lane_terminal_status_pins.py fails
 # the moment LaneStatus gains, loses or renames a status [ARCH-13].
-_LIVE_LANE_STATUSES = frozenset({"planned", "active", "blocked", "review"})
+_LIVE_LANE_STATUSES = frozenset({"planned", "active", "blocked", "review", "validated", "gated"})
 _TERMINAL_LANE_STATUSES = frozenset({"merged", "closed", "closed_stale"})
 
 # A fixture may need to commit the text of a merge marker deliberately.  The

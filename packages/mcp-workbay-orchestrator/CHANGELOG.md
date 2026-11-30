@@ -3,6 +3,11 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.58] — 2026-11-30
+
+### Changed
+- Advance `mcp-workbay-handoff` (`>=0.3.54`) and `workbay-system` (`>=0.4.56`) floors and sync `remote_agent.sh` boundary runtime pin to `0.3.58` for WorkBay v0.1.109.
+
 ## [0.3.57] — 2026-11-30
 
 ### Fixed
