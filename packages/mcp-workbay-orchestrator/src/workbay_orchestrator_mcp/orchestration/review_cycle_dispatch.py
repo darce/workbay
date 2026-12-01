@@ -731,11 +731,19 @@ def _reserve_resolved(repo: Path, *, dispatch_id: str, subject_branch: str, kind
                       canon_proposal_path: str | None, settlement_owner: str, scope: dict | None,
                       managed_identity: dict | None = None, managed_source: dict | None = None, registered=None,
                       close_releases: list | None = None) -> dict:
-    request = dict(operation="reserve", dispatch_id=dispatch_id, subject_branch=subject_branch,
-                   kind=kind, canon_proposal_path=canon_proposal_path)
+    identity = dict(dispatch_id=dispatch_id, subject_branch=subject_branch, kind=kind)
+    request = dict(operation="reserve", **identity, canon_proposal_path=canon_proposal_path)
     path = _receipt_path(repo, dispatch_id)
+    # Lock order: dispatch.lock -> close locks -> ledger.
     with path.with_suffix(".lock").open("a+b") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        # A retained receipt already owns this id, even if its ledger row is
+        # missing. Refuse before reserve can create a row we cannot publish.
+        if os.path.lexists(path):
+            return {
+                "decision": asdict(LedgerDecision("ledger_hold", "dispatch_already_reserved")),
+                "identity": identity,
+            }
         if close_releases:
             from .lane_close_release import close_admission_verifier
 
@@ -754,15 +762,13 @@ def _reserve_resolved(repo: Path, *, dispatch_id: str, subject_branch: str, kind
                 decision = dispatch(request, repo=repo)
             if decision.status == "ledger_hold" and decision.reason == "ledger_busy":
                 decision = _retry_decision("ledger_busy")
-        receipt = {"decision": asdict(decision), "identity": dict(dispatch_id=dispatch_id,
-                    subject_branch=subject_branch, kind=kind)}
+        receipt = {"decision": asdict(decision), "identity": identity}
         if decision.status != "reserved":
             return receipt
         if decision.reason == "replay":
             row = decision.row
             recoverable = (
-                not path.exists()
-                and isinstance(row, dict)
+                isinstance(row, dict)
                 and row.get("decision") == "reserved"
                 and row.get("outcome_class") == "pending"
                 and row.get("completion") is None
@@ -776,11 +782,6 @@ def _reserve_resolved(repo: Path, *, dispatch_id: str, subject_branch: str, kind
                 )
                 return receipt
             receipt["recovered_missing_receipt"] = True
-        elif path.exists():
-            receipt["decision"] = asdict(
-                LedgerDecision("ledger_hold", "dispatch_already_reserved", decision.row)
-            )
-            return receipt
         receipt.update(token=secrets.token_hex(24), state="prepared", settlement_owner=settlement_owner)
         if registered is not None:
             # The row used to admit this dispatch is the issuer, even if it

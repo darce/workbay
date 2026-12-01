@@ -316,6 +316,7 @@ def _preserve_existing_manifest_keys(
     manifest: dict[str, object],
     *,
     installed_gitonly_mcp_tools: object = None,
+    selected_harnesses: tuple[str, ...] | None = None,
 ) -> None:
     """Carry operator policy, inference receipt, and unknown ledger keys forward.
 
@@ -383,6 +384,9 @@ def _preserve_existing_manifest_keys(
     existing_receipt = existing.get(_EMBEDDINGS_INFERENCE_RECEIPT_KEY)
     if existing_receipt is not None and _EMBEDDINGS_INFERENCE_RECEIPT_KEY not in manifest:
         manifest[_EMBEDDINGS_INFERENCE_RECEIPT_KEY] = _validate_embeddings_inference_receipt(existing_receipt)
+
+    if selected_harnesses is not None:
+        _record_retained_unselected(target, existing, manifest, selected_harnesses)
 
     for key, value in existing.items():
         if key in manifest or key in _MANIFEST_REBUILT_KEYS:
@@ -484,6 +488,7 @@ def _finalize_install_manifest(
     version_lookup: Any | None = None,
     uv_tools_root: Path | None = None,
     installed_gitonly_mcp_tools: object = None,
+    selected_harnesses: tuple[str, ...] | None = None,
 ) -> dict[str, object]:
     """Validate the manifest against the protocol shape, write it, and return
     the install result. Shared by the git-overlay and package install paths.
@@ -501,7 +506,12 @@ def _finalize_install_manifest(
         _bootstrap_writer_lock(target, locked_root_fd=pinned.fd),
     ):
         _record_installed_gitonly_closure_pin(manifest, installed_gitonly_mcp_tools)
-        _preserve_existing_manifest_keys(target, manifest, installed_gitonly_mcp_tools=installed_gitonly_mcp_tools)
+        _preserve_existing_manifest_keys(
+            target,
+            manifest,
+            installed_gitonly_mcp_tools=installed_gitonly_mcp_tools,
+            selected_harnesses=selected_harnesses,
+        )
         _default_codemap_mode(manifest)
         _record_consumer_venv_closure_skew(target, manifest, uv_tools_root=uv_tools_root)
         # Write-side gate first so a bad ``stack_source`` is refused with the
@@ -4645,6 +4655,55 @@ _HARNESS_TO_MCP_SURFACE: tuple[tuple[str, str], ...] = (
     ("codex", "codex"),
     ("cursor", "cursor"),
 )
+
+
+def _record_retained_unselected(
+    target: Path,
+    previous: Mapping[str, object],
+    manifest: dict[str, object],
+    selected_harnesses: tuple[str, ...],
+) -> None:
+    """Describe prior thin adapters that are outside the selection and still present."""
+    from workbay_bootstrap.harnesses import CURSOR_COMMANDS_DEST, CURSOR_REFERENCES_DEST, CURSOR_SKILLS_DEST, HARNESSES
+
+    def projected_paths(ledger: Mapping[str, object], *sections: str) -> set[str]:
+        paths: set[str] = set()
+        for section in sections:
+            rows = ledger.get(section)
+            if isinstance(rows, list):
+                paths.update(
+                    row["path"]
+                    for row in rows
+                    if isinstance(row, dict)
+                    and isinstance(row.get("path"), str)
+                    and row.get("source") not in ("local", "retired")
+                    and not str(row.get("action", "")).startswith(("skipped", "failed"))
+                )
+        return paths
+
+    previous_paths = projected_paths(previous, "configs", "surfaces", "retained_unselected")
+    carried_paths = previous_paths - projected_paths(manifest, "configs", "surfaces")
+    mcp_paths = {key: _MCP_CONFIG_SURFACE_PATHS[f"config_{surface}"] for key, surface in _HARNESS_TO_MCP_SURFACE}
+    mcp_paths["grok"] = _GROK_MCP_CONFIG_PATH
+    retained: list[dict[str, str]] = []
+    for harness, adapter in sorted(HARNESSES.items()):
+        if harness in selected_harnesses:
+            continue
+        adapter_paths = {*adapter.marketplace_paths(), *adapter.materialized_paths()}
+        if harness == "cursor":
+            # Cursor's activation row names the whole directory. Record its concrete projections.
+            adapter_paths.update(
+                path.as_posix() for path in (CURSOR_COMMANDS_DEST, CURSOR_SKILLS_DEST, CURSOR_REFERENCES_DEST)
+            )
+        else:
+            adapter_paths.add(adapter.activation_path.as_posix())
+        if harness in mcp_paths:
+            adapter_paths.add(mcp_paths[harness])
+        for path in sorted(adapter_paths & carried_paths):
+            if os.path.lexists(target / path):
+                retained.append({"harness": harness, "path": path})
+    if retained or "retained_unselected" in previous:
+        manifest["retained_unselected"] = retained
 
 
 def _selected_mcp_surfaces(harnesses: tuple[str, ...] | None) -> tuple[str, ...]:

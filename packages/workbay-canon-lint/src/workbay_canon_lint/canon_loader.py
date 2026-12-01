@@ -6,7 +6,7 @@ import hashlib
 import json
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 from typing import Literal, cast
@@ -39,6 +39,7 @@ class CanonRelease:
     version: str
     manifest_sha256: str
     rules: Mapping[str, CanonRule]
+    withdrawn: Mapping[str, str | None] = field(default_factory=lambda: MappingProxyType({}))
 
 
 def _sha256(data: bytes) -> str:
@@ -79,6 +80,23 @@ def _rule_index(ids: object, count: object, relative: str) -> set[str]:
     if type(count) is not int or count != len(ids) or len(result) != len(ids):
         raise CanonLoadError("manifest_rule_index_invalid", "Rule count is wrong or an ID is duplicated", path=relative)
     return result
+
+
+def _withdrawn_rules(entries: object, active_ids: set[str]) -> dict[str, str | None]:
+    # Older test and consumer manifests may represent an empty index as a list.
+    if entries == []:
+        return {}
+    if not isinstance(entries, dict):
+        raise CanonLoadError("manifest_rule_index_invalid", "Expected a map of withdrawn Canon rule IDs")
+    withdrawn = {}
+    for rule_id, entry in entries.items():
+        if not _RULE_ID.fullmatch(rule_id) or rule_id in active_ids or not isinstance(entry, dict):
+            raise CanonLoadError("manifest_rule_index_invalid", f"Invalid withdrawal record for {rule_id}")
+        successor = entry.get("superseded_by")
+        if successor is not None and (not isinstance(successor, str) or not _RULE_ID.fullmatch(successor)):
+            raise CanonLoadError("manifest_rule_index_invalid", f"Invalid successor ID for {rule_id}")
+        withdrawn[rule_id] = successor
+    return withdrawn
 
 
 def _lexicon_rules(raw: bytes, relative: str) -> dict[str, CanonRule]:
@@ -169,7 +187,8 @@ def load_canon(root: Path, *, expected_version: str, expected_manifest_sha256: s
         rules.update(parsed)
     if rules.keys() != expected_rules:
         raise CanonLoadError("manifest_rule_index_invalid", "Parsed rows differ from the release rule index")
-    return CanonRelease(expected_version, manifest_sha256, MappingProxyType(rules))
+    withdrawn = _withdrawn_rules(manifest.get("withdrawn", {}), expected_rules)
+    return CanonRelease(expected_version, manifest_sha256, MappingProxyType(rules), MappingProxyType(withdrawn))
 
 
 def load_pinned_canon(pin: CanonPin) -> CanonRelease:

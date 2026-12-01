@@ -1,10 +1,8 @@
 name: review-parallel
 scope: harness
-description: Use when a branch review should fan out to parallel reviewers - one per
-  completed slice plus a harmonization pass, or the whole-branch diff when no slice
-  decisions exist. Triggers on `/wb-review-slice`, explicit `reviewers_count>=2`
-  requests, or review-coverage targets that require more than one pass over the
-  same diff.
+description: >-
+  Use /wb-review-slice for scoped reviewers and branch harmonization, or multiple whole-branch reviewers.
+  Do not use when a single whole-branch pass suffices or the artifact is a plan.
 mode: execution
 context_budget: 150
 makefile_target: null

@@ -1,6 +1,8 @@
 name: tdd
 scope: harness
-description: Use for the per-behavior RED -> GREEN -> REFACTOR loop before production edits, reusing reproducible failing evidence and selecting economical checks.
+description: >-
+  Use /wb-tdd to establish failing evidence before changing production behavior.
+  Do not use when work is planning, review, handoff, or prose-only with no behavior change.
 mode: execution
 context_budget: 90
 makefile_target: slice-start

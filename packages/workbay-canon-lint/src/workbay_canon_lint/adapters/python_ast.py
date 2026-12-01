@@ -1,4 +1,4 @@
-"""Check unbounded HTTP calls and suppressed errors that lose the original cause."""
+"""Check unbounded calls and suppressed errors that lose the original cause."""
 
 from __future__ import annotations
 
@@ -7,74 +7,18 @@ from collections import Counter
 from collections.abc import Iterator
 from itertools import pairwise
 
+from ._python_source import bindings, import_targets, module_call_names, normalize_newlines, qualified_name
+
 _REQUESTS_CHECK = "python.requests-timeout"
 _SILENT_CHECK = "python.silent-except"
+_SUBPROCESS_CHECK = "python.subprocess-timeout"
+_SUBPROCESS_FUNCTIONS = frozenset({"run", "call", "check_output", "check_call"})
 _REQUESTS_FUNCTIONS = frozenset({"request", "get", "options", "head", "post", "put", "patch", "delete"})
 _HTTP_FUNCTIONS = {
     "requests": _REQUESTS_FUNCTIONS,
     "httpx": _REQUESTS_FUNCTIONS | {"stream"},
     "urllib.request": frozenset({"urlopen"}),
 }
-
-
-def _bindings(node: ast.AST) -> Iterator[str]:
-    if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
-        yield node.id
-    elif isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
-        if isinstance(node.value, ast.Name):
-            yield node.value.id
-    elif isinstance(node, ast.arg):
-        yield node.arg
-    elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-        yield node.name
-    elif isinstance(node, (ast.Import, ast.ImportFrom)):
-        for name in node.names:
-            yield name.asname or name.name.split(".", 1)[0]
-    elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name is not None:
-        yield node.name
-    elif isinstance(node, ast.MatchMapping) and node.rest is not None:
-        yield node.rest
-    elif isinstance(node, ast.TypeAlias) and isinstance(node.name, ast.Name):
-        yield node.name.id
-    elif isinstance(node, (ast.TypeVar, ast.TypeVarTuple, ast.ParamSpec)):
-        yield node.name
-    elif isinstance(node, (ast.Global, ast.Nonlocal)):
-        yield from node.names
-
-
-def _request_names(tree: ast.Module, bindings: Counter[str]) -> dict[str, str]:
-    """An ordinary module-level import is evidence only if its name is unambiguous."""
-    targets = {}
-    if bindings["*"]:
-        return targets
-    for statement in tree.body:
-        if isinstance(statement, ast.Import):
-            for item in statement.names:
-                alias = item.asname or item.name.split(".", 1)[0]
-                if bindings[alias] == 1:
-                    prefix = item.asname or item.name
-                    for name in _HTTP_FUNCTIONS.get(item.name, ()):
-                        targets[f"{prefix}.{name}"] = item.name
-        elif isinstance(statement, ast.ImportFrom) and statement.level == 0:
-            for item in statement.names:
-                alias = item.asname or item.name
-                if bindings[alias] != 1:
-                    continue
-                if statement.module == "urllib" and item.name == "request":
-                    targets[f"{alias}.urlopen"] = "urllib.request"
-                elif item.name in _HTTP_FUNCTIONS.get(statement.module, ()):
-                    targets[alias] = statement.module
-    return targets
-
-
-def _qualified_name(node: ast.expr) -> str | None:
-    parts = []
-    while isinstance(node, ast.Attribute):
-        parts.append(node.attr)
-        node = node.value
-    if isinstance(node, ast.Name):
-        return ".".join([node.id, *reversed(parts)])
-    return None
 
 
 def _unbounded(call: ast.Call, library: str) -> bool:
@@ -94,6 +38,13 @@ def _unbounded(call: ast.Call, library: str) -> bool:
         if len(call.args) >= 3:
             timeout = call.args[2]
             return isinstance(timeout, ast.Constant) and timeout.value is None
+    return True
+
+
+def _missing_subprocess_timeout(call: ast.Call) -> bool:
+    for keyword in call.keywords:
+        if keyword.arg == "timeout":
+            return isinstance(keyword.value, ast.Constant) and keyword.value.value is None
     return True
 
 
@@ -129,17 +80,24 @@ def scan(source: str, check_ids: frozenset[str]) -> list[tuple[str, int, str]]:
     """Return only observations in the supported static subset."""
     tree = ast.parse(source)
     nodes = list(ast.walk(tree))
-    bindings = Counter(name for node in nodes for name in _bindings(node))
-    targets = _request_names(tree, bindings) if _REQUESTS_CHECK in check_ids else {}
-    # Match the parser's newline convention for exact evidence locations.
-    lines = source.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    counts = Counter(name for node in nodes for name in bindings(node))
+    http_targets = import_targets(tree.body, counts, _HTTP_FUNCTIONS) if _REQUESTS_CHECK in check_ids else {}
+    subprocess_targets = (
+        module_call_names(nodes, counts, "subprocess", _SUBPROCESS_FUNCTIONS)
+        if _SUBPROCESS_CHECK in check_ids
+        else set()
+    )
+    lines = normalize_newlines(source).split("\n")
     findings = []
     for node in nodes:
-        if _REQUESTS_CHECK in check_ids and isinstance(node, ast.Call):
-            library = targets.get(_qualified_name(node.func))
+        if isinstance(node, ast.Call) and (http_targets or subprocess_targets):
+            name = qualified_name(node.func)
+            library = http_targets.get(name)
             if library and _unbounded(node, library):
                 findings.append((_REQUESTS_CHECK, node.lineno, lines[node.lineno - 1].strip()[:240]))
+            if name in subprocess_targets and _missing_subprocess_timeout(node):
+                findings.append((_SUBPROCESS_CHECK, node.lineno, lines[node.lineno - 1].strip()[:240]))
         elif _SILENT_CHECK in check_ids and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            for handler in _lost_error_handlers(node.body, bindings):
+            for handler in _lost_error_handlers(node.body, counts):
                 findings.append((_SILENT_CHECK, handler.lineno, lines[handler.lineno - 1].strip()[:240]))
     return sorted(findings, key=lambda item: (item[1], item[0]))

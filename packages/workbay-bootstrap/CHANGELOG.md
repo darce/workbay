@@ -3,6 +3,11 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.4.53] — 2026-12-01
+
+### Changed
+- Align installer/minimal-footprint followups and bump pinned `workbay-protocol==0.3.35` and `workbay-system==0.4.59` dependencies.
+
 ## [0.4.52] — 2026-11-30
 
 ### Changed

@@ -304,10 +304,20 @@ allowed through the branch-naming guard.
   An ancestry-probe timeout or git transport failure returns `probe_unavailable` (exit 15):
   a typed retry state; retry with the same `run_id`, never a successful landing and
   never a terminal refusal.
-- Run one `/wb-review-slice` off the lane admission critical path after safe feature landings.
-  Allow at most one grouped fix wave; validate its files with focused tests and do not review
-  the fix wave again. Unresolved HIGH findings block the final main gate. MEDIUM findings
-  receive a one-file fix or one named wave; LOW and lint-only findings default to defer.
+- Run one branch-complete `/wb-review-slice` off the lane admission critical path after safe
+  feature landings. Adjudicate findings against source and record accepted, rejected, and
+  deferred dispositions with evidence. Group accepted fixes by shared data, resource and
+  side-effect dependencies, and ownership conflicts.
+- After any candidate-changing fix wave lands, run focused tests and scoped review against
+  the new exact integrated tip. Record both against that SHA before another wave or the final
+  main gate. This applies Canon v0.27.1 [TEST-20] **Promote tested increments**
+  (The Mythical Man-Month (Brooks), ch. 13).
+- Open another fix wave only with fresh actionable evidence and remaining budget. When the
+  budget or circuit breaker stops the loop, or work repeatedly makes no progress, record an
+  explicit incomplete handoff.
+- Apply the [review blocking scope](review-blocking-scope.md). Unresolved blocking findings
+  hold the final main gate. Give MEDIUM findings a one-file fix or include them in a named
+  wave. Defer nonblocking LOW and lint-only findings by default, and track every `[follow-up]`.
 - The final main path first runs `make finalize-plan TASK=<task-ref>` after all
   candidate-changing work, then `make wb VERB=ship TASK=<task-ref>`. The ship receipt ties
   its close-check to the exact candidate SHA and reports merge/cleanup outcomes. No separate
@@ -316,6 +326,32 @@ allowed through the branch-naming guard.
   landing/ancestry evidence, preservation of worktree and sandbox data, and proof that no
   live writer remains. If a join is incomplete, use its typed pending/retry outcome; the
   active land/drain/daemon path is not fully joined on every route.
+
+## Allocation and gate policy
+
+- **Safe parallel width.** Schedule dependency-ready lanes with disjoint write sets. Use
+  the [scheduling and recovery budget](#scheduling-and-recovery-budget) to set width from
+  measured headroom, backend limits, and active leases, and to prioritize completed lanes
+  and `cleanup_pending` retries.
+- **Review and gate.** Follow [Review lanes](#review-lanes) for the branch-complete review,
+  evidence-driven fix waves, and the final exact-tip main gate.
+- **Auto-fix routing.** Re-offload a fix only when it is localized, has a deterministic
+  failing test, needs no design decision, and covers at least two findings or exceeds the
+  fixed lane overhead (~5–10 min). Handle other fixes inline where execution policy permits.
+  Apply the [remote-only routing policy](#when-remote-preference-applies) to implementation.
+  The orchestrator owns triage and `resolve` writes.
+- **Deterministic lifecycle.** Run worktree creation and teardown, lane landing and reaping,
+  close-check, and plan-checklist updates directly with one-shot Make targets or `wb <verb>`
+  commands. Follow the [lifecycle runbook](../wb-lifecycle-runbook.md) for canonical teardown,
+  integration and preservation checks, and typed pending outcomes for incomplete joins.
+- **Bounded handoff reads.** Specify `read_profile` and set `response_budget_bytes` where
+  responses can grow. Use identity-only reads mid-loop and opt in to `include_write_schemas`
+  when needed.
+- **Model choice and context.** Honor explicit model and effort pins and the review trust
+  allowlist. Prefer cheaper models for mechanical read-only work and frontier models for
+  design judgment, harmonization, and verdicts. Use forks or Explore agents for forensics
+  where available. Compact between phases and run sessions beyond roughly eight hours only
+  for a deliberate loop.
 
 ## Lane-brief protocol
 

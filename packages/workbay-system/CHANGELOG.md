@@ -3,6 +3,11 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.4.59] — 2026-12-01
+
+### Changed
+- Trim top-5 `/wb-*` skills, add negative triggers, hoist L3 rules, and update bundled `remote_agent.sh` `_BOUNDARY_RUNTIME_VERSION` pin to `0.3.61`.
+
 ## [0.4.58] — 2026-11-30
 
 ### Changed

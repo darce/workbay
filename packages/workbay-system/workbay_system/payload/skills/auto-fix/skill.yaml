@@ -1,9 +1,8 @@
 name: auto-fix
 scope: harness
-description: Use when iterating on a single failing test inside an active feature-branch
-  task. Triggers on `/wb-auto-fix`, on 'loop until this test passes' asks, or when the
-  operator wants a bounded autonomous debug pass without spending a task-plan's worth
-  of tokens per iteration.
+description: >-
+  Use /wb-auto-fix to drive one failing test to green in a bounded feature-branch loop.
+  Do not use when there is no active feature task or the fix needs a feature slice.
 mode: execution
 context_budget: 120
 makefile_target: null

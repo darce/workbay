@@ -1,11 +1,13 @@
 """Report and explicitly purge redundant reclaimed pins and retained bundles.
 
-Pin writers do not take the landing mutation lock, and this module does not
-take it either. Each pin deletion uses Git's old-value compare-and-swap while
-the report's main tip remains an ancestor of current main, or after a backing
-bundle has passed the isolated strong restore check. A same-value re-pin does
-not reset the loose ref's mtime and cannot make a pin unsafe to delete. Bundle
-deletion first renames the path to a private quarantine name and compares the
+Pin deletion holds Git's ref locks across the direct-ref check and
+compare-and-delete. The report's main tip must remain an ancestor of current
+main, and an unlanded pin must have a strongly verified backing bundle.
+A same-value re-pin retains its loose ref mtime and remains eligible.
+The opt-in census includes other ref namespaces whose owners must settle
+their independent retention obligations.
+
+Bundle deletion first renames the path to a private quarantine name and compares the
 inode actually moved before unlinking, then re-validates main immediately
 before unlinking; the remaining filesystem-versus-ref window is not atomic.
 It never deletes by a stale pathname alone. Archive heads must be held by main;
@@ -21,6 +23,7 @@ import hashlib
 import json
 import os
 import re
+import selectors
 import shutil
 import sqlite3
 import stat
@@ -34,6 +37,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from workbay_orchestrator_mcp.lane_reaping import (
+    _abort_review_ref_verification,
     _bundle_dir,
     _bundle_prerequisite_shas,
     _verified_bundle_contains,
@@ -48,6 +52,8 @@ MIN_RETENTION_DAYS = 1
 
 PIN_CLASSES = (
     "pin_malformed",
+    "pin_symbolic_ref",
+    "pin_namespace_protected",
     "pin_probe_failed",
     "pin_cited",
     "pin_unbundled",
@@ -68,6 +74,9 @@ _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 _TOKEN_RE = re.compile(r"^[0-9a-f]{7,40}$")
 _CITATION_PATTERN = r"[0-9a-f]{7,40}"
 _CUSTODY_PREFIX = "refs/workbay/custody/"
+_RECLAIMED_PREFIX = "refs/reclaimed/"
+_PIN_NAMESPACES = (_RECLAIMED_PREFIX, "refs/workbay/lane-terminal/", "refs/probe-backup/", "refs/rescue/")
+_REF_FORMAT = "--format=%(refname)%00%(objectname)%00%(objecttype)%00%(symref)"
 
 
 def _run_git(
@@ -116,6 +125,8 @@ def _digest_payload(report: dict[str, Any]) -> dict[str, Any]:
     # Preserve v1 digests for archive-only reports; custody is an additive input.
     if "custody_root" in report:
         payload["custody_root"] = report["custody_root"]
+    if "multi_namespace" in report:
+        payload["multi_namespace"] = report["multi_namespace"]
     return payload
 
 
@@ -173,20 +184,19 @@ def _ref_mtime_ns(common: Path, refname: str, packed: set[str]) -> tuple[int | N
     return None, "unknown"
 
 
-def _parse_ref_list(output: str) -> list[tuple[str, str, str]]:
-    rows: list[tuple[str, str, str]] = []
-    for line in output.splitlines():
+def _parse_ref_list(output: str) -> list[tuple[str, str, str, str]]:
+    rows: list[tuple[str, str, str, str]] = []
+    for line in output.split("\n"):
         parts = line.rstrip("\r").split("\x00")
-        if len(parts) == 3:
-            ref, sha, objecttype = parts
+        if len(parts) == 4:
+            ref, sha, objecttype, symbolic_target = parts
             if ref:
-                rows.append((ref, sha.lower(), objecttype))
+                rows.append((ref, sha.lower(), objecttype, symbolic_target))
     return sorted(rows)
 
 
 def _shape(ref: str, sha: str) -> tuple[str, str | None, str | None, str | None]:
-    prefix = "refs/reclaimed/"
-    rest = ref[len(prefix) :] if ref.startswith(prefix) else ref
+    rest = ref.removeprefix(_RECLAIMED_PREFIX)
     lane, slash, leaf = rest.rpartition("/")
     if slash and lane and _HEX40_RE.fullmatch(leaf):
         return "new", lane, None, None if leaf == sha else "leaf_mismatch"
@@ -470,6 +480,7 @@ def _build_purge_report_impl(
     main_ref: str = "main",
     archive_dir: str | Path | None = None,
     custody_root: str | Path | None = None,
+    multi_namespace: bool = False,
     retention_days: int = DEFAULT_RETENTION_DAYS,
     now: int | None = None,
     timeout_s: float = 10.0,
@@ -521,6 +532,8 @@ def _build_purge_report_impl(
     custody = Path(os.path.abspath(Path(custody_root).expanduser())) if custody_root is not None else None
     if custody is not None:
         report["custody_root"] = str(custody)
+    if multi_namespace:
+        report["multi_namespace"] = True
 
     rc, stdout, _stderr = _run_git(
         root, "rev-parse", "--verify", "--quiet", f"{main_ref}^{{commit}}", timeout_s=timeout_s
@@ -555,11 +568,11 @@ def _build_purge_report_impl(
     rc, stdout, _stderr = _run_git(
         root,
         "for-each-ref",
-        "--format=%(refname)%00%(objectname)%00%(objecttype)",
-        "refs/reclaimed/",
+        _REF_FORMAT,
+        *(_PIN_NAMESPACES if multi_namespace else (_RECLAIMED_PREFIX,)),
         timeout_s=timeout_s,
     )
-    pin_specs: list[tuple[str, str, str]] = []
+    pin_specs: list[tuple[str, str, str, str]] = []
     if rc != 0:
         report["error"] = report["error"] or "pin_list_failed"
     else:
@@ -567,8 +580,15 @@ def _build_purge_report_impl(
 
     packed, _packed_mtime = _packed_ref_names(common)
     aged_pins: list[dict[str, Any]] = []
-    for ref, sha, objecttype in pin_specs:
-        shape, lane, name, shape_error = _shape(ref, sha)
+    for ref, sha, objecttype, symbolic_target in pin_specs:
+        class_name = detail = ""
+        if ref.startswith(_RECLAIMED_PREFIX):
+            shape, lane, name, shape_error = _shape(ref, sha)
+        else:
+            shape, lane, name, shape_error = "external", None, ref, None
+            class_name, detail = "pin_namespace_protected", "namespace_requires_owner_settlement"
+        if symbolic_target:
+            class_name, detail = "pin_symbolic_ref", "symbolic_ref_protected"
         mtime_ns, age_source = _ref_mtime_ns(common, ref, packed)
         age_s = max(0, clock - (mtime_ns // 1_000_000_000)) if mtime_ns is not None else None
         aged_pins.append(
@@ -579,8 +599,8 @@ def _build_purge_report_impl(
                 "shape": shape,
                 "lane": lane,
                 "name": name,
-                "class": "",
-                "detail": None,
+                "class": class_name,
+                "detail": detail or None,
                 "contained": None,
                 "carrier": None,
                 "lineage": None,
@@ -607,7 +627,7 @@ def _build_purge_report_impl(
     if citation_error:
         report["error"] = report["error"] or citation_error
     for row in aged_pins:
-        if row["_malformed_detail"] is None and not citation_error:
+        if not row["class"] and row["_malformed_detail"] is None and not citation_error:
             row["cited_by"] = _cited_paths(row["sha"], tokens)
 
     skipped: list[dict[str, str]] = report["skipped"]
@@ -624,7 +644,7 @@ def _build_purge_report_impl(
     archive_internal = [_read_bundle(path, "archive") for path in archive_paths]
     product_internal = [_read_bundle(path, "product") for path in product_paths]
     custody_internal: list[dict[str, Any]] = []
-    custody_refs: list[tuple[str, str, str]] = []
+    custody_refs: list[tuple[str, str, str, str]] = []
     holder_list_error = None
     if custody is not None:
         custody_paths, custody_error = _scan_custody_root(custody, skipped)
@@ -643,20 +663,21 @@ def _build_purge_report_impl(
         rc, stdout, _stderr = _run_git(
             root,
             "for-each-ref",
-            "--format=%(refname)%00%(objectname)%00%(objecttype)",
+            _REF_FORMAT,
             _CUSTODY_PREFIX,
             timeout_s=timeout_s,
         )
         custody_refs = _parse_ref_list(stdout) if rc == 0 else []
         if rc != 0 or any(
-            not ref.startswith(_CUSTODY_PREFIX) or not _HEX40_RE.fullmatch(oid) for ref, oid, _type in custody_refs
+            not ref.startswith(_CUSTODY_PREFIX) or not _HEX40_RE.fullmatch(oid)
+            for ref, oid, _type, _target in custody_refs
         ):
             holder_list_error = "custody_holder_list_failed"
             report["error"] = report["error"] or holder_list_error
 
     shas: set[str] = set()
     for row in aged_pins:
-        if row["_malformed_detail"] is None:
+        if not row["class"] and row["_malformed_detail"] is None:
             shas.add(row["sha"])
     for bundle in archive_internal + product_internal + custody_internal:
         shas.update(bundle["heads"])
@@ -679,6 +700,8 @@ def _build_purge_report_impl(
     retention_seconds = retention_days * 86400
     for row in aged_pins:
         malformed = row.pop("_malformed_detail")
+        if row["class"]:
+            continue
         if malformed is not None:
             row["class"] = "pin_malformed"
             row["detail"] = malformed
@@ -758,7 +781,7 @@ def _build_purge_report_impl(
                     unheld.append(sha)
                     continue
                 held = False
-                for ref, oid, _objecttype in custody_refs:
+                for ref, oid, _objecttype, _symbolic_target in custody_refs:
                     rc, _stdout, _stderr = _run_git(
                         root,
                         "merge-base",
@@ -887,11 +910,12 @@ def build_purge_report(
     main_ref: str = "main",
     archive_dir: str | Path | None = None,
     custody_root: str | Path | None = None,
+    multi_namespace: bool = False,
     retention_days: int = DEFAULT_RETENTION_DAYS,
     now: int | None = None,
     timeout_s: float = 10.0,
 ) -> dict[str, Any]:
-    """Return a typed incomplete report for unexpected probe/runtime errors."""
+    """Build a read-only report with an optional census of additional ref families."""
     if isinstance(retention_days, bool) or not isinstance(retention_days, int) or retention_days < MIN_RETENTION_DAYS:
         raise ValueError(f"retention_days must be an integer of at least {MIN_RETENTION_DAYS}")
     try:
@@ -900,6 +924,7 @@ def build_purge_report(
             main_ref=main_ref,
             archive_dir=archive_dir,
             custody_root=custody_root,
+            multi_namespace=multi_namespace,
             retention_days=retention_days,
             now=now,
             timeout_s=timeout_s,
@@ -944,6 +969,8 @@ def build_purge_report(
         }
         if custody_root is not None:
             failed["custody_root"] = str(Path(os.path.abspath(Path(custody_root).expanduser())))
+        if multi_namespace:
+            failed["multi_namespace"] = True
         failed["digest"] = _digest(failed)
         return failed
 
@@ -992,6 +1019,7 @@ def _validate_report(report: object) -> tuple[dict[str, Any] | None, str | None]
             and isinstance(report.get("archive_dir"), str)
             and (report.get("product_bundle_dir") is None or isinstance(report.get("product_bundle_dir"), str))
             and ("custody_root" not in report or isinstance(report["custody_root"], str))
+            and ("multi_namespace" not in report or isinstance(report["multi_namespace"], bool))
             and all(
                 isinstance(row, dict)
                 for key in ("pins", "bundles", "product_bundles", "skipped")
@@ -1108,7 +1136,12 @@ def _planned_item_present(
         if rc == 0:
             return True, None
         if rc == 1:
-            return False, None
+            sym_rc, _target, _error = _run_git(
+                root, "symbolic-ref", "--quiet", "--no-recurse", ref, timeout_s=timeout_s
+            )
+            if sym_rc is None:
+                return False, "symbolic_ref_probe_failed"
+            return sym_rc == 0, None
         return False, stderr.strip() or ("timeout" if rc is None else f"git_failed:{rc}")
 
     if row.get("location") == "custody":
@@ -1206,6 +1239,82 @@ def _safe_basename(name: object) -> bool:
     return isinstance(name, str) and bool(name) and Path(name).name == name and name not in {".", ".."}
 
 
+def _pin_symbolic_check(repo: Path, row: dict[str, Any], timeout_s: float) -> dict[str, Any] | None:
+    ref = row["ref"]
+    rc, target, stderr = _run_git(repo, "symbolic-ref", "--quiet", "--no-recurse", ref, timeout_s=timeout_s)
+    if rc == 0:
+        return _result("pin", ref, row["class"], "symbolic_ref_protected", target.strip())
+    if rc != 1:
+        detail = stderr.strip() or ("timeout" if rc is None else f"git_failed:{rc}")
+        return _result("pin", ref, row["class"], "cas_failed", f"symbolic_ref_probe:{detail}")
+    return None
+
+
+def _commit_pin_delete(
+    repo: Path, row: dict[str, Any], main_ref: str, main_oid: str, timeout_s: float
+) -> dict[str, Any]:
+    from .adapters.control_path_release import _GitTransactionError, _transaction_response  # noqa: PLC0415
+
+    ref, class_name = row["ref"], row["class"]
+    command = ["git", "-C", str(repo), "update-ref", "--stdin"]
+    deadline = time.monotonic() + timeout_s
+    transaction = (
+        f"option no-deref\nverify {main_ref} {main_oid}\noption no-deref\ndelete {ref} {row['sha']}\nprepare\n"
+    )
+    try:
+        with (
+            tempfile.TemporaryFile() as errors,
+            subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors) as process,
+        ):
+            assert process.stdin is not None and process.stdout is not None
+            failure = "git_transaction_failed"
+            try:
+                with selectors.DefaultSelector() as selector:
+                    selector.register(process.stdout, selectors.EVENT_READ)
+                    process.stdin.write(b"start\n")
+                    process.stdin.flush()
+                    _transaction_response(process, selector, b"start: ok\n", deadline)
+                    process.stdin.write(os.fsencode(transaction))
+                    process.stdin.flush()
+                    _transaction_response(process, selector, b"prepare: ok\n", deadline)
+
+                # Git can prepare a no-deref delete against a symbolic ref whose
+                # target matches the old OID. Recheck while Git holds both ref
+                # locks so even the symbolic name survives a concurrent swap.
+                protected = _pin_symbolic_check(repo, row, max(0.0, deadline - time.monotonic()))
+                if protected is not None:
+                    return protected
+                rc, _target, stderr = _run_git(
+                    repo,
+                    "symbolic-ref",
+                    "--quiet",
+                    "--no-recurse",
+                    main_ref,
+                    timeout_s=max(0.0, deadline - time.monotonic()),
+                )
+                if rc == 0:
+                    return _result("pin", ref, class_name, "main_moved_during_purge", "main_ref_became_symbolic")
+                if rc != 1:
+                    return _result("pin", ref, class_name, "cas_failed", stderr.strip() or "main_ref_probe_failed")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(command, timeout_s)
+                stdout, _stderr = process.communicate(b"commit\n", timeout=remaining)
+                if process.returncode == 0 and stdout == b"commit: ok\n":
+                    return _result("pin", ref, class_name, "purged")
+            except subprocess.TimeoutExpired:
+                failure = "timeout"
+            except (OSError, _GitTransactionError):
+                pass  # Git's diagnostic is available after aborting the transaction.
+            finally:
+                _abort_review_ref_verification(process)
+            errors.seek(0)
+            failure = errors.read(4096).decode(errors="replace").strip() or failure
+    except OSError as exc:
+        failure = f"{type(exc).__name__}:{exc}"
+    return _result("pin", ref, class_name, "cas_failed", failure)
+
+
 def _delete_pin_if_main_unchanged(
     repo: Path,
     row: dict[str, Any],
@@ -1213,12 +1322,15 @@ def _delete_pin_if_main_unchanged(
     scanned_main_oid: str,
     timeout_s: float,
 ) -> dict[str, Any]:
-    transaction = (
-        f"start\nverify {scanned_main_ref} {scanned_main_oid}\ndelete {row['ref']} {row['sha']}\nprepare\ncommit\n"
-    )
-    rc, _stdout, stderr = _run_git(repo, "update-ref", "--stdin", timeout_s=timeout_s, input_text=transaction)
-    if rc == 0:
-        return _result("pin", row["ref"], row["class"], "purged")
+    protected = _pin_symbolic_check(repo, row, timeout_s)
+    if protected is not None:
+        return protected
+    result = _commit_pin_delete(repo, row, scanned_main_ref, scanned_main_oid, timeout_s)
+    if result["result"] != "cas_failed":
+        return result
+    protected = _pin_symbolic_check(repo, row, timeout_s)
+    if protected is not None and protected["result"] == "symbolic_ref_protected":
+        return protected
     current_main_oid, resolve_error = _resolve_main(repo, scanned_main_ref, timeout_s)
     if resolve_error or current_main_oid != scanned_main_oid:
         return _result(
@@ -1226,15 +1338,9 @@ def _delete_pin_if_main_unchanged(
             row["ref"],
             row["class"],
             "main_moved_during_purge",
-            stderr.strip() or resolve_error or "main_ref_changed",
+            result["detail"] or resolve_error or "main_ref_changed",
         )
-    return _result(
-        "pin",
-        row["ref"],
-        row["class"],
-        "cas_failed",
-        stderr.strip() or ("timeout" if rc is None else f"git_failed:{rc}"),
-    )
+    return result
 
 
 def _act_pin_landed(
@@ -1611,6 +1717,7 @@ def _purge_impl(
         main_ref=main_tip,
         archive_dir=validated["archive_dir"],
         custody_root=custody_root,
+        multi_namespace=validated.get("multi_namespace", False),
         retention_days=validated["retention_days"],
         now=validated["clock"],
         timeout_s=timeout_s,
@@ -1670,6 +1777,12 @@ def _purge_impl(
                 drifted += 1
                 continue
         fresh = replay_pins.get(key) if kind == "pin" else replay_bundles.get(_bundle_key(row))
+        if kind == "pin" and (fresh is None or fresh["class"] == "pin_symbolic_ref"):
+            protected = _pin_symbolic_check(root, row, timeout_s)
+            if protected is not None and protected["result"] == "symbolic_ref_protected":
+                results.append(protected)
+                drifted += 1
+                continue
         if fresh is None or _row_canonical(row) != _row_canonical(fresh):
             item_id = str(key or "")
             results.append(_result(kind, item_id, str(row.get("class")), "drifted", "replay_row_changed"))
@@ -1894,6 +2007,9 @@ def main(argv: list[str] | None = None) -> int:
     report_parser.add_argument("--main-ref", default="main")
     report_parser.add_argument("--archive-dir")
     report_parser.add_argument("--custody-root")
+    report_parser.add_argument(
+        "--multi-namespace", action="store_true", help="Also census lane-terminal, probe-backup, and rescue refs."
+    )
     report_parser.add_argument("--retention-days", type=int, default=DEFAULT_RETENTION_DAYS)
     report_parser.add_argument("--out")
     report_parser.add_argument("--timeout-s", type=float, default=10.0)
@@ -1916,6 +2032,7 @@ def main(argv: list[str] | None = None) -> int:
                 main_ref=args.main_ref,
                 archive_dir=args.archive_dir,
                 custody_root=args.custody_root,
+                multi_namespace=args.multi_namespace,
                 retention_days=args.retention_days,
                 timeout_s=args.timeout_s,
             )

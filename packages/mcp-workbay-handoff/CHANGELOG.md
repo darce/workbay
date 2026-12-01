@@ -3,6 +3,11 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.57] — 2026-12-01
+
+### Changed
+- Add background `embed_dirty` drain support, bump pinned `workbay-protocol==0.3.35` and `mcp-workbay-orchestrator==0.3.61` dependencies, and align runtime state/GC compatibility.
+
 ## [0.3.56] — 2026-11-30
 
 ### Changed

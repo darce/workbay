@@ -30,9 +30,18 @@ import json
 import sqlite3
 from collections.abc import Callable
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from uuid import uuid4
 
+from pydantic import TypeAdapter, ValidationError
+from workbay_handoff_mcp.enums import LIVE_LANE_STATUSES
+from workbay_protocol.lane_terminal import (
+    LANE_TERMINAL_OPERATION,
+    LaneTerminalOpening,
+    LaneTerminalPayload,
+    ResourceEvent,
+)
 from workbay_protocol.resource_lifecycle import (
     Correlation,
     LifecycleEvent,
@@ -46,6 +55,7 @@ from workbay_protocol.resource_lifecycle import (
 
 READ_LIMIT_MAX = 500
 READ_LIMIT_DEFAULT = 100
+_EVENT_READER = TypeAdapter(ResourceEvent)
 
 
 class ResourceEventHold(ValueError):
@@ -54,6 +64,26 @@ class ResourceEventHold(ValueError):
     def __init__(self, code: str):
         self.code = code
         super().__init__(code)
+
+
+class LaneTerminalConflict(ResourceEventHold):
+    """A close lost its expected opening or conflicts with its retained event."""
+
+
+@dataclass(frozen=True, slots=True)
+class LaneTerminalReceipt:
+    sequence: int
+    event: LaneTerminalPayload
+
+
+LaneOpeningKey = tuple[str, int, int, int]
+LaneKey = tuple[str, str]
+
+
+@dataclass(slots=True)
+class TerminalOpenings:
+    by_opening: dict[LaneOpeningKey, LaneTerminalReceipt]
+    by_lane: dict[LaneKey, set[LaneOpeningKey]]
 
 
 def _text(value: str) -> str:
@@ -106,8 +136,10 @@ def _savepoint(conn):
     try:
         yield
     except BaseException:
-        conn.execute(f"ROLLBACK TO {name}")
-        conn.execute(f"RELEASE {name}")
+        # SQLite can already have aborted the transaction (for example, RAISE(ROLLBACK)).
+        if conn.in_transaction:
+            conn.execute(f"ROLLBACK TO {name}")
+            conn.execute(f"RELEASE {name}")
         raise
     else:
         conn.execute(f"RELEASE {name}")
@@ -155,16 +187,27 @@ def initialize_resource_events(conn: sqlite3.Connection) -> None:
     )""")
 
 
-def resource_store_initialized(conn: sqlite3.Connection) -> bool:
-    """Read-only capability probe; a partial retained schema is unavailable."""
-    tables = _rows(
+def _resource_store_objects(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+    return _rows(
         conn,
-        """SELECT name FROM sqlite_master WHERE type='table' AND name IN (
+        """SELECT type FROM main.sqlite_master WHERE lower(name) IN (
                 'resource_events', 'resource_lifecycle_state',
                 'resource_event_consumers', 'resource_event_visibility'
             )""",
     )
-    return len(tables) == 4
+
+
+def resource_store_initialized(conn: sqlite3.Connection) -> bool:
+    """Read-only capability probe; a partial retained schema is unavailable."""
+    return sum(row["type"] == "table" for row in _resource_store_objects(conn)) == 4
+
+
+def lane_terminal_store_available(conn: sqlite3.Connection) -> bool:
+    """Permit legacy fallback only when the outbox is wholly absent."""
+    objects = _resource_store_objects(conn)
+    if objects and (len(objects) != 4 or any(row["type"] != "table" for row in objects)):
+        raise ResourceEventHold("resource_store_incomplete")
+    return bool(objects)
 
 
 def record_resource_event(
@@ -198,12 +241,29 @@ def record_resource_event(
     if stream and stream.state == "active" and stream.cadence_seconds is None and stream.deadline is None:
         raise ResourceEventHold("stream_expectation_missing")
     initialize_resource_events(conn)
+    return _stage_resource_event(conn, event, registration=registration, state_change=state_change)
+
+
+def _stage_resource_event(
+    conn: sqlite3.Connection,
+    event: LifecycleEvent | LaneTerminalPayload,
+    *,
+    registration: Registration | LaneTerminalOpening,
+    state_change: Callable[[sqlite3.Connection], object] | None,
+) -> tuple[int, bool]:
     key = resource_key(event.resource)
     owner = event.resource.owner.repository
     payload, binding = _json(event), _json(registration)
     with _savepoint(conn):
         prior = _rows(conn, "SELECT * FROM resource_events WHERE event_id = ?", (event.event_id,))
         if prior:
+            if isinstance(event, LaneTerminalPayload):
+                receipt = _lane_terminal_receipt(prior[0])
+                if receipt is None:
+                    raise ResourceEventHold("lane_terminal_event_corrupt")
+                if _json(receipt.event) != payload:
+                    raise LaneTerminalConflict("lane_terminal_replay_conflict")
+                return receipt.sequence, False
             if prior[0]["payload_json"] != payload:
                 raise ResourceEventHold("event_payload_conflict")
             if prior[0]["registration_json"] != binding:
@@ -257,6 +317,138 @@ def record_resource_event(
             (key, sequence),
         )
     return sequence, True
+
+
+def _lane_terminal_receipt(row: sqlite3.Row) -> LaneTerminalReceipt | None:
+    try:
+        event = _EVENT_READER.validate_json(row["payload_json"])
+        if isinstance(event, LifecycleEvent):
+            # Legacy operation IDs are free text. The packet kind is authoritative.
+            if row["payload_digest"] != canonical_digest(event):
+                raise ResourceEventHold("lane_terminal_event_corrupt")
+            return None
+        opening = LaneTerminalOpening.model_validate_json(row["registration_json"])
+    except ValidationError as exc:
+        raise ResourceEventHold("lane_terminal_event_corrupt") from exc
+    wb, orca = event.correlation.workbay, event.correlation.orca
+    if (
+        wb is None
+        or opening != event.opening
+        or row["id"] <= 0
+        or row["event_id"] != event.event_id
+        or row["operation_id"] != event.operation_id
+        or row["owner_repository"] != opening.owner.repository
+        or row["resource_key"] != resource_key(event.resource)
+        or row["payload_json"] != _json(event)
+        or row["registration_json"] != _json(opening)
+        or row["payload_digest"] != canonical_digest(event)
+        or row["registration_digest"] != canonical_digest(opening)
+        or row["synthetic_tag"] != event.synthetic_tag
+        or (row["wb_task"], row["wb_lane"]) != (event.task_ref, event.lane_id)
+        or (row["wb_pass"], row["wb_job"]) != (wb.pass_id, wb.job)
+        or (row["orca_run"], row["orca_task"], row["orca_dispatch"])
+        != ((orca.run, orca.task, orca.dispatch) if orca else (None, None, None))
+    ):
+        raise ResourceEventHold("lane_terminal_event_corrupt")
+    return LaneTerminalReceipt(row["id"], event)
+
+
+def commit_lane_terminal(
+    conn: sqlite3.Connection,
+    event: LaneTerminalPayload,
+    *,
+    expected_status: str,
+    expected_tip: str | None = None,
+    expected_fence: str | None = None,
+) -> LaneTerminalReceipt:
+    """Stage a close and its receipt in the caller's writer transaction.
+
+    Before calling for a pinned source, the S2 caller must verify under the
+    same close fence that ``opening.pin_ref`` is a direct (non-symbolic) Git ref
+    resolving to ``source.final_tip``. Hold that fence through commit or rollback.
+
+    The caller qualifies the owner and source proof and uses ``BEGIN IMMEDIATE``
+    for the registry write. ``expected_tip`` and ``expected_fence`` match the
+    observed row, including SQL NULL. Finish the outer transaction before
+    returning success. An exact replay returns the original immutable receipt
+    and skips the status CAS, even after the registry row is replaced.
+    """
+    _transaction_required(conn)
+    if not lane_terminal_store_available(conn):
+        raise ResourceEventHold("resource_store_uninitialized")
+    event = LaneTerminalPayload.model_validate(event.model_dump(mode="python"))
+    opening = event.opening
+
+    def close_opening(db: sqlite3.Connection) -> None:
+        if event.outcome.reason == "historical_source_unresolved":
+            raise ResourceEventHold("lane_terminal_historical_migration_required")
+        if expected_status not in LIVE_LANE_STATUSES:
+            raise LaneTerminalConflict("lane_terminal_cas_conflict")
+        cursor = db.execute(
+            """UPDATE worktree_lanes
+               SET status = :status, reclaim_fence = NULL,
+                   branch_tip_source = CASE WHEN branch_tip_sha IS :tip THEN branch_tip_source ELSE 'manifest' END,
+                   branch_tip_observed_at = CASE WHEN branch_tip_sha IS :tip
+                                                THEN branch_tip_observed_at ELSE datetime('now') END,
+                   branch_tip_sha = :tip,
+                   landing_commit_sha = COALESCE(:landing_commit, landing_commit_sha),
+                   updated_at = datetime('now')
+               WHERE id = :row_id AND task_ref = :task_ref AND lane_id = :lane_id
+                 AND identity_seq = :identity_seq AND cycle_epoch = :cycle_epoch
+                 AND status = :expected_status AND reclaim_fence IS :expected_fence
+                 AND branch_tip_sha IS :expected_tip AND (:branch IS NULL OR branch = :branch)
+                 AND (:tip IS NOT NULL OR (branch_tip_sha IS NULL AND branch_tip_source IS NULL
+                         AND branch_tip_observed_at IS NULL AND landing_commit_sha IS NULL))
+                 AND EXISTS (SELECT 1 FROM worktree_lane_close_openings
+                             WHERE lane_row_id = :row_id AND first_epoch = :opening_epoch)""",
+            {
+                "status": event.outcome.status,
+                "tip": event.source.final_tip,
+                "landing_commit": event.outcome.integration_commit,
+                "row_id": opening.row_id,
+                "task_ref": event.task_ref,
+                "lane_id": event.lane_id,
+                "identity_seq": opening.identity_seq,
+                "opening_epoch": opening.opening_epoch,
+                "cycle_epoch": event.pre_cycle_epoch,
+                "branch": event.branch,
+                "expected_status": expected_status,
+                "expected_fence": expected_fence,
+                "expected_tip": expected_tip,
+            },
+        )
+        if cursor.rowcount != 1:
+            raise LaneTerminalConflict("lane_terminal_cas_conflict")
+
+    sequence, _ = _stage_resource_event(conn, event, registration=opening, state_change=close_opening)
+    return LaneTerminalReceipt(sequence, event)
+
+
+def committed_terminal_openings(conn: sqlite3.Connection, *, owner: Owner) -> TerminalOpenings:
+    """Index committed terminal facts in the caller's registry read snapshot.
+
+    Use the exact opening key for exclusions. A task/lane label can name
+    several openings and serves as a lookup index only. As with other outbox
+    reads, SQLite also exposes this connection's own staged changes.
+    """
+    owner = Owner.model_validate(owner.model_dump(mode="python"))
+    result = TerminalOpenings(by_opening={}, by_lane={})
+    if lane_terminal_store_available(conn):
+        rows = _rows(
+            conn,
+            """SELECT * FROM resource_events WHERE owner_repository=? AND operation_id=? ORDER BY id""",
+            (owner.repository, LANE_TERMINAL_OPERATION),
+        )
+        for row in rows:
+            receipt = _lane_terminal_receipt(row)
+            if receipt is None:
+                continue
+            event = receipt.event
+            opening = event.opening
+            key = (opening.owner.repository, opening.row_id, opening.identity_seq, opening.opening_epoch)
+            result.by_opening[key] = receipt
+            result.by_lane.setdefault((event.task_ref, event.lane_id), set()).add(key)
+    return result
 
 
 def _record(row):
@@ -445,10 +637,13 @@ def resource_freshness(
     latest = status["latest"]
     if latest is None:
         return result
-    value = LifecycleEvent.model_validate(latest["payload"])
+    value = _EVENT_READER.validate_python(latest["payload"])
     age = (now - value.durable_committed_at).total_seconds()
     result["historical_age_seconds"] = age
     if age < 0:
+        return result
+    if isinstance(value, LaneTerminalPayload):
+        result["stream_freshness"] = "not_applicable"
         return result
     stream = Registration.model_validate(latest["registration"]).stream
     if stream is None:
@@ -512,7 +707,7 @@ def observe_synthetic_event(
             "target_met": False if overdue else None,
             "arrival_seconds": None,
         }
-    value = LifecycleEvent.model_validate_json(rows[0]["payload_json"])
+    value = _EVENT_READER.validate_json(rows[0]["payload_json"])
     if value.durable_committed_at != committed_at:
         raise ResourceEventHold("commit_time_mismatch")
     sequence = rows[0]["id"]

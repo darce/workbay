@@ -425,7 +425,7 @@ PROBE_TRUST_SH
 
 # The mcp-workbay-orchestrator release this transport renders against. It must
 # equal packages/mcp-workbay-orchestrator/pyproject.toml at the same tag.
-_BOUNDARY_RUNTIME_VERSION=0.3.60
+_BOUNDARY_RUNTIME_VERSION=0.3.61
 # One resolver for every WorkBay control-plane import on the VM: the codex
 # model-boundary handshake, analysis classifier and harvest, and self-verify.
 # Dispatch and doctor ship this same text, so both select the same interpreter.

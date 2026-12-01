@@ -1,8 +1,8 @@
 name: branch-lifecycle
 scope: harness
-description: Use for isolated task branches, independent lane frontiers, exact-tip
-  landing, and canonical task cleanup. Triggers on `make task-start`, `make review-ready`,
-  `make handoff-close-check`, or `make task-finish`.
+description: >-
+  Use /wb-land for task branch setup, exact-tip landing, and canonical cleanup.
+  Do not use when reviewing plans or running a within-slice test-first loop.
 mode: execution
 context_budget: 150
 makefile_target: task-start

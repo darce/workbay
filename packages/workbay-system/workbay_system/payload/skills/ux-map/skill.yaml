@@ -1,10 +1,8 @@
 name: ux-map
 scope: harness
-description: Use when inventorying product screens/zones/states/flows as a text-first
-  UX map, critiquing IA against heuristics, or projecting a flow to canvas for spatial
-  review. Triggers on Workbench or SPA task decomposition, .uxmap.json edits, and
-  planning that needs screen/flow structure before UI code, or reviewing a repo's
-  design inventory (tokens, components, assets).
+description: >-
+  Use /wb-ux-map to map screens, states and flows, critique IA, or inspect design assets.
+  Do not use when editing production UI, drawing freeform layouts, or diagramming REST sequences.
 mode: advisory
 context_budget: 80
 makefile_target: null

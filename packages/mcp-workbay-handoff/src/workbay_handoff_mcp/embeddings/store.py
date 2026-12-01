@@ -247,7 +247,8 @@ def prefetch_owned_vector_blobs(
             f"""
             SELECT text_hash, model_id, vector
             FROM concept_embeddings
-            WHERE LENGTH(vector) > 0 {dimension_sql} AND (text_hash, model_id) IN ({values_placeholders(len(part), 2)})
+            WHERE LENGTH(vector) > 0 AND typeof(vector) = 'blob' AND LENGTH(vector) IN (dim, dim * 4) {dimension_sql}
+              AND (text_hash, model_id) IN ({values_placeholders(len(part), 2)})
             """,
             (*dimension_params, *(value for pair in part for value in pair)),
         ).fetchall()
@@ -1255,7 +1256,7 @@ def _coverage_rows_for_keys(
         params: list[object] = [model_id, *(value for pair in part for value in pair)]
         for row in conn.execute(
             "SELECT entity_kind, entity_id, task_ref, text_hash, model_id, vector, dim FROM concept_embeddings "
-            f"WHERE model_id = ? AND (entity_kind, entity_id) IN ({values_placeholders(len(part), 2)})",
+            f"WHERE model_id = ? AND typeof(vector) = 'blob' AND (entity_kind, entity_id) IN ({values_placeholders(len(part), 2)})",
             params,
         ).fetchall():
             found[(str(row[0]), str(row[1]))] = tuple(row)
@@ -1419,18 +1420,28 @@ def dirty_vector_is_current(
     )
 
 
+# Accept both codecs and only count an empty, interned row if its payload
+# still exists. The owner lookup uses the partial payload-owner index.
+_USABLE_VECTOR_SQL = """typeof(e.vector) = 'blob' AND (
+    length(e.vector) IN (e.dim, e.dim * 4)
+    OR (length(e.vector) = 0 AND EXISTS (
+        SELECT 1 FROM concept_embeddings AS owner
+        WHERE owner.text_hash = e.text_hash AND owner.model_id = e.model_id AND owner.dim = e.dim
+          AND length(owner.vector) > 0 AND typeof(owner.vector) = 'blob'
+          AND length(owner.vector) IN (owner.dim, owner.dim * 4)
+    ))
+)"""
+
+
 def _concept_vector_is_current(
     conn: sqlite3.Connection, kind: str, entity_id: str, task_ref: str, source_hash: str, model_id: str, expected_dim: int
 ) -> bool:
-    row = conn.execute(
-        """SELECT vector FROM concept_embeddings
-           WHERE entity_kind = ? AND entity_id = ? AND task_ref = ? AND text_hash = ? AND model_id = ? AND dim = ?""",
+    return expected_dim > 0 and conn.execute(
+        f"""SELECT 1 FROM concept_embeddings AS e
+            WHERE entity_kind = ? AND entity_id = ? AND task_ref = ? AND text_hash = ? AND model_id = ? AND dim = ?
+              AND {_USABLE_VECTOR_SQL}""",
         (kind, entity_id, task_ref, source_hash, model_id, expected_dim),
-    ).fetchone()
-    if row is None:
-        return False
-    payload = resolve_vector_blob(conn, row[0], source_hash, model_id, expected_dim=expected_dim)
-    return expected_dim > 0 and len(payload) in (expected_dim, expected_dim * 4)
+    ).fetchone() is not None
 
 
 _LEGACY_LEXICAL = {
@@ -1638,8 +1649,8 @@ def reconciliation_candidates(
 ) -> list[tuple[object, object, object]]:
     """Newest-first ``(key, task_ref, text)`` rows of a kind with no current vector.
 
-    Current means a stored row with this ``model_id`` and the text's hash, the
-    classify_coverage_row gate. Eligibility is decided in SQL before LIMIT, so
+    Current means a usable payload with this ``model_id`` and the text's hash.
+    Eligibility is decided in SQL before LIMIT, so
     already-current rows never fill the page (prior 26141), and the correlated
     probe searches the concept_embeddings primary key. ``above``/``below`` bound
     INTEGER keys exclusively. ``changed_since`` selects the changed-text lane
@@ -1656,7 +1667,7 @@ def reconciliation_candidates(
                 SELECT 1 FROM concept_embeddings AS e
                 WHERE e.entity_kind = ? AND e.entity_id = CAST(s.{key} AS TEXT) AND e.model_id = ? AND e.dim = ?
                   AND e.task_ref = s.task_ref
-                  AND e.text_hash = workbay_concept_hash(s.{column}))
+                  AND e.text_hash = workbay_concept_hash(s.{column}) AND {_USABLE_VECTOR_SQL})
             ORDER BY s.updated_at DESC, s.{key} DESC LIMIT ?"""
         return conn.execute(sql, (changed_since, entity_kind, model_id, expected_dim, limit)).fetchall()
     # Apply before LIMIT so bookkeeping cannot starve eligible prose.
@@ -1676,7 +1687,7 @@ def reconciliation_candidates(
             SELECT 1 FROM concept_embeddings AS e
             WHERE e.entity_kind = ? AND e.entity_id = CAST(s.{key} AS TEXT) AND e.model_id = ? AND e.dim = ?
               AND e.task_ref = s.task_ref
-              AND e.text_hash = workbay_concept_hash(s.{column}))
+              AND e.text_hash = workbay_concept_hash(s.{column}) AND {_USABLE_VECTOR_SQL})
           AND workbay_concept_hash(s.{column}) IS NOT NULL
         ORDER BY s.{order} DESC{tiebreak} LIMIT ?"""
     rows: list[tuple[object, object, object]] = conn.execute(
@@ -1692,7 +1703,7 @@ def reconciliation_candidates(
                     SELECT 1 FROM concept_embeddings AS e
                     WHERE e.entity_kind = ? AND e.entity_id = a.task_ref AND e.model_id = ? AND e.dim = ?
                       AND e.task_ref = a.task_ref
-                      AND e.text_hash = workbay_concept_hash({text}))
+                      AND e.text_hash = workbay_concept_hash({text}) AND {_USABLE_VECTOR_SQL})
                 ORDER BY a.archived_at DESC, a.task_ref DESC LIMIT ?""",
                 (entity_kind, model_id, expected_dim, limit - len(rows)),
             ).fetchall()

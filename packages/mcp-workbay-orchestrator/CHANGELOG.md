@@ -3,6 +3,12 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.61] — 2026-12-01
+
+### Changed
+- Fix worktree-relocation false `nonexecution_constructor_source_unavailable` via rebound live worktree + common Git object store validation; close P0 R2 `control_path_release` and `hook_reach` followups (under-lock reach recheck, safe scalar `|| var=0`, safe literal `NAME=val cmd` prefixes).
+- Add `task_state_gc` (preserving `offload-pass-*.json` history, allowlisted orphaned locks, quarantine-rename unlink), `resource_events` `lane.terminal` S1 outbox, Wave 2A validation contract/runner/review-loop FSM, and turn timing breakdown + autofix step.
+
 ## [0.3.60] — 2026-11-30
 
 ### Changed

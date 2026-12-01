@@ -12,13 +12,17 @@ class CheckSpec:
     row_sha256: str
 
 
+# Shared bindings target the exact UTF-8 rows in Canon v0.27.1.
+_RES_02 = "25dda067e50d99d2b3bb314923015accb410473713da7220b7504bfe6488c9cc"
+_FM_02 = "2d02c33b012e525fa4b13066d78cd7580ee5b90e5a990a45486382a594d7a59a"
+
 CHECKS = (
     CheckSpec(
         "python.requests-timeout",
         "2",
         "python-ast",
         "RES-02",
-        "25dda067e50d99d2b3bb314923015accb410473713da7220b7504bfe6488c9cc",
+        _RES_02,
     ),
     CheckSpec(
         "python.silent-except",
@@ -33,5 +37,50 @@ CHECKS = (
         "markdown-plan",
         "WRIT-42",
         "3966c43b60a97b1da4e431c64d5e569e6c5dea53b7db988a83f5876a9669beab",
+    ),
+    CheckSpec("python.subprocess-timeout", "1", "python-ast", "RES-02", _RES_02),
+    CheckSpec("skill.budget-overflow", "1", "skill-yaml", "FM-02", _FM_02),
+    CheckSpec("skill.missing-negative-trigger", "1", "skill-yaml", "FM-02", _FM_02),
+    CheckSpec(
+        "skill.stale-backend-ref",
+        "1",
+        "skill-yaml",
+        "SERVE-03",
+        "f899f3340e62786a03151404562d69a4a7b6c76665f1fd11a7c52d20e72f08c7",
+    ),
+    CheckSpec(
+        "lean.no-sorry-or-axiom",
+        "1",
+        "formal-hygiene",
+        "TEST-15",
+        "870cd91cfb055b84c2d9bd164bc7bac4b0d51a3663a2b89c907d00b9bdf1eb3d",
+    ),
+    CheckSpec(
+        "formal.sync-commit-missing",
+        "1",
+        "formal-hygiene",
+        "OBS-08",
+        "31b69be97983e08cf5d5a433ad245fffe0229cb437e5bd5943342480810d8633",
+    ),
+    CheckSpec(
+        "docs.valid-canon-ids",
+        "1",
+        "canon-citations",
+        "AGT-02",
+        "c56d879691429f42c5131685652c9ee8c9df96d95ca9b4488a8fb529d6f69c48",
+    ),
+    CheckSpec(
+        "python.no-trust-remote-code",
+        "1",
+        "ml-weights",
+        "SEC-09",
+        "14aa89b0050cfab722f492eae4289ae82ca76f2eb669d386e2c13f3a97e81f48",
+    ),
+    CheckSpec(
+        "python.unsafe-torch-load",
+        "1",
+        "ml-weights",
+        "SECD-05",
+        "124d8100aa9d19a8b76115b010262eff40206a3f95c547b4b171785e282f5c29",
     ),
 )

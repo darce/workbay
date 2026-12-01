@@ -4,24 +4,28 @@ from __future__ import annotations
 
 import subprocess
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Literal
 
 from pydantic import ValidationError
-from workbay_protocol.canon_lint import CanonAdapterConfig, CanonLintFinding, CanonLintReport
+from workbay_protocol.canon_lint import CanonAdapterConfig, CanonLintFinding, CanonLintReport, CanonScanRecord
 from workbay_protocol.canon_pin import CanonPin
 from workbay_protocol.cli_contract import ExitCode
 
 from . import registry
-from .adapters import markdown, python_ast
+from .adapters import canon_citations, formal_hygiene, markdown, ml_weights, python_ast, skill_yaml
 from .canon_loader import CanonRelease, load_pinned_canon
 from .registry import CheckSpec
 
-_ADAPTERS = {
+_SKILL_ADAPTER = "skill-yaml"
+_ADAPTERS: dict[str, Callable[..., list[CanonScanRecord]]] = {
+    "canon-citations": canon_citations.scan,
+    "formal-hygiene": formal_hygiene.scan,
     "markdown-plan": markdown.scan,
+    "ml-weights": ml_weights.scan,
     "python-ast": python_ast.scan,
 }
 _GIT_TIMEOUT_SECONDS = 20
@@ -69,7 +73,7 @@ def _verified_checks(canon: CanonRelease) -> dict[str, CheckSpec]:
 
 
 def _check_route(adapter_id: str, check_ids: Sequence[str], checks: dict[str, CheckSpec]) -> None:
-    if adapter_id not in _ADAPTERS:
+    if adapter_id != _SKILL_ADAPTER and adapter_id not in _ADAPTERS:
         raise CanonRunError("unknown_adapter", f"Adapter {adapter_id!r} is not registered")
     if not check_ids:
         raise CanonRunError("invalid_route", f"Route {adapter_id!r} requires at least one check")
@@ -124,8 +128,12 @@ def _explicit_paths(files: Sequence[str]) -> set[str]:
     for name in files:
         path = PurePosixPath(name)
         if (
-            not path.parts or path.is_absolute() or ".." in path.parts
-            or PureWindowsPath(name).drive or "\\" in name or "\0" in name
+            not path.parts
+            or path.is_absolute()
+            or ".." in path.parts
+            or PureWindowsPath(name).drive
+            or "\\" in name
+            or "\0" in name
         ):
             raise CanonRunError("invalid_source_path", "Expected a workspace-relative file path", name)
         paths.add(path.as_posix())
@@ -192,40 +200,94 @@ def _scan_paths(
     findings: list[CanonLintFinding] = []
     files_checked = 0
     exempted_count = 0
+    seen_skill_findings: set[skill_yaml.SkillFinding] = set()
     routes: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
     explicit = _explicit_paths(files) if files is not None else None
+    staged_removals: set[str] = set()
+    if mode == "staged" and explicit is None and any(route.adapter_id == _SKILL_ADAPTER for route in config.routes):
+        # Disabling rename detection includes the source of each rename among the deletions.
+        removed = _git(
+            root,
+            "diff",
+            "--cached",
+            "--name-only",
+            "--no-renames",
+            "--diff-filter=D",
+            "-z",
+            "--",
+            ":(top,glob)**/skill.yaml",
+            ":(top,glob)**/body.md",
+        )
+        staged_removals = set(removed.split("\0")) - {""}
+
     for route in config.routes:
         if explicit is None:
             candidates = _git_files(root, route.paths, mode)
+            if route.adapter_id == _SKILL_ADAPTER and staged_removals:
+                checks_for_route = frozenset(route.checks)
+                affected_companions = {
+                    companion
+                    for relative in staged_removals
+                    if (companion := skill_yaml.companion_path(relative, checks_for_route)) is not None
+                }
+                if affected_companions:
+                    candidates.update(affected_companions & _git_files(root, route.paths, "tracked"))
         else:
             patterns = [PurePosixPath(pattern).parts for pattern in route.paths]
             candidates = {
-                relative for relative in explicit
+                relative
+                for relative in explicit
                 if any(_matches_glob(PurePosixPath(relative).parts, pattern) for pattern in patterns)
             }
         for relative in candidates:
             routes[relative][route.adapter_id].update(route.checks)
 
-    blobs = _index_blobs(root, sorted(routes)) if mode == "staged" and routes else {}
-    for relative, adapters in sorted(routes.items()):
+    companions = {
+        relative: companion
+        for relative, adapters in routes.items()
+        if (skill_checks := adapters.get(_SKILL_ADAPTER))
+        and (companion := skill_yaml.companion_path(relative, frozenset(skill_checks))) is not None
+    }
+    # Staged checks also need the indexed companion when only one skill file changed.
+    blobs = _index_blobs(root, sorted(set(routes).union(companions.values()))) if mode == "staged" and routes else {}
+
+    def read_source(relative: str) -> str | None:
         if mode == "staged":
-            if relative not in blobs:
-                continue
-            source = _read_blob(root, blobs[relative], relative)
-        else:
-            source = _read_source(root, relative)
+            blob = blobs.get(relative)
+            return _read_blob(root, blob, relative) if blob is not None else None
+        return _read_source(root, relative)
+
+    for relative, adapters in sorted(routes.items()):
+        source = read_source(relative)
         if source is None:
             continue
         files_checked += 1
+        companion_source = read_source(companions[relative]) if relative in companions else None
         for adapter_id, check_ids in sorted(adapters.items()):
+            enabled = frozenset(check_ids)
             try:
-                detected = _ADAPTERS[adapter_id](source, frozenset(check_ids))
+                if adapter_id == _SKILL_ADAPTER:
+                    located = skill_yaml.scan(source, enabled, path=relative, companion=companion_source)
+                else:
+                    scan = _ADAPTERS[adapter_id]
+                    if adapter_id == "canon-citations":
+                        detected = scan(source, enabled, path=relative, canon=canon)
+                    elif adapter_id == "formal-hygiene":
+                        detected = scan(source, enabled, path=relative)
+                    else:
+                        detected = scan(source, enabled)
+                    located = [(check_id, relative, line, evidence) for check_id, line, evidence in detected]
             except (SyntaxError, ValueError, RecursionError) as exc:
                 raise CanonRunError("adapter_parse_failed", str(exc), relative) from exc
-            for check_id, line, evidence in detected:
+            for record in located:
+                check_id, path, line, evidence = record
+                if adapter_id == _SKILL_ADAPTER:
+                    if record in seen_skill_findings:
+                        continue
+                    seen_skill_findings.add(record)
                 check = checks[check_id]
                 row = canon.rules[check.rule_id]
-                if (check_id, relative) in exemptions:
+                if (check_id, path) in exemptions:
                     exempted_count += 1
                     continue
                 try:
@@ -237,14 +299,14 @@ def _scan_paths(
                         check_id=check_id,
                         check_version=check.check_version,
                         adapter_id=adapter_id,
-                        path=relative,
+                        path=path,
                         line=line,
                         evidence_snippet=evidence,
                         tier=row.tier,
                     )
                 except ValidationError as exc:
                     raise CanonRunError(
-                        "finding_invalid", f"Cannot report finding for {relative!r} from {check_id}", relative
+                        "finding_invalid", f"Cannot report finding for {path!r} from {check_id}", path
                     ) from exc
                 findings.append(finding)
 
@@ -271,7 +333,13 @@ def run(
     findings, files_checked, exempted_count = ([], 0, 0)
     if command == "lint":
         findings, files_checked, exempted_count = _scan_paths(
-            root, config, canon, checks, exemptions, mode=mode, files=files,
+            root,
+            config,
+            canon,
+            checks,
+            exemptions,
+            mode=mode,
+            files=files,
         )
     report = CanonLintReport(
         command=command,

@@ -3,6 +3,11 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.1.7] — 2026-12-01
+
+### Changed
+- Add 5 Tier-0 adapters and 9 Canon `v0.27.1` static lint checks with full adapter/checkout guards.
+
 ## [0.1.6] — 2026-11-30
 
 ### Changed

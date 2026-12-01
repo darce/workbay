@@ -3,6 +3,11 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.114] — 2026-12-01
+
+### Changed
+- Advance synchronized WorkBay stack pins (`workbay-protocol==0.3.35`, `mcp-workbay-handoff==0.3.57`, `mcp-workbay-orchestrator==0.3.61`, `workbay-bootstrap==0.4.53`, `workbay-system==0.4.59`, `workbay-canon-lint>=0.1.7,<1`) shipping Wave 1, consumer worktree-relocation fix, P0 R2 `control_path_release`/`hook_reach` followups, and Wave 2A canon-lint, skills trim, validation contract, and timing/autofix upgrades.
+
 ## [0.3.113] — 2026-11-30
 
 ### Changed

@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from workbay_protocol import REPO_URL
+from workbay_protocol.release_store import InvalidHarnessError
 
 from workbay_bootstrap.install import (
     PROFILE_ALL,
@@ -1553,10 +1554,10 @@ def main(argv: list[str] | None = None) -> int:
         except (InstallExecutionError, InstallPreflightError) as exc:
             print(str(exc), file=sys.stderr)
             return 1 if exc.failure_class == "system" else 2
-        except ValueError as exc:
+        except InvalidHarnessError as exc:
             print(str(exc), file=sys.stderr)
             return 2
-        except BootstrapManifestValidationError as exc:
+        except (BootstrapManifestValidationError, ValueError) as exc:
             print(str(exc), file=sys.stderr)
             return 1
         if args.as_json:

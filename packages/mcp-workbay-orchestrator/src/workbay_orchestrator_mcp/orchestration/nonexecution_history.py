@@ -16,14 +16,16 @@ import argparse
 import base64
 import hashlib
 import json
+import logging
 import os
 import pwd
 import re
+import sqlite3
 import stat
 import subprocess
 import sys
 import tempfile
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -42,7 +44,15 @@ from .invocation_disposition import (
     regular_bytes,
 )
 from .offload_preflight import _canonical_branch_ref
-from .review_cycle_dispatch import authority, registered_lane
+from .review_cycle_dispatch import _subject_probe, authority, registered_lane
+
+logger = logging.getLogger(__name__)
+
+
+# WorkBay release floor for removing the compatibility path. Check history
+# scans for remaining hits after retained records are migrated and rollback
+# no longer depends on this reader.
+LEGACY_PRE_BINDING_COMPAT_SUNSET_VERSION = "0.2.2"
 
 
 class NonexecutionHold(ValueError):
@@ -562,6 +572,16 @@ def _engine_refusal_candidate(state, pass_id):
     if not (registry or shared_path):
         return False
     if shared_path and _is_legacy_pre_binding_shared_path_refusal(state, pass_id):
+        logger.info(
+            "Legacy shared-path refusal %r used compatibility path (sunset %s)",
+            pass_id,
+            LEGACY_PRE_BINDING_COMPAT_SUNSET_VERSION,
+            extra={
+                "event": "legacy_pre_binding_shared_path_refusal",
+                "pass_id": pass_id,
+                "sunset_version": LEGACY_PRE_BINDING_COMPAT_SUNSET_VERSION,
+            },
+        )
         return False
 
     reason = _ENGINE_REFUSAL_UNPROVEN
@@ -1284,7 +1304,7 @@ def _authenticated_invocation_scope(
     return "constructor"
 
 
-def _constructor_source(repo, state_dir, worktree):
+def _constructor_source(repo, state_dir, worktree, *, expected_branch=None):
     """Prove a retained lane is a live worktree of this host authority.
 
     A receipt's source path is not itself authority. Same objects in a clone,
@@ -1294,10 +1314,10 @@ def _constructor_source(repo, state_dir, worktree):
     from workbay_handoff_mcp import RuntimeConfig
 
     reason = "nonexecution_constructor_source_mismatch"
-    _require(isinstance(worktree, str) and Path(worktree).is_absolute(), reason)
+    _require(isinstance(worktree, str) and "\0" not in worktree and Path(worktree).is_absolute(), reason)
     source = Path(worktree)
     try:
-        _require(source == source.resolve(strict=True) and source.is_dir(), reason)
+        _require(not source.is_symlink() and source == source.resolve(strict=True) and source.is_dir(), reason)
         marker = source / ".git"
         _require(not marker.is_symlink(), reason)
         marker_raw = regular_bytes(marker) if marker.is_file() else None
@@ -1320,11 +1340,56 @@ def _constructor_source(repo, state_dir, worktree):
             and RuntimeConfig.for_repo(source).state_dir.resolve(strict=True) == state_dir.resolve(strict=True),
             reason,
         )
+        if expected_branch is not None:
+            _require(_git(source, "symbolic-ref", "--quiet", "HEAD") == expected_branch, reason)
         if marker_raw is not None:
             _require(regular_bytes(marker) == marker_raw, reason)
             _require(regular_bytes(git_dir / "gitdir") == backlink, reason)
-    except (OSError, subprocess.SubprocessError) as exc:
+    except (DispositionHold, OSError, RuntimeError, UnicodeError, subprocess.SubprocessError) as exc:
         raise NonexecutionHold("nonexecution_constructor_source_unavailable") from exc
+
+
+def _authenticate_constructor_source(repo, state_dir, db_path, original, source_head, *, v2):
+    mismatch = "nonexecution_constructor_source_mismatch"
+    unavailable = "nonexecution_constructor_source_unavailable"
+    worktree = original.get("worktree_path")
+    _require(isinstance(worktree, str) and Path(worktree).is_absolute(), mismatch)
+    old = Path(worktree)
+    try:
+        present = _entry_exists(old)
+    except (OSError, ValueError) as exc:
+        raise NonexecutionHold(unavailable) from exc
+    if present:
+        _constructor_source(repo, state_dir, worktree)
+        return
+
+    from workbay_handoff_mcp.shared_schema import connect_handoff_db
+
+    try:
+        with closing(connect_handoff_db(db_path, read_only=True)) as conn:
+            row = conn.execute(
+                "SELECT * FROM worktree_lanes WHERE id=? AND task_ref=? AND lane_id=? AND branch=?",
+                (original["id"], original["task_ref"], original["lane_id"], original["branch"]),
+            ).fetchone()
+    except (OSError, sqlite3.Error) as exc:
+        raise NonexecutionHold(unavailable) from exc
+    _require(row is not None and row["worktree_path"] != worktree, unavailable)
+    if v2 and "identity_seq" in row.keys():
+        # The AUTOINCREMENT row ID pins the registration. Its identity cursor
+        # advances on path changes, so require it to have stayed the same or
+        # advanced while retaining the original cursor in the receipt.
+        seq = row["identity_seq"]
+        _require(type(seq) is int and seq >= original["identity_seq"], mismatch)
+
+    expected_branch, _ = _canonical_branch_ref(original["branch"])
+    _require(expected_branch is not None, mismatch)
+    _constructor_source(repo, state_dir, row["worktree_path"], expected_branch=expected_branch)
+    try:
+        _subject_probe(repo, "--no-replace-objects", "cat-file", "-e", f"{source_head}^{{commit}}", check=True)
+        present = _entry_exists(old)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise NonexecutionHold(unavailable) from exc
+    _require(not present, mismatch)
 
 
 def _authenticated_constructor(repo, state_dir, pass_id, state, raw, *, scan_auth: _ScanAuthority | None = None):
@@ -1411,6 +1476,7 @@ def _authenticated_constructor(repo, state_dir, pass_id, state, raw, *, scan_aut
     config = RuntimeConfig.for_repo(repo)
     original = identity["binding"]
     frozen = state.get("lane_cycle_binding") or {}
+    source_head = identity["source_head"]
     _require(isinstance(original, dict) and isinstance(frozen, dict), "nonexecution_constructor_source_mismatch")
     binding_fields = dict(
         row_id="id",
@@ -1429,10 +1495,12 @@ def _authenticated_constructor(repo, state_dir, pass_id, state, raw, *, scan_aut
         and (not v2 or type(original.get("identity_seq")) is int and original["identity_seq"] > 0)
         and _encoded({key: frozen.get(key) for key in binding_fields})
         == _encoded({key: original.get(field) for key, field in binding_fields.items()})
-        and identity["source_head"] == identity["request"]["start_head_ref"],
+        and isinstance(source_head, str)
+        and re.fullmatch("[0-9a-f]{40}", source_head)
+        and source_head == identity["request"]["start_head_ref"],
         "nonexecution_constructor_source_mismatch",
     )
-    _constructor_source(repo, state_dir, original["worktree_path"])
+    _authenticate_constructor_source(repo, state_dir, config.db_path, original, source_head, v2=v2)
     base = original["source_base_sha"] if v2 else frozen.get("source_base_sha")
     # A route disagreement stops before reserving or executing. A v2 receipt
     # can prove that fact even when the fresh lane had no pinned base, provided
@@ -1456,13 +1524,11 @@ def _authenticated_constructor(repo, state_dir, pass_id, state, raw, *, scan_aut
     # checks at the effect boundary (CON-11, OSTEP ch. 32).
     try:
         _require(
-            isinstance(identity["source_head"], str)
-            and re.fullmatch("[0-9a-f]{40}", identity["source_head"])
-            and _git(repo, "rev-parse", identity["source_head"] + "^{tree}") == identity["source_tree"],
+            _git(repo, "rev-parse", source_head + "^{tree}") == identity["source_tree"],
             "nonexecution_constructor_source_mismatch",
         )
         if base is not None:
-            _git(repo, "merge-base", "--is-ancestor", base, identity["source_head"])
+            _git(repo, "merge-base", "--is-ancestor", base, source_head)
     except subprocess.SubprocessError as exc:
         raise NonexecutionHold("nonexecution_constructor_source_mismatch") from exc
     _require_clear_disposition(state_dir, pass_id, state, raw)

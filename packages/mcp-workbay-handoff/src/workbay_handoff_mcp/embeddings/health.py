@@ -30,6 +30,10 @@ def utc_now_ms() -> int:
     return time.time_ns() // 1_000_000
 
 
+def pending_dirty_count(conn: sqlite3.Connection) -> int:
+    return int(conn.execute(f"SELECT count(*) FROM embed_dirty WHERE {_EMBED_DIRTY_PENDING_SQL}").fetchone()[0])
+
+
 def embedding_policy_disabled(env: Mapping[str, str]) -> bool:
     truthy = {"1", "true", "yes", "on"}
     return any(
@@ -285,7 +289,7 @@ def read_embed_health(
                 anchor["anchor_last_progress_at_ms"] = reconcile.get("anchor_last_progress_at_ms")
             except (TypeError, ValueError):
                 anchor["anchor_error_code"] = "embed_health_anchor_observation_invalid"
-        pending = conn.execute(f"SELECT count(*) FROM embed_dirty WHERE {_EMBED_DIRTY_PENDING_SQL}").fetchone()[0]
+        pending = pending_dirty_count(conn)
         oldest = conn.execute(
             f"SELECT changed_at_ms FROM embed_dirty WHERE {_EMBED_DIRTY_PENDING_SQL} ORDER BY changed_at_ms LIMIT 1"
         ).fetchone()

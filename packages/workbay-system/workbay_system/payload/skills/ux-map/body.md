@@ -20,9 +20,9 @@ Use this skill when:
 - reviewing a consumer repo's design inventory: tokens, components and assets
 
 Reading tokens, components and assets in the read-only Library is in scope.
-Editing tokens or production CSS/TSX through Design Canvas is out of scope, as
-are freeform drag layout, screenshot annotation and REST sequence diagrams
-(those stay in existing Mermaid data-flow docs).
+Do not use when editing tokens or production CSS/TSX through Design Canvas,
+laying out elements freeform, annotating screenshots, or diagramming REST
+sequences. Keep REST sequence diagrams in the existing Mermaid data-flow docs.
 
 ## Goal
 

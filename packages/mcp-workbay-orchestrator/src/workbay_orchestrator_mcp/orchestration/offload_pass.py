@@ -11505,6 +11505,7 @@ def run_offload_pass_engine(
     detached_job_id: str | None = None
     detached_job_attempt: int | None = None
     detached_completion_record: dict[str, Any] | None = None
+    detached_review_gate = False
     # Capture once, before execute can consume the brief or a newer dispatch arrives.
     try:
         original_dispatch_id = _open_dispatch_id(task_ref, lane_id)
@@ -14106,23 +14107,22 @@ def run_offload_pass_engine(
             review_defer_terminal = False
             try:
                 if detached_completion_record is not None and detached_completion_record.get("rc") == 4:
-                    detached_spec_rc4 = detached_completion_record.get("spec")
-                    detached_paths_rc4 = _detached_artifact_paths(
-                        detached_spec_rc4.get("argv") if isinstance(detached_spec_rc4, dict) else None,
-                        Path(worktree_path),
-                    )
-                    if not review_lane:
-                        if not (
-                            exec_probe.get("handoff_action") == "needs_guidance"
-                            and _detached_rc4_has_typed_needs_guidance(detached_paths_rc4.get("result"))
-                        ):
+                    needs_guidance = exec_probe.get("handoff_action") == "needs_guidance"
+                    if not _detached_rc4_review_exempt(
+                        lane_kind, lane_kind_confirmed, is_review_gate=detached_review_gate
+                    ):
+                        # Admission checked the artifact before install. Recheck
+                        # the current bytes before treating them as a handoff.
+                        spec = detached_completion_record.get("spec")
+                        paths = _detached_artifact_paths(
+                            spec.get("argv") if isinstance(spec, dict) else None, Path(worktree_path)
+                        )
+                        if not (needs_guidance and _detached_rc4_has_typed_needs_guidance(paths.get("result"))):
                             outcome = "transport_failure"
                             failed_stage = "execute"
                             error_reason = "detached remote job exited rc=4 without a typed needs_guidance handoff"
                             break
-                        wd._handoff_phase(run_ctx, False)
-                        raise StopIteration("needs_guidance")
-                    if exec_probe.get("handoff_action") == "needs_guidance":
+                    if needs_guidance:
                         wd._handoff_phase(run_ctx, False)
                         raise StopIteration("needs_guidance")
                 while True:
@@ -15273,13 +15273,15 @@ def run_offload_pass_engine(
                         )
                         rc4_admitted = False
                         if is_requested_completion and stage in {"done", "completed"} and job_rc == 4:
+                            # Capture the persisted gate kind before the engine
+                            # publishes its own running state.
+                            detached_review_gate = _is_detached_review_gate(previous_pass)
                             lane_kind_for_rc4, lane_kind_confirmed = _lane_kind(
                                 Path(orchestrator_root), task_ref, lane_id
                             )
-                            is_review_gate_rc4 = previous_pass.get("kind") == "review_gate" and isinstance(
-                                previous_pass.get("review_gate_context"), dict
-                            )
-                            if is_review_gate_rc4 or (lane_kind_confirmed and lane_kind_for_rc4 == "review"):
+                            if _detached_rc4_review_exempt(
+                                lane_kind_for_rc4, lane_kind_confirmed, is_review_gate=detached_review_gate
+                            ):
                                 rc4_admitted = True
                             elif lane_kind_confirmed and lane_kind_for_rc4 == "implement":
                                 job_spec = existing_job.get("spec")
@@ -15476,6 +15478,17 @@ def _detached_collection_manifest(paths: dict[str, Path]) -> dict[str, Any]:
             os.close(directory_fd)
         manifest[name] = {"path": str(path), "sha256": digest.hexdigest(), "bytes": size}
     return manifest
+
+
+def _is_detached_review_gate(pass_state: dict[str, Any]) -> bool:
+    return pass_state.get("kind") == "review_gate" and isinstance(pass_state.get("review_gate_context"), dict)
+
+
+def _detached_rc4_review_exempt(
+    lane_kind: str | None, lane_kind_confirmed: bool, *, is_review_gate: bool
+) -> bool:
+    """A persisted gate or confirmed review lane can finish without a commit."""
+    return is_review_gate or (lane_kind_confirmed and lane_kind == "review")
 
 
 def _detached_rc4_has_typed_needs_guidance(result_path: Path | None) -> bool:
@@ -16007,7 +16020,7 @@ def _complete_remote_pass_owned(
         }
 
     pass_state = read_pass_state(resolved_state_dir, pass_id, strict=True) or {}
-    is_review_gate = pass_state.get("kind") == "review_gate" and isinstance(pass_state.get("review_gate_context"), dict)
+    is_review_gate = _is_detached_review_gate(pass_state)
     if "plan_review_binding" in spec:
         # A plan review has no lane-pass configuration. Its original
         # coordinator owns collection and the canonical review verdict.
@@ -16713,8 +16726,9 @@ def _complete_remote_pass_owned(
     except OSError as exc:
         return custody_hold("detached_artifact_persistence_retryable", error=str(exc))
     lane_kind, lane_kind_confirmed = (None, False) if is_review_gate else _lane_kind(root, task_ref, lane_id)
-    is_review_lane = lane_kind_confirmed and lane_kind == "review"
-    review_gate_success_rc = (is_review_gate or is_review_lane) and vm_rc in (0, 4)
+    review_gate_success_rc = vm_rc in (0, 4) and _detached_rc4_review_exempt(
+        lane_kind, lane_kind_confirmed, is_review_gate=is_review_gate
+    )
     if not retained and not reharvest_open:
         # collect propagates the VM exit status, so a failed execution's receive
         # uses fresh destinations. Old artifacts can never certify a failed fetch.

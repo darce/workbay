@@ -1,6 +1,7 @@
 name: refactor
-description: Produce a structured refactoring evaluation for a codebase area and sequence
-  the highest-value remediation work.
+description: >-
+  Use /wb-refactor to assess code health and sequence behavior-preserving changes.
+  Do not use when fixing a known bug, auditing security, or reviewing a merge candidate.
 mode: advisory
 context_budget: 200
 makefile_target: null

@@ -8,7 +8,7 @@ Remote preference: on a `remote_only` install (`--with-remote`), delegation-elig
 
 ## Trigger
 
-Use for new or changed production behavior and when `make slice-start` is the required lifecycle step. Planning, review, and handoff bookkeeping have separate owners. A documentation protocol correction can be verified with existing materialization/contracts without inventing a failing prose-mirroring test.
+Use for new or changed production behavior and when `make slice-start` is the required lifecycle step. Do not use when work is planning, review, handoff bookkeeping, or prose-only with no behavior change. Verify documentation protocol corrections with existing materialization checks and contracts.
 
 ## Canonical Policy
 

@@ -36,13 +36,14 @@ _CHANGED_SINCE_SLACK = "-300 seconds"
 
 PENDING_PROBE_TIMEOUT_SECONDS = 1.0
 _HEARTBEAT_INTERVAL_SECONDS = 10.0
+_HEARTBEAT_WRITE_SECONDS = 0.1
 _ORPHAN_PAGE_ROWS = 512
 _PROJECTION_TABLES: tuple[store.ProjectionTable, ...] = ("concept_embeddings", "embed_source_lexical")
 _COLD_PROVIDER_REASONS = frozenset({"cold", "sidecar_cold", "loading", "starting", "handoff_busy"})
-_TRANSIENT_PROVIDER_REASONS = _COLD_PROVIDER_REASONS | {
-    "deadline", "load_deadline", "embedding_deferred", "unavailable", "sidecar_unavailable",
-    "not_running", "socket_missing", "connection_refused", "api_busy", "api_timeout",
+_PROVIDER_RETRY_REASONS = _COLD_PROVIDER_REASONS | {
+    "load_deadline", "unavailable", "sidecar_unavailable", "not_running", "socket_missing", "connection_refused", "api_busy",
 }
+_TRANSIENT_PROVIDER_REASONS = _PROVIDER_RETRY_REASONS | {"deadline", "embedding_deferred", "api_timeout"}
 
 # Only reconciliation calls take this fence; embed-on-write/backfill and the
 # other concept/source writers do not. It bounds inference, not publication.
@@ -225,6 +226,7 @@ def _prepare_dirty(
     """Do model-free work and collect inference candidates which sweeps can miss."""
     markers = store.pending_dirty_markers(conn, limit=limit, after=cursor.dirty_after)
     if cursor.dirty_after is not None and not markers:
+        cursor.dirty_after = None
         markers = store.pending_dirty_markers(conn, limit=limit)
     full = len(markers) == limit
     current_count = 0
@@ -232,7 +234,7 @@ def _prepare_dirty(
 
     def pages() -> Iterator[tuple[store.DirtyMarker, bool]]:
         yield from ((marker, True) for marker in markers)
-        if include_recent and full and candidates and not stopped():
+        if include_recent and full and not stopped():
             # The head page can be full of backlog by the time new writes
             # arrive. Give recent work a bounded lookup on the same index.
             head_keys = {(marker.kind, marker.entity_id) for marker in markers}
@@ -243,6 +245,8 @@ def _prepare_dirty(
     for marker, from_head in pages():
         if stopped():
             return candidates, False
+        if from_head:
+            cursor.dirty_after = marker.order_key
         source = store.read_concept_source(conn, marker.kind, marker.entity_id)
         source_hash = store._concept_hash_or_none(source[1]) if source is not None else None
         current = (
@@ -268,8 +272,6 @@ def _prepare_dirty(
             _table, key, _column = store.CONCEPT_SOURCES[marker.kind]
             entity_key = store._source_key(key, marker.entity_id)
             candidates.setdefault(marker.kind, []).append((marker.changed_at_ms, (entity_key, *source)))
-        if from_head:
-            cursor.dirty_after = marker.order_key
     if not full:
         cursor.dirty_after = None
     return candidates, full and current_count == limit
@@ -298,7 +300,7 @@ def reconcile_concept_embeddings(
     row_timeout_seconds: float | None = None,
     _idle: bool = False,
     _visit_dirty: bool = True,
-    _provider_error: str | None = None,
+    _warm_provider: Callable[[float], tuple[store.SupportsEmbed | None, str | None]] | None = None,
 ) -> ReconciliationCounts:
     """Embed at most max_rows pending source fields, publishing one per transaction.
 
@@ -306,9 +308,10 @@ def reconcile_concept_embeddings(
     Ready dirty text gets an inference turn before the ordinary source sweep. Only rows sent to inference are charged
     against ``max_rows``; a row found current costs nothing. Publication reuses
     backfill's classification, truncation, budget isolation and source
-    revalidation. Only warm providers may drain. Caller commits foreign work
-    first. Budgets include discovery/inference/SQL; cancellation is checked
-    between phases and before publishing a result. Each inference gets at most
+    revalidation. The serving worker can warm a provider and use the same dirty
+    page in this pass. Caller commits foreign work first. Budgets include discovery,
+    warm-up, inference and SQL. Cancellation is checked between phases and before
+    publishing a result. Each inference gets at most
     ``row_timeout_seconds`` (default min(30, max_seconds / 4)) and the remaining
     pass time. At most two reconciliation inferences may be live per process,
     including abandoned workers; none can publish from the background.
@@ -321,7 +324,9 @@ def reconcile_concept_embeddings(
     if conn.in_transaction:
         raise RuntimeError("reconciliation refused an open caller transaction")
     cursor = cursor if cursor is not None else ReconciliationCursor()
-    deadline = time.monotonic() + max_seconds
+    heartbeat_deadline = time.monotonic() + max_seconds
+    # Leave room to record the outcome of a pass that exhausts its work budget.
+    deadline = heartbeat_deadline - min(_HEARTBEAT_WRITE_SECONDS, max_seconds / 10)
     result: ReconciliationCounts = {"status": "bounded", "scanned": 0, "stored": 0, "failed": 0}
 
     def stopped():
@@ -337,49 +342,21 @@ def reconcile_concept_embeddings(
         return result
     disabled = health.embedding_policy_disabled(os.environ)
     desired_revision, configured_model = health.desired_embedding_identity(os.environ)
-    warm = not disabled and provider is not None and store._provider_is_warm(provider)
-    target = store.semantic_target(provider if warm else None)
+    # Preparing a dirty page only needs the index identity. The provider is
+    # selected and checked after discovery if this pass needs inference.
+    target = store.semantic_target(None)
+    if target is None and not disabled and provider is not None:
+        target = store.semantic_target(provider)
     runtime: health.RuntimeState = "unknown"
     artifact: health.ArtifactState = "unknown"
     served_revision: str | None = None
-    if disabled:
-        result["status"] = "disabled"
-    elif warm and target is not None:
-        runtime = "ready"
-        served_revision = target.revision or target.model_id
-        if target.revision is not None:
-            artifact = "verified"  # A verified local load or a full-revision warm ping.
-    elif warm:
-        runtime = "unavailable"
-        result["status"] = "provider_unavailable"
-        _provider_error = "served_revision_mismatch"
-    elif _provider_error:
-        if _provider_error in _TRANSIENT_PROVIDER_REASONS:
-            runtime = "cold" if _provider_error in _COLD_PROVIDER_REASONS else "unavailable"
-            result["status"] = "provider_cold"
-        else:
-            runtime = "failed"
-            result["status"] = "provider_unavailable"
-        if _provider_error in {"missing", "unreadable"}:
-            artifact = "missing"
-        elif _provider_error in {"sha_mismatch", "invalid_artifact_pin", "corrupt"}:
-            artifact = "invalid"
-    elif provider is not None:
-        runtime = "cold"
-        result["status"] = "provider_cold"
-    elif not _idle:
-        runtime = "unavailable"
-        result["status"] = "provider_unavailable"
+    provider_error: str | None = None
     model_id = target.model_id if target is not None else None
     dim = target.dim if target is not None else store.EMBEDDING_DIM
     # The configured identity can acknowledge existing vectors without loading a provider.
-    if _idle and not disabled and provider is None and not _provider_error:
+    if _idle and not disabled and model_id is None and provider is None:
         model_id = configured_model or store.resolve_embedding_model_id()
     outcomes: Counter[str] = Counter()
-    if result["status"] == "provider_unavailable":
-        outcomes["skipped_no_provider"] += 1
-    elif result["status"] == "provider_cold":
-        outcomes["embedding_deferred"] += 1
     coverage: health.CoverageState = "unknown"
     sweep_counts: dict[str, object] | None = None
     progress_at: int | None = None
@@ -402,6 +379,7 @@ def reconcile_concept_embeddings(
     outbox = False
     durable_health = False
     reverse_complete = False
+    coverage_attempted = False
     lexical_indexes: frozenset[str] = frozenset()
     transient_reason: str | None = None
 
@@ -411,7 +389,7 @@ def reconcile_concept_embeddings(
             return
         now = health.utc_now_ms()
         policy_disabled = health.embedding_policy_disabled(os.environ)
-        error = _provider_error or transient_reason
+        error = provider_error or transient_reason
         observed_runtime = runtime
         if runtime == "ready" and isinstance(provider, OpenAIEmbeddingProvider):
             observed_runtime = provider.runtime_observation_state(freshness_window_s=health.DEFAULT_STALE_AFTER_MS / 1000)
@@ -423,13 +401,34 @@ def reconcile_concept_embeddings(
         elif outcomes["deferred"] or outcomes["embedding_deferred"]:
             error = error or ("deferred" if outcomes["deferred"] else "embedding_deferred")
         lexical_error = "lexical_fts_unavailable" if outbox and lexical_indexes != store.LEXICAL_INDEXES else None
-        counters: dict[str, object] = {**result, **outcomes, "failed": outcomes["failed"], "model_id": model_id, "dim": dim}
-        if sweep_counts is not None:
-            counters["sweep_coverage"] = sweep_counts
-        if lexical_error is not None:
-            counters["lexical_error"] = lexical_error
-        error = error or lexical_error
+        write_deadline = min(heartbeat_deadline if final else deadline, time.monotonic() + _HEARTBEAT_WRITE_SECONDS)
+        if tracked:
+            setattr(conn, "_handoff_deadline", write_deadline)
+        conn.set_progress_handler(lambda: int(time.monotonic() >= write_deadline), 1000)
         try:
+            if not tracked:
+                conn.execute(f"PRAGMA busy_timeout={max(0, int((write_deadline - time.monotonic()) * 1000))}")
+            pending = health.pending_dirty_count(conn) if outbox else None
+            if final and pending and result["status"] == "complete":
+                result["status"] = "bounded"  # Semantic coverage can finish before lexical acknowledgement.
+            error = error or lexical_error
+            if final and coverage_attempted and sweep_at is None and result["status"] != "cancelled":
+                error = error or "coverage_unknown"
+            if result["status"] == "reconciliation_unavailable":
+                error = error or "reconciliation_unavailable"
+            if (
+                final and pending and _visit_dirty and progress_at is None
+                and not policy_disabled and result["status"] != "cancelled"
+            ):
+                error = error or "dirty_reconciliation_stalled"
+            counters: dict[str, object] = {
+                **result, **outcomes, "failed": outcomes["failed"], "model_id": model_id, "dim": dim,
+                "pending_dirty": pending,
+            }
+            if sweep_counts is not None:
+                counters["sweep_coverage"] = sweep_counts
+            if lexical_error is not None:
+                counters["lexical_error"] = lexical_error
             with conn:
                 health.record_embed_health(
                     conn,
@@ -456,6 +455,10 @@ def reconcile_concept_embeddings(
                 )
         except (sqlite3.Error, TimeoutError):
             _log.warning("embedding reconciliation could not record its heartbeat", exc_info=True)
+        finally:
+            conn.set_progress_handler(None, 0)
+            if tracked:
+                setattr(conn, "_handoff_deadline", deadline)
         latest_heartbeat = time.monotonic()
 
     def visit_reverse_page() -> None:
@@ -478,18 +481,18 @@ def reconcile_concept_embeddings(
         reverse_complete = all(table in cursor.reverse_after for table in _PROJECTION_TABLES) and all(
             after is None for after in cursor.reverse_after.values()
         )
-        if reverse_complete:
-            cursor.reverse_after.clear()
 
     def measure_coverage() -> None:
-        nonlocal coverage, sweep_at, sweep_counts
+        nonlocal coverage, sweep_at, sweep_counts, coverage_attempted
         if model_id is None or stopped():
             return
+        coverage_attempted = True
         try:
             while outbox and not reverse_complete:
                 visit_reverse_page()
                 if stopped():
                     return
+                pulse()
             measured = _read_coverage(conn, model_id, dim, stopped)
             if not stopped() and (target is None or target.is_current()):
                 coverage = health.coverage_state(measured)
@@ -513,27 +516,71 @@ def reconcile_concept_embeddings(
         durable_health = "embed_health" in names
         if outbox:
             lexical_indexes = store.available_lexical_indexes(conn)
-        pulse(final=True)
         dirty, current_page_full = (
             _prepare_dirty(
                 conn, cursor, target, lexical_indexes, max(64, max_rows * 4), stopped, outcomes,
-                include_recent=warm and target is not None and not _idle,
+                include_recent=not disabled and (_warm_provider is not None or (provider is not None and not _idle)),
             )
             if outbox and _visit_dirty else ({}, False)
         )
         if outcomes["dirty_progress"]:
             progress_at = health.utc_now_ms()
-        if outbox and (_idle or current_page_full or not warm or target is None):
+        if stopped():
+            return result
+
+        # A dirty candidate is direct evidence that this page needs inference.
+        # Use it in this pass before visiting another page or doing a source census.
+        drain = not _idle or (_warm_provider is not None and bool(dirty))
+        model_free_page = current_page_full and not dirty
+        if drain and not disabled and not model_free_page and _warm_provider is not None:
+            pulse()
+            provider, provider_error = _warm_provider(deadline - time.monotonic())
+            warm = provider is not None and provider_error is None
+        else:
+            warm = not disabled and provider is not None and store._provider_is_warm(provider)
+        if warm:
+            target = store.semantic_target(provider)
+            if target is not None:
+                model_id, dim = target.model_id, target.dim
+
+        if disabled:
+            result["status"] = "disabled"
+        elif warm and target is not None:
+            runtime = "ready"
+            served_revision = target.revision or target.model_id
+            if target.revision is not None:
+                artifact = "verified"  # A verified local load or a full-revision warm ping.
+        elif warm:
+            runtime = "unavailable"
+            result["status"] = "provider_unavailable"
+            provider_error = "served_revision_mismatch"
+        elif provider_error in _TRANSIENT_PROVIDER_REASONS or (provider is not None and provider_error is None):
+            runtime = "unavailable" if provider_error and provider_error not in _COLD_PROVIDER_REASONS else "cold"
+            if drain:
+                result["status"] = "provider_cold"
+        elif drain and not model_free_page:
+            runtime = "failed" if provider_error else "unavailable"
+            result["status"] = "provider_unavailable"
+            provider_error = provider_error or "provider_unavailable"
+        if provider_error in {"missing", "unreadable"}:
+            artifact = "missing"
+        elif provider_error in {"sha_mismatch", "invalid_artifact_pin", "corrupt"}:
+            artifact = "invalid"
+        if result["status"] == "provider_unavailable":
+            outcomes["skipped_no_provider"] += 1
+        elif result["status"] == "provider_cold":
+            outcomes["embedding_deferred"] += 1
+
+        if outbox and (not drain or not warm or target is None or model_free_page):
             visit_reverse_page()
-        if current_page_full:
+        if model_free_page:
             # A page of current vectors needs no forward census to acknowledge it.
             return result
-        if _idle:
-            if result["status"] == "bounded":
-                if dirty:
-                    result["status"] = "pending"
-                elif cursor.dirty_after is None or not _visit_dirty:
-                    measure_coverage()
+        if not drain:
+            if result["status"] == "bounded" and dirty:
+                result["status"] = "pending"
+            elif not disabled and not dirty and (cursor.dirty_after is None or not _visit_dirty):
+                measure_coverage()
             return result
         if not warm or provider is None or model_id is None or target is None:
             return result
@@ -592,6 +639,7 @@ def reconcile_concept_embeddings(
             if marker is not None:
                 failure_key = (kind, entity_id, marker.epoch, marker.changed_at_ms, model_id)
                 if failure_key in cursor.dirty_failures:
+                    outcomes["retry_pending"] += 1
                     src.done.add(key)
                     continue
                 captured_source = store.read_concept_source(conn, kind, entity_id)
@@ -748,26 +796,37 @@ def reconcile_concept_embeddings(
                 # cannot starve older keys; the coverage census reopens it. A
                 # lock is transient: leave it outside the prefix for the next pass.
                 result["failed"] += 1
+                _log.warning("embedding reconciliation deferred %s/%s", kind, key, exc_info=True)
                 if not store._is_sqlite_lock_error(exc):
-                    src.done.add(key)
                     reason = getattr(exc, "reason", None) or getattr(exc, "kind", None)
                     if reason in _TRANSIENT_PROVIDER_REASONS:
                         transient_reason = transient_reason or reason
                         outcomes["deferred" if reason in {"deadline", "api_timeout"} else "embedding_deferred"] += 1
+                        if reason in _PROVIDER_RETRY_REASONS:
+                            result["status"] = "provider_cold"
+                            break  # The same provider serves every row. Retry on the next scheduled visit.
                     else:
                         outcomes["failed"] += 1
                         if failure_key is not None:
                             cursor.dirty_failures.add(failure_key)
+                    src.done.add(key)
                 else:
                     outcomes["write_lock_deferred"] += 1
-                _log.warning("embedding reconciliation deferred %s/%s", kind, key, exc_info=True)
         cursor.source = (cursor.source + 1) % source_count
         if exhausted and result["status"] == "bounded" and charged < max_rows and not stopped():
             # Cursor marks and bounded candidate pages only guide discovery.
             # Verify completion from a single source/vector snapshot.
             measure_coverage()
+    except (sqlite3.Error, TimeoutError):
+        if not stopped():
+            result["status"] = "reconciliation_unavailable"
+        raise
     finally:
+        if progress_at is None and outcomes["dirty_progress"]:
+            progress_at = health.utc_now_ms()
         pulse(final=True)
+        if reverse_complete and (not coverage_attempted or sweep_at is not None):
+            cursor.reverse_after.clear()
         if model_id is not None and result["status"] == "pending" and sweep_at is not None:
             # Reopen discovery for deferred or changed sources inside marked ranges.
             for src in sources:
@@ -775,6 +834,10 @@ def reconcile_concept_embeddings(
             cursor.dirty_failures.clear()
         elif model_id is not None:
             _record_marks(cursor, sources, model_id, discovery_limit)
+        if coverage_attempted and sweep_at is None and outcomes["retry_pending"] and not result["failed"]:
+            # An unfinished census cannot keep previously failed dirty epochs
+            # suppressed once the worker has run out of other candidates.
+            cursor.dirty_failures.clear()
         if len(cursor.dirty_failures) > 4096:
             cursor.dirty_failures.clear()
         # Cleanup must work even when either phase's deadline has expired.
@@ -818,17 +881,31 @@ def has_pending_concept_embeddings(
 
 
 def _resolve_drain_provider(max_seconds: float) -> tuple[store.SupportsEmbed | None, str | None]:
+    # The shared loader or detached sidecar may continue after this worker's
+    # wait. Give it several seconds per visit while keeping heartbeats fresh.
+    deadline = time.monotonic() + min(max_seconds, _HEARTBEAT_INTERVAL_SECONDS)
     provider = None
     try:
+        if max_seconds <= 0 or health.embedding_policy_disabled(os.environ):
+            return None, None
         provider = store._resolve_provider()
         if provider is None:
             return None, health.configured_artifact_problem(os.environ)
+        if store._provider_is_warm(provider):
+            return provider, None
+        loader = getattr(provider, "_ensure_loaded_with_timeout", None)
+        if not callable(loader):
+            return None, "cold"
+        remaining = deadline - time.monotonic()
+        if isinstance(provider, store.EmbeddingProvider):
+            remaining = min(remaining, store.resolve_embed_load_timeout_seconds())
+        if remaining <= 0:
+            return None, "embedding_deferred"
+        loader(timeout_seconds=remaining, timeout_message="reconciliation warm-up timed out")
         if not store._provider_is_warm(provider):
-            loader = getattr(provider, "_ensure_loaded_with_timeout", None)
-            if callable(loader):
-                loader(timeout_seconds=min(1.0, max_seconds), timeout_message="reconciliation warm-up timed out")
+            return None, "cold"
     except TimeoutError:
-        return provider, "embedding_deferred"
+        return None, "embedding_deferred"
     except Exception as exc:
         return None, getattr(exc, "reason", None) or getattr(exc, "kind", None) or "provider_failed"
     return provider, None
@@ -857,6 +934,12 @@ def embedding_reconciliation_lifespan(
             configure_runtime(config)  # ContextVars do not propagate to threads.
             provider: store.SupportsEmbed | None = None
             sweep_pending = False
+
+            def warm_provider(remaining: float) -> tuple[store.SupportsEmbed | None, str | None]:
+                nonlocal provider
+                provider, error = _resolve_drain_provider(remaining)
+                return provider, error
+
             while not cancel.is_set():
                 try:
                     disabled = health.embedding_policy_disabled(os.environ)
@@ -876,32 +959,16 @@ def embedding_reconciliation_lifespan(
                         if disabled or (provider is not None and store.semantic_target(provider) is None):
                             provider = None
 
-                        counts: ReconciliationCounts | None = None
-                        if disabled or not sweep_pending or visit_dirty:
-                            counts = reconcile_concept_embeddings(
-                                conn, provider, cursor=cursor, cancel=cancel, max_rows=max_rows,
-                                max_seconds=max(0.0, deadline - time.monotonic()),
-                                _idle=True, _visit_dirty=visit_dirty,
-                            )
-                        remaining = deadline - time.monotonic()
-                        if (
-                            not cancel.is_set() and not disabled and max_rows and remaining > 0
-                            and (
-                                counts is None or counts["status"] == "pending"
-                                or (counts["status"] == "provider_cold" and (visit_dirty or sweep_pending))
-                            )
-                        ):
-                            sweep_pending = sweep_pending or not visit_dirty
-                            provider, provider_error = _resolve_drain_provider(remaining)
-                            counts = reconcile_concept_embeddings(
-                                conn, provider, cursor=cursor, cancel=cancel, max_rows=max_rows,
-                                max_seconds=max(0.0, deadline - time.monotonic()), row_timeout_seconds=60.0,
-                                _provider_error=provider_error,
-                            )
-                        if counts is not None:
-                            if counts["status"] in {"complete", "disabled"}:
-                                sweep_pending = False
-                            _log.info("embedding reconciliation %s", counts)
+                        counts = reconcile_concept_embeddings(
+                            conn, provider, cursor=cursor, cancel=cancel, max_rows=max_rows,
+                            max_seconds=max(0.0, deadline - time.monotonic()), row_timeout_seconds=60.0,
+                            _idle=disabled or not sweep_pending, _visit_dirty=visit_dirty, _warm_provider=warm_provider,
+                        )
+                        if counts["status"] in {"complete", "disabled"}:
+                            sweep_pending = False
+                        elif counts["status"] == "pending":
+                            sweep_pending = True
+                        _log.info("embedding reconciliation %s", counts)
                 except Exception:
                     _log.warning("embedding reconciliation unavailable; source coverage remains pending", exc_info=True)
                 cancel.wait(interval_seconds)

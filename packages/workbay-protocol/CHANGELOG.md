@@ -3,6 +3,11 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.35] — 2026-12-01
+
+### Changed
+- Add `workbay_protocol.lane_terminal` typed v1 models while keeping frozen `resource_lifecycle.py` byte-identical, add A2A Phase-0 contract models, and add `ToolSideEffectClass`, `TurnTimingBreakdown`, and `ValidationContract` Wave 2A protocol models.
+
 ## [0.3.34] — 2026-11-30
 
 ### Changed

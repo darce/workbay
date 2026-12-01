@@ -34,6 +34,7 @@ _SEVERITIES = {"low", "medium", "high", "critical"}
 _CLEAN_RELEASE_MODE = "reclassified_clean"
 _CLEAN_RELEASE_PRODUCER = "clean_reclassification_release"
 _QUARANTINE_ROOT = Path(".task-state/control-path-quarantine")
+_QUARANTINE_PATCH_NAME = re.compile(r"[0-9a-f]{64}\.patch")
 _DEGRADED_POLICY = "explicit_operator_degraded_cause"
 _DEGRADED_CONTROL_DIRS = (".claude", ".codex", ".github", ".agents", ".workbay", "scripts/hooks")
 _DEGRADED_AUDIT_KEYS = ("reach_status", "reach_cause", "degraded_policy")
@@ -80,6 +81,7 @@ class Evaluation:
     reviewer: dict[str, str]
     implementer: dict[str, str]
     review_policy: dict[str, object] = field(default_factory=dict)
+    _reach: QuarantineVerdict | None = field(default=None, compare=False, repr=False)
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -260,6 +262,7 @@ def evaluate_verdict(
         verdict_digest = hashlib.sha256(repr(verdict).encode("utf-8", "replace")).hexdigest()
 
     reasons: list[str] = []
+    actual: QuarantineVerdict | None = None
     # SECD-03 lexicons/security.md:253: recheck authority for these bytes.
     if repo_root is None:
         reasons.append("trusted_repo_root_missing")
@@ -375,6 +378,7 @@ def evaluate_verdict(
         reviewer_identity,
         implementer_identity,
         resolved_policy,
+        _reach=actual,
     )
 
 
@@ -851,8 +855,13 @@ def release(
 
 
 def _open_quarantine_parent(root: Path, path: Path) -> int:
-    """Open each directory without following symlinks and return the parent descriptor."""
+    """Anchor the parent descriptor, walking repository paths without symlinks."""
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    if ".." in path.parts:
+        raise OSError("invalid quarantine directory")
+    if not path.is_relative_to(root):
+        # The trusted route can also receive an absolute host spool path.
+        return os.open(path.parent, flags)
     if not stat.S_ISDIR(root.lstat().st_mode):
         raise OSError("invalid quarantine repository directory")
     directory = os.open(root, flags)
@@ -878,6 +887,7 @@ def _validate_quarantine_file(root: Path, quarantine_path: str | Path) -> tuple[
         or ".." in relative.parts
         or relative == _QUARANTINE_ROOT
         or not relative.is_relative_to(_QUARANTINE_ROOT)
+        or not _QUARANTINE_PATCH_NAME.fullmatch(relative.name)
     ):
         return None, "invalid_quarantine_path"
     path = root / relative
@@ -922,6 +932,11 @@ def _reject_json_constant(value: str) -> None:
 def _quarantine_provenance_refusal(
     root: Path, path: Path, patch_bytes: bytes, *, lane: str, receipt_directory: int | None = None
 ) -> str:
+    content_addressed = _QUARANTINE_PATCH_NAME.fullmatch(path.name) is not None
+    if not content_addressed and (
+        path.is_relative_to(root / _QUARANTINE_ROOT) or path.parent.parent.name == _QUARANTINE_ROOT.name
+    ):
+        return "invalid_quarantine_path"
     try:
         directory = _open_quarantine_parent(root, path)
         try:
@@ -932,6 +947,11 @@ def _quarantine_provenance_refusal(
             except FileNotFoundError:
                 return "quarantine_patch_missing"
             if on_disk != patch_bytes:
+                return "quarantine_patch_mismatch"
+            if not content_addressed:
+                # Legacy trusted-review inputs bind the bytes through the verdict digest.
+                return ""
+            if path.stem != hashlib.sha256(on_disk).hexdigest():
                 return "quarantine_patch_mismatch"
             try:
                 sidecar_bytes = _read_quarantine_bytes(directory, path.with_suffix(".json").name)
@@ -953,15 +973,23 @@ def _quarantine_provenance_refusal(
     if sidecar.get("lane_id") != lane:
         return "quarantine_lane_mismatch"
 
-    digest = hashlib.sha256(on_disk).hexdigest()
-    if path.suffix == ".patch" and re.fullmatch(r"[0-9a-f]{64}", path.stem) and path.stem != digest:
-        return "quarantine_patch_mismatch"
     review_request = sidecar.get("review_request")
-    if isinstance(review_request, dict):
-        review_digest = review_request.get("patch_sha256")
-        if review_digest and review_digest != digest:
+    if not isinstance(review_request, dict):
+        return "quarantine_sidecar_invalid"
+    if "patch_sha256" in review_request:
+        if review_request["patch_sha256"] != path.stem:
             return "quarantine_patch_mismatch"
-    return ""
+        return "" if review_request.get("status", "review_required") == "review_required" else "quarantine_sidecar_invalid"
+    # A previously refused review has no digest field. Its content-addressed
+    # filename still binds the exact bytes to the producer's sibling record.
+    if (
+        review_request.keys() == {"status", "code", "reason"}
+        and review_request["status"] == "refusal"
+        and review_request["code"] in ("operator_required", "not_quarantined", "invalid_quarantine")
+        and isinstance(review_request["reason"], str)
+    ):
+        return ""
+    return "quarantine_sidecar_invalid"
 
 
 def _in_degraded_make_closure(path: str) -> bool:
@@ -974,18 +1002,8 @@ def _in_degraded_make_closure(path: str) -> bool:
 
 
 def _classify_clean_release(
-    root: Path, patch_bytes: bytes, *, accept_degraded_cause: str | None, expected_patch_sha256: str | None
+    root: Path, patch_bytes: bytes, *, accept_degraded_cause: str | None
 ) -> QuarantineVerdict | ReleaseResult:
-    if accept_degraded_cause is not None:
-        if not isinstance(accept_degraded_cause, str) or not accept_degraded_cause:
-            return _release_refusal("invalid_degraded_cause")
-        if not expected_patch_sha256:
-            return _release_refusal("degraded_policy_patch_sha256_required")
-        if expected_patch_sha256 != hashlib.sha256(patch_bytes).hexdigest():
-            return _release_refusal("degraded_policy_patch_sha256_mismatch")
-        if accept_degraded_cause == "patch_paths_unparsed":
-            return _release_refusal("still_quarantined:patch_paths_unparsed")
-
     try:
         # hook_reach_set revalidates config, runtime, and source fingerprints on each call.
         actual = classify_patch_reach(patch_bytes.decode("utf-8"), root)
@@ -997,6 +1015,8 @@ def _classify_clean_release(
     required_status = "ok" if accept_degraded_cause is None else "degraded"
     reach = next((item.reach for item in actual.files if item.reach != "none"), None)
     cause = actual.cause or reach or ("fail_closed" if actual.fail_closed else "unknown")
+    if accept_degraded_cause is not None and actual.status == "ok" and not actual.cause:
+        return _release_refusal("degraded_policy_not_applicable")
     if actual.status != required_status or actual.cause == "patch_paths_unparsed":
         return _release_refusal(f"still_quarantined:{cause}")
     if accept_degraded_cause is not None:
@@ -1026,11 +1046,19 @@ def release_if_clean(
     """Release a patch from this repo's quarantine after host reach classification.
 
     The quarantine path is repository-relative and its sidecar identifies the lane.
-    A degraded verdict requires explicit acceptance of its exact cause and patch
-    SHA-256. Both are verified again before publishing at the expected branch tip.
+    Any supplied patch SHA-256 must match. Degraded reach requires both a supplied
+    digest and acceptance of the exact cause. Before publication the release
+    rechecks reach and binds the retained file to the same patch bytes.
     """
     if not isinstance(patch_bytes, bytes):
         return _release_refusal("invalid_patch")
+    if expected_patch_sha256 is not None and expected_patch_sha256 != hashlib.sha256(patch_bytes).hexdigest():
+        return _release_refusal("patch_sha256_mismatch")
+    if accept_degraded_cause is not None:
+        if not isinstance(accept_degraded_cause, str) or not accept_degraded_cause:
+            return _release_refusal("invalid_degraded_cause")
+        if expected_patch_sha256 is None:
+            return _release_refusal("degraded_policy_patch_sha256_required")
     if not isinstance(lane, str) or not lane.strip() or any(char in lane for char in "\x00\r\n"):
         return _release_refusal("invalid_lane")
     if not isinstance(lane_branch, str) or not lane_branch or "\x00" in lane_branch:
@@ -1060,9 +1088,7 @@ def release_if_clean(
     if os.path.lexists(quarantine_file.with_name(quarantine_file.name + ".release.json")):
         return _release_refusal("already_released")
 
-    authority = _classify_clean_release(
-        root, patch_bytes, accept_degraded_cause=accept_degraded_cause, expected_patch_sha256=expected_patch_sha256
-    )
+    authority = _classify_clean_release(root, patch_bytes, accept_degraded_cause=accept_degraded_cause)
     if isinstance(authority, ReleaseResult):
         return authority
     return _apply_release(
@@ -1075,7 +1101,6 @@ def release_if_clean(
         task_ref=task_ref,
         authority=authority,
         accept_degraded_cause=accept_degraded_cause,
-        expected_patch_sha256=expected_patch_sha256,
     )
 
 
@@ -1090,7 +1115,6 @@ def _apply_release(
     task_ref: str | None,
     authority: Evaluation | QuarantineVerdict,
     accept_degraded_cause: str | None = None,
-    expected_patch_sha256: str | None = None,
 ) -> ReleaseResult:
     degraded_audit: dict[str, str] = {}
     production_authority: dict[str, object]
@@ -1133,23 +1157,24 @@ def _apply_release(
             )
         author_name, author_email = "Workbay clean reclassification", "clean-reclassification@workbay.invalid"
 
+    def check_quarantine() -> str:
+        return _quarantine_provenance_refusal(
+            root, quarantine_file, patch_bytes, lane=lane, receipt_directory=receipt_directory
+        )
+
     def recheck() -> str:
         try:
             if isinstance(authority, Evaluation):
                 reason = _policy_recheck(root, authority)
-                return "review_not_released:" + reason if reason else ""
-            reason = _quarantine_provenance_refusal(
-                root, quarantine_file, patch_bytes, lane=lane, receipt_directory=receipt_directory
-            )
-            if reason:
-                return reason
-            current = _classify_clean_release(
-                root,
-                patch_bytes,
-                accept_degraded_cause=accept_degraded_cause,
-                expected_patch_sha256=expected_patch_sha256,
-            )
-            return current.reason if isinstance(current, ReleaseResult) else ""
+                if reason:
+                    return "review_not_released:" + reason
+                if classify_patch_reach(patch_bytes.decode("utf-8"), root) != authority._reach:
+                    return "review_not_released:quarantine_mismatch"
+            else:
+                current = _classify_clean_release(root, patch_bytes, accept_degraded_cause=accept_degraded_cause)
+                if isinstance(current, ReleaseResult):
+                    return current.reason
+            return check_quarantine()
         except subprocess.TimeoutExpired:
             return "git_operation_timeout"
         except Exception:
@@ -1159,7 +1184,7 @@ def _apply_release(
     # Shared with the policy authority lookup, so both resolve one ref store.
     env = review_policy.git_environment()
     receipt_path: Path | None = None
-    receipt_target: str | Path | None = None
+    receipt_target: str | None = None
     receipt_directory: int | None = None
     receipt_created = False
     old_tip = ""
@@ -1226,6 +1251,9 @@ def _apply_release(
                 except Exception:
                     return _release_refusal("production_history_unavailable", old_tip=old_tip)
             admission = _production_admission(root, task_ref, lane, lane_branch)
+            quarantine_reason = check_quarantine() if admission is not None or not clean_release else ""
+            if quarantine_reason and (clean_release or admission is None):
+                return _release_refusal(quarantine_reason, old_tip=old_tip)
             if admission is not None:
                 key_fields = [admission["admission_id"], expected_tip, patch_hash]
                 if isinstance(authority, Evaluation):
@@ -1234,16 +1262,7 @@ def _apply_release(
                 operation_id = producer_kind + ":" + hashlib.sha256(key.encode()).hexdigest()
                 patch_path = _production_patch_path(root, operation_id)
                 object_ref = "refs/workbay/production/" + hashlib.sha256(operation_id.encode()).hexdigest()
-                if clean_release:
-                    reason = _quarantine_provenance_refusal(root, quarantine_file, patch_bytes, lane=lane)
-                    if reason:
-                        return _release_refusal(reason, old_tip=old_tip)
-                    source_patch_verified = True
-                else:
-                    try:
-                        source_patch_verified = quarantine_file.read_bytes() == patch_bytes
-                    except OSError:
-                        source_patch_verified = False
+                source_patch_verified = not quarantine_reason
                 production_operation = _ProductionOperation(
                     admission,
                     producer_kind,
@@ -1303,13 +1322,12 @@ def _apply_release(
             **receipt_fields,
         }
         receipt_bytes = (json.dumps(artifact, sort_keys=True, indent=2) + "\n").encode("utf-8")
-        if clean_release:
-            try:
-                # Keep receipt creation and cleanup anchored to the same directory.
-                receipt_directory = _open_quarantine_parent(root, quarantine_file)
-            except OSError:
-                return finish(_release_refusal("invalid_quarantine_path", old_tip=old_tip))
-        receipt_target = receipt_path.name if receipt_directory is not None else receipt_path
+        try:
+            # Keep receipt creation and cleanup anchored to the same directory.
+            receipt_directory = _open_quarantine_parent(root, quarantine_file)
+        except OSError:
+            return finish(_release_refusal("invalid_quarantine_path", old_tip=old_tip))
+        receipt_target = receipt_path.name
         try:
             receipt_fd = os.open(receipt_target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=receipt_directory)
         except FileExistsError:
@@ -1392,7 +1410,7 @@ def _release_clean_from_input(value: Mapping[str, object]) -> ReleaseResult:
     if accept_degraded_cause is not None and not isinstance(accept_degraded_cause, str):
         return _release_refusal("invalid_degraded_cause")
     if expected_patch_sha256 is not None and not isinstance(expected_patch_sha256, str):
-        return _release_refusal("degraded_policy_patch_sha256_mismatch")
+        return _release_refusal("patch_sha256_mismatch")
 
     try:
         repo_root = Path(root).resolve(strict=True)

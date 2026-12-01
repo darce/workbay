@@ -19,14 +19,17 @@ per-repo footprint:
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import re
+import secrets
 import shutil
 import stat
 import tempfile
 import tomllib
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -57,6 +60,9 @@ VALID_STORE_MODES: frozenset[str] = frozenset({"repo_local", "global_versioned"}
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _SAFE_VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
 _IGNORED_TREE_NAMES: frozenset[str] = frozenset({"__pycache__", ".DS_Store"})
+_REPO_CONFIG_KEYS = frozenset(
+    {"schema_version", "workbay_version", "payload_sha256", "harnesses", "layout_mode", "store_mode"}
+)
 
 
 class InvalidHarnessError(ValueError):
@@ -69,7 +75,7 @@ class InvalidHarnessError(ValueError):
 
 
 class RepoConfigError(ValueError):
-    """Raised when ``.workbay/config.toml`` fails schema validation."""
+    """Raised when ``.workbay/config.toml`` or its destination is invalid."""
 
     def __init__(self, reason: str) -> None:
         self.reason = reason
@@ -86,6 +92,22 @@ class RepoConfigError(ValueError):
     @classmethod
     def malformed_toml(cls, exc: Exception) -> RepoConfigError:
         return cls(f"malformed TOML: {exc}")
+
+    @classmethod
+    def unknown_keys(cls, keys: set[str]) -> RepoConfigError:
+        return cls(f"unknown top-level keys: {', '.join(map(repr, sorted(keys)))}")
+
+    @classmethod
+    def missing_field(cls, field: str) -> RepoConfigError:
+        return cls(f"{field} is required")
+
+    @classmethod
+    def invalid_harnesses(cls, exc: InvalidHarnessError) -> RepoConfigError:
+        return cls(f"harnesses: {exc}")
+
+    @classmethod
+    def unsafe_path(cls, path: Path, reason: str) -> RepoConfigError:
+        return cls(f"{path}: {reason}")
 
 
 class ReleaseStoreIntegrityError(ValueError):
@@ -393,6 +415,11 @@ def parse_repo_config(text: str) -> RepoWorkbayConfig:
     schema_version = raw.get("schema_version")
     if not isinstance(schema_version, int) or isinstance(schema_version, bool):
         raise RepoConfigError.wrong_type("schema_version", "an integer")
+    if schema_version != REPO_CONFIG_SCHEMA_VERSION:
+        raise RepoConfigError.invalid_field("schema_version", schema_version)
+    unknown_keys = raw.keys() - _REPO_CONFIG_KEYS
+    if unknown_keys:
+        raise RepoConfigError.unknown_keys(unknown_keys)
 
     workbay_version = raw.get("workbay_version")
     if not isinstance(workbay_version, str):
@@ -402,13 +429,18 @@ def parse_repo_config(text: str) -> RepoWorkbayConfig:
     if not isinstance(payload_sha256, str):
         raise RepoConfigError.wrong_type("payload_sha256", "a string")
 
-    harnesses_raw = raw.get("harnesses", list(CANONICAL_HARNESS_KEYS))
-    if isinstance(harnesses_raw, str) or (
-        isinstance(harnesses_raw, list) and all(isinstance(item, str) for item in harnesses_raw)
+    if "harnesses" not in raw:
+        raise RepoConfigError.missing_field("harnesses")
+    harnesses_raw = raw["harnesses"]
+    if not (
+        isinstance(harnesses_raw, str)
+        or (isinstance(harnesses_raw, list) and all(isinstance(item, str) for item in harnesses_raw))
     ):
-        harnesses = parse_harnesses_spec(harnesses_raw)
-    else:
         raise RepoConfigError.wrong_type("harnesses", "a list of harness keys or string")
+    try:
+        harnesses = parse_harnesses_spec(harnesses_raw)
+    except InvalidHarnessError as exc:
+        raise RepoConfigError.invalid_harnesses(exc) from exc
 
     layout_mode = raw.get("layout_mode", "consolidated")
     if not isinstance(layout_mode, str):
@@ -452,18 +484,52 @@ def read_repo_config(target: Path) -> RepoWorkbayConfig | None:
     return parse_repo_config(path.read_text(encoding="utf-8"))
 
 
+def _check_repo_config_component(path: Path, *, directory: bool = False, dir_fd: int | None = None) -> None:
+    if dir_fd is not None and not os.path.samestat(path.parent.lstat(), os.fstat(dir_fd)):
+        raise RepoConfigError.unsafe_path(path.parent, "config directory changed during write")
+    try:
+        mode = os.lstat(path if dir_fd is None else path.name, dir_fd=dir_fd).st_mode
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(mode):
+        raise RepoConfigError.unsafe_path(path, "symlinks are refused")
+    if stat.S_IFMT(mode) != (stat.S_IFDIR if directory else stat.S_IFREG):
+        expected = "directory" if directory else "regular file"
+        raise RepoConfigError.unsafe_path(path, f"must be a {expected}")
+
+
+def validate_repo_config_path(target: Path) -> Path:
+    """Return the config destination after checking both managed path components."""
+    path = Path(target) / REPO_CONFIG_RELPATH
+    _check_repo_config_component(path.parent, directory=True)
+    _check_repo_config_component(path)
+    return path
+
+
 def write_repo_config(target: Path, config: RepoWorkbayConfig) -> Path:
     """Atomically write ``<target>/.workbay/config.toml``."""
-    path = Path(target) / REPO_CONFIG_RELPATH
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path = validate_repo_config_path(target)
     content = render_repo_config(config)
-    fd, tmp_name = tempfile.mkstemp(prefix=".config.toml.", dir=path.parent)
-    tmp_path = Path(tmp_name)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(content)
-        os.replace(tmp_path, path)
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # Keep the staging write and rename anchored to this directory.
+        dir_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as exc:
+        if exc.errno in (errno.EEXIST, errno.ELOOP, errno.ENOTDIR):
+            raise RepoConfigError.unsafe_path(path.parent, "expected a directory without symlinks") from exc
         raise
+    try:
+        tmp_name = f".{path.name}.{secrets.token_hex(16)}"
+        fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=dir_fd)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(content)
+            _check_repo_config_component(path, dir_fd=dir_fd)
+            os.replace(tmp_name, path.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        except BaseException:
+            with suppress(FileNotFoundError):
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            raise
+    finally:
+        os.close(dir_fd)
     return path

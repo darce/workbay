@@ -14,6 +14,13 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping
 
+from workbay_protocol.release_store import (
+    CANONICAL_HARNESS_KEYS,
+    RepoWorkbayConfig,
+    validate_repo_config_path,
+    write_repo_config,
+)
+
 if TYPE_CHECKING:
     from workbay_bootstrap.install_receipt import InstallReceipt
 
@@ -844,13 +851,11 @@ def _execute_profile_all_generator_and_configs(
                 ]
             _append_config_entry(configs, agy_activation)
     if plan.request.harnesses is not None:
-        from workbay_protocol.release_store import RepoWorkbayConfig, write_repo_config
-
         # Derive a safe release version token only from package_version (never a
         # branch/ref name like 'feature/foo' which contains slashes; OPUS55-CFGPIN-01).
         raw_version = source.package_version or "0.0.0"
         safe_version = raw_version.lstrip("v") if raw_version.startswith("v") else raw_version
-        write_repo_config(
+        config_path = write_repo_config(
             target,
             RepoWorkbayConfig(
                 workbay_version=safe_version or "0.0.0",
@@ -860,6 +865,7 @@ def _execute_profile_all_generator_and_configs(
                 store_mode="repo_local",
             ),
         )
+        configs.append({"path": config_path.relative_to(target).as_posix(), "action": "set"})
 
 
 def _finalize_install_plan_manifest(
@@ -944,6 +950,9 @@ def _finalize_install_plan_manifest(
     receipt.attach_to_manifest(manifest)
     receipt.write_git_write_measurements(target)
 
+    selected_harnesses = None
+    if plan.run_profile_all:
+        selected_harnesses = CANONICAL_HARNESS_KEYS if request.harnesses is None else request.harnesses
     return _finalize_install_manifest(
         target,
         manifest,
@@ -951,6 +960,7 @@ def _finalize_install_plan_manifest(
         state_backup_path=state_backup_path,
         allow_member_skew=request.allow_member_skew,
         installed_gitonly_mcp_tools=receipt.gitonly_mcp_tools,
+        selected_harnesses=selected_harnesses,
     )
 
 
@@ -1101,6 +1111,7 @@ def run_install(request: InstallRequest) -> dict[str, object]:
     from workbay_bootstrap.install import (
         DEFAULT_MCP_SERVERS,
         LEGACY_AGENTIC_OVERLAY_REMEDIATION,
+        PROFILE_ALL,
         SUPPORTED_PROFILES,
         _detect_legacy_agentic_overlay,
         _migrate_legacy_manifest,
@@ -1124,6 +1135,8 @@ def run_install(request: InstallRequest) -> dict[str, object]:
     if not target.is_dir():
         raise FileNotFoundError(f"target directory does not exist: {target}")
 
+    if request.profile == PROFILE_ALL and request.harnesses is not None:
+        validate_repo_config_path(target)
     request = replace(request, target=target)
 
     _migrate_legacy_manifest(target)

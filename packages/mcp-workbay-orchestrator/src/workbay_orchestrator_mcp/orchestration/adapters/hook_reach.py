@@ -644,6 +644,26 @@ _GIT_ROOT_COMMANDS = {
     "$(git rev-parse --show-toplevel 2>/dev/null || echo .)",
 }
 _CONFIG_ASSIGNMENT = re.compile(r"([A-Za-z_]\w*)=(.*)", re.DOTALL)
+# Check the raw word so quoting a name or adjoining a shell operator cannot
+# turn a different shell construct into an assignment after shlex removes quotes.
+_CONFIG_ENV_PREFIX = re.compile(
+    r"""[A-Za-z_][A-Za-z0-9_]*=(?:[^ \t\r\n'"\\(){}<>;&|]|'[^']*'|"(?:[^"\\]|\\.)*"|\\.)*(?=[ \t])"""
+)
+_CONFIG_UNSAFE_PREFIX_ENV = {
+    "PATH",
+    "PYTHONPATH",
+    "PYTHONSTARTUP",
+    "PYTHONHOME",
+    "PYTHONUSERBASE",
+    "IFS",
+    "BASH_ENV",
+    "ENV",
+    "CDPATH",
+}
+_CONFIG_LOCAL_NAME = re.compile(r"[a-z_][a-z0-9_]*")
+_CONFIG_SCALAR_VALUE = re.compile(r"[A-Za-z0-9_./-]*")
+_SHELL_SPECIAL_LOWERCASE = {"_", "auto_resume", "histchars"}
+_CONFIG_ROOT_NAMES = {"CLAUDE_PROJECT_DIR", "GROK_WORKSPACE_ROOT", "REPO_ROOT"}
 _CONFIG_ROOT_REFERENCE = re.compile(r"^\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/")
 _SHELL_CONTROL_WORDS = {
     "if",
@@ -819,18 +839,29 @@ def _paths_in_command(
                 target = checkout_path(handler, context.cwd, anchors)
                 paths.setdefault(target.relative_to(root).as_posix(), set()).add(context)
 
-    def argv_context(words: list[str], context: _ProbeContext, anchors: set[str]) -> tuple[list[str], _ProbeContext]:
+    def argv_context(
+        words: list[str], context: _ProbeContext, anchors: set[str], *, segment: str
+    ) -> tuple[list[str], _ProbeContext]:
         edits = dict(context.env_changes)
         clear_env = context.clear_env
+        env_operands = False
+        prefix_text = segment.lstrip(" \t")
         while words:
             executable = words[0]
-            if assignment := _CONFIG_ASSIGNMENT.fullmatch(words[0]):
+            if assignment := _CONFIG_ASSIGNMENT.fullmatch(executable):
                 name, value = assignment.groups()
-                if value and (not literal(value) or name.startswith(("LD_", "DYLD_"))):
+                if name.startswith(("LD_", "DYLD_")) or (value and not literal(value)):
                     raise ValueError("hook_config_invalid")
+                if not env_operands:
+                    prefix = _CONFIG_ENV_PREFIX.match(prefix_text)
+                    if prefix is None or len(words) == 1 or name in _CONFIG_UNSAFE_PREFIX_ENV:
+                        raise ValueError("hook_config_invalid")
+                    prefix_text = prefix_text[prefix.end() :].lstrip(" \t")
                 edits[name] = value
                 words = words[1:]
             elif executable in {"exec", "command"}:
+                env_operands = False
+                prefix_text = ""
                 words = words[1:]
                 if executable == "command" and words and words[0] in {"-v", "-V"}:
                     return [], context
@@ -839,6 +870,7 @@ def _paths_in_command(
                 if not words or words[0].startswith("-"):
                     raise ValueError("hook_config_invalid")
             elif executable in {"env", "/usr/bin/env", "/bin/env"}:
+                env_operands = True
                 env_args = words[1:]
                 if env_args[:1] == ["-"]:
                     clear_env, edits = True, {}
@@ -940,27 +972,47 @@ def _paths_in_command(
             if not words:
                 continue  # A newline after && or || continues the same chain.
             entering = success if incoming == "&&" else failure if incoming == "||" else success | failure
-            assignment = _CONFIG_ASSIGNMENT.fullmatch(words[0])
-            if len(words) == 1 and assignment is not None:
-                # The installed MCP wrapper computes this anchor before exec.
+            original_executable = words[0]
+            if len(words) == 1 and (assignment := _CONFIG_ASSIGNMENT.fullmatch(original_executable)):
                 name, expression = assignment.groups()
-                if (
-                    expression not in _GIT_ROOT_COMMANDS
-                    or incoming in {"&&", "||", "|", "&"}
-                    or outgoing in {"&&", "||", "|", "&"}
-                    or any(directory_path(expression, current, anchors, shell_cd=True) != root for current in entering)
-                ):
+                if not segment.lstrip().startswith(f"{name}="):
                     raise ValueError("hook_config_invalid")
-                anchors.add(name)
-                success, failure, incoming = entering, set(), outgoing
-                continue
+                local_name = (
+                    _CONFIG_LOCAL_NAME.fullmatch(name) is not None
+                    and name not in _SHELL_SPECIAL_LOWERCASE
+                    and name not in _LAUNCHER_WRITERS
+                )
+                if (
+                    local_name
+                    and name not in anchors
+                    and incoming not in {"|", "&"}
+                    and outgoing not in {"|", "&"}
+                    and segment.strip() == original_executable
+                    and _CONFIG_SCALAR_VALUE.fullmatch(expression)
+                ):
+                    # Lowercase local scalars leave modeled launch state intact.
+                    # Match the raw segment so quotes and escapes stay visible.
+                    words = []
+                elif (
+                    (local_name or name in _CONFIG_ROOT_NAMES)
+                    and expression in _GIT_ROOT_COMMANDS
+                    and incoming not in {"&&", "||", "|", "&"}
+                    and outgoing not in {"&&", "||", "|", "&"}
+                    and all(directory_path(expression, current, anchors, shell_cd=True) == root for current in entering)
+                ):
+                    # The installed MCP wrapper computes this anchor before exec.
+                    anchors.add(name)
+                    success, failure, incoming = entering, set(), outgoing
+                    continue
+                else:
+                    raise ValueError("hook_config_invalid")
             next_success: set[Path] = set()
             next_failure: set[Path] = set()
             for current in entering:
                 local = replace(context, cwd=current)
-                argv, invocation = argv_context(words, local, anchors)
+                argv, invocation = argv_context(words, local, anchors, segment=segment)
                 if not argv or argv[0] != "cd":
-                    scan_invocation(argv, invocation, anchors, original_executable=words[0])
+                    scan_invocation(argv, invocation, anchors, original_executable=original_executable)
                     next_success.add(current)
                     next_failure.add(current)
                     continue

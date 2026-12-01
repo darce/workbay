@@ -6,7 +6,7 @@ Use this skill to resolve missing constraints for a new feature before assessmen
 
 ## Trigger
 
-Use for a new feature or epic whose scope still has decision-changing gaps. For an approved spec, traced bug fix, or sufficiently specified request, reuse the existing constraints and continue with the appropriate workflow.
+Use for a new feature or epic whose scope still has decision-changing gaps. Do not use when an approved spec, traced bug fix, or sufficiently specified request already directs the work. Reuse the existing constraints in the appropriate workflow.
 
 ## Goal
 
