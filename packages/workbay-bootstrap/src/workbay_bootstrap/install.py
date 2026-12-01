@@ -40,7 +40,7 @@ import subprocess
 import sys
 import tomllib
 import warnings
-from collections.abc import Iterable, MutableMapping
+from collections.abc import Iterable, MutableMapping, Sequence
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
@@ -3687,12 +3687,11 @@ def _consumer_gitignore_entries() -> list[str]:
     in provenance without redundant exact pathspecs that expand self-managed
     false-leaks (Defect 1A needs ``/scripts/workbay_lifecycle`` only).
     """
-    # ``.workbay-cache`` is the check-all stamp-skip cache root (implementation note;
-    # the engine writes ``.workbay-cache/checkall-stamps/``). Like ``.workbay``
-    # and ``.task-state`` it is a runtime-generated local dir, not a materialized
-    # surface, so it is seeded here (not derived from a surface kind) and ignored
-    # at install time so a consumer's first cached ``check`` run never dirties
-    # ``git status``.
+    # The check-all stamp-skip cache now lives under ``.workbay/cache/`` (covered
+    # by ``/{RUNTIME_ROOT_DIRNAME}``). Retain ``/.workbay-cache`` for a 1-release
+    # compatibility interval (matching ``lane_reaping.py``) so pre-existing stamps
+    # in upgraded consumers stay ignored and eligible for automated reaping
+    # (OPUS55-GITIGNORE-01, DATA-04).
     entries = [f"/{RUNTIME_ROOT_DIRNAME}", "/.task-state", "/.workbay-cache"]
     entries += [f"/{surface}" for surface in SHARED_SURFACES]
     entries += [f"/{surface}" for surface in GENERATED_SURFACES]
@@ -4332,6 +4331,7 @@ def install(
     execution_mode: str = "inherit",
     embeddings_mode: str = "unspecified",
     force_reuse_state: bool = False,
+    harnesses: str | Sequence[str] | None = None,
 ) -> dict[str, object]:
     """Clone the shared workbay-system remote, materialize overlay surfaces,
     write consumer-tool configs, and write the overlay manifest.
@@ -4408,8 +4408,11 @@ def install(
         subprocess.CalledProcessError: ``git`` command failed.
         InstallPreflightError: remote-only install probe or embeddings hard-verify failed.
     """
+    from workbay_protocol.release_store import parse_harnesses_spec
+
     from workbay_bootstrap.install_plan import InstallRequest, run_install
 
+    normalized_harnesses = parse_harnesses_spec(harnesses) if harnesses is not None else None
     remote_url, opt_out = _preflight_install_inputs(target, source, remote_url, remote_ref, embeddings_mode)
     _preflight_install_modes(
         target,
@@ -4446,6 +4449,7 @@ def install(
                 execution_mode=_EXPLICIT_LOCAL_OK if execution_mode == "local_ok" else execution_mode,
                 embeddings_mode=embeddings_mode,
                 force_reuse_state=force_reuse_state,
+                harnesses=normalized_harnesses,
             )
         )
         if embeddings_mode != "unspecified" or no_embeddings:
@@ -4635,12 +4639,28 @@ class InvalidManagedMcpSpecError(InvalidCodexConfigError):
         super().__init__(f"{kind}: {self.reason}")
 
 
+_HARNESS_TO_MCP_SURFACE: tuple[tuple[str, str], ...] = (
+    ("claude-code", "claude"),
+    ("vscode", "vscode"),
+    ("codex", "codex"),
+    ("cursor", "cursor"),
+)
+
+
+def _selected_mcp_surfaces(harnesses: tuple[str, ...] | None) -> tuple[str, ...]:
+    if harnesses is None:
+        return tuple(surface for _key, surface in _HARNESS_TO_MCP_SURFACE)
+    selected = set(harnesses)
+    return tuple(surface for key, surface in _HARNESS_TO_MCP_SURFACE if key in selected)
+
+
 def _write_configs(
     target: Path,
     mcp_servers: Mapping[str, Mapping[str, Any]] | None,
     *,
     include_hooks: bool = True,
     receipt: Any | None = None,
+    harnesses: tuple[str, ...] | None = None,
 ) -> list[dict[str, str]]:
     """Run post-install config writers and return per-surface entries
     suitable for ``manifest['configs']``.
@@ -4655,10 +4675,12 @@ def _write_configs(
     entries: list[dict[str, str]] = []
 
     if mcp_servers is not None:
+        selected_surfaces = _selected_mcp_surfaces(harnesses)
         # Validate the existing Claude document and the complete incoming map
         # once so a typed refusal never publishes a partial harness set
         # (NW-0226-01R2RV-001 / -003).
-        _load_claude_mcp_document(target / ".mcp.json")
+        if "claude" in selected_surfaces:
+            _load_claude_mcp_document(target / ".mcp.json")
         _validate_managed_mcp_servers(mcp_servers)
         fanout_rows = _mcp_env_override_fanout(target, mcp_servers) if receipt is not None else []
         from workbay_bootstrap.mcp_sync import (
@@ -4668,16 +4690,36 @@ def _write_configs(
             _read_mcp_ownership,
         )
 
-        with _pin_consumer_root(target) as pinned, _lock_mcp_configs(pinned):
-            ownership = _read_mcp_ownership(pinned, _preflight_ledger(pinned, tracked_only=True))
-            scoped = ownership.surfaces.get("grok") or any(
-                entry.get("scoped_env_keys") for scoped_servers in ownership.surfaces.values()
-                for entry in scoped_servers.values()
-            ) or any(any(spec.get("env_by_harness", {}).values()) for spec in mcp_servers.values())
-            if scoped:
-                entries.extend(_write_scoped_mcp_configs(pinned, mcp_servers, ownership, receipt=receipt))
-            elif mcp_servers or ownership.surfaces:
-                entries.extend(_write_unscoped_mcp_configs(pinned, mcp_servers, ownership, receipt=receipt))
+        if selected_surfaces or (harnesses is None or "grok" in harnesses):
+            with _pin_consumer_root(target) as pinned, _lock_mcp_configs(pinned):
+                ownership = _read_mcp_ownership(pinned, _preflight_ledger(pinned, tracked_only=True))
+                scoped = (
+                    (harnesses is None or "grok" in harnesses) and bool(ownership.surfaces.get("grok"))
+                ) or any(
+                    entry.get("scoped_env_keys")
+                    for scoped_servers in ownership.surfaces.values()
+                    for entry in scoped_servers.values()
+                ) or any(any(spec.get("env_by_harness", {}).values()) for spec in mcp_servers.values())
+                if scoped:
+                    entries.extend(
+                        _write_scoped_mcp_configs(
+                            pinned,
+                            mcp_servers,
+                            ownership,
+                            receipt=receipt,
+                            requested_surfaces=selected_surfaces,
+                        )
+                    )
+                elif mcp_servers or ownership.surfaces:
+                    entries.extend(
+                        _write_unscoped_mcp_configs(
+                            pinned,
+                            mcp_servers,
+                            ownership,
+                            receipt=receipt,
+                            requested_surfaces=selected_surfaces,
+                        )
+                    )
         _report_mcp_env_override_fanout(
             fanout_rows,
             receipt=receipt,
@@ -4698,6 +4740,7 @@ def _write_unscoped_mcp_configs(
     ownership: _McpOwnership,
     *,
     receipt: Any | None,
+    requested_surfaces: tuple[str, ...] = ("claude", "vscode", "codex", "cursor"),
 ) -> list[dict[str, str]]:
     from workbay_bootstrap.mcp_sync import (
         _evaluate_surface,
@@ -4710,12 +4753,15 @@ def _write_unscoped_mcp_configs(
 
     entries = []
     env_specs = _snapshot_mcp_env(mcp_servers)
+    requested_set = set(requested_surfaces)
     for name, writer in (
         ("claude", _write_mcp_json),
         ("vscode", _write_vscode_mcp_json),
         ("codex", _write_codex_config),
         ("cursor", _write_cursor_mcp_json),
     ):
+        if name not in requested_set:
+            continue
         step_name = f"config_{name}"
         try:
             if ownership.needs_write:
@@ -4749,6 +4795,7 @@ def _write_scoped_mcp_configs(
     ownership: _McpOwnership,
     *,
     receipt: Any | None,
+    requested_surfaces: tuple[str, ...] = ("claude", "vscode", "codex", "cursor"),
 ) -> list[dict[str, str]]:
     from workbay_bootstrap.install_receipt import InstallExecutionError
     from workbay_bootstrap.mcp_sync import (
@@ -4757,11 +4804,13 @@ def _write_scoped_mcp_configs(
         _sync_mcp_configs_pinned,
     )
 
+    if not requested_surfaces:
+        return []
     try:
         report = _sync_mcp_configs_pinned(
             pinned,
             mcp_servers,
-            requested=("claude", "vscode", "codex", "cursor"),
+            requested=requested_surfaces,
             check_only=False,
             prune_removed_managed=False,
             update_ledger=False,

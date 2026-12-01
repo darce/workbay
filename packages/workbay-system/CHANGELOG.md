@@ -3,6 +3,11 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.4.58] — 2026-11-30
+
+### Changed
+- Sync boundary runtime pin (`0.3.60`) in `scripts/remote_agent.sh` and align `check_all_cache.py` with `.workbay/cache` (`v0.1.111`).
+
 ## [0.4.57] — 2026-11-30
 
 ### Changed

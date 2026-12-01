@@ -3,6 +3,11 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.1.6] — 2026-11-30
+
+### Changed
+- Add `canon sync-vm` CLI integration (`internal` Phase 1) and bump dependency pin to `workbay-protocol>=0.3.34`.
+
 ## [0.1.5] — 2026-11-30
 
 ### Changed

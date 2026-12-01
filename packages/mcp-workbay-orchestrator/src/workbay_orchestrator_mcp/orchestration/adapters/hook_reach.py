@@ -743,6 +743,18 @@ def _console_launch(
     return context, {"re": {_MemberCall("sub")}} if normalized == pip_wrapper else {}
 
 
+def _is_literal_exit(argv: list[str]) -> bool:
+    if argv == ["exit"]:
+        return True
+    if len(argv) != 2 or argv[0] != "exit":
+        return False
+    status = argv[1]
+    if not status.isascii() or not status.isdigit():
+        return False
+    status = status.lstrip("0") or "0"
+    return len(status) <= 3 and int(status) <= 255
+
+
 def _paths_in_command(
     command: str,
     *,
@@ -863,12 +875,24 @@ def _paths_in_command(
                 return _configured_python(candidate, interpreter)
         raise ValueError("hook_config_invalid")
 
-    def scan_invocation(argv: list[str], invocation: _ProbeContext, anchors: set[str]) -> None:
+    def scan_invocation(
+        argv: list[str], invocation: _ProbeContext, anchors: set[str], *, original_executable: str
+    ) -> None:
         if not argv:
             return
         executable, *args = argv
         program = Path(executable).name
         if program in _SHELL_CONTROL_WORDS or not literal(program) or any(symbol in program for symbol in "(){}<>;&|"):
+            raise ValueError("hook_config_invalid")
+        if executable == "exit":
+            # env and exec can resolve an external executable called exit.
+            if (
+                original_executable == executable
+                and not invocation.env_changes
+                and not invocation.clear_env
+                and _is_literal_exit(argv)
+            ):
+                return
             raise ValueError("hook_config_invalid")
         is_shell = executable in {"sh", "bash", "/bin/sh", "/bin/bash", "/usr/bin/sh", "/usr/bin/bash"}
         if is_shell and args[:1] == ["-c"] and len(args) >= 2:
@@ -936,7 +960,7 @@ def _paths_in_command(
                 local = replace(context, cwd=current)
                 argv, invocation = argv_context(words, local, anchors)
                 if not argv or argv[0] != "cd":
-                    scan_invocation(argv, invocation, anchors)
+                    scan_invocation(argv, invocation, anchors, original_executable=words[0])
                     next_success.add(current)
                     next_failure.add(current)
                     continue
@@ -983,6 +1007,10 @@ def _launcher_script_argument(
         )
         cwd_at_root = workspace_root_cwd or cwd is None and command.startswith(root_cd)
         command = command.removeprefix(root_cd).removeprefix(fallback_cd)
+        separators: list[str] = []
+        segments, quote = _split_shell_commands(command, separators=separators)
+        if not quote and separators == ["||"] and _is_literal_exit(shlex.split(segments[1])):
+            command = segments[0].rstrip(" \t")
         literal = r"[A-Za-z0-9_./:=@%+!-]+"
         anchor = r"\$(?:\{(?:CLAUDE_PROJECT_DIR|GROK_WORKSPACE_ROOT)\}|CLAUDE_PROJECT_DIR|GROK_WORKSPACE_ROOT)/"
         word = rf"""(?:{literal}|'{literal}'|"(?:{anchor})?{literal}")"""

@@ -71,6 +71,6 @@ def resolve_state_layout(
         workspace_root=root,
         install_root=runtime_root_path(root),
         state_dir=candidate,
-        cache_root=root / ".workbay-cache",
+        cache_root=runtime_root_path(root) / "cache",
         tmp_dir=candidate / "tmp",
     )

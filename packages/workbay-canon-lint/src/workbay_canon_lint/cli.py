@@ -57,6 +57,10 @@ def _parser() -> argparse.ArgumentParser:
     metrics.add_argument("--db-path", type=Path, help="Path to handoff.db (default: <workspace-root>/.task-state/handoff.db)")
     metrics.add_argument("--task-ref", help="Filter metrics to a single task_ref")
     metrics.add_argument("--json", action="store_true", help="Emit structured JSON output")
+    sync_vm = verbs.add_parser("sync-vm", help="Publish the verified host canon release to the remote offload VM")
+    sync_vm.add_argument("--host", help="SSH destination (default: WORKBAY_REMOTE_GATE_HOST)")
+    sync_vm.add_argument("--canon-root", type=Path, help=f"Host canon release (default: ~/{PUBLISHED_CANON_LINK})")
+    sync_vm.add_argument("--json", action="store_true", help="Emit structured JSON receipt")
     return parser
 
 
@@ -193,6 +197,43 @@ def _bump(args: argparse.Namespace) -> int:
     return int(ExitCode.OK if ok else ExitCode.POLICY_REFUSED)
 
 
+def _sync_vm(args: argparse.Namespace) -> int:
+    try:
+        from workbay_orchestrator_mcp.orchestration.canon_vm_sync import (
+            CanonSyncError,
+            sync_vm_canon_over_ssh,
+        )
+    except ImportError:
+        message = "mcp-workbay-orchestrator is required for workbay canon sync-vm"
+        if args.json:
+            emit_json({"ok": False, "command": "sync-vm", "error": {"code": "orchestrator_unavailable", "message": message}})
+        else:
+            print(f"workbay canon: {message}", file=sys.stderr)
+        return int(ExitCode.UNAVAILABLE)
+
+    try:
+        pin, receipt = sync_vm_canon_over_ssh(host=args.host, canon_root=args.canon_root)
+    except (CanonPinError, CanonSyncError) as exc:
+        if args.json:
+            emit_json({"ok": False, "command": "sync-vm", "error": {"code": exc.code, "message": str(exc)}})
+        else:
+            print(f"workbay canon: {exc.code}: {exc}", file=sys.stderr)
+        return int(ExitCode.POLICY_REFUSED)
+
+    payload = {
+        "ok": True,
+        "command": "sync-vm",
+        "canon_version": pin.version,
+        "action": receipt.action,
+        "vm_manifest_sha256": receipt.vm_manifest_sha256,
+    }
+    if args.json:
+        emit_json(payload)
+    else:
+        print(f"Canon {pin.version}: {receipt.action} ({receipt.vm_manifest_sha256})")
+    return int(ExitCode.OK)
+
+
 def canon_main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     if args.command == "lint-decision":
@@ -201,6 +242,8 @@ def canon_main(argv: list[str] | None = None) -> int:
         return _reversal_metrics(args)
     if args.command == "bump":
         return _bump(args)
+    if args.command == "sync-vm":
+        return _sync_vm(args)
     try:
         root = engine.workspace_root(args.workspace_root)
         config = load_config(root)

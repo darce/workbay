@@ -3,6 +3,11 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.34] — 2026-11-30
+
+### Changed
+- Add `release_store.py` global release store and `.workbay/cache` layout consolidation (`internal` Phase 1).
+
 ## [0.3.33] — 2026-11-30
 
 ### Changed

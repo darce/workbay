@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import shlex
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal
 
 from workbay_protocol.canon_pin import (
@@ -18,9 +20,12 @@ from workbay_protocol.canon_pin import (
     manifest_file_digests,
     parse_canon_manifest,
     release_folder_name,
+    resolve_canon_pin,
 )
 
 _TAR_TIMEOUT_SECONDS = 120
+_SSH_TIMEOUT_SECONDS = 180
+_SAFE_SSH_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@:-]{0,254}$")
 _VM_REFUSALS = {
     41: ("vm_canon_link_conflict", "VM canon link path holds a non-symlink"),
     42: ("vm_canon_release_invalid", "Stored VM canon release failed verification"),
@@ -173,3 +178,40 @@ def ensure_vm_canon(
     if result == f"synced {expected}":
         return CanonSyncReceipt("synced", expected)
     raise CanonSyncError("vm_canon_digest_mismatch", "VM canon receipt differs from the host pin")
+
+
+def _ssh_canon_runner(
+    host: str,
+    *,
+    timeout_seconds: int = _SSH_TIMEOUT_SECONDS,
+) -> Callable[[str, bytes | None], subprocess.CompletedProcess]:
+    def _run(script: str, payload: bytes | None) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", "--", host, f"bash -c {shlex.quote(script)}"],
+            input=payload,
+            capture_output=True,
+            timeout=timeout_seconds,
+            check=False,
+        )
+
+    return _run
+
+
+def sync_vm_canon_over_ssh(
+    host: str | None = None,
+    *,
+    canon_root: Path | None = None,
+    run: Callable[[str, bytes | None], subprocess.CompletedProcess] | None = None,
+    timeout_seconds: int = _SSH_TIMEOUT_SECONDS,
+) -> tuple[CanonPin, CanonSyncReceipt]:
+    """Resolve the verified host canon pin and sync it to the configured VM host."""
+    target_host = (host if host is not None else os.environ.get("WORKBAY_REMOTE_GATE_HOST", "")).strip()
+    if not target_host or not _SAFE_SSH_HOST_RE.match(target_host):
+        raise CanonSyncError(
+            "vm_canon_host_invalid",
+            "Set --host or WORKBAY_REMOTE_GATE_HOST to a valid SSH destination",
+        )
+    pin = resolve_canon_pin(canon_root)
+    runner = run if run is not None else _ssh_canon_runner(target_host, timeout_seconds=timeout_seconds)
+    receipt = ensure_vm_canon(pin, run=runner)
+    return pin, receipt

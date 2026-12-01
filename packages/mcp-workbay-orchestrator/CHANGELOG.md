@@ -3,6 +3,14 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.60] — 2026-11-30
+
+### Changed
+- Fix P0 `git_control_paths.py:446` false-positive quarantine of `git format-patch` mbox patches via explicit `(state, event)` DFA supporting SHA-1 (40-hex) and SHA-256 (64-hex) envelopes (`PatchQuarantineParser.tla`, 6/6 TLC verdicts).
+- Add fail-closed `control_path_release.release_if_clean()` and CLI `release-clean` with strict `.task-state/control-path-quarantine` `O_NOFOLLOW` confinement, sidecar `lane_id`/digest provenance binding, and explicit patch-bound `accept_degraded_cause` + `expected_patch_sha256` policy (`ControlPathRelease.tla`, 7/7 TLC verdicts).
+- Fix `hook_reach._paths_in_command()` to admit literal POSIX `exit [0..255]` so WorkBay's shipped `|| exit 2` hook fallback no longer degrades `hook_reach_set()` to `hook_config_invalid`.
+- Include `internal` Phase 1 (`canon_vm_sync` and `lane_reaping` cache layout alignment).
+
 ## [0.3.59] — 2026-11-30
 
 ### Fixed

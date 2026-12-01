@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from . import branch_naming as branch_naming  # re-exported submodule
 from . import cli_contract as cli_contract  # re-exported submodule
+from . import release_store as release_store  # re-exported submodule
 from . import review_impact as review_impact  # re-exported submodule
 from .bootstrap import BootstrapManifest, OverlayConfigEntry, OverlaySurface
 from .branch_naming import (
@@ -150,6 +151,7 @@ __all__ = [
     "exit_code_for",
     "extract_plan_id",
     "format_suggested_branch_name",
+    "release_store",
     "resolve_env_alias",
     "review_impact",
     "run_json_command",

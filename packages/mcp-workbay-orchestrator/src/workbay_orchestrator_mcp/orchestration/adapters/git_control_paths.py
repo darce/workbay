@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from enum import Enum, auto
 from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Literal
@@ -22,6 +23,9 @@ _RENAME_COPY_HEADER = re.compile(r"^(rename|copy) (from|to) (.*)$")
 _FILE_CHANGE_HEADER = re.compile(
     r"^(?:old mode|new mode|new file mode|deleted file mode|index|Binary files) |^GIT binary patch$"
 )
+_MBOX_ENVELOPE = re.compile(r"From (?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64}) ([^\x00]+)")
+_FORMAT_PATCH_DATE = "Mon Sep 17 00:00:00 2001"
+_MBOX_MAIL_HEADERS = ("From:", "Date:", "Subject:", "Message-Id:")
 # Each split copies and dequotes both operands. Bound the number of attempts.
 _MAX_GIT_HEADER_SPLITS = 128
 _MAX_GIT_HEADER_LENGTH = 32 * 1024
@@ -332,8 +336,63 @@ class QuarantineVerdict:
         }
 
 
+class _PatchState(Enum):
+    INITIAL = auto()
+    MBOX_HEADERS = auto()
+    MBOX_BODY = auto()
+    MBOX_DIFFSTAT = auto()
+    DIFF_GIT_HEADER = auto()
+    TRADITIONAL_UNIFIED = auto()
+    IN_HUNK = auto()
+    EOF_TRAILER = auto()
+
+
+class _PatchEvent(Enum):
+    MBOX_ENVELOPE = auto()
+    BLANK = auto()
+    SEPARATOR = auto()
+    GIT_HEADER = auto()
+    MALFORMED_DIFF = auto()
+    HUNK_HEADER = auto()
+    UNIFIED_HEADER = auto()
+    RENAME_COPY_HEADER = auto()
+    FILE_CHANGE = auto()
+    BARE_MARKER = auto()
+    SIGNATURE = auto()
+    TEXT = auto()
+
+
+def _patch_event(line: str, header: str, following: str) -> tuple[_PatchEvent, re.Match[str] | None]:
+    if header.startswith("diff --git "):
+        return _PatchEvent.GIT_HEADER, None
+    if header.startswith("diff --"):
+        return _PatchEvent.MALFORMED_DIFF, None
+    if line.startswith("@@"):
+        return _PatchEvent.HUNK_HEADER, None
+    if match := _UNIFIED_HEADER.fullmatch(header):
+        return _PatchEvent.UNIFIED_HEADER, match
+    if match := _RENAME_COPY_HEADER.fullmatch(header):
+        return _PatchEvent.RENAME_COPY_HEADER, match
+    if line == "---":
+        return _PatchEvent.SEPARATOR, None
+    if header in {"---", "+++"}:
+        return _PatchEvent.BARE_MARKER, None
+    if _FILE_CHANGE_HEADER.match(header):
+        return _PatchEvent.FILE_CHANGE, None
+    if line == "-- ":
+        return _PatchEvent.SIGNATURE, None
+    if not line:
+        return _PatchEvent.BLANK, None
+    if (envelope := _MBOX_ENVELOPE.fullmatch(line)) and (
+        envelope[1] == _FORMAT_PATCH_DATE or following.startswith(_MBOX_MAIL_HEADERS)
+    ):
+        return _PatchEvent.MBOX_ENVELOPE, None
+    return _PatchEvent.TEXT, None
+
+
 def _patch_paths(patch_text: str) -> tuple[dict[str, bool], bool, bool]:
     """Collect paths with their symlink modes and report ambiguous sections."""
+    state = _PatchState.INITIAL
     paths: dict[str, bool] = {}
     section_paths: dict[str, set[str]] = {}
     symlink_sides: set[str] = set()
@@ -397,59 +456,100 @@ def _patch_paths(patch_text: str) -> tuple[dict[str, bool], bool, bool]:
             add(raw, side)
 
     def finish_section() -> None:
+        nonlocal git_header, file_change
         add_git_header_paths()
         for path, sides in section_paths.items():
             paths[path] = paths.get(path, False) or not symlink_sides.isdisjoint(sides)
         section_paths.clear()
         symlink_sides.clear()
+        git_header = None
+        unified.clear()
+        extended.clear()
+        file_change = False
 
-    for line in _normalize_patch_text_for_headers(patch_text).split("\n"):
-        if any(remaining):
+    def section_state() -> _PatchState:
+        return _PatchState.DIFF_GIT_HEADER if git_header is not None else _PatchState.TRADITIONAL_UNIFIED
+
+    lines = _normalize_patch_text_for_headers(patch_text).split("\n")
+    for index, line in enumerate(lines):
+        at_section_boundary = state is not _PatchState.IN_HUNK
+        if not at_section_boundary:
             if _is_hunk_body_line(line):
                 remaining = _apply_hunk_body_counts(line, *remaining)
+                if not any(remaining):
+                    state = section_state()
                 continue
             remaining = (0, 0)
+            state = section_state()
+
         header = line.lstrip(" \t")
-        if header.startswith("diff --git "):
-            finish_section()
-            git_header = header.removeprefix("diff --git ")
-            unified.clear()
-            extended.clear()
-            file_change = False
-        elif header.startswith(("diff --", "diff --git")):
-            ambiguous = True
-        elif line.startswith("@@"):
-            parsed = _parse_hunk_header(line)
-            if parsed is None:
-                ambiguous = True
-            else:
-                remaining = parsed
-            file_change = True
-        elif match := _UNIFIED_HEADER.fullmatch(header):
-            if (side := match.group(1)) == "---" and side in unified:
+        following = lines[index + 1] if index + 1 < len(lines) else ""
+        event, fields = _patch_event(line, header, following)
+        match state, event:
+            case (_PatchState.INITIAL, _PatchEvent.MBOX_ENVELOPE) if index == 0:
+                state = _PatchState.MBOX_HEADERS
+            case (
+                _PatchState.DIFF_GIT_HEADER | _PatchState.TRADITIONAL_UNIFIED | _PatchState.EOF_TRAILER,
+                _PatchEvent.MBOX_ENVELOPE,
+            ) if at_section_boundary and (git_header is not None or {"---", "+++"} <= unified.keys()):
                 finish_section()
-                git_header = None
-                unified.clear()
-                extended.clear()
-                file_change = False
-            if (path := _unified_path(match.group(2), traditional=git_header is None)) is None:
+                state = _PatchState.MBOX_HEADERS
+            case (_PatchState.MBOX_HEADERS, _PatchEvent.BLANK):
+                state = _PatchState.MBOX_BODY
+            case (
+                _PatchState.MBOX_HEADERS | _PatchState.MBOX_BODY | _PatchState.MBOX_DIFFSTAT,
+                _PatchEvent.SEPARATOR | _PatchEvent.FILE_CHANGE,
+            ):
+                # An envelope makes these pre-diff lines mail prose. Structural
+                # diff and path headers still take the shared branches below.
+                if event is _PatchEvent.SEPARATOR:
+                    state = _PatchState.MBOX_DIFFSTAT
+            case (_PatchState.DIFF_GIT_HEADER | _PatchState.TRADITIONAL_UNIFIED, _PatchEvent.SIGNATURE):
+                state = _PatchState.EOF_TRAILER
+            case (_, _PatchEvent.GIT_HEADER):
+                finish_section()
+                git_header = header.removeprefix("diff --git ")
+                state = _PatchState.DIFF_GIT_HEADER
+            case (_, _PatchEvent.MALFORMED_DIFF):
                 ambiguous = True
-            else:
-                unified[side] = path
-                add(path, "old" if side == "---" else "new")
-        elif match := _RENAME_COPY_HEADER.fullmatch(header):
-            if (path := _dequote_c_style(match.group(3))) is None:
-                ambiguous = True
-            else:
-                extended[(match.group(1), match.group(2))] = path
-                add(path, "old" if match.group(2) == "from" else "new", prefixed=False)
-        elif _FILE_CHANGE_HEADER.match(header) or header in {"---", "+++"}:
-            file_change = True
-            if mode := _SYMLINK_MODE_RE.fullmatch(header):
-                if mode[1] in {None, "old mode", "deleted file mode"}:
-                    symlink_sides.add("old")
-                if mode[1] in {None, "new mode", "new file mode"}:
-                    symlink_sides.add("new")
+            case (_, _PatchEvent.HUNK_HEADER):
+                parsed = _parse_hunk_header(line)
+                if parsed is None:
+                    ambiguous = True
+                else:
+                    remaining = parsed
+                file_change = True
+                state = _PatchState.IN_HUNK if any(remaining) else section_state()
+            case (_, _PatchEvent.UNIFIED_HEADER):
+                assert fields is not None
+                side, raw = fields.groups()
+                if side == "---" and side in unified:
+                    finish_section()
+                if (path := _unified_path(raw, traditional=git_header is None)) is None:
+                    ambiguous = True
+                else:
+                    unified[side] = path
+                    add(path, "old" if side == "---" else "new")
+                state = section_state()
+            case (_, _PatchEvent.RENAME_COPY_HEADER):
+                assert fields is not None
+                kind, side, raw = fields.groups()
+                if (path := _dequote_c_style(raw)) is None:
+                    ambiguous = True
+                else:
+                    extended[(kind, side)] = path
+                    add(path, "old" if side == "from" else "new", prefixed=False)
+                state = section_state()
+            case (_, _PatchEvent.FILE_CHANGE | _PatchEvent.SEPARATOR | _PatchEvent.BARE_MARKER):
+                file_change = True
+                if mode := _SYMLINK_MODE_RE.fullmatch(header):
+                    if mode[1] in {None, "old mode", "deleted file mode"}:
+                        symlink_sides.add("old")
+                    if mode[1] in {None, "new mode", "new file mode"}:
+                        symlink_sides.add("new")
+                state = section_state()
+            case (_, _PatchEvent.BLANK | _PatchEvent.MBOX_ENVELOPE | _PatchEvent.SIGNATURE | _PatchEvent.TEXT):
+                continue
     finish_section()
     return paths, static_touch, ambiguous
 

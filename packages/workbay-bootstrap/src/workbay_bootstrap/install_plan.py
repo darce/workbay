@@ -91,6 +91,7 @@ class InstallRequest:
     execution_mode: str = "local_ok"
     embeddings_mode: str = "unspecified"
     force_reuse_state: bool = False
+    harnesses: tuple[str, ...] | None = None
 
     @classmethod
     def from_install_kwargs(
@@ -119,6 +120,7 @@ class InstallRequest:
         execution_mode: str = "local_ok",
         embeddings_mode: str = "unspecified",
         force_reuse_state: bool = False,
+        harnesses: tuple[str, ...] | None = None,
     ) -> InstallRequest:
         return cls(
             target=target,
@@ -144,6 +146,7 @@ class InstallRequest:
             execution_mode=execution_mode,
             embeddings_mode=embeddings_mode,
             force_reuse_state=force_reuse_state,
+            harnesses=harnesses,
         )
 
 
@@ -777,6 +780,7 @@ def _execute_profile_all_generator_and_configs(
         _write_plugin_pins,
     )
 
+    selected_harnesses = set(plan.request.harnesses) if plan.request.harnesses is not None else None
     _run_generator(target, clone, source.base_anchor, override_root)
     if plugin_surfaces:
         _write_plugin_override_lock(override_root, source.base_anchor)
@@ -786,15 +790,18 @@ def _execute_profile_all_generator_and_configs(
                 override_root,
                 include_codex_activation=False,
                 clone=clone,
+                harnesses=plan.request.harnesses,
             )
         )
-        cursor_surfaces, cursor_config = _materialize_cursor_plugin(target)
-        surfaces.extend(cursor_surfaces)
-        _append_config_entry(configs, cursor_config)
-        grok_surface, grok_config = _materialize_grok_plugin(target)
-        surfaces.append(grok_surface)
-        _append_config_entry(configs, grok_config)
-    else:
+        if selected_harnesses is None or "cursor" in selected_harnesses:
+            cursor_surfaces, cursor_config = _materialize_cursor_plugin(target)
+            surfaces.extend(cursor_surfaces)
+            _append_config_entry(configs, cursor_config)
+        if selected_harnesses is None or "grok" in selected_harnesses:
+            grok_surface, grok_config = _materialize_grok_plugin(target)
+            surfaces.append(grok_surface)
+            _append_config_entry(configs, grok_config)
+    elif selected_harnesses is None or "claude-code" in selected_harnesses:
         # Claude's wholesale settings are also an independent install output.
         # A payload can still carry the settings generator even when it has no
         # complete plugin tree to record; keep those files receipt-managed on
@@ -814,23 +821,45 @@ def _execute_profile_all_generator_and_configs(
                     write_json=write_json_file,
                 )
             )
-    configs.extend(_write_configs(target, plan.mcp_servers, include_hooks=False, receipt=receipt))
-    if plugin_surfaces:
-        _append_config_entry(configs, write_plugin_activation("codex", target, clone=clone))
-        _append_config_entry(configs, write_plugin_activation("grok", target, clone=clone))
-        _append_config_entry(configs, write_plugin_activation("cursor", target, clone=clone))
-        _append_config_entry(
-            configs,
-            write_plugin_activation("claude-code", target, clone=clone),
+    configs.extend(
+        _write_configs(
+            target,
+            plan.mcp_servers,
+            include_hooks=False,
+            receipt=receipt,
+            harnesses=plan.request.harnesses,
         )
-        agy_activation = write_plugin_activation("agy-cli", target, clone=clone)
-        if agy_activation["action"] == "applied":
-            # Both steps write the same pointer. Keep the canonical activation
-            # row so pin creation vs. no-op actions cannot churn the ledger.
-            configs[:] = [
-                entry for entry in configs if entry.get("path") != agy_activation["path"] or entry.get("kind")
-            ]
-        _append_config_entry(configs, agy_activation)
+    )
+    if plugin_surfaces:
+        for key in ("codex", "grok", "cursor", "claude-code"):
+            if selected_harnesses is None or key in selected_harnesses:
+                _append_config_entry(configs, write_plugin_activation(key, target, clone=clone))
+        if selected_harnesses is None or "agy-cli" in selected_harnesses:
+            agy_activation = write_plugin_activation("agy-cli", target, clone=clone)
+            if agy_activation["action"] == "applied":
+                # Both steps write the same pointer. Keep the canonical activation
+                # row so pin creation vs. no-op actions cannot churn the ledger.
+                configs[:] = [
+                    entry for entry in configs if entry.get("path") != agy_activation["path"] or entry.get("kind")
+                ]
+            _append_config_entry(configs, agy_activation)
+    if plan.request.harnesses is not None:
+        from workbay_protocol.release_store import RepoWorkbayConfig, write_repo_config
+
+        # Derive a safe release version token only from package_version (never a
+        # branch/ref name like 'feature/foo' which contains slashes; OPUS55-CFGPIN-01).
+        raw_version = source.package_version or "0.0.0"
+        safe_version = raw_version.lstrip("v") if raw_version.startswith("v") else raw_version
+        write_repo_config(
+            target,
+            RepoWorkbayConfig(
+                workbay_version=safe_version or "0.0.0",
+                payload_sha256="",
+                harnesses=plan.request.harnesses,
+                layout_mode="consolidated",
+                store_mode="repo_local",
+            ),
+        )
 
 
 def _finalize_install_plan_manifest(

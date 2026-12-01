@@ -584,6 +584,16 @@ def _build_parser() -> argparse.ArgumentParser:
             "consumer Makefile."
         ),
     )
+    p_install.add_argument(
+        "--harnesses",
+        default=None,
+        help=(
+            "Comma-separated list of opted-in harnesses to emit thin adapters "
+            "for (agy-cli, claude-code, codex, cursor, grok, vscode; aliases "
+            "agy, claude, copilot accepted), or 'all' / 'none'. When omitted, "
+            "all harnesses are emitted for backwards compatibility."
+        ),
+    )
     _add_hooks_profile(p_install, default="none", choices=("none", "repo", "all"))
     p_install.add_argument(
         "--install-claude-stop-hook-local",
@@ -1538,10 +1548,14 @@ def main(argv: list[str] | None = None) -> int:
                     "verified" if args.with_embeddings else ("disabled" if args.no_embeddings else "unspecified")
                 ),
                 force_reuse_state=args.force_reuse_state,
+                harnesses=args.harnesses,
             )
         except (InstallExecutionError, InstallPreflightError) as exc:
             print(str(exc), file=sys.stderr)
             return 1 if exc.failure_class == "system" else 2
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
         except BootstrapManifestValidationError as exc:
             print(str(exc), file=sys.stderr)
             return 1

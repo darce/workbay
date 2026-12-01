@@ -3,6 +3,11 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.27] — 2026-11-30
+
+### Changed
+- Synchronized family version bump for `v0.1.111`.
+
 ## [0.3.26] — 2026-11-30
 
 ### Changed

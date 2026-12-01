@@ -14,12 +14,14 @@ import json
 import os
 import re
 import selectors
+import stat
 import subprocess
 import tempfile
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Literal, Mapping
 
 from . import control_path_review_policy as review_policy
@@ -29,6 +31,12 @@ GIT_OPERATION_TIMEOUT_SECONDS = 10
 _VERDICT_KEYS = {"verdict", "patch_sha256", "import_chain_reviewed", "findings"}
 _FINDING_KEYS = {"severity", "file", "summary"}
 _SEVERITIES = {"low", "medium", "high", "critical"}
+_CLEAN_RELEASE_MODE = "reclassified_clean"
+_CLEAN_RELEASE_PRODUCER = "clean_reclassification_release"
+_QUARANTINE_ROOT = Path(".task-state/control-path-quarantine")
+_DEGRADED_POLICY = "explicit_operator_degraded_cause"
+_DEGRADED_CONTROL_DIRS = (".claude", ".codex", ".github", ".agents", ".workbay", "scripts/hooks")
+_DEGRADED_AUDIT_KEYS = ("reach_status", "reach_cause", "degraded_policy")
 
 
 @dataclass(frozen=True)
@@ -434,12 +442,12 @@ def _policy_recheck(root: Path, evaluation: Evaluation) -> str:
 
 
 def _branch_cas(
-    root: Path, branch_ref: str, new_tip: str, expected_tip: str, *, env: dict[str, str], evaluation: Evaluation
+    root: Path, branch_ref: str, new_tip: str, expected_tip: str, *, env: dict[str, str], recheck: Callable[[], str]
 ) -> _BranchCasResult:
-    """Prepare the ref CAS, recheck policy while Git holds its lock, then commit.
+    """Prepare the ref CAS, recheck release authority under the lock, then commit.
 
-    This detects changes complete before the recheck. Policy writers do not yet
-    take the ref lock, so it cannot serialize a later revocation with commit.
+    The ref lock serializes Git ref writers. Policy and hook reach changes
+    completed before the recheck are detected by the caller's authority check.
     """
     command = ["git", "-C", str(root), "-c", "core.hooksPath=/dev/null", "update-ref", "--stdin"]
     try:
@@ -469,14 +477,17 @@ def _branch_cas(
             phase = "prepare"
             update = f"update {branch_ref} {new_tip} {expected_tip}\nprepare\n".encode()
             send(update, b"prepare: ok\n")
-            phase = "policy"
-            reason = _policy_recheck(root, evaluation)
+            phase = "recheck"
+            deadline = time.monotonic() + GIT_OPERATION_TIMEOUT_SECONDS
+            reason = recheck()
             if reason:
                 # Closing stdin aborts the prepared transaction before return.
-                return _BranchCasResult("refused", "review_not_released:" + reason)
+                return _BranchCasResult("refused", reason)
             phase = "commit"
             if time.monotonic() >= deadline:
                 raise subprocess.TimeoutExpired(command, GIT_OPERATION_TIMEOUT_SECONDS)
+            # A successful recheck leaves a full window for the commit acknowledgement.
+            deadline = time.monotonic() + GIT_OPERATION_TIMEOUT_SECONDS
             # Once writing commit is attempted, loss of its response is ambiguous.
             commit_requested = True
             stdin.write(b"commit\n")
@@ -704,7 +715,7 @@ def _production_facts(artifact, *, outcome, commits=(), publication=None, extra_
 
 
 def reconcile_trusted_release(root: Path, *, task_ref: str | None, lane_id: str, branch: str) -> dict[str, int]:
-    """Resolve original open release intents from their retained commit refs."""
+    """Resolve open reviewed and reclassified releases from retained commit refs."""
     admission = _production_admission(root, task_ref, lane_id, branch)
     if admission is None:
         return {"pending": 0}
@@ -712,11 +723,10 @@ def reconcile_trusted_release(root: Path, *, task_ref: str | None, lane_id: str,
     settled = {row["operation_id"] for row in rows if row["evidence_kind"] == "production_settle"}
     pending = 0
     for row in rows:
-        if (
-            row["evidence_kind"] != "production_prepare"
-            or row["payload"]["producer_kind"] != "trusted_release"
-            or row["operation_id"] in settled
-        ):
+        if row["evidence_kind"] != "production_prepare" or row["operation_id"] in settled:
+            continue
+        producer_kind = row["payload"]["producer_kind"]
+        if producer_kind not in {"trusted_release", _CLEAN_RELEASE_PRODUCER}:
             continue
         facts = row["payload"]["facts"]
         try:
@@ -734,28 +744,29 @@ def reconcile_trusted_release(root: Path, *, task_ref: str | None, lane_id: str,
             with tempfile.TemporaryDirectory(prefix="workbay-release-reconcile-") as scratch:
                 env["GIT_INDEX_FILE"] = str(Path(scratch) / "index")
                 _git(root, ["read-tree", parent], env=env)
-                _git(root, ["apply", "--cached", "--binary", "-"], env=env, input_bytes=patch)
+                _git(root, ["apply", "--cached", "--binary", "--whitespace=nowarn", "-"], env=env, input_bytes=patch)
                 expected_tree = _git_output(root, ["write-tree"], env=env)
             if tree != expected_tree:
                 pending += 1
                 continue
             current = _git_output(root, ["rev-parse", "--verify", facts["ref"]], env=env)
             publication = {"ref": facts["ref"], "old_oid": parent, "new_oid": oid} if current == oid else None
-            operation = _ProductionOperation(admission, "trusted_release", row["operation_id"], facts, prepared=row)
+            operation = _ProductionOperation(admission, producer_kind, row["operation_id"], facts, prepared=row)
             artifact = {
                 "path": facts["patch_path"],
                 "sha256": facts["patch_sha256"],
                 "bytes": len(patch),
                 "kind": "source_patch",
             }
-            operation.settle(
-                _production_facts(
-                    artifact,
-                    outcome="reconciled",
-                    commits=[{"oid": oid, "parent_oid": parent, "tree_oid": tree}],
-                    publication=publication,
-                )
+            settlement = _production_facts(
+                artifact,
+                outcome="reconciled",
+                commits=[{"oid": oid, "parent_oid": parent, "tree_oid": tree}],
+                publication=publication,
             )
+            if producer_kind == _CLEAN_RELEASE_PRODUCER and facts.get("degraded_policy") == _DEGRADED_POLICY:
+                settlement.update({key: facts[key] for key in _DEGRADED_AUDIT_KEYS})
+            operation.settle(settlement)
         except Exception as exc:
             import logging
 
@@ -786,6 +797,9 @@ def release(
         return _release_refusal("invalid_repo_root")
     lane = verdict_document.get("lane")
     quarantine_path = verdict_document.get("quarantine_path")
+    task_ref = verdict_document.get("task_ref")
+    if not isinstance(task_ref, str):
+        task_ref = None
     context = None
     if isinstance(lane, str) and isinstance(quarantine_path, str) and quarantine_path:
         try:
@@ -805,7 +819,7 @@ def release(
             return _release_refusal("invalid_quarantine_path")
     if isinstance(lane, str) and lane and lane_branch:
         try:
-            reconcile_trusted_release(root, task_ref=verdict_document.get("task_ref"), lane_id=lane, branch=lane_branch)
+            reconcile_trusted_release(root, task_ref=task_ref, lane_id=lane, branch=lane_branch)
         except ProductionHistoryUnavailable:
             return _release_refusal("production_history_unavailable")
     # SECD-05 lexicons/security.md:255: receipts cannot confer authority.
@@ -820,17 +834,333 @@ def release(
     )
     if evaluation.status != "release":
         return _release_refusal("review_not_released:" + ",".join(evaluation.reasons))
-    patch_hash = evaluation.patch_sha256
-    reviewer = evaluation.reviewer
-    verdict_digest = evaluation.verdict_digest
     if not isinstance(lane, str) or not lane or not isinstance(quarantine_path, str) or not quarantine_path:
         return _release_refusal("receipt_location_or_lane_missing")
     if not lane_branch or "\x00" in lane_branch:
         return _release_refusal("invalid_branch")
+    return _apply_release(
+        root,
+        lane_branch,
+        expected_tip,
+        patch_bytes,
+        lane=lane,
+        quarantine_file=root / quarantine_path,
+        task_ref=task_ref,
+        authority=evaluation,
+    )
 
+
+def _open_quarantine_parent(root: Path, path: Path) -> int:
+    """Open each directory without following symlinks and return the parent descriptor."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    if not stat.S_ISDIR(root.lstat().st_mode):
+        raise OSError("invalid quarantine repository directory")
+    directory = os.open(root, flags)
+    try:
+        for part in path.relative_to(root).parent.parts:
+            if not stat.S_ISDIR(os.lstat(part, dir_fd=directory).st_mode):
+                raise OSError("invalid quarantine directory")
+            child = os.open(part, flags, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        return directory
+    except BaseException:
+        os.close(directory)
+        raise
+
+
+def _validate_quarantine_file(root: Path, quarantine_path: str | Path) -> tuple[Path | None, str]:
+    if not isinstance(quarantine_path, (str, Path)) or not quarantine_path or "\x00" in os.fspath(quarantine_path):
+        return None, "invalid_quarantine_path"
+    relative = Path(quarantine_path)
+    if (
+        relative.is_absolute()
+        or ".." in relative.parts
+        or relative == _QUARANTINE_ROOT
+        or not relative.is_relative_to(_QUARANTINE_ROOT)
+    ):
+        return None, "invalid_quarantine_path"
+    path = root / relative
+    try:
+        directory = _open_quarantine_parent(root, path)
+        try:
+            if not stat.S_ISREG(os.lstat(path.name, dir_fd=directory).st_mode):
+                return None, "invalid_quarantine_path"
+        except FileNotFoundError:
+            return None, "quarantine_patch_missing"
+        finally:
+            os.close(directory)
+
+        quarantine_root = (root / _QUARANTINE_ROOT).resolve(strict=True)
+        quarantine_file = path.resolve(strict=True)
+        if (
+            quarantine_root != root / _QUARANTINE_ROOT
+            or quarantine_file != path
+            or not quarantine_file.is_relative_to(quarantine_root)
+            or not stat.S_ISREG(os.lstat(quarantine_file).st_mode)
+        ):
+            return None, "invalid_quarantine_path"
+    except (OSError, ValueError, RuntimeError):
+        return None, "invalid_quarantine_path"
+    return quarantine_file, ""
+
+
+def _read_quarantine_bytes(directory: int, name: str) -> bytes:
+    if not stat.S_ISREG(os.lstat(name, dir_fd=directory).st_mode):
+        raise OSError("invalid quarantine file")
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise OSError("invalid quarantine file")
+        return stream.read()
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"invalid JSON constant {value}")
+
+
+def _quarantine_provenance_refusal(
+    root: Path, path: Path, patch_bytes: bytes, *, lane: str, receipt_directory: int | None = None
+) -> str:
+    try:
+        directory = _open_quarantine_parent(root, path)
+        try:
+            if receipt_directory is not None and not os.path.samestat(os.fstat(directory), os.fstat(receipt_directory)):
+                return "invalid_quarantine_path"
+            try:
+                on_disk = _read_quarantine_bytes(directory, path.name)
+            except FileNotFoundError:
+                return "quarantine_patch_missing"
+            if on_disk != patch_bytes:
+                return "quarantine_patch_mismatch"
+            try:
+                sidecar_bytes = _read_quarantine_bytes(directory, path.with_suffix(".json").name)
+            except FileNotFoundError:
+                return "quarantine_sidecar_missing"
+        finally:
+            os.close(directory)
+    except OSError:
+        return "invalid_quarantine_path"
+
+    try:
+        sidecar = json.loads(
+            sidecar_bytes, object_pairs_hook=review_policy._unique_object, parse_constant=_reject_json_constant
+        )
+    except (ValueError, RecursionError):
+        return "quarantine_sidecar_invalid"
+    if not isinstance(sidecar, dict):
+        return "quarantine_sidecar_invalid"
+    if sidecar.get("lane_id") != lane:
+        return "quarantine_lane_mismatch"
+
+    digest = hashlib.sha256(on_disk).hexdigest()
+    if path.suffix == ".patch" and re.fullmatch(r"[0-9a-f]{64}", path.stem) and path.stem != digest:
+        return "quarantine_patch_mismatch"
+    review_request = sidecar.get("review_request")
+    if isinstance(review_request, dict):
+        review_digest = review_request.get("patch_sha256")
+        if review_digest and review_digest != digest:
+            return "quarantine_patch_mismatch"
+    return ""
+
+
+def _in_degraded_make_closure(path: str) -> bool:
+    folded = PurePosixPath(path.casefold())
+    return (
+        folded.name in {"makefile", "gnumakefile"}
+        or folded.name.endswith(".mk")
+        or any(folded.is_relative_to(directory) for directory in _DEGRADED_CONTROL_DIRS)
+    )
+
+
+def _classify_clean_release(
+    root: Path, patch_bytes: bytes, *, accept_degraded_cause: str | None, expected_patch_sha256: str | None
+) -> QuarantineVerdict | ReleaseResult:
+    if accept_degraded_cause is not None:
+        if not isinstance(accept_degraded_cause, str) or not accept_degraded_cause:
+            return _release_refusal("invalid_degraded_cause")
+        if not expected_patch_sha256:
+            return _release_refusal("degraded_policy_patch_sha256_required")
+        if expected_patch_sha256 != hashlib.sha256(patch_bytes).hexdigest():
+            return _release_refusal("degraded_policy_patch_sha256_mismatch")
+        if accept_degraded_cause == "patch_paths_unparsed":
+            return _release_refusal("still_quarantined:patch_paths_unparsed")
+
+    try:
+        # hook_reach_set revalidates config, runtime, and source fingerprints on each call.
+        actual = classify_patch_reach(patch_bytes.decode("utf-8"), root)
+    except subprocess.TimeoutExpired:
+        return _release_refusal("git_operation_timeout")
+    except Exception:
+        return _release_refusal("reach_reclassification_failed")
+
+    required_status = "ok" if accept_degraded_cause is None else "degraded"
+    reach = next((item.reach for item in actual.files if item.reach != "none"), None)
+    cause = actual.cause or reach or ("fail_closed" if actual.fail_closed else "unknown")
+    if actual.status != required_status or actual.cause == "patch_paths_unparsed":
+        return _release_refusal(f"still_quarantined:{cause}")
+    if accept_degraded_cause is not None:
+        if actual.cause != accept_degraded_cause:
+            return _release_refusal("degraded_cause_mismatch")
+        if any(_in_degraded_make_closure(item.path) for item in actual.files):
+            return _release_refusal("still_quarantined:degraded_make_closure_path")
+    if actual.quarantined or actual.fail_closed or reach is not None:
+        return _release_refusal(f"still_quarantined:{cause}")
+    if not actual.files:
+        return _release_refusal("empty_patch_refused")
+    return actual
+
+
+def release_if_clean(
+    repo_root: str | Path,
+    lane_branch: str,
+    expected_tip: str,
+    patch_bytes: bytes,
+    *,
+    lane: str,
+    quarantine_path: str | Path,
+    task_ref: str | None = None,
+    accept_degraded_cause: str | None = None,
+    expected_patch_sha256: str | None = None,
+) -> ReleaseResult:
+    """Release a patch from this repo's quarantine after host reach classification.
+
+    The quarantine path is repository-relative and its sidecar identifies the lane.
+    A degraded verdict requires explicit acceptance of its exact cause and patch
+    SHA-256. Both are verified again before publishing at the expected branch tip.
+    """
+    if not isinstance(patch_bytes, bytes):
+        return _release_refusal("invalid_patch")
+    if not isinstance(lane, str) or not lane.strip() or any(char in lane for char in "\x00\r\n"):
+        return _release_refusal("invalid_lane")
+    if not isinstance(lane_branch, str) or not lane_branch or "\x00" in lane_branch:
+        return _release_refusal("invalid_branch")
+    if not isinstance(expected_tip, str) or not expected_tip:
+        return _release_refusal("invalid_expected_tip")
+    if task_ref is not None and not isinstance(task_ref, str):
+        return _release_refusal("invalid_task_ref")
+    if not isinstance(repo_root, (str, Path)) or not repo_root:
+        return _release_refusal("invalid_repo_root")
+
+    # Git discovers parent repositories, but reach is scoped to this root.
+    try:
+        root = Path(repo_root).resolve(strict=True)
+        env = review_policy.git_environment()
+        top_level = _git(root, ["rev-parse", "--show-toplevel"], env=env).stdout.removesuffix(b"\n")
+        if Path(os.fsdecode(top_level)).resolve() != root:
+            return _release_refusal("invalid_repo_root")
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return _release_refusal("invalid_repo_root")
+    quarantine_file, reason = _validate_quarantine_file(root, quarantine_path)
+    if quarantine_file is None:
+        return _release_refusal(reason)
+    reason = _quarantine_provenance_refusal(root, quarantine_file, patch_bytes, lane=lane)
+    if reason:
+        return _release_refusal(reason)
+    if os.path.lexists(quarantine_file.with_name(quarantine_file.name + ".release.json")):
+        return _release_refusal("already_released")
+
+    authority = _classify_clean_release(
+        root, patch_bytes, accept_degraded_cause=accept_degraded_cause, expected_patch_sha256=expected_patch_sha256
+    )
+    if isinstance(authority, ReleaseResult):
+        return authority
+    return _apply_release(
+        root,
+        lane_branch,
+        expected_tip,
+        patch_bytes,
+        lane=lane,
+        quarantine_file=quarantine_file,
+        task_ref=task_ref,
+        authority=authority,
+        accept_degraded_cause=accept_degraded_cause,
+        expected_patch_sha256=expected_patch_sha256,
+    )
+
+
+def _apply_release(
+    root: Path,
+    lane_branch: str,
+    expected_tip: str,
+    patch_bytes: bytes,
+    *,
+    lane: str,
+    quarantine_file: Path,
+    task_ref: str | None,
+    authority: Evaluation | QuarantineVerdict,
+    accept_degraded_cause: str | None = None,
+    expected_patch_sha256: str | None = None,
+) -> ReleaseResult:
+    degraded_audit: dict[str, str] = {}
+    production_authority: dict[str, object]
+    receipt_fields: dict[str, object]
+    if isinstance(authority, Evaluation):
+        patch_hash = authority.patch_sha256
+        producer_kind = "trusted_release"
+        production_authority = {"verdict_digest": authority.verdict_digest}
+        receipt_fields = {
+            **production_authority,
+            "reviewer_lane": authority.reviewer["lane"],
+            "reviewer_backend": authority.reviewer["backend"],
+            "review_policy": authority.review_policy,
+        }
+        message = f"Release trusted-reviewed patch {patch_hash[:12]}"
+        author_name, author_email = "Workbay trusted review", "trusted-review@workbay.invalid"
+    else:
+        patch_hash = hashlib.sha256(patch_bytes).hexdigest()
+        producer_kind = _CLEAN_RELEASE_PRODUCER
+        if authority.status == "degraded":
+            degraded_audit = {
+                "reach_status": authority.status,
+                "reach_cause": authority.cause,
+                "degraded_policy": _DEGRADED_POLICY,
+            }
+        production_authority = {"release_mode": _CLEAN_RELEASE_MODE, "reach_status": authority.status, **degraded_audit}
+        receipt_fields = production_authority
+        message = (
+            f"Release clean reclassified patch {patch_hash[:12]}\n\n"
+            f"Workbay-Lane: {lane}\n"
+            f"Workbay-Release-Patch: {patch_hash}\n"
+            f"Workbay-Release-Mode: {_CLEAN_RELEASE_MODE}"
+        )
+        if degraded_audit:
+            cause = authority.cause.replace("\r", "\\r").replace("\n", "\\n").replace("\x00", "\\x00")
+            message += (
+                f"\nWorkbay-Reach-Status: {authority.status}"
+                f"\nWorkbay-Reach-Cause: {cause}"
+                f"\nWorkbay-Degraded-Policy: {_DEGRADED_POLICY}"
+            )
+        author_name, author_email = "Workbay clean reclassification", "clean-reclassification@workbay.invalid"
+
+    def recheck() -> str:
+        try:
+            if isinstance(authority, Evaluation):
+                reason = _policy_recheck(root, authority)
+                return "review_not_released:" + reason if reason else ""
+            reason = _quarantine_provenance_refusal(
+                root, quarantine_file, patch_bytes, lane=lane, receipt_directory=receipt_directory
+            )
+            if reason:
+                return reason
+            current = _classify_clean_release(
+                root,
+                patch_bytes,
+                accept_degraded_cause=accept_degraded_cause,
+                expected_patch_sha256=expected_patch_sha256,
+            )
+            return current.reason if isinstance(current, ReleaseResult) else ""
+        except subprocess.TimeoutExpired:
+            return "git_operation_timeout"
+        except Exception:
+            return "release_authority_recheck_failed"
+
+    clean_release = producer_kind == _CLEAN_RELEASE_PRODUCER
     # Shared with the policy authority lookup, so both resolve one ref store.
     env = review_policy.git_environment()
     receipt_path: Path | None = None
+    receipt_target: str | Path | None = None
+    receipt_directory: int | None = None
     receipt_created = False
     old_tip = ""
     production_operation = None
@@ -838,6 +1168,13 @@ def release(
     production_commits = []
     production_publication = None
     production_outcome = "release_failed"
+
+    def remove_receipt() -> None:
+        if receipt_created and receipt_target is not None:
+            try:
+                os.unlink(receipt_target, dir_fd=receipt_directory)
+            except OSError:
+                pass
 
     def finish(result):
         if production_operation is not None and production_artifact is not None:
@@ -849,12 +1186,15 @@ def release(
                         commits=production_commits,
                         publication=production_publication,
                     )
+                    | degraded_audit
                 )
             except Exception as exc:
                 # The product and branch must survive an evidence outage.
                 import logging
 
-                logging.getLogger(__name__).warning("production_history_unavailable: trusted release: %s", exc)
+                logging.getLogger(__name__).warning(
+                    "production_history_unavailable: %s: %s", producer_kind.replace("_", " "), exc
+                )
                 result = ReleaseResult(
                     result.status,
                     "production_history_unavailable",
@@ -868,36 +1208,54 @@ def release(
     try:
         with tempfile.TemporaryDirectory(prefix="workbay-control-release-") as scratch:
             env["GIT_INDEX_FILE"] = str(Path(scratch) / "index")
-            _git(root, ["check-ref-format", "--branch", lane_branch], env=env)
+            try:
+                checked_branch = _git(root, ["check-ref-format", "--branch", lane_branch], env=env)
+            except subprocess.CalledProcessError:
+                if clean_release:
+                    return _release_refusal("invalid_branch")
+                raise
+            if clean_release and checked_branch.stdout != os.fsencode(lane_branch) + b"\n":
+                return _release_refusal("invalid_branch")
             branch_ref = f"refs/heads/{lane_branch}"
             old_tip = _git_output(root, ["rev-parse", "--verify", branch_ref], env=env)
             if old_tip != expected_tip:
                 return finish(_release_refusal("branch_moved", old_tip=old_tip))
-            admission = _production_admission(root, verdict_document.get("task_ref"), lane, lane_branch)
+            if clean_release:
+                try:
+                    reconcile_trusted_release(root, task_ref=task_ref, lane_id=lane, branch=lane_branch)
+                except Exception:
+                    return _release_refusal("production_history_unavailable", old_tip=old_tip)
+            admission = _production_admission(root, task_ref, lane, lane_branch)
             if admission is not None:
-                key = json.dumps([admission["admission_id"], expected_tip, patch_hash, verdict_digest])
-                operation_id = "trusted_release:" + hashlib.sha256(key.encode()).hexdigest()
+                key_fields = [admission["admission_id"], expected_tip, patch_hash]
+                if isinstance(authority, Evaluation):
+                    key_fields.append(authority.verdict_digest)
+                key = json.dumps(key_fields)
+                operation_id = producer_kind + ":" + hashlib.sha256(key.encode()).hexdigest()
                 patch_path = _production_patch_path(root, operation_id)
                 object_ref = "refs/workbay/production/" + hashlib.sha256(operation_id.encode()).hexdigest()
-                quarantine_file = Path(quarantine_path)
-                if not quarantine_file.is_absolute():
-                    quarantine_file = root / quarantine_file
-                try:
-                    source_patch_verified = quarantine_file.read_bytes() == patch_bytes
-                except OSError:
-                    source_patch_verified = False
+                if clean_release:
+                    reason = _quarantine_provenance_refusal(root, quarantine_file, patch_bytes, lane=lane)
+                    if reason:
+                        return _release_refusal(reason, old_tip=old_tip)
+                    source_patch_verified = True
+                else:
+                    try:
+                        source_patch_verified = quarantine_file.read_bytes() == patch_bytes
+                    except OSError:
+                        source_patch_verified = False
                 production_operation = _ProductionOperation(
                     admission,
-                    "trusted_release",
+                    producer_kind,
                     operation_id,
                     dict(
                         old_oid=expected_tip,
                         ref=branch_ref,
                         patch_sha256=patch_hash,
                         patch_path=str(patch_path),
-                        verdict_digest=verdict_digest,
                         object_ref=object_ref,
                         source_patch_verified=source_patch_verified,
+                        **production_authority,
                     ),
                 )
                 if not source_patch_verified:
@@ -909,19 +1267,22 @@ def release(
             _git(root, ["read-tree", expected_tip], env=env)
             _git(root, ["apply", "--cached", "--binary", "--whitespace=nowarn", "-"], env=env, input_bytes=patch_bytes)
             tree = _git_output(root, ["write-tree"], env=env)
+            if clean_release and tree == _git_output(
+                root, ["rev-parse", "--verify", f"{expected_tip}^{{tree}}"], env=env
+            ):
+                return finish(_release_refusal("empty_patch_refused", old_tip=old_tip))
 
             now = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
             env.update(
                 {
-                    "GIT_AUTHOR_NAME": "Workbay trusted review",
-                    "GIT_AUTHOR_EMAIL": "trusted-review@workbay.invalid",
-                    "GIT_COMMITTER_NAME": "Workbay trusted review",
-                    "GIT_COMMITTER_EMAIL": "trusted-review@workbay.invalid",
+                    "GIT_AUTHOR_NAME": author_name,
+                    "GIT_AUTHOR_EMAIL": author_email,
+                    "GIT_COMMITTER_NAME": author_name,
+                    "GIT_COMMITTER_EMAIL": author_email,
                     "GIT_AUTHOR_DATE": now,
                     "GIT_COMMITTER_DATE": now,
                 }
             )
-            message = f"Release trusted-reviewed patch {patch_hash[:12]}"
             new_tip = _git_output(root, ["commit-tree", tree, "-p", expected_tip, "-m", message], env=env)
             if production_operation is not None:
                 production_commits.append({"oid": new_tip, "parent_oid": expected_tip, "tree_oid": tree})
@@ -931,39 +1292,42 @@ def release(
 
         # The temporary index is now fully cleaned up. Receipt I/O and the
         # branch CAS are the only remaining operations, with the CAS last.
-        quarantine = Path(quarantine_path)
-        if not quarantine.is_absolute():
-            quarantine = root / quarantine
-        receipt_path = quarantine.with_name(quarantine.name + ".release.json")
+        receipt_path = quarantine_file.with_name(quarantine_file.name + ".release.json")
         artifact: dict[str, object] = {
             "lane": lane,
             "branch": lane_branch,
             "old_tip": old_tip,
             "new_tip": new_tip,
             "patch_sha256": patch_hash,
-            "reviewer_lane": reviewer["lane"],
-            "reviewer_backend": reviewer["backend"],
-            "verdict_digest": verdict_digest,
             "released_at_utc": now,
-            "review_policy": evaluation.review_policy,
+            **receipt_fields,
         }
         receipt_bytes = (json.dumps(artifact, sort_keys=True, indent=2) + "\n").encode("utf-8")
-        receipt_fd = os.open(receipt_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        if clean_release:
+            try:
+                # Keep receipt creation and cleanup anchored to the same directory.
+                receipt_directory = _open_quarantine_parent(root, quarantine_file)
+            except OSError:
+                return finish(_release_refusal("invalid_quarantine_path", old_tip=old_tip))
+        receipt_target = receipt_path.name if receipt_directory is not None else receipt_path
+        try:
+            receipt_fd = os.open(receipt_target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=receipt_directory)
+        except FileExistsError:
+            if clean_release:
+                return finish(_release_refusal("already_released", old_tip=old_tip))
+            raise
         receipt_created = True
         with os.fdopen(receipt_fd, "wb") as stream:
             stream.write(receipt_bytes)
             stream.flush()
             os.fsync(stream.fileno())
 
-        cas = _branch_cas(root, branch_ref, new_tip, expected_tip, env=env, evaluation=evaluation)
+        cas = _branch_cas(root, branch_ref, new_tip, expected_tip, env=env, recheck=recheck)
         if cas.status == "unknown":
             # Preserve the receipt and any open production intent for reconciliation.
             return _release_refusal(cas.reason, old_tip=old_tip)
         if cas.status == "refused":
-            try:
-                receipt_path.unlink()
-            except OSError:
-                pass
+            remove_receipt()
             return finish(_release_refusal(cas.reason, old_tip=old_tip))
         production_outcome = "released"
         production_publication = {"ref": branch_ref, "old_oid": old_tip, "new_oid": new_tip}
@@ -973,29 +1337,20 @@ def release(
     except ProductionHistoryUnavailable:
         return _release_refusal("production_history_unavailable", old_tip=old_tip)
     except subprocess.TimeoutExpired:
-        if receipt_created and receipt_path is not None:
-            try:
-                receipt_path.unlink()
-            except OSError:
-                pass
+        remove_receipt()
         return finish(_release_refusal("git_operation_timeout"))
     except subprocess.CalledProcessError as exc:
-        if receipt_created and receipt_path is not None:
-            try:
-                receipt_path.unlink()
-            except OSError:
-                pass
+        remove_receipt()
         stderr = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else str(exc.stderr or "")
         if "invalid branch name" in stderr:
             return finish(_release_refusal("invalid_branch"))
         return finish(_release_refusal("git_operation_failed"))
     except (OSError, ValueError):
-        if receipt_created and receipt_path is not None:
-            try:
-                receipt_path.unlink()
-            except OSError:
-                pass
+        remove_receipt()
         return finish(_release_refusal("release_io_failed"))
+    finally:
+        if receipt_directory is not None:
+            os.close(receipt_directory)
 
 
 def _read_cli_input() -> dict[str, object]:
@@ -1015,19 +1370,80 @@ def _patch_from_input(value: Mapping[str, object]) -> bytes:
     raise ValueError("patch_base64 or patch_text is required")
 
 
+def _release_clean_from_input(value: Mapping[str, object]) -> ReleaseResult:
+    root = value.get("repo_root")
+    branch = value.get("lane_branch")
+    tip = value.get("expected_tip")
+    lane = value.get("lane")
+    quarantine_path = value.get("quarantine_path")
+    task_ref = value.get("task_ref")
+    accept_degraded_cause = value.get("accept_degraded_cause")
+    expected_patch_sha256 = value.get("expected_patch_sha256")
+    if not isinstance(root, str) or not root or not isinstance(branch, str) or not branch:
+        raise ValueError("repo_root and lane_branch are required")
+    if not isinstance(tip, str) or not tip or not isinstance(lane, str) or not lane:
+        raise ValueError("expected_tip and lane are required")
+    if "quarantine_path" not in value:
+        raise ValueError("quarantine_path is required")
+    if not isinstance(quarantine_path, str):
+        return _release_refusal("invalid_quarantine_path")
+    if task_ref is not None and not isinstance(task_ref, str):
+        raise ValueError("task_ref must be a string")
+    if accept_degraded_cause is not None and not isinstance(accept_degraded_cause, str):
+        return _release_refusal("invalid_degraded_cause")
+    if expected_patch_sha256 is not None and not isinstance(expected_patch_sha256, str):
+        return _release_refusal("degraded_policy_patch_sha256_mismatch")
+
+    try:
+        repo_root = Path(root).resolve(strict=True)
+    except (OSError, ValueError, RuntimeError):
+        return _release_refusal("invalid_repo_root")
+    quarantine_file, reason = _validate_quarantine_file(repo_root, quarantine_path)
+    if quarantine_file is None:
+        return _release_refusal(reason)
+
+    if "patch_base64" in value or "patch_text" in value:
+        patch_bytes = _patch_from_input(value)
+    else:
+        try:
+            directory = _open_quarantine_parent(repo_root, quarantine_file)
+        except OSError:
+            return _release_refusal("invalid_quarantine_path")
+        try:
+            patch_bytes = _read_quarantine_bytes(directory, quarantine_file.name)
+        except FileNotFoundError:
+            return _release_refusal("quarantine_patch_missing")
+        except OSError:
+            return _release_refusal("invalid_quarantine_path")
+        finally:
+            os.close(directory)
+    return release_if_clean(
+        repo_root,
+        branch,
+        tip,
+        patch_bytes,
+        lane=lane,
+        quarantine_path=quarantine_path,
+        task_ref=task_ref,
+        accept_degraded_cause=accept_degraded_cause,
+        expected_patch_sha256=expected_patch_sha256,
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("request", "evaluate", "release"))
+    parser.add_argument("operation", choices=("request", "evaluate", "release", "release-clean"))
     args = parser.parse_args(argv)
     try:
         value = _read_cli_input()
-        patch_bytes = _patch_from_input(value)
-        if args.operation == "request":
-            result: object = review_request(value.get("quarantine"), patch_bytes)
+        if args.operation == "release-clean":
+            result: object = _release_clean_from_input(value)
+        elif args.operation == "request":
+            result = review_request(value.get("quarantine"), _patch_from_input(value))
         elif args.operation == "evaluate":
             result = evaluate_verdict(
                 value.get("verdict"),
-                patch_bytes=patch_bytes,
+                patch_bytes=_patch_from_input(value),
                 quarantine=value.get("quarantine"),
                 reviewer=value.get("reviewer"),
                 implementer=value.get("implementer"),
@@ -1035,6 +1451,7 @@ def main(argv: list[str] | None = None) -> int:
                 release_context=value.get("release_context"),
             )
         else:
+            patch_bytes = _patch_from_input(value)
             root, branch, tip = (
                 value.get("repo_root"),
                 value.get("lane_branch"),

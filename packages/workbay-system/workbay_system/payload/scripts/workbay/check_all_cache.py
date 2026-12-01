@@ -26,7 +26,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-STAMP_DIR_REL = Path(".workbay-cache") / "checkall-stamps"
+STAMP_DIR_REL = Path(".workbay") / "cache" / "checkall-stamps"
 FRESH_ENV = "CHECK_ALL_FRESH"
 # First input of every digest. Bump it whenever an older engine could have
 # written a stamp that a run of this engine must not trust: v2 retires every

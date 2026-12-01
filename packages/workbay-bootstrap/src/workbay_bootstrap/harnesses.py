@@ -668,6 +668,7 @@ def write_plugin_pins(
     include_codex_activation: bool = True,
     include_agy_pin: bool = True,
     clone: Path | None = None,
+    harnesses: tuple[str, ...] | None = None,
 ) -> list[dict[str, str]]:
     from workbay_bootstrap.fsutil import deep_merge, write_json_file
 
@@ -677,10 +678,13 @@ def write_plugin_pins(
         override_root=override_root,
     )
     entries: list[dict[str, str]] = []
+    selected = set(harnesses) if harnesses is not None else None
     harness_keys = ("claude-code", "codex", "agy-cli") if include_agy_pin else ("claude-code", "codex")
     for key in harness_keys:
+        if selected is not None and key not in selected:
+            continue
         entries.extend(HARNESSES[key].pin_surfaces(ctx, write_json=write_json_file, deep_merge=deep_merge))
-    if include_codex_activation:
+    if include_codex_activation and (selected is None or "codex" in selected):
         entries.append(write_codex_plugin_activation_config(target))
     return entries
 

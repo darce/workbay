@@ -3,6 +3,11 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.56] — 2026-11-30
+
+### Changed
+- Coordinated release `v0.1.111` dependency pin alignment (`workbay-protocol>=0.3.34`, `mcp-workbay-orchestrator>=0.3.60`).
+
 ## [0.3.55] — 2026-11-30
 
 ### Fixed

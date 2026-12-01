@@ -810,9 +810,10 @@ _RUNTIME_STATE_REGENERABLE_ROOTS: frozenset[str] = frozenset(
         # describe a process inside the worktree that is being removed.
         "logs/daemon",
         "logs/worker-daemon",
-        # Bootstrap seeds ``.workbay-cache`` as "the check-all stamp-skip cache
-        # root ... a runtime-generated local dir" (``install.py``); a stamp only
-        # records that a gate already passed at some tree state.
+        # Check-all stamp-skip cache under consolidated ``.workbay/cache/`` plus
+        # the legacy ``.workbay-cache/`` root retained for 1-release reaping of
+        # pre-migration worktrees; a stamp only records a prior green gate.
+        ".workbay/cache/checkall-stamps",
         ".workbay-cache/checkall-stamps",
     }
 )

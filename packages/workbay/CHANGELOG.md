@@ -3,6 +3,11 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.113] — 2026-11-30
+
+### Changed
+- Coordinated `v0.1.111` stack release pinning `mcp-workbay-orchestrator==0.3.60`, `mcp-workbay-handoff==0.3.56`, `workbay-bootstrap==0.4.52`, `workbay-system==0.4.58`, `workbay-protocol==0.3.34`, and `workbay-canon-lint>=0.1.6`.
+
 ## [0.3.112] — 2026-11-30
 
 ### Changed
