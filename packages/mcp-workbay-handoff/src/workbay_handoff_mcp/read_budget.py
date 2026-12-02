@@ -24,7 +24,6 @@ unbudgeted reads or pathologically large rationale rows.
 
 from __future__ import annotations
 
-import json
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from functools import partial
@@ -714,13 +713,6 @@ class WriteReceiptExceedsBudgetError(ValueError):
         super().__init__(f"Requested write receipt is {projected} bytes; budget is {budget} bytes.")
         self.budget = budget
         self.projected = projected
-
-
-def utf8_payload_bytes(payload: Mapping[str, object] | dict, *, dual_carrier: bool = False) -> int:
-    """UTF-8 size of one JSON serialization, optionally counting the duplicate carrier."""
-    blob = json.dumps(payload, ensure_ascii=False, default=str)
-    n = len(blob.encode("utf-8"))
-    return n * 2 if dual_carrier else n
 
 
 def mcp_transport_envelope_bytes(

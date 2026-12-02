@@ -10,8 +10,7 @@ Measures end-to-end subprocess latency (p50/p95, default n=20) for:
 Security / hygiene ([SECD-01]):
   - Never emits any environment variable values or host/temp filesystem paths;
     only the *names* of environment toggles used for each scenario are reported.
-  - Opt-in only: not invoked during the default pytest tier and no latency
-    numbers are asserted in CI.
+  - The routing regression checks functionality without latency thresholds.
 
 Usage::
 
@@ -44,11 +43,12 @@ from workbay_handoff_mcp.embeddings.provider import (
     ENV_MODEL_SHA256,
     ENV_TOKENIZER,
     ENV_TOKENIZER_SHA256,
+    EmbeddingProvider,
 )
 from workbay_handoff_mcp.embeddings.sidecar import (
     ENV_LOAD_TIMEOUT_SECONDS,
+    ENV_SIDECAR_SCOPE,
     EmbeddingSidecar,
-    resolve_socket_path,
 )
 from workbay_handoff_mcp.embeddings.store import ENV_EMBED_SIDECAR_DISABLED, serialize_vector, text_hash
 
@@ -76,6 +76,9 @@ class _DeterministicBenchProvider:
 
     model_id = MODEL_ID
     dim = EMBEDDING_DIM
+
+    def __init__(self, model_revision: str) -> None:
+        self.model_revision = model_revision
 
     def embed(self, texts: list[str]) -> np.ndarray:
         out = np.zeros((len(texts), self.dim), dtype="<f4")
@@ -184,7 +187,7 @@ def _extract_prior_work_status(stdout_text: str) -> str | None:
     return None
 
 
-def _seed_bench_state(workspace_root: Path, state_dir: Path, task_ref: str) -> None:
+def _seed_bench_state(workspace_root: Path, state_dir: Path, task_ref: str, *, model_id: str) -> None:
     """Create a minimal handoff DB with one task and one concept embedding row."""
     from workbay_handoff_mcp.config import RuntimeConfig
     from workbay_handoff_mcp.runtime import configure_runtime, reset_runtime_config
@@ -231,7 +234,7 @@ def _seed_bench_state(workspace_root: Path, state_dir: Path, task_ref: str) -> N
                     text_hash("prior work semantic latency baseline finding"),
                     EMBEDDING_DIM,
                     serialize_vector(vec),
-                    MODEL_ID,
+                    model_id,
                 ),
             )
             conn.commit()
@@ -255,9 +258,11 @@ def _create_dummy_artifacts(base_dir: Path) -> dict[str, str]:
     }
 
 
-def _start_warm_sidecar(state_dir: Path) -> tuple[EmbeddingSidecar, threading.Thread, list[BaseException]]:
+def _start_warm_sidecar(
+    state_dir: Path, model_revision: str
+) -> tuple[EmbeddingSidecar, threading.Thread, list[BaseException]]:
     """Run a real Unix-socket sidecar with a deterministic in-memory provider."""
-    server = EmbeddingSidecar(state_dir, provider=_DeterministicBenchProvider())
+    server = EmbeddingSidecar(state_dir, provider=_DeterministicBenchProvider(model_revision), scope="host")
     errors: list[BaseException] = []
 
     def _run() -> None:
@@ -268,12 +273,11 @@ def _start_warm_sidecar(state_dir: Path) -> tuple[EmbeddingSidecar, threading.Th
 
     thread = threading.Thread(target=_run, name="perf06-bench-sidecar", daemon=True)
     thread.start()
-    socket_path = resolve_socket_path(state_dir / "embeddings")
     deadline = time.monotonic() + 5.0
     while time.monotonic() < deadline:
         if errors:
             raise RuntimeError(f"bench sidecar failed to start: {type(errors[0]).__name__}: {errors[0]}")
-        if socket_path.exists() and server.ready:
+        if server.socket_path.exists() and server.ready:
             return server, thread, errors
         time.sleep(0.01)
     server.stop()
@@ -319,16 +323,18 @@ def run_baseline(
         tmp_root = Path(tmp_str)
         ws_root = tmp_root / "workspace"
         ws_root.mkdir(mode=0o700)
-        socket_home = Path(sock_str) / "home"
+        socket_home = Path(sock_str).resolve() / "home"
         socket_home.mkdir(mode=0o700)
         artifact_env = _create_dummy_artifacts(tmp_root)
+        provider = EmbeddingProvider.from_env(artifact_env)
+        assert provider is not None
 
         state_main = tmp_root / "state-main"
         state_warm = tmp_root / "state-warm"
         state_absent = tmp_root / "state-absent"
         state_disabled = tmp_root / "state-disabled"
         for sdir in (state_main, state_warm, state_absent, state_disabled):
-            _seed_bench_state(ws_root, sdir, task_ref)
+            _seed_bench_state(ws_root, sdir, task_ref, model_id=provider.index_model_id)
 
         base_env = _base_subprocess_env()
         base_env["HOME"] = str(socket_home)
@@ -367,7 +373,7 @@ def run_baseline(
             state_samples.append(ms)
 
         # 3a. find-related-prior-work --text ... (sidecar warm)
-        warm_env = {**base_env, **artifact_env}
+        warm_env = {**base_env, **artifact_env, ENV_SIDECAR_SCOPE: "host"}
         warm_cmd = [
             sys.executable,
             "-m",
@@ -388,7 +394,7 @@ def run_baseline(
         os.environ["HOME"] = str(socket_home)
         os.environ.pop("XDG_RUNTIME_DIR", None)
         try:
-            server, thread, _errors = _start_warm_sidecar(state_warm)
+            server, thread, _errors = _start_warm_sidecar(state_warm, provider.revision)
             try:
                 for _ in range(iterations):
                     ms, rc, out, _err = _run_timed(warm_cmd, env=warm_env)
@@ -408,7 +414,7 @@ def run_baseline(
                 os.environ["XDG_RUNTIME_DIR"] = prev_xdg
 
         # 3b. find-related-prior-work --text ... (sidecar absent)
-        absent_env = {**base_env, **artifact_env, ENV_LOAD_TIMEOUT_SECONDS: "2"}
+        absent_env = {**warm_env, ENV_LOAD_TIMEOUT_SECONDS: "2"}
         absent_cmd = [
             sys.executable,
             "-m",
@@ -474,7 +480,7 @@ def run_baseline(
             },
             "cli_find_related_prior_work_sidecar_warm": {
                 "description": "mcp-workbay-handoff find-related-prior-work --text ... (sidecar warm)",
-                "env_toggles": ["PYTHONDONTWRITEBYTECODE", *_ENV_ARTIFACT_KEYS],
+                "env_toggles": ["PYTHONDONTWRITEBYTECODE", ENV_SIDECAR_SCOPE, *_ENV_ARTIFACT_KEYS],
                 "observed_status": warm_status,
                 **summarize_samples(warm_samples),
             },
@@ -483,6 +489,7 @@ def run_baseline(
                 "env_toggles": [
                     "PYTHONDONTWRITEBYTECODE",
                     *_ENV_ARTIFACT_KEYS,
+                    ENV_SIDECAR_SCOPE,
                     ENV_LOAD_TIMEOUT_SECONDS,
                 ],
                 "observed_status": absent_status,

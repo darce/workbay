@@ -277,12 +277,6 @@ def load_plugin_override_manifest(
     return LoadedPluginOverrideManifest(manifest, separated_components)
 
 
-def _load_claude_permission_overrides(
-    override_root: Path | None,
-) -> dict[str, list[dict[str, Any]]]:
-    return load_plugin_override_manifest(override_root).claude_permissions
-
-
 def _permission_pattern_shadows(allow_rule: str, restricted_rule: str) -> bool:
     # Either pattern may be broader. Discarding a partially shadowed grant is
     # conservative and avoids presenting a misleading allow to Claude Code.
@@ -982,15 +976,6 @@ def _adopt_sidecar_in_directory(target, payload, directory):
 def _adopt_sidecar_nofollow(target: Path, payload: dict[str, Any]) -> list[dict[str, str]]:
     with _claude_directory(target) as directory:
         return _adopt_sidecar_in_directory(target, payload, directory)
-
-
-def _sidecar_matches_payload(dest: Path, payload: dict[str, Any]) -> bool:
-    """True when the on-disk sidecar parses to the same document as the
-    payload copy. An unreadable/non-JSON file counts as diverged."""
-    try:
-        return json.loads(dest.read_text()) == payload
-    except (OSError, ValueError):
-        return False
 
 
 def _settings_hooks_receipt_known(target: Path) -> bool:

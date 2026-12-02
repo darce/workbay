@@ -313,15 +313,6 @@ def _lane_store_key(
     return _legacy_lane_store_key(lane_id, worktree_path)
 
 
-def _caller_lane_key(identity: Mapping[str, Any]) -> str | None:
-    """Return a store key only when the caller named a lane or worktree."""
-    lane_id = identity.get("lane_id")
-    worktree = identity.get("worktree_path")
-    task_ref = identity.get("task_ref")
-    key = _lane_store_key(lane_id, worktree, task_ref)
-    return key or None
-
-
 def _legacy_record_matches_scope(
     record: Mapping[str, Any],
     *,
@@ -1100,29 +1091,6 @@ def _clamped_remint_transport_verdict(requested: str, existing: Any) -> str:
     if requested_deny < existing_deny:
         return str(existing)
     return requested if requested in _VERDICT_DENY_RANK else str(existing)
-
-
-def _current_lane_attestation(
-    root: Path,
-    task_ref: str | None,
-    lane_id: str | None,
-    worktree_path: Path | str | None,
-) -> tuple[dict[str, Any], str | None]:
-    """Return the current scoped record, or an error reason if unreadable."""
-    path = Path(root) / STATE_FILE
-    if not path.exists():
-        return {}, None
-    with _attestation_file_lock(path, shared=True):
-        _version, lanes, error = _parse_attestation_document(_read(path))
-        if error is not None or lanes is None:
-            return {}, error or UNSUPPORTED_ATTESTATION_SCHEMA_REASON
-        record, _legacy = _record_for_scope(
-            lanes,
-            task_ref=task_ref,
-            lane_id=lane_id,
-            worktree_path=worktree_path,
-        )
-        return (record, None) if isinstance(record, dict) else ({}, None)
 
 
 def _select_gate(

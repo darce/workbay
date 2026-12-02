@@ -17,9 +17,11 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from . import _platform
 from .model_pin import MODEL_PIN, SUPPORTED_RECIPE_VERSION, canonical_revision
 from .worker_supervisor import (
     ADMISSION_LOCK_FILENAME,
@@ -40,10 +42,11 @@ if TYPE_CHECKING:
 
 ENV_LOAD_TIMEOUT_SECONDS = "WORKBAY_EMBED_SIDECAR_LOAD_TIMEOUT_SECONDS"
 ENV_IDLE_SECONDS = "WORKBAY_EMBED_SIDECAR_IDLE_SECONDS"
+ENV_SIDECAR_SCOPE = "WORKBAY_EMBED_SIDECAR_SCOPE"
 DEFAULT_LOAD_TIMEOUT_SECONDS = 60.0
 MAX_LOAD_TIMEOUT_SECONDS = 300.0
-DEFAULT_IDLE_SECONDS = 900.0
-PROTOCOL_VERSION = 1
+DEFAULT_IDLE_SECONDS = 180.0
+PROTOCOL_VERSION = 2
 # The bare model ID already keys stored rows for this exact artifact and
 # recipe. Updating MODEL_PIN must not move that existing index key.
 _LEGACY_ONNX_REVISION = "c1096ebf0077cd1e7e3bb836413dc1d567db2a4b86f4065911cb5bb0cd7b6616"
@@ -106,9 +109,9 @@ def _ensure_private_socket_dir(path: Path, *, strict: bool = True) -> None:
     os.close(fd)
 
 
-def _private_socket_base() -> Path:
+def _private_socket_base(*, home_dir: Path | None = None) -> Path:
     """Use the same private cache for clients and detached supervisors."""
-    base = Path.home() / ".cache" / "workbay" / "run"
+    base = _platform.resolve_runtime_cache_root(home_dir=home_dir)
     try:
         _ensure_private_socket_dir(base)
     except (OSError, RuntimeError) as exc:
@@ -116,31 +119,53 @@ def _private_socket_base() -> Path:
     return base
 
 
-def resolve_socket_path(embedding_dir: Path) -> Path:
-    """Socket path for ``embedding_dir``, shortened when AF_UNIX would refuse it.
+def resolve_sidecar_scope(scope: str | None = None, *, env: Mapping[str, str] | None = None) -> str:
+    source = os.environ if env is None else env
+    selected = source.get(ENV_SIDECAR_SCOPE) if scope is None else scope
+    return "repo" if selected == "repo" else "host"
 
-    Deep checkouts / pytest tmp roots push ``state_dir/embeddings/embed.sock``
-    past the sun_path limit and bind() fails with 'AF_UNIX path too long'.
-    Relocate deterministically (client and server derive the same path) to
-    a hashed, owner-private directory. The final encoded length is always
-    validated: a deep TMPDIR must not reintroduce the same failure.
+
+def resolve_socket_path(
+    embedding_dir: Path,
+    *,
+    model_id: str | None = None,
+    model_revision: str | None = None,
+    dim: int | None = None,
+    scope: str | None = None,
+    home_dir: Path | None = None,
+) -> Path:
+    """Resolve a private, AF_UNIX-length-bounded socket for a model or repo.
+
+    A complete model identity selects the host route by default. Callers with
+    only an embedding directory keep the repo route and its existing relocation.
     """
-    candidate = embedding_dir / "embed.sock"
-    if len(str(candidate).encode()) <= _SUN_PATH_MAX:
-        try:
-            _ensure_private_socket_dir(embedding_dir)
-            return candidate
-        except (OSError, RuntimeError):
-            pass  # untrusted/short-parent: fall through to relocated base
-    digest = hashlib.sha256(str(embedding_dir).encode()).hexdigest()[:16]
+    host_shared = resolve_sidecar_scope(scope) == "host" and None not in (model_id, model_revision, dim)
+    if host_shared:
+        key = f"{model_id}\0{model_revision}\0{dim}"
+    else:
+        candidate = embedding_dir / "embed.sock"
+        if len(str(candidate).encode()) <= _SUN_PATH_MAX:
+            try:
+                _ensure_private_socket_dir(embedding_dir)
+                return candidate
+            except (OSError, RuntimeError):
+                pass  # untrusted/short-parent: fall through to relocated base
+        key = str(embedding_dir)
+    digest = hashlib.sha256(key.encode()).hexdigest()[:16]
+    suffix = f"m-{digest}" if host_shared else digest
     try:
-        private_dir = _private_socket_base() / f"wb-{digest}"
+        base = (
+            _platform.resolve_runtime_cache_root(home_dir=home_dir)
+            if host_shared
+            else _private_socket_base(home_dir=home_dir)
+        )
+        private_dir = base / f"wb-{suffix}"
         sock = private_dir / "embed.sock"
         if len(str(sock).encode()) <= _SUN_PATH_MAX:
             _ensure_private_socket_dir(private_dir)
             return sock
         # Deep HOME: a 0700 owner dir directly under the trusted sticky /tmp.
-        tmp_dir = Path("/tmp").resolve(strict=True) / f"wb-{os.geteuid()}-{digest}"
+        tmp_dir = Path("/tmp").resolve(strict=True) / f"wb-{os.geteuid()}-{suffix}"
         sock = tmp_dir / "embed.sock"
         if len(str(sock).encode()) <= _SUN_PATH_MAX:
             _ensure_private_socket_dir(tmp_dir)
@@ -175,27 +200,11 @@ class _PeerUntrusted(RuntimeError):
 
 
 def _peer_uid(connection: socket.socket) -> int:
-    """Read kernel peer credentials, never infer identity from a pathname."""
-    platform = sys.platform
-    try:
-        if platform.startswith("linux"):
-            creds = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
-            _pid, uid, _gid = struct.unpack("3i", creds)
-            return int(uid)
-        if platform.startswith(("darwin", "freebsd", "openbsd", "netbsd", "dragonfly")):
-            import ctypes
-
-            getpeereid = ctypes.CDLL(None, use_errno=True).getpeereid
-            getpeereid.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint)]
-            getpeereid.restype = ctypes.c_int
-            peer_uid = ctypes.c_uint()
-            peer_gid = ctypes.c_uint()
-            if getpeereid(connection.fileno(), ctypes.byref(peer_uid), ctypes.byref(peer_gid)) != 0:
-                raise OSError(ctypes.get_errno(), "getpeereid failed")
-            return peer_uid.value
-    except (AttributeError, ImportError, OSError, struct.error) as exc:
-        raise _PeerUntrusted("peer_untrusted") from exc
-    raise _PeerUntrusted("peer_untrusted")
+    """Require kernel peer credentials before checking the effective user."""
+    uid = _platform.peer_uid(connection)
+    if uid is None:
+        raise _PeerUntrusted("peer_untrusted")
+    return uid
 
 
 def _verify_peer_uid(connection: socket.socket) -> None:
@@ -346,6 +355,16 @@ def _model_revision(model_id: str, dim: int, provider: Any | None = None) -> str
     return _onnx_revision(dim, *_artifact_pins(os.environ))
 
 
+def _provider_identity(provider: Any) -> tuple[str, int]:
+    model_id = getattr(provider, "model_id", None)
+    dim = getattr(provider, "dim", None)
+    if not isinstance(model_id, str) or not model_id:
+        raise SidecarStartupError("provider_invalid_model_id")
+    if isinstance(dim, bool) or not isinstance(dim, int) or dim <= 0:
+        raise SidecarStartupError("provider_invalid_dimension")
+    return model_id, dim
+
+
 class EmbeddingSidecar:
     """Serve embed, ping, and stats requests serially from one provider."""
 
@@ -355,10 +374,34 @@ class EmbeddingSidecar:
         *,
         provider: Any | None = None,
         idle_seconds: float | None = None,
+        scope: str | None = None,
     ) -> None:
         self.state_dir = resolve_state_dir(state_dir)
         self.embedding_dir = self.state_dir / "embeddings"
-        self.socket_path = resolve_socket_path(self.embedding_dir)
+        self._host_identity: tuple[str, str, int] | None = None
+        if resolve_sidecar_scope(scope) == "host":
+            # Both the supervisor and worker can derive the permit before ONNX loads.
+            if provider is None:
+                try:
+                    provider = _load_provider()
+                except SidecarStartupError as exc:
+                    if exc.reason != "provider_unconfigured":
+                        raise
+                    # Leave unconfigured startup to the worker's health receipt.
+                except ValueError as exc:
+                    raise SidecarStartupError("provider_load_failed") from exc
+            model_id, dim = (
+                _provider_identity(provider) if provider is not None else (MODEL_PIN.model_id, MODEL_PIN.dim)
+            )
+            revision = _model_revision(model_id, dim, provider)
+            if not valid_revision(revision):
+                raise SidecarStartupError("invalid_artifact_pin")
+            self._host_identity = model_id, revision, dim
+            self.socket_path = resolve_socket_path(
+                self.embedding_dir, model_id=model_id, model_revision=revision, dim=dim, scope="host"
+            )
+        else:
+            self.socket_path = resolve_socket_path(self.embedding_dir, scope="repo")
         self._socket_dir_fd: int | None = None
         self.lock_path = self.socket_path.parent / LOCK_FILENAME
         self._provided_provider = provider
@@ -402,21 +445,18 @@ class EmbeddingSidecar:
             raise SidecarStartupError("model_unreadable") from exc
         except Exception as exc:
             raise SidecarStartupError("provider_load_failed") from exc
+        model_id, dim = _provider_identity(provider)
+        revision = _model_revision(model_id, dim, provider)
+        if self._host_identity is not None and self._host_identity != (model_id, revision, dim):
+            raise SidecarStartupError("revision_mismatch")
         self._provider = provider
-        model_id, dim = self._identity()
-        self._revision = _model_revision(model_id, dim, provider)
+        self._revision = revision
 
     def _identity(self) -> tuple[str, int]:
         provider = self._provider
         if provider is None:
             raise SidecarStartupError("provider_unavailable")
-        model_id = getattr(provider, "model_id", None)
-        dim = getattr(provider, "dim", None)
-        if not isinstance(model_id, str) or not model_id:
-            raise SidecarStartupError("provider_invalid_model_id")
-        if isinstance(dim, bool) or not isinstance(dim, int) or dim <= 0:
-            raise SidecarStartupError("provider_invalid_dimension")
-        return model_id, dim
+        return _provider_identity(provider)
 
     @staticmethod
     def _directory_matches(path: Path, held_fd: int, *, private: bool = True) -> bool:
@@ -449,6 +489,8 @@ class EmbeddingSidecar:
             request = json.loads(payload)
             if not isinstance(request, dict):
                 raise ValueError("request must be an object")
+            if self._host_identity is not None and request.get("model_revision") != self._revision:
+                return self._failure("revision_mismatch")
             op = request.get("op")
             if op == "retire":
                 if self._startup_nonce is None or request.get("startup_nonce") != self._startup_nonce:
@@ -488,7 +530,10 @@ class EmbeddingSidecar:
             texts = request.get("texts")
             if not isinstance(texts, list) or any(not isinstance(text, str) for text in texts):
                 return self._failure("invalid_texts")
-            vectors = self._embed(texts)
+            max_attention_bytes = request.get("max_attention_bytes")
+            if "max_attention_bytes" in request and (type(max_attention_bytes) is not int or max_attention_bytes <= 0):
+                return self._failure("invalid_max_attention_bytes")
+            vectors = self._embed(texts, max_attention_bytes=max_attention_bytes)
             vectors_b64 = [base64.b64encode(row.tobytes()).decode("ascii") for row in vectors]
             self._request_count += 1
             return self._success(op="embed", vectors_b64=vectors_b64)
@@ -513,19 +558,22 @@ class EmbeddingSidecar:
     def _failure(self, reason: str) -> dict[str, object]:
         return {"ok": False, **self._metadata(), "reason": reason}
 
-    def _embed(self, texts: list[str]) -> list[np.ndarray]:
+    def _embed(self, texts: list[str], *, max_attention_bytes: int | None = None) -> list[np.ndarray]:
         import numpy as np
 
-        from .provider import EMBED_SUB_BATCH_SIZE
+        from .provider import EMBED_SUB_BATCH_SIZE, EmbeddingProvider
 
         provider = self._provider
         if provider is None:
             raise SidecarStartupError("provider_unavailable")
+        embed = provider.embed
+        if max_attention_bytes is not None and isinstance(provider, EmbeddingProvider):
+            embed = partial(embed, max_attention_bytes=max_attention_bytes)
         _, dim = self._identity()
         vectors: list[np.ndarray] = []
         for start in range(0, len(texts), EMBED_SUB_BATCH_SIZE):
             batch = texts[start : start + EMBED_SUB_BATCH_SIZE]
-            output = np.asarray(provider.embed(batch), dtype=np.dtype("<f4"))
+            output = np.asarray(embed(batch), dtype=np.dtype("<f4"))
             if output.shape != (len(batch), dim):
                 raise ValueError("provider returned invalid vector geometry")
             output = np.ascontiguousarray(output, dtype=np.dtype("<f4"))
@@ -691,7 +739,13 @@ def main(argv: list[str] | None = None) -> int:
         if args.startup_revision is not None and not valid_revision(args.startup_revision):
             raise SidecarStartupError("invalid_artifact_pin")
         server = EmbeddingSidecar(args.state_dir)
-        return supervise(server, timeout, nonce=args.startup_nonce, revision=args.startup_revision)
+        revision = args.startup_revision
+        if server._host_identity is not None:
+            host_revision = server._host_identity[1]
+            if revision is not None and revision != host_revision:
+                raise SidecarStartupError("revision_mismatch")
+            revision = host_revision
+        return supervise(server, timeout, nonce=args.startup_nonce, revision=revision)
     except LockBusy:
         return LOCK_BUSY_EXIT_STATUS
     except SidecarStartupError as exc:

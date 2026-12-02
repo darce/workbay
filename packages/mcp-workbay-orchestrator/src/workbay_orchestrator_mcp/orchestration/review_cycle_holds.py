@@ -510,26 +510,6 @@ def _tip_facts(repo: Path, integration: str, tip: str, memo: dict | None = None)
     return fact
 
 
-def _on_first_parent(repo: Path, tip: str, integration: str) -> bool:
-    """``tip`` is on ``integration``'s first-parent chain; an unreadable probe answers yes (fail-safe).
-
-    The first-parent walk from the integration SHA that stops at commits
-    reachable from ``tip`` is ``n`` long; ``tip`` is on that chain exactly when
-    ``integration~n`` is ``tip``.
-    """
-    answer = _git(repo, "rev-list", "--first-parent", "--count", f"{tip}..{integration}", "--")
-    try:
-        count = int(answer[1].strip()) if answer is not None and answer[0] == 0 else None
-    except ValueError:
-        count = None
-    if count is None:
-        return True
-    resolved = _git(repo, "rev-parse", "--verify", "--quiet", f"{integration}~{count}^{{commit}}")
-    if resolved is None or resolved[0] != 0:
-        return True
-    return resolved[1].decode(errors="replace").strip() == tip
-
-
 def _is_ancestor(repo: Path, older: str, newer: str) -> bool:
     answer = _git(repo, "merge-base", "--is-ancestor", older, newer)
     return answer is not None and answer[0] == 0

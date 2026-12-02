@@ -434,12 +434,6 @@ def _refuse_nul(value: str, *, field_name: str) -> None:
         )
 
 
-def _refuse_placeholder_element(value: str, *, field_name: str) -> None:
-    """Refuse when value is exactly a known recipe placeholder (whole-element)."""
-    if value.strip() in _KNOWN_PLACEHOLDERS:
-        raise PlaceholderInOperatorValueError(f"operator value {field_name}={value!r} is exactly a recipe placeholder")
-
-
 def _grok_remote_argv(*, model: str, effort: str, max_turns: int) -> list[str]:
     # Argv only — binary is AgentSpec.binary. Mirrors remote_agent.sh L1127–1130.
     return [

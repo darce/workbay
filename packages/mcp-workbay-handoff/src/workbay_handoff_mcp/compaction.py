@@ -19,7 +19,7 @@ import os
 import re
 import sqlite3
 from collections import OrderedDict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from contextvars import copy_context
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -27,10 +27,17 @@ from json import JSONDecodeError
 from pathlib import Path
 from queue import Empty, Queue
 from threading import BoundedSemaphore, Lock, Thread
-from typing import Literal, cast
+from typing import Literal, NotRequired, TypedDict, cast
 
 from pydantic import BaseModel, Field, field_validator
 from workbay_protocol import StructuredSummary, TurnRange
+from workbay_protocol.context_reducer import (
+    ElisionPolicy,
+    elide_tool_output,
+    reduce_log_deterministic,
+    rehydrate_tool_output,
+    verify_log_summary,
+)
 
 from .compaction_contract import (
     CompactionContract,
@@ -46,6 +53,7 @@ from .compaction_contract import (
     resolve_min_new_tokens_gate_with_fallback,
 )
 from .concept_embed_hook import embed_compaction_anchor_on_write, embed_concept_on_write
+from .context_compaction_gate import CompactionGateDecision, CompactionGateInput, evaluate_compaction_gate
 from .review_findings import list_review_findings
 from .shared_primitives import _resolve_task_ref
 from .shared_schema import _get_db_connection, _read_compaction_anchor_identity
@@ -389,6 +397,18 @@ class CompactionAdvisory(BaseModel):
     warnings: list[str] = Field(default_factory=list)
     # [OBS-08] measure-only; do not drive threshold tuning from this field yet.
     metrics: CompactionAdvisoryMetrics | None = None
+
+
+class VerifiedTestLogReduction(TypedDict):
+    """Reduced log, verification of the returned summary, and any candidate rejection."""
+
+    summary: str
+    verified: bool
+    source: Literal["candidate", "deterministic_fallback"]
+    missing_failed_tests: tuple[str, ...]
+    missing_locations: tuple[str, ...]
+    exit_code_preserved: bool
+    candidate_rejection: NotRequired[dict[str, tuple[str, ...] | bool]]
 
 
 COMPACTION_RECORD_RECEIPT_OPERATOR_FIELDS: tuple[str, ...] = (
@@ -988,10 +1008,6 @@ def _prior_compaction_end_turn(conn: sqlite3.Connection, resolved_task_ref: str)
         return 0
 
 
-def _split_transcript_lines(transcript: str) -> list[str]:
-    return [line.strip() for line in transcript.splitlines() if line.strip()]
-
-
 def _truncate_residual(residual: str | None) -> str | None:
     if residual is None:
         return None
@@ -1117,11 +1133,7 @@ def _format_agy_tool_calls(tool_calls: object) -> list[str]:
         if not isinstance(item, dict):
             continue
         func = item.get("function")
-        name_raw = (
-            item.get("name")
-            or item.get("tool")
-            or (func.get("name") if isinstance(func, dict) else None)
-        )
+        name_raw = item.get("name") or item.get("tool") or (func.get("name") if isinstance(func, dict) else None)
         name = str(name_raw).strip() if name_raw is not None else ""
         if not name:
             continue
@@ -1446,8 +1458,11 @@ def _expand_compaction_decisions(
         return None
     with _use_handoff_search_connection(conn):
         result = search_handoff(
-            queries=list(expansion.expansions), task_ref=task_ref, record_types=["decision"],
-            decision_fields=["decision"], limit=10,
+            queries=list(expansion.expansions),
+            task_ref=task_ref,
+            record_types=["decision"],
+            decision_fields=["decision"],
+            limit=10,
         )
     if not result["ok"]:
         raise ValueError(result["data"]["error"])
@@ -1592,7 +1607,8 @@ def compact_session(
         )
         taxonomy_rev_id = (
             _expand_compaction_decisions(conn, resolved_task_ref, transcript, extracted)
-            if use_taxonomy_expansion and transcript else None
+            if use_taxonomy_expansion and transcript
+            else None
         )
         summary = _build_structured_summary(
             compaction_id=compaction_id,
@@ -2575,18 +2591,119 @@ def _precompute_compaction_advisory(
     )
 
 
+def evaluate_economic_compaction_advisory(
+    *,
+    current_context_tokens: int,
+    projected_post_compact_tokens: int,
+    expected_remaining_turns: int,
+    subtask_boundary: bool = True,
+    hard_threshold_tokens: int | None = None,
+) -> CompactionGateDecision:
+    """Evaluate a potential cache rewrite using the shared economic gate."""
+    threshold_override = {} if hard_threshold_tokens is None else {"hard_threshold_tokens": hard_threshold_tokens}
+    return evaluate_compaction_gate(
+        CompactionGateInput(
+            current_context_tokens=current_context_tokens,
+            projected_post_compact_tokens=projected_post_compact_tokens,
+            expected_remaining_turns=expected_remaining_turns,
+            subtask_boundary=subtask_boundary,
+            **threshold_override,
+        )
+    )
+
+
+def apply_tool_output_elision(
+    entries: Iterable[tuple[str, str, int]],
+    *,
+    current_turn: int,
+    store_dir: Path,
+    policy: ElisionPolicy | None = None,
+) -> list[tuple[str, str, int]]:
+    """Preserve entry order and replace elided content with a handle and excerpt."""
+    policy = ElisionPolicy() if policy is None else policy
+    projected_entries = []
+    for tool_name, content, created_turn in entries:
+        output = elide_tool_output(
+            content,
+            tool_name=tool_name,
+            created_turn=created_turn,
+            current_turn=current_turn,
+            policy=policy,
+            store_dir=store_dir,
+        )
+        projected_content = output if isinstance(output, str) else output[1]
+        projected_entries.append((tool_name, projected_content, created_turn))
+    return projected_entries
+
+
+def rehydrate_elided_output(
+    handle_id: str,
+    *,
+    store_dir: Path,
+    offset_bytes: int = 0,
+    limit_bytes: int = 8192,
+) -> bytes:
+    """Read an exact byte range from a stored tool output."""
+    return rehydrate_tool_output(handle_id, store_dir=store_dir, offset_bytes=offset_bytes, limit_bytes=limit_bytes)
+
+
+def reduce_and_verify_test_log(
+    raw_log: str,
+    *,
+    exit_code: int,
+    candidate_summary: str | None = None,
+    max_bytes: int = 4096,
+) -> VerifiedTestLogReduction:
+    """Accept a verified candidate or verify a deterministic reduction.
+
+    The deterministic reducer may exceed its byte budget to preserve evidence.
+    """
+    source: Literal["candidate", "deterministic_fallback"] = "candidate"
+    summary = candidate_summary
+    verification = (
+        verify_log_summary(raw_log, exit_code=exit_code, candidate_summary=summary) if summary is not None else None
+    )
+    candidate_rejection = None
+    if summary is None or verification is None or not verification.accepted:
+        candidate_rejection = verification
+        source = "deterministic_fallback"
+        summary = reduce_log_deterministic(raw_log, exit_code=exit_code, max_bytes=max_bytes)
+        verification = verify_log_summary(raw_log, exit_code=exit_code, candidate_summary=summary)
+
+    result: VerifiedTestLogReduction = {
+        "summary": summary,
+        "verified": verification.accepted,
+        "source": source,
+        "missing_failed_tests": verification.missing_failed_tests,
+        "missing_locations": verification.missing_locations,
+        "exit_code_preserved": verification.exit_code_preserved,
+    }
+    if candidate_rejection is not None:
+        result["candidate_rejection"] = candidate_rejection.model_dump(exclude={"accepted"})
+    return result
+
+
 def compute_compaction_advisory(
     *,
     workspace_root: str | Path,
     task_ref: str,
     env: Mapping[str, str] | None = None,
     precomputed: _CompactionAdvisoryPrecomputed | None = None,
+    projected_post_compact_tokens: int | None = None,
+    expected_remaining_turns: int | None = None,
+    subtask_boundary: bool = True,
+    current_context_tokens: int | None = None,
 ) -> dict:
     """internal — contract-driven compaction advisory evaluator.
 
     Returns the canonical advisory envelope documented in the internal
     task plan (`recommended`, `thresholds`, `observed`, `harness`,
     `transcript`, `latest_compaction_id`, `warnings`).
+
+    Supplying both forecasts opts into the economic recommendation and adds
+    its decision as `economic_gate`. The forecasts default to a subtask
+    boundary. Callers may supply a current context count or use the observed
+    usage total as an estimate.
     """
 
     source_env: Mapping[str, str] = env if env is not None else os.environ
@@ -2626,12 +2743,22 @@ def compute_compaction_advisory(
         observed_tokens = _CompactionQueries(conn, task_ref).observed_token_total(since)
 
     warnings.extend(effective.warnings)
-    recommended = False
-    if observed_tokens is not None and observed_tokens >= effective.tokens:
-        recommended = True
-    char_gate_eligible = latest_id is None or (observed_tokens is not None and observed_tokens > 0)
-    if char_gate_eligible and observed_chars is not None and observed_chars >= effective.chars:
-        recommended = True
+    economic_gate = None
+    if projected_post_compact_tokens is not None and expected_remaining_turns is not None:
+        context_tokens = (observed_tokens or 0) if current_context_tokens is None else current_context_tokens
+        economic_gate = evaluate_economic_compaction_advisory(
+            current_context_tokens=context_tokens,
+            projected_post_compact_tokens=projected_post_compact_tokens,
+            expected_remaining_turns=expected_remaining_turns,
+            subtask_boundary=subtask_boundary,
+            hard_threshold_tokens=effective.tokens,
+        )
+        recommended = economic_gate.should_compact
+    else:
+        recommended = observed_tokens is not None and observed_tokens >= effective.tokens
+        char_gate_eligible = latest_id is None or (observed_tokens is not None and observed_tokens > 0)
+        if char_gate_eligible and observed_chars is not None and observed_chars >= effective.chars:
+            recommended = True
 
     advisory = CompactionAdvisory(
         recommended=recommended,
@@ -2649,6 +2776,8 @@ def compute_compaction_advisory(
         warnings=warnings,
     )
     payload = advisory.model_dump(mode="json")
+    if economic_gate is not None:
+        payload["economic_gate"] = economic_gate.model_dump(mode="json")
     # [OBS-08] record advisory size after serialisation so the metric is real-shape.
     payload["metrics"] = CompactionAdvisoryMetrics(
         advisory_bytes=len(json.dumps(payload, separators=(",", ":"))),

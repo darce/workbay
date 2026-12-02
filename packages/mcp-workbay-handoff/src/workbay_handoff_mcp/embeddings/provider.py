@@ -14,8 +14,7 @@ Design constraints (from the plan / scope):
   before inference; ``embed`` runs fixed-size sub-batches; a pre-flight
   attention-cost estimate refuses requests that would blow a configurable
   ceiling. The ONNX ``InferenceSession`` is cached on the provider instance
-  (not recreated per call); CPU arena is left enabled but the session is
-  constructed with explicit ``SessionOptions``.
+  and uses the CPU arena with per-run shrinkage by default.
 
 Artifact configuration and verification use the standard library. Numerical
 work imports numpy on demand, and `_ensure_loaded` imports onnxruntime and
@@ -26,6 +25,7 @@ from __future__ import annotations
 
 import hashlib
 import http.client
+import inspect
 import json
 import logging
 import os
@@ -35,6 +35,7 @@ import time
 from collections.abc import Mapping
 from contextlib import closing
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
 from urllib.parse import urlsplit
@@ -73,6 +74,7 @@ ENV_MODEL_SHA256 = "WORKBAY_HANDOFF_EMBEDDING_MODEL_SHA256"
 ENV_TOKENIZER_SHA256 = "WORKBAY_HANDOFF_EMBEDDING_TOKENIZER_SHA256"
 ENV_EMBEDDINGS_DISABLED = "WORKBAY_HANDOFF_EMBEDDINGS_DISABLED"
 ENV_EMBEDDING_THREADS = "WORKBAY_HANDOFF_EMBEDDING_THREADS"
+ENV_ARENA_SHRINK = "WORKBAY_HANDOFF_EMBEDDING_ARENA_SHRINK"
 DEFAULT_API_TIMEOUT_SECONDS = 5.0
 MAX_API_TIMEOUT_SECONDS = 60.0
 _MAX_API_RESPONSE_BYTES = 8 * 1024 * 1024
@@ -535,11 +537,9 @@ class EmbeddingProvider:
       it; it is **not** recreated per call.
     - ``embeddings.store`` keeps one active provider per MCP server process
       and reuses it for repeated calls with the same configuration.
-    - ``SessionOptions.enable_cpu_mem_arena`` remains **True** (ORT default):
-      ORT does not expose a portable max-arena-bytes knob on the CPU EP that we
-      can set without version-private config keys. Disabling the arena trades
-      peak RSS for alloc churn; we keep the default and rely on input bounds +
-      pre-flight refusal as the primary host-protection layer.
+    - The CPU arena and memory patterns stay enabled. ``RunOptions`` requests
+      release of unused CPU arena regions after each inference run. Input
+      bounds and pre-flight refusal constrain peak usage.
     """
 
     def __init__(
@@ -548,6 +548,7 @@ class EmbeddingProvider:
         *,
         max_attention_bytes: int | None = None,
         embedding_threads: int | None = None,
+        arena_shrink: bool | None = None,
     ) -> None:
         self._spec = spec
         self._model_id: str = MODEL_ID
@@ -558,6 +559,8 @@ class EmbeddingProvider:
         # Kept as aliases for callers and tests that seed fake loaded providers.
         self._session: object | None = None
         self._tokenizer: object | None = None
+        self._run_options: object | None = None
+        self._arena_shrink = os.environ.get(ENV_ARENA_SHRINK, "1") != "0" if arena_shrink is None else arena_shrink
         self._max_attention_bytes = DEFAULT_MAX_ATTENTION_BYTES if max_attention_bytes is None else max_attention_bytes
         self._embedding_threads = resolve_embedding_threads() if embedding_threads is None else embedding_threads
         if self._embedding_threads < 1:
@@ -629,6 +632,7 @@ class EmbeddingProvider:
             spec,
             max_attention_bytes=resolve_max_attention_bytes(env),
             embedding_threads=resolve_embedding_threads(env),
+            arena_shrink=env.get(ENV_ARENA_SHRINK, "1") != "0",
         )
 
     def verify_artifacts(self) -> None:
@@ -711,11 +715,10 @@ class EmbeddingProvider:
                     "`uv sync --locked --all-packages --extra embeddings`, then run handoff with that "
                     "checkout's .venv (WorkBay members stay workspace-sourced)"
                 ) from exc
-            # Explicit SessionOptions so arena/settings are intentional, not accidental defaults.
             session_options = ort.SessionOptions()
-            # Keep CPU mem arena on (ORT default). No portable max-arena-bytes API on the
-            # CPU EP; input caps + pre-flight budget are the host-protection controls.
+            # bench: Decision #50535 (633->208MB RSS, q1 16.8ms)
             session_options.enable_cpu_mem_arena = True
+            session_options.enable_mem_pattern = True
             session_options.intra_op_num_threads = self._embedding_threads
             session_options.inter_op_num_threads = 1
             # CPU only; self-contained ONNX graph => no network, no trust_remote_code.
@@ -733,23 +736,37 @@ class EmbeddingProvider:
             except Exception as exc:
                 raise _load_failure(spec.tokenizer_path, exc) from exc
             configure_tokenizer_bounds(tokenizer, max_length=MAX_SEQUENCE_TOKENS)
+            run_options = None
+            if self._arena_shrink and hasattr(ort, "RunOptions"):
+                # Check once per session. Lightweight session doubles may expose only the two-argument signature.
+                try:
+                    inspect.signature(session.run).bind(None, {}, run_options=None)
+                except (AttributeError, TypeError, ValueError):
+                    pass
+                else:
+                    run_options = ort.RunOptions()
+                    run_options.add_run_config_entry("memory.enable_memory_arena_shrinkage", "cpu:0")
             # Keep the private aliases in sync for compatibility, then publish
-            # the fully initialized pair with one assignment.
+            # the fully initialized runtime with one assignment.
             self._session = session
             self._tokenizer = tokenizer
+            self._run_options = run_options
             self._loaded_state = (session, tokenizer)
 
-    def _preflight_or_raise(self, batch: int, seq: int) -> None:
+    def _preflight_or_raise(self, batch: int, seq: int, *, max_attention_bytes: int | None = None) -> None:
+        ceiling = self._max_attention_bytes
+        if max_attention_bytes is not None:
+            ceiling = min(ceiling, max_attention_bytes)
         estimated = estimate_attention_bytes(batch, seq)
-        if estimated > self._max_attention_bytes:
+        if seq > MAX_SEQUENCE_TOKENS or estimated > ceiling:
             raise EmbeddingBudgetExceeded(
                 estimated_bytes=estimated,
-                ceiling_bytes=self._max_attention_bytes,
+                ceiling_bytes=ceiling,
                 batch=batch,
                 seq=seq,
             )
 
-    def _embed_sub_batch(self, texts: list[str]) -> np.ndarray:
+    def _embed_sub_batch(self, texts: list[str], *, max_attention_bytes: int | None = None) -> np.ndarray:
         """Run inference for one sub-batch (already character-capped)."""
         import numpy as np
 
@@ -761,18 +778,10 @@ class EmbeddingProvider:
         encodings = tokenizer.encode_batch(texts)  # type: ignore[attr-defined]
         input_ids = np.array([enc.ids for enc in encodings], dtype=np.int64)
         attention_mask = np.array([enc.attention_mask for enc in encodings], dtype=np.int64)
-        # Defense in depth: refuse if tokenizer somehow exceeded the cap.
-        if input_ids.shape[1] > MAX_SEQUENCE_TOKENS:
-            raise EmbeddingBudgetExceeded(
-                estimated_bytes=estimate_attention_bytes(input_ids.shape[0], input_ids.shape[1]),
-                ceiling_bytes=self._max_attention_bytes,
-                batch=int(input_ids.shape[0]),
-                seq=int(input_ids.shape[1]),
-            )
-        # Budget check on the REAL padded shape, immediately before the allocating
-        # call. Pricing it at MAX_SEQUENCE_TOKENS pre-tokenization would charge every
-        # batch its worst case and refuse ordinary work (~3.0 GiB vs ~12 MB true cost).
-        self._preflight_or_raise(int(input_ids.shape[0]), int(input_ids.shape[1]))
+        # Check the token cap and attention budget on the actual padded shape
+        # before inference. Worst-case token pricing would refuse ordinary work.
+        batch, seq = input_ids.shape
+        self._preflight_or_raise(batch, seq, max_attention_bytes=max_attention_bytes)
         # Supply only the inputs the exported graph actually declares (gte v1.5
         # may or may not take token_type_ids depending on the export).
         candidates = {
@@ -782,7 +791,11 @@ class EmbeddingProvider:
         }
         declared = {spec.name for spec in session.get_inputs()}  # type: ignore[attr-defined]
         feed = {name: value for name, value in candidates.items() if name in declared}
-        outputs = session.run(None, feed)  # type: ignore[attr-defined]
+        run = session.run  # type: ignore[attr-defined]
+        if self._run_options is None:
+            outputs = run(None, feed)
+        else:
+            outputs = run(None, feed, run_options=self._run_options)
         pooled = cls_pool(np.asarray(outputs[0], dtype=np.float32))
         # The hash pin guarantees bytes, not hidden size — fail loud on a model
         # whose width != the contracted dim rather than emitting mis-width vectors.
@@ -790,12 +803,13 @@ class EmbeddingProvider:
             raise EmbeddingArtifactError(f"model hidden size {pooled.shape[1]} != expected dim {self._spec.dim}")
         return l2_normalize(pooled)
 
-    def embed(self, texts: list[str]) -> np.ndarray:
+    def embed(self, texts: list[str], *, max_attention_bytes: int | None = None) -> np.ndarray:
         """Return ``(len(texts), dim)`` float32, L2-normalized embeddings.
 
         Texts are character-capped, then processed in fixed-size sub-batches.
-        When a sub-batch exceeds the attention ceiling, retry its halves down
-        to one item; a single over-ceiling item still raises.
+        A caller ceiling can tighten the configured attention ceiling. When a
+        sub-batch exceeds the effective ceiling, retry its halves down to one
+        item. A single over-ceiling item still raises.
         Raises ``EmbeddingArtifactError`` if the artifact/runtime is unavailable,
         or ``EmbeddingBudgetExceeded`` if a sub-batch would exceed the attention
         ceiling.
@@ -806,10 +820,13 @@ class EmbeddingProvider:
             return np.zeros((0, self._spec.dim), dtype=np.float32)
         capped = [truncate_embed_text(t) for t in texts]
         parts: list[np.ndarray] = []
+        embed_sub_batch = self._embed_sub_batch
+        if max_attention_bytes is not None:
+            embed_sub_batch = partial(embed_sub_batch, max_attention_bytes=max_attention_bytes)
 
         def embed_adaptively(chunk: list[str]) -> np.ndarray:
             try:
-                return self._embed_sub_batch(chunk)
+                return embed_sub_batch(chunk)
             except EmbeddingBudgetExceeded:
                 if len(chunk) == 1:
                     raise
@@ -1013,7 +1030,8 @@ class OpenAIEmbeddingProvider(EmbeddingProvider):
         scale = np.max(np.abs(matrix), axis=1, keepdims=True)
         return l2_normalize(matrix / np.where(scale == 0, 1.0, scale))
 
-    def embed(self, texts: list[str]) -> np.ndarray:
+    def embed(self, texts: list[str], *, max_attention_bytes: int | None = None) -> np.ndarray:
+        """Request vectors from an endpoint that manages its own attention budget."""
         import numpy as np
 
         if not texts:

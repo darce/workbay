@@ -3,6 +3,11 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.4.60] — 2026-12-02
+
+### Changed
+- Add `ADR-010` documenting the A2A Phase 0 Variant B execution plane, normalize `TASK=` workflow facade validation, and sync bundled `remote_agent.sh` `_BOUNDARY_RUNTIME_VERSION=0.3.62` for WorkBay `v0.2.0`.
+
 ## [0.4.59] — 2026-12-01
 
 ### Changed

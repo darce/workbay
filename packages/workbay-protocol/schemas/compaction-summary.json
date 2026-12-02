@@ -97,6 +97,7 @@
         "codex",
         "grok",
         "vscode",
+        "agy-cli",
         "manual"
       ],
       "title": "Harness",

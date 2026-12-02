@@ -56,9 +56,14 @@ from email.utils import parsedate_to_datetime
 from enum import StrEnum
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Callable, NamedTuple
+from typing import TYPE_CHECKING, Any, Callable, NamedTuple
 
 from workbay_protocol import reasoning_effort as model_routing
+
+if TYPE_CHECKING:
+    from .review_cycle_dispatch import ValidationGateResult
+    from .review_loop_fsm import ExecutableCounterexample
+    from .validation_gate_bridge import ValidationReviewController
 
 logger = logging.getLogger(__name__)
 
@@ -11297,6 +11302,95 @@ def check_review_cycle_bootstrap(request: dict[str, Any], *, repo: Path | None =
     return check(request, repo=repo)
 
 
+def _offload_validation_controller(
+    worktree_path: Path, manifest_path: str | Path, state_path: str | Path | None
+) -> ValidationReviewController:
+    from workbay_protocol.validation_contract import load_validation_manifest
+
+    from .validation_gate_bridge import ValidationReviewController
+
+    if state_path is None:
+        git_dir = _git_stdout(worktree_path, "rev-parse", "--absolute-git-dir")
+        if not git_dir:
+            raise ValueError("Validation state requires a Git worktree")
+        state_path = Path(git_dir) / "validation-review.json"
+    return ValidationReviewController(Path(state_path), worktree_path, load_validation_manifest(Path(manifest_path)))
+
+
+def evaluate_offload_validation_gate(
+    *,
+    worktree_path: Path,
+    commit_sha: str,
+    operation_id: str,
+    changed_paths: Sequence[str] | None = None,
+    cycle_start_sha: str | None = None,
+    validation_manifest_path: str | Path | None = None,
+    validation_state_path: str | Path | None = None,
+    deadline_monotonic: float | None = None,
+) -> ValidationGateResult | None:
+    """Submit the candidate using the operation ID issued before execution."""
+    if validation_manifest_path is None:
+        return None
+    from .review_cycle_dispatch import _validation_gate_refusal, dispatch_with_validation_gate
+
+    try:
+        controller = _offload_validation_controller(worktree_path, validation_manifest_path, validation_state_path)
+    except (OSError, ValueError, RuntimeError):
+        return _validation_gate_refusal("validation_configuration_unavailable", operation_id)
+    return dispatch_with_validation_gate(
+        controller=controller,
+        commit_sha=commit_sha,
+        operation_id=operation_id,
+        changed_paths=changed_paths,
+        cycle_start_sha=cycle_start_sha,
+        deadline_monotonic=deadline_monotonic,
+    )
+
+
+def _validation_counterexample(review_output: dict[str, Any]) -> ExecutableCounterexample | None:
+    from .review_loop_fsm import ExecutableCounterexample
+
+    evidence = review_output.get("counterexample")
+    if isinstance(evidence, ExecutableCounterexample):
+        return evidence
+    if isinstance(evidence, dict):
+        command = evidence.get("argv", evidence.get("command"))
+        exit_code = evidence.get("exit_code")
+    else:
+        command = review_output.get("counterexample_command")
+        exit_code = review_output.get("counterexample_exit_code")
+    if isinstance(command, str):
+        try:
+            command = shlex.split(command)
+        except ValueError:
+            command = None
+    if type(exit_code) is int and isinstance(command, (list, tuple)) and all(isinstance(arg, str) for arg in command):
+        return ExecutableCounterexample(tuple(command), exit_code)
+
+    attribution = review_output.get("attribution_evidence")
+    if not isinstance(attribution, list):
+        return None
+    for row in attribution:
+        if not isinstance(row, dict):
+            continue
+        node_id = row.get("node_id")
+        merge_exit = row.get("merge_exit")
+        baseline_exit = row.get("baseline_exit")
+        # The ratchet records pytest exit 1 for a reproduced test failure.
+        if (
+            isinstance(node_id, str)
+            and node_id.strip()
+            and type(merge_exit) is int
+            and merge_exit == 1
+            and type(baseline_exit) is int
+            and baseline_exit == 0
+        ):
+            return ExecutableCounterexample(
+                (sys.executable, "-m", "pytest", "-n0", "-q", "-p", "no:cacheprovider", node_id), merge_exit
+            )
+    return None
+
+
 def run_offload_pass_engine(
     *,
     orchestrator_root: Path,
@@ -11328,6 +11422,8 @@ def run_offload_pass_engine(
     canon_proposal_path: str | None = None,
     native_validation_config: Path | str | None = None,
     native_validation_digest: str | None = None,
+    validation_manifest_path: str | Path | None = None,
+    validation_state_path: str | Path | None = None,
     progress_callback: Callable[..., None] | None = None,
 ) -> dict[str, Any]:
     # bool is a subclass of int; token_budget=True would pass isinstance(_, int) and
@@ -11483,12 +11579,20 @@ def run_offload_pass_engine(
         SubjectAmbiguous,
         SubjectResolutionHeld,
         SubjectScopeUnauthenticated,
+        _validation_gate_refusal,
         canonical_subject,
         prepare,
         settle_actual,
+        settle_review_with_validation_gate,
         subject_resolution_details,
     )
+    from .review_loop_fsm import ReviewLoopDispatch
 
+    validation_controller: ValidationReviewController | None = None
+    validation_operation_id: str | None = None
+    validation_gate: ValidationGateResult | None = None
+    validation_review_disposition: str | None = None
+    validation_review_reason: str | None = None
     review_cycle_receipt = None
     review_cycle_context_token = None
     # Write-ahead native pre-model proof failures, consumed by _finish as an
@@ -12210,6 +12314,20 @@ def run_offload_pass_engine(
         return result
 
     def _finish(result: dict[str, Any]) -> dict[str, Any]:
+        if validation_gate is not None:
+            result.update(
+                validation_gate_passed=validation_gate["validation_gate_passed"],
+                validation_receipt=validation_gate["validation_receipt"],
+                validation_gate_status=validation_gate["status"],
+                validation_gate_reason=validation_gate["reason"],
+                validation_operation_id=validation_gate["operation_id"],
+            )
+            if "review_dispatch_payload" in validation_gate:
+                result["review_dispatch_payload"] = validation_gate["review_dispatch_payload"]
+        if validation_review_disposition is not None:
+            result["validation_review_disposition"] = validation_review_disposition
+            if validation_review_reason is not None:
+                result["validation_review_reason"] = validation_review_reason
         if constructor_only and review_cycle_receipt is None and not production_history.access_started:
             from .nonexecution_history import constructor_result
 
@@ -12512,6 +12630,7 @@ def run_offload_pass_engine(
         nonlocal review_cycle_receipt, review_cycle_context_token
         nonlocal producer_question_count
         nonlocal pass_process_ran, pass_routing_effective, pass_originating_routing, pass_observed_model
+        nonlocal validation_operation_id, validation_gate, validation_review_disposition, validation_review_reason
         # The DB decides whether this is legacy, before setup can grant source
         # access. Keep the exact projection comparison used by wave dispatch.
         from .lane_manifest import load_manifest
@@ -12678,6 +12797,9 @@ def run_offload_pass_engine(
             {**rescue_identity, "status": "running", "task_ref": task_ref, "lane_id": lane_id},
         )
         review_lane = lane_kind == "review"
+        if review_lane and validation_controller is not None:
+            validation_gate = _validation_gate_refusal("implementation_candidate_required", validation_operation_id)
+            return _payload("dispatch_refused", reason=validation_gate["reason"], failed_stage="execute")
         if backend.endswith("-remote") and not dry_run:
             try:
                 cycle_id = detached_completion_job_id or detached_job_id or dispatch_id or resolved_pass_id
@@ -14084,6 +14206,37 @@ def run_offload_pass_engine(
             rescue_identity.update(
                 base_sha=start_head_ref, tip_sha=_git_stdout(Path(worktree_path), "rev-parse", "HEAD")
             )
+            validation_dispatch = None
+            if validation_controller is not None:
+                assert validation_operation_id is not None
+                changed_files = exec_probe.get("changed_files")
+                validation_gate = evaluate_offload_validation_gate(
+                    worktree_path=Path(worktree_path),
+                    commit_sha=rescue_identity["tip_sha"],
+                    operation_id=validation_operation_id,
+                    changed_paths=changed_files if isinstance(changed_files, (list, tuple)) else None,
+                    cycle_start_sha=(
+                        (detached_completion_start_head or cycle_start_head) if cycle == 0 else cycle_start_head
+                    ),
+                    validation_manifest_path=validation_manifest_path,
+                    validation_state_path=validation_state_path,
+                    deadline_monotonic=deadline,
+                )
+                assert validation_gate is not None
+                validation_dispatch = validation_gate.get("review_dispatch_payload")
+                if validation_dispatch is None:
+                    failed_stage = "review"
+                    error_reason = validation_gate["reason"]
+                    if error_reason == "deadline_exceeded":
+                        outcome = OffloadOutcome.TIMEOUT.value
+                    elif validation_gate["status"] == "verifier_blocked":
+                        outcome = OffloadOutcome.VERIFICATION_HARNESS_ERROR.value
+                    else:
+                        outcome = OffloadOutcome.VERIFICATION_FAILED.value
+                    break
+                if time.monotonic() >= deadline:
+                    outcome = "timeout"
+                    break
             rescue_identity["review_carrier_path"] = (
                 str(run_ctx.final_result_path) if run_ctx.final_result_path else None
             )
@@ -14104,7 +14257,7 @@ def run_offload_pass_engine(
                     "started_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
                 }
             )
-            review_defer_terminal = False
+            review_stopped = False
             try:
                 if detached_completion_record is not None and detached_completion_record.get("rc") == 4:
                     needs_guidance = exec_probe.get("handoff_action") == "needs_guidance"
@@ -14126,6 +14279,25 @@ def run_offload_pass_engine(
                         wd._handoff_phase(run_ctx, False)
                         raise StopIteration("needs_guidance")
                 while True:
+                    if (
+                        validation_dispatch is not None
+                        and validation_controller is not None
+                        and (
+                            validation_controller.pending_step().review_dispatch_payload != validation_dispatch
+                            or _git_stdout(Path(worktree_path), "rev-parse", "HEAD", deadline=deadline)
+                            != rescue_identity["tip_sha"]
+                        )
+                    ):
+                        validation_gate = _validation_gate_refusal(
+                            "review_authorization_changed",
+                            validation_dispatch["operation_id"],
+                            receipt=validation_dispatch["validation_receipt"],
+                        )
+                        outcome = OffloadOutcome.VERIFICATION_FAILED.value
+                        failed_stage, error_reason = "review", validation_gate["reason"]
+                        _persist_running_progress(model_call_in_flight=None)
+                        review_stopped = True
+                        break
                     try:
                         review_output = wd._review_phase(run_ctx)
                     except StopIteration as stop:
@@ -14146,21 +14318,21 @@ def run_offload_pass_engine(
                             outcome = "completed_unreviewed"
                             failed_stage = "review"
                             error_reason = None
-                            review_defer_terminal = True
+                            review_stopped = True
                             break
                         delay = REVIEW_DEFER_RETRY_DELAYS_SECONDS[review_defer_retries]
                         if time.monotonic() + delay >= deadline:
                             outcome = "completed_unreviewed"
                             failed_stage = "review"
                             error_reason = None
-                            review_defer_terminal = True
+                            review_stopped = True
                             break
                         _review_defer_wait(delay)
                         if time.monotonic() >= deadline:
                             outcome = "completed_unreviewed"
                             failed_stage = "review"
                             error_reason = None
-                            review_defer_terminal = True
+                            review_stopped = True
                             break
                         review_defer_retries += 1
                         _persist_running_progress(
@@ -14185,7 +14357,7 @@ def run_offload_pass_engine(
                         orchestrator_root=Path(orchestrator_root),
                     )
                     break
-                if review_defer_terminal:
+                if review_stopped:
                     break
                 _persist_running_progress(model_call_in_flight=None)
                 _mark_durable_output(review_output)
@@ -14535,7 +14707,71 @@ def run_offload_pass_engine(
             elif blocking_findings and not review_output.get("converged", False):
                 completed_review_rounds += 1
 
-            escalated, escalation_error = _attempt_escalation(review_output, review_round=cycle + 1)
+            if validation_dispatch is not None and validation_controller is not None:
+                validated_commit = validation_dispatch["commit_sha"]
+                if (
+                    not isinstance(subject, dict)
+                    or subject.get("tip_ref") != validated_commit
+                    or _git_stdout(Path(worktree_path), "rev-parse", "HEAD", deadline=deadline) != validated_commit
+                ):
+                    outcome = OffloadOutcome.REVIEW_INCOMPLETE.value
+                    failed_stage, error_reason = "review", "review subject does not match the validated commit"
+                    break
+                verdict = "pass" if review_output.get("converged") is True else "block"
+                review_id = validation_dispatch["operation_id"]
+                settled = settle_review_with_validation_gate(
+                    controller=validation_controller,
+                    verdict=verdict,
+                    operation_id=review_id,
+                    commit_sha=validated_commit,
+                    finding_ids=tuple(str(row["finding_id"]) for row in blocking_findings if "finding_id" in row),
+                    counterexample=_validation_counterexample(review_output) if verdict == "block" else None,
+                )
+                settlement = settled.review_settlement
+                next_operation = settled.state.active_operation_id
+                if (
+                    settlement is not None
+                    and settlement.operation_id == review_id
+                    and settlement.commit_sha == validated_commit
+                    and settlement.verdict == verdict
+                    and settled.state.phase == "converged"
+                ):
+                    validation_review_disposition = settlement.disposition
+                    review_output["converged"] = True
+                elif (
+                    settled.state.phase == "executing"
+                    and next_operation is not None
+                    and ReviewLoopDispatch("execute", next_operation) in settled.effects
+                ):
+                    validation_review_disposition = "retry"
+                    validation_operation_id = next_operation
+                    continue
+                elif settled.state.phase == "escalated" and "escalated" in settled.effects:
+                    validation_review_disposition = "escalated"
+                    validation_review_reason = settled.state.escalation_reason
+                    outcome = OffloadOutcome.ESCALATED.value
+                    failed_stage, error_reason = "review", validation_review_reason
+                    break
+                elif (
+                    settled.state.phase == "paused_by_operator"
+                    and next_operation == review_id
+                    and "ignored_stale_event" not in settled.effects
+                ):
+                    validation_review_disposition = "paused_by_operator"
+                    outcome = OffloadOutcome.NEEDS_GUIDANCE.value
+                    failed_stage, error_reason = "review", validation_review_disposition
+                    break
+                else:
+                    validation_review_disposition = "ignored_stale_event"
+                    outcome = OffloadOutcome.REVIEW_INCOMPLETE.value
+                    failed_stage, error_reason = "review", "validation review operation did not settle"
+                    break
+
+            escalated, escalation_error = (
+                (False, None)
+                if validation_review_disposition == "advisory_unreproduced"
+                else _attempt_escalation(review_output, review_round=cycle + 1)
+            )
             if escalated:
                 if escalation_error is not None:
                     outcome = "error"
@@ -14729,7 +14965,8 @@ def run_offload_pass_engine(
         # not collapse to bare error/needs_guidance (orchestrators may discard
         # the committed product). Use pre-salvage land only so a dirty-tree
         # salvage checkpoint does not launder into ceremony_failed [OBS-08].
-        if outcome in ("error", "needs_guidance"):
+        operator_paused = validation_review_disposition == "paused_by_operator"
+        if outcome in ("error", "needs_guidance") and not operator_paused:
             outcome = _maybe_reclassify_ceremony_failed(
                 outcome=outcome,
                 failed_stage=failed_stage,
@@ -14743,7 +14980,7 @@ def run_offload_pass_engine(
         # handoff is completed_unreviewed. This post-salvage signal includes an
         # inspectable salvage checkpoint and harvestable review product.
         landed_for_reclass = durable_output
-        if outcome == "needs_guidance":
+        if outcome == "needs_guidance" and not operator_paused:
             outcome, failed_stage, error_reason = _maybe_reclassify_completed_unreviewed(
                 outcome=outcome,
                 failed_stage=failed_stage,
@@ -14758,7 +14995,7 @@ def run_offload_pass_engine(
             )
 
         salvage_candidate: dict[str, Any] | None = None
-        if outcome == "needs_guidance":
+        if outcome == "needs_guidance" and not operator_paused:
             salvage_candidate = _evaluate_malformed_handoff_salvage(
                 task_ref=task_ref,
                 lane_id=lane_id,
@@ -14779,7 +15016,7 @@ def run_offload_pass_engine(
         # handoff onward. Classify only a final blocked implementation pass here:
         # review products, deferred admissions, and durable completed work have
         # already taken their more specific outcomes above.
-        if outcome == "needs_guidance" and not review_lane and guidance_contract_invalid:
+        if outcome == "needs_guidance" and not operator_paused and not review_lane and guidance_contract_invalid:
             outcome = OffloadOutcome.GUIDANCE_CONTRACT_INVALID.value
             failed_stage = failed_stage or "execute"
             error_reason = "needs_guidance handoff had no substantive blockers"
@@ -14804,7 +15041,7 @@ def run_offload_pass_engine(
                     worktree_path=Path(worktree_path),
                 )
             next_lane_action = next_lane_close_action(task_ref=task_ref, lane_id=lane_id)
-        elif outcome == "needs_guidance" and _worker_requested_guidance(run_ctx):
+        elif outcome == "needs_guidance" and not operator_paused and _worker_requested_guidance(run_ctx):
             from workbay_orchestrator_mcp.orchestration.orchestrator_guidance import (  # noqa: PLC0415
                 GuidanceFacts,
                 decide_guidance,
@@ -15375,6 +15612,40 @@ def run_offload_pass_engine(
                     )
                     detached_job_id = identity.job_id
                     detached_job_attempt = identity.attempt
+            if validation_manifest_path is not None and not dry_run:
+                _require_publication_authority()
+                try:
+                    validation_manifest_path = Path(validation_manifest_path).resolve()
+                    if validation_state_path is None:
+                        state_key = hashlib.sha256(resolved_pass_id.encode()).hexdigest()
+                        validation_state_path = resolved_state_dir / f"validation-review-{state_key}.json"
+                    validation_state_path = Path(validation_state_path).resolve()
+                    validation_controller = _offload_validation_controller(
+                        Path(worktree_path), validation_manifest_path, validation_state_path
+                    )
+                    if detached_completion_job_id is not None:
+                        # The remote result must echo the execution issued at submit time.
+                        validation_operation_id = (accepted.get("completion_config") or {}).get(
+                            "validation_operation_id"
+                        )
+                    elif start_head_ref is not None:
+                        # Canon v0.27.1 [OBS-09], Independent watcher the optimizer cannot tune
+                        # (Thinking in Systems, ch. 6). Freeze the oracles before producer access.
+                        validation_start = validation_controller.start_execution(base_commit_sha=start_head_ref)
+                        if validation_start.state.phase == "executing":
+                            validation_operation_id = validation_start.state.active_operation_id
+                    if not isinstance(validation_operation_id, str):
+                        raise ValueError("Validation execution operation is unavailable")
+                except (OSError, ValueError, RuntimeError):
+                    validation_gate = _validation_gate_refusal("validation_execution_unavailable", None)
+                    return _finish(
+                        _payload("dispatch_refused", reason=validation_gate["reason"], failed_stage="execute")
+                    )
+                rescue_identity["completion_config"].update(
+                    validation_manifest_path=str(validation_manifest_path),
+                    validation_state_path=str(validation_state_path),
+                    validation_operation_id=validation_operation_id,
+                )
             # Capture this dispatch's manifest before the outer first running
             # publication, not only the later publication inside _execute_pass.
             # Routing still uses the same get_lane_config observation below.
@@ -17017,6 +17288,7 @@ def _complete_remote_pass_owned(
     engine_args = dict(completion_config)
     _completion_remaining()
     engine_args.pop("start_head_ref", None)
+    engine_args.pop("validation_operation_id", None)
     engine_args.update(
         {
             "orchestrator_root": root,

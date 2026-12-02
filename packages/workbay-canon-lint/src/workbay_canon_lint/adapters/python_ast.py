@@ -8,6 +8,7 @@ from collections.abc import Iterator
 from itertools import pairwise
 
 from ._python_source import bindings, import_targets, module_call_names, normalize_newlines, qualified_name
+from ._runtime_knobs import unbenchmarked_lines
 
 _REQUESTS_CHECK = "python.requests-timeout"
 _SILENT_CHECK = "python.silent-except"
@@ -87,8 +88,14 @@ def scan(source: str, check_ids: frozenset[str]) -> list[tuple[str, int, str]]:
         if _SUBPROCESS_CHECK in check_ids
         else set()
     )
-    lines = normalize_newlines(source).split("\n")
-    findings = []
+    source = normalize_newlines(source)
+    lines = source.split("\n")
+    knob_check = "python.unbenchmarked-runtime-knob"
+    findings = (
+        [(knob_check, line, lines[line - 1].strip()[:240]) for line in unbenchmarked_lines(source, nodes, counts)]
+        if knob_check in check_ids
+        else []
+    )
     for node in nodes:
         if isinstance(node, ast.Call) and (http_targets or subprocess_targets):
             name = qualified_name(node.func)

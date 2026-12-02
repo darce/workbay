@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import ctypes
+import ctypes as ctypes  # Retain the supervisor's prctl test seam.
 import fcntl
 import json
 import math
@@ -18,9 +18,12 @@ import time
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
-from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO
+
+from . import _platform
+from ._platform import BOOT_MARKER_ENV as BOOT_MARKER_ENV
+from ._platform import boot_id as boot_id
 
 if TYPE_CHECKING:
     from .sidecar import EmbeddingSidecar
@@ -30,12 +33,12 @@ LOCK_FILENAME = "sidecar.lock"
 ADMISSION_LOCK_FILENAME = "sidecar.admission.lock"
 HANDOFF_FILENAME = "sidecar.handoff.json"
 LOCK_BUSY_EXIT_STATUS = 75  # EX_TEMPFAIL
-BOOT_MARKER_ENV = "_WORKBAY_EMBED_SIDECAR_BOOT_MARKER"
 TERMINATION_GRACE_SECONDS = 1.0
 _HANDOFF_TTL_SECONDS = 5.0
 _POLL_SECONDS = 0.05
 _RECEIPT_BYTES = 4096
 _PIPE_RECORD_BYTES = 512  # POSIX guarantees atomic writes of at least this size.
+_WAITER_NATIVE_SIGKILL_STATUS = 128 + signal.SIGKILL
 _REASON = re.compile(r"[a-z][a-z0-9_]{0,127}")
 _NONCE = re.compile(r"[0-9a-f]{32}")
 _REVISION = re.compile(r"[0-9a-f]{64}")
@@ -51,27 +54,6 @@ def valid_nonce(value: object) -> bool:
 
 def valid_revision(value: object) -> bool:
     return isinstance(value, str) and _REVISION.fullmatch(value) is not None
-
-
-@lru_cache(maxsize=1)
-def boot_id() -> str:
-    try:
-        if sys.platform.startswith("linux"):
-            value = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-        else:
-            value = subprocess.run(
-                ["/sbin/sysctl", "-n", "kern.boottime"],
-                capture_output=True,
-                text=True,
-                check=True,
-                timeout=0.25,
-            ).stdout.strip()
-    except (OSError, ValueError, subprocess.SubprocessError):
-        value = ""  # A launch shares the process marker with its own supervisor.
-    if value:
-        return value
-    inherited = os.environ.get(BOOT_MARKER_ENV, "")
-    return inherited if inherited.startswith("process:") else f"process:{secrets.token_hex(16)}"
 
 
 def open_control_file(path: str | Path, flags: int, *, dir_fd: int | None = None) -> int:
@@ -151,7 +133,7 @@ def _write_control_json(name: str, dir_fd: int, fields: dict[str, object]) -> No
     fd = open_control_file(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, dir_fd=dir_fd)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump({"schema_version": 1, "boot_id": boot_id(), **fields}, stream)
+            json.dump({"schema_version": 1, **fields}, stream)
         os.replace(temporary, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
     except BaseException:
         os.unlink(temporary, dir_fd=dir_fd)
@@ -159,7 +141,17 @@ def _write_control_json(name: str, dir_fd: int, fields: dict[str, object]) -> No
 
 
 def _write_health(dir_fd: int, fields: dict[str, object]) -> None:
-    _write_control_json(HEALTH_FILENAME, dir_fd, {"updated_monotonic": time.monotonic(), **fields})
+    probe = _platform.probe_boot_id()
+    _write_control_json(
+        HEALTH_FILENAME,
+        dir_fd,
+        {
+            "boot_id": probe.value,
+            "boot_id_degraded": probe.degraded,
+            "updated_monotonic": time.monotonic(),
+            **fields,
+        },
+    )
 
 
 def read_handoff(dir_fd: int) -> tuple[str, str] | None:
@@ -199,6 +191,7 @@ def reserve_handoff(dir_fd: int, revision: str, nonce: str) -> None:
             HANDOFF_FILENAME,
             dir_fd,
             {
+                "boot_id": boot_id(),
                 "target_revision": revision,
                 "requester_nonce": nonce,
                 "expires_monotonic": time.monotonic() + _HANDOFF_TTL_SECONDS,
@@ -312,6 +305,19 @@ def _watch_requests(
             return event
 
 
+def _wait_for_event_eof(fd: int, deadline: float) -> bool:
+    poller = select.poll()
+    poller.register(fd, select.POLLIN)
+    while (remaining := deadline - time.monotonic()) > 0:
+        if not any(mask & (select.POLLIN | select.POLLHUP) for _, mask in poller.poll(math.ceil(1000 * remaining))):
+            break
+        # The supervisor is the sole reader. Discard buffered events and
+        # require EOF to establish that the last writer has closed.
+        if not os.read(fd, _PIPE_RECORD_BYTES):
+            return True
+    return False
+
+
 def _stop_fallback(
     worker: OwnedWorker,
     lifeline: BinaryIO,
@@ -332,15 +338,12 @@ def _stop_fallback(
         # The dedicated group is anchored by our unreaped direct child.
         # A dead waiter may have left the native worker running in that group.
         deadline = time.monotonic() + TERMINATION_GRACE_SECONDS
-        with suppress(ProcessLookupError):
-            os.killpg(worker.process.pid, signal.SIGKILL)
-        returncode = worker.process.wait(timeout=TERMINATION_GRACE_SECONDS)
+        # Reaping, pipe EOF and permit reacquisition still confirm termination.
+        _platform.terminate_process_group(worker.process.pid, signal.SIGKILL)
+        returncode = worker.process.wait(timeout=max(0.0, deadline - time.monotonic()))
 
         # The native child keeps the event writer and permit until exit.
-        native_exit = select.poll()
-        native_exit.register(event_fd, select.POLLHUP)
-        remaining_ms = max(0, math.ceil(1000 * (deadline - time.monotonic())))
-        if not any(mask & select.POLLHUP for _, mask in native_exit.poll(remaining_ms)):
+        if not _wait_for_event_eof(event_fd, deadline):
             return None
 
         # Exclude a successor while we drop our inherited permit copy and
@@ -350,6 +353,8 @@ def _stop_fallback(
             permit.enter_context(exclusive_lock(LOCK_FILENAME, dir_fd, deadline=deadline))
     except (LockBusy, OSError, subprocess.TimeoutExpired):
         return None
+    if returncode == _WAITER_NATIVE_SIGKILL_STATUS:
+        return -signal.SIGKILL
     return returncode
 
 
@@ -513,15 +518,7 @@ def _gate_message(fd: int, deadline: float) -> dict[str, object]:
 
 
 def _arm_parent_death_signal(expected_ppid: int) -> bool:
-    armed = False
-    if sys.platform.startswith("linux"):
-        try:
-            armed = ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGKILL, 0, 0, 0) == 0  # PR_SET_PDEATHSIG
-        except (AttributeError, OSError):
-            pass  # The child can use the independent pipe watchdog instead.
-    if os.getppid() != expected_ppid:
-        raise ProcessLookupError("supervisor_exited")
-    return armed
+    return _platform.arm_parent_death_signal(expected_ppid)
 
 
 def _watch_parent(parent_fd: int, child_pid: int) -> int:
@@ -529,16 +526,22 @@ def _watch_parent(parent_fd: int, child_pid: int) -> int:
     while True:
         waited, status = os.waitpid(child_pid, os.WNOHANG)
         if waited:
-            return 0 if status == 0 else 1
+            break
         if select.select([parent_fd], [], [], _POLL_SECONDS)[0]:
+            requested_stop = os.read(parent_fd, 1)
             # This process alone reaps the native child, so its PID is still
             # reserved even if it exits between waitpid and the signal.
-            try:
+            with suppress(ProcessLookupError):
                 os.kill(child_pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass  # waitpid below still confirms the child's exit.
-            os.waitpid(child_pid, 0)
-            return 1
+            _, status = os.waitpid(child_pid, 0)
+            if not requested_stop:
+                return 1  # The supervisor disappeared.
+            break
+    if os.waitstatus_to_exitcode(status) == -signal.SIGKILL:
+        # A normal exit status carries the native SIGKILL through the waiter
+        # to the supervisor, which reaps the waiter rather than the native child.
+        return _WAITER_NATIVE_SIGKILL_STATUS
+    return int(status != 0)
 
 
 def run_worker(state_dir: str, timeout: float, lock_fd: int, gate_fd: int, event_fd: int, parent_fd: int) -> int:

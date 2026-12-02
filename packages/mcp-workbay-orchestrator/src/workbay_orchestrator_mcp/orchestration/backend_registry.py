@@ -158,10 +158,8 @@ class BackendCapabilities:
     # linked worktree (which exits 127) — REF-20 / OBS-08. grok-remote today,
     # codex-remote next; a declared capability, never a backend-name check (REF-24).
     runs_self_verify_off_box: bool = False
-    # Whether this backend may be dispatched to the remote VM (off-box agent
-    # execution). Distinct from cost_class: a backend can be COST_REMOTE_API
-    # (local tests, remote inference) without being dispatchable_off_box.
-    # Claude-family backends must never declare this True (internal).
+    # Whether the SSH offload dispatcher may select this backend. COST_REMOTE
+    # also covers adapters admitted through their own coordinator transport.
     dispatchable_off_box: bool = False
     # Whether the execution environment provisions ``<lane-root>/.venv`` before
     # the worker reads its prompt. This is an environment guarantee, not a
@@ -1065,6 +1063,23 @@ BACKENDS: dict[str, BackendSpec] = {
             supports_sandbox=True,
             supports_sync_turn=False,
             preflight_tokenizer_family="tiktoken",
+        ),
+    ),
+    "a2a-remote": BackendSpec(
+        kind="remote",
+        adapter_path="workbay_orchestrator_mcp.orchestration.a2a_backend_adapter.A2ARemoteBackendAdapter",
+        description="Phase 0 A2A execution through a launcher-admitted Variant B attempt",
+        cost_class=COST_REMOTE,
+        availability_probe_path="workbay_orchestrator_mcp.orchestration.backend_registry._probe_a2a_remote",
+        review_eligible=False,
+        capabilities=BackendCapabilities(
+            supports_structured_output=True,
+            supports_sandbox=True,
+            supports_sync_turn=True,
+            supports_reasoning_effort=True,
+            supports_token_telemetry=False,
+            token_telemetry_presentation=_NEUTRAL_TOKEN_TELEMETRY_PRESENTATION,
+            supports_adapter_timeout_bounds=True,
         ),
     ),
 }
@@ -2990,6 +3005,15 @@ def _probe_openrouter_remote(*, workspace_root: Path | str | None = None) -> dic
         payload["credits"] = credits
     _probe_openrouter_remote_cache[host] = (now + _PROBE_OPENROUTER_REMOTE_TTL_S, payload)
     return payload
+
+
+def _probe_a2a_remote(*, workspace_root: Path | str | None = None) -> dict[str, Any]:
+    return {
+        "capabilities": BACKENDS["a2a-remote"].capabilities,
+        "is_available": False,
+        "state": AVAIL_UNKNOWN,
+        "detail": "A2A discovery requires the admitted attempt's launcher endpoint and peer pin.",
+    }
 
 
 def probe_availability(name: str, *, workspace_root: Path | str | None = None) -> dict[str, Any]:

@@ -12,9 +12,12 @@ class CheckSpec:
     row_sha256: str
 
 
-# Shared bindings target the exact UTF-8 rows in Canon v0.27.1.
+# Shared bindings target the exact UTF-8 rows in Canon v0.27.1 (manifest 92ddf97e06070ced).
 _RES_02 = "25dda067e50d99d2b3bb314923015accb410473713da7220b7504bfe6488c9cc"
 _FM_02 = "2d02c33b012e525fa4b13066d78cd7580ee5b90e5a990a45486382a594d7a59a"
+# [PERF-06] Measure, don't guess (perf). A Philosophy of Software Design, ch. 20.
+_PERF_06 = "5408e37dd383b3370bfd84f25ca44f148862efa188a893e0847f9a8c9b6ed568"
+DECISION_PERF_CHECK = CheckSpec("decision.unmeasured-perf-claim", "1", "decision", "PERF-06", _PERF_06)
 
 CHECKS = (
     CheckSpec(
@@ -83,4 +86,7 @@ CHECKS = (
         "SECD-05",
         "124d8100aa9d19a8b76115b010262eff40206a3f95c547b4b171785e282f5c29",
     ),
+    CheckSpec("python.unbenchmarked-runtime-knob", "1", "python-ast", "PERF-06", _PERF_06),
+    CheckSpec("markdown.unmeasured-perf-claim", "1", "markdown-plan", "PERF-06", _PERF_06),
+    DECISION_PERF_CHECK,
 )

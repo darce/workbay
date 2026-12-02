@@ -76,10 +76,6 @@ def _parse_main_worktree_entry(target: Path) -> tuple[Path, bool]:
     )
 
 
-def _main_worktree_path(target: Path) -> Path:
-    return _parse_main_worktree_entry(target)[0]
-
-
 def _keys_to_migrate(
     common_config: Path,
     *,

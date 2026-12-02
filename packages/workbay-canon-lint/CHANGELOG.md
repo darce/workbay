@@ -3,6 +3,11 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.1.8] — 2026-12-02
+
+### Changed
+- Align Canon `v0.27.1` lint telemetry compatibility with `mcp-workbay-handoff` `handoff_canon_lint_runs` rollup and bump `workbay-protocol>=0.3.36` floor for WorkBay `v0.2.0`.
+
 ## [0.1.7] — 2026-12-01
 
 ### Changed

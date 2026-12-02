@@ -19,8 +19,10 @@ from pathlib import Path
 import numpy as np
 
 from workbay_handoff_mcp.embeddings.model_pin import EMBEDDING_DIM, MODEL_ID
+from workbay_handoff_mcp.embeddings.provider import resolve_max_attention_bytes
 from workbay_handoff_mcp.embeddings.sidecar import (
     _MAX_FRAME_BYTES,
+    ENV_SIDECAR_SCOPE,
     MAX_LOAD_TIMEOUT_SECONDS,
     PROTOCOL_VERSION,
     SidecarStartupError,
@@ -33,6 +35,7 @@ from workbay_handoff_mcp.embeddings.sidecar import (
     _verify_peer_uid,
     _write_frame,
     resolve_load_timeout_seconds,
+    resolve_sidecar_scope,
     resolve_socket_path,
     resolve_state_dir,
 )
@@ -50,6 +53,7 @@ from workbay_handoff_mcp.embeddings.worker_supervisor import (
     read_health,
     reserve_handoff,
     valid_nonce,
+    valid_revision,
 )
 
 _REASON_RE = re.compile(r"^[a-z][a-z0-9_]{0,127}$")
@@ -81,6 +85,8 @@ class EmbeddingClient:
         dim: int = EMBEDDING_DIM,
         load_timeout_seconds: float | None = None,
         model_revision: str | None = None,
+        scope: str | None = None,
+        max_attention_bytes: int | None = None,
     ) -> None:
         if not isinstance(model_id, str) or not model_id:
             raise ValueError("model_id must be a non-empty string")
@@ -90,11 +96,11 @@ class EmbeddingClient:
             raise ValueError("load_timeout_seconds must be finite and positive")
         self.state_dir = resolve_state_dir(state_dir)
         self.embedding_dir = self.state_dir / "embeddings"
-        self.socket_path = resolve_socket_path(self.embedding_dir)
-        self.control_dir = self.socket_path.parent
-        self.log_path = self.control_dir / "sidecar.log"
-        self.health_path = self.control_dir / HEALTH_FILENAME
-        self.lock_path = self.control_dir / LOCK_FILENAME
+        self._scope = resolve_sidecar_scope(scope)
+        self._max_attention_bytes = (
+            resolve_max_attention_bytes() if max_attention_bytes is None else max_attention_bytes
+        )
+        self._replaceable_mismatches = ("protocol_mismatch",) if self._scope == "host" else _REPLACEABLE_MISMATCH
         self._wire_model_id = model_id
         self.dim = dim
         if model_revision is not None and (not isinstance(model_revision, str) or not model_revision):
@@ -106,6 +112,15 @@ class EmbeddingClient:
             self.model_revision = None
         else:
             self.model_revision = configured_revision if model_revision is None else model_revision
+        if self._scope == "host" and not valid_revision(self.model_revision):
+            self.model_revision = None
+        self.socket_path = resolve_socket_path(
+            self.embedding_dir, model_id=model_id, model_revision=self.model_revision, dim=dim, scope=self._scope
+        )
+        self.control_dir = self.socket_path.parent
+        self.log_path = self.control_dir / "sidecar.log"
+        self.health_path = self.control_dir / HEALTH_FILENAME
+        self.lock_path = self.control_dir / LOCK_FILENAME
         # The wire name authenticates the provider. Callers use model_id to
         # key persisted vectors, so only the pinned contract keeps the bare ID.
         self.model_id = model_id
@@ -159,10 +174,13 @@ class EmbeddingClient:
             return SidecarUnavailable("invalid_response")
         if dim != self.dim:
             return SidecarUnavailable("dimension_mismatch")
+        revision_matches = response.get("model_revision") == self.model_revision
+        if self._scope == "host" and not revision_matches:
+            return SidecarUnavailable("revision_mismatch")
         version = response.get("protocol_version")
         if type(version) is not int or version != PROTOCOL_VERSION:
             return SidecarUnavailable("protocol_mismatch")
-        if response.get("model_revision") != self.model_revision:
+        if not revision_matches:
             return SidecarUnavailable("revision_mismatch")
         return None
 
@@ -219,7 +237,7 @@ class EmbeddingClient:
                     stderr=log_file,
                     start_new_session=True,
                     close_fds=True,
-                    env={**env, BOOT_MARKER_ENV: boot_id()},
+                    env={**env, ENV_SIDECAR_SCOPE: self._scope, BOOT_MARKER_ENV: boot_id()},
                 )
         except OSError:
             return SidecarUnavailable("spawn_failed")
@@ -264,7 +282,7 @@ class EmbeddingClient:
         try:
             hello = self._exchange({"op": "ping"}, min(0.25, self._remaining(deadline)))
             mismatch = self._metadata_error(hello)
-            if mismatch is None or mismatch.reason not in _REPLACEABLE_MISMATCH:
+            if mismatch is None or mismatch.reason not in self._replaceable_mismatches:
                 return mismatch
             nonce = hello.get("startup_nonce")
             receipt = read_health(dir_fd)
@@ -333,7 +351,11 @@ class EmbeddingClient:
         yielded = False
         while (remaining := deadline - time.monotonic()) > 0:
             error = self._ping_attempt(min(0.25, remaining))
-            if error is None or error.reason in _STARTUP_REFUSALS:
+            if (
+                error is None
+                or error.reason in _STARTUP_REFUSALS
+                or (self._scope == "host" and error.reason == "revision_mismatch")
+            ):
                 return error
             exitcode = self._process.poll() if self._process is not None else None
             receipt = read_health(dir_fd) or {}
@@ -352,7 +374,7 @@ class EmbeddingClient:
             pending = read_handoff(dir_fd)
             if pending is not None and pending != (revision, nonce):
                 yielded = True
-            elif error.reason in _REPLACEABLE_MISMATCH:
+            elif error.reason in self._replaceable_mismatches:
                 if self._process is not None or yielded:
                     return error
                 refusal = self._retire(dir_fd, deadline, env, revision, nonce)
@@ -389,7 +411,7 @@ class EmbeddingClient:
         self, request: dict[str, object], deadline_seconds: float
     ) -> tuple[dict[str, object] | None, SidecarUnavailable | None]:
         response, error = self._attempt(request, deadline_seconds)
-        if error is None or error.reason not in (*_TRANSPORT_ABSENCE, *_REPLACEABLE_MISMATCH):
+        if error is None or error.reason not in (*_TRANSPORT_ABSENCE, *self._replaceable_mismatches):
             return response, error
         startup_error = self.ensure_started()
         if startup_error is not None:
@@ -409,7 +431,9 @@ class EmbeddingClient:
         if not math.isfinite(deadline_seconds) or deadline_seconds <= 0:
             return SidecarUnavailable("invalid_deadline")
         request = self._request if start_if_missing else self._attempt
-        response, error = request({"op": "embed", "texts": texts}, deadline_seconds)
+        response, error = request(
+            {"op": "embed", "texts": texts, "max_attention_bytes": self._max_attention_bytes}, deadline_seconds
+        )
         if error is not None or response is None:
             return self._observed_error(error) or SidecarUnavailable("unavailable")
         vectors_b64 = response.get("vectors_b64")

@@ -26,7 +26,7 @@ import sqlite3
 import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, NotRequired, TypedDict, cast
+from typing import TYPE_CHECKING, NotRequired, TypedDict
 
 from .enums import ActionStatus, BlockerStatus, FindingStatus, HandoffStatus, MessageStatus
 from .runtime import get_runtime_config
@@ -438,35 +438,6 @@ def _collect_all_deferred_findings(
     )
 
 
-def _collect_all_resolved_findings(
-    conn: sqlite3.Connection,
-    max_per_task: int = 100,
-) -> dict[str, list[dict]]:
-    """Collect resolved review findings (``fixed`` / ``resolved_on_branch`` /
-    ``integrated``) across all tasks, grouped by ``task_ref``.
-
-    internal: the dashboard uses this collector to project the
-    two-state finding lifecycle into a ``RESOLVED FINDINGS`` section so
-    reviewers can see, at a glance, how many findings per task are fixed
-    on-branch (pending integration) versus already integrated.
-    """
-    resolved_order = (
-        "CASE status WHEN 'integrated' THEN 0 WHEN 'resolved_on_branch' THEN 1 ELSE 2 END, "
-        "COALESCE(updated_at, created_at) DESC"
-    )
-    return _fetch_findings_grouped(
-        conn,
-        statuses=(
-            FindingStatus.FIXED.value,
-            FindingStatus.RESOLVED_ON_BRANCH.value,
-            FindingStatus.INTEGRATED.value,
-        ),
-        active_task_ref=None,
-        max_per_task=max_per_task,
-        order_by=resolved_order,
-    )
-
-
 def _collect_task_snapshot(conn: sqlite3.Connection, task_ref: str) -> TaskSnapshot:
     active_row = conn.execute("SELECT * FROM handoff_state WHERE task_ref = ?", (task_ref,)).fetchone()
     active = _row_to_dict(active_row) if active_row is not None else None
@@ -597,48 +568,6 @@ def _build_current_task_state_from_snapshot(snapshot: TaskSnapshot) -> CurrentTa
             row for row in snapshot.get("lane_messages", []) if row.get("status") == MessageStatus.OPEN
         ],
     }
-
-
-def _build_current_task_render_state(
-    conn: sqlite3.Connection,
-    task_ref: str,
-) -> CurrentTaskRenderState:
-    """Assemble the CURRENT_TASK render state from the canonical task snapshot path.
-
-    Contains only active-task data.  Cross-task sections (All Tasks table,
-    open/deferred findings from other tasks) are rendered by DASHBOARD.txt via
-    dashboard_rendering.generate_dashboard_md().
-    """
-    snapshot = _collect_task_snapshot(conn, task_ref)
-    state = _build_current_task_state_from_snapshot(snapshot)
-    try:
-        from .review_findings import (
-            _collect_review_coverage,  # noqa: PLC0415 – late import to break circular
-        )
-
-        state["review_coverage"] = cast(ReviewCoverageSummary, _collect_review_coverage(conn, task_ref=task_ref))
-    except Exception:
-        pass
-    try:
-        from .compaction import render_cold_start_compaction  # noqa: PLC0415 – late import to break circular
-
-        cold_start_block = render_cold_start_compaction(task_ref)
-        if cold_start_block is not None:
-            state["cold_start_compaction"] = cold_start_block
-    except Exception:
-        # Cold-start render is additive; never block CURRENT_TASK on its failure.
-        pass
-    try:
-        from .compaction import compute_compaction_advisory  # noqa: PLC0415 – late import to break circular
-        from .runtime import get_runtime_config  # noqa: PLC0415
-
-        workspace_root = get_runtime_config().compaction_config_root
-        advisory = compute_compaction_advisory(workspace_root=workspace_root, task_ref=task_ref)
-        state["compaction_advisory"] = advisory
-    except Exception:
-        # Advisory is additive; never block CURRENT_TASK on its failure.
-        pass
-    return state
 
 
 # ---------------------------------------------------------------------------

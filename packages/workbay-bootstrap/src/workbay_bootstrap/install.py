@@ -3807,22 +3807,6 @@ def _leaking_overlay_entries(target: Path) -> list[str]:
     return leaking
 
 
-def _overlay_surfaces_self_managed(target: Path) -> bool:
-    """True when ``target`` already tracks or ignores every managed overlay
-    surface on its own — the self-hosting source repo case (no entry leaks).
-
-    The managed overlay-ignore block exists for ONE reason: keep the adopted
-    overlay symlinks out of ``git status``. The workbay monorepo self-hosts the
-    overlay — it ships a hand-authored ``.gitignore`` that already ignores the
-    very same root surfaces (and a tracked-source layout may even version-control
-    them). When nothing leaks, the block is wholly unnecessary, so adopt/install
-    skip it (and ``adopt --check`` must not report it as drift). A normal external
-    consumer — freshly materialized symlinks, untracked and not yet ignored — has
-    leaking surfaces and still gets a block.
-    """
-    return not _leaking_overlay_entries(target)
-
-
 def _surface_convergence_candidates() -> tuple[str, ...]:
     return tuple(dict.fromkeys([*SHARED_SURFACES, *GENERATED_SURFACES, RULES_DIR]))
 

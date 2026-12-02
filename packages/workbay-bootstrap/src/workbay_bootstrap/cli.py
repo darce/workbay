@@ -451,7 +451,8 @@ def _build_parser() -> argparse.ArgumentParser:
             "target repo's own working tree / HEAD (no clone, no release)."
         ),
     )
-    p_install.add_argument(
+    mcp_opt = p_install.add_mutually_exclusive_group()
+    mcp_opt.add_argument(
         "--mcp-servers",
         default=None,
         help=(
@@ -463,7 +464,7 @@ def _build_parser() -> argparse.ArgumentParser:
             ".codex/config.toml. Use --no-mcp-servers to opt out entirely."
         ),
     )
-    p_install.add_argument(
+    mcp_opt.add_argument(
         "--no-mcp-servers",
         action="store_true",
         help=(
@@ -1478,12 +1479,16 @@ def main(argv: list[str] | None = None) -> int:
         from workbay_bootstrap.subcommands import _load_manifest, _preserved_mcp_servers
 
         active_flags = _collect_mcp_opt_in_flags(args)
-        mcp_servers = _resolve_mcp_servers(
-            args.mcp_servers,
-            no_servers=args.no_mcp_servers,
-            default_when_unset=True,
-            active_flags=active_flags,
-        )
+        try:
+            mcp_servers = _resolve_mcp_servers(
+                args.mcp_servers,
+                no_servers=args.no_mcp_servers,
+                default_when_unset=True,
+                active_flags=active_flags,
+            )
+        except (OSError, ValueError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
         preserved_mcp = False
         if args.mcp_servers is None and not args.no_mcp_servers:
             target = args.target.resolve()
@@ -1557,7 +1562,7 @@ def main(argv: list[str] | None = None) -> int:
         except InvalidHarnessError as exc:
             print(str(exc), file=sys.stderr)
             return 2
-        except (BootstrapManifestValidationError, ValueError) as exc:
+        except (OSError, RuntimeError, ValueError) as exc:
             print(str(exc), file=sys.stderr)
             return 1
         if args.as_json:

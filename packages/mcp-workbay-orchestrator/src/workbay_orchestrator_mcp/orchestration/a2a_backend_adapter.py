@@ -1,0 +1,897 @@
+"""WorkBay Phase 0 A2A JSON-RPC transport over launcher-controlled loopback HTTP.
+
+The launcher supplies the attempt, listener identity, durable task operations,
+and admission pins. Attempt state and Git custody live with the launcher and
+the coordinator. The HTTP service holds no task database.
+
+Canon v0.27.1 [REF-15] Ports & adapters (Modern Software Engineering, ch. 12).
+"""
+
+from __future__ import annotations
+
+import base64
+import grp
+import hashlib
+import http.client
+import json
+import math
+import pwd
+import re
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import asdict, dataclass
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Protocol, cast
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+from .a2a_egress_gateway import (
+    AttemptScope,
+    CallEvidence,
+    EgressGateway,
+    GateAttestationReceipt,
+    GateSnapshot,
+    GatewayRefusal,
+    RouteProfile,
+    SignedGateAttestation,
+    SocketPeer,
+    verify_gate_receipt,
+)
+from .a2a_phase0_launcher import (
+    GATEWAY_UID,
+    LAUNCHER_UID,
+    CgroupFenceReceipt,
+    CgroupObservation,
+    MountObservation,
+    Phase0Refusal,
+    SlotAllocator,
+    SlotLease,
+    VersionTupleManifest,
+    build_bwrap_argv,
+    verify_version_tuple,
+)
+from .backend_adapter import BackendAdapter, BackendResult
+
+A2A_PROTOCOL_VERSION = "0.3.0"
+_VERSION_HEADER = "X-WorkBay-A2A-Protocol-Version"
+_CARD_PATH = "/.well-known/agent.json"
+_RPC_PATH = "/a2a"
+_EXTENSION_URI = "urn:workbay:a2a:phase0"
+_MAX_BODY = 4 * 1024 * 1024
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
+_BEARER = re.compile(r"[A-Za-z0-9_-]{43}")
+_ACTIVE = frozenset({"submitted", "working"})
+_TERMINAL = frozenset({"completed", "canceled", "failed", "rejected"})
+_GATE_ROLES = frozenset({"astra-reviewer", "lint"})
+_RESULT_FIELDS = frozenset(
+    {"handoff_action", "summary", "details", "tests_run", "blockers", "changed_files", "merge_ready"}
+)
+
+
+class A2ATransportError(RuntimeError):
+    """The selected peer or reply cannot be verified."""
+
+
+class A2ARPCError(A2ATransportError):
+    def __init__(self, code: int) -> None:
+        self.code = code
+        super().__init__(f"A2A operation refused (JSON-RPC {code})")
+
+
+class A2AAuthorizationExpired(GatewayRefusal):
+    """The attempt deadline elapsed before the authorized operation began."""
+
+
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON field")
+        result[key] = value
+    return result
+
+
+def _encode(value: object) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+
+def _decode(body: bytes) -> object:
+    def finite_number(text: str) -> float:
+        number = float(text)
+        if not math.isfinite(number):
+            raise ValueError("invalid JSON number")
+        return number
+
+    return json.loads(
+        body.decode("utf-8"), object_pairs_hook=_unique_fields, parse_constant=finite_number, parse_float=finite_number
+    )
+
+
+def _object(value: object) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise ValueError("expected a JSON object")
+    return value
+
+
+def _task_id(value: object) -> str:
+    if not isinstance(value, str) or not _ID.fullmatch(value):
+        raise ValueError("invalid A2A task ID")
+    return value
+
+
+@dataclass(frozen=True, slots=True)
+class A2APeerPin:
+    server_id: str
+    version_tuple_sha256: str
+    a2a_protocol_version: str = A2A_PROTOCOL_VERSION
+
+    def __post_init__(self) -> None:
+        if (
+            not _ID.fullmatch(self.server_id)
+            or not _SHA256.fullmatch(self.version_tuple_sha256)
+            or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", self.a2a_protocol_version)
+        ):
+            raise ValueError("invalid A2A peer pin")
+
+
+@dataclass(frozen=True, slots=True)
+class TurnInput:
+    prompt: str
+    schema: dict[str, Any]
+
+    @property
+    def sha256(self) -> str:
+        """Digest to bind to the coordinator's durable intent before delivery."""
+        return hashlib.sha256(_encode(asdict(self))).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class GateProof:
+    verdict: bytes
+    attestation: SignedGateAttestation
+
+    def to_wire(self) -> dict[str, Any]:
+        return {
+            "verdict": base64.b64encode(self.verdict).decode("ascii"),
+            "receipt": asdict(self.attestation.receipt),
+            "calls": [asdict(call) for call in self.attestation.evidence],
+        }
+
+    @classmethod
+    def from_wire(cls, data: dict[str, Any]) -> GateProof:
+        calls = []
+        for entry in data["calls"]:
+            fields = dict(_object(entry))
+            fields["scope"] = AttemptScope(**_object(fields["scope"]))
+            calls.append(CallEvidence(**fields))
+        receipt = GateAttestationReceipt.from_json(_encode(_object(data["receipt"])))
+        verdict = base64.b64decode(data["verdict"], validate=True)
+        return cls(verdict, SignedGateAttestation(receipt, tuple(calls)))
+
+
+@dataclass(frozen=True, slots=True)
+class A2ATask:
+    scope: AttemptScope
+    id: str
+    state: str
+    result: dict[str, Any] | None = None
+    gate: GateProof | None = None
+
+    def __post_init__(self) -> None:
+        _task_id(self.id)
+        if self.state not in _ACTIVE | _TERMINAL:
+            raise ValueError("unsupported Phase 0 task state")
+        if self.gate is not None and (self.state != "completed" or self.scope.role not in _GATE_ROLES):
+            raise ValueError("gate proof is outside a completed gate task")
+
+    def to_wire(self) -> dict[str, Any]:
+        task: dict[str, Any] = {
+            "kind": "task",
+            "id": self.id,
+            "contextId": self.scope.lane_id,
+            "status": {"state": self.state},
+            "metadata": {_EXTENSION_URI: asdict(self.scope)},
+        }
+        artifacts = []
+        if self.result is not None:
+            artifacts.append({"artifactId": "workbay.handoff", "parts": [{"kind": "data", "data": self.result}]})
+        if self.gate is not None:
+            artifacts.append({"artifactId": "workbay.gate", "parts": [{"kind": "data", "data": self.gate.to_wire()}]})
+        if artifacts:
+            task["artifacts"] = artifacts
+        return task
+
+    @classmethod
+    def from_wire(cls, data: object, scope: AttemptScope, expected_id: str | None) -> A2ATask:
+        task = _object(data)
+        task_id = _task_id(task.get("id"))
+        binding = AttemptScope(**_object(_object(task["metadata"])[_EXTENSION_URI]))
+        if (
+            task.get("kind") != "task"
+            or task.get("contextId") != scope.lane_id
+            or binding != scope
+            or expected_id not in (None, task_id)
+        ):
+            raise ValueError("A2A task binding mismatch")
+        artifacts = {}
+        for item in task.get("artifacts", ()):
+            artifact = _object(item)
+            name = artifact["artifactId"]
+            (part,) = artifact["parts"]
+            if name in artifacts or _object(part).get("kind") != "data":
+                raise ValueError("invalid A2A task artifact")
+            artifacts[name] = _object(part["data"])
+        gate = GateProof.from_wire(artifacts["workbay.gate"]) if "workbay.gate" in artifacts else None
+        return cls(scope, task_id, task["status"]["state"], artifacts.get("workbay.handoff"), gate)
+
+
+class TaskLauncher(Protocol):
+    """Operations over the launcher's authorized attempt and durable task binding."""
+
+    @property
+    def version_tuple_sha256(self) -> str: ...
+
+    def submit(self, scope: AttemptScope, turn: TurnInput, *, authorize: Callable[[], None]) -> A2ATask: ...
+
+    def recorded_task(self, scope: AttemptScope) -> A2ATask | None: ...
+
+    def cancel(self, scope: AttemptScope, task_id: str, *, authorize: Callable[[], None]) -> A2ATask: ...
+
+
+@dataclass(frozen=True, slots=True)
+class SandboxTurn:
+    scope: AttemptScope
+    turn: TurnInput
+    argv: tuple[str, ...]
+    lease: SlotLease
+    uid: int
+
+
+class LauncherRuntime(Protocol):
+    """Trusted VM process and custody operations.
+
+    Persist the binding and consume the durable reservation before spawning.
+    A consumed reservation survives restart. Start only with the supplied
+    argv, in the lease's cgroup before exec, using uid as UID and primary GID,
+    clearing supplementary groups and exposing only private stdio. The turn
+    input can enter the sandbox as data. Workspace, argv and routes are pins.
+    Cancellation records preserve an already completed result and its custody.
+    """
+
+    def recorded_task(self, scope: AttemptScope) -> A2ATask | None: ...
+
+    def start_once(self, launch: SandboxTurn) -> A2ATask: ...
+
+    def kill_and_wait(self, lease: SlotLease) -> CgroupObservation: ...
+
+    def remove_writable_views(self, lease: SlotLease) -> MountObservation: ...
+
+    def record_cancellation(self, scope: AttemptScope, fence: CgroupFenceReceipt) -> A2ATask: ...
+
+
+@dataclass(frozen=True, slots=True)
+class SandboxPlan:
+    manifest: VersionTupleManifest
+    expected_workbay_commit: str
+    expected_workbay_version: str
+    workspace: Path
+    gateway_socket: Path
+    executable: str
+    args: tuple[str, ...] = ()
+    disabled_hooks: Path | None = None
+    tree_oid: str | None = None
+
+
+class Phase0TaskLauncher:
+    """Connect the transport to a prepared Variant B lease and the gateway."""
+
+    def __init__(
+        self,
+        *,
+        scope: AttemptScope,
+        launch_input_sha256: str,
+        plan: SandboxPlan,
+        allocator: SlotAllocator,
+        lease: SlotLease,
+        gateway: EgressGateway,
+        launcher_peer: SocketPeer,
+        runtime: LauncherRuntime,
+    ) -> None:
+        if (
+            plan.manifest.variant != "variant_b"
+            or plan.manifest.a2a_protocol_version != A2A_PROTOCOL_VERSION
+            or lease.version_tuple_sha256 != plan.manifest.sha256
+            or lease.attempt_id != scope.job_id
+            or not _SHA256.fullmatch(launch_input_sha256)
+        ):
+            raise Phase0Refusal("A2A launch must match its admitted Variant B lease and pins")
+        self._scope = scope
+        self._launch_input_sha256 = launch_input_sha256
+        self._plan = plan
+        self._allocator = allocator
+        self._lease = lease
+        self._gateway = gateway
+        self._launcher_peer = launcher_peer
+        self._runtime = runtime
+
+    @property
+    def version_tuple_sha256(self) -> str:
+        return self._lease.version_tuple_sha256
+
+    def verified_peer_pin(self, server_id: str) -> A2APeerPin:
+        plan = self._plan
+        digest = verify_version_tuple(
+            plan.manifest,
+            expected_workbay_commit=plan.expected_workbay_commit,
+            expected_workbay_version=plan.expected_workbay_version,
+            negotiated_a2a_protocol_version=A2A_PROTOCOL_VERSION,
+        )
+        return A2APeerPin(server_id, digest)
+
+    def recorded_task(self, scope: AttemptScope) -> A2ATask | None:
+        if scope != self._scope:
+            raise Phase0Refusal("A2A launcher attempt mismatch")
+        return self._runtime.recorded_task(scope)
+
+    def submit(self, scope: AttemptScope, turn: TurnInput, *, authorize: Callable[[], None]) -> A2ATask:
+        if scope != self._scope or turn.sha256 != self._launch_input_sha256:
+            raise Phase0Refusal("A2A request differs from the admitted intent")
+
+        def start() -> A2ATask:
+            recorded = self.recorded_task(scope)
+            if recorded is not None:
+                authorize()
+                return recorded
+            plan = self._plan
+            argv = build_bwrap_argv(
+                plan.manifest,
+                expected_workbay_commit=plan.expected_workbay_commit,
+                expected_workbay_version=plan.expected_workbay_version,
+                negotiated_a2a_protocol_version=A2A_PROTOCOL_VERSION,
+                role=scope.role,
+                workspace=plan.workspace,
+                gateway_socket=plan.gateway_socket,
+                executable=plan.executable,
+                args=plan.args,
+                disabled_hooks=plan.disabled_hooks,
+                tree_oid=plan.tree_oid,
+            )
+            uids = self._lease.uids
+            uid = uids.writer_uid if scope.role == "writer" else uids.reviewer_uid
+            authorize()
+            return self._runtime.start_once(SandboxTurn(scope, turn, argv, self._lease, uid))
+
+        return self._allocator.start(self._lease, start)
+
+    def cancel(self, scope: AttemptScope, task_id: str, *, authorize: Callable[[], None]) -> A2ATask:
+        # [CON-11] Atomicity violation (check-then-act), Operating Systems:
+        # Three Easy Pieces, ch. 32. Hold custody through authorization and
+        # cancellation. The allocator's fence closes admission on entry.
+        with self._allocator._lock:
+            task = self.recorded_task(scope)
+            authorize()
+            if task is None or task.scope != scope or task.id != task_id:
+                raise Phase0Refusal("A2A cancellation task binding mismatch")
+            if task.state in _TERMINAL:
+                return task
+            lease = self._lease
+            state = self._allocator._current(lease)
+            if state.reaping:
+                raise Phase0Refusal("slot reaping is in progress")
+            if state.receipt is None:
+                state.admission_closed = True
+                self._gateway.revoke(scope, launcher=self._launcher_peer)
+                cgroup = self._runtime.kill_and_wait(lease)
+                if cgroup.identity != lease.cgroup_identity:
+                    raise Phase0Refusal("fence cgroup identity mismatch")
+                cgroup.require_empty()
+                mount = self._runtime.remove_writable_views(lease)
+                if (
+                    mount.mount_id != lease.workspace_mount_id
+                    or mount.read_only is not True
+                    or mount.writable_views_removed is not True
+                ):
+                    raise Phase0Refusal("workspace fence or mount identity is unverified")
+                state.receipt = CgroupFenceReceipt(lease, cgroup, mount)
+            return self._runtime.record_cancellation(scope, state.receipt)
+
+
+class _ProvisionedSlotAllocator(SlotAllocator):
+    def _require_free_uids(self, *uids: int) -> None:
+        # Recheck the shared principals when the allocator reserves each slot.
+        users, groups = pwd.getpwall(), grp.getgrall()
+        for uid in dict.fromkeys((LAUNCHER_UID, GATEWAY_UID, *uids)):
+            if self._collision(uid, users, groups):
+                raise Phase0Refusal(f"UID or GID collision at {uid}")
+
+    @staticmethod
+    def _collision(uid: int, users: list[pwd.struct_passwd], groups: list[grp.struct_group]) -> bool:
+        name = f"workbay-a2a-{uid}"
+        try:
+            user = pwd.getpwuid(uid)
+            group = grp.getgrgid(uid)
+            if user != pwd.getpwnam(name) or group != grp.getgrnam(name):
+                return True
+        except KeyError:
+            return True
+        return (
+            [account for account in users if account.pw_uid == uid] != [user]
+            or (user.pw_name, user.pw_gid, user.pw_dir, user.pw_shell)
+            != (name, uid, "/nonexistent", "/usr/sbin/nologin")
+            or group.gr_name != name
+            or bool(group.gr_mem)
+            or any(other.pw_gid == uid and other != user for other in users)
+            or any((other.gr_gid == uid and other != group) or name in other.gr_mem for other in groups)
+        )
+
+
+def provisioned_slot_allocator() -> SlotAllocator:
+    """Use the reserved account pairs installed by provision_a2a_phase0_host.sh."""
+    return _ProvisionedSlotAllocator()
+
+
+class A2ATaskService:
+    """Serve one admitted scope through a launcher-owned loopback listener.
+
+    The bound peer identifies the service to the gateway. The coordinator
+    authorizer is a separate launcher credential port for expired reads.
+    """
+
+    def __init__(
+        self,
+        *,
+        pin: A2APeerPin,
+        scope: AttemptScope,
+        launcher: TaskLauncher,
+        gateway: EgressGateway,
+        a2a_peer: SocketPeer,
+        authorize_recovery: Callable[[AttemptScope, str, str], bool],
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        if pin.a2a_protocol_version != A2A_PROTOCOL_VERSION:
+            raise A2ATransportError("unsupported server A2A protocol version")
+        if pin.version_tuple_sha256 != launcher.version_tuple_sha256:
+            raise A2ATransportError("A2A peer pin and launcher version tuple mismatch")
+        self.pin = pin
+        self.scope = scope
+        self._launcher = launcher
+        self._gateway = gateway
+        self._a2a_peer = a2a_peer
+        self._authorize_recovery = authorize_recovery
+        self._clock = clock
+
+    def card(self, endpoint: str) -> dict[str, Any]:
+        return {
+            "name": self.pin.server_id,
+            "description": "WorkBay Phase 0 execution plane",
+            "version": self.pin.version_tuple_sha256,
+            "protocolVersion": self.pin.a2a_protocol_version,
+            "url": endpoint,
+            "preferredTransport": "JSONRPC",
+            "capabilities": {"extensions": [{"uri": _EXTENSION_URI, "required": True}]},
+            "defaultInputModes": ["text/plain"],
+            "defaultOutputModes": ["application/json"],
+            "skills": [
+                {
+                    "id": "workbay-phase0",
+                    "name": "WorkBay Phase 0",
+                    "description": "Run an admitted WorkBay attempt",
+                    "tags": ["workbay"],
+                }
+            ],
+            "securitySchemes": {"attemptBearer": {"type": "http", "scheme": "bearer"}},
+            "security": [{"attemptBearer": []}],
+        }
+
+    def invoke(self, method: str, params: object, bearer: str) -> A2ATask:
+        if method not in ("message/send", "tasks/get", "tasks/cancel"):
+            raise A2ARPCError(-32601)
+        try:
+            request = _object(params)
+            meta = _object(request["metadata"])
+            scope = AttemptScope(**_object(meta[_EXTENSION_URI]))
+            task_id = None if method == "message/send" else _task_id(request.get("id"))
+        except (KeyError, TypeError, ValueError):
+            raise A2ARPCError(-32602) from None
+        if scope != self.scope:
+            raise GatewayRefusal("attempt binding mismatch")
+
+        def authorize_live() -> None:
+            if self._clock() >= scope.expires_at:
+                raise A2AAuthorizationExpired("expired attempt")
+            self._gateway.authenticate_a2a(scope, peer=self._a2a_peer, bearer=bearer)
+
+        # [SEC-01] Validate at every trust boundary (The Developer's Playbook
+        # for LLM Security, ch. 3). Recovery checks coordinator authority and
+        # requires the launcher's durable task binding.
+        expired = self._clock() >= scope.expires_at
+        if expired:
+            if method != "tasks/get" or task_id is None or not self._authorize_recovery(scope, task_id, bearer):
+                raise A2AAuthorizationExpired("expired attempt")
+        else:
+            authorize_live()
+
+        if method == "message/send":
+            task = self._launcher.submit(scope, self._turn(request), authorize=authorize_live)
+        else:
+            recorded = self._launcher.recorded_task(scope)
+            if recorded is None or recorded.scope != scope or recorded.id != task_id:
+                raise A2ARPCError(-32001)
+            if method == "tasks/cancel":
+                task = self._launcher.cancel(scope, recorded.id, authorize=authorize_live)
+            else:
+                if not expired:
+                    authorize_live()
+                task = recorded
+        if task.scope != scope or task_id not in (None, task.id):
+            raise Phase0Refusal("launcher returned an unrelated task")
+        return task
+
+    @staticmethod
+    def _turn(request: dict[str, Any]) -> TurnInput:
+        try:
+            message = _object(request["message"])
+            if (
+                set(request) != {"metadata", "message"}
+                or set(message) != {"kind", "role", "messageId", "parts"}
+                or message["kind"] != "message"
+                or message["role"] != "user"
+                or not _ID.fullmatch(message["messageId"])
+            ):
+                raise ValueError("invalid task message")
+            text, schema = message["parts"]
+            if (
+                set(_object(text)) != {"kind", "text"}
+                or text["kind"] != "text"
+                or not isinstance(text["text"], str)
+                or set(_object(schema)) != {"kind", "data"}
+                or schema["kind"] != "data"
+            ):
+                raise ValueError("invalid task input")
+            return TurnInput(text["text"], _object(schema["data"]))
+        except (KeyError, TypeError, ValueError):
+            raise A2ARPCError(-32602) from None
+
+
+class A2AHTTPServer(ThreadingHTTPServer):
+    """A loopback endpoint for the launcher or its authenticated forward."""
+
+    def __init__(self, service: A2ATaskService, *, port: int = 0) -> None:
+        self.service = service
+        super().__init__(("127.0.0.1", port), _A2ARequestHandler)
+        self.endpoint = f"http://127.0.0.1:{self.server_port}{_RPC_PATH}"
+
+
+class _A2ARequestHandler(BaseHTTPRequestHandler):
+    timeout = 5
+    server: A2AHTTPServer
+
+    def log_message(self, format: str, *args: Any) -> None:
+        # Request targets and malformed request lines can contain credentials.
+        pass
+
+    def _reply(self, status: HTTPStatus, payload: dict[str, Any]) -> None:
+        try:
+            body = _encode(payload)
+        except (ValueError, TypeError, RecursionError):
+            self.send_error(HTTPStatus.INTERNAL_SERVER_ERROR, "Invalid A2A response")
+            return
+        if len(body) > _MAX_BODY:
+            self.send_error(HTTPStatus.INTERNAL_SERVER_ERROR, "A2A response exceeds limit")
+            return
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self.send_header(_VERSION_HEADER, self.server.service.pin.a2a_protocol_version)
+        if status == HTTPStatus.UNAUTHORIZED:
+            self.send_header("WWW-Authenticate", "Bearer")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _error(self, code: int, message: str, request_id: object = None, status: HTTPStatus = HTTPStatus.OK) -> None:
+        self._reply(status, {"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}})
+
+    def do_GET(self) -> None:
+        if self.path not in (_CARD_PATH, "/.well-known/agent-card.json"):
+            self.send_error(HTTPStatus.NOT_FOUND, "Unknown A2A endpoint")
+            return
+        self._reply(HTTPStatus.OK, self.server.service.card(self.server.endpoint))
+
+    def do_POST(self) -> None:
+        if self.path != _RPC_PATH:
+            self.send_error(HTTPStatus.NOT_FOUND, "Unknown A2A endpoint")
+            return
+        lengths = self.headers.get_all("Content-Length", [])
+        if (
+            len(lengths) != 1
+            or not re.fullmatch(r"[0-9]{1,8}", lengths[0])
+            or int(lengths[0]) > _MAX_BODY
+            or "Transfer-Encoding" in self.headers
+            or self.headers.get_all("Content-Type") != ["application/json"]
+        ):
+            self._error(-32600, "Invalid HTTP framing", status=HTTPStatus.BAD_REQUEST)
+            return
+        try:
+            body = self.rfile.read(int(lengths[0]))
+            if len(body) != int(lengths[0]):
+                raise ValueError("incomplete request")
+            decoded = _decode(body)
+        except (ValueError, RecursionError, TimeoutError):
+            self._error(-32700, "Invalid JSON")
+            return
+        if (
+            not isinstance(decoded, dict)
+            or decoded.get("jsonrpc") != "2.0"
+            or not isinstance(decoded.get("method"), str)
+            or not (type(decoded.get("id")) is int or isinstance(decoded.get("id"), str))
+        ):
+            self._error(-32600, "Invalid JSON-RPC request")
+            return
+        request_id = decoded["id"]
+        if self.headers.get_all(_VERSION_HEADER) != [self.server.service.pin.a2a_protocol_version]:
+            self._error(-32011, "A2A version mismatch", request_id)
+            return
+        credentials = self.headers.get_all("Authorization", [])
+        if (
+            len(credentials) != 1
+            or not credentials[0].startswith("Bearer ")
+            or not _BEARER.fullmatch(credentials[0][7:])
+        ):
+            self._error(-32010, "A2A credential refused", request_id, HTTPStatus.UNAUTHORIZED)
+            return
+        try:
+            task = self.server.service.invoke(decoded["method"], decoded.get("params"), credentials[0][7:])
+        except GatewayRefusal:
+            self._error(-32010, "A2A credential refused", request_id, HTTPStatus.UNAUTHORIZED)
+        except A2ARPCError as exc:
+            message = {-32601: "Method not found", -32602: "Invalid params", -32001: "Task not found"}[exc.code]
+            self._error(exc.code, message, request_id)
+        except Phase0Refusal:
+            self._error(-32012, "Launcher refused the task", request_id)
+        except Exception:  # Boundary errors may carry sensitive launcher, provider or request data.
+            self._error(-32603, "Launcher operation failed", request_id)
+        else:
+            self._reply(HTTPStatus.OK, {"jsonrpc": "2.0", "id": request_id, "result": task.to_wire()})
+
+
+class A2AClient:
+    """A coordinator client pinned to a launcher-controlled loopback endpoint."""
+
+    def __init__(self, endpoint: str, *, pin: A2APeerPin, timeout: float = 5.0) -> None:
+        parsed = urlsplit(endpoint)
+        if (
+            parsed.scheme != "http"
+            or parsed.hostname != "127.0.0.1"
+            or not parsed.port
+            or endpoint != f"http://127.0.0.1:{parsed.port}{_RPC_PATH}"
+            or not math.isfinite(timeout)
+            or timeout <= 0
+        ):
+            raise ValueError("A2A requires a pinned loopback HTTP /a2a endpoint and a positive timeout")
+        self.endpoint = endpoint
+        self.pin = pin
+        self.timeout = timeout
+        self._port = parsed.port
+
+    def _request(
+        self, method: str, path: str, deadline: float, *, bearer: str | None = None, body: bytes | None = None
+    ) -> tuple[dict[str, Any], int]:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise A2ATransportError("A2A request deadline exceeded")
+        conn = http.client.HTTPConnection("127.0.0.1", self._port, timeout=min(self.timeout, remaining))
+        headers = {"Accept": "application/json"}
+        if bearer is not None:
+            if not _BEARER.fullmatch(bearer) or body is None or len(body) > _MAX_BODY:
+                raise A2ATransportError("invalid credential or A2A request size")
+            headers.update(
+                {
+                    _VERSION_HEADER: self.pin.a2a_protocol_version,
+                    "Authorization": f"Bearer {bearer}",
+                    "Content-Type": "application/json",
+                }
+            )
+        try:
+            conn.request(method, path, body=body, headers=headers)
+            with conn.getresponse() as response:
+                if response.headers.get_all(_VERSION_HEADER) != [self.pin.a2a_protocol_version]:
+                    raise A2ATransportError("A2A HTTP protocol version mismatch")
+                if response.status not in (HTTPStatus.OK, HTTPStatus.UNAUTHORIZED) or response.headers.get_all(
+                    "Content-Type"
+                ) != ["application/json"]:
+                    raise A2ATransportError("unexpected A2A HTTP status or content type")
+                payload = response.read(_MAX_BODY + 1)
+                if len(payload) > _MAX_BODY:
+                    raise A2ATransportError("A2A response exceeds limit")
+                if time.monotonic() >= deadline:
+                    raise A2ATransportError("A2A request deadline exceeded")
+                return _object(_decode(payload)), response.status
+        except (ValueError, RecursionError, OSError, http.client.HTTPException):
+            raise A2ATransportError("A2A HTTP request or response failed") from None
+        finally:
+            conn.close()
+
+    def discover(self, *, deadline: float | None = None) -> dict[str, Any]:
+        card, status = self._request(
+            "GET", _CARD_PATH, deadline if deadline is not None else time.monotonic() + self.timeout
+        )
+        # [TEST-22] Test the assembled version tuple (Continuous Delivery,
+        # ch. 13). Pin the endpoint, identity and tuple before sending a bearer.
+        if status != HTTPStatus.OK or card.get("protocolVersion") != self.pin.a2a_protocol_version:
+            raise A2ATransportError("A2A agent card protocol version mismatch")
+        if (card.get("name"), card.get("version"), card.get("url"), card.get("preferredTransport")) != (
+            self.pin.server_id,
+            self.pin.version_tuple_sha256,
+            self.endpoint,
+            "JSONRPC",
+        ):
+            raise A2ATransportError("A2A agent card identity, tuple or endpoint mismatch")
+        return card
+
+    def _rpc(
+        self,
+        method: str,
+        scope: AttemptScope,
+        params: dict[str, Any],
+        *,
+        bearer: str,
+        deadline: float | None,
+        task_id: str | None = None,
+    ) -> A2ATask:
+        deadline = deadline if deadline is not None else time.monotonic() + self.timeout
+        self.discover(deadline=deadline)
+        request_id = uuid4().hex
+        request = {
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "method": method,
+            "params": {**params, "metadata": {_EXTENSION_URI: asdict(scope)}},
+        }
+        response, status = self._request("POST", _RPC_PATH, deadline, bearer=bearer, body=_encode(request))
+        if response.get("jsonrpc") != "2.0" or response.get("id") != request_id:
+            raise A2ATransportError("A2A JSON-RPC response binding mismatch")
+        error = response.get("error")
+        if "result" not in response and isinstance(error, dict) and type(error.get("code")) is int:
+            raise A2ARPCError(error["code"])
+        if status != HTTPStatus.OK or "error" in response:
+            raise A2ATransportError("invalid A2A JSON-RPC response")
+        try:
+            return A2ATask.from_wire(response["result"], scope, task_id)
+        except (KeyError, TypeError, ValueError, RecursionError):
+            raise A2ATransportError("invalid or unrelated A2A task response") from None
+
+    def send(self, scope: AttemptScope, turn: TurnInput, *, bearer: str, deadline: float | None = None) -> A2ATask:
+        message = {
+            "kind": "message",
+            "role": "user",
+            "messageId": scope.job_id,
+            "parts": [{"kind": "text", "text": turn.prompt}, {"kind": "data", "data": turn.schema}],
+        }
+        return self._rpc("message/send", scope, {"message": message}, bearer=bearer, deadline=deadline)
+
+    def get_task(self, scope: AttemptScope, task_id: str, *, bearer: str, deadline: float | None = None) -> A2ATask:
+        return self._rpc("tasks/get", scope, {"id": task_id}, bearer=bearer, deadline=deadline, task_id=task_id)
+
+    def cancel_task(self, scope: AttemptScope, task_id: str, *, bearer: str, deadline: float | None = None) -> A2ATask:
+        return self._rpc("tasks/cancel", scope, {"id": task_id}, bearer=bearer, deadline=deadline, task_id=task_id)
+
+
+@dataclass(frozen=True, slots=True)
+class GateVerification:
+    snapshot: GateSnapshot
+    public_keys: Mapping[str, Ed25519PublicKey]
+
+
+class A2ARemoteBackendAdapter(BackendAdapter):
+    """Execute an already-admitted attempt through the coordinator's A2A client."""
+
+    def __init__(
+        self,
+        *,
+        client: A2AClient,
+        scope: AttemptScope,
+        bearer: str,
+        profile: RouteProfile,
+        gate: GateVerification | None = None,
+        timeout: float | None = None,
+        poll_interval: float = 0.2,
+    ) -> None:
+        if not math.isfinite(poll_interval) or poll_interval <= 0:
+            raise ValueError("A2A polling requires a positive interval")
+        if timeout is not None and (not math.isfinite(timeout) or timeout <= 0):
+            raise ValueError("A2A execution requires a positive timeout")
+        if scope.role in _GATE_ROLES and (
+            gate is None or gate.snapshot.version_tuple_sha256 != client.pin.version_tuple_sha256
+        ):
+            raise ValueError("A2A gate requires the pinned tuple and coordinator verification inputs")
+        self._client = client
+        self._scope = scope
+        self._bearer = bearer
+        self._profile = profile
+        self._gate = gate
+        self._timeout = timeout
+        self._poll_interval = poll_interval
+
+    def resolve_reasoning_effort(
+        self,
+        *,
+        orchestrator_root: Path,
+        task_ref: str,
+        lane_id: str,
+        requested: str,
+        cycle: int,
+        prompt_override: str | None,
+        previous_run_exhausted: bool = False,
+    ) -> tuple[str | None, list[str]]:
+        if lane_id != self._scope.lane_id or requested not in ("", "auto", "inherit", self._profile.effort):
+            raise A2ATransportError("A2A lane or reasoning effort differs from the admitted route")
+        return self._profile.effort, ["Pinned A2A route profile"]
+
+    def execute(
+        self,
+        prompt: str,
+        schema: dict[str, Any],
+        worktree_path: Path,
+        model: str | None = None,
+        reasoning_effort: str | None = None,
+        session_mode: str | None = None,
+        env: dict[str, str] | None = None,
+        progress_callback: Callable[..., None] | None = None,
+        **kwargs: Any,
+    ) -> BackendResult:
+        if (
+            model not in (None, self._profile.model)
+            or reasoning_effort not in (None, self._profile.effort)
+            or kwargs.get("lane_id", self._scope.lane_id) != self._scope.lane_id
+        ):
+            raise A2ATransportError("A2A execution differs from the admitted lane or route")
+        remaining = self._scope.expires_at - time.time()
+        deadline = time.monotonic() + (min(remaining, self._timeout) if self._timeout is not None else remaining)
+        task = self._client.send(self._scope, TurnInput(prompt, schema), bearer=self._bearer, deadline=deadline)
+        if progress_callback is not None:
+            progress_callback("a2a_task_bound", task_id=task.id)
+        while task.state in _ACTIVE:
+            time.sleep(max(0, min(self._poll_interval, deadline - time.monotonic())))
+            task = self._client.get_task(self._scope, task.id, bearer=self._bearer, deadline=deadline)
+        if task.state != "completed":
+            raise A2ATransportError(f"A2A task ended in state {task.state}")
+        return self._result(task)
+
+    def _result(self, task: A2ATask) -> BackendResult:
+        if task.result is None and self._scope.role not in _GATE_ROLES:
+            raise A2ATransportError("completed A2A task is missing its handoff artifact")
+        result = BackendResult.from_dict(
+            {key: value for key, value in (task.result or {}).items() if key in _RESULT_FIELDS}
+        )
+        evidence: dict[str, Any] = {
+            **result.raw_payload,
+            "a2a_task_id": task.id,
+            "version_tuple_sha256": self._client.pin.version_tuple_sha256,
+        }
+        if task.result is not None:
+            evidence["a2a_handoff"] = task.result
+        if self._scope.role in _GATE_ROLES:
+            if task.gate is None:
+                raise A2ATransportError("completed A2A gate is missing its signed receipt")
+            verification = cast(GateVerification, self._gate)
+            try:
+                verify_gate_receipt(
+                    task.gate.attestation.receipt,
+                    public_keys=verification.public_keys,
+                    current_scope=self._scope,
+                    snapshot=verification.snapshot,
+                    profile=self._profile,
+                    evidence=task.gate.attestation.evidence,
+                    verdict=task.gate.verdict,
+                )
+            except GatewayRefusal:
+                raise A2ATransportError("A2A gate receipt verification failed") from None
+            evidence["a2a_gate"] = task.gate.to_wire()
+        return result.with_fields(raw_payload=evidence)

@@ -507,7 +507,7 @@ def validate_repo_config_path(target: Path) -> Path:
 
 
 def write_repo_config(target: Path, config: RepoWorkbayConfig) -> Path:
-    """Atomically write ``<target>/.workbay/config.toml``."""
+    """Atomically replace repo config, syncing its contents and directory."""
     path = validate_repo_config_path(target)
     content = render_repo_config(config)
     try:
@@ -524,12 +524,15 @@ def write_repo_config(target: Path, config: RepoWorkbayConfig) -> Path:
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 handle.write(content)
+                handle.flush()
+                os.fsync(handle.fileno())
             _check_repo_config_component(path, dir_fd=dir_fd)
             os.replace(tmp_name, path.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         except BaseException:
             with suppress(FileNotFoundError):
                 os.unlink(tmp_name, dir_fd=dir_fd)
             raise
+        os.fsync(dir_fd)
     finally:
         os.close(dir_fd)
     return path

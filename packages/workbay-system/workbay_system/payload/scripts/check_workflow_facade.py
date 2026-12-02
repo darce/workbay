@@ -20,13 +20,9 @@ MAX_SOURCE_BYTES = 256 * 1024
 MANIFEST_REL_PATH = Path("config") / "agent-workflows" / "portable_commands.json"
 MAKEFILE_FRAGMENTS_GLOB = "Makefile.d/*.mk"
 
-# (skill, MAKE_VAR, argument_schema.name) triples whose Make variable name
-# does not match a schema entry under the SHOUTING_SNAKE -> kebab-lower
-# translation. Keyed on the unchanged skill field so a command-id rename
-# (wb-* rail) does not invalidate the documented TASK=<task-ref> ergonomic
-# divergence, and so a future command cannot inherit the pair unaudited.
-# Adding to this set should be a deliberate review decision; the manifest
-# test pins the membership by data.
+# Legacy (skill, MAKE_VAR, argument_schema.name) aliases. Keep accepting
+# these skill mappings for manifests that omit the explicit placeholder.
+# The manifest tests pin membership for review.
 MANIFEST_ARG_NAME_ALLOWLIST: frozenset[tuple[str, str, str]] = frozenset(
     {
         ("branch-lifecycle", "TASK", "task-ref"),
@@ -49,6 +45,7 @@ SKILL_BROADCAST_EXEMPT_MAKE_TARGETS: frozenset[str] = frozenset(
 )
 
 _MAKE_VAR_RE = re.compile(r"\b([A-Z][A-Z0-9_]*)=")
+_TASK_REF_VALUE_RE = re.compile(r"""(['"]?)<task-ref>\1(?=\s|$)""")
 _MAKE_TARGET_NAME_RE = re.compile(r"^make\s+([a-zA-Z0-9_.-]+)")
 ORIENTATION_BLOCK_MARKERS = (
     "On cold start:",
@@ -305,9 +302,7 @@ def _find_recipe_body(root: Path, target_name: str) -> str | None:
     The body is collected from the colon line through the first non-recipe
     line so a `target: ## doc\n\t@cmd` shape returns "@cmd".
     """
-    target_re = re.compile(
-        rf"^{re.escape(target_name)}\s*:(?!=)"
-    )
+    target_re = re.compile(rf"^{re.escape(target_name)}\s*:(?!=)")
     for fragment in sorted(root.glob(MAKEFILE_FRAGMENTS_GLOB)):
         text = fragment.read_text(encoding="utf-8")
         lines = text.splitlines()
@@ -353,18 +348,20 @@ def check_manifest_recipe_forwarding(root: Path) -> list[str]:
         if name_match is None:
             continue
         target_name = name_match.group(1)
-        schema_names = {
-            arg.get("name") for arg in entry.get("argument_schema", []) if arg.get("name")
-        }
+        schema_names = {arg.get("name") for arg in entry.get("argument_schema", []) if arg.get("name")}
         recipe_body = _find_recipe_body(root, target_name)
         skill = entry.get("skill")
-        for var_name in _MAKE_VAR_RE.findall(target_str):
+        for assignment in _MAKE_VAR_RE.finditer(target_str):
+            var_name = assignment[1]
             translated = _translate_make_var(var_name)
-            allowlisted = any(
-                (skill, var_name, schema_name) in MANIFEST_ARG_NAME_ALLOWLIST
-                for schema_name in schema_names
+            schema_match = translated in schema_names or (
+                var_name == "TASK"
+                and "task-ref" in schema_names
+                and _TASK_REF_VALUE_RE.match(target_str, assignment.end()) is not None
             )
-            if translated not in schema_names and not allowlisted:
+            if not schema_match and not any(
+                (skill, var_name, schema_name) in MANIFEST_ARG_NAME_ALLOWLIST for schema_name in schema_names
+            ):
                 errors.append(
                     f"portable_commands.json: command {command_id!r} documents "
                     f"`{var_name}=` in makefile_target but no argument_schema "
@@ -436,9 +433,7 @@ def _handoff_read_call_is_shaped(args: str) -> bool:
     stripped = args.strip()
     if stripped in {"...", "…"}:
         return True
-    return bool(
-        re.search(r"\bread_profile\s*=", args) or re.search(r"\bsections\s*=", args)
-    )
+    return bool(re.search(r"\bread_profile\s*=", args) or re.search(r"\bsections\s*=", args))
 
 
 def _load_skill_by_command(path: Path) -> dict[str, str]:
@@ -489,9 +484,7 @@ def check_skill_by_command_map(root: Path) -> list[str]:
     module is present the check fail-closes on parse errors, a missing
     manifest, and live ``make <target>`` rows that have no map entry.
     """
-    broadcast = (
-        root / "scripts" / "workbay_lifecycle" / "handlers" / "skill_broadcast.py"
-    )
+    broadcast = root / "scripts" / "workbay_lifecycle" / "handlers" / "skill_broadcast.py"
     if not broadcast.is_file():
         return []
     try:
@@ -511,9 +504,7 @@ def check_skill_by_command_map(root: Path) -> list[str]:
     if not isinstance(commands, list):
         return [f"SKILL_BY_COMMAND: {manifest_path} commands must be a list"]
     manifest_skills = {
-        command.get("skill")
-        for command in commands
-        if isinstance(command, dict) and command.get("skill")
+        command.get("skill") for command in commands if isinstance(command, dict) and command.get("skill")
     }
     skills_dir = root / "skills"
     errors: list[str] = []
@@ -527,14 +518,12 @@ def check_skill_by_command_map(root: Path) -> list[str]:
             )
         if slug not in manifest_skills:
             errors.append(
-                f"SKILL_BY_COMMAND[{make_target!r}]={slug!r} is not a skill "
-                "referenced by portable_commands.json."
+                f"SKILL_BY_COMMAND[{make_target!r}]={slug!r} is not a skill referenced by portable_commands.json."
             )
         bound = _live_command_for_make_target(commands, make_target)
         if bound is None:
             errors.append(
-                f"SKILL_BY_COMMAND[{make_target!r}] is not bound to a live "
-                "makefile_target in portable_commands.json."
+                f"SKILL_BY_COMMAND[{make_target!r}] is not bound to a live makefile_target in portable_commands.json."
             )
         elif bound.get("skill") != slug:
             errors.append(
@@ -578,10 +567,7 @@ def check_skill_handoff_read_profiles(root: Path) -> list[str]:
         size = path.stat().st_size
         if size > MAX_SOURCE_BYTES:
             rel = _display_rel(path, root)
-            errors.append(
-                f"{rel}: oversized ({size} bytes > {MAX_SOURCE_BYTES}); "
-                "refuse to skip handoff-read lint."
-            )
+            errors.append(f"{rel}: oversized ({size} bytes > {MAX_SOURCE_BYTES}); refuse to skip handoff-read lint.")
             continue
         text = path.read_text(encoding="utf-8-sig")
         code_spans = _mandate_code_spans(text)
@@ -609,10 +595,7 @@ def check_root(root: Path) -> list[str]:
         size = path.stat().st_size
         if size > MAX_SOURCE_BYTES:
             rel = _display_rel(path, root)
-            errors.append(
-                f"{rel}: oversized ({size} bytes > {MAX_SOURCE_BYTES}); "
-                "refuse to skip orientation lint."
-            )
+            errors.append(f"{rel}: oversized ({size} bytes > {MAX_SOURCE_BYTES}); refuse to skip orientation lint.")
             continue
         text = path.read_text(encoding="utf-8-sig")
         if not _should_scan_text(text):

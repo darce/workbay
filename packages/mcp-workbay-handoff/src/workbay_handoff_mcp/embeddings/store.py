@@ -493,9 +493,13 @@ def store_concept_embedding(
         if _target is not None:
             if not _target.is_current() or not _source_matches(conn, entity_kind, entity_id, task_ref, new_hash):
                 return "embedding_deferred"
-            if vector is None and _interned_payload_dim(
-                conn, new_hash, model_id, entity_kind=entity_kind, entity_id=entity_id, expected_dim=dim
-            ) is None:
+            if (
+                vector is None
+                and _interned_payload_dim(
+                    conn, new_hash, model_id, entity_kind=entity_kind, entity_id=entity_id, expected_dim=dim
+                )
+                is None
+            ):
                 # The pre-inference check saw an owner that has since disappeared.
                 return "embedding_deferred"
         _upsert_concept_embedding_row(
@@ -522,6 +526,7 @@ class _ProviderCacheKey:
     revision: str | None = None
     state_dir: Path | None = None
     load_timeout_seconds: float | None = None
+    scope: str | None = None
     options: tuple[str | int | float | None, ...] = field(default=(), repr=False)
 
 
@@ -641,7 +646,12 @@ def _provider_cache_key(env: Mapping[str, str]) -> _ProviderCacheKey:
     if route == "inprocess":
         return _ProviderCacheKey(route, spec, revision, options=options)
 
-    from workbay_handoff_mcp.embeddings.sidecar import ENV_IDLE_SECONDS, resolve_load_timeout_seconds, resolve_state_dir
+    from workbay_handoff_mcp.embeddings.sidecar import (
+        ENV_IDLE_SECONDS,
+        resolve_load_timeout_seconds,
+        resolve_sidecar_scope,
+        resolve_state_dir,
+    )
     from workbay_handoff_mcp.runtime import RuntimeNotConfiguredError, get_runtime_config
 
     try:
@@ -655,6 +665,7 @@ def _provider_cache_key(env: Mapping[str, str]) -> _ProviderCacheKey:
         revision,
         state_dir=resolve_state_dir(state_dir),
         load_timeout_seconds=resolve_load_timeout_seconds(env),
+        scope=resolve_sidecar_scope(env=env),
         options=(*options, _numeric_cache_option(env.get(ENV_IDLE_SECONDS), float), env.get("HOME")),
     )
 
@@ -696,6 +707,8 @@ def _provider_from_key(key: _ProviderCacheKey, env: Mapping[str, str]) -> Suppor
             dim=provider.dim,
             load_timeout_seconds=key.load_timeout_seconds,
             model_revision=key.revision,
+            scope=key.scope,
+            max_attention_bytes=provider.max_attention_bytes,
         )
         return SidecarEmbeddingAdapter(client)
     except (OSError, RuntimeError, ValueError):
@@ -1363,7 +1376,9 @@ def _purge_concept_embedding(conn: sqlite3.Connection, kind: str, entity_id: str
     ).fetchone()
     spec = CONCEPT_SOURCES.get(kind)
     if source_missing and deleted is not None and spec and spec[0] in {"decisions", "review_findings", "handoff_state"}:
-        if conn.execute("SELECT 1 FROM sqlite_schema WHERE name = 'taxonomy_observations' AND type = 'table'").fetchone():
+        if conn.execute(
+            "SELECT 1 FROM sqlite_schema WHERE name = 'taxonomy_observations' AND type = 'table'"
+        ).fetchone():
             retire_taxonomy_observations(conn, spec[0], entity_id, deleted[0])
     return int(deleted is not None)
 
@@ -1416,7 +1431,13 @@ def dirty_vector_is_current(
     conn: sqlite3.Connection, marker: DirtyMarker, task_ref: str, source_hash: str, target: SemanticTarget
 ) -> bool:
     return _concept_vector_is_current(
-        conn, marker.kind, marker.entity_id, task_ref, source_hash, target.model_id, target.dim,
+        conn,
+        marker.kind,
+        marker.entity_id,
+        task_ref,
+        source_hash,
+        target.model_id,
+        target.dim,
     )
 
 
@@ -1434,14 +1455,24 @@ _USABLE_VECTOR_SQL = """typeof(e.vector) = 'blob' AND (
 
 
 def _concept_vector_is_current(
-    conn: sqlite3.Connection, kind: str, entity_id: str, task_ref: str, source_hash: str, model_id: str, expected_dim: int
+    conn: sqlite3.Connection,
+    kind: str,
+    entity_id: str,
+    task_ref: str,
+    source_hash: str,
+    model_id: str,
+    expected_dim: int,
 ) -> bool:
-    return expected_dim > 0 and conn.execute(
-        f"""SELECT 1 FROM concept_embeddings AS e
+    return (
+        expected_dim > 0
+        and conn.execute(
+            f"""SELECT 1 FROM concept_embeddings AS e
             WHERE entity_kind = ? AND entity_id = ? AND task_ref = ? AND text_hash = ? AND model_id = ? AND dim = ?
               AND {_USABLE_VECTOR_SQL}""",
-        (kind, entity_id, task_ref, source_hash, model_id, expected_dim),
-    ).fetchone() is not None
+            (kind, entity_id, task_ref, source_hash, model_id, expected_dim),
+        ).fetchone()
+        is not None
+    )
 
 
 _LEGACY_LEXICAL = {
@@ -1468,8 +1499,12 @@ def available_lexical_indexes(conn: sqlite3.Connection) -> frozenset[str]:
 
 
 def _reconcile_dirty_lexical(
-    conn: sqlite3.Connection, marker: DirtyMarker, source: tuple[str, str | None] | None, *,
-    blank: bool, indexes: frozenset[str],
+    conn: sqlite3.Connection,
+    marker: DirtyMarker,
+    source: tuple[str, str | None] | None,
+    *,
+    blank: bool,
+    indexes: frozenset[str],
 ) -> bool:
     legacy = _LEGACY_LEXICAL.get(marker.kind)
     if legacy is not None:
@@ -1541,7 +1576,11 @@ def publish_dirty_concept(
             return 0, False
         lexical, semantic = current.lexical_epoch, current.semantic_epoch
         if lexical < marker.epoch and _reconcile_dirty_lexical(
-            conn, marker, source, blank=source_hash is None, indexes=lexical_indexes,
+            conn,
+            marker,
+            source,
+            blank=source_hash is None,
+            indexes=lexical_indexes,
         ):
             lexical = marker.epoch
         if source is None or source_hash is None:
@@ -1601,7 +1640,8 @@ def clean_projection_orphans(
     """Visit one indexed reverse page and recheck deletions under the writer lock."""
     bounds = "WHERE (entity_kind, entity_id) > (?, ?)" if after is not None else ""
     keys: list[ProjectionKey] = [
-        (kind, entity_id) for kind, entity_id in conn.execute(
+        (kind, entity_id)
+        for kind, entity_id in conn.execute(
             f"SELECT entity_kind, entity_id FROM {table} {bounds} ORDER BY entity_kind, entity_id LIMIT ?",
             (*(after or ()), limit),
         )

@@ -2800,20 +2800,6 @@ def _append_reason(notes: str, reason: str) -> str:
     return f"{text}\n{reason}"
 
 
-def _decision_is_noop(result: Any) -> bool:
-    if _envelope_failed(result):
-        return False
-    if not isinstance(result, dict):
-        return False
-    mutation = result.get("mutation")
-    if isinstance(mutation, dict) and mutation.get("operation") == "noop":
-        return True
-    data = result.get("data")
-    if isinstance(data, dict) and data.get("idempotent") is True:
-        return True
-    return False
-
-
 def _envelope_failed(result: Any) -> bool:
     return isinstance(result, dict) and result.get("ok") is False
 

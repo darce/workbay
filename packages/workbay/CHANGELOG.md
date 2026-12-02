@@ -3,6 +3,12 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.115] — 2026-12-02
+
+### Changed
+- Add read-only `workbay canon-telemetry` and `workbay sim-curate` CLI commands.
+- Synchronize exact `v0.2.0` stack pins (`workbay-protocol==0.3.36`, `mcp-workbay-handoff==0.3.58`, `mcp-workbay-orchestrator==0.3.62`, `workbay-bootstrap==0.4.54`, `workbay-system==0.4.60`, `workbay-canon-lint==0.1.8`) shipping A2A Phase 0/1 Variant B execution plane, minimal-footprint `.workbay/state` layout, cross-platform semantic-embeddings hardening, and live Canon telemetry.
+
 ## [0.3.114] — 2026-12-01
 
 ### Changed

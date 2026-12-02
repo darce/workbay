@@ -9,6 +9,7 @@ import fcntl
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
@@ -28,6 +29,7 @@ from workbay_handoff_mcp.lane_status_edges import (
     LANE_STATUS_CHART_VERSION,
     LANE_STATUS_EDGE_DIGEST,
 )
+from workbay_handoff_mcp.turn_timing import TurnTimingSummary as TurnTimingBreakdown
 
 from .lanes_support import (
     _BRANCH_PROBE_TIMEOUT_S,
@@ -1723,30 +1725,6 @@ def _list_content_fetch_overrides(
     overrides["message_id"] = row.get("id") if payload_cursor else None
     overrides["offset"] = original_offset
     return overrides
-
-
-def _exact_payload_fetch(
-    row: Mapping[str, object],
-    *,
-    kind: str,
-    fetch_base: Mapping[str, object],
-) -> dict[str, object]:
-    return _list_scoped_fetch(
-        fetch_base,
-        kind=kind,
-        message_id=row.get("id"),
-        status="all",
-        offset=None,
-        chunk_offset=None,
-        chunk_limit=None,
-        committed_revision=None,
-        payload=_lane_communication_cursor_payload(
-            chunk_offset=0,
-            committed_revision=_committed_revision_pin_of(row),
-            message_id=row.get("id"),
-        ),
-        detail="full",
-    )
 
 
 def _compact_payload_page(
@@ -6676,6 +6654,47 @@ def list_lane_prep_metrics(
         )
 
 
+def _validate_phase_durations(durations: Mapping[str, Any]) -> None:
+    for name, duration in durations.items():
+        if (
+            not isinstance(name, str)
+            or isinstance(duration, bool)
+            or not isinstance(duration, (int, float))
+            or not 0 <= duration < math.inf
+        ):
+            msg = "Phase timings require string names and finite, non-negative durations."
+            raise ValueError(msg)
+
+
+def _serialize_phase_timings(timings: object) -> dict[str, Any]:
+    """Accept a timing summary, its wire representation, or a map of phase durations."""
+    if isinstance(timings, Mapping):
+        if not isinstance(timings.get("stage_ms"), Mapping):
+            _validate_phase_durations(timings)
+            return dict(timings)
+        timings = TurnTimingBreakdown(**timings)
+
+    if (
+        not isinstance(timings, TurnTimingBreakdown)
+        or not isinstance(timings.stage_ms, Mapping)
+        or not isinstance(timings.longest_stage, str)
+        or not isinstance(timings.warnings, (list, tuple))
+        or not all(isinstance(warning, str) for warning in timings.warnings)
+    ):
+        msg = "Expected a timing summary or a mapping of phase durations."
+        raise ValueError(msg)
+
+    _validate_phase_durations(timings.stage_ms)
+    _validate_phase_durations(
+        {
+            "loop_ms": timings.loop_ms,
+            "longest_ms": timings.longest_ms,
+            "unattributed_other_ms": timings.unattributed_other_ms,
+        }
+    )
+    return timings.to_dict()
+
+
 def record_turn_metric(
     session: str,
     phase: str,
@@ -6694,12 +6713,21 @@ def record_turn_metric(
     task_ref: str | None = None,
     duration_seconds: float | None = None,
     replace_prior_same_phase: bool = False,
+    *,
+    phase_timings: TurnTimingBreakdown | Mapping[str, Any] | None = None,
 ) -> dict:
     if _normalize_optional_text(session) is None:
         return _json_response({"ok": False, "error": "session is required."})
     normalized_phase = _normalize_optional_text(phase)
     if normalized_phase is None:
         return _json_response({"ok": False, "error": "phase is required."})
+    resolved_attribution = attribution
+    try:
+        for timings in ((attribution or {}).get("phase_timings"), phase_timings):
+            if timings is not None:
+                resolved_attribution = {**(attribution or {}), "phase_timings": _serialize_phase_timings(timings)}
+    except (TypeError, ValueError) as exc:
+        return _json_response({"ok": False, "error": f"Invalid phase_timings. {exc}"})
     if normalized_phase == "lane_prep":
         result = record_lane_prep_metric(
             session,
@@ -6707,7 +6735,7 @@ def record_turn_metric(
             task_ref=task_ref,
             lane_id=lane_id,
             cycle=cycle,
-            attribution=attribution,
+            attribution=resolved_attribution,
             replace_prior_same_phase=replace_prior_same_phase,
             actor=actor,
         )
@@ -6788,7 +6816,7 @@ def record_turn_metric(
                 prompt_metrics.utilization_ratio if prompt_metrics else None,
                 prompt_metrics.domain_signal_ratio if prompt_metrics else None,
                 _normalize_optional_text(prompt_metrics.pressure_level if prompt_metrics else None),
-                json.dumps(attribution or {}, sort_keys=True),
+                json.dumps(resolved_attribution or {}, sort_keys=True),
                 json.dumps(section_sizes or {}, sort_keys=True),
                 json.dumps(raw_usage, sort_keys=True) if raw_usage is not None else None,
                 resolved_duration,

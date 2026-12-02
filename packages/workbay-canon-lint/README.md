@@ -44,8 +44,10 @@ returning an unassigned result and isolated placeholder text in finished Markdow
 `workbay canon lint-decision --decision TEXT [--rationale TEXT] [--files PATH ...]`
 checks the decision and rationale for policy signals. It accepts associated
 file paths as context and evaluates only the supplied text. It works without
-a Git workspace or local Canon release. Advisories exit 0. Use `--json` for
-the structured report and `--quiet` to suppress output when it has no advisories.
+a Git workspace or local Canon release. Policy advisories exit 0. An unmeasured
+performance decision exits 5 and sets `degraded: true` in the `--json` report.
+Invalid decision payloads exit 2 and emit a JSON usage error with `--json`.
+Use `--quiet` to suppress output when the report has no advisories.
 
 - [DATA-14] **No dual writes** (Designing Data-Intensive Applications, ch. 11)
   flags proposals to author the same change in two places.

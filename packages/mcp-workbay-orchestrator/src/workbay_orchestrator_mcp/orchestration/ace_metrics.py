@@ -61,10 +61,6 @@ def _collect_worker_events(logs_dir: Path) -> list[dict]:
     return events
 
 
-def _collect_orchestrator_events(logs_dir: Path) -> list[dict]:
-    return list(_iter_jsonl(logs_dir / "daemon" / "orchestrator.jsonl"))
-
-
 def _load_turn_metrics(state_dir: Path, task_ref: str) -> list[dict]:
     from workbay_handoff_mcp import RuntimeConfig, configure_runtime, generate_current_task_md  # noqa: PLC0415
 

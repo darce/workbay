@@ -7,12 +7,19 @@ import json
 import os
 import re
 import secrets
+import selectors
 import sqlite3
 import stat
+import subprocess
+import time
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
+
+from workbay_protocol.lifecycle_coordination import LifecycleLease, LifecycleLeaseTimeout, LifecycleOwnershipError
 
 from .enums import TERMINAL_LANE_STATUSES
 
@@ -23,6 +30,10 @@ _TERMINAL_SQL = ", ".join(f"'{status}'" for status in sorted(TERMINAL_LANE_STATU
 _CUTOFF = "lane_close_evidence_cutoff"
 _OPENING_COVERAGE = "lane_close_opening_coverage_epoch"
 _KINDS = {"legacy_registration", "measurement", "historical_backfill"}
+_ABSENT_REF_OID = "0" * 40
+_TERMINAL_PIN_GIT_TIMEOUT = 5.0
+_TERMINAL_PIN_LOCK_TIMEOUT = 5.0
+_TERMINAL_PIN_FORMAT = "--format=%(refname)%00%(objectname)%00%(objecttype)%00%(symref)"
 
 _DDL = {
     OPENINGS: f"""CREATE TABLE {OPENINGS} (
@@ -79,6 +90,12 @@ BEGIN SELECT RAISE(ABORT, 'lane_close_evidence_conflict'); END""",
 
 class EvidenceStoreError(ValueError):
     """The local store or requested closure cannot be authenticated."""
+
+
+class TerminalPinConflictError(RuntimeError):
+    """The terminal pin does not establish the requested source custody."""
+
+    code = "terminal_pin_conflict"
 
 
 def _objects(conn: sqlite3.Connection) -> dict:
@@ -215,6 +232,172 @@ def _oid(value: object, size: int = 40) -> bool:
     return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{%d}" % size, value) is not None
 
 
+def _terminal_pin_git_env() -> dict[str, str]:
+    # Inherited Git overrides can redirect the custody check to another repo.
+    return {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+
+
+def _terminal_pin_git(repo_root: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
+    from .shared_write_context import run_subprocess
+
+    try:
+        return run_subprocess(
+            ["git", "--no-replace-objects", "-C", str(repo_root), *args],
+            env=_terminal_pin_git_env(),
+            capture_output=True,
+            timeout=_TERMINAL_PIN_GIT_TIMEOUT,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise TerminalPinConflictError("terminal_pin_conflict: could not inspect or create pin") from exc
+
+
+def _validate_terminal_pin_request(repo_root: Path, pin_ref: str, tip: str) -> None:
+    if not _oid(tip) or tip == _ABSENT_REF_OID:
+        raise TerminalPinConflictError("terminal_pin_conflict: invalid final tip")
+    if (
+        not isinstance(pin_ref, str)
+        or not pin_ref.startswith("refs/")
+        or "\0" in pin_ref
+        or _terminal_pin_git(repo_root, "check-ref-format", pin_ref).returncode != 0
+    ):
+        raise TerminalPinConflictError("terminal_pin_conflict: invalid pin ref")
+
+
+def _terminal_pin_git_path(repo_root: Path, *args: str) -> Path:
+    # Keep the path as reported by Git. --path-format=absolute follows loose ref symlinks.
+    result = _terminal_pin_git(repo_root, "rev-parse", *args)
+    path = result.stdout.removesuffix(b"\n")
+    if result.returncode != 0 or not path:
+        raise TerminalPinConflictError("terminal_pin_conflict: could not locate pin repository metadata")
+    return Path(repo_root) / os.fsdecode(path)
+
+
+def _reject_symlink_terminal_pin(repo_root: Path, pin_ref: str) -> None:
+    path = _terminal_pin_git_path(repo_root, "--git-path", pin_ref)
+    try:
+        symlink = path.is_symlink()
+    except OSError as exc:
+        raise TerminalPinConflictError("terminal_pin_conflict: could not inspect loose pin path") from exc
+    if symlink:
+        raise TerminalPinConflictError("terminal_pin_conflict: symlink ref not allowed")
+
+
+def _terminal_pin_lease(repo_root: Path, pin_ref: str) -> LifecycleLease:
+    # Linked worktrees share the same refs and must share the same flock inode.
+    common_dir = _terminal_pin_git_path(repo_root, "--git-common-dir")
+    resource = common_dir / "workbay-terminal-pin-locks" / hashlib.sha256(os.fsencode(pin_ref)).hexdigest()
+    try:
+        return LifecycleLease(resource, exclusive=True, timeout=_TERMINAL_PIN_LOCK_TIMEOUT)
+    except LifecycleLeaseTimeout as exc:
+        raise TerminalPinConflictError("terminal_pin_conflict: timed out acquiring pin lock") from exc
+    except (OSError, LifecycleOwnershipError) as exc:
+        raise TerminalPinConflictError("terminal_pin_conflict: could not acquire pin lock") from exc
+
+
+@contextmanager
+def _hold_git_terminal_pin(repo_root: Path, pin_ref: str, expected_tip: str) -> Iterator[None]:
+    """Hold Git's own ref lock with a prepared verify-only transaction."""
+    from .shared_write_context import popen_subprocess
+
+    try:
+        process = popen_subprocess(
+            [
+                "git",
+                "--no-replace-objects",
+                "-C",
+                str(repo_root),
+                "-c",
+                "core.hooksPath=/dev/null",
+                "update-ref",
+                "--stdin",
+            ],
+            env=_terminal_pin_git_env(),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError as exc:
+        raise TerminalPinConflictError("terminal_pin_conflict: could not start Git pin lock") from exc
+
+    assert process.stdin is not None and process.stdout is not None
+    with closing(process.stdin), closing(process.stdout):
+        try:
+            deadline = time.monotonic() + _TERMINAL_PIN_GIT_TIMEOUT
+            request = os.fsencode(f"start\noption no-deref\nverify {pin_ref} {expected_tip}\nprepare\n")
+            expected = b"start: ok\nprepare: ok\n"
+            reply = bytearray()
+            try:
+                stdin_fd = process.stdin.fileno()
+                os.set_blocking(stdin_fd, False)
+                if os.write(stdin_fd, request) != len(request):
+                    raise TerminalPinConflictError("terminal_pin_conflict: could not send Git pin lock request")
+                with selectors.DefaultSelector() as ready:
+                    ready.register(process.stdout, selectors.EVENT_READ)
+                    while len(reply) < len(expected):
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0 or not ready.select(remaining):
+                            break
+                        chunk = os.read(process.stdout.fileno(), len(expected) - len(reply))
+                        if not chunk:
+                            break
+                        reply.extend(chunk)
+            except OSError as exc:
+                raise TerminalPinConflictError("terminal_pin_conflict: could not prepare Git pin lock") from exc
+            if reply != expected:
+                raise TerminalPinConflictError("terminal_pin_conflict: could not prepare Git pin lock")
+            yield
+        finally:
+            try:
+                process.communicate(b"abort\n", timeout=1)
+            except subprocess.TimeoutExpired:
+                process.terminate()
+                try:
+                    process.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=1)
+
+
+@contextmanager
+def hold_terminal_pin(repo_root: Path, pin_ref: str, expected_tip: str) -> Iterator[None]:
+    """Serialize WorkBay pin users and Git ref writers across publication."""
+    _validate_terminal_pin_request(repo_root, pin_ref, expected_tip)
+    with _terminal_pin_lease(repo_root, pin_ref), _hold_git_terminal_pin(repo_root, pin_ref, expected_tip):
+        yield
+
+
+def verify_direct_terminal_pin(repo_root: Path, pin_ref: str, expected_tip: str) -> str:
+    """Require the exact direct commit ref in one Git snapshot."""
+    _validate_terminal_pin_request(repo_root, pin_ref, expected_tip)
+    _reject_symlink_terminal_pin(repo_root, pin_ref)
+    snapshot = _terminal_pin_git(repo_root, "for-each-ref", "--count=1", _TERMINAL_PIN_FORMAT, "--", pin_ref)
+    expected = os.fsencode(f"{pin_ref}\0{expected_tip}\0commit\0\n")
+    if snapshot.returncode != 0 or snapshot.stdout != expected:
+        raise TerminalPinConflictError(
+            "terminal_pin_conflict: pin does not hold the expected object ID as a direct commit"
+        )
+    return expected_tip
+
+
+def ensure_direct_terminal_pin(repo_root: Path, pin_ref: str, final_tip: str) -> str:
+    """Create or reuse a pin under the resource fence using a host-qualified Git CAS."""
+    _validate_terminal_pin_request(repo_root, pin_ref, final_tip)
+    obj = _terminal_pin_git(repo_root, "cat-file", "-t", final_tip)
+    if obj.returncode != 0 or obj.stdout != b"commit\n":
+        raise TerminalPinConflictError("terminal_pin_conflict: final tip is not an existing commit")
+    with _terminal_pin_lease(repo_root, pin_ref):
+        _reject_symlink_terminal_pin(repo_root, pin_ref)
+        # A dangling symref can look absent to update-ref's zero-OID CAS.
+        symbolic = _terminal_pin_git(repo_root, "symbolic-ref", "--quiet", "--no-recurse", pin_ref)
+        if symbolic.returncode == 0:
+            raise TerminalPinConflictError("terminal_pin_conflict: symbolic ref not allowed")
+        if symbolic.returncode != 1:
+            raise TerminalPinConflictError("terminal_pin_conflict: could not determine pin ref type")
+        _terminal_pin_git(repo_root, "update-ref", "--no-deref", pin_ref, final_tip, _ABSENT_REF_OID)
+        return verify_direct_terminal_pin(repo_root, pin_ref, final_tip)
+
+
 @dataclass(frozen=True)
 class CloseEvidence:
     kind: Kind
@@ -302,9 +485,10 @@ class CloseEvidence:
             or not facts.get("receipt_ids")
             or facts.get("tip_on_integration") is not True
             or (combined and not _combined_sources_valid(facts))
-            or (not combined and (
-                facts.get("terminal_tip_sha") != facts["base_sha"] or count != 0 or facts.get("clean") is not True
-            ))
+            or (
+                not combined
+                and (facts.get("terminal_tip_sha") != facts["base_sha"] or count != 0 or facts.get("clean") is not True)
+            )
         ):
             raise EvidenceStoreError("close_evidence_empty_conjunction_invalid")
         if self.kind == "historical_backfill" and (
@@ -326,27 +510,44 @@ def _combined_sources_valid(facts: dict) -> bool:
     return (
         facts.get("no_contribution") is True
         and _oid(facts.get("base_tree"))
-        and all(field in facts and facts[field] is None for field in (
-            "terminal_tip_sha", "terminal_tree", "changed_file_count", "clean",
-        ))
-        and isinstance(passes, dict) and bool(passes)
-        and isinstance(facts.get("pass_sha256s"), dict) and passes.keys() == facts["pass_sha256s"].keys()
         and all(
-            isinstance(item, dict) and (
-                item.get("model_started") is False and item.get("activity_source") in {"abandoned", "admission_deferred"}
+            field in facts and facts[field] is None
+            for field in (
+                "terminal_tip_sha",
+                "terminal_tree",
+                "changed_file_count",
+                "clean",
+            )
+        )
+        and isinstance(passes, dict)
+        and bool(passes)
+        and isinstance(facts.get("pass_sha256s"), dict)
+        and passes.keys() == facts["pass_sha256s"].keys()
+        and all(
+            isinstance(item, dict)
+            and (
+                item.get("model_started") is False
+                and item.get("activity_source") in {"abandoned", "admission_deferred"}
                 or item.get("model_started") is True
-                and type(item.get("patch_bytes")) is int and item["patch_bytes"] == 0
+                and type(item.get("patch_bytes")) is int
+                and item["patch_bytes"] == 0
                 and item.get("sandbox_base_tree") == facts["base_tree"]
                 and item.get("base_sha") == item.get("tip_sha") == facts["base_sha"]
-                and item.get("checkpoint_commits") == [] and item.get("commit_landed") is False
+                and item.get("checkpoint_commits") == []
+                and item.get("commit_landed") is False
             )
             for item in passes.values()
         )
-        and isinstance(manifest, list) and bool(manifest)
+        and isinstance(manifest, list)
+        and bool(manifest)
         and all(
-            isinstance(source, dict) and isinstance(source.get("locator"), str)
-            and Path(source["locator"]).is_absolute() and isinstance(source.get("schema"), str)
-            and type(source.get("bytes")) is int and source["bytes"] >= 0 and _oid(source.get("sha256"), 64)
+            isinstance(source, dict)
+            and isinstance(source.get("locator"), str)
+            and Path(source["locator"]).is_absolute()
+            and isinstance(source.get("schema"), str)
+            and type(source.get("bytes")) is int
+            and source["bytes"] >= 0
+            and _oid(source.get("sha256"), 64)
             for source in manifest
         )
         and facts.get("file_sha256s") == {source["locator"]: source["sha256"] for source in manifest}
@@ -360,7 +561,9 @@ def _historical_sources_valid(facts: dict, closure: ClosureIdentity) -> bool:
     terminal = facts.get("terminal_sources")
     receipts = facts.get("receipt_sha256s")
     passes = facts.get("pass_sha256s")
-    derived_tip = facts["base_sha"] if facts.get("witness_kind") == "combined_no_contribution_v1" else facts["terminal_tip_sha"]
+    derived_tip = (
+        facts["base_sha"] if facts.get("witness_kind") == "combined_no_contribution_v1" else facts["terminal_tip_sha"]
+    )
     return (
         isinstance(identifiers, dict)
         and set(identifiers) <= {"task_ref", "lane_id", "receipt_ids", "expected_tip"}
@@ -469,9 +672,7 @@ def append_close_evidence(conn: sqlite3.Connection, record: CloseEvidence) -> Cl
 
 def is_post_upgrade_closure(conn: sqlite3.Connection, closure: ClosureIdentity) -> bool:
     """Use the first local cutover epoch even when legacy eligibility was lost."""
-    row = conn.execute(
-        "SELECT value FROM schema_meta WHERE key='lane_close_cutoff_epoch'"
-    ).fetchone()
+    row = conn.execute("SELECT value FROM schema_meta WHERE key='lane_close_cutoff_epoch'").fetchone()
     return row is not None and type(row[0]) is int and 0 <= row[0] < closure.closed_epoch
 
 
@@ -496,12 +697,18 @@ def migrate(conn: sqlite3.Connection, *, eligible_upgrade: bool) -> None:
             conn.execute(statement)
     # Start coverage at a known live epoch. A repaired trigger cannot attest
     # to transitions that may have occurred while coverage was missing.
-    if opening_coverage(conn) is None or any(installed.get(name) != _DDL[name] for name in (
-        OPENINGS, "lane_close_opening_allocate", "lane_close_opening_reopen",
-    )):
+    if opening_coverage(conn) is None or any(
+        installed.get(name) != _DDL[name]
+        for name in (
+            OPENINGS,
+            "lane_close_opening_allocate",
+            "lane_close_opening_reopen",
+        )
+    ):
         conn.execute(
             "INSERT INTO schema_meta(key,value) SELECT ?,value FROM worktree_lanes_cycle_epoch_counter "
-            "WHERE id=1 ON CONFLICT(key) DO UPDATE SET value=excluded.value", (_OPENING_COVERAGE,),
+            "WHERE id=1 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (_OPENING_COVERAGE,),
         )
         conn.execute(f"DELETE FROM {OPENINGS}")
         conn.execute(f"""INSERT INTO {OPENINGS} SELECT id, cycle_epoch FROM worktree_lanes

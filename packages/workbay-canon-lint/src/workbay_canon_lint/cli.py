@@ -7,22 +7,23 @@ import sqlite3
 import sys
 from pathlib import Path
 
+from pydantic import ValidationError
 from workbay_protocol.canon_lint import CanonDecisionLintReport, CanonLintError, CanonLintReport
 from workbay_protocol.canon_pin import (
     PUBLISHED_CANON_LINK,
     CanonPinError,
     resolve_canon_pin,
 )
-from workbay_protocol.cli_contract import ExitCode, emit_json
+from workbay_protocol.cli_contract import ExitCode, JsonArgumentParser, emit_json, exit_code_for
 
 from . import engine, registry
-from .adapters.decision import lint_decision_text
+from .adapters.decision import DecisionPayload, lint_decision, lint_decision_text
 from .canon_loader import CanonLoadError, load_pinned_canon
 from .config import load_config
 
 
-def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="workbay canon")
+def _parser(prog: str) -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog=prog)
     verbs = parser.add_subparsers(dest="command", required=True)
     for verb, help_text in (
         ("lint", "Check workspace files using the repository's configured adapters"),
@@ -35,16 +36,31 @@ def _parser() -> argparse.ArgumentParser:
         subparser.add_argument("--json", action="store_true", help="Emit a schema-validated report")
         if verb == "lint":
             selection = subparser.add_mutually_exclusive_group()
-            selection.add_argument("--files", nargs="+", metavar="PATH", help="Scan only these workspace-relative files")
-            selection.add_argument("--staged", action="store_const", const="staged", dest="mode",
-                                   help="Scan staged changes as stored in the Git index")
-            selection.add_argument("--changed", action="store_const", const="changed", dest="mode",
-                                   help="Scan staged, unstaged and untracked changes in the workspace")
+            selection.add_argument(
+                "--files", nargs="+", metavar="PATH", help="Scan only these workspace-relative files"
+            )
+            selection.add_argument(
+                "--staged",
+                action="store_const",
+                const="staged",
+                dest="mode",
+                help="Scan staged changes as stored in the Git index",
+            )
+            selection.add_argument(
+                "--changed",
+                action="store_const",
+                const="changed",
+                dest="mode",
+                help="Scan staged, unstaged and untracked changes in the workspace",
+            )
             subparser.set_defaults(mode="tracked")
             subparser.add_argument("--quiet", action="store_true", help="Suppress clean results")
-    decision = verbs.add_parser("lint-decision", help="Check decision text for policy advisories")
-    decision.add_argument("--decision", required=True)
-    decision.add_argument("--rationale", default="")
+    decision = verbs.add_parser("lint-decision", help="Check a decision for policy signals and missing measurements")
+    decision_input = decision.add_mutually_exclusive_group()
+    decision_input.add_argument("payload", nargs="?", help="Decision JSON object, or - to read from stdin")
+    decision_input.add_argument("--payload", dest="payload_option", help="Decision JSON object")
+    decision_input.add_argument("--decision", help="Decision text for policy advisories")
+    decision.add_argument("--rationale", help="Rationale to check with --decision")
     decision.add_argument("--files", nargs="+", metavar="PATH", help="Associated paths for context")
     decision.add_argument("--json", action="store_true", help="Emit a schema-validated report")
     decision.add_argument("--quiet", action="store_true", help="Suppress clean results")
@@ -52,9 +68,13 @@ def _parser() -> argparse.ArgumentParser:
     bump.add_argument("--workspace-root", type=Path, default=Path.cwd())
     bump.add_argument("--canon-root", type=Path, help=f"Candidate release (default: ~/{PUBLISHED_CANON_LINK})")
     bump.add_argument("--json", action="store_true", help="Emit structured per-check results")
-    metrics = verbs.add_parser("reversal-metrics", help="Report Canon-triggered decision reversal metrics from handoff.db")
+    metrics = verbs.add_parser(
+        "reversal-metrics", help="Report Canon-triggered decision reversal metrics from handoff.db"
+    )
     metrics.add_argument("--workspace-root", type=Path, default=Path.cwd())
-    metrics.add_argument("--db-path", type=Path, help="Path to handoff.db (default: <workspace-root>/.task-state/handoff.db)")
+    metrics.add_argument(
+        "--db-path", type=Path, help="Path to handoff.db (default: <workspace-root>/.task-state/handoff.db)"
+    )
     metrics.add_argument("--task-ref", help="Filter metrics to a single task_ref")
     metrics.add_argument("--json", action="store_true", help="Emit structured JSON output")
     sync_vm = verbs.add_parser("sync-vm", help="Publish the verified host canon release to the remote offload VM")
@@ -64,10 +84,7 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _emit_report(report: CanonLintReport, as_json: bool) -> None:
-    if as_json:
-        emit_json(report.model_dump(mode="json", by_alias=True))
-        return
+def _print_file_report(report: CanonLintReport) -> None:
     if not report.ok:
         return
     if report.command == "check-drift":
@@ -78,22 +95,40 @@ def _emit_report(report: CanonLintReport, as_json: bool) -> None:
     print(f"{report.files_checked} files checked, {len(report.findings)} findings, {report.exempted_count} exempted")
 
 
-def _lint_decision(args: argparse.Namespace) -> int:
-    report = CanonDecisionLintReport(
-        ok=True, advisories=lint_decision_text(args.decision, args.rationale),
-    )
+def _lint_decision(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    if args.json:
+        parser = JsonArgumentParser(prog=f"{parser.prog} lint-decision")
+    if args.decision is not None:
+        advisories = lint_decision_text(args.decision, args.rationale or "")
+    else:
+        if args.rationale is not None:
+            parser.error("--rationale requires --decision")
+        source = args.payload_option if args.payload_option is not None else args.payload
+        if source is None and sys.stdin.isatty():
+            parser.error("provide a decision JSON object or --decision")
+        try:
+            payload = DecisionPayload.model_validate_json(sys.stdin.read() if source in (None, "-") else source)
+        except (OSError, UnicodeError, ValidationError):
+            parser.error("expected a decision JSON object with a nonblank key and optional rationale and evidence")
+        advisories = lint_decision(payload)
+
+    degraded = any(advisory["check_id"] == registry.DECISION_PERF_CHECK.check_id for advisory in advisories)
+    report = CanonDecisionLintReport(ok=True, advisories=advisories, degraded=degraded)
+    payload = report.model_dump(mode="json")
     if report.advisories or not args.quiet:
         if args.json:
-            emit_json(report.model_dump(mode="json"))
+            emit_json(payload)
         else:
             for advisory in report.advisories:
                 print(f"{advisory.tier} {advisory.rule_id}: {advisory.message} ({advisory.matched_signal})")
             print(f"{len(report.advisories)} advisories")
-    return int(ExitCode.OK)
+    return int(exit_code_for(payload))
 
 
 def _reversal_metrics(args: argparse.Namespace) -> int:
-    db_path = args.db_path.expanduser() if args.db_path is not None else (args.workspace_root / ".task-state/handoff.db")
+    db_path = (
+        args.db_path.expanduser() if args.db_path is not None else (args.workspace_root / ".task-state/handoff.db")
+    )
     if not db_path.is_file():
         payload = {"ok": False, "command": "reversal-metrics", "error": f"handoff database not found: {db_path}"}
         if args.json:
@@ -105,10 +140,12 @@ def _reversal_metrics(args: argparse.Namespace) -> int:
     try:
         cols = {row[1] for row in conn.execute("PRAGMA table_info(decisions)").fetchall()}
         if not {"supersedes_decision_id", "reversal_cause"} <= cols:
-            total = int(conn.execute(
-                "SELECT COUNT(*) FROM decisions WHERE (? IS NULL OR task_ref = ?)",
-                (args.task_ref, args.task_ref),
-            ).fetchone()[0])
+            total = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM decisions WHERE (? IS NULL OR task_ref = ?)",
+                    (args.task_ref, args.task_ref),
+                ).fetchone()[0]
+            )
             metrics = {
                 "total_decisions": total,
                 "reversals_total": 0,
@@ -180,16 +217,24 @@ def _bump(args: argparse.Namespace) -> int:
         return int(ExitCode.POLICY_REFUSED)
 
     checks = [
-        {"check_id": check.check_id, "rule_id": check.rule_id,
-         "status": "ok" if engine.row_matches(release, check) else "drift"}
+        {
+            "check_id": check.check_id,
+            "rule_id": check.rule_id,
+            "status": "ok" if engine.row_matches(release, check) else "drift",
+        }
         for check in registry.CHECKS
     ]
     ok = all(check["status"] == "ok" for check in checks)
     if args.json:
-        emit_json({
-            **receipt, "ok": ok, "canon_version": release.version,
-            "manifest_sha256": release.manifest_sha256, "checks": checks,
-        })
+        emit_json(
+            {
+                **receipt,
+                "ok": ok,
+                "canon_version": release.version,
+                "manifest_sha256": release.manifest_sha256,
+                "checks": checks,
+            }
+        )
     else:
         print(f"Canon {release.version} ({release.manifest_sha256})")
         for check in checks:
@@ -206,7 +251,9 @@ def _sync_vm(args: argparse.Namespace) -> int:
     except ImportError:
         message = "mcp-workbay-orchestrator is required for workbay canon sync-vm"
         if args.json:
-            emit_json({"ok": False, "command": "sync-vm", "error": {"code": "orchestrator_unavailable", "message": message}})
+            emit_json(
+                {"ok": False, "command": "sync-vm", "error": {"code": "orchestrator_unavailable", "message": message}}
+            )
         else:
             print(f"workbay canon: {message}", file=sys.stderr)
         return int(ExitCode.UNAVAILABLE)
@@ -234,10 +281,11 @@ def _sync_vm(args: argparse.Namespace) -> int:
     return int(ExitCode.OK)
 
 
-def canon_main(argv: list[str] | None = None) -> int:
-    args = _parser().parse_args(argv)
+def canon_main(argv: list[str] | None = None, *, prog: str = "workbay canon") -> int:
+    parser = _parser(prog)
+    args = parser.parse_args(argv)
     if args.command == "lint-decision":
-        return _lint_decision(args)
+        return _lint_decision(args, parser)
     if args.command == "reversal-metrics":
         return _reversal_metrics(args)
     if args.command == "bump":
@@ -249,8 +297,12 @@ def canon_main(argv: list[str] | None = None) -> int:
         config = load_config(root)
         pin = resolve_canon_pin(args.canon_root, expected_manifest_sha256=args.require_manifest_sha256)
         code, report = engine.run(
-            args.command, root, pin, config,
-            mode=getattr(args, "mode", "tracked"), files=getattr(args, "files", None),
+            args.command,
+            root,
+            pin,
+            config,
+            mode=getattr(args, "mode", "tracked"),
+            files=getattr(args, "files", None),
         )
     except (CanonPinError, CanonLoadError, engine.CanonRunError) as exc:
         print(f"workbay canon: {exc.code}: {exc}", file=sys.stderr)
@@ -261,6 +313,13 @@ def canon_main(argv: list[str] | None = None) -> int:
             errors=[CanonLintError(code=exc.code, message=str(exc), path=path if path and path.strip() else None)],
         )
         code = ExitCode.POLICY_REFUSED
+    report.degraded = code == ExitCode.DEGRADED
+    payload = report.model_dump(mode="json", by_alias=True)
     if not (getattr(args, "quiet", False) and report.ok and not report.findings):
-        _emit_report(report, args.json)
-    return int(code)
+        if args.json:
+            emit_json(payload)
+        else:
+            _print_file_report(report)
+    if code in (ExitCode.REFUSED, ExitCode.POLICY_REFUSED):
+        return int(code)
+    return int(exit_code_for(payload))

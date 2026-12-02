@@ -940,30 +940,6 @@ def _work_complete_grace_s() -> tuple[float | None, str | None]:
     return value, None
 
 
-def _review_harvest_exists(*, task_ref: str, lane_id: str, branch: str, pass_id: str | None) -> bool | None:
-    """Check handoff review ledgers through their read-only connection seam."""
-    from workbay_orchestrator_mcp.orchestration.lane_reclaim import _scan_read_connection  # noqa: PLC0415
-
-    try:
-        with _scan_read_connection() as conn:
-            run_refs = tuple(dict.fromkeys(value for value in (lane_id, pass_id) if value))
-            finding_row = conn.execute(
-                "SELECT 1 FROM review_findings WHERE task_ref = ? "
-                "AND (lane_id = ? OR review_run_id = ? OR review_run_id = ?) LIMIT 1",
-                (task_ref, lane_id, run_refs[0] if run_refs else "", run_refs[-1] if run_refs else ""),
-            ).fetchone()
-            if finding_row is not None:
-                return True
-            review_run_row = conn.execute(
-                "SELECT 1 FROM review_runs WHERE task_ref = ? "
-                "AND (branch = ? OR branch = ? OR subject_path = ? OR review_run_id = ?) LIMIT 1",
-                (task_ref, branch, f"refs/heads/{branch}", branch, pass_id or ""),
-            ).fetchone()
-            return review_run_row is not None
-    except Exception:  # noqa: BLE001 — an unreadable receipt is not evidence of harvest
-        return None
-
-
 def _close_lane_cas(
     row: dict[str, Any],
     *,

@@ -272,7 +272,7 @@ def _scan_paths(
                     scan = _ADAPTERS[adapter_id]
                     if adapter_id == "canon-citations":
                         detected = scan(source, enabled, path=relative, canon=canon)
-                    elif adapter_id == "formal-hygiene":
+                    elif adapter_id in {"formal-hygiene", "markdown-plan"}:
                         detected = scan(source, enabled, path=relative)
                     else:
                         detected = scan(source, enabled)

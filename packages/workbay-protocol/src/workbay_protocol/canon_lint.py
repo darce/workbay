@@ -315,6 +315,7 @@ class CanonDecisionLintReport(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     ok: StrictBool
+    degraded: bool = False
     command: Literal["lint-decision"] = "lint-decision"
     advisories: list[CanonDecisionAdvisory] = Field(default_factory=list)
 
@@ -330,6 +331,7 @@ class CanonLintReport(BaseModel):
     )
     command: CanonLintCommand
     ok: StrictBool
+    degraded: bool = False
     canon_version: StrictStr | None = None
     manifest_sha256: StrictStr | None = None
     files_checked: StrictInt = Field(default=0, ge=0)

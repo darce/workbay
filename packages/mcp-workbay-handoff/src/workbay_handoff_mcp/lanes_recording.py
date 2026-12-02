@@ -6,16 +6,19 @@ import json
 import logging
 import re
 import sqlite3
-from collections.abc import Mapping
-from contextlib import closing, nullcontext
+from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager, ExitStack, closing, nullcontext
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, unquote
+
+from workbay_protocol.lane_terminal import LaneTerminalPayload, LaneTerminalPinnedSource
 
 from . import lane_landing_proof
 from .coordination_declaration import ExecutionDomain, declaration_errors
+from .lane_close_evidence import TerminalPinConflictError, hold_terminal_pin, verify_direct_terminal_pin
 from .lane_notes import REGISTRY_CORRECTION_KEY, ReservedLaneNotesError, merge_lane_notes, notes_envelope
 from .lane_resource_producer import LaneResourceConflict, execute_lane_change, prepare_lane_binding, replay_receipt
 from .lane_status_edges import (
@@ -34,7 +37,15 @@ from .shared_primitives import (
     _row_to_dict,
 )
 from .shared_schema import WORKTREE_LANE_BRANCH_TIP_SOURCES, _get_db_connection, connect_handoff_db
-from .shared_write_context import WriteActor, _resolve_write_actor, collect_target_context_warnings
+from .shared_write_context import (
+    WriteActor,
+    _resolve_write_actor,
+    assert_no_write_lock_held,
+    collect_target_context_warnings,
+)
+
+if TYPE_CHECKING:
+    from workbay_orchestrator_mcp.orchestration.resource_events import LaneTerminalReceipt
 
 _log = logging.getLogger(__name__)
 
@@ -1315,6 +1326,53 @@ def update_lane(
         entity="lane",
         warnings=warnings,
     )
+
+
+def record_lane_terminal_with_outbox(
+    conn: sqlite3.Connection,
+    event: LaneTerminalPayload,
+    *,
+    expected_status: str,
+    close_fence: AbstractContextManager[object],
+    repo_root: Path | None = None,
+    expected_tip: str | None = None,
+    expected_fence: str | None = None,
+    commit_publisher: Callable[..., LaneTerminalReceipt] | None = None,
+) -> LaneTerminalReceipt:
+    """Commit a qualified opening's terminal transition and durable receipt.
+
+    The caller supplies the close fence for this opening, including resource
+    locks for pinned custody, and an idle connection to the enrolled handoff DB.
+    The fence and per-ref locks stay held through verification and commit or rollback.
+    The publisher owns the status CAS and immutable replay in this transaction.
+    """
+    if conn.in_transaction:
+        raise ValueError("lane_terminal_transaction_already_open")
+    assert_no_write_lock_held("lane terminal close fence")
+    if commit_publisher is None:
+        from workbay_orchestrator_mcp.orchestration.resource_events import commit_lane_terminal
+
+        commit_publisher = commit_lane_terminal
+    event = LaneTerminalPayload.model_validate(event.model_dump(mode="python"))
+
+    with close_fence, ExitStack() as pin_locks:
+        if isinstance(event.source, LaneTerminalPinnedSource):
+            if repo_root is None:
+                raise TerminalPinConflictError("terminal_pin_conflict: pin repository is required")
+            pin_locks.enter_context(hold_terminal_pin(repo_root, event.opening.pin_ref, event.source.final_tip))
+            verify_direct_terminal_pin(repo_root, event.opening.pin_ref, event.source.final_tip)
+
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            receipt = commit_publisher(
+                conn, event, expected_status=expected_status, expected_tip=expected_tip, expected_fence=expected_fence
+            )
+            conn.execute("COMMIT")
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        return receipt
 
 
 def close_lane(

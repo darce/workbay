@@ -967,27 +967,6 @@ def _source_with_chunks(conn: sqlite3.Connection, row: sqlite3.Row) -> ArtifactS
     return result
 
 
-def _source_by_key_in(
-    conn: sqlite3.Connection,
-    *,
-    task_ref: str,
-    lane_id: str | None,
-    source_kind: str,
-    source_label: str,
-) -> ArtifactSource | None:
-    """Return the source at the exact unique key, read on the caller's connection."""
-    row = conn.execute(
-        """
-        SELECT * FROM artifact_sources
-        WHERE task_ref = ? AND lane_id IS ? AND source_kind = ? AND source_label = ?
-        """,
-        [task_ref, lane_id, source_kind, source_label],
-    ).fetchone()
-    if row is None:
-        return None
-    return _source_with_chunks(conn, row)
-
-
 def find_artifact_source(
     *,
     source_kind: str,

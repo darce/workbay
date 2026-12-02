@@ -734,6 +734,60 @@ def _same_worktree(left: object, right: object) -> bool:
         return False
 
 
+def _scope_worktree_holds(repo: Path, recorded: object, target: object, *, branch: str, tip: str) -> bool:
+    """Revalidate a relocated scope against the repository that sealed it."""
+    from .invocation_disposition import regular_bytes
+    from .review_cycle_dispatch import _subject_probe, authority
+
+    if not isinstance(recorded, str) or "\0" in recorded or not Path(recorded).is_absolute():
+        return False
+    if not isinstance(target, str) or not target:
+        return False
+    try:
+        live = Path(target).expanduser().resolve(strict=True)
+        if not live.is_dir():
+            return False
+        # Publication stores the canonical path. Keep the historical proof
+        # for an unchanged checkout, whose branch can have advanced since.
+        if live == Path(recorded):
+            return True
+
+        assert_no_write_lock_held("subprocess")
+        common = authority(repo).parent.resolve(strict=True)
+        live_common, git_dir, top_level = _subject_probe(
+            live,
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-common-dir",
+            "--absolute-git-dir",
+            "--show-toplevel",
+            check=True,
+        ).stdout.splitlines()
+        if Path(live_common).resolve(strict=True) != common or Path(top_level).resolve(strict=True) != live:
+            return False
+        admin = Path(git_dir).resolve(strict=True)
+        if admin != common:
+            # The backlink ties this checkout's Git directory to its registry entry.
+            if admin.parent != common / "worktrees":
+                return False
+            backlink = os.fsdecode(regular_bytes(admin / "gitdir")).removesuffix("\n")
+            if (admin / backlink).resolve(strict=True) != live / ".git":
+                return False
+
+        listing = _subject_probe(repo, "worktree", "list", "--porcelain", "-z", check=True).stdout
+        entries = [entry.split("\0")[1:] for entry in listing.split("\0\0") if entry.startswith(f"worktree {live}\0")]
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        return False
+    if len(entries) != 1:
+        return False
+    fields = entries[0]
+    return (
+        f"branch refs/heads/{branch}" in fields
+        and f"HEAD {tip}" in fields
+        and not any(field.partition(" ")[0] == "prunable" for field in fields)
+    )
+
+
 def _scope_path(repo: Path, binding: dict) -> Path:
     from .review_cycle_dispatch import authority
 
@@ -832,16 +886,17 @@ def _binding_holds(repo: Path, orchestrator_root: Path, binding: dict, *, histor
     if record is None and _scope_path(repo, binding).exists():
         return False
     if record is not None:
-        task = task_record(binding["task_ref"]) or {}
-        target = _subject_worktree(orchestrator_root, task, binding["task_ref"], binding["lane_id"])
-        if not _same_worktree(target, record["worktree_path"]):
-            return False
         # Even a reversion to the original scope is a contraction after an
         # authorized expansion. The original remains immutable, current scope
         # must equal the last producer authorization.
-        return current == {**binding, "owned_paths": record["authorized_scopes"][-1]} and set(
-            binding["owned_paths"]
-        ) <= set(record["authorized_scopes"][-1])
+        roots = record["authorized_scopes"][-1]
+        if current != {**binding, "owned_paths": roots} or not set(binding["owned_paths"]) <= set(roots):
+            return False
+        task = task_record(binding["task_ref"]) or {}
+        target = _subject_worktree(orchestrator_root, task, binding["task_ref"], binding["lane_id"])
+        return _scope_worktree_holds(
+            repo, record.get("worktree_path"), target, branch=binding["subject_branch"], tip=tip
+        )
     return current == binding
 
 

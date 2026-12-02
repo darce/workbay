@@ -17,19 +17,27 @@ import stat
 import subprocess
 import sys
 import time
+from collections.abc import Sequence
 from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import Literal
+from typing import Literal, NotRequired, TypedDict
 
 from workbay_protocol import reasoning_effort as model_routing
 from workbay_protocol.canon_pin import CANON_MANIFEST_FILENAME, CanonPin, CanonPinError, resolve_canon_pin
 
 from .review_cycle_holder_diagnostics import format_holder_diagnostics
 from .review_cycle_ledger import KINDS, LedgerDecision, ReviewCycleLedger, ReviewCycleRoutesError, TrustedPolicy, _Hold
+from .review_loop_fsm import ExecutableCounterexample, ReviewLoopPhase
 from .review_ratchet import at_review_source, review_source_ref
 from .transport_ref import is_transport_ref
+from .validation_gate_bridge import (
+    BridgeStepResult,
+    ReviewDispatchPayload,
+    ValidationGateError,
+    ValidationReviewController,
+)
 
 ACTIVE_DISPATCH: ContextVar[dict | None] = ContextVar("review_cycle_dispatch", default=None)
 # Gate-authored collection artifacts that exist before the model boundary. Any
@@ -391,10 +399,6 @@ def _trusted_canon_pin() -> CanonPin:
         raise ValueError(code) from exc
 
 
-def _trusted_canon_root() -> Path:
-    return _trusted_canon_pin().root
-
-
 def _matches_canon_index(ids: list[str], entry: dict) -> bool:
     declared_ids = entry.get("rule_ids")
     count = entry.get("rules")
@@ -523,10 +527,6 @@ def _configured_review_cycle(repo: Path) -> dict:
             or set(value) - {"routes", "approval_thresholds"}):
         raise ReviewCycleRoutesError("review_cycle_routes_invalid_config")
     return value
-
-
-def _configured_routes(repo: Path) -> dict:
-    return _configured_review_cycle(repo).get("routes", {})
 
 
 def runtime_ledger(repo: Path) -> ReviewCycleLedger:
@@ -690,10 +690,126 @@ def _dispatch_refusal(repo: Path, error: Exception, kind: str) -> dict:
     return result
 
 
-def prepare(repo: Path, *, dispatch_id: str, subject_branch: str | None, kind: str,
-            canon_proposal_path: str | None = None, settlement_owner: str = "shell",
-            managed_identity: dict | None = None, state_dir: Path | None = None,
-            orchestrator_root: Path | None = None) -> dict:
+class ValidationGateResult(TypedDict):
+    status: Literal["validation_gate_passed", "validation_gate_refused", "verifier_blocked"]
+    reason: str | None
+    operation_id: str | None
+    validation_gate_passed: bool
+    validation_receipt: dict[str, object] | None
+    review_dispatch_payload: NotRequired[ReviewDispatchPayload]
+
+
+def _validation_gate_refusal(
+    reason: str,
+    operation_id: str | None,
+    *,
+    phase: ReviewLoopPhase | None = None,
+    receipt: dict[str, object] | None = None,
+) -> ValidationGateResult:
+    return {
+        "status": "verifier_blocked" if phase == "verifier_blocked" else "validation_gate_refused",
+        "reason": reason,
+        "operation_id": operation_id,
+        "validation_gate_passed": False,
+        "validation_receipt": receipt,
+    }
+
+
+def dispatch_with_validation_gate(
+    *,
+    controller: ValidationReviewController,
+    commit_sha: str,
+    operation_id: str,
+    changed_paths: Sequence[str] | None = None,
+    cycle_start_sha: str | None = None,
+    dispatch_id: str | None = None,
+    deadline_monotonic: float | None = None,
+) -> ValidationGateResult:
+    """Forward a fresh authorization or resume the same pending ledger dispatch."""
+    if changed_paths is None:
+        return _validation_gate_refusal("changed_paths_required", operation_id)
+    if (
+        not isinstance(changed_paths, Sequence)
+        or isinstance(changed_paths, (str, bytes))
+        or not all(isinstance(path, str) for path in changed_paths)
+    ):
+        return _validation_gate_refusal("invalid_changed_paths", operation_id)
+    try:
+        step = controller.submit_candidate(
+            commit_sha=commit_sha,
+            operation_id=operation_id,
+            changed_paths=changed_paths,
+            cycle_start_sha=cycle_start_sha,
+            dispatch_id=dispatch_id,
+            deadline_monotonic=deadline_monotonic,
+        )
+    except ValidationGateError as exc:
+        return _validation_gate_refusal(exc.code, operation_id)
+    except (OSError, ValueError, RuntimeError):
+        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            return _validation_gate_refusal("deadline_exceeded", operation_id)
+        return _validation_gate_refusal("validation_submission_unavailable", operation_id)
+
+    # Canon v0.27.1 [OBS-03], Correlation ID on every line (Release It!, ch. 17).
+    # The authorization supplies the operation ID and receipt for transport.
+    if (payload := step.review_dispatch_payload) is not None:
+        return {
+            "status": "validation_gate_passed",
+            "reason": None,
+            "operation_id": payload["operation_id"],
+            "validation_gate_passed": True,
+            "validation_receipt": payload["validation_receipt"],
+            "review_dispatch_payload": payload,
+        }
+    if "ignored_stale_event" in step.effects:
+        return _validation_gate_refusal("ignored_stale_event", operation_id)
+    receipt = step.receipt if step.effects else None
+    reason = step.state.escalation_reason or (receipt.overall_status if receipt else step.state.phase)
+    if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+        reason = "deadline_exceeded"
+    return _validation_gate_refusal(
+        reason,
+        operation_id,
+        phase=step.state.phase,
+        receipt=receipt.model_dump(mode="json", by_alias=True) if receipt else None,
+    )
+
+
+def settle_review_with_validation_gate(
+    *,
+    controller: ValidationReviewController,
+    verdict: Literal["pass", "block"],
+    operation_id: str,
+    commit_sha: str | None = None,
+    finding_ids: Sequence[str] = (),
+    counterexample: ExecutableCounterexample | None = None,
+) -> BridgeStepResult:
+    """Apply the verdict under the controller's operation and operator fences."""
+    return controller.record_review_outcome(
+        verdict=verdict,
+        operation_id=operation_id,
+        commit_sha=commit_sha,
+        finding_ids=finding_ids,
+        counterexample=counterexample,
+    )
+
+
+def prepare(
+    repo: Path,
+    *,
+    dispatch_id: str,
+    subject_branch: str | None,
+    kind: str,
+    canon_proposal_path: str | None = None,
+    settlement_owner: str = "shell",
+    managed_identity: dict | None = None,
+    state_dir: Path | None = None,
+    orchestrator_root: Path | None = None,
+    validation_controller: ValidationReviewController | None = None,
+    validation_operation_id: str | None = None,
+    changed_paths: Sequence[str] | None = None,
+    cycle_start_sha: str | None = None,
+) -> dict:
     """Resolve the engine or adapter's worktree identity before issuing a round."""
     source = scope = registered = None
     close_releases = []
@@ -719,12 +835,47 @@ def prepare(repo: Path, *, dispatch_id: str, subject_branch: str | None, kind: s
         if managed_identity is not None:
             source["head_tree"] = _git(repo, "rev-parse", source["head_sha"] + "^{tree}")
     except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, subprocess.SubprocessError) as exc:
-        return {**_dispatch_refusal(repo, exc, kind),
-                "identity": dict(dispatch_id=dispatch_id, subject_branch=subject_branch, kind=kind)}
-    return _reserve_resolved(repo, dispatch_id=dispatch_id, subject_branch=subject_branch, kind=kind,
-                             canon_proposal_path=canon_proposal_path, settlement_owner=settlement_owner,
-                             managed_identity=managed_identity, managed_source=source, scope=scope, registered=registered,
-                             close_releases=close_releases)
+        return {
+            **_dispatch_refusal(repo, exc, kind),
+            "identity": dict(dispatch_id=dispatch_id, subject_branch=subject_branch, kind=kind),
+        }
+    validation = None
+    if kind == "gate" and validation_controller is not None:
+        assert source is not None
+        validation = (
+            dispatch_with_validation_gate(
+                controller=validation_controller,
+                commit_sha=source["head_sha"],
+                operation_id=validation_operation_id,
+                changed_paths=changed_paths,
+                cycle_start_sha=cycle_start_sha,
+                dispatch_id=dispatch_id,
+            )
+            if validation_operation_id
+            else _validation_gate_refusal("validation_operation_id_required", None)
+        )
+        if not validation["validation_gate_passed"]:
+            return {
+                **validation,
+                "decision": asdict(LedgerDecision("ledger_hold", validation["status"])),
+                "identity": dict(dispatch_id=dispatch_id, subject_branch=subject_branch, kind=kind),
+            }
+    receipt = _reserve_resolved(
+        repo,
+        dispatch_id=dispatch_id,
+        subject_branch=subject_branch,
+        kind=kind,
+        canon_proposal_path=canon_proposal_path,
+        settlement_owner=settlement_owner,
+        managed_identity=managed_identity,
+        managed_source=source,
+        scope=scope,
+        registered=registered,
+        close_releases=close_releases,
+    )
+    if validation is not None and receipt["decision"]["status"] == "reserved":
+        receipt.update(validation)
+    return receipt
 
 
 def _reserve_resolved(repo: Path, *, dispatch_id: str, subject_branch: str, kind: str,

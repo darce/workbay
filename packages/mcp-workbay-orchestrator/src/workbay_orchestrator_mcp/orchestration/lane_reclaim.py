@@ -2494,26 +2494,6 @@ def _lane_row_is_reclaim_scan_target(
     return lane_id, str(path)
 
 
-def _lane_row_is_branch_reclaim_scan_target(lane: dict[str, Any], *, branch_refs: dict[str, str] | None) -> str | None:
-    """Return the lane id for a terminal row that names a local branch.
-
-    When *branch_refs* is None the inventory is unknown: every terminal row
-    that names a branch is still a scan target so a durable reclaimable:true
-    cannot survive a failed re-probe, worktree present or not [REV1-F3].
-    """
-    if lane.get("status") not in _TERMINAL_STATUSES:
-        return None
-    lane_id = str(lane.get("lane_id") or "").strip()
-    branch = str(lane.get("branch") or "").strip()
-    if not lane_id or not branch:
-        return None
-    if branch_refs is None:
-        return lane_id
-    if _lane_refname(branch) not in branch_refs:
-        return None
-    return lane_id
-
-
 # Explicit (worktree, checkout) mapping for the branch question. A pair that
 # is not a key here is an unadmitted case: counted and logged, never a silent
 # skip. ``absent+free`` is the post-teardown pair that can reach a positive

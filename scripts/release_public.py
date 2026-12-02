@@ -365,12 +365,12 @@ def git_mirror_packages() -> list[str]:
     return [line for line in out.splitlines() if line.strip()]
 
 
-def release_plan() -> dict[str, object]:
+def release_plan(requested_tag: str | None = None) -> dict[str, object]:
     """Canonical machine-readable release plan from scripts/release.sh."""
-    out = _run_text(
-        ["bash", str(RELEASE_SCRIPT), "plan", "--json"],
-        timeout_s=_LOCAL_SCRIPT_TIMEOUT_S,
-    )
+    argv = ["bash", str(RELEASE_SCRIPT), "plan", "--json"]
+    if requested_tag is not None:
+        argv.append(requested_tag)
+    out = _run_text(argv, timeout_s=_LOCAL_SCRIPT_TIMEOUT_S)
     return json.loads(out)
 
 
@@ -381,6 +381,7 @@ def build_report(
     plan: dict[str, object],
     packages: list[str],
     allow_higher_existing_tags: bool = False,
+    monorepo_tag_override: str | None = None,
 ) -> dict[str, object]:
     """Assemble the full release-public report (the --json payload).
 
@@ -427,12 +428,14 @@ def build_report(
             }
         )
 
+    monorepo = plan.get("monorepo", {}) or {}
+    selected_tag = monorepo_tag_override or monorepo.get("requested_tag") or monorepo.get("suggested_next_tag")
     return {
         "mode": "execute" if execute else "dry-run",
         "confirmed": confirmed,
         "will_mutate": will_mutate,
         "public_remote": os.environ.get("RELEASE_PUBLIC_REMOTE", PUBLIC_GIT_REMOTE),
-        "monorepo_tag": (plan.get("monorepo", {}) or {}).get("suggested_next_tag"),
+        "monorepo_tag": selected_tag,
         "allow_higher_existing_tags": allow_higher_existing_tags,
         "steps": steps,
         "git_mirror_packages": list(packages),
@@ -595,12 +598,13 @@ def run(argv: list[str]) -> int:
             plan=plan,
             packages=packages,
             allow_higher_existing_tags=bool(args.allow_higher_existing_tags),
+            monorepo_tag_override=args.monorepo_tag,
         )
         rc = _abort_local_script_timeout(report, operation="release manifest package listing", exc=exc)
         _emit_report(report, as_json=bool(args.json))
         return rc
     try:
-        plan = release_plan()
+        plan = release_plan(args.monorepo_tag) if args.monorepo_tag else release_plan()
     except subprocess.TimeoutExpired as exc:
         report = build_report(
             execute=execute,
@@ -608,6 +612,7 @@ def run(argv: list[str]) -> int:
             plan=plan,
             packages=packages,
             allow_higher_existing_tags=bool(args.allow_higher_existing_tags),
+            monorepo_tag_override=args.monorepo_tag,
         )
         rc = _abort_local_script_timeout(report, operation="release plan", exc=exc)
         _emit_report(report, as_json=bool(args.json))
@@ -618,7 +623,21 @@ def run(argv: list[str]) -> int:
         plan=plan,
         packages=packages,
         allow_higher_existing_tags=bool(args.allow_higher_existing_tags),
+        monorepo_tag_override=args.monorepo_tag,
     )
+
+    latest_tag = (plan.get("monorepo", {}) or {}).get("latest_tag")
+    if args.monorepo_tag and isinstance(latest_tag, str) and _MONOREPO_TAG_RE.fullmatch(latest_tag):
+        requested_version = _version_triple(args.monorepo_tag[1:])
+        latest_version = _version_triple(latest_tag[1:])
+        if requested_version is not None and latest_version is not None and requested_version <= latest_version:
+            sys.stderr.write(
+                f"[release-public] ABORT: requested monorepo tag {args.monorepo_tag} "
+                f"must be greater than latest monorepo tag {latest_tag}.\n"
+            )
+            report["preparation"] = dict(status="preparation_failed")
+            _emit_report(report, as_json=bool(args.json))
+            return 1
 
     rc = _execute(report, publish=execute)
     if rc not in (0, 3) and "publication" not in report:
@@ -1281,6 +1300,14 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         ),
     )
     parser.add_argument("--prepared", help="Content-addressed plan ID for a publication operation.")
+    parser.add_argument(
+        "--monorepo-tag",
+        default=None,
+        help=(
+            "Override the default patch increment (suggested_next_tag) with an explicit "
+            "three-part consumer monorepo tag vX.Y.Z (for example, v0.2.0)."
+        ),
+    )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
         "--dry-run",
@@ -1314,6 +1341,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         ),
     )
     args = parser.parse_args(argv)
+    if args.monorepo_tag is not None:
+        if args.command is not None or args.prepared is not None:
+            parser.error("--monorepo-tag cannot be used with --prepared or a subcommand")
+        if _MONOREPO_TAG_RE.fullmatch(args.monorepo_tag) is None:
+            parser.error("--monorepo-tag must be a three-part consumer tag in vX.Y.Z format")
     if args.command in ("verify-publication", "publication-status", "reconcile-publication"):
         if args.execute or not args.prepared:
             parser.error(f"{args.command} requires --prepared and does not accept --execute")

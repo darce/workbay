@@ -25,6 +25,7 @@ from typing import Any
 
 from workbay_protocol.review_impact import is_blocking
 
+from . import canon_telemetry
 from .concept_embed_hook import embed_concept_on_write
 from .coordination_declaration import immutable_fact_condition, native_fact_provenance_issue
 from .current_task_rendering import _collect_task_snapshot
@@ -68,6 +69,8 @@ from .slice_decision import classify_decision_id, is_slice_complete_decision
 
 _log = logging.getLogger(__name__)
 _DECISION_LINT_MODULE = "workbay_canon_lint.adapters.decision"
+# The built-in decision checks target rules from this release.
+_DECISION_LINT_CANON_VERSION = "0.27.1"
 # These phrase matches raise questions for review when workbay-canon-lint is not
 # installed. Return shape matches workbay_canon_lint.adapters.decision.
 _DECISION_LINT_HINTS = (
@@ -269,7 +272,7 @@ def _normalize_reversal_fields(
     return supersedes_decision_id, cleaned_cause, None
 
 
-def _lint_decision_text(decision: str, rationale: str = "") -> list[dict]:
+def _lint_decision_text(decision: str, rationale: str = "") -> tuple[list[dict], int]:
     try:
         adapter = import_module(_DECISION_LINT_MODULE)
     except ModuleNotFoundError as exc:
@@ -289,18 +292,62 @@ def _lint_decision_text(decision: str, rationale: str = "") -> list[dict]:
                         "matched_signal": match.group(),
                     }
                 )
-        return advisories
-    return list(adapter.lint_decision_text(decision, rationale))
+        return advisories, len(_DECISION_LINT_HINTS)
+    # The adapter evaluates its policy checks and one performance check per decision.
+    checks_run = len(getattr(adapter, "_CHECKS", ())) + 1
+    return list(adapter.lint_decision_text(decision, rationale)), checks_run
 
 
-def _attach_decision_lint_advisories(receipt: dict) -> None:
+def _attach_decision_lint_advisories(receipt: dict, *, committed: bool) -> tuple[list[dict], int] | None:
     try:
         stored = receipt["data"]["decision"]
-        advisories = _lint_decision_text(stored["decision"], stored["rationale"] or "")
-        if advisories:
-            receipt["data"]["canon_lint_advisories"] = advisories
+        advisories, checks_run = _lint_decision_text(stored["decision"], stored["rationale"] or "")
     except Exception:
-        _log.warning("Canon decision lint failed", exc_info=True)
+        phase = "Post-commit" if committed else "Pre-commit"
+        _log.warning("%s Canon decision lint failed", phase, exc_info=True)
+        return None
+    if advisories:
+        receipt["data"]["canon_lint_advisories"] = advisories
+    return advisories, checks_run
+
+
+def _attach_reversal_candidates(conn: sqlite3.Connection, receipt: dict) -> None:
+    stored = receipt["data"]["decision"]
+    if stored["supersedes_decision_id"] is not None:
+        return
+    try:
+        candidates = canon_telemetry.detect_reversal_candidates(
+            conn,
+            task_ref=stored["task_ref"],
+            decision=stored["decision"],
+            rationale=stored["rationale"] or "",
+            canon_rules_cited=json.loads(stored["canon_rules_cited_json"] or "[]"),
+            supersedes_decision_id=None,
+        )
+    except Exception:
+        _log.warning("Canon reversal candidate lookup failed", exc_info=True)
+        return
+    if candidates:
+        receipt["data"]["reversal_candidates"] = candidates
+
+
+def _persist_decision_lint_run(conn: sqlite3.Connection, stored: dict, lint_run: tuple[list[dict], int]) -> None:
+    advisories, checks_run = lint_run
+    try:
+        canon_telemetry.record_canon_lint_run(
+            conn,
+            surface="decision",
+            canon_version=_DECISION_LINT_CANON_VERSION,
+            task_ref=stored["task_ref"],
+            lane_id=stored["lane_id"],
+            findings=advisories,
+            checks_run=checks_run,
+        )
+    except Exception:
+        # The committed decision survives incompatible telemetry schemas and
+        # deadline expiry during the independent telemetry write.
+        conn.rollback()
+        _log.warning("Canon decision lint telemetry could not be recorded", exc_info=True)
 
 
 def record_decision(
@@ -351,6 +398,17 @@ def record_decision(
         write_deadline(deadline),
         _get_db_connection(**({"deadline": deadline} if deadline is not None else {})) as conn,
     ):
+        lint_run = None
+
+        def prepare_receipt(receipt: dict) -> None:
+            nonlocal lint_run
+            if not receipt["data"]["idempotent"]:
+                _attach_reversal_candidates(conn, receipt)
+                if validate_receipt is not None:
+                    lint_run = _attach_decision_lint_advisories(receipt, committed=False)
+            if validate_receipt is not None:
+                validate_receipt(receipt)
+
         if deadline is not None:
             conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
         try:
@@ -372,14 +430,22 @@ def record_decision(
                 supersedes_decision_id=supersedes_decision_id,
                 reversal_cause=reversal_cause,
                 influences=influences,
-                validate_receipt=validate_receipt,
+                prepare_receipt=prepare_receipt,
             )
             if deadline is not None:
                 # Refresh immediately before commit, whose busy wait must use
                 # what remains rather than the last statement's old allowance.
                 conn.execute(f"PRAGMA busy_timeout={_handoff_deadline_timeout_ms(deadline)}")
-                conn.commit()
+            # Commit before telemetry so even a SQLite error that rolls back its
+            # whole transaction leaves the decision and influence links durable.
+            conn.commit()
+            if deadline is not None:
                 _handoff_deadline_timeout_ms(deadline)
+            if result["ok"] and not result["data"]["idempotent"]:
+                if validate_receipt is None:
+                    lint_run = _attach_decision_lint_advisories(result, committed=True)
+                if lint_run is not None:
+                    _persist_decision_lint_run(conn, result["data"]["decision"], lint_run)
         except sqlite3.OperationalError as exc:
             if deadline is not None and time.monotonic() >= deadline - 0.005:
                 raise TimeoutError("decision write deadline exceeded") from exc
@@ -388,8 +454,6 @@ def record_decision(
             if deadline is not None:
                 conn.set_progress_handler(None, 0)
     mutation = m if isinstance((m := result.get("mutation")), dict) else {}
-    if validate_receipt is None and result.get("ok") and mutation.get("operation") in {"insert", "update"}:
-        _attach_decision_lint_advisories(result)
     # Insert and DO UPDATE both change the stored rationale and must re-embed;
     # DO NOTHING (operation='noop') must not (PLAN0181-S2REFRESHIDEM-01).
     # Embed the rationale actually persisted on the row, not the caller's
@@ -501,7 +565,7 @@ def _record_decision_with_conn(
     supersedes_decision_id: int | None = None,
     reversal_cause: str | None = None,
     influences: Sequence[Mapping[str, Any]] | None = None,
-    validate_receipt: Callable[[dict], None] | None = None,
+    prepare_receipt: Callable[[dict], None] | None = None,
 ) -> dict:
     if decision_origin is not None and decision_origin not in {"agent", "system"}:
         return _envelope(
@@ -512,10 +576,8 @@ def _record_decision_with_conn(
     resolved_task_ref = _resolve_task_ref(conn, task_ref)
 
     def checked_receipt(receipt: dict) -> dict:
-        if validate_receipt is not None and receipt["ok"]:
-            if not receipt["data"]["idempotent"]:
-                _attach_decision_lint_advisories(receipt)
-            validate_receipt(receipt)
+        if prepare_receipt is not None and receipt["ok"]:
+            prepare_receipt(receipt)
         return receipt
 
     # DURREV-HARM-03: pure-SQL idempotency short-circuit BEFORE actor resolve.
@@ -796,8 +858,8 @@ def _record_decision_with_conn(
         },
         warnings=warnings if warnings else None,
     )
-    # Validation can raise to roll back the decision and its influence links.
-    # Claim a new event ID only after the exact projected receipt fits.
+    # Receipt preparation can raise to roll back the decision and its influence
+    # links. Claim a new event ID only after the exact projected receipt fits.
     checked_receipt(receipt)
     if affected_id is not None:
         if existing_event is None:

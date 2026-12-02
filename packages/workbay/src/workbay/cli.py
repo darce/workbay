@@ -1,14 +1,9 @@
 """``workbay`` console-script entry point.
 
-The front door is a thin wrapper over ``workbay_bootstrap.cli.main``. Its one
-piece of behaviour beyond pass-through: when the user runs ``workbay install``
-without naming an overlay source, default ``--source package`` so the install
-materializes from the published ``workbay-system`` distribution payload — the
-tree the front door actually ships. ``workbay embeddings`` is handled locally
-as the canonical operator toggle (implicit ``Path.cwd()``); every other
-invocation reaches the bootstrap parser verbatim — a blanket inject would break
-``workbay doctor`` / ``status`` with "unrecognized arguments: --source package"
-(``--source`` is an ``install``-subparser argument only).
+The front door handles embeddings, command discovery, auto-fix, handoff reports,
+and installed command plugins. It delegates bootstrap commands to ``workbay_bootstrap.cli``
+and defaults ``workbay install`` to the published overlay payload when the
+caller omits ``--source``.
 """
 
 from __future__ import annotations
@@ -48,7 +43,7 @@ BOOTSTRAP_SUBCOMMANDS: frozenset[str] = frozenset(
     }
 )
 
-# Canonical distribution owner for each shipped WorkBay front-door noun.
+# Canonical distribution owners for the core WorkBay command plugins.
 NOUN_OWNERS: Mapping[str, str] = MappingProxyType(
     {
         "handoff": "mcp-workbay-handoff",
@@ -60,6 +55,11 @@ NOUN_OWNERS: Mapping[str, str] = MappingProxyType(
         "fleet": "mcp-workbay-orchestrator",
     }
 )
+
+_HANDOFF_REPORT_COMMANDS = {
+    "canon-telemetry": "Summarize Canon lint runs and catches from handoff.db.",
+    "sim-curate": "Review recurring findings, blockers, and decision reversals from handoff.db.",
+}
 
 
 def _has_explicit_source(argv: list[str]) -> bool:
@@ -137,11 +137,7 @@ def _collect_handoff_verbs() -> dict[str, list[dict[str, object]]]:
     except ImportError:
         return {}
 
-    tools_by_cli = {
-        entry.cli_name: entry
-        for entry in _build_tool_registry()
-        if entry.cli_name is not None
-    }
+    tools_by_cli = {entry.cli_name: entry for entry in _build_tool_registry() if entry.cli_name is not None}
     by_noun: dict[str, list[dict[str, object]]] = {}
     for verb_spec in NOUN_VERBS:
         tool_entry = tools_by_cli.get(verb_spec.cli_entry_name)
@@ -201,8 +197,10 @@ def collect_commands_manifest() -> list[dict[str, object]]:
 
     Returns a deterministic list sorted by ``(noun, verb)`` where every entry
     carries ``noun``, ``verb``, ``surface_class`` (``"query"`` or ``"action"``),
-    and ``owner_package``.
+    ``owner_package``, and ``side_effect_class``.
     """
+    from workbay_protocol.tool_side_effects import ToolSideEffectClass, classify_surface_action
+
     plugins = _plugin_commands()
     bootstrap_names = _bootstrap_subcommand_names()
     handoff_verbs = _collect_handoff_verbs()
@@ -211,16 +209,28 @@ def collect_commands_manifest() -> list[dict[str, object]]:
     known_providers: dict[str, list[dict[str, object]]] = {
         **handoff_verbs,
         **lane_verbs,
+        "auto-fix": [
+            {
+                "noun": "auto-fix",
+                "verb": "step",
+                "surface_class": "action",
+                "owner_package": "mcp-workbay-handoff",
+            }
+        ],
     }
+    for noun in _HANDOFF_REPORT_COMMANDS:
+        known_providers[noun] = [
+            {"noun": noun, "verb": "report", "surface_class": "query", "owner_package": "mcp-workbay-handoff"}
+        ]
 
-    discovered_nouns: set[str] = {
-        name for name in plugins if name not in bootstrap_names
-    } | {name for name in known_providers if name not in bootstrap_names}
+    discovered_nouns: set[str] = {name for name in plugins if name not in bootstrap_names} | {
+        name for name in known_providers if name not in bootstrap_names
+    }
 
     manifest: list[dict[str, object]] = []
     for noun in sorted(discovered_nouns):
         if noun in known_providers:
-            ep = plugins.get(noun)
+            ep = None if noun in _HANDOFF_REPORT_COMMANDS else plugins.get(noun)
             owner_override = _entry_point_owner(ep, noun) if ep is not None else None
             for item in known_providers[noun]:
                 entry = dict(item)
@@ -229,8 +239,7 @@ def collect_commands_manifest() -> list[dict[str, object]]:
                 manifest.append(entry)
         else:
             ep = plugins[noun]
-            # Fail-closed: registered plugins without a declared surface-class
-            # table are treated as ``action`` so they are never auto-approved.
+            # Opaque plugins can have effects beyond the local workspace.
             manifest.append(
                 {
                     "noun": noun,
@@ -239,6 +248,13 @@ def collect_commands_manifest() -> list[dict[str, object]]:
                     "owner_package": _entry_point_owner(ep, noun),
                 }
             )
+
+    for entry in manifest:
+        effect = classify_surface_action(str(entry["surface_class"]), irreversible=entry["verb"] == "*")
+        # The discovery schema calls the protocol's reversible writes local_reversible.
+        entry["side_effect_class"] = (
+            "local_reversible" if effect is ToolSideEffectClass.REVERSIBLE_WRITE else effect.value
+        )
 
     manifest.sort(key=lambda item: (str(item["noun"]), str(item["verb"])))
     return manifest
@@ -280,10 +296,85 @@ def _run_commands(argv: list[str]) -> int:
         return run_json_command(build_commands_manifest, source="workbay commands")
 
     for entry in collect_commands_manifest():
-        print(
-            f"{entry['noun']} {entry['verb']} "
-            f"[{entry['surface_class']}] ({entry['owner_package']})"
-        )
+        print(f"{entry['noun']} {entry['verb']} [{entry['surface_class']}] ({entry['owner_package']})")
+    return int(ExitCode.OK)
+
+
+def _handoff_report_db_path() -> Path:
+    from workbay_handoff_mcp.config import _resolve_primary_worktree_root
+    from workbay_protocol import resolve_env_alias
+    from workbay_protocol.state_layout import resolve_state_layout
+
+    start = Path(resolve_env_alias("WORKBAY_HANDOFF_WORKSPACE_ROOT") or Path.cwd()).expanduser().resolve()
+    return resolve_state_layout(_resolve_primary_worktree_root(start) or start).state_dir / "handoff.db"
+
+
+def _canon_telemetry_report(db_path: Path, task_ref: str | None) -> dict[str, object]:
+    import sqlite3
+    from contextlib import closing
+
+    from workbay_handoff_mcp.canon_telemetry import summarize_canon_lint_telemetry
+
+    if not db_path.is_file():
+        return summarize_canon_lint_telemetry(None)
+    try:
+        with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)) as conn:
+            return summarize_canon_lint_telemetry(conn, task_ref=task_ref)
+    except (OSError, sqlite3.Error, TypeError, ValueError) as exc:
+        report = summarize_canon_lint_telemetry(None)
+        report["diagnostics"] = [f"Cannot read Canon lint telemetry ({type(exc).__name__})"]
+        return report
+
+
+def _sim_curator_report(db_path: Path, task_ref: str | None) -> dict[str, object]:
+    from dataclasses import asdict, replace
+
+    from workbay_handoff_mcp.sim_curator import curate_handoff
+
+    report = curate_handoff(db_path)
+    if task_ref is not None:
+        # Scope the displayed proposals using the evidence references supplied
+        # by the curator. The recurrence thresholds still use the full snapshot.
+        wanted = task_ref.casefold()
+        proposals = []
+        for proposal in report.proposals:
+            evidence = proposal.evidence_summary.rpartition(". Evidence from ")[2]
+            references = evidence.partition(" includes ")[2].removesuffix(".").split(", ")
+            if any(reference.partition("/")[0].casefold() == wanted for reference in references):
+                proposals.append(proposal)
+        report = replace(report, proposals=tuple(proposals), status="ok" if proposals else "empty")
+    return asdict(report)
+
+
+def _run_handoff_report(argv: list[str]) -> int:
+    import json
+
+    from workbay_protocol.cli_contract import ExitCode, JsonArgumentParser, run_json_command
+
+    name = argv[0]
+    source = f"workbay {name}"
+    parser = JsonArgumentParser(prog=source, description=_HANDOFF_REPORT_COMMANDS[name])
+    parser.add_argument("verb", nargs="?", choices=("report",), help="Display the report.")
+    task_help = (
+        "Summarize lint runs for this task."
+        if name == "canon-telemetry"
+        else "Show proposals whose sampled evidence includes this task."
+    )
+    parser.add_argument("--task-ref", help=task_help)
+    parser.add_argument("--json", action="store_true", help="Emit the report as a compact JSON envelope.")
+    try:
+        args = parser.parse_args(argv[1:])
+    except SystemExit as exc:
+        return exc.code if isinstance(exc.code, int) else int(ExitCode.USAGE)
+
+    reader = _canon_telemetry_report if name == "canon-telemetry" else _sim_curator_report
+
+    def payload() -> dict[str, object]:
+        return {"ok": True, "source": source, "data": reader(_handoff_report_db_path(), args.task_ref)}
+
+    if args.json:
+        return run_json_command(payload, source=source)
+    print(json.dumps(payload()["data"], ensure_ascii=False, indent=2))
     return int(ExitCode.OK)
 
 
@@ -294,6 +385,12 @@ def main(argv: list[str] | None = None) -> int:
         return _run_embeddings(argv)
     if argv[:1] == ["commands"]:
         return _run_commands(argv)
+    if argv and argv[0] in _HANDOFF_REPORT_COMMANDS:
+        return _run_handoff_report(argv)
+    if argv[:1] == ["auto-fix"]:
+        from workbay_handoff_mcp.cli_autofix import run_autofix_cli
+
+        return run_autofix_cli(argv[1:])
 
     plugins = _plugin_commands()
     bootstrap_names = _bootstrap_subcommand_names()

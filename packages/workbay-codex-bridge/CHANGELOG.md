@@ -3,6 +3,11 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.29] — 2026-12-02
+
+### Changed
+- Synchronized family version bump for the `v0.2.0` WorkBay release train.
+
 ## [0.3.28] — 2026-12-01
 
 ### Changed

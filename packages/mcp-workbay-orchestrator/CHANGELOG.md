@@ -3,6 +3,13 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.62] — 2026-12-02
+
+### Changed
+- Ship A2A Phase 0/1 Variant B execution plane (`a2a_dispatch_cas.py`, `a2a_backend_adapter.py` `a2a-remote` adapter, `a2a_adversarial_matrix.py` 13-scenario executable matrix, and `a2a_phase0_benchmark.py`).
+- Land `internal` terminal pub/sub commit-OID and symbolic-ref TOCTOU hardening, opt-in `ValidationReviewController` live review-gate wiring, and relocated-worktree `review_ratchet` binding normalization.
+- Cull verified dead private helpers and sync `_BOUNDARY_RUNTIME_VERSION=0.3.62` for WorkBay `v0.2.0`.
+
 ## [0.3.61] — 2026-12-01
 
 ### Changed

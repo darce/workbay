@@ -358,13 +358,6 @@ def _write_data(root: str | os.PathLike[str], data: dict[str, dict[str, Any]]) -
             pass
 
 
-def _store_state(root: str | os.PathLike[str], backend_id: str, state: BreakerState) -> None:
-    with bounded_file_lock(_state_path(root), deadline_s=LOCK_DEADLINE_S):
-        data = _read_data(root)
-        data[str(backend_id)] = asdict(state)
-        _write_data(root, data)
-
-
 def _log_transition(backend_id: str, old: BreakerState, new: BreakerState) -> None:
     if old.state == new.state:
         return

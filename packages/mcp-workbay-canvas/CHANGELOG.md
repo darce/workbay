@@ -3,6 +3,11 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.1.44] — 2026-12-02
+
+### Changed
+- Bump synchronized WorkBay runtime pins (`mcp-workbay-handoff>=0.3.58`, `mcp-workbay-orchestrator>=0.3.62`) for the `v0.2.0` release family.
+
 ## [0.1.43] — 2026-12-01
 
 ### Changed

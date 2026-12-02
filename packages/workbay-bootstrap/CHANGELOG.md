@@ -3,6 +3,11 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.4.54] — 2026-12-02
+
+### Changed
+- Unify opt-in harness and minimal-footprint `.workbay/state` layout installation, cull verified dead private helpers, and bump pinned `workbay-protocol>=0.3.36` and `workbay-system>=0.4.60` floors for WorkBay `v0.2.0`.
+
 ## [0.4.53] — 2026-12-01
 
 ### Changed

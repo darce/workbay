@@ -393,15 +393,6 @@ def _tool_call_count_status(result: dict[str, Any]) -> str | None:
     return status if isinstance(status, str) and status else None
 
 
-def _tool_call_count_source(result: dict[str, Any]) -> str | None:
-    """Read the adapter-owned source for the tool-call count, if any."""
-    for container in (_phase_timing(result), _raw_payload(result), result):
-        source = container.get("tool_call_count_source")
-        if isinstance(source, str) and source.strip():
-            return source.strip()
-    return None
-
-
 def _payload_num_turns(result: dict[str, Any]) -> int | None:
     """Read turn count only from the dedicated receiver copy (F3).
 

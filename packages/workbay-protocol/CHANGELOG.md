@@ -3,6 +3,12 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.36] — 2026-12-02
+
+### Changed
+- Unify `.workbay/state` layout and consumer root boundary resolution in `state_layout.py` and `release_store.py` (Minimal Footprint P2).
+- Regenerate `compaction-summary.json` schema artifact and update Canon loader pin resolution for WorkBay `v0.2.0`.
+
 ## [0.3.35] — 2026-12-01
 
 ### Changed

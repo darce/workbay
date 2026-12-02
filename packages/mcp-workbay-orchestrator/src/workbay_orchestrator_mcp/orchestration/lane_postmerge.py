@@ -3045,12 +3045,6 @@ def _declared_integration_branches(raw: Mapping[object, object], *, path: Path) 
     return refs
 
 
-def _declared_integration_branch(raw: Mapping[object, object], *, path: Path) -> str | None:
-    """Compatibility reader for callers that consume a single integration ref."""
-    declared = _declared_integration_branches(raw, path=path)
-    return declared[0] if declared else None
-
-
 def _task_manifest_candidates(
     task_ref: str,
     *,

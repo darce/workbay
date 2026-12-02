@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
@@ -8,7 +9,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from workbay_protocol import resolve_env_alias
-from workbay_protocol.state_layout import resolve_state_layout
+from workbay_protocol.state_layout import (
+    CONSOLIDATED_STATE_RELPATH,
+    LEGACY_STATE_RELPATH,
+    STATE_ADMITTED_SUBDIRS,
+    resolve_state_layout,
+)
 
 _DEFAULT_CLOSE_CHECK_COMMAND_TIMEOUT_SECONDS = 600
 
@@ -33,6 +39,75 @@ def _resolve_runtime_path(path_value: str | Path, *, workspace_root: Path) -> Pa
     if not candidate.is_absolute():
         candidate = workspace_root / candidate
     return candidate.resolve()
+
+
+def _relative_to_physical_root(path: Path, root: Path, *, casefold_missing_root: bool = False) -> Path | None:
+    """Return the suffix below a resolved root, including existing case aliases."""
+    if path.is_relative_to(root):
+        return path.relative_to(root)
+    try:
+        root_stat = root.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        if casefold_missing_root:
+            # Guard a possible case alias while both spellings are absent.
+            depth = len(root.parts)
+            prefix = path.parts[:depth]
+            if (
+                len(prefix) == depth
+                and tuple(part.casefold() for part in prefix) == tuple(part.casefold() for part in root.parts)
+                and not os.path.lexists(Path(*prefix))
+            ):
+                return Path(*path.parts[depth:])
+        return None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            # Non-strict resolve() can leave a loop without a physical target.
+            return None
+        raise
+
+    # The leaf may still be absent. An existing ancestor can identify the root.
+    for ancestor in (path, *path.parents):
+        try:
+            ancestor_stat = ancestor.stat()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        if os.path.samestat(ancestor_stat, root_stat):
+            return path.relative_to(ancestor)
+    return None
+
+
+def _state_conflicts_with_install_root(state_dir: Path, install_root: Path) -> bool:
+    admitted = frozenset(name.casefold() for name in STATE_ADMITTED_SUBDIRS)
+    relative = _relative_to_physical_root(state_dir, install_root, casefold_missing_root=True)
+    if relative is not None:
+        first_part = relative.parts[0] if relative.parts else ""
+        name = first_part.casefold()
+        if name not in admitted:
+            return True
+        # Use the canonical child entry itself to validate alternate spellings.
+        admitted_root = install_root / name
+        if admitted_root.is_symlink() or _relative_to_physical_root(install_root / first_part, admitted_root) is None:
+            return True
+
+    # Any symlink child can extend installer ownership beyond .workbay.
+    try:
+        entries = list(install_root.iterdir())
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except PermissionError:
+        # An unreadable root can hide symlink targets.
+        return True
+
+    for entry in entries:
+        if not entry.is_symlink():
+            continue
+        try:
+            target = entry.resolve()
+        except (OSError, RuntimeError):
+            continue
+        if _relative_to_physical_root(state_dir, target, casefold_missing_root=True) is not None:
+            return True
+    return False
 
 
 def _resolve_primary_worktree_root(start_dir: Path) -> Path | None:
@@ -211,42 +286,19 @@ class RuntimeConfig:
             if git_workspace_root is not None
             else resolved_workspace_root
         )
-        # Shared precedence: explicit state_dir, environment, workspace default.
-        # for_repo delegates here after selecting the primary worktree. The
-        # layout is lexical; canonicalize here so the guard below judges the
-        # physical path (internal) and every precedence step resolves
-        # exactly as _resolve_runtime_path / (root / ".task-state").resolve() did.
-        resolved_state_dir = resolve_state_layout(resolved_workspace_root, state_dir=state_dir).state_dir.resolve()
-
-        # Refuse state under the bootstrap-owned install root (.workbay). Relative
-        # to this workspace_root only — a clone that *is* nested under some outer
-        # .workbay remains valid so long as its own state is not under its own
-        # .workbay (ARCH-13: make the wrong state unrepresentable).
-        #
-        # Resolve the comparison root: ``resolved_state_dir`` already follows
-        # symlinks via ``_resolve_runtime_path`` / ``Path.resolve()``. Without
-        # resolving ``workspace/.workbay`` the same way, a symlink install root
-        # makes ``relative_to`` raise ValueError and the guard fails open
-        # (internal). Non-strict resolve still yields a usable absolute path
-        # when ``.workbay`` does not exist yet.
-        bootstrap_owned_root = (resolved_workspace_root / ".workbay").resolve()
-        try:
-            resolved_state_dir.relative_to(bootstrap_owned_root)
-        except ValueError:
-            pass
-        else:
-            # Name the logical default path without resolving it: if
-            # workspace/.task-state is a symlink into .workbay, the resolved
-            # form is the path we just refused — do not tell the operator to
-            # "move state to" that refused location. [SEC-01]
-            logical_default = resolved_workspace_root / ".task-state"
+        # The shared resolver is lexical. Enforce installer containment on
+        # the actual handoff and install paths.
+        layout = resolve_state_layout(resolved_workspace_root, state_dir=state_dir)
+        resolved_state_dir = layout.state_dir.resolve()
+        install_root = layout.install_root.resolve()
+        if _state_conflicts_with_install_root(resolved_state_dir, install_root):
+            logical_default = resolved_workspace_root / LEGACY_STATE_RELPATH
+            consolidated_default = resolved_workspace_root / CONSOLIDATED_STATE_RELPATH
             raise ConsumerRootResolutionError(
-                f"state_dir {resolved_state_dir} must not sit at or inside the "
-                f"bootstrap-owned install root {bootstrap_owned_root}. "
-                f"Handoff runtime state must live outside that install root "
-                f"(typical layout path: {logical_default}; if that path is a "
-                f"symlink into .workbay, replace it with a real directory "
-                f"outside the install root)."
+                f"state_dir {resolved_state_dir} must not sit at or inside an installer-owned directory. "
+                f"Within {install_root}, handoff state is allowed only under {', '.join(STATE_ADMITTED_SUBDIRS)}. "
+                f"Use a dedicated runtime state directory such as {logical_default} or {consolidated_default}. "
+                "Check the destination if a symlink is involved."
             )
         resolved_current_task_path = (
             _resolve_runtime_path(current_task_path, workspace_root=resolved_workspace_root)

@@ -3,6 +3,13 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.58] — 2026-12-02
+
+### Changed
+- Introduce `embeddings/_platform.py` OS-portability layer (observable `boot_id_degraded`, `/usr/sbin/sysctl` lookup on Darwin, XNU-safe process-group teardown, `peer_uid`, and explicit `home_dir` injection for host/repo Unix-socket isolation).
+- Wire live SoL-Pi compaction reduction (`economic_gate`, T4 `wb-handle://` elision, hardened `verify_log_summary`) and live `canon_telemetry.py` persistence (`handoff_canon_lint_runs`, reversal candidate detection, empirical Canon brief rule selection).
+- Harden `.workbay/state` consumer root guard (`config.py`) against direct and case-variant symlinks across ext4 and APFS, and cull verified dead private helpers.
+
 ## [0.3.57] — 2026-12-01
 
 ### Changed

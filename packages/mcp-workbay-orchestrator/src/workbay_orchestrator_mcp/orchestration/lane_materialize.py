@@ -196,12 +196,6 @@ def _default_run_git(args: Sequence[str], *, cwd: Path | str) -> subprocess.Comp
         ) from exc
 
 
-def _default_load_manifest(task_ref: str) -> Mapping[str, Any]:
-    from workbay_orchestrator_mcp.orchestration.lane_manifest import load_manifest
-
-    return load_manifest(task_ref)
-
-
 def _default_get_row(task_ref: str, lane_id: str) -> Mapping[str, Any] | None:
     """Look up the ``worktree_lanes`` row; None when missing or unreadable."""
     try:
