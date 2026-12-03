@@ -544,6 +544,10 @@ tla-drift-check: ## Fail (exit 1) when generated TLA+ modules drift from the cha
 tla-check: tla-drift-check ## TLC on every cfg vs expected_verdicts.json with the pinned jar (exit 2 = tlc_unavailable, 3 = refused; never PASS without TLC)
 	.venv/bin/python scripts/check_tla.py --pin $(TLA_PIN) --specs $(TLA_DIR) --expected $(TLA_DIR)/expected_verdicts.json --scratch .task-state/tla/scratch --java $(TLA_JAVA) --report .task-state/tla/tla-check.json
 
+.PHONY: audit-state-machines
+audit-state-machines: ## Audit changed files for undeclared state machines against state_machine_registry.yaml
+	.venv/bin/workbay audit-state-machines --changed $(AUDIT_SM_ARGS)
+
 .PHONY: check-boundary-runtime-pin
 check-boundary-runtime-pin: ## Verify the shipped boundary runtime pins match the orchestrator version
 	"$(JUDGE_PYTHON)" scripts/check_boundary_runtime_pin.py
@@ -563,6 +567,14 @@ lane-census: ## Dry-run stale remote-lane census. Pass CENSUS_ARGS="--task-ref X
 .PHONY: lane-land
 lane-land: ## Land one lane with a receipt from its canonical workspace root: LAND_ARGS="--task <ref> --lane <id> --expected-tip <40hex> --integration-ref <feature-ref> [--run-id <32hex>]" (integration-ref defaults to main)
 	.venv/bin/python -m workbay_orchestrator_mcp.orchestration.lane_land --workspace-root . $(LAND_ARGS)
+
+.PHONY: wave-launch wave-status wave-collect wave-land
+wave-launch: ## Publish a VM wave. Pass WAVE_ARGS="--manifest PATH --remote URL".
+wave-status: ## Read a collected wave. Pass WAVE_ARGS="--wave ID --store-path PATH".
+wave-collect: ## Collect a VM wave. Pass WAVE_ARGS="--wave ID --remote URL --store-path PATH [--task-ref REF]".
+wave-land: ## Preview local wave landing. Include --apply in WAVE_ARGS to land.
+wave-launch wave-status wave-collect wave-land:
+	@$(JUDGE_PYTHON) -m workbay_orchestrator_mcp.orchestration.wave_cli $(@:wave-%=%) $(WAVE_ARGS)
 
 .PHONY: lane-drain
 lane-drain: ## Preview eligible lanes (dry run unless --apply is passed); main needs --allow-mainline and --lane. Pass flags in DRAIN_ARGS.
@@ -1071,6 +1083,10 @@ check-consumer-install: ## Replay the documented consumer install against an exp
 .PHONY: release-public
 release-public: ## Orchestrate the public-release flow (dry-run by default); FLAGS=--execute to push/tag after confirmation, FLAGS=--json for machine-readable output
 	python scripts/release_public.py $(FLAGS)
+
+.PHONY: release-rehearsal
+release-rehearsal: ## Rehearse full export + install-check + prepare against a local bare mirror (0 GitHub API calls)
+	$(JUDGE_PYTHON) scripts/release_public.py --rehearsal-mirror $(FLAGS)
 
 .PHONY: release-monorepo
 # The provenance line below is the post-push CONFIRMATION step: origin presence

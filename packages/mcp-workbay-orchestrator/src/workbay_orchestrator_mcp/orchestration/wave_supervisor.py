@@ -71,7 +71,8 @@ _REPLAY_REQUIRED_FIELDS: dict[str, dict[str, type]] = {
 _REPLAY_OPTIONAL_FIELDS: dict[str, dict[str, type]] = {
     "lane.submitted": {"admission": dict},
     "lane.admission_deferred": {"admission": dict},
-    "lane.gated": {"probe": int},
+    "lane.collected": {"evidence": dict},
+    "lane.gated": {"probe": int, "evidence": dict},
     "lane.failed": {"detail": str},
     "lane.parked": {"detail": str, "blocker": str, "attempt": int, "ok": bool, "tip": str},
     "wave.refused": {"problems": list},
@@ -395,6 +396,7 @@ def step(ctx: SupervisorContext) -> list[SupervisorEvent]:
         collected["branch"] = branch
         collected["tip"] = tip
         collected["detail"] = detail if isinstance(detail, str) else ""
+        collected.update(_journal_evidence_fields(result))
         new_events.append(_emit(ctx, wave, "lane.collected", collected))
         if ctx.should_stop():
             return new_events
@@ -435,25 +437,19 @@ def step(ctx: SupervisorContext) -> list[SupervisorEvent]:
             reason = gate_result.get("reason", "")
             if not isinstance(reason, str):
                 reason = "invalid_gate_result"
+            gated = {
+                "lane_id": lane_id,
+                "ok": gate_result["ok"],
+                "reason": reason,
+                "tip": lane_state["tip"],
+                **_journal_evidence_fields(gate_result),
+            }
+            if not gate_result["ok"]:
+                probes += 1
+                gated["probe"] = probes
+            new_events.append(_emit(ctx, wave, "lane.gated", gated))
             if gate_result["ok"]:
-                new_events.append(
-                    _emit(
-                        ctx,
-                        wave,
-                        "lane.gated",
-                        {"lane_id": lane_id, "ok": True, "reason": reason, "tip": lane_state["tip"]},
-                    )
-                )
                 break
-            probes += 1
-            new_events.append(
-                _emit(
-                    ctx,
-                    wave,
-                    "lane.gated",
-                    {"lane_id": lane_id, "ok": False, "probe": probes, "reason": reason, "tip": lane_state["tip"]},
-                )
-            )
             if probes == 2:
                 new_events.append(
                     _emit(
@@ -688,6 +684,15 @@ def _admission_fields(decision: wave_admission.AdmissionDecision | None) -> dict
         # Every field already copied is bounded independently.
         return {"admission": admission}
     return {"admission": admission}
+
+
+def _journal_evidence_fields(result: Mapping[str, Any]) -> dict[str, Any]:
+    evidence = result.get("evidence")
+    if not isinstance(evidence, Mapping) or not evidence:
+        return {}
+    from workbay_orchestrator_mcp.orchestration.wave_executor import _bounded_evidence
+
+    return {"evidence": _bounded_evidence(evidence)}
 
 
 def _record_admission_deferral(

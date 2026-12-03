@@ -3,6 +3,11 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.38] — 2026-12-03
+
+### Added
+- Register six proven TLA+ state machines and `wave_supervisor_lifecycle`, bringing the canonical registry to 17 machines.
+
 ## [0.3.37] — 2026-12-03
 
 ### Added

@@ -983,6 +983,8 @@ def _validated_playbook_files(command: str, paths: list[str] | None, workspace_r
 
 
 def _build_parser() -> argparse.ArgumentParser:
+    from workbay_orchestrator_mcp.orchestration import wave_cli
+
     parser = argparse.ArgumentParser(
         prog="mcp-workbay-orchestrator",
         description=f"{BRAND_NAME} Orchestrator MCP server.",
@@ -1006,6 +1008,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--exports-dir", type=Path, default=None, help="Exports directory (default: <state-dir>/exports)."
     )
     subparsers = parser.add_subparsers(dest="command")
+    wave_cli.add_subcommands(subparsers.add_parser("wave", help="Operate VM-resident waves from the host."))
 
     retention = subparsers.add_parser("resource-retention", help="Registered-resource lifecycle (dry-run by default).")
     retention.add_argument("resource_command", choices=("plan", "probe", "status", "history", "apply", "verification"))
@@ -1562,6 +1565,10 @@ def _build_parser() -> argparse.ArgumentParser:
 def main() -> None:
     parser = _build_parser()
     args = parser.parse_args()
+    if args.command == "wave":
+        from workbay_orchestrator_mcp.orchestration import wave_cli
+
+        raise SystemExit(wave_cli.dispatch(args, default_repo=args.workspace_root))
     if args.command == "review-stage-reap":
         env = checkout_git_env()
         if env != os.environ:

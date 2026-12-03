@@ -3,6 +3,11 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.1.10] — 2026-12-03
+
+### Fixed
+- Add `adapters/__init__.py` to qualify adapters as a regular package.
+
 ## [0.1.9] — 2026-12-03
 
 ### Changed

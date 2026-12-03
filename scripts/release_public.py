@@ -23,9 +23,10 @@ import subprocess
 import sys
 import tempfile
 import tomllib
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Callable, NamedTuple
+from urllib.parse import unquote_to_bytes
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MANIFEST_HELPER = REPO_ROOT / "scripts" / "release_manifest.py"
@@ -468,6 +469,8 @@ def set_install_check_verdict(
 def render_text(report: dict[str, object]) -> str:
     lines: list[str] = []
     mode = report["mode"]
+    if report.get("rehearsal_mirror"):
+        mode = f"{mode} (local bare mirror rehearsal)"
     lines.append(f"[release-public] mode: {mode}")
     lines.append(f"[release-public] public remote: {report['public_remote']}")
     if report.get("status_table") in {"pre_mutation", "post_mutation"}:
@@ -512,6 +515,8 @@ def render_text(report: dict[str, object]) -> str:
             "[release-public] --execute requested but not confirmed — "
             "no network-mutating step ran (git push / tag push skipped)."
         )
+    elif report.get("rehearsal_mirror"):
+        lines.append("[release-public] Rehearsal plans are discarded after the run.")
     elif report["mode"] == "dry-run":
         lines.append(
             "[release-public] dry-run only — no network mutation performed. "
@@ -553,7 +558,6 @@ def run(argv: list[str]) -> int:
         return _audit_tags(as_json=bool(args.json))
 
     execute = bool(args.execute)
-    confirmed = False
     # Automation never opens an implicit prompt. Exact approval is a separate
     # operator-only operation, after a concrete retained plan has been printed.
     if args.command in ("publication-setup", "approve-publication", "verify-publication",
@@ -585,46 +589,66 @@ def run(argv: list[str]) -> int:
         _emit_report(report, as_json=bool(args.json))
         return rc
 
+    if args.rehearsal_mirror is not None:
+        return _run_rehearsal(args)
+    return _run_pipeline(args)
+
+
+def _run_rehearsal(args: argparse.Namespace) -> int:
+    with tempfile.TemporaryDirectory(prefix="workbay-release-rehearsal-") as directory:
+        scratch = Path(directory).resolve()
+        if args.rehearsal_mirror == "auto":
+            import release_publication as publication
+
+            bare_path = scratch / "mirror.git"
+            try:
+                publication.git(scratch, "init", "--bare", "--initial-branch=main", "--template=", str(bare_path))
+            except (OSError, subprocess.SubprocessError) as exc:
+                sys.stderr.write(f"[release-public] ABORT: cannot initialize rehearsal mirror: {exc}\n")
+                return 1
+        else:
+            bare_path = args.rehearsal_mirror
+
+        prepared_root = "RELEASE_PUBLIC_PREPARED_ROOT"
+        old_root = os.environ.get(prepared_root)
+        try:
+            os.environ[prepared_root] = str(scratch / "prepared")
+            return _run_pipeline(args, rehearsal_remote=bare_path.as_uri())
+        finally:
+            if old_root is None:
+                os.environ.pop(prepared_root, None)
+            else:
+                os.environ[prepared_root] = old_root
+
+
+def _run_pipeline(args: argparse.Namespace, *, rehearsal_remote: str | None = None) -> int:
     # These helpers run before the normal report is assembled. Keep their
     # timeout handlers here so an expiry can still build and emit an abort report.
+    execute = bool(args.execute)
     packages: list[str] = []
     plan: dict[str, object] = {}
+    operation = "release manifest package listing"
+    timeout = None
     try:
         packages = git_mirror_packages()
-    except subprocess.TimeoutExpired as exc:
-        report = build_report(
-            execute=execute,
-            confirmed=confirmed,
-            plan=plan,
-            packages=packages,
-            allow_higher_existing_tags=bool(args.allow_higher_existing_tags),
-            monorepo_tag_override=args.monorepo_tag,
-        )
-        rc = _abort_local_script_timeout(report, operation="release manifest package listing", exc=exc)
-        _emit_report(report, as_json=bool(args.json))
-        return rc
-    try:
+        operation = "release plan"
         plan = release_plan(args.monorepo_tag) if args.monorepo_tag else release_plan()
     except subprocess.TimeoutExpired as exc:
-        report = build_report(
-            execute=execute,
-            confirmed=confirmed,
-            plan=plan,
-            packages=packages,
-            allow_higher_existing_tags=bool(args.allow_higher_existing_tags),
-            monorepo_tag_override=args.monorepo_tag,
-        )
-        rc = _abort_local_script_timeout(report, operation="release plan", exc=exc)
-        _emit_report(report, as_json=bool(args.json))
-        return rc
+        timeout = exc
     report = build_report(
         execute=execute,
-        confirmed=confirmed,
+        confirmed=False,
         plan=plan,
         packages=packages,
         allow_higher_existing_tags=bool(args.allow_higher_existing_tags),
         monorepo_tag_override=args.monorepo_tag,
     )
+    if rehearsal_remote is not None:
+        report.update(rehearsal_mirror=True, public_remote=rehearsal_remote)
+    if timeout is not None:
+        rc = _abort_local_script_timeout(report, operation=operation, exc=timeout)
+        _emit_report(report, as_json=bool(args.json))
+        return rc
 
     latest_tag = (plan.get("monorepo", {}) or {}).get("latest_tag")
     if args.monorepo_tag and isinstance(latest_tag, str) and _MONOREPO_TAG_RE.fullmatch(latest_tag):
@@ -1104,7 +1128,11 @@ def _execute(report: dict[str, object], *, publish: bool = True) -> int:
     if publish and _run_release_gates(report) != 0:
         return 1
 
-    remote = os.environ.get("RELEASE_PUBLIC_REMOTE", PUBLIC_GIT_REMOTE)
+    rehearsal = report.get("rehearsal_mirror")
+    remote = str(report["public_remote"])
+    if rehearsal and "%" in remote:
+        # Publication's local path checks use literal filesystem paths.
+        remote = os.fsdecode(unquote_to_bytes(remote.removeprefix("file://")))
     try:
         package_paths = _package_paths()
     except subprocess.TimeoutExpired as exc:
@@ -1187,6 +1215,8 @@ def _execute(report: dict[str, object], *, publish: bool = True) -> int:
             return _abort_install_check_payload(report, exc)
         if check_rc != 0:
             return check_rc
+        if rehearsal and _run_release_gates(report) != 0:
+            return 1
 
         if publication.source_identity(REPO_ROOT) != source_before:
             return _publication_hold(report, "source_changed_during_preparation")
@@ -1196,6 +1226,8 @@ def _execute(report: dict[str, object], *, publish: bool = True) -> int:
                     install_command=_install_check_command(),
                     install_step=_install_check_step(report), receipt=report.get("install_receipt"))
         try:
+            if rehearsal and publication.remote_identity(REPO_ROOT, remote)["push_url"] != remote:
+                return _publication_hold(report, "rehearsal_mirror_url_rewritten")
             plan_id, subject = publication.prepare(REPO_ROOT, export_dir, remote=remote,
                 refspecs=["HEAD:refs/heads/main", *[f"HEAD:refs/tags/{tag}" for tag in tags]],
                 gate=gate, release=dict(report=report, tags=tags, monorepo_tag=str(monorepo_tag)))
@@ -1204,9 +1236,9 @@ def _execute(report: dict[str, object], *, publish: bool = True) -> int:
         report["prepared"] = dict(plan_id=plan_id, subject=subject,
                                   path=str(publication.store(REPO_ROOT) / plan_id))
         report["preparation"] = dict(status="prepared", plan_id=plan_id)
-        # Concrete tuple precedes any request for human authorization, including
-        # the legacy front door used by automation and the independent oracle.
-        sys.stderr.write("[release-public] prepared " + json.dumps(report["prepared"]) + "\n")
+        if not rehearsal:
+            # Report the retained subject before any request for authorization.
+            sys.stderr.write("[release-public] prepared " + json.dumps(report["prepared"]) + "\n")
         if not publish:
             report["publication"] = dict(status="prepared", plan_id=plan_id)
             return 0
@@ -1225,8 +1257,26 @@ def _execute(report: dict[str, object], *, publish: bool = True) -> int:
 
 
 def _publication_hold(report: dict, reason: str) -> int:
-    report["publication"] = dict(status="publication_held", reason=reason,
+    publication = dict(status="publication_held", reason=reason,
         next_action="Inspect prepared plan; operator approves its digest; retry --execute --prepared <plan_id>")
+    rate_limit = "remote_namespace_unknown:github_rate_limit"
+    if reason.startswith(rate_limit):
+        message = "GitHub API rate limit exhausted"
+        reset = re.fullmatch(r":reset=([0-9]+)", reason.removeprefix(rate_limit))
+        if reset is not None:
+            try:
+                epoch = int(reset[1])
+                utc = datetime.fromtimestamp(epoch, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+            except (ValueError, OverflowError, OSError):
+                pass  # Keep the generic retry guidance when the reset time is unusable.
+            else:
+                publication.update(rate_limit_reset_epoch=epoch, rate_limit_reset_utc=utc)
+                message += f" (resets at {utc})"
+        publication["next_action"] = (
+            f"{message}. Retry --execute --prepared <plan_id> after reset, use --rehearsal-mirror "
+            "for dry-runs, or configure RELEASE_PUBLIC_GITHUB_READONLY_TOKEN_FILE."
+        )
+    report["publication"] = publication
     report["will_mutate"] = False
     sys.stderr.write(f"[release-public] publication_held: {reason}\n")
     return 3
@@ -1242,8 +1292,8 @@ def _effect_prepared(report: dict, plan_id: str) -> int:
         report["mode"] = "execute"
         report["prepared"] = dict(plan_id=plan_id, subject=subject,
                                   path=str(publication.store(REPO_ROOT) / plan_id))
-        # Dry-run preparation does not run release gates. A retained plan from
-        # that path must pass them before its first publication effect.
+        # A retained plan from a regular dry-run must pass release gates before
+        # its first publication effect.
         checked = {gate.get("check") for gate in frozen.get("release_gates", [])
                    if gate.get("verdict") == "pass" and gate.get("returncode") == 0}
         if checked != {"check_boundary_runtime_pin", "release_consumer_rehearsal"}:
@@ -1281,13 +1331,26 @@ def _effect_prepared(report: dict, plan_id: str) -> int:
         return _publication_hold(report, str(exc))
 
 
+def _local_bare_mirror(value: str) -> Path:
+    import release_publication as publication
+
+    if not value or re.match(r"[^/]+:|//", value):
+        raise ValueError("expected a local path")
+    path = Path(value).resolve(strict=True)
+    # Pin the Git directory so discovery cannot walk up from a nested path.
+    if publication.git(path, "--git-dir=.", "rev-parse", "--is-bare-repository") != "true":
+        raise ValueError("Git directory is not bare")
+    return path
+
+
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
+    commands = ("audit-tags", "publication-setup", "approve-publication", "verify-publication",
+                "publication-status", "reconcile-publication")
     parser.add_argument(
         "command",
         nargs="?",
-        choices=("audit-tags", "publication-setup", "approve-publication", "verify-publication",
-                 "publication-status", "reconcile-publication"),
+        choices=commands,
         default=None,
         help=(
             "'verify-publication' reads back the exact approved mirror refs from the Git vault. "
@@ -1300,6 +1363,17 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         ),
     )
     parser.add_argument("--prepared", help="Content-addressed plan ID for a publication operation.")
+    parser.add_argument(
+        "--rehearsal-mirror",
+        nargs="?",
+        const="auto",
+        default=None,
+        metavar="PATH",
+        help=(
+            "Dry-run against a local bare Git directory with temporary plan storage. "
+            "Omit PATH or use 'auto' to create an empty mirror."
+        ),
+    )
     parser.add_argument(
         "--monorepo-tag",
         default=None,
@@ -1341,6 +1415,16 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         ),
     )
     args = parser.parse_args(argv)
+    if args.rehearsal_mirror is not None:
+        if args.execute or args.prepared is not None or args.command is not None or args.rehearsal_mirror in commands:
+            parser.error(
+                "--rehearsal-mirror is dry-run only and cannot be used with --execute, --prepared, or a subcommand"
+            )
+        if args.rehearsal_mirror != "auto":
+            try:
+                args.rehearsal_mirror = _local_bare_mirror(args.rehearsal_mirror)
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                parser.error("--rehearsal-mirror requires an existing local bare Git directory or 'auto'")
     if args.monorepo_tag is not None:
         if args.command is not None or args.prepared is not None:
             parser.error("--monorepo-tag cannot be used with --prepared or a subcommand")

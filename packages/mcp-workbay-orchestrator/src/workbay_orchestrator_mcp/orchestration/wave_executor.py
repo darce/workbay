@@ -34,6 +34,10 @@ _STAGES = ("implement", "review", "fix", "test")
 _MAX_SPEC_BYTES = 256 * 1024
 _MAX_PLAN_BYTES = 128 * 1024
 _MAX_RESULT_BYTES = 16 * 1024
+_MAX_EVIDENCE_BYTES = 4096
+_MAX_VERDICT_FINDINGS = 32
+_REQUIRED_VERDICT_FIELDS = {"schema_version", "job_id", "plan_digest", "stage", "ok"}
+_VERDICT_FIELDS = _REQUIRED_VERDICT_FIELDS | {"findings", "test_summary"}
 _MAX_ARG_COUNT = 256
 _MAX_ARG_BYTES = 4096
 _MAX_TIMEOUT_S = 24 * 60 * 60
@@ -948,22 +952,29 @@ def _collect_job(executor: LaneExecutor, job: dict[str, Any]) -> dict[str, Any]:
             "branch": state["branch"],
             "tip": state.get("candidate_tip") or state["base_sha"],
             "detail": state.get("terminal_reason") or status,
+            **_evidence_fields(state),
         }
     # status() may update process evidence; reload the durable terminal row.
     state = _read_json(job_dir / "state.json")
     tip = state.get("candidate_tip")
+    result = {
+        "ok": False,
+        "branch": state["branch"],
+        "tip": tip if _full_oid(tip, executor.object_length) else state["base_sha"],
+        **_evidence_fields(state),
+    }
     checkout = job_dir / "checkout"
     if isinstance(tip, str) and _full_oid(tip, executor.object_length) and checkout.is_dir():
         branch_ref = f"refs/heads/{state['branch']}"
         checkout_branch = _git(checkout, "rev-parse", "--verify", f"{branch_ref}^{{commit}}")
         if checkout_branch != tip:
-            return {"ok": False, "branch": state["branch"], "tip": tip, "detail": "candidate_ref_mismatch"}
+            return {**result, "detail": "candidate_ref_mismatch"}
         fetch = _fetch_candidate(executor.repo, checkout, tip)
         if fetch != "ok":
-            return {"ok": False, "branch": state["branch"], "tip": tip, "detail": fetch}
+            return {**result, "detail": fetch}
         fetched = _git(executor.repo, "rev-parse", "--verify", f"{tip}^{{commit}}")
         if fetched != tip:
-            return {"ok": False, "branch": state["branch"], "tip": tip, "detail": "fetched_tip_mismatch"}
+            return {**result, "detail": "fetched_tip_mismatch"}
         ancestry = subprocess.run(
             ["git", "-C", str(executor.repo), "merge-base", "--is-ancestor", state["base_sha"], tip],
             stdin=subprocess.DEVNULL,
@@ -974,7 +985,7 @@ def _collect_job(executor: LaneExecutor, job: dict[str, Any]) -> dict[str, Any]:
             env={**_clean_env(), "GIT_OPTIONAL_LOCKS": "0"},
         )
         if ancestry.returncode != 0:
-            return {"ok": False, "branch": state["branch"], "tip": tip, "detail": "candidate_not_based_on_wave"}
+            return {**result, "detail": "candidate_not_based_on_wave"}
         local_ref = f"refs/workbay-lanes/{state['wave']}/{state['lane_id']}/{state['job_id']}"
         _git(executor.repo, "update-ref", local_ref, tip)
         collected = {
@@ -988,10 +999,8 @@ def _collect_job(executor: LaneExecutor, job: dict[str, Any]) -> dict[str, Any]:
         }
         _update_state(job_dir / "state.json", collected=collected)
         detail = "ok" if state.get("pipeline_ok") is True else str(state.get("terminal_reason") or "pipeline_failed")
-        return {"ok": state.get("pipeline_ok") is True, "branch": state["branch"], "tip": tip, "detail": detail}
-    detail = str(state.get("terminal_reason") or "candidate_missing")
-    tip = tip if isinstance(tip, str) and _full_oid(tip, executor.object_length) else state["base_sha"]
-    return {"ok": False, "branch": state["branch"], "tip": tip, "detail": detail}
+        return {**result, "ok": state.get("pipeline_ok") is True, "detail": detail}
+    return {**result, "detail": str(state.get("terminal_reason") or "candidate_missing")}
 
 
 def _validate_gate_evidence(
@@ -1109,13 +1118,88 @@ def create(*, repo: Path, spec: dict[str, Any]) -> tuple[LaneExecutor, Any]:
     return executor, executor.gate
 
 
+def _valid_evidence_text(value: object, limit: int, *, allow_empty: bool = False) -> bool:
+    if not isinstance(value, str) or len(value) > limit or (not value and not allow_empty):
+        return False
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _valid_finding(value: object) -> bool:
+    return (
+        isinstance(value, dict)
+        and value.keys() <= {"finding_id", "severity", "file_path", "description", "fix"}
+        and value.get("severity") in ("high", "medium", "low")
+        and _valid_evidence_text(value.get("finding_id"), 128)
+        and _valid_evidence_text(value.get("file_path"), 256)
+        and _valid_evidence_text(value.get("description"), 512)
+        and ("fix" not in value or _valid_evidence_text(value["fix"], 512, allow_empty=True))
+    )
+
+
+def _valid_test_summary(value: object) -> bool:
+    return (
+        isinstance(value, dict)
+        and value.keys() <= {"command", "passed", "exit_code", "summary"}
+        and _valid_evidence_text(value.get("command"), 256)
+        and type(value.get("passed")) is bool
+        and type(value.get("exit_code")) is int
+        and ("summary" not in value or _valid_evidence_text(value["summary"], 512, allow_empty=True))
+    )
+
+
+def _bounded_evidence(value: object) -> dict[str, Any]:
+    """Copy versioned evidence, preserving record order and bounding serialized bytes."""
+    if not isinstance(value, Mapping) or not value:
+        return {}
+    bounded: dict[str, Any] = {"schema_version": _SCHEMA_VERSION, "test_results": [], "review_findings": []}
+    allowed = {*bounded, "truncated"}
+    truncated = value.get("truncated") is True or any(key not in allowed for key in value)
+    for key, valid in (("test_results", _valid_test_summary), ("review_findings", _valid_finding)):
+        entries = value.get(key, [])
+        if not isinstance(entries, list):
+            truncated = True
+            continue
+        items = bounded[key]
+        for entry in entries:
+            if not valid(entry):
+                truncated = True
+                break
+            items.append(dict(entry))
+            # ASCII-escaped JSON also bounds the journal's compact UTF-8 JSON.
+            try:
+                fits = len(json.dumps(bounded, allow_nan=False)) <= _MAX_EVIDENCE_BYTES
+            except (TypeError, ValueError):
+                fits = False
+            if not fits:
+                items.pop()
+                truncated = True
+                break
+    if truncated:
+        bounded["truncated"] = True
+        # Make space for the marker without displacing earlier test results.
+        for key in ("review_findings", "test_results"):
+            items = bounded[key]
+            while items and len(json.dumps(bounded, allow_nan=False)) > _MAX_EVIDENCE_BYTES:
+                items.pop()
+    return bounded
+
+
+def _evidence_fields(result: Mapping[str, Any]) -> dict[str, Any]:
+    evidence = _bounded_evidence(result.get("evidence"))
+    return {"evidence": evidence} if evidence else {}
+
+
 def _read_verdict(path: Path, state: Mapping[str, Any], stage: str) -> dict[str, Any]:
     try:
         receipt = _read_json(path, max_bytes=_MAX_RESULT_BYTES)
-    except ExecutorError as exc:
+    except (ExecutorError, RecursionError) as exc:
         raise ExecutorError("invalid_verdict") from exc
     if (
-        set(receipt) != {"schema_version", "job_id", "plan_digest", "stage", "ok"}
+        not _REQUIRED_VERDICT_FIELDS <= receipt.keys() <= _VERDICT_FIELDS
         or type(receipt.get("schema_version")) is not int
         or receipt.get("schema_version") != _SCHEMA_VERSION
         or receipt.get("job_id") != state["job_id"]
@@ -1123,6 +1207,16 @@ def _read_verdict(path: Path, state: Mapping[str, Any], stage: str) -> dict[str,
         or receipt.get("stage") != stage
         or type(receipt.get("ok")) is not bool
     ):
+        raise ExecutorError("invalid_verdict")
+    if "findings" in receipt:
+        findings = receipt["findings"]
+        if (
+            not isinstance(findings, list)
+            or len(findings) > _MAX_VERDICT_FINDINGS
+            or any(not _valid_finding(finding) for finding in findings)
+        ):
+            raise ExecutorError("invalid_verdict")
+    if "test_summary" in receipt and not _valid_test_summary(receipt["test_summary"]):
         raise ExecutorError("invalid_verdict")
     return receipt
 
@@ -1337,7 +1431,19 @@ def _run_worker(repo_arg: str, wave: str, job_id: str, plan_digest: str) -> int:
         # exactly zero bytes while keeping verdict files separately bounded.
         log_fd = os.open(os.devnull, os.O_WRONLY)
         stage_number = 0
+        test_results: list[dict[str, Any]] = []
+        review_findings: list[dict[str, Any]] = []
         try:
+
+            def store_evidence() -> None:
+                if test_results or review_findings:
+                    state["evidence"] = _bounded_evidence(
+                        {
+                            "schema_version": _SCHEMA_VERSION,
+                            "test_results": test_results,
+                            "review_findings": review_findings,
+                        }
+                    )
 
             def run_verdict(stage: str) -> tuple[dict[str, Any], int, bool]:
                 nonlocal stage_number
@@ -1367,7 +1473,7 @@ def _run_worker(repo_arg: str, wave: str, job_id: str, plan_digest: str) -> int:
                         verdict = _read_verdict(result_path, state, stage)
                     except ExecutorError:
                         pass
-                evidence = {
+                receipt = {
                     "schema_version": _SCHEMA_VERSION,
                     "job_id": job_id,
                     "plan_digest": plan_digest,
@@ -1379,9 +1485,15 @@ def _run_worker(repo_arg: str, wave: str, job_id: str, plan_digest: str) -> int:
                     "finished_at": finished,
                 }
                 if stage == "review":
-                    state.setdefault("stages", {}).setdefault("reviews", []).append(evidence)
+                    state.setdefault("stages", {}).setdefault("reviews", []).append(receipt)
                 else:
-                    state.setdefault("stages", {})[stage] = evidence
+                    state.setdefault("stages", {})[stage] = receipt
+                if rc == 0 and verdict is not None:
+                    if stage == "review":
+                        review_findings.extend(verdict.get("findings", []))
+                    if "test_summary" in verdict:
+                        test_results.append(verdict["test_summary"])
+                    store_evidence()
                 _write_worker_state(state_path, state)
                 if timed_out:
                     raise ExecutorError("budget_exhausted", status_code=429)
@@ -1447,19 +1559,26 @@ def _run_worker(repo_arg: str, wave: str, job_id: str, plan_digest: str) -> int:
             state["current_stage"] = "test"
             state["stage_attempts"].append({"stage": "test", "started_at": test_started, "attempt": stage_number + 1})
             _write_worker_state(state_path, state)
+            test_cmd = tuple(plan["commands"]["test"])
             test_rc, test_timeout = _run_command(
-                tuple(plan["commands"]["test"]),
+                test_cmd,
                 cwd=checkout,
                 env=_stage_env(state, result_path, "test", plan),
                 log_fd=log_fd,
                 deadline=deadline,
             )
             test_finished = time.time()
-            unchanged = (
-                _head(checkout, deadline=deadline) == tip
-                and _tree(checkout, deadline=deadline) == tree
-                and not _status(checkout, deadline=deadline)
+            # Retain the executor-observed result ahead of reported summaries.
+            test_results.insert(
+                0,
+                {
+                    "command": " ".join(test_cmd)[:256],
+                    "passed": test_rc == 0,
+                    "exit_code": int(test_rc),
+                    "summary": "pass" if test_rc == 0 else f"exit_{test_rc}",
+                },
             )
+            store_evidence()
             state["stages"]["test"] = {
                 "tip": tip,
                 "tree": tree,
@@ -1472,6 +1591,11 @@ def _run_worker(repo_arg: str, wave: str, job_id: str, plan_digest: str) -> int:
             state["candidate_tip"] = tip
             state["tree"] = tree
             _write_worker_state(state_path, state)
+            unchanged = (
+                _head(checkout, deadline=deadline) == tip
+                and _tree(checkout, deadline=deadline) == tree
+                and not _status(checkout, deadline=deadline)
+            )
             if not unchanged:
                 raise ExecutorError("test_mutated_tree")
             if test_timeout:

@@ -1,0 +1,21 @@
+[Unit]
+Description=WorkBay wave supervisor %i
+After=network-online.target
+
+[Service]
+Type=simple
+# Set WORKBAY_WAVE_REPO and optionally override the Python path and width.
+EnvironmentFile=%h/.config/workbay/wave-supervisor.env
+Environment=WORKBAY_WAVE_PYTHON=python3
+Environment=WORKBAY_WAVE_WIDTH=4
+ExecStart=/usr/bin/env ${WORKBAY_WAVE_PYTHON} -m workbay_orchestrator_mcp.orchestration.wave_supervisor run --wave %i --repo ${WORKBAY_WAVE_REPO} --width ${WORKBAY_WAVE_WIDTH}
+Restart=on-failure
+RestartPreventExitStatus=2 3
+RestartSec=30
+KillMode=process
+KillSignal=SIGTERM
+TimeoutStopSec=120
+UMask=0077
+
+[Install]
+WantedBy=default.target

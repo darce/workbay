@@ -3,6 +3,11 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.4.56] — 2026-12-03
+
+### Fixed
+- Include `packages/workbay` in consumer virtual environment closure skew detection and remedy output.
+
 ## [0.4.55] — 2026-12-03
 
 ### Fixed

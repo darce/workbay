@@ -107,6 +107,72 @@
       "authority_paths": ["scripts/ci/vm-ci-poll.py", "scripts/ci/run-vm-check.sh"],
       "states": ["pending", "passed", "failed"],
       "verification_tier": "unit_only"
+    },
+    {
+      "id": "wave_supervisor_lifecycle",
+      "kind": "crash_boundary",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/wave_supervisor.py",
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/wave_executor.py",
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/wave_compiler.py",
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/wave_handoff_projection.py",
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/wave_cli.py"
+      ],
+      "states": ["pending", "queued", "running", "done", "lost", "collected", "gated", "integrated", "failed", "parked"],
+      "tla_spec": "docs/specs/tla/WaveSupervisorLifecycle.tla",
+      "verification_tier": "tla_check"
+    },
+    {
+      "id": "a2a_dispatch_admission",
+      "kind": "crash_boundary",
+      "authority_paths": ["packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/a2a_dispatch_cas.py"],
+      "states": ["none", "reserved", "sent", "consumed", "fenced", "exported", "capture_absence", "recovered", "fresh_attempt", "held"],
+      "tla_spec": "docs/specs/tla/A2ADispatchAdmission.tla",
+      "verification_tier": "tla_check"
+    },
+    {
+      "id": "a2a_gate_seal",
+      "kind": "crash_boundary",
+      "authority_paths": ["packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/a2a_egress_gateway.py"],
+      "states": ["absent", "live", "expired", "revoked", "evidenced", "sealed", "signed_receipt"],
+      "tla_spec": "docs/specs/tla/A2AGateSeal.tla",
+      "verification_tier": "tla_check"
+    },
+    {
+      "id": "a2a_landing_cas",
+      "kind": "crash_boundary",
+      "authority_paths": ["packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/a2a_phase0_runtime.py"],
+      "states": ["none", "pinned", "prepared", "ref_cas", "retry", "pending", "settled", "held"],
+      "tla_spec": "docs/specs/tla/A2ALandingCas.tla",
+      "verification_tier": "tla_check"
+    },
+    {
+      "id": "a2a_session_reap",
+      "kind": "crash_boundary",
+      "authority_paths": ["packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/a2a_backend_adapter.py"],
+      "states": ["active", "reconciling", "terminal", "intent_durable", "preserved_verified", "reaped", "proof_expired"],
+      "tla_spec": "docs/specs/tla/A2ASessionReap.tla",
+      "verification_tier": "tla_check"
+    },
+    {
+      "id": "a2a_slot_fence",
+      "kind": "crash_boundary",
+      "authority_paths": ["packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/a2a_phase0_launcher.py"],
+      "states": ["free", "leased", "admission_closed", "token_revoked", "cgroup_killed", "ro_mounted", "fenced", "reaping"],
+      "tla_spec": "docs/specs/tla/A2ASlotFence.tla",
+      "verification_tier": "tla_check"
+    },
+    {
+      "id": "detached_collection_cleanup",
+      "kind": "crash_boundary",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/detached_auto_reap.py",
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/remote_job_reconcile.py",
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/lane_reaping.py"
+      ],
+      "states": ["none", "route_verified", "lock_published", "sent", "engine_done_unstamped", "terminal_unclaimed", "terminal_claimed", "cleanup_complete"],
+      "tla_spec": "docs/specs/tla/DetachedCollectionCleanup.tla",
+      "verification_tier": "tla_check"
     }
   ],
   "exempt_paths": ["docs/**", "packages/*/tests/**", "scripts/tests/**", "tests/**"]

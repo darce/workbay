@@ -3,6 +3,11 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.1.46] — 2026-12-03
+
+### Changed
+- Synchronize stack dependency pins for WorkBay `v0.2.2`.
+
 ## [0.1.45] — 2026-12-03
 
 ### Changed

@@ -3,6 +3,15 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.4.62] — 2026-12-03
+
+### Changed
+- Align the bundled remote launcher with orchestrator `0.3.64` and synchronize wave stage launcher and systemd unit payloads.
+- Ratchet the `close-check` state-machine audit against the merge base.
+
+### Fixed
+- Reclaim broader and orphaned codebase memory caches, including paired missed rows.
+
 ## [0.4.61] — 2026-12-03
 
 ### Added

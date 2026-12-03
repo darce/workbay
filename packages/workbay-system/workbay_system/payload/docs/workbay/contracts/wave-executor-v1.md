@@ -157,7 +157,7 @@ There is one coordinator `flock` owner per wave, released by process exit. It do
 
 ## Stage protocol and gate
 
-For `implement`, `review`, and `fix`, the executor removes the prior result file before launch and accepts only a bounded strict JSON object with exactly these keys:
+For `implement`, `review`, and `fix`, the executor removes the prior result file before launch and requires these five keys in a bounded, strict JSON object.
 
 ```json
 {
@@ -169,11 +169,26 @@ For `implement`, `review`, and `fix`, the executor removes the prior result file
 }
 ```
 
+These five keys are sufficient on their own. A verdict may also include either of the following fields. Unknown keys and invalid values at either level fail verdict validation.
+
+- `findings` is an array of up to 32 objects. Each object requires a non-empty string `finding_id` (128 characters maximum), `severity` (`high`, `medium`, or `low`), a non-empty string `file_path` (256 characters maximum), and a non-empty string `description` (512 characters maximum). The optional `fix` is a string of up to 512 characters.
+- `test_summary` is an object with a non-empty string `command` (256 characters maximum), a boolean `passed`, and an integer `exit_code`. The optional `summary` is a string of up to 512 characters.
+
 The command must exit zero and the verdict's types and identity must match the current stage. Command stdout/stderr go to `/dev/null` (zero retained log bytes); they are never verdicts. Result files are capped at 16 KiB. The review gets one fix at most and then exactly one final review. Linux test success is recorded from its zero exit status and exact pre/post commit SHA/tree; missing or failing test commands fail the job.
 
 `collect(job)` fetches the lane commit from that job's local clone into the authority repository by local path only. It verifies the clone's `lane/<lane>` ref, the exact full tip, and ancestry from the admission base, then records a durable collect receipt containing the tip, tree, plan digest, and pipeline result. It returns the commit SHA unchanged. `Gate(repo, lane_id, tip)` accepts only a collected receipt for that exact SHA plus successful implement, review (and optional fix), and Linux-test evidence. After all existing identity and evidence checks, it refuses a tip equal to that job’s pinned admission base with `{"ok": false, "detail": "no_change"}`, unless the frozen lane plan explicitly sets `allow_noop: true`. It rejects arbitrary text verdicts, an uncollected commit, changed review/test trees, failed committed content, missing stages, and stale tips.
 
 Job directories and bounded result files are retained; there is no destructive reaper. The implementation is a cooperative trusted-command boundary for one Unix user. It does not sandbox hostile commands running with the same UID, protect credentials from those commands, or claim authenticated model provenance.
+
+### Evidence transport
+
+The worker stores an `evidence` object in `state.json` as evidence becomes available, and `collect(job)` returns it when present. The object contains integer `schema_version` set to `1`, a `test_results` array of test summaries, and a `review_findings` array of findings. From commands that exit zero, the worker collects findings from each valid `review` verdict and test summaries from valid `implement`, `review`, and `fix` verdicts in stage order.
+
+The Linux `test` stage records its own result at the front of `test_results`. It joins the configured argv with spaces and takes the first 256 characters as `command`. It records the exit code as `exit_code`, sets `passed` from whether the exit code is zero, and sets `summary` to `pass` or `exit_<code>`. The gate continues to use the exact-tip stage receipts to make its decision.
+
+`lane.collected` carries optional `evidence` from the collection result. Each `lane.gated` event can carry optional `evidence` from its gate result. The supervisor bounds non-empty evidence mappings before journaling. The cap is 4096 bytes of ASCII-escaped JSON per envelope. When pruning is required, the envelope retains `schema_version: 1`, sets `truncated: true`, and retains list prefixes with test results given priority over review findings.
+
+Replay requires a JSON object when the field is present. Other values fail with `invalid_journal_event:<kind>.evidence`. Replay folds the lane state independently of the object contents and accepts earlier journals without the field. The Git events on `refs/workbay/journal/<wave>` carry all VM evidence to the host for projection, using the existing event identity. The host owns writes to `handoff.db` under decision 23701.
 
 ## Codex CLI plan example
 
@@ -192,7 +207,7 @@ codex exec \
 
 The CLI settings use the documented [`model_reasoning_effort` and `models.new_thread.service_tier` configuration](https://developers.openai.com/codex/config-reference/). `max` is a model-dependent reasoning level described in the [reasoning guide](https://developers.openai.com/api/docs/guides/reasoning), while API Fast mode uses the `service_tier` field in the [Fast mode guide](https://developers.openai.com/api/docs/guides/fast-mode). These arguments request model/effort/service tier; the CLI help and model catalog checks do not prove a live request used those settings. A real Codex invocation and provider receipt remain a deployment follow-up, not a deterministic executor test.
 
-Install this small trusted launcher as `/srv/workbay/bin/wave-codex-stage.py` on the VM. It asks Codex for the exact executor verdict schema and lets `codex exec --output-last-message` write the result file that the executor validates. The executor controls the timeout and kills the launcher's process group on expiry. This is launcher plumbing only: the sample prompt provides no task objective or owned-path scope, so a deployment must supply a deployment-specific per-lane brief and scope. The gate checks valid stage and test evidence for the exact collected tip and rejects an unchanged admission-base tip with `no_change` by default. A lane intentionally permitting no changes must explicitly set `allow_noop: true`; this does not waive any identity or evidence checks.
+Install this small trusted launcher as `/srv/workbay/bin/wave-codex-stage.py` on the VM. It asks Codex for a verdict with the five required keys and lets `codex exec --output-last-message` write the result file that the executor validates. The executor controls the timeout and kills the launcher's process group on expiry. This is launcher plumbing only: the sample prompt provides no task objective or owned-path scope, so a deployment must supply a deployment-specific per-lane brief and scope. The gate checks valid stage and test evidence for the exact collected tip and rejects an unchanged admission-base tip with `no_change` by default. A lane intentionally permitting no changes must explicitly set `allow_noop: true`; this does not waive any identity or evidence checks.
 
 ```python
 #!/usr/bin/env python3

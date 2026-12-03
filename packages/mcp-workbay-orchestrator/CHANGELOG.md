@@ -3,6 +3,15 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.64] — 2026-12-03
+
+### Added
+- Add VM-resident wave execution with the `wave {launch,status,collect,land}` CLI, compiler, projection, and bounded evidence transport.
+- Formally verify `WaveSupervisorLifecycle`.
+
+### Fixed
+- Add `orchestration/adapters/__init__.py` to fix consumer MCP stdio boot, with an isolated clean-wheel boot regression test.
+
 ## [0.3.63] — 2026-12-03
 
 ### Added

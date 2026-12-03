@@ -26,6 +26,7 @@ import secrets
 import shutil
 import signal
 import socket
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -34,7 +35,7 @@ import tempfile
 import time
 import zlib
 from collections import Counter, deque
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from fnmatch import fnmatchcase
 from itertools import chain
 from datetime import datetime, timezone
@@ -46,7 +47,14 @@ IDLE_SECONDS = 21_600
 DEFAULT_UNMARKED_STALE_HOURS = 48
 DEFAULT_CODEMAP_CACHE_IDLE_SECONDS = 48 * 3600
 DEFAULT_CODEMAP_CACHE_MAX_FILES = 20
-CODEMAP_EPHEMERAL_DB = re.compile(r"(?:tmp|lane|fix|wb)-.+\.db")
+CODEMAP_ORPHAN_MAX_PROJECT_ROWS = 64
+CODEMAP_EPHEMERAL_DB = re.compile(
+    r"(?:tmp|lane|fix|wb)-.+\.db"
+    r"|home-[A-Za-z0-9._]+-(?:workbay-(?:sandbox|wave[A-Za-z0-9._-]*|g[0-9][A-Za-z0-9._-]*"
+    r"|durable[A-Za-z0-9._-]*|urgent[A-Za-z0-9._-]*|train[A-Za-z0-9._-]*)|tmp)-.+\.db"
+    r"|workbay-[A-Za-z0-9._-]+-(?:202[0-9]{5}|[0-9]{8}|retry|witness|adj|wave|durable|urgent|train)[A-Za-z0-9._-]*\.db"
+    r"|(?:acx-(?:train|uxfir|admrev|assembled|boot|role|upgrade)|feature|vmci|w[0-9]+[a-z]?|v02w[0-9]+[a-z]?)-.+\.db"
+)
 CODEMAP_STAGE = re.compile(r"(?P<outer>.+\.db\.stage\.[A-Za-z0-9]+)(?:\.stage\.[A-Za-z0-9]+)*")
 CODEMAP_COMPANION = re.compile(r"(?:-wal|-shm|-journal|\.lock)\Z")
 CODEMAP_DB_SUFFIXES = ("", "-wal", "-shm", "-journal")
@@ -2512,7 +2520,7 @@ def codemap_cache_groups(cache_fd, census):
         for entry in entries:
             census.check()
             name = entry.name
-            if name == "_config.db" or name.startswith(("_config.db-", "_config.db.")):
+            if name.startswith("_config.db"):
                 continue
             base = CODEMAP_COMPANION.sub("", name)
             stage = CODEMAP_STAGE.fullmatch(base)
@@ -2520,7 +2528,9 @@ def codemap_cache_groups(cache_fd, census):
                 outer = stage["outer"]
                 names = groups.setdefault(outer, set())
                 names.update(stem + suffix for stem in (outer, base) for suffix in (*CODEMAP_DB_SUFFIXES, ".lock"))
-            elif CODEMAP_EPHEMERAL_DB.fullmatch(base) and not name.endswith(".lock"):
+            elif not name.endswith(".lock") and base.endswith(".db") and (
+                ".stage." not in base or CODEMAP_EPHEMERAL_DB.fullmatch(base)
+            ):
                 groups.setdefault(base, {base + suffix for suffix in CODEMAP_DB_SUFFIXES})
     return groups
 
@@ -2534,6 +2544,79 @@ def codemap_cache_snapshot(cache_fd, names, census):
         except FileNotFoundError:
             continue
     return snapshot
+
+
+def codemap_root_missing(root):
+    if not isinstance(root, str) or not root.startswith("/"):
+        return False
+    try:
+        os.lstat(root)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except (OSError, ValueError):
+        return False
+    return False
+
+
+def codemap_orphan_roots(cache_fd, base, snapshot, census):
+    """Return absent project roots only when the main DB gives conclusive evidence."""
+    try:
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(base, flags, dir_fd=cache_fd), "rb") as stream:
+            fd = stream.fileno()
+            expected = snapshot[base]
+            opened = os.fstat(fd)
+            if not stat.S_ISREG(opened.st_mode) or not same_file_revision(opened, expected):
+                return ()
+            header = stream.read(20)
+            if header[:16] != b"SQLite format 3\x00" or header[18:20] not in (b"\x01\x01", b"\x02\x02"):
+                return ()
+            # Immutable reads omit recovery journals and uncheckpointed WAL pages.
+            journal = snapshot.get(base + "-journal")
+            wal = snapshot.get(base + "-wal")
+            if (journal and journal.st_size) or (wal and wal.st_size and header[18:20] == b"\x02\x02"):
+                return ()
+
+            cache_revision = os.fstat(cache_fd)
+            uri = f"file:/proc/self/fd/{fd}?mode=ro&immutable=1"
+            with closing(sqlite3.connect(uri, uri=True, timeout=0.1)) as db:
+                # SQLite canonicalizes the procfs path before reopening the file.
+                sqlite_path = db.execute("PRAGMA database_list").fetchone()[2]
+                if not same_file_revision(os.lstat(sqlite_path), expected):
+                    return ()
+                if not db.execute("SELECT 1 FROM pragma_table_list('projects') WHERE type = 'table'").fetchone():
+                    return ()
+                # Reject oversized tables before spending probes from the shared census budget.
+                rows = db.execute(
+                    "SELECT name, root_path FROM projects LIMIT ?", (CODEMAP_ORPHAN_MAX_PROJECT_ROWS + 1,)
+                ).fetchall()
+                if len(rows) > CODEMAP_ORPHAN_MAX_PROJECT_ROWS:
+                    return ()
+                real_roots = {}
+                missed_prefixes = set()
+                missed_suffix = "::missed"
+                for name, root_path in rows:
+                    census.check()
+                    if not isinstance(name, str) or not name:
+                        return ()
+                    if name.endswith(missed_suffix) and root_path == "":
+                        missed_prefixes.add(name[:-len(missed_suffix)])
+                        continue
+                    if not codemap_root_missing(root_path):
+                        return ()
+                    # A conflicting name would hide a root from the final recheck.
+                    if name in real_roots and real_roots[name] != root_path:
+                        return ()
+                    real_roots[name] = root_path
+                if not real_roots or not missed_prefixes.issubset(real_roots):
+                    return ()
+                if (same_file_revision(os.fstat(fd), expected)
+                        and same_file_revision(os.lstat(sqlite_path), expected)
+                        and same_file_revision(os.fstat(cache_fd), cache_revision)):
+                    return list(real_roots.values())
+    except (OSError, sqlite3.Error):
+        return ()
+    return ()
 
 
 def codemap_cache_open_files(identities, census):
@@ -2641,6 +2724,7 @@ def reclaim_codemap_cache(home, *, apply=False, idle_seconds=DEFAULT_CODEMAP_CAC
         eligible = []
         identities = set()
         for group, names in sorted(groups.items()):
+            named = CODEMAP_EPHEMERAL_DB.fullmatch(group) or CODEMAP_STAGE.fullmatch(group)
             try:
                 # Remove the DB before its sidecars and keep producer locks until last.
                 ordered = sorted(names, key=lambda name: (name.endswith(".lock"), name))
@@ -2648,14 +2732,10 @@ def reclaim_codemap_cache(home, *, apply=False, idle_seconds=DEFAULT_CODEMAP_CAC
             except CensusLimit:
                 return {**result, "reason": "scan_deadline" if census.cap_hit != "probes" else "scan_probe_limit"}
             except OSError:
-                result["entries"].append({"name": group, "verdict": "held", "reason": "stat_failed"})
+                if named:
+                    result["entries"].append({"name": group, "verdict": "held", "reason": "stat_failed"})
                 continue
-            rows = {
-                name: {"name": name, "verdict": "held", "bytes": info.st_blocks * 512}
-                for name, info in snapshot.items()
-            }
-            result["entries"].extend(rows.values())
-            if not rows:
+            if not snapshot:
                 continue
             if any(not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_dev != cache_info.st_dev
                    for info in snapshot.values()):
@@ -2667,7 +2747,24 @@ def reclaim_codemap_cache(home, *, apply=False, idle_seconds=DEFAULT_CODEMAP_CAC
             elif any(info.st_mtime >= cutoff for info in snapshot.values()):
                 reason = "fresh"
             else:
-                eligible.append((names, snapshot, rows))
+                reason = None
+            roots = ()
+            if not named:
+                if reason or group not in snapshot:
+                    continue
+                try:
+                    roots = codemap_orphan_roots(cache_fd, group, snapshot, census)
+                except CensusLimit:
+                    return {**result, "reason": "scan_deadline" if census.cap_hit != "probes" else "scan_probe_limit"}
+                if not roots:
+                    continue
+            rows = {
+                name: {"name": name, "verdict": "held", "bytes": info.st_blocks * 512}
+                for name, info in snapshot.items()
+            }
+            result["entries"].extend(rows.values())
+            if reason is None:
+                eligible.append((names, snapshot, rows, roots))
                 identities.update((info.st_dev, info.st_ino) for info in snapshot.values())
                 continue
             for row in rows.values():
@@ -2678,13 +2775,13 @@ def reclaim_codemap_cache(home, *, apply=False, idle_seconds=DEFAULT_CODEMAP_CAC
         try:
             opened, opaque = codemap_cache_open_files(identities, census)
         except (CensusLimit, OSError):
-            for _, _, rows in eligible:
+            for _, _, rows, _ in eligible:
                 for row in rows.values():
                     row["reason"] = "process_census_unknown"
             return {**result, "reason": "process_census_unknown"}
 
         remaining = max_files
-        for names, snapshot, rows in eligible:
+        for names, snapshot, rows, roots in eligible:
             try:
                 if any((info.st_dev, info.st_ino) in opened for info in snapshot.values()):
                     raise Refusal("hold", "open_fd")
@@ -2696,6 +2793,10 @@ def reclaim_codemap_cache(home, *, apply=False, idle_seconds=DEFAULT_CODEMAP_CAC
                             census.check()
                             leases.append(codemap_cache_lease(cache_fd, name, info, custody))
                     codemap_cache_recheck(cache, cache_info, cache_fd, names, snapshot, leases, census)
+                    for root in roots:
+                        census.check()
+                        if not codemap_root_missing(root):
+                            raise Refusal("hold", "orphan_root_unverified")
                     result["candidate_count"] += len(rows)
                     result["candidate_bytes"] += sum(row["bytes"] for row in rows.values())
                     for row in rows.values():

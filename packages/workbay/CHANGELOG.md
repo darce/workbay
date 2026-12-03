@@ -3,6 +3,14 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.117] — 2026-12-03
+
+### Added
+- Automate state-machine audits with `make audit-state-machines`.
+
+### Changed
+- Synchronize stack pins for WorkBay `v0.2.2` and improve release publishing resilience to rate limits and offline rehearsals.
+
 ## [0.3.116] — 2026-12-03
 
 ### Added

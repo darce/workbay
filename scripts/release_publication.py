@@ -27,6 +27,7 @@ import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from select import PIPE_BUF
 from urllib.parse import quote
 
 MAIN = "refs/heads/main"
@@ -35,7 +36,13 @@ SCOPE = "workbay/remote-main-publication@1"
 COMPLETION_SCOPE = "workbay/remote-main-publication-completion@2"
 GITHUB_POLICY = "github-public-exact-tag-absence@1"
 GITHUB_API_VERSION = "2022-11-28"
-GITHUB_MATCHING_REFS_LIMIT = 100
+GITHUB_MATCHING_REFS_LIMIT = 2000
+GITHUB_BODY_LIMIT = 1024 * 1024
+_GITHUB_AUTH_FILE_ENV = "RELEASE_PUBLIC_GITHUB_READONLY_TOKEN_FILE"
+GITHUB_READONLY_TOKEN_LIMIT = 4096
+GITHUB_RATE_LIMIT = "remote_namespace_unknown:github_rate_limit"
+_GITHUB_RATE_LIMIT_DIAGNOSTIC = re.compile(rf"(?:^|[ \t])({GITHUB_RATE_LIMIT}(?::reset=[0-9]+)?)[ \t]*$", re.MULTILINE)
+_PROBE_FAILED = "remote_namespace_unknown:probe_failed:"
 
 
 class PublicationHeld(ValueError):
@@ -58,7 +65,7 @@ def digest(value):
 def git(repo, *args, input=None, transport=False, packet_trace=False):
     # Do not inherit worker-selected Git directories, config injection, or replace
     # objects. Transport uses the frozen URL, without a second global URL rewrite.
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") and k != _GITHUB_AUTH_FILE_ENV}
     env["GIT_NO_REPLACE_OBJECTS"] = "1"
     env["GIT_TERMINAL_PROMPT"] = "0"
     if transport is not False:
@@ -75,19 +82,29 @@ def git(repo, *args, input=None, transport=False, packet_trace=False):
     ).stdout.strip()
 
 
-def bounded_probe(argv, env, *, timeout=30):
+def bounded_probe(argv, env, *, input=None, timeout=30):
     """Bound both packet diagnostics and stdout, including a stalled peer."""
     chunks = {"stdout": bytearray(), "stderr": bytearray()}
     deadline = time.monotonic() + timeout
-    with subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    with subprocess.Popen(argv, env=env, stdin=subprocess.PIPE if input is not None else None,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           start_new_session=True) as process:
         try:
             with selectors.DefaultSelector() as selector:
                 selector.register(process.stdout, selectors.EVENT_READ, "stdout")
                 selector.register(process.stderr, selectors.EVENT_READ, "stderr")
+                if process.stdin is not None:
+                    selector.register(process.stdin, selectors.EVENT_WRITE, "stdin")
                 while selector.get_map():
                     require(time.monotonic() < deadline, "remote_namespace_unknown:probe_timeout")
                     for key, _ in selector.select(min(0.2, max(0, deadline - time.monotonic()))):
+                        if key.data == "stdin":
+                            written = os.write(key.fd, input[:PIPE_BUF])
+                            input = input[written:]
+                            if not input:
+                                selector.unregister(key.fileobj)
+                                key.fileobj.close()
+                            continue
                         data = os.read(key.fileobj.fileno(), 65536)
                         if not data:
                             selector.unregister(key.fileobj)
@@ -98,7 +115,7 @@ def bounded_probe(argv, env, *, timeout=30):
                 process.wait(timeout=max(0.01, deadline - time.monotonic()))
             out, err = (chunks[k].decode("utf-8", errors="strict") for k in ("stdout", "stderr"))
             if process.returncode:
-                raise PublicationHeld("remote_namespace_unknown:probe_failed:" + err[-2000:])
+                raise PublicationHeld(_PROBE_FAILED + err[-2000:])
             return out.strip(), err
         except (UnicodeError, subprocess.TimeoutExpired) as exc:
             raise PublicationHeld("remote_namespace_unknown:incomplete_probe") from exc
@@ -205,8 +222,33 @@ def github_json(raw):
         False, "remote_namespace_unknown:github_non_json_constant"))
 
 
-def _github_https_get(path):
-    """Isolated read-only worker; no Git config, credentials, proxies or redirects.
+def _github_readonly_token():
+    path = os.environ.get(_GITHUB_AUTH_FILE_ENV)
+    if path is None:
+        return b""
+    invalid = "remote_namespace_unknown:github_readonly_token_invalid"
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            info = os.fstat(fd)
+            require(stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600
+                    and info.st_uid == os.getuid() and 0 < info.st_size <= GITHUB_READONLY_TOKEN_LIMIT, invalid)
+            token = os.read(fd, GITHUB_READONLY_TOKEN_LIMIT + 1)
+        finally:
+            os.close(fd)
+    except OSError:
+        raise PublicationHeld(invalid) from None
+    require(len(token) == info.st_size and re.fullmatch(rb"[!-~]+", token), invalid)
+    return token
+
+
+def _github_rate_limit_reason(response):
+    reset = response.getheader("X-RateLimit-Reset", "")
+    return f"{GITHUB_RATE_LIMIT}:reset={reset}" if reset.isascii() and reset.isdecimal() else GITHUB_RATE_LIMIT
+
+
+def _github_https_get(path, token=None):
+    """Isolated read-only request with platform trust and optional bearer auth.
 
     The parent supervises wall time and output even during DNS, TLS or headers.
     It starts Python with -I and a minimal environment, so platform CA trust
@@ -215,23 +257,31 @@ def _github_https_get(path):
     connection = http.client.HTTPSConnection("api.github.com", timeout=10,
                                              context=ssl.create_default_context())
     try:
-        connection.request("GET", path, headers={
+        headers = {
             "Accept": "application/vnd.github+json", "User-Agent": "workbay-publication",
-            "X-GitHub-Api-Version": GITHUB_API_VERSION, "Cache-Control": "no-cache"})
+            "X-GitHub-Api-Version": GITHUB_API_VERSION, "Cache-Control": "no-cache"}
+        if token is not None:
+            headers["Authorization"] = "Bearer " + token
+        connection.request("GET", path, headers=headers)
         response = connection.getresponse()
+        remaining = response.getheader("X-RateLimit-Remaining", "")
+        if remaining == "0" or (response.status in (403, 429) and (
+            response.getheader("Retry-After") is not None
+            or re.search(rb"\brate[ -]limit", response.read(GITHUB_BODY_LIMIT + 1), re.IGNORECASE)
+        )):
+            raise PublicationHeld(_github_rate_limit_reason(response))
         require(response.status in (200, 404), "remote_namespace_unknown:github_status")
         require(not any(response.getheader(k) for k in
                         ("Location", "WWW-Authenticate", "Retry-After", "Content-Encoding", "Link")),
                 "remote_namespace_unknown:github_response")
-        remaining = response.getheader("X-RateLimit-Remaining", "")
-        require(remaining.isdecimal() and int(remaining) > 0,
-                "remote_namespace_unknown:github_rate_limit")
+        if not remaining.isdecimal() or int(remaining) <= 0:
+            raise PublicationHeld(_github_rate_limit_reason(response))
         require(response.getheader("Content-Type", "").split(";", 1)[0] == "application/json",
                 "remote_namespace_unknown:github_content_type")
         require(response.getheader("X-GitHub-Api-Version-Selected") == GITHUB_API_VERSION,
                 "remote_namespace_unknown:github_api_version")
-        raw = response.read(1024 * 1024 + 1)
-        require(len(raw) <= 1024 * 1024, "remote_namespace_unknown:github_body_limit")
+        raw = response.read(GITHUB_BODY_LIMIT + 1)
+        require(len(raw) <= GITHUB_BODY_LIMIT, "remote_namespace_unknown:github_body_limit")
         length = response.getheader("Content-Length")
         require(length is None or (length.isdecimal() and int(length) == len(raw)),
                 "remote_namespace_unknown:github_incomplete_body")
@@ -240,19 +290,31 @@ def _github_https_get(path):
         connection.close()
 
 
+def _github_worker(path):
+    try:
+        token = sys.stdin.buffer.read(GITHUB_READONLY_TOKEN_LIMIT + 1).decode("ascii") or None
+        print(json.dumps(_github_https_get(path, token=token)))
+    except Exception as exc:  # noqa: BLE001 - HTTP/JSON tracebacks can include response data.
+        if isinstance(exc, PublicationHeld) and _GITHUB_RATE_LIMIT_DIAGNOSTIC.fullmatch(str(exc)):
+            print(str(exc), file=sys.stderr)
+        return 1
+    return 0
+
+
 def github_get(path, deadline):
     require(path.startswith("/repos/") and not any(c in path for c in "\r\n?#"),
             "remote_namespace_unknown:github_path")
+    token = _github_readonly_token()
     remaining = deadline - time.monotonic()
     require(remaining > 0, "remote_namespace_unknown:github_timeout")
     # A subprocess bounds slow-drip headers/DNS as well as body reads. This
     # worker only returns observations; it cannot grant publication authority.
-    code = ("import json,runpy,sys; m=runpy.run_path(sys.argv[1]); "
-            "print(json.dumps(m['_github_https_get'](sys.argv[2])))")
+    code = ("import runpy,sys; m=runpy.run_path(sys.argv[1]); "
+            "sys.exit(m['_github_worker'](sys.argv[2]))")
     try:
         out, _ = bounded_probe(
             [sys.executable, "-I", "-B", "-c", code, str(Path(__file__).resolve()), path],
-            {"PATH": os.defpath, "LANG": "C.UTF-8"}, timeout=min(10, remaining))
+            {"PATH": os.defpath, "LANG": "C.UTF-8"}, input=token, timeout=min(10, remaining))
         status, data = github_json(out)
         is_matching = "/git/matching-refs/" in path
         require(
@@ -262,8 +324,12 @@ def github_get(path, deadline):
             "remote_namespace_unknown:github_schema",
         )
         return status, data
-    except (ValueError, OSError) as exc:
-        raise PublicationHeld("remote_namespace_unknown:github_observation_failed") from exc
+    except (ValueError, OSError, RecursionError) as exc:
+        if isinstance(exc, PublicationHeld) and (failure := str(exc)).startswith(_PROBE_FAILED):
+            match = _GITHUB_RATE_LIMIT_DIAGNOSTIC.search(failure.removeprefix(_PROBE_FAILED))
+            if match:
+                raise PublicationHeld(match[1]) from None
+        raise PublicationHeld("remote_namespace_unknown:github_observation_failed") from None
 
 
 def github_profile(url, deadline):

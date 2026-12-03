@@ -1862,6 +1862,7 @@ def _record_consumer_venv_closure_skew(
     """Warn without modifying a consumer env; use the installed tool as pin evidence."""
     from workbay_bootstrap.external import run_external
     from workbay_bootstrap.gitonly_closure import (
+        FRONT_DOOR_TOOL_NAME,
         GITONLY_BRIDGE_MEMBER,
         GITONLY_RUNTIME_MEMBERS,
         _fallback_uv_tools_root,
@@ -1870,7 +1871,7 @@ def _record_consumer_venv_closure_skew(
     # One classification for this tools root. Append that result once,
     # before every early return, instead of probing again on each return.
     tools_root = uv_tools_root if uv_tools_root is not None else _fallback_uv_tools_root()
-    classification, _recorded_receipt, receipt_error = _probe_front_door_receipt(tools_root)
+    classification, recorded_receipt, receipt_error = _probe_front_door_receipt(tools_root)
     _append_unknown_front_door_receipt_step(manifest, classification, receipt_error)
 
     # stat(), not exists(): on Python 3.14+ exists() swallows every OSError, so
@@ -1896,14 +1897,18 @@ def _record_consumer_venv_closure_skew(
     tools = manifest.get("gitonly_mcp_tools")
     if not isinstance(tools, list) or not tools:
         return
+    consumer_python = consumer_venv / "bin/python"
     members = (*GITONLY_RUNTIME_MEMBERS, GITONLY_BRIDGE_MEMBER)
+    probe_members = (*members, FRONT_DOOR_TOOL_NAME)
+    specs: list[str] = []
+    mismatches: list[dict[str, str | None]] = []
     try:
         anchor = next(row for row in tools if isinstance(row, dict) and row.get("name") == "mcp-workbay-orchestrator")
         specs = [_closure_sibling_spec(anchor["from_spec"], anchor["name"], name) for name in members]
         probe = (
             "import importlib.metadata as m, json\n"
             "versions = {}\n"
-            f"for name in {members!r}:\n"
+            f"for name in {probe_members!r}:\n"
             " try: versions[name] = m.version(name)\n"
             " except m.PackageNotFoundError: versions[name] = None\n"
             "print(json.dumps(versions))\n"
@@ -1919,8 +1924,10 @@ def _record_consumer_venv_closure_skew(
                 timeout_override=30,
             )
             data = json.loads(result.stdout)
-            if not isinstance(data, dict) or any(
-                name not in data or (data[name] is not None and not isinstance(data[name], str)) for name in members
+            if (
+                not isinstance(data, dict)
+                or any(name not in data for name in members)
+                or any(not isinstance(data.get(name), str | None) for name in probe_members)
             ):
                 raise ValueError("invalid closure version probe output")
             return data
@@ -1928,30 +1935,28 @@ def _record_consumer_venv_closure_skew(
         expected = versions(tools_root / "mcp-workbay-orchestrator/bin/python")
         if any(not expected[name] for name in members):
             raise ValueError("installed tool is missing expected closure versions")
-        installed = versions(target / ".venv/bin/python")
+        installed = versions(consumer_python)
         mismatches = [
             {"dist": name, "installed": installed[name], "expected": expected[name]}
             for name in members
             if installed[name] != expected[name]
         ]
-        if mismatches:
-            reason = json.dumps(
-                {
-                    "mismatches": mismatches,
-                    "remedy": shlex.join(
-                        ["uv", "pip", "install", "--no-sources", "--python", str(target / ".venv/bin/python"), *specs]
-                    ),
-                }
-            )
-            manifest.setdefault("install_steps", []).append(
-                {
-                    "step": "consumer_venv_closure_skew",
-                    "status": "failed",
-                    "failure_class": "application",
-                    "criticality": "continue",
-                    "reason": reason,
-                }
-            )
+        installed_workbay = installed.get(FRONT_DOOR_TOOL_NAME)
+        if installed_workbay:
+            specs.append(_closure_sibling_spec(anchor["from_spec"], anchor["name"], FRONT_DOOR_TOOL_NAME))
+            expected_workbay = expected.get(FRONT_DOOR_TOOL_NAME)
+            # The front door usually lives in its own uv tool environment.
+            # Its receipt must match the closure source before comparing versions.
+            if (
+                not expected_workbay
+                and recorded_receipt
+                and recorded_receipt.get(anchor["name"]) == anchor["from_spec"]
+            ):
+                expected_workbay = versions(tools_root / FRONT_DOOR_TOOL_NAME / "bin/python").get(FRONT_DOOR_TOOL_NAME)
+            if expected_workbay and installed_workbay != expected_workbay:
+                mismatches.append(
+                    {"dist": FRONT_DOOR_TOOL_NAME, "installed": installed_workbay, "expected": expected_workbay}
+                )
     except Exception as exc:
         manifest.setdefault("install_steps", []).append(
             {
@@ -1960,6 +1965,24 @@ def _record_consumer_venv_closure_skew(
                 "failure_class": "application",
                 "criticality": "continue",
                 "reason": f"{type(exc).__name__}: {exc}",
+            }
+        )
+    if mismatches:
+        reason = json.dumps(
+            {
+                "mismatches": mismatches,
+                "remedy": shlex.join(
+                    ["uv", "pip", "install", "--no-sources", "--python", str(consumer_python), *specs]
+                ),
+            }
+        )
+        manifest.setdefault("install_steps", []).append(
+            {
+                "step": "consumer_venv_closure_skew",
+                "status": "failed",
+                "failure_class": "application",
+                "criticality": "continue",
+                "reason": reason,
             }
         )
 
