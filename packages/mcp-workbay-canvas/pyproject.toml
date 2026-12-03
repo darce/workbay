@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "mcp-workbay-canvas"
-version = "0.1.44"
+version = "0.1.45"
 description = "Portable MCP server for a shared visual/spatial planning surface."
 requires-python = ">=3.12"
 # README carries internal ticket refs that hatchling would otherwise bake verbatim
@@ -15,8 +15,8 @@ dynamic = ["readme"]
 dependencies = [
     "fastmcp>=3.4,<4",
     "pydantic>=2.6.0,<3.0.0",
-    "mcp-workbay-handoff>=0.3.58,<0.4.0",
-    "mcp-workbay-orchestrator>=0.3.62,<0.4.0",
+    "mcp-workbay-handoff>=0.3.59,<0.4.0",
+    "mcp-workbay-orchestrator>=0.3.63,<0.4.0",
 ]
 
 [project.scripts]
@@ -26,7 +26,7 @@ ux-map = "workbay_canvas_mcp.cli:ux_map_main"
 [project.entry-points."workbay.commands"]
 canvas = "workbay_canvas_mcp.cli:workbay_front_door"
 studio = "workbay_canvas_mcp.cli:workbay_studio_front_door"
-# TODO(internal): Add the missing-renderer blocker wording to the canonical
+# TODO: Add the missing-renderer blocker wording to the canonical
 # payload skills/ux-map/body.md when that actual source path is admitted to the lane write-set.
 
 [project.urls]

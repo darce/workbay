@@ -7,12 +7,12 @@ import json
 import os
 import stat
 import tomllib
-from collections.abc import Iterable
-from contextlib import ExitStack
+from collections.abc import Iterable, Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from pathlib import Path, PureWindowsPath
-from typing import Annotated, Final, Literal, Self, TypeVar
+from typing import Annotated, BinaryIO, Final, Literal, Self, TypeVar
 
 from pydantic import (
     AfterValidator,
@@ -30,6 +30,8 @@ from pydantic import (
 
 VALIDATION_SCHEMA = "workbay/validation@1"
 VALIDATION_RECEIPT_SCHEMA: Final = "workbay/validation-receipt@1"
+# Canon v0.27.1 [DATA-14], No dual writes (Designing Data-Intensive Applications, ch. 11).
+DEFAULT_VALIDATION_MANIFEST_RELPATH: Final = ".workbay/validation.toml"
 
 ValidationTierKind = Literal["canon_lint", "blackbox_eval", "property", "tla_trace_replay", "lean4_differential"]
 ValidationStatus = Literal["pass", "fail", "verifier_blocked", "oracle_tampered"]
@@ -109,9 +111,25 @@ class ValidationManifest(_StrictContract):
     tiers: _Tiers = Field(validation_alias=AliasChoices("tier", "tiers"), serialization_alias="tier")
 
 
-def load_validation_manifest(toml_path: Path) -> ValidationManifest:
+def discover_validation_manifest(repo_root: Path) -> Path | None:
+    """Find the checkout's regular manifest, refusing symlinks and unsafe paths."""
+    root = repo_root.resolve()
+    try:
+        with _open_repo_file(root, DEFAULT_VALIDATION_MANIFEST_RELPATH):
+            return root / DEFAULT_VALIDATION_MANIFEST_RELPATH
+    except FileNotFoundError:
+        return None
+
+
+def load_validation_manifest(toml_path: Path, *, repo_root: Path | None = None) -> ValidationManifest:
     """Load the versioned TOML contract, including its RFC-defined ``[[tier]]`` tables."""
-    with toml_path.open("rb") as source:
+    # Reapply the no-follow constraint when reading a discovered path.
+    stream = (
+        toml_path.open("rb")
+        if repo_root is None
+        else _open_repo_file(repo_root, toml_path.relative_to(repo_root).as_posix())
+    )
+    with stream as source:
         return ValidationManifest.model_validate(tomllib.load(source))
 
 
@@ -167,7 +185,8 @@ def _oracle_paths(tiers: Iterable[ValidationTier]) -> list[str]:
     return sorted({path for tier in tiers for path in tier.oracle_files})
 
 
-def _oracle_digest(repo_root: Path, path: str) -> str:
+@contextmanager
+def _open_repo_file(repo_root: Path, path: str) -> Iterator[BinaryIO]:
     # Resolve each component relative to an open directory. O_NOFOLLOW closes
     # the symlink swap window and O_NONBLOCK keeps a substituted FIFO from hanging.
     parts = _repo_relative_posix(path).split("/")
@@ -182,10 +201,15 @@ def _oracle_digest(repo_root: Path, path: str) -> str:
         descriptor = os.open(parts[-1], flags, dir_fd=directory)
         stack.callback(os.close, descriptor)
         if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-            msg = f"oracle is not a regular file: {path}"
+            msg = f"expected a regular repo file: {path}"
             raise OSError(msg)
         with os.fdopen(descriptor, "rb", closefd=False) as source:
-            return hashlib.file_digest(source, "sha256").hexdigest()
+            yield source
+
+
+def _oracle_digest(repo_root: Path, path: str) -> str:
+    with _open_repo_file(repo_root, path) as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
 
 
 def compute_oracle_freeze(repo_root: Path, tiers: Iterable[ValidationTier]) -> OracleFreezeManifest:

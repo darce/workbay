@@ -1,4 +1,4 @@
-"""WorkBay Phase 0 A2A JSON-RPC transport over launcher-controlled loopback HTTP.
+"""WorkBay Phase 0 A2A JSON-RPC transport over local HTTP.
 
 The launcher supplies the attempt, listener identity, durable task operations,
 and admission pins. Attempt state and Git custody live with the launcher and
@@ -10,21 +10,26 @@ Canon v0.27.1 [REF-15] Ports & adapters (Modern Software Engineering, ch. 12).
 from __future__ import annotations
 
 import base64
+import errno
+import fcntl
 import grp
 import hashlib
 import http.client
 import json
 import math
+import os
 import pwd
 import re
+import socket
+import stat
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Protocol, cast
-from urllib.parse import urlsplit
+from typing import TYPE_CHECKING, Any, BinaryIO, Protocol, cast
+from urllib.parse import quote, unquote, urlsplit
 from uuid import uuid4
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
@@ -38,6 +43,7 @@ from .a2a_egress_gateway import (
     GatewayRefusal,
     RouteProfile,
     SignedGateAttestation,
+    SocketIdentity,
     SocketPeer,
     verify_gate_receipt,
 )
@@ -51,10 +57,15 @@ from .a2a_phase0_launcher import (
     SlotAllocator,
     SlotLease,
     VersionTupleManifest,
+    _prepare_state_file,
+    _require_protected,
     build_bwrap_argv,
     verify_version_tuple,
 )
 from .backend_adapter import BackendAdapter, BackendResult
+
+if TYPE_CHECKING:
+    from .a2a_phase0_runtime import SandboxRunner
 
 A2A_PROTOCOL_VERSION = "0.3.0"
 _VERSION_HEADER = "X-WorkBay-A2A-Protocol-Version"
@@ -158,7 +169,7 @@ class GateProof:
     def to_wire(self) -> dict[str, Any]:
         return {
             "verdict": base64.b64encode(self.verdict).decode("ascii"),
-            "receipt": asdict(self.attestation.receipt),
+            "receipt": self.attestation.receipt.to_wire(),
             "calls": [asdict(call) for call in self.attestation.evidence],
         }
 
@@ -271,6 +282,12 @@ class LauncherRuntime(Protocol):
 
     def remove_writable_views(self, lease: SlotLease) -> MountObservation: ...
 
+    def journal_cancellation(self, task: A2ATask, lease: SlotLease) -> None: ...
+
+    def recover_pending(
+        self, scope: AttemptScope, lease: SlotLease, *, cancel: Callable[[], A2ATask]
+    ) -> A2ATask | None: ...
+
     def record_cancellation(self, scope: AttemptScope, fence: CgroupFenceReceipt) -> A2ATask: ...
 
 
@@ -372,33 +389,32 @@ class Phase0TaskLauncher:
         # [CON-11] Atomicity violation (check-then-act), Operating Systems:
         # Three Easy Pieces, ch. 32. Hold custody through authorization and
         # cancellation. The allocator's fence closes admission on entry.
-        with self._allocator._lock:
+        with self._allocator.custody(self._lease):
             task = self.recorded_task(scope)
             authorize()
             if task is None or task.scope != scope or task.id != task_id:
                 raise Phase0Refusal("A2A cancellation task binding mismatch")
             if task.state in _TERMINAL:
                 return task
-            lease = self._lease
-            state = self._allocator._current(lease)
-            if state.reaping:
-                raise Phase0Refusal("slot reaping is in progress")
-            if state.receipt is None:
-                state.admission_closed = True
-                self._gateway.revoke(scope, launcher=self._launcher_peer)
-                cgroup = self._runtime.kill_and_wait(lease)
-                if cgroup.identity != lease.cgroup_identity:
-                    raise Phase0Refusal("fence cgroup identity mismatch")
-                cgroup.require_empty()
-                mount = self._runtime.remove_writable_views(lease)
-                if (
-                    mount.mount_id != lease.workspace_mount_id
-                    or mount.read_only is not True
-                    or mount.writable_views_removed is not True
-                ):
-                    raise Phase0Refusal("workspace fence or mount identity is unverified")
-                state.receipt = CgroupFenceReceipt(lease, cgroup, mount)
-            return self._runtime.record_cancellation(scope, state.receipt)
+            recovered = self.recover_pending()
+            if recovered is not None:
+                return recovered
+            self._runtime.journal_cancellation(task, self._lease)
+            return self._finish_cancellation()
+
+    def recover_pending(self) -> A2ATask | None:
+        """Resume a task transition previously authorized by the launcher."""
+        return self._runtime.recover_pending(self._scope, self._lease, cancel=self._finish_cancellation)
+
+    def _finish_cancellation(self) -> A2ATask:
+        scope, lease = self._scope, self._lease
+        receipt = self._allocator.fence(
+            lease,
+            revoke=lambda: self._gateway.revoke(scope, launcher=self._launcher_peer),
+            kill_and_wait=lambda: self._runtime.kill_and_wait(lease),
+            remove_writable_views=lambda: self._runtime.remove_writable_views(lease),
+        )
+        return self._runtime.record_cancellation(scope, receipt)
 
 
 class _ProvisionedSlotAllocator(SlotAllocator):
@@ -430,16 +446,86 @@ class _ProvisionedSlotAllocator(SlotAllocator):
         )
 
 
-def provisioned_slot_allocator() -> SlotAllocator:
+def provisioned_slot_allocator(*, state_path: Path | None = None) -> SlotAllocator:
     """Use the reserved account pairs installed by provision_a2a_phase0_host.sh."""
-    return _ProvisionedSlotAllocator()
+    return _ProvisionedSlotAllocator(state_path=state_path)
+
+
+def build_variant_b_runtime(
+    *,
+    scope: AttemptScope,
+    launch_input_sha256: str,
+    plan: SandboxPlan,
+    allocator: SlotAllocator,
+    lease: SlotLease,
+    gateway: EgressGateway,
+    launcher_peer: SocketPeer,
+    runtime_state_path: Path,
+    cgroup_path: Path,
+    egress_bearer: str | None = None,
+    gate_snapshot: GateSnapshot | None = None,
+    runner: SandboxRunner | None = None,
+) -> Phase0TaskLauncher:
+    """Wire the concrete runtime to a prepared cgroup, slot and gateway admission."""
+    from .a2a_phase0_runtime import SubprocessRunner, VariantBLauncherRuntime
+
+    if lease.generation != scope.generation or not lease.lease_token:
+        raise Phase0Refusal("Variant B runtime requires the current attempt generation and lease token")
+    if gate_snapshot is not None and (
+        gate_snapshot.version_tuple_sha256 != lease.version_tuple_sha256 or gate_snapshot.review_tree != plan.tree_oid
+    ):
+        raise Phase0Refusal("Variant B gate snapshot differs from the launch plan")
+    if (scope.role in _GATE_ROLES) != (gate_snapshot is not None):
+        raise Phase0Refusal("Variant B gate requires a pinned snapshot")
+
+    def attest(verdict: bytes, request_id: str) -> GateProof | None:
+        assert gate_snapshot is not None
+        snapshot = gate_snapshot
+
+        def recover_seal() -> SignedGateAttestation | None:
+            return gateway.recover_gate(
+                scope, launcher=launcher_peer, snapshot=snapshot, verdict=verdict, verdict_request_id=request_id
+            )
+
+        attestation = recover_seal()
+        if attestation is None:
+            try:
+                attestation = gateway.sign_gate(
+                    scope, launcher=launcher_peer, snapshot=snapshot, verdict=verdict, verdict_request_id=request_id
+                )
+            except GatewayRefusal:
+                # Read the authority again before treating a failed sign as terminal.
+                attestation = recover_seal()
+        return GateProof(verdict, attestation) if attestation is not None else None
+
+    runtime = VariantBLauncherRuntime(
+        runtime_state_path=runtime_state_path,
+        allocator=allocator,
+        runner=runner
+        if runner is not None
+        else SubprocessRunner(cgroup_path, plan.workspace, egress_bearer=egress_bearer),
+        lease=lease,
+        attest=attest if gate_snapshot is not None else None,
+    )
+    launcher = Phase0TaskLauncher(
+        scope=scope,
+        launch_input_sha256=launch_input_sha256,
+        plan=plan,
+        allocator=allocator,
+        lease=lease,
+        gateway=gateway,
+        launcher_peer=launcher_peer,
+        runtime=runtime,
+    )
+    launcher.recover_pending()
+    return launcher
 
 
 class A2ATaskService:
-    """Serve one admitted scope through a launcher-owned loopback listener.
+    """Serve one admitted scope through a launcher-owned listener.
 
-    The bound peer identifies the service to the gateway. The coordinator
-    authorizer is a separate launcher credential port for expired reads.
+    Unix callers must connect as the admitted A2A UID. The coordinator's
+    recovery authorizer separately verifies the credential for expired reads.
     """
 
     def __init__(
@@ -488,7 +574,16 @@ class A2ATaskService:
             "security": [{"attemptBearer": []}],
         }
 
-    def invoke(self, method: str, params: object, bearer: str) -> A2ATask:
+    def _request_peer(self, actual: SocketPeer | None) -> SocketPeer:
+        if actual is None:
+            # The legacy TCP endpoint sits behind the launcher's trusted forward.
+            return self._a2a_peer
+        if actual.uid != self._a2a_peer.uid:
+            raise GatewayRefusal("unexpected A2A peer UID")
+        return actual
+
+    def invoke(self, method: str, params: object, bearer: str, *, peer: SocketPeer | None = None) -> A2ATask:
+        peer = self._request_peer(peer)
         if method not in ("message/send", "tasks/get", "tasks/cancel"):
             raise A2ARPCError(-32601)
         try:
@@ -504,7 +599,7 @@ class A2ATaskService:
         def authorize_live() -> None:
             if self._clock() >= scope.expires_at:
                 raise A2AAuthorizationExpired("expired attempt")
-            self._gateway.authenticate_a2a(scope, peer=self._a2a_peer, bearer=bearer)
+            self._gateway.authenticate_a2a(scope, peer=peer, bearer=bearer)
 
         # [SEC-01] Validate at every trust boundary (The Developer's Playbook
         # for LLM Security, ch. 3). Recovery checks coordinator authority and
@@ -558,13 +653,104 @@ class A2ATaskService:
             raise A2ARPCError(-32602) from None
 
 
-class A2AHTTPServer(ThreadingHTTPServer):
-    """A loopback endpoint for the launcher or its authenticated forward."""
+class _Phase0HTTPServer(ThreadingHTTPServer):
+    """Bind local HTTP, retaining custody of the pathname for a Unix listener."""
 
-    def __init__(self, service: A2ATaskService, *, port: int = 0) -> None:
+    def __init__(
+        self,
+        handler: type[BaseHTTPRequestHandler],
+        *,
+        port: int = 0,
+        socket_path: Path | None = None,
+        socket_mode: int = 0o600,
+    ) -> None:
+        self._socket_lock: BinaryIO | None = None
+        self._bound_socket: os.stat_result | None = None
+        self.socket_path = socket_path.absolute() if socket_path is not None else None
+        if self.socket_path is None:
+            super().__init__(("127.0.0.1", port), handler)
+            return
+
+        path = self.socket_path
+        self.address_family = socket.AF_UNIX
+        super().__init__(cast(tuple[str, int], str(path)), handler, bind_and_activate=False)
+        try:
+            _require_protected(path.parent.stat())
+            lock = path.with_name(f".{path.name}.lock")
+            _prepare_state_file(lock)
+            self._socket_lock = lock.open("rb")
+            fcntl.flock(self._socket_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self._remove_stale_socket(path)
+            self.socket.bind(str(path))
+            self._bound_socket = path.lstat()
+            path.chmod(socket_mode)
+            self.server_activate()
+        except BaseException:
+            self.server_close()
+            raise
+
+    @staticmethod
+    def _remove_stale_socket(path: Path) -> None:
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return
+        if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.geteuid():
+            raise Phase0Refusal("Unix listener path is outside server custody")
+        with socket.socket(socket.AF_UNIX) as probe:
+            probe.settimeout(1)
+            try:
+                probe.connect(str(path))
+            except OSError as exc:
+                if exc.errno != errno.ECONNREFUSED:
+                    raise
+            else:
+                raise Phase0Refusal("Unix listener is already active")
+        if not os.path.samestat(info, path.lstat()):
+            raise Phase0Refusal("Unix listener path changed")
+        path.unlink()
+
+    @property
+    def listener_identity(self) -> SocketIdentity:
+        return SocketIdentity.from_listener(self.socket)
+
+    def connection_peer(self, connection: socket.socket) -> SocketPeer | None:
+        if self.socket_path is None:
+            return None
+        return SocketPeer.from_connection(connection, self.socket)
+
+    def handle_error(self, request: object, client_address: object) -> None:
+        # Socket failures carry no request payload into service logs.
+        pass
+
+    def server_close(self) -> None:
+        try:
+            super().server_close()
+            if self.socket_path is not None and self._bound_socket is not None:
+                try:
+                    if os.path.samestat(self._bound_socket, self.socket_path.lstat()):
+                        self.socket_path.unlink()
+                except FileNotFoundError:
+                    pass
+        finally:
+            if self._socket_lock is not None:
+                self._socket_lock.close()
+                self._socket_lock = None
+
+
+class A2AHTTPServer(_Phase0HTTPServer):
+    """A Unix endpoint or a loopback endpoint for an authenticated forward."""
+
+    def __init__(
+        self, service: A2ATaskService, *, port: int = 0, socket_path: Path | None = None, socket_mode: int = 0o600
+    ) -> None:
         self.service = service
-        super().__init__(("127.0.0.1", port), _A2ARequestHandler)
-        self.endpoint = f"http://127.0.0.1:{self.server_port}{_RPC_PATH}"
+        super().__init__(_A2ARequestHandler, port=port, socket_path=socket_path, socket_mode=socket_mode)
+        self.endpoint = (
+            f"http://127.0.0.1:{self.server_port}{_RPC_PATH}"
+            if self.socket_path is None
+            else f"http+unix://{quote(str(self.socket_path), safe='')}{_RPC_PATH}"
+        )
 
 
 class _A2ARequestHandler(BaseHTTPRequestHandler):
@@ -599,12 +785,22 @@ class _A2ARequestHandler(BaseHTTPRequestHandler):
         self._reply(status, {"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}})
 
     def do_GET(self) -> None:
+        try:
+            self.server.service._request_peer(self.server.connection_peer(self.connection))
+        except GatewayRefusal:
+            self._error(-32010, "A2A credential refused", status=HTTPStatus.UNAUTHORIZED)
+            return
         if self.path not in (_CARD_PATH, "/.well-known/agent-card.json"):
             self.send_error(HTTPStatus.NOT_FOUND, "Unknown A2A endpoint")
             return
         self._reply(HTTPStatus.OK, self.server.service.card(self.server.endpoint))
 
     def do_POST(self) -> None:
+        try:
+            peer = self.server.service._request_peer(self.server.connection_peer(self.connection))
+        except GatewayRefusal:
+            self._error(-32010, "A2A credential refused", status=HTTPStatus.UNAUTHORIZED)
+            return
         if self.path != _RPC_PATH:
             self.send_error(HTTPStatus.NOT_FOUND, "Unknown A2A endpoint")
             return
@@ -647,7 +843,7 @@ class _A2ARequestHandler(BaseHTTPRequestHandler):
             self._error(-32010, "A2A credential refused", request_id, HTTPStatus.UNAUTHORIZED)
             return
         try:
-            task = self.server.service.invoke(decoded["method"], decoded.get("params"), credentials[0][7:])
+            task = self.server.service.invoke(decoded["method"], decoded.get("params"), credentials[0][7:], peer=peer)
         except GatewayRefusal:
             self._error(-32010, "A2A credential refused", request_id, HTTPStatus.UNAUTHORIZED)
         except A2ARPCError as exc:
@@ -661,24 +857,45 @@ class _A2ARequestHandler(BaseHTTPRequestHandler):
             self._reply(HTTPStatus.OK, {"jsonrpc": "2.0", "id": request_id, "result": task.to_wire()})
 
 
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, path: Path, *, timeout: float) -> None:
+        super().__init__("localhost", timeout=timeout)
+        self._path = path
+
+    def connect(self) -> None:
+        connection = socket.socket(socket.AF_UNIX)
+        try:
+            connection.settimeout(self.timeout)
+            connection.connect(str(self._path))
+        except OSError:
+            connection.close()
+            raise
+        self.sock = connection
+
+
 class A2AClient:
-    """A coordinator client pinned to a launcher-controlled loopback endpoint."""
+    """A coordinator client pinned to a launcher-controlled local endpoint."""
 
     def __init__(self, endpoint: str, *, pin: A2APeerPin, timeout: float = 5.0) -> None:
         parsed = urlsplit(endpoint)
-        if (
-            parsed.scheme != "http"
-            or parsed.hostname != "127.0.0.1"
-            or not parsed.port
-            or endpoint != f"http://127.0.0.1:{parsed.port}{_RPC_PATH}"
-            or not math.isfinite(timeout)
-            or timeout <= 0
-        ):
-            raise ValueError("A2A requires a pinned loopback HTTP /a2a endpoint and a positive timeout")
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("A2A requires a positive timeout")
+        socket_path = None
+        port = None
+        if parsed.scheme == "http+unix":
+            path = Path(unquote(parsed.netloc))
+            if not path.is_absolute() or endpoint != f"http+unix://{quote(str(path), safe='')}{_RPC_PATH}":
+                raise ValueError("A2A requires a pinned Unix /a2a endpoint")
+            socket_path = path
+        else:
+            port = parsed.port
+            if not port or endpoint != f"http://127.0.0.1:{port}{_RPC_PATH}":
+                raise ValueError("A2A requires a pinned loopback HTTP /a2a endpoint")
         self.endpoint = endpoint
         self.pin = pin
         self.timeout = timeout
-        self._port = parsed.port
+        self._port = port
+        self._socket_path = socket_path
 
     def _request(
         self, method: str, path: str, deadline: float, *, bearer: str | None = None, body: bytes | None = None
@@ -686,7 +903,12 @@ class A2AClient:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise A2ATransportError("A2A request deadline exceeded")
-        conn = http.client.HTTPConnection("127.0.0.1", self._port, timeout=min(self.timeout, remaining))
+        timeout = min(self.timeout, remaining)
+        conn = (
+            http.client.HTTPConnection("127.0.0.1", self._port, timeout=timeout)
+            if self._socket_path is None
+            else _UnixHTTPConnection(self._socket_path, timeout=timeout)
+        )
         headers = {"Accept": "application/json"}
         if bearer is not None:
             if not _BEARER.fullmatch(bearer) or body is None or len(body) > _MAX_BODY:
@@ -724,6 +946,8 @@ class A2AClient:
         )
         # [TEST-22] Test the assembled version tuple (Continuous Delivery,
         # ch. 13). Pin the endpoint, identity and tuple before sending a bearer.
+        if status == HTTPStatus.UNAUTHORIZED:
+            raise A2ATransportError("A2A agent card peer refused")
         if status != HTTPStatus.OK or card.get("protocolVersion") != self.pin.a2a_protocol_version:
             raise A2ATransportError("A2A agent card protocol version mismatch")
         if (card.get("name"), card.get("version"), card.get("url"), card.get("preferredTransport")) != (

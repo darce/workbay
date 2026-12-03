@@ -1,0 +1,113 @@
+{
+  "schema": "workbay/state-machine-registry@1",
+  "machines": [
+    {
+      "id": "task_machine",
+      "kind": "explicit_table",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/lifecycle_statechart.json",
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/statechart_conformance.py"
+      ],
+      "states": ["scoping", "planned", "branch_open", "slice_open", "slice_review", "branch_review", "close_pending", "closed"],
+      "tla_spec": "docs/specs/tla/TaskMachine.tla",
+      "verification_tier": "statechart_check"
+    },
+    {
+      "id": "lane_machine",
+      "kind": "explicit_table",
+      "authority_paths": [
+        "packages/mcp-workbay-handoff/src/workbay_handoff_mcp/validation_lane.py",
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/lanes.py",
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/lifecycle_statechart.json",
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/statechart_conformance.py"
+      ],
+      "states": ["planned", "active", "blocked", "review", "validated", "gated", "merged", "closed", "closed_stale"],
+      "tla_spec": "docs/specs/tla/LaneMachine.tla",
+      "verification_tier": "statechart_check"
+    },
+    {
+      "id": "candidate_convergence",
+      "kind": "explicit_table",
+      "authority_paths": ["packages/workbay-protocol/src/workbay_protocol/convergence.py"],
+      "states": ["unknown", "implementing", "candidate_pending", "candidate_validated", "reviewed", "shipping", "done", "rejected_with_evidence", "blocked_external"],
+      "verification_tier": "unit_only"
+    },
+    {
+      "id": "coordclaims",
+      "kind": "explicit_table",
+      "authority_paths": ["packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/coordclaims.py"],
+      "states": ["available", "claimed", "completed"],
+      "verification_tier": "unit_only"
+    },
+    {
+      "id": "offload_pass",
+      "kind": "crash_boundary",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/offload_pass.py",
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/offload_pass_recovery.py",
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/offload_queue_intent.py",
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/invocation_disposition.py",
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/nonexecution_history.py"
+      ],
+      "states": ["submitted", "admitted", "running", "done", "abandoned", "error", "failed", "refused"],
+      "verification_tier": "unit_only"
+    },
+    {
+      "id": "review_cycle_ledger",
+      "kind": "crash_boundary",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/review_cycle_ledger.py",
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/review_cycle_dispatch.py",
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/review_cycle_approval.py",
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/review_ratchet.py"
+      ],
+      "verification_tier": "unit_only"
+    },
+    {
+      "id": "review_cycle_holds",
+      "kind": "crash_boundary",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/review_cycle_holds.py",
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/review_cycle_dispatch.py",
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/review_cycle_reconciliation.py",
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/review_cycle_terminal_recovery.py",
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/pin_reclaim.py",
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/supersession_retirement.py"
+      ],
+      "states": ["held", "unheld", "retry", "unknown"],
+      "tla_spec": "docs/specs/tla/ReviewCycleHolder.tla",
+      "verification_tier": "tla_check"
+    },
+    {
+      "id": "codemap_reindex_lease",
+      "kind": "crash_boundary",
+      "authority_paths": [
+        "packages/mcp-workbay-handoff/src/workbay_handoff_mcp/codemap_lease.py",
+        "packages/mcp-workbay-handoff/src/workbay_handoff_mcp/codemap_runner.py",
+        "scripts/workbay_lifecycle/handlers/task_finish.py",
+        "packages/workbay-system/workbay_system/payload/scripts/workbay_lifecycle/handlers/task_finish.py"
+      ],
+      "states": ["idle", "held"],
+      "verification_tier": "unit_only"
+    },
+    {
+      "id": "lane_completion_events",
+      "kind": "crash_boundary",
+      "authority_paths": [
+        "packages/mcp-workbay-handoff/src/workbay_handoff_mcp/lane_completion_attention.py",
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/lane_completion_receipt.py",
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/lane_stale_close.py"
+      ],
+      "states": ["prepared", "storage_removed", "held", "discharged", "reassigned"],
+      "verification_tier": "unit_only"
+    },
+    {
+      "id": "vm_ci_attempt_outbox",
+      "kind": "crash_boundary",
+      "authority_paths": ["scripts/ci/vm-ci-poll.py", "scripts/ci/run-vm-check.sh"],
+      "states": ["pending", "passed", "failed"],
+      "verification_tier": "unit_only"
+    }
+  ],
+  "exempt_paths": ["docs/**", "packages/*/tests/**", "scripts/tests/**", "tests/**"]
+}

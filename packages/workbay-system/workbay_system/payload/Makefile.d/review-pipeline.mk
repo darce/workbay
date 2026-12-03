@@ -14,6 +14,15 @@
 # subject tip. The merge guard hook consults the same artifact, so passing
 # merge-gate is the only path to a raw `git merge feature/...` on main.
 
+override _RP_EXPLICIT_ROOT := $(if $(value JUDGE_ROOT),yes)
+override _RP_RAW := $(if $(value JUDGE_ROOT),$(value JUDGE_ROOT),$(CURDIR))
+# Freeze exported command-line data before make builds any recipe environment.
+override JUDGE_ROOT := $(_RP_RAW)
+REVIEW_PIPELINE_PROBE_TIMEOUT ?= 20
+
+# Keep discovery inert until a review recipe expands its guard or paths.
+# Evaluate the raw definitions together so each probe runs once per make.
+override define _RP_PROBES
 override _RP_FAILURE :=
 
 # Validate raw make data before expansion, abspath, or any shell probe.
@@ -21,7 +30,6 @@ override _RP_FAILURE :=
 # when testing the remainder after removing the allowlisted characters.
 override _RP_COMMA := ,
 override _RP_SAFE = $(if $(filter xx,x$(subst :,,$(subst $(_RP_COMMA),,$(subst @,,$(subst +,,$(subst -,,$(subst _,,$(subst .,,$(subst /,,$(subst 9,,$(subst 8,,$(subst 7,,$(subst 6,,$(subst 5,,$(subst 4,,$(subst 3,,$(subst 2,,$(subst 1,,$(subst 0,,$(subst z,,$(subst y,,$(subst x,,$(subst w,,$(subst v,,$(subst u,,$(subst t,,$(subst s,,$(subst r,,$(subst q,,$(subst p,,$(subst o,,$(subst n,,$(subst m,,$(subst l,,$(subst k,,$(subst j,,$(subst i,,$(subst h,,$(subst g,,$(subst f,,$(subst e,,$(subst d,,$(subst c,,$(subst b,,$(subst a,,$(subst Z,,$(subst Y,,$(subst X,,$(subst W,,$(subst V,,$(subst U,,$(subst T,,$(subst S,,$(subst R,,$(subst Q,,$(subst P,,$(subst O,,$(subst N,,$(subst M,,$(subst L,,$(subst K,,$(subst J,,$(subst I,,$(subst H,,$(subst G,,$(subst F,,$(subst E,,$(subst D,,$(subst C,,$(subst B,,$(subst A,,$(1)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))x),yes)
-REVIEW_PIPELINE_PROBE_TIMEOUT ?= 20
 override _RP_PROBE_TIMEOUT_RAW := $(value REVIEW_PIPELINE_PROBE_TIMEOUT)
 override _RP_PROBE_TIMEOUT_SAFE := $(call _RP_SAFE,$(_RP_PROBE_TIMEOUT_RAW))
 override _RP_PROBE_TIMEOUT_DIGITS := $(subst 9,,$(subst 8,,$(subst 7,,$(subst 6,,$(subst 5,,$(subst 4,,$(subst 3,,$(subst 2,,$(subst 1,,$(subst 0,,$(_RP_PROBE_TIMEOUT_RAW)))))))))))
@@ -47,10 +55,6 @@ override _RP_PROBE_TIMEOUT := $(_RP_PROBE_TIMEOUT_RAW)
 endif
 override _RP_HAS_TIMEOUT := $(shell command -v timeout >/dev/null 2>&1 && printf yes)
 override _RP_BOUNDED_EXEC := $(if $(filter yes,$(_RP_HAS_TIMEOUT)),timeout -k 1 $(_RP_PROBE_TIMEOUT),perl -e 'alarm shift; exec @ARGV' $(_RP_PROBE_TIMEOUT))
-override _RP_EXPLICIT_ROOT := $(if $(value JUDGE_ROOT),yes)
-override _RP_RAW := $(if $(value JUDGE_ROOT),$(value JUDGE_ROOT),$(CURDIR))
-# Freeze exported command-line data too: make must not evaluate it for recipes.
-override JUDGE_ROOT := $(_RP_RAW)
 override _RP_ROOT_SAFE := $(call _RP_SAFE,$(_RP_RAW))
 override _RP_JUDGE_ROOT :=
 ifeq ($(_RP_ROOT_SAFE),yes)
@@ -197,6 +201,16 @@ endif
 # failure and quote it as shell data, including paths containing apostrophes.
 override _RP_GUARD := $(if $(_RP_FAILURE),printf '%s\n' '$(subst ','"'"',$(_RP_FAILURE))' >&2; exit 2,:)
 override _RP_COMMAND := "$(_RP_PYTHON)" "$(_RP_SCRIPT)" --root "$(_RP_INTEGRATION_ROOT)"
+endef
+
+# Discovery replaces these entry points with the resolved values on first use.
+# The standing check-review-pipeline gate uses the paths directly.
+override _RP_GUARD = $(eval $(value _RP_PROBES))$(_RP_GUARD)
+override _RP_JUDGE_ROOT = $(eval $(value _RP_PROBES))$(_RP_JUDGE_ROOT)
+override _RP_PYTHON = $(eval $(value _RP_PROBES))$(_RP_PYTHON)
+override _RP_PYTHONPATH = $(eval $(value _RP_PROBES))$(_RP_PYTHONPATH)
+unexport _RP_PROBES _RP_GUARD _RP_JUDGE_ROOT _RP_PYTHON _RP_PYTHONPATH
+
 INTEGRATION ?= main
 REV ?= 1
 

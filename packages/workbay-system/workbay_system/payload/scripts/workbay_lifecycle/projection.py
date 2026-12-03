@@ -39,6 +39,7 @@ import json
 import re
 import sys
 from pathlib import Path
+from subprocess import CompletedProcess
 from typing import Any
 from uuid import uuid4
 
@@ -94,6 +95,34 @@ def _rejection_data(stdout: str) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else {}
 
 
+def _task_ambiguity_failure(
+    proc: CompletedProcess[str],
+    rejection: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Promote an explicit task selection refusal above exit-code heuristics."""
+    reason = projection_queue.AMBIGUOUS_ACTIVE_TASK
+    if proc.returncode < 0:
+        return None
+    if rejection is None:
+        ambiguous = proc.returncode > 0 and projection_queue.is_active_task_ambiguity(proc.stderr or "")
+    else:
+        error = rejection.get("error")
+        kind = rejection.get("error_kind") or rejection.get("error_code")
+        if isinstance(error, dict):
+            kind = error.get("kind") or kind
+        ambiguous = kind == reason or (
+            kind is None and isinstance(error, str) and projection_queue.is_active_task_ambiguity(error)
+        )
+    if not ambiguous:
+        return None
+    return {
+        "returncode": proc.returncode,
+        "rejection": rejection,
+        "reason": reason,
+        "hint": projection_queue.AMBIGUOUS_ACTIVE_TASK_HINT,
+    }
+
+
 def _spool(repo_root: Path, payload: dict[str, Any]) -> bool:
     # The circuit breaker gates *commands* at preflight; it must never divert the
     # in-flight event away from the durable spool here. Dead-lettering on
@@ -107,6 +136,9 @@ def _spool(repo_root: Path, payload: dict[str, Any]) -> bool:
     # hard byte limit AND the dead-letter sink also full (the load-shedding last
     # resort). The event is then dropped, not parked, so callers must not report
     # it as durably ``spooled``/``pending``.
+    failure = payload.get("projection_failure", {})
+    if isinstance(failure, dict) and failure.get("reason") == projection_queue.AMBIGUOUS_ACTIVE_TASK:
+        sys.stderr.write(f"{failure['reason']}: {failure['hint']}\n")
     repo_root = resolver.canonical_workspace_root(repo_root) or repo_root
     return projection_queue.spool_append(
         repo_root,
@@ -165,10 +197,12 @@ def project_decision(
             raise
         proc = _common.subprocess.CompletedProcess([], 127, stdout="", stderr=str(exc))
     status = _classify_returncode(proc.returncode)
+    rejection = _rejection_data(proc.stdout)
+    ambiguity = _task_ambiguity_failure(proc, rejection)
     # Same exit-0-on-rejection contract as project_state_sync: the CLI exits 0
     # even when ``record_event`` rejects the payload, so a zero-exit ``ok:false``
     # must spool rather than masquerade as a synced decision id.
-    if status == "synced" and _rejection_data(proc.stdout) is not None:
+    if ambiguity is not None or (status == "synced" and rejection is not None):
         status = "spooled"
     if status == "synced":
         projection_queue.record_projection_success(repo_root)
@@ -191,6 +225,8 @@ def project_decision(
             spool_payload["branch"] = worktree_branch
         if worktree_head:
             spool_payload["commit_sha"] = worktree_head
+        if ambiguity is not None:
+            spool_payload["projection_failure"] = ambiguity
         if not _spool(repo_root, spool_payload):
             _warn_shed(repo_root, "decision")
             return "dropped", None
@@ -258,9 +294,11 @@ def project_test_result(
             raise
         proc = _common.subprocess.CompletedProcess([], 127, stdout="", stderr=str(exc))
     status = _classify_returncode(proc.returncode)
+    rejection = _rejection_data(proc.stdout)
+    ambiguity = _task_ambiguity_failure(proc, rejection)
     # Same exit-0-on-rejection contract as project_state_sync: a zero-exit
     # ``ok:false`` from ``record_event`` must spool rather than report synced.
-    if status == "synced" and _rejection_data(proc.stdout) is not None:
+    if ambiguity is not None or (status == "synced" and rejection is not None):
         status = "spooled"
     if status == "synced":
         projection_queue.record_projection_success(repo_root)
@@ -288,6 +326,8 @@ def project_test_result(
             spool_payload["branch"] = worktree_branch
         if worktree_head:
             spool_payload["commit_sha"] = worktree_head
+        if ambiguity is not None:
+            spool_payload["projection_failure"] = ambiguity
         if not _spool(repo_root, spool_payload):
             _warn_shed(repo_root, "test_result")
             return "dropped"
@@ -329,9 +369,12 @@ def state_sync_receipt_matches(stdout: str, payload: dict[str, Any]) -> bool:
     return type(active.get("revision")) is int and active["revision"] >= 0
 
 
-def _state_sync_failure(proc) -> dict[str, Any]:
+def _state_sync_failure(proc: CompletedProcess[str]) -> dict[str, Any]:
     """Retain a typed failure without copying arbitrary stderr into the spool."""
     rejection = _rejection_data(proc.stdout)
+    ambiguity = _task_ambiguity_failure(proc, rejection)
+    if ambiguity is not None:
+        return ambiguity
     failure = {
         "returncode": proc.returncode, "rejection": rejection,
         "reason": "native_rejected" if rejection is not None else "native_receipt_unconfirmed",
@@ -417,7 +460,7 @@ def project_state_sync(
         # retry once using the revision the CLI observed. A second rejection is a
         # real failure even if it reports another current_revision.
         rejection = _rejection_data(proc.stdout)
-        if rejection is not None:
+        if rejection is not None and _task_ambiguity_failure(proc, rejection) is None:
             current_revision = rejection.get("current_revision")
             if isinstance(current_revision, int) and not isinstance(current_revision, bool) and current_revision >= 0:
                 retry_argv = [*argv, "--expected-revision", str(current_revision)]
@@ -436,15 +479,15 @@ def project_state_sync(
         projection_status = "spooled"
     if projection_status == "synced":
         projection_queue.record_projection_success(repo_root)
-    elif projection_status == "pending":
-        # Only genuine CLI-unreachability (rc 124/127 -> "pending") feeds the
-        # retry-storm breaker; a loud per-payload rejection ("spooled") keeps it
-        # closed so a single rejection cannot lock out unrelated commands.
-        projection_queue.record_projection_failure(repo_root, returncode=proc.returncode)
-    if projection_status != "synced":
+    else:
+        failure = _state_sync_failure(proc)
+        if failure["reason"] == projection_queue.AMBIGUOUS_ACTIVE_TASK:
+            projection_status = "spooled"
+        if projection_status == "pending":
+            projection_queue.record_projection_failure(repo_root, returncode=proc.returncode)
         spooled = _spool(
             repo_root,
-            {**payload, "projection_failure": _state_sync_failure(proc)},
+            {**payload, "projection_failure": failure},
         )
         if not spooled:
             _warn_shed(repo_root, "state_sync")

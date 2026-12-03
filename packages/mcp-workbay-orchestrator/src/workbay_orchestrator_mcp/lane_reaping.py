@@ -54,6 +54,11 @@ from .orchestration.adapters._proc import terminate_process_group
 from .orchestration.audit_preservation import preserve_audit_trails
 from .orchestration.lane_reclaim import ReclaimVerdict, _scan_read_pass, lane_branch_reclaimable
 from .orchestration.lane_terminal_dispose import BranchDisposition, classify_terminal_lane, dispose_terminal_lane
+from .orchestration.remote_job_reconcile import (
+    RemoteJobReconcileError,
+    hold_collection_lock_guard,
+    worktree_collection_lock_present,
+)
 from .orchestration.worker_lock import lock_is_held, release_worker_lock, try_acquire_worker_lock
 
 _logger = logging.getLogger(__name__)
@@ -926,7 +931,7 @@ def _run_reclaim_command(
             root = command[command.index("-C") + 1] if "-C" in command else Path.cwd()
             checkout = Path(root) / command[-2]
         if checkout is not None:
-            with _bootstrap_writer_reclaim_guard(checkout, inherit=True) as refusal:
+            with _worktree_retirement_guard(checkout, inherit=True) as refusal:
                 if refusal:
                     return subprocess.CompletedProcess(command, 1, stdout="", stderr=refusal)
                 return _run_reclaim_mutation(command, timeout=timeout, stdin_text=stdin_text, env=env)
@@ -3198,6 +3203,37 @@ def _bootstrap_writer_reclaim_guard(checkout: Path, *, inherit: bool = False) ->
         yield ""
 
 
+@contextmanager
+def _worktree_retirement_guard(
+    checkout: Path, *, expected_admin: Path | None = None, inherit: bool = False
+) -> Iterator[str]:
+    """Exclude bootstrap writes and collection publication through retirement."""
+    with _bootstrap_writer_reclaim_guard(checkout, inherit=inherit) as refusal, ExitStack() as stack:
+        if refusal or (expected_admin is None and not (checkout / ".git").is_file()):
+            yield refusal
+            return
+        try:
+            guard = stack.enter_context(
+                hold_collection_lock_guard(checkout, recorded_admin=expected_admin, timeout_seconds=0)
+            )
+        except RemoteJobReconcileError:
+            yield "detached_collection_lock_busy"
+            return
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            yield "worktree_gitdir_unreadable"
+            return
+        if guard is None:
+            yield "worktree_gitdir_unreadable"
+            return
+        _, admin_fd = guard
+        if worktree_collection_lock_present(admin_fd):
+            yield "detached_collection_lock_held"
+            return
+        if inherit:
+            stack.enter_context(_inherit_reclaim_lock(admin_fd))
+        yield ""
+
+
 def _contained_worktree_path(worktree_path: str, normalized: str) -> Path | None:
     """Join ``normalized`` onto the worktree only if it resolves inside it.
 
@@ -5362,12 +5398,12 @@ def _remove_preserved_review_worktree(
             )
             if status is None or status.returncode != 0 or _probe_command_stdout(status).strip():
                 return False, "review_removal_worktree_dirty_or_unknown"
-            observed, _ = _observe_registry_removal(original, verify_links=True)
-            if observed != incarnation or os.path.lexists(admin / "locked"):
-                return False, "review_removal_topology_changed_before_remove"
-            with _bootstrap_writer_reclaim_guard(original) as refusal:
+            with _worktree_retirement_guard(original, expected_admin=admin) as refusal:
                 if refusal:
                     return False, refusal
+                observed, _ = _observe_registry_removal(original, verify_links=True)
+                if observed != incarnation or os.path.lexists(admin / "locked"):
+                    return False, "review_removal_topology_changed_before_remove"
                 retired, detail = _retire_review_removal_directories(intent)
                 if not retired:
                     return False, detail
@@ -5932,6 +5968,8 @@ def _branch_ledger_owner_blocks_reclaim(
 
 
 def _worktree_operation_refusal(gitdir: Path) -> tuple[str | None, str]:
+    if worktree_collection_lock_present(gitdir):
+        return ("refused_operation_in_progress", "detached_collection_lock_held")
     # Porcelain can be clean while MERGE_AUTOSTASH owns uncommitted edits.
     try:
         for marker in (
@@ -7786,7 +7824,6 @@ def _reclaim_lane_worktree(
     trusted_landing: Mapping[str, object] | None = None,
     landing_lock_held: bool = False,
     preserving_ref: str | None = None,
-    protect_live_task_targets: bool = False,
 ) -> tuple[str, str]:
     """Remove one lane worktree if — and only if — every guard proves it safe.
 
@@ -7817,6 +7854,9 @@ def _reclaim_lane_worktree(
         not it passes ``expected_tip``; a moved tip reopens the row. A
         task-less caller whose lane id names more than one task is refused as
         ``lane_identity_ambiguous``.
+    5e. no live task names the worktree or its branch as its target. Check
+        custody under the worker flock before returning a preview or removing
+        the checkout.
 
     ``landing_lock_held`` is True only when the caller already holds
     ``_landing_mutation_lock`` for this repo in this process; the removal then
@@ -8030,10 +8070,9 @@ def _reclaim_lane_worktree(
             if tip_refusal:
                 return (tip_refusal, "authorized branch tip unavailable")
         if not apply:
-            if protect_live_task_targets:
-                custody_refusal, custody_detail = _live_task_target_refusal(root, branch, path)
-                if custody_refusal:
-                    return (custody_refusal, custody_detail)
+            custody_refusal, custody_detail = _live_task_target_refusal(root, branch, path)
+            if custody_refusal:
+                return (custody_refusal, custody_detail)
             if never_started_candidate or terminal_unmerged_candidate:
                 row_terminal, _terminal_detail = _terminal_never_started_lane_row(
                     task_ref=task_ref,
@@ -8151,10 +8190,9 @@ def _reclaim_lane_worktree(
         if review_hold := _generic_review_deferral(root, branch):
             return ("refused_review_stage", review_hold)
 
-        if protect_live_task_targets:
-            custody_refusal, custody_detail = _live_task_target_refusal(root, branch, path)
-            if custody_refusal:
-                return (custody_refusal, custody_detail)
+        custody_refusal, custody_detail = _live_task_target_refusal(root, branch, path)
+        if custody_refusal:
+            return (custody_refusal, custody_detail)
 
         landing_removal: dict[str, str] = {}
         if normal_landing and trusted_landing is not None:
@@ -12666,7 +12704,6 @@ def reap_merged_registry_worktrees(
                         lane_id=lane_id,
                         allow_rowless_work_complete=rowless_only,
                         preserving_ref=preserved_by,
-                        protect_live_task_targets=True,
                     )
                 finally:
                     _REGISTRY_BRANCH_HANDOFF.reset(handoff_token)

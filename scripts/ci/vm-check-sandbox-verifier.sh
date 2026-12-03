@@ -54,6 +54,7 @@ GIT_ENV = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": "/nonexistent",
 BUDGET = 8          # The router abandons the verifier after 10 s.
 LOCK_TIMEOUT = 3
 GIT_TIMEOUT = 3
+MAX_STATE_BYTES = 64 * 1024
 
 # The site, as the bash prologue resolved it through the loader's shell mode.
 SITE_PREFIX, SITE_CONFIG_VARIABLE = "VMCI_SITE_", "VMCI_SITE_CONFIG"
@@ -102,19 +103,26 @@ def sync_directory(path):
         os.close(fd)
 
 
-def lock(path, blocking):
+def lock(path, blocking, create=True):
     """Return a descriptor holding an exclusive lock on path, or None if busy."""
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+    flags = os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW
+    fd = os.open(path, flags | (os.O_CREAT if create else 0), 0o600)
     deadline = time.monotonic() + (LOCK_TIMEOUT if blocking else 0)
-    while True:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return fd
-        except BlockingIOError:
-            if time.monotonic() >= deadline:
-                os.close(fd)
-                return None
-            time.sleep(0.02)
+    try:
+        require(stat.S_ISREG(os.fstat(fd).st_mode), "lock_invalid")
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return fd
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.02)
+    except BaseException:
+        os.close(fd)
+        raise
+    os.close(fd)
+    return None
 
 
 def fence(root, repository, attempt):
@@ -133,14 +141,17 @@ def fence(root, repository, attempt):
             fd = os.open(fenced / attempt, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW,
                          0o600)
         except FileExistsError:
-            return  # Already fenced; fencing is idempotent.
-        with os.fdopen(fd, "w") as record:
-            json.dump(dict(schema=FENCE_SCHEMA, repository=repository, attempt=attempt,
-                           fenced_at=int(time.time())), record, sort_keys=True)
-            record.write("\n")
-            record.flush()
-            os.fsync(record.fileno())
+            # The launcher uses the durable directory entry as the fence.
+            pass
+        else:
+            with os.fdopen(fd, "w") as record:
+                json.dump(dict(schema=FENCE_SCHEMA, repository=repository, attempt=attempt,
+                               fenced_at=int(time.time())), record, sort_keys=True)
+                record.write("\n")
+                record.flush()
+                os.fsync(record.fileno())
         sync_directory(fenced)
+        sync_directory(root)
     finally:
         os.close(held)
 
@@ -179,28 +190,69 @@ def processes_inside(checkout):
     return found
 
 
+def state_object(pairs):
+    result = dict(pairs)
+    require(len(result) == len(pairs), "state_invalid")
+    return result
+
+
+def invalid_state_constant(_value):
+    raise Unconfirmed("state_invalid")
+
+
+def recorded_pgid(path, attempt):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except FileNotFoundError:
+        # The launcher writes state by rename. An absent record can mean
+        # provisioning never reached that write, or the evidence was reaped.
+        return None
+    except OSError:
+        raise Unconfirmed("state_invalid") from None
+    try:
+        with os.fdopen(fd, "rb") as source:
+            require(stat.S_ISREG(os.fstat(fd).st_mode), "state_invalid")
+            content = source.read(MAX_STATE_BYTES + 1)
+        require(len(content) <= MAX_STATE_BYTES, "state_invalid")
+        state = json.loads(content, object_pairs_hook=state_object, parse_constant=invalid_state_constant)
+    except (OSError, ValueError, RecursionError):
+        raise Unconfirmed("state_invalid") from None
+    require(isinstance(state, dict) and state.get("attempt") == attempt and "pgid" in state, "state_invalid")
+    pgid = state["pgid"]
+    require(pgid is None or type(pgid) is int and 1 < pgid <= 2**31 - 1, "state_invalid")
+    return pgid
+
+
 def verify(root, attempt):
     directory = root / attempt
     checkout = directory / "checkout"
-    if os.path.lexists(directory):
+    try:
         info = directory.lstat()
+    except FileNotFoundError:
+        pass
+    else:
         require(stat.S_ISDIR(info.st_mode), "attempt_not_directory")
-        if os.path.lexists(directory / "lock"):
-            held = lock(directory / "lock", blocking=False)
+        try:
+            held = lock(directory / "lock", blocking=False, create=False)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            raise Unconfirmed("launcher_lock_invalid") from None
+        else:
             require(held is not None, "launcher_active")
             os.close(held)
-    require(not os.path.lexists(checkout), "checkout_present")
+    try:
+        checkout.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        raise Unconfirmed("checkout_present")
     raw = os.environ.get(MIRROR_ENV, "")
     require(raw and os.path.isabs(raw) and os.path.isdir(raw), "mirror_unavailable")
     require(os.fsencode(checkout) not in registered_worktrees(os.path.realpath(raw)), "worktree_registered")
-    state_path = directory / "state.json"
-    if os.path.lexists(state_path):
-        state = json.loads(state_path.read_bytes())
-        require(isinstance(state, dict) and state.get("attempt") == attempt, "state_invalid")
-        pgid = state.get("pgid")
-        require(pgid is None or type(pgid) is int and pgid > 1, "state_invalid")
-        if pgid is not None:
-            require(not group_alive(pgid), "process_group_alive")
+    pgid = recorded_pgid(directory / "state.json", attempt)
+    if pgid is not None:
+        require(not group_alive(pgid), "process_group_alive")
     require(not processes_inside(checkout), "process_inside_checkout")
 
 

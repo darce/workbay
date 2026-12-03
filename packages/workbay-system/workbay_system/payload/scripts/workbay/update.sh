@@ -2,8 +2,8 @@
 # One-shot workbay stack update (internal).
 #
 # Deterministic consumer updater — no LLM, no version archeology:
-#   1. locate the Python runtime that owns the workbay-bootstrap console
-#      script (its shebang), and pick one explicit upgrade adapter;
+#   1. locate the Python runtime that owns the workbay console (or the
+#      standalone workbay-bootstrap console), and pick one upgrade adapter;
 #   2. derive the complete member closure from its recorded source (the
 #      manifest's Git pin or the owning runtime's install receipts) and
 #      reinstall it in THAT runtime; with no grounded source, or an editable
@@ -12,11 +12,11 @@
 #      adapter exits 4 and prints the adapter's own status. WorkBay is
 #      released git-only, so no member is resolved from a package index. To
 #      move to another release, re-run install with --remote-ref;
-#   3. refresh the overlay: `workbay-bootstrap update --target <repo>`
+#   3. refresh the overlay: `workbay update --target <repo>`
 #      (package sources take no ref; worktree sources are refused in step 2;
 #      git_overlay takes REMOTE_REF=<tag> or refuses before mutation and
 #      exits 2);
-#   4. `workbay-bootstrap doctor`;
+#   4. run doctor through the same console;
 #   5. print the stack version table and exit with doctor's code.
 #
 # Usage: update.sh [TARGET]            (TARGET defaults to the git toplevel)
@@ -53,31 +53,87 @@ fi
 [ -d "$TARGET" ] || fail "target directory does not exist: $TARGET"
 
 MANIFEST="$TARGET/.workbay-bootstrap.json"
-[ -f "$MANIFEST" ] || fail "no .workbay-bootstrap.json in $TARGET — run workbay-bootstrap install first"
+[ -f "$MANIFEST" ] || fail "no .workbay-bootstrap.json in $TARGET — run workbay install first"
 
-# --- 1. resolve the runtime owning workbay-bootstrap --------------------
-BOOTSTRAP_BIN="$(command -v workbay-bootstrap)" ||
-    fail "workbay-bootstrap not on PATH — install the workbay stack first (git-only: uv tool install the workbay closure per docs/CONSUMER.md)"
+# --- 1. resolve the runtime owning the console --------------------------
+console_python() (
+    [ -f "$1" ] && [ -x "$1" ] || return 1
+    header="$(head -n 1 "$1")" || return 1
+    case "$header" in
+        '#!/bin/sh')
+            # uv and pip use this wrapper for long or space-containing paths.
+            wrapper="$(sed -n '2p' "$1")" || return 1
+            case "$wrapper" in
+                "'''exec' "*' "$0" "$@"')
+                    interpreter="${wrapper#"'''exec' "}"
+                    interpreter="${interpreter%' "$0" "$@"'}"
+                    case "$interpreter" in
+                        \"*\") interpreter="${interpreter#\"}"; interpreter="${interpreter%\"}" ;;
+                        \'*\') interpreter="${interpreter#\'}"; interpreter="${interpreter%\'}" ;;
+                    esac
+                    ;;
+                *) return 1 ;;
+            esac
+            ;;
+        '#!'*)
+            interpreter="${header#\#!}"
+            case "$interpreter" in
+                */env\ *)
+                    program="${interpreter#* }"
+                    program="${program#-S }"
+                    interpreter="$(command -v "${program%% *}")" || return 1
+                    ;;
+                *) interpreter="${interpreter%% *}" ;;
+            esac
+            ;;
+        *) return 1 ;;
+    esac
+    case "$interpreter" in
+        */shims/*) interpreter="$(pyenv which "${interpreter##*/}" 2>/dev/null)" || return 1 ;;
+    esac
+    case "${interpreter##*/}" in
+        sh|bash|dash|zsh|ksh|fish) return 1 ;;
+    esac
+    case "$interpreter" in
+        /*) [ -f "$interpreter" ] && [ -x "$interpreter" ] || return 1 ;;
+        *) return 1 ;;
+    esac
+    printf '%s\n' "$interpreter"
+)
 
-# Console-script shebang names the owning interpreter; `#!/usr/bin/env X`
-# resolves through PATH.
-SHEBANG="$(head -n 1 "$BOOTSTRAP_BIN")"
-RUNTIME_PY="${SHEBANG#\#!}"
-case "$RUNTIME_PY" in
-    *"/env "*)
-        RUNTIME_PY="$(command -v "${RUNTIME_PY##*/env }")" ||
-            fail "cannot resolve interpreter from shebang: $SHEBANG"
-        ;;
-esac
-# Trim a trailing argument-free spaces form like "/usr/bin/python3 -s".
-RUNTIME_PY="${RUNTIME_PY%% *}"
-[ -x "$RUNTIME_PY" ] ||
-    fail "runtime interpreter for workbay-bootstrap is not executable: $RUNTIME_PY (from $BOOTSTRAP_BIN)"
-# Python < 3.11 rejects -P as a usage error (exit 2, the REMOTE_REF usage
-# status), so check the version first with a call that imports only sys.
-RUNTIME_VERSION="$("$RUNTIME_PY" -c 'import sys; print("%d.%d" % sys.version_info[:2]); raise SystemExit(sys.version_info < (3, 11))')" ||
-    fail "runtime $RUNTIME_PY is Python ${RUNTIME_VERSION:-of unknown version}; the updater requires Python >= 3.11"
-log "runtime: $RUNTIME_PY (owns $BOOTSTRAP_BIN)"
+RUNTIME_PY=""
+RUNTIME_ERROR="no usable workbay or workbay-bootstrap console found on PATH"
+for cli_name in workbay workbay-bootstrap; do
+    candidate="$(command -v "$cli_name")" || continue
+    if ! python_candidate="$(console_python "$candidate")"; then
+        # Resolve the real entry point behind pyenv's shell shim before reading
+        # its shebang. The shim's Bash interpreter never owns the runtime.
+        candidate="$(pyenv which "$cli_name" 2>/dev/null)" || continue
+        python_candidate="$(console_python "$candidate")" || continue
+    fi
+    # Python < 3.11 rejects -P with exit 2 (the REMOTE_REF usage status).
+    if ! version="$("$python_candidate" -c 'import sys; print("%d.%d" % sys.version_info[:2]); raise SystemExit(sys.version_info < (3, 11))' 2>/dev/null)"; then
+        RUNTIME_ERROR="runtime $python_candidate is Python ${version:-of unknown version}; the updater requires Python >= 3.11"
+        continue
+    fi
+    proof="$("$python_candidate" -P -c '
+import sys
+from workbay_bootstrap.cli import main
+
+if sys.argv[1] == "workbay":
+    from workbay.cli import main
+print("workbay-runtime" if callable(main) else "")
+' "$cli_name" 2>/dev/null)" || proof=""
+    if [ "$proof" != "workbay-runtime" ]; then
+        RUNTIME_ERROR="runtime $python_candidate cannot load the WorkBay entry point for $candidate"
+        continue
+    fi
+    CLI_BIN="$candidate"
+    RUNTIME_PY="$python_candidate"
+    break
+done
+[ -n "$RUNTIME_PY" ] || fail "$RUNTIME_ERROR. Install the WorkBay CLI with scripts/install-workbay-cli.sh (docs/CONSUMER.md), then retry."
+log "runtime: $RUNTIME_PY (owns $CLI_BIN)"
 
 # --- 2. ground the member closure in its recorded source, then install it --
 # WorkBay is released git-only: every member is installed from the source the
@@ -91,7 +147,7 @@ log "runtime: $RUNTIME_PY (owns $BOOTSTRAP_BIN)"
 # Every embedded interpreter call after the version check passes -P (Python
 # >= 3.11, as tomllib already requires) so a module or dist-info in the
 # caller's cwd cannot shadow imports or the installed-metadata grounding.
-"$RUNTIME_PY" -P - "$MANIFEST" "$TARGET" "$RUNTIME_PY" "$BOOTSTRAP_BIN" \
+"$RUNTIME_PY" -P - "$MANIFEST" "$TARGET" "$RUNTIME_PY" "$CLI_BIN" \
     "$DRY_RUN" "${REMOTE_REF:-}" <<'PY'
 import hashlib
 import importlib.metadata as metadata
@@ -148,7 +204,7 @@ def refuse_editable(what, checkout):
     )
 
 
-manifest_path, target_arg, runtime, bootstrap, dry_run, requested_ref = sys.argv[1:]
+manifest_path, target_arg, runtime, console, dry_run, requested_ref = sys.argv[1:]
 try:
     from workbay_bootstrap.gitonly_closure import (
         GITONLY_BRIDGE_MEMBER,
@@ -401,10 +457,10 @@ try:
     # resolver may read the managed clone) and the FastMCP pin resolution
     # below, which may clone the recorded ref.
     pipx_owner = None
-    if "/pipx/venvs/" in bootstrap or "/pipx/venvs/" in runtime:
+    if "/pipx/venvs/" in console or "/pipx/venvs/" in runtime:
         if not shutil.which("pipx"):
             refuse("adapter_unavailable", "the runtime is pipx-owned but pipx is not on PATH")
-        pipx_owner = Path(runtime if "/pipx/venvs/" in runtime else bootstrap).parent.parent.name
+        pipx_owner = Path(runtime if "/pipx/venvs/" in runtime else console).parent.parent.name
         adapter = "pipx inject"
     elif shutil.which("uv"):
         adapter = "uv pip (runtime-pinned)"
@@ -491,7 +547,7 @@ for applied, command in enumerate(commands):
         message = f"adapter_failed: {command[0]} exited with status {status}; the overlay was not updated"
         if command[:2] == ["pipx", "install"]:
             # pipx removes the owner venv when its install fails, so a re-run
-            # stops at "workbay-bootstrap not on PATH": reinstall the closure first.
+            # needs the owner reinstalled before either console can be resolved.
             message += (f"; pipx removes the {pipx_owner} venv when its install fails: reinstall the "
                         "closure (docs/CONSUMER.md), then re-run update.sh")
         elif applied:
@@ -558,11 +614,11 @@ print(json.load(open(sys.argv[1])).get('source_kind') or 'git_overlay')
 # Step 2 refuses a worktree source (exit 3); this guard is defence-in-depth for a
 # manifest rewritten to a worktree between the two reads.
 if [ "$SOURCE_KIND" = "package" ]; then
-    run "$BOOTSTRAP_BIN" update --target "$TARGET"
+    run "$CLI_BIN" update --target "$TARGET"
 elif [ "$SOURCE_KIND" = "worktree" ]; then
     fail "source_kind changed to worktree during the update; re-run update.sh"
 elif [ -n "${REMOTE_REF:-}" ]; then
-    run "$BOOTSTRAP_BIN" update --target "$TARGET" --remote-ref "$REMOTE_REF"
+    run "$CLI_BIN" update --target "$TARGET" --remote-ref "$REMOTE_REF"
 else
     log "this overlay is git_overlay-sourced; pass REMOTE_REF=<tag> to update it,"
     log "or migrate to the package source (recommended):"
@@ -572,7 +628,7 @@ fi
 
 # --- 4 + 5. doctor, then the version table ---------------------------------
 DOCTOR_STATUS=0
-run "$BOOTSTRAP_BIN" doctor --target "$TARGET" || DOCTOR_STATUS=$?
+run "$CLI_BIN" doctor --target "$TARGET" || DOCTOR_STATUS=$?
 
 "$RUNTIME_PY" -P -c "
 import importlib.metadata as metadata

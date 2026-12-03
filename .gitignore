@@ -50,7 +50,7 @@ node_modules/
 .workbay-cache/
 
 # SHARED surfaces (symlinks → .workbay/remote/...)
-# implementation note S3: /scripts/hooks is now a TRACKED in-tree symlink into the
+# /scripts/hooks is a TRACKED in-tree symlink into the
 # co-located payload (see `make dogfood-link`) so a fresh clone self-wires git
 # hooks with no bootstrap — it is intentionally NOT ignored here.
 /.github/hooks
@@ -59,7 +59,7 @@ node_modules/
 /docs/workbay/templates
 /Makefile.d
 /scripts/workbay
-# internal: Codex hook config — shared file surface (generated golden in
+# Codex hook config — shared file surface (generated golden in
 # the workbay-system payload, symlinked here by install/adopt).
 /.codex/hooks.json
 # b164828343: shared file surface; unlike scripts/remote_agent.sh it is not in-tree source.
@@ -68,20 +68,20 @@ node_modules/
 # GENERATED surfaces (real dirs/files written by the workflow generator)
 /.github/prompts/
 
-# implementation note: generator_input surfaces (regenerated every install; self-host is exempt from the consumer block)
+# generator_input surfaces (regenerated every install; self-host is exempt from the consumer block)
 /scripts/generate_agent_workflows.py
 /config/agent-workflows/portable_commands.json
 /skills
 
 # Grok plugin tree — no marketplace indirection, so the full tree is
-# re-materialized from effective/grok on every install/update (internal).
+# re-materialized from effective/grok on every install/update.
 # Same regenerable-content rule as the generated surfaces above.
 /.grok/plugins/workbay-system
 
-# implementation note S2: generated adapter artifacts at the package source-of-truth.
+# Generated adapter artifacts at the package source-of-truth.
 # Regenerated deterministically from skills/ + the workflow manifest by
 # `make generate` (and at consumer install time). Committing them re-introduces
-# the silent-drift class implementation note hit; only the SKILL.md sources + manifests
+# silent drift; only the SKILL.md sources + manifests
 # stay in git. `check-agent-workflows` regenerates and verifies a clean build.
 /packages/workbay-system/.github/prompts/
 

@@ -8,7 +8,7 @@ mcp_tools:
 - review_findings
 - record_event
 - search_handoff
-- find_related_prior_work
+- retrieve_memory
 - get_handoff_state
 - set_handoff_state
 - render_handoff

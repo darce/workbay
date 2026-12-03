@@ -55,6 +55,7 @@ _HOOK_SURFACES = ("scripts/hooks", ".github/hooks")
 _ERRORS_RECORD_ENV = "WORKBAY_RUN_GUARD_ERRORS_RECORD"
 _HOOKS_DIR = Path(__file__).resolve().parent
 _WORKSPACE_ROOT_ENV_VARS = ("CLAUDE_PROJECT_DIR", "GROK_WORKSPACE_ROOT")
+_MIN_LAUNCH_PYTHON = (3, 9)  # Also used by the stdlib startup probe in _launch_python.sh.
 _MIN_POLICY_PYTHON = (3, 10)
 # RUN-GUARD-COLD-PROBE-BUDGET-01 measured imports at 1.18–1.94s under
 # memory pressure. Spend at most 2.5s on the entire interpreter search, leaving
@@ -127,25 +128,52 @@ def _cached_policy_python() -> str:
 
 
 def _cache_policy_interpreter(key: dict | None) -> None:
-    if key is None:
-        return
+    if key is not None:
+        _write_interpreter_verdict("policy-interpreter.json", json.dumps(key))
+
+
+def _write_interpreter_verdict(name: str, content: str) -> None:
     temporary = None
     try:
         directory = _policy_verdict_directory(create=True)
-        fd, temporary = tempfile.mkstemp(prefix=".policy-interpreter-", dir=directory)
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        fd, temporary = tempfile.mkstemp(prefix=".interpreter-verdict-", dir=directory)
+        with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape") as stream:
             os.fchmod(stream.fileno(), 0o600)
-            json.dump(key, stream)
-        os.replace(temporary, directory / "policy-interpreter.json")
+            stream.write(content)
+        os.replace(temporary, directory / name)
     except OSError as exc:
         # A cache failure costs another probe; it never supplies a verdict.
-        sys.stderr.write(f"_run_guard: interpreter_cache_unavailable: {type(exc).__name__}\n")
+        if name == "policy-interpreter.json":
+            sys.stderr.write(f"_run_guard: interpreter_cache_unavailable: {type(exc).__name__}\n")
     finally:
         if temporary is not None:
             try:
                 os.unlink(temporary)
             except OSError:
                 pass
+
+
+def _cache_launch_interpreter() -> None:
+    signature = os.environ.pop("WORKBAY_RUN_GUARD_LAUNCH_SIGNATURE", "")
+    executable = sys.executable
+    # Only the isolated guard that actually started can seed the launch cache.
+    # A shim that delegates to another interpreter records that interpreter's
+    # path and therefore cannot give the shim a warm verdict.
+    if signature and sys.flags.isolated and os.path.isabs(executable) and "\n" not in signature + executable:
+        _write_interpreter_verdict("launch-interpreter-v1", f"{signature}\n{executable}\n")
+
+
+def _signal_launch_ready() -> bool:
+    ready = os.environ.pop("WORKBAY_RUN_GUARD_STARTUP_READY", "")
+    if not ready:
+        return True
+    try:
+        # The watchdog can reserve this path on expiry. Exclusive creation
+        # ensures the handler dispatches only if startup won that race.
+        Path(ready).touch(mode=0o600, exist_ok=False)
+    except OSError:
+        return False
+    return True
 
 
 def _emit_helper_unavailable(name: str, detail: object) -> None:
@@ -565,6 +593,11 @@ def main(argv: list[str]) -> int:
         elif flag == "--policy-aware":
             policy_aware = True
 
+    if sys.version_info < _MIN_LAUNCH_PYTHON:
+        sys.stderr.write(f"_run_guard: unsupported_interpreter: {sys.executable} requires Python 3.9 or newer.\n")
+        return 2 if fail_mode == "closed" else 0
+    _cache_launch_interpreter()
+
     if not args:
         _record_infra_failure("<missing>", "wrapper invoked without a handler argument")
         if fail_mode == "closed":
@@ -618,6 +651,8 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
+    if not _signal_launch_ready():
+        sys.exit(1)
     if sys.argv[1:] == ["--cached-policy-python"]:
         candidate = _cached_policy_python()
         if candidate:

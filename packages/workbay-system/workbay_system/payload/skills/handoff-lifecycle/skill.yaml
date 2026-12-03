@@ -20,8 +20,7 @@ mcp_tools:
 - export_handoff_state
 - import_handoff_state
 - continuation
-- find_related_prior_work
-- semantic_reinjection_packet
+- retrieve_memory
 tdd_gate: false
 generator:
   prompt_body_sections:

@@ -3,6 +3,14 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.116] — 2026-12-03
+
+### Added
+- Add `workbay report-defect` to redact, queue, and deduplicate defect reports for a configured private GitHub issue tracker.
+
+### Changed
+- Align the core runtime pins and optional Canon lint dependency with WorkBay `v0.2.1`.
+
 ## [0.3.115] — 2026-12-02
 
 ### Changed

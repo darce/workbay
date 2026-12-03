@@ -20,16 +20,17 @@ import re
 import sqlite3
 from collections import OrderedDict
 from collections.abc import Iterable, Mapping, Sequence
-from contextvars import copy_context
-from dataclasses import dataclass
+from contextvars import ContextVar, copy_context
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from json import JSONDecodeError
 from pathlib import Path
 from queue import Empty, Queue
 from threading import BoundedSemaphore, Lock, Thread
-from typing import Literal, NotRequired, TypedDict, cast
+from typing import BinaryIO, Literal, NotRequired, TypedDict, cast
+from weakref import ReferenceType, finalize, ref
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator
 from workbay_protocol import StructuredSummary, TurnRange
 from workbay_protocol.context_reducer import (
     ElisionPolicy,
@@ -92,6 +93,8 @@ PROSE_RESIDUAL_SOFT_LIMIT_CHARS = 4096
 PROSE_RESIDUAL_HARD_LIMIT_CHARS = 16384
 DEFAULT_MAX_TRANSCRIPT_BYTES = 52_428_800
 DEFAULT_MAX_EXTRACT_CHARS = 400_000
+_MAX_TRANSCRIPT_BYTES_ENV = "WORKBAY_HANDOFF_COMPACTION_MAX_TRANSCRIPT_BYTES"
+_DEFAULT_EXPECTED_REMAINING_TURNS = 1
 TRANSCRIPT_CLIP_MARKER_PREFIX = "[transcript clipped:"
 TURN_NUMBER_RE = re.compile(r"\bturn\s+(\d+)\b", re.IGNORECASE)
 _JSONL_DROP_RECORD_TYPES = frozenset(
@@ -133,7 +136,7 @@ _COMPACTION_ENV_FIELDS: tuple[tuple[str, str], ...] = (
     ),
     (
         "max_transcript_bytes",
-        "WORKBAY_HANDOFF_COMPACTION_MAX_TRANSCRIPT_BYTES",
+        _MAX_TRANSCRIPT_BYTES_ENV,
     ),
     (
         "max_extract_chars",
@@ -325,9 +328,9 @@ class CompactionRecordReceipt(BaseModel):
     ``input_chars`` reflects the slimmed extractor input. Stop-hook/CLI receipt
     lines emit it immediately after ``input_chars``.
 
-    ``transcript_bytes_omitted`` counts bytes skipped at the head of an oversized
-    file when the recorder reads it directly. The Stop hook reads and logs
-    truncation before passing its pre-sliced text to the recorder.
+    ``transcript_truncated`` indicates that the source exceeded the read budget.
+    ``transcript_bytes_omitted`` counts bytes skipped at the head when the recorder
+    reads directly. The Stop hook logs that count when passing pre-sliced text.
     """
 
     compaction_id: str
@@ -338,6 +341,7 @@ class CompactionRecordReceipt(BaseModel):
     prose_residual_chars: int
     tokens_saved_estimate: int
     db_row_id: int
+    transcript_truncated: bool = False
     transcript_bytes_omitted: int = Field(default=0, ge=0)
     taxonomy_rev_id: int | None = None
 
@@ -390,6 +394,7 @@ class CompactionAdvisory(BaseModel):
     observed: CompactionAdvisoryThresholds = Field(default_factory=CompactionAdvisoryThresholds)
     harness: str | None = None
     transcript: CompactionAdvisoryTranscript = Field(default_factory=CompactionAdvisoryTranscript)
+    transcript_truncated: bool = False
     contract_source: dict | None = None
     latest_compaction_id: str | None = None
     disabled: bool = False
@@ -425,6 +430,8 @@ def format_compaction_record_receipt_lines(receipt: CompactionRecordReceipt) -> 
     lines = [f"compaction_id={receipt.compaction_id}"]
     for field in COMPACTION_RECORD_RECEIPT_OPERATOR_FIELDS:
         lines.append(f"{field}={getattr(receipt, field)}")
+    if receipt.transcript_truncated:
+        lines.append("transcript_truncated=true")
     if receipt.transcript_bytes_omitted:
         lines.append(f"transcript_bytes_omitted={receipt.transcript_bytes_omitted}")
     if receipt.taxonomy_rev_id is not None:
@@ -768,6 +775,18 @@ class _CompactionQueries:
             raise ValueError(f"compaction_id suffix overflow for task {self._task_ref}")
         return f"C-{self._task_ref}-{next_suffix:04d}"
 
+    def latest_for_session(self, session_id: str) -> sqlite3.Row | None:
+        return self._conn.execute(
+            """
+            SELECT rowid, turn_range, structured_summary_json, tokens_saved_estimate, taxonomy_rev_id
+            FROM session_compactions
+            WHERE task_ref = ? AND session_id = ?
+            ORDER BY created_at DESC, compaction_id DESC
+            LIMIT 1
+            """,
+            (self._task_ref, session_id),
+        ).fetchone()
+
     def count_decisions_after(self, after: datetime) -> int:
         # Stored compaction created_at is ISO with 'T'/'Z'; decisions.created_at is
         # the SQLite default 'YYYY-MM-DD HH:MM:SS'. Compare as ISO strings after
@@ -798,6 +817,18 @@ class _CompactionQueries:
         if row is None:
             return None
         return int(row["s"] or 0)
+
+    def latest_prompt_tokens(self, since: datetime | None) -> int | None:
+        sql = (
+            "SELECT prompt_tokens FROM turn_metrics WHERE task_ref = ? "
+            "AND prompt_tokens >= 0 AND (usage_source IS NULL OR usage_source != 'grok_context_delta')"
+        )
+        args: tuple[str, ...] = (self._task_ref,)
+        if since is not None:
+            sql += " AND created_at > ?"
+            args += (since.strftime("%Y-%m-%d %H:%M:%S"),)
+        row = self._conn.execute(sql + " ORDER BY created_at DESC, id DESC LIMIT 1", args).fetchone()
+        return int(row["prompt_tokens"]) if row is not None else None
 
 
 class _ReinjectionQueries:
@@ -953,9 +984,11 @@ def _uses_jsonl_turn_accounting(transcript: str) -> bool:
 def slice_new_turn_transcript(transcript: str, *, since_turn: int) -> str:
     """Return transcript text for turns strictly after ``since_turn``.
 
-    JSONL transcripts slice on user/assistant record ordinals; prose
-    transcripts keep the legacy ``turn N`` regex path.
+    Stop-hook JSONL reads can carry a slice prepared from a source cursor.
+    Other JSONL reads slice on record ordinals, and prose uses ``turn N``.
     """
+    if isinstance(transcript, _StopHookTranscript) and transcript.unread is not None:
+        return transcript.unread
     if since_turn <= 0:
         return transcript
     if _uses_jsonl_turn_accounting(transcript):
@@ -972,6 +1005,8 @@ def slice_new_turn_transcript(transcript: str, *, since_turn: int) -> str:
 
 
 def _derive_turn_range(transcript: str) -> TurnRange:
+    if isinstance(transcript, _StopHookTranscript) and transcript.unread is not None:
+        return TurnRange(start_turn=1, end_turn=transcript.end_turn)
     if _uses_jsonl_turn_accounting(transcript):
         ordinals = [ordinal for ordinal, _ in _iter_jsonl_turn_records(transcript)]
         return TurnRange(start_turn=min(ordinals), end_turn=max(ordinals))
@@ -1244,34 +1279,142 @@ def _process_transcript_text(text: str, settings: CompactionSettings) -> str:
     return _cap_extract_chars(processed, settings.max_extract_chars)
 
 
-def _read_transcript_window(
-    transcript_path: Path,
-    max_bytes: int,
-) -> tuple[str, int, int]:
-    """Read a bounded window and return its text, file size, and omitted bytes."""
-    with transcript_path.open("rb") as source:
-        raw_size = os.fstat(source.fileno()).st_size
-        omitted_bytes = max(0, raw_size - max_bytes)
-        starts_mid_line = False
-        if omitted_bytes:
-            source.seek(omitted_bytes - 1)
-            starts_mid_line = source.read(1) != b"\n"
-        raw = source.read(min(raw_size, max_bytes))
+class _TranscriptSource(BaseModel):
+    """Raw source identity and extraction options for one compaction."""
+
+    device: int
+    inode: int
+    start_byte: int = Field(ge=0)
+    end_byte: int = Field(ge=0)
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    max_extract_chars: int
+    use_taxonomy_expansion: bool
+
+
+def _read_transcript_source(row: sqlite3.Row) -> _TranscriptSource | None:
+    try:
+        source = _TranscriptSource.model_validate(json.loads(row["turn_range"]).get("transcript_source"))
+    except (AttributeError, TypeError, JSONDecodeError, ValidationError):
+        return None
+    return source if source.start_byte <= source.end_byte else None
+
+
+@dataclass(frozen=True)
+class _TranscriptWindow:
+    data: bytes
+    stat: os.stat_result
+    start_byte: int
+
+    @property
+    def end_byte(self) -> int:
+        return self.start_byte + len(self.data)
+
+    @property
+    def text(self) -> str:
+        return self.data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+
+    def complete_records(self) -> _TranscriptWindow:
+        """Leave a trailing partial JSONL record for the next read."""
+        if self.data.endswith(b"\n"):
+            return self
+        boundary = self.data.rfind(b"\n") + 1
+        if boundary:
+            try:
+                json.loads(self.data[boundary:])
+            except (JSONDecodeError, UnicodeDecodeError):
+                prefix = replace(self, data=self.data[:boundary])
+                if _looks_like_jsonl(prefix.text):
+                    return prefix
+        return self
+
+    def source(self, *, max_extract_chars: int, use_taxonomy_expansion: bool) -> _TranscriptSource:
+        return _TranscriptSource(
+            device=self.stat.st_dev,
+            inode=self.stat.st_ino,
+            start_byte=self.start_byte,
+            end_byte=self.end_byte,
+            sha256=hashlib.sha256(self.data).hexdigest(),
+            max_extract_chars=max_extract_chars,
+            use_taxonomy_expansion=use_taxonomy_expansion,
+        )
+
+    def continues(self, previous: _TranscriptSource, source: BinaryIO, *, max_bytes: int) -> bool:
+        if (self.stat.st_dev, self.stat.st_ino) != (previous.device, previous.inode):
+            return False
+        span_size = previous.end_byte - previous.start_byte
+        if self.stat.st_size < previous.end_byte or not 0 <= span_size <= max_bytes:
+            return False
+        source.seek(previous.start_byte)
+        previous_bytes = source.read(span_size)
+        return len(previous_bytes) == span_size and hashlib.sha256(previous_bytes).hexdigest() == previous.sha256
+
+    def after(self, end_byte: int) -> _TranscriptWindow:
+        start = max(self.start_byte, end_byte)
+        return replace(self, data=self.data[start - self.start_byte :], start_byte=start)
+
+
+class _StopHookTranscript(str):
+    """A Stop-hook string that carries the raw bytes used to build it."""
+
+    window: _TranscriptWindow
+    unread: _StopHookTranscript | None
+    end_turn: int
+
+    def __new__(cls, window: _TranscriptWindow, text: str) -> _StopHookTranscript:
+        result = super().__new__(cls, text)
+        result.window = window
+        result.unread = None
+        result.end_turn = 0
+        return result
+
+
+@dataclass(frozen=True)
+class _PendingStopTranscript:
+    transcript: ReferenceType[_StopHookTranscript]
+    source: BinaryIO
+    max_bytes: int
+    close: finalize
+
+
+# The Stop hook reads before resolving the task and session. Keep that
+# descriptor open for the cursor lookup, or until the hook drops the text.
+_pending_stop_transcript: ContextVar[_PendingStopTranscript | None] = ContextVar(
+    "_pending_stop_transcript", default=None
+)
+
+
+def _read_transcript_window(source: BinaryIO, max_bytes: int) -> _TranscriptWindow:
+    """Read a bounded window from the open transcript descriptor."""
+    stat = os.fstat(source.fileno())
+    raw_size = stat.st_size
+    omitted_bytes = max(0, raw_size - max_bytes)
+    starts_mid_line = False
+    if omitted_bytes:
+        source.seek(omitted_bytes - 1)
+        starts_mid_line = source.read(1) != b"\n"
+    read_size = min(raw_size, max_bytes)
+    raw = source.read(read_size)
+    if len(raw) != read_size:
+        raise OSError("Transcript shrank during the bounded read")
 
     if starts_mid_line:
         newline = raw.find(b"\n")
         partial_bytes = len(raw) if newline == -1 else newline + 1
         omitted_bytes += partial_bytes
         raw = raw[partial_bytes:]
-    if omitted_bytes:
+    return _TranscriptWindow(raw, stat, omitted_bytes)
+
+
+def _read_logged_transcript_window(source: BinaryIO, settings: CompactionSettings) -> _TranscriptWindow:
+    window = _read_transcript_window(source, settings.max_transcript_bytes)
+    if window.start_byte:
         _log.warning(
             "Compaction transcript truncated: raw_input_bytes=%d max_transcript_bytes=%d transcript_bytes_omitted=%d",
-            raw_size,
-            max_bytes,
-            omitted_bytes,
+            window.stat.st_size,
+            settings.max_transcript_bytes,
+            window.start_byte,
         )
-    text = raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
-    return text, raw_size, omitted_bytes
+    return window
 
 
 def _read_raw_transcript(
@@ -1279,8 +1422,22 @@ def _read_raw_transcript(
     settings: CompactionSettings | None = None,
 ) -> str:
     resolved_settings = settings or CompactionSettings.from_env()
-    raw_text, _, _ = _read_transcript_window(Path(transcript_path), resolved_settings.max_transcript_bytes)
-    return raw_text
+    source = Path(transcript_path).open("rb")
+    try:
+        window = _read_logged_transcript_window(source, resolved_settings).complete_records()
+        transcript = _StopHookTranscript(window, window.text)
+        _pending_stop_transcript.set(
+            _PendingStopTranscript(
+                transcript=ref(transcript),
+                source=source,
+                max_bytes=resolved_settings.max_transcript_bytes,
+                close=finalize(transcript, source.close),
+            )
+        )
+    except BaseException:
+        source.close()
+        raise
+    return transcript
 
 
 def _read_transcript(
@@ -1288,8 +1445,9 @@ def _read_transcript(
     settings: CompactionSettings | None = None,
 ) -> str:
     resolved_settings = settings or CompactionSettings.from_env()
-    raw_text = _read_raw_transcript(transcript_path, settings=resolved_settings)
-    return _process_transcript_text(raw_text, resolved_settings)
+    with Path(transcript_path).open("rb") as source:
+        window = _read_logged_transcript_window(source, resolved_settings)
+    return _process_transcript_text(window.text, resolved_settings)
 
 
 def _collect_finding_matches(
@@ -1490,7 +1648,12 @@ def _persist_session_compaction(
     created_at: datetime,
     tokens_saved_estimate: int,
     taxonomy_rev_id: int | None,
+    transcript_source: _TranscriptSource | None,
 ) -> int | None:
+    turn_range = summary.turn_range.model_dump()
+    if transcript_source is not None:
+        # Keep the protocol's strict StructuredSummary JSON intact.
+        turn_range["transcript_source"] = transcript_source.model_dump()
     cursor = conn.execute(
         """
         INSERT INTO session_compactions (
@@ -1504,7 +1667,7 @@ def _persist_session_compaction(
             summary.session_id,
             summary.harness,
             summary.task_ref,
-            summary.turn_range.model_dump_json(),
+            json.dumps(turn_range),
             summary.model_dump_json(),
             summary.prose_residual,
             tokens_saved_estimate,
@@ -1520,6 +1683,7 @@ def _build_record_receipt(
     *,
     input_chars: int,
     raw_input_bytes: int,
+    transcript_truncated: bool,
     transcript_bytes_omitted: int,
     db_row_id: int,
     tokens_saved_estimate: int,
@@ -1532,6 +1696,7 @@ def _build_record_receipt(
         summary=summary,
         input_chars=input_chars,
         raw_input_bytes=raw_input_bytes,
+        transcript_truncated=transcript_truncated,
         transcript_bytes_omitted=transcript_bytes_omitted,
         summary_chars=summary_chars,
         prose_residual_chars=prose_residual_chars,
@@ -1568,6 +1733,7 @@ def compact_session(
     resolved_settings = settings or CompactionSettings.from_env()
     transcript_path_obj = Path(transcript_path)
     transcript_bytes_omitted = 0
+    window = None
     # internal: when the caller supplies turn_range it has already sliced
     # transcript_text to the new turns (the Stop hook does this). Re-slicing here
     # would double-slice — and JSONL re-numbers ordinals from 1, so the second
@@ -1575,12 +1741,22 @@ def compact_session(
     # silently dropped. Track it so the anchor embeds the caller's text as-is.
     caller_supplied_turn_range = turn_range is not None
     if transcript_text is None:
-        turn_source_text, raw_input_bytes, transcript_bytes_omitted = _read_transcript_window(
-            transcript_path_obj, resolved_settings.max_transcript_bytes
-        )
+        with transcript_path_obj.open("rb") as source:
+            window = _read_transcript_window(source, resolved_settings.max_transcript_bytes).complete_records()
+        turn_source_text = window.text
+        transcript_bytes_omitted = window.start_byte
     else:
-        raw_input_bytes = transcript_path_obj.stat().st_size
         turn_source_text = transcript_text
+        if isinstance(transcript_text, _StopHookTranscript):
+            window = transcript_text.window
+    raw_input_bytes = window.stat.st_size if window is not None else transcript_path_obj.stat().st_size
+    transcript_source = None
+    if window is not None:
+        transcript_source = window.source(
+            max_extract_chars=resolved_settings.max_extract_chars,
+            use_taxonomy_expansion=use_taxonomy_expansion,
+        )
+    transcript_truncated = raw_input_bytes > resolved_settings.max_transcript_bytes
     if turn_range is None:
         turn_range = _derive_turn_range(turn_source_text)
     transcript = _process_transcript_text(turn_source_text, resolved_settings)
@@ -1589,7 +1765,23 @@ def compact_session(
     with _get_db_connection() as conn:
         conn.execute("BEGIN IMMEDIATE")
         resolved_task_ref = _resolve_task_ref(conn, task_ref)
-        compaction_id = _CompactionQueries(conn, resolved_task_ref).next_compaction_id()
+        queries = _CompactionQueries(conn, resolved_task_ref)
+        # Check the positioned raw bytes under the same lock as the insert.
+        if transcript_truncated and transcript_source is not None:
+            latest = queries.latest_for_session(session_id)
+            if latest is not None and _read_transcript_source(latest) == transcript_source:
+                previous = _row_to_compaction_record(latest)
+                if previous.summary.harness == normalized_harness:
+                    return _build_record_receipt(
+                        previous.summary,
+                        input_chars=len(transcript),
+                        raw_input_bytes=raw_input_bytes,
+                        transcript_truncated=transcript_truncated,
+                        transcript_bytes_omitted=transcript_bytes_omitted,
+                        db_row_id=int(latest["rowid"]),
+                        tokens_saved_estimate=previous.tokens_saved_estimate or 0,
+                        taxonomy_rev_id=previous.taxonomy_rev_id,
+                    )
         # Bound the new-turn slice for the transcript anchor (internal).
         # Only needed when the caller did NOT pre-slice (turn_range omitted); the
         # Stop hook pre-slices + supplies turn_range, so skip the query there.
@@ -1611,7 +1803,7 @@ def compact_session(
             else None
         )
         summary = _build_structured_summary(
-            compaction_id=compaction_id,
+            compaction_id=queries.next_compaction_id(),
             session_id=session_id,
             normalized_harness=normalized_harness,
             resolved_task_ref=resolved_task_ref,
@@ -1628,6 +1820,7 @@ def compact_session(
             created_at=now,
             tokens_saved_estimate=tokens_saved_estimate,
             taxonomy_rev_id=taxonomy_rev_id,
+            transcript_source=transcript_source,
         )
         anchor_identity = _read_compaction_anchor_identity(conn, summary.compaction_id, summary.task_ref)
         conn.commit()
@@ -1679,6 +1872,7 @@ def compact_session(
         summary,
         input_chars=len(transcript),
         raw_input_bytes=raw_input_bytes,
+        transcript_truncated=transcript_truncated,
         transcript_bytes_omitted=transcript_bytes_omitted,
         db_row_id=db_row_id,
         tokens_saved_estimate=tokens_saved_estimate,
@@ -1776,22 +1970,35 @@ def get_latest_compaction_for_session(
     task_ref: str | None,
     session_id: str,
 ) -> CompactionRecord | None:
-    """Return the newest compaction row for one harness session."""
-    with _get_db_connection() as conn:
-        resolved_task_ref = _resolve_task_ref(conn, task_ref)
-        row = conn.execute(
-            """
-            SELECT structured_summary_json, tokens_saved_estimate, taxonomy_rev_id
-            FROM session_compactions
-            WHERE task_ref = ? AND session_id = ?
-            ORDER BY created_at DESC, compaction_id DESC
-            LIMIT 1
-            """,
-            (resolved_task_ref, session_id),
-        ).fetchone()
-        if row is None:
+    """Return the latest compaction usable as a predecessor for this Stop."""
+    pending = _pending_stop_transcript.get()
+    _pending_stop_transcript.set(None)
+    try:
+        with _get_db_connection() as conn:
+            resolved_task_ref = _resolve_task_ref(conn, task_ref)
+            row = _CompactionQueries(conn, resolved_task_ref).latest_for_session(session_id)
+            if row is None:
+                return None
+            latest = _row_to_compaction_record(row)
+
+        if pending is None or (transcript := pending.transcript()) is None:
+            return latest
+        previous = _read_transcript_source(row)
+        if previous is None:
+            # A legacy row has no absolute cursor. Its ordinal is usable only
+            # when the current reader still has the head of the transcript.
+            return None if transcript.window.start_byte else latest
+        if not transcript.window.continues(previous, pending.source, max_bytes=pending.max_bytes):
             return None
-        return _row_to_compaction_record(row)
+        if _uses_jsonl_turn_accounting(transcript):
+            window = transcript.window.after(previous.end_byte)
+            lines = [line for _, line in _iter_jsonl_turn_records(window.text)]
+            transcript.unread = _StopHookTranscript(window, "".join(lines))
+            transcript.end_turn = latest.summary.turn_range.end_turn + len(lines)
+        return latest
+    finally:
+        if pending is not None:
+            pending.close()
 
 
 def _load_latest_compaction_summary(
@@ -2257,6 +2464,7 @@ def _disabled_advisory(
     harness: str | None,
     transcript_path: str | None,
     transcript_source: str | None,
+    transcript_truncated: bool,
     contract_source: dict | None = None,
 ) -> dict:
     """Build the advisory envelope returned when the resolver short-circuits.
@@ -2269,6 +2477,7 @@ def _disabled_advisory(
     return CompactionAdvisory(
         harness=harness,
         transcript=CompactionAdvisoryTranscript(path=transcript_path, source=transcript_source),
+        transcript_truncated=transcript_truncated,
         contract_source=contract_source,
         disabled=True,
         disabled_source=source,
@@ -2440,24 +2649,29 @@ def _resolve_harness_with_fallback(
     return harness, extra_warnings
 
 
-def _measure_transcript_chars(transcript_path: str | None) -> tuple[int | None, str | None]:
+def _measure_transcript_chars(
+    transcript_path: str | None,
+    env: Mapping[str, str],
+    warnings: list[str],
+) -> tuple[int | None, bool]:
     if transcript_path is None:
-        return None, None
+        return None, False
+    max_bytes = DEFAULT_MAX_TRANSCRIPT_BYTES
+    if raw_limit := env.get(_MAX_TRANSCRIPT_BYTES_ENV):
+        try:
+            max_bytes = CompactionSettings.model_validate({"max_transcript_bytes": raw_limit}).max_transcript_bytes
+        except ValueError:
+            warnings.append(f"invalid {_MAX_TRANSCRIPT_BYTES_ENV}; using {max_bytes} bytes")
     try:
-        return len(Path(transcript_path).read_text(encoding="utf-8", errors="replace")), None
+        with Path(transcript_path).open("rb") as source:
+            window = _read_transcript_window(source, max_bytes)
+        text, omitted_bytes = window.text, window.start_byte
     except OSError as exc:
-        return None, f"unreadable transcript at {transcript_path}: {exc}"
-
-
-def _latest_compaction_cursor(task_ref: str) -> tuple[str | None, datetime | None]:
-    """Return (latest_id, since) for the latest compaction of task_ref."""
-
-    latest = get_latest_compaction(task_ref=task_ref)
-    if latest is None:
-        return None, None
-    ts_raw = getattr(latest.summary, "created_at", None)
-    since = ts_raw if isinstance(ts_raw, datetime) else None
-    return latest.summary.compaction_id, since
+        warnings.append(f"unreadable transcript at {transcript_path}: {exc}")
+        return None, False
+    if omitted_bytes:
+        warnings.append(f"transcript_truncated: {omitted_bytes} bytes omitted before counting characters")
+    return len(text), bool(omitted_bytes)
 
 
 @dataclass(frozen=True)
@@ -2471,6 +2685,7 @@ class _CompactionAdvisoryPrecomputed:
     harness: CompactionContractHarness | None = None
     transcript_path: str | None = None
     transcript_source: str | None = None
+    transcript_truncated: bool = False
     observed_chars: int | None = None
     warnings: tuple[str, ...] = ()
     skip_warning: str | None = None
@@ -2485,6 +2700,7 @@ def _compaction_advisory_env_key(
     names = {
         "WORKBAY_HANDOFF_COMPACTION_THRESHOLD_TOKENS",
         "WORKBAY_HANDOFF_COMPACTION_THRESHOLD_CHARS",
+        _MAX_TRANSCRIPT_BYTES_ENV,
         *(rule.env_var for rule in contract.transcript_discovery.values()),
     }
     values = [(name, env.get(name, "")) for name in sorted(names)]
@@ -2569,9 +2785,7 @@ def _precompute_compaction_advisory(
     if transcript_warning:
         warnings.append(transcript_warning)
 
-    observed_chars, transcript_read_warning = _measure_transcript_chars(transcript_path)
-    if transcript_read_warning is not None:
-        warnings.append(transcript_read_warning)
+    observed_chars, transcript_truncated = _measure_transcript_chars(transcript_path, source_env, warnings)
 
     effective = resolve_effective_thresholds(
         contract,
@@ -2586,6 +2800,7 @@ def _precompute_compaction_advisory(
         harness=harness,
         transcript_path=transcript_path,
         transcript_source=transcript_source,
+        transcript_truncated=transcript_truncated,
         observed_chars=observed_chars,
         warnings=tuple(warnings),
     )
@@ -2700,10 +2915,12 @@ def compute_compaction_advisory(
     task plan (`recommended`, `thresholds`, `observed`, `harness`,
     `transcript`, `latest_compaction_id`, `warnings`).
 
-    Supplying both forecasts opts into the economic recommendation and adds
-    its decision as `economic_gate`. The forecasts default to a subtask
-    boundary. Callers may supply a current context count or use the observed
-    usage total as an estimate.
+    The automatic advisory uses the latest measured prompt size and
+    estimates one remaining turn by default. Its default
+    post-compaction estimate uses the prior serialized summary with a floor
+    of the prose retention budget (four characters per token). A complete
+    caller forecast controls the recommendation. With defaulted forecasts,
+    the legacy usage and character thresholds can also recommend compaction.
     """
 
     source_env: Mapping[str, str] = env if env is not None else os.environ
@@ -2727,8 +2944,12 @@ def compute_compaction_advisory(
     transcript_source = invariant.transcript_source
     observed_chars = invariant.observed_chars
 
-    latest_id, since = _latest_compaction_cursor(task_ref)
+    latest = get_latest_compaction(task_ref=task_ref)
+    latest_id = latest.summary.compaction_id if latest else None
+    since = latest.summary.created_at if latest else None
 
+    supplied_forecast = projected_post_compact_tokens is not None or expected_remaining_turns is not None
+    complete_forecast = projected_post_compact_tokens is not None and expected_remaining_turns is not None
     with _get_db_connection() as conn:
         disabled, disabled_source = resolve_compaction_disabled(env=source_env, conn=conn, task_ref=task_ref)
         if disabled and disabled_source is not None:
@@ -2738,24 +2959,34 @@ def compute_compaction_advisory(
                 harness=harness,
                 transcript_path=transcript_path,
                 transcript_source=transcript_source,
+                transcript_truncated=invariant.transcript_truncated,
                 contract_source=contract_source,
             )
-        observed_tokens = _CompactionQueries(conn, task_ref).observed_token_total(since)
+        queries = _CompactionQueries(conn, task_ref)
+        observed_tokens = queries.observed_token_total(since)
+        if current_context_tokens is None:
+            if supplied_forecast:
+                current_context_tokens = max(0, observed_tokens or 0)
+            else:
+                current_context_tokens = queries.latest_prompt_tokens(since) or 0
 
     warnings.extend(effective.warnings)
-    economic_gate = None
-    if projected_post_compact_tokens is not None and expected_remaining_turns is not None:
-        context_tokens = (observed_tokens or 0) if current_context_tokens is None else current_context_tokens
-        economic_gate = evaluate_economic_compaction_advisory(
-            current_context_tokens=context_tokens,
-            projected_post_compact_tokens=projected_post_compact_tokens,
-            expected_remaining_turns=expected_remaining_turns,
-            subtask_boundary=subtask_boundary,
-            hard_threshold_tokens=effective.tokens,
-        )
-        recommended = economic_gate.should_compact
-    else:
-        recommended = observed_tokens is not None and observed_tokens >= effective.tokens
+    if projected_post_compact_tokens is None:
+        last_summary_chars = len(latest.summary.model_dump_json()) if latest else 0
+        projected_post_compact_tokens = (max(last_summary_chars, PROSE_RESIDUAL_SOFT_LIMIT_CHARS) + 3) // 4
+    if expected_remaining_turns is None:
+        expected_remaining_turns = _DEFAULT_EXPECTED_REMAINING_TURNS
+    economic_gate = evaluate_economic_compaction_advisory(
+        current_context_tokens=current_context_tokens,
+        projected_post_compact_tokens=projected_post_compact_tokens,
+        expected_remaining_turns=expected_remaining_turns,
+        subtask_boundary=subtask_boundary,
+        hard_threshold_tokens=effective.tokens,
+    )
+    recommended = economic_gate.should_compact
+    if not complete_forecast:
+        if observed_tokens is not None and observed_tokens >= effective.tokens:
+            recommended = True
         char_gate_eligible = latest_id is None or (observed_tokens is not None and observed_tokens > 0)
         if char_gate_eligible and observed_chars is not None and observed_chars >= effective.chars:
             recommended = True
@@ -2771,13 +3002,13 @@ def compute_compaction_advisory(
         observed=CompactionAdvisoryThresholds(tokens=observed_tokens, chars=observed_chars),
         harness=harness,
         transcript=CompactionAdvisoryTranscript(path=transcript_path, source=transcript_source),
+        transcript_truncated=invariant.transcript_truncated,
         contract_source=contract_source,
         latest_compaction_id=latest_id,
         warnings=warnings,
     )
     payload = advisory.model_dump(mode="json")
-    if economic_gate is not None:
-        payload["economic_gate"] = economic_gate.model_dump(mode="json")
+    payload["economic_gate"] = economic_gate.model_dump(mode="json")
     # [OBS-08] record advisory size after serialisation so the metric is real-shape.
     payload["metrics"] = CompactionAdvisoryMetrics(
         advisory_bytes=len(json.dumps(payload, separators=(",", ":"))),

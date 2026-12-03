@@ -23,7 +23,7 @@ Choose the cheapest check that distinguishes the accepted behavior from the defe
 
 ## Core Process
 
-1. Identify the behavior and prediction. Use `search_handoff` for known tokens/IDs; for paraphrase prior art do not invent FTS synonyms — call `find_related_prior_work` and apply handoff-lifecycle's semantic response check, then verify the candidate source.
+1. Identify the behavior and prediction. Use `search_handoff` for known tokens or IDs. For paraphrase recall use `workbay search prior-work --text "<query>" --semantic warm-only --json` or interactive `retrieve_memory(mode="hits", scope="prior", text="<query>")`. Apply the [handoff semantic response check](../handoff-lifecycle/body.md#core-process) and verify candidate source. Report `provider_unavailable` or `sidecar_cold`. An empty result under either condition provides no evidence of absence.
 2. Before production edits for this behavior, write/update a targeted check or reuse existing reproducible failing evidence. Run it against the relevant baseline and confirm the predicted failure, not syntax, import, or environment noise: [DBG-01] **Reproduce before changing** (Debugging: The 9 Indispensable Rules).
 3. Record the command, baseline commit, observed failure, and affected behavior. Run `make slice-start TASK=<task-ref> TEST_CMD="<test command>"` where required; it records the failing test result. This dependency is local to the behavior/slice: independent groups may run RED concurrently and implement as soon as their own RED evidence is accepted. One lane may own both phases; a second dispatch or global serial chain is not required.
 4. Make the smallest production change that satisfies the check, within owned paths. Do not implement unrelated behavior under this slice's RED evidence.

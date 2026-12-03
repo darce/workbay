@@ -28,6 +28,7 @@ from workbay_protocol import reasoning_effort as model_routing
 from workbay_protocol.canon_pin import CANON_MANIFEST_FILENAME, CanonPin, CanonPinError, resolve_canon_pin
 
 from .review_cycle_holder_diagnostics import format_holder_diagnostics
+from .review_cycle_holds import HOLD_WALK_TIMEOUT, HoldWalkTimedOut, hold_walk_budget
 from .review_cycle_ledger import KINDS, LedgerDecision, ReviewCycleLedger, ReviewCycleRoutesError, TrustedPolicy, _Hold
 from .review_loop_fsm import ExecutableCounterexample, ReviewLoopPhase
 from .review_ratchet import at_review_source, review_source_ref
@@ -37,6 +38,7 @@ from .validation_gate_bridge import (
     ReviewDispatchPayload,
     ValidationGateError,
     ValidationReviewController,
+    load_repo_validation_controller,
 )
 
 ACTIVE_DISPATCH: ContextVar[dict | None] = ContextVar("review_cycle_dispatch", default=None)
@@ -678,6 +680,9 @@ def _retry_decision(cause: str) -> LedgerDecision:
 
 
 def _dispatch_refusal(repo: Path, error: Exception, kind: str) -> dict:
+    if isinstance(error, HoldWalkTimedOut):
+        retry = dict(retryable=True, next_action="Retry dispatch to rerun the subject-hold walk.")
+        return {"decision": asdict(LedgerDecision(DISPATCH_RETRY, HOLD_WALK_TIMEOUT, retry))}
     if isinstance(error, SubjectSnapshotContended) or str(error) == TRANSFER_CONTENDED:
         cause = error.cause if isinstance(error, SubjectSnapshotContended) else "ledger_busy"
         return {"decision": asdict(_retry_decision(cause))}
@@ -794,6 +799,29 @@ def settle_review_with_validation_gate(
     )
 
 
+def resolve_validation_controller_for_dispatch(
+    repo: Path,
+    *,
+    explicit_controller: ValidationReviewController | None = None,
+    state_dir: Path | None = None,
+) -> ValidationReviewController | None:
+    """Resolve the controller before execution, using state_dir for one review loop."""
+    if explicit_controller is not None:
+        return explicit_controller
+    state_path = None if state_dir is None else state_dir / "validation-review.json"
+    return load_repo_validation_controller(repo, state_path=state_path)
+
+
+def _validation_dispatch_hold(
+    validation: ValidationGateResult, *, dispatch_id: str, subject_branch: str | None, kind: str
+) -> dict:
+    return {
+        **validation,
+        "decision": asdict(LedgerDecision("ledger_hold", validation["status"])),
+        "identity": dict(dispatch_id=dispatch_id, subject_branch=subject_branch, kind=kind),
+    }
+
+
 def prepare(
     repo: Path,
     *,
@@ -806,11 +834,34 @@ def prepare(
     state_dir: Path | None = None,
     orchestrator_root: Path | None = None,
     validation_controller: ValidationReviewController | None = None,
+    auto_discover_validation: bool = False,
     validation_operation_id: str | None = None,
     changed_paths: Sequence[str] | None = None,
     cycle_start_sha: str | None = None,
 ) -> dict:
-    """Resolve the engine or adapter's worktree identity before issuing a round."""
+    """Resolve the worktree identity before issuing a round.
+
+    Discovery for a review uses the operation issued before candidate execution.
+    """
+    if auto_discover_validation and validation_controller is None:
+        refusal = None
+        try:
+            validation_controller = resolve_validation_controller_for_dispatch(repo, state_dir=state_dir)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            # Canon v0.27.1 [SECD-05], Fail-safe defaults (Security Engineering).
+            refusal = "validation_configuration_unavailable"
+        else:
+            if kind == "gate" and validation_controller is None and validation_operation_id is not None:
+                # An issued operation keeps validation mandatory if the manifest is removed.
+                refusal = "validation_manifest_missing"
+        if refusal is not None:
+            return _validation_dispatch_hold(
+                _validation_gate_refusal(refusal, validation_operation_id),
+                dispatch_id=dispatch_id,
+                subject_branch=subject_branch,
+                kind=kind,
+            )
+
     source = scope = registered = None
     close_releases = []
     try:
@@ -855,11 +906,9 @@ def prepare(
             else _validation_gate_refusal("validation_operation_id_required", None)
         )
         if not validation["validation_gate_passed"]:
-            return {
-                **validation,
-                "decision": asdict(LedgerDecision("ledger_hold", validation["status"])),
-                "identity": dict(dispatch_id=dispatch_id, subject_branch=subject_branch, kind=kind),
-            }
+            return _validation_dispatch_hold(
+                validation, dispatch_id=dispatch_id, subject_branch=subject_branch, kind=kind
+            )
     receipt = _reserve_resolved(
         repo,
         dispatch_id=dispatch_id,
@@ -1956,7 +2005,7 @@ def shell_reserve(repo: Path, spec_path: Path, *, dispatch_id: str, subject_bran
             return receipt
     except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, subprocess.SubprocessError) as exc:
         if ("receipt" in locals() and receipt.get("decision", {}).get("status") == "reserved"
-                and str(exc) not in {SUBJECT_PROBE_TIMEOUT, TRANSFER_CONTENDED}
+                and str(exc) not in {SUBJECT_PROBE_TIMEOUT, HOLD_WALK_TIMEOUT, TRANSFER_CONTENDED}
                 and str(exc).startswith("review_cycle_")):
             settle_actual(repo, receipt["identity"], outcome="dispatch_refused")
         return _dispatch_refusal(repo, exc, kind)
@@ -3083,8 +3132,11 @@ class SubjectResolutionHeld(ValueError):
         self.subject = result.subject_branch
         self.cause = result.reason
         self.missing_proof = result.missing_proof
-        self.next_action = (f"Run review_cycle_reconciliation preview for dispatch_id {self.holders[0]['dispatch_id']}."
-                            if self.holders else "Run review_cycle_reconciliation preview for a named holder dispatch.")
+        self.next_action = next(
+            (row["next_action"] for row in self.holding if row.get("next_action")),
+            f"Run review_cycle_reconciliation preview for dispatch_id {self.holders[0]['dispatch_id']}."
+            if self.holders else "Run review_cycle_reconciliation preview for a named holder dispatch.",
+        )
 
 
 class SubjectSnapshotContended(ValueError):
@@ -3189,23 +3241,25 @@ def subject_hold_diagnostics(repo: Path, branch: str, proof: dict | None = None,
     paths, or whose tip cannot be read (``blocks == "unknown"``, reason named).
     ``evaluation`` (or :func:`subject_hold_evaluation`) receives every decision
     as ``evaluated``, sorted by (task, lane, branch), and the own receipts. Stored
-    release, stranded and close-release records are never read here.
+    release, stranded and close-release records are never read here. An
+    exhausted walk raises HoldWalkTimedOut without publishing partial rows.
     Canon v0.26.2: PERF-06, Measure, don't guess (A Philosophy of Software Design, ch. 20).
     """
     from .review_cycle_holds import evaluate_holds
 
     started = time.perf_counter()
-    incoming = hold_incoming(repo, branch, proof, orchestrator_root=orchestrator_root)
     own: list = []
     lineage: list = []
-    decisions = evaluate_holds(repo, incoming, orchestrator_root=orchestrator_root, own=own, lineage=lineage)
-    if any(item.blocks == "retry" for item in decisions):
-        raise SubjectSnapshotContended()
-    rows = [item.as_row() for item in decisions]
-    holding = [row for row, item in zip(rows, decisions, strict=True) if item.holds]
-    report = dict(holding=holding, source_head_absent=[
-        {key: row[key] for key in ("receipt", "subject", "source_branch", "source_head")}
-        for row in rows if row["reason"] == "holder_tip_absent" and row.get("receipt")])
+    with hold_walk_budget():
+        incoming = hold_incoming(repo, branch, proof, orchestrator_root=orchestrator_root)
+        decisions = evaluate_holds(repo, incoming, orchestrator_root=orchestrator_root, own=own, lineage=lineage)
+        if any(item.blocks == "retry" for item in decisions):
+            raise SubjectSnapshotContended()
+        rows = [item.as_row() for item in decisions]
+        holding = [row for row, item in zip(rows, decisions, strict=True) if item.holds]
+        report = dict(holding=holding, source_head_absent=[
+            {key: row[key] for key in ("receipt", "subject", "source_branch", "source_head")}
+            for row in rows if row["reason"] == "holder_tip_absent" and row.get("receipt")])
     if evaluation is not None:
         evaluation.update(evaluated=rows, own=own, lineage=lineage[0] if lineage else None)
     if metrics:
@@ -3378,7 +3432,7 @@ def subject_resolution_details(repo: Path, error: ValueError, *, kind: str, orch
         accounts = [dict(subject_branch=subject, round=None) for subject in sorted(subjects)]
     action = getattr(error, "next_action", "")
     if (
-        isinstance(error, (SubjectResolutionHeld, SubjectAmbiguous))
+        isinstance(error, SubjectAmbiguous)
         and holders
         and not getattr(error, "unpinned_task_subject", False)
     ):

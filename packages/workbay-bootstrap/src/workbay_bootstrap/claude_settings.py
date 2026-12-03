@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import fnmatch
 import importlib.util
 import json
@@ -844,30 +845,46 @@ def _claude_directory(target: Path, parents: tuple[str, ...] = (), names: tuple[
 @contextmanager
 def _settings_directory(target: Path, parents: tuple[str, ...], names: tuple[str, ...]):
     """Share descriptor-relative, no-follow mediation for adapter destinations."""
+    # Keep the lexical components so the no-follow walk can refuse symlinks.
+    target = target.absolute()
+    root = Path(target.anchor)
+    target_components = target.parts[1:]
+    components = (*target_components, *parents)
+    # Only the final directory needs a descriptor that supports fsync.
+    search = getattr(os, "O_SEARCH", getattr(os, "O_PATH", os.O_RDONLY))
+    directory_flags = os.O_DIRECTORY | os.O_NOFOLLOW
     fds = []
-    components = (*target.absolute().parts[1:], *parents)
     try:
-        fds.append(os.open("/", os.O_RDONLY | os.O_DIRECTORY))
+        fds.append(os.open(root, directory_flags | (search if components else os.O_RDONLY)))
+        component_path = root
         for index, component in enumerate(components):
-            if index >= len(target.absolute().parts) - 1:
-                try:
-                    os.mkdir(component, dir_fd=fds[-1])
-                except FileExistsError:
-                    pass
+            component_path /= component
             try:
-                fds.append(os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fds[-1]))
+                if index >= len(target_components):
+                    try:
+                        os.mkdir(component, dir_fd=fds[-1])
+                    except FileExistsError:
+                        pass
+                access = os.O_RDONLY if index == len(components) - 1 else search
+                fds.append(os.open(component, directory_flags | access, dir_fd=fds[-1]))
             except OSError as exc:
-                raise SidecarSymlinkRefusalError(f"Refusing Claude settings parent: {target}") from exc
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise SidecarSymlinkRefusalError(f"Refusing Claude settings parent: {component_path}") from exc
+                raise OSError(exc.errno, exc.strerror, str(component_path)) from exc
 
         def validate():
+            component_path = root
             for index, component in enumerate(components):
+                component_path /= component
                 try:
                     current = os.stat(component, dir_fd=fds[index], follow_symlinks=False)
+                    opened = os.fstat(fds[index + 1])
+                except FileNotFoundError as exc:
+                    raise SidecarSymlinkRefusalError(f"Refusing changed Claude settings parent: {component_path}") from exc
                 except OSError as exc:
-                    raise SidecarSymlinkRefusalError(f"Refusing changed Claude settings parent: {target}") from exc
-                opened = os.fstat(fds[index + 1])
+                    raise OSError(exc.errno, exc.strerror, str(component_path)) from exc
                 if (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino):
-                    raise SidecarSymlinkRefusalError(f"Refusing swapped Claude settings parent: {target}")
+                    raise SidecarSymlinkRefusalError(f"Refusing swapped Claude settings parent: {component_path}")
             for name in names:
                 try:
                     info = os.stat(name, dir_fd=fds[-1], follow_symlinks=False)
@@ -891,7 +908,9 @@ def _read_claude_file(parent_fd: int, name: str):
     except FileNotFoundError:
         return None
     except OSError as exc:
-        raise SidecarSymlinkRefusalError(f"Refusing Claude settings destination: {name}") from exc
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise SidecarSymlinkRefusalError(f"Refusing Claude settings destination: {name}") from exc
+        raise
     if not stat.S_ISREG(os.fstat(fd).st_mode):
         os.close(fd)
         raise SidecarSymlinkRefusalError(f"Refusing Claude settings destination: {name}")

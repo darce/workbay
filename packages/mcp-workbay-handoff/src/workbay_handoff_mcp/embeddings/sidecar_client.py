@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -26,9 +27,11 @@ from workbay_handoff_mcp.embeddings.sidecar import (
     MAX_LOAD_TIMEOUT_SECONDS,
     PROTOCOL_VERSION,
     SidecarStartupError,
+    _artifact_pins,
     _configured_provider,
     _control_directory,
     _model_revision,
+    _onnx_revision,
     _PeerUntrusted,
     _read_frame,
     _unversioned_model_revision,
@@ -75,7 +78,11 @@ def _startup_failure(reason: str) -> SidecarUnavailable:
 
 
 class EmbeddingClient:
-    """Transport requests to one resident sidecar without abandoned worker threads."""
+    """Transport requests to one resident sidecar without abandoned worker threads.
+
+    When supplied, ``env`` is the resolved environment for validating and
+    launching the sidecar.
+    """
 
     def __init__(
         self,
@@ -87,6 +94,7 @@ class EmbeddingClient:
         model_revision: str | None = None,
         scope: str | None = None,
         max_attention_bytes: int | None = None,
+        env: Mapping[str, str] | None = None,
     ) -> None:
         if not isinstance(model_id, str) or not model_id:
             raise ValueError("model_id must be a non-empty string")
@@ -96,9 +104,10 @@ class EmbeddingClient:
             raise ValueError("load_timeout_seconds must be finite and positive")
         self.state_dir = resolve_state_dir(state_dir)
         self.embedding_dir = self.state_dir / "embeddings"
-        self._scope = resolve_sidecar_scope(scope)
+        self._startup_env = None if env is None else dict(env)
+        self._scope = resolve_sidecar_scope(scope, env=self._startup_env)
         self._max_attention_bytes = (
-            resolve_max_attention_bytes() if max_attention_bytes is None else max_attention_bytes
+            resolve_max_attention_bytes(self._startup_env) if max_attention_bytes is None else max_attention_bytes
         )
         self._replaceable_mismatches = ("protocol_mismatch",) if self._scope == "host" else _REPLACEABLE_MISMATCH
         self._wire_model_id = model_id
@@ -107,7 +116,10 @@ class EmbeddingClient:
             raise ValueError("model_revision must be a non-empty string")
         self.model_revision: str | None
         try:
-            configured_revision = _model_revision(model_id, dim)
+            if self._startup_env is not None and model_id == MODEL_ID:
+                configured_revision = _onnx_revision(dim, *_artifact_pins(self._startup_env))
+            else:
+                configured_revision = _model_revision(model_id, dim)
         except SidecarStartupError:
             self.model_revision = None
         else:
@@ -127,7 +139,7 @@ class EmbeddingClient:
         if self.model_revision is not None and self.model_revision != _unversioned_model_revision(model_id, dim):
             self.model_id = f"{model_id}@{self.model_revision}"
         self.load_timeout_seconds = (
-            resolve_load_timeout_seconds()
+            resolve_load_timeout_seconds(self._startup_env)
             if load_timeout_seconds is None
             else min(float(load_timeout_seconds), MAX_LOAD_TIMEOUT_SECONDS)
         )
@@ -346,7 +358,7 @@ class EmbeddingClient:
     def _wait_for_startup(
         self, dir_fd: int, deadline: float, timeout_reason: str, revision: str
     ) -> SidecarUnavailable | None:
-        env = os.environ.copy()
+        env = os.environ.copy() if self._startup_env is None else self._startup_env
         nonce = self._startup_nonce or secrets.token_hex(16)
         yielded = False
         while (remaining := deadline - time.monotonic()) > 0:

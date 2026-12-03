@@ -64,24 +64,37 @@ from __future__ import annotations
 
 import errno
 import fcntl
+import hashlib
 import json
 import logging
 import os
+import re
 import secrets
+import stat
 import subprocess
 import tempfile
 import threading
 import time
-from contextlib import contextmanager
-from dataclasses import dataclass
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
-from enum import Enum
-from pathlib import Path
+from enum import Enum, StrEnum
+from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterator, Mapping, NamedTuple, Sequence
 
 from . import lane_lifecycle_contracts, remote_job_ledger
+from .adapters.control_path_review_policy import git_environment
+from .invocation_disposition import _directory, _identity, regular_bytes
 from .lane_lifecycle_contracts import JOB_ID_RE
-from .remote_job_ledger import RemoteJobLedger, RemoteJobLedgerError, plan_review_failure
+from .remote_agent_root import resolve_remote_agent_root
+from .remote_job_ledger import (
+    RemoteCompletionDeferred,
+    RemoteJobLedger,
+    RemoteJobLedgerError,
+    _fsync_directory,
+    _mkdir_durable,
+    plan_review_failure,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -104,6 +117,13 @@ _RENEW_RETRY_LOG_EVERY = 30
 # budget from completion_timeout_seconds and enforces it in complete_remote_pass.
 _COMPLETION_DEADLINE_SECONDS = 360.0
 _LEDGER_TERMINAL_STAGES = frozenset({"completed", "dead_letter"})
+_COLLECTION_LOCK_REASON = "unlock after native collection"
+_COLLECTION_LOCK_DIR = "workbay-collection-locks"
+_VM_CLEANUP_ROUTE_MISSING = "recovery_transport_route_missing"
+_PASS_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+_GIT_OID_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+_GATE_HOST_RE = re.compile(r"[A-Za-z0-9_@.\[\]:][A-Za-z0-9_@.\[\]:-]*")
+_LOCK_REASON_MAX_BYTES = 4096
 _thread_locks: dict[str, threading.Lock] = {}
 _thread_locks_guard = threading.Lock()
 # Held by tests while the adoption lock is already held, so a second caller
@@ -117,6 +137,360 @@ class RemoteJobReconcileError(Exception):
     def __init__(self, reason: str) -> None:
         self.reason = reason
         super().__init__(reason)
+
+
+class DetachedCollectionDisposition(StrEnum):
+    COLLECTED = "collected"
+    FAILED_TERMINAL = "failed_terminal"
+    EXPIRED_TERMINAL = "expired_terminal"
+    HELD_RETRYABLE = "held_retryable"
+
+    @property
+    def terminal(self) -> bool:
+        return self is not DetachedCollectionDisposition.HELD_RETRYABLE
+
+
+class LockReleaseStatus(StrEnum):
+    RELEASED = "released"
+    ALREADY_UNLOCKED = "already_unlocked"
+    NONTERMINAL = "nonterminal"
+    FOREIGN_LOCK_OWNER = "foreign_lock_owner"
+    UNVERIFIABLE_LOCK_OWNER = "unverifiable_lock_owner"
+    LOCK_CHANGED = "lock_changed"
+    LOCK_UNAVAILABLE = "lock_unavailable"
+
+
+@dataclass(frozen=True, slots=True)
+class LockReleaseReceipt:
+    worktree_path: Path
+    disposition: DetachedCollectionDisposition
+    status: LockReleaseStatus
+    lock_reason: str | None = None
+    error_type: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CollectionLockOwner:
+    pass_id: str
+    job_id: str
+    attempt: int
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.pass_id, str)
+            or _PASS_ID_RE.fullmatch(self.pass_id) is None
+            or not isinstance(self.job_id, str)
+            or JOB_ID_RE.fullmatch(self.job_id) is None
+            or type(self.attempt) is not int
+            or self.attempt < 0
+        ):
+            raise ValueError("invalid collection lock owner")
+
+    def payload(self) -> str:
+        return json.dumps(asdict(self), sort_keys=True, separators=(",", ":"))
+
+    def filename(self) -> str:
+        return hashlib.sha256(self.payload().encode()).hexdigest() + ".lock"
+
+    def reason(self) -> str:
+        return f"{_COLLECTION_LOCK_REASON}: {self.payload()}"
+
+
+def _linked_worktree_admin(worktree: Path) -> Path | None:
+    """Resolve the Git admin directory for the exact checkout root."""
+    env = git_environment()
+    for key in ("GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_IMPLICIT_WORK_TREE"):
+        env.pop(key, None)
+    probe = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(worktree),
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-dir",
+            "--git-common-dir",
+            "--show-toplevel",
+        ],
+        capture_output=True,
+        check=True,
+        timeout=_LOCK_WAIT_SECONDS,
+        env=env,
+    )
+    git_dir, common_dir, top_level = (Path(os.fsdecode(line)) for line in probe.stdout.splitlines())
+    if not top_level.is_absolute() or top_level.resolve() != worktree:
+        raise ValueError("expected the registered worktree root")
+    if git_dir == common_dir:
+        return None
+    if not common_dir.is_absolute() or git_dir.parent != common_dir / "worktrees":
+        raise ValueError("expected a linked-worktree admin directory")
+    return git_dir
+
+
+@contextmanager
+def hold_collection_lock_guard(
+    worktree: Path, *, recorded_admin: Path | None = None, timeout_seconds: float = _LOCK_WAIT_SECONDS
+) -> Iterator[tuple[Path, int] | None]:
+    """Hold the verified Git admin directory flock shared by collection and retirement."""
+    try:
+        worktree = worktree.resolve(strict=True)
+    except FileNotFoundError:
+        if recorded_admin is None or os.path.lexists(worktree):
+            raise
+        worktree = worktree.resolve()
+        git_dir = recorded_admin
+    else:
+        git_dir = _linked_worktree_admin(worktree)
+        if recorded_admin is not None and git_dir != recorded_admin:
+            raise ValueError("worktree admin identity changed")
+    if git_dir is None:
+        yield None
+        return
+    # WorkBay's collection writers share this guard. Git's operator file is read-only here.
+    with ExitStack() as stack:
+        try:
+            parent = stack.enter_context(_directory(git_dir))
+        except FileNotFoundError:
+            if recorded_admin is None or os.path.lexists(worktree):
+                raise
+            # A missing registration in the recorded repository is a retired checkout.
+            with _directory(recorded_admin.parent.parent):
+                yield None
+            return
+        _wait_for_flock(parent, time.monotonic() + timeout_seconds)
+        backlink = regular_bytes(git_dir / "gitdir", limit=_LOCK_REASON_MAX_BYTES).removesuffix(b"\n")
+        if not os.path.samestat(os.fstat(parent), git_dir.lstat()):
+            raise ValueError("worktree admin directory changed")
+        if (git_dir / os.fsdecode(backlink)).resolve() != worktree / ".git":
+            raise ValueError("worktree admin backlink does not match")
+        yield git_dir, parent
+
+
+@contextmanager
+def _collection_lock_directory(parent: int, *, create: bool = False) -> Iterator[int | None]:
+    if create:
+        with suppress(FileExistsError):
+            os.mkdir(_COLLECTION_LOCK_DIR, 0o700, dir_fd=parent)
+    try:
+        directory = os.open(_COLLECTION_LOCK_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    except FileNotFoundError:
+        if create:
+            raise
+        yield None
+        return
+    try:
+        yield directory
+    finally:
+        os.close(directory)
+
+
+def worktree_collection_lock_present(git_dir: Path | int) -> bool:
+    """Read collection holds by admin path or by an already pinned descriptor."""
+    try:
+        admin = nullcontext(git_dir) if isinstance(git_dir, int) else _directory(git_dir)
+        with admin as parent, _collection_lock_directory(parent) as directory:
+            return directory is not None and any(name.endswith(".lock") for name in os.listdir(directory))
+    except OSError:
+        return True
+
+
+def _operator_locked(parent: int) -> bool:
+    try:
+        os.stat("locked", dir_fd=parent, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _read_collection_owner(fd: int) -> tuple[os.stat_result, CollectionLockOwner | None]:
+    before = os.fstat(fd)
+    if (
+        not stat.S_ISREG(before.st_mode)
+        or before.st_uid != os.getuid()
+        or before.st_size > _LOCK_REASON_MAX_BYTES
+    ):
+        return before, None
+    raw = os.read(fd, _LOCK_REASON_MAX_BYTES + 1)
+    if len(raw) > _LOCK_REASON_MAX_BYTES:
+        return before, None
+    try:
+        owner = CollectionLockOwner(**json.loads(raw))
+    except (TypeError, ValueError, RecursionError):
+        return before, None
+    return before, owner if raw.removesuffix(b"\n") == owner.payload().encode() else None
+
+
+def _inspect_collection_lock(
+    directory: int, expected: CollectionLockOwner, *, release: bool = False
+) -> tuple[LockReleaseStatus | None, str | None]:
+    """Observe the owner under the collection guard, optionally releasing it."""
+    name = expected.filename()
+    if any(entry.endswith(".lock") and entry != name for entry in os.listdir(directory)):
+        return LockReleaseStatus.FOREIGN_LOCK_OWNER, None
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    except FileNotFoundError:
+        return LockReleaseStatus.ALREADY_UNLOCKED, None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return LockReleaseStatus.UNVERIFIABLE_LOCK_OWNER, None
+        raise
+    try:
+        before, owner = _read_collection_owner(fd)
+        try:
+            current = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        except FileNotFoundError:
+            return LockReleaseStatus.ALREADY_UNLOCKED, None
+        if _identity(before) != _identity(current):
+            return LockReleaseStatus.LOCK_CHANGED, None
+        if owner is None:
+            return LockReleaseStatus.UNVERIFIABLE_LOCK_OWNER, None
+        if owner != expected:
+            return LockReleaseStatus.FOREIGN_LOCK_OWNER, None
+        if release:
+            os.unlink(name, dir_fd=directory)
+            return LockReleaseStatus.RELEASED, owner.reason()
+        return None, owner.reason()
+    finally:
+        os.close(fd)
+
+
+def _publish_collection_lock(parent: int, owner: CollectionLockOwner) -> None:
+    if _operator_locked(parent):
+        raise RemoteJobReconcileError(LockReleaseStatus.UNVERIFIABLE_LOCK_OWNER)
+    with _collection_lock_directory(parent, create=True) as directory:
+        assert directory is not None
+        status, _ = _inspect_collection_lock(directory, owner)
+        if status not in (None, LockReleaseStatus.ALREADY_UNLOCKED):
+            raise RemoteJobReconcileError(status)
+        # The deterministic staging name lets this owner discard a pre-publication crash.
+        name = owner.filename()
+        temporary = name + ".tmp"
+        with suppress(FileNotFoundError):
+            os.unlink(temporary, dir_fd=directory)
+        if status is LockReleaseStatus.ALREADY_UNLOCKED:
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                    stream.write(owner.payload() + "\n")
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
+            finally:
+                with suppress(FileNotFoundError):
+                    os.unlink(temporary, dir_fd=directory)
+        os.fsync(directory)
+        os.fsync(parent)
+
+
+def acquire_collection_lock(worktree_path: Path, owner: CollectionLockOwner) -> None:
+    """Publish one owner on a linked worktree, or preserve its existing hold."""
+    with hold_collection_lock_guard(worktree_path) as worktree_admin:
+        if worktree_admin is not None:
+            _publish_collection_lock(worktree_admin[1], owner)
+
+
+def _collection_lock_status(
+    parent: int, owner: CollectionLockOwner, *, release: bool = False
+) -> tuple[LockReleaseStatus | None, str | None]:
+    if _operator_locked(parent):
+        return LockReleaseStatus.UNVERIFIABLE_LOCK_OWNER, None
+    with _collection_lock_directory(parent) as directory:
+        if directory is None:
+            return LockReleaseStatus.ALREADY_UNLOCKED, None
+        status, reason = _inspect_collection_lock(directory, owner, release=release)
+        if release and status in (LockReleaseStatus.RELEASED, LockReleaseStatus.ALREADY_UNLOCKED):
+            os.fsync(directory)
+        return status, reason
+
+
+def release_collection_lock_on_terminal(
+    worktree_path: Path,
+    disposition: DetachedCollectionDisposition,
+    *,
+    owner: CollectionLockOwner,
+    recorded_admin: Path | None = None,
+) -> LockReleaseReceipt:
+    """Release only the linked checkout's collection lock after terminal collection."""
+    if not isinstance(disposition, DetachedCollectionDisposition):
+        raise TypeError("expected a DetachedCollectionDisposition")
+    worktree = Path(worktree_path)
+    receipt = LockReleaseReceipt(worktree, disposition, LockReleaseStatus.NONTERMINAL)
+    if not disposition.terminal:
+        return receipt
+    try:
+        with hold_collection_lock_guard(worktree, recorded_admin=recorded_admin) as worktree_admin:
+            if worktree_admin is None:
+                return replace(receipt, status=LockReleaseStatus.ALREADY_UNLOCKED)
+            status, reason = _collection_lock_status(worktree_admin[1], owner, release=True)
+            assert status is not None
+            return replace(receipt, status=status, lock_reason=reason)
+    except (OSError, RemoteJobReconcileError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        return replace(receipt, status=LockReleaseStatus.LOCK_UNAVAILABLE, error_type=type(exc).__name__)
+
+
+def _check_worktree_custody(worktree: Path, owner: CollectionLockOwner, recorded_admin: Path | None) -> None:
+    """Respect a new administrative lock after the local step was checkpointed."""
+    try:
+        with hold_collection_lock_guard(worktree, recorded_admin=recorded_admin) as worktree_admin:
+            if worktree_admin is not None:
+                status, _ = _collection_lock_status(worktree_admin[1], owner)
+                if status is not LockReleaseStatus.ALREADY_UNLOCKED:
+                    raise RemoteJobReconcileError(status or "collection_lock_held")
+    except FileNotFoundError:
+        if recorded_admin is not None or os.path.lexists(worktree):
+            raise
+
+
+def _recorded_worktree_admin(record: Mapping[str, Any]) -> Path | None:
+    if "git_common_dir" not in record and "worktree_admin_name" not in record:
+        return None
+    common, name = record.get("git_common_dir"), record.get("worktree_admin_name")
+    if (
+        not isinstance(common, str)
+        or not Path(common).is_absolute()
+        or ".." in Path(common).parts
+        or "\0" in common
+        or not isinstance(name, str)
+        or Path(name).name != name
+        or name in ("", ".", "..")
+        or "\0" in name
+    ):
+        raise RemoteJobReconcileError("collection_admin_unverified")
+    return Path(common) / "worktrees" / name
+
+
+def protect_detached_collection(state_dir: Path, worktree: Path, owner: CollectionLockOwner) -> None:
+    """Register the native owner before a managed detached submission can send."""
+    from .offload_pass import read_pass_state  # noqa: PLC0415
+
+    with _locked(_completion_lock_path(state_dir, owner.job_id)):
+        state = read_pass_state(state_dir, owner.pass_id, strict=True) or {}
+        worktree_path = state.get("worktree_path")
+        if (
+            state.get("status") != "running"
+            or not _fence_matches(state, owner.job_id, owner.attempt)
+            or _dispatch_commit(state) is None
+            or not isinstance(worktree_path, str)
+            or not Path(worktree_path).is_absolute()
+            or Path(worktree_path).resolve() != worktree.resolve()
+        ):
+            raise RemoteJobReconcileError("collection_owner_unverified")
+        adoption = _adoption_path(state_dir, owner.job_id)
+        with _locked(adoption.parent / ".lock"):
+            current = _read_adoption_strict(adoption, owner.job_id, owner.pass_id, owner.attempt)
+            if current.get("applied") is True:
+                raise RemoteJobReconcileError("collection_already_terminal")
+            with hold_collection_lock_guard(worktree) as worktree_admin:
+                if worktree_admin is None:
+                    raise RemoteJobReconcileError("collection_lock_unavailable")
+                git_dir, parent = worktree_admin
+                if _recorded_worktree_admin(current) not in (None, git_dir):
+                    raise RemoteJobReconcileError("collection_admin_unverified")
+                _write_adoption_unlocked(
+                    state_dir, **asdict(owner), now=_clock_now(None), applied=False, collection_admin=git_dir
+                )
+                _publish_collection_lock(parent, owner)
 
 
 def reconcile_remote_jobs_at_startup(
@@ -136,6 +510,8 @@ def reconcile_remote_jobs_at_startup(
     ``vm_jobs`` is an in-process sweep report. Otherwise ``sweep`` or
     ``sweep_argv`` supplies that report. With none of them set, ledger jobs are
     still re-adopted and ``orphans_known`` stays false: the VM was not observed.
+    Pending cleanup is replayed from its durable receipt even if a job has
+    disappeared from inventory or already left the open ledger.
     """
 
     resolved_state = Path(state_dir)
@@ -172,14 +548,19 @@ def reconcile_remote_jobs_at_startup(
     records = _open_ledger_jobs(ledger, result, held_jobs)
     if records is None:
         return result
+    observed: list[Mapping[str, Any]] = []
     for report in jobs or ():
+        job_id = _ingest_job_id(report, result)
+        if job_id is None:
+            continue
+        observed.append(report)
         state = report.get("state")
         if state in ("unknown", "unreachable") or (report.get("observer_error") and state not in _TERMINAL_STATES):
-            held_jobs.add(report["job_id"])
+            held_jobs.add(job_id)
             result["ok"] = False
             result["refused"].append(
                 {
-                    "job_id": report["job_id"],
+                    "job_id": job_id,
                     "attempt": report.get("attempt"),
                     "reason": "remote_state_unknown",
                     "state": "unknown",
@@ -187,6 +568,7 @@ def reconcile_remote_jobs_at_startup(
                     "observer_error": report.get("observer_error"),
                 }
             )
+    _replay_pending_cleanups(resolved_state, result, held_jobs)
     _readopt_running_jobs(
         records,
         state_dir=resolved_state,
@@ -198,11 +580,7 @@ def reconcile_remote_jobs_at_startup(
     # Durable done is terminal VM evidence, even when no new inventory is
     # available. Observed jobs go through report validation below, preserving
     # fences, uncertain observations and the legacy attached rescue path.
-    observed_ids = {
-        report["job_id"]
-        for report in jobs or ()
-        if isinstance(report, Mapping) and isinstance(report.get("job_id"), str)
-    }
+    observed_ids = {report["job_id"] for report in observed}
     for record in records:
         if record.get("stage") != "done" or result["sweep_status"] == "failed":
             continue
@@ -230,7 +608,7 @@ def reconcile_remote_jobs_at_startup(
     except OSError as exc:
         _refuse_ledger_inventory(result, exc)
         return result
-    for report in jobs:
+    for report in observed:
         if report["job_id"] in held_jobs or (not result["orphans_known"] and report["job_id"] not in known):
             continue
         _ingest_report(
@@ -440,37 +818,10 @@ def _ingest_known_report(
     complete_pass: Callable[..., object],
     applied_ids: set[str],
 ) -> None:
-    identity = _spec_identity(record)
-    if identity is None:
-        _refuse(result, job_id=job_id, attempt=_presented_attempt(report, 0), reason="spec_identity_missing")
+    candidate = _completion_candidate(report, record, job_id=job_id, state_dir=state_dir, now=now, result=result)
+    if candidate is None:
         return
-    # A legacy native row cannot invert its job digest on the VM. Verify its
-    # preimage against the retained spec before presenting the recovered fence.
-    if report.get("legacy_attempt") is True and report.get("attempt") is None:
-        spec = record["spec"]
-        task, lane = spec.get("task_ref"), spec.get("lane_id")
-        if isinstance(task, str) and isinstance(lane, str):
-            if lane_lifecycle_contracts.job_id_for(task, lane, spec["pass_id"], spec["attempt"]) == job_id:
-                report = {**report, "attempt": spec["attempt"]}
-    _job_id, pass_id, attempt = identity
-    if "plan_review_binding" in record["spec"]:
-        # This reservation has its own producer and no lane pass fence.
-        if _observed_pass_state(state_dir, result, job_id=job_id, pass_id=pass_id, attempt=attempt) is None:
-            return
-        if (failure := plan_review_failure(record)) is not None:
-            result.setdefault("plan_review_failures", []).append(failure)
-        elif record.get("stage") != "completed" and report.get("state") in _TERMINAL_STATES:
-            _refuse(result, job_id=job_id, attempt=attempt, reason="plan_review_owner_pending")
-        return
-    pass_state = _fenced_pass_state(report, state_dir, result, job_id=job_id, pass_id=pass_id, attempt=attempt)
-    if pass_state is None:
-        return
-    if not _record_adoption(state_dir, result, job_id=job_id, pass_id=pass_id, attempt=attempt, now=now):
-        return
-    if report.get("state") not in _TERMINAL_STATES:
-        return
-    if report.get("state") != "done" and report.get("observer_error") is not None:
-        return
+    pass_id, attempt, pass_state = candidate
     _apply_once(
         job_id,
         attempt=attempt,
@@ -485,8 +836,52 @@ def _ingest_known_report(
     )
 
 
+def _completion_candidate(
+    report: Mapping[str, Any],
+    record: Mapping[str, Any],
+    *,
+    job_id: str,
+    state_dir: Path,
+    now: datetime,
+    result: dict[str, Any],
+) -> tuple[str, int, dict[str, Any]] | None:
+    identity = _spec_identity(record)
+    if identity is None:
+        _refuse(result, job_id=job_id, attempt=_presented_attempt(report, 0), reason="spec_identity_missing")
+        return None
+    # A legacy native row cannot invert its job digest on the VM. Verify its
+    # preimage against the retained spec before presenting the recovered fence.
+    if report.get("legacy_attempt") is True and report.get("attempt") is None:
+        spec = record["spec"]
+        task, lane = spec.get("task_ref"), spec.get("lane_id")
+        if isinstance(task, str) and isinstance(lane, str):
+            if lane_lifecycle_contracts.job_id_for(task, lane, spec["pass_id"], spec["attempt"]) == job_id:
+                report = {**report, "attempt": spec["attempt"]}
+    _job_id, pass_id, attempt = identity
+    if "plan_review_binding" in record["spec"]:
+        # This reservation has its own producer and no lane pass fence.
+        if _observed_pass_state(state_dir, result, job_id=job_id, pass_id=pass_id, attempt=attempt) is None:
+            return None
+        if (failure := plan_review_failure(record)) is not None:
+            result.setdefault("plan_review_failures", []).append(failure)
+        elif record.get("stage") != "completed" and report.get("state") in _TERMINAL_STATES:
+            _refuse(result, job_id=job_id, attempt=attempt, reason="plan_review_owner_pending")
+        return None
+    pass_state = _fenced_pass_state(report, record, state_dir, result, job_id=job_id, pass_id=pass_id, attempt=attempt)
+    if pass_state is None:
+        return None
+    if not _record_adoption(state_dir, result, job_id=job_id, pass_id=pass_id, attempt=attempt, now=now):
+        return None
+    if report.get("state") not in _TERMINAL_STATES:
+        return None
+    if report.get("state") != "done" and report.get("observer_error") is not None:
+        return None
+    return pass_id, attempt, pass_state
+
+
 def _fenced_pass_state(
     report: Mapping[str, Any],
+    record: Mapping[str, Any],
     state_dir: Path,
     result: dict[str, Any],
     *,
@@ -514,6 +909,15 @@ def _fenced_pass_state(
         and pass_result.get("outcome") == "remote_job_pending"
     ):
         return pass_state
+    if record.get("stage") == "done" and isinstance(pass_result, Mapping):
+        owner = CollectionLockOwner(pass_id, job_id, attempt)
+        if (
+            _terminal_disposition(owner, pass_state, allow_unstamped=True).terminal
+            and _detached_terminal_spec(owner, pass_state, record) is not None
+        ):
+            # The engine may have published the result before the collector
+            # stamped terminality and advanced the ledger.
+            return pass_state
     return None
 
 
@@ -551,8 +955,8 @@ class _HeldClaim:
     def release(self) -> bool:
         return _release_own_claim(self.state_dir, **self._fence())
 
-    def finish(self) -> bool:
-        return _finish_applied_claim(self.state_dir, **self._fence())
+    def finish(self, pending_cleanup: dict[str, Any] | None) -> bool:
+        return _finish_applied_claim(self.state_dir, **self._fence(), pending_cleanup=pending_cleanup)
 
     def start_heartbeat(
         self, stop: threading.Event, started: float, completion_deadline: float | None
@@ -662,6 +1066,7 @@ def _acquire_for_completion(
     if decision == "recovered":
         applied_ids.add(job_id)
         result["completed"].append(job_id)
+        _resume_pending_cleanup(state_dir, CollectionLockOwner(pass_id, job_id, attempt), result)
         return None
     if not isinstance(fence_token, str) or not fence_token:
         _refuse(result, job_id=job_id, attempt=attempt, reason="stale_fence")
@@ -700,6 +1105,7 @@ def _complete_under_claim(
     elif done.error is not None:
         _fail_completion(result, claim, done)
     elif not isinstance(done.outcome, dict) or done.outcome.get("terminal") is not True:
+        result.setdefault("collection_dispositions", {})[claim.job_id] = DetachedCollectionDisposition.HELD_RETRYABLE
         _settle_nonterminal_claim(result, claim)
         if isinstance(done.outcome, dict) and done.outcome.get("reason") == "pass_state_unreadable":
             result["ok"] = False
@@ -728,8 +1134,17 @@ def _settle_nonterminal_claim(result: dict[str, Any], claim: _HeldClaim) -> None
 
 
 def _finalize_completion(result: dict[str, Any], claim: _HeldClaim, applied_ids: set[str]) -> None:
+    owner = CollectionLockOwner(claim.pass_id, claim.job_id, claim.attempt)
     try:
-        finished = claim.finish()
+        pass_state = _observed_pass_state(claim.state_dir, result, **asdict(owner))
+        if pass_state is None:
+            return
+        disposition = _terminal_disposition(owner, pass_state)
+        pending = None
+        if disposition.terminal:
+            job = RemoteJobLedger(claim.state_dir / "remote-jobs").read_job(owner.job_id)
+            pending = _cleanup_record(owner, pass_state, job, disposition)
+        finished = claim.finish(pending)
     except Exception as exc:  # noqa: BLE001 — finalization failure must not stop the sweep
         result["ok"] = False
         result["completion_errors"].append(
@@ -744,8 +1159,341 @@ def _finalize_completion(result: dict[str, Any], claim: _HeldClaim, applied_ids:
     if finished:
         applied_ids.add(claim.job_id)
         result["completed"].append(claim.job_id)
+        result.setdefault("collection_dispositions", {})[claim.job_id] = disposition
+        if pending is not None:
+            _resume_pending_cleanup(claim.state_dir, owner, result)
     else:
         _refuse_stale_fence(result, claim)
+
+
+def _terminal_disposition(
+    owner: CollectionLockOwner, pass_state: Mapping[str, Any], *, allow_unstamped: bool = False
+) -> DetachedCollectionDisposition:
+    from .offload_pass import PASS_OUTCOMES  # noqa: PLC0415
+    from .pass_terminality import pass_outcome_is_terminal  # noqa: PLC0415
+
+    terminal = pass_state.get("result")
+    if (
+        pass_state.get("status") != "done"
+        or not _fence_matches(pass_state, owner.job_id, owner.attempt)
+        or not isinstance(terminal, Mapping)
+        or not pass_outcome_is_terminal(terminal.get("outcome"))
+        or any(
+            key in terminal and (type(terminal[key]) is not type(value) or terminal[key] != value)
+            for key, value in asdict(owner).items()
+        )
+    ):
+        return DetachedCollectionDisposition.HELD_RETRYABLE
+    if terminal.get("terminal") is not True and (
+        not allow_unstamped or "terminal" in terminal or terminal["outcome"] not in PASS_OUTCOMES
+    ):
+        return DetachedCollectionDisposition.HELD_RETRYABLE
+    collection = pass_state.get("detached_collection")
+    if terminal.get("reason") == "remote_collection_retry_exhausted":
+        return DetachedCollectionDisposition.EXPIRED_TERMINAL
+    if isinstance(collection, Mapping) and collection.get("job_id") == owner.job_id:
+        return DetachedCollectionDisposition.COLLECTED
+    return DetachedCollectionDisposition.FAILED_TERMINAL
+
+
+def _custody_is_held(*sources: Mapping[str, Any]) -> bool:
+    for source in sources:
+        hold = source.get("custody_hold")
+        if hold is not None and (not isinstance(hold, Mapping) or hold.get("active") is not False):
+            return True
+        if source.get("administration") or source.get("custody_holds") or source.get("source_holds"):
+            return True
+    return False
+
+
+def _dispatch_commit(state: Mapping[str, Any]) -> str | None:
+    configuration = state.get("completion_config")
+    commit = configuration.get("start_head_ref") if isinstance(configuration, Mapping) else None
+    return commit if isinstance(commit, str) and _GIT_OID_RE.fullmatch(commit) else None
+
+
+def _detached_terminal_spec(
+    owner: CollectionLockOwner, state: Mapping[str, Any], job: Mapping[str, Any]
+) -> Mapping[str, Any] | None:
+    """Verify the detached identity and custody of an observed terminal result."""
+    if _custody_is_held(state, state["result"], job):
+        return None
+    if _spec_identity(job) != (owner.job_id, owner.pass_id, owner.attempt) or _legacy_attached(job):
+        return None
+    spec = job["spec"]
+    task, lane, branch = (spec.get(key) for key in ("task_ref", "lane_id", "branch"))
+    if (
+        "plan_review_binding" in spec
+        or not all(isinstance(value, str) and value for value in (task, lane, branch))
+        or lane_lifecycle_contracts.job_id_for(task, lane, owner.pass_id, owner.attempt) != owner.job_id
+    ):
+        return None
+    return spec
+
+
+def _cleanup_record(
+    owner: CollectionLockOwner,
+    state: Mapping[str, Any],
+    job: Mapping[str, Any],
+    disposition: DetachedCollectionDisposition,
+) -> dict[str, Any] | None:
+    spec = _detached_terminal_spec(owner, state, job)
+    if spec is None:
+        return None
+    commit = _dispatch_commit(state)
+    worktree = state.get("worktree_path")
+    if commit is None or (worktree is not None and (not isinstance(worktree, str) or not Path(worktree).is_absolute())):
+        return None
+    cleanup = {
+        **asdict(owner),
+        "disposition": disposition.value,
+        "worktree_path": worktree,
+        "commit_sha": commit,
+        "local_done": False,
+        "vm_done": False,
+    }
+    binding = spec.get("recovery_transport")
+    route = binding.get("route") if isinstance(binding, Mapping) else None
+    if route is None:
+        # A legacy job may have used an unknown host or root. Only local cleanup is bound.
+        return {**cleanup, "vm_cleanup_hold_reason": _VM_CLEANUP_ROUTE_MISSING}
+    if not isinstance(route, dict):
+        return None
+    host, sandbox = route.get("WORKBAY_REMOTE_GATE_HOST"), route.get("WORKBAY_REMOTE_AGENT_ROOT")
+    if (
+        not isinstance(host, str)
+        or _GATE_HOST_RE.fullmatch(host) is None
+        or not isinstance(sandbox, str)
+        or not PurePosixPath(sandbox).name
+    ):
+        return None
+    try:
+        if resolve_remote_agent_root(route) != sandbox:
+            return None
+    except ValueError:
+        return None
+    root = PurePosixPath(sandbox) / ".jobs"
+    return {
+        **cleanup,
+        "remote_job_dir": (root / owner.job_id).as_posix(),
+        "remote_gate_host": host,
+        "sandbox_root": sandbox,
+        "unit": f"workbay-lane-{lane_lifecycle_contracts.lane_key_for_branch(spec['branch'])}-job-{owner.job_id}.service",
+    }
+
+
+def _ledger_ready_for_cleanup(job: Mapping[str, Any]) -> bool:
+    return job.get("stage") == "completed" or (
+        job.get("stage") == "intent" and job.get("submit_state") in ("before_send", "refused")
+    )
+
+
+def _replay_pending_cleanups(state_dir: Path, result: dict[str, Any], held_jobs: set[str]) -> None:
+    try:
+        paths = sorted(_adoption_path(state_dir, "").parent.iterdir())
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        result["ok"] = False
+        result.setdefault("cleanup_errors", []).append(
+            {"reason": "cleanup_inventory_unreadable", "error_type": type(exc).__name__}
+        )
+        return
+    ledger = RemoteJobLedger(state_dir / "remote-jobs")
+    for path in paths:
+        job_id = path.stem
+        if path.suffix != ".json" or not JOB_ID_RE.fullmatch(job_id) or job_id in held_jobs:
+            continue
+        try:
+            hint = _read_json(path)
+            if not hint or not ("pending_cleanup" in hint or hint.get("collection_bound") is True or "claim" in hint):
+                continue
+            # Completed checkpoints are immutable and need no VM or pass reads.
+            pending = hint.get("pending_cleanup")
+            if isinstance(pending, dict) and pending.get("local_done") is True and pending.get("vm_done") is True:
+                continue
+            owner = CollectionLockOwner(hint.get("pass_id"), job_id, hint.get("attempt"))
+            if "pending_cleanup" not in hint and (
+                _claim_is_live(hint.get("claim")) or not _ledger_ready_for_cleanup(ledger.read_job(job_id))
+            ):
+                continue
+        except (ValueError, RecursionError) as exc:
+            _cleanup_error(result, job_id, "cleanup_adoption_unreadable", exc)
+            continue
+        except (OSError, RemoteJobLedgerError) as exc:
+            _cleanup_error(result, job_id, "cleanup_ledger_unreadable", exc)
+            continue
+        _resume_pending_cleanup(state_dir, owner, result)
+
+
+def _cleanup_error(result: dict[str, Any], job_id: str, reason: str, exc: Exception) -> None:
+    result["ok"] = False
+    result.setdefault("cleanup_errors", []).append(
+        {"job_id": job_id, "reason": reason, "error_type": type(exc).__name__}
+    )
+    _logger.warning("remote job cleanup pending job_id=%s reason=%s", job_id, reason)
+
+
+def _resume_pending_cleanup(state_dir: Path, owner: CollectionLockOwner, result: dict[str, Any]) -> None:
+    # Completion/reharvest and competing sweeps share this per-job guard.
+    try:
+        with _locked(_completion_lock_path(state_dir, owner.job_id)):
+            _reap_adopted_job(state_dir, owner, result)
+    except (
+        RemoteJobReconcileError,
+        RemoteJobLedgerError,
+        RemoteCompletionDeferred,
+        OSError,
+        ValueError,
+        subprocess.SubprocessError,
+    ) as exc:
+        _cleanup_error(
+            result, owner.job_id, str(getattr(exc, "reason", getattr(exc, "kind", "cleanup_unavailable"))), exc
+        )
+
+
+def _reap_adopted_job(state_dir: Path, owner: CollectionLockOwner, result: dict[str, Any]) -> None:
+    from .detached_auto_reap import (  # noqa: PLC0415
+        DetachedReapReceipt,
+        DetachedReapRefusedError,
+        ReapRefusalKind,
+        ReceiptKeyedReapPlan,
+        VMJobCleanupStatus,
+        cleanup_native_vm_job,
+        execute_receipt_keyed_reap,
+        plan_receipt_keyed_reap,
+    )
+    from .offload_pass import read_pass_state  # noqa: PLC0415
+
+    def evidence() -> tuple[dict[str, Any], dict, DetachedCollectionDisposition, dict[str, Any] | None]:
+        state = read_pass_state(state_dir, owner.pass_id, strict=True) or {}
+        disposition = _terminal_disposition(owner, state)
+        job = ledger.read_job(owner.job_id)
+        expected = _cleanup_record(owner, state, job, disposition) if disposition.terminal else None
+        return state, job, disposition, expected
+
+    def check_custody() -> None:
+        state, job, live_disposition, live = evidence()
+        if live_disposition.terminal and _custody_is_held(state, state["result"], job):
+            raise RemoteJobReconcileError("custody_hold_active")
+        if live != expected or not _ledger_ready_for_cleanup(job):
+            raise RemoteJobReconcileError("cleanup_identity_unverified")
+
+    def checkpoint(step: str) -> None:
+        with _locked(path.parent / ".lock"):
+            record = _read_adoption_strict(path, owner.job_id, owner.pass_id, owner.attempt)
+            if record.get("pending_cleanup") != pending or record["applied"] is not True:
+                raise RemoteJobReconcileError("cleanup_checkpoint_changed")
+            updated = {**pending, step: True}
+            _write_json(path, {**record, "pending_cleanup": updated})
+            pending.update(updated)
+
+    ledger = RemoteJobLedger(state_dir / "remote-jobs")
+    path = _adoption_path(state_dir, owner.job_id)
+    with _locked(path.parent / ".lock"):
+        record = _read_adoption_strict(path, owner.job_id, owner.pass_id, owner.attempt)
+        if "pending_cleanup" in record and not isinstance(record["pending_cleanup"], dict):
+            raise RemoteJobReconcileError("cleanup_receipt_unverified")
+        pending = record.get("pending_cleanup")
+        if pending is None and (_claim_is_live(record.get("claim")) or not record):
+            return
+        if isinstance(pending, dict) and pending.get("local_done") is True and pending.get("vm_done") is True:
+            return
+        state, job, disposition, expected = evidence()
+        if disposition.terminal and _custody_is_held(state, state["result"], job):
+            raise RemoteJobReconcileError("custody_hold_active")
+        recorded_admin = _recorded_worktree_admin(record)
+        if pending is None:
+            # Native wake completion (or a dead completion claimant) may have
+            # published the terminal pass before marking its adoption applied.
+            if expected is None or not _ledger_ready_for_cleanup(job):
+                return
+            _write_adoption_unlocked(
+                state_dir,
+                **asdict(owner),
+                now=_clock_now(None),
+                applied=True,
+                keep_claim=False,
+                pending_cleanup=expected,
+            )
+            pending = dict(expected)
+        else:
+            if (
+                record["applied"] is not True
+                or not _fence_matches(pending, owner.job_id, owner.attempt)
+                or type(pending.get("local_done")) is not bool
+                or pending.get("vm_done") is not False
+            ):
+                raise RemoteJobReconcileError("cleanup_receipt_unverified")
+            if (
+                disposition is DetachedCollectionDisposition.COLLECTED
+                and expected is not None
+                and _ledger_ready_for_cleanup(job)
+                and pending == {**expected, "disposition": DetachedCollectionDisposition.EXPIRED_TERMINAL.value}
+            ):
+                # Explicit resume superseded an unstarted receipt from before
+                # custody was checked at publication. All targets still match.
+                _write_json(path, {**record, "pending_cleanup": expected})
+                pending = dict(expected)
+            if {**pending, "local_done": False} != expected:
+                raise RemoteJobReconcileError("cleanup_receipt_unverified")
+
+    check_custody()
+    local = Path(pending["worktree_path"]) if pending["worktree_path"] and not pending["local_done"] else None
+
+    def release_local() -> LockReleaseReceipt:
+        check_custody()
+        assert local is not None
+        receipt = release_collection_lock_on_terminal(local, disposition, owner=owner, recorded_admin=recorded_admin)
+        result.setdefault("collection_lock_releases", {})[owner.job_id] = {
+            "status": receipt.status,
+            "worktree_path": pending["worktree_path"],
+            "lock_reason": receipt.lock_reason,
+            "error_type": receipt.error_type,
+        }
+        if receipt.status in (LockReleaseStatus.FOREIGN_LOCK_OWNER, LockReleaseStatus.UNVERIFIABLE_LOCK_OWNER):
+            raise DetachedReapRefusedError(ReapRefusalKind(receipt.status))
+        if receipt.status not in (LockReleaseStatus.RELEASED, LockReleaseStatus.ALREADY_UNLOCKED):
+            raise DetachedReapRefusedError(ReapRefusalKind.LOCK_RELEASE_UNCONFIRMED)
+        checkpoint("local_done")
+        return receipt
+
+    if (hold_reason := pending.get("vm_cleanup_hold_reason")) is not None:
+        result.setdefault("vm_job_cleanup_holds", {})[owner.job_id] = hold_reason
+        if local is not None:
+            if not local.name or ".." in local.parts:
+                raise DetachedReapRefusedError(ReapRefusalKind.INVALID_RECEIPT)
+            release_local()
+        elif not pending["local_done"]:
+            checkpoint("local_done")
+        return
+
+    receipt = DetachedReapReceipt(
+        pass_id=owner.pass_id,
+        job_id=owner.job_id,
+        attempt=owner.attempt,
+        commit_sha=pending["commit_sha"],
+        remote_job_dir=pending["remote_job_dir"],
+        custody_holds=(),
+    )
+    plan = plan_receipt_keyed_reap(
+        disposition,
+        receipt,
+        remote_jobs_root=PurePosixPath(pending["sandbox_root"]) / ".jobs",
+        worktree_path=local,
+    )
+
+    def cleanup_vm(action: ReceiptKeyedReapPlan, timeout: float) -> VMJobCleanupStatus:
+        check_custody()
+        if not pending["local_done"]:
+            checkpoint("local_done")  # Receipt without a local worktree.
+        if pending["worktree_path"] is not None:
+            _check_worktree_custody(Path(pending["worktree_path"]), owner, recorded_admin)
+        return cleanup_native_vm_job(action, timeout, gate_host=pending["remote_gate_host"], unit=pending["unit"])
+
+    reaped = execute_receipt_keyed_reap(plan, release_local_lock=lambda _action: release_local(), cleanup_vm_job=cleanup_vm)
+    checkpoint("vm_done")
+    result.setdefault("vm_job_cleanups", {})[owner.job_id] = reaped.vm_cleanup
 
 
 def _run_under_claim(
@@ -1250,6 +1998,11 @@ def _adoption_path(state_dir: Path, job_id: str) -> Path:
     return state_dir / "remote-jobs" / "adoptions" / f"{job_id}.json"
 
 
+def _completion_lock_path(state_dir: Path, job_id: str) -> Path:
+    # offload_pass uses this lock for both completion and a reharvest reopen.
+    return state_dir / "remote-jobs" / f".{job_id}.completion.lock"
+
+
 def _claim_now_ns() -> int:
     """The monotonic clock every claim stamp and lease check reads (one seam for tests)."""
 
@@ -1302,7 +2055,7 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
-def _ledger_is_terminal(state_dir: Path, job_id: str) -> bool:
+def _terminal_ledger_record(state_dir: Path, job_id: str) -> dict | None:
     ledger = RemoteJobLedger(state_dir / "remote-jobs")
     try:
         record = ledger.read_job(job_id)
@@ -1312,9 +2065,9 @@ def _ledger_is_terminal(state_dir: Path, job_id: str) -> bool:
             job_id,
             type(exc).__name__,
         )
-        return False
+        return None
     stage = record.get("stage")
-    return isinstance(stage, str) and stage in _LEDGER_TERMINAL_STAGES
+    return record if isinstance(stage, str) and stage in _LEDGER_TERMINAL_STAGES else None
 
 
 def _pause_claim_window() -> None:
@@ -1346,7 +2099,20 @@ def _acquire_completion_claim(
         claim = current.get("claim")
         if _claim_is_live(claim):
             return "held", None
-        if isinstance(claim, dict) and claim.get("state") == "applying" and _ledger_is_terminal(state_dir, job_id):
+        if (
+            isinstance(claim, dict)
+            and claim.get("state") == "applying"
+            and (terminal_job := _terminal_ledger_record(state_dir, job_id)) is not None
+        ):
+            from .offload_pass import read_pass_state  # noqa: PLC0415
+
+            owner = CollectionLockOwner(pass_id, job_id, attempt)
+            try:
+                state = read_pass_state(state_dir, pass_id, strict=True) or {}
+            except RemoteCompletionDeferred as exc:
+                raise RemoteJobReconcileError(exc.reason) from exc
+            disposition = _terminal_disposition(owner, state)
+            pending = _cleanup_record(owner, state, terminal_job, disposition) if disposition.terminal else None
             _write_adoption_unlocked(
                 state_dir,
                 job_id=job_id,
@@ -1355,6 +2121,7 @@ def _acquire_completion_claim(
                 now=now,
                 applied=True,
                 keep_claim=False,
+                pending_cleanup=pending,
             )
             return "recovered", None
         _pause_claim_window()
@@ -1408,8 +2175,10 @@ def _read_adoption_strict(path: Path, job_id: str, pass_id: str, attempt: int) -
     if type(payload.get("applied")) is not bool:
         raise RemoteJobReconcileError("adoption_invalid_applied_fence")
     if payload["applied"]:
-        if type(payload.get("applied_attempt")) is not int or payload["applied_attempt"] != attempt:
+        applied_attempt = payload.get("applied_attempt", attempt if "pending_cleanup" not in payload else None)
+        if type(applied_attempt) is not int or applied_attempt != attempt:
             raise RemoteJobReconcileError("adoption_invalid_applied_fence")
+        payload["applied_attempt"] = applied_attempt
     elif "applied_attempt" in payload:
         raise RemoteJobReconcileError("adoption_invalid_applied_fence")
     return payload
@@ -1551,6 +2320,7 @@ def _finish_applied_claim(
     pass_id: str,
     now: datetime,
     fence_token: str,
+    pending_cleanup: dict[str, Any] | None = None,
 ) -> bool:
     """Mark the adoption applied only when ``fence_token`` still owns it."""
 
@@ -1572,6 +2342,7 @@ def _finish_applied_claim(
             now=now,
             applied=True,
             keep_claim=False,
+            pending_cleanup=pending_cleanup,
         )
         return True
 
@@ -1661,6 +2432,8 @@ def _write_adoption_unlocked(
     applied: bool,
     claim: Mapping[str, Any] | None = None,
     keep_claim: bool = True,
+    collection_admin: Path | None = None,
+    pending_cleanup: dict[str, Any] | None = None,
 ) -> None:
     path = _adoption_path(state_dir, job_id)
     current = _read_adoption_strict(path, job_id, pass_id, attempt)
@@ -1681,6 +2454,19 @@ def _write_adoption_unlocked(
         payload["claim"] = dict(claim)
     elif keep_claim and isinstance(current.get("claim"), dict):
         payload["claim"] = current["claim"]
+    if collection_admin is not None:
+        payload["git_common_dir"] = str(collection_admin.parent.parent)
+        payload["worktree_admin_name"] = collection_admin.name
+    else:
+        for key in ("git_common_dir", "worktree_admin_name"):
+            if key in current:
+                payload[key] = current[key]
+    if collection_admin is not None or current.get("collection_bound") is True:
+        payload["collection_bound"] = True
+    if "pending_cleanup" in current:
+        payload["pending_cleanup"] = current["pending_cleanup"]
+    elif pending_cleanup is not None:
+        payload["pending_cleanup"] = pending_cleanup
     if payload != current:
         _write_json(path, payload)
 
@@ -1752,6 +2538,19 @@ def _thread_lock_for(path: Path) -> threading.Lock:
         return lock
 
 
+def _wait_for_flock(descriptor: int, deadline: float) -> None:
+    while True:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except OSError as exc:
+            if exc.errno not in {errno.EACCES, errno.EAGAIN}:
+                raise
+            if time.monotonic() >= deadline:
+                raise RemoteJobReconcileError("reconcile_lock_timeout") from exc
+            time.sleep(_LOCK_POLL_SECONDS)
+
+
 @contextmanager
 def _locked(path: Path, *, timeout_seconds: float | None = None) -> Iterator[None]:
     """Bound the lock wait so a stuck holder cannot stall startup (RES-02).
@@ -1766,26 +2565,12 @@ def _locked(path: Path, *, timeout_seconds: float | None = None) -> Iterator[Non
     if not thread_lock.acquire(timeout=wait):
         raise RemoteJobReconcileError("reconcile_lock_timeout")
     descriptor = -1
-    locked = False
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
+        _mkdir_durable(path.parent)
         descriptor = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
-        while True:
-            try:
-                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError as exc:
-                if exc.errno not in {errno.EACCES, errno.EAGAIN}:
-                    raise
-                if time.monotonic() >= deadline:
-                    raise RemoteJobReconcileError("reconcile_lock_timeout")
-                time.sleep(_LOCK_POLL_SECONDS)
-            else:
-                locked = True
-                break
+        _wait_for_flock(descriptor, deadline)
         yield
     finally:
-        if locked:
-            fcntl.flock(descriptor, fcntl.LOCK_UN)
         if descriptor >= 0:
             os.close(descriptor)
         thread_lock.release()
@@ -1825,6 +2610,7 @@ def _write_bytes(path: Path, payload: bytes) -> None:
         os.close(descriptor)
         descriptor = -1
         os.replace(temp_name, path)
+        _fsync_directory(path.parent)
     finally:
         if descriptor >= 0:
             os.close(descriptor)

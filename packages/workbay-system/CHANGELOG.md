@@ -3,6 +3,22 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.4.61] — 2026-12-03
+
+### Added
+- Add remote Linux arm64 Swift toolchain provisioning.
+
+### Changed
+- Consolidate handoff, implementation, and review workflows around `retrieve_memory` and host-side handoff ingest.
+- Align the bundled remote launcher with orchestrator `0.3.63`.
+
+### Fixed
+- Restore MCP attachment for Antigravity sessions and route the update script through the `workbay` CLI.
+- Cache verified Python launchers, bound hook startup checks, and defer review Python probes until needed.
+- Verify installed maintenance recipes before allowing them under remote-only policy and restore the main-branch guard's shell syntax checks.
+- Report ambiguous active-task selection in doctor and lifecycle projection.
+- Reclaim expired unmarked VM directories while protecting held jobs, Git bundles, and detached Git objects.
+
 ## [0.4.60] — 2026-12-02
 
 ### Changed

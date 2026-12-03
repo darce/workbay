@@ -11,6 +11,7 @@ import errno
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -24,6 +25,16 @@ PENDING_EVENTS_REL = Path(".task-state") / "pending-workflow-events.jsonl"
 QUARANTINE_REL = Path(".task-state") / "quarantine"
 DRAINING_GLOB = "pending-workflow-events.jsonl.draining.*"
 BREAKER_STATE_REL = Path(".task-state") / "projection-breaker.json"
+AMBIGUOUS_ACTIVE_TASK = "ambiguous_active_task"
+AMBIGUOUS_ACTIVE_TASK_HINT = (
+    "Run `make task-reap` (dry-run) to inspect competing tasks, "
+    "or pass `--task-ref <task_ref>` to select one."
+)
+_TASK_AMBIGUITY_DIAGNOSTIC = re.compile(
+    r"^[ \t]*(?:(?:[\w.]*AmbiguousWorkspaceContextError|[Ee]rror):[ \t]*)?"
+    r"Ambiguous active task(?: for workspace path\b|[.:]|$)",
+    re.MULTILINE,
+)
 DEAD_LETTER_REL = Path(".task-state") / "projection-dead-letter.jsonl"
 # Claim-by-rename snapshot name for the dead-letter drain (sibling of DRAINING_GLOB
 # for the live spool). A crash after the claim rename -- or a partial drain from an
@@ -703,6 +714,11 @@ PROBE_TIMEOUT_SECONDS_DEFAULT = 45.0
 PROBE_TIMEOUT_RETURNCODE = 124
 
 
+def is_active_task_ambiguity(message: str) -> bool:
+    """Recognize the legacy resolver diagnostic at the CLI boundary."""
+    return _TASK_AMBIGUITY_DIAGNOSTIC.search(message) is not None
+
+
 def _float_env(name: str, default: float) -> float:
     """Read a float bound override from the environment, falling back to default."""
     raw = os.environ.get(name)
@@ -731,8 +747,9 @@ def _handoff_cli_reachable(repo: Path) -> tuple[bool, int | None]:
             cwd=repo,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             text=True,
+            errors="replace",
             timeout=_float_env(
                 "WORKBAY_PROJECTION_PROBE_TIMEOUT_S", PROBE_TIMEOUT_SECONDS_DEFAULT
             ),
@@ -754,7 +771,10 @@ def _handoff_cli_reachable(repo: Path) -> tuple[bool, int | None]:
         return False, PROBE_TIMEOUT_RETURNCODE
     except OSError:
         return False, 127
-    return proc.returncode == 0, proc.returncode
+    reachable = proc.returncode == 0 or (
+        proc.returncode > 0 and is_active_task_ambiguity(proc.stderr or "")
+    )
+    return reachable, proc.returncode
 
 
 def projection_preflight(repo: Path, command: str) -> dict[str, Any] | None:
@@ -783,7 +803,7 @@ def projection_preflight(repo: Path, command: str) -> dict[str, Any] | None:
         # is back and the spool is healthy, so close the breaker and admit.
         record_projection_success(repo)
         return None
-    probe_timed_out = returncode == PROBE_TIMEOUT_RETURNCODE
+    probe_timed_out = not reachable and returncode == PROBE_TIMEOUT_RETURNCODE
     if not reachable and not probe_timed_out:
         # A timeout is an absence of evidence, not evidence of absence: the
         # backend may be perfectly healthy behind a loaded host. Counting it

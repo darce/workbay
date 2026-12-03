@@ -3,6 +3,11 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.30] — 2026-12-03
+
+### Changed
+- Advance the optional Codex app-server bridge for WorkBay `v0.2.1` and set it as the minimum for the orchestrator's `bridge` extra.
+
 ## [0.3.29] — 2026-12-02
 
 ### Changed

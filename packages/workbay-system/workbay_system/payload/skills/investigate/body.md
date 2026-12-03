@@ -24,10 +24,13 @@ Identify and verify the root cause of a defect before applying a fix, then prese
 
 ## CLI-First Contract & Optional MCP Projection
 
-`workbay <noun> <verb> --json` is the **primary universal contract** for investigation reads, prior-work recall, decision trails, findings, and continuation packets (discover verbs and `query`/`action` classes via `workbay commands --json`). WorkBay MCP tools (`get_handoff_state`, `search_handoff`, `find_related_prior_work`, `record_event`, `review_findings`) are a **thin optional interactive projection** over the same `api.py` authority, with zero degradation when MCP is absent:
+`workbay <noun> <verb> --json` is the primary universal contract. Discover verbs
+with `workbay commands --json`. MCP is a thin optional interactive projection.
+Use the [CLI-first contract](../../../docs/workbay/instructions.md#cli-first-universal-contract)
+for receipts and permissions. Scope these entry points to the task.
 
-- Scope & recall: `workbay task state --json`, `workbay task set --json`, `workbay handoff search --json`, `workbay search prior-work --json` (warm-only by default; returns typed `provider_unavailable` without spawning a cold sidecar)
-- Evidence & findings: `workbay handoff decision record --json`, `workbay finding list --json`, `workbay finding record --json`, `workbay continuation load --json`, `workbay continuation save --json`
+- To orient and recall, use `workbay task state --json`, `workbay handoff search --json`, and `workbay search prior-work --json` with the query forms below.
+- For evidence, use `workbay handoff decision record --json`, `workbay finding list --json`, `workbay finding record --json`, and `workbay continuation save --json`.
 
 ## Canonical Policy
 
@@ -36,7 +39,7 @@ Identify and verify the root cause of a defect before applying a fix, then prese
 - Use [../../rules/branch-review-guide.md](../../rules/branch-review-guide.md) for bug-finding heuristics such as variable identity, cross-method contracts, boundary values, retry lifecycle, and stale-file verification.
 - Use this skill for investigation phasing and MCP recording discipline only; broader process policy lives in the linked docs.
 - Heuristics: follow the [heuristics canon pointer](../../../docs/workbay/rules/heuristics-canon.md) (one pinned, digest-verified release). Route this skill's artifact as **failing test or incident investigation**, keep only the rows whose trigger fires, apply the Verification of every card that lists a kept ID, and cite `[FAM-NN]` with the rule's bold name and Source cell. `B` blocks, `S` needs a named exemption, and a `J` rule you lack context for is escalated, not skipped.
-- Semantic search / recall suggestions: read `embeddings_mode` + `semantic_degrade_reason` per the `find_related_prior_work` row in the [handoff MCP contract](../../../docs/workbay/contracts/workbay-handoff-mcp.md) (MCP Tool Surface) before treating semantic results as authoritative, and surface a non-null degrade rather than passing lexical-only output off as semantic ([AGT-10] **Degrade loudly** (The Art of UNIX Programming, ch. 1)).
+- Apply the [handoff semantic response check](../handoff-lifecycle/body.md#core-process). `provider_unavailable` and `sidecar_cold` indicate a coverage gap. Report it and use direct source or lexical evidence. Empty results under either condition provide no evidence of absence.
 
 ## Core Process
 
@@ -51,7 +54,7 @@ Identify and verify the root cause of a defect before applying a fix, then prese
    - exact error output
    - reproduction steps
    - recency checks with recent git history
-   - related MCP findings via `search_handoff(...)` (tokens/IDs) and `review_findings(review={"operation":"list", ...})`. For paraphrase / like-this neighbors do not invent FTS synonyms; call `find_related_prior_work` and branch on `status`.
+   - related findings via `search_handoff(...)` (known tokens or IDs) and `review_findings(review={"operation":"list", ...})`. For paraphrase recall run `workbay search prior-work --text "<query>" --semantic warm-only --json` or interactive `retrieve_memory(mode="hits", scope="prior", text="<query>")`. Check `data.status` and verify candidates in source.
    - active task context via `get_handoff_state(read_profile="hot_summary")`
 2. Bind the current session and assigned lane from the runtime/task inputs. Open a decision/evidence trail with `record_event(event={"event_kind":"decision", "session":<session>, "task_ref":<task>, "decision":"<tag>_investigate_open_<task>_<slug>", "rationale":<symptom, baseline, scope and budgets>, "actor":{"commit_sha":<HEAD>, "lane_id":<lane>}})` ([AGT-07] **Externalize at discovery** (The Programmer's Brain, ch. 11)). A symptom or speculative hypothesis is not a review finding. Bound elapsed time, experiment count, evidence reads and changed paths before starting; respect tighter task limits. If none are supplied, use a 30-minute deadline, at most six experiments per component and only the declared owned paths; record an evidence-read cap appropriate to the component.
 3. Build a codemap dependency graph of the suspected failure paths and experiments, then partition independent defect components ([GRPH-06] **Partition by connected components first** (Graph Theory with Applications, ch. 1)). Trace calls/data flow across the relevant boundaries; race, stale-state, contract, boundary, integration and config patterns are prompts to inspect, not proof. Add an ordering edge only for an actual input or a named resource/side-effect conflict ([GRPH-32] **An edge exists only where data moves** (practice label bootstrap)). Schedule prerequisite experiments before dependents; separate defects need not serialize. Shared mutable fixtures or overlapping writes require isolation or a named ordering constraint.
@@ -104,7 +107,13 @@ Require each result to identify the component/hypotheses, predictions, experimen
 
 ## Codebase-graph capability (optional)
 
-If a codebase-graph MCP is connected, check project/index freshness and evidence-path coverage, then use `get_architecture`, `trace_path` (direction=both) and `query_graph` to trace failures across symbols, calls and data flow. Check affected symbols with `detect_changes` after edits. Verify relevant source at the cited anchors. If graph coverage is stale/partial or the tool is absent, build the bounded dependency map from source reads/searches and record the limitation; do not claim complete graph coverage.
+If a codebase-graph MCP is connected, check project/index freshness and evidence-path
+coverage. Use `get_architecture`, `trace_path` (direction=both), and `query_graph`
+for symbols, calls, and data flow. Use `detect_changes` to check the edited
+footprint. Read exact source at material anchors. An empty hit or missing edge
+requires a source or test check before any claim of absence. If the graph is
+unavailable or coverage is stale or partial, map the affected scope from source
+and record the limitation.
 
 ## Convergence Criteria
 

@@ -17,8 +17,9 @@ reader in ``guard-agent-remote-only-implementation.py``.
 It enforces pytest, py.test, ``run_named_tests.py`` and deny-by-default make
 routing. Make needs a parsed argv, implicit unproduced makefile and explicit
 goals admitted by the existing tables or by a static recipe-closure proof.
-Parsed dry runs retain their
-allowance when no alternate source, fed input or test-runner text is present.
+Lifecycle metadata goals require that proof even in a dry run. Other parsed
+dry runs retain their allowance when no alternate source, fed input or
+test-runner text is present.
 JS runners, unittest, tox, nox, hatch and scripts invoked by path are not
 inspected, so a host run of those is not refused.
 
@@ -166,9 +167,8 @@ _TEST_TARGETS = frozenset(
 # recipe-closure evidence and an allowance control. plan-accept stays refused:
 # its recipe's `test -n` guard fails the closure check. The recipe-closure guard
 # tests every tracked definition.
-# slice-commit and task-start pass the same closure check; the shipped Git
-# pre-commit hook runs branch/checklist guards, not tests. maint-start's two
-# `test -n` guards fail that check, so its refusal names the metadata CLI.
+# slice-commit and task-start pass the same closure check. The shipped Git
+# pre-commit hook runs branch/checklist guards.
 # A missing goal is an availability cost; adding an unproven goal is a bypass.
 _INERT_MAKE_GOALS = frozenset({
     "help", "check-remote", "lane-land", "finalize-plan", "handoff-write",
@@ -198,6 +198,39 @@ _READ_ONLY_MAKE_VALUES = MappingProxyType({
     "TASK": r"[A-Za-z0-9][A-Za-z0-9_.-]*",
     "LIFECYCLE_ARGS": r"(?:--json)?",
     "REAP_ARGS": r"",
+})
+# These lifecycle goals require a runtime recipe proof even when listed in
+# the tracked facade allowlist above. Keep the dry-run reap read-only.
+_METADATA_MAKE_ARGS = MappingProxyType({
+    "maint-start": {"TASK": _READ_ONLY_MAKE_VALUES["TASK"], "OBJECTIVE": r'[^"\\$`\x00-\x1f]*'},
+    "maint-done": {"TASK": _READ_ONLY_MAKE_VALUES["TASK"], "LIFECYCLE_ARGS": _READ_ONLY_MAKE_VALUES["LIFECYCLE_ARGS"]},
+    "plan-done": {"TASK": _READ_ONLY_MAKE_VALUES["TASK"], "LIFECYCLE_ARGS": _READ_ONLY_MAKE_VALUES["LIFECYCLE_ARGS"]},
+    "task-reap": {
+        "TASK": _READ_ONLY_MAKE_VALUES["TASK"],
+        "LIFECYCLE_ARGS": _READ_ONLY_MAKE_VALUES["LIFECYCLE_ARGS"],
+        "REAP_ARGS": r"(?:--apply)?",
+    },
+})
+# Digests of the recipe bodies and lazy interpreter probe parsed from lifecycle.mk.
+# The exact forms include shell string checks, substitutions and Make's eval.
+_LIFECYCLE_RECIPE_SHA256 = MappingProxyType({
+    "maint-start": (
+        "0997c5ce1a1c8a1498ada75a279178a12a5d8802296e1ce6aba6ed2bd134c2be",
+        # The wheel build scrubs the example task identifier in the error message.
+        "3c400bbcdb693c1e58fe014dec76f5453e71498652f505834a61cd6b42b1926b",
+    ),
+    "plan-done": ("f2ab81125b01d1a90f0e19d65068282f1f6118cd6126045a0dbf8dc93343b06c",),
+    "task-reap": ("3b17a975dde0ddb2d497303e660aa28f8403e9bb90e65c4af6311197c786ba2a",),
+})
+_LIFECYCLE_PROBE_SHA256 = "d3377155858f89cc02d0fbdf18a3e262cab0ca173a2cb435bad53586c0980030"
+_MAKE_PAYLOAD = Path("packages/workbay-system/workbay_system/payload")
+_SHIPPED_MAKE_FRAGMENT_SHA256 = MappingProxyType({
+    "lifecycle.mk": (
+        "7084c354e115243a06f4bdd8ebd8373c792acbd53bc5c9ae0f90da90c5bbc846",
+        "55c255348aeec5c128df5a7782ae66f1715bac65509589000d69f1033aa11f72",  # Wheel payload.
+    ),
+    "review-pipeline.mk": ("c5851f29757c9fe17057e29aebf767957b2db07d3314ddecba49a8295aa6e6ff",),
+    "update.mk": ("2c5469f66b2e6f9922a2cf400d878f51819711d791e7f602d0edb39ff6d3246f",),
 })
 _READ_ONLY_MAKE_ENV = re.compile(
     r"(?<![\w${])(?:LIFECYCLE(?:_ARGS|_PYTHON|_RUNNER)?|REAP_ARGS|TASK|"
@@ -1346,16 +1379,12 @@ class _MakeArgv:
                     self.touch = True
 
 
-def _make_goal_allowed(goal: str, argv: _MakeArgv) -> bool:
-    if goal in _INERT_MAKE_GOALS:
-        return True
-    allowed = _READ_ONLY_MAKE_ARGS.get(goal)
-    # -t touches targets in place of running their recipes, so a read-only goal no longer reads only.
-    if allowed is None or argv.environment_overrides or argv.touch:
+def _make_arguments_allowed(argv: _MakeArgv, allowed: dict[str, str]) -> bool:
+    if argv.environment_overrides or argv.touch:
         return False
     for assignment in argv.assignments:
         name, _, value = assignment.partition("=")
-        if name not in allowed or not re.fullmatch(_READ_ONLY_MAKE_VALUES[name], value):
+        if name not in allowed or not re.fullmatch(allowed[name], value):
             return False
     return True
 
@@ -1723,6 +1752,10 @@ def _test_word_in(command: str, *, include_default_make: bool = False, deny_unli
     return None, None, target, other
 
 
+def _make_goal_name(goal: str) -> str:
+    return re.sub(r"^(?:\./)+", "", goal)
+
+
 def _make_words(command: str, *, include_default_make: bool, deny_unlisted_make: bool) -> tuple["_Route | None", "_Route | None"]:
     """The first test-target goal and the first other finding among the make words of one reading."""
     found: _Route | None = None
@@ -1771,6 +1804,10 @@ def _make_words(command: str, *, include_default_make: bool, deny_unlisted_make:
                 # A goal the shell expands or globs may select a test target at run time.
                 if found is None and (_may_expand(goal) or _may_glob(goal)):
                     found = (goal, "test-files")
+                elif deny_unlisted_make and _make_goal_name(goal) in _METADATA_MAKE_ARGS:
+                    # Even a dry run can expand recipe text. Raw readings cannot prove it.
+                    if found is None:
+                        found = (goal, "test-files")
                 elif not argv.dry_run and (
                     # Read-only goals need the structural, invocation-wide proof; raw text has neither.
                     goal in _TEST_TARGETS or (deny_unlisted_make and goal not in _INERT_MAKE_GOALS)
@@ -2679,6 +2716,101 @@ def _make_goal_closure() -> Any:
         raise ImportError(f"cannot load {path}")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    hook_root = path.parents[2]
+
+    def fragment_roots(cwd: Path) -> tuple[Path, ...]:
+        return cwd, cwd / _MAKE_PAYLOAD, hook_root, hook_root / _MAKE_PAYLOAD
+
+    class _LifecycleMakefile(module._File):
+        def _file_statements(self, path, text):
+            path = Path(os.path.abspath(path))
+            if path.parent.name == "Makefile.d" and path.parent.parent in fragment_roots(self.cwd):
+                digests = _SHIPPED_MAKE_FRAGMENT_SHA256.get(path.name)
+                if digests and hashlib.sha256(text.encode()).hexdigest() not in digests:
+                    raise module.Unproven(f"unverified shipped fragment {path}")
+                if path.name == "review-pipeline.mk":
+                    if path == self.cwd / "Makefile.d/review-pipeline.mk":
+                        self._check_consumer_review_inputs()
+                    # Model the pinned GNU make override define as a recursive
+                    # definition. The ordinary effect checks cover its expansion.
+                    text = text.replace("\noverride define _RP_PROBES\n", "\ndefine _RP_PROBES\n", 1)
+            yield from super()._file_statements(path, text)
+
+        def _check_consumer_review_inputs(self) -> None:
+            inputs = {*self.values, *self.cli, *self.env}
+            overridden = sorted(name for name in inputs | self.exports if name.startswith(("_RP_", "REVIEW_PIPELINE_")))
+            if overridden:
+                raise module.Unproven(f"unverified review-pipeline probe input {overridden[0]}")
+            root = self._variable("JUDGE_ROOT", (), False, raw=True) if "JUDGE_ROOT" in inputs else ("",)
+            if not module._SHELL_PATH.fullmatch(str(self.cwd)) or root not in {("",), (str(self.cwd),)}:
+                raise module.Unproven("unverified consumer root for the shipped review-pipeline probes")
+            # Review discovery uses git when JUDGE_ROOT is omitted.
+            git_overrides = {"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"}
+            if root == ("",) and (not (self.cwd / ".git").exists() or git_overrides & (self.env.keys() | self.exports)):
+                raise module.Unproven("unverified git root for the shipped review-pipeline probes")
+            # The source import root is reserved for the source layout.
+            import_root = self.cwd / module._REVIEW_PACKAGE.parent
+            if os.path.lexists(import_root) or self.proof.produced(str(import_root)):
+                raise module.Unproven(f"unverified review-pipeline import root {import_root}")
+
+        def visit(self, goal, visiting, done, depth) -> None:
+            goal = _make_goal_name(goal)
+            if goal not in _METADATA_MAKE_ARGS:
+                super().visit(goal, visiting, done, depth)
+                return
+            self.budget.check(depth)
+            if goal in done:
+                return
+            digests = _LIFECYCLE_RECIPE_SHA256.get(goal)
+            if digests is None:
+                raise module.Unproven(f"no shipped lifecycle recipe for {goal}")
+            rules = self.rules.get(goal, ())
+            if any(rule.unknown or rule.prerequisites for rule in rules):
+                raise module.Unproven(f"unexpected prerequisite of {goal}")
+            if len(rules) != 1:
+                raise module.Unproven(f"{goal} requires one shipped lifecycle rule")
+            (rule,) = rules
+            if (
+                rule.conditional or rule.double_colon or id(rule) not in self.required_recipes
+                or goal not in self.phony or ".ONESHELL" in self.rules
+                or hashlib.sha256("\n".join(rule.recipe).encode()).hexdigest() not in digests
+            ):
+                raise module.Unproven(f"unexpected recipe for {goal}")
+            if goal in self.target_settings or any("%" in name for name in self.target_settings):
+                raise module.Unproven(f"target-specific variables for {goal}")
+
+            if self._variable("LIFECYCLE_PYTHON", (), False, raw=True) != ("$(call _LIFECYCLE_PROBE_PYTHON)",):
+                raise module.Unproven("unverified lifecycle interpreter selection")
+            probe = self._variable("_LIFECYCLE_PROBE_PYTHON", (), False, raw=True)
+            if len(probe) != 1 or hashlib.sha256(probe[0].encode()).hexdigest() != _LIFECYCLE_PROBE_SHA256:
+                raise module.Unproven("unverified lifecycle interpreter probe")
+            if goal != "maint-start" and self._variable("LIFECYCLE", (), False, raw=True) != (
+                "$(LIFECYCLE_PYTHON) $(LIFECYCLE_RUNNER)",
+            ):
+                raise module.Unproven("unverified lifecycle dispatcher")
+            # The runner lives beside the fragment in the consumer or source layout.
+            sources = {Path(os.path.abspath(self.cwd / source)) for source in self.paths}
+            runners = {
+                str(root / "scripts/workbay_lifecycle")
+                for root in fragment_roots(self.cwd)
+                if root / "Makefile.d/lifecycle.mk" in sources
+            }
+            runner = self._variable("LIFECYCLE_RUNNER", (), False)
+            if len(runner) != 1 or runner[0] not in runners or not all(
+                module._SHELL_PATH.fullmatch(str(path)) for path in (self.cwd, runner[0])
+            ):
+                raise module.Unproven("unverified lifecycle runner path")
+            for name, pattern in _METADATA_MAKE_ARGS[goal].items():
+                if name not in self.cli and name not in self.env and name not in self.values:
+                    continue
+                value = self.cli.get(name, "")
+                if self._variable(name, (), False) != (value,) or (name in self.cli and not re.fullmatch(pattern, value)):
+                    raise module.Unproven(f"unverified lifecycle argument {name}")
+            done.add(goal)
+
+    # Extend only this hook's private parser instance. Its ordinary source
+    # checks still cover Makefile selection, includes and parse-time effects.
+    module._File = _LifecycleMakefile
     return module
 
 
@@ -2749,25 +2881,43 @@ def _classify_make_call(
     test_word = _raw_test_word(" ".join(command[1:]), include_default_make=True)
     if test_word is not None:
         return refuse("make_makefile_unprovable", test_word[0])
-    if argv.dry_run:
+    names = {goal: _make_goal_name(goal) for goal in argv.goals}
+    metadata = set(names.values()) & _METADATA_MAKE_ARGS.keys()
+    if argv.dry_run and not metadata:
         # Preserves the existing dry-run controls, including check-hooks/test.
         # No alternate source, fed input or parse-time runner text is allowed.
         return True
     if not argv.goals:
         return refuse("make_goal_missing", "make")
-    if any(goal in _READ_ONLY_MAKE_ARGS for goal in argv.goals) and (
+    read_only = {
+        goal for goal, name in names.items() if (goal == name or name in metadata) and name in _READ_ONLY_MAKE_ARGS
+        and _make_arguments_allowed(argv, {key: _READ_ONLY_MAKE_VALUES[key] for key in _READ_ONLY_MAKE_ARGS[name]})
+    }
+    if metadata and (
+        not context_known or scan.make_cwd is None or prefix or scan.prior.matches(_MAKE_CONTEXT_CHANGE)
+        or argv.directories or argv.include_dirs or _system_command(command[0]) not in {"make", "gmake"}
+        or any(os.environ.get(name) for name in ("MAKEFILES", "MAKEFLAGS", "MFLAGS", "GNUMAKEFLAGS"))
+    ):
+        return refuse("make_makefile_unprovable", "metadata goal requires a direct invocation from the checkout")
+    if read_only and (
         _READ_ONLY_MAKE_ENV.search(" ".join(prefix)) or scan.prior.matches(_READ_ONLY_MAKE_EXPORT)
     ):
         return refuse("make_makefile_unprovable", "make")
-    blocked = [goal for goal in argv.goals if goal in _TEST_TARGETS or (
-        goal in _READ_ONLY_MAKE_ARGS and not _make_goal_allowed(goal, argv)
-    )]
+    allowed_arguments = read_only | {
+        goal for goal, name in names.items()
+        if name in metadata and _make_arguments_allowed(argv, _METADATA_MAKE_ARGS[name])
+    }
+    blocked = [
+        goal for goal, name in names.items() if name in _TEST_TARGETS
+        or ((name in metadata or goal in _READ_ONLY_MAKE_ARGS) and goal not in allowed_arguments)
+    ]
     for goal in blocked:
         refuse("make_goal_not_allowlisted", goal)
-    derived = [goal for goal in argv.goals if goal not in blocked and not _make_goal_allowed(goal, argv)]
-    if derived and not blocked:
+    admitted = _INERT_MAKE_GOALS | read_only
+    to_prove = [goal for goal, name in names.items() if name in metadata or goal not in admitted]
+    if to_prove and not blocked:
         if _system_command(command[0]) not in {"make", "gmake"}:
-            return refuse("make_goal_not_allowlisted", f"{derived[0]}: unproven make executable {command[0]}")
+            return refuse("make_goal_not_allowlisted", f"{to_prove[0]}: unproven make executable {command[0]}")
         if not context_known or scan.make_cwd is None or scan.prior.matches(_MAKE_CONTEXT_CHANGE):
             return refuse("make_makefile_unprovable", "working directory or environment changed before make")
         try:
@@ -2775,7 +2925,7 @@ def _classify_make_call(
         except (ImportError, OSError, SyntaxError) as exc:
             return refuse("make_makefile_unprovable", f"closure parser unavailable ({type(exc).__name__})")
         source_error, errors = closure.prove(
-            argv, derived, scan.make_cwd, os.environ, prefix_env=assignments or {},
+            argv, to_prove, scan.make_cwd, os.environ, prefix_env=assignments or {},
             parse_argv=_MakeArgv, test_word=lambda text: _raw_test_word(text, deny_unlisted_make=False),
             test_targets=_TEST_TARGETS, make_word=_MAKE_WORD,
             produced=lambda path: _earlier_file(path, scan) or _may_alias_earlier_file(path, scan),
@@ -2785,9 +2935,9 @@ def _classify_make_call(
         for goal, error in errors.items():
             refuse("make_goal_not_allowlisted", f"{goal}: {error}")
         blocked.extend(errors)
-    if not blocked and any(goal in _READ_ONLY_MAKE_ARGS and goal not in _INERT_MAKE_GOALS for goal in argv.goals):
+    if not blocked and read_only - _INERT_MAKE_GOALS:
         scan.read_only_admissions.append(via)
-    segment.read_only_make = not blocked and all(goal in _READ_ONLY_MAKE_ARGS for goal in argv.goals)
+    segment.read_only_make = not blocked and all(goal in read_only for goal in argv.goals)
     return True
 
 
@@ -3275,7 +3425,9 @@ def _blocked_message(targets: set[str]) -> str:
         "BLOCKED: host Python test execution is refused under execution_mode=remote_only.\n"
         "Enforced: pytest, py.test, run_named_tests.py; make is deny-by-default.\n"
         "Not inspected: JS runners, unittest, tox, nox, hatch, and scripts invoked by path.\n\n"
-        f"Allowlisted make goals: {', '.join(sorted(_INERT_MAKE_GOALS))}.\n\n"
+        f"Allowlisted make goals: {', '.join(sorted(_INERT_MAKE_GOALS - _METADATA_MAKE_ARGS.keys()))}.\n\n"
+        "Verified lifecycle make goals: maint-start TASK=<task-ref> OBJECTIVE=\"<objective>\", plan-done and "
+        "task-reap REAP_ARGS=--apply [TASK=<task-ref>].\n\n"
         f"Read-only make goals (documented read-only arguments, every other command read-only): "
         f"{', '.join(sorted(_READ_ONLY_MAKE_ARGS))}.\n\n"
         "WorkBay monorepo only (from its root, with a configured remote gate):\n"
@@ -3320,17 +3472,6 @@ def _refusal_message(findings: list[_Finding]) -> str:
                     f"BLOCKED (unverified_size): {prefix}. "
                     "Move large data into a quoted heredoc (cat > file <<'EOF') or a separate file, "
                     f"or route test runs through make check-remote.\n\n{_blocked_message(targets)}"
-                )
-            if reason == "make_goal_not_allowlisted" and word == "maint-start":
-                return (
-                    f"BLOCKED ({reason}): {prefix}; refused word '{word}'.\n"
-                    "For on-main maintenance in the primary checkout, use maint-start's metadata registration:\n"
-                    '  WORKBAY_HANDOFF_DEFAULT_AGENT=${WORKBAY_HANDOFF_DEFAULT_AGENT:-operator} '
-                    'mcp-workbay-handoff set --task-ref MAINT-... --objective "..." '
-                    '--target-branch main --target-worktree-path "$(git rev-parse --show-toplevel)"\n'
-                    "Replace MAINT-... and the objective with the maintenance task and objective. "
-                    "Then run make slice-commit TASK=<task-ref> MSG=\"<message>\" PATHS=\"<owned paths>\" "
-                    "and make plan-done TASK=<task-ref>.\n"
                 )
             word = _bounded_text(word, _MAX_WORD_BYTES)
             if reason.startswith("make_"):

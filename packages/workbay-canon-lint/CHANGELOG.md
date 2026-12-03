@@ -3,6 +3,11 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.1.9] — 2026-12-03
+
+### Changed
+- Raise the minimum `workbay-protocol` version to `0.3.37` and exclude Git ignore files from the source distribution.
+
 ## [0.1.8] — 2026-12-02
 
 ### Changed
@@ -16,7 +21,7 @@ per change. Auto-generated from the project's release notes.
 ## [0.1.6] — 2026-11-30
 
 ### Changed
-- Add `canon sync-vm` CLI integration (`internal` Phase 1) and bump dependency pin to `workbay-protocol>=0.3.34`.
+- Add `canon sync-vm` CLI integration and bump dependency pin to `workbay-protocol>=0.3.34`.
 
 ## [0.1.5] — 2026-11-30
 
@@ -36,8 +41,8 @@ per change. Auto-generated from the project's release notes.
 ## [0.1.2] — 2026-11-30
 
 ### Changed
-- Resolve the active canon release exclusively through `workbay_protocol.canon_pin.resolve_canon_pin` and remove hardcoded canon version/digest fallbacks (`internal`).
-- Record canon lint run telemetry (`internal`).
+- Resolve the active canon release exclusively through `workbay_protocol.canon_pin.resolve_canon_pin` and remove hardcoded canon version/digest fallbacks.
+- Record canon lint run telemetry.
 
 ## [0.1.1] - 2026-11-27
 

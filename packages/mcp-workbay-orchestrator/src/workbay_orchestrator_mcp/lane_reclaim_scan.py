@@ -171,15 +171,21 @@ def run_lane_reclaim_scan(
         candidates_payload: list[dict[str, Any]] = []
         for cand in scan:
             verdict = cand.verdict
+            identity = (
+                f" task_ref={cand.task_ref} worktree_path={cand.worktree_path}"
+                if verdict.reason == "worktree_absent"
+                else ""
+            )
             legacy_lines.append(
                 f"candidate lane_id={cand.lane_id} "
                 f"reclaimable={verdict.reclaimable} "
                 f"reason={verdict.reason} "
-                f"recorded={cand.recorded}"
+                f"recorded={cand.recorded}{identity}"
             )
             entry: dict[str, Any] = {
                 "task_ref": cand.task_ref,
                 "lane_id": cand.lane_id,
+                "worktree_path": cand.worktree_path,
                 "reclaimable": bool(verdict.reclaimable),
                 "reason": verdict.reason,
                 "recorded": bool(cand.recorded),

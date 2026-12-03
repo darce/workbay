@@ -9,6 +9,7 @@ alone would set identity inside the user namespace.
 
 from __future__ import annotations
 
+import fcntl
 import grp
 import hashlib
 import json
@@ -16,12 +17,15 @@ import os
 import platform
 import pwd
 import re
+import secrets
+import sqlite3
 import stat
 import subprocess
-from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import asdict, dataclass
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from contextlib import ExitStack, closing, contextmanager
+from dataclasses import InitVar, asdict, dataclass, field, replace
 from pathlib import Path
-from threading import Lock
+from threading import Lock, RLock
 from typing import TypeVar
 from urllib.parse import urlsplit
 
@@ -37,6 +41,8 @@ _OPTIONAL_TOOLS = frozenset({"docker", "docker-agent"})
 _VERSION_TUPLE_SCHEMA = 2
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+_MOUNTINFO = Path("/proc/self/mountinfo")
+_STATE_CREATE_LOCK = Lock()
 _PROBE_ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "HOME": "/nonexistent"}
 _GIT_ENV = {
     **_PROBE_ENV,
@@ -114,7 +120,7 @@ def _mount_source(path: str | Path) -> Path:
 def _reject_nested_mounts(root: Path) -> None:
     # Bubblewrap binds recursively. A same-device bind mount also crosses custody.
     try:
-        lines = Path("/proc/self/mountinfo").read_text(encoding="utf-8", errors="surrogateescape").splitlines()
+        lines = _MOUNTINFO.read_text(encoding="utf-8", errors="surrogateescape").splitlines()
         if not lines:
             raise Phase0Refusal("mount inventory is empty")
         for line in lines:
@@ -166,6 +172,39 @@ def _tree_entries(
 
 def _json_bytes(payload: object) -> bytes:
     return json.dumps(payload, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("ascii")
+
+
+def _prepare_state_file(path: Path) -> None:
+    """Provision a private file without opening an existing SQLite inode."""
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if path.parent.resolve(strict=True) != path.parent:
+            raise Phase0Refusal("state directory must be canonical")
+        _require_protected(path.parent.stat())
+        with _STATE_CREATE_LOCK:
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                try:
+                    os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+                except FileExistsError:
+                    pass  # Another process initialized the same state file.
+                info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise Phase0Refusal("state file is outside launcher custody")
+    except OSError as exc:
+        raise Phase0Refusal("Phase 0 state file is unavailable") from exc
+
+
+@contextmanager
+def _state_database(path: Path) -> Iterator[sqlite3.Connection]:
+    _prepare_state_file(path)
+    try:
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("PRAGMA synchronous = EXTRA")
+            yield db
+    except sqlite3.Error as exc:
+        raise Phase0Refusal("Phase 0 state transaction failed") from exc
 
 
 def _runtime_digest(root: Path) -> str:
@@ -715,6 +754,18 @@ class SlotLease:
     cgroup_identity: tuple[int, int]
     workspace_mount_id: int
     version_tuple_sha256: str
+    # Session metadata also uses this dataclass as a resource description.
+    # Custody operations must compare the allocation's generation and token.
+    generation: int = field(default=1, compare=False)
+    lease_token: str = field(default="", compare=False, repr=False)
+
+    def same_custody(self, other: SlotLease) -> bool:
+        return (
+            self == other
+            and type(other.generation) is int
+            and self.generation == other.generation
+            and self.lease_token == other.lease_token
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -742,32 +793,148 @@ class CgroupFenceReceipt:
     lease: SlotLease
     cgroup: CgroupObservation
     workspace: MountObservation
+    issued_nonce: InitVar[str | None] = None
+    nonce: str = field(init=False, repr=False)
+
+    def __post_init__(self, issued_nonce: str | None) -> None:
+        # Constructing a receipt from observations issues a fresh identity.
+        # A restart restores the issued nonce along with the observations.
+        nonce = secrets.token_hex(32) if issued_nonce is None else issued_nonce
+        if not isinstance(nonce, str) or not _SHA256.fullmatch(nonce):
+            raise Phase0Refusal("invalid fence receipt nonce")
+        object.__setattr__(self, "nonce", nonce)
+
+    @property
+    def receipt_sha256(self) -> str:
+        return hashlib.sha256(_json_bytes(asdict(self))).hexdigest()
 
 
-@dataclass(slots=True)
+@dataclass(frozen=True, slots=True)
 class _SlotState:
     lease: SlotLease
     admission_closed: bool = False
     receipt: CgroupFenceReceipt | None = None
     reaping: bool = False
 
+    @classmethod
+    def from_json(cls, payload: bytes) -> _SlotState:
+        try:
+            fields = json.loads(payload)
+            raw = fields["lease"]
+            raw["uids"] = SlotUIDs(**raw["uids"])
+            raw["cgroup_identity"] = tuple(raw["cgroup_identity"])
+            lease = SlotLease(**raw)
+            if (
+                lease.uids != slot_uids(lease.uids.slot)
+                or type(lease.generation) is not int
+                or lease.generation <= 0
+                or not _SHA256.fullmatch(lease.lease_token)
+                or not _SHA256.fullmatch(lease.version_tuple_sha256)
+                or type(fields["admission_closed"]) is not bool
+                or type(fields["reaping"]) is not bool
+            ):
+                raise ValueError("invalid slot binding")
+            receipt = None
+            if (proof := fields["receipt"]) is not None:
+                group = CgroupObservation(tuple(proof["cgroup"]["identity"]), proof["cgroup"]["events"])
+                mount = MountObservation(**proof["workspace"])
+                _require_fenced_resources(lease, group, mount)
+                nonce = proof["nonce"]
+                if nonce is None:
+                    raise ValueError("fence receipt identity is missing")
+                receipt = CgroupFenceReceipt(lease, group, mount, issued_nonce=nonce)
+            if (receipt is not None and not fields["admission_closed"]) or (fields["reaping"] and receipt is None):
+                raise ValueError("inconsistent slot custody")
+            return cls(lease, fields["admission_closed"], receipt, fields["reaping"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise Phase0Refusal("invalid persisted slot custody") from exc
+
+    def to_json(self) -> bytes:
+        proof = (
+            None
+            if self.receipt is None
+            else {
+                "cgroup": asdict(self.receipt.cgroup),
+                "workspace": asdict(self.receipt.workspace),
+                "nonce": self.receipt.nonce,
+            }
+        )
+        return _json_bytes(
+            {
+                "lease": asdict(self.lease),
+                "admission_closed": self.admission_closed,
+                "receipt": proof,
+                "reaping": self.reaping,
+            }
+        )
+
+
+def _require_fenced_resources(lease: SlotLease, cgroup: CgroupObservation, mount: MountObservation) -> None:
+    if cgroup.identity != lease.cgroup_identity:
+        raise Phase0Refusal("fence cgroup identity mismatch")
+    cgroup.require_empty()
+    if (
+        mount.mount_id != lease.workspace_mount_id
+        or mount.read_only is not True
+        or mount.writable_views_removed is not True
+    ):
+        raise Phase0Refusal("workspace fence or mount identity is unverified")
+
 
 _T = TypeVar("_T")
 
 
 class SlotAllocator:
-    """One allocator under exclusive launcher custody, including during fence and export.
+    """Serialize starts, fencing and reclamation for each slot.
 
-    Provision before reserving the service UIDs. The launcher adapters observe
-    kernel cgroups and mounts from outside the lane. Restore custody after a
-    launcher restart before making a previously used slot available again.
+    Slot locks span kernel and capture operations. Registry updates are short,
+    and the persistent registry also serializes custody across launcher processes.
     """
 
-    def __init__(self, *, occupied: Callable[[int], bool] = _occupied_on_host) -> None:
+    def __init__(self, *, occupied: Callable[[int], bool] = _occupied_on_host, state_path: Path | None = None) -> None:
         self._occupied = occupied
+        self._state_path = state_path.absolute() if state_path is not None else None
         self._slots: dict[int, _SlotState] = {}
-        self._lock = Lock()
+        self._registry_lock = Lock()
+        self._slot_locks = tuple(RLock() for _ in range(SLOT_COUNT))
+        self._held = [False] * SLOT_COUNT
+        self._starting = [False] * SLOT_COUNT
         self._require_free_uids(LAUNCHER_UID, GATEWAY_UID)
+        if self._state_path is not None:
+            with _state_database(self._state_path) as db:
+                db.execute("""CREATE TABLE IF NOT EXISTS a2a_slots (
+                    slot INTEGER PRIMARY KEY,
+                    attempt_id TEXT NOT NULL UNIQUE,
+                    cgroup_identity TEXT NOT NULL UNIQUE,
+                    workspace_mount_id TEXT NOT NULL UNIQUE,
+                    custody BLOB NOT NULL
+                )""")
+
+    @contextmanager
+    def _slot_custody(self, slot: int) -> Iterator[None]:
+        slot_uids(slot)
+        with self._slot_locks[slot]:
+            if self._state_path is None or self._held[slot]:
+                yield
+                return
+            lock = self._state_path.with_name(f".{self._state_path.name}.slot-{slot}.lock")
+            _prepare_state_file(lock)
+            with lock.open("rb") as stream:
+                fcntl.flock(stream, fcntl.LOCK_EX)
+                self._held[slot] = True
+                try:
+                    yield
+                finally:
+                    self._held[slot] = False
+
+    @contextmanager
+    def custody(self, lease: SlotLease | None = None) -> Iterator[None]:
+        """Hold a slot across a compound operation, or all slots for legacy callers."""
+        slots = range(SLOT_COUNT) if lease is None else (lease.uids.slot,)
+        with ExitStack() as stack:
+            for slot in slots:
+                stack.enter_context(self._slot_custody(slot))
+            yield
 
     def _require_free_uids(self, *uids: int) -> None:
         for uid in uids:
@@ -782,6 +949,7 @@ class SlotAllocator:
         cgroup_identity: tuple[int, int],
         workspace_mount_id: int,
         version_tuple_sha256: str,
+        generation: int = 1,
     ) -> SlotLease:
         uids = slot_uids(slot)
         if not isinstance(version_tuple_sha256, str) or not _SHA256.fullmatch(version_tuple_sha256):
@@ -794,33 +962,90 @@ class SlotAllocator:
             or any(type(value) is not int or value <= 0 for value in cgroup_identity)
             or type(workspace_mount_id) is not int
             or workspace_mount_id <= 0
+            or type(generation) is not int
+            or generation <= 0
         ):
-            raise Phase0Refusal("attempt requires a cgroup and workspace mount identity")
-        with self._lock:
-            if slot in self._slots or any(
-                attempt_id == state.lease.attempt_id
-                or cgroup_identity == state.lease.cgroup_identity
-                or workspace_mount_id == state.lease.workspace_mount_id
-                for state in self._slots.values()
-            ):
-                raise Phase0Refusal("slot or attempt resources already in custody")
+            raise Phase0Refusal("attempt requires a generation, cgroup and workspace mount identity")
+        with self._slot_custody(slot):
             self._require_free_uids(uids.writer_uid, uids.reviewer_uid, uids.a2a_uid)
-            lease = SlotLease(uids, attempt_id, cgroup_identity, workspace_mount_id, version_tuple_sha256)
-            self._slots[slot] = _SlotState(lease)
+            lease = SlotLease(
+                uids,
+                attempt_id,
+                cgroup_identity,
+                workspace_mount_id,
+                version_tuple_sha256,
+                generation,
+                secrets.token_hex(32),
+            )
+            state = _SlotState(lease)
+            if self._state_path is None:
+                with self._registry_lock:
+                    if slot in self._slots or any(
+                        attempt_id == entry.lease.attempt_id
+                        or cgroup_identity == entry.lease.cgroup_identity
+                        or workspace_mount_id == entry.lease.workspace_mount_id
+                        for entry in self._slots.values()
+                    ):
+                        raise Phase0Refusal("slot or attempt resources already in custody")
+                    self._slots[slot] = state
+            else:
+                with _state_database(self._state_path) as db:
+                    added = db.execute(
+                        "INSERT INTO a2a_slots VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+                        (slot, attempt_id, _json_bytes(cgroup_identity), str(workspace_mount_id), state.to_json()),
+                    ).rowcount
+                    if added != 1:
+                        raise Phase0Refusal("slot or attempt resources already in custody")
             return lease
 
+    def _get(self, slot: int) -> _SlotState | None:
+        if self._state_path is None:
+            # The caller already holds custody of this slot.
+            return self._slots.get(slot)
+        with _state_database(self._state_path) as db:
+            row = db.execute("SELECT custody FROM a2a_slots WHERE slot = ?", (slot,)).fetchone()
+        if row is None:
+            return None
+        state = _SlotState.from_json(row[0])
+        if state.lease.uids.slot != slot:
+            raise Phase0Refusal("persisted slot identity mismatch")
+        return state
+
+    def active_lease(self, slot: int) -> SlotLease | None:
+        """Read the current lease, including one held across a launcher restart."""
+        with self._slot_custody(slot):
+            state = self._get(slot)
+            return state.lease if state is not None else None
+
+    def _save(self, state: _SlotState) -> None:
+        slot = state.lease.uids.slot
+        if self._state_path is None:
+            with self._registry_lock:
+                self._slots[slot] = state
+        else:
+            with _state_database(self._state_path) as db:
+                if db.execute("UPDATE a2a_slots SET custody = ? WHERE slot = ?", (state.to_json(), slot)).rowcount != 1:
+                    raise Phase0Refusal("persisted slot custody is missing")
+
     def _current(self, lease: SlotLease) -> _SlotState:
-        state = self._slots.get(lease.uids.slot)
-        if state is None or state.lease is not lease:
+        state = self._get(lease.uids.slot)
+        if state is None or not state.lease.same_custody(lease):
             raise Phase0Refusal("stale or unknown slot lease")
         return state
 
     def start(self, lease: SlotLease, start_child: Callable[[], _T]) -> _T:
-        """Run the trusted start adapter under the same lock as fence and export."""
-        with self._lock:
-            if self._current(lease).admission_closed:
+        """Run the trusted start adapter while this slot's admission is open."""
+        slot = lease.uids.slot
+        with self._slot_custody(slot):
+            state = self._current(lease)
+            if state.admission_closed:
                 raise Phase0Refusal("slot admission is closed")
-            return start_child()
+            already_starting = self._starting[slot]
+            self._starting[slot] = True
+            try:
+                return start_child()
+            finally:
+                self._starting[slot] = already_starting
 
     def fence(
         self,
@@ -831,40 +1056,51 @@ class SlotAllocator:
         remove_writable_views: Callable[[], MountObservation],
     ) -> CgroupFenceReceipt:
         """Close starts, revoke credentials, kill and observe, then seal the workspace."""
-        with self._lock:
+        slot = lease.uids.slot
+        with self._slot_custody(slot):
             state = self._current(lease)
+            if self._starting[slot]:
+                raise Phase0Refusal("slot start is in progress")
+            if state.reaping:
+                raise Phase0Refusal("slot reaping is in progress")
             if state.receipt is not None:
                 return state.receipt
-            state.admission_closed = True
+            if not state.admission_closed:
+                state = replace(state, admission_closed=True)
+                self._save(state)
             revoke()
             cgroup = kill_and_wait()
             if cgroup.identity != lease.cgroup_identity:
                 raise Phase0Refusal("fence cgroup identity mismatch")
             cgroup.require_empty()
             mount = remove_writable_views()
-            if (
-                mount.mount_id != lease.workspace_mount_id
-                or mount.read_only is not True
-                or mount.writable_views_removed is not True
-            ):
-                raise Phase0Refusal("workspace fence or mount identity is unverified")
-            state.receipt = CgroupFenceReceipt(lease, cgroup, mount)
-            return state.receipt
+            _require_fenced_resources(lease, cgroup, mount)
+            receipt = CgroupFenceReceipt(lease, cgroup, mount)
+            self._save(replace(state, receipt=receipt))
+            return receipt
 
     def _require_fence(self, lease: SlotLease, receipt: CgroupFenceReceipt | None) -> _SlotState:
         state = self._current(lease)
-        if receipt is None or state.receipt is not receipt:
+        if receipt is None or state.receipt is None or state.receipt.receipt_sha256 != receipt.receipt_sha256:
             raise Phase0Refusal("operation requires the current slot fence receipt")
         return state
 
     def export(self, lease: SlotLease, receipt: CgroupFenceReceipt | None, capture: Callable[[], _T]) -> _T:
-        with self._lock:
+        with self.custody(lease):
             if self._require_fence(lease, receipt).reaping:
                 raise Phase0Refusal("slot reaping is in progress")
             return capture()
 
     def reap(self, lease: SlotLease, receipt: CgroupFenceReceipt | None, reclaim: Callable[[], None]) -> None:
-        with self._lock:
-            self._require_fence(lease, receipt).reaping = True
+        slot = lease.uids.slot
+        with self._slot_custody(slot):
+            state = self._require_fence(lease, receipt)
+            if not state.reaping:
+                self._save(replace(state, reaping=True))
             reclaim()
-            del self._slots[lease.uids.slot]
+            if self._state_path is None:
+                with self._registry_lock:
+                    del self._slots[slot]
+            else:
+                with _state_database(self._state_path) as db:
+                    db.execute("DELETE FROM a2a_slots WHERE slot = ?", (slot,))

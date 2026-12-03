@@ -1,8 +1,8 @@
 """Stdlib-only loader for harness-neutral ``.workbay/embedding.env`` (C1 / S3).
 
-Parses ``KEY=VALUE`` lines and applies them to ``os.environ`` with set-if-unset
-semantics for non-empty process values. Unset and empty values are filled from
-the file, matching the handoff embedding-env loader. No workbay imports.
+Parses ``KEY=VALUE`` lines and keeps the last assignment for each key. Nonempty
+process values take precedence and the file fills unset or empty process
+values, matching the handoff embedding-env loader. No workbay imports.
 """
 
 from __future__ import annotations
@@ -56,14 +56,15 @@ def load_embedding_env(repo_root: str | Path) -> bool:
     path = embedding_env_path(repo_root)
     if not path.is_file():
         return False
+    file_values: dict[str, str] = {}
     for line in path.read_text(encoding="utf-8").splitlines():
         parsed = _parse_line(line)
         if parsed is None:
             continue
         key, value = parsed
-        if key not in _EMBEDDING_ENV_KEYS:
-            continue
-        process_value = os.environ.get(key)
-        if process_value is None or not process_value.strip():
+        if key in _EMBEDDING_ENV_KEYS:
+            file_values[key] = value
+    for key, value in file_values.items():
+        if not os.environ.get(key, "").strip():
             os.environ[key] = value
     return True

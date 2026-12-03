@@ -112,6 +112,7 @@ class DoctorTaskResolution:
     status: Literal["ambiguous"]
     candidates: list[dict[str, object]]
     guidance: str
+    kind: Literal["ambiguous_active_task"] = "ambiguous_active_task"
 
 
 @dataclass(frozen=True)
@@ -126,23 +127,23 @@ def _handoff_task_ambiguity(payload: dict[str, Any]) -> DoctorTaskResolution | N
     data = payload.get("data")
     if not isinstance(data, dict):
         return None
-    # The state resolver's legacy ambiguity reply has no machine-readable kind.
-    if any(key in payload or key in data for key in ("error_kind", "error_code")):
-        return None
-
-    error = data.get("error")
+    kinds = [envelope[key] for envelope in (payload, data) for key in ("error_kind", "error_code") if key in envelope]
     candidates = data.get("candidates")
     guidance = data.get("resolution")
+    error = data.get("error")
+    if kinds:
+        if any(kind != "ambiguous_active_task" for kind in kinds):
+            return None
+    # Older handoff consoles return candidates with a fixed prose prefix.
+    elif not isinstance(error, str) or error.strip().partition(".")[0] not in (
+        "Ambiguous active task",
+        "Ambiguous active task for workspace path",
+        "Multiple active tasks",
+    ):
+        return None
     if (
-        not isinstance(error, str)
-        or error.strip().partition(".")[0] not in (
-            "Ambiguous active task",
-            "Ambiguous active task for workspace path",
-            "Multiple active tasks",
-        )
-        or not isinstance(guidance, str)
-        or not guidance.strip()
-        or not isinstance(candidates, list)
+        not isinstance(candidates, list)
+        or (not kinds and (not isinstance(guidance, str) or not guidance.strip()))
     ):
         return None
 
@@ -154,6 +155,11 @@ def _handoff_task_ambiguity(payload: dict[str, Any]) -> DoctorTaskResolution | N
         refs.add(ref.strip())
     if len(refs) < 2:
         return None
+    guidance = guidance.strip() if isinstance(guidance, str) else ""
+    if "make task-reap" not in guidance:
+        guidance = f"{guidance} Run `make task-reap` to preview stale tasks.".strip()
+    if "--task-ref" not in guidance:
+        guidance += " Pass `--task-ref <task_ref>` to `mcp-workbay-handoff state` to select a task."
     return DoctorTaskResolution(status="ambiguous", candidates=candidates, guidance=guidance)
 
 
@@ -214,7 +220,7 @@ def _probe_env(repo: Path) -> tuple[DoctorEnv, list[ReceiptWarning]]:
             entry.get("path") if isinstance(entry, dict) else None
         )
         message = getattr(entry, "message", None) or (
-            entry.get("message") if isinstance(entry, dict) else None
+            (entry.get("message") or entry.get("detail")) if isinstance(entry, dict) else None
         )
         findings.append(
             {
@@ -1827,6 +1833,10 @@ def run(argv: list[str]) -> int:
         for warning in mcp_warnings:
             if warning.field == "mcp.task_resolution":
                 sys.stderr.write(f"{warning.reason}\n")
+        for finding in env.findings:
+            kind = finding["kind"]
+            if isinstance(kind, str) and (kind.startswith("mcp_") or kind == "config_drift"):
+                sys.stderr.write(f"{kind}: {finding['path']} {finding['message'] or ''}\n")
         sys.stderr.write(
             f"doctor: branch={branch.name or '-'} head={(branch.head or '')[:12]} "
             f"dirty={branch.dirty} mcp={mcp.mcp_status} "

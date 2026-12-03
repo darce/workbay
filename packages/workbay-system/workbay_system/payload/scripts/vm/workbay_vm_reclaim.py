@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Release and reclaim owner-finished VM job directories using local facts only.
 
-Scan is read-only. Apply requires a valid matching owner release, holds unknown
-activity, archives bounded evidence, and renames before deleting. An opt-in unit
-lease may mark a release after verified termination and grace; it never deletes.
+Scan is read-only. Apply archives bounded evidence before deleting released jobs.
+Unmarked WorkBay scratch must pass age, activity, dependency and custody checks.
+An opt-in unit lease may mark a release after verified termination and grace.
 Producers use allocate; owners mark legacy dirs with allocate --adopt.
 Custody gate: a lane job whose own source repo holds a commit is never released,
 lease-marked or reclaimed until CUSTODY.json names a bundle or repo outside every
@@ -24,6 +24,7 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -31,8 +32,10 @@ import sys
 import tarfile
 import tempfile
 import time
+import zlib
 from collections import Counter, deque
 from contextlib import ExitStack
+from fnmatch import fnmatchcase
 from itertools import chain
 from datetime import datetime, timezone
 from pathlib import Path
@@ -40,6 +43,15 @@ from urllib.parse import unquote, urlsplit
 
 JOB_NAME = re.compile(r"workbay-.+-[0-9]{8}\Z")
 IDLE_SECONDS = 21_600
+DEFAULT_UNMARKED_STALE_HOURS = 48
+DEFAULT_CODEMAP_CACHE_IDLE_SECONDS = 48 * 3600
+DEFAULT_CODEMAP_CACHE_MAX_FILES = 20
+CODEMAP_EPHEMERAL_DB = re.compile(r"(?:tmp|lane|fix|wb)-.+\.db")
+CODEMAP_STAGE = re.compile(r"(?P<outer>.+\.db\.stage\.[A-Za-z0-9]+)(?:\.stage\.[A-Za-z0-9]+)*")
+CODEMAP_COMPANION = re.compile(r"(?:-wal|-shm|-journal|\.lock)\Z")
+CODEMAP_DB_SUFFIXES = ("", "-wal", "-shm", "-journal")
+DEFAULT_FREE_BYTES = 24 * 1024**3
+DEFAULT_FREE_PCT = 15
 IDLE_VM_NAME = re.compile(r"(?:workbay-[A-Za-z0-9._-]+-202[A-Za-z0-9._-]*|acx-train-[A-Za-z0-9._-]+)\Z")
 IDLE_GATE_NAME = re.compile(r"[A-Za-z0-9._-]+-gate-[A-Za-z0-9._-]+\Z")
 VENV_PREFIX = ".venv-lane-"
@@ -86,6 +98,9 @@ UNIT_QUERY_TIMEOUT_SECONDS = 10
 # Lane-kit producer files: their presence makes the job's source repo commits
 # candidates whose only copy may be this VM dir (custody gate, P1).
 CUSTODY_MARKERS = ("LANE.json", "CUSTODY.json", "out/candidate.json", "out/receipt.json")
+IDLE_RETENTION_MARKERS = {"RETENTION.json", "RELEASE.json", ".workbay-lane-sandbox"}
+GIT_LOOSE_OBJECT_NAME = re.compile(r"[0-9a-f]{38}|[0-9a-f]{40}|[0-9a-f]{62}|[0-9a-f]{64}")
+GIT_LOOSE_OBJECT_HEADER = re.compile(rb"(?:blob|tree|commit|tag) [0-9]+\x00")
 CUSTODY_GIT_TIMEOUT_SECONDS = 120
 # Digest-bound bundle verifications (location identity, sha256, commits) within this
 # process; apply rechecks reuse them. A directory store has no digest: it is fetched
@@ -192,6 +207,38 @@ def read_regular(path):
         if len(data) > FILE_CAP:
             raise ValueError("file exceeds 2 MB")
         return data
+
+
+def open_bundle_candidate(path, *, dir_fd=None):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    return os.fdopen(fd, "rb", buffering=0)
+
+
+def git_bundle_header(stream):
+    """VM custody and idle reclaim recognize the same regular bundle files."""
+    return (stat.S_ISREG(os.fstat(stream.fileno()).st_mode)
+            and stream.read(32).startswith((b"# v2 git bundle\n", b"# v3 git bundle\n")))
+
+
+def same_file_revision(left, right):
+    return (os.path.samestat(left, right) and left.st_mtime_ns == right.st_mtime_ns
+            and left.st_ctime_ns == right.st_ctime_ns)
+
+
+def git_loose_object_header(name, entry, dir_fd):
+    with open_bundle_candidate(name, dir_fd=dir_fd) as stream:
+        opened = os.fstat(stream.fileno())
+        if not stat.S_ISREG(opened.st_mode) or not same_file_revision(entry, opened):
+            raise Refusal("hold", "directory_changed")
+        try:
+            header = zlib.decompressobj().decompress(stream.read(64), 32)
+        except zlib.error:
+            return False
+    return GIT_LOOSE_OBJECT_HEADER.match(header) is not None
+
+
+def git_store_markers(directory):
+    return os.path.lexists(directory / "HEAD") and os.path.lexists(directory / "objects")
 
 
 def path_constants(tree):
@@ -1372,6 +1419,21 @@ def custody_location_forbidden(location, directory, root=None, *, jobs_root=None
     return False
 
 
+def custody_object_paths(objects, deadline):
+    yield objects
+    for bucket in objects.iterdir():
+        if deadline is not None and time.monotonic() >= deadline:
+            raise ScanDeadline
+        yield bucket
+        if (bucket.name == "pack" or re.fullmatch(r"[0-9a-f]{2}", bucket.name)) and bucket.is_dir():
+            with os.scandir(bucket) as entries:
+                for entry in entries:
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise ScanDeadline
+                    if entry.is_symlink():
+                        yield Path(entry.path)
+
+
 def custody_store_refusal(git_dir, directory, root, deadline=None):
     """Why a directory store is not storage of its own, or None.
 
@@ -1379,11 +1441,16 @@ def custody_store_refusal(git_dir, directory, root, deadline=None):
     must therefore live in the store itself, outside every job dir and tombstone.
     """
     objects = git_dir / "objects"
-    if not (git_dir / "HEAD").is_file() or not objects.is_dir():
+    if not (git_store_markers(git_dir) and (git_dir / "HEAD").is_file() and objects.is_dir()):
         return "custody_store_invalid"
-    for path in (git_dir, objects, *(objects.iterdir()), *(objects / "pack").glob("*")):
-        if custody_location_forbidden(Path(os.path.realpath(path)), directory, root):
+    for path in chain((git_dir,), custody_object_paths(objects, deadline)):
+        resolved = Path(os.path.realpath(path, strict=True))
+        if custody_location_forbidden(resolved, directory, root):
             return "custody_inside_job_dir"
+        if not inside(resolved, git_dir):
+            # The repo markers protect its own tree. A separate scratch tree
+            # backing it can still be selected by a future extra scratch glob.
+            return "custody_store_borrows_objects"
     if any(os.path.lexists(path) for path in (objects / "info/alternates", objects / "info/http-alternates",
                                                git_dir / "commondir")):
         return "custody_store_borrows_objects"
@@ -1440,12 +1507,16 @@ def custody_verified(directory, root=None, retention=None, candidates=None, dead
             return False, refusal
         unfetchable = "custody_store_unfetchable"
     elif stat.S_ISREG(info.st_mode):
-        key = (str(location), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
-               claim.get("bundle_sha256"), tuple(candidates))
-        if key in _CUSTODY_VERIFIED:
-            return True, None
-        digest = hashlib.sha256()
-        with location.open("rb") as stream:
+        with open_bundle_candidate(location) as stream:
+            if not git_bundle_header(stream):
+                return False, "custody_bundle_unfetchable"
+            opened = os.fstat(stream.fileno())
+            key = (str(location), opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns,
+                   opened.st_ctime_ns, claim.get("bundle_sha256"), tuple(candidates))
+            if key in _CUSTODY_VERIFIED:
+                return True, None
+            digest = hashlib.sha256()
+            stream.seek(0)
             for chunk in iter(lambda: stream.read(1024 * 1024), b""):
                 digest.update(chunk)
         if digest.hexdigest() != claim.get("bundle_sha256"):
@@ -2049,8 +2120,36 @@ def lane_live(paths, census, ignored_fds=()):
     return None
 
 
-def idle_locks(directory, lane_key, stack, apply):
-    paths = [directory, directory / "job.lock", directory / ".lock"]
+def idle_lock(path, stack, apply, *, directory=False, create=False):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    if create:
+        flags |= os.O_CREAT
+    try:
+        fd = os.open(path, flags, 0o600)
+    except FileNotFoundError:
+        if directory:
+            raise
+        return None
+    stack.callback(os.close, fd)
+    info = os.fstat(fd)
+    expected = stat.S_ISDIR if directory else stat.S_ISREG
+    if not expected(info.st_mode):
+        raise Refusal("hold", "lock_not_regular")
+    if sys.platform.startswith("linux"):
+        if observed_lock_busy(info):
+            raise Refusal("hold", "lock_busy")
+        if not apply:
+            return fd
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise Refusal("hold", "lock_busy") from None
+    return fd
+
+
+def idle_locks(directory, lane_key, stack, apply, *, ancestors=()):
+    directory_locks = {directory, *ancestors}
+    paths = [*reversed(ancestors), directory, directory / "job.lock", directory / ".lock"]
     if lane_key is not None:
         paths = [
             *(directory.parent / name for name in (
@@ -2061,30 +2160,11 @@ def idle_locks(directory, lane_key, stack, apply):
         ]
     held = set()
     for path in paths:
-        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-        if apply and path.parent == directory.parent and path != directory:
-            flags |= os.O_CREAT  # Coordinate with the lane producer before rechecking the sibling.
-        try:
-            fd = os.open(path, flags, 0o600)
-        except FileNotFoundError:
-            if path == directory:
-                raise
-            continue
-        stack.callback(os.close, fd)
-        info = os.fstat(fd)
-        expected = stat.S_ISDIR if path == directory else stat.S_ISREG
-        if not expected(info.st_mode):
-            raise Refusal("hold", "lock_not_regular")
-        held.add(str(fd))
-        if sys.platform.startswith("linux"):
-            if observed_lock_busy(info):
-                raise Refusal("hold", "lock_busy")
-            if not apply:
-                continue
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise Refusal("hold", "lock_busy") from None
+        # Coordinate with the lane producer before rechecking the sibling.
+        fd = idle_lock(path, stack, apply, directory=path in directory_locks,
+                       create=apply and path.parent == directory.parent and path != directory)
+        if fd is not None:
+            held.add(str(fd))
     return held
 
 
@@ -2106,13 +2186,13 @@ def idle_lane_lease(root, key):
 
 
 def idle_tree_size(directory, identity, cutoff, host, deadline):
-    """Measure allocated bytes while checking age, ownership and deletion boundaries."""
+    """Measure allocated bytes while checking age, ownership, custody and deletion boundaries."""
     root_stat = directory.lstat()
     if (root_stat.st_dev, root_stat.st_ino) != identity or not stat.S_ISDIR(root_stat.st_mode):
         raise Refusal("hold", "directory_changed")
     if root_stat.st_uid != os.geteuid():
         raise Refusal("hold", "foreign_owner")
-    if root_stat.st_mtime > cutoff:
+    if root_stat.st_mtime >= cutoff:
         raise Refusal("hold", "fresh")
     mounts = set()
     if sys.platform.startswith("linux"):
@@ -2120,32 +2200,57 @@ def idle_tree_size(directory, identity, cutoff, host, deadline):
             value = line.split()[4]
             mounts.add(re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), value))
     allocated, links = root_stat.st_blocks * 512, set()
-    for parent, dirs, files, fd in os.fwalk(directory, follow_symlinks=False, onerror=_rescue_walk_error):
+    for parent_name, dirs, files, fd in os.fwalk(directory, follow_symlinks=False, onerror=_rescue_walk_error):
         if time.monotonic() >= deadline:
             raise Refusal("hold", "scan_deadline")
-        if parent == str(directory):
+        parent = Path(parent_name)
+        if parent == directory:
             opened = os.fstat(fd)
             if (opened.st_dev, opened.st_ino) != identity:
                 raise Refusal("hold", "directory_changed")
-        if parent in mounts or os.path.ismount(parent):
+        if parent_name in mounts or os.path.ismount(parent):
             raise Refusal("hold", "mount_boundary")
+        object_fanout = re.fullmatch(r"[0-9a-f]{2}", parent.name)
         for name in chain(dirs, files):
             if time.monotonic() >= deadline:
                 raise Refusal("hold", "scan_deadline")
             entry = os.stat(name, dir_fd=fd, follow_symlinks=False)
-            if entry.st_dev != root_stat.st_dev or str(Path(parent) / name) in mounts:
+            path = parent / name
+            if entry.st_dev != root_stat.st_dev or str(path) in mounts:
                 raise Refusal("hold", "mount_boundary")
             if entry.st_uid != os.geteuid():
                 raise Refusal("hold", "foreign_owner")
-            relative = (Path(parent) / name).relative_to(directory).as_posix()
-            if name in {"RETENTION.json", "RELEASE.json", ".workbay-lane-sandbox"} or relative in CUSTODY_MARKERS:
+            marker = path.relative_to(directory).as_posix() if host else f"{parent.name}/{name}"
+            if (name in IDLE_RETENTION_MARKERS or marker in CUSTODY_MARKERS
+                    or (not host and (name in CUSTODY_MARKERS or name in {
+                        ".workbay-release", ".workbay-source-provenance.json",
+                    }))):
                 raise Refusal("hold", "managed_retention_or_custody")
             if name == ".git" and (not host or not stat.S_ISDIR(entry.st_mode)):
                 raise Refusal("hold", "source_custody_unknown")
-            if Path(parent).name == ".git" and name == "worktrees":
+            if not host and (name.endswith(".git") or (name == "HEAD" and git_store_markers(parent))):
+                raise Refusal("hold", "source_custody_unknown")
+            # Legacy mirrors may hold their only object copy outside the Git directory.
+            loose_object_name = GIT_LOOSE_OBJECT_NAME.fullmatch(name)
+            if not stat.S_ISDIR(entry.st_mode) and (
+                name.endswith((".pack", ".idx", ".rev", ".bitmap")) or name == "multi-pack-index"
+                or (parent.name == "info" and name in {"packs", "alternates"})
+                or (loose_object_name and (
+                    (object_fanout and len(name) in {38, 62})
+                    or (stat.S_ISREG(entry.st_mode) and git_loose_object_header(name, entry, fd))
+                ))
+            ):
+                raise Refusal("hold", "git_object_storage_present")
+            if not host and name.lower().endswith((".patch", ".diff", ".bundle")):
+                raise Refusal("hold", "unharvested_evidence")
+            if parent.name == ".git" and name == "worktrees":
                 raise Refusal("hold", "linked_worktrees")
-            if entry.st_mtime > cutoff:
+            if entry.st_mtime >= cutoff:
                 raise Refusal("hold", "fresh")
+            if stat.S_ISREG(entry.st_mode):
+                with open_bundle_candidate(name, dir_fd=fd) as stream:
+                    if git_bundle_header(stream):
+                        raise Refusal("hold", "unharvested_evidence")
             if not stat.S_ISDIR(entry.st_mode) and entry.st_nlink > 1:
                 if entry.st_ino in links:
                     continue
@@ -2178,24 +2283,59 @@ def idle_live(directory, deadline, ignored_fds, host):
     return {"reason": "process_census_unknown"}
 
 
-def idle_retention(roots, *, apply=False, limit=10, deadline=None, jobs_root=None, sandbox_root=None):
+def extra_scratch_ancestors(directory, protected_roots, deadline, delete_stack=None):
+    """Check enclosing owners and return the directories to lock during apply."""
+    resolved = directory.resolve(strict=True)
+    if resolved != directory:
+        raise Refusal("hold", "unsafe_scan_root")
+    jobs, *excluded = (path.resolve() for path in protected_roots)
+    if any(inside(root, resolved) for root in (jobs, *excluded)) or any(inside(resolved, root) for root in excluded):
+        raise Refusal("hold", "extra_scratch_managed_root")
+    ancestors = []
+    for ancestor in resolved.parents:
+        if ancestor == ancestor.parent:
+            break
+        name = ancestor.name
+        if (JOB_NAME.fullmatch(name) or IDLE_VM_NAME.fullmatch(name) or name == "workbay-sandbox"
+                or name.startswith((".reclaiming-", VENV_PREFIX))):
+            raise Refusal("hold", "extra_scratch_managed_root")
+        if terminal_unit_state(ancestor, deadline) is None:
+            raise Refusal("hold", "enclosing_unit_active_or_unknown")
+        ancestors.append(ancestor)
+    # Check metadata after the unit queries so a published hold during a query
+    # is visible. Keep existing enclosing locks through the destructive call.
+    with ExitStack() as observations:
+        for ancestor in ancestors:
+            if any(os.path.lexists(ancestor / marker) for marker in IDLE_RETENTION_MARKERS | {".workbay-release"}):
+                raise Refusal("hold", "enclosing_retention")
+            if os.path.lexists(ancestor / "job.lock"):
+                raise Refusal("hold", "enclosing_lock")
+            if ancestor.name.endswith(".git") or git_store_markers(ancestor):
+                raise Refusal("hold", "source_custody_unknown")
+            idle_lock(ancestor / ".lock", delete_stack or observations, delete_stack is not None)
+    return ancestors
+
+
+def idle_retention(roots, category_for, *, apply=False, limit=10, deadline=None, jobs_root=None, sandbox_root=None,
+                   idle_seconds=IDLE_SECONDS, extra_scratch_protected_roots=()):
     """Inventory and reclaim local legacy scratch using the same checks in both modes."""
     deadline = deadline if deadline is not None else time.monotonic() + CENSUS_TIMEOUT_SECONDS
-    cutoff = time.time() - IDLE_SECONDS
-    result = {"idle_seconds": IDLE_SECONDS, "categories": {}, "entries": [], "errors": []}
-    for root, category_for in roots:
+    cutoff = time.time() - idle_seconds
+    result = {"idle_seconds": idle_seconds, "categories": {}, "entries": [], "errors": []}
+    for root in roots:
         try:
-            if root.is_symlink():
+            if root.resolve() != root:
                 raise Refusal("hold", "unsafe_scan_root")
+            parent = root.lstat()
             directories = sorted(root.iterdir())
         except FileNotFoundError:
             continue
-        except (OSError, Refusal) as exc:
+        except (OSError, Refusal, RuntimeError) as exc:
             result["errors"].append({"path": str(root), "reason": str(exc)})
             continue
         dependency_census = DependencyCensus(deadline, sandbox_root)
         for directory in directories:
-            category = category_for(directory.name)
+            category = category_for(directory)
             if not category or directory.name.endswith(".git"):
                 continue
             host = category in IDLE_HOST_CATEGORIES.values()
@@ -2205,6 +2345,7 @@ def idle_retention(roots, *, apply=False, limit=10, deadline=None, jobs_root=Non
                 "candidate_count": 0, "candidate_bytes": 0, "reclaimed_count": 0, "reclaimed_bytes": 0,
             })
             orphan = category == "orphan_venv"
+            extra = category == "vm_extra_scratch"
             lane_key = directory.name.removeprefix(VENV_PREFIX).partition(".tmp.")[0] if orphan else directory.name
             fenced = orphan or root == sandbox_root
             unit_job = not host and not orphan
@@ -2214,23 +2355,24 @@ def idle_retention(roots, *, apply=False, limit=10, deadline=None, jobs_root=Non
                 initial = directory.lstat()
                 if not stat.S_ISDIR(initial.st_mode):
                     raise Refusal("hold", "not_a_real_directory")
-                if not host and any(os.path.lexists(directory / name) for name in ("RETENTION.json", "RELEASE.json")):
+                if not host and (os.path.lexists(release_record) or any(
+                    os.path.lexists(directory / name) for name in ("RETENTION.json", "RELEASE.json")
+                )):
                     raise Refusal("hold", "managed_retention_or_custody")
                 identity = initial.st_dev, initial.st_ino
-                if initial.st_mtime > cutoff:
+                if initial.st_mtime >= cutoff:
                     raise Refusal("hold", "fresh")
                 if time.monotonic() >= deadline:
                     raise Refusal("hold", "scan_deadline")
+                ancestors = extra_scratch_ancestors(directory, extra_scratch_protected_roots, deadline) if extra else ()
                 if unit_job and terminal_unit_state(directory, deadline) is None:
                     raise Refusal("hold", "unit_active_or_unknown")
                 if orphan and os.path.lexists(sibling):
                     raise Refusal("hold", "lane_sibling_exists")
-                if not host and os.path.lexists(release_record):
-                    raise Refusal("hold", "managed_retention_or_custody")
                 row["bytes"] = idle_tree_size(directory, identity, cutoff, host, deadline)
                 with ExitStack() as stack:
                     delete = apply and limit > 0
-                    held = idle_locks(directory, lane_key if fenced else None, stack, delete)
+                    held = idle_locks(directory, lane_key if fenced else None, stack, delete, ancestors=ancestors)
                     if fenced:
                         idle_lane_lease(root, lane_key)
                     if orphan and os.path.lexists(sibling):
@@ -2244,11 +2386,6 @@ def idle_retention(roots, *, apply=False, limit=10, deadline=None, jobs_root=Non
                         row.update(live)
                         continue
                     if delete:
-                        # Revalidate generation and nested writes after activity/dependency probes.
-                        size = idle_tree_size(directory, identity, cutoff, host, deadline)
-                        if (size != row["bytes"] or (orphan and os.path.lexists(sibling))
-                                or (not host and os.path.lexists(release_record))):
-                            raise Refusal("hold", "directory_changed")
                         if unit_job and terminal_unit_state(directory, deadline) is None:
                             raise Refusal("hold", "unit_active_or_unknown")
                         live = idle_live(directory, deadline, held, host)
@@ -2257,34 +2394,72 @@ def idle_retention(roots, *, apply=False, limit=10, deadline=None, jobs_root=Non
                             continue
                         if not shutil.rmtree.avoids_symlink_attacks:
                             raise Refusal("hold", "safe_delete_unavailable")
-                        current = directory.lstat()
-                        if (current.st_dev, current.st_ino, current.st_mtime_ns, current.st_ctime_ns) != (
-                            *identity, initial.st_mtime_ns, initial.st_ctime_ns
-                        ):
+                        if extra:
+                            # Hold the enclosing directory locks through deletion,
+                            # including the parent locks used by allocate/adopt.
+                            extra_scratch_ancestors(directory, extra_scratch_protected_roots, deadline, stack)
+                        # Activity probes can outlast writes below the candidate root.
+                        # Recheck custody under lock after every final probe.
+                        size = idle_tree_size(directory, identity, cutoff, host, deadline)
+                        if (size != row["bytes"] or (orphan and os.path.lexists(sibling))
+                                or (not host and os.path.lexists(release_record))):
                             raise Refusal("hold", "directory_changed")
+                        if not same_file_revision(directory.lstat(), initial):
+                            raise Refusal("hold", "directory_changed")
+                        current_parent = root.lstat()
+                        if root.resolve() != root or (parent.st_dev, parent.st_ino) != (
+                            current_parent.st_dev, current_parent.st_ino
+                        ):
+                            raise Refusal("hold", "unsafe_scan_root")
                     totals["candidate_count"] += 1
                     totals["candidate_bytes"] += row["bytes"]
                     row["verdict"] = "reclaimable"
                     if delete:
+                        limit -= 1
                         try:
-                            shutil.rmtree(directory)
-                        except OSError as exc:
+                            if host:
+                                shutil.rmtree(directory)
+                            else:
+                                delete_tree(directory)
+                        except (OSError, ForeignOwner) as exc:
                             result["errors"].append({"path": str(directory), "reason": str(exc)})
                             row.update(verdict="error", reason="delete_failed")
                             continue
                         totals["reclaimed_count"] += 1
                         totals["reclaimed_bytes"] += size
                         row["verdict"] = "reclaimed"
-                        limit -= 1
                         dependency_census = DependencyCensus(deadline, sandbox_root)
             except ScanDeadline:
                 row["reason"] = "scan_deadline"
-            except (OSError, Refusal, ValueError, subprocess.TimeoutExpired) as exc:
+            except (OSError, Refusal, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
                 row.update(verdict="held", reason=str(exc) or type(exc).__name__)
     return result
 
 
-def idle_vm_retention(root, sandbox_root, **options):
+def extra_scratch_glob(value):
+    try:
+        pattern = Path(value).expanduser()
+    except RuntimeError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+    if (not pattern.is_absolute() or ".." in pattern.parts or any(c in str(pattern.parent) for c in "*?[]")
+            or not pattern.name.startswith("workbay-") or "**" in pattern.name):
+        raise argparse.ArgumentTypeError("expected an absolute WorkBay path with wildcards only in its workbay-* basename")
+    return pattern
+
+
+def idle_vm_retention(root, sandbox_root, *, unmarked_stale_hours=DEFAULT_UNMARKED_STALE_HOURS,
+                      extra_scratch_globs=(), archive_root=None, **options):
+    if unmarked_stale_hours < 1:
+        raise Refusal("invalid_stale_hours", "unmarked scratch must be at least one hour old")
+    sandbox = Path(sandbox_root or Path.home() / "workbay-sandbox").expanduser().absolute()
+    state = state_root().resolve()
+    archive = Path(archive_root or state / "archive").resolve()
+    protected = (root, sandbox, state, archive)
+    patterns = {}
+    for value in extra_scratch_globs:
+        pattern = extra_scratch_glob(value)
+        patterns.setdefault(pattern.parent, []).append(pattern.name)
+
     def job_category(name):
         if IDLE_VM_NAME.fullmatch(name):
             return "vm_acx_train" if name.startswith("acx-train-") else "vm_workbay"
@@ -2292,22 +2467,266 @@ def idle_vm_retention(root, sandbox_root, **options):
             return "orphan_venv"
         return None
 
-    def sandbox_category(name):
-        return job_category(name) or ("vm_gate" if IDLE_GATE_NAME.fullmatch(name) else None)
+    def category_for(directory):
+        parent, name = directory.parent, directory.name
+        if any(inside(path, directory) for path in protected) or inside(directory, state) or inside(directory, archive):
+            return None
+        if parent in (root, sandbox):
+            category = job_category(name)
+            if category:
+                return category
+            if parent == sandbox and IDLE_GATE_NAME.fullmatch(name):
+                return "vm_gate"
+        if name != "workbay-" and any(fnmatchcase(name, pattern) for pattern in patterns.get(parent, ())):
+            return "vm_extra_scratch"
+        return None
 
-    sandbox = Path(sandbox_root or Path.home() / "workbay-sandbox").expanduser().absolute()
-    roots = [(root, sandbox_category if sandbox == root else job_category)]
-    if sandbox != root:
-        roots.append((sandbox, sandbox_category))
-    return idle_retention(roots, jobs_root=root, sandbox_root=sandbox, **options)
+    roots = dict.fromkeys((root, sandbox, *patterns))
+    return idle_retention(roots, category_for, jobs_root=root, sandbox_root=sandbox,
+                          idle_seconds=unmarked_stale_hours * 3600, extra_scratch_protected_roots=protected, **options)
+
+
+def report_idle_candidates(scanned, idle):
+    """Reflect idle eligibility for unmarked jobs also present in the job inventory."""
+    eligible = {row["path"] for row in idle["entries"] if row["verdict"] in {"reclaimable", "reclaimed"}}
+    for row in scanned["entries"]:
+        if row["reason"] == "retention_missing" and row["path"] in eligible:
+            row.update(verdict="reclaimable", reason="unmarked_stale")
+            scanned["counts"]["hold_unmarked"] -= 1
+            scanned["counts"]["reclaimable"] += 1
 
 
 def idle_host_retention(root, *, apply=False):
-    def category(name):
+    def category(directory):
+        name = directory.name
         return next((value for prefix, value in IDLE_HOST_CATEGORIES.items()
                      if name.startswith(prefix) and len(name) > len(prefix)), None)
 
-    return idle_retention([(Path(root).resolve(), category)], apply=apply)
+    return idle_retention([Path(root).resolve()], category, apply=apply)
+
+
+def codemap_cache_groups(cache_fd, census):
+    """Group SQLite sidecars and nested staging copies with their owner."""
+    groups = {}
+    with os.scandir(cache_fd) as entries:
+        for entry in entries:
+            census.check()
+            name = entry.name
+            if name == "_config.db" or name.startswith(("_config.db-", "_config.db.")):
+                continue
+            base = CODEMAP_COMPANION.sub("", name)
+            stage = CODEMAP_STAGE.fullmatch(base)
+            if stage:
+                outer = stage["outer"]
+                names = groups.setdefault(outer, set())
+                names.update(stem + suffix for stem in (outer, base) for suffix in (*CODEMAP_DB_SUFFIXES, ".lock"))
+            elif CODEMAP_EPHEMERAL_DB.fullmatch(base) and not name.endswith(".lock"):
+                groups.setdefault(base, {base + suffix for suffix in CODEMAP_DB_SUFFIXES})
+    return groups
+
+
+def codemap_cache_snapshot(cache_fd, names, census):
+    snapshot = {}
+    for name in names:
+        census.check()
+        try:
+            snapshot[name] = os.lstat(name, dir_fd=cache_fd)
+        except FileNotFoundError:
+            continue
+    return snapshot
+
+
+def codemap_cache_open_files(identities, census):
+    """Match visible procfs handles by inode, including alternate path spellings."""
+    opened = set()
+    opaque = False
+    for process in census.children(Path("/proc")):
+        if not process.name.isdigit():
+            continue
+        try:
+            for fd in census.children(process / "fd"):
+                census.check()
+                try:
+                    info = fd.stat()
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+                identity = info.st_dev, info.st_ino
+                if identity in identities:
+                    opened.add(identity)
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except PermissionError:
+            # A kernel write lease will check handles hidden by procfs permissions.
+            opaque = True
+    return opened, opaque
+
+
+def codemap_cache_lease(cache_fd, name, expected, stack):
+    """Exclude SQLite opens, including those from unreadable or newly started PIDs."""
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=cache_fd)
+    stack.callback(os.close, fd)
+    opened = os.fstat(fd)
+    if not stat.S_ISREG(opened.st_mode) or not same_file_revision(opened, expected):
+        raise Refusal("hold", "entry_changed")
+    # Use a per-file notification with an ignored default and observe pending
+    # lease breaks with F_GETLEASE before unlinking.
+    try:
+        fcntl.fcntl(fd, fcntl.F_SETSIG, signal.SIGURG)
+        fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_WRLCK)
+    except BlockingIOError:
+        raise Refusal("hold", "open_fd") from None
+    except OSError:
+        raise Refusal("hold", "file_lease_unavailable") from None
+    return fd
+
+
+def codemap_cache_recheck(cache, cache_info, cache_fd, names, expected, leases, census):
+    census.check()
+    current_cache = cache.lstat()
+    if (current_cache.st_uid != os.geteuid() or not os.path.samestat(current_cache, cache_info)
+            or cache.resolve(strict=True) != cache):
+        raise Refusal("hold", "unsafe_cache_directory")
+    if any(fcntl.fcntl(fd, fcntl.F_GETLEASE) != fcntl.F_WRLCK for fd in leases):
+        raise Refusal("hold", "open_fd")
+    current = codemap_cache_snapshot(cache_fd, names, census)
+    if current.keys() != expected.keys() or any(
+        not same_file_revision(current[name], info) for name, info in expected.items()
+    ):
+        raise Refusal("hold", "entry_changed")
+
+
+def reclaim_codemap_cache(home, *, apply=False, idle_seconds=DEFAULT_CODEMAP_CACHE_IDLE_SECONDS,
+                          max_files=DEFAULT_CODEMAP_CACHE_MAX_FILES):
+    """Reclaim only stale, rebuildable CBM files under the specified home."""
+    if idle_seconds < 1 or max_files < 0:
+        raise Refusal("invalid_codemap_cache_options", "cache idle seconds must be positive and max files nonnegative")
+    home = Path(home).expanduser().absolute()
+    cache = home / ".cache" / "codebase-memory-mcp"
+    result = {
+        "path": str(cache), "idle_seconds": idle_seconds, "max_files": max_files,
+        "candidate_count": 0, "candidate_bytes": 0, "reclaimed_count": 0, "reclaimed_bytes": 0,
+        "entries": [], "errors": [],
+    }
+    if not sys.platform.startswith("linux"):
+        return {**result, "reason": "procfs_unavailable"}
+    cutoff = time.time() - idle_seconds
+    census = DependencyCensus()
+    census.start()
+    uid = os.geteuid()
+    with ExitStack() as stack:
+        try:
+            if home.resolve(strict=True) != home:
+                raise Refusal("hold", "unsafe_cache_directory")
+            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            parent_fd = None
+            for name in (home, ".cache", "codebase-memory-mcp"):
+                parent_fd = os.open(name, flags, dir_fd=parent_fd)
+                stack.callback(os.close, parent_fd)
+            cache_fd = parent_fd
+            cache_info = os.fstat(cache_fd)
+            if cache_info.st_uid != uid:
+                raise Refusal("hold", "foreign_cache_owner")
+            if apply and max_files:
+                fcntl.flock(cache_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            groups = codemap_cache_groups(cache_fd, census)
+        except FileNotFoundError:
+            return result
+        except BlockingIOError:
+            return {**result, "reason": "cache_busy"}
+        except CensusLimit:
+            return {**result, "reason": "scan_deadline" if census.cap_hit != "probes" else "scan_probe_limit"}
+        except (OSError, Refusal, RuntimeError) as exc:
+            return {**result, "reason": str(exc) if isinstance(exc, Refusal) else "unsafe_cache_directory"}
+
+        eligible = []
+        identities = set()
+        for group, names in sorted(groups.items()):
+            try:
+                # Remove the DB before its sidecars and keep producer locks until last.
+                ordered = sorted(names, key=lambda name: (name.endswith(".lock"), name))
+                snapshot = codemap_cache_snapshot(cache_fd, ordered, census)
+            except CensusLimit:
+                return {**result, "reason": "scan_deadline" if census.cap_hit != "probes" else "scan_probe_limit"}
+            except OSError:
+                result["entries"].append({"name": group, "verdict": "held", "reason": "stat_failed"})
+                continue
+            rows = {
+                name: {"name": name, "verdict": "held", "bytes": info.st_blocks * 512}
+                for name, info in snapshot.items()
+            }
+            result["entries"].extend(rows.values())
+            if not rows:
+                continue
+            if any(not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_dev != cache_info.st_dev
+                   for info in snapshot.values()):
+                reason = "unsafe_file"
+            elif any(info.st_uid != uid for info in snapshot.values()):
+                reason = "foreign_owner"
+            elif any(info.st_mtime >= cutoff for name, info in snapshot.items() if CODEMAP_COMPANION.search(name)):
+                reason = "fresh_companion"
+            elif any(info.st_mtime >= cutoff for info in snapshot.values()):
+                reason = "fresh"
+            else:
+                eligible.append((names, snapshot, rows))
+                identities.update((info.st_dev, info.st_ino) for info in snapshot.values())
+                continue
+            for row in rows.values():
+                row["reason"] = reason
+
+        if not eligible:
+            return result
+        try:
+            opened, opaque = codemap_cache_open_files(identities, census)
+        except (CensusLimit, OSError):
+            for _, _, rows in eligible:
+                for row in rows.values():
+                    row["reason"] = "process_census_unknown"
+            return {**result, "reason": "process_census_unknown"}
+
+        remaining = max_files
+        for names, snapshot, rows in eligible:
+            try:
+                if any((info.st_dev, info.st_ino) in opened for info in snapshot.values()):
+                    raise Refusal("hold", "open_fd")
+                delete = apply and len(rows) <= remaining
+                with ExitStack() as custody:
+                    leases = []
+                    if delete or opaque:
+                        for name, info in snapshot.items():
+                            census.check()
+                            leases.append(codemap_cache_lease(cache_fd, name, info, custody))
+                    codemap_cache_recheck(cache, cache_info, cache_fd, names, snapshot, leases, census)
+                    result["candidate_count"] += len(rows)
+                    result["candidate_bytes"] += sum(row["bytes"] for row in rows.values())
+                    for row in rows.values():
+                        row["verdict"] = "reclaimable"
+                        if not delete and len(rows) > remaining:
+                            row["reason"] = "file_budget"
+                    if not delete:
+                        continue
+                    remaining -= len(rows)
+                    expected = snapshot.copy()
+                    for name, row in rows.items():
+                        codemap_cache_recheck(cache, cache_info, cache_fd, names, expected, leases, census)
+                        try:
+                            os.unlink(name, dir_fd=cache_fd)
+                        except OSError as exc:
+                            row.update(verdict="error", reason="unlink_failed")
+                            result["errors"].append({"name": name, "reason": exc.strerror})
+                            raise Refusal("hold", "family_unlink_failed") from None
+                        del expected[name]
+                        row["verdict"] = "reclaimed"
+                        result["reclaimed_count"] += 1
+                        result["reclaimed_bytes"] += row["bytes"]
+            except (OSError, Refusal, RuntimeError, CensusLimit) as exc:
+                if isinstance(exc, CensusLimit):
+                    reason = "scan_probe_limit" if census.cap_hit == "probes" else "scan_deadline"
+                else:
+                    reason = str(exc) if isinstance(exc, Refusal) else "entry_changed"
+                for row in rows.values():
+                    if row["verdict"] in {"held", "reclaimable"}:
+                        row.update(verdict="held", reason=reason)
+    return result
 
 
 def lane_assess(record, root, jobs_root, deadline=None, assessment=None):
@@ -2650,22 +3069,40 @@ def starvation(rows):
                        for row in sorted(held, key=age)[:10]]}
 
 
-def measure(command, timeout=30):
+def measure(command, timeout=30, *, columns=1):
     try:
         result = run(command, timeout=timeout)
         if result.returncode:
             raise ValueError(result.stderr.strip())
-        return int(result.stdout.strip().splitlines()[-1].split()[0])
+        fields = result.stdout.strip().splitlines()[-1].split()
+        return tuple(int(fields[index]) for index in range(columns))
     except (OSError, subprocess.TimeoutExpired, ValueError, IndexError) as exc:
         raise Refusal("measurement_failed", f"{command[0]}: {exc}") from exc
 
 
 def disk_free(root, timeout=30):
-    return measure(["df", "-B1", "--output=avail", "--", str(root)], timeout=timeout)
+    return measure(["df", "-B1", "--output=avail", "--", str(root)], timeout=timeout)[0]
+
+
+def headroom(root, floor_bytes, floor_pct, timeout=30):
+    if floor_pct is None:
+        free = disk_free(root, timeout=timeout)
+        percentage = {}
+        below_pct = False
+    else:
+        # Both measurements come from the same df snapshot. Use the space
+        # available to the service account, including the effect of reserved blocks.
+        free, total = measure(["df", "-B1", "--output=avail,size", "--", str(root)], timeout=timeout, columns=2)
+        if total <= 0 or free > total:
+            raise Refusal("measurement_failed", "df: invalid filesystem capacity")
+        percentage = {"df_free_pct": free * 100 / total, "floor_pct": floor_pct}
+        below_pct = free * 100 < floor_pct * total
+    floor_bytes = floor_bytes or 0
+    return free < floor_bytes or below_pct, {"df_free_bytes": free, "floor_bytes": floor_bytes, **percentage}
 
 
 def size_bytes(directory, timeout=MEASURE_TIMEOUT_SECONDS):
-    return measure(["du", "-s", "-B1", "--", str(directory)], timeout=timeout)
+    return measure(["du", "-s", "-B1", "--", str(directory)], timeout=timeout)[0]
 
 
 class MeasureBudget:
@@ -2707,10 +3144,14 @@ def count_freed(summary, receipt):
 def status(
     root=None,
     stale_after_seconds=5400,
-    floor_bytes=10 * 1024**3,
+    floor_bytes=None,
     measure_timeout_seconds=STATUS_MEASURE_TIMEOUT_SECONDS,
     measure_budget_seconds=STATUS_MEASURE_BUDGET_SECONDS,
     sandbox_root=None,
+    *,
+    floor_pct=None,
+    unmarked_stale_hours=DEFAULT_UNMARKED_STALE_HOURS,
+    extra_scratch_globs=(),
 ):
     """Report observed state only; never create state, acquire locks or reclaim."""
     started = time.monotonic()
@@ -2719,11 +3160,10 @@ def status(
     # A hung user bus costs each marked dir up to 20 s, so the scan shares the
     # deadline too; a 0 budget skips du only, and the scan keeps the default.
     deadline = started + (measure_budget_seconds or STATUS_MEASURE_BUDGET_SECONDS)
-    free = disk_free(root, timeout=max(0, min(30, deadline - time.monotonic())))
+    if floor_bytes is None and floor_pct is None:
+        floor_bytes, floor_pct = DEFAULT_FREE_BYTES, DEFAULT_FREE_PCT
+    low, capacity = headroom(root, floor_bytes, floor_pct, timeout=max(0, min(30, deadline - time.monotonic())))
     scanned = scan(root, read_only=True, deadline=deadline, **sandbox_options)
-    # A caller bounds the whole call, so df and the scan spend the du budget too.
-    budget = MeasureBudget(measure_budget_seconds, measure_timeout_seconds)
-    budget.charge(started)
     alarms = []
     last_run, age = None, None
     try:
@@ -2769,10 +3209,19 @@ def status(
     exhaustion = scanned.get("dependency_census") or (last_run or {}).get("dependency_census")
     if exhaustion:
         alarms.append("census_exhausted")
-    if free < floor_bytes:
+    if low:
         alarms.append("free_below_floor")
     if scanned["counts"].get("unclassified"):
         alarms.append("scan_incomplete")
+    lanes = {}
+    lane_sandboxes(Path(sandbox_root or Path.home() / "workbay-sandbox").expanduser().absolute(),
+                   root, lanes, read_only=True, deadline=deadline)
+    idle = idle_vm_retention(root, sandbox_root, deadline=deadline, unmarked_stale_hours=unmarked_stale_hours,
+                             extra_scratch_globs=extra_scratch_globs)
+    report_idle_candidates(scanned, idle)
+    # All observations spend the shared du budget.
+    budget = MeasureBudget(measure_budget_seconds, measure_timeout_seconds)
+    budget.charge(started)
     unmarked = [row for row in scanned["entries"] if row["verdict"] == "hold_unmarked"]
     if unmarked:
         alarms.append("unmarked_present")
@@ -2786,10 +3235,6 @@ def status(
             alarms.append("unmarked_size_unmeasured")
             break
         unmarked_bytes += size
-    lanes = {}
-    lane_sandboxes(Path(sandbox_root or Path.home() / "workbay-sandbox").expanduser().absolute(),
-                   root, lanes, read_only=True, deadline=deadline)
-    idle = idle_vm_retention(root, sandbox_root, deadline=deadline)
     if idle["errors"] or any(row.get("reason") == "scan_deadline" for row in idle["entries"]):
         alarms.append("idle_retention_scan_incomplete")
     if (last_run or {}).get("lane_sandbox_reclaimed"):
@@ -2806,8 +3251,7 @@ def status(
         "idle_retention": idle,
         "schema": 1,
         "root": str(root),
-        "df_free_bytes": free,
-        "floor_bytes": floor_bytes,
+        **capacity,
         "last_run": last_run,
         "last_run_age_seconds": age,
         "counts": scanned["counts"],
@@ -2958,7 +3402,8 @@ def request_owner_repair(target, intent, receipt, error, summary):
     summary["recover_blocked_foreign_owner"].append(error.diagnostic)
 
 
-def finish_delete(target, state, intent, receipt):
+def delete_tree(target):
+    """Remove an authorized tree, repairing only same-owner directory modes."""
     retry_failed = False
 
     def retry_permission(function, path, error):
@@ -3005,21 +3450,25 @@ def finish_delete(target, state, intent, receipt):
         function(str(path))
         retry_failed = False
 
+    if "onexc" in inspect.signature(shutil.rmtree).parameters:
+        resource_operation("delete", shutil.rmtree, target, onexc=retry_permission)
+    else:
+        resource_operation(
+            "delete",
+            shutil.rmtree,
+            target,
+            onerror=lambda function, path, info: retry_permission(function, path, info[1]),
+        )
+
+
+def finish_delete(target, state, intent, receipt):
     if receipt.get("lane_sandbox_key") and target.is_file() and not target.is_symlink():
         resource_operation("delete", target.unlink)
         fsync_dir(target.parent)
     if target.exists():
         if not stat.S_ISDIR(target.lstat().st_mode):
             raise Refusal("recovery_not_a_dir", str(target))
-        if "onexc" in inspect.signature(shutil.rmtree).parameters:
-            resource_operation("delete", shutil.rmtree, target, onexc=retry_permission)
-        else:
-            resource_operation(
-                "delete",
-                shutil.rmtree,
-                target,
-                onerror=lambda function, path, info: retry_permission(function, path, info[1]),
-            )
+        delete_tree(target)
         fsync_dir(target.parent)
     append_receipt(state, receipt)
     if receipt.get("lane_sandbox_key"):
@@ -3125,6 +3574,7 @@ def recover(root, state, summary, limit, budget, retry_failed=False, intents_onl
 
 
 def write_last_run(state, summary, trigger, started_at, error=None):
+    codemap = summary.get("codemap_cache", {})
     atomic_json(
         state / "last-run.json",
         {
@@ -3153,6 +3603,7 @@ def write_last_run(state, summary, trigger, started_at, error=None):
             **{key: summary[key] for key in
                ("lane_sandbox_released", "lane_sandbox_reclaimed", "lane_sandbox_holds",
                 "lane_sandbox_assessments", "idle_retention") if key in summary},
+            **({"codemap_cache": codemap} if codemap.get("entries") else {}),
             **{key: summary[key] for key in ("starved", "lease_released") if summary.get(key)},
             "error": error,
             **({"resource_failed": summary["resource_failed"]} if summary.get("resource_failed") else {}),
@@ -3173,8 +3624,14 @@ def apply(
     measure_budget_seconds=PASS_MEASURE_BUDGET_SECONDS,
     retry_recover_failed=False,
     sandbox_root=None,
+    *,
+    unmarked_stale_hours=DEFAULT_UNMARKED_STALE_HOURS,
+    extra_scratch_globs=(),
+    codemap_cache_idle_seconds=DEFAULT_CODEMAP_CACHE_IDLE_SECONDS,
+    codemap_cache_max_files=DEFAULT_CODEMAP_CACHE_MAX_FILES,
 ):
-    root = Path(root or Path.home()).expanduser().resolve()
+    home = Path(root or Path.home()).expanduser().absolute()
+    root = home.resolve()
     sandbox_options = {} if sandbox_root is None else {"sandbox_root": sandbox_root}
     sandbox_root = Path(sandbox_root or Path.home() / "workbay-sandbox").expanduser().absolute()
     archive_root = Path(archive_root or state_root() / "archive").expanduser().absolute()
@@ -3355,12 +3812,21 @@ def apply(
                            limit=max(0, max_dirs - summary["reclaimed"] - summary["recovered"]))
             idle_limit = max(0, max_dirs - summary["reclaimed"] - summary["recovered"]
                              - summary.get("lane_sandbox_reclaimed", {}).get("count", 0))
-            idle = summary["idle_retention"] = idle_vm_retention(root, sandbox_root, apply=True, limit=idle_limit)
+            idle = summary["idle_retention"] = idle_vm_retention(
+                root, sandbox_root, apply=True, limit=idle_limit, unmarked_stale_hours=unmarked_stale_hours,
+                extra_scratch_globs=extra_scratch_globs, archive_root=archive_root,
+            )
+            report_idle_candidates(scanned, idle)
             for totals in idle["categories"].values():
                 summary["reclaimed"] += totals["reclaimed_count"]
                 summary["bytes_freed"] += totals["reclaimed_bytes"]
+            codemap = summary["codemap_cache"] = reclaim_codemap_cache(
+                home, apply=max_dirs > 0, idle_seconds=codemap_cache_idle_seconds, max_files=codemap_cache_max_files,
+            )
+            summary["bytes_freed"] += codemap["reclaimed_bytes"]
             if (summary["reclaimed"] + summary["recovered"] == 0
-                    and not summary.get("lane_sandbox_reclaimed", {}).get("count")):
+                    and not summary.get("lane_sandbox_reclaimed", {}).get("count")
+                    and not codemap["reclaimed_count"]):
                 starved = starvation(scanned["entries"])
                 if starved:
                     summary["starved"] = starved
@@ -3397,6 +3863,14 @@ def apply(
                 else:
                     error["message"] += "; " + message
                 summary["error"] = error
+            if codemap["errors"]:
+                summary["outcome"] = "error"
+                message = "; ".join(f"{row['name']}: {row['reason']}" for row in codemap["errors"])
+                if error is None:
+                    error = {"type": "codemap_cache_unlink_failed", "message": message}
+                else:
+                    error["message"] += "; " + message
+                summary["error"] = error
             write_last_run(state, summary, trigger, started_at, error)
         except (Refusal, OSError, ValueError) as exc:
             summary["outcome"] = "error"
@@ -3421,6 +3895,13 @@ def positive(value):
     number = int(value)
     if number < 1:
         raise argparse.ArgumentTypeError("must be at least 1")
+    return number
+
+
+def percentage(value):
+    number = nonnegative(value)
+    if number > 100:
+        raise argparse.ArgumentTypeError("must be at most 100")
     return number
 
 
@@ -3452,10 +3933,16 @@ def main(argv=None):
     host_parser = commands.add_parser("idle-host", help="inventory or reclaim local diagnostic scratch")
     host_parser.add_argument("--root", default="/tmp")  # noqa: S108 - fixed inventory root, no temp files
     host_parser.add_argument("--apply", action="store_true")
+    codemap_parser = commands.add_parser("codemap-cache", help="inventory or reclaim stale codebase-memory cache files")
+    codemap_parser.add_argument("--root", default=str(Path.home()), help="home directory containing the cache")
+    codemap_mode = codemap_parser.add_mutually_exclusive_group()
+    codemap_mode.add_argument("--dry-run", action="store_true", help="report candidates without unlinking (default)")
+    codemap_mode.add_argument("--apply", action="store_true", help="unlink eligible files up to the file budget")
     status_parser = commands.add_parser("status", help="read-only reclaim health and headroom gauge")
     status_parser.add_argument("--root", default=str(Path.home()))
     status_parser.add_argument("--stale-after-seconds", type=nonnegative, default=5400)
-    status_parser.add_argument("--floor-bytes", type=nonnegative, default=10 * 1024**3)
+    status_parser.add_argument("--floor-bytes", type=nonnegative, help="free-byte floor (default 24 GiB)")
+    status_parser.add_argument("--floor-pct", type=percentage, help="percent-free floor (default 15 percent)")
     status_parser.add_argument(
         "--measure-timeout-seconds",
         type=positive,
@@ -3476,21 +3963,24 @@ def main(argv=None):
     status_parser.add_argument("--sandbox-root", help="lane sandbox root (default: ~/workbay-sandbox)")
     apply_parser = commands.add_parser(
         "apply",
-        help="archive and reclaim released jobs",
+        help="reclaim released jobs, stale WorkBay scratch and idle codebase-memory cache files",
         epilog="exit 0: ok, busy or skipped; 2: error; 3: the pass left recover_failed tombstones or resource permission failures, or a manual/headroom pass was reclaim_starved. Timer starvation exits 0 and logs RECLAIM_STARVED. "
         f"After {RECOVER_RETRY_FAILURES} consecutive failures a tombstone is retried at most once per "
         f"{RECOVER_BACKOFF_SECONDS // 3600} h; it stays in recover_failed (and exit 3) meanwhile.",
     )
     apply_parser.add_argument("--trigger", choices=["timer", "headroom", "manual"],
-                              help="invocation source; timer starvation exits 0. Without this option, "
+                              help="invocation source; headroom defaults to 24 GiB and 15 percent free. "
+                              "Timer starvation exits 0. Without this option, "
                               "systemd INVOCATION_ID identifies the installed timer service; "
                               "other calls use manual starvation exit 3. Legacy receipts default to timer.")
     apply_parser.add_argument("--root", default=str(Path.home()))
-    apply_parser.add_argument("--max", type=nonnegative, default=10)
+    apply_parser.add_argument("--max", type=nonnegative, default=10,
+                              help="maximum job and scratch directories to reclaim (0 also previews the cache)")
     apply_parser.add_argument("--sandbox-root", help="lane sandbox root (default: ~/workbay-sandbox)")
     apply_parser.add_argument("--archive-root")
     apply_parser.add_argument("--evidence-cap-mb", type=nonnegative, default=20)
-    apply_parser.add_argument("--if-free-below", type=nonnegative)
+    apply_parser.add_argument("--if-free-below", type=nonnegative, help="reclaim below this many free bytes")
+    apply_parser.add_argument("--if-free-pct-below", type=percentage, help="reclaim below this percent free")
     apply_parser.add_argument(
         "--measure-timeout-seconds",
         type=positive,
@@ -3511,6 +4001,18 @@ def main(argv=None):
         action="store_true",
         help="retry recover_failed tombstones now instead of after their backoff (after fixing owner or mode)",
     )
+    for command in (scan_parser, status_parser, apply_parser):
+        command.add_argument("--unmarked-stale-hours", type=positive, default=DEFAULT_UNMARKED_STALE_HOURS,
+                             help="minimum age of unmarked VM scratch and its contents (default 48 hours)")
+        command.add_argument("--extra-scratch-glob", action="append", type=extra_scratch_glob, default=[],
+                             help="optional WorkBay scratch path to scan, such as '~/workbay-closeout-authority.*'; "
+                             "quote wildcards and repeat for multiple paths")
+    for command in (scan_parser, apply_parser, codemap_parser):
+        command.add_argument("--codemap-cache-idle-seconds", type=positive, default=DEFAULT_CODEMAP_CACHE_IDLE_SECONDS,
+                             help="minimum age for codebase-memory cache files (default 48 hours)")
+        command.add_argument("--codemap-cache-max-files", type=nonnegative, default=DEFAULT_CODEMAP_CACHE_MAX_FILES,
+                             help=f"maximum cache files to unlink per apply (default {DEFAULT_CODEMAP_CACHE_MAX_FILES}, "
+                             "0 inventories only)")
     args = parser.parse_args(argv)
     try:
         if args.command == "allocate":
@@ -3520,18 +4022,35 @@ def main(argv=None):
             output = release(args.directory, args.owner, args.reason, args.evidence_copied_to)
         elif args.command == "scan":
             output = scan(args.root, read_only=True, sandbox_root=args.sandbox_root)
-            output["idle_retention"] = idle_vm_retention(Path(output["root"]), args.sandbox_root)
+            idle = output["idle_retention"] = idle_vm_retention(
+                Path(output["root"]), args.sandbox_root, unmarked_stale_hours=args.unmarked_stale_hours,
+                extra_scratch_globs=args.extra_scratch_glob,
+            )
+            report_idle_candidates(output, idle)
+            output["codemap_cache"] = reclaim_codemap_cache(
+                args.root, idle_seconds=args.codemap_cache_idle_seconds, max_files=args.codemap_cache_max_files,
+            )
             if not args.json:
                 for row in output["entries"]:
                     print(f"{row['basename']}: {row['verdict']} ({row['reason']})")
                 for row in output["idle_retention"]["entries"]:
                     print(f"{row['path']}: {row['verdict']} ({row.get('reason', row['category'])})")
+                for row in output["codemap_cache"]["entries"]:
+                    print(f"{row['name']}: {row['verdict']} ({row.get('reason', 'codemap_cache')})")
                 for blocked in output["recover_blocked_foreign_owner"]:
                     print(f"{blocked['path']}: degraded (recover_blocked_foreign_owner uid={blocked['owner_uid']})")
                 print(json.dumps(output["counts"], sort_keys=True))
                 return 0
         elif args.command == "idle-host":
             output = idle_host_retention(args.root, apply=args.apply)
+        elif args.command == "codemap-cache":
+            output = reclaim_codemap_cache(
+                args.root, apply=args.apply, idle_seconds=args.codemap_cache_idle_seconds,
+                max_files=args.codemap_cache_max_files,
+            )
+            if output["errors"]:
+                print(json.dumps(output, sort_keys=True))
+                return 3
         elif args.command == "status":
             output = status(
                 args.root,
@@ -3540,32 +4059,35 @@ def main(argv=None):
                 args.measure_timeout_seconds,
                 args.measure_budget_seconds,
                 sandbox_root=args.sandbox_root,
+                floor_pct=args.floor_pct,
+                unmarked_stale_hours=args.unmarked_stale_hours,
+                extra_scratch_globs=args.extra_scratch_glob,
             )
             if not args.json:
                 for alarm in output["alarms"]:
                     print(alarm)
+                pct_text = (
+                    f"free_pct={output['df_free_pct']:.2f} floor_pct={output['floor_pct']} "
+                    if "df_free_pct" in output else ""
+                )
                 print(
                     f"{output['root']}: free_bytes={output['df_free_bytes']} "
-                    f"floor_bytes={output['floor_bytes']} unmarked={output['unmarked']['count']} "
+                    f"floor_bytes={output['floor_bytes']} {pct_text}unmarked={output['unmarked']['count']} "
                     f"last_run_age_seconds={output['last_run_age_seconds']}"
                 )
                 return 0
         else:
             trigger = args.trigger or "timer"
             timer_invocation = args.trigger == "timer" or (args.trigger is None and bool(os.environ.get("INVOCATION_ID")))
-            if args.if_free_below is not None:
-                free = disk_free(Path(args.root).expanduser().resolve())
-                if free >= args.if_free_below:
-                    print(
-                        json.dumps(
-                            {
-                                "outcome": "skipped_headroom_ok",
-                                "df_free_bytes": free,
-                                "floor_bytes": args.if_free_below,
-                            },
-                            sort_keys=True,
-                        )
-                    )
+            floor_bytes, floor_pct = args.if_free_below, args.if_free_pct_below
+            capacity = {}
+            if trigger == "headroom":
+                floor_bytes = DEFAULT_FREE_BYTES if floor_bytes is None else floor_bytes
+                floor_pct = DEFAULT_FREE_PCT if floor_pct is None else floor_pct
+            if floor_bytes is not None or floor_pct is not None:
+                low, capacity = headroom(Path(args.root).expanduser().resolve(), floor_bytes, floor_pct)
+                if not low:
+                    print(json.dumps({"outcome": "skipped_headroom_ok", **capacity}, sort_keys=True))
                     return 0
                 trigger = "headroom"
             output = apply(
@@ -3578,7 +4100,12 @@ def main(argv=None):
                 measure_budget_seconds=args.measure_budget_seconds,
                 retry_recover_failed=args.retry_recover_failed,
                 sandbox_root=args.sandbox_root,
+                unmarked_stale_hours=args.unmarked_stale_hours,
+                extra_scratch_globs=args.extra_scratch_glob,
+                codemap_cache_idle_seconds=args.codemap_cache_idle_seconds,
+                codemap_cache_max_files=args.codemap_cache_max_files,
             )
+            output.update(capacity)
             if output["outcome"] == "error" or (output.get("starved") and (trigger == "headroom" or not timer_invocation)):
                 print(json.dumps(output, sort_keys=True))
                 return 3

@@ -1,19 +1,14 @@
-"""Remote-gate SSH probe shared by installer and orchestrator (implementation note S1).
+"""SSH and launcher readiness checks for the remote execution gate.
 
-The pure reachability probe for the remote execution gate (an operator-provisioned
-VM carrying the grok CLI). Extracted from the orchestrator's
-``backend_registry._probe_grok_remote`` so ``workbay-bootstrap`` can verify
-``install --with-remote`` without importing the orchestrator: this module is the
-single owner of the SSH check; the orchestrator's probe is a thin wrapper that
-adds its own capability mapping and TTL cache.
-
-Stdlib-only, never raises. Callers branch on the typed ``ProbeResult.state``.
+Bootstrap and the orchestrator share the SSH check. Callers branch on the
+typed ``ProbeResult.state``.
 """
 
 from __future__ import annotations
 
 import math
 import os
+import shlex
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -23,16 +18,24 @@ from typing import Any, Literal
 # alias). Shared constant so installer and orchestrator cannot drift.
 REMOTE_GATE_HOST_ENV = "WORKBAY_REMOTE_GATE_HOST"
 
-# Command run on the VM to confirm the grok CLI is not just present but actually
-# *runnable* the way the gate dispatches it. A bare ``test -x`` on the launcher
-# file passes for a present-but-broken binary (wrong arch, partial download, or a
-# dangling symlink target) that then fails the real turn with a grok-run error —
-# a false "available". So mirror how ``scripts/remote_agent.sh`` resolves grok
-# (it prepends ``$HOME/.grok/bin`` to PATH before invoking ``grok``) and exec a
-# trivial, side-effect-free subcommand.
-_REMOTE_GROK_CLI_TEST = (
-    'export PATH="$HOME/.grok/bin:$PATH"; command -v grok >/dev/null 2>&1 && grok --version >/dev/null 2>&1'
-)
+# Executables used by supported off-box dispatch recipes.
+_REMOTE_GATE_RUNNERS = ("codex", "claude", "cursor-agent", "agy", "muse", "grok")
+_REMOTE_GATE_RUNNER_PREFIX = "WORKBAY_REMOTE_RUNNER="
+_REMOTE_GATE_SCAN_COMPLETE = "WORKBAY_REMOTE_SCAN_COMPLETE"
+
+# --version exercises launcher startup without authenticating or running a turn.
+_REMOTE_GATE_PROBE_SCRIPT = f"""\
+export PATH="$HOME/.grok/bin:$HOME/.local/bin${{PATH:+:$PATH}}"
+for runner in "$@"; do
+    if ! command -v "$runner" >/dev/null 2>&1; then
+        continue
+    fi
+    if command "$runner" --version >/dev/null 2>&1; then
+        printf '{_REMOTE_GATE_RUNNER_PREFIX}%s\\n' "$runner"
+    fi
+done
+printf '%s\\n' '{_REMOTE_GATE_SCAN_COMPLETE}'
+"""
 
 _SSH_CONNECT_TIMEOUT_S = 10
 _SSH_TOTAL_TIMEOUT_S = 15
@@ -122,12 +125,13 @@ class ProbeResult:
     cacheable: bool
 
 
-def probe_remote_gate(host: str | None) -> ProbeResult:
-    """Probe the remote gate at ``host`` for SSH reachability + VM grok CLI.
+def probe_remote_gate(host: str | None, *, required_cli: str | None = None) -> ProbeResult:
+    """Probe SSH reachability and start the supported remote launchers.
 
     ``host`` is the raw configured value (usually
     ``os.environ.get(REMOTE_GATE_HOST_ENV)``); ``None``/blank is a typed
-    ``not_configured`` result, not an error.
+    ``not_configured`` result. A backend can require a specific supported
+    launcher with ``required_cli``.
     """
     value = (host or "").strip()
     if not value:
@@ -136,7 +140,7 @@ def probe_remote_gate(host: str | None) -> ProbeResult:
             state="not_configured",
             detail=(
                 f"{REMOTE_GATE_HOST_ENV} is not set; the remote gate requires it to "
-                "point at a provisioned VM (grok CLI + auth present on the host). "
+                "point at a provisioned VM with a supported remote CLI. "
                 "See docs/runbooks/remote-gate-provisioning.md."
             ),
             cacheable=False,
@@ -156,6 +160,8 @@ def probe_remote_gate(host: str | None) -> ProbeResult:
             ),
             cacheable=False,
         )
+    runners = tuple(name for name in _REMOTE_GATE_RUNNERS if required_cli is None or name == required_cli)
+    remote_cmd = shlex.join(("/bin/sh", "-c", _REMOTE_GATE_PROBE_SCRIPT, "workbay-gate-probe", *runners))
     try:
         # stdin=DEVNULL + SSH -n: the caller may be the MCP server whose fd0 is
         # the JSON-RPC stdio pipe (never-EOF). A probe child that inherits it
@@ -170,10 +176,11 @@ def probe_remote_gate(host: str | None) -> ProbeResult:
                 f"ConnectTimeout={_SSH_CONNECT_TIMEOUT_S}",
                 "--",
                 value,
-                _REMOTE_GROK_CLI_TEST,
+                remote_cmd,
             ],
             capture_output=True,
             text=True,
+            errors="replace",
             check=False,
             timeout=_SSH_TOTAL_TIMEOUT_S,
             stdin=subprocess.DEVNULL,
@@ -185,21 +192,36 @@ def probe_remote_gate(host: str | None) -> ProbeResult:
             detail=f"Remote gate '{value}' unreachable: {exc}.",
             cacheable=True,
         )
-    if result.returncode == 0:
+    if result.returncode != 0:
+        # OpenSSH reserves 255 for transport failure. Any unexpected status
+        # leaves readiness unverified.
+        return ProbeResult(
+            ok=False,
+            state="unreachable",
+            detail=f"Remote gate '{value}' unreachable during readiness probe (SSH exit {result.returncode}).",
+            cacheable=True,
+        )
+    lines = set(result.stdout.splitlines()) if isinstance(result.stdout, str) else set()
+    if _REMOTE_GATE_SCAN_COMPLETE not in lines:
+        return ProbeResult(
+            ok=False,
+            state="unreachable",
+            detail=f"Remote gate '{value}' readiness could not be verified. The launcher scan did not complete.",
+            cacheable=True,
+        )
+    present = [name for name in runners if f"{_REMOTE_GATE_RUNNER_PREFIX}{name}" in lines]
+    if present:
         return ProbeResult(
             ok=True,
             state="available",
-            detail=f"Remote gate '{value}' reachable; VM grok CLI present and runnable.",
+            detail=f"Remote gate '{value}' reachable. Runnable on the VM: {', '.join(present)}.",
             cacheable=True,
         )
+    expected = required_cli or "supported remote CLI"
     return ProbeResult(
         ok=False,
         state="cli_absent",
-        detail=(
-            f"Remote gate '{value}' reachable but the VM grok CLI is not runnable "
-            "(absent from $HOME/.grok/bin, or present-but-broken: wrong arch, "
-            "partial download, or dangling symlink)."
-        ),
+        detail=f"Remote gate '{value}' reachable. No runnable {expected} found on PATH, ~/.local/bin, or ~/.grok/bin.",
         cacheable=True,
     )
 

@@ -4,14 +4,14 @@ build-backend = "hatchling.build"
 
 [project]
 name = "workbay-canon-lint"
-version = "0.1.8"
+version = "0.1.9"
 description = "Deterministic WorkBay checks against a pinned heuristics canon"
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
 dependencies = [
     "pydantic>=2.10,<3",
-    "workbay-protocol>=0.3.36,<1",
+    "workbay-protocol>=0.3.37,<1",
 ]
 
 [project.entry-points."workbay.commands"]
@@ -20,6 +20,9 @@ canon = "workbay_canon_lint.cli:canon_main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/workbay_canon_lint"]
+
+[tool.hatch.build.targets.sdist]
+exclude = [".gitignore", "**/.gitignore"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

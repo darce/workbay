@@ -1,7 +1,8 @@
 """Stdlib-only loader for ``.workbay/embedding.env``.
 
 Shared by serving, backfill, and doctor. The loader accepts known keys and
-uses only the standard library.
+uses only the standard library. The last assignment to each key in the file
+wins, including when the final value is empty.
 
 Overlay rule — nonempty-process-overlay: a process env entry overlays the
 file pin only when the key is present *and* its value is non-empty after
@@ -87,7 +88,7 @@ def _parse_line(line: str) -> tuple[str, str] | None:
 
 
 def parse_embedding_env_file(repo_root: str | Path) -> dict[str, str]:
-    """Read known keys from ``.workbay/embedding.env``; absent file is empty."""
+    """Read the final assignment for each known key in ``.workbay/embedding.env``."""
     path = embedding_env_path(repo_root)
     if not path.is_file():
         return {}

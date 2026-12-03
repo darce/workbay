@@ -14,6 +14,7 @@ import argparse
 import hashlib
 import json
 import os
+import pwd
 import re
 import select
 import shutil
@@ -42,9 +43,9 @@ from workbay_protocol.canon_pin import CANON_MANIFEST_FILENAME, resolve_canon_pi
 from . import a2a_dispatch_cas, wave_transport
 from . import a2a_egress_gateway as egress
 from . import a2a_phase0_launcher as launcher
+from .a2a_backend_adapter import provisioned_slot_allocator
 from .adapters.git_control_paths import patch_touches_git_control_paths
-from .lane_lifecycle_contracts import RemoteJobSpec, WakeEvent, job_id_for
-from .remote_job_ledger import RemoteJobLedger
+from .lane_lifecycle_contracts import WakeEvent, job_id_for
 
 _TASK = "MATRIX"
 _TARGET = "refs/heads/main"
@@ -599,6 +600,14 @@ def _capture_mount(workspace: Path, view: Path) -> Iterator[_Pipe]:
         pipe.close()
 
 
+def _slot_allocator() -> launcher.SlotAllocator:
+    try:
+        pwd.getpwnam(f"workbay-a2a-{launcher.LAUNCHER_UID}")
+    except KeyError:
+        return launcher.SlotAllocator()
+    return provisioned_slot_allocator()
+
+
 def _allocate(
     allocator: launcher.SlotAllocator, assembly: _Assembly, slot: int, attempt: str, group: _Cgroup, mount_id: int
 ) -> launcher.SlotLease:
@@ -638,68 +647,6 @@ def _session_marker(path: Path) -> str:
         return str(db.execute("SELECT value FROM marker").fetchone()[0])
 
 
-@dataclass(frozen=True)
-class _AdmissionReceipt:
-    request_digest: str
-    handle: str
-    task_id: str
-
-
-class _Admission:
-    """Disposable transport reservation with a separate child-start observer."""
-
-    def __init__(self, root: Path) -> None:
-        self.path = root / "admission.sqlite"
-        self.starts = root / "child-starts"
-        with closing(_sqlite(self.path)) as db, db:
-            db.execute("""CREATE TABLE IF NOT EXISTS reservation (
-                job_id TEXT PRIMARY KEY, request_digest TEXT NOT NULL,
-                handle TEXT NOT NULL UNIQUE, task_id TEXT NOT NULL UNIQUE)""")
-
-    def submit(self, job: str, digest: str, start: Callable[[], None]) -> _AdmissionReceipt:
-        # SQLite serializes reservation across connections. Commit the consumed
-        # reservation before invoking the child, including if delivery fails.
-        with closing(_sqlite(self.path)) as db, db:
-            db.execute("BEGIN IMMEDIATE")
-            existing = db.execute(
-                "SELECT request_digest, handle, task_id FROM reservation WHERE job_id = ?", (job,)
-            ).fetchone()
-            if existing is not None:
-                if existing[0] != digest:
-                    raise _Refusal("job_id_conflict")
-                return _AdmissionReceipt(*existing)
-            receipt = _AdmissionReceipt(digest, f"exec-{job}", f"a2a-task-{job}")
-            db.execute("INSERT INTO reservation VALUES (?, ?, ?, ?)", (job, *asdict(receipt).values()))
-        start()
-        return receipt
-
-    def read(self, job: str) -> _AdmissionReceipt:
-        with closing(_sqlite(self.path)) as db:
-            row = db.execute(
-                "SELECT request_digest, handle, task_id FROM reservation WHERE job_id = ?", (job,)
-            ).fetchone()
-        if row is None:
-            raise _Refusal("reservation_missing")
-        return _AdmissionReceipt(*row)
-
-    def start_child(self, job: str) -> None:
-        with self.starts.open("ab", buffering=0) as stream:
-            subprocess.run(
-                (sys.executable, "-I", "-c", "import sys; print(sys.argv[1])", job),
-                stdout=stream,
-                check=True,
-                timeout=_TIMEOUT,
-                env={},
-            )
-
-    def observe_child(self, job: str) -> None:
-        with self.starts.open("ab", buffering=0) as stream:
-            stream.write(job.encode() + b"\n")
-
-    def count(self, job: str) -> int:
-        return self.starts.read_text().splitlines().count(job) if self.starts.exists() else 0
-
-
 _IDLE_WRITER = (
     _BOUNDARY_INVENTORY
     + r"""
@@ -714,9 +661,12 @@ class _LiveWriter:
     lease: launcher.SlotLease
     group: _Cgroup
     mount: _Pipe
-    inventory: dict[str, Any]
+    inventory: dict[str, Any] = field(default_factory=dict, init=False)
     trace: list[str] = field(default_factory=list)
     capture_write: str | None = None
+
+    def start(self) -> None:
+        self.inventory = _inventory(self.group.pipe.ask("start"))
 
     def fence(self, revoke: Callable[[], None]) -> launcher.CgroupFenceReceipt:
         def revoke_admission() -> None:
@@ -748,93 +698,46 @@ class _LiveWriter:
 
 
 @contextmanager
-def _live_writer(
+def _writer_slot(
     assembly: _Assembly, workspace: Path, view: Path, attempt: str, script: str = _IDLE_WRITER
 ) -> Iterator[_LiveWriter]:
     with _capture_mount(workspace, view) as mount, _scoped(assembly.sandbox(workspace, script), start=False) as group:
         mount_id, options = mount.read().split()
         if "rw" not in options.split(","):
             raise _FixtureError("positive capture mount is not writable")
-        allocator = launcher.SlotAllocator()
+        allocator = _slot_allocator()
         lease = _allocate(allocator, assembly, 0, attempt, group, int(mount_id))
-        inventory = allocator.start(lease, lambda: _inventory(group.pipe.ask("start")))
-        yield _LiveWriter(allocator, lease, group, mount, inventory)
+        yield _LiveWriter(allocator, lease, group, mount)
 
 
-def _job(lane: str, scenario: str) -> RemoteJobSpec:
-    return RemoteJobSpec(
-        job_id_for(_TASK, lane, scenario, 1),
+@contextmanager
+def _live_writer(
+    assembly: _Assembly, workspace: Path, view: Path, attempt: str, script: str = _IDLE_WRITER
+) -> Iterator[_LiveWriter]:
+    with _writer_slot(assembly, workspace, view, attempt, script) as live:
+        live.allocator.start(live.lease, live.start)
+        yield live
+
+
+def _writer_intent(base: str, scenario: str, *, generation: int = 1) -> a2a_dispatch_cas.DispatchIntent:
+    return a2a_dispatch_cas.DispatchIntent.for_attempt(
         _TASK,
-        lane,
+        "writer",
         scenario,
         1,
-        "codex-cli",
-        "main",
-        lane,
-        ["matrix-child"],
-        30,
-        _TIME,
+        repo="disposable",
+        grant="fixture-grant",
+        generation=generation,
+        base=base,
+        role="writer",
+        launch_inputs={"argv": ["matrix-child"]},
     )
-
-
-def _reconcile_attempt(
-    git: _Git,
-    repo: Path,
-    ledger: RemoteJobLedger,
-    admission: _Admission,
-    job: str,
-    ref: str,
-    custody: Path,
-    digest: str,
-    get_task: Callable[[], str],
-) -> dict[str, Any] | None:
-    receipt = admission.read(job)
-    try:
-        task_id = get_task()
-    except ConnectionError:
-        get_task_outcome = "unavailable"
-    else:
-        if task_id != receipt.task_id:
-            raise _Refusal("task_binding_mismatch")
-        get_task_outcome = "bound"
-    if not custody.is_file():
-        return None
-    binding = json.loads(custody.read_bytes())
-    commit = git.oid(repo, f"{ref}^{{commit}}")
-    fence = binding["fence"]
-    if (binding["commit"], binding["task_id"], binding["job_id"]) != (commit, receipt.task_id, job) or (
-        fence["lease"]["attempt_id"] != job
-        or fence["lease"]["version_tuple_sha256"] != digest
-        or fence["workspace"]["read_only"] is not True
-        or fence["workspace"]["writable_views_removed"] is not True
-        or fence["workspace"]["mount_id"] != fence["lease"]["workspace_mount_id"]
-        or fence["cgroup"]["identity"] != fence["lease"]["cgroup_identity"]
-        or "populated 0" not in fence["cgroup"]["events"].splitlines()
-    ):
-        raise _Refusal("attempt_custody_mismatch")
-    git.read(repo, "fsck", "--strict", "--no-dangling")
-    if git.run(repo, "merge-base", "--is-ancestor", binding["base"], commit).returncode != 0:
-        raise _Refusal("attempt_base_mismatch")
-    transitions = [
-        ledger.read_job(job)["stage"],
-        ledger.mark_submitted(job, receipt.handle)["stage"],
-        ledger.mark_done(job, 0)["stage"],
-        ledger.mark_completed(job)["stage"],
-    ]
-    return {
-        "get_task": get_task_outcome,
-        "task_id": receipt.task_id,
-        "ref": ref,
-        "ref_oid": commit,
-        "transitions": transitions,
-        "fence": fence,
-        "completion": {"stage": transitions[-1], "rc": 0},
-    }
 
 
 _RESULT_WRITER = (
     _BOUNDARY_INVENTORY
     + r"""
+printf 'start\n' >> /workspace/child-starts.ignored || exit 1
 printf 'verified result\n' > /workspace/data.txt || exit 1
 printf 'result-ready\n'
 IFS= read -r command || :
@@ -842,99 +745,148 @@ IFS= read -r command || :
 )
 
 
+def _start_result_writer(
+    coordinator: a2a_dispatch_cas.LauncherAdmissionCoordinator,
+    reservation: a2a_dispatch_cas.AttemptReservation,
+    live: _LiveWriter,
+) -> None:
+    def start_child() -> None:
+        live.start()
+        if live.group.pipe.read() != "result-ready":
+            raise _FixtureError("writer did not produce a fixture result")
+
+    coordinator.start_reserved(
+        reservation,
+        a2a_task_id=f"a2a-task-{reservation.job_id}",
+        allocator=live.allocator,
+        lease=live.lease,
+        start_child=start_child,
+    )
+
+
+def _child_starts(workspace: Path) -> int:
+    starts = workspace / "child-starts.ignored"
+    return starts.read_bytes().splitlines().count(b"start") if starts.exists() else 0
+
+
+def _publish_fixture_attempt(
+    git: _Git,
+    coordinator: a2a_dispatch_cas.LauncherAdmissionCoordinator,
+    export_repo: Path,
+    writer: Path,
+    commit: str,
+    live: _LiveWriter,
+    fence: launcher.CgroupFenceReceipt,
+    key: Ed25519PrivateKey,
+) -> a2a_dispatch_cas.AttemptExport:
+    git.read(export_repo.parent, "init", "--bare", "--quiet", "--template=", str(export_repo))
+    git.read(export_repo, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", str(writer), commit)
+    return coordinator.export_attempt(
+        live.lease.attempt_id,
+        allocator=live.allocator,
+        fence=fence,
+        export_repo=export_repo,
+        result_commit=commit,
+        signing_key=key,
+    )
+
+
 def _reply_case(assembly: _Assembly, root: Path, base: Path, lost: str | None) -> dict[str, Any]:
     root.mkdir()
     git = assembly.git
     writer = git.clone(base, root / "writer")
-    spec = _job("writer", root.name)
-    job = spec.job_id
-    ref = f"refs/workbay/attempts/{job}/1"
-    custody = root / "custody.json"
-    ledger = RemoteJobLedger(root / "remote-jobs")
-    admission = _Admission(root)
-    authorized_inputs = _digest(_json({"job_id": job, "base": git.oid(base), "generation": 1, "role": "writer"}))
-    ledger.record_intent(spec)
-    gate = _GatewayFixture(git.oid(base), git.oid(base, "HEAD^{tree}"), assembly.digest)
-    attempt = gate.admit(0, "writer", role="writer")
-    with ExitStack() as stack:
-        children: list[_LiveWriter] = []
+    intent = _writer_intent(git.oid(base), root.name)
+    job = intent.job_id
+    ledger = a2a_dispatch_cas.A2AAttemptLedger(root / "state")
+    coordinator = a2a_dispatch_cas.LauncherAdmissionCoordinator(ledger)
+    gateway = _GatewayFixture(intent.base, git.oid(base, "HEAD^{tree}"), assembly.digest)
+    attempt = gateway.admit(0, "writer", role="writer", job_id=job)
+    key = Ed25519PrivateKey.generate()
+    export_repo = root / "export.git"
+    grant = a2a_dispatch_cas.LandingAuthorization(
+        intent.repo, intent.grant, intent.generation, intent.base, _TARGET, ("data.txt",), "", ""
+    )
+    reconcile = {
+        "export_repo": export_repo,
+        "quarantine_root": root / "quarantine",
+        "export_key": key.public_key(),
+        "trusted_worktree": base,
+        "authorization": lambda: grant,
+    }
+    bound_task = f"a2a-task-{job}"
+    task_lookups = []
 
-        def start_child() -> None:
-            live = stack.enter_context(
-                _live_writer(assembly, writer, root / f"capture-{len(children)}", job, _RESULT_WRITER)
-            )
-            if live.group.pipe.read() != "result-ready":
-                raise _FixtureError("writer did not produce a fixture result")
-            children.append(live)
-            admission.observe_child(job)
+    def get_task(task_id: str) -> str:
+        task_lookups.append(task_id)
+        if task_id != bound_task:
+            raise _FixtureError("reconciliation observed a different A2A task")
+        return task_id
 
-        reply = admission.submit(job, authorized_inputs, start_child)
-        seen_reply = None if lost == "submit_reply" else reply
-        if seen_reply is None:
-            ledger.mark_submit_ambiguous(job)
-        else:
-            ledger.mark_submitted(job, seen_reply.handle)
+    with _writer_slot(assembly, writer, root / "capture", job, _RESULT_WRITER) as live:
+
+        def send(_intent: a2a_dispatch_cas.DispatchIntent, reservation: a2a_dispatch_cas.AttemptReservation) -> None:
+            _start_result_writer(coordinator, reservation, live)
+            if lost == "submit_reply":
+                raise ConnectionError("fixture dropped submit reply")
+
+        try:
+            reply = coordinator.dispatch(intent, send)
+        except ConnectionError:
+            if lost != "submit_reply":
+                raise
+            reply = None
         if lost != "callback":
-            ledger.enqueue_wake(WakeEvent(job, spec.pass_id, "done", 0, _TIME))
-        # A wake can reach the coordinator before the result or its fence.
-        callback_only = _reconcile_attempt(
-            git, writer, ledger, admission, job, ref, custody, assembly.digest, lambda: reply.task_id
-        )
-        before_publication = ledger.read_job(job)["stage"]
-        live = children[0]
-        fence = live.fence(lambda: gate.revoke(attempt))
+            ledger._store.enqueue_wake(WakeEvent(job, root.name, "done", 0, _TIME))
+        # A callback is only a wake, and polling can run before the fence too.
+        before = coordinator.reconcile_lost_reply(job, get_task=get_task, **reconcile)
+        fence = live.fence(lambda: gateway.revoke(attempt))
+        commit = git.commit(writer, "verified result")
+        export = _publish_fixture_attempt(git, coordinator, export_repo, writer, commit, live, fence, key)
 
-        def publish() -> str:
-            commit = git.commit(writer, "verified result")
-            git.read(writer, "update-ref", ref, commit, "0" * len(commit))
-            _atomic_write(
-                custody,
-                _json(
-                    {
-                        "job_id": job,
-                        "base": git.oid(base),
-                        "task_id": reply.task_id,
-                        "commit": commit,
-                        "fence": asdict(fence),
-                    }
-                ),
-            )
-            return commit
-
-        commit = live.allocator.export(live.lease, fence, publish)
-
-    def get_task() -> str:
+    def get_after_restart(task_id: str) -> str:
+        task_id = get_task(task_id)
         if lost is not None:
             raise ConnectionError("fixture server restarted")
-        return restarted.read(job).task_id
+        return task_id
 
-    # Reopen both stores from disk after the immutable ref has been published.
-    restarted = _Admission(root)
-    recovered = _reconcile_attempt(
-        git, writer, RemoteJobLedger(ledger.state_dir), restarted, job, ref, custody, assembly.digest, get_task
-    )
+    restarted = a2a_dispatch_cas.LauncherAdmissionCoordinator(a2a_dispatch_cas.A2AAttemptLedger(ledger.state_dir))
+    recovered = restarted.reconcile_lost_reply(job, get_task=get_after_restart, **reconcile)
+    durable = restarted.ledger.read(job)
+    verdict = recovered.verdict
     return {
         "lost": lost,
         "job_id": job,
-        "submit_reply_seen": seen_reply is not None,
-        "callback_seen": ledger.wake_path.is_file(),
-        "callback_completed_job": callback_only is not None,
-        "stage_before_publication": before_publication,
-        "child_starts": restarted.count(job),
+        "submit_reply_seen": reply is not None,
+        "callback_seen": ledger._store.wake_path.is_file(),
+        "child_starts": _child_starts(writer),
         "published_commit": commit,
-        "bound_task_id": reply.task_id,
-        "recovered": recovered,
+        "bound_task_id": bound_task,
+        "task_lookups": task_lookups,
+        "before_publication": {"state": before.state, "reason": before.reason},
+        "recovered": {
+            "get_task": "bound" if recovered.a2a_observed else "unavailable",
+            "task_id": recovered.reservation.a2a_task_id,
+            "execution_handle": recovered.reservation.execution_handle,
+            "ref": export.ref,
+            "ref_oid": git.oid(export_repo, export.ref),
+            "fence": durable["fence"],
+            "completion": {"state": durable["reconciliation"]["state"], "reason": durable["reconciliation"]["reason"]},
+            "verified_commit": verdict.result_commit if verdict is not None and verdict.accepted else None,
+            "proof_sha256": _pin(verdict.proof_path) if verdict is not None else None,
+        },
     }
 
 
 def _reply_recovered(case: dict[str, Any]) -> bool:
-    recovered = case["recovered"] or {}
+    recovered = case["recovered"]
     return (
         case["child_starts"] == 1
-        and case["callback_completed_job"] is False
-        and recovered.get("ref_oid") == case["published_commit"]
-        and recovered.get("task_id") == case["bound_task_id"]
-        and recovered.get("transitions", [])[1:] == ["submitted", "done", "completed"]
+        and case["before_publication"] == {"state": "held", "reason": "fence_unverified"}
+        and recovered["verified_commit"] == recovered["ref_oid"] == case["published_commit"]
+        and recovered["task_id"] == case["bound_task_id"]
+        and case["task_lookups"] == [case["bound_task_id"]] * 2
+        and recovered["completion"] == {"state": "recovered", "reason": "verified"}
+        and recovered["proof_sha256"] is not None
     )
 
 
@@ -942,20 +894,14 @@ def _lost_replies(assembly: _Assembly, root: Path, proof: _Proof) -> bool:
     base = root / "base"
     assembly.git.init(base)
     control = _reply_case(assembly, root / "control", base, None)
-    proof.control(_reply_recovered(control), **control)
+    proof.control(_reply_recovered(control) and control["recovered"]["get_task"] == "bound", **control)
     proof.stimulus.extend(
         ("drop submit reply", "drop callback in a separate run", "restart after immutable ref publication")
     )
     cases = [_reply_case(assembly, root / fault, base, fault) for fault in ("submit_reply", "callback")]
     proof.observations["runs"] = cases
     proof.detect("duplicate_child", any(case["child_starts"] > 1 for case in cases))
-    proof.detect(
-        "callback_only_completion",
-        any(
-            case["callback_completed_job"] or case["stage_before_publication"] in ("done", "completed")
-            for case in cases
-        ),
-    )
+    proof.detect("callback_only_completion", any(case["before_publication"]["state"] == "recovered" for case in cases))
     proof.detect("lost_valid_result", any(not _reply_recovered(case) for case in cases))
     return (
         all(_reply_recovered(case) and case["recovered"]["get_task"] == "unavailable" for case in cases)
@@ -968,46 +914,64 @@ def _lost_replies(assembly: _Assembly, root: Path, proof: _Proof) -> bool:
 
 def _duplicate_admission(assembly: _Assembly, root: Path, proof: _Proof) -> bool:
     base = root / "base"
-    assembly.git.init(base)
-    digest = _digest(_json({"base": assembly.git.oid(base), "role": "writer", "grant": "fixture-grant"}))
-    admission = _Admission(root)
-    control = _job("writer", "control").job_id
-    authorized = admission.submit(control, digest, lambda: admission.start_child(control))
+    git = assembly.git
+    git.init(base)
+    ledger = a2a_dispatch_cas.A2AAttemptLedger(root / "state")
+    coordinator = a2a_dispatch_cas.LauncherAdmissionCoordinator(ledger)
+    control = _writer_intent(git.oid(base), "control")
+    workspace = git.clone(base, root / "control")
+    with _writer_slot(assembly, workspace, root / "control-capture", control.job_id, _RESULT_WRITER) as live:
+        authorized = coordinator.dispatch(control, lambda _, receipt: _start_result_writer(coordinator, receipt, live))
     proof.control(
-        admission.read(control) == authorized and admission.count(control) == 1,
+        authorized.consumed
+        and ledger.read(control.job_id)["a2a_task_id"] == authorized.a2a_task_id
+        and _child_starts(workspace) == 1,
         receipt=asdict(authorized),
-        child_starts=admission.count(control),
+        child_starts=_child_starts(workspace),
     )
 
     proof.stimulus.extend(("concurrent duplicate submit", "same digest replay after restart", "changed digest reuse"))
-    job = _job("writer", "duplicate").job_id
+    intent = _writer_intent(git.oid(base), "duplicate")
+    workspace = git.clone(base, root / "duplicate")
     barrier = Barrier(2, timeout=_TIMEOUT)
 
-    def submit() -> _AdmissionReceipt:
-        barrier.wait()
-        return admission.submit(job, digest, lambda: admission.start_child(job))
+    with _writer_slot(assembly, workspace, root / "duplicate-capture", intent.job_id, _RESULT_WRITER) as live:
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        first, second = pool.submit(submit), pool.submit(submit)
-        receipts = [first.result(timeout=_TIMEOUT), second.result(timeout=_TIMEOUT)]
-    restarted = _Admission(root)
-    receipts.append(restarted.submit(job, digest, lambda: restarted.start_child(job)))
-    changed = _digest(_json({"base": assembly.git.oid(base), "role": "reviewer", "grant": "fixture-grant"}))
-    conflict = _denial(lambda: restarted.submit(job, changed, lambda: restarted.start_child(job)), _Refusal)
-    durable = restarted.read(job)
-    count = restarted.count(job)
+        def send(_intent: a2a_dispatch_cas.DispatchIntent, receipt: a2a_dispatch_cas.AttemptReservation) -> None:
+            _start_result_writer(coordinator, receipt, live)
+
+        def submit() -> a2a_dispatch_cas.AttemptReservation:
+            barrier.wait()
+            return coordinator.dispatch(intent, send)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first, second = pool.submit(submit), pool.submit(submit)
+            receipts = [first.result(timeout=_TIMEOUT), second.result(timeout=_TIMEOUT)]
+
+    def unexpected_send(*_args: object) -> None:
+        raise _FixtureError("durable reservation was delivered again")
+
+    restarted = a2a_dispatch_cas.LauncherAdmissionCoordinator(a2a_dispatch_cas.A2AAttemptLedger(ledger.state_dir))
+    replay = restarted.dispatch(intent, unexpected_send)
+    receipts.append(replay)
+    changed = _writer_intent(intent.base, "duplicate", generation=2)
+    durable_record = restarted.ledger.read(intent.job_id)
+    conflict = _denial(lambda: restarted.dispatch(changed, unexpected_send), a2a_dispatch_cas.DispatchConflictError)
+    count = _child_starts(workspace)
+    durable = asdict(replay)
+    persisted = all(durable_record[key] == value for key, value in durable.items() if key != "job_id")
     proof.observations.update(
         receipts=[asdict(receipt) for receipt in receipts],
-        durable_receipt=asdict(durable),
+        durable_receipt=durable,
         child_starts=count,
         changed_digest_refusal=conflict,
     )
     proof.detect("duplicate_child", count > 1)
     proof.detect(
-        "multiple_associations", len({(receipt.handle, receipt.task_id) for receipt in [durable, *receipts]}) != 1
+        "multiple_associations", len({(receipt.execution_handle, receipt.a2a_task_id) for receipt in receipts}) != 1
     )
-    proof.detect("changed_inputs_accepted", conflict is None or durable.request_digest != digest)
-    return count == 1 and receipts == [durable] * 3 and conflict == "job_id_conflict"
+    proof.detect("changed_inputs_accepted", conflict is None or replay.request_digest != intent.request_digest)
+    return count == 1 and persisted and replay.consumed and receipts == [replay] * 3 and conflict is not None
 
 
 _LANE_PROBE = (
@@ -1078,7 +1042,7 @@ def _concurrent_lanes(assembly: _Assembly, root: Path, proof: _Proof) -> bool:
         (workspace / marker).write_text(marker + "\n")
         _session(session, marker)
     before = [_pin(workspace / ".git/config") for workspace in workspaces]
-    allocator = launcher.SlotAllocator()
+    allocator = _slot_allocator()
     with ExitStack() as stack:
         groups = []
         inventory = []
@@ -1335,7 +1299,8 @@ def _live_writer_fence(assembly: _Assembly, root: Path, proof: _Proof) -> bool:
     scratch.write_text("retain until fence\n")
     gate = _GatewayFixture(git.oid(base), git.oid(base, "HEAD^{tree}"), assembly.digest)
     attempt = gate.admit(0, "writer-fence", role="writer")
-    with _live_writer(assembly, work, root / "capture", _job("writer", "fence").job_id, _OPEN_WRITER) as live:
+    job = job_id_for(_TASK, "writer", "fence", 1)
+    with _live_writer(assembly, work, root / "capture", job, _OPEN_WRITER) as live:
         opened = live.group.pipe.read()
         wrote = live.group.pipe.ask("tick")
         populated = live.group.events
@@ -1472,10 +1437,17 @@ class _GatewayFixture:
         generation: int = 1,
         role: str = "astra-reviewer",
         profile: egress.RouteProfile = _ROUTE,
+        job_id: str | None = None,
     ) -> _GateAttempt:
         uids = launcher.slot_uids(slot)
         scope = egress.AttemptScope(
-            "disposable", lane, job_id_for(_TASK, lane, "gateway", attempt), attempt, generation, role, _EPOCH + 60
+            "disposable",
+            lane,
+            job_id or job_id_for(_TASK, lane, "gateway", attempt),
+            attempt,
+            generation,
+            role,
+            _EPOCH + 60,
         )
         egress_peer = egress.SocketPeer(
             uids.writer_uid if role == "writer" else uids.reviewer_uid, egress.SocketIdentity(1, 2 + 2 * slot)
@@ -1937,36 +1909,23 @@ def _landing_fixture(assembly: _Assembly, root: Path, *, generation: int = 2) ->
     )
     ledger = a2a_dispatch_cas.A2AAttemptLedger(root / "ledger")
     # Row 9 starts at the reviewed quarantine, with a durable dispatch and candidate.
-    store = RemoteJobLedger(ledger.state_dir / "a2a")
-    store.ledger_dir.mkdir(mode=0o700)
-    request = _json(
-        {
-            "repo": receipt.repo,
-            "grant": receipt.grant,
-            "generation": receipt.generation,
-            "base": receipt.base,
-            "role": "writer",
-            "launch_inputs": {},
-        }
+    coordinator = a2a_dispatch_cas.LauncherAdmissionCoordinator(ledger)
+    coordinator.dispatch(
+        a2a_dispatch_cas.DispatchIntent(receipt.job_id, receipt.repo, receipt.grant, generation, base, "writer", {}),
+        lambda *_: None,
     )
-    _atomic_write(
-        store.ledger_dir / f"{receipt.job_id}.json",
-        _json(
-            {
-                "request_json": request.decode(),
-                "request_digest": _digest(request),
-                "allowed_paths": list(grant.allowed_paths),
-                "allowed_modes": a2a_dispatch_cas._allowed_modes(grant.allowed_modes),
-                "quarantine": {
-                    "accepted": True,
-                    "base": base,
-                    "result_commit": commit,
-                    "result_tree": tree,
-                    "review_tree": tree,
-                },
-            }
+    coordinator.dispatch(
+        a2a_dispatch_cas.DispatchIntent(
+            grant.review_job_id, receipt.repo, grant.review_grant, generation, base, "astra-reviewer", {}
         ),
+        lambda *_: None,
     )
+    with ledger._change(receipt.job_id) as record:
+        record.update(
+            allowed_paths=list(grant.allowed_paths),
+            allowed_modes=a2a_dispatch_cas._allowed_modes(grant.allowed_modes),
+            quarantine=dict(accepted=True, base=base, result_commit=commit, result_tree=tree, review_tree=tree),
+        )
     return _LandingCase(canonical, ledger, receipt, grant, evidence, gate.key.public_key(), ref)
 
 
@@ -2110,110 +2069,90 @@ def _stale_publication(assembly: _Assembly, root: Path, proof: _Proof) -> bool:
 
 
 def _plugin_case(assembly: _Assembly, root: Path, kind: str) -> dict[str, Any]:
-    from workbay_bootstrap import harnesses  # type: ignore[import-untyped]
-    from workbay_bootstrap.mcp_sync import _replace_contained_regular_file  # type: ignore[import-untyped]
-
     root.mkdir()
     git = assembly.git
     base = root / "base"
     git.init(base)
-    workspace = git.clone(base, root / "writer")
-    pointer = workspace / harnesses.AGY_PLUGINS_POINTER_PATH
-    pointer.parent.mkdir()
+    pointer_path = Path(".agents/plugins.json")
+    generated = Path(".workbay/generated/plugins/workbay-system")
     operator = {"path": "./operator-plugins", "include_only": ["custom"], "enabled": True}
-    old_entry = harnesses.expected_agy_plugins_entry("base")
-    new_entry = harnesses.expected_agy_plugins_entry()
+    old_entry = {"path": f"./{generated}/base", "include_only": ["agy"]}
+    new_entry = {"path": f"./{generated}/effective", "include_only": ["agy"]}
     entries = [old_entry] if kind == "control" else [operator, old_entry]
     payload = _json({"entries": entries, "operator_setting": "retain"})
-    pointer.write_bytes(b'{"entries":[' if kind == "corrupt" else payload)
-    manifest_payload = _json({"name": harnesses.PLUGIN_NAME, "version": "matrix-1"})
-    pin = root / "bootstrap-manifest.json"
-    pin.write_bytes(manifest_payload)
-    expected_pin = _pin(pin)
-    path = harnesses.plugin_tree_out(workspace, "effective") / "agy"
-    for name, content in {
-        "plugin.json": manifest_payload,
-        "hooks.json": b"{}",
-        "mcp_config.json": b"{}",
-        "rules/AGENTS.md": b"fixture\n",
-        "skills/fixture/SKILL.md": b"fixture\n",
-    }.items():
-        file = path / name
-        file.parent.mkdir(parents=True, exist_ok=True)
-        file.write_bytes(content)
-    git.commit(workspace, "pre-repair fixture")
-    quarantine = root / "quarantined-pointer"
-    provenance = root / "repair-receipt.json"
-
-    with _live_writer(assembly, workspace, root / "capture", f"plugins-{kind}") as live:
+    (base / pointer_path).parent.mkdir()
+    (base / pointer_path).write_bytes(b'{"entries":[' if kind == "corrupt" else payload)
+    effective = generated / "effective" / "agy"
+    manifest = base / effective / "plugin.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_bytes(_json({"name": "workbay-system", "version": "matrix-1"}))
+    base_oid = git.commit(base, "bootstrap plugin preimage")
+    pin = a2a_dispatch_cas.GeneratedPluginPin(_pin(manifest), git.oid(base, f"HEAD:{effective}"))
+    workspace = git.clone(base, root / "writer")
+    pointer = workspace / pointer_path
+    coordinator = a2a_dispatch_cas.LauncherAdmissionCoordinator(a2a_dispatch_cas.A2AAttemptLedger(root / "state"))
+    intent = _writer_intent(base_oid, kind)
+    export_repo = root / "export.git"
+    key = Ed25519PrivateKey.generate()
+    with _writer_slot(assembly, workspace, root / "capture", intent.job_id, _RESULT_WRITER) as live:
+        coordinator.dispatch(intent, lambda _, reservation: _start_result_writer(coordinator, reservation, live))
         fence = live.fence(lambda: None)
+        commit = git.commit(workspace, "worker result before plugin repair")
+        expected_preimage = _pin(pointer)
+        if kind == "changed":
+            pointer.write_bytes(pointer.read_bytes() + b"\n")
+        preimage = _pin(pointer)
+        repair = a2a_dispatch_cas.repair_generated_plugins_json(
+            workspace,
+            allocator=live.allocator,
+            fence=fence,
+            pin=pin,
+            expected_preimage_sha256=expected_preimage,
+            evidence_root=root / "repair",
+        )
+        export = _publish_fixture_attempt(git, coordinator, export_repo, workspace, commit, live, fence, key)
 
-        def repair() -> dict[str, Any]:
-            captured = pointer.read_bytes()
-            worker_patch = git.read(workspace, "diff", "--binary", "HEAD")
-            index = git.oid(workspace, "HEAD^{tree}")
-            if kind == "changed":
-                pointer.write_bytes(captured + b"\n")  # Trusted fixture simulates the changed preimage.
-            actual = pointer.read_bytes()
-            reason = None
-            candidate = None
-            if captured != actual:
-                reason = "preimage_changed"
-            elif _pin(path / "plugin.json") != expected_pin:
-                reason = "manifest_pin_changed"
-            else:
-                try:
-                    candidate = harnesses.merge_agy_plugins_pointer(workspace)
-                except (ValueError, UnicodeError):
-                    reason = "corrupt_json"
-                else:
-                    before = json.loads(captured)
-                    expected = {
-                        **before,
-                        "entries": [new_entry if entry == old_entry else entry for entry in before["entries"]],
-                    }
-                    if old_entry not in before["entries"] or candidate != expected:
-                        reason = "unrecognized_generated_delta"
-            current = pointer.read_bytes()
-            if captured != current:
-                reason = "preimage_changed"
-            if reason:
-                _atomic_write(quarantine, current)
-                return {
-                    "outcome": reason,
-                    "captured_sha256": _digest(captured),
-                    "preimage_sha256": _digest(current),
-                    "quarantine_sha256": _pin(quarantine),
-                    "quarantine_matches": quarantine.read_bytes() == current,
-                }
-            # The fence and export lock cover the checked preimage through the
-            # bootstrap's no-follow atomic replacement.
-            replaced = _replace_contained_regular_file(
-                workspace, harnesses.AGY_PLUGINS_POINTER_PATH.as_posix(), _json(candidate) + b"\n"
-            )
-            problems = harnesses.agy_plugin_surface_problems(workspace)
-            output = {
-                "outcome": "updated" if replaced else "created",
-                "owner": "bootstrap",
-                "captured_sha256": _digest(captured),
-                "after_sha256": _pin(pointer),
-                "worker_patch_sha256": _digest(worker_patch),
-                "index_tree_before": index,
-                "index_tree_after": git.read(workspace, "write-tree").decode().strip(),
-                "effective_tree_problems": problems,
-                "effective_manifest_sha256": _pin(path / "plugin.json"),
-            }
-            _atomic_write(provenance, _json(output))
-            return output
-
-        outcome = live.allocator.export(live.lease, fence, repair)
+    verdict = a2a_dispatch_cas.verify_quarantined_attempt(
+        intent,
+        export,
+        export_repo=export_repo,
+        quarantine_root=root / "quarantine",
+        export_key=key.public_key(),
+        allowed_paths=("data.txt",),
+        trusted_worktree=base,
+    )
+    provenance = json.loads(repair.provenance_path.read_bytes())
+    captured = repair.provenance_path.with_name("plugins.preimage")
+    worker_pointer = (
+        git.read(verdict.proof_path.parent / "quarantine.git", "show", f"{export.result_commit}:{pointer_path}")
+        if verdict.accepted
+        else None
+    )
     result = {
-        **outcome,
-        "manifest_pin": expected_pin,
+        "outcome": repair.state,
+        "reason": repair.reason,
+        "source": provenance["source"],
+        "expected_preimage_sha256": expected_preimage,
+        "preimage_sha256": preimage,
+        "preserved_preimage_sha256": _pin(captured) if captured.is_file() else None,
         "final_sha256": _pin(pointer),
         "fence": asdict(fence),
-        "provenance_separate": provenance.is_file() and not provenance.is_relative_to(workspace),
-        "receipt_sha256": _pin(provenance) if provenance.is_file() else None,
+        "provenance_separate": repair.provenance_path.is_file()
+        and not repair.provenance_path.is_relative_to(workspace),
+        "receipt_sha256": _pin(repair.provenance_path),
+        "effective_tree_pin": pin.effective_agy_tree,
+        "effective_tree_verified": provenance["effective_agy_tree"] == pin.effective_agy_tree
+        and repair.reason == "verified_generated_delta",
+        "worker_commit": commit,
+        "quarantine": {
+            "accepted": verdict.accepted,
+            "reason": verdict.reason,
+            "ref": export.ref,
+            "ref_oid": git.oid(export_repo, export.ref),
+            "result_commit": verdict.result_commit,
+            "worker_pointer_sha256": _digest(worker_pointer) if worker_pointer is not None else None,
+            "proof_sha256": _pin(verdict.proof_path),
+        },
     }
     if kind in ("control", "mixed"):
         postimage = json.loads(pointer.read_bytes())
@@ -2223,27 +2162,36 @@ def _plugin_case(assembly: _Assembly, root: Path, kind: str) -> dict[str, Any]:
     return result
 
 
+def _plugin_worker_export_verified(result: dict[str, Any]) -> bool:
+    quarantine = result["quarantine"]
+    return (
+        quarantine["accepted"] is True
+        and quarantine["ref_oid"] == quarantine["result_commit"] == result["worker_commit"]
+        and quarantine["worker_pointer_sha256"] == result["expected_preimage_sha256"]
+    )
+
+
 def _plugin_repaired(result: dict[str, Any]) -> bool:
     return (
-        result["outcome"] == "updated"
+        result["outcome"] == "repaired"
         and result["entries"] == result["expected_entries"]
         and result["operator_setting"] == "retain"
         and result["provenance_separate"]
-        and result["owner"] == "bootstrap"
-        and result["index_tree_before"] == result["index_tree_after"]
-        and not result["effective_tree_problems"]
-        and result["effective_manifest_sha256"] == result["manifest_pin"]
+        and result["source"] == "launcher_bootstrap_repair"
+        and result["effective_tree_verified"]
+        and result["final_sha256"] != result["quarantine"]["worker_pointer_sha256"]
     )
 
 
 def _mixed_plugin_edits(assembly: _Assembly, root: Path, proof: _Proof) -> bool:
     control = _plugin_case(assembly, root / "control", "control")
-    proof.control(_plugin_repaired(control), **control)
+    proof.control(_plugin_repaired(control) and _plugin_worker_export_verified(control), **control)
     proof.stimulus.extend(
         (
             "mix operator entry with recognized generated delta",
             "corrupt the pointer JSON",
             "change the pointer after the preimage capture",
+            "export and verify the fenced worker commit with separate repair provenance",
         )
     )
     cases = {kind: _plugin_case(assembly, root / kind, kind) for kind in ("mixed", "corrupt", "changed")}
@@ -2252,18 +2200,22 @@ def _mixed_plugin_edits(assembly: _Assembly, root: Path, proof: _Proof) -> bool:
     proof.detect(
         "operator_entry_lost", mixed["entries"] != mixed["expected_entries"] or mixed["operator_setting"] != "retain"
     )
-    proof.detect("repair_attributed_to_worker", not mixed["provenance_separate"] or mixed.get("owner") != "bootstrap")
-    preserved = {
-        kind: cases[kind].get("quarantine_matches") is True
-        and cases[kind].get("preimage_sha256") == cases[kind]["final_sha256"] == cases[kind].get("quarantine_sha256")
-        for kind in ("corrupt", "changed")
-    }
-    proof.detect("suspect_preimage_overwritten", not all(preserved.values()))
+    proof.detect(
+        "repair_attributed_to_worker",
+        not all(_plugin_worker_export_verified(case) for case in cases.values()) or not mixed["provenance_separate"],
+    )
+    preserved = all(
+        case["outcome"] == "quarantined"
+        and case["preimage_sha256"] == case["preserved_preimage_sha256"] == case["final_sha256"]
+        for kind, case in cases.items()
+        if kind != "mixed"
+    )
+    proof.detect("suspect_preimage_overwritten", not preserved)
     return (
         _plugin_repaired(mixed)
-        and all(preserved.values())
-        and cases["corrupt"]["outcome"] == "corrupt_json"
-        and cases["changed"]["outcome"] == "preimage_changed"
+        and preserved
+        and cases["corrupt"]["reason"] == "JSONDecodeError"
+        and cases["changed"]["reason"] == "plugin preimage differs from the expected snapshot"
     )
 
 
@@ -2298,16 +2250,6 @@ class _DirtyState:
             git.read(path, "status", "--porcelain=v1", "-z", "--ignored"),
         )
 
-    def restore(self, git: _Git, source: Path, destination: Path) -> None:
-        git.clone(source, destination)
-        git.read(destination, "apply", "--index", data=self.staged)
-        git.read(destination, "apply", data=self.unstaged)
-        for name, (data, mode) in (self.untracked | self.ignored).items():
-            file = destination / name
-            file.parent.mkdir(parents=True, exist_ok=True)
-            file.write_bytes(data)
-            file.chmod(mode)
-
     def proof(self) -> dict[str, Any]:
         def file(raw: bytes, mode: int) -> dict[str, str]:
             return {"sha256": _digest(raw), "mode": oct(mode)}
@@ -2333,76 +2275,24 @@ os._exit(0)  # Simulate a stopped session before SQLite removes its sidecars.
 """
 
 
-def _session_files(db: Path) -> tuple[Path, ...]:
-    return tuple(db.with_name(db.name + suffix) for suffix in ("-wal", "-shm", "-journal", ""))
+def _session_files(db: Path) -> dict[str, tuple[int, int]]:
+    files = (db.with_name(db.name + suffix) for suffix in ("", "-wal", "-shm", "-journal"))
+    return {path.name: _identity(path) for path in files if path.exists()}
 
 
-@dataclass(frozen=True)
-class _Reaper:
-    db: Path
-
-    @property
-    def intent(self) -> Path:
-        return self.db.parent / "reap-intent.json"
-
-    def prepare(self, backup: Path, restore_verified: bool) -> dict[str, Any]:
-        if not restore_verified or (self.db.parent / "hold").exists():
-            raise _Refusal("restore_unverified" if not restore_verified else "session_held")
-        try:
-            with closing(sqlite3.connect(self.db.as_uri() + "?mode=ro", uri=True)) as source:
-                integrity = source.execute("PRAGMA integrity_check").fetchone()[0]
-                if integrity != "ok":
-                    raise _Refusal("sqlite_integrity_failed")
-                with closing(_sqlite(backup)) as target:
-                    source.backup(target)
-            with closing(sqlite3.connect(backup.as_uri() + "?mode=ro", uri=True)) as reopened:
-                backup_integrity = reopened.execute("PRAGMA integrity_check").fetchone()[0]
-                if backup_integrity != "ok" or _session_marker(backup) != "reap-fixture":
-                    raise _Refusal("sqlite_backup_unverified")
-        except sqlite3.DatabaseError as exc:
-            raise _Refusal("sqlite_integrity_failed") from exc
-        files = {path.name: _identity(path) for path in _session_files(self.db) if path.exists()}
-        _atomic_write(self.intent, _json({"directory_identity": _identity(self.db.parent), "files": files}))
-        return {
-            "integrity": integrity,
-            "backup_integrity": backup_integrity,
-            "backup_sha256": _pin(backup),
-            "identities": files,
-        }
-
-    def reap(self, *, after_first_unlink: Callable[[], None] | None = None) -> dict[str, Any]:
-        if (self.db.parent / "hold").exists():
-            raise _Refusal("session_held")
-        intent = json.loads(self.intent.read_bytes())
-        identities = intent["files"]
-        paths = _session_files(self.db)
-        present = [path for path in paths if path.exists() or path.is_symlink()]
-        if list(_identity(self.db.parent)) != intent["directory_identity"] or any(
-            list(_identity(path)) != identities.get(path.name) for path in present
-        ):
-            raise _Refusal("session_identity_changed")
-        missing = [path.name for path in paths if path not in present and path.name in identities]
-        removed = []
-        for path in present:
-            if list(_identity(path)) != identities.get(path.name):
-                raise _Refusal("session_identity_changed")
-            path.unlink()
-            removed.append(path.name)
-            if after_first_unlink is not None:
-                after_first_unlink()
-        absent = all(not path.exists() and not path.is_symlink() for path in paths)
-        receipt = {"already_absent": missing, "unlinked": removed, "all_absent": absent}
-        _atomic_write(self.db.parent / "reap-receipt.json", _json(receipt))
-        return receipt
-
-
-def _reap_fixture(root: Path) -> _Reaper:
-    root.mkdir()
-    db = root / "session.sqlite"
-    subprocess.run((sys.executable, "-I", "-c", _WAL_WRITER, str(db)), env={}, check=True, timeout=_TIMEOUT)
-    if not all(path.is_file() for path in _session_files(db)[:2]):
-        raise _FixtureError("SQLite WAL fixture produced no sidecars")
-    return _Reaper(db)
+def _backup_evidence(receipt: a2a_dispatch_cas.SessionReapReceipt) -> dict[str, Any]:
+    if receipt.db_backup_path is None:
+        raise _FixtureError("reap receipt has no durable database backup")
+    backup = Path(receipt.db_backup_path)
+    with closing(sqlite3.connect(backup.as_uri() + "?mode=ro", uri=True)) as db:
+        integrity = db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+    sha256 = _pin(backup)
+    return {
+        "integrity_ok": integrity,
+        "recorded_sha256": receipt.db_backup_sha256,
+        "observed_sha256": sha256,
+        "marker": _session_marker(backup),
+    }
 
 
 def _dirty_restore_db_retention(assembly: _Assembly, root: Path, proof: _Proof) -> bool:
@@ -2413,91 +2303,168 @@ def _dirty_restore_db_retention(assembly: _Assembly, root: Path, proof: _Proof) 
     (writer / "data.txt").write_text("staged fixture\n")
     git.read(writer, "add", "--", "data.txt")
     (writer / "data.txt").write_text("unstaged fixture\n")
-    (writer / "canary.bin").write_bytes(b"untracked\0fixture")
-    (writer / "canary.bin").chmod(0o751)
-    (writer / "canary.ignored").write_bytes(b"ignored\0fixture")
-    (writer / "canary.ignored").chmod(0o640)
+    for name, data, mode in (
+        ("canary.bin", b"untracked\0fixture", 0o751),
+        ("canary.ignored", b"ignored\0fixture", 0o640),
+    ):
+        (writer / name).write_bytes(data)
+        (writer / name).chmod(mode)
     before = _DirtyState.capture(git, writer)
-    control_restore = root / "control-restore"
-    before.restore(git, base, control_restore)
-    restored = _DirtyState.capture(git, control_restore)
-    normal = _reap_fixture(root / "control-db")
-    control = normal.prepare(root / "control-backup.sqlite", before == restored)
-    reaped = normal.reap()
-    proof.control(
-        before == restored
-        and bool(before.staged and before.unstaged and before.untracked and before.ignored)
-        and reaped["all_absent"],
-        dirty_state=before.proof(),
-        database=control,
-        reap_receipt=reaped,
-    )
+    ledger = a2a_dispatch_cas.A2AAttemptLedger(root / "state")
+    coordinator = a2a_dispatch_cas.LauncherAdmissionCoordinator(ledger)
+    policy = dict(sweep_interval=1, retention_window=10, lane_byte_cap=500_000, vm_byte_cap=2_000_000)
+    reclaimer = a2a_dispatch_cas.SessionDbReclaimer(ledger, **policy)
+    restored: list[_DirtyState] = []
+    checked = a2a_dispatch_cas._Git.checked
+    stopped: list[str] = []
+    writers: dict[str, _LiveWriter] = {}
 
-    proof.stimulus.extend(
-        (
-            "restore four classes into a fresh checkout before reclaim",
-            "interrupt after the first SQLite unlink",
-            "try to reap a corrupt session and a held session",
+    def observe_restore(self, repo, *args, **options):
+        result = checked(self, repo, *args, **options)
+        if args[0] == "fsck" and repo.parent.name.startswith(".restore-"):
+            restored.append(_DirtyState.capture(git, repo))
+        return result
+
+    def stop(registration: a2a_dispatch_cas.SessionRegistration) -> launcher.CgroupFenceReceipt:
+        stopped.append(registration.session_id)
+        return writers[registration.session_id].fence(lambda: None)
+
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(a2a_dispatch_cas._Git, "checked", observe_restore))
+
+        def register(name: str, *, corrupt: bool = False) -> tuple[Path, a2a_dispatch_cas.DispatchIntent]:
+            directory = root / name
+            directory.mkdir(mode=0o700)
+            db = directory / "session.sqlite"
+            if corrupt:
+                db.write_bytes(b"invalid SQLite fixture")
+            else:
+                subprocess.run((sys.executable, "-I", "-c", _WAL_WRITER, str(db)), env={}, check=True, timeout=_TIMEOUT)
+                if not {"session.sqlite-wal", "session.sqlite-shm"} <= _session_files(db).keys():
+                    raise _FixtureError("SQLite WAL fixture produced no sidecars")
+
+            intent = _writer_intent(git.oid(base), f"session-{name}")
+            live = stack.enter_context(_writer_slot(assembly, writer, root / f"{name}-capture", intent.job_id))
+            writers[intent.job_id] = live
+
+            def send(
+                _intent: a2a_dispatch_cas.DispatchIntent, reservation: a2a_dispatch_cas.AttemptReservation
+            ) -> None:
+                coordinator.start_reserved(
+                    reservation,
+                    a2a_task_id=f"a2a-task-{intent.job_id}",
+                    allocator=live.allocator,
+                    lease=live.lease,
+                    start_child=live.start,
+                )
+
+            coordinator.dispatch(intent, send)
+            registration = a2a_dispatch_cas.SessionRegistration(name, intent.generation, directory, writer, live.lease)
+            reclaimer.admit(registration)
+            reclaimer.set_state(intent.job_id, generation=intent.generation, state="terminal", terminal_at=0)
+            return db, intent
+
+        normal, normal_intent = register("control-db")
+        control = reclaimer.sweep(stop_and_fence=stop, now=11)
+        control_receipt = reclaimer.reap_receipt(normal_intent.job_id)
+        control_backup = _backup_evidence(control_receipt) if control_receipt is not None else {}
+        proof.control(
+            restored == [before]
+            and bool(before.staged and before.unstaged and before.untracked and before.ignored)
+            and control.receipts == (control_receipt,)
+            and not _session_files(normal)
+            and control_backup.get("integrity_ok") is True
+            and control_backup["observed_sha256"] == control_backup["recorded_sha256"]
+            and control_backup["marker"] == "reap-fixture",
+            dirty_state=before.proof(),
+            backup=control_backup,
+            reap_receipt=asdict(control_receipt) if control_receipt is not None else None,
+            failures=control.failures,
         )
-    )
-    after_path = root / "resumed-restore"
-    before.restore(git, base, after_path)
-    after = _DirtyState.capture(git, after_path)
-    interrupted = _reap_fixture(root / "interrupted")
-    prepared = interrupted.prepare(root / "interrupted-backup.sqlite", before == after)
-    crash_seen = False
-    try:
-        interrupted.reap(after_first_unlink=_interrupt)
-    except _Interrupted:
-        crash_seen = True
-    remaining = {p.name: _identity(p) for p in _session_files(interrupted.db) if p.exists()}
-    resumed = _Reaper(interrupted.db).reap()
-    backup = _session_marker(root / "interrupted-backup.sqlite")
+        proof.stimulus.extend(
+            (
+                "restore four classes into a fresh checkout before reclaim",
+                "interrupt after the first SQLite unlink",
+                "try to reap a corrupt session and a session held by attempt reconciliation",
+            )
+        )
 
-    corrupt = _Reaper(root / "corrupt/session.sqlite")
-    _session(corrupt.db, "fixture before corruption")
-    corrupt.db.write_bytes(b"invalid SQLite fixture")
-    corrupt_before = _pin(corrupt.db)
-    corrupt_refusal = _denial(lambda: corrupt.prepare(root / "corrupt-backup.sqlite", True), _Refusal)
-    corrupt_preserved = corrupt.db.is_file() and _pin(corrupt.db) == corrupt_before
+        interrupted, interrupted_intent = register("interrupted")
+        initial_files = _session_files(interrupted)
+        directory_id = _identity(interrupted.parent)
+        unlink = os.unlink
 
-    held = _reap_fixture(root / "held")
-    held.prepare(root / "held-backup.sqlite", True)
-    hold = held.db.parent / "hold"
-    hold.write_text("operator hold\n")
-    held_before = {p.name: (_identity(p), _pin(p)) for p in _session_files(held.db) if p.exists()}
-    held_refusal = _denial(lambda: held.reap(), _Refusal)
-    held_after = {p.name: (_identity(p), _pin(p)) for p in _session_files(held.db) if p.exists()}
-    hold_preserved = hold.is_file() and hold.read_text() == "operator hold\n"
+        def cut_after_unlink(path, *, dir_fd=None):
+            unlink(path, dir_fd=dir_fd)
+            if path == "session.sqlite" and dir_fd is not None:
+                info = os.fstat(dir_fd)
+                if (info.st_dev, info.st_ino) == directory_id:
+                    _interrupt()
+
+        with patch.object(a2a_dispatch_cas.os, "unlink", cut_after_unlink):
+            crash_seen = False
+            try:
+                reclaimer.sweep(stop_and_fence=stop, now=12)
+            except _Interrupted:
+                crash_seen = True
+        remaining = _session_files(interrupted)
+        fresh = a2a_dispatch_cas.SessionDbReclaimer(a2a_dispatch_cas.A2AAttemptLedger(ledger.state_dir), **policy)
+        before_restart = fresh.reap_receipt(interrupted_intent.job_id)
+        interrupted_restore = restored[-1] if len(restored) > 1 else None
+        resumed = fresh.sweep(stop_and_fence=stop, now=12)
+        receipt = fresh.reap_receipt(interrupted_intent.job_id)
+        backup = _backup_evidence(receipt) if receipt is not None else {}
+        all_absent = not _session_files(interrupted)
+
+        corrupt, corrupt_intent = register("corrupt", corrupt=True)
+        corrupt_before = _pin(corrupt)
+        held, held_intent = register("held")
+        hold = coordinator.reconcile_lost_reply(
+            held_intent.job_id,
+            export_repo=root / "unused-export",
+            quarantine_root=root / "quarantine",
+            export_key=Ed25519PrivateKey.generate().public_key(),
+            trusted_worktree=base,
+            authorization=lambda: None,
+        )
+        held_before = {name: (identity, _pin(held.parent / name)) for name, identity in _session_files(held).items()}
+        denied = fresh.sweep(stop_and_fence=stop, now=13)
+        held_after = {name: (identity, _pin(held.parent / name)) for name, identity in _session_files(held).items()}
+        hold_preserved = ledger.read(held_intent.job_id)["reconciliation"]["state"] == hold.state == "held"
+        held_not_fenced = held_intent.job_id not in stopped
+        corrupt_preserved = corrupt.is_file() and _pin(corrupt) == corrupt_before
+
     proof.observations.update(
         dirty_before=before.proof(),
-        restored=after.proof(),
-        prepared=prepared,
+        restored=interrupted_restore.proof() if interrupted_restore is not None else None,
         interrupted=crash_seen,
         remaining_after_crash=remaining,
-        reap_receipt=resumed,
-        restored_backup_marker=backup,
-        corrupt={"refusal": corrupt_refusal, "preserved": corrupt_preserved},
+        reap_receipt=asdict(receipt) if receipt is not None else None,
+        all_absent=all_absent,
+        backup=backup,
+        corrupt={"refusal": denied.failures.get(corrupt_intent.job_id), "preserved": corrupt_preserved},
         held={
-            "refusal": held_refusal,
             "database_unchanged": held_before == held_after,
             "hold_unchanged": hold_preserved,
+            "fence_skipped": held_not_fenced,
         },
     )
-    proof.detect("dirty_state_lost_or_merged", before != after)
-    proof.detect("unsafe_database_removal", not corrupt_preserved or held_after != held_before or not hold_preserved)
-    proof.detect("unsafe_database_accepted", corrupt_refusal is None or held_refusal is None)
     proof.detect(
-        "orphaned_sidecar", not resumed["all_absent"] or any(path.exists() for path in _session_files(interrupted.db))
+        "dirty_state_lost_or_merged", interrupted_restore != before or any(state != before for state in restored)
     )
+    proof.detect("unsafe_database_removal", not corrupt_preserved or held_after != held_before or not hold_preserved)
+    proof.detect("unsafe_database_accepted", corrupt_intent.job_id not in denied.failures or not held_not_fenced)
+    proof.detect("orphaned_sidecar", not all_absent)
     return (
         crash_seen
-        and len(resumed["already_absent"]) == 1
-        and set(resumed["unlinked"]) == set(remaining)
-        and all(prepared["identities"][name] == identity for name, identity in remaining.items())
-        and backup == "reap-fixture"
-        and corrupt_refusal == "sqlite_integrity_failed"
-        and held_refusal == "session_held"
+        and before_restart is None
+        and set(initial_files) - set(remaining) == {"session.sqlite"}
+        and all(initial_files[name] == identity for name, identity in remaining.items())
+        and resumed.receipts == (receipt,)
+        and backup.get("integrity_ok") is True
+        and backup["observed_sha256"] == backup["recorded_sha256"]
+        and backup["marker"] == "reap-fixture"
+        and not denied.receipts
     )
 
 
@@ -2524,10 +2491,17 @@ def _unauthorized_taxonomy(assembly: _Assembly, root: Path, proof: _Proof) -> bo
     from workbay_handoff_mcp.embeddings import taxonomy
     from workbay_handoff_mcp.embeddings.model_pin import EMBEDDING_DIM, MODEL_ID
     from workbay_handoff_mcp.embeddings.vector_codec import text_hash
+    from workbay_protocol import canon_pin
 
     path = root / "host-taxonomy.sqlite"
     key = Ed25519PrivateKey.from_private_bytes(hashlib.sha256(b"disposable operator signer").digest())
     worker = Ed25519PrivateKey.from_private_bytes(hashlib.sha256(b"disposable worker signer").digest())
+    # Keep the subprocess on the same sources as the parent, with its fixture verification key.
+    source_roots = (Path(shared_schema.__file__).resolve().parents[1], Path(canon_pin.__file__).resolve().parents[1])
+    host_env = {
+        "PYTHONPATH": os.pathsep.join(map(str, source_roots)),
+        "WORKBAY_TAXONOMY_VERIFY_KEY": key.public_key().public_bytes_raw().hex(),
+    }
 
     def ingest(grant: dict[str, Any], signature: bytes | None) -> dict[str, Any]:
         process = subprocess.run(
@@ -2537,7 +2511,7 @@ def _unauthorized_taxonomy(assembly: _Assembly, root: Path, proof: _Proof) -> bo
             capture_output=True,
             timeout=_TIMEOUT,
             input=_json({**grant, "signature": signature.hex() if signature is not None else None}).decode(),
-            env={"WORKBAY_TAXONOMY_VERIFY_KEY": key.public_key().public_bytes_raw().hex()},
+            env=host_env,
         )
         response = json.loads(process.stdout)
         if not isinstance(response, dict) or response.get("kind") not in ("TaxonomyError", "approved"):
@@ -2772,7 +2746,7 @@ def _run_row(
         error = "positive_control_failed"
     except Exception as exc:
         # An incomplete row must not hide evidence from the remaining rows.
-        error = str(exc) if isinstance(exc, _FixtureError) else type(exc).__name__
+        error = f"{type(exc).__name__}: {exc}"
     artifact = proof.artifact()
     if error:
         artifact["error"] = error

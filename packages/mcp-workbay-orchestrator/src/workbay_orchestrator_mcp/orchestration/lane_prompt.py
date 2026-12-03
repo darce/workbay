@@ -8,8 +8,9 @@ import logging
 import os
 import re
 import sys
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from workbay_protocol import resolve_env_alias
 
@@ -19,6 +20,9 @@ from workbay_orchestrator_mcp.orchestration.proc_footprint import (
     current_phys_footprint_mb,
     phys_footprint_source,
 )
+
+if TYPE_CHECKING:
+    from workbay_protocol.canon_pin import CanonPin
 
 
 def _loaded_handoff_mcp() -> Any:
@@ -512,6 +516,14 @@ def _non_brief_messages(messages: list[dict[str, Any]], *, lane_id: str | None =
     return [message for message in messages if not _is_dependency_brief(message, lane_id=lane_id)]
 
 
+def _load_prompt_lane_config(task_ref: str, lane_id: str, *, orchestrator_root: Path) -> dict[str, Any]:
+    try:
+        return get_lane_config(task_ref, lane_id, orchestrator_root=str(orchestrator_root)) or {}
+    except FileNotFoundError:
+        # A lane without a manifest can still use the lane row's test_cmd.
+        return {}
+
+
 def _runtime_guidance(
     *,
     orchestrator_root: Path,
@@ -520,14 +532,10 @@ def _runtime_guidance(
     worktree_path: str,
     lane_row: dict[str, Any] | None = None,
     backend: str | None = None,
+    lane_config: dict[str, Any] | None = None,
 ) -> list[str]:
-    try:
-        lane_config = get_lane_config(task_ref, lane_id, orchestrator_root=str(orchestrator_root)) or {}
-    except FileNotFoundError:
-        # A lane may legitimately have no manifest; the row-owned test_cmd still
-        # produces a usable prompt. Crashing prompt construction here would turn a
-        # recoverable absence into a dead lane.
-        lane_config = {}
+    if lane_config is None:
+        lane_config = _load_prompt_lane_config(task_ref, lane_id, orchestrator_root=orchestrator_root)
     manifest_test_commands = [str(item).strip() for item in lane_config.get("test_commands", []) if str(item).strip()]
     test_commands = list(manifest_test_commands)
     unvalidated_row_commands: list[tuple[str, str]] = []
@@ -685,17 +693,6 @@ def _worker_cycle_marker(orchestrator_root: Path, lane_id: str) -> int | None:
     return cycle if isinstance(cycle, int) else None
 
 
-def _canon_pointer(worktree_path: str) -> Path | None:
-    """Locate the canon pointer doc: the worktree copy first, then the bundled twin."""
-    worktree_copy = Path(worktree_path).expanduser() / HEURISTICS_CANON_REL
-    if worktree_copy.is_file():
-        return worktree_copy
-    bundled_copy = bundled_rules_dir() / worktree_copy.name
-    if bundled_copy.is_file():
-        return bundled_copy
-    return None
-
-
 def _parse_canon_pin(text: str) -> tuple[dict[str, str] | None, str]:
     """Return ``(pin, "")`` or ``(None, cause)`` for the pointer's one pin block."""
     blocks = _CANON_PIN_BLOCK.findall(text)
@@ -727,24 +724,56 @@ def _parse_canon_pin(text: str) -> tuple[dict[str, str] | None, str]:
     return pin, ""
 
 
+def _read_canon_pointer(path: Path) -> tuple[dict[str, str] | None, str]:
+    try:
+        if not path.is_file():
+            return None, "pointer_missing"
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except (FileNotFoundError, IsADirectoryError):
+        return None, "pointer_missing"
+    except OSError as exc:
+        logger.warning("unable to read heuristics canon pointer %s: %s", path, exc, exc_info=True)
+        return None, "pointer_unreadable"
+    return _parse_canon_pin(text)
+
+
 def _canon_unavailable(cause: str) -> list[str]:
     logger.warning("heuristics canon: UNAVAILABLE (%s)", cause)
     return [f"heuristics canon: UNAVAILABLE ({cause})"]
 
 
-def _engineering_guidance_lines(worktree_path: str) -> list[str]:
-    """Render provenance from the pointer and the release from the resolver."""
-    pointer_path = _canon_pointer(worktree_path)
-    if pointer_path is None:
-        return _canon_unavailable("pointer_missing")
+def _declared_canon_paths(*sources: dict[str, Any]) -> list[str]:
+    paths = []
+    for source in sources:
+        for key in ("owned_paths", "target_paths"):
+            values = source.get(key)
+            if isinstance(values, (list, tuple)):
+                paths.extend(path.strip() for path in values if isinstance(path, str) and path.strip())
+    return paths
+
+
+def _path_matched_canon_lines(paths: Sequence[str], pin: CanonPin) -> list[str]:
+    if _loaded_handoff_mcp() is None:
+        return ["UNAVAILABLE (handoff_package_not_loaded)"]
     try:
-        text = pointer_path.read_text(encoding="utf-8", errors="replace")
-    except OSError as exc:
-        logger.warning("unable to read heuristics canon pointer %s: %s", pointer_path, exc, exc_info=True)
-        return _canon_unavailable("pointer_unreadable")
-    pin, cause = _parse_canon_pin(text)
-    if pin is None:
-        return _canon_unavailable(cause)
+        from workbay_handoff_mcp.canon_telemetry import (
+            CanonPathRule,
+            select_relevant_canon_rules_for_paths,
+        )
+    except ImportError:
+        return ["UNAVAILABLE (canon_selector_import_failed)"]
+
+    rules: list[CanonPathRule] = select_relevant_canon_rules_for_paths(paths, canon_pin=pin)
+    if not rules:
+        return []
+    return [
+        f"Canon v{pin.version} (manifest SHA-256 {pin.manifest_sha256[:12]})",
+        *(f"[{rule.rule_id}] {rule.title} ({rule.source_locator}) `{rule.row_locator}`" for rule in rules),
+    ]
+
+
+def _engineering_guidance_lines(worktree_path: str, *, paths: Sequence[str] = ()) -> list[str]:
+    """Render the active release or verification instructions for the shipped pin."""
     try:
         from workbay_protocol.canon_pin import (
             CANON_MANIFEST_FILENAME,
@@ -759,22 +788,72 @@ def _engineering_guidance_lines(worktree_path: str) -> list[str]:
     try:
         live = resolve_canon_pin()
     except CanonPinError as exc:
-        return _canon_unavailable(exc.code)
+        if exc.code != "canon_root_unavailable" or exc.reason != "link_missing":
+            return _canon_unavailable(exc.code)
+        live = None
 
-    if pin["release_tag"] != "v" + live.version:
-        logger.warning("heuristics canon: pointer metadata lists %s while the active release is v%s",
-                       pin["release_tag"], live.version)
-    live_label = CANON_ROOT_ENV if CANON_ROOT_ENV in os.environ else f"~/{PUBLISHED_CANON_LINK}"
-    return [
-        f"heuristics canon: pinned {pin['repository']} @ v{live.version}; verify file digests "
-        f"against {CANON_MANIFEST_FILENAME} (sha256 {live.manifest_sha256[:12]}, {CANON_MANIFEST_SCHEMA}).",
+    worktree_pointer = Path(worktree_path).expanduser() / HEURISTICS_CANON_REL
+    bundled_pointer = bundled_rules_dir() / worktree_pointer.name
+    pointer, pointer_cause = _read_canon_pointer(worktree_pointer)
+    fallback, fallback_cause = _read_canon_pointer(bundled_pointer)
+    if pointer_cause == "pointer_missing":
+        pointer, pointer_cause = fallback, fallback_cause
+
+    if live is None:
+        if fallback is None or not {"release_commit", "manifest_sha256"}.issubset(fallback):
+            return _canon_unavailable(pointer_cause or "canon_root_unavailable")
+        provenance = _canon_unavailable("canon_root_unavailable")
+        provenance.append(
+            f"shipped fallback: {fallback['repository']} @ {fallback['release_tag']}. "
+            f"Verify tag commit {fallback['release_commit']} and {fallback['manifest']} "
+            f"(sha256 {fallback['manifest_sha256']}, {fallback['manifest_schema']}) and indexed file digests before use."
+        )
+        source = f"shipped {bundled_pointer.name}"
+    else:
+        live_tag = f"v{live.version}"
+        if fallback and (
+            fallback["release_tag"] != live_tag
+            or fallback.get("manifest_sha256", live.manifest_sha256) != live.manifest_sha256
+        ):
+            logger.warning(
+                "heuristics canon: shipped fallback %s (manifest sha256 %s) differs from "
+                "the active release %s (manifest sha256 %s)",
+                fallback["release_tag"],
+                fallback.get("manifest_sha256", "unrecorded"),
+                live_tag,
+                live.manifest_sha256,
+            )
+        if pointer and pointer != fallback and pointer["release_tag"] != live_tag:
+            logger.warning(
+                "heuristics canon: pointer metadata lists %s while the active release is %s",
+                pointer["release_tag"],
+                live_tag,
+            )
+        metadata = pointer or fallback
+        repository = f"{metadata['repository']} @ " if metadata else ""
+        provenance = [
+            f"heuristics canon: pinned {repository}{live_tag}; verify file digests "
+            f"against {CANON_MANIFEST_FILENAME} (sha256 {live.manifest_sha256[:12]}, {CANON_MANIFEST_SCHEMA})."
+        ]
+        source = CANON_ROOT_ENV if CANON_ROOT_ENV in os.environ else f"~/{PUBLISHED_CANON_LINK}"
+
+    lines = [
+        *provenance,
         "apply: keep only rows whose trigger fires; apply the Verification of every card "
         "listing a kept ID; cite [FAM-NN] **Name** (Source) beside the decision; "
         "B blocks, S needs a named exemption, J escalates; stop when every applicable "
         "B and S rule is satisfied, exempted or escalated.",
-        f"pointer: {live_label}",
+        f"pointer: {source}",
         "access: without readable canon rows/cards, report unavailable; do not guess.",
     ]
+    if live is not None and paths:
+        try:
+            path_rules = _path_matched_canon_lines(paths, live)
+        except CanonPinError as exc:
+            logger.warning("path-matched canon rules unavailable (%s): %s", exc.code, exc)
+            path_rules = [f"UNAVAILABLE ({exc.code})"]
+        lines.extend(_render_section("Relevant Canon Rules (Path-Matched)", path_rules))
+    return lines
 
 
 def _relevant_concepts_section(
@@ -1216,6 +1295,7 @@ def _build_prompt_sections(
     include_lane_history: bool = False,
     include_global_context: bool = False,
     backend: str | None = None,
+    lane_config: dict[str, Any] | None = None,
 ) -> dict[str, list[str]]:
     lane_value = activity.get("lane")
     lane: dict[str, Any] = lane_value if isinstance(lane_value, dict) else {}
@@ -1278,6 +1358,7 @@ def _build_prompt_sections(
             worktree_path=worktree_path,
             lane_row=lane,
             backend=backend,
+            lane_config=lane_config,
         )
         if line
     ]
@@ -1388,6 +1469,7 @@ def _build_prompt(
         return WAITING_MESSAGE, {}
     if not state["actionable"]:
         return NO_WORK_MESSAGE, {}
+    lane_config = _load_prompt_lane_config(task_ref, lane_id, orchestrator_root=orchestrator_root)
     sections = _build_prompt_sections(
         activity,
         task_ref=task_ref,
@@ -1397,6 +1479,7 @@ def _build_prompt(
         include_lane_history=include_lane_history,
         include_global_context=include_global_context,
         backend=backend,
+        lane_config=lane_config,
     )
     lane_value = activity.get("lane")
     lane_row: dict[str, Any] = lane_value if isinstance(lane_value, dict) else {}
@@ -1408,7 +1491,8 @@ def _build_prompt(
         orchestrator_root=orchestrator_root,
         objective=objective,
     )
-    engineering_guidance = _engineering_guidance_lines(worktree_path)
+    canon_paths = _declared_canon_paths(lane_config, lane_row, activity)
+    engineering_guidance = _engineering_guidance_lines(worktree_path, paths=canon_paths)
     lines: list[str] = list(sections["header"])
     lines.extend(_render_section("Context Budget", list(sections["context_budget"])))
     lines.extend(_render_section("Prompt Budget", list(sections["prompt_budget"])))

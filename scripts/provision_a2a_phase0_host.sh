@@ -6,6 +6,7 @@ readonly slice=workbay.slice
 readonly unit_path="/etc/systemd/system/${slice}"
 readonly cgroup="/sys/fs/cgroup/${slice}"
 readonly memory_max_bytes=8589934592
+readonly tasks_max=512
 readonly account_prefix=workbay-a2a-
 readonly -a reserved_ids=(62000 62001 {62100..62195})
 groups_to_create=()
@@ -116,6 +117,11 @@ CPUAccounting=yes
 TasksAccounting=yes
 # Match the documented remote gate bulkhead (docs/runbooks/remote-gate-provisioning.md).
 MemoryMax=8G
+EOF
+    if [[ ${1-current} == current ]]; then
+        printf 'MemorySwapMax=0\nTasksMax=%s\n' "$tasks_max"
+    fi
+    cat <<'EOF'
 
 [Install]
 WantedBy=multi-user.target
@@ -132,7 +138,8 @@ check_slice() {
     if [[ -e $unit_path || -L $unit_path ]]; then
         [[ -f $unit_path && ! -L $unit_path && $(stat -c '%u:%g %a' "$unit_path") == '0:0 644' ]] ||
             fail "$unit_path is not a root-owned regular unit with mode 0644"
-        cmp -s "$unit_path" <(unit_contents) || fail "existing $unit_path differs from the Phase 0 unit"
+        cmp -s "$unit_path" <(unit_contents) || cmp -s "$unit_path" <(unit_contents previous) ||
+            fail "existing $unit_path differs from the Phase 0 unit"
     fi
     case $'\n'$loaded$'\n' in
         *$'\n'FragmentPath=$'\n'*|*$'\n'FragmentPath="$unit_path"$'\n'*) ;;
@@ -150,7 +157,8 @@ check_slice
 if "$check_only"; then
     printf 'Phase 0 preflight passed. Accounts to create: %s. Groups to create: %s.\n' \
         "${#users_to_create[@]}" "${#groups_to_create[@]}"
-    printf 'Slice: %s, cgroup: %s, MemoryMax: 8G.\n' "$unit_path" "$cgroup"
+    printf 'Slice: %s, cgroup: %s, MemoryMax: 8G, MemorySwapMax: 0, TasksMax: %s.\n' \
+        "$unit_path" "$cgroup" "$tasks_max"
     exit 0
 fi
 
@@ -171,25 +179,34 @@ done
 check_accounts
 [[ ${#users_to_create[@]} == 0 && ${#groups_to_create[@]} == 0 ]] || fail 'account provision verification failed'
 
-if [[ ! -e $unit_path ]]; then
+if ! cmp -s "$unit_path" <(unit_contents); then
     temp_unit=$(mktemp "${unit_path}.XXXXXX")
     trap 'rm -f -- "$temp_unit"' EXIT
     unit_contents > "$temp_unit"
     chmod 0644 "$temp_unit"
-    # A create-only link refuses a unit that appeared after preflight.
-    ln -T -- "$temp_unit" "$unit_path"
+    if [[ -e $unit_path ]]; then
+        cmp -s "$unit_path" <(unit_contents previous) || fail 'slice unit changed before upgrade'
+        mv -T -- "$temp_unit" "$unit_path"
+    else
+        # A create-only link refuses a unit that appeared after preflight.
+        ln -T -- "$temp_unit" "$unit_path"
+    fi
 fi
 systemctl daemon-reload
 systemctl enable --now "$slice"
 check_slice
 
-properties=$(systemctl show "$slice" -p ActiveState -p ControlGroup -p MemoryMax \
+properties=$(systemctl show "$slice" -p ActiveState -p ControlGroup -p MemoryMax -p MemorySwapMax -p TasksMax \
     -p MemoryAccounting -p CPUAccounting -p TasksAccounting)
-for expected in ActiveState=active "ControlGroup=/$slice" "MemoryMax=$memory_max_bytes" \
+for expected in ActiveState=active "ControlGroup=/$slice" "MemoryMax=$memory_max_bytes" MemorySwapMax=0 "TasksMax=$tasks_max" \
     MemoryAccounting=yes CPUAccounting=yes TasksAccounting=yes; do
     [[ $'\n'$properties$'\n' == *$'\n'"$expected"$'\n'* ]] ||
         fail "workbay.slice effective state is missing $expected"
 done
 [[ -r $cgroup/memory.max && $(< "$cgroup/memory.max") == "$memory_max_bytes" ]] ||
     fail "kernel memory cap is missing at $cgroup"
+[[ -r $cgroup/memory.swap.max && $(< "$cgroup/memory.swap.max") == 0 ]] ||
+    fail "kernel swap limit is missing at $cgroup"
+[[ -r $cgroup/pids.max && $(< "$cgroup/pids.max") == "$tasks_max" ]] ||
+    fail "kernel task cap is missing at $cgroup"
 printf 'Phase 0 identities and %s verified.\n' "$cgroup"

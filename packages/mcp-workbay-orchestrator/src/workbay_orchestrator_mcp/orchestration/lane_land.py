@@ -7,12 +7,14 @@ import hashlib
 import inspect
 import json
 import logging
+import os
 import re
 import sqlite3
 import subprocess
 import sys
 import time
-from collections.abc import Mapping
+from collections import Counter
+from collections.abc import Callable, Mapping
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -1026,10 +1028,11 @@ def _bundle_proves_tip(root: Path, lane_reaping: object, bundle_path: object, ex
         return False
 
 
-def _all_registered_lane_rows(lanes_recording: object) -> list[dict[str, object]] | None:
+def _all_registered_lane_rows(lanes_recording: Any, *, deadline: float | None = None) -> list[dict[str, object]] | None:
     """Read a bounded, complete cross-task ownership snapshot for remote reap."""
     try:
-        raw = lanes_recording.list_lanes(all_tasks=True, status="all", limit=10_000, after_id=None)
+        options = {} if deadline is None else {"deadline": deadline}
+        raw = lanes_recording.list_lanes(all_tasks=True, status="all", limit=10_000, after_id=None, **options)
     except Exception:
         return None
     data = _data(raw)
@@ -1817,9 +1820,10 @@ def _replay_supersede_tombstone(
     if not scan.complete:
         return False, "probe_failed"
     branch_name = branch.removeprefix("refs/heads/")
+    moved = False
     for _, tombstone in scan.tombstones:
         if (
-            tombstone.branch != branch_name
+            tombstone.branch.removeprefix("refs/heads/") != branch_name
             or tombstone.ref != landing_commit
             or tombstone.disposition != "superseded"
             or tombstone.kind != "superseded_by_integration"
@@ -1834,12 +1838,10 @@ def _replay_supersede_tombstone(
         if verdict.failed_check == "probe_failed":
             return False, "probe_failed"
         if verdict.failed_check == "tip_moved":
-            # Preserve the moved-tip refusal after reclaiming the record.
-            # This is a refusal only; mismatching tombstones grant no authority.
-            return False, "predecessor_moved"
+            moved = True
         if verdict.verified:
             return True, "already_recorded"
-    return False, "supersede_tombstone_missing"
+    return False, "predecessor_moved" if moved else "supersede_tombstone_missing"
 
 
 @dataclass
@@ -2217,6 +2219,108 @@ def _record_supersede_predecessors(ctx, lanes, entry, predecessors, deadline) ->
     return records
 
 
+def _carried_content_proof(
+    probe: Callable[..., subprocess.CompletedProcess[bytes]], tip: str, carrier: str,
+) -> str | None:
+    """Require the carrier to preserve every entry changed at the source tip."""
+    base = probe("merge-base", "--all", tip, carrier).stdout.splitlines()
+    if len(base) != 1 or base[0] == tip.encode():
+        return None  # ambiguous base or the landing already preserves ancestry
+    base_sha = base[0].decode("ascii")
+    diff_args = (
+        "diff-tree", "-r", "--no-commit-id", "--name-only", "-z",
+        "--no-ext-diff", "--no-textconv", "--no-renames", "--ignore-submodules=none",
+    )
+    source_paths = set(probe(*diff_args, base_sha, tip, "--").stdout.split(b"\0")) - {b""}
+    carrier_paths = probe(*diff_args, carrier + "^1", carrier, "--").stdout.split(b"\0")
+    if source_paths.isdisjoint(carrier_paths):
+        return None  # this landing did not carry any of the source's changes
+
+    # Include directory entries so a directory at a deleted path counts as a mismatch.
+    differing_paths = probe(*diff_args, "-t", tip, carrier, "--").stdout.split(b"\0")
+    return "exact_content" if source_paths.isdisjoint(differing_paths) else None
+
+
+def _record_carried_source(ctx: _SupersedeContext, lane: str, branch: str, tip: str, deadline: float) -> dict | None:
+    from workbay_handoff_mcp.shared_write_context import run_subprocess
+
+    from . import lane_tombstone
+
+    def probe(*args: str, check: bool = True) -> subprocess.CompletedProcess[bytes]:
+        remaining = deadline - time.monotonic()
+        argv = ["git", "--no-replace-objects", "-C", str(ctx.root), *args]
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(argv, _SUPERSEDE_PHASE_BUDGET_SECONDS)
+        env = {**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_GRAFT_FILE": os.devnull, "GIT_OPTIONAL_LOCKS": "0"}
+        for name in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_SHALLOW_FILE"):
+            env.pop(name, None)
+        return run_subprocess(argv, env=env, capture_output=True, check=check, timeout=remaining)
+
+    try:
+        branch_ref = "refs/heads/" + branch
+        live = probe("rev-parse", "--verify", "--quiet", branch_ref + "^{commit}", check=False)
+        if live.returncode == 1:
+            return None
+        if live.returncode != 0:
+            return _supersede_record(lane, branch, reason="supersede_content_probe_failed")
+        if live.stdout.strip() != tip.encode():
+            return _supersede_record(lane, branch, reason="predecessor_moved")
+        proof = _carried_content_proof(probe, tip, ctx.landing_commit)
+        if proof is None:
+            return None
+        plan = lane_tombstone.plan_supersede(ctx.root, branch=branch, superseded_by=ctx.landing_commit,
+                                           integration_ref=ctx.integration_ref, allow_main=True)
+        if plan.tip is not None and plan.tip != tip:
+            return _supersede_record(lane, branch, reason="predecessor_moved")
+        if time.monotonic() >= deadline:
+            return _supersede_record(lane, branch, reason="supersede_deadline_exhausted")
+        # The verified carrier and registered tip authorize this plan binding.
+        # Publish through the same pinned tombstone writer as a reviewed plan.
+        result = (plan if isinstance(plan, lane_tombstone.SupersedeResult) else
+                  lane_tombstone.apply_supersede_plan(plan, plan_digest=plan.plan_digest))
+        return _supersede_record(lane, branch, ok=result.ok, reason=result.reason, content_proof=proof)
+    except subprocess.TimeoutExpired:
+        return _supersede_record(lane, branch, reason="supersede_deadline_exhausted")
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return _supersede_record(lane, branch, reason="supersede_content_probe_failed")
+
+
+def _record_carried_tombstones(
+    ctx: _SupersedeContext, lanes: dict, predecessors: list, deadline: float,
+) -> list[dict[str, object]]:
+    from workbay_handoff_mcp import lanes_recording
+    from workbay_handoff_mcp.enums import TERMINAL_LANE_STATUSES
+
+    from .review_cycle_holds import _short
+
+    # Explicit supersede declarations have their own exact-tip authority. A
+    # failed declaration must never be replaced with an inferred target.
+    candidates = {lane for lane in lanes if lane != ctx.lane_id and lane not in predecessors}
+    if not candidates:
+        return []
+    if time.monotonic() >= deadline:
+        return [_supersede_record(reason="supersede_deadline_exhausted")]
+    rows = _all_registered_lane_rows(lanes_recording, deadline=deadline)
+    if rows is None:
+        return [_supersede_record(reason="supersede_registry_unavailable")]
+    branch_counts = Counter(_short(row.get("branch")) for row in rows)
+    records = []
+    for row in rows:
+        lane, branch, tip = row.get("lane_id"), _short(row.get("branch")), row.get("branch_tip_sha")
+        if (row.get("task_ref") != ctx.task_ref or not isinstance(lane, str) or lane not in candidates
+                or row.get("lane_kind") == "review" or row.get("status") not in TERMINAL_LANE_STATUSES
+                or not branch or branch_counts[branch] != 1 or branch != _short(lanes[lane].get("branch"))
+                or row.get("branch_tip_source") not in ("branch", "backfill")
+                or not isinstance(tip, str) or _HEX40.fullmatch(tip) is None):
+            continue
+        record = _record_carried_source(ctx, lane, branch, tip, deadline)
+        if record is not None:
+            records.append(record)
+            if record["reason"] == "supersede_deadline_exhausted":
+                break
+    return records
+
+
 def _record_supersede_tombstones(
     root: Path,
     *,
@@ -2228,7 +2332,7 @@ def _record_supersede_tombstones(
     replay: bool = False,
     cleanup_deadline: float | None = None,
 ) -> tuple[list[dict[str, object]], dict[str, object] | None, str | None]:
-    """Record declared predecessor tombstones and return their wake receipt."""
+    """Record explicit supersessions and proven same-task carried content."""
     for field, value in (("task_ref", task_ref), ("lane_id", lane_id)):
         if not _safe_identity_component(value):
             return [_unsafe_supersede_identity_record(field)], None, None
@@ -2239,13 +2343,12 @@ def _record_supersede_tombstones(
         lanes, entry, predecessors = _declared_supersede_predecessors(ctx, manifest)
     except _SupersedeStepComplete as completed:
         return [completed.record], None, None
-    if not predecessors:
-        return [], None, None
     from . import landing_log
 
     # Verifications here and in lane_tombstone share the phase's remaining budget.
     with landing_log.tombstone_verification_deadline(deadline):
         records = _record_supersede_predecessors(ctx, lanes, entry, predecessors, deadline)
+        records.extend(_record_carried_tombstones(ctx, lanes, predecessors, deadline))
     unpinned = [
         f"{record['lane']}:{record['reason']}" for record in records if record["reason"] in _UNPINNED_SUPERSEDE_REASONS
     ]
@@ -2257,7 +2360,7 @@ def _record_supersede_tombstones(
             lane_id,
             ", ".join(unpinned),
         )
-    receipt = _record_supersede_sweep_wake(ctx, records)
+    receipt = _record_supersede_sweep_wake(ctx, records) if predecessors or any(row["ok"] for row in records) else None
     # Landing never binds an undeclared tip; the envelope key is kept for callers.
     return records, receipt, None
 

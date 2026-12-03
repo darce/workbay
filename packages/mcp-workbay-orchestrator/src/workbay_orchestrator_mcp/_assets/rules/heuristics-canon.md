@@ -11,11 +11,11 @@ The canon lives in the [public repository](https://github.com/darce/heuristics-c
 ```json heuristics-canon-pin
 {
   "repository": "https://github.com/darce/heuristics-canon",
-  "release_tag": "v0.26.2",
+  "release_tag": "v0.27.1",
   "manifest": "meta/release-manifest.json",
   "manifest_schema": "heuristics-canon/release@5",
-  "release_commit": "1883d309b43665ba73b97da1b4aa4d2d1ee43f48",
-  "manifest_sha256": "46636aa71f2e2e0c413b6ccff1cae4959543026c6ee7e4abde2bc7f30645a260"
+  "release_commit": "6537a6b6f4db2710832bc1e9943fc8ed04c928ec",
+  "manifest_sha256": "92ddf97e06070ced9e9916fb83376490d27ff8090a6d3687821553d7ba7f32a7"
 }
 ```
 
@@ -24,8 +24,10 @@ The canon lives in the [public repository](https://github.com/darce/heuristics-c
 Read the reviewed pin from `~/Development/heuristics-canon-current`, or from
 `WORKBAY_HEURISTICS_CANON_ROOT` when configured. Verify its manifest and file
 digests; lane prompts name the manifest's version, SHA-256 prefix and schema.
-Prompts warn when the live release and the shipped fallback disagree, or when a
-configured source cannot be trusted or read and the pointer pin must be used.
+Prompts warn when the live release and the shipped fallback disagree. When the
+default published link is absent, prompts identify the shipped fallback and
+require verification before use. A configured source or existing published link
+that fails validation is reported as unavailable.
 
 For the shipped fallback, check out `release_tag`; confirm `git rev-parse <release_tag>^{commit}` equals
 `release_commit`, then confirm the SHA-256 of `manifest` equals `manifest_sha256`.

@@ -18,6 +18,8 @@ from workbay_protocol.validation_contract import (
     ValidationReceipt,
     ValidationTierResult,
     compute_oracle_freeze,
+    discover_validation_manifest,
+    load_validation_manifest,
     select_triggered_tiers,
 )
 
@@ -455,3 +457,29 @@ class ValidationReviewController:
                     state, ReviewLoopEvent("timeout", operation_id=state.active_operation_id)
                 ).state
             return self._apply(snapshot, transition_review_loop(state, ReviewLoopEvent("retry")))
+
+
+def load_repo_validation_controller(
+    repo_root: Path, *, state_path: Path | None = None, manifest_path: Path | None = None
+) -> ValidationReviewController | None:
+    """Load validation for a trusted checkout. Only an absent default manifest opts out."""
+    repo_root = repo_root.resolve()
+    if manifest_path is None:
+        manifest_path = discover_validation_manifest(repo_root)
+        if manifest_path is None:
+            return None
+        contract = load_validation_manifest(manifest_path, repo_root=repo_root)
+    else:
+        contract = load_validation_manifest(manifest_path)
+
+    if state_path is None:
+        raw_git_dir = _git_output(repo_root, "rev-parse", "--absolute-git-dir", env=_git_env())
+        git_dir = Path(os.fsdecode(raw_git_dir).removesuffix("\n"))
+        if not git_dir.is_absolute():
+            msg = "Validation state requires an absolute Git directory"
+            raise ValueError(msg)
+        state_path = git_dir / "validation-review.json"
+        if state_path.is_symlink():
+            msg = "Default validation state must reside in the Git directory"
+            raise ValueError(msg)
+    return ValidationReviewController(state_path, repo_root, contract)

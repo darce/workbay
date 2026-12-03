@@ -1,9 +1,9 @@
 """``workbay`` console-script entry point.
 
 The front door handles embeddings, command discovery, auto-fix, handoff reports,
-and installed command plugins. It delegates bootstrap commands to ``workbay_bootstrap.cli``
-and defaults ``workbay install`` to the published overlay payload when the
-caller omits ``--source``.
+consumer defect reporting, state-machine audits, and installed command plugins. It delegates bootstrap
+commands to ``workbay_bootstrap.cli`` and defaults ``workbay install`` to the
+published overlay payload when the caller omits ``--source``.
 """
 
 from __future__ import annotations
@@ -60,6 +60,7 @@ _HANDOFF_REPORT_COMMANDS = {
     "canon-telemetry": "Summarize Canon lint runs and catches from handoff.db.",
     "sim-curate": "Review recurring findings, blockers, and decision reversals from handoff.db.",
 }
+_STATE_MACHINE_AUDIT = "audit-state-machines"
 
 
 def _has_explicit_source(argv: list[str]) -> bool:
@@ -209,6 +210,12 @@ def collect_commands_manifest() -> list[dict[str, object]]:
     known_providers: dict[str, list[dict[str, object]]] = {
         **handoff_verbs,
         **lane_verbs,
+        _STATE_MACHINE_AUDIT: [
+            {"noun": _STATE_MACHINE_AUDIT, "verb": "scan", "surface_class": "query", "owner_package": "workbay"}
+        ],
+        "report-defect": [
+            {"noun": "report-defect", "verb": "submit", "surface_class": "action", "owner_package": "workbay"}
+        ],
         "auto-fix": [
             {
                 "noun": "auto-fix",
@@ -230,7 +237,8 @@ def collect_commands_manifest() -> list[dict[str, object]]:
     manifest: list[dict[str, object]] = []
     for noun in sorted(discovered_nouns):
         if noun in known_providers:
-            ep = None if noun in _HANDOFF_REPORT_COMMANDS else plugins.get(noun)
+            built_in = noun in _HANDOFF_REPORT_COMMANDS or noun in {"report-defect", _STATE_MACHINE_AUDIT}
+            ep = None if built_in else plugins.get(noun)
             owner_override = _entry_point_owner(ep, noun) if ep is not None else None
             for item in known_providers[noun]:
                 entry = dict(item)
@@ -250,7 +258,9 @@ def collect_commands_manifest() -> list[dict[str, object]]:
             )
 
     for entry in manifest:
-        effect = classify_surface_action(str(entry["surface_class"]), irreversible=entry["verb"] == "*")
+        effect = classify_surface_action(
+            str(entry["surface_class"]), irreversible=entry["verb"] == "*" or entry["noun"] == "report-defect"
+        )
         # The discovery schema calls the protocol's reversible writes local_reversible.
         entry["side_effect_class"] = (
             "local_reversible" if effect is ToolSideEffectClass.REVERSIBLE_WRITE else effect.value
@@ -378,6 +388,130 @@ def _run_handoff_report(argv: list[str]) -> int:
     return int(ExitCode.OK)
 
 
+def _state_machine_git_paths(repo: Path, base: str | None) -> set[str]:
+    import os
+    import subprocess
+
+    def git(*args: str) -> bytes:
+        result = subprocess.run(  # noqa: S603 - fixed Git commands, without a shell
+            ["git", "--no-optional-locks", "-C", str(repo), *args],  # noqa: S607 - Git is resolved on PATH
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=False,
+            timeout=30,
+        )
+        if result.returncode:
+            detail = result.stderr.decode(errors="replace").strip()
+            msg = f"Git {args[0]} failed ({result.returncode})" + (f": {detail}" if detail else "")
+            raise ValueError(msg)
+        return result.stdout
+
+    git_root = Path(os.fsdecode(git("rev-parse", "--show-toplevel").removesuffix(b"\n")))
+    if git_root.resolve() != repo:
+        msg = "--repo must be the Git worktree root for --changed or --all"
+        raise ValueError(msg)
+    if base is None:
+        entries = git("ls-files", "--cached", "-z", "--")
+    else:
+        commit = git("rev-parse", "--verify", "--end-of-options", f"{base}^{{commit}}").decode().strip()
+        diff = ("diff", "--name-only", "--no-renames", "-z")
+        entries = b"".join(
+            (
+                git(*diff, f"{commit}...HEAD", "--"),
+                git(*diff, "--cached", "--"),
+                git(*diff, "--"),
+                git("ls-files", "--others", "--exclude-standard", "-z", "--"),
+            )
+        )
+    return {os.fsdecode(path) for path in entries.split(b"\0") if path}
+
+
+def _run_state_machine_audit(argv: list[str]) -> int:
+    import json
+    import subprocess
+
+    from workbay_protocol.cli_contract import ExitCode, JsonArgumentParser
+    from workbay_protocol.state_machine_audit import DEFAULT_REGISTRY_PATH, audit_changed_paths, audit_release_paths
+
+    parser_type = JsonArgumentParser if _wants_json(argv) else argparse.ArgumentParser
+    parser = parser_type(
+        prog=f"workbay {_STATE_MACHINE_AUDIT}",
+        description="Audit changed paths or run a release-train sweep for state machines and TLA+ coverage.",
+        allow_abbrev=False,
+    )
+    parser.add_argument("verb", nargs="?", choices=("scan",), help=argparse.SUPPRESS)
+    parser.add_argument("--repo", type=Path, default=Path("."), help="Repository root (default is the current directory).")
+    parser.add_argument(
+        "--registry",
+        type=Path,
+        help=f"Registry path relative to --repo unless absolute (defaults to {DEFAULT_REGISTRY_PATH} or the .workbay copy).",
+    )
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--changed", action="store_true", help="Audit Git changes against --base and local changes.")
+    mode.add_argument("--paths", nargs="+", help="Audit the supplied repository paths.")
+    mode.add_argument("--all", action="store_true", help="Sweep tracked Python files in the release scope.")
+    parser.add_argument("--base", help="Git base ref for --changed (default: main).")
+    parser.add_argument("--roots", nargs="+", help="Scope --all to repository paths (defaults to registry authority directories).")
+    parser.add_argument(
+        "--defect-counts",
+        type=Path,
+        help="JSON counts by machine ID or path, relative to --repo unless absolute.",
+    )
+    parser.add_argument("--json", action="store_true", help="Emit the audit report as JSON.")
+    parser.add_argument(
+        "--strict",
+        action=argparse.BooleanOptionalAction,
+        help="Exit 1 for findings (enabled by default for --changed and --paths).",
+    )
+    try:
+        args = parser.parse_args(argv)
+        if args.roots and not args.all:
+            parser.error("--roots requires --all")
+        if args.base is not None and not args.changed:
+            parser.error("--base requires --changed")
+        try:
+            repo = args.repo.resolve()
+            if not repo.is_dir():
+                parser.error("--repo must name a directory")
+            counts = json.loads((repo / args.defect_counts).read_bytes()) if args.defect_counts else None
+            if args.defect_counts and not isinstance(counts, dict):
+                parser.error("--defect-counts must contain a JSON object")
+            if args.all:
+                report = audit_release_paths(
+                    repo,
+                    _state_machine_git_paths(repo, None),
+                    roots=args.roots or (),
+                    registry_path=args.registry,
+                    defect_counts=counts,
+                )
+            else:
+                base = args.base if args.base is not None else "main"
+                paths = _state_machine_git_paths(repo, base) if args.changed else args.paths
+                report = audit_changed_paths(repo, paths, registry_path=args.registry, defect_counts=counts)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            parser.error(str(exc))
+    except SystemExit as exc:
+        return exc.code if isinstance(exc.code, int) else int(ExitCode.USAGE)
+
+    if args.json:
+        print(report.model_dump_json())
+    else:
+        print(f"State-machine audit {report.status}. Scanned {len(report.scanned_files)} Python files.")
+        for item in report.triggered_verifications:
+            spec = f" ({item.tla_spec})" if item.tla_spec else ""
+            print(f"  {item.machine_id} requires {item.verification_tier}{spec}")
+        for finding in report.findings:
+            if finding.kind == "undeclared_state_machine":
+                subject = f"{finding.path}:{finding.line} ({finding.smell_kind}, {finding.symbol})"
+            elif finding.kind == "missing_tla_spec":
+                subject = f"{finding.machine_id} ({finding.path})"
+            else:
+                subject = f"{finding.path or finding.machine_id} ({finding.defect_count} defects)"
+            print(f"  {finding.kind} {subject}. {finding.remediation}")
+    strict = args.strict if args.strict is not None else not args.all
+    return int(ExitCode.REFUSED if strict and report.status == "fail" else ExitCode.OK)
+
+
 def main(argv: list[str] | None = None) -> int:
     if argv is None:
         argv = sys.argv[1:]
@@ -385,6 +519,12 @@ def main(argv: list[str] | None = None) -> int:
         return _run_embeddings(argv)
     if argv[:1] == ["commands"]:
         return _run_commands(argv)
+    if argv[:1] == [_STATE_MACHINE_AUDIT]:
+        return _run_state_machine_audit(argv[1:])
+    if argv[:1] == ["report-defect"]:
+        from .report_defect import run_report_defect
+
+        return run_report_defect(argv[1:])
     if argv and argv[0] in _HANDOFF_REPORT_COMMANDS:
         return _run_handoff_report(argv)
     if argv[:1] == ["auto-fix"]:
@@ -394,9 +534,11 @@ def main(argv: list[str] | None = None) -> int:
 
     plugins = _plugin_commands()
     bootstrap_names = _bootstrap_subcommand_names()
-    visible = sorted(name for name in plugins if name not in bootstrap_names)
+    visible = sorted(set(plugins) - bootstrap_names - {"report-defect", _STATE_MACHINE_AUDIT})
 
     if not argv or argv[0] in ("-h", "--help"):
+        print("Built-in command: report-defect (submit consumer defects to a configured private GitHub repository)")
+        print(f"Built-in command: {_STATE_MACHINE_AUDIT} (audit state-machine declarations and TLA+ coverage)")
         if visible:
             print("Installed commands: " + ", ".join(visible))
     elif argv[0] in plugins:

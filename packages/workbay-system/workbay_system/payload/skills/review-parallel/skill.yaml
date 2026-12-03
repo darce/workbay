@@ -15,7 +15,7 @@ mcp_tools:
 - get_latest_slice_review_packet
 - reconcile_review_findings
 - search_handoff
-- semantic_reinjection_packet
+- retrieve_memory
 - materialize_offload_manifest
 - list_available_backends
 - run_structured_turn

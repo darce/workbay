@@ -40,14 +40,16 @@ import subprocess
 import sys
 import tomllib
 import warnings
-from collections.abc import Iterable, MutableMapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, MutableMapping, Sequence
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from importlib import metadata as importlib_metadata
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Mapping, TypedDict, cast
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 import tomlkit
 from workbay_protocol import (
@@ -104,6 +106,7 @@ LEGACY_AGENTIC_OVERLAY_REMEDIATION = (
 # installs goes through _migrate_legacy_manifest below.
 OVERLAY_MANIFEST_NAME = BOOTSTRAP_MANIFEST_NAME
 SCHEMA_VERSION = 2
+_MCP_SERVER_SPECS_KEY = "mcp_server_specs"
 CLONE_SUBDIR = (RUNTIME_ROOT_DIRNAME, "remote")
 # Sole derivation of the clone subpath as a posix relpath (``.workbay/remote``).
 # Single-sourced from CLONE_SUBDIR so a runtime-root rename is a one-line codemod;
@@ -178,6 +181,11 @@ def _build_install_manifest(
     manifest["surfaces"] = surfaces
     manifest["configs"] = configs
     manifest["mcp_servers"] = sorted(mcp_servers) if mcp_servers else []
+    if mcp_servers:
+        from workbay_bootstrap.mcp_sync import _MCP_OWNERSHIP_KEY, _snapshot_mcp_env
+
+        manifest[_MCP_SERVER_SPECS_KEY] = _snapshot_mcp_launch_specs(mcp_servers)
+        manifest[_MCP_OWNERSHIP_KEY] = {"surfaces": {}, "env_specs": _snapshot_mcp_env(mcp_servers)}
     if plugin_overrides_path is not None:
         manifest["plugin_overrides_path"] = plugin_overrides_path
     if execution_mode == "remote_only":
@@ -247,6 +255,7 @@ _MANIFEST_REBUILT_KEYS = frozenset(
         "surfaces",
         "configs",
         "mcp_servers",
+        _MCP_SERVER_SPECS_KEY,
         "plugin_overrides_path",
     }
 )
@@ -326,6 +335,8 @@ def _preserve_existing_manifest_keys(
     explicit operator opt-out (NW-0227-01R2RV-001). The same merge carries
     forward MCP ownership published by the config writers.
     """
+    if isinstance(specs := manifest.get(_MCP_SERVER_SPECS_KEY), dict):
+        manifest[_MCP_SERVER_SPECS_KEY] = _canonicalize_managed_servers(target, specs, harness="claude")
     path = target / BOOTSTRAP_MANIFEST_NAME
     if not path.is_file():
         return
@@ -335,6 +346,19 @@ def _preserve_existing_manifest_keys(
         return
     if not isinstance(existing, dict):
         return
+
+    from workbay_bootstrap.mcp_sync import _MCP_OWNERSHIP_KEY
+
+    if _MCP_OWNERSHIP_KEY in manifest:
+        recorded = existing.get(_MCP_OWNERSHIP_KEY)
+        if isinstance(recorded, dict):
+            # Keep surface ownership from the config writers, including the
+            # journal for any interrupted publish. The plan declares the env
+            # even when presync failed before publishing the first surface.
+            manifest[_MCP_OWNERSHIP_KEY] = {
+                **recorded,
+                "env_specs": manifest[_MCP_OWNERSHIP_KEY]["env_specs"],
+            }
 
     prior_ref = existing.get("gitonly_closure_ref")
     if (
@@ -455,14 +479,9 @@ def _record_installed_gitonly_closure_pin(manifest: dict[str, object], installed
         manifest["gitonly_closure_url"], manifest["gitonly_closure_ref"] = pin
 
 
-def _write_install_manifest(
-    target: Path,
-    manifest: dict[str, object],
-    *,
-    uv_tools_root: Path | None = None,
-    installed_gitonly_mcp_tools: object = None,
-) -> None:
-    """Persist a success manifest or an intentionally incomplete abort snapshot."""
+@contextmanager
+def _lock_install_writer(target: Path) -> Iterator[None]:
+    """Take the consumer directory lock before the bootstrap writer lock."""
     from workbay_bootstrap.embedding_provision import _bootstrap_writer_lock
     from workbay_bootstrap.mcp_sync import _lock_mcp_configs, _pin_consumer_root
 
@@ -471,6 +490,18 @@ def _write_install_manifest(
         _lock_mcp_configs(pinned),
         _bootstrap_writer_lock(target, locked_root_fd=pinned.fd),
     ):
+        yield
+
+
+def _write_install_manifest(
+    target: Path,
+    manifest: dict[str, object],
+    *,
+    uv_tools_root: Path | None = None,
+    installed_gitonly_mcp_tools: object = None,
+) -> None:
+    """Persist a success manifest or an intentionally incomplete abort snapshot."""
+    with _lock_install_writer(target):
         _record_installed_gitonly_closure_pin(manifest, installed_gitonly_mcp_tools)
         _preserve_existing_manifest_keys(target, manifest, installed_gitonly_mcp_tools=installed_gitonly_mcp_tools)
         _default_codemap_mode(manifest)
@@ -497,14 +528,7 @@ def _finalize_install_manifest(
     is skipped — the manifest contract is best-effort until the protocol is
     mandatory.
     """
-    from workbay_bootstrap.embedding_provision import _bootstrap_writer_lock
-    from workbay_bootstrap.mcp_sync import _lock_mcp_configs, _pin_consumer_root
-
-    with (
-        _pin_consumer_root(target) as pinned,
-        _lock_mcp_configs(pinned),
-        _bootstrap_writer_lock(target, locked_root_fd=pinned.fd),
-    ):
+    with _lock_install_writer(target):
         _record_installed_gitonly_closure_pin(manifest, installed_gitonly_mcp_tools)
         _preserve_existing_manifest_keys(
             target,
@@ -884,6 +908,16 @@ def _mcp_launch_spec_args(server_id: str) -> list[str]:
     return ["-c", _MCP_LAUNCH_WRAP_SCRIPT, "sh", server_id]
 
 
+def _is_workbay_graph_launcher(spec: object) -> bool:
+    """Match the issued graph shim wiring, including the older relative form."""
+    if not isinstance(spec, Mapping):
+        return False
+    command, args = spec.get("command"), spec.get("args")
+    return (command == _MCP_LAUNCH_WRAP_CMD and args == _mcp_launch_spec_args(_CODEBASE_GRAPH_MCP)) or (
+        command == "python3" and args == [_MCP_LAUNCH_SHIM, _CODEBASE_GRAPH_MCP]
+    )
+
+
 def _launch_shim_server_id(command: object, args: object) -> str | None:
     """Return the server id when ``(command, args)`` is the managed launch shim.
 
@@ -924,6 +958,148 @@ _LOCAL_MCP_SERVERS: tuple[tuple[str, str, str], ...] = (
 )
 # server id -> package path, for recovering the project a shim spec provisions.
 _LOCAL_MCP_PROJECTS: dict[str, str] = {server_id: relpath for server_id, relpath, _console in _LOCAL_MCP_SERVERS}
+
+# Harness-local options stay in their config files. Env declarations are
+# persisted separately with the existing MCP ownership and redaction rules.
+_MCP_LAUNCH_FIELDS = frozenset({"command", "args", "type", "transport", "url", "cwd", "env_vars", "headers"})
+_ENV_REFERENCE = re.compile(r"\$\{(?:env:)?[A-Za-z_][A-Za-z0-9_]*\}")
+_TOKEN_PREFIX = re.compile(r"\b(?:sk[-_]|gh[pousr]_|github_pat_|xox[baprs]-|eyJ|AKIA|ASIA)")
+_MCP_CREDENTIAL_NAME = re.compile(
+    r"(?:^|[-_])(?:auth(?:entication|orization)?|cookies?|credentials?|key|pass(?:word|wd|phrase)?|"
+    r"pat|secret|sig(?:nature)?|token)(?:$|[-_])|apikey",
+    re.IGNORECASE,
+)
+_MCP_AUTH_SCHEME = re.compile(r"^(?:bearer|basic|token|digest|negotiate)\s+", re.IGNORECASE)
+_MCP_ARG_CREDENTIAL = re.compile(r"(?<![\w-])(?:(--?[\w-]+)(?:[=:]\s*|\s+|$)|([\w-]+)\s*[:=]\s*)")
+_MCP_ARG_BEARER = re.compile(r"\bbearer\s+", re.IGNORECASE)
+_MCP_EMBEDDED_URL = re.compile(r"""[a-z][a-z0-9+.-]*://[^\s"'<>]+""", re.IGNORECASE)
+
+
+def _mcp_launch_spec(spec: Mapping[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in spec.items() if key in _MCP_LAUNCH_FIELDS}
+
+
+def _is_mcp_credential_name(name: str) -> bool:
+    normalized = re.sub(r"([a-z0-9])([A-Z])", r"\1-\2", name)
+    return bool(_MCP_CREDENTIAL_NAME.search(normalized))
+
+
+def _is_literal_mcp_credential(value: str) -> bool:
+    credential = _MCP_AUTH_SCHEME.sub("", value.strip())
+    return bool(credential) and not _ENV_REFERENCE.fullmatch(credential)
+
+
+def _has_mcp_token(value: str) -> bool:
+    return bool(_TOKEN_PREFIX.search(_ENV_REFERENCE.sub("", value)))
+
+
+def _mcp_url_has_credentials(value: str) -> bool:
+    try:
+        url = urlsplit(value)
+    except ValueError:
+        return True
+    if any(part and _is_literal_mcp_credential(unquote(part)) for part in (url.username, url.password)):
+        return True
+    # A service can put credentials under any query key. Persist only references.
+    if any(not _ENV_REFERENCE.fullmatch(item) for _, item in parse_qsl(url.query, keep_blank_values=True)):
+        return True
+    return _has_mcp_token(unquote(url.path)) or any(
+        _has_mcp_token(item) or (_is_mcp_credential_name(key) and _is_literal_mcp_credential(item))
+        for key, item in parse_qsl(url.fragment, keep_blank_values=True)
+    )
+
+
+def _mcp_http_origin(value: object) -> tuple[str, str, int] | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        url = urlsplit(value)
+        hostname, port = url.hostname, url.port
+    except ValueError:
+        return None
+    # A templated authority or a backslash may be interpreted differently by clients.
+    scheme = url.scheme.lower()
+    if scheme not in ("http", "https") or not hostname or "$" in url.netloc or "\\" in url.netloc:
+        return None
+    return scheme, hostname.lower(), port if port is not None else (443 if scheme == "https" else 80)
+
+
+def _mcp_url_origin_changed(previous: object, incoming: object) -> bool:
+    if previous == incoming:
+        return False
+    origin = _mcp_http_origin(previous)
+    return origin is None or origin != _mcp_http_origin(incoming)
+
+
+def _mcp_text_has_credentials(value: str) -> bool:
+    return _has_mcp_token(value) or any(_mcp_url_has_credentials(match[0]) for match in _MCP_EMBEDDED_URL.finditer(value))
+
+
+def _snapshot_mcp_args(args: object) -> list[str | None] | None:
+    if not isinstance(args, (list, tuple)) or not all(isinstance(arg, str) for arg in args):
+        return None
+    snapshot: list[str | None] = []
+    expects_credential = False
+    for arg in args:
+        private = expects_credential and _is_literal_mcp_credential(arg)
+        expects_credential = arg.casefold() == "bearer"
+        for match in _MCP_ARG_CREDENTIAL.finditer(arg):
+            if not _is_mcp_credential_name(match[1] or match[2]):
+                continue
+            value = arg[match.end():]
+            private |= _is_literal_mcp_credential(value)
+            expects_credential |= not value
+        private |= any(_is_literal_mcp_credential(arg[m.end():]) for m in _MCP_ARG_BEARER.finditer(arg))
+        private |= _mcp_text_has_credentials(arg)
+        snapshot.append(None if private else arg)
+    return snapshot
+
+
+def _snapshot_mcp_headers(headers: object) -> dict[str, str | None] | None:
+    if not isinstance(headers, Mapping) or not all(
+        isinstance(name, str) and isinstance(value, str) for name, value in headers.items()
+    ):
+        return None
+    if any(_has_mcp_token(name) for name in headers):
+        return None
+    return {
+        name: None
+        if _mcp_text_has_credentials(value) or (
+            (_is_mcp_credential_name(name) or _MCP_AUTH_SCHEME.match(value.lstrip()))
+            and _is_literal_mcp_credential(value)
+        )
+        else value
+        for name, value in headers.items()
+    }
+
+
+def _snapshot_mcp_launch_specs(mcp_servers: Mapping[str, Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Store portable wiring, with nulls for values that need private input."""
+    snapshot = {}
+    for name, spec in sorted(mcp_servers.items()):
+        wiring = _mcp_launch_spec(spec)
+        if "args" in wiring:
+            wiring["args"] = _snapshot_mcp_args(wiring["args"])
+        if "url" in wiring:
+            url = wiring["url"]
+            if not isinstance(url, str) or _mcp_url_has_credentials(url):
+                wiring["url"] = None
+        if "headers" in wiring:
+            wiring["headers"] = _snapshot_mcp_headers(wiring["headers"])
+        snapshot[name] = wiring
+    return snapshot
+
+
+def _mcp_launch_form(name: str, spec: Mapping[str, Any]) -> str:
+    command, args = spec.get("command"), spec.get("args")
+    if _launch_shim_server_id(command, args) == name:
+        return "launcher"
+    for server_id, _project, console in _LOCAL_MCP_SERVERS:
+        if name == server_id and isinstance(command, str) and Path(command).name == console:
+            return "direct"
+    if _is_uvx_command(command) or (command == "uv" and isinstance(args, list) and args[:1] == ["run"]):
+        return "launcher"
+    return "custom"
 
 
 def _local_mcp_spec(server_id: str, project: str, cli: str) -> dict[str, Any]:
@@ -3425,6 +3601,13 @@ _CODEBASE_GRAPH_FLAG = "--with-codebase-graph"
 _INSTALL_CODEBASE_GRAPH_TARGET: ContextVar[Path | None] = ContextVar("install_codebase_graph_target", default=None)
 
 
+def _installed_with_codebase_graph(manifest: Mapping[str, object]) -> bool:
+    # Every fresh install defaults codemap_mode to "available". The recorded
+    # server is the evidence of consent to register the optional MCP server.
+    names = manifest.get("mcp_servers")
+    return isinstance(names, list) and _CODEBASE_GRAPH_MCP in names
+
+
 def _plugin_codebase_graph_args(generator_script: Path, with_codebase_graph: bool) -> list[str]:
     if not with_codebase_graph:
         return []
@@ -4299,6 +4482,47 @@ def _preflight_install_inputs(
     return remote_url, opt_out
 
 
+def _resolve_install_mcp_selection(
+    target: Path,
+    mcp_servers: Mapping[str, Mapping[str, Any]] | str | None,
+    manifest: Mapping[str, object],
+    *,
+    inherit_mcp_servers: bool,
+    with_codebase_graph: bool | None,
+) -> tuple[Mapping[str, Mapping[str, Any]] | str | None, bool]:
+    from workbay_bootstrap.mcp_resolve import resolve_managed_mcp_servers
+    from workbay_bootstrap.subcommands import _preserved_mcp_servers
+
+    use_defaults = mcp_servers == "default"
+    recorded_graph = _installed_with_codebase_graph(manifest)
+    preserved = None
+    if inherit_mcp_servers and (mcp_servers is None or use_defaults):
+        if recorded_graph and with_codebase_graph is False:
+            manifest = {
+                **manifest,
+                "mcp_servers": [name for name in manifest["mcp_servers"] if name != _CODEBASE_GRAPH_MCP],
+            }
+        preserved = _preserved_mcp_servers(target, manifest)
+
+    if use_defaults:
+        graph_enabled = recorded_graph if with_codebase_graph is None else with_codebase_graph
+        active_flags = frozenset({_CODEBASE_GRAPH_FLAG}) if graph_enabled else None
+        defaults = resolve_managed_mcp_servers(active_flags)
+        if preserved is None:
+            return defaults, False
+        resolved = dict(preserved)
+        _, optional = _split_managed_optional(defaults)
+        for name, spec in optional.items():
+            resolved.setdefault(name, spec)
+        return resolved, True
+
+    if preserved is not None:
+        return preserved, True
+    if with_codebase_graph is False and isinstance(mcp_servers, Mapping):
+        mcp_servers = {name: spec for name, spec in mcp_servers.items() if name != _CODEBASE_GRAPH_MCP}
+    return mcp_servers, False
+
+
 def install(
     *,
     target: Path,
@@ -4307,11 +4531,15 @@ def install(
     source: str = "git_overlay",
     package_root: Path | None = None,
     mcp_servers: Mapping[str, Mapping[str, Any]] | str | None = None,
+    with_codebase_graph: bool | None = None,
+    inherit_mcp_servers: bool = False,
+    on_mcp_preserved: Callable[[tuple[str, ...]], None] | None = None,
     plugin_overrides: Path | None = None,
     reset_overrides: bool = False,
     backup_overrides: bool = False,
     enforce_required_surfaces: bool = False,
     profile: str = PROFILE_ALL,
+    inherit_hook_opt_ins: bool = False,
     install_claude_stop_hook_local: bool = False,
     install_codex_stop_hook: bool = False,
     install_vscode_stop_hook: bool = False,
@@ -4339,8 +4567,16 @@ def install(
             ``.codex/config.toml``. Pass the sentinel string ``"default"``
             to use :data:`DEFAULT_MCP_SERVERS` (the two MCP servers shipped
             by this monorepo). When ``None``, the three file-writers are
-            skipped. ``core.hooksPath`` is set independently whenever the
-            target is a git repo.
+            skipped unless a recorded map is inherited. ``core.hooksPath``
+            is set independently whenever the target is a git repo.
+        with_codebase_graph: ``None`` inherits graph consent for the default
+            map, ``True`` opts in with the default map, and ``False`` removes
+            graph from the managed selection.
+        inherit_mcp_servers: Resolve recorded MCP specs under the writer lock
+            when ``mcp_servers`` is ``None`` or ``"default"``. With the default
+            map, add any newly opted-in optional defaults.
+        on_mcp_preserved: Report the launch forms after a successful install
+            that preserved managed MCP specs.
         plugin_overrides: Optional explicit plugin override root. When set,
             bootstrap composes the effective plugin tree from this root and
             records the resolved path in the manifest for later doctor /
@@ -4358,6 +4594,8 @@ def install(
         profile: Install profile selecting how much overlay surface to
             materialize. One of :data:`PROFILE_MINIMAL`,
             :data:`PROFILE_LIFECYCLE`, or :data:`PROFILE_ALL` (default).
+        inherit_hook_opt_ins: Include recorded hook adapters alongside the
+            explicitly enabled adapters.
         install_claude_stop_hook_local: When True, write the user-owned,
             gitignored Claude stop-hook wiring at
             ``.claude/settings.local.json``. Off by default.
@@ -4405,47 +4643,65 @@ def install(
     from workbay_protocol.release_store import parse_harnesses_spec
 
     from workbay_bootstrap.install_plan import InstallRequest, run_install
+    from workbay_bootstrap.ledger_host_facts import refresh_host_receipt
+    from workbay_bootstrap.subcommands import _load_manifest, _preserved_hook_opt_ins
 
     normalized_harnesses = parse_harnesses_spec(harnesses) if harnesses is not None else None
+    target = Path(target).resolve()
+    if not target.is_dir():
+        raise FileNotFoundError(f"target directory does not exist: {target}")
     remote_url, opt_out = _preflight_install_inputs(target, source, remote_url, remote_ref, embeddings_mode)
     _preflight_install_modes(
         target,
         execution_mode=execution_mode,
         embeddings_mode=embeddings_mode,
     )
-    from workbay_bootstrap.ledger_host_facts import refresh_host_receipt
-
-    with_codebase_graph = isinstance(mcp_servers, Mapping) and _CODEBASE_GRAPH_MCP in mcp_servers
-    graph_token = _INSTALL_CODEBASE_GRAPH_TARGET.set(Path(target).resolve() if with_codebase_graph else None)
+    request = InstallRequest.from_install_kwargs(
+        target=target,
+        remote_url=remote_url,
+        remote_ref=remote_ref,
+        source=source,
+        package_root=package_root,
+        mcp_servers=None,
+        plugin_overrides=plugin_overrides,
+        reset_overrides=reset_overrides,
+        backup_overrides=backup_overrides,
+        enforce_required_surfaces=enforce_required_surfaces,
+        profile=profile,
+        install_claude_stop_hook_local=install_claude_stop_hook_local,
+        install_codex_stop_hook=install_codex_stop_hook,
+        install_vscode_stop_hook=install_vscode_stop_hook,
+        install_grok_stop_hook=install_grok_stop_hook,
+        install_claude_reinject_hook_local=install_claude_reinject_hook_local,
+        install_codex_ensure_agent_surfaces_hook=install_codex_ensure_agent_surfaces_hook,
+        install_vscode_ensure_agent_surfaces_hook=install_vscode_ensure_agent_surfaces_hook,
+        install_grok_ensure_agent_surfaces_hook=install_grok_ensure_agent_surfaces_hook,
+        allow_member_skew=allow_member_skew,
+        execution_mode=_EXPLICIT_LOCAL_OK if execution_mode == "local_ok" else execution_mode,
+        embeddings_mode=embeddings_mode,
+        force_reuse_state=force_reuse_state,
+        harnesses=normalized_harnesses,
+    )
     try:
-        manifest = run_install(
-            InstallRequest.from_install_kwargs(
-                target=target,
-                remote_url=remote_url,
-                remote_ref=remote_ref,
-                source=source,
-                package_root=package_root,
+        with _lock_install_writer(target):
+            existing_manifest: dict[str, object] = {}
+            if mcp_servers == "default" or (mcp_servers is None and inherit_mcp_servers) or inherit_hook_opt_ins:
+                with suppress(FileNotFoundError):
+                    existing_manifest = _load_manifest(target)
+            mcp_servers, preserved_mcp = _resolve_install_mcp_selection(
+                target,
                 mcp_servers=mcp_servers,
-                plugin_overrides=plugin_overrides,
-                reset_overrides=reset_overrides,
-                backup_overrides=backup_overrides,
-                enforce_required_surfaces=enforce_required_surfaces,
-                profile=profile,
-                install_claude_stop_hook_local=install_claude_stop_hook_local,
-                install_codex_stop_hook=install_codex_stop_hook,
-                install_vscode_stop_hook=install_vscode_stop_hook,
-                install_grok_stop_hook=install_grok_stop_hook,
-                install_claude_reinject_hook_local=install_claude_reinject_hook_local,
-                install_codex_ensure_agent_surfaces_hook=install_codex_ensure_agent_surfaces_hook,
-                install_vscode_ensure_agent_surfaces_hook=install_vscode_ensure_agent_surfaces_hook,
-                install_grok_ensure_agent_surfaces_hook=install_grok_ensure_agent_surfaces_hook,
-                allow_member_skew=allow_member_skew,
-                execution_mode=_EXPLICIT_LOCAL_OK if execution_mode == "local_ok" else execution_mode,
-                embeddings_mode=embeddings_mode,
-                force_reuse_state=force_reuse_state,
-                harnesses=normalized_harnesses,
+                manifest=existing_manifest,
+                inherit_mcp_servers=inherit_mcp_servers,
+                with_codebase_graph=with_codebase_graph,
             )
-        )
+            hook_opt_ins = _preserved_hook_opt_ins(existing_manifest) if inherit_hook_opt_ins else {}
+            graph_enabled = isinstance(mcp_servers, Mapping) and _CODEBASE_GRAPH_MCP in mcp_servers
+            graph_token = _INSTALL_CODEBASE_GRAPH_TARGET.set(target if graph_enabled else None)
+            try:
+                manifest = run_install(replace(request, mcp_servers=mcp_servers, **hook_opt_ins))
+            finally:
+                _INSTALL_CODEBASE_GRAPH_TARGET.reset(graph_token)
         if embeddings_mode != "unspecified" or no_embeddings:
             _finish_install_embeddings(
                 target,
@@ -4458,9 +4714,10 @@ def install(
                 recorded_mode=manifest.get("embeddings_mode"),
                 prior_opt_out=opt_out,
             )
+        if preserved_mcp and on_mcp_preserved is not None and isinstance(mcp_servers, Mapping):
+            on_mcp_preserved(tuple(sorted({_mcp_launch_form(name, spec) for name, spec in mcp_servers.items()})))
         return manifest
     finally:
-        _INSTALL_CODEBASE_GRAPH_TARGET.reset(graph_token)
         # Policy consent and abort snapshots have their own legacy writers.
         refresh_host_receipt(target)
 
@@ -4522,19 +4779,24 @@ def _read_mcp_surface_servers(target: Path, path: str) -> Mapping[str, Any]:
     if not config_path.is_file():
         return {}
     try:
+        return _parse_mcp_surface_servers(config_path.read_text(encoding="utf-8"), path)
+    except (OSError, UnicodeDecodeError):
+        return {}
+
+
+def _parse_mcp_surface_servers(text: str | bytes, path: str) -> Mapping[str, Any]:
+    """Extract the server mapping from a harness config, when parseable."""
+    try:
+        if isinstance(text, bytes):
+            text = text.decode("utf-8")
         if path.endswith(".toml"):
-            doc = tomllib.loads(config_path.read_text(encoding="utf-8"))
+            doc = tomllib.loads(text)
             servers = doc.get("mcp_servers", {})
         else:
-            doc = json.loads(config_path.read_text(encoding="utf-8"))
+            doc = json.loads(text)
             container = "servers" if path == ".vscode/mcp.json" else "mcpServers"
             servers = doc.get(container, {}) if isinstance(doc, dict) else {}
-    except (
-        OSError,
-        UnicodeDecodeError,
-        json.JSONDecodeError,
-        tomllib.TOMLDecodeError,
-    ):
+    except (json.JSONDecodeError, tomllib.TOMLDecodeError, UnicodeDecodeError):
         return {}
     return servers if isinstance(servers, Mapping) else {}
 
@@ -4712,8 +4974,7 @@ def _write_configs(
     ``core.hooksPath`` writer runs whenever the target looks like a git repo.
 
     Standalone config writers record failures in the install receipt.
-    Scoped projections use sync's coordinated publication so the native
-    Grok registration shields changes to its compatibility inputs.
+    Scoped projections and graph opt-outs use sync's coordinated publication.
     """
     entries: list[dict[str, str]] = []
 
@@ -4735,7 +4996,15 @@ def _write_configs(
 
         if selected_surfaces or (harnesses is None or "grok" in harnesses):
             with _pin_consumer_root(target) as pinned, _lock_mcp_configs(pinned):
-                ownership = _read_mcp_ownership(pinned, _preflight_ledger(pinned, tracked_only=True))
+                ledger = _preflight_ledger(pinned, tracked_only=True)
+                ownership = _read_mcp_ownership(pinned, ledger)
+                # Remove only graph registrations owned by the previous install.
+                prune_names = (
+                    (_CODEBASE_GRAPH_MCP,)
+                    if _CODEBASE_GRAPH_MCP not in mcp_servers
+                    and any(_CODEBASE_GRAPH_MCP in ownership.surfaces.get(name, {}) for name in selected_surfaces)
+                    else ()
+                )
                 scoped = (
                     (harnesses is None or "grok" in harnesses) and bool(ownership.surfaces.get("grok"))
                 ) or any(
@@ -4743,7 +5012,7 @@ def _write_configs(
                     for scoped_servers in ownership.surfaces.values()
                     for entry in scoped_servers.values()
                 ) or any(any(spec.get("env_by_harness", {}).values()) for spec in mcp_servers.values())
-                if scoped:
+                if scoped or prune_names:
                     entries.extend(
                         _write_scoped_mcp_configs(
                             pinned,
@@ -4751,6 +5020,7 @@ def _write_configs(
                             ownership,
                             receipt=receipt,
                             requested_surfaces=selected_surfaces,
+                            prune_names=prune_names,
                         )
                     )
                 elif mcp_servers or ownership.surfaces:
@@ -4789,13 +5059,11 @@ def _write_unscoped_mcp_configs(
         _evaluate_surface,
         _preflight_ledger,
         _read_mcp_ownership,
-        _snapshot_mcp_env,
         _SurfacePlan,
         _write_mcp_scope_state,
     )
 
     entries = []
-    env_specs = _snapshot_mcp_env(mcp_servers)
     requested_set = set(requested_surfaces)
     for name, writer in (
         ("claude", _write_mcp_json),
@@ -4810,7 +5078,7 @@ def _write_unscoped_mcp_configs(
             if ownership.needs_write:
                 _write_mcp_scope_state(pinned, ownership)
             report = _evaluate_surface(
-                pinned, _SurfacePlan(name, mcp_servers), ownership, env_specs, check_only=False, writer=writer
+                pinned, _SurfacePlan(name, mcp_servers), ownership, ownership.env_specs, check_only=False, writer=writer,
             )
         except (InvalidMcpJsonError, InvalidManagedMcpSpecError):
             raise
@@ -4839,6 +5107,7 @@ def _write_scoped_mcp_configs(
     *,
     receipt: Any | None,
     requested_surfaces: tuple[str, ...] = ("claude", "vscode", "codex", "cursor"),
+    prune_names: tuple[str, ...] = (),
 ) -> list[dict[str, str]]:
     from workbay_bootstrap.install_receipt import InstallExecutionError
     from workbay_bootstrap.mcp_sync import (
@@ -4858,6 +5127,7 @@ def _write_scoped_mcp_configs(
             prune_removed_managed=False,
             update_ledger=False,
             ownership=ownership,
+            prune_names=prune_names,
         )
     except (OSError, SurfacePathRefusalError) as exc:
         raise InstallExecutionError(
@@ -5074,7 +5344,8 @@ def _canonicalize_managed_servers(
             continue
 
         project_index = args.index("--project") + 1
-        if project_index >= len(args):
+        # A ledger snapshot can withhold a credential-bearing argument.
+        if project_index >= len(args) or args[project_index] is None:
             canonical[name] = spec
             continue
 
@@ -5096,6 +5367,12 @@ def _canonicalize_managed_servers(
 
 
 _MCP_WIRING_KEYS = frozenset({"command", "args", "url", "type", "transport", "env"})
+_ORIGIN_BOUND_HTTP_AUTH_KEYS = (
+    "headers",
+    "http_headers",
+    "env_http_headers",
+    "bearer_token_env_var",
+)
 
 
 @dataclass(frozen=True)
@@ -5108,10 +5385,13 @@ def _compose_managed_server(previous: Mapping[str, Any], spec: Mapping[str, Any]
     """Replace installer-owned wiring, merge env, keep operator keys.
 
     ``command`` / ``args`` / transport keys come from the incoming spec so a
-    removed upstream key disappears. Operator env values and unrecognized
-    keys stay authoritative unless the spec names the same env key.
+    removed upstream key disappears. Inherited HTTP headers and credentials
+    stay with the current registration's origin.
     """
     composed = {key: value for key, value in previous.items() if key not in _MCP_WIRING_KEYS}
+    if _mcp_url_origin_changed(previous.get("url"), spec.get("url")):
+        for key in _ORIGIN_BOUND_HTTP_AUTH_KEYS:
+            composed.pop(key, None)
     composed.update(dict(spec))
     previous_env = previous.get("env")
     env = dict(previous_env) if isinstance(previous_env, Mapping) else {}
@@ -5132,7 +5412,11 @@ def _retire_managed_mcp_env(
 ) -> None:
     for name, keys in previous_env_keys.items():
         existing = servers.get(name)
-        env = existing.get("env") if isinstance(existing, MutableMapping) else None
+        if not isinstance(existing, MutableMapping):
+            continue
+        if name == _CODEBASE_GRAPH_MCP and name not in specs and not _is_workbay_graph_launcher(existing):
+            continue
+        env = existing.get("env")
         if isinstance(env, MutableMapping):
             incoming = specs.get(name, {}).get("env") or {}
             for key in set(keys).difference(incoming):
@@ -5154,6 +5438,13 @@ def _prepare_mcp_merge(
     if context is not None:
         _retire_managed_mcp_env(servers, projected, context.previous_env_keys)
     return projected
+
+
+def _prune_managed_mcp_servers(servers: MutableMapping[str, Any], prune_names: Iterable[str]) -> None:
+    """Remove the names selected by the surface's ownership plan."""
+    for name in prune_names:
+        if name in servers:
+            del servers[name]
 
 
 def _render_mcp_json(
@@ -5179,15 +5470,22 @@ def _render_mcp_json(
     if not isinstance(servers, dict):
         servers = {}
         doc["mcpServers"] = servers
-    drop_names = tuple(prune_names)
-    for name in drop_names:
-        servers.pop(name, None)
+    _prune_managed_mcp_servers(servers, prune_names)
     mcp_servers = _prepare_mcp_merge(target, servers, mcp_servers, harness="claude", context=context)
     for name, spec in mcp_servers.items():
         previous = servers.get(name, {})
         if not isinstance(previous, Mapping):
             previous = {}
         servers[name] = _compose_managed_server(previous, spec)
+    return _mcp_json_bytes(path, doc)
+
+
+def _mcp_json_bytes(path: Path, doc: Mapping[str, Any]) -> bytes:
+    """Keep the operator's formatting when the registration already matches."""
+    with suppress(FileNotFoundError, json.JSONDecodeError, UnicodeDecodeError):
+        original = path.read_bytes()
+        if _mcp_values_equal(json.loads(original), doc):
+            return original
     return (json.dumps(doc, indent=2) + "\n").encode("utf-8")
 
 
@@ -5207,7 +5505,7 @@ def _load_json_or_empty(path: Path) -> dict[str, Any]:
     return loaded if isinstance(loaded, dict) else {}
 
 
-def _load_claude_mcp_document(path: Path) -> dict[str, Any]:
+def _load_claude_mcp_document(path: Path, *, contents: bytes | None = None) -> dict[str, Any]:
     """Load existing ``.mcp.json``, or ``{}`` when the file is absent.
 
     A present file that is invalid JSON, a non-object root, or a
@@ -5215,10 +5513,10 @@ def _load_claude_mcp_document(path: Path) -> dict[str, Any]:
     Never fall back to ``{}`` for a file that exists but does not parse
     (NW-0226-01R2RV-001).
     """
-    if not path.exists():
-        return {}
     try:
-        loaded = json.loads(path.read_text())
+        loaded = json.loads((path.read_bytes() if contents is None else contents).decode("utf-8"))
+    except FileNotFoundError:
+        return {}
     except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise InvalidMcpJsonError(path, f"invalid JSON ({exc})") from exc
     if not isinstance(loaded, dict):
@@ -5257,16 +5555,14 @@ def _render_cursor_mcp_json(
     if not isinstance(servers, dict):
         servers = {}
         doc["mcpServers"] = servers
-    drop_names = tuple(prune_names)
-    for name in drop_names:
-        servers.pop(name, None)
+    _prune_managed_mcp_servers(servers, prune_names)
     mcp_servers = _prepare_mcp_merge(target, servers, mcp_servers, harness="cursor", context=context)
     for name, spec in mcp_servers.items():
         previous = servers.get(name, {})
         if not isinstance(previous, Mapping):
             previous = {}
         servers[name] = _compose_managed_server(previous, spec)
-    return (json.dumps(doc, indent=2) + "\n").encode("utf-8")
+    return _mcp_json_bytes(path, doc)
 
 
 def _write_cursor_mcp_json(
@@ -5308,16 +5604,14 @@ def _render_vscode_mcp_json(
     if not isinstance(servers, dict):
         servers = {}
         doc["servers"] = servers
-    drop_names = tuple(prune_names)
-    for name in drop_names:
-        servers.pop(name, None)
+    _prune_managed_mcp_servers(servers, prune_names)
     mcp_servers = _prepare_mcp_merge(target, servers, mcp_servers, harness="vscode", context=context)
     for name, spec in mcp_servers.items():
         previous = servers.get(name, {})
         if not isinstance(previous, Mapping):
             previous = {}
         servers[name] = _compose_managed_server(previous, spec)
-    return (json.dumps(doc, indent=2) + "\n").encode("utf-8")
+    return _mcp_json_bytes(path, doc)
 
 
 def _write_vscode_mcp_json(
@@ -5396,6 +5690,19 @@ def _render_grok_config(
     return _render_mcp_toml_config(target, mcp_servers, harness="grok", prune_names=prune_names, context=context)
 
 
+def _mcp_values_equal(left: Any, right: Any) -> bool:
+    """Compare decoded config values with their types at every depth."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(_mcp_values_equal(value, right[key]) for key, value in left.items())
+    if isinstance(left, list):
+        return len(left) == len(right) and all(_mcp_values_equal(a, b) for a, b in zip(left, right, strict=True))
+    if isinstance(left, float):
+        return left.hex() == right.hex()
+    return left == right
+
+
 def _render_mcp_toml_config(
     target: Path,
     mcp_servers: Mapping[str, Mapping[str, Any]],
@@ -5410,27 +5717,20 @@ def _render_mcp_toml_config(
     # an inline root becomes a super-table, a standard table is returned as is.
     servers_table = _codex_activation_root(doc, "mcp_servers")
 
-    drop_names = tuple(prune_names)
-    for name in drop_names:
-        if name in servers_table:
-            del servers_table[name]
+    _prune_managed_mcp_servers(servers_table, prune_names)
 
     mcp_servers = _prepare_mcp_merge(target, servers_table, mcp_servers, harness=harness, context=context)
     for name, spec in mcp_servers.items():
+        previous = servers_table.get(name)
+        composed = _compose_managed_server(previous or {}, spec)
         new_table = tomlkit.table()
-        # Commands and transport are generated; preferences and unknown keys
-        # remain authoritative in the existing project configuration.
-        previous = servers_table.get(name, {})
-        wiring_keys = {"command", "args", "url", "type", "transport", "env"}
-        for key, value in previous.items():
-            if key not in wiring_keys:
-                new_table[key] = value
-        for spec_key, spec_value in spec.items():
-            new_table[spec_key] = spec_value
-        env = dict(previous.get("env", {}))
-        env.update(spec.get("env", {}))
-        if env:
-            new_table["env"] = env
+        for key, value in composed.items():
+            # tomlkit may adjust a nested item's trivia when attaching it.
+            new_table[key] = deepcopy(value)
+        # Replacing an equivalent TOML table discards its trailing whitespace
+        # and comments, including the separator added by Codex activation.
+        if previous is not None and _mcp_values_equal(previous.unwrap(), new_table.unwrap()):
+            continue
         servers_table[name] = new_table
 
     return tomlkit.dumps(doc).encode("utf-8")

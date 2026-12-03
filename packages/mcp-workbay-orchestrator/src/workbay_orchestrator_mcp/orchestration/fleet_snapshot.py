@@ -17,6 +17,8 @@ import subprocess
 import tempfile
 import threading
 import time
+from collections import Counter
+from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
@@ -1074,6 +1076,154 @@ def _number(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0
 
 
+def _summary_mapping(value):
+    return value if isinstance(value, Mapping) else {}
+
+
+def _summary_text(value):
+    return value if isinstance(value, str) and value.strip() else None
+
+
+def _summary_count(value):
+    return value if type(value) is int and 0 <= value <= (1 << 63) - 1 else None
+
+
+def _summary_number(value, *, signed=False):
+    if type(value) not in (int, float) or (not signed and value < 0):
+        return None
+    try:
+        return value if math.isfinite(value) else None
+    except OverflowError:
+        return None
+
+
+def _summary_flag(value):
+    return value if isinstance(value, bool) else None
+
+
+def _summary_quality(source, complete, *, now):
+    if not source:
+        return None, "unknown", "not_observed"
+    value = source.get("observed_at")
+    if not isinstance(value, str):
+        return None, "unknown", "invalid_observed_at"
+    try:
+        parsed = datetime.fromisoformat(value)
+        if parsed.tzinfo is None:
+            return None, "unknown", "invalid_observed_at"
+        age = now - parsed.timestamp()
+        if not math.isfinite(age) or age < 0:
+            return None, "unknown", "invalid_observed_at"
+        observed_at = parsed.astimezone(timezone.utc).isoformat()
+    except (ValueError, OverflowError, OSError):
+        return None, "unknown", "invalid_observed_at"
+    reported_state = source.get("state", "fresh")
+    if reported_state not in ("fresh", "stale"):
+        return observed_at, "unknown", "reported_unknown"
+    if not complete:
+        return observed_at, "unknown", "incomplete_probe"
+    if reported_state == "stale" or age > VM_FRESH_SECONDS:
+        return observed_at, "stale", "observation_stale"
+    return observed_at, "fresh", None
+
+
+def build_acx_bulkhead_summary(observation: Mapping | None = None, *, now: float | None = None) -> dict:
+    """Normalize a dated ACX reservation, pressure and VM remainder observation.
+
+    Each value must come from the producer. Real zeroes survive and absent
+    measurements serialize as null. A fresh timestamp alone cannot certify
+    coverage, and this view never recomputes admission from host totals.
+    """
+    now = time.time() if now is None else now
+    source = _summary_mapping(observation)
+    reserved = _summary_mapping(source.get("reserved"))
+    observed = _summary_mapping(source.get("observed"))
+    remainder = _summary_mapping(source.get("vm_remainder"))
+    reserved = dict(
+        cpu_cores=_summary_number(reserved.get("cpu_cores")),
+        ram_mib=_summary_number(reserved.get("ram_mib")),
+        disk_gib=_summary_number(reserved.get("disk_gib")),
+        pg_max_connections=_summary_count(reserved.get("pg_max_connections")),
+    )
+    observed = dict(
+        pg_active_connections=_summary_count(observed.get("pg_active_connections")),
+        pg_lock_waits=_summary_count(observed.get("pg_lock_waits")),
+        pg_slow_queries=_summary_count(observed.get("pg_slow_queries")),
+        pg_wal_disk_gib=_summary_number(observed.get("pg_wal_disk_gib")),
+        acx_service_rss_mib=_summary_number(observed.get("acx_service_rss_mib")),
+        acx_service_cpu_pct=_summary_number(observed.get("acx_service_cpu_pct")),
+    )
+    remainder = dict(
+        cpu_available_cores=_summary_number(remainder.get("cpu_available_cores")),
+        ram_available_mib=_summary_number(remainder.get("ram_available_mib")),
+        disk_free_gib=_summary_number(remainder.get("disk_free_gib")),
+        cpu_psi_some=_summary_number(remainder.get("cpu_psi_some")),
+        mem_psi_some=_summary_number(remainder.get("mem_psi_some")),
+        io_psi_some=_summary_number(remainder.get("io_psi_some")),
+        reclaim_starved=_summary_flag(remainder.get("reclaim_starved")),
+        admission_verdict=_summary_text(remainder.get("admission_verdict")),
+        limiting_resource=_summary_text(remainder.get("limiting_resource")),
+    )
+    complete = (
+        all(value is not None for value in (*reserved.values(), *observed.values()))
+        and all(value is not None for key, value in remainder.items() if key != "limiting_resource")
+        and remainder["admission_verdict"] != "unknown"
+    )
+    observed_at, state, reason = _summary_quality(source, complete, now=now)
+    return dict(state=state, observed_at=observed_at, reserved=reserved, observed=observed,
+                vm_remainder=remainder, reason=_summary_text(source.get("reason")) or reason)
+
+
+def _reclaim_item(value):
+    item = _summary_mapping(value)
+    key = _summary_text(item.get("key"))
+    location = item.get("location")
+    size = _summary_count(item.get("bytes"))
+    age = _summary_number(item.get("age_seconds"))
+    custody = item.get("custody_state")
+    if (key is None or location not in ("vm_sandbox", "local_worktree", "expired_lease")
+            or size is None or age is None or custody not in ("auto_reclaimable", "custody_held")):
+        return None
+    return dict(key=key, location=location, bytes=size, age_seconds=age, custody_state=custody,
+                hold_reason=_summary_text(item.get("hold_reason")), task_ref=_summary_text(item.get("task_ref")))
+
+
+def build_reclaim_custody_summary(observation: Mapping | None = None, *, now: float | None = None) -> dict:
+    """Normalize a dated custody census and independent reclaimer measurements.
+
+    Totals and rates require producer observations. An unavailable item list
+    is null, and a confirmed empty list is []. Valid rows survive a bad peer
+    with unknown overall coverage. Ambiguous duplicate identities are omitted.
+    """
+    now = time.time() if now is None else now
+    source = _summary_mapping(observation)
+    raw_items = source.get("items")
+    items = None
+    if isinstance(raw_items, list):
+        rows = [row for row in map(_reclaim_item, raw_items) if row is not None]
+        key_counts = Counter(row["key"] for row in rows)
+        items = [row for row in rows if key_counts[row["key"]] == 1]
+    measurements = dict(
+        auto_reclaimable_bytes=_summary_count(source.get("auto_reclaimable_bytes")),
+        custody_held_bytes=_summary_count(source.get("custody_held_bytes")),
+        reclaim_starved=_summary_flag(source.get("reclaim_starved")),
+        disk_growth_bytes_per_hr=_summary_number(source.get("disk_growth_bytes_per_hr"), signed=True),
+        reap_rate_bytes_per_hr=_summary_number(source.get("reap_rate_bytes_per_hr")),
+    )
+    complete = (
+        items is not None and len(items) == len(raw_items)
+        and all(value is not None for value in measurements.values())
+    )
+    observed_at, state, _ = _summary_quality(source, complete, now=now)
+    return dict(state=state, observed_at=observed_at, items=items, **measurements)
+
+
+_VM_SUMMARIES = {
+    "acx_bulkhead": build_acx_bulkhead_summary,
+    "reclaim_custody": build_reclaim_custody_summary,
+}
+
+
 def _vm_document(doc, rc, *, cached=False):
     """Normalize live and cached B1 evidence before any consumer sees its rows."""
     # Failed/disabled observations have no B1 envelope. Never revive any cached
@@ -1340,11 +1490,15 @@ def _start_vm_observer(root, runner, deadline):
     def run():
         try:
             remaining = deadline - time.monotonic()
-            result["vm"] = (
+            observation = (
                 collect_vm_inventory(root, runner=runner, timeout_s=remaining)
                 if remaining > 0
                 else _vm_unknown("timeout")
             )
+            now = time.time()
+            result.update(vm=observation, **{
+                key: normalize(observation.get(key), now=now) for key, normalize in _VM_SUMMARIES.items()
+            })
         except Exception as exc:
             result["vm"] = _vm_unknown(type(exc).__name__)
         finally:
@@ -1406,6 +1560,7 @@ def build_snapshot(root, *, hours=24, census_days=7, vm=True, runner=subprocess.
         spool=dict(_unknown(), families={}, quantity="lower_bound"),
         ledger=_unknown(),
         turn_metrics=[],
+        **{key: normalize() for key, normalize in _VM_SUMMARIES.items()},
     )
 
     def collect(budget, publish):
@@ -1467,7 +1622,10 @@ def build_snapshot(root, *, hours=24, census_days=7, vm=True, runner=subprocess.
     if vm_observer:
         done, result = vm_observer
         done.wait(max(0, deadline - time.monotonic()))
-        snapshot["vm"] = result["vm"] if done.is_set() else _vm_unknown("timeout")
+        if done.is_set():
+            snapshot.update(result)
+        else:
+            snapshot["vm"] = _vm_unknown("timeout")
         _repository_labels(snapshot["vm"], snapshot["lanes"], snapshot["ledger"])
         _apply_vm_headline(snapshot)
     else:
@@ -1524,6 +1682,10 @@ def read_snapshot_cache(root):
             payload["vm"] = _vm_unknown("bad_json")
     else:
         payload["vm"] = _vm_unknown()
+    now = time.time()
+    for key, normalize in _VM_SUMMARIES.items():
+        if key in payload:
+            payload[key] = normalize(payload[key], now=now)
     return _apply_vm_headline(dict(payload, state=state, cache_state=cache_state, cache_observed_at=_iso()))
 
 

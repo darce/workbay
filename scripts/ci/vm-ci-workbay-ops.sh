@@ -8,6 +8,7 @@ Usage: vm-ci-workbay-ops.sh <command> [options]
   help | --help
   check-site
   status [--dry-run]
+  freshness [--dry-run] [--max-age-seconds N] [--expected-sha SHA]
   publish-dry-run [--commit SHA] [--remote [--remote-dir DIR] [--dry-run]]
   publish [--commit SHA] [--remote [--remote-dir DIR] [--dry-run]]
                                          Requires CONFIRM=PUBLISH
@@ -17,7 +18,7 @@ Usage: vm-ci-workbay-ops.sh <command> [options]
 SSH host precedence: VMCI_HOST, OCI_HOST, .workbay/remote-gate.env.
 Remote checkout: --remote-dir, REMOTE_GATE_DIR in .workbay/remote-gate.env,
 or src/workbay.
-With --remote, --dry-run prints the SSH command without connecting.
+For remote commands, --dry-run prints the SSH command without connecting.
 Set VMCI_SITE_CONFIG to override config/vm-ci/site.json.
 EOF
 }
@@ -132,6 +133,33 @@ case $command in
         [[ $# == 0 ]] || die 'usage: status [--dry-run]'
         resolve_host
         script=$(status_script)
+        run_remote "$dry_run" "$script"
+        ;;
+    freshness)
+        dry_run=0
+        args=(--json)
+        while (( $# )); do
+            case $1 in
+                --dry-run) dry_run=1; shift ;;
+                --max-age-seconds)
+                    [[ ${2:-} =~ ^[0-9]+$ ]] || die '--max-age-seconds must be a non-negative integer'
+                    args+=("$1" "$2"); shift 2 ;;
+                --expected-sha)
+                    [[ ${2:-} =~ ^[0-9a-fA-F]{40}$ ]] || die '--expected-sha must be a 40-hex commit'
+                    args+=("$1" "$2"); shift 2 ;;
+                *) die "unknown freshness option: $1" ;;
+            esac
+        done
+        resolve_host
+        unset VMCI_SITE_CI_ROOT VMCI_SITE_STATE_DIR
+        config=$(site shell) || die 'cannot load site configuration'
+        eval "$config" || die 'cannot load site configuration'
+        [[ -n ${VMCI_SITE_CI_ROOT:-} && -n ${VMCI_SITE_STATE_DIR:-} ]] || die 'site paths are missing'
+        remote_dir=$(gate_setting REMOTE_GATE_DIR)
+        printf -v script 'CDPATH= cd -- %q || exit\n' "${remote_dir:-src/workbay}"
+        printf -v freshness_cmd ' %q' python3 -I -B scripts/ci/vm-ci-freshness.py \
+            --ci-root "$VMCI_SITE_CI_ROOT" --state-dir "$VMCI_SITE_STATE_DIR" "${args[@]}"
+        script+="exec$freshness_cmd"
         run_remote "$dry_run" "$script"
         ;;
     publish-dry-run|publish)

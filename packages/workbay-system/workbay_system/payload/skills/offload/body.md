@@ -1,236 +1,226 @@
 # Offload
 
-## Overview
-
-Dispatch one self-contained implementation slice and run one synchronous
-`single_pass` on its explicit backend. The coordinator owns the budget, brief,
-outcome handling, and exact-tip landing. The lane owns implementation.
-
 ## Trigger
 
 Use `/wb-offload --agent <backend> --effort <level> --token-budget <N> "<objective>"`
-for a bounded feature-branch slice. Do not use when work needs multi-lane
-fan-out, lacks a feature branch, or requires the unsupported `codex-cli` backend.
-
-## Goal
-
-Get an exact, self-verified lane tip or a typed blocker within the pass budget.
-Land accepted tips on the feature ref. Main integration has its own gate.
+for one bounded slice on an active feature branch. The coordinator owns admission,
+the brief, the synchronous `single_pass`, and exact-tip intake. The lane owns
+implementation. Multi-lane fan-out and `codex-cli` are outside this route.
 
 ## Canonical Policy
 
-- [Frozen acceptance qualification](../../docs/workbay/rules/frozen-acceptance-qualification.md) governs original criteria, independent evidence, and repair admission.
-- [Development workflow](../../../docs/workbay/rules/development-workflow.md) governs branch isolation and final integration.
-- Heuristics: follow the [heuristics canon pointer](../../../docs/workbay/rules/heuristics-canon.md) (one pinned, digest-verified release). Use the route of what that lane changes, keep only the rows whose trigger fires, apply the Verification of every card that lists a kept ID, and cite `[FAM-NN]` with the rule's bold name and Source cell. `B` blocks, `S` needs a named exemption, and a `J` rule you lack context for is escalated, not skipped.
+Use [repository instructions](../../../docs/workbay/instructions.md) for CLI,
+receipts, and host-only ingest. Follow the
+[remote offload playbook](../../docs/workbay/rules/offload-remote-playbook.md)
+for admission and landing, and
+[frozen acceptance qualification](../../docs/workbay/rules/frozen-acceptance-qualification.md)
+for independent evidence and repair admission.
+- Heuristics: follow the [heuristics canon pointer](../../../docs/workbay/rules/heuristics-canon.md) for the route of what that lane changes. For that route, keep only the rows whose trigger fires, apply the Verification of every card that lists a kept ID, and cite `[FAM-NN]` with the bold rule name and Source cell. `B` blocks, `S` needs a named exemption, and a `J` rule you lack context for is escalated, not skipped.
 
 ## Explicit agent and effort
 
-Require explicit `--agent`, `--effort`, and positive `--token-budget` on every
-invocation. There is no `--agent auto` and no implicit backend default.
+Require explicit `--agent`, `--effort`, and positive `--token-budget` each time.
+There is no `--agent auto` and no implicit backend default.
 
 - **agent**: `grok-remote`, `grok-cli`, `codex-subagent`, `codex-remote`,
-  `cursor-cli`, `cursor-remote`, or `openrouter-remote`. Validate against the
-  installed registry and use its resolved model and profile bounds.
-- **effort**: `low|medium|high|xhigh|auto|inherit`. Pin concrete efforts only.
-  `auto` and `inherit` resolve at execution.
-- **single-cycle bound**: use the adapter's profile timeout cap. Grok derives
-  `max_turns` and timeout from `token_budget`. Codex subagents use the bridge
-  timeout. The budget is a cross-cycle circuit-breaker checked at cycle
-  boundaries. A single converged cycle is bounded by its adapter cap.
+  `cursor-cli`, `cursor-remote`, or `openrouter-remote`. Resolve model and
+  profile bounds from the installed registry.
+- **Effort** `low|medium|high|xhigh|auto|inherit`. Pin only concrete effort.
+  Resolve `auto` and `inherit` at execution.
+- **Bound** Use the adapter's single-cycle cap. Grok derives `max_turns` and
+  timeout from `token_budget`. Codex subagents use the bridge timeout. The
+  cross-cycle budget check runs at cycle boundaries.
 
 ## Remote preference (`remote_only` installs)
 
 Under `remote_only`, an omitted backend is refused with typed `remote_required` by
 `resolve_offload_backend_for_execution_mode`. The explicit-agent requirement is
-not satisfied by the engine's omitted-backend resolution. Pass an explicit
-off-box backend admitted by the registry and reported available by
-`list_available_backends(probe=true)`. The probe reports reachability only.
+not satisfied by the engine's omitted-backend resolution. Require an explicit
+off-box backend admitted by the registry and available from
+`list_available_backends(probe=true)`. The probe checks reachability only.
 `grok-remote` is discontinued by the operator; never a default for dispatch.
-Consider its retained registry row only when the probe reports `is_available`.
+Consider its retained registry row only on `is_available`.
 
 The engine returns the `remote_required` outcome only when a local or non-admitted backend is requested or pinned.
 An unavailable admitted remote produces an `ok:false` preflight error with
-`remote_probe_state`. Record either as a blocker, never local execution.
-Policy changes require the operator's `repair --no-remote` action. Under
-`local_ok` (or no ledger) nothing changes: explicit `--agent`/`--effort` required.
+`remote_probe_state`. Record either blocker, never local execution.
+Only the operator's `repair --no-remote` changes policy. Under `local_ok`
+(or no ledger) nothing changes: explicit `--agent`/`--effort` required.
 
 ### Operator-authorised fallback (capacity only)
 
 Fail fast; no implicit fallback to another backend. Only the operator-authorised,
-capacity-only fallback in its subsection may apply. This is a coordinator
-procedure. Engine-level enforcement and automatic provenance are tracked
-separately and are not yet implemented.
+capacity-only fallback in its subsection may apply. Engine-level enforcement and
+automatic provenance are tracked separately and are not yet implemented.
 
 1. A fallback exists only when the operator has authorised a named, ordered alternative
-   for the dispatch role. The coordinator cites that authorisation (source and date).
-2. A fallback may be taken only on a capacity signal: typed `rate_limited` or a
-   quota-exhausted claim-time probe. Auth, config, validation, model-pin, and sandbox
+   for the role. The coordinator cites that authorisation with source and date.
+2. A fallback may be taken only on a capacity signal: typed `rate_limited` or
+   quota exhaustion at claim time. Auth, config, validation, model-pin, and sandbox
    errors are never capacity exhaustion and never trigger a fallback. Normally
    wait for `rate_limit_reset` before re-dispatching. An authorised switch
-   records the observed `rate_limit_reset` and that the wait was skipped.
+   records the observed `rate_limit_reset` and skipped wait.
 3. The coordinator may select only an alternative that was explicitly permitted.
-   Under `remote_only` it must stay remote. A local alternative is refused.
+   Under `remote_only` it stays remote. A local alternative is refused.
 4. Write a handoff decision event for every transition with the requested backend,
    model, effort, and service tier, effective backend, model, effort, and service
    tier, execution location, and capacity evidence (outcome enum, timestamp, probe result).
-5. Authorisation does not waive no-replay (`dispatch_id`), `token_budget`, host/VM
-   admission, immutable-source rules, the review gate, or the circuit-breaker.
+5. Authorisation does not waive no-replay (`dispatch_id`), `token_budget`,
+   host/VM admission, immutable-source rules, the review gate, or the circuit-breaker.
 6. With no permitted alternative, stop with a typed blocker. Never run the
    implementation locally.
 
 ## Core Process
 
-Before dispatch, the independent coordinator completes
-[qualification steps 1–2](../../docs/workbay/rules/frozen-acceptance-qualification.md#required-order)
-and includes the minimum packet. Before any repair, independently recompute the
-original results on the exact candidate and classify the evidence. A third or
-later author dispatch requires the rule's canon proposal, prior paths, semantic
-context, and frozen results. Preserve original counters and custody.
+Complete [qualification steps 1–2](../../docs/workbay/rules/frozen-acceptance-qualification.md#required-order)
+before authoring. Carry the minimum independent packet. Before repair, recompute
+original results on the exact candidate and classify evidence. A third or later
+author dispatch requires the rule's canon proposal, prior paths, semantic context,
+and frozen results. Preserve counters and custody.
 
-1. Confirm identity with `get_handoff_state(sections="identity")`. Refuse
-   `main`, `master`, and unset `target_branch`.
-2. Resolve explicit agent, effort, and budget. If the operator requests an
-   advisory choice, filter to available registry profiles that honor the
-   model pin, effort and execution mode. Use low for docs/tests, medium for
-   bounded implementation, high for cross-boundary or ambiguous work.
-   Use `xhigh`, `auto`, or `inherit` only on explicit request. Rank by least
-   recent burn using `turn_metrics(operation="summary", task_ref=<coordinator>)`
-   and `by_backend_model_total_tokens[<backend>::<model-or-default>]`
-   (missing = zero, ties = profile order). State the choice and rationale.
-3. Call `offload_preflight(agent=..., reasoning_effort=..., model=..., token_budget=..., worktree_path=...)`.
-   Require availability, a valid effort and honored model pin, a clean worktree,
-   and positive budget. Keep the resolved backend, model, pin and single-cycle
-   bounds. Stop before dispatch on any failed precondition.
-4. Upsert the lane via `manage_worktree_lane(operation="upsert", backend=<agent>, ...)`.
-5. Call `materialize_offload_manifest(task_ref, lane_id, worktree_path, branch, preferred_backend=<agent>, preferred_model=<selected model or None>, preferred_reasoning_effort=<concrete effort or None>)`.
-   Pin `preferred_backend` so the review path uses the same selected backend.
-6. Call `semantic_reinjection_packet(task_ref=<lane task_ref>, anchor_texts=<slice files + rationale excerpt>)`.
-   Include only non-empty `relevant_lines`. Preserve a typed
-   `offload_semantic_service_unconfigured` marker and reuse shared installed
-   model assets. Keep model downloads out of remote sandboxes.
+1. Read `workbay task state "<task-ref>" --read-profile identity --json`
+   or `get_handoff_state(sections="identity")`. Refuse `main`, `master`, or an
+   unset `target_branch`.
+2. Resolve agent, effort, and budget. For an advisory choice, filter available
+   profiles by model pin, effort, and execution mode. Use low for docs/tests,
+   medium for bounded implementation, high for cross-boundary or ambiguous work.
+   Use `xhigh`, `auto`, or `inherit` only on explicit request. Rank by least burn
+   from `turn_metrics(operation="summary", task_ref=<coordinator>)` in
+   `by_backend_model_total_tokens[<backend>::<model-or-default>]`. Missing is zero.
+   Break ties by profile order. State the choice and rationale.
+3. Run `offload_preflight(agent=..., reasoning_effort=..., model=..., token_budget=..., worktree_path=...)`.
+   Require a clean worktree, availability, positive budget, valid effort, and
+   honored pin. Preserve resolved backend, model, pin, and cycle bounds. Stop on
+   a failed precondition.
+4. Upsert with `manage_worktree_lane(operation="upsert", backend=<agent>, ...)`.
+5. Call `materialize_offload_manifest(task_ref, lane_id, worktree_path, branch, preferred_backend=<agent>, preferred_model=<selected-or-None>, preferred_reasoning_effort=<concrete-or-None>)`.
+   Keep `preferred_backend` pinned for review.
+6. Combine the slice files and rationale excerpt into one text anchor in the
+   aligned lane task. For interactive MCP, call
+   `retrieve_memory(mode="packet", scope="related", text=<anchor>)`.
+   Use `workbay search prior-work --json --text "<anchor>" --semantic warm-only`
+   as the CLI-first fallback when an aligned MCP call is unavailable. Apply the
+   [semantic response check](../handoff-lifecycle/body.md#core-process).
+   Include only usable, non-empty `data.relevant_lines` or source-verified CLI
+   `data.results` as advisory context. Report degraded, unavailable, or skipped
+   retrieval with its typed reason and continue with direct source evidence
+   ([AGT-10] **Degrade loudly** (The Art of UNIX Programming, ch. 1)). Preserve
+   `offload_semantic_service_unconfigured` and reuse installed shared model assets.
+   Keep model downloads out of remote sandboxes.
    Atomically publish `dispatch_lane_work(brief=<worker brief>, dispatch_id=<idempotency key>, backend=<agent>, model, reasoning_effort, start_worker=false, include_context_packet=true, context_targets=[<slice files>])`.
-   Omit the context packet only for a trivial single-file slice. An unavailable
-   codemap degrades with a typed receipt. Require `actionable`: `params_only`
-   stays idle and a repeated `dispatch_id` gives `duplicate_dispatch`.
-7. Save a packet with `continuation(operation="save", lane_id=..., next_actions="await pass_id <X> / re-dispatch dispatch_id <Y>")`
-   before a long call or session exit. Supply and persist `pass_id` so recovery
-   can reconnect after a disconnect. Run
+   Omit the context packet only for a trivial single-file slice. Report a typed
+   codemap capability gap. Require `actionable`. `params_only` stays idle.
+   Replaying the key returns `duplicate_dispatch`.
+7. Save the lane continuation with `workbay continuation save --json` or
+   `continuation(payload={"operation":"save", "task_ref":..., "lane_id":..., "next_actions":...})`.
+   Persist the supplied `pass_id`, `dispatch_id`, and next action before the
+   call or session exit. Run
    `run_offload_pass(lane_id, pass_id, backend=<agent>, model, reasoning_effort, token_budget=N, timeout_seconds=T, turn_timeout_seconds<=T)`.
-   Input validation returns `ok:false` before spend. Otherwise branch on the **typed outcome**:
+   Invalid inputs return `ok:false` before spend. Act on the typed outcome.
 
-   | Outcome | Coordinator action |
+   | Outcome | Action |
    | --- | --- |
-   | `handoff_ready` | Verify the landed receipt and proceed to feature landing. |
-   | `review_complete` | Read harvested `findings` and `findings_harvest` from the read-only review lane. |
-   | `checkpoint` | Preserve the self-verified tip and resume with `continuation_dispatch_id` without double-enqueuing. |
-   | `composer_violation_quarantined` | Preserve the checkpoint and route its evidence to review. Do not auto-merge or discard it. |
-   | `needs_guidance`, `timeout`, `error` | Record the blocker. If `commit_landed=true` and `failed_stage` is `review`, `handoff`, `attestation`, or null, inspect the verified tip at the gate and never re-dispatch it. |
-   | `self_verify_failed`, `self_verify_inconclusive` | Inspect the scoped `TEST_CMD` evidence. Retry failed work only when `commit_landed=false` and recovery permits it. |
-   | `rate_limited`, `transport_failure`, `remote_required` | Keep the typed refusal. Use the capacity-only procedure when its conditions hold. |
-   | `admission_deferred`, `admission_refused`, `dispatch_refused`, `worktree_claim_held`, `worktree_unrecoverable`, `server_stale_restart_required` | Use [admission and recovery](../../docs/workbay/rules/offload-remote-playbook.md#scheduling-and-recovery-budget) before any retry. |
-   | `token_budget_exceeded`, `escalated`, `completed_unreviewed`, `no_actionable_work`, `uncommitted_work`, `lane_not_found`, `ceremony_failed` | Preserve available evidence and report the typed incomplete outcome. |
+   | `handoff_ready` | Verify the landed receipt before feature landing. |
+   | `review_complete` | Read `findings` and `findings_harvest` from the read-only lane. |
+   | `checkpoint` | Preserve the verified tip and resume with `continuation_dispatch_id` once. |
+   | `composer_violation_quarantined` | Preserve the checkpoint and route evidence to review. Hold merge and cleanup. |
+   | `needs_guidance`, `timeout`, `error` | Record the blocker. With `commit_landed=true` and `failed_stage` of `review`, `handoff`, `attestation`, or null, verify the tip at the gate. Never re-dispatch it. |
+   | `self_verify_failed`, `self_verify_inconclusive` | Read scoped `TEST_CMD` evidence. Retry only with `commit_landed=false` and permitted recovery. |
+   | `rate_limited`, `transport_failure`, `remote_required` | Retain the typed refusal. Apply the capacity-only procedure when eligible. |
+   | `admission_deferred`, `admission_refused`, `dispatch_refused`, `worktree_claim_held`, `worktree_unrecoverable`, `server_stale_restart_required` | Follow [admission and recovery](../../docs/workbay/rules/offload-remote-playbook.md#scheduling-and-recovery-budget) before retrying. |
+   | `token_budget_exceeded`, `escalated`, `completed_unreviewed`, `no_actionable_work`, `uncommitted_work`, `lane_not_found`, `ceremony_failed` | Retain evidence and report the incomplete outcome. |
 
-8. On `still_running` or a mid-pass timeout/disconnect, use
+8. On `still_running` or a mid-pass timeout/disconnect, call
    `await_offload_pass(pass_id, wait_seconds)` once per bounded wait window.
-   Resume the saved packet via `load_session(read_profile="identity")`.
-9. Land the durable self-verified tip on its feature ref before admitting work that depends on it. Run one `/wb-review-slice` off the landing critical path.
-   Use the worker-verified SHA and canonical workspace root with
-   [exact-tip landing](../../docs/workbay/rules/offload-remote-playbook.md#review-lanes).
-   A moved, incomplete, or indeterminate receipt remains a typed retry/refusal.
+   Resume the saved packet with `workbay continuation load --json` or
+   `load_session(read_profile="identity")`.
+9. Land the durable, self-verified tip to its feature ref before dependent work. Run one branch-complete `/wb-review-slice` off the landing critical path.
+   Use its worker-verified SHA and canonical root per the
+   [exact-tip landing contract](../../docs/workbay/rules/offload-remote-playbook.md#review-lanes).
+   Keep moved, incomplete, or indeterminate receipts in typed retry/refusal.
 10. Independently evaluate the assembled candidate's original cases before
-    review and share the qualification packet. Adjudicate findings against
-    source and follow the [fix-wave and gate policy](../../docs/workbay/rules/offload-remote-playbook.md#review-lanes).
-11. Finalize candidate-changing work with `make finalize-plan TASK=<task-ref>`,
-    then use `make wb VERB=ship TASK=<task-ref>` for the exact-tip main gate,
-    integration, and cleanup. `cleanup_pending` stays incomplete and retryable.
+    review and pass the qualification packet. Adjudicate findings in source.
+    Follow the playbook's fix-wave and exact-tip evidence requirements.
+11. After candidate-changing work, run `make finalize-plan TASK=<task-ref>`
+    then `make wb VERB=ship TASK=<task-ref>` for the main gate, integration,
+    and cleanup. Keep `cleanup_pending` incomplete and retryable.
 
 **Prohibited**: no poll loops (`worker_reports`/`get_lane_activity` polling), no
 `manage_worker` start step, no background monitors, and no detached daemons.
 
 ## Offload decision rule and slice sizing
 
-- Offload deterministic mechanical slices only when they exceed the fixed
-  overhead (~5–10 min). Otherwise batch related work, or work inline when
-  policy permits. Size each brief to one `turn_timeout_seconds` within
-  `timeout_seconds`. Default `max_review_cycles=2` permits one bounded self-fix
-  round after review. More cycles require explicit approval.
-- **Judgment work:** the coordinator decides golden recapture, normalizers,
-  isolation, and hermeticity. A remote lane needs a human-verified expected
-  value as an explicit artifact and recorded human sign-off. It writes that
-  artifact verbatim and never regenerates a golden from its own run output.
-  Without the artifact, keep the edit with the coordinator under `local_ok`.
-  Under `remote_only`, record a blocker decision and ensure it is never
-  implemented locally. Missing artifacts have no engine outcome.
-- Use a bounded `read_profile` and `response_budget_bytes` for growing handoff
-  reads. Follow the shared [allocation and gate policy](../../docs/workbay/rules/offload-remote-playbook.md#allocation-and-gate-policy)
-  for ready-frontier width, fix eligibility, and deterministic mechanics.
+- Offload deterministic slices above fixed overhead (~5–10 min). Batch related
+  work or work inline if policy permits. Fit one `turn_timeout_seconds` within
+  `timeout_seconds`. Default `max_review_cycles=2` allows one bounded self-fix
+  after review. Further cycles require explicit approval.
+- **Judgment work:** the coordinator owns golden recapture, normalizers,
+  isolation, and hermeticity. Require a human-verified expected value as an
+  explicit artifact with recorded human sign-off. The lane writes it verbatim
+  and never regenerates a golden from its own run output. Without the artifact,
+  keep it with the coordinator under `local_ok`. Under `remote_only` record a
+  blocker and ensure it is never implemented locally. Missing artifacts have no
+  engine outcome.
+- Bound reads with `read_profile` and `response_budget_bytes`. Use
+  [allocation and gate policy](../../docs/workbay/rules/offload-remote-playbook.md#allocation-and-gate-policy)
+  for ready width, fix eligibility, and mechanics.
 
 ## Brief contract
 
-- **End-state**: a lane-branch commit and worker report after bounded self-fix
-  or a typed blocker. The engine attributes closure to the verified commit,
-  report and backend actor. Coordinator triage stays separate from lane edits.
-- **Scoped `TEST_CMD`** and **known-red baseline** `test_result` ref. Use the
+- **End-state** is a lane commit and worker report after bounded self-fix, or a
+  typed blocker. Closure binds the verified commit, report, and backend actor.
+  The coordinator handles triage.
+- **Scoped `TEST_CMD`** and **known-red** `test_result` reference. Use
   [dispatch discipline](../../docs/workbay/rules/offload-remote-playbook.md#dispatch-discipline)
-  for scoped commands, sandbox provisioning and verification warnings.
-- **Heuristics link (T17)**: include repo-root `docs/workbay/rules/heuristics-canon.md`,
-  the artifact route, and `[ID] **Rule name** (Source as printed)`. On a
-  network-less lane, follow **Pin and verify**, then inline the fired rows and their cards
-  tagged with the pinned release. On a digest mismatch, inline nothing and report it.
-- **Grounding**: verify symbol/key anchors with the graph's exact source or a
-  direct file read. Carry only verified literals and the qualification packet.
+  for provisioning and checks.
+- **Heuristics link (T17)** Include `docs/workbay/rules/heuristics-canon.md`, the
+  artifact route, and `[ID] **Rule name** (Source as printed)`. In a network-less
+  lane follow **Pin and verify** and inline the fired rows and their cards tagged
+  with the pinned release. On digest mismatch report it and omit those rows.
+- **Grounding** Verify symbol/key anchors through exact graph source or a direct
+  file read. Carry verified literals and the qualification packet. Follow the
+  [graph evidence checks](../investigate/body.md#codebase-graph-capability-optional)
+  for coverage and freshness.
 
 ### Per-slice review (single-reviewer)
 
-Run `/wb-review-code` followed by `/wb-auto-fix` in the lane as a non-authoritative
-smoke test, with no subagent fan-out. The `grok-cli` adapter hardcodes
-`--no-subagents`. The orchestrator owns `/wb-review-slice` after feature landing.
-The exact-tip close-check is the sole merge gate on the main path.
+Run `/wb-review-code`, then `/wb-auto-fix`, as non-authoritative in-lane smoke.
+The `grok-cli` adapter hardcodes `--no-subagents`. The orchestrator owns
+`/wb-review-slice`. The main path's exact-tip close-check is the sole merge gate.
 
 ### Implementation discipline (worker mandates)
 
-Include these mandates in the brief.
-
-- **Real-shape tests**: read the real producer and mirror its exact return shape.
-- **Degrade-path coverage**: test failure for each optional import or I/O call.
-- **Grounded branch conditions**: verify keys, values and indices at the producer.
-- **Valid handoff JSON**: emit exactly one schema-valid object as the final turn.
-- **Anchor override**: verify any wrong brief anchor, correct it and record why.
+Put all five checks below in the brief. Require scoped test evidence and the
+exact-commit receipt before accepting success.
 
 ## Common Rationalizations
 
 | Rationalization | Why it fails | Required action |
 | --- | --- | --- |
-| The mock shape is obvious. | Guessed fields hide integration bugs. | Build real-shape tests from the producer's exact return shape. |
-| Optional calls only need happy-path tests. | Failures can surface first in production. | Test the degrade path for every optional import or I/O call. |
-| The status key must exist. | A guessed key can select the wrong branch. | Verify grounded branch conditions against the producer's keys, values, and indices. |
-| The report is close enough. | A parse error can strand a finished slice. | Emit exactly one schema-valid handoff JSON object as the final turn. |
-| The brief anchor must be right. | A stale anchor can point at the wrong code. | Verify the source and record any anchor override with its reason. |
-
-Use the scoped test result and exact-commit receipt to adjudicate a reported success.
+| Guessed mock shape | Producer contract can differ | **Real-shape tests** use the exact producer return shape. |
+| Happy-path optional call | Its failure path is uncovered | **Degrade-path coverage** for every optional import or I/O call. |
+| Assumed key or index | The wrong branch can run | **Grounded branch conditions** use producer keys, values, and indices. |
+| Approximate report | Parse failure can strand work | **Valid handoff JSON** is one schema-valid final object. |
+| Trusted brief anchor | It may be stale | **Anchor override** verifies source, corrects the anchor, and records why. |
 
 ## Red Flags
 
 Never retry a landed green commit. Two consecutive re-dispatches with the same
-`self_verify_failed` on one lane open the circuit. Stop there and investigate.
+`self_verify_failed` on one lane open the circuit. Stop and investigate.
 
 ## Recovery
 
-For recurring self-verification failures, run `offload_preflight` and restore
-the lane environment via `uv sync --group dev && make dev-install` before any
-further permitted attempt. Escalate persistent failure to rescue-lane. Retain
-partial work at budget exhaustion and coalesce repeated blockers by task and
-cause. Resume an existing pass via its saved IDs.
+On repeated self-verify failure, run `offload_preflight` and restore the lane
+with `uv sync --group dev && make dev-install` before a permitted retry. Route
+persistent failure to [rescue-lane](../rescue-lane/body.md). Retain partial work
+at budget exhaustion and coalesce blockers by task and cause. Resume by saved IDs.
 
 ## Convergence Criteria
 
-- Explicit preflight and manifest pins support the bounded pass and its typed outcome.
-- Accepted exact tips are landed to the feature ref. One branch-complete
-  `/wb-review-slice` and evidence-driven fix waves cover the final candidate.
-- Blocking findings hold main integration. Tracked follow-ups retain their
-  disposition. Ship completes only when its receipt proves canonical cleanup.
+Feature landings have verified exact-tip receipts and one branch-complete
+`/wb-review-slice` with evidence-driven fix waves. Blocking findings hold main
+integration and follow-ups keep their disposition. Require a cleanup receipt.
 
 ## See Also
 
 - [Remote offload playbook](../../docs/workbay/rules/offload-remote-playbook.md)
-- [Rescue lane](../rescue-lane/SKILL.md)

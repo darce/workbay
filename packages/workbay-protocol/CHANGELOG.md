@@ -3,6 +3,16 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.37] — 2026-12-03
+
+### Added
+- Add Linux arm64 routing and remote toolchain probes for compatible SwiftPM builds and tests, honoring explicit SDK and target-triple flags.
+- Route Swift targets with Apple-specific or unverified native dependencies to macOS.
+
+### Fixed
+- Distinguish SSH transport failures from a reachable host with no runnable backend launcher.
+- Update tool discovery for workflows that now use `retrieve_memory`.
+
 ## [0.3.36] — 2026-12-02
 
 ### Changed

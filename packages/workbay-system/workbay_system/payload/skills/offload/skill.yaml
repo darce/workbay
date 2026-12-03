@@ -17,7 +17,7 @@ mcp_tools:
 - materialize_offload_manifest
 - manage_worktree_lane
 - dispatch_lane_work
-- semantic_reinjection_packet
+- retrieve_memory
 - run_offload_pass
 - await_offload_pass
 - continuation

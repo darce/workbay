@@ -3,6 +3,11 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.1.45] — 2026-12-03
+
+### Changed
+- Raise the minimum handoff and orchestrator versions to `0.3.59` and `0.3.63` for WorkBay `v0.2.1`.
+
 ## [0.1.44] — 2026-12-02
 
 ### Changed

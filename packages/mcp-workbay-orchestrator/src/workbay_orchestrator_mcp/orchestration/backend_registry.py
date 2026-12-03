@@ -8,11 +8,13 @@ import subprocess
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Literal
 
 from workbay_protocol import reasoning_effort as model_routing
-from workbay_protocol.remote_probe import probe_remote_gate, resolve_remote_gate_host
+from workbay_protocol.remote_probe import probe_remote_gate as probe_gate_readiness
+from workbay_protocol.remote_probe import resolve_remote_gate_host
 
 from workbay_orchestrator_mcp.orchestration.agy_lane_config import (
     AGY_LIST_MODELS_ARGV,
@@ -1829,16 +1831,14 @@ def grok_remote_dispatch_block_reason(backend_name: str) -> str | None:
 # time.monotonic(). Early returns (unset host / malformed host) are never cached.
 _PROBE_GROK_REMOTE_TTL_S = 30.0
 _probe_grok_remote_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+probe_remote_gate = partial(probe_gate_readiness, required_cli="grok")
 
 
 def _probe_grok_remote(*, workspace_root: Path | str | None = None) -> dict[str, Any]:
     """Availability probe for grok-remote (implementation note S1). Never raises (fail-closed).
 
-    Thin wrapper over the shared ``workbay_protocol.remote_probe.probe_remote_gate``
-    (implementation note S1 extraction): the installer verifies ``install --with-remote``
-    through the same probe, so install-time and dispatch-time reachability
-    semantics cannot drift. This wrapper owns only the capability mapping and
-    the TTL cache.
+    Uses the shared gate probe with Grok as the required launcher. This
+    wrapper adds capability mapping and a TTL cache.
 
     Opt-in: no ``WORKBAY_REMOTE_GATE_HOST`` => ``declared_not_installed`` (a clean typed
     skip, mirroring copilot-host). With a host set, verify SSH reachability + that the VM
@@ -1971,15 +1971,12 @@ def probe_remote_auth(
     """Run ``backend_id``'s declared AuthPort probe on ``host`` over ssh (implementation note S2).
 
     Returns ``{"auth_state": REMOTE_AUTH_*, "exit_code": int, "marker": str}``.
-    ``exit_code`` is the remote script's exit status mapped through the shared
-    contract (0/10/11/12/13/14/15). Any other code (ssh's own 255, a killed
-    shell, a garbage returncode) is transport, not a credential verdict, and
-    maps to ``REMOTE_AUTH_UNVERIFIED`` (S2-M-03) — never to FAILED, so an
-    operator is not sent to re-authenticate when the VM was unreachable. A
-    refused host or a row without an AuthPort yields ``REMOTE_AUTH_NA``; an
-    ssh/timeout exception yields ``REMOTE_AUTH_UNVERIFIED``; all with
-    ``exit_code == -1`` and a marker naming the cause (``host_refused``,
-    ``no_auth_port``, ``ssh_error:<ExceptionClass>``, ``bad_returncode``).
+    Status codes 0/10/11/12/13/14/15 carry the renderer's auth verdict.
+    SSH exit 255, SSH exceptions, and invalid return codes yield
+    ``REMOTE_AUTH_UNVERIFIED`` with ``exit_code == -1`` and a diagnostic marker.
+    Other unlisted statuses retain their code with ``REMOTE_AUTH_UNVERIFIED``.
+    A refused host or a row without an AuthPort yields ``REMOTE_AUTH_NA`` with
+    ``exit_code == -1`` and a diagnostic marker.
     ``runner`` defaults to :func:`_probe_subprocess_run` (stdin isolated) and is
     injectable so tests can fake ssh. Never raises.
 
@@ -2016,6 +2013,7 @@ def probe_remote_auth(
             _ssh_probe_argv(host, script, connect_timeout=5),
             capture_output=True,
             text=True,
+            errors="replace",
             check=False,
             timeout=timeout,
             stdin=subprocess.DEVNULL,
@@ -2040,6 +2038,15 @@ def probe_remote_auth(
             "auth_state": REMOTE_AUTH_UNVERIFIED,
             "exit_code": _REMOTE_AUTH_TRANSPORT_EXIT,
             "marker": "bad_returncode",
+        }
+    if rc == 255:
+        # Use a fixed marker because SSH and proxy diagnostics can contain secrets.
+        return {
+            **metadata,
+            "auth_state": REMOTE_AUTH_UNVERIFIED,
+            "exit_code": _REMOTE_AUTH_TRANSPORT_EXIT,
+            "marker": "ssh_exit_255",
+            **({"readiness_reason": "transport"} if catalogue_argv else {}),
         }
     stdout = result.stdout if isinstance(result.stdout, str) else ""
     lines = [line.strip() for line in stdout.splitlines() if line.strip()]
@@ -2077,7 +2084,7 @@ def probe_remote_auth(
             if rc in guards and lines == [prefix + guards[rc]]:
                 reason = {10: "install_missing", 11: "key_missing", 12: "invalid_key"}[rc]
             else:
-                reason = "transport" if rc == 255 else "unknown"
+                reason = "unknown"
                 payload["auth_state"] = REMOTE_AUTH_UNVERIFIED
                 payload["marker"] = prefix + "READINESS_" + reason.upper()
         payload["readiness_reason"] = reason
@@ -2170,23 +2177,19 @@ def _probe_cursor_remote(*, workspace_root: Path | str | None = None) -> dict[st
     rc = auth["exit_code"]
     auth_state = auth["auth_state"]
     if rc == _REMOTE_AUTH_TRANSPORT_EXIT:
-        # ssh/timeout error (host was validated above): unreachable, auth n/a.
         payload = {
             "capabilities": _availability_caps(base, is_available=False),
             "is_available": False,
             "state": AVAIL_UNAVAILABLE,
             "detail": f"Remote gate '{host}' unreachable for cursor-remote: {auth['marker']}.",
-            "install_state": CURSOR_REMOTE_INSTALL_MISSING,
-            "auth_state": REMOTE_AUTH_NA,
+            "install_state": "unverified",
+            "auth_state": auth_state,
         }
         payload.update(readiness_fields)
         return payload
 
-    # S2-M-03: one classification — branch on the auth_state probe_remote_auth
-    # already derived, never on a second rc switch (so an unlisted rc such as
-    # ssh's 255 reads as unverified here exactly as it does there). The only
-    # rc consulted below is 10-vs-11 inside MISSING, which the shared contract
-    # deliberately collapses into one state.
+    # The auth state comes from the shared probe. Within MISSING, exit 10
+    # identifies a missing launcher and exit 11 identifies missing credentials.
     if auth_state == REMOTE_AUTH_AUTHENTICATED:
         payload = {
             "capabilities": _availability_caps(base, is_available=True),
@@ -2323,8 +2326,8 @@ def _probe_muse_remote(*, workspace_root: Path | str | None = None) -> dict[str,
             "is_available": False,
             "state": AVAIL_UNAVAILABLE,
             "detail": f"Remote gate '{host}' unreachable for muse-remote: {auth['marker']}.",
-            "install_state": "not_installed",
-            "auth_state": REMOTE_AUTH_NA,
+            "install_state": "unverified",
+            "auth_state": auth_state,
         }
     elif auth_state == REMOTE_AUTH_AUTHENTICATED:
         payload = {
@@ -2421,8 +2424,8 @@ def _probe_agy_remote(*, workspace_root: Path | str | None = None) -> dict[str, 
             "is_available": False,
             "state": AVAIL_UNAVAILABLE,
             "detail": f"Remote gate '{host}' unreachable for agy-remote: {auth['marker']}.",
-            "install_state": "not_installed",
-            "auth_state": REMOTE_AUTH_NA,
+            "install_state": "unverified",
+            "auth_state": auth_state,
         }
     elif auth_state == REMOTE_AUTH_AUTHENTICATED:
         payload = {
@@ -2757,6 +2760,8 @@ def _probe_codex_remote(
         }
         if exit_code is not None:
             payload["exit_code"] = exit_code
+        if exit_code == _REMOTE_AUTH_TRANSPORT_EXIT:
+            payload["install_state"] = "unverified"
         _cache_codex_remote_payload(
             host,
             now,
@@ -2802,6 +2807,13 @@ def _probe_codex_remote(
     except OSError as exc:
         return refuse("codex_probe_failed", f"Remote gate '{host}' unreachable for codex-remote: {exc}")
 
+    if result.returncode == 255:
+        return refuse(
+            "codex_probe_failed",
+            f"Remote gate '{host}' unreachable for codex-remote: ssh_exit_255.",
+            auth_state=REMOTE_AUTH_UNVERIFIED,
+            exit_code=_REMOTE_AUTH_TRANSPORT_EXIT,
+        )
     combined = f"{result.stdout or ''}{result.stderr or ''}"
     if result.returncode == 10 or "CODEX_MISSING" in combined:
         return refuse("codex_binary_missing", f"Remote gate '{host}' has no executable codex at {CODEX_REMOTE_BIN}")
@@ -2870,13 +2882,18 @@ def _probe_codex_remote(
     )
     authenticated = auth["auth_state"] == REMOTE_AUTH_AUTHENTICATED
     if not authenticated:
-        reason = "codex_probe_timeout" if "TimeoutExpired" in str(auth["marker"]) else "codex_auth_not_authenticated"
-        return refuse(
-            reason,
-            (
+        if auth["exit_code"] == _REMOTE_AUTH_TRANSPORT_EXIT:
+            reason = "codex_probe_timeout" if "TimeoutExpired" in str(auth["marker"]) else "codex_probe_failed"
+            detail = f"Remote gate '{host}' unreachable during codex-remote auth probe: {auth['marker']}."
+        else:
+            reason = "codex_auth_not_authenticated"
+            detail = (
                 f"Remote gate '{host}' codex at {CODEX_REMOTE_BIN} reports {remote_version} but auth status is "
                 f"{auth['auth_state']} (exit {auth['exit_code']}, marker {auth['marker']!r})"
-            ),
+            )
+        return refuse(
+            reason,
+            detail,
             probed_version=remote_version,
             auth_state=auth["auth_state"],
             exit_code=auth["exit_code"],
@@ -2958,7 +2975,7 @@ def _probe_openrouter_remote(*, workspace_root: Path | str | None = None) -> dic
     # Belt and braces with probe_remote_auth: never available without key_info.
     # A credits_url port is also never available without the wallet reading —
     # remaining=24.874 on a 402-dead account is the lie this check exists to stop.
-    authenticated = auth_state == REMOTE_AUTH_AUTHENTICATED and key_info is not None and credits is not None
+    authenticated = rc == 0 and auth_state == REMOTE_AUTH_AUTHENTICATED and key_info is not None and credits is not None
     credits_bit = (
         f" credits={credits['credits']} credit_usage={credits['credit_usage']} "
         f"credits_available={credits['credits_available']}"
@@ -2966,7 +2983,7 @@ def _probe_openrouter_remote(*, workspace_root: Path | str | None = None) -> dic
         else ""
     )
     if rc == _REMOTE_AUTH_TRANSPORT_EXIT:
-        detail = f"Remote gate '{host}' openrouter-remote probe did not run ({auth['marker']}); fail-closed."
+        detail = f"Remote gate '{host}' unreachable for openrouter-remote: {auth['marker']}."
     elif authenticated:
         detail = (
             f"Remote gate '{host}' reachable; VM codex at {CODEX_REMOTE_BIN} runs and "
@@ -2999,6 +3016,8 @@ def _probe_openrouter_remote(*, workspace_root: Path | str | None = None) -> dic
         "exit_code": rc,
         "spend_bound": key_info["limit"] if (authenticated and key_info) else None,
     }
+    if rc == _REMOTE_AUTH_TRANSPORT_EXIT:
+        payload["install_state"] = "unverified"
     if key_info is not None:
         payload["key_info"] = key_info
     if credits is not None:

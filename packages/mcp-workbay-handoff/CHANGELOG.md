@@ -3,6 +3,16 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.59] — 2026-12-03
+
+### Changed
+- Select path-relevant rules from the verified Canon release for remote lane prompts.
+
+### Fixed
+- Honor each worktree's embedding settings in direct APIs and pass the resolved model pins to cold sidecar launches.
+- Give embedding coverage reconciliation its own search budget and report partial coverage alongside available results.
+- Bound oversized transcript compaction and verify the byte range and content digest before resuming from a saved cursor.
+
 ## [0.3.58] — 2026-12-02
 
 ### Changed

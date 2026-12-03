@@ -14,6 +14,7 @@ import subprocess
 import tempfile
 import time
 from collections.abc import Callable
+from contextvars import copy_context
 from pathlib import Path
 from typing import Any, get_args
 
@@ -843,7 +844,7 @@ def _transport_resolution_failure(
     """Preserve a typed resolver failure and the facts needed to repair it."""
     if isinstance(exc, remote_exec.RecipeResolverSkewError):
         try:
-            resolution = remote_exec.resolve_transport(worktree_path)
+            resolution = remote_exec.resolve_transport(worktree_path, prefer_primary=False)
         except remote_exec.TransportMissingError:
             resolution = None
         path = Path(resolution.path) if resolution is not None else worktree_path / remote_exec.TRANSPORT_REL
@@ -999,7 +1000,9 @@ def _remote_capability_identity(
                 )
                 recipe_argv = spec.argv
                 sandbox_flags = remote_exec._sandbox_attestation_flags(spec.argv)
-                resolution = remote_exec.resolve_transport(resolved_worktree, recipe_argv=spec.argv)
+                resolution = remote_exec.resolve_transport(
+                    resolved_worktree, prefer_primary=False, recipe_argv=spec.argv
+                )
                 if resolution.source == remote_exec.TRANSPORT_SOURCE_WORKTREE:
                     transport_digest = resolution.transport_digest
             except remote_exec.TransportMissingError:
@@ -1137,7 +1140,7 @@ def _provision_ignored_primary_transport(worktree_path: Path) -> str | None:
     except OSError as exc:
         return f"could not inspect consumer transport installed link: {exc}"
     try:
-        resolution = remote_exec.resolve_transport(resolved_worktree)
+        resolution = remote_exec.resolve_transport(resolved_worktree, prefer_primary=False)
     except remote_exec.TransportMissingError as exc:
         if installed_link is not None:
             return f"consumer transport destination is an unauthenticated symlink: {destination}: {exc}"
@@ -1423,10 +1426,21 @@ def daemon_start(
     pass_id: str | None = None,
     dispatch_id: str | None = None,
 ) -> dict[str, Any]:
+    from workbay_handoff_mcp.config import RuntimeConfig
     from workbay_handoff_mcp.coordination_declaration import PROOF_ERRORS, pending_error, reserve_native_execution
+    from workbay_handoff_mcp.runtime import RuntimeNotConfiguredError, configure_runtime, get_runtime_config
+
+    def reserve() -> None:
+        try:
+            get_runtime_config()
+        except RuntimeNotConfiguredError:
+            # Standalone controller callers already provide the control-plane
+            # root and state directory used for this launch.
+            configure_runtime(RuntimeConfig.for_workspace(orchestrator_root, state_dir=state_dir))
+        reserve_native_execution(task_ref, lane_id)
 
     try:
-        reserve_native_execution(task_ref, lane_id)
+        copy_context().run(reserve)
     except PROOF_ERRORS as exc:
         return {**pending_error(exc), "error": str(exc), "lane_id": lane_id}
     from workbay_orchestrator_mcp.orchestration.offload_profiles import (  # noqa: PLC0415

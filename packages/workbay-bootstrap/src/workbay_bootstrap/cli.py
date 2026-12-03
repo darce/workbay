@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import sys
+from collections.abc import Iterable
 from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -15,12 +16,12 @@ from workbay_protocol import REPO_URL
 from workbay_protocol.release_store import InvalidHarnessError
 
 from workbay_bootstrap.install import (
+    _CODEBASE_GRAPH_FLAG,
     PROFILE_ALL,
     PROFILE_LIFECYCLE,
     PROFILE_MINIMAL,
     BootstrapManifestValidationError,
     _build_local_default_mcp_servers,
-    _split_managed_optional,
     install,
 )
 from workbay_bootstrap.install_receipt import (
@@ -40,6 +41,7 @@ from workbay_bootstrap.subcommands import (
     _HOOK_OPT_IN_KWARGS,
     HOOK_PROFILE_CHOICES,
     RepairModeError,
+    _ManagedMcpSpecUnavailable,
     apply_hooks,
     doctor,
     doctor_telemetry,
@@ -116,7 +118,7 @@ def _print_tracked_change_report(target: Path, manifest: Mapping[str, Any]) -> N
 def _collect_mcp_opt_in_flags(args: argparse.Namespace) -> frozenset[str]:
     flags: set[str] = set()
     if getattr(args, "with_codebase_graph", False):
-        flags.add("--with-codebase-graph")
+        flags.add(_CODEBASE_GRAPH_FLAG)
     return frozenset(flags)
 
 
@@ -151,7 +153,7 @@ def _popen_with_dir_fd(orig_popen: Any, extra_fds: tuple[int, ...], child_dir_fd
 
 def _advise_optional_mcp_availability(
     target: Path,
-    mcp_servers: Mapping[str, Mapping[str, Any]] | None,
+    mcp_servers: Iterable[str] | None,
     *,
     dir_fd: int | None = None,
 ) -> None:
@@ -297,25 +299,18 @@ def _resolve_mcp_servers(
     raw: str | None,
     *,
     no_servers: bool = False,
-    default_when_unset: bool = False,
     active_flags: frozenset[str] | None = None,
 ) -> Mapping[str, Mapping[str, Any]] | None:
     """Resolve the ``--mcp-servers`` argument into a server map (or None).
 
     - ``no_servers=True``: explicit opt-out → ``None`` (no config files written).
-    - ``raw is None``: behavior depends on ``default_when_unset``. ``install``
-      passes ``True`` so an unset flag falls back to :data:`DEFAULT_MCP_SERVERS`
-      (implementation note step 2a — single-command, no-hand-edits install). ``doctor`` /
-      ``update`` / ``repair`` pass ``False`` so an unset flag means
-      "don't check / refresh configs at all".
+    - ``raw is None``: no explicit map to check or refresh.
     - ``raw == "default"``: use :data:`DEFAULT_MCP_SERVERS`.
     - ``raw`` is a path: load JSON. Accepts ``{"mcpServers": {...}}`` or a
       flat mapping.
     """
-    if no_servers:
+    if no_servers or raw is None:
         return None
-    if raw is None:
-        return resolve_managed_mcp_servers(active_flags) if default_when_unset else None
     if raw == "default":
         return resolve_managed_mcp_servers(active_flags)
     doc = json.loads(Path(raw).read_text())
@@ -367,18 +362,20 @@ INSTALL_SOURCE_CHOICES: tuple[str, ...] = ("git_overlay", "package", "worktree")
 def _add_hooks_profile(
     parser: argparse.ArgumentParser,
     *,
-    default: str,
+    default: str | None,
     choices: tuple[str, ...] = HOOK_PROFILE_CHOICES,
 ) -> None:
     recorded_help = (
         "'recorded' reapplies adapters stored in the manifest (repair only). " if "recorded" in choices else ""
     )
+    inherit_help = "Omit on install to reapply recorded adapters. " if default is None else ""
     parser.add_argument(
         "--hooks",
         choices=choices,
         default=default,
         help=(
-            "Hook opt-in profile. 'none' writes no adapters (install default). "
+            "Hook opt-in profile. 'none' writes no adapters. "
+            f"{inherit_help}"
             f"{recorded_help}"
             "'repo' enables Codex/VS Code/Grok in-repo adapters. "
             "'all' is repo plus Claude gitignored local adapters. "
@@ -473,14 +470,22 @@ def _build_parser() -> argparse.ArgumentParser:
             "MCP servers separately."
         ),
     )
-    p_install.add_argument(
-        "--with-codebase-graph",
+    graph_opt = p_install.add_mutually_exclusive_group()
+    graph_opt.add_argument(
+        _CODEBASE_GRAPH_FLAG,
         action="store_true",
+        default=None,
         help=(
             "Opt in to the optional codebase-graph MCP server in managed MCP "
-            "surfaces. Absent the flag it is never rendered; the launch shim "
-            "probes for the binary at start and soft-degrades."
+            "surfaces. Reinstall keeps a recorded opt-in when using the default "
+            "MCP server set."
         ),
+    )
+    graph_opt.add_argument(
+        "--no-codebase-graph",
+        dest="with_codebase_graph",
+        action="store_false",
+        help="Remove the optional codebase-graph MCP server from selected managed surfaces on reinstall.",
     )
     remote_opt = p_install.add_mutually_exclusive_group()
     remote_opt.add_argument(
@@ -596,7 +601,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "all harnesses are emitted for backwards compatibility."
         ),
     )
-    _add_hooks_profile(p_install, default="none", choices=("none", "repo", "all"))
+    _add_hooks_profile(p_install, default=None, choices=("none", "repo", "all"))
     p_install.add_argument(
         "--install-claude-stop-hook-local",
         action="store_true",
@@ -945,9 +950,8 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_mcp_sync.add_argument(
         "--mcp-servers",
-        required=True,
         help=(
-            "Either 'default' for the monorepo's managed-server map, or a "
+            "Omit to reuse the recorded spec. Pass 'default' for the monorepo's map or a "
             'path to a JSON file. Accepts {"mcpServers": {...}} or a flat '
             "mapping."
         ),
@@ -1467,6 +1471,10 @@ def _record_local_precedence_skip(skipped: list[str], target: Path) -> None:
         pass
 
 
+def _report_preserved_mcp(forms: tuple[str, ...]) -> None:
+    print(f"mcp: preserved managed MCP registrations ({', '.join(forms)}). Pass --mcp-servers default to reset.")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -1476,63 +1484,34 @@ def main(argv: list[str] | None = None) -> int:
             InstallExecutionError,
             InstallPreflightError,
         )
-        from workbay_bootstrap.subcommands import _load_manifest, _preserved_mcp_servers
-
-        active_flags = _collect_mcp_opt_in_flags(args)
-        try:
-            mcp_servers = _resolve_mcp_servers(
-                args.mcp_servers,
-                no_servers=args.no_mcp_servers,
-                default_when_unset=True,
-                active_flags=active_flags,
-            )
-        except (OSError, ValueError) as exc:
-            print(str(exc), file=sys.stderr)
-            return 1
-        preserved_mcp = False
-        if args.mcp_servers is None and not args.no_mcp_servers:
-            target = args.target.resolve()
-            try:
-                try:
-                    existing_manifest = _load_manifest(target)
-                except FileNotFoundError:
-                    existing_manifest = {}
-                preserved = _preserved_mcp_servers(target, existing_manifest)
-            except (FileNotFoundError, ValueError, BootstrapManifestValidationError) as exc:
-                print(str(exc), file=sys.stderr)
-                return 1
-            if preserved is not None:
-                # Keep the exact managed subset; add only newly opted-in
-                # optional defaults without replacing any preserved specs.
-                _required, optional = _split_managed_optional(mcp_servers)
-                mcp_servers = dict(preserved)
-                for name, spec in optional.items():
-                    mcp_servers.setdefault(name, spec)
-                preserved_mcp = True
-        if args.hooks == "recorded":
-            print(
-                "--hooks recorded is valid only on repair",
-                file=sys.stderr,
-            )
-            return 2
+        target = args.target.resolve()
         hook_kwargs = merge_hook_opt_ins(
             profile=args.hooks,
             explicit=_explicit_hook_flags(args),
         )
         try:
+            mcp_servers = (
+                "default"
+                if not args.no_mcp_servers and args.mcp_servers in (None, "default")
+                else _resolve_mcp_servers(args.mcp_servers, no_servers=args.no_mcp_servers)
+            )
             manifest = _run_with_tracked_change_report(
                 install,
                 as_json=args.as_json,
-                target=args.target.resolve(),
+                target=target,
                 remote_url=args.remote_url,
                 remote_ref=(args.remote_ref or DEFAULT_REMOTE_REF) if args.source == "git_overlay" else args.remote_ref,
                 source=args.source,
                 mcp_servers=mcp_servers,
+                with_codebase_graph=args.with_codebase_graph,
+                inherit_mcp_servers=args.mcp_servers is None and not args.no_mcp_servers,
+                on_mcp_preserved=None if args.as_json else _report_preserved_mcp,
                 plugin_overrides=args.plugin_overrides,
                 reset_overrides=args.reset_overrides,
                 backup_overrides=args.backup,
                 enforce_required_surfaces=not args.no_enforce_required_surfaces,
                 profile=args.profile,
+                inherit_hook_opt_ins=args.hooks is None,
                 install_claude_stop_hook_local=hook_kwargs.get("install_claude_stop_hook_local", False),
                 install_codex_stop_hook=hook_kwargs.get("install_codex_stop_hook", False),
                 install_vscode_stop_hook=hook_kwargs.get("install_vscode_stop_hook", False),
@@ -1568,11 +1547,6 @@ def main(argv: list[str] | None = None) -> int:
         if args.as_json:
             print(json.dumps(manifest, indent=2), file=sys.stdout)
             return 0
-        if preserved_mcp:
-            print(
-                "info: preserved managed MCP registrations; pass --mcp-servers default to reset to defaults.",
-                file=sys.stdout,
-            )
         source_kind = manifest.get("source_kind") or "git_overlay"
         if source_kind == "package":
             print(
@@ -1594,8 +1568,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"override backup: {manifest['override_backup_path']}", file=sys.stdout)
         if isinstance(manifest.get("state_backup_path"), str):
             print(f"state backup: {manifest['state_backup_path']}", file=sys.stdout)
-        _print_local_precedence_skips(manifest, args.target.resolve())
-        _advise_optional_mcp_availability(args.target.resolve(), mcp_servers)
+        _print_local_precedence_skips(manifest, target)
+        installed_servers = manifest.get("mcp_servers")
+        _advise_optional_mcp_availability(target, installed_servers if isinstance(installed_servers, list) else None)
         _print_tracked_change_report(args.target, manifest)
         return 0
 
@@ -1662,6 +1637,8 @@ def main(argv: list[str] | None = None) -> int:
             "local_incompatible",
             "local_unprobed",
             "embedding_backfill_gap",
+            "mcp_launch_readiness",
+            "mcp_embedding_readiness",
         }
         notes = [
             f
@@ -2114,7 +2091,7 @@ def main(argv: list[str] | None = None) -> int:
         except (FileNotFoundError, json.JSONDecodeError) as exc:
             print(f"mcp-sync: --mcp-servers: {exc}", file=sys.stderr)
             return 2
-        if servers is None:
+        if servers is None and args.mcp_servers is not None:
             print(
                 "mcp-sync: --mcp-servers must resolve to a server mapping.",
                 file=sys.stderr,
@@ -2127,9 +2104,11 @@ def main(argv: list[str] | None = None) -> int:
                 surfaces=tuple(args.surfaces),
                 check_only=args.check,
                 prune_removed_managed=args.prune_removed_managed,
-                after_sync=lambda pinned: _advise_optional_mcp_availability(pinned.path, servers, dir_fd=pinned.fd),
+                after_sync=(
+                    lambda pinned: _advise_optional_mcp_availability(pinned.path, servers, dir_fd=pinned.fd)
+                ) if servers is not None else None,
             )
-        except FileNotFoundError as exc:
+        except (FileNotFoundError, _ManagedMcpSpecUnavailable) as exc:
             print(f"mcp-sync: {exc}", file=sys.stderr)
             return 2
         if args.emit_json:

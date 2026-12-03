@@ -42,6 +42,7 @@ from .a2a_egress_gateway import (
 )
 from .a2a_phase0_launcher import (
     CgroupFenceReceipt,
+    CgroupObservation,
     Phase0Refusal,
     SlotAllocator,
     SlotLease,
@@ -55,7 +56,7 @@ from .adapters.git_control_paths import (
     classify_patch_reach,
 )
 from .lane_lifecycle_contracts import JOB_ID_RE, job_id_for
-from .remote_job_ledger import RemoteJobLedger, _fsync_directory, _mkdir_durable
+from .remote_job_ledger import RemoteJobLedger, RemoteJobLedgerError, _fsync_directory, _mkdir_durable
 from .remote_job_reconcile import RemoteJobReconcileError, _locked
 
 _OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
@@ -373,6 +374,11 @@ def _lease_record(lease: SlotLease) -> dict[str, Any]:
     return {**asdict(lease), "cgroup_identity": list(lease.cgroup_identity)}
 
 
+def _fence_record(fence: CgroupFenceReceipt) -> dict[str, Any]:
+    """Preserve the issued receipt in the shape loaded from JSON."""
+    return json.loads(json.dumps(asdict(fence)))
+
+
 class A2AAttemptLedger:
     """A2A extensions of the atomic remote-job store, under its transport namespace.
 
@@ -395,6 +401,14 @@ class A2AAttemptLedger:
     def read(self, job_id: str) -> dict[str, Any]:
         return self._store.read_job(job_id)
 
+    def _read_if_present(self, job_id: str) -> dict[str, Any] | None:
+        try:
+            return self.read(job_id)
+        except RemoteJobLedgerError as exc:
+            if exc.reason == "job_not_found":
+                return None
+            raise
+
     @contextmanager
     def _change(self, job_id: str) -> Iterator[dict[str, Any]]:
         self._store._validate_job_id(job_id)
@@ -409,24 +423,25 @@ class A2AAttemptLedger:
             if record != before:
                 self._store._write_json_atomic(path, record)
 
-    def _reserve(self, intent: DispatchIntent) -> bool:
+    def _reserve(self, intent: DispatchIntent) -> None:
         with self._change(intent.job_id) as record:
             if record:
                 if record["request_digest"] != intent.request_digest:
                     raise DispatchConflictError("job_id is bound to a different request_digest")
-                return False
+                return
             material = f"workbay.a2a.execution.v1:{intent.job_id}:{intent.request_digest}".encode("ascii")
             record.update(
                 request_json=intent._request_json.decode("utf-8"),
                 request_digest=intent.request_digest,
                 execution_handle=_sha256(material),
                 a2a_task_id=None,
+                sent=False,
                 consumed=False,
             )
-        return True
 
-    def _intent(self, job_id: str) -> DispatchIntent:
-        record = self.read(job_id)
+    def _intent(self, job_id: str, *, record: dict[str, Any] | None = None) -> DispatchIntent:
+        if record is None:
+            record = self.read(job_id)
         request_json = record["request_json"].encode("utf-8")
         intent = DispatchIntent(job_id, **_json_object(request_json, binary64=True))
         if intent._request_json != request_json or intent.request_digest != record["request_digest"]:
@@ -479,7 +494,7 @@ class AttemptExport:
             raise Phase0Refusal("attempt_binding_mismatch")
         try:
             public_key.verify(bytes.fromhex(self.signature), self._signed_bytes())
-        except (InvalidSignature, ValueError):
+        except (InvalidSignature, TypeError, ValueError):
             raise Phase0Refusal("invalid_attempt_signature") from None
 
 
@@ -585,12 +600,25 @@ class LauncherAdmissionCoordinator:
         # The delivery lock is separate from the ledger lock used by the
         # receiving adapter to bind and consume the reservation.
         with _locked(self.ledger.state_dir / "deliveries" / f"{intent.job_id}.lock"):
-            created = self.ledger._reserve(intent)
-            reservation = _reservation(intent.job_id, self.ledger.read(intent.job_id))
-            if created:
+            self.ledger._reserve(intent)
+            record = self.ledger.read(intent.job_id)
+            reservation = _reservation(intent.job_id, record)
+            # Legacy records cannot distinguish a pre-send crash from uncertain delivery.
+            if record.get("sent") is not False or reservation.consumed or "fence" in record:
+                return reservation
+            try:
                 send(intent, reservation)
-                reservation = _reservation(intent.job_id, self.ledger.read(intent.job_id))
-            return reservation
+            except Exception:
+                # An observed transport error leaves delivery uncertain. If the
+                # process dies before recording it, consumption still deduplicates.
+                self._record_sent(intent.job_id)
+                raise
+            return self._record_sent(intent.job_id)
+
+    def _record_sent(self, job_id: str) -> AttemptReservation:
+        with self.ledger._change(job_id) as record:
+            record["sent"] = True
+        return _reservation(job_id, record)
 
     def start_reserved(
         self,
@@ -616,7 +644,7 @@ class LauncherAdmissionCoordinator:
                     return _reservation(job_id, record)
                 if "fence" in record:
                     raise DispatchRefusal("reservation is fenced")
-                record.update(a2a_task_id=a2a_task_id, lease=_lease_record(lease), consumed=True)
+                record.update(a2a_task_id=a2a_task_id, lease=_lease_record(lease), sent=True, consumed=True)
             start_child()
             return _reservation(job_id, record)
 
@@ -638,7 +666,7 @@ class LauncherAdmissionCoordinator:
         export: AttemptExport | None = None,
     ) -> None:
         lease = _lease_record(fence.lease)
-        receipt = json.loads(json.dumps(asdict(fence)))
+        receipt = _fence_record(fence)
         with self.ledger._change(job_id) as record:
             if not record or fence.lease.attempt_id != job_id or record.get("lease", lease) != lease:
                 raise DispatchRefusal("fence is outside the reserved attempt")
@@ -649,10 +677,29 @@ class LauncherAdmissionCoordinator:
             if export is not None:
                 if "capture_absence" in record:
                     raise DispatchRefusal("attempt export has closed with verified absence")
-                if record.setdefault("export", asdict(export)) != asdict(export):
+                binding = asdict(export)
+                existing = record.get("export", record.get("export_intent"))
+                if existing is not None and existing != binding:
                     raise DispatchConflictError("attempt export is immutable")
-                # Older reconciliations could set this based only on a missing ref.
-                record.pop("absence_proven", None)
+                if "export" not in record:
+                    record["export_intent"] = binding
+
+    def _publish_export(self, export_repo: Path, export: AttemptExport, current: str | None) -> None:
+        if current is None:
+            self.ledger._git.checked(
+                export_repo,
+                "update-ref",
+                "--no-deref",
+                export.ref,
+                export.result_commit,
+                "0" * len(export.result_commit),
+            )
+        elif current != export.result_commit:
+            raise DispatchConflictError("attempt ref already binds a different commit")
+        with self.ledger._change(export.job_id) as record:
+            record["export"] = asdict(export)
+            record.pop("export_intent", None)
+            record.pop("absence_proven", None)
 
     def record_fence(
         self,
@@ -688,7 +735,11 @@ class LauncherAdmissionCoordinator:
             record = self.ledger.read(job_id)
             if "capture_absence" in record:
                 return
-            if "export" in record or git.tip(export_repo, _REF_PREFIX + job_id) is not None:
+            if (
+                "export" in record
+                or "export_intent" in record
+                or git.tip(export_repo, _REF_PREFIX + job_id) is not None
+            ):
                 raise DispatchRefusal("attempt export already exists")
             inspection = inspect_fenced_checkout(fence)
             if (
@@ -730,14 +781,10 @@ class LauncherAdmissionCoordinator:
             ):
                 raise DispatchRefusal("invalid result commit")
             export = AttemptExport._issue(intent, result_commit, signing_key)
+            # Journal the signed candidate first so restart can finish either
+            # side of ref publication. Publish the final binding after Git CAS.
             self._save_fence(job_id, fence, repository, export)
-            current = git.tip(export_repo, export.ref)
-            if current is None:
-                git.checked(
-                    export_repo, "update-ref", "--no-deref", export.ref, result_commit, "0" * len(result_commit)
-                )
-            elif current != result_commit:
-                raise DispatchConflictError("attempt ref already binds a different commit")
+            self._publish_export(export_repo, export, git.tip(export_repo, export.ref))
             return export
 
         with self.ledger.publication():
@@ -786,6 +833,8 @@ class LauncherAdmissionCoordinator:
             record = self.ledger.read(job_id)
             reservation = _reservation(job_id, record)
             if "fence" not in record:
+                if record.get("sent") is False and not reservation.consumed:
+                    return outcome("held", "dispatch_retry_required")
                 return outcome("held", "fence_unverified")
             intent = self.ledger._intent(job_id)
             grant = authorization()
@@ -808,18 +857,33 @@ class LauncherAdmissionCoordinator:
                     return outcome("held", "export_repository_mismatch")
             except (OSError, Phase0Refusal, wave_transport._GitError):
                 return outcome("held", "export_repository_unverified")
-            if "export" not in record:
-                try:
-                    tip = git.tip(export_repo, _REF_PREFIX + job_id)
-                except (Phase0Refusal, wave_transport._GitError):
-                    return outcome("held", "attempt_ref_unverified")
+            try:
+                tip = git.tip(export_repo, _REF_PREFIX + job_id)
+            except (Phase0Refusal, wave_transport._GitError):
+                return outcome("held", "attempt_ref_unverified")
+            binding = record.get("export", record.get("export_intent"))
+            if binding is None:
                 if tip is not None:
                     return outcome("held", "unbound_attempt_ref")
                 if "capture_absence" not in record:
                     return outcome("held", "pending_export")
                 return outcome("fresh_attempt", "launcher_capture_absence_verified")
 
-            export = AttemptExport(**record["export"])
+            try:
+                export = AttemptExport(**binding)
+            except TypeError:
+                return outcome("held", "attempt_export_binding_unverified")
+            if tip is None or "export_intent" in record:
+                try:
+                    _verify_export_fence(job_id, record)
+                    export._verify(intent, export_key)
+                    if git.text(export_repo, "cat-file", "-t", export.result_commit) != "commit":
+                        raise DispatchRefusal("invalid result commit")
+                    self._publish_export(export_repo, export, tip)
+                except Phase0Refusal as exc:
+                    return outcome("held", str(exc))
+                except (OSError, wave_transport._GitError):
+                    return outcome("held", "attempt_ref_publication_unverified")
             verdict = verify_quarantined_attempt(
                 intent,
                 export,
@@ -838,6 +902,26 @@ class LauncherAdmissionCoordinator:
             return outcome("held", verdict.reason, verdict)
 
 
+def _verify_export_fence(job_id: str, record: dict[str, Any]) -> None:
+    try:
+        fence = record["fence"]
+        lease, cgroup, mount = fence["lease"], fence["cgroup"], fence["workspace"]
+        if (
+            lease["attempt_id"] == job_id
+            and record.get("lease", lease) == lease
+            and cgroup["identity"] == lease["cgroup_identity"]
+            and mount["mount_id"] == lease["workspace_mount_id"]
+            and mount["read_only"] is True
+            and mount["writable_views_removed"] is True
+            and "capture_absence" not in record
+        ):
+            CgroupObservation(tuple(cgroup["identity"]), cgroup["events"]).require_empty()
+            return
+    except (KeyError, TypeError, AttributeError, Phase0Refusal) as exc:
+        raise DispatchRefusal("export_fence_unverified") from exc
+    raise DispatchRefusal("export_fence_unverified")
+
+
 def _export_repository(git: _Git, path: Path) -> dict[str, object]:
     if path.resolve(strict=True) != path.absolute() or git.text(path, "rev-parse", "--is-bare-repository") != "true":
         raise Phase0Refusal("untrusted_export_repository")
@@ -846,7 +930,18 @@ def _export_repository(git: _Git, path: Path) -> dict[str, object]:
 
 
 def _verdict_from_record(record: dict[str, Any]) -> QuarantineVerdict:
-    return QuarantineVerdict(**{**record, "proof_path": Path(record["proof_path"])})
+    proof = Path(record["proof_path"])
+    return QuarantineVerdict(**{**record, "proof_path": proof, "proof_retained": proof.is_file()})
+
+
+def _attempt_is_held(record: dict[str, Any]) -> bool:
+    return bool(
+        record.get("held")
+        or record.get("holds")
+        or record.get("state") == "held"
+        or record.get("reconciliation", {}).get("state") == "held"
+        or record.get("landing", {}).get("outcome", {}).get("state") == "held"
+    )
 
 
 def _tree(git: _Git, repo: Path, oid: str) -> dict[str, tuple[str, str, str]]:
@@ -1042,6 +1137,53 @@ def verify_quarantined_attempt(
     return verdict
 
 
+def prune_expired_quarantine_proofs(
+    ledger: A2AAttemptLedger,
+    quarantine_root: Path,
+    *,
+    retention_window: float,
+    max_proofs: int = 32,
+    now: float | None = None,
+) -> tuple[Path, ...]:
+    """Remove at most max_proofs expired proof directories on a scheduler tick."""
+    now = time.time() if now is None else now
+    if (
+        not math.isfinite(now)
+        or not math.isfinite(retention_window)
+        or retention_window <= 0
+        or type(max_proofs) is not int
+        or max_proofs <= 0
+    ):
+        raise ValueError("quarantine retention requires a positive window and batch size")
+    removed = []
+    with ledger.publication():
+        if not os.path.lexists(quarantine_root):
+            return ()
+        root = _protected_directory(quarantine_root)
+        with os.scandir(root) as entries:
+            for entry in entries:
+                job_id, _, suffix = entry.name.partition("-")
+                if not _matches(job_id, JOB_ID_RE) or re.fullmatch(r"[a-z0-9_]+", suffix) is None:
+                    continue
+                info = entry.stat(follow_symlinks=False)
+                if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+                    continue
+                if now - info.st_mtime < retention_window:
+                    continue
+                path = root / entry.name
+                record = ledger._read_if_present(job_id) or {}
+                current = record.get("quarantine", {}).get("proof_path") == str(path / "verdict.json")
+                settled = record.get("landing", {}).get("outcome", {}).get("state") == "settled"
+                if _attempt_is_held(record) or (current and not settled):
+                    continue
+                shutil.rmtree(path)
+                _fsync_directory(root)
+                removed.append(path)
+                if len(removed) == max_proofs:
+                    break
+    return tuple(removed)
+
+
 @dataclass(frozen=True, slots=True)
 class QuarantineToLandingCasReceipt:
     """The exact Phase 0 quarantine-to-landing v1 wire fields."""
@@ -1135,6 +1277,8 @@ def _verify_gate(
     grant: LandingAuthorization,
     gate: LandingGateEvidence,
     public_keys: Mapping[str, Ed25519PublicKey],
+    *,
+    ledger: A2AAttemptLedger | None = None,
 ) -> None:
     if _sha256(gate.receipt_bytes) != receipt.gate_receipt_sha256:
         raise LandingRefusal("gate receipt digest mismatch")
@@ -1162,6 +1306,23 @@ def _verify_gate(
         or receipt.review_tree != verdict["review_tree"]
     ):
         raise LandingRefusal("passing verdict or review grant does not bind this candidate")
+    if ledger is not None:
+        try:
+            record = ledger._read_if_present(grant.review_job_id)
+            if record is None:
+                # Legacy reviews predate coordinator-side review reservations.
+                return
+            review = ledger._intent(grant.review_job_id, record=record)
+        except (KeyError, AttributeError, OSError, TypeError, ValueError, RemoteJobLedgerError) as exc:
+            raise LandingRefusal("review admission is unverified") from exc
+        if (review.repo, review.grant, review.generation, review.base, review.role) != (
+            receipt.repo,
+            grant.review_grant,
+            receipt.generation,
+            receipt.base,
+            "astra-reviewer",
+        ):
+            raise LandingRefusal("review grant does not match the admitted review job")
 
 
 def _verify_candidate(
@@ -1232,10 +1393,13 @@ def _verify_candidate(
         raise LandingRefusal("prepared candidate tree differs from the reviewed tree")
 
 
-def _pin_landing_candidate(git: _Git, repo: Path, receipt: QuarantineToLandingCasReceipt) -> str:
+def _pin_landing_candidate(
+    git: _Git, repo: Path, receipt: QuarantineToLandingCasReceipt, *, replace_orphan: bool
+) -> str:
     pin = f"{_LANDING_PIN_PREFIX}{receipt.job_id}/{receipt.generation}"
-    if git.tip(repo, pin) is None:
-        git.checked(repo, "update-ref", "--no-deref", pin, receipt.new_commit, "0" * len(receipt.new_commit))
+    current = git.tip(repo, pin)
+    if current is None or (replace_orphan and current != receipt.new_commit):
+        git.checked(repo, "update-ref", "--no-deref", pin, receipt.new_commit, current or "0" * len(receipt.new_commit))
     if git.tip(repo, pin) != receipt.new_commit or git.text(repo, "cat-file", "-t", pin) != "commit":
         raise LandingRefusal("landing pin does not reach the prepared commit")
     return pin
@@ -1302,15 +1466,17 @@ def execute_landing_cas(
         grant = authorization()
         if grant is None:
             raise LandingRefusal("landing authorization unavailable")
-        _verify_gate(receipt, grant, gate, public_keys)
+        _verify_gate(receipt, grant, gate, public_keys, ledger=ledger)
         _verify_candidate(ledger, canonical_repo, receipt, record, grant)
+        new_preparation = prepared is None
         if prepared is None:
             tip = git.tip(canonical_repo, receipt.target_ref)
             if tip != receipt.expected_old:
                 return LandingOutcome("held", "target_moved_requires_review", tip)
             prepared = {"receipt": wire, "repository": _repository_identity(git, canonical_repo)}
-        # Keep the candidate reachable before the ledger makes preparation durable.
-        pin = _pin_landing_candidate(git, canonical_repo, receipt)
+        # The pin precedes the durable journal to keep the object reachable.
+        # Under fresh authorization an unjournaled pin may be replaced by CAS.
+        pin = _pin_landing_candidate(git, canonical_repo, receipt, replace_orphan=new_preparation)
         if "pin_ref" not in prepared:
             prepared["pin_ref"] = pin
             with ledger._change(receipt.job_id) as latest:
@@ -1705,6 +1871,7 @@ class SessionReapReceipt:
     released_bytes: int
     db_backup_sha256: str
     workspace_proof: str
+    db_backup_path: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1726,6 +1893,10 @@ def _session_files(directory_fd: int) -> dict[str, list[int] | None]:
 
 def _session_file_bytes(files: Mapping[str, list[int] | None]) -> int:
     return sum(identity[2] for identity in files.values() if identity is not None)
+
+
+def _session_backup_name(session_id: str) -> str:
+    return f".workbay-reap-{session_id}.sqlite"
 
 
 def _check_sqlite(connection: sqlite3.Connection) -> None:
@@ -1752,6 +1923,8 @@ def _verify_sqlite_backup(directory: Path, files: Mapping[str, list[int] | None]
         _check_sqlite(connection)
         with closing(sqlite3.connect(backup, timeout=2)) as copy:
             connection.backup(copy)
+            if copy.execute("PRAGMA journal_mode=DELETE").fetchone() != ("delete",):
+                raise Phase0Refusal("session backup is not a standalone database")
     with closing(sqlite3.connect(backup.as_uri() + "?mode=ro", uri=True, timeout=2)) as reopened:
         _check_sqlite(reopened)
     return _file_sha256(backup)
@@ -1850,8 +2023,9 @@ class SessionDbReclaimer:
         _fsync_directory(proof.parent)
 
     def _expire_proofs(self, session_id: str, record: dict[str, Any], now: float) -> tuple[str, ...]:
-        if record["holds"] or "proof_expired_at" in record:
+        if "proof_expired_at" in record or self._held(session_id, record):
             return ()
+        self._registration(record)
         registered = self._path(session_id)
         if "proof_expires_at" not in record:
             # Give legacy receipts a full retention window on first sweep.
@@ -1869,29 +2043,64 @@ class SessionDbReclaimer:
         expired = sorted({proof, *self._root.glob(legacy_prefix + "*")})
         for directory in expired:
             self._remove_proof(directory)
+        if "db_backup_identity" in record.get("reaping", {}):
+            directory = Path(record["directory"])
+            name = _session_backup_name(session_id)
+            with self._registered_directory(record) as (fd, _):
+                info = _entry_info(fd, name)
+                if info is not None:
+                    if _file_identity(info) != record["reaping"]["db_backup_identity"]:
+                        raise Phase0Refusal("retained session DB backup identity changed")
+                    os.unlink(name, dir_fd=fd)
+                    os.fsync(fd)
+            expired.append(directory / name)
         record["proof_expired_at"] = now
         self._write(registered, record)
         return tuple(map(str, expired))
 
     @staticmethod
-    def _directory_size(record: dict[str, Any]) -> int:
+    @contextmanager
+    def _registered_directory(record: dict[str, Any]) -> Iterator[tuple[int, os.stat_result]]:
         directory = Path(record["directory"])
         with _open_directory(directory) as fd:
             opened = os.fstat(fd)
             if [opened.st_dev, opened.st_ino] != record["directory_identity"]:
                 raise Phase0Refusal("registered session directory changed")
-            return _session_file_bytes(_session_files(fd))
+            yield fd, opened
+
+    def _directory_size(self, session_id: str, record: dict[str, Any]) -> int:
+        reaped = record["state"] == "reaped"
+        if reaped and ("proof_expired_at" in record or not record["receipt"].get("db_backup_path")):
+            return 0
+        with self._registered_directory(record) as (fd, _):
+            backup = _entry_info(fd, _session_backup_name(session_id))
+            return (backup.st_size if backup is not None else 0) + (
+                0 if reaped else _session_file_bytes(_session_files(fd))
+            )
 
     @staticmethod
     def _registration(record: dict[str, Any]) -> SessionRegistration:
-        raw = record["lease"]
-        lease = SlotLease(
-            slot_uids(raw["uids"]["slot"]),
-            raw["attempt_id"],
-            tuple(raw["cgroup_identity"]),
-            raw["workspace_mount_id"],
-            raw["version_tuple_sha256"],
-        )
+        held = "session held: persisted lease custody identity is missing or invalid"
+        try:
+            raw = record["lease"]
+            lease = SlotLease(
+                slot_uids(raw["uids"]["slot"]),
+                raw["attempt_id"],
+                tuple(raw["cgroup_identity"]),
+                raw["workspace_mount_id"],
+                raw["version_tuple_sha256"],
+                generation=raw["generation"],
+                lease_token=raw["lease_token"],
+            )
+        except (KeyError, TypeError, Phase0Refusal) as exc:
+            raise Phase0Refusal(held) from exc
+        if (
+            type(lease.generation) is not int
+            or lease.generation <= 0
+            or not _matches(lease.lease_token, _SHA256)
+            or _lease_record(lease) != raw
+        ):
+            raise Phase0Refusal(held)
         return SessionRegistration(
             record["lane_id"], record["generation"], Path(record["directory"]), Path(record["workspace"]), lease
         )
@@ -1938,13 +2147,13 @@ class SessionDbReclaimer:
                 vm_bytes = self._proof_bytes()
             except (OSError, Phase0Refusal) as exc:
                 raise SessionAdmissionRefusal("session proof storage accounting unavailable") from exc
-            for existing in inventory.values():
-                if existing["state"] == "reaped":
-                    continue
-                if existing["directory_identity"] == identity or existing["directory"] == str(directory):
+            for existing_id, existing in inventory.items():
+                if existing["state"] != "reaped" and (
+                    existing["directory_identity"] == identity or existing["directory"] == str(directory)
+                ):
                     raise SessionAdmissionRefusal("session directory is already registered")
                 try:
-                    size = max(self._directory_size(existing), existing["reserve_bytes"])
+                    size = max(self._directory_size(existing_id, existing), existing["reserve_bytes"])
                 except (OSError, Phase0Refusal) as exc:
                     raise SessionAdmissionRefusal("session storage accounting unavailable") from exc
                 vm_bytes += size
@@ -2005,19 +2214,16 @@ class SessionDbReclaimer:
         receipt = self._read(self._path(session_id)).get("receipt")
         return SessionReapReceipt(**receipt) if receipt is not None else None
 
+    def _held(self, session_id: str, record: dict[str, Any]) -> bool:
+        return bool(record["holds"]) or _attempt_is_held(self.ledger._read_if_present(session_id) or {})
+
     def _eligible(self, record: dict[str, Any], now: float) -> bool:
-        return (
-            record["state"] == "terminal"
-            and not record["holds"]
-            and (now - record["terminal_at"] >= self._policy["retention_window"])
-        )
+        if record["state"] == "terminal" and now - record["terminal_at"] >= self._policy["retention_window"]:
+            return not self._held(self._registration(record).session_id, record)
+        return False
 
     def _prepare_reap(self, session: SessionRegistration, fd: int) -> dict[str, Any]:
         files = _session_files(fd)
-        # The registration places the service DB on encrypted storage. Keep
-        # SQLite's temporary recovery and backup bytes on the same volume.
-        with tempfile.TemporaryDirectory(prefix=".db-check-", dir=session.directory) as temp:
-            backup_sha256 = _verify_sqlite_backup(session.directory, files, Path(temp))
         proof = self._proof_path(session.session_id, session.generation)
         self._remove_proof(proof)
         proof.mkdir(mode=0o700)
@@ -2027,11 +2233,28 @@ class SessionDbReclaimer:
             _verify_workspace_restore(proof / "snapshot", snapshot, self.ledger._git)
             self._write(proof / "restore.json", snapshot)
             _sync_tree(proof)
-            if _session_files(fd) != files:
-                raise Phase0Refusal("session DB identities changed during preservation")
+            # Keep both SQLite recovery scratch and the durable backup on the
+            # registered service storage. Publish the verified backup before unlink intent.
+            name = _session_backup_name(session.session_id)
+            with tempfile.TemporaryDirectory(prefix=".db-check-", dir=session.directory) as temp:
+                backup_sha256 = _verify_sqlite_backup(session.directory, files, Path(temp))
+                if _session_files(fd) != files:
+                    raise Phase0Refusal("session DB identities changed during preservation")
+                backup = Path(temp) / "backup.sqlite"
+                backup.chmod(0o600)
+                with backup.open("rb") as stream:
+                    os.fsync(stream.fileno())
+                _entry_info(fd, name)
+                os.replace(backup, name, dst_dir_fd=fd)
+                os.fsync(fd)
+            info = _entry_info(fd, name)
+            if info is None:
+                raise Phase0Refusal("verified session DB backup is unavailable")
             return dict(
                 files=files,
                 db_backup_sha256=backup_sha256,
+                db_backup_path=str(session.directory / name),
+                db_backup_identity=_file_identity(info),
                 workspace_proof=str(proof),
                 workspace_sha256=_tree_sha256(proof),
             )
@@ -2054,7 +2277,7 @@ class SessionDbReclaimer:
             raise Phase0Refusal(f"lane service stop or fence unavailable ({type(exc).__name__})") from exc
         if (
             not isinstance(fence, CgroupFenceReceipt)
-            or fence.lease != session.lease
+            or not session.lease.same_custody(fence.lease)
             or (
                 fence.cgroup.identity != session.lease.cgroup_identity
                 or fence.workspace.mount_id != session.lease.workspace_mount_id
@@ -2066,22 +2289,36 @@ class SessionDbReclaimer:
         fence.cgroup.require_empty()
         if self._read(registered) != record or not self._eligible(record, now):
             raise Phase0Refusal("session changed after acquiring custody")
-        with _open_directory(session.directory) as fd:
-            opened = os.fstat(fd)
-            if [opened.st_dev, opened.st_ino] != record["directory_identity"]:
-                raise Phase0Refusal("registered session directory changed")
+        with self._registered_directory(record) as (fd, opened):
             if opened.st_uid not in {os.geteuid(), session.lease.uids.a2a_uid} or opened.st_mode & 0o077:
                 raise Phase0Refusal("session directory is outside service custody")
             intent = record.get("reaping")
+            if intent is not None and "db_backup_identity" not in intent:
+                if _session_files(fd) != intent["files"]:
+                    raise Phase0Refusal("legacy reap has no retained DB backup and original files are incomplete")
+                intent = None
             if intent is None:
                 if _directory_identity(session.workspace) != record["workspace_identity"]:
                     raise Phase0Refusal("registered workspace identity changed")
                 intent = self._prepare_reap(session, fd)
-                record["reaping"] = intent
-                self._write(registered, record)
             else:
                 if _tree_sha256(Path(intent["workspace_proof"])) != intent["workspace_sha256"]:
                     raise Phase0Refusal("restored workspace evidence changed")
+                name = _session_backup_name(session_id)
+                info = _entry_info(fd, name)
+                if (
+                    info is None
+                    or _file_identity(info) != intent["db_backup_identity"]
+                    or _file_sha256(session.directory / name) != intent["db_backup_sha256"]
+                ):
+                    raise Phase0Refusal("verified session DB backup changed")
+
+            # Journal the verified fence with the unlink intent before removing files.
+            fence_record = _fence_record(fence)
+            if intent.get("fence") != fence_record:
+                intent["fence"] = fence_record
+                record["reaping"] = intent
+                self._write(registered, record)
 
             remaining = _session_files(fd)
             if any(identity is not None and identity != intent["files"][name] for name, identity in remaining.items()):
@@ -2106,6 +2343,7 @@ class SessionDbReclaimer:
             _session_file_bytes(intent["files"]),
             intent["db_backup_sha256"],
             intent["workspace_proof"],
+            intent["db_backup_path"],
         )
         record.update(state="reaped", receipt=asdict(receipt), proof_expires_at=now + self._policy["retention_window"])
         self._write(registered, record)
@@ -2135,7 +2373,7 @@ class SessionDbReclaimer:
                             expired_proofs.extend(self._expire_proofs(session_id, record, now))
                         elif self._eligible(record, now):
                             receipts.append(self._reap(session_id, record, now, stop_and_fence))
-                    except (Phase0Refusal, OSError, ValueError, sqlite3.Error, wave_transport._GitError) as exc:
+                    except (OSError, ValueError, sqlite3.Error, RemoteJobLedgerError, wave_transport._GitError) as exc:
                         failures[session_id] = str(exc)
                 self._write(self._clock_path, {"time": now})
             remaining: int | None
@@ -2146,12 +2384,13 @@ class SessionDbReclaimer:
                 remaining = None
             eligible_ages = []
             for session_id, record in rows.items():
-                if record["state"] == "reaped":
-                    continue
-                if self._eligible(record, now):
-                    eligible_ages.append(now - record["terminal_at"])
                 try:
-                    size = self._directory_size(record)
+                    if self._eligible(record, now):
+                        eligible_ages.append(now - record["terminal_at"])
+                except (OSError, ValueError, RemoteJobLedgerError) as exc:
+                    failures.setdefault(session_id, str(exc))
+                try:
+                    size = self._directory_size(session_id, record)
                 except (OSError, Phase0Refusal) as exc:
                     failures.setdefault(session_id, str(exc))
                     remaining = None

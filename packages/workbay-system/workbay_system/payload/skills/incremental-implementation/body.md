@@ -30,7 +30,7 @@ This skill owns slice sizing, vertical-path discipline, and plan-item advancemen
 
 ## Core Process
 
-1. Load the active task plan and identify the next slice worth shipping. Before authoring, apply [frozen acceptance qualification steps 1–2](../../docs/workbay/rules/frozen-acceptance-qualification.md#required-order): the independent coordinator holds the original criteria/cases and the observer computes the baseline where possible; name prose-only and runtime gaps. If prior slices are unclear, use `search_handoff` to find the latest slice summaries first (tokens/IDs only). When mining prior art by paraphrase / like-this, call `find_related_prior_work` — do not invent FTS synonyms — and read `status` / `embeddings_mode` / `semantic_degrade_reason` before treating empty `results` as "nothing similar."
+1. Load the active plan and select the next slice. Before authoring, apply [frozen acceptance qualification steps 1–2](../../docs/workbay/rules/frozen-acceptance-qualification.md#required-order). The independent coordinator holds the original criteria and cases. The observer computes the baseline where possible and names prose-only and runtime gaps. Find prior slice summaries with `search_handoff` using known tokens or IDs. For paraphrase recall use `workbay search prior-work --text "<query>" --semantic warm-only --json` or interactive `retrieve_memory(mode="hits", scope="prior", text="<query>")`. Follow the [handoff semantic response check](../handoff-lifecycle/body.md#core-process). Report `provider_unavailable` or `sidecar_cold` as a capability gap, and verify candidate source directly. An empty result under either condition provides no evidence of absence.
 2. Advance the slice cursor with `plan_cursor(operation="upsert", task_ref=..., plan_item_id=..., require_clean_slice=true)`. The `require_clean_slice` guard means the next slice does not start while open findings still exist on the prior one.
 3. Define the smallest end-to-end path that delivers user value. Prefer one behavior path such as one field, one endpoint, one UI state, or one docs workflow step. When writing the slice's checklist items, include explicit evidence anchors in each item's body — a backtick-quoted file path, a `make <target>` reference, a `Slice N` reference, or a recorded decision id — so the post-slice `sync-task-plan-checklist` recipe can resolve the item to its proof. When a codebase-graph MCP is connected, use the [Codebase-graph capability](#codebase-graph-capability-optional) block during sizing (`get_architecture` / `trace_path` / `detect_changes`).
 4. Open the slice with the `tdd` skill: write the failing test first, run `make slice-start TASK=<task-ref> TEST_CMD="<command>"`, then make the smallest change that turns the check green.
@@ -86,7 +86,9 @@ Each flag is a re-entry trigger. Stop and re-enter at the step shown.
 
 ## Codebase-graph capability (optional)
 
-If a codebase-graph MCP is connected (exposes `get_architecture`, `trace_path`, `detect_changes`, `query_graph`), use it to enumerate call sites and trace error paths while sizing a slice, and to confirm pre-commit diff footprint via `detect_changes`. Prefer `query_graph` over TESTS edges when checking that new code has covering tests. Skip when absent.
+If a codebase-graph MCP is connected, follow [shared graph evidence checks](../investigate/body.md#codebase-graph-capability-optional).
+Use `get_architecture` and `trace_path` for sizing, `query_graph` over TESTS edges
+for coverage leads, and `detect_changes` for the pre-commit footprint.
 
 ## Convergence Criteria
 

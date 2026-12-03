@@ -54,6 +54,10 @@ config/vm-ci/site.json, or $VMCI_SITE_CONFIG). Both travel with the poller into
 an installed release; a missing or invalid site configuration refuses the poll
 before any effect.
 
+Mirror fetches read the mirror's Git config and preserve the transport
+environment. An operator can opt in to an additional config with
+--fetch-git-config or VMCI_FETCH_GIT_CONFIG.
+
 Exit status: 0 nothing to do or all passed, 1 a check, the delivery or the dev
 deploy failed, 3 a check is still pending, the delivery was just re-frozen, the
 comparison is unavailable, a dev deploy outcome is unknown or was deferred by a
@@ -109,6 +113,7 @@ REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 DELIVERY = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 SYSTEM_ENV = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": "/nonexistent",
               "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
+FETCH_CONFIG_ENV = "VMCI_FETCH_GIT_CONFIG"
 GIT_TIMEOUT = 120
 FETCH_TIMEOUT = 600
 PLAN_TIMEOUT = 60
@@ -273,7 +278,14 @@ def resolve_commit(mirror, revision):
 
 
 def fetch(args):
-    env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+    configured = getattr(args, "fetch_git_config", None) or os.environ.get(FETCH_CONFIG_ENV)
+    config = Path(configured).absolute() if configured else Path(SYSTEM_ENV["GIT_CONFIG_GLOBAL"])
+    if config != Path(os.devnull) and not (config.is_file() and os.access(config, os.R_OK)):
+        message = f"fetch Git config is not a readable file: {config}"
+        raise PollError(message)
+    env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=str(config), GIT_TERMINAL_PROMPT="0")
+    env.pop("GIT_CONFIG_COUNT", None)
+    env.pop("GIT_CONFIG_PARAMETERS", None)
     spec = f"+refs/heads/{args.branch}:refs/heads/{args.branch}"
     git(args.mirror, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules",
         "--no-write-fetch-head", "--end-of-options", args.remote, spec, timeout=FETCH_TIMEOUT, env=env)
@@ -420,14 +432,14 @@ def interrupt(signum, frame):
     raise Interrupted
 
 
-def invoke(argv, timeout, env=None, term_grace=ROUTER_TERM_GRACE):
+def invoke(argv, timeout, env=None, term_grace=ROUTER_TERM_GRACE, *, pass_fds=()):
     """Run a trusted router (or dev deploy) command; return (status, stdout, stderr).
 
     On a poller deadline or cancellation the router receives SIGTERM so it can
     record its own cancellation and tear down the launcher before it is killed.
     """
     process = subprocess.Popen(argv, env=env or SYSTEM_ENV, cwd="/", stdin=subprocess.DEVNULL,
-                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=pass_fds)
     interrupted = None
     try:
         try:
@@ -496,14 +508,19 @@ def claimed(args, attempt):
 
 def recover(args, delivery, entry):
     """Adopt the router's own terminal record for an attempt the poller lost."""
+    if status_for(effective_exit(entry)) != "pending":
+        return
     try:
         result = read_json(args.store / entry["attempt"] / "result.json")
-    except (OSError, ValueError, PollError):
-        return None
+    except (OSError, ValueError, PollError, RecursionError):
+        return
     if (isinstance(result, dict) and result.get("attempt_id") == entry["attempt"]
             and result.get("delivery_id") == delivery):
-        return {"passed": 0, "failed": 1}.get(result.get("outcome"), 3)
-    return None
+        outcome = result.get("outcome")
+        if isinstance(outcome, str):
+            recovered_exit = {"passed": 0, "failed": 1}.get(outcome, 3)
+            if recovered_exit != entry["router_exit"]:
+                entry["recovered_exit"] = recovered_exit
 
 
 def status_for(router_exit):
@@ -541,13 +558,16 @@ def settle(state, limit):
         state["status"] = "pending"
 
 
-def run_check(args, event_path, runs, check, timeout, save):
+def run_check(args, event_path, runs, check, timeout, save, poll_lock):
     state = runs["checks"][check]
     attempts = state["attempts"]
-    if attempts and attempts[-1]["router_exit"] is None and attempts[-1]["finished_at"] is None:
-        # A previous poll stopped while this attempt was running.
-        attempts[-1].update(finished_at=now(), interrupted=True,
-                            recovered_exit=recover(args, runs["delivery_id"], attempts[-1]))
+    if attempts:
+        last = attempts[-1]
+        if last["finished_at"] is None:
+            last.update(finished_at=now(), interrupted=True)
+        # A deadline or signal may have been recorded after the router committed
+        # its result. Recover that result before admitting another attempt.
+        recover(args, runs["delivery_id"], last)
     settle(state, args.max_unavailable)
     save()
     if state["status"] != "pending":
@@ -564,13 +584,16 @@ def run_check(args, event_path, runs, check, timeout, save):
     if previous is not None:
         argv += ["--retry-of", previous]
     try:
-        router_exit, out, err = invoke(argv, timeout, env=router_environment())
+        # The router keeps the poll lock if the poller dies before it can read
+        # the claim or result. Its launcher does not inherit this descriptor.
+        router_exit, out, err = invoke(argv, timeout, env=router_environment(), pass_fds=(poll_lock,))
     except Interrupted:
         entry.update(finished_at=now(), interrupted=True)
         save()
         raise
     entry.update(finished_at=now(), router_exit=router_exit, outcome=out.strip()[:64] or None,
                  diagnostic=err.strip() or (None if router_exit is not None else "poller_deadline"))
+    recover(args, runs["delivery_id"], entry)
     settle(state, args.max_unavailable)
     save()
 
@@ -815,7 +838,7 @@ def resume_deferred(args, record):
     return 0
 
 
-def poll(args):
+def poll(args, poll_lock):
     hold = release_hold(args.site)
     if hold is not None:
         print(f"vm-ci-poll: {describe_hold(hold)}", file=sys.stderr)
@@ -909,7 +932,7 @@ def poll(args):
     for check in summary["selected"]:
         if runs["checks"][check]["status"] == "pending" and runs.get("failure") is None:
             timeout = plan["checks"][check]["timeout_seconds"] + ROUTER_MARGIN
-            run_check(args, event_path, runs, check, timeout, save)
+            run_check(args, event_path, runs, check, timeout, save, poll_lock)
     statuses = {name: state["status"] for name, state in runs["checks"].items()}
     pending = sorted(name for name, status in statuses.items() if status == "pending")
     failed = sorted(name for name, status in statuses.items() if status == "failed")
@@ -978,6 +1001,8 @@ def parse(argv, site):
     parser = argparse.ArgumentParser(prog="vm-ci-poll.py", description=__doc__.splitlines()[0])
     parser.add_argument("--mirror", required=True, type=Path, help="bare source mirror")
     parser.add_argument("--remote", default="origin", help="remote to fetch, or - to skip the fetch")
+    parser.add_argument("--fetch-git-config", type=Path,
+                        help=f"operator-supplied Git config for fetch (default: ${FETCH_CONFIG_ENV} or /dev/null)")
     parser.add_argument("--branch", default="main")
     parser.add_argument("--repository", required=True, help="OWNER/REPO")
     parser.add_argument("--state-dir", required=True, type=Path)
@@ -1081,7 +1106,7 @@ def main(argv=None):
                 return 0
             if args.remote != "-":
                 fetch(args)
-            return poll(args)
+            return poll(args, lock_fd)
         finally:
             os.close(lock_fd)
     except PollError as error:

@@ -1126,7 +1126,10 @@ def _main() -> int:
         return 0
     command = call.command
 
-    sys.path.insert(0, str(repo_root / "scripts" / "hooks"))
+    # Resolve the write scanner and its Path binding logic from this hook's
+    # installation. The checkout supplies the policy and paths to scan, and
+    # may contain an older copy of the scanner.
+    sys.path.insert(0, str(_SHELL_TOOL_PAYLOAD_PATH.parent))
 
     # Probe branch BEFORE the switch path can spend the entire deadline, so a
     # single hung checkout intent cannot starve the write-scan gate into a

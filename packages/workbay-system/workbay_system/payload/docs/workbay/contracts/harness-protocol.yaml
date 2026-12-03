@@ -15,7 +15,7 @@ harness_capabilities:
       supports_lazy_loading: true
     agy:
       aliases: [agy-cli, antigravity]
-      supports_lazy_loading: false
+      supports_lazy_loading: true
   review_parallel:
     rows:
       - harness_key: claude-code

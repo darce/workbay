@@ -3,6 +3,22 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.63] — 2026-12-03
+
+### Added
+- Extend Fleet snapshots for desktop clients with lane stages, dependencies, resource pressure, and reclaim custody.
+
+### Changed
+- Include relevant rules from the live Canon release in remote lane prompts.
+- Prefer the primary checkout's transport by default and use worktree-bound transport for managed detached lanes.
+
+### Fixed
+- Recover agent-to-agent launches, signed review verdicts, and fenced cancellations after a restart, preserving the original lease through session reclamation.
+- Resume detached collection and VM cleanup from recorded results and preserve collection holds during worktree retirement.
+- Protect live-task worktrees during reclaim and require exact final-tree entries, modes, and deletions for automatic lane supersession.
+- Recognize verified retirement evidence when clearing stale holds, bound registry scans, and surface missing worktrees or failed ledger writes.
+- Probe each remote backend's launcher and check Codex trust for the dispatch working directory.
+
 ## [0.3.62] — 2026-12-02
 
 ### Changed

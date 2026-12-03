@@ -1266,16 +1266,28 @@ def _create_linked_worktree(primary: Path, target: Path, branch: str) -> bool:
 
 
 _BOOTSTRAP_MARKER = ".workbay-bootstrap.json"
+_INSTALL_RECEIPT = ".workbay/install-receipt.json"
+_SELFHOST_PAYLOAD = "packages/workbay-system/workbay_system/payload"
+_LIFECYCLE_FRAGMENT = "Makefile.d/lifecycle.mk"
 _DEFAULT_ADOPT_CMD = ("workbay-bootstrap", "adopt-worktree")
 
 
-def _primary_bootstrap_manifest(primary: Path) -> dict[str, Any]:
-    """Unclassified or unreadable markers retain the legacy overlay routing."""
+def _read_bootstrap_record(path: Path) -> dict[str, Any]:
     try:
-        payload = json.loads((primary / _BOOTSTRAP_MARKER).read_text(encoding="utf-8"))
+        if not path.is_file():
+            return {}
+        payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
     return payload if isinstance(payload, dict) else {}
+
+
+def _package_install_record(root: Path) -> dict[str, Any]:
+    """Use the install receipt when the marker does not declare a source."""
+    record = _read_bootstrap_record(root / _BOOTSTRAP_MARKER)
+    if record.get("source_kind") is None:
+        record = _read_bootstrap_record(root / _INSTALL_RECEIPT)
+    return record if record.get("source_kind") == "package" else {}
 
 
 def _bootstrap_cli(worktree_path: Path | None) -> str | None:
@@ -1310,74 +1322,104 @@ def _adopt_overlay_command(*, worktree_path: Path | None = None) -> list[str]:
 
 
 def _resolve_materialized_overlay_root(start: Path) -> tuple[Path | None, str | None]:
-    """Walk upward from ``start`` for the nearest *materialized* overlay.
-
-    Mirrors workbay-bootstrap ``worktree.primary_overlay_root`` (without
-    importing that package — the inverse-dependency invariant): prefer the
-    nearest directory that carries BOTH a ``.workbay-bootstrap.json`` marker
-    and a ``.workbay/remote`` clone. Returns ``(overlay_root, None)`` on
-    success, else ``(None, reason)``. A package primary returns
-    ``"package_consumer"``: it adopts from installed packages without a clone.
-    Otherwise ``reason`` is ``"no_overlay_clone"``
-    (a marker exists at/above ``start`` but none has a clone — e.g. the monorepo
-    self-host) or ``"no_overlay_marker"`` (no marker found at all).
-    """
-    if _primary_bootstrap_manifest(start).get("source_kind") == "package":
-        return None, "package_consumer"
+    """Find the nearest package install or marker with a materialized clone."""
+    self_host = (start / _SELFHOST_PAYLOAD).is_dir()
     saw_marker = False
-    current = start
-    while True:
-        if (current / _BOOTSTRAP_MARKER).is_file():
-            saw_marker = True
-            if (current / ".workbay" / "remote").exists():
-                return current, None
-        if current.parent == current:  # reached the filesystem root
-            break
-        current = current.parent
+    for current in (start, *start.parents):
+        has_marker = (current / _BOOTSTRAP_MARKER).is_file()
+        saw_marker |= has_marker
+        if _package_install_record(current):
+            if not self_host:
+                return current, "package_consumer"
+            continue
+        if has_marker and (current / ".workbay" / "remote").exists():
+            return current, None
     return None, ("no_overlay_clone" if saw_marker else "no_overlay_marker")
 
 
+def _package_adopt_args(primary: Path, worktree_path: Path) -> list[str]:
+    return ["adopt-worktree", "--target", str(worktree_path), "--primary", str(primary), "--json"]
+
+
+def _adopt_package_overlay(primary: Path, worktree_path: Path) -> dict[str, Any]:
+    result: dict[str, Any] = {"adopted": False, "skipped": "package_consumer", "primary": str(primary)}
+    use_default = "WORKBAY_ADOPT_CMD" not in os.environ
+    try:
+        if use_default:
+            # Bootstrap adoption selects its source from the manifest. With
+            # receipt-only provenance it could otherwise adopt a stale clone.
+            if _read_bootstrap_record(primary / _BOOTSTRAP_MARKER).get("source_kind") != "package":
+                return {**result, "reason": "package_manifest_missing"}
+            cli = _bootstrap_cli(worktree_path)
+            if cli is None:
+                return {**result, "reason": "bootstrap_cli_missing"}
+            cmd = [cli, *_package_adopt_args(primary, worktree_path)]
+        else:
+            override = _adopt_overlay_command(worktree_path=worktree_path)
+            if not override:
+                return {**result, "skipped": "disabled"}
+            cmd = [*override, "--target", str(worktree_path)]
+        proc = _common.run_subprocess(cmd, timeout=120)
+    except (OSError, ValueError):
+        return {**result, "reason": "overlay_adopt_failed"}
+
+    result["exit"] = proc.returncode
+    if proc.returncode != 0:
+        reason = "bootstrap_cli_missing" if proc.returncode == 127 else "overlay_adopt_failed"
+        return {**result, "reason": reason}
+    if use_default:
+        # The bootstrap CLI prints its receipt last, after any surface diagnostics.
+        receipt_start = proc.stdout.rfind("\n{") + 1
+        try:
+            payload = json.loads(proc.stdout[receipt_start:])
+        except ValueError:
+            payload = None
+        if (
+            not isinstance(payload, dict)
+            or payload.get("ok") is not True
+            or payload.get("adopted") is not True
+        ):
+            return {**result, "reason": "overlay_adopt_failed"}
+    return {**result, "adopted": True}
+
+
 def _adopt_overlay(primary: Path, worktree_path: Path) -> dict[str, Any]:
-    """Best-effort: adopt the bootstrap overlay into a freshly created worktree.
-
-    implementation note S3 — the durable, harness-agnostic self-heal trigger for the
-    supported ``make task-start`` worktree flow. Cross-package via subprocess
-    (workbay-system takes no hard dependency on workbay-bootstrap). Command
-    failures leave the worktree healable via ``adopt-worktree`` / ``doctor
-    --apply``. A package consumer with no bootstrap CLI is refused with the
-    typed ``bootstrap_cli_missing`` reason before anything is spawned; the
-    caller reports that reason, or a missing lifecycle surface, in its receipt.
-
-    Gated on a package-consumer primary or a *materialized* overlay (marker +
-    ``.workbay/remote`` clone) at or above ``primary`` via the upward walk used
-    by bootstrap's ``primary_overlay_root`` — so a nested-source layout (the git repo lives
-    inside the overlay dir, marker an ancestor) is healed rather than skipped
-    (implementation note S4 / revC-nested-source-marker-gate-mismatch), while a tracked
-    marker with no clone (the workbay monorepo self-host) still skips so the
-    (potentially network-touching) bootstrap call never fires doomed. The walk is
-    re-implemented locally because workbay-system must take no dependency on
-    workbay-bootstrap; the bootstrap CLI then resolves the same root itself.
-    """
-    _overlay_root, skip_reason = _resolve_materialized_overlay_root(primary)
-    if skip_reason not in (None, "package_consumer"):
+    """Adopt through the bootstrap CLI and report package provisioning failures."""
+    overlay_root, skip_reason = _resolve_materialized_overlay_root(primary)
+    if skip_reason == "package_consumer" and overlay_root is not None:
+        return _adopt_package_overlay(overlay_root, worktree_path)
+    if skip_reason is not None:
         return {"adopted": False, "skipped": skip_reason}
-    if (
-        skip_reason == "package_consumer"
-        and "WORKBAY_ADOPT_CMD" not in os.environ
-        and _bootstrap_cli(worktree_path) is None
-    ):
-        return {
-            "adopted": False,
-            "skipped": skip_reason,
-            "reason": "bootstrap_cli_missing",
-        }
     cmd = _adopt_overlay_command(worktree_path=worktree_path)
     if not cmd:
         return {"adopted": False, "skipped": "disabled"}
     proc = _common.run_subprocess([*cmd, "--target", str(worktree_path)], timeout=120)
     if proc.returncode == 0:
-        return {"adopted": True, "skipped": skip_reason}
-    return {"adopted": False, "skipped": skip_reason or f"exit_{proc.returncode}"}
+        return {"adopted": True, "skipped": None}
+    return {"adopted": False, "skipped": f"exit_{proc.returncode}"}
+
+
+def _missing_package_surfaces(primary: Path, overlay_root: Path, worktree: Path) -> list[str]:
+    """Check required files and primary-provided generated and hook surfaces."""
+    profile = _package_install_record(overlay_root).get("profile", "all")
+    lifecycle_files = {"Makefile", _LIFECYCLE_FRAGMENT, "scripts/workbay_lifecycle/__main__.py"}
+    required_files = lifecycle_files.copy() if profile != "minimal" else set()
+    required_dirs = {"scripts/hooks/git"} if profile == "all" else set()
+    for root in {primary, overlay_root}:
+        required_files.update(
+            path
+            for path in lifecycle_files | {".codex/hooks.json"}
+            if (root / path).is_file()
+        )
+        required_dirs.update(
+            path
+            for path in (".workbay/generated", ".github/hooks", "scripts/hooks/git")
+            if (root / path).is_dir()
+        )
+    return sorted([
+        *(path for path in required_files if not (worktree / path).is_file()),
+        *(path for path in required_dirs if not (worktree / path).is_dir()),
+    ])
 
 
 _DEFAULT_BOOTSTRAP_SURFACES_CMD = ("workbay-bootstrap", "bootstrap-surfaces")
@@ -2201,9 +2243,7 @@ def run(argv: list[str]) -> int:
             reason = f"root_venv_provisioning_failed: {root_venv.failure_reason}"
         return _emit_error(reason, task_ref=task_ref, branch=branch)
 
-    # implementation note S3: heal the freshly created linked worktree by adopting the
-    # bootstrap overlay (best-effort, non-fatal, marker-gated). This is the
-    # durable, harness-agnostic self-heal trigger for the supported worktree flow.
+    # Adopt the overlay before running any consumer post-provision hook.
     primary_root = resolver.canonical_workspace_root(repo) or repo
     if mode in ("worktree", "claim") and worktree_path != primary_root:
         overlay_adopt = _adopt_overlay(primary_root, worktree_path)
@@ -2463,14 +2503,21 @@ def run(argv: list[str]) -> int:
         orphan_after = None
     # Provisioning failures keep valid git state and the task binding so the
     # supplied recovery can repair this worktree in place.
-    lifecycle_missing = (
+    package_root = Path(overlay_adopt["primary"]) if "primary" in overlay_adopt else None
+    missing_surfaces: list[str] = []
+    if package_root is not None:
+        missing_surfaces = _missing_package_surfaces(primary_root, package_root, worktree_path)
+        if missing_surfaces:
+            overlay_adopt["adopted"] = False
+    elif (
         mode in ("worktree", "claim")
         and worktree_path != primary_root
-        and (primary_root / "Makefile.d/lifecycle.mk").is_file()
-        and not (worktree_path / "Makefile.d/lifecycle.mk").is_file()
-    )
+        and (primary_root / _LIFECYCLE_FRAGMENT).is_file()
+        and not (worktree_path / _LIFECYCLE_FRAGMENT).is_file()
+    ):
+        missing_surfaces = [_LIFECYCLE_FRAGMENT]
     provisioning_reason = overlay_adopt.get("reason")
-    if provisioning_reason is None and lifecycle_missing:
+    if provisioning_reason is None and missing_surfaces:
         provisioning_reason = "lifecycle_surfaces_missing"
     receipt = {
         "ok": provisioning_reason is None,
@@ -2498,8 +2545,7 @@ def run(argv: list[str]) -> int:
         # internal: additive — names the provisioned worktree-root
         # ``.venv`` when one was created (None when no packages required it).
         "root_venv_path": str(root_venv.venv_dir) if root_venv.created else None,
-        # implementation note S3: additive — True when the bootstrap overlay was adopted
-        # into a freshly created linked worktree (best-effort, marker-gated).
+        # Package adoption also checks that the linked worktree has its required surfaces.
         "overlay_adopted": overlay_adopt["adopted"],
         "overlay_adopt": overlay_adopt,
         # implementation note: additive — self-host local surface bootstrap receipt
@@ -2584,12 +2630,28 @@ def run(argv: list[str]) -> int:
             receipt["reason"] = plan_graph["reason"]
 
     if provisioning_reason is not None:
-        profile = _primary_bootstrap_manifest(primary_root).get("profile") or "all"
-        recovery = shlex.join([
-            "workbay", "install", "--target", str(worktree_path),
-            "--source", "package", "--profile", str(profile),
-        ])
+        if package_root is not None:
+            recovery = shlex.join([
+                _bootstrap_cli(worktree_path) or "workbay",
+                *_package_adopt_args(package_root, worktree_path),
+            ])
+            if provisioning_reason == "package_manifest_missing":
+                receipt["recovery_note"] = (
+                    f"Restore {_BOOTSTRAP_MARKER} at the primary overlay from the pinned install first."
+                )
+            elif provisioning_reason == "bootstrap_cli_missing":
+                receipt["recovery_note"] = "Install or activate the pinned WorkBay CLI first."
+            elif provisioning_reason == "lifecycle_surfaces_missing":
+                receipt["recovery_note"] = "Check for local path conflicts at the listed surfaces before retrying."
+        else:
+            profile = _read_bootstrap_record(primary_root / _BOOTSTRAP_MARKER).get("profile") or "all"
+            recovery = shlex.join([
+                "workbay", "install", "--target", str(worktree_path),
+                "--source", "package", "--profile", str(profile),
+            ])
         receipt.update(reason=provisioning_reason, recovery=recovery)
+        if missing_surfaces:
+            receipt["missing_surfaces"] = missing_surfaces
 
     if not args.emit_json:
         line = (
@@ -2768,14 +2830,17 @@ def run(argv: list[str]) -> int:
             if plan_graph.get("reason"):
                 line += f" plan_graph_reason={plan_graph['reason']}"
         if provisioning_reason is not None:
-            line += f" reason={provisioning_reason}; run `{receipt['recovery']}`"
+            line += f" reason={provisioning_reason}"
+            if missing_surfaces:
+                line += f" missing_surfaces={','.join(missing_surfaces)}"
+            if receipt.get("recovery_note"):
+                line += f" {receipt['recovery_note']}"
+            line += f" Run `{receipt['recovery']}`."
         sys.stderr.write(line + "\n")
 
     _common.emit(receipt)
     if plan_graph is not None and plan_graph.get("outcome") == "failed":
         return 5
-    if provisioning_reason == "lifecycle_surfaces_missing":
-        return 3
-    if provisioning_reason == "bootstrap_cli_missing":
-        return 4
+    if provisioning_reason is not None:
+        return 4 if provisioning_reason == "bootstrap_cli_missing" else 3
     return 0

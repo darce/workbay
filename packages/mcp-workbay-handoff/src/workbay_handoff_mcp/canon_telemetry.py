@@ -5,6 +5,7 @@ Handoff and standalone lint telemetry can coexist in the same database.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -12,8 +13,17 @@ import sqlite3
 from collections import Counter
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, Literal
+from typing import Any, Literal, overload
+
+from workbay_protocol.canon_pin import (
+    CANON_MANIFEST_FILENAME,
+    CanonPin,
+    CanonPinError,
+    manifest_file_digests,
+    parse_canon_manifest,
+)
 
 _log = logging.getLogger(__name__)
 _MAX_SQLITE_INTEGER = 2**63 - 1
@@ -42,8 +52,8 @@ _STOP_WORDS = frozenset(
     "they this those use used using was were what when which while will with would you".split()
 )
 
-# Canon v0.27.1 path cues use the stable row IDs in lexicons/engineering.md
-# and lexicons/security.md.
+# Canon v0.27.1 path cues use stable IDs from the release's lexicon index.
+_MAX_PATH_RULES = 8
 _PATH_RULES = (
     (
         frozenset({"db", "database", "ledger", "migration", "migrations", "schema", "sql", "sqlite", "sqlite3"}),
@@ -65,13 +75,28 @@ _PATH_RULES = (
                 "gitignore",
                 "gitmodules",
                 "sandbox",
+                "security",
             }
         ),
         ("SEC-01", "SECD-05"),
     ),
     (frozenset({"benchmark", "benchmarks", "onnx", "onnxruntime", "perf", "performance", "runtime"}), ("PERF-06",)),
     (frozenset({"conftest", "pytest", "test", "testing", "tests", "unittest"}), ("TEST-07", "TEST-15")),
+    (frozenset({"hook", "hooks"}), ("AGT-15",)),
+    (frozenset({"css", "frontend", "jsx", "svelte", "tsx", "ui", "vue"}), ("A11Y-01", "UI-01")),
 )
+_CANON_ROW_ID = re.compile(rf'^\|[ \t]*({_RULE_ID})(?:<a name="[a-z0-9-]+"></a>)?[ \t]*\|')
+_CANON_ROW_SEPARATOR = re.compile(r"(?<!\\)\|")
+_CANON_RULE_TITLE = re.compile(r"^\*\*(.+?)\*\*")
+_CANON_SOURCE_LINK = re.compile(r"\[([^\]]+)\]\(\.\./SOURCES\.md#[a-z0-9-]+\)")
+
+
+@dataclass(frozen=True, slots=True)
+class CanonPathRule:
+    rule_id: str
+    title: str
+    row_locator: str
+    source_locator: str
 
 
 @contextmanager
@@ -394,11 +419,94 @@ def detect_reversal_candidates(
     return sorted(candidates, key=lambda candidate: (-candidate["score"], -candidate["candidate_decision_id"]))[:limit]
 
 
+def _read_verified_canon_file(pin: CanonPin, relative: str, expected_sha256: str) -> bytes:
+    try:
+        path = (pin.root / relative).resolve(strict=True)
+        if not path.is_relative_to(pin.root) or not path.is_file():
+            raise CanonPinError("canon_file_unreadable", f"Expected a regular release file for {relative}")
+        raw = path.read_bytes()
+    except (OSError, RuntimeError) as exc:
+        raise CanonPinError("canon_file_unreadable", f"Could not read {relative}") from exc
+    if hashlib.sha256(raw).hexdigest() != expected_sha256:
+        raise CanonPinError("canon_file_digest_mismatch", f"SHA-256 mismatch for {relative}")
+    return raw
+
+
+def _canon_rule_details(raw: bytes, relative: str, wanted: set[str]) -> dict[str, CanonPathRule]:
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise CanonPinError("canon_lexicon_invalid", f"Expected UTF-8 in {relative}") from exc
+
+    rules = {}
+    for line in text.splitlines():
+        match = _CANON_ROW_ID.match(line)
+        if match is None or (rule_id := match[1]) not in wanted:
+            continue
+        cells = _CANON_ROW_SEPARATOR.split(line)
+        title = _CANON_RULE_TITLE.match(cells[3].strip()) if len(cells) == 8 else None
+        if title is None or not cells[-2].strip() or rule_id in rules:
+            raise CanonPinError("canon_lexicon_invalid", f"Invalid or repeated row {rule_id} in {relative}")
+        source = _CANON_SOURCE_LINK.sub(r"\1", cells[-2].strip())
+        rules[rule_id] = CanonPathRule(rule_id, title[1], f"{relative}#{rule_id.lower()}", source)
+    if rules.keys() != wanted:
+        raise CanonPinError("canon_lexicon_invalid", f"Indexed rule rows are missing from {relative}")
+    return rules
+
+
+def _load_canon_path_rules(pin: CanonPin, rule_ids: list[str]) -> list[CanonPathRule]:
+    raw = _read_verified_canon_file(pin, CANON_MANIFEST_FILENAME, pin.manifest_sha256)
+    manifest = parse_canon_manifest(raw)
+    file_digests = manifest_file_digests(manifest)
+    rules: dict[str, CanonPathRule] = {}
+    selected = set(rule_ids)
+    for relative, entry in manifest["lexicons"].items():
+        indexed_ids = entry.get("rule_ids")
+        if not isinstance(indexed_ids, list) or not all(isinstance(rule_id, str) for rule_id in indexed_ids):
+            raise CanonPinError("canon_manifest_invalid", f"Invalid rule index for {relative}")
+        wanted = selected.intersection(indexed_ids)
+        if not wanted:
+            continue
+        if wanted & rules.keys():
+            raise CanonPinError("canon_manifest_invalid", f"Duplicate indexed rules in {relative}")
+        content = _read_verified_canon_file(pin, relative, file_digests[relative])
+        rules.update(_canon_rule_details(content, relative, wanted))
+    return [rules[rule_id] for rule_id in rule_ids if rule_id in rules]
+
+
+@overload
 def select_relevant_canon_rules_for_paths(
-    changed_paths: Sequence[str], *, prior_catch_counts: Mapping[str, int] | None = None
-) -> list[str]:
-    """Rank path-matched rules by descending past catches, then by rule ID."""
+    changed_paths: Sequence[str],
+    *,
+    prior_catch_counts: Mapping[str, int] | None = None,
+    canon_pin: None = None,
+) -> list[str]: ...
+
+
+@overload
+def select_relevant_canon_rules_for_paths(
+    changed_paths: Sequence[str],
+    *,
+    prior_catch_counts: Mapping[str, int] | None = None,
+    canon_pin: CanonPin,
+) -> list[CanonPathRule]: ...
+
+
+def select_relevant_canon_rules_for_paths(
+    changed_paths: Sequence[str],
+    *,
+    prior_catch_counts: Mapping[str, int] | None = None,
+    canon_pin: CanonPin | None = None,
+) -> list[str] | list[CanonPathRule]:
+    """Rank a bounded set of path matches by descending past catches, then rule ID.
+
+    A resolved pin adds titles and locators from its verified lexicons. Release
+    read or verification failures raise CanonPinError for callers to degrade.
+    """
     terms = {term for path in changed_paths for term in re.findall(r"[a-z0-9]+", path.lower())}
     rules = {rule_id for markers, rule_ids in _PATH_RULES if terms & markers for rule_id in rule_ids}
     counts = prior_catch_counts or {}
-    return sorted(rules, key=lambda rule_id: (-counts.get(rule_id, 0), rule_id))
+    ranked_ids = sorted(rules, key=lambda rule_id: (-counts.get(rule_id, 0), rule_id))[:_MAX_PATH_RULES]
+    if canon_pin is None or not ranked_ids:
+        return ranked_ids
+    return _load_canon_path_rules(canon_pin, ranked_ids)

@@ -762,6 +762,7 @@ def _detached_begin_result(
     deadline: float | None = None,
     refresh_clocks=None,
     remote_exec_selection: dict[str, Any] | None = None,
+    managed_collection: bool = False,
 ) -> BackendResult:
     """Submit a managed detached pass without waiting for its remote turn."""
     from ..remote_exec_mode import (
@@ -769,7 +770,7 @@ def _detached_begin_result(
         current_remote_exec_selection,
         resolve_remote_exec_mode,
     )
-    from ..remote_job_ledger import SubmitPreparationTimeout
+    from ..remote_job_ledger import RemoteCompletionDeferred, SubmitPreparationTimeout
 
     state_dir = _state_dir_for_remote_exec(orchestrator_root, env)
     existing_job = _lookup_persisted_job_record(state_dir, identity.job_id)
@@ -858,6 +859,31 @@ def _detached_begin_result(
         if transport_receipt is not None
         else None
     )
+    if managed_collection and (recovery_binding is None or recovery_binding["route"] is None):
+        if existing_job is not None and (
+            existing_job["stage"] == "submitted"
+            or existing_job["stage"] == "intent" and existing_job.get("submit_state") != "before_send"
+        ):
+            return _reconcile_existing_submission(
+                backend_id, identity, existing_job, "Reconcile the original detached submission."
+            )
+        reason = "detached_recovery_route_unverified"
+        return BackendResult(
+            handoff_action="needs_guidance",
+            summary=f"{backend_id} deferred detached submission until its recovery route can be verified",
+            details="The native destination and sandbox root could not be verified before submission.",
+            blockers=[reason],
+            raw_payload={
+                "outcome": "admission_deferred",
+                "admission_deferred": True,
+                "defer_reason": reason,
+                "retryable": True,
+                "submit_state": "not_started",
+                "job_id": identity.job_id,
+                "attempt": identity.attempt,
+                "remote_exec_mode": "detached",
+            },
+        )
     if recovery_binding is not None and recovery_binding["route"] is not None:
         # Use the same literal host and sandbox root in the native submit and recovery.
         env = {**env, **recovery_binding["route"]}
@@ -938,6 +964,37 @@ def _detached_begin_result(
                 "remote_exec_mode": "detached",
             },
         )
+
+    if managed_collection:
+        from ..remote_job_reconcile import (  # noqa: PLC0415
+            CollectionLockOwner,
+            RemoteJobReconcileError,
+            protect_detached_collection,
+        )
+
+        try:
+            if recorded["spec"].get("recovery_transport") != recovery_binding:
+                raise RemoteJobReconcileError("detached_recovery_binding_unverified")
+            protect_detached_collection(
+                state_dir, Path(cwd), CollectionLockOwner(identity.pass_id, identity.job_id, identity.attempt)
+            )
+        except (
+            RemoteJobReconcileError, RemoteCompletionDeferred, OSError, RuntimeError, ValueError, subprocess.SubprocessError
+        ) as exc:
+            reason = getattr(exc, "reason", "collection_lock_unavailable")
+            return BackendResult(
+                handoff_action="needs_guidance",
+                summary=f"{backend_id} could not protect detached collection: {reason}",
+                details=str(exc),
+                blockers=[reason],
+                raw_payload={
+                    "failure_reason": reason,
+                    "submit_state": "not_started",
+                    "job_id": identity.job_id,
+                    "attempt": identity.attempt,
+                    "remote_exec_mode": "detached",
+                },
+            )
 
     submit_started = False
     verified_inputs = ExitStack()
@@ -4056,8 +4113,7 @@ CANDIDATE_SKIPPED_NO_PRIMARY = "skipped: primary checkout could not be located"
 CANDIDATE_SKIPPED_NO_PACKAGE = "skipped: workbay_system not installed"
 CANDIDATE_SKIPPED_PACKAGE_UNRESOLVABLE = "skipped: workbay_system payload path unresolvable"
 
-#: Transport sources, in search order. ``worktree`` is the only one that is
-#: guaranteed to match the lane checkout the turn is committing to.
+#: Transport sources. Worktree-bound capability receipts require ``worktree``.
 TRANSPORT_SOURCE_WORKTREE = "worktree"
 TRANSPORT_SOURCE_PRIMARY = "primary"
 TRANSPORT_SOURCE_PACKAGE = "package"
@@ -4394,48 +4450,26 @@ def _inspect_transport_candidate(path: Path) -> tuple[bool, str]:
     return True, CANDIDATE_CHECKED
 
 
-def _preflight_resolved_transport(
-    resolution: TransportResolution,
-    recipe_argv: Sequence[str] | None,
-) -> TransportResolution:
-    """Run the recipe/script check against the file this resolution selected.
-
-    Callers that do not yet have a recipe (probe-only resolve) pass ``None``
-    and skip the token comparison. Every launch path that has argv must pass
-    it so this is the chokepoint, not one adapter branch.
-    """
-    try:
-        source, _info = _read_transport_source(resolution.path)
-        if not resolution.digest:
-            resolution = replace(resolution, digest=transport_content_digest(source))
-    except OSError as exc:
-        raise TransportMissingError([TransportCandidate(str(resolution.path), CANDIDATE_CHECKED)]) from exc
-    if recipe_argv is None:
-        return resolution
-    arms = preflight_worktree_resolver(
-        script_path=source,
-        recipe_argv=recipe_argv,
-    )
-    return replace(resolution, resolver_arms=arms)
-
-
 def resolve_transport(
     worktree_path: Path,
     *,
     primary_repo: Path | None = None,
+    prefer_primary: bool = True,
     recipe_argv: Sequence[str] | None = None,
     expected_digest: str | None = None,
 ) -> TransportResolution:
     """Search order (first executable regular file matching any pinned digest wins):
 
-    1. ``<worktree>/scripts/remote_agent.sh``
-    2. ``<primary_repo>/scripts/remote_agent.sh`` (from git --git-common-dir when None)
+    1. ``<primary_repo>/scripts/remote_agent.sh`` (from git --git-common-dir when None)
+    2. ``<worktree>/scripts/remote_agent.sh``
     3. importlib.resources: workbay_system/payload/scripts/remote_agent.sh
        (only if workbay_system is importable)
 
-    Returns the path AND the source that produced it, so a substituted (non-lane)
-    transport is recordable by the caller rather than being inferred from a module
-    global [OBS-08].
+    Worktree-bound receipt issuers and consumers pass ``prefer_primary=False``
+    to attest and execute the lane copy. Unbound callers search the primary
+    first. If both identify the same checkout, its transport is reported as
+    ``worktree``. The selected path, source and content digest travel together
+    [TEST-22].
 
     When ``recipe_argv`` is supplied, the recipe/script preflight runs against
     the *resolved* file (not a separate worktree join) before this function
@@ -4454,23 +4488,30 @@ def resolve_transport(
         usable, outcome = _inspect_transport_candidate(path)
         if usable:
             try:
-                resolved = _preflight_resolved_transport(TransportResolution(path, source), recipe_argv)
-            except TransportMissingError:
+                script, _info = _read_transport_source(path)
+            except OSError as exc:
                 if expected_digest is None:
-                    raise
+                    raise TransportMissingError([*searched, TransportCandidate(str(path), "unreadable")]) from exc
                 outcome = "unreadable"
             else:
-                if expected_digest is None or resolved.transport_digest == expected_digest:
-                    return resolved
+                digest = transport_content_digest(script)
+                if expected_digest is None or digest == expected_digest:
+                    arms = None
+                    if recipe_argv is not None:
+                        arms = preflight_worktree_resolver(script_path=script, recipe_argv=recipe_argv)
+                    return TransportResolution(path, source, resolver_arms=arms, digest=digest)
                 outcome = "digest_mismatch"
         searched.append(TransportCandidate(str(path), outcome))
         return None
 
-    selected = admit(Path(worktree_path) / TRANSPORT_REL, TRANSPORT_SOURCE_WORKTREE)
-    if selected is not None:
-        return selected
+    worktree = Path(worktree_path)
+    worktree_script = worktree / TRANSPORT_REL
+    if not prefer_primary:
+        selected = admit(worktree_script, TRANSPORT_SOURCE_WORKTREE)
+        if selected is not None:
+            return selected
 
-    resolved_primary = Path(primary_repo) if primary_repo is not None else _primary_repo_from_git(Path(worktree_path))
+    resolved_primary = Path(primary_repo) if primary_repo is not None else _primary_repo_from_git(worktree)
     if resolved_primary is None:
         # The primary was never inspected; say so, and drop the
         # in-the-primary-checkout clause from the remedy.
@@ -4478,7 +4519,13 @@ def resolve_transport(
         remedy = _TRANSPORT_REMEDY_NO_PRIMARY
     else:
         remedy = _TRANSPORT_REMEDY
-        selected = admit(resolved_primary / TRANSPORT_REL, TRANSPORT_SOURCE_PRIMARY)
+        if os.path.realpath(resolved_primary) != os.path.realpath(worktree):
+            selected = admit(resolved_primary / TRANSPORT_REL, TRANSPORT_SOURCE_PRIMARY)
+            if selected is not None:
+                return selected
+
+    if prefer_primary:
+        selected = admit(worktree_script, TRANSPORT_SOURCE_WORKTREE)
         if selected is not None:
             return selected
 
@@ -4493,10 +4540,12 @@ def resolve_transport(
     raise TransportMissingError(searched, remedy=remedy)
 
 
-def resolve_transport_script(worktree_path: Path, *, primary_repo: Path | None = None) -> Path:
+def resolve_transport_script(
+    worktree_path: Path, *, primary_repo: Path | None = None, prefer_primary: bool = True
+) -> Path:
     """Path-only view of :func:`resolve_transport` for callers that do not record
     the source. Prefer ``resolve_transport`` on any dispatch/preflight path."""
-    return resolve_transport(worktree_path, primary_repo=primary_repo).path
+    return resolve_transport(worktree_path, primary_repo=primary_repo, prefer_primary=prefer_primary).path
 
 
 def retired_transport_digest(
@@ -10781,6 +10830,8 @@ class RemoteExecAdapter(BackendAdapter):
             try:
                 transport = resolve_transport(
                     worktree_path,
+                    # The managed receipt attests the lane checkout's transport.
+                    prefer_primary=not managed_remote_dispatch,
                     recipe_argv=agent_spec.argv,
                 )
             except WorktreeRemoteAgentUnreadableError as exc:
@@ -10867,7 +10918,7 @@ class RemoteExecAdapter(BackendAdapter):
                     ),
                     constructor_refusal=True,
                 )
-            if transport.source == TRANSPORT_SOURCE_WORKTREE:
+            if transport.source in (TRANSPORT_SOURCE_WORKTREE, TRANSPORT_SOURCE_PRIMARY):
                 logger.info(
                     "remote_transport_resolved source=%s path=%s",
                     transport.source,
@@ -12191,7 +12242,7 @@ class RemoteExecAdapter(BackendAdapter):
                                 "transport_digest": transport.transport_digest,
                                 "transport_source": transport.source,
                             }
-                            if authenticate_transport
+                            if authenticate_transport or managed_remote_dispatch and detached_pass_begin
                             else None
                         )
                         if remote_exec_mode == "detached":
@@ -12216,6 +12267,7 @@ class RemoteExecAdapter(BackendAdapter):
                                     orchestrator_root=Path(kwargs["orchestrator_root"]),
                                     identity=identity,
                                     remote_exec_selection=remote_exec_selection,
+                                    managed_collection=managed_remote_dispatch,
                                     selected_source=selected_source,
                                     deadline=(time.monotonic() + detached_budget.remaining_seconds())
                                     if detached_budget is not None

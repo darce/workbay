@@ -15,7 +15,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
 from contextlib import closing
@@ -2358,19 +2358,21 @@ def latest_branch_reclaim_candidate(
     return core.latest_branch_reclaim_candidate(lane_id=lane_id, task_ref=task_ref)
 
 
-def _related_prior_work_cancellation(cancel: threading.Event | None) -> contextlib.AbstractContextManager[None]:
-    """Install the MCP request's cancel token for the prior-work scan, if any.
+@contextlib.contextmanager
+def _related_prior_work_scope(cancel: threading.Event | None) -> Iterator[None]:
+    """Apply request cancellation and an independent budget for coverage.
 
-    The token crosses ``core.find_related_prior_work`` (a plain pass-through)
-    as a ContextVar. Without the embeddings extra there is no scan to cancel.
+    Both settings cross ``core.find_related_prior_work`` as context variables.
     """
-    if cancel is None:
-        return contextlib.nullcontext()
     try:
         from .embeddings.related_prior_work import cancellation_scope
+        from .embeddings.store import bounded_lookup_coverage
     except ImportError:
-        return contextlib.nullcontext()
-    return cancellation_scope(cancel)
+        yield
+    else:
+        cancellation = cancellation_scope(cancel) if cancel is not None else contextlib.nullcontext()
+        with cancellation, bounded_lookup_coverage():
+            yield
 
 
 def _related_prior_semantic_degrade_reason(
@@ -2491,7 +2493,7 @@ def find_related_prior_work(
     """
     embeddings_mode = _compaction_module._embeddings_mode_from_ledger()
     try:
-        with _related_prior_work_cancellation(_cancel):
+        with _related_prior_work_scope(_cancel):
             if semantic_mode == "allow_cold":
                 result = core.find_related_prior_work(
                     text=text,
@@ -2548,7 +2550,7 @@ def find_related_prior_work(
     coverage = result.get("coverage")
     ranked = result.get("status") in ("ok_with_results", "no_results_above_threshold")
     if ranked and result["semantic_degrade_reason"] is None and isinstance(coverage, dict):
-        if coverage.get("status") in ("pending", "unknown"):
+        if coverage.get("status") in ("pending", "unknown", "partial_reconcile"):
             result["semantic_degrade_reason"] = f"embedding_coverage_{coverage['status']}"
     scoped = isinstance(task_ref, str) and task_ref.strip() != ""
     record_orientation_read_once(
@@ -6380,7 +6382,7 @@ def _check_review_findings_finding_id_index_health(db_path: Path) -> dict[str, A
     return result
 
 
-def _check_embedding_provider() -> dict[str, Any]:
+def _check_embedding_provider(env: dict[str, str] | None = None) -> dict[str, Any]:
     """Report semantic-reinjection embedding provider state (implementation note/0048).
 
     Best-effort; never raises. Semantic reinjection is opt-in: an unconfigured
@@ -6409,7 +6411,7 @@ def _check_embedding_provider() -> dict[str, Any]:
             "note": f"embeddings package unavailable ({exc}); semantic reinjection disabled",
         }
     try:
-        provider = EmbeddingProvider.from_env()
+        provider = EmbeddingProvider.from_env(env)
     except Exception as exc:  # noqa: BLE001 — diagnostic capture
         return {"ok": True, "configured": False, "model_id": MODEL_ID, "note": f"provider env resolution failed: {exc}"}
     if provider is None:
@@ -6475,7 +6477,9 @@ def _check_embedding_provider() -> dict[str, Any]:
 
 def _semantic_reinjection_env_enabled() -> bool:
     """True when WORKBAY_REINJECT_SEMANTIC promises semantic mode (implementation note)."""
-    return (resolve_env_alias("WORKBAY_REINJECT_SEMANTIC") or "").strip().lower() not in {
+    from .embeddings.provider import resolve_embedding_env
+
+    return (resolve_env_alias("WORKBAY_REINJECT_SEMANTIC", env=resolve_embedding_env()) or "").strip().lower() not in {
         "",
         "0",
         "false",
@@ -6516,7 +6520,7 @@ def _emit_semantic_reinjection_startup_probe() -> None:
     print("; ".join(parts), file=sys.stderr)
 
 
-def _check_embedding_backfill_coverage(db_path: Path) -> dict[str, Any]:
+def _check_embedding_backfill_coverage(db_path: Path, *, env: Mapping[str, str] | None = None) -> dict[str, Any]:
     """Report source coverage for the configured model and vector inventory.
 
     ``status`` is the coverage verdict, using the same census as lookup.
@@ -6559,7 +6563,7 @@ def _check_embedding_backfill_coverage(db_path: Path) -> dict[str, Any]:
                 block["anchor_vectors"] = 0
             from .embeddings.store import concept_embedding_coverage, resolve_embedding_model_id
 
-            block.update(concept_embedding_coverage(conn, resolve_embedding_model_id()))
+            block.update(concept_embedding_coverage(conn, resolve_embedding_model_id(env)))
     except (_sqlite3.Error, ImportError) as exc:
         block["note"] = f"coverage probe failed ({exc})"
     return block
@@ -6748,8 +6752,8 @@ def _worker_jsonl_has_event(log_dir: Path, event_name: str) -> bool:
 
 
 def run_doctor(config: RuntimeConfig) -> dict[str, Any]:
-    from .embedding_env import embedding_workspace_root, merge_embedding_env
     from .embeddings.health import read_embed_health
+    from .embeddings.provider import resolve_embedding_env
 
     configure_runtime(config)
 
@@ -6931,18 +6935,13 @@ def run_doctor(config: RuntimeConfig) -> dict[str, Any]:
     # internal: surface semantic-reinjection provider + backfill
     # coverage. Both are informational (opt-in feature) and do not gate
     # overall_ok; a configured-but-corrupt artifact reports its own ok=False.
-    embedding_provider_check = _check_embedding_provider()
-    embedding_coverage_check = _check_embedding_backfill_coverage(config.db_path)
+    embedding_env = resolve_embedding_env(config=config)
+    embedding_provider_check = _check_embedding_provider(embedding_env)
+    embedding_coverage_check = _check_embedding_backfill_coverage(config.db_path, env=embedding_env)
     embedding_failed_check = _check_embedding_failed_signal(
         config.db_path,
         embeddings_enabled=embedding_provider_check.get("configured") is True,
     )
-    embedding_env = dict(os.environ)
-    try:
-        root = embedding_workspace_root(config.git_workspace_root or config.workspace_root)
-        embedding_env.update(merge_embedding_env(root, embedding_env))
-    except (OSError, UnicodeError) as exc:
-        _log.warning("could not load .workbay/embedding.env: %s", exc)
 
     # internal / T13: src↔installed skew (surfacing only).
     from .package_skew import detect_src_installed_skew

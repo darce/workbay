@@ -2,8 +2,8 @@
 
 Public entry point ``sync_mcp_configs(target, mcp_servers, *, surfaces,
 check_only)`` rewrites (or, in check mode, only inspects) the four
-client config surfaces and the bootstrap ledger's ``mcp_servers``
-provenance block — without fetching the remote, regenerating skill
+client config surfaces and their declarations in the bootstrap ledger —
+without fetching the remote, regenerating skill
 surfaces, or running ``init-state``. ``install`` and ``mcp-sync`` share
 the same render seam in ``install.py`` so byte output is identical.
 
@@ -45,8 +45,7 @@ rolling files back, including when a later writer raises. A
 refusal names the invalid surface and path and exits nonzero
 (CARD-07).
 
-This module is parameter-only by design (no implicit file discovery
-past what is passed in) so non-CLI callers — Make targets, the
+Non-CLI callers — Make targets, the
 ``bootstrap doctor`` drift check, future release helpers — drive the
 same code path as the CLI subcommand.
 """
@@ -64,15 +63,17 @@ import tomllib
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from pathlib import Path
+from threading import local
 from typing import Any, Literal, NotRequired, TypedDict
 
 from workbay_protocol import RUNTIME_ROOT_DIRNAME
 from workbay_protocol.bootstrap_ledger_view import (
     HOST_RECEIPT_REL,
     InvalidHostReceipt,
+    baseline_digest,
     overlay_ledger_view,
     parse_host_receipt,
 )
@@ -80,18 +81,27 @@ from workbay_system.overlay_tooling.mcp_manifest import MCP_HARNESSES
 
 from workbay_bootstrap.hook_helpers import _read_file, _Refused
 from workbay_bootstrap.install import (
+    _CODEBASE_GRAPH_MCP,
+    _ENV_REFERENCE,
     _GROK_COMPAT_SURFACES,
     _GROK_MCP_CONFIG_PATH,
+    _MCP_SERVER_SPECS_KEY,
+    _TOKEN_PREFIX,
     BOOTSTRAP_MANIFEST_NAME,
     InvalidCodexConfigError,
     InvalidManagedMcpSpecError,
+    _canonicalize_managed_servers,
     _grok_mcp_servers,
+    _installed_with_codebase_graph,
+    _is_workbay_graph_launcher,
     _McpRenderContext,
+    _parse_mcp_surface_servers,
     _render_codex_config,
     _render_cursor_mcp_json,
     _render_grok_config,
     _render_mcp_json,
     _render_vscode_mcp_json,
+    _snapshot_mcp_launch_specs,
     _validate_managed_mcp_servers,
     _write_codex_config,
     _write_cursor_mcp_json,
@@ -101,7 +111,9 @@ from workbay_bootstrap.install import (
 )
 
 _MCP_OWNERSHIP_KEY = "mcp_ownership"
+_MCP_CONFIG_LOCKS = local()
 _LEGACY_MCP_SCOPE_PATH = f"{RUNTIME_ROOT_DIRNAME}/mcp-scopes.json"
+_HOST_RECEIPT_MAX_BYTES = 16 * 1024 * 1024
 
 SurfaceName = Literal["claude", "vscode", "codex", "cursor", "grok"]
 SurfaceAction = Literal[
@@ -263,9 +275,9 @@ _CREDENTIAL_ENV_NAME = re.compile(
     r"TOKEN|SECRET|PASS(?:WORD|WD|PHRASE)|CREDENTIAL|COOKIE|AUTH|(?:^|[_-])(?:KEY|PAT)(?:$|[_-])|APIKEY",
     re.IGNORECASE,
 )
-_ENV_REFERENCE = re.compile(r"\$\{(?:env:)?[A-Za-z_][A-Za-z0-9_]*\}")
 _ENV_SETTING_VALUE = re.compile(r"[A-Za-z0-9_.-]{0,48}")
-_TOKEN_PREFIX = re.compile(r"(?:sk[-_]|gh[pousr]_|github_pat_|xox[baprs]-|eyJ|AKIA|ASIA)")
+_EMBEDDING_PATH_KEYS = frozenset({"WORKBAY_HANDOFF_EMBEDDING_MODEL", "WORKBAY_HANDOFF_EMBEDDING_TOKENIZER"})
+_EMBEDDING_HASH_KEYS = frozenset(f"{name}_SHA256" for name in _EMBEDDING_PATH_KEYS)
 
 
 def _snapshot_env_values(values: Mapping[str, str]) -> _EnvValues:
@@ -273,6 +285,8 @@ def _snapshot_env_values(values: Mapping[str, str]) -> _EnvValues:
     return {
         key: value
         if _ENV_REFERENCE.fullmatch(value)
+        or (key in _EMBEDDING_PATH_KEYS and value.startswith(("/", "~/")))
+        or (key in _EMBEDDING_HASH_KEYS and re.fullmatch(r"[a-fA-F0-9]{64}", value))
         or (
             _ENV_SETTING_VALUE.fullmatch(value)
             and not _CREDENTIAL_ENV_NAME.search(key)
@@ -311,7 +325,13 @@ def _plan_mcp_surfaces(
     scopes: _SurfaceScopes,
     prune_names: tuple[str, ...],
 ) -> list[_SurfacePlan]:
-    root_plans = [_SurfacePlan(name, mcp_servers, prune_names) for name in requested if name != "grok"]
+    root_plans = [
+        _SurfacePlan(
+            name, mcp_servers,
+            tuple(server for server in prune_names if server != _CODEBASE_GRAPH_MCP or server in scopes.get(name, {})),
+        )
+        for name in requested if name != "grok"
+    ]
     grok_specs = _grok_mcp_servers(mcp_servers)
     compat = _GROK_COMPAT_SURFACES.intersection(requested)
     previous_grok = scopes.get("grok", {})
@@ -356,7 +376,7 @@ def _plan_mcp_surfaces(
 
 def sync_mcp_configs(
     target: Path,
-    mcp_servers: Mapping[str, Mapping[str, Any]],
+    mcp_servers: Mapping[str, Mapping[str, Any]] | None,
     *,
     surfaces: Sequence[str] = DEFAULT_SURFACES,
     check_only: bool = False,
@@ -365,12 +385,15 @@ def sync_mcp_configs(
 ) -> SyncReport:
     """Reconcile the client config surfaces against ``mcp_servers``.
 
+    ``None`` replays the ledger under the same lock used to publish the
+    projections. An explicit map replaces the recorded declaration on apply.
+
     ``check_only=True`` returns drift information without touching disk
     (the render seam guarantees no surface file is created or modified).
     ``check_only=False`` is two-phase: every requested surface is
     validated with no writes, then (only if every surface is valid)
-    drifted surfaces are written and the ledger's ``mcp_servers`` block
-    is rewritten to ``sorted(mcp_servers.keys())``.
+    drifted surfaces are written. The ledger records the synced surfaces
+    and the names in ``sorted(mcp_servers.keys())``.
 
     Ownership policy (DATA-14): the ledger is the owner record. An
     invalid surface refuses the whole apply *before* the first write, so
@@ -416,12 +439,22 @@ def sync_mcp_configs(
 
     try:
         with _pin_consumer_root(target) as pinned, _lock_mcp_configs(pinned, shared=check_only):
+            ownership = None
+            if mcp_servers is None:
+                from workbay_bootstrap.subcommands import _ManagedMcpSpecUnavailable, _preserved_mcp_servers_pinned
+
+                ledger = _preflight_ledger(pinned, tracked_only=True) or {}
+                ownership = _read_mcp_ownership(pinned, ledger)
+                mcp_servers = _preserved_mcp_servers_pinned(pinned, ledger, ownership, recover_missing=True)
+                if mcp_servers is None:
+                    raise _ManagedMcpSpecUnavailable(BOOTSTRAP_MANIFEST_NAME, "no recorded managed MCP spec")
             report = _sync_mcp_configs_pinned(
                 pinned,
                 mcp_servers,
                 requested=requested,
                 check_only=check_only,
                 prune_removed_managed=prune_removed_managed,
+                ownership=ownership,
             )
             if after_sync is not None:
                 try:
@@ -455,6 +488,7 @@ def _sync_mcp_configs_pinned(
     prune_removed_managed: bool,
     update_ledger: bool = True,
     ownership: _McpOwnership | None = None,
+    prune_names: tuple[str, ...] = (),
 ) -> SyncReport:
     try:
         _validate_managed_mcp_servers(mcp_servers)
@@ -466,18 +500,21 @@ def _sync_mcp_configs_pinned(
             exit_code=1,
         )
 
-    prune_names: tuple[str, ...] = ()
-    if prune_removed_managed:
-        previously_managed = _read_ledger_mcp_servers(pinned)
-        resolved = set(mcp_servers)
-        prune_names = tuple(sorted(set(previously_managed) - resolved))
-
     if ownership is None:
         ownership = _read_mcp_ownership(pinned, _preflight_ledger(pinned, tracked_only=True))
-    env_specs = _snapshot_mcp_env(mcp_servers)
+    if prune_removed_managed:
+        previously_managed = set(_read_ledger_mcp_servers(pinned))
+        if any(_CODEBASE_GRAPH_MCP in ownership.surfaces.get(name, {}) for name in requested):
+            previously_managed.add(_CODEBASE_GRAPH_MCP)
+        prune_names = tuple(sorted(previously_managed - mcp_servers.keys()))
     plans = _plan_mcp_surfaces(requested, mcp_servers, ownership.surfaces, prune_names)
+    # Legacy graph ownership enters the plan only after verifying the shim.
+    if _CODEBASE_GRAPH_MCP in prune_names and not any(
+        _CODEBASE_GRAPH_MCP in plan.prune_names for plan in plans
+    ):
+        prune_names = tuple(server for server in prune_names if server != _CODEBASE_GRAPH_MCP)
     validation_reports = [
-        _evaluate_sync_surface(pinned, plan, ownership, env_specs, check_only=True) for plan in plans
+        _evaluate_sync_surface(pinned, plan, ownership, check_only=True) for plan in plans
     ]
     refused = any(_is_refusal(s.action) for s in validation_reports)
     if refused:
@@ -499,12 +536,20 @@ def _sync_mcp_configs_pinned(
     if ownership.needs_write:
         _write_mcp_scope_state(pinned, ownership)
 
+    launch_specs = None
+    env_specs = None
+    if update_ledger:
+        launch_specs = _canonicalize_managed_servers(
+            pinned.path, _snapshot_mcp_launch_specs(mcp_servers), harness="claude",
+        )
+        env_specs = _snapshot_mcp_env(mcp_servers)
     surface_reports: list[SurfaceReport] = []
+    synced_surfaces: list[str] = []
     written = False
     ledger_names: tuple[str, ...] = ()
     try:
         for plan in plans:
-            report = _evaluate_sync_surface(pinned, plan, ownership, env_specs, check_only=False)
+            report = _evaluate_sync_surface(pinned, plan, ownership, check_only=False)
             surface_reports.append(report)
             if report.action in ("created", "merged"):
                 written = True
@@ -513,14 +558,16 @@ def _sync_mcp_configs_pinned(
                 # Stop further writers; ownership for what already landed is
                 # persisted below.
                 break
+            synced_surfaces.append(plan.name)
         write_refused = any(_is_refusal(s.action) for s in surface_reports)
-        if not write_refused and ownership.env_specs != env_specs and (env_specs or ownership.env_specs is not None):
-            _write_mcp_scope_state(pinned, _McpOwnership(ownership.surfaces, env_specs))
         if update_ledger and (written or not write_refused):
             _before_ledger_rewrite(pinned)
             try:
                 _assert_published_destination_identities(pinned)
-                ledger_names = _rewrite_ledger_mcp_servers(pinned, sorted(mcp_servers))
+                ledger_names = _rewrite_ledger_mcp_servers(
+                    pinned, sorted(mcp_servers), launch_specs=launch_specs, env_specs=env_specs,
+                    synced_surfaces=synced_surfaces,
+                )
             except SurfacePathRefusalError:
                 surface_reports.append(
                     SurfaceReport(
@@ -534,7 +581,16 @@ def _sync_mcp_configs_pinned(
     except Exception:
         if update_ledger and (written or pinned.published):
             try:
-                _rewrite_ledger_mcp_servers(pinned, sorted(mcp_servers))
+                _assert_published_destination_identities(pinned)
+                # A surface can land before its writer returns a report.
+                completed = [
+                    plan.name for plan in plans
+                    if plan.name in synced_surfaces or _SURFACE_PATHS[plan.name] in pinned.published_identities
+                ]
+                _rewrite_ledger_mcp_servers(
+                    pinned, sorted(mcp_servers), launch_specs=launch_specs, env_specs=env_specs,
+                    synced_surfaces=completed,
+                )
             except Exception:
                 pass
         raise
@@ -574,12 +630,13 @@ def _evaluate_sync_surface(
     pinned: _PinnedRoot,
     plan: _SurfacePlan,
     ownership: _McpOwnership,
-    env_specs: _EnvSnapshot,
     *,
     check_only: bool,
 ) -> SurfaceReport:
     try:
-        return _evaluate_surface(pinned, plan, ownership, env_specs, check_only=check_only)
+        # Publish surface ownership here. Keep the previous env declaration
+        # until it can be committed with the launch specs in the same write.
+        return _evaluate_surface(pinned, plan, ownership, ownership.env_specs, check_only=check_only)
     except InvalidCodexConfigError:
         return SurfaceReport(plan.name, _SURFACE_PATHS[plan.name], True, "invalid_codex_config")
     except SurfacePathRefusalError:
@@ -590,7 +647,7 @@ def _evaluate_surface(
     pinned: _PinnedRoot,
     plan: _SurfacePlan,
     ownership: _McpOwnership,
-    env_specs: _EnvSnapshot,
+    env_specs: _EnvSnapshot | None,
     *,
     check_only: bool,
     writer: Callable[..., Any] | None = None,
@@ -613,6 +670,11 @@ def _evaluate_surface(
     existed = on_disk_path.exists()
     on_disk = on_disk_path.read_bytes() if existed else b""
     bytes_changed = rendered != on_disk
+    if _CODEBASE_GRAPH_MCP in prune_names and _CODEBASE_GRAPH_MCP not in _parse_mcp_surface_servers(
+        on_disk, surface_path,
+    ):
+        # Retain ownership when there was no graph registration to prune.
+        plan = replace(plan, prune_names=tuple(server for server in prune_names if server != _CODEBASE_GRAPH_MCP))
     next_scope = _next_scope_entries(plan, previous, on_disk)
     ownership_changed = next_scope != previous
     drift = bytes_changed or (bool(previous) and ownership_changed)
@@ -646,11 +708,16 @@ def _next_scope_entries(plan: _SurfacePlan, previous: _ScopeEntries, on_disk: by
     for server, spec in plan.specs.items():
         overrides = spec.get("env_by_harness", {}).get(plan.name, {})
         keys = sorted(set(spec.get("env") or {}).union(overrides))
-        if keys or plan.name == "grok":
+        if keys or server == _CODEBASE_GRAPH_MCP or plan.name == "grok":
             entries[server] = {"env_keys": keys}
             if overrides:
                 entries[server]["scoped_env_keys"] = sorted(overrides)
     if plan.name != "grok":
+        graph = previous.get(_CODEBASE_GRAPH_MCP)
+        if graph is not None and _CODEBASE_GRAPH_MCP not in entries and _CODEBASE_GRAPH_MCP not in plan.prune_names:
+            # A refresh without pruning leaves the graph registration in place.
+            keys = sorted(set(graph["env_keys"]) - set(graph.get("scoped_env_keys", ())))
+            entries[_CODEBASE_GRAPH_MCP] = {"env_keys": keys}
         return entries
 
     existing = tomllib.loads(on_disk.decode("utf-8")).get("mcp_servers", {})
@@ -748,10 +815,21 @@ def _pin_consumer_root(target: Path) -> Iterator[_PinnedRoot]:
 @contextmanager
 def _lock_mcp_configs(pinned: _PinnedRoot, *, shared: bool = False) -> Iterator[None]:
     """Serialize scope transitions on the consumer inode without creating a file."""
+    # Install holds the directory lock through plan execution, including
+    # nested config writers and ledger finalization on separately pinned fds.
+    key = (os.getpid(), *pinned.identity)
+    held: dict[tuple[int, int, int], bool] = vars(_MCP_CONFIG_LOCKS).setdefault("held", {})
+    if key in held:
+        if held[key] and not shared:
+            raise RuntimeError("cannot upgrade a shared MCP config lock")
+        yield
+        return
     fcntl.flock(pinned.fd, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
+    held[key] = shared
     try:
         yield
     finally:
+        del held[key]
         fcntl.flock(pinned.fd, fcntl.LOCK_UN)
 
 
@@ -850,9 +928,7 @@ def _open_relative_regular_file(dir_fd: int, rel: str) -> int:
     try:
         for index, part in enumerate(parts):
             last = index == len(parts) - 1
-            flags = os.O_RDONLY | os.O_NOFOLLOW
-            if not last:
-                flags |= os.O_DIRECTORY
+            flags = os.O_RDONLY | os.O_NOFOLLOW | (os.O_NONBLOCK if last else os.O_DIRECTORY)
             try:
                 nxt = os.open(part, flags, dir_fd=current)
             except FileNotFoundError:
@@ -900,25 +976,43 @@ def _assert_published_destination_identities(pinned: _PinnedRoot) -> None:
             _assert_replaced_destination_identity(parent_fd, dest_name, identity, dest)
 
 
-def _pinned_ledger_view(pinned: _PinnedRoot, payload: dict[str, Any]) -> dict[str, Any]:
-    """Read observations through the pinned root, never through its pathname."""
+@dataclass(frozen=True)
+class _PinnedHostReceipt:
+    parent_fd: int
+    name: str
+    path: Path
+    validate: Callable[..., None]
+    data: bytes
+    identity: tuple[int, int]
+    payload: dict[str, Any]
+
+
+@contextmanager
+def _open_pinned_host_receipt(pinned: _PinnedRoot) -> Iterator[_PinnedHostReceipt | None]:
+    """Read the receipt and hold its parent descriptor for a possible rebind."""
     try:
         os.stat(HOST_RECEIPT_REL.parts[0], dir_fd=pinned.fd, follow_symlinks=False)
     except FileNotFoundError:
-        return overlay_ledger_view(payload, None)
-    try:
-        with _pin_contained_parent(pinned, HOST_RECEIPT_REL.as_posix(), create=False) as contained:
-            parent_fd, name, _dest, validate = contained
-            try:
-                data, _info = _read_file(parent_fd, name, limit=16 * 1024 * 1024)
-            except FileNotFoundError:
-                receipt = None
-            else:
-                receipt = parse_host_receipt(data)
-            validate()
-        return overlay_ledger_view(payload, receipt)
-    except (OSError, _Refused, InvalidHostReceipt) as exc:
-        raise SurfacePathRefusalError(f"refusing host receipt {HOST_RECEIPT_REL}: {exc}") from exc
+        yield None
+        return
+    with _pin_contained_parent(pinned, HOST_RECEIPT_REL.as_posix(), create=False) as contained:
+        parent_fd, name, path, validate = contained
+        try:
+            data, info = _read_file(parent_fd, name, limit=_HOST_RECEIPT_MAX_BYTES)
+            receipt = _PinnedHostReceipt(
+                parent_fd, name, path, validate, data, (info.st_dev, info.st_ino), parse_host_receipt(data),
+            )
+        except FileNotFoundError:
+            receipt = None
+        except (OSError, _Refused, InvalidHostReceipt) as exc:
+            raise SurfacePathRefusalError(f"refusing host receipt {HOST_RECEIPT_REL}: {exc}") from exc
+        validate()
+        yield receipt
+
+
+def _pinned_ledger_view(pinned: _PinnedRoot, payload: dict[str, Any]) -> dict[str, Any]:
+    with _open_pinned_host_receipt(pinned) as receipt:
+        return overlay_ledger_view(payload, receipt.payload if receipt is not None else None)
 
 
 def _preflight_ledger(pinned: _PinnedRoot, *, tracked_only: bool = False) -> dict[str, Any] | None:
@@ -1207,8 +1301,34 @@ def _parse_mcp_ownership(pinned: _PinnedRoot, payload: Any, *, legacy: bool = Fa
         with os.fdopen(fd, "rb") as stream:
             if sha256(stream.read()).hexdigest() == pending["sha256"]:
                 state.surfaces = _scopes_with_surface(state.surfaces, name, entries)
-                if not legacy:
-                    state.env_specs = _read_env_snapshot(pending.get("env_specs"))
+                if not legacy and "env_specs" in pending:
+                    state.env_specs = _read_env_snapshot(pending["env_specs"])
+    return state
+
+
+def _surface_has_workbay_graph_launcher(pinned: _PinnedRoot, name: str) -> bool:
+    path = _SURFACE_PATHS[name]
+    try:
+        fd = _open_relative_regular_file(pinned.fd, path)
+        with os.fdopen(fd, encoding="utf-8") as stream:
+            servers = _parse_mcp_surface_servers(stream.read(), path)
+    except (OSError, SurfacePathRefusalError, UnicodeDecodeError, RecursionError):
+        return False
+    return _is_workbay_graph_launcher(servers.get(_CODEBASE_GRAPH_MCP))
+
+
+def _seed_legacy_graph_scopes(
+    pinned: _PinnedRoot, state: _McpOwnership, ledger: Mapping[str, Any] | None,
+) -> _McpOwnership:
+    """Recover graph ownership from the global opt-in and each surface's shim."""
+    if ledger is None or not _installed_with_codebase_graph(ledger):
+        return state
+    for name in _root_owned_surfaces():
+        if _CODEBASE_GRAPH_MCP in state.surfaces.get(name, {}):
+            continue
+        if _surface_has_workbay_graph_launcher(pinned, name):
+            state.surfaces.setdefault(name, {})[_CODEBASE_GRAPH_MCP] = {"env_keys": []}
+            state.needs_write = True
     return state
 
 
@@ -1217,18 +1337,23 @@ def _read_mcp_ownership(pinned: _PinnedRoot, ledger: Mapping[str, Any] | None) -
     _assert_pinned_root(pinned)
     if ledger is not None and _MCP_OWNERSHIP_KEY in ledger:
         try:
-            return _parse_mcp_ownership(pinned, ledger[_MCP_OWNERSHIP_KEY])
+            payload = ledger[_MCP_OWNERSHIP_KEY]
+            state = _parse_mcp_ownership(pinned, payload)
+            if payload.get("graph_scopes_tracked") is True:
+                return state
+            return _seed_legacy_graph_scopes(pinned, state, ledger)
         except (OSError, AttributeError, KeyError, TypeError, ValueError) as exc:
             raise SurfacePathRefusalError(f"refusing invalid MCP ownership in {BOOTSTRAP_MANIFEST_NAME}") from exc
     path = pinned.path / _LEGACY_MCP_SCOPE_PATH
     if not (path.exists() or path.is_symlink()):
-        return _McpOwnership()
+        return _seed_legacy_graph_scopes(pinned, _McpOwnership(), ledger)
     try:
         with _pin_contained_parent(pinned, _LEGACY_MCP_SCOPE_PATH, create=False) as contained:
             parent_fd, name, _dest, validate = contained
             data, _info = _read_file(parent_fd, name, limit=16 * 1024 * 1024)
             validate(require_dest=True)
-        return _parse_mcp_ownership(pinned, json.loads(data), legacy=True)
+        state = _parse_mcp_ownership(pinned, json.loads(data), legacy=True)
+        return _seed_legacy_graph_scopes(pinned, state, ledger)
     except (OSError, _Refused, AttributeError, KeyError, TypeError, ValueError) as exc:
         raise SurfacePathRefusalError(f"refusing invalid MCP scope state: {_LEGACY_MCP_SCOPE_PATH}") from exc
 
@@ -1246,7 +1371,7 @@ def _write_mcp_scope_state(
     pinned: _PinnedRoot, state: _McpOwnership, *, pending: dict[str, Any] | None = None
 ) -> None:
     _assert_pinned_root(pinned)
-    payload: dict[str, Any] = {"surfaces": state.surfaces}
+    payload: dict[str, Any] = {"surfaces": state.surfaces, "graph_scopes_tracked": True}
     if state.env_specs is not None:
         payload["env_specs"] = state.env_specs
     if pending is not None:
@@ -1269,7 +1394,7 @@ def _atomic_write_surface(
     plan: _SurfacePlan,
     render_options: dict[str, Any],
     ownership: _McpOwnership,
-    next_ownership: tuple[_ScopeEntries, _EnvSnapshot] | None,
+    next_ownership: tuple[_ScopeEntries, _EnvSnapshot | None] | None,
     *,
     writer: Callable[..., Any] | None = None,
 ) -> None:
@@ -1331,13 +1456,10 @@ def _publish_mcp_surface(
         entries, env_specs = next_ownership
         # The ledger journal recovers ownership if interrupted after replacing
         # the config. Check the published bytes before advancing the record.
-        _write_mcp_scope_state(
-            pinned,
-            ownership,
-            pending={
-                "surface": name, "sha256": sha256(rendered).hexdigest(), "entries": entries, "env_specs": env_specs,
-            },
-        )
+        pending = {"surface": name, "sha256": sha256(rendered).hexdigest(), "entries": entries}
+        if env_specs != ownership.env_specs:
+            pending["env_specs"] = env_specs
+        _write_mcp_scope_state(pinned, ownership, pending=pending)
     _commit_pinned_destination_bytes(
         pinned, parent_fd, dest_name, dest, _SURFACE_PATHS[name], validate, rendered, mark_published=True,
     )
@@ -1425,24 +1547,30 @@ def _read_ledger_mcp_servers(pinned: _PinnedRoot) -> tuple[str, ...]:
 
 
 def _rewrite_ledger_mcp_servers(
-    pinned: _PinnedRoot, names: list[str] | None, *, ownership: dict[str, Any] | None = None
+    pinned: _PinnedRoot,
+    names: list[str] | None,
+    *,
+    ownership: dict[str, Any] | None = None,
+    launch_specs: Mapping[str, Mapping[str, Any]] | None = None,
+    env_specs: _EnvSnapshot | None = None,
+    synced_surfaces: Sequence[str] = (),
 ) -> tuple[str, ...]:
     """Atomically update MCP fields, preserving all other tracked declarations.
 
-    Without env ownership there is no ledger to create for a config-only run.
-    Scoped registrations and managed env require a ledger even before install
-    finalization. Writes stay under the pinned root descriptor.
+    Writes stay under the pinned root descriptor and rebind a matching host
+    receipt when the shared declarations change.
     """
     result = tuple(names or ())
     _assert_ledger_identity(pinned)
     with _pin_contained_parent(pinned, BOOTSTRAP_MANIFEST_NAME, create=False) as contained:
-        parent_fd, dest_name, _dest, _validate = contained
+        parent_fd, dest_name, dest, _validate = contained
+        ledger_exists = True
         try:
             infd = os.open(dest_name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent_fd)
         except FileNotFoundError:
-            if ownership is None:
+            if ownership is None and not synced_surfaces:
                 return result
-            original = ""
+            ledger_exists = False
             # MCP-only ownership is not proof of an installed overlay or an
             # initialized handoff DB. Install supplies schema/version on success.
             payload = {}
@@ -1450,47 +1578,101 @@ def _rewrite_ledger_mcp_servers(
             raise SurfacePathRefusalError(f"refusing ledger destination {dest_name}") from exc
         else:
             with os.fdopen(infd, "r") as inf:
-                original = inf.read()
-            payload = json.loads(original)
-        # Check the host receipt through the pinned root, but never publish the
-        # view. Only the tracked payload owns MCP declarations.
-        _pinned_ledger_view(pinned, payload)
-        if names is not None:
-            payload["mcp_servers"] = names
+                payload = json.load(inf)
+        updated = dict(payload)
+        names_changed = names is not None and payload.get("mcp_servers") != names
+        if names_changed:
+            updated["mcp_servers"] = names
+        if launch_specs is not None:
+            updated[_MCP_SERVER_SPECS_KEY] = launch_specs
         if ownership is not None:
-            payload[_MCP_OWNERSHIP_KEY] = ownership
-        text = json.dumps(payload, indent=2) + "\n"
-        if original == text:
-            return result
-        tmp_name = f".{dest_name}.{uuid.uuid4().hex}.tmp"
-        tmp_created = False
-        try:
-            out_fd = os.open(
-                tmp_name,
-                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                0o600,
-                dir_fd=parent_fd,
+            updated[_MCP_OWNERSHIP_KEY] = ownership
+        scopes = updated.get(_MCP_OWNERSHIP_KEY, {})
+        if env_specs is not None and (env_specs or "env_specs" in scopes):
+            scopes = {"surfaces": {}, **scopes, "env_specs": env_specs}
+            updated[_MCP_OWNERSHIP_KEY] = scopes
+        if synced_surfaces and not names_changed:
+            from workbay_bootstrap.subcommands import _registered_managed_surfaces
+
+            registered = _registered_managed_surfaces(payload)
+            synced_surfaces = tuple(
+                surface for surface in synced_surfaces
+                if surface not in registered and _SURFACE_PATHS[surface] in pinned.published_identities
             )
-            tmp_created = True
-            out = os.fdopen(out_fd, "w")
-            try:
-                out.write(text)
-                out.flush()
-                os.fsync(out.fileno())
-                staged = os.fstat(out.fileno())
-            finally:
-                out.close()
-            _assert_ledger_identity(pinned)
-            os.replace(tmp_name, dest_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
-            tmp_created = False
-            identity = (staged.st_dev, staged.st_ino)
-            _assert_replaced_destination_identity(parent_fd, dest_name, identity, pinned.path / dest_name)
-            pinned.ledger_identity = identity
-            _fsync_directory(parent_fd)
-        finally:
-            if tmp_created:
-                try:
-                    os.unlink(tmp_name, dir_fd=parent_fd)
-                except FileNotFoundError:
-                    pass
+        if synced_surfaces:
+            surfaces = dict(scopes.get("surfaces", {}))
+            for surface in synced_surfaces:
+                surfaces.setdefault(surface, {})
+            updated[_MCP_OWNERSHIP_KEY] = {**scopes, "surfaces": surfaces, "graph_scopes_tracked": True}
+
+        with _open_pinned_host_receipt(pinned) as receipt:
+            if updated == payload:
+                return result  # Preserve the original bytes of a no-op sync.
+            data = (json.dumps(updated, indent=2) + "\n").encode("utf-8")
+            with _stage_ledger_bytes(parent_fd, dest_name, data) as (tmp_name, identity):
+                with _rebind_host_receipt(receipt if ledger_exists else None, payload, updated):
+                    _assert_ledger_identity(pinned)
+                    os.replace(tmp_name, dest_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+                _assert_replaced_destination_identity(parent_fd, dest_name, identity, dest)
+                pinned.ledger_identity = identity
+                _fsync_directory(parent_fd)
     return result
+
+
+@contextmanager
+def _stage_ledger_bytes(parent_fd: int, name: str, data: bytes) -> Iterator[tuple[str, tuple[int, int]]]:
+    tmp_name = f".{name}.{uuid.uuid4().hex}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    fd = os.open(tmp_name, flags, 0o600, dir_fd=parent_fd)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+            staged = os.fstat(out.fileno())
+        yield tmp_name, (staged.st_dev, staged.st_ino)
+    finally:
+        try:
+            os.unlink(tmp_name, dir_fd=parent_fd)
+        except FileNotFoundError:
+            pass
+
+
+@contextmanager
+def _rebind_host_receipt(
+    receipt: _PinnedHostReceipt | None, before: Mapping[str, Any], after: Mapping[str, Any],
+) -> Iterator[None]:
+    if receipt is None or receipt.payload["baseline_digest"] != baseline_digest(before):
+        yield
+        return
+    digest = baseline_digest(after)
+    if digest == receipt.payload["baseline_digest"]:
+        yield
+        return
+
+    # Prepare both receipt versions before replacing either live file. The
+    # ledger rename commits the rebind. Restore the prior receipt on failure.
+    rebound = {**receipt.payload, "baseline_digest": digest}
+    data = json.dumps(rebound, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "backslashreplace")
+    if len(data) > _HOST_RECEIPT_MAX_BYTES:
+        raise SurfacePathRefusalError(f"refusing oversized host receipt {HOST_RECEIPT_REL}")
+    parent_fd, name = receipt.parent_fd, receipt.name
+    with (
+        _stage_ledger_bytes(parent_fd, name, data) as (staged, identity),
+        _stage_ledger_bytes(parent_fd, name, receipt.data) as (backup, _),
+    ):
+        receipt.validate(require_dest=True)
+        _assert_replaced_destination_identity(parent_fd, name, receipt.identity, receipt.path)
+        os.replace(staged, name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        try:
+            receipt.validate(require_dest=True)
+            _assert_replaced_destination_identity(parent_fd, name, identity, receipt.path)
+            _fsync_directory(parent_fd)
+            yield
+        except BaseException:
+            # Restore only the receipt published by this writer.
+            receipt.validate(require_dest=True)
+            _assert_replaced_destination_identity(parent_fd, name, identity, receipt.path)
+            os.replace(backup, name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+            _fsync_directory(parent_fd)
+            raise

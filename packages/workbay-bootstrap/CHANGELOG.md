@@ -3,6 +3,14 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.4.55] — 2026-12-03
+
+### Fixed
+- Preserve install opt-ins, explicit hook profiles, and operator-managed MCP settings across reinstalls and updates.
+- Track optional code graph ownership per harness and preserve Codex configuration and installation receipts on unchanged syncs.
+- Record the canonical MCP transport and launch spec while redacting secret arguments and literal URL query values in the install ledger.
+- Preserve each client's environment settings and restrict HTTP header replay to its original origin, refusing legacy entries with unverifiable origins.
+
 ## [0.4.54] — 2026-12-02
 
 ### Changed

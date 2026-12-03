@@ -299,10 +299,7 @@ def _child(argv, *, deadline, env, cwd, evidence=None, evidence_dir=None):
 def _runtime_observation(source_root):
     """Observe imports, not just installed distribution metadata."""
     from .codex_lane_config import EXECUTION_PREFLIGHT_IMPORTS
-    from .preflight_attestation import ATTESTATION_SCHEMA_VERSION
 
-    if ATTESTATION_SCHEMA_VERSION != 2:
-        raise Refused("runtime_schema_unsupported")
     imports = []
     for name in EXECUTION_PREFLIGHT_IMPORTS:
         try:
@@ -336,6 +333,12 @@ def _runtime_observation(source_root):
                 "sha256": hashlib.sha256(origin.read_bytes()).hexdigest(),
             }
         )
+    # Attestation imports these companions transitively. Check their origins
+    # first so a missing or mismatched import keeps its provisioning verdict.
+    from .preflight_attestation import ATTESTATION_SCHEMA_VERSION
+
+    if ATTESTATION_SCHEMA_VERSION != 2:
+        raise Refused("runtime_schema_unsupported")
     minimum_version, _, _ = codex_cli_version_pin()
     return {
         "imports": imports,
@@ -589,11 +592,10 @@ def _parse_user_config(data):
 
 
 def _project_relevance(cwd):
-    """Return a predicate: may this ``projects`` key name the cwd or an ancestor?
+    """Return a predicate for project paths that can affect this cwd.
 
-    Codex's path normalization is not settled (finding 8341 case lane), so a
-    key is relevant under either reading, lexical or symlink-resolved. A key
-    that is not a canonical absolute path, or cannot be resolved, stays bound.
+    Check both lexical and symlink-resolved ancestry. Relative keys and
+    lookup errors stay bound because their relevance is uncertain.
     """
     ancestors = set()
     for start in (os.path.normpath(os.path.abspath(cwd)), os.path.realpath(cwd)):
@@ -607,9 +609,12 @@ def _project_relevance(cwd):
 
     def physical(key):
         current = ""
-        parts = key.split("/")
-        for index in range(1, len(parts)):
-            candidate = current + "/" + parts[index]
+        parts = [part for part in key.split("/") if part not in {"", "."}]
+        for index, part in enumerate(parts):
+            if part == "..":
+                current = current.rpartition("/")[0]
+                continue
+            candidate = current + "/" + part
             hit = resolved.get(candidate)
             if hit is None:
                 try:
@@ -620,15 +625,17 @@ def _project_relevance(cwd):
                     hit = (os.path.realpath(candidate).rstrip("/") if stat.S_ISLNK(mode) else candidate, True)
                 resolved[candidate] = hit
             current, exists = hit
-            if not exists:
+            # A parent step can leave the missing subtree and reach a symlink.
+            if not exists and ".." not in parts[index + 1:]:
                 return "/".join([current, *parts[index + 1:]])
         return current or "/"
 
     def relevant(key):
-        if not key.startswith("/") or key == "/" or os.path.normpath(key) != key:
+        if not key.startswith("/"):
             return True
+        lexical = os.path.normpath("/" + key.lstrip("/"))
         try:
-            return key in ancestors or physical(key) in ancestors
+            return lexical in ancestors or physical(key) in ancestors
         except (OSError, RuntimeError, ValueError):
             return True
 
@@ -658,7 +665,7 @@ def _user_config_projection(path, cwd):
 
 def _config_observation(cwd, env):
     home = Path(env.get("CODEX_HOME", str(Path(env.get("HOME", "")) / ".codex")))
-    user_config = home / "config.toml"
+    user_config = Path(cwd) / home / "config.toml"
     paths = {Path("/etc/codex/requirements.toml"), Path("/etc/codex/config.toml")}
     paths.update(p / ".codex/config.toml" for p in (Path(cwd), *Path(cwd).parents))
     try:
@@ -715,7 +722,7 @@ def _live_context(binary, argv, cwd, output_dir, env, logical_keys=None):
         "binary": _context_field("binary", lambda: _cli_identity(binary)),
         "interpreter": _context_field("interpreter", lambda: _executable_identity(sys.executable)),
         "argv_digest": _digest(argv),
-        "config_files": _config_observation(cwd, env),
+        "config_files": _config_observation(roots[0], env),
         "implementation": {
             p.name: hashlib.sha256(p.read_bytes()).hexdigest()
             for p in (

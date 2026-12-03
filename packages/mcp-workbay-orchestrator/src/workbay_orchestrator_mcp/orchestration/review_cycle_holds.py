@@ -36,6 +36,9 @@ import re
 import sqlite3
 import subprocess
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal
@@ -51,9 +54,12 @@ INCOMING_SCOPE_UNKNOWN = "incoming_scope_unknown"
 #: Round-accounting outcomes of :func:`retained_subject_for` (decision 48657).
 LINEAGE_STATUSES = ("incoming", "retained", "ambiguous", "unknown")
 SNAPSHOT_CONTENDED = "snapshot_contended"
+HOLD_WALK_TIMEOUT = "review_cycle_subject_hold_timeout"
 DISCARD_DECISION_PREFIX = "lane_discarded_"
 _HEX = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 _GIT_TIMEOUT_S = 30
+_HOLD_WALK_BUDGET_S = 30.0
+_HOLD_DEADLINE: ContextVar[float | None] = ContextVar("review_cycle_hold_deadline", default=None)
 _SNAPSHOT_ATTEMPTS = 3
 _UNREADABLE = "unreadable"
 _ABSENT = "absent"
@@ -64,6 +70,35 @@ _LIVE_LANE_STATUSES = frozenset({"planned", "active", "blocked", "review", "vali
 
 class SnapshotContended(RuntimeError):
     """A registry, receipt or ledger read was contended; retry, never hold."""
+
+
+class HoldWalkTimedOut(ValueError):
+    """An incomplete walk can certify neither holders nor independence."""
+
+    def __init__(self) -> None:
+        super().__init__(HOLD_WALK_TIMEOUT)
+
+
+def _remaining(limit: float) -> float:
+    deadline = _HOLD_DEADLINE.get()
+    if deadline is None:
+        return limit
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise HoldWalkTimedOut()
+    return min(remaining, limit)
+
+
+@contextmanager
+def hold_walk_budget() -> Iterator[None]:
+    deadline = _HOLD_DEADLINE.get()
+    token = _HOLD_DEADLINE.set(time.monotonic() + _HOLD_WALK_BUDGET_S if deadline is None else deadline)
+    try:
+        _remaining(_HOLD_WALK_BUDGET_S)
+        yield
+        _remaining(_HOLD_WALK_BUDGET_S)
+    finally:
+        _HOLD_DEADLINE.reset(token)
 
 
 def discard_decision_id(task_ref: str, lane_id: str, tip: str) -> str:
@@ -106,6 +141,7 @@ class Incoming:
     proof_roots: tuple[str, ...] | None = None
     proof_subject: str | None = None
     row_id: int | None = None
+    supersedes: frozenset[tuple[str, str]] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -126,6 +162,7 @@ class Holder:
     receipt_error: str | None = None
     other_receipt_tips: tuple[str, ...] = ()
     row_id: int | None = None
+    terminal_tip: str | None = None  # typed final tip from the unique terminal lane row
 
     @property
     def key(self) -> tuple[str, str, str]:
@@ -143,8 +180,7 @@ class TipFacts:
     state: Literal["ok", "absent", "unreadable"]
     landed: bool | None = None
     paths: tuple[str, ...] = ()
-    #: A reviewed first-parent ``Workbay-Tombstone`` pins this exact tip, and the
-    #: branch still sits at it (decision 48672): the tip is discarded for holds.
+    #: An authorized first-parent ``Workbay-Tombstone`` pins this observed tip.
     superseded: bool = False
     #: A landed tip that sits on the integration's first-parent mainline: the
     #: branch is zero commits ahead and never contributed work of its own
@@ -214,6 +250,7 @@ class HolderBlock:
     subject: str | None
     integration_sha: str | None
     receipt_error: str | None = None
+    next_action: str | None = None
 
     @property
     def holds(self) -> bool:
@@ -230,6 +267,8 @@ class HolderBlock:
         )
         if self.receipt_error is not None:
             row["receipt_error"] = self.receipt_error
+        if self.next_action is not None:
+            row["next_action"] = self.next_action
         return row
 
 
@@ -249,7 +288,11 @@ def _git(repo: Path, *args: str) -> tuple[int, bytes] | None:
     env.pop("GIT_SHALLOW_FILE", None)
     try:
         proc = subprocess.run(["git", "--no-replace-objects", "-C", str(repo), *args], capture_output=True,
-                              timeout=_GIT_TIMEOUT_S, env=env)
+                              timeout=_remaining(_GIT_TIMEOUT_S), env=env)
+    except subprocess.TimeoutExpired as exc:
+        if _HOLD_DEADLINE.get() is not None:
+            raise HoldWalkTimedOut() from exc
+        return None
     except (OSError, subprocess.SubprocessError):
         return None
     return proc.returncode, proc.stdout
@@ -388,8 +431,10 @@ def _batch_commit_states(repo: Path, shas: set[str], memo: dict) -> None:
     try:
         proc = subprocess.run(
             ["git", "--no-replace-objects", "-C", str(repo), "cat-file", "--batch-check=%(objecttype)"],
-            input=payload, capture_output=True, text=True, timeout=_GIT_TIMEOUT_S, env=env,
+            input=payload, capture_output=True, text=True, timeout=_remaining(_GIT_TIMEOUT_S), env=env,
         )
+    except subprocess.TimeoutExpired as exc:
+        raise HoldWalkTimedOut() from exc
     except (OSError, subprocess.SubprocessError):
         for sha in pending:
             states[sha] = _UNREADABLE
@@ -515,17 +560,9 @@ def _is_ancestor(repo: Path, older: str, newer: str) -> bool:
     return answer is not None and answer[0] == 0
 
 
-def _pinned_supersession(repo: Path, branch: str, tip: str, integration: str, integration_branch: str) -> bool:
-    """A reviewed first-parent ``Workbay-Tombstone`` pins ``<branch>@<tip>`` (decision 48672).
-
-    The record must name this branch at this exact 40-hex tip (``superseded
-    superseded_by_integration:<carrier40>``) on the integration first-parent
-    history and carry its ``Workbay-Supersede-Plan``; landing_log's own
-    ``reviewed_supersession_hold`` re-verifies carrier, plan digest and first
-    parent. An unpinned, unreviewed, mismatched or unreadable record proves
-    nothing and the tip keeps its git answer (SECD-05). Callers only ask while
-    the branch still sits at ``tip``.
-    """
+def _pinned_supersession(repo: Path, branch: str, tip: str, integration: str, integration_branch: str,
+                         orchestrator_root: Path | None = None) -> bool:
+    """Recheck first-parent supersession authority for this exact branch and tip."""
     from . import landing_log as log
 
     if not _HEX.fullmatch(tip) or len(tip) != 40:
@@ -538,15 +575,33 @@ def _pinned_supersession(repo: Path, branch: str, tip: str, integration: str, in
         commit, separator, message = record.lstrip("\n").partition("\x00")
         if not separator or not _HEX.fullmatch(commit.strip()):
             continue
-        pinned = [entry for entry in log.parse_tombstones(message) if isinstance(entry, log.Tombstone)
-                  and _short(entry.branch) == branch and entry.tip == tip and entry.disposition == "superseded"
-                  and entry.kind == "superseded_by_integration"]
-        if not pinned:
+        entries = log.parse_tombstones(message)
+        pinned = [entry for entry in entries if isinstance(entry, log.Tombstone) and _short(entry.branch) == branch]
+        if len(pinned) != 1 or any(not isinstance(entry, log.Tombstone) for entry in entries):
             continue
-        refusal = log.reviewed_supersession_hold(repo, branch=branch, tip=tip, receipt=commit.strip(),
-                                                 integration_ref="refs/heads/" + integration_branch)
-        if refusal is None:
-            return True
+        (entry,) = pinned
+        if (entry.tip, entry.disposition, entry.kind) != (tip, "superseded", "superseded_by_integration"):
+            continue
+        deadline = _HOLD_DEADLINE.get()
+        if any(line.startswith(log.KEY_SUPERSEDE_PLAN + ":") for line in (log._final_paragraph(message) or ())):
+            refusal = log.reviewed_supersession_hold(repo, branch=branch, tip=tip, receipt=commit.strip(),
+                                                     integration_ref="refs/heads/" + integration_branch,
+                                                     deadline=deadline)
+            if refusal is None:
+                return True
+        else:
+            # lane_land records declaration-backed supersessions without an operator plan.
+            # Verify against the snapshot's integration SHA and the raw object graph.
+            token = log._EXACT_OBJECT_GRAPH.set(True)
+            try:
+                with log.tombstone_verification_deadline(deadline):
+                    verdict = log.verify_tombstone(orchestrator_root or repo, entry, main_ref=integration,
+                                                   current_tip=tip)
+            finally:
+                log._EXACT_OBJECT_GRAPH.reset(token)
+            if verdict.verified:
+                return True
+        _remaining(_GIT_TIMEOUT_S)
     return False
 
 
@@ -576,12 +631,13 @@ def _ledger_rows(ledger: dict | None) -> dict | None:
 def _retrying(read):
     """Bounded retry with jitter; persistent contention is typed, never a hold."""
     for attempt in range(_SNAPSHOT_ATTEMPTS):
+        _remaining(_HOLD_WALK_BUDGET_S)
         try:
             return read()
         except SnapshotContended:
             if attempt + 1 == _SNAPSHOT_ATTEMPTS:
                 raise
-            time.sleep(random.uniform(0.02, 0.1) * (attempt + 1))
+            time.sleep(_remaining(random.uniform(0.02, 0.1) * (attempt + 1)))
     raise SnapshotContended(SNAPSHOT_CONTENDED)  # pragma: no cover
 
 
@@ -591,24 +647,52 @@ def _registry(db_path: Path) -> tuple[list[dict], frozenset[str]]:
 
     def read():
         try:
-            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0)
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=_remaining(1.0))
         except sqlite3.OperationalError as exc:
             raise SnapshotContended(SNAPSHOT_CONTENDED) from exc
+
+        deadline = _HOLD_DEADLINE.get()
+        interrupted_by_deadline = False
+
+        def stop_at_deadline() -> bool:
+            nonlocal interrupted_by_deadline
+            interrupted_by_deadline = deadline is not None and time.monotonic() >= deadline
+            return interrupted_by_deadline
+
+        def rows(sql: str, parameters: tuple[str, ...] = ()) -> Iterator[sqlite3.Row]:
+            # SQLite lock waits have their own timeout, refreshed for each statement.
+            conn.execute(f"PRAGMA busy_timeout={int(_remaining(1.0) * 1_000)}")
+            cursor = conn.execute(sql, parameters)
+            while True:
+                _remaining(_HOLD_WALK_BUDGET_S)
+                batch = cursor.fetchmany(256)
+                if not batch:
+                    return
+                yield from batch
+
         try:
             conn.row_factory = sqlite3.Row
-            tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            lanes = ([dict(row) for row in conn.execute(
-                "SELECT id, task_ref, lane_id, branch, status, lane_kind, branch_tip_sha, worktree_path, notes "
+            if deadline is not None:
+                conn.set_progress_handler(stop_at_deadline, 1_000)
+            tables = {row[0] for row in rows("SELECT name FROM sqlite_master WHERE type='table'")}
+            lanes = ([dict(row) for row in rows(
+                "SELECT id, task_ref, lane_id, branch, status, lane_kind, branch_tip_sha, branch_tip_source, "
+                "worktree_path, notes "
                 "FROM worktree_lanes ORDER BY id")] if "worktree_lanes" in tables else [])
-            discarded = (frozenset(row[0] for row in conn.execute(
+            discarded = (frozenset(row[0] for row in rows(
                 "SELECT decision FROM decisions WHERE decision LIKE ?", (DISCARD_DECISION_PREFIX + "%",)))
                 if "decisions" in tables else frozenset())
+            _remaining(_HOLD_WALK_BUDGET_S)
             return lanes, discarded
         except sqlite3.OperationalError as exc:
+            if interrupted_by_deadline and getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT:
+                raise HoldWalkTimedOut() from exc
             if "locked" in str(exc) or "busy" in str(exc):
                 raise SnapshotContended(SNAPSHOT_CONTENDED) from exc
             raise
         finally:
+            if deadline is not None:
+                conn.set_progress_handler(None, 0)
             conn.close()
 
     return _retrying(read)
@@ -699,6 +783,7 @@ def _holders(root: Path, lanes: list[dict], receipts: list[tuple[str, dict]], un
         entry(branch)["receipts"].append((name, receipt, identity))
     holders = []
     for branch, group in sorted(by_branch.items()):
+        _remaining(_HOLD_WALK_BUDGET_S)
         rows = group["lanes"]
 
         def ledger_row(item):
@@ -754,8 +839,22 @@ def _holders(root: Path, lanes: list[dict], receipts: list[tuple[str, dict]], un
         receipt_head = current[1]["source_head"] if current else None
         receipt_tips = {receipt["source_head"] for _, receipt, _ in group["receipts"]}
         receipt_tips.discard(receipt_head)
-        receipt_issuers = issuers | {_receipt_issuer(receipt, allow_subject=False)
-                                     for _, receipt, _ in group["receipts"]}
+        source_issuers = {_receipt_issuer(receipt, allow_subject=False) for _, receipt, _ in group["receipts"]}
+        receipt_issuers = issuers | source_issuers
+        terminal_tip = None
+        terminal = rows[0] if len(rows) == 1 and rows[0].get("status") in TERMINAL_LANE_STATUSES else None
+        if terminal is not None:
+            recorded_tip = terminal.get("branch_tip_sha")
+            terminal_identity = (terminal.get("task_ref"), terminal.get("lane_id"))
+            # Legacy receipts can lack an issuer stamp. The registry can still
+            # prove the final tip as long as no stamped receipt names another incarnation.
+            issuer_matches = all(
+                task is None or ((task, issuer_lane) == terminal_identity and issuer_row in (None, terminal["id"]))
+                for task, issuer_lane, issuer_row in source_issuers
+            )
+            if (issuer_matches and terminal.get("branch_tip_source") in ("branch", "backfill")
+                    and isinstance(recorded_tip, str) and _HEX.fullmatch(recorded_tip)):
+                terminal_tip = recorded_tip
         holders.append(Holder(
             branch=branch, task_ref=task_ref, lane_id=lane_id, lane_status=lane.get("status") if lane else None,
             owned_roots=tuple(sorted(roots)),
@@ -773,6 +872,7 @@ def _holders(root: Path, lanes: list[dict], receipts: list[tuple[str, dict]], un
             in_flight=bool(unsettled),
             other_receipt_tips=tuple(sorted(receipt_tips)),
             row_id=row_id,
+            terminal_tip=terminal_tip,
         ))
     for name, error in unreadable:
         # A receipt we cannot decode may be the only record of a holder's tip.
@@ -838,6 +938,7 @@ def _stamped_roots(receipt: dict) -> tuple[str, ...]:
 def retained_subject_for(repo: Path, incoming: Incoming, incoming_tip: str | None,
                          receipts: list[tuple[str, dict]], incoming_paths: tuple[str, ...] | None, *,
                          integration: str | None = None, incoming_tasks: tuple[str, ...] = (),
+                         released_sources: dict[str, str] | None = None,
                          memo: dict | None = None) -> Lineage:
     """Round accounting follows git subject lineage (decision 48657). Pure git plus a receipt read.
 
@@ -885,6 +986,7 @@ def retained_subject_for(repo: Path, incoming: Incoming, incoming_tip: str | Non
     excluded = []
     unreadable_own: list[dict] = []
     for name, receipt in receipts:
+        _remaining(_HOLD_WALK_BUDGET_S)
         identity = receipt.get("identity") if isinstance(receipt.get("identity"), dict) else {}
         head, subject = receipt.get("source_head"), _short(identity.get("subject_branch"))
         own = bool(incoming.branch) and _short(receipt.get("source_branch")) == incoming.branch
@@ -932,6 +1034,15 @@ def retained_subject_for(repo: Path, incoming: Incoming, incoming_tip: str | Non
                    has_source_task_subject=receipt.get("source_task_subject") is not None,
                    predicates_tried=["retained_subject_for"])
         receipt_task = _receipt_identity(receipt)[0]
+        released_tip = (released_sources or {}).get(_short(receipt.get("source_branch")) or "")
+        if (released_tip is not None and subject != expected and not own
+                and (proven or bound_tasks) and receipt_task not in bound_tasks
+                and (head == released_tip or probe(("ancestry", head, released_tip),
+                                                   lambda: _ancestry(repo, head, released_tip)) is True)):
+            # A time-of-source scope stamp is unnecessary once the foreign
+            # lane's final tip and this receipt's ancestry have been resolved.
+            excluded.append(dict(row, excluded="released_source_tip"))
+            continue
         if proven and subject != expected and not own:
             upstream = head == incoming.proof_base or probe(
                 ("ancestry", head, incoming.proof_base), lambda: _ancestry(repo, head, incoming.proof_base))
@@ -986,6 +1097,21 @@ def retained_subject_for(repo: Path, incoming: Incoming, incoming_tip: str | Non
                    charged_tasks=charged)
 
 
+def _declared_replacements(root: Path, branch: str, registered: list[dict]) -> frozenset[tuple[str, str]]:
+    from .review_ratchet import _manifest_lane
+
+    if len(registered) != 1:
+        return frozenset()
+    task, lane = registered[0]["task_ref"], registered[0]["lane_id"]
+    located = _manifest_lane(root, task, lane)
+    if located is None or _short(located[1].get("branch")) != branch:
+        return frozenset()
+    predecessors = located[1].get("supersedes")
+    return (frozenset((task, predecessor) for predecessor in predecessors if isinstance(predecessor, str))
+            if isinstance(predecessors, list) else frozenset())
+
+
+@hold_walk_budget()
 def take_snapshot(repo: Path, incoming: Incoming, *, orchestrator_root: Path | None = None) -> Snapshot:
     """Read every input once, then run every git probe. Takes no lock."""
     from workbay_handoff_mcp.config import RuntimeConfig
@@ -999,6 +1125,8 @@ def take_snapshot(repo: Path, incoming: Incoming, *, orchestrator_root: Path | N
         receipts, unreadable = _receipts(private / "review_cycle_dispatch")
         try:
             ledger_rows = _ledger_rows(_json_file(private / "review_cycle_ledger.json"))
+        except HoldWalkTimedOut:
+            raise
         except (SnapshotContended, OSError, ValueError, TypeError):
             ledger_rows = None
     except SnapshotContended:
@@ -1013,6 +1141,7 @@ def take_snapshot(repo: Path, incoming: Incoming, *, orchestrator_root: Path | N
             incoming = replace(incoming, row_id=registrations[0]["id"])
     registered = [row for row in lanes
                   if _short(row.get("branch")) == incoming.branch and row.get("lane_kind") != "review"]
+    incoming = replace(incoming, supersedes=_declared_replacements(root, incoming.branch, registered))
     incoming_tasks = tuple(sorted({row["task_ref"] for row in registered if isinstance(row.get("task_ref"), str)}))
     if incoming.owned_roots is None:
         # A registered incoming lane declares its scope in the registry/manifest.
@@ -1030,6 +1159,7 @@ def take_snapshot(repo: Path, incoming: Incoming, *, orchestrator_root: Path | N
     incoming_paths: tuple[str, ...] = ()
     incoming_unreadable = False
     facts = {}
+    released_sources: dict[str, str] = {}
     # The pinned review source wins; otherwise the incoming branch ref, then HEAD.
     refs = [incoming.tip_ref] if incoming.tip_ref != "HEAD" else (
         ([f"refs/heads/{incoming.branch}"] if incoming.branch else []) + ["HEAD"])
@@ -1053,11 +1183,12 @@ def take_snapshot(repo: Path, incoming: Incoming, *, orchestrator_root: Path | N
         live_batch = _batch_live_refs(repo)
         holder_live: dict[tuple[str, str, str], str | None] = {}
         for holder in holders:
+            _remaining(_HOLD_WALK_BUDGET_S)
             if holder.unreadable or _is_self(incoming, holder):
                 continue
             live = _lookup_live_ref(repo, holder.branch, live_batch)
             holder_live[holder.key] = live
-            if live not in (None, _UNREADABLE):
+            if live is not None and live != _UNREADABLE:
                 candidate_shas.add(live)
             for tip_sha in holder.recorded_tips:
                 if _HEX.fullmatch(tip_sha):
@@ -1065,6 +1196,7 @@ def take_snapshot(repo: Path, incoming: Incoming, *, orchestrator_root: Path | N
         _batch_commit_states(repo, candidate_shas, memo)
         _batch_integration_ancestors(repo, integration, memo)
         for holder in holders:
+            _remaining(_HOLD_WALK_BUDGET_S)
             if holder.key not in holder_live:
                 continue
             live = holder_live[holder.key]
@@ -1072,25 +1204,26 @@ def take_snapshot(repo: Path, incoming: Incoming, *, orchestrator_root: Path | N
                     and _subject_tips_ancestral(repo, holder, live, incoming_tip)):
                 facts[holder.key] = HolderFacts(live=live, tips=(), subject_tips_ancestral=True)
                 continue
-            known = []
-            if live not in (None, _UNREADABLE):
-                known.append(live)
+            # After reaping, only an authenticated terminal row can supply the
+            # final tip. A dangling ref or a receipt head alone cannot.
+            observed = holder.terminal_tip if live is None else live
+            known = [observed] if observed is not None and observed != _UNREADABLE else []
             for tip_sha in holder.recorded_tips:
                 if _HEX.fullmatch(tip_sha) and tip_sha not in known:
                     known.append(tip_sha)
             tips = []
             for tip_sha in known:
-                # A last-known tip already contained in the live tip adds nothing.
-                if (tip_sha != live and live not in (None, _UNREADABLE)
-                        and _commit_state(repo, tip_sha, memo) == "ok" and _is_ancestor(repo, tip_sha, live)):
+                # Earlier receipts contained in the observed final tip add no custody.
+                if (observed is not None and observed != _UNREADABLE and tip_sha != observed
+                        and _commit_state(repo, tip_sha, memo) == "ok" and _is_ancestor(repo, tip_sha, observed)):
                     continue
                 fact = _tip_facts(repo, integration, tip_sha, memo)
-                # Only the exact tip a reviewed tombstone pins, and only while the
-                # branch still sits there, is superseded (decision 48672).
-                if (fact.state == "ok" and fact.landed is False and tip_sha == live
+                if (fact.state == "ok" and fact.landed is False and tip_sha == observed
                         and _pinned_supersession(repo, holder.branch, tip_sha, integration,
-                                                 incoming.integration_branch)):
-                    fact = TipFacts(fact.tip, fact.state, fact.landed, fact.paths, superseded=True)
+                                                 incoming.integration_branch, root)):
+                    fact = replace(fact, superseded=True)
+                if fact.superseded or (fact.landed and tip_sha == observed == holder.terminal_tip):
+                    released_sources[holder.branch] = tip_sha
                 tips.append(fact)
             facts[holder.key] = HolderFacts(live=live, tips=tuple(tips))
     own = []
@@ -1104,7 +1237,8 @@ def take_snapshot(repo: Path, incoming: Incoming, *, orchestrator_root: Path | N
                             predicates_tried=["direct_match"]))
     lineage = retained_subject_for(repo, incoming, incoming_tip, receipts,
                                    None if incoming_unreadable or integration is None else incoming_paths,
-                                   integration=integration, incoming_tasks=incoming_tasks, memo=memo)
+                                   integration=integration, incoming_tasks=incoming_tasks,
+                                   released_sources=released_sources, memo=memo)
     return Snapshot(incoming=incoming, integration_sha=integration, incoming_paths=incoming_paths,
                     incoming_unreadable=incoming_unreadable, holders=tuple(sorted(holders, key=lambda h: h.key)),
                     facts=facts, discarded=frozenset(discarded), own_receipts=tuple(own), lineage=lineage)
@@ -1130,18 +1264,26 @@ def _overlap(holder_paths: set[str], incoming: set[str] | None) -> tuple[str, ..
 
 def holder_blocks(snapshot: Snapshot, incoming: Incoming, holder: Holder) -> HolderBlock:
     """Pure decision for one holder against one incoming source."""
+    facts = snapshot.facts.get(holder.key)
+
     def result(blocks: BLOCKS, reason: str, *, tip: str | None = None, overlap: tuple[str, ...] = ()) -> HolderBlock:
+        next_action = None
+        if (reason == "paths_overlap" and facts is not None and tip == facts.live
+                and (holder.task_ref, holder.lane_id) in incoming.supersedes):
+            allow_main = ", allow_main=True" if incoming.integration_branch == "main" else ""
+            next_action = (f"Preview manage_worktree_lane(operation='supersede', branch={holder.branch!r}, "
+                           f"superseded_by=<landed carrier>, integration_ref={incoming.integration_branch!r}"
+                           f"{allow_main}). Verify tip {tip} and apply with the returned plan_digest.")
         return HolderBlock(blocks=blocks, reason=reason, overlap_paths=tuple(sorted(overlap)),
                            holder_tip=tip, holder_lane=holder.lane_id, holder_task=holder.task_ref,
                            holder_branch=holder.branch or None, dispatch_id=holder.dispatch_id,
                            receipt=holder.receipt, subject=holder.subject, integration_sha=snapshot.integration_sha,
-                           receipt_error=holder.receipt_error)
+                           receipt_error=holder.receipt_error, next_action=next_action)
 
     if snapshot.contended:
         return result("retry", SNAPSHOT_CONTENDED)
     if holder.unreadable:
         return result("unknown", "holder_tip_unreadable")
-    facts = snapshot.facts.get(holder.key)
     if _is_self(incoming, holder, subject_tips_ancestral=bool(facts and facts.subject_tips_ancestral)):
         return result(False, "self")
     if snapshot.integration_sha is None:
@@ -1196,16 +1338,18 @@ def evaluate_holds(repo: Path, incoming: Incoming, *, orchestrator_root: Path | 
 
     ``own`` receives the own receipts and ``lineage`` the round-accounting
     :class:`Lineage` (both from the same lock-free snapshot)."""
-    snapshot = take_snapshot(repo, incoming, orchestrator_root=orchestrator_root)
+    with hold_walk_budget():
+        snapshot = take_snapshot(repo, incoming, orchestrator_root=orchestrator_root)
+        if snapshot.contended:
+            return [holder_blocks(snapshot, snapshot.incoming, Holder(
+                branch="", task_ref=None, lane_id=None, lane_status=None, owned_roots=(), lane_tips=(),
+                lane_identities=(), dispatch_id=None, receipt=None, subject=None, receipt_head=None, in_flight=False))]
+        decisions = [holder_blocks(snapshot, snapshot.incoming, holder) for holder in snapshot.holders]
     if own is not None:
         own.extend(snapshot.own_receipts)
     if lineage is not None and snapshot.lineage is not None:
         lineage.append(snapshot.lineage)
-    if snapshot.contended:
-        return [holder_blocks(snapshot, snapshot.incoming, Holder(
-            branch="", task_ref=None, lane_id=None, lane_status=None, owned_roots=(), lane_tips=(),
-            lane_identities=(), dispatch_id=None, receipt=None, subject=None, receipt_head=None, in_flight=False))]
-    return [holder_blocks(snapshot, snapshot.incoming, holder) for holder in snapshot.holders]
+    return decisions
 
 
 def receipt_name(dispatch_id: str) -> str:

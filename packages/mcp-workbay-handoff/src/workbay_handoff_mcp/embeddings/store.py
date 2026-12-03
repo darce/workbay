@@ -34,8 +34,9 @@ import sqlite3
 import threading
 import time
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Sequence
-from contextlib import closing, nullcontext
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import closing, contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NotRequired, Protocol, TypedDict, cast, overload
@@ -56,8 +57,13 @@ from workbay_handoff_mcp.embeddings.provider import (
     EMBEDDING_DIM,
     ENV_API_KEY,
     ENV_API_TIMEOUT,
+    ENV_ARENA_SHRINK,
     ENV_EMBEDDING_THREADS,
     ENV_MAX_ATTENTION_BYTES,
+    ENV_MODEL,
+    ENV_MODEL_SHA256,
+    ENV_TOKENIZER,
+    ENV_TOKENIZER_SHA256,
     ArtifactSpec,
     EmbeddingArtifactError,
     EmbeddingBatchOutcome,
@@ -66,6 +72,7 @@ from workbay_handoff_mcp.embeddings.provider import (
     _EmbeddingSpec,
     _provider_spec,
     embedding_unavailable_reason,
+    resolve_embedding_env,
     truncate_embed_text,
 )
 from workbay_handoff_mcp.embeddings.scan import iter_source_concepts
@@ -105,6 +112,7 @@ from workbay_handoff_mcp.shared_schema import (
     _transfer_interned_embedding_payload,
     connect_handoff_db,
 )
+from workbay_handoff_mcp.sqlite_lock_errors import is_lock_contention_error
 
 if TYPE_CHECKING:
     import numpy as np
@@ -121,6 +129,34 @@ ENV_ONWRITE_EMBED_TIMEOUT_SECONDS = "WORKBAY_HANDOFF_ONWRITE_EMBED_TIMEOUT_SECON
 DEFAULT_EMBED_LOAD_TIMEOUT_SECONDS = 60.0
 ENV_EMBED_LOAD_TIMEOUT_SECONDS = "WORKBAY_HANDOFF_EMBED_LOAD_TIMEOUT_SECONDS"
 ENV_EMBED_SIDECAR_DISABLED = "WORKBAY_EMBED_SIDECAR_DISABLED"
+
+_LOOKUP_COVERAGE_SECONDS = 0.5
+_LOOKUP_COVERAGE_BATCH_ROWS = 128
+_COVERAGE_BUSY_TIMEOUT_MS = 100
+_RECONCILIATION_SOURCE_PAGE_ROWS = 128
+_lookup_coverage = ContextVar("bounded_embedding_lookup_coverage", default=False)
+
+
+@contextmanager
+def bounded_lookup_coverage() -> Iterator[None]:
+    """Apply the interactive coverage budget through the prior-work adapters."""
+    token = _lookup_coverage.set(True)
+    try:
+        yield
+    finally:
+        _lookup_coverage.reset(token)
+
+
+def _partial_reconcile_reason(exc: BaseException) -> Literal["timeout", "busy", "interrupted"] | None:
+    if isinstance(exc, TimeoutError):
+        return "timeout"
+    if isinstance(exc, sqlite3.OperationalError):
+        code = getattr(exc, "sqlite_errorcode", None)
+        if code == sqlite3.SQLITE_INTERRUPT or (code is None and str(exc) == "interrupted"):
+            return "interrupted"
+        if is_lock_contention_error(exc) or _is_sqlite_lock_error(exc):
+            return "busy"
+    return None
 
 
 def resolve_onwrite_embed_timeout_seconds() -> float:
@@ -565,7 +601,7 @@ class SemanticTarget:
 
 def semantic_target(provider: SupportsEmbed | None, *, env: Mapping[str, str] | None = None) -> SemanticTarget | None:
     """Capture the enabled index contract without loading, pinging or inferring."""
-    environment = os.environ.copy() if env is None else dict(env)
+    environment = resolve_embedding_env(env)
     if embedding_policy_disabled(environment) or _provider_route(environment) in ("empty", "unrecognized"):
         return None
     try:
@@ -595,7 +631,7 @@ def resolve_embedding_model_id(env: Mapping[str, str] | None = None) -> str:
             if _PROVIDER_CACHE and _PROVIDER_CACHE[0][0] is None:
                 override = _PROVIDER_CACHE[0][1]
                 return override.model_id if override is not None else MODEL_ID
-        env = os.environ.copy()
+        env = resolve_embedding_env()
     if _provider_route(env) in ("empty", "unrecognized"):
         return MODEL_ID
     try:
@@ -666,7 +702,12 @@ def _provider_cache_key(env: Mapping[str, str]) -> _ProviderCacheKey:
         state_dir=resolve_state_dir(state_dir),
         load_timeout_seconds=resolve_load_timeout_seconds(env),
         scope=resolve_sidecar_scope(env=env),
-        options=(*options, _numeric_cache_option(env.get(ENV_IDLE_SECONDS), float), env.get("HOME")),
+        options=(
+            *options,
+            _numeric_cache_option(env.get(ENV_IDLE_SECONDS), float),
+            env.get("HOME"),
+            env.get(ENV_ARENA_SHRINK, "1") != "0",
+        ),
     )
 
 
@@ -693,7 +734,7 @@ def _provider_from_key(key: _ProviderCacheKey, env: Mapping[str, str]) -> Suppor
     import numpy  # noqa: F401 - the configured semantic provider needs the numerical extra
 
     provider = EmbeddingProvider._from_spec(spec, env)
-    if key.route == "inprocess":
+    if key.route == "inprocess" or not isinstance(spec, ArtifactSpec):
         provider._use_index_model_id()
         return provider
 
@@ -709,6 +750,13 @@ def _provider_from_key(key: _ProviderCacheKey, env: Mapping[str, str]) -> Suppor
             model_revision=key.revision,
             scope=key.scope,
             max_attention_bytes=provider.max_attention_bytes,
+            env={
+                **env,
+                ENV_MODEL: str(spec.model_path),
+                ENV_TOKENIZER: str(spec.tokenizer_path),
+                ENV_MODEL_SHA256: spec.model_sha256,
+                ENV_TOKENIZER_SHA256: spec.tokenizer_sha256,
+            },
         )
         return SidecarEmbeddingAdapter(client)
     except (OSError, RuntimeError, ValueError):
@@ -725,12 +773,12 @@ def _resolve_provider_with_env(
     *, inprocess: bool = False, env: Mapping[str, str] | None = None
 ) -> tuple[SupportsEmbed | None, dict[str, str] | None]:
     """Return the configuration snapshot for artifact diagnostics when the env selects a provider."""
+    environment = resolve_embedding_env(env)
+    if inprocess:
+        environment[ENV_EMBED_SIDECAR_DISABLED] = "1"
     with _PROVIDER_CACHE_LOCK:
         if _PROVIDER_CACHE and _PROVIDER_CACHE[0][0] is None:
             return _PROVIDER_CACHE[0][1], None
-        environment = os.environ.copy() if env is None else dict(env)
-        if inprocess:
-            environment[ENV_EMBED_SIDECAR_DISABLED] = "1"
         try:
             key = _provider_cache_key(environment)
         except (OSError, RuntimeError):
@@ -1298,11 +1346,64 @@ def concept_embedding_coverage(
     the census holds O(batch) rows, never the corpus or another model's rows.
     ``cancel`` stops it between pages with
     :class:`~workbay_handoff_mcp.embeddings.scan.ScanCancelled`.
+
+    Interactive lookup runs the census on a separate read-only snapshot.
+    A deadline or transient SQLite interruption returns ``partial_reconcile``
+    with a reason and unknown counts.
     """
-    from .scan import DEFAULT_SOURCE_BATCH_ROWS, check_cancelled, iter_source_concepts
+    from .scan import DEFAULT_SOURCE_BATCH_ROWS, check_cancelled
+
+    batch = batch or DEFAULT_SOURCE_BATCH_ROWS
+    if not _lookup_coverage.get():
+        return _measure_concept_embedding_coverage(conn, model_id, cancel, batch, task_ref, expected_dim)
+
+    check_cancelled(cancel)
+    deadline = time.monotonic() + _LOOKUP_COVERAGE_SECONDS
+    try:
+        # A census has its own snapshot, lock patience and SQLite progress
+        # handler. Its deadline cannot interrupt the ranked read or a writer.
+        with closing(connect_handoff_db(get_runtime_config().db_path, read_only=True, deadline=deadline)) as reader:
+            remaining_ms = int((deadline - time.monotonic()) * 1000)
+            reader.execute(f"PRAGMA busy_timeout={max(0, min(_COVERAGE_BUSY_TIMEOUT_MS, remaining_ms))}")
+            reader.execute("BEGIN")
+            measured = _measure_concept_embedding_coverage(
+                reader, model_id, cancel, min(batch, _LOOKUP_COVERAGE_BATCH_ROWS), task_ref, expected_dim, deadline
+            )
+        check_cancelled(cancel)
+        if time.monotonic() >= deadline:
+            raise TimeoutError("embedding lookup coverage deadline exceeded")
+        return measured
+    except (sqlite3.OperationalError, TimeoutError) as exc:
+        check_cancelled(cancel)
+        reason = _partial_reconcile_reason(exc)
+        if reason is None:
+            raise
+        return {
+            "status": "partial_reconcile",
+            "reason": "timeout" if time.monotonic() >= deadline else reason,
+            "model_id": model_id,
+            "total": None,
+            "current": None,
+            "pending": None,
+            "scope": "all_source_concepts" if task_ref is None else "task_source_concepts",
+        }
+
+
+def _measure_concept_embedding_coverage(
+    conn: sqlite3.Connection,
+    model_id: str | None,
+    cancel: threading.Event | None,
+    batch: int,
+    task_ref: str | None,
+    expected_dim: int | None,
+    deadline: float | None = None,
+) -> dict[str, object]:
+    from .scan import check_cancelled
 
     total = current = 0
-    for page in iter_source_concepts(conn, task_ref, batch=batch or DEFAULT_SOURCE_BATCH_ROWS, cancel=cancel):
+    for page in iter_source_concepts(conn, task_ref, batch=batch, cancel=cancel):
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("embedding lookup coverage deadline exceeded")
         live = [concept for concept in page if concept[3] is not None and str(concept[3]).strip()]
         total += len(live)
         if model_id is None or not live:
@@ -1689,66 +1790,102 @@ def reconciliation_candidates(
 ) -> list[tuple[object, object, object]]:
     """Newest-first ``(key, task_ref, text)`` rows of a kind with no current vector.
 
-    Current means a usable payload with this ``model_id`` and the text's hash.
-    Eligibility is decided in SQL before LIMIT, so
-    already-current rows never fill the page (prior 26141), and the correlated
-    probe searches the concept_embeddings primary key. ``above``/``below`` bound
-    INTEGER keys exclusively. ``changed_since`` selects the changed-text lane
-    instead: recently updated nonblank fields with an absent, wrong-model or
-    stale vector, newest update first. Hash equality decides currency even for
-    same-second edits; vector creation time is not source authority.
+    Scan work is paged by source recency before checking vector currency, so
+    each statement hashes and probes at most one source page. Keep paging
+    until the requested number of stale rows is found or the source runs out.
+    Existing vectors and ineligible rows never consume the candidate limit.
+    ``above``/``below`` bound INTEGER keys exclusively. ``changed_since``
+    selects the changed-text lane, ordered by update time and then key.
     """
+    if limit <= 0:
+        return []
     table, key, column = CONCEPT_SOURCES[entity_kind]
     conn.create_function("workbay_concept_hash", 1, _concept_hash_or_none, deterministic=True)
-    if changed_since is not None:
-        sql = f"""
-            SELECT s.{key}, s.task_ref, s.{column} FROM {table} AS s
-            WHERE s.updated_at >= ? AND workbay_concept_hash(s.{column}) IS NOT NULL AND NOT EXISTS (
-                SELECT 1 FROM concept_embeddings AS e
-                WHERE e.entity_kind = ? AND e.entity_id = CAST(s.{key} AS TEXT) AND e.model_id = ? AND e.dim = ?
-                  AND e.task_ref = s.task_ref
-                  AND e.text_hash = workbay_concept_hash(s.{column}) AND {_USABLE_VECTOR_SQL})
-            ORDER BY s.updated_at DESC, s.{key} DESC LIMIT ?"""
-        return conn.execute(sql, (changed_since, entity_kind, model_id, expected_dim, limit)).fetchall()
-    # Apply before LIMIT so bookkeeping cannot starve eligible prose.
-    bounds = " AND " + source_row_eligibility_sql(conn, table, alias="s")
-    params: list[object] = []
-    if above is not None:
-        bounds += f" AND s.{key} > ?"
-        params.append(above)
-    if below is not None:
-        bounds += f" AND s.{key} < ?"
-        params.append(below)
     order = RECONCILIATION_RECENCY[table]
-    tiebreak = "" if order == key else f", s.{key} DESC"
-    sql = f"""
-        SELECT s.{key}, s.task_ref, s.{column} FROM {table} AS s
-        WHERE s.{column} IS NOT NULL{bounds} AND NOT EXISTS (
-            SELECT 1 FROM concept_embeddings AS e
-            WHERE e.entity_kind = ? AND e.entity_id = CAST(s.{key} AS TEXT) AND e.model_id = ? AND e.dim = ?
-              AND e.task_ref = s.task_ref
-              AND e.text_hash = workbay_concept_hash(s.{column}) AND {_USABLE_VECTOR_SQL})
-          AND workbay_concept_hash(s.{column}) IS NOT NULL
-        ORDER BY s.{order} DESC{tiebreak} LIMIT ?"""
-    rows: list[tuple[object, object, object]] = conn.execute(
-        sql, (*params, entity_kind, model_id, expected_dim, limit)
-    ).fetchall()
-    if table == "handoff_state" and len(rows) < limit:
-        text = archive_text_sql("a.snapshot_json", column)
-        rows.extend(
-            conn.execute(
-                f"""SELECT a.task_ref, a.task_ref, {text} FROM task_archives AS a
-                WHERE NOT EXISTS (SELECT 1 FROM handoff_state WHERE task_ref = a.task_ref)
-                  AND workbay_concept_hash({text}) IS NOT NULL AND NOT EXISTS (
-                    SELECT 1 FROM concept_embeddings AS e
-                    WHERE e.entity_kind = ? AND e.entity_id = a.task_ref AND e.model_id = ? AND e.dim = ?
-                      AND e.task_ref = a.task_ref
-                      AND e.text_hash = workbay_concept_hash({text}) AND {_USABLE_VECTOR_SQL})
-                ORDER BY a.archived_at DESC, a.task_ref DESC LIMIT ?""",
-                (entity_kind, model_id, expected_dim, limit - len(rows)),
-            ).fetchall()
-        )
+    bounds = [f"s.{column} IS NOT NULL"]
+    params: list[object] = []
+    if changed_since is not None:
+        order = "updated_at"
+        bounds.append("s.updated_at >= ?")
+        params.append(changed_since)
+    else:
+        bounds.append(source_row_eligibility_sql(conn, table, alias="s"))
+        if above is not None:
+            bounds.append(f"s.{key} > ?")
+            params.append(above)
+        if below is not None:
+            bounds.append(f"s.{key} < ?")
+            params.append(below)
+
+    identity = (entity_kind, model_id, expected_dim)
+    rows = _scan_reconciliation_source(
+        conn,
+        table=table, key=key, order=order, text=f"s.{column}", where=" AND ".join(bounds),
+        params=params, identity=identity, limit=limit,
+    )
+    if table == "handoff_state" and changed_since is None and len(rows) < limit:
+        rows.extend(_scan_reconciliation_source(
+            conn,
+            table="task_archives", key="task_ref", order="archived_at", text=archive_text_sql("s.snapshot_json", column),
+            where="NOT EXISTS (SELECT 1 FROM handoff_state WHERE task_ref = s.task_ref)",
+            params=(), identity=identity, limit=limit - len(rows),
+        ))
     return rows
+
+
+def _scan_reconciliation_source(
+    conn: sqlite3.Connection,
+    *,
+    table: str,
+    key: str,
+    order: str,
+    text: str,
+    where: str,
+    params: Sequence[object],
+    identity: tuple[str, str, int],
+    limit: int,
+) -> list[tuple[object, object, object]]:
+    """Check vector currency in pages from one ordered source cursor."""
+    from .scan import max_in_list_items, values_placeholders
+
+    order_by = f"s.{order} DESC" if key == order else f"s.{order} DESC, s.{key} DESC"
+    keys_sql = f"SELECT s.{key} FROM {table} AS s WHERE {where} ORDER BY {order_by}"
+    batch = min(_RECONCILIATION_SOURCE_PAGE_ROWS, max_in_list_items(conn))
+
+    def read() -> list[tuple[object, object, object]]:
+        selected: list[tuple[object, object, object]] = []
+        # Keep SQLite's ordered cursor open across pages so timestamp lanes
+        # without a matching index only sort once. Scan keys before prose.
+        with closing(conn.execute(keys_sql, params)) as keys:
+            while len(selected) < limit and (page := keys.fetchmany(batch)):
+                sql = f"""
+                    WITH page(source_id) AS ({values_placeholders(len(page), 1)}),
+                    hashed(source_id, task_ref, body, recency, source_hash) AS MATERIALIZED (
+                        SELECT s.{key}, s.task_ref, {text}, s.{order}, workbay_concept_hash({text})
+                        FROM page CROSS JOIN {table} AS s ON s.{key} = page.source_id
+                    )
+                    SELECT source_id, task_ref, body FROM hashed
+                    WHERE source_hash IS NOT NULL AND NOT EXISTS (
+                        SELECT 1 FROM concept_embeddings AS e
+                        WHERE e.entity_kind = ? AND e.entity_id = CAST(hashed.source_id AS TEXT)
+                          AND e.model_id = ? AND e.dim = ? AND e.task_ref = hashed.task_ref
+                          AND e.text_hash = hashed.source_hash AND {_USABLE_VECTOR_SQL}
+                    )
+                    ORDER BY recency DESC, source_id DESC LIMIT ?"""
+                args = (*(row[0] for row in page), *identity, limit - len(selected))
+                with closing(conn.execute(sql, args)) as candidates:
+                    selected.extend((row[0], row[1], row[2]) for row in candidates)
+        return selected
+
+    # Replay once under the worker's SQLite budget. Closing both cursors
+    # first clears SQLITE_INTERRUPT and leaves the caller's marks untouched.
+    try:
+        return read()
+    except sqlite3.OperationalError as exc:
+        deadline = getattr(conn, "_handoff_deadline", None)
+        if _partial_reconcile_reason(exc) is None or (deadline is not None and time.monotonic() >= deadline):
+            raise
+    return read()
 
 
 def _end_deferred_read_txn(conn: sqlite3.Connection) -> None:

@@ -9,7 +9,7 @@ makefile_target: slice-start
 mcp_tools:
 - record_event
 - search_handoff
-- find_related_prior_work
+- retrieve_memory
 tdd_gate: true
 generator:
   claude_overrides:

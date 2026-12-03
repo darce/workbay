@@ -16,10 +16,11 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tomllib
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import Enum
@@ -30,7 +31,7 @@ from typing import Any, Literal, Mapping
 import yaml
 from workbay_protocol import LEGACY_WORKBAY_OVERLAY_MANIFEST_NAME, RUNTIME_ROOT_DIRNAME
 
-from workbay_bootstrap._mcp_pins import MCP_REGISTRATION
+from workbay_bootstrap._mcp_pins import DEFAULT_MCP_SERVERS, MCP_REGISTRATION
 from workbay_bootstrap.embedding_backfill_doctor import (
     _doctor_embedding_backfill_gap,
 )
@@ -48,7 +49,7 @@ from workbay_bootstrap.harnesses import (
 )
 from workbay_bootstrap.install import (
     _CODEBASE_GRAPH_FLAG,
-    _CODEBASE_GRAPH_MCP,
+    _MCP_SERVER_SPECS_KEY,
     BOOTSTRAP_MANIFEST_NAME,
     CLAUDE_MARKETPLACE_PATH,
     CLONE_RELPATH,
@@ -70,23 +71,36 @@ from workbay_bootstrap.install import (
     SCHEMA_VERSION,
     SURFACE_CHILD_EXCLUSIONS,
     BootstrapManifestValidationError,
-    InvalidMcpJsonError,
     _discover_plugin_override_root,
+    _installed_with_codebase_graph,
+    _is_literal_mcp_credential,
     _is_uvx_command,
+    _mcp_http_origin,
+    _mcp_launch_form,
+    _mcp_launch_spec,
+    _mcp_url_has_credentials,
+    _mcp_url_origin_changed,
     _migrate_legacy_manifest,
     _names_clone_subtree,
+    _parse_mcp_surface_servers,
     _persist_install_manifest_bytes,
     _plugin_codebase_graph_args,
     _plugin_tree_out,
     _read_mcp_surface_servers,
     _relative_plugin_tree_path,
     _resolve_in_clone,
+    _snapshot_mcp_headers,
     _stack_member_drift_findings,
     self_host_payload_root,
     validate_stack_source,
 )
 from workbay_bootstrap.install_plan import WORKTREE_WORKFLOW_PROMPTS
-from workbay_bootstrap.mcp_sync import _MCP_OWNERSHIP_KEY, SurfacePathRefusalError
+from workbay_bootstrap.mcp_sync import (
+    _MCP_OWNERSHIP_KEY,
+    SurfacePathRefusalError,
+    _McpOwnership,
+    _PinnedRoot,
+)
 from workbay_bootstrap.mcp_sync import _SURFACE_PATHS as _CONFIG_PATH_BY_MANAGED_SURFACE
 from workbay_bootstrap.surfaces import surfaces_for_kind
 from workbay_bootstrap.worktree import (
@@ -348,8 +362,8 @@ def merge_hook_opt_ins(
     recorded: Mapping[str, bool] | None = None,
     explicit: Mapping[str, bool] | None = None,
 ) -> dict[str, bool]:
-    """OR alias ``--install-*-hook`` flags onto a ``--hooks`` profile."""
-    merged = hook_kwargs_for_profile(profile, recorded=recorded)
+    """Select inherited or profile adapters, then add explicit aliases."""
+    merged = dict(recorded or {}) if profile is None else hook_kwargs_for_profile(profile, recorded=recorded)
     for key, enabled in (explicit or {}).items():
         if enabled:
             merged[key] = True
@@ -359,13 +373,9 @@ def merge_hook_opt_ins(
 def _preserved_hook_opt_ins(manifest: Mapping[str, object]) -> dict[str, bool]:
     """Return install() kwargs for hook adapters recorded in ``manifest``.
 
-    Updates re-run ``install``, which only applies hook adapters whose opt-in
-    flag is passed — without this, a refresh silently drops every previously
-    opted-in Stop adapter from management (its file survives but the new
-    manifest no longer records it, so doctor/repair stop watching it).
-    Rows are matched by the ``kind=hook_adapter`` tag the walker records;
-    legacy manifests without tagged rows preserve nothing, matching the
-    pre-internal behavior.
+    A refresh reapplies these adapters and keeps their receipts available to
+    doctor and repair. The walker identifies managed rows with the
+    ``kind=hook_adapter`` tag.
     """
     kwargs: dict[str, bool] = {}
     for entry in manifest.get("configs", []) or []:
@@ -389,6 +399,66 @@ class _ManagedMcpSpecUnavailable(ValueError):
 def _server_env(spec: object) -> Mapping[str, str]:
     env = spec.get("env") if isinstance(spec, Mapping) else None
     return env if isinstance(env, Mapping) else {}
+
+
+def _recover_mcp_launch_spec(
+    name: str, wiring: dict[str, Any], projections: Iterable[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Resolve the ledger's launch spec before handing it to a renderer."""
+    args = wiring.get("args", [])
+    if not isinstance(args, (list, tuple)) or not all(isinstance(arg, str) for arg in args):
+        raise _ManagedMcpSpecUnavailable(BOOTSTRAP_MANIFEST_NAME, f"cannot recover args for {name}")
+    if "url" in wiring:
+        url = wiring["url"]
+        # An older ledger or a surviving config can still contain a private URL.
+        if not isinstance(url, str) or _mcp_url_has_credentials(url):
+            raise _ManagedMcpSpecUnavailable(BOOTSTRAP_MANIFEST_NAME, f"cannot recover url for {name}")
+    headers = wiring.get("headers", {})
+    if not isinstance(headers, dict) or not all(value is None or isinstance(value, str) for value in headers.values()):
+        raise _ManagedMcpSpecUnavailable(BOOTSTRAP_MANIFEST_NAME, f"cannot recover headers for {name}")
+    if None not in headers.values():
+        return wiring
+
+    # A surviving header is usable when the launch and the rest of its
+    # declared header map match and the surviving values agree.
+    launch = {key: value for key, value in wiring.items() if key != "headers"}
+    recovered = None
+    for spec in projections:
+        candidate = _mcp_launch_spec(spec)
+        candidate_headers = candidate.pop("headers", None)
+        if candidate != launch or not isinstance(candidate_headers, Mapping):
+            continue
+        values = {key: candidate_headers.get(key) for key in headers}
+        if _snapshot_mcp_headers(values) != headers:
+            continue
+        if recovered is not None and recovered != values:
+            raise _ManagedMcpSpecUnavailable(BOOTSTRAP_MANIFEST_NAME, f"conflicting headers for {name}")
+        recovered = values
+    if recovered is None:
+        raise _ManagedMcpSpecUnavailable(BOOTSTRAP_MANIFEST_NAME, f"cannot recover headers for {name}")
+    return {**launch, "headers": recovered}
+
+
+def _recover_legacy_mcp_headers(
+    name: str, spec: Mapping[str, Any], projections: tuple[Mapping[str, Any], ...],
+) -> dict[str, str]:
+    """Infer shared HTTP headers from agreeing managed registrations."""
+    headers = spec.get("headers", {}) if "url" in spec else {}
+    if headers == {} and all("url" not in candidate or candidate.get("headers", {}) == {} for candidate in projections):
+        return {}
+
+    origin = _mcp_http_origin(spec.get("url"))
+    if origin is None or not projections or any(
+        _mcp_http_origin(candidate.get("url")) != origin or candidate.get("headers", {}) != headers
+        for candidate in projections
+    ):
+        raise _ManagedMcpSpecUnavailable(BOOTSTRAP_MANIFEST_NAME, f"cannot establish shared headers for {name}")
+    if not isinstance(headers, dict) or _snapshot_mcp_headers(headers) != headers or any(
+        not value.strip() or "\r" in value or "\n" in value or _is_literal_mcp_credential(value)
+        for value in headers.values()
+    ):
+        raise _ManagedMcpSpecUnavailable(BOOTSTRAP_MANIFEST_NAME, f"cannot recover portable headers for {name}")
+    return headers
 
 
 def _recover_mcp_env(
@@ -426,18 +496,33 @@ def _recover_mcp_env(
 
 
 def _legacy_mcp_env_snapshot(
-    name: str, source: str, projections: Mapping[str, Mapping[str, Any]], ownership: Mapping[str, Any]
+    name: str,
+    source: str,
+    projections: Mapping[str, Mapping[str, Any]],
+    ownership: Mapping[str, Any],
+    *,
+    use_builtin_keys: bool,
 ) -> dict[str, Any]:
-    """Lift legacy scoped keys back into declarations using the surviving projections."""
+    """Recover legacy env declarations from recorded keys and the built-in map."""
     scoped_keys = {
         harness: entries.get(name, {}).get("scoped_env_keys", ()) for harness, entries in ownership.items()
     }
-    shared = {key: value for key, value in _server_env(projections[source][name]).items() if key not in scoped_keys.get(source, ())}
-    for key in scoped_keys.get(source, ()):
+    builtin_keys = set(_server_env(DEFAULT_MCP_SERVERS.get(name))) if use_builtin_keys else set()
+    shared_keys = {
+        harness: builtin_keys.union(entries.get(name, {}).get("env_keys", ())) - set(scoped_keys[harness])
+        for harness, entries in ownership.items()
+    }
+    source_scoped = scoped_keys.get(source, ())
+    shared = {
+        key: value
+        for key, value in _server_env(projections[source][name]).items()
+        if key in shared_keys.get(source, builtin_keys)
+    }
+    for key in source_scoped:
         siblings = {
             env[key]
             for harness, servers in projections.items()
-            if key not in scoped_keys.get(harness, ()) and key in (env := _server_env(servers.get(name)))
+            if key in shared_keys.get(harness, builtin_keys) and key in (env := _server_env(servers.get(name)))
             and isinstance(env[key], str)
         }
         if len(siblings) == 1:
@@ -457,73 +542,136 @@ def _preserved_mcp_servers(
     recover_missing: bool = False,
     require_ownership: bool = False,
 ) -> Mapping[str, Mapping[str, Any]] | None:
-    """Inherit managed launch wiring and the ledger's unprojected env spec."""
-    from workbay_bootstrap.install import _load_claude_mcp_document
+    """Read the recorded MCP declarations or recover a legacy registration."""
     from workbay_bootstrap.mcp_sync import (
-        _assert_contained_surface_path,
         _lock_mcp_configs,
         _pin_consumer_root,
         _preflight_ledger,
         _read_mcp_ownership,
     )
 
-    registered = _registered_managed_surfaces(manifest)
-    managed_names = {name for name in (manifest.get("mcp_servers") or []) if isinstance(name, str)}
-    if not registered and not managed_names:
-        return None
     with _pin_consumer_root(target) as pinned, _lock_mcp_configs(pinned, shared=True):
         ownership = _read_mcp_ownership(pinned, _preflight_ledger(pinned, tracked_only=True))
-        if require_ownership and ownership.env_specs is None and not ownership.surfaces:
-            return None
-        if not registered and not ownership.surfaces:
-            return None  # Fresh abort snapshot: defaults are resolved by repair.
-
-        projections: dict[str, Mapping[str, Any]] = {}
-        if "claude" in registered and not recover_missing:
-            path = _CONFIG_PATH_BY_MANAGED_SURFACE["claude"]
-            _assert_contained_surface_path(target, path)
-            if not (target / path).is_file():
-                raise FileNotFoundError(f"{target / path} missing for managed update; re-run repair or pass --mcp-servers.")
-            doc = _load_claude_mcp_document(target / path)
-            if not isinstance(doc.get("mcpServers"), dict):
-                raise InvalidMcpJsonError(target / path, "mcpServers must be a JSON object")
-            projections["claude"] = doc["mcpServers"]
-
-        for harness, path in _CONFIG_PATH_BY_MANAGED_SURFACE.items():
-            if harness in projections or (harness not in registered and harness not in ownership.surfaces):
-                continue
-            try:
-                _assert_contained_surface_path(target, path)
-            except SurfacePathRefusalError:
-                continue  # The sync preflight reports unusable destinations.
-            projections[harness] = _read_mcp_surface_servers(target, path)
-
-        preserved: dict[str, Mapping[str, Any]] = {}
-        for harness, servers in projections.items():
-            for name, spec in servers.items():
-                if name not in managed_names or name in preserved or not isinstance(spec, Mapping):
-                    continue
-                snapshot = (
-                    _legacy_mcp_env_snapshot(name, harness, projections, ownership.surfaces)
-                    if ownership.env_specs is None else ownership.env_specs.get(name, {})
-                )
-                wiring = {key: value for key, value in spec.items() if key not in {"env", "env_by_harness"}}
-                preserved[name] = wiring | _recover_mcp_env(name, snapshot, projections, ownership.surfaces)
-        if missing := sorted(managed_names - preserved.keys()):
-            raise _ManagedMcpSpecUnavailable(BOOTSTRAP_MANIFEST_NAME, f"cannot recover launch wiring for {', '.join(missing)}")
-        return preserved
+        return _preserved_mcp_servers_pinned(
+            pinned, manifest, ownership, recover_missing=recover_missing, require_ownership=require_ownership,
+        )
 
 
-def _installed_with_codebase_graph(manifest: Mapping[str, object]) -> bool:
-    names = manifest.get("mcp_servers")
-    return isinstance(names, list) and _CODEBASE_GRAPH_MCP in names
+def _preserved_mcp_servers_pinned(
+    pinned: _PinnedRoot,
+    manifest: Mapping[str, object],
+    ownership: _McpOwnership,
+    *,
+    recover_missing: bool,
+    require_ownership: bool = False,
+) -> Mapping[str, Mapping[str, Any]] | None:
+    from workbay_bootstrap.install import _load_claude_mcp_document
+    from workbay_bootstrap.mcp_sync import _open_relative_regular_file
+
+    target = pinned.path
+    recorded = manifest.get(_MCP_SERVER_SPECS_KEY, {})
+    if not isinstance(recorded, dict) or not all(isinstance(spec, dict) for spec in recorded.values()):
+        raise _ManagedMcpSpecUnavailable(BOOTSTRAP_MANIFEST_NAME, "invalid managed MCP launch specs")
+    if require_ownership and not recorded and ownership.env_specs is None and not ownership.surfaces:
+        return None
+
+    registered = _registered_managed_surfaces(manifest)
+    names = manifest.get("mcp_servers", list(recorded))
+    managed_names = {name for name in names if isinstance(name, str)} if isinstance(names, list) else set()
+    projections: dict[str, Mapping[str, Any]] = {}
+    path = _CONFIG_PATH_BY_MANAGED_SURFACE["claude"]
+    if not recover_missing:
+        # A reinstall also adopts a committed consumer registration from before
+        # the ledger existed. Only the built-in required IDs imply ownership.
+        try:
+            fd = _open_relative_regular_file(pinned.fd, path)
+        except FileNotFoundError:
+            if "claude" in registered and managed_names - recorded.keys():
+                raise FileNotFoundError(
+                    f"{target / path} missing for managed update; re-run repair or pass --mcp-servers."
+                ) from None
+        else:
+            with os.fdopen(fd, "rb") as stream:
+                doc = _load_claude_mcp_document(target / path, contents=stream.read())
+            projections["claude"] = doc.get("mcpServers", {})
+            if not managed_names:
+                managed_names = DEFAULT_MCP_SERVERS.keys() & projections["claude"].keys()
+
+    if not managed_names or not (recorded or registered or ownership.surfaces or projections):
+        return None
+    for harness, path in _CONFIG_PATH_BY_MANAGED_SURFACE.items():
+        if harness in projections or (harness not in registered and harness not in ownership.surfaces):
+            continue
+        try:
+            fd = _open_relative_regular_file(pinned.fd, path)
+            with os.fdopen(fd, "rb") as stream:
+                servers = _parse_mcp_surface_servers(stream.read(), path)
+        except (OSError, SurfacePathRefusalError):
+            continue  # The sync preflight reports unusable destinations.
+        if harness == "grok":
+            # Native Grok configurations can mix managed and operator-owned entries.
+            owned = ownership.surfaces.get(harness, {})
+            servers = {name: servers[name] for name in owned if name in servers}
+        projections[harness] = servers
+
+    preserved: dict[str, Mapping[str, Any]] = {}
+    for name in sorted(managed_names):
+        source = next((harness for harness, servers in projections.items() if isinstance(servers.get(name), dict)), None)
+        recorded_wiring = recorded.get(name)
+        wiring = recorded_wiring
+        spec = projections[source][name] if source is not None else {}
+        managed_projections = tuple(
+            servers[name]
+            for harness, servers in projections.items()
+            if (harness in registered or name in ownership.surfaces.get(harness, {}))
+            and isinstance(servers.get(name), Mapping)
+        )
+        # Install and update adopt intentional edits to the root registration.
+        # Repair, doctor and implicit sync replay the ledger's declaration.
+        if wiring is None or (source == "claude" and not recover_missing):
+            if source is None:
+                raise _ManagedMcpSpecUnavailable(BOOTSTRAP_MANIFEST_NAME, f"cannot recover launch wiring for {name}")
+            wiring = _mcp_launch_spec(spec)
+            wiring.pop("headers", None)
+            if recorded_wiring is None:
+                if headers := _recover_legacy_mcp_headers(name, spec, managed_projections):
+                    wiring["headers"] = headers
+            elif _mcp_url_origin_changed(recorded_wiring.get("url"), wiring.get("url")):
+                if spec.get("headers", {}) != {}:
+                    raise _ManagedMcpSpecUnavailable(
+                        BOOTSTRAP_MANIFEST_NAME, f"headers for {name} require an explicit spec after an origin change",
+                    )
+            elif "headers" in recorded_wiring:
+                wiring["headers"] = recorded_wiring["headers"]
+        launch_changed = source == "claude" and not recover_missing and wiring != recorded_wiring
+        wiring = _recover_mcp_launch_spec(name, wiring, managed_projections)
+        if ownership.env_specs is None:
+            snapshot = _legacy_mcp_env_snapshot(
+                name, source, projections, ownership.surfaces, use_builtin_keys=recorded_wiring is None,
+            ) if source else {}
+        else:
+            snapshot = ownership.env_specs.get(name, {})
+        if launch_changed:
+            shared = snapshot.get("env", {})
+            claude_scope = ownership.surfaces.get("claude", {}).get(name, {})
+            scoped = set(snapshot.get("env_by_harness", {}).get("claude", {})).union(
+                claude_scope.get("scoped_env_keys", ())
+            )
+            managed = (shared.keys() & set(claude_scope.get("env_keys", ()))) - scoped
+            updates = {
+                key: value for key, value in _server_env(spec).items() if key in managed and isinstance(value, str)
+            }
+            if updates:
+                snapshot = {**snapshot, "env": {**shared, **updates}}
+        preserved[name] = wiring | _recover_mcp_env(name, snapshot, projections, ownership.surfaces)
+    return preserved
 
 
 def _mcp_servers_from_manifest(target: Path, manifest: Mapping[str, object]) -> Mapping[str, Mapping[str, Any]] | None:
     """Reconstruct the managed MCP mapping from abort-snapshot provenance.
 
-    A presync abort on a fresh install persists only the sorted server-name
-    list (no config surfaces yet). Repair can recover the launch specs by
+    A legacy presync abort persisted only the sorted server-name list
+    (no config surfaces yet). Repair can recover the launch specs by
     intersecting those names with the install-time default map resolved for
     this target/ref.
     """
@@ -2573,15 +2721,19 @@ def doctor(
     if not is_package_source and not is_worktree_source:
         findings.extend(_doctor_generated_surfaces(target, clone, manifest, override_root))
 
-    if mcp_servers is None:
+    recorded_mcp = None
+    if mcp_servers is None or _MCP_SERVER_SPECS_KEY in manifest:
         try:
-            mcp_servers = _preserved_mcp_servers(target, manifest, recover_missing=True, require_ownership=True)
+            recorded_mcp = _preserved_mcp_servers(target, manifest, recover_missing=True, require_ownership=True)
         except _ManagedMcpSpecUnavailable as exc:
             findings.append(exc.finding())
         except SurfacePathRefusalError as exc:
             findings.append({"kind": "config_drift", "path": BOOTSTRAP_MANIFEST_NAME, "detail": str(exc)})
-    if mcp_servers:
-        findings.extend(_doctor_mcp_config_drift(target, manifest, mcp_servers))
+    if recorded_mcp:
+        findings.extend(_doctor_mcp_config_drift(target, manifest, recorded_mcp))
+    if mcp_servers and mcp_servers != recorded_mcp:
+        findings.extend(f for f in _doctor_mcp_config_drift(target, manifest, mcp_servers) if f not in findings)
+    findings.extend(_doctor_mcp_launch_readiness(target, manifest))
 
     # implementation note A1: the shim console-script check inspects the INSTALLED local
     # server map, not the caller-supplied one, so it fires on the operator path
@@ -2630,9 +2782,11 @@ def doctor(
     # surface it; repair re-heals the artifact via maybe_provision_embeddings.
     # internal: reinject readiness rides the same opt-in seam [OBS-08].
     if include_embedding_state:
-        findings.extend(_doctor_embedding_artifacts(target))
-        findings.extend(_doctor_reinject_readiness(target))
-        findings.extend(_doctor_embedding_backfill_gap(target))
+        artifacts = _doctor_embedding_artifacts(target)
+        findings.extend(artifacts)
+        if not any(finding["kind"] == "embedding_artifact_env_unreadable" for finding in artifacts):
+            findings.extend(_doctor_reinject_readiness(target))
+            findings.extend(_doctor_embedding_backfill_gap(target))
 
     return _with_claude_permissions(target, findings)
 
@@ -2752,10 +2906,14 @@ def _doctor_embedding_artifacts(target: Path) -> list[Finding]:
     try:
         if _doctor_embeddings_disabled(target):
             return findings
+        env_vars = parse_embedding_env_file(target)
     except _EmbeddingEnvUnavailable:
         return findings
-
-    env_vars = parse_embedding_env_file(target)
+    except (OSError, UnicodeError):
+        return [{
+            "kind": "embedding_artifact_env_unreadable", "path": rel_env, "severity": "warning",
+            "message": "Embedding settings are unreadable. Run `workbay embeddings --enable` to regenerate them.",
+        }]
 
     model = env_vars.get("WORKBAY_HANDOFF_EMBEDDING_MODEL", "").strip()
     tokenizer = env_vars.get("WORKBAY_HANDOFF_EMBEDDING_TOKENIZER", "").strip()
@@ -3637,6 +3795,152 @@ def _doctor_mcp_config_drift(
         return []
     report = sync_mcp_configs(target, mcp_servers, surfaces=surfaces, check_only=True)
     return [{"kind": "config_drift", "path": s.path} for s in report.surfaces if s.drift]
+
+
+_DIRECT_HANDOFF_EMBEDDINGS_PROBE = """
+import os
+import sys
+from workbay_handoff_mcp import cli
+from workbay_handoff_mcp.api import _check_embedding_provider
+
+launch_args = sys.argv[1:]
+if cli._build_parser().parse_args(launch_args).subcommand != 'serve-stdio':
+    raise SystemExit(2)
+
+def check_provider(*args, **kwargs):
+    # Observe what the serving entry point actually loaded before it starts
+    # the server. Passing an explicit env bypasses doctor-only file loading.
+    check = _check_embedding_provider(dict(os.environ))
+    if not check.get('configured'):
+        print('unconfigured')
+    elif not check.get('artifacts_verified'):
+        print('invalid_artifacts')
+    elif not check.get('runtime_available'):
+        print('runtime_missing')
+    else:
+        print('ready')
+    raise SystemExit(0)
+
+cli.build_handoff_mcp = check_provider
+cli.main(launch_args)
+"""
+
+
+def _probe_direct_handoff_embeddings(
+    target: Path, command: str, args: tuple[str, ...], env_overrides: Mapping[str, str],
+) -> str:
+    from workbay_bootstrap.external import ExternalCallTimeout, run_external
+    from workbay_bootstrap.runtime_interp import resolve_tool_console, resolve_tool_python
+
+    console = resolve_tool_console("mcp-workbay-handoff")
+    resolved = shutil.which(command)
+    if not console or not resolved or Path(resolved).resolve() != Path(console).resolve():
+        return "unverified_console"
+    python = resolve_tool_python("mcp-workbay-handoff")
+    if not python:
+        return "unverified_console"
+    try:
+        proc = run_external(
+            [python, "-I", "-B", "-c", _DIRECT_HANDOFF_EMBEDDINGS_PROBE, *args],
+            call_class="probe", timeout_override=10, cwd=target,
+            env={**os.environ, **env_overrides}, check=False, capture_output=True, text=True,
+        )
+    except ExternalCallTimeout:
+        return "timeout"
+    except OSError:
+        return "unverified_console"
+    return proc.stdout.strip() if proc.returncode == 0 else "unverified_console"
+
+
+def _doctor_mcp_launch_readiness(target: Path, manifest: Mapping[str, object]) -> list[Finding]:
+    from workbay_bootstrap.embedding_provision import EMBEDDING_ENV_REL, parse_embedding_env_file
+    from workbay_bootstrap.mcp_sync import _assert_contained_surface_path
+
+    names = manifest.get("mcp_servers")
+    if not isinstance(names, list) or not names:
+        return []
+    findings: list[Finding] = []
+    forms: dict[str, set[str]] = {}
+    probes: dict[tuple[Path, str, tuple[str, ...], tuple[tuple[str, str], ...]], str] = {}
+    env_path = target / EMBEDDING_ENV_REL
+    policy = manifest.get("embeddings_operator_policy")
+    selected_policy = policy.get("embeddings_policy") if isinstance(policy, dict) else None
+    expect_embeddings = selected_policy != "off" and (
+        selected_policy in ("preferred", "required") or manifest.get("embeddings_mode") == "verified" or env_path.is_file()
+    )
+    file_env = {}
+    if expect_embeddings:
+        try:
+            file_env = parse_embedding_env_file(target)
+        except (OSError, UnicodeError):
+            file_env = None
+    statuses = {
+        "unconfigured": "the serving process has no configured embedding provider",
+        "invalid_artifacts": "the serving process could not verify the model and tokenizer pins",
+        "runtime_missing": "the serving interpreter lacks the embeddings runtime dependencies",
+        "timeout": "the serving interpreter probe timed out",
+        "unverified_console": "the registered console could not be qualified for the embedding probe",
+    }
+    for harness in _registered_managed_surfaces(manifest):
+        path = _CONFIG_PATH_BY_MANAGED_SURFACE[harness]
+        try:
+            _assert_contained_surface_path(target, path)
+        except SurfacePathRefusalError:
+            continue
+        servers = _read_mcp_surface_servers(target, path)
+        for name in names:
+            if not isinstance(name, str) or not isinstance(spec := servers.get(name), dict):
+                continue
+            form = _mcp_launch_form(name, spec)
+            forms.setdefault(name, set()).add(form)
+            if name != "workbay-handoff-mcp" or form != "direct":
+                continue
+            args = spec.get("args")
+            if not isinstance(args, list) or "serve-stdio" not in args or not all(isinstance(arg, str) for arg in args):
+                findings.append({
+                    "kind": "mcp_launch_readiness", "path": path, "severity": "warning",
+                    "message": f"{name} is registered directly without `serve-stdio`. "
+                    "Correct the args and run `workbay mcp-sync --target . --mcp-servers PATH --apply`.",
+                })
+                continue
+            overrides = {
+                key: value for key, value in _server_env(spec).items()
+                if isinstance(value, str) and (
+                    key.startswith("WORKBAY_HANDOFF_EMBEDDING") or key == "WORKBAY_REINJECT_SEMANTIC"
+                )
+            }
+            if selected_policy == "off" or not (expect_embeddings or overrides):
+                continue
+            if file_env is None:
+                reason = f"{EMBEDDING_ENV_REL} could not be read"
+            else:
+                gate = "WORKBAY_HANDOFF_EMBEDDINGS_DISABLED"
+                disabled = (overrides.get(gate, os.environ.get(gate, "")).strip() or file_env.get(gate, ""))
+                if disabled.strip().lower() in {"1", "true", "yes"}:
+                    continue
+                cwd_spec = spec.get("cwd")
+                cwd = target / cwd_spec if isinstance(cwd_spec, str) else target
+                command = spec["command"]
+                if "/" in command:
+                    command = str(cwd / command)
+                key = (cwd, command, tuple(args), tuple(sorted(overrides.items())))
+                if key not in probes:
+                    probes[key] = _probe_direct_handoff_embeddings(cwd, command, tuple(args), overrides)
+                status = probes[key]
+                if status == "ready":
+                    continue
+                reason = statuses.get(status, "the serving interpreter returned an invalid embedding receipt")
+            findings.append({
+                "kind": "mcp_embedding_readiness", "path": path, "severity": "warning",
+                "message": f"{name} direct launch cannot confirm embeddings from {EMBEDDING_ENV_REL} because {reason}. "
+                "Refresh the handoff runtime with `workbay install --target . --with-embeddings` or restore the launcher "
+                "with `workbay mcp-sync --target . --mcp-servers default --apply`.",
+            })
+    findings.extend({
+        "kind": "mcp_launch_form", "path": BOOTSTRAP_MANIFEST_NAME, "severity": "info",
+        "message": f"{name} is registered as {', '.join(sorted(registered_forms))}.",
+    } for name, registered_forms in sorted(forms.items()))
+    return findings
 
 
 def _shim_primary_checkout_root(target: Path) -> Path | None:
@@ -5758,10 +6062,9 @@ def update(
     pin fields and those replacement flags; it never falls back to clone or
     ambient uv-receipt resolution.
 
-    When ``mcp_servers`` is omitted, managed installs preserve their existing
-    ``.mcp.json`` registration so config surfaces and init-state still
-    refresh. ``enforce_required_surfaces`` defaults to ``True`` to match the
-    install CLI contract.
+    When ``mcp_servers`` is omitted, ``install`` resolves the recorded MCP
+    registration under its writer lock. ``enforce_required_surfaces`` defaults
+    to ``True`` to match the install CLI contract.
 
     The recorded ``profile`` is preserved. Legacy manifests without that
     field use install's ``all`` default; an invalid recorded value is refused
@@ -5807,8 +6110,6 @@ def update(
         raise ValueError(
             "update for a git_overlay install requires --remote-ref (the new tag/branch/sha to refresh the overlay to)."
         )
-    if mcp_servers is None:
-        mcp_servers = _preserved_mcp_servers(target, manifest)
     override_root = _discover_plugin_override_root(
         target,
         manifest=manifest,
@@ -5830,6 +6131,8 @@ def update(
             remote_url=gitonly_url,
             remote_ref=gitonly_ref,
             mcp_servers=mcp_servers,
+            with_codebase_graph=None,
+            inherit_mcp_servers=mcp_servers is None,
             plugin_overrides=override_root,
             reset_overrides=reset_overrides,
             backup_overrides=backup_overrides,
@@ -5844,6 +6147,8 @@ def update(
             target=target,
             source="worktree",
             mcp_servers=mcp_servers,
+            with_codebase_graph=None,
+            inherit_mcp_servers=mcp_servers is None,
             plugin_overrides=override_root,
             reset_overrides=reset_overrides,
             backup_overrides=backup_overrides,
@@ -5865,6 +6170,8 @@ def update(
             remote_url=remote_url,
             remote_ref=remote_ref,
             mcp_servers=mcp_servers,
+            with_codebase_graph=None,
+            inherit_mcp_servers=mcp_servers is None,
             plugin_overrides=override_root,
             reset_overrides=reset_overrides,
             backup_overrides=backup_overrides,
@@ -6153,7 +6460,7 @@ def repair(
 
     Config drift (``.mcp.json`` / ``.vscode/mcp.json`` /
     ``.codex/config.toml`` / ``.cursor/mcp.json``) is repaired by
-    ``sync_mcp_configs`` when ``mcp_servers`` is supplied. A typed
+    ``sync_mcp_configs`` using the recorded declaration or an explicit ``mcp_servers`` map. A typed
     refusal (``invalid_codex_config``, ``invalid_surface_path``, or any
     other ``_is_refusal`` action) is skipped, never repaired, and
     raises :class:`RepairMcpSyncRefusedError` so the CLI exits nonzero.
@@ -6279,11 +6586,14 @@ def repair(
         return _finish_repair(target, no_embeddings=no_embeddings, repaired=selfhost_repaired, skipped=selfhost_skipped)
 
     manifest = _load_manifest(target, check_schema=True)
+    use_recorded_mcp = False
     if mcp_servers is None:
         try:
             mcp_servers = _preserved_mcp_servers(target, manifest, recover_missing=True)
         except _ManagedMcpSpecUnavailable as exc:
             raise RepairMcpSyncRefusedError({"repaired": mode_repairs, "skipped": [exc.finding()]}, str(exc)) from exc
+        # Recheck inferred headers under the sync writer lock before applying.
+        use_recorded_mcp = mcp_servers is not None
     if mcp_servers is None:
         mcp_servers = _mcp_servers_from_manifest(target, manifest)
     presync_repairs, presync_skips = _repair_failed_presync_install(target, manifest, mcp_servers)
@@ -6342,7 +6652,13 @@ def repair(
             _MANAGED_SURFACE_BY_CONFIG_PATH[p] for p in config_drift_paths if p in _MANAGED_SURFACE_BY_CONFIG_PATH
         ]
         if drifted_surfaces:
-            mcp_sync_report = sync_mcp_configs(target, mcp_servers, surfaces=drifted_surfaces, check_only=False)
+            try:
+                mcp_sync_report = sync_mcp_configs(
+                    target, None if use_recorded_mcp else mcp_servers, surfaces=drifted_surfaces,
+                )
+            except _ManagedMcpSpecUnavailable as exc:
+                skipped.append(exc.finding())
+                raise RepairMcpSyncRefusedError({"repaired": repaired, "skipped": skipped}, str(exc)) from exc
     mcp_sync_by_path = {s.path: s for s in (mcp_sync_report.surfaces if mcp_sync_report is not None else ())}
 
     agy_findings: list[Finding] = []

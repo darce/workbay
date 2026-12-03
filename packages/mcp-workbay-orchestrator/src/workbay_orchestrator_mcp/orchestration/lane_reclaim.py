@@ -25,6 +25,7 @@ import importlib.util
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -44,6 +45,9 @@ from workbay_handoff_mcp import (
     latest_lane_landing as _handoff_latest_lane_landing,
 )
 from workbay_handoff_mcp.lanes_api import get_lane as _handoff_get_lane
+from workbay_handoff_mcp.runtime import RuntimeNotConfiguredError
+from workbay_handoff_mcp.shared_primitives import LIVE_ACTIVE_STATUSES
+from workbay_handoff_mcp.shared_write_context import WorktreeNotFoundError
 
 from workbay_orchestrator_mcp.lanes_support import TERMINAL_LANE_STATUSES
 from workbay_orchestrator_mcp.orchestration.git_lock import classify_git_failure
@@ -267,7 +271,7 @@ class ReclaimVerdict:
 
 @dataclass
 class ReclaimCandidate:
-    """One terminal-on-disk lane evaluated by the Slice-2 scan.
+    """One terminal lane evaluated by the scan.
 
     Stores the whole ``ReclaimVerdict`` so a refusal's ``observed`` map remains
     diagnosable [OBS-06]. ``recorded`` reports whether the ledger holds the
@@ -1787,6 +1791,31 @@ def _paths_equal(
         return str(a) == str(b)
 
 
+def _worktree_path_absent(path: Path) -> bool:
+    """Distinguish a gone directory entry from a symlink, file, or unreadable path."""
+    try:
+        path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    return False
+
+
+def _live_task_target_for_worktree(root: Path, resolved: Path) -> str | None:
+    """Find a live handoff owner of the canonical path across all tasks."""
+    placeholders = ",".join("?" for _ in LIVE_ACTIVE_STATUSES)
+    with _scan_read_connection() as conn:
+        targets = conn.execute(
+            "SELECT task_ref, target_worktree_path FROM handoff_state "
+            f"WHERE status IN ({placeholders}) AND target_worktree_path IS NOT NULL",
+            LIVE_ACTIVE_STATUSES,
+        ).fetchall()
+    for target in targets:
+        path = target["target_worktree_path"].strip()
+        if path and _resolve_lane_worktree_path(root, Path(path).expanduser()).resolve() == resolved:
+            return str(target["task_ref"])
+    return None
+
+
 def _seam_envelope_ok(env: Any) -> bool:
     """True only when the seam reported an explicit healthy envelope.
 
@@ -1999,6 +2028,8 @@ def lane_worktree_reclaimable(
         porcelain = _worktree_status(worktree)
     observed["status_porcelain"] = porcelain
     if worktree is not None and porcelain is None:
+        if _worktree_path_absent(worktree):
+            return _refuse("worktree_absent", observed)
         return _refuse("status_unreadable", observed)
     if porcelain:
         return _refuse("dirty_tree", observed)
@@ -2044,6 +2075,21 @@ def lane_worktree_reclaimable(
             path_ok = False
             path_notes.append(f"resolve_error:{exc}")
             observed["worktree_resolve_error"] = str(exc)
+
+        if path_ok:
+            try:
+                live_task = _live_task_target_for_worktree(root, resolved)
+            except RuntimeNotConfiguredError:
+                # Standalone callers can supply the ledger read seams without
+                # a runtime. The production handoff reads above require one.
+                live_task = None
+            except (OSError, RuntimeError, sqlite3.Error) as exc:
+                observed["failed_seam"] = "live_task_target_lookup"
+                observed["live_task_target_lookup_error"] = str(exc)
+                return _refuse("seam_unavailable", observed)
+            if live_task is not None:
+                observed["live_task_ref"] = live_task
+                return _refuse("live_task_target_worktree", observed)
 
         if target_worktree_path and _paths_equal(worktree, target_worktree_path, orchestrator_root=root):
             path_ok = False
@@ -3051,7 +3097,7 @@ def scan_terminal_lanes(
     progress: Any | None = None,
     log: Any | None = None,
 ) -> ScanResult:
-    """Scan ``worktree_lanes`` for terminal rows whose worktree still exists.
+    """Scan terminal ``worktree_lanes`` rows for worktree and branch verdicts.
 
     Always returns a ``ScanResult`` (tuple subclass of candidates) so every
     path exposes the same question surface [AGT-10][CON-05]
@@ -3067,9 +3113,13 @@ def scan_terminal_lanes(
       scan was refused or a branch ledger write did not land.
 
     For each match, evaluates ``lane_worktree_reclaimable`` and records the
-    verdict via ``record_reclaim_candidate``. Evaluation is a read-only pass;
-    ledger writes are queued and flushed afterwards in bounded chunks so a
-    slow git/OS probe never holds the shared RESERVED lock [DBG-06][OBS-08].
+    verdict via ``record_reclaim_candidate``. A recorded path that is gone
+    receives a negative ``worktree_absent`` verdict. The scan evaluates the
+    branch independently and marks the scan incomplete if its write fails.
+    The candidate still carries both verdicts and their recording flags.
+    Evaluation is a read-only pass. Ledger writes are queued and flushed
+    afterwards in bounded chunks so a slow git/OS probe never holds the
+    shared RESERVED lock [DBG-06][OBS-08].
     Removes nothing. Keyword-only so ``task_ref`` cannot be swapped with a path
     by positional call order.
 
@@ -3306,6 +3356,12 @@ def scan_terminal_lanes(
                 orchestrator_root=root,
                 checked_out_by_branch=checked_out_by_branch,
             )
+            worktree_absent = (
+                worktree_target is None
+                and state_pair.startswith("absent+")
+                and bool(worktree_path.strip())
+                and _worktree_path_absent(_resolve_lane_worktree_path(root, worktree_path))
+            )
             examined_count += 1
             state_counted = True
             emit_progress(examined_count, len(lanes))
@@ -3340,12 +3396,11 @@ def scan_terminal_lanes(
                 branch_target = lane_id
             if not git_backed and lane_branch_reclaimable is _LANE_BRANCH_RECLAIMABLE_IMPL:
                 # No local git metadata at orchestrator_root: the worktree
-                # filter is the whole candidate set. A missing path or plain
-                # file must not become a branch-only scan hit (S2PATH-01).
+                # verdict stands alone, including when the path is absent.
                 # A replaced predicate (test seam) still runs so patched
                 # callers keep seeing the branch half.
                 branch_target = None
-            if worktree_target is None and branch_target is None:
+            if worktree_target is None and branch_target is None and not worktree_absent:
                 continue
             if worktree_target is not None:
                 lane_id, worktree_path = worktree_target
@@ -3460,10 +3515,15 @@ def scan_terminal_lanes(
                         sibling_lanes=lanes_by_task.get(row_task_ref, []),
                     )
             else:
-                verdict = ReclaimVerdict(
-                    reclaimable=False,
-                    reason="worktree_missing",
-                    observed={"task_ref": row_task_ref, "lane_id": lane_id},
+                verdict = _refuse(
+                    "worktree_absent" if worktree_absent else "worktree_missing",
+                    {
+                        "task_ref": row_task_ref,
+                        "lane_id": lane_id,
+                        "worktree_path": worktree_path,
+                        "branch": raw_lane.get("branch"),
+                        "branch_tip_sha": raw_lane.get("branch_tip_sha"),
+                    },
                 )
             verdict = _normalize_scan_git_timeout(verdict)
             _count_failed_seam(failed_seams, verdict)
@@ -3540,7 +3600,7 @@ def scan_terminal_lanes(
             branch_recorded=(row_task_ref, lane_id, True) in skipped_verdicts,
         )
         candidates.append(candidate)
-        if worktree_target is not None:
+        if worktree_target is not None or worktree_absent:
             queue_write(
                 _PendingScanWrite(
                     task_ref=row_task_ref,
@@ -3580,6 +3640,7 @@ def scan_terminal_lanes(
             writes_attempted += 1
             recorded = False
             write_error_type: str | None = None
+            candidate = pending.candidate
 
             def _record_log(level: str, event: str, **fields: Any) -> None:
                 nonlocal write_error_type
@@ -3589,6 +3650,14 @@ def scan_terminal_lanes(
                     error_type = fields.get("error_type")
                     if isinstance(error_type, str) and error_type:
                         write_error_type = error_type
+                    # Keep the absent checkout visible in the CLI's degraded diagnostics.
+                    if not pending.branch and candidate is not None and pending.verdict.reason == "worktree_absent":
+                        fields.update(
+                            reason=pending.verdict.reason,
+                            worktree_path=candidate.worktree_path,
+                            reclaimable=False,
+                            recorded=False,
+                        )
                 _safe_log(log, level, event, **fields)
 
             try:
@@ -3607,7 +3676,7 @@ def scan_terminal_lanes(
                             task_ref=pending.task_ref,
                             lane_id=pending.lane_id,
                             verdict=pending.verdict,
-                            log=log,
+                            log=_record_log,
                         )
                     )
             except Exception as write_exc:  # noqa: BLE001 — one write must not abort a batch
@@ -3618,10 +3687,13 @@ def scan_terminal_lanes(
                     lane=pending.lane_id,
                     task_ref=pending.task_ref,
                     error=str(write_exc),
-                    error_type=type(write_exc).__name__,
+                    error_type=(
+                        WorktreeNotFoundError.__name__
+                        if isinstance(write_exc, WorktreeNotFoundError)
+                        else type(write_exc).__name__
+                    ),
                 )
                 recorded = False
-            candidate = pending.candidate
             if pending.branch:
                 if candidate is not None:
                     candidate.branch_recorded = recorded
@@ -3634,6 +3706,13 @@ def scan_terminal_lanes(
                 if candidate is not None:
                     candidate.recorded = recorded
                 if not recorded:
+                    # A gone lane path can also be the task's missing authoring
+                    # checkout. Its negative verdict still stands in the report.
+                    if (
+                        pending.verdict.reason == "worktree_absent"
+                        and write_error_type == WorktreeNotFoundError.__name__
+                    ):
+                        continue
                     unrecorded_lanes.append(pending.lane_id)
 
     # Evaluated but unflushed rows are explicitly unrecorded and must be

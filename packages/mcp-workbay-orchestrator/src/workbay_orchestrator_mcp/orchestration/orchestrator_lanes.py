@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Optional
 from uuid import uuid4
 
+from workbay_handoff_mcp.shared_write_context import WorktreeNotFoundError
 from workbay_protocol import resolve_env_alias
 
 from workbay_orchestrator_mcp.orchestration import worktree_root
@@ -2740,8 +2741,6 @@ def record_reclaim_candidate(
     False when the write cannot be trusted. Never raises — mirrors
     ``record_lane_landing``.
     """
-    from workbay_handoff_mcp import record_decision  # noqa: PLC0415
-
     # Match latest_reclaim_candidate's strip normalisation so the writer and
     # reader compose the same decision id (PLAN0181-S2WSTRIP-01) [CON-05][OBS-12].
     # Refusals must log: callers ignore the False return (PLAN0181-S2RECFALSE-01)
@@ -2771,26 +2770,19 @@ def record_reclaim_candidate(
         )
         return False
 
-    rationale = _reclaim_candidate_rationale(verdict)
-    # Function-local import (PLAN0181-S2GATE2-MODULE-LEVEL-XPKG-IMPORT-01): a
-    # skewed handoff install must not fail the whole orchestrator_lanes import
-    # surface at load time. Same pattern as the other handoff imports here.
-    from workbay_handoff_mcp.lanes_recording import (  # noqa: PLC0415
-        branch_reclaim_candidate_decision_id,
-        reclaim_candidate_decision_id,
-    )
-
-    # Single shared constructor (PLAN0181-S2IDFMT-01); no dual-read fallback —
-    # a second format would reintroduce the ambiguity this encoding closes.
-    decision_id_builder = branch_reclaim_candidate_decision_id if _branch_verdict else reclaim_candidate_decision_id
-    decision_id = decision_id_builder(task_ref=task_ref, lane_id=lane_id)
-    # Stable session per lane: ON CONFLICT(task_ref, decision, session) with
-    # refresh_rationale_on_conflict collapses re-evaluations to one row
-    # (S2GROW-01) while keeping the latest verdict under newest-wins readers
-    # (S2CREATEDAT-01: rationale only, never created_at).
-    session = f"lane-{'branch-' if _branch_verdict else ''}reclaim-{lane_id}"
-
     try:
+        from workbay_handoff_mcp import record_decision  # noqa: PLC0415
+        from workbay_handoff_mcp.lanes_recording import (  # noqa: PLC0415
+            branch_reclaim_candidate_decision_id,
+            reclaim_candidate_decision_id,
+        )
+
+        rationale = _reclaim_candidate_rationale(verdict)
+        decision_id_builder = branch_reclaim_candidate_decision_id if _branch_verdict else reclaim_candidate_decision_id
+        decision_id = decision_id_builder(task_ref=task_ref, lane_id=lane_id)
+        # One stable session per lane lets conflict updates refresh the
+        # rationale in place while preserving the original created_at.
+        session = f"lane-{'branch-' if _branch_verdict else ''}reclaim-{lane_id}"
         raw = record_decision(
             session=session,
             decision=decision_id,
@@ -2809,6 +2801,17 @@ def record_reclaim_candidate(
             raw,
             source=f"record_decision(lane_reclaim_candidate:{lane_id})",
         )
+    except WorktreeNotFoundError as exc:
+        _safe_log(
+            log,
+            "ERROR",
+            "lane_reclaim_candidate_record_failed",
+            lane=lane_id,
+            task_ref=task_ref,
+            error_type=WorktreeNotFoundError.__name__,
+            target_branch=exc.target_branch,
+        )
+        return False
     except Exception as exc:  # noqa: BLE001 — never raise out of the scan cycle
         # Defensive log: a broken log callable must not convert a handled
         # ledger failure into an escaping exception [RLSE-05]

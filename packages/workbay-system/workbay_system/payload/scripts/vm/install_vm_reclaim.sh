@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # Run once per VM by the operator or VM bootstrap. This installer is not wired
 # into remote_agent.sh because it manages per-VM user systemd services.
 #
@@ -7,22 +7,18 @@
 # until ~/.local/state/workbay/vm-reclaim holds no pending-*.json. Older versions
 # cannot read a pending intent with "bytes_freed": null and fail every pass. An
 # intent kept by a recover_failed tombstone needs its permissions fixed first.
-set -euo pipefail
+set -eu
 
-script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+script_dir="$(CDPATH='' cd "$(dirname "$0")" && pwd)"
 reclaim_source="$script_dir/workbay_vm_reclaim.py"
-unit_names=(
-    workbay-vm-reclaim.service
-    workbay-vm-reclaim.timer
-    workbay-vm-reclaim-headroom.service
-    workbay-vm-reclaim-headroom.timer
-)
+headroom_unit=workbay-vm-reclaim-headroom.service
 config_home="${XDG_CONFIG_HOME:-$HOME/.config}"
 reclaim_destination="$HOME/.local/lib/workbay/workbay_vm_reclaim.py"
 unit_directory="$config_home/systemd/user"
 dry_run=0
 changed=0
 temporary_file=''
+headroom_source=''
 
 usage() {
     printf 'Usage: %s [--dry-run]\n' "${0##*/}" >&2
@@ -44,30 +40,28 @@ cleanup() {
     if [ -n "$temporary_file" ]; then
         rm -f "$temporary_file"
     fi
+    if [ -n "$headroom_source" ]; then
+        rm -f "$headroom_source"
+    fi
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
 file_mode_matches() {
-    local path="$1"
-    local expected="$2"
-    local actual
-
-    if actual="$(stat -c '%a' "$path" 2>/dev/null)"; then
+    if actual="$(stat -c '%a' "$1" 2>/dev/null)"; then
         :
-    elif actual="$(stat -f '%Lp' "$path" 2>/dev/null)"; then
+    elif actual="$(stat -f '%Lp' "$1" 2>/dev/null)"; then
         :
     else
         return 1
     fi
-    [ "$actual" = "$expected" ]
+    [ "$actual" = "$2" ]
 }
 
 install_file() {
-    local source="$1"
-    local destination="$2"
-    local mode="$3"
-    local destination_directory
+    source="$1"
+    destination="$2"
+    mode="$3"
 
     if [ ! -f "$source" ]; then
         printf 'Missing installer source: %s\n' "$source" >&2
@@ -98,10 +92,7 @@ install_file() {
 }
 
 systemd_units_ready() {
-    local unit
-    local enabled_state
-    local active_state
-    local ready=1
+    ready=1
 
     for unit in workbay-vm-reclaim.timer workbay-vm-reclaim-headroom.timer; do
         enabled_state=''
@@ -126,10 +117,17 @@ if [ ! -f /etc/systemd/system/workbay-vm-reclaim-owner-repair.service ]; then
     printf "Owner repair unit absent. Operator: ssh -t ubuntu@<host> 'sudo bash /path/to/workbay/scripts/vm/install_vm_reclaim_owner_repair.sh'\n" >&2
 fi
 
+# Use the reclaimer's shared 24 GiB and 15 percent headroom defaults when
+# installing the headroom service from the byte-only unit template.
+headroom_source="$(mktemp)"
+sed '/^ExecStart=/s/ --if-free-below [0-9][0-9]*$/ --trigger headroom/' \
+    "$script_dir/$headroom_unit" > "$headroom_source"
+
 install_file "$reclaim_source" "$reclaim_destination" 755
-for unit_name in "${unit_names[@]}"; do
+for unit_name in workbay-vm-reclaim.service workbay-vm-reclaim.timer workbay-vm-reclaim-headroom.timer; do
     install_file "$script_dir/$unit_name" "$unit_directory/$unit_name" 644
 done
+install_file "$headroom_source" "$unit_directory/$headroom_unit" 644
 
 if [ "$dry_run" -eq 1 ]; then
     if [ "$changed" -eq 1 ] || ! systemd_units_ready; then

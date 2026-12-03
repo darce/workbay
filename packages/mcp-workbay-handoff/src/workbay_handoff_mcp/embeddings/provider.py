@@ -41,7 +41,16 @@ from typing import TYPE_CHECKING, Literal, cast
 from urllib.parse import urlsplit
 
 from workbay_handoff_mcp.bounded_call import run_with_daemon_timeout, validate_timeout_seconds
-from workbay_handoff_mcp.embedding_env import ENV_API_DIM, ENV_API_KEY, ENV_API_MODEL, ENV_API_TIMEOUT, ENV_API_URL
+from workbay_handoff_mcp.embedding_env import (
+    ENV_API_DIM,
+    ENV_API_KEY,
+    ENV_API_MODEL,
+    ENV_API_TIMEOUT,
+    ENV_API_URL,
+    embedding_env_path,
+    embedding_workspace_root,
+    merge_embedding_env,
+)
 from workbay_handoff_mcp.embeddings.model_pin import (
     EMBEDDING_DIM,
     MAX_EMBED_CHARS,
@@ -55,6 +64,8 @@ from workbay_handoff_mcp.embeddings.model_pin import (
 
 if TYPE_CHECKING:
     import numpy as np
+
+    from workbay_handoff_mcp.config import RuntimeConfig
 
 # Sub-batch size for embed(): keeps tensors off the "one huge list" path.
 EMBED_SUB_BATCH_SIZE = 16
@@ -87,6 +98,38 @@ _VERIFY_CACHE_LOCK = threading.Lock()
 _EXTERNAL_VOLUME_WARNING_LOCK = threading.Lock()
 _WARNED_EXTERNAL_MODEL_PATHS: set[str] = set()
 _log = logging.getLogger("workbay_handoff_mcp")
+
+
+def resolve_embedding_env(
+    env: Mapping[str, str] | None = None, *, config: RuntimeConfig | None = None
+) -> dict[str, str]:
+    """Snapshot provider settings for the caller's worktree without changing the process env.
+
+    The last file assignment wins for each key, with nonempty process values
+    taking precedence.
+    Explicit mappings are already resolved by their caller. Standalone users
+    without a runtime keep their process-only configuration.
+    """
+    if env is not None:
+        return dict(env)
+
+    from workbay_handoff_mcp.runtime import RuntimeNotConfiguredError, get_runtime_config
+
+    environment = os.environ.copy()
+    if config is None:
+        try:
+            config = get_runtime_config()
+        except RuntimeNotConfiguredError:
+            return environment
+    caller = config.git_workspace_root or config.workspace_root
+    try:
+        # Only probe Git when the caller or an ancestor could supply a pin.
+        # Git decides which worktree owns the pin when there is a candidate.
+        if any(embedding_env_path(path).is_file() for path in (caller, *caller.parents)):
+            environment.update(merge_embedding_env(embedding_workspace_root(caller), environment))
+    except (OSError, UnicodeError) as exc:
+        _log.warning("could not load .workbay/embedding.env: %s", exc)
+    return environment
 
 
 def resolve_embedding_threads(env: Mapping[str, str] | None = None) -> int:
@@ -223,7 +266,7 @@ def _missing_provider_keys(env: Mapping[str, str]) -> tuple[str, ...]:
     if any(env.get(key, "").strip() for key in _API_REQUIRED_KEYS):
         return tuple(key for key in _API_REQUIRED_KEYS if not env.get(key, "").strip())
     artifacts = _artifact_env(env)
-    return tuple(key for key in _ONNX_REQUIRED_KEYS if not artifacts.get(key))
+    return tuple(key for key in _ONNX_REQUIRED_KEYS if not (artifacts.get(key) or "").strip())
 
 
 class EmbeddingArtifactError(RuntimeError):
@@ -285,7 +328,7 @@ def embedding_unavailable_reason(
         if isinstance(exc, (EmbeddingArtifactError, ImportError)):
             return "deps_or_model_missing"
         return "error"
-    source = os.environ if env is None else env
+    source = resolve_embedding_env(env)
     if _embeddings_disabled(source):
         return "disabled"
     if _missing_provider_keys(source):
@@ -616,7 +659,7 @@ class EmbeddingProvider:
         uses explicitly pinned artifact paths or a packaged model directory.
         Provider resolution does not open artifacts or contact the endpoint.
         """
-        source = os.environ if env is None else env
+        source = resolve_embedding_env(env)
         spec = _provider_spec(source)
         return None if spec is None else cls._from_spec(spec, source)
 
@@ -1099,8 +1142,7 @@ def probe_embedding_provider(
     means the provider is ready for index selection by ``model_id``.
     API reachability is checked on embed.
     """
-    source = os.environ if env is None else env
-    env_dict = dict(source)
+    env_dict = resolve_embedding_env(env)
     unavailable = embedding_unavailable_reason(env_dict)
     if unavailable == "disabled":
         return EmbeddingProviderProbe(None, "disabled")
