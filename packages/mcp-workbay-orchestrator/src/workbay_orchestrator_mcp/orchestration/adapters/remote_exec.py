@@ -5335,6 +5335,7 @@ def _backend_result_from_worker_payload(payload: dict[str, Any]) -> BackendResul
     nested = payload
     while True:
         nested.pop("adapter_refusal", None)
+        nested.pop("pre_model_stop", None)
         if nested.get("outcome") == "remote_job_pending":
             nested.pop("outcome")
         if nested.get("resumable_reason") == "remote_job_pending":
@@ -5688,6 +5689,7 @@ def _remote_unavailable_result(
     model: str,
     effort: str | None,
     raw_payload: dict | None = None,
+    pre_model_refusal_reason: str | None = None,
 ) -> BackendResult:
     """Typed fail-closed result for a transport failure (implementation note S3).
 
@@ -5701,7 +5703,20 @@ def _remote_unavailable_result(
     floor or lane cap) may attach an ``admission_deferred`` marker so the
     orchestrator can recover via a fresh re-dispatch (admission is re-checked)
     while keeping ``handoff_action="needs_guidance"`` as the fail-safe default.
+
+    A pre-model transport refusal carries one reason for diagnosis, retry
+    policy, and review-cycle settlement.
     """
+    payload = _typed_payload(raw_payload)
+    if pre_model_refusal_reason is not None:
+        payload.update({
+            "failure_reason": pre_model_refusal_reason,
+            "refusal_reason": pre_model_refusal_reason,
+            REFUSAL_CAUSE_KEY: pre_model_refusal_reason,
+            TRANSPORT_FAILURE_KEY: True,
+            "pre_model_stop": True,
+            "retryable": False,
+        })
     return BackendResult(
         handoff_action="needs_guidance",
         summary=summary,
@@ -5710,7 +5725,7 @@ def _remote_unavailable_result(
         blockers=[blocker],
         response_model=model,
         reasoning_effort=effort,
-        raw_payload=_typed_payload(raw_payload),
+        raw_payload=payload,
     )
 
 
@@ -10230,6 +10245,9 @@ class RemoteExecAdapter(BackendAdapter):
             # reopen them under its receipt lock; a dictionary is never proof.
             raw["provider_refusal_proof"] = provider_refusal
             if not cycle_engine_owned:
+                from ..pass_outcome_class import remote_pre_model_refusal_reason
+
+                transport_refusal = remote_pre_model_refusal_reason(raw)
                 actual_outcome = ("dispatch_refused" if provider_refusal else
                                   detached_pass_outcome(raw) or ("dispatch_refused" if constructor_refusal else "error"))
                 provenance_evidence = raw.get("source_provenance")
@@ -10276,10 +10294,13 @@ class RemoteExecAdapter(BackendAdapter):
                         raw["native_pre_model_refusal_error"] = type(exc).__name__
                 raw["review_cycle_settlement"] = asdict(settle_actual(
                     worktree_path, cycle_receipt["identity"], outcome=actual_outcome,
-                    model_started=isinstance(provenance_evidence, dict) and provenance_evidence.get("model_process_started") is True,
+                    model_started=(
+                        (isinstance(provenance_evidence, dict) and provenance_evidence.get("model_process_started") is True)
+                        or (transport_refusal is not None and (routing_effective is not None or bool(stamped.token_usage)))
+                    ),
                     judgment=bool(result_file.is_file() and result_file.stat().st_size),
                     commit_landed=bool(stamped.changed_files) or _worktree_head_sha(worktree_path) != head_sha,
-                    refusal_reason="provider_model_refused" if provider_refusal else None,
+                    refusal_reason="provider_model_refused" if provider_refusal else transport_refusal,
                     provider_refusal=provider_refusal,
                 ))
                 provider_receipt = raw["review_cycle_settlement"].get("provider_refusal")
@@ -13096,66 +13117,52 @@ class RemoteExecAdapter(BackendAdapter):
                 )
 
             if rc == _RC_HOST_UNCONFIGURED:
-                # Exit 78 is shared: genuine host-unconfigured OR flock missing on the
-                # VM (same-branch collision guard). Discriminate from stderr so the
-                # operator is not sent to set WORKBAY_REMOTE_GATE_HOST when the host
-                # is configured and the VM image simply lacks util-linux.
-                stderr_l_78 = (stderr_tail or "").lower()
-                # Match every flock producer remote_agent.sh can emit, not one
-                # phrasing. The sandbox reaper's guard reports the typed code
-                # `reap_flock_unavailable`, which does not contain the spaced
-                # phrase; matching only that phrase told the operator to set
-                # WORKBAY_REMOTE_GATE_HOST on an already-configured host.
-                if any(token in stderr_l_78 for token in ("flock unavailable", "flock_unavailable", "flock required")):
-                    return _envelope(
-                        _remote_unavailable_result(
-                            summary=f"{self.backend_id} unavailable: flock missing on the VM",
-                            blocker=(
-                                "flock unavailable on the remote VM (remote_agent.sh exit 78): "
-                                "the VM image lacks util-linux/flock required for the same-branch "
-                                "collision guard and the sandbox reaper lock — install util-linux "
-                                "on the VM image."
-                            ),
-                            details=stderr_tail,
-                            model=effective_model,
-                            effort=applied_effort,
-                        )
+                # All exit-78 causes stop before the model. Decode the shell's
+                # diagnostics once here and share one typed refusal envelope.
+                stderr_l_78 = stderr_tail.lower()
+                raw_payload = None
+                if "config_missing" in stderr_l_78:
+                    companions = re.findall(r"\bconfig_missing[ \t]+(scripts/vm/\S+)", stderr_tail, re.IGNORECASE)
+                    missing = ", ".join(dict.fromkeys(companions)) or "scripts/vm/*"
+                    reason = "remote_companion_config_missing"
+                    summary = "local remote-agent companion missing (config_missing)"
+                    blocker = (
+                        f"remote_agent.sh config_missing (exit 78): {missing}. "
+                        "Run workbay adopt-worktree or repair the local remote-agent companions before re-dispatching."
                     )
-                # A configured host can still refuse a warm dirty-sandbox wipe
-                # after the VM is reached. Keep this discriminator after the
-                # flock arm (flock is the stronger image/configuration signal)
-                # and before the generic host fallback [OBS-08][REF-15].
-                if "snapshot_refusal=" in stderr_l_78 or "refusing to wipe" in stderr_l_78:
-                    snapshot_blocker = (
+                elif any(token in stderr_l_78 for token in ("flock unavailable", "flock_unavailable", "flock required")):
+                    reason = "remote_flock_unavailable"
+                    summary = "flock missing on the VM"
+                    blocker = (
+                        "flock unavailable on the remote VM (remote_agent.sh exit 78): "
+                        "the VM image lacks util-linux/flock required for the same-branch "
+                        "collision guard and the sandbox reaper lock — install util-linux "
+                        "on the VM image."
+                    )
+                elif "snapshot_refusal=" in stderr_l_78 or "refusing to wipe" in stderr_l_78:
+                    reason = "remote_snapshot_refusal"
+                    summary = "warm dirty sandbox snapshot refused"
+                    blocker = (
                         "remote sandbox refused warm dirty snapshot (remote_agent.sh exit 78); "
                         "inspect the preserved salvage artifact before re-dispatching"
                     )
-                    return _envelope(
-                        _remote_unavailable_result(
-                            summary=f"{self.backend_id} unavailable: warm dirty sandbox snapshot refused",
-                            blocker=snapshot_blocker,
-                            details=stderr_tail,
-                            model=effective_model,
-                            effort=applied_effort,
-                            raw_payload={
-                                "failure_reason": "snapshot_refusal",
-                                "snapshot_refusal": True,
-                                "retryable": False,
-                            },
-                        )
+                    raw_payload = {"snapshot_refusal": True}
+                else:
+                    reason = "remote_host_unconfigured"
+                    summary = "remote gate host not configured"
+                    blocker = (
+                        "remote gate host not configured (remote_agent.sh exit 78); set "
+                        "WORKBAY_REMOTE_GATE_HOST. Normally gated by the availability probe."
                     )
-                # Opt-in graceful degradation (S3): unconfigured host is a typed skip,
-                # never a hard error — normally gated by the availability probe.
                 return _envelope(
                     _remote_unavailable_result(
-                        summary=f"{self.backend_id} unavailable: remote gate host not configured",
-                        blocker=(
-                            "remote gate host not configured (remote_agent.sh exit 78); set "
-                            "WORKBAY_REMOTE_GATE_HOST. Normally gated by the availability probe."
-                        ),
+                        summary=f"{self.backend_id} unavailable: {summary}",
+                        blocker=blocker,
                         details=stderr_tail,
                         model=effective_model,
                         effort=applied_effort,
+                        raw_payload=raw_payload,
+                        pre_model_refusal_reason=reason,
                     )
                 )
             if rc == _RC_UNSAFE_HARVEST:

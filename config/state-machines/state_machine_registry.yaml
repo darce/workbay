@@ -53,6 +53,19 @@
       "verification_tier": "unit_only"
     },
     {
+      "id": "remote_transport_outcome",
+      "kind": "crash_boundary",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/adapters/remote_exec.py",
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/pass_outcome_class.py",
+        "scripts/remote_agent.sh",
+        "packages/workbay-system/workbay_system/payload/scripts/remote_agent.sh"
+      ],
+      "states": ["preflight_companions", "host_config", "vm_probe", "model_dispatched", "harvest", "infra_stop", "verdict", "pending"],
+      "tla_spec": "docs/specs/tla/RemoteTransportOutcome.tla",
+      "verification_tier": "tla_check"
+    },
+    {
       "id": "review_cycle_ledger",
       "kind": "crash_boundary",
       "authority_paths": [
@@ -173,6 +186,16 @@
       "states": ["none", "route_verified", "lock_published", "sent", "engine_done_unstamped", "terminal_unclaimed", "terminal_claimed", "cleanup_complete"],
       "tla_spec": "docs/specs/tla/DetachedCollectionCleanup.tla",
       "verification_tier": "tla_check"
+    },
+    {
+      "id": "bash_remote_agent_cli_parser",
+      "kind": "explicit_table",
+      "authority_paths": [
+        "scripts/hooks/guard-bash-remote-agent-cli.py",
+        "packages/workbay-system/workbay_system/payload/scripts/hooks/guard-bash-remote-agent-cli.py"
+      ],
+      "states": ["subject", "in", "pattern", "body"],
+      "verification_tier": "unit_only"
     }
   ],
   "exempt_paths": ["docs/**", "packages/*/tests/**", "scripts/tests/**", "tests/**"]

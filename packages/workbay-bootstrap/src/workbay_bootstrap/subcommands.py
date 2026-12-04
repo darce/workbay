@@ -30,6 +30,7 @@ from typing import Any, Literal, Mapping
 
 import yaml
 from workbay_protocol import LEGACY_WORKBAY_OVERLAY_MANIFEST_NAME, RUNTIME_ROOT_DIRNAME
+from workbay_protocol.bootstrap_ledger_view import InvalidHostReceipt, InvalidLedgerShape, load_ledger_view
 
 from workbay_bootstrap._mcp_pins import DEFAULT_MCP_SERVERS, MCP_REGISTRATION
 from workbay_bootstrap.embedding_backfill_doctor import (
@@ -95,6 +96,7 @@ from workbay_bootstrap.install import (
     validate_stack_source,
 )
 from workbay_bootstrap.install_plan import WORKTREE_WORKFLOW_PROMPTS
+from workbay_bootstrap.ledger_host_facts import load_manifest_for_partial_write
 from workbay_bootstrap.mcp_sync import (
     _MCP_OWNERSHIP_KEY,
     SurfacePathRefusalError,
@@ -248,29 +250,28 @@ def _validate_manifest_schema(payload: Mapping[str, object]) -> None:
         raise BootstrapManifestValidationError(f"unsupported bootstrap ledger schema version {version!r}")
 
 
-def _load_manifest(target: Path, *, check_schema: bool = False) -> dict[str, object]:
+def _load_manifest(target: Path, *, check_schema: bool = False, for_partial_write: bool = False) -> dict[str, object]:
     """Read either ledger name without changing the worktree or index."""
+    load = load_manifest_for_partial_write if for_partial_write else load_ledger_view
     manifest_path = target / BOOTSTRAP_MANIFEST_NAME
     has_canonical = manifest_path.exists()
     legacy = _read_legacy_manifest(target) if check_schema or not has_canonical else None
     if manifest_path.is_file():
         try:
-            payload = json.loads(manifest_path.read_text())
+            payload = load(target)
         except json.JSONDecodeError as exc:
             raise ValueError(
                 f"{manifest_path} is not valid JSON (torn or corrupt write); re-run "
                 "`workbay-bootstrap install` to regenerate it."
             ) from exc
+        except InvalidLedgerShape as exc:
+            raise BootstrapManifestValidationError(
+                f"{manifest_path} is not a JSON object; re-run `workbay-bootstrap install` to regenerate it."
+            ) from exc
     elif legacy is not None and not has_canonical:
-        payload = legacy
+        payload = load(target, manifest_name=LEGACY_WORKBAY_OVERLAY_MANIFEST_NAME)
     else:
         raise FileNotFoundError(f"{manifest_path} not found. Run `workbay-bootstrap install --target {target}` first.")
-    if not isinstance(payload, dict):
-        raise BootstrapManifestValidationError(
-            f"{manifest_path} is not a JSON object "
-            f"(got {type(payload).__name__}); re-run "
-            "`workbay-bootstrap install` to regenerate it."
-        )
     if check_schema:
         _validate_manifest_schema(payload)
         if has_canonical and legacy is not None:
@@ -1287,6 +1288,18 @@ def _repair_deferred_install_steps(
             )
         return repaired, skipped
 
+    from workbay_bootstrap.embedding_provision import _bootstrap_writer_lock
+
+    def persist_observations(*updated_fields: str) -> None:
+        with _bootstrap_writer_lock(target):
+            latest = _load_manifest(target, for_partial_write=True)
+            for key in ("install_steps", *updated_fields):
+                if key in manifest:
+                    latest[key] = manifest[key]
+                else:
+                    latest.pop(key, None)
+            _persist_install_manifest_bytes(target, latest)
+
     if "prewarm_uvx_mcp" in deferred:
         from workbay_bootstrap.external import reset_offline_latch
         from workbay_bootstrap.gitonly_closure import GitonlySourceClosureError
@@ -1310,7 +1323,7 @@ def _repair_deferred_install_steps(
             # attach_to_manifest omits offline_latch when False; mirror that
             # convention rather than persisting an explicit false.
             manifest.pop("offline_latch", None)
-            _persist_install_manifest_bytes(target, manifest)
+            persist_observations("prewarm_refs", "offline_latch")
             repaired.append(
                 {
                     "kind": "install_step_repair",
@@ -1437,7 +1450,7 @@ def _repair_deferred_install_steps(
             # attach_to_manifest omits offline_latch when False; mirror that
             # convention rather than persisting an explicit false.
             manifest.pop("offline_latch", None)
-            _persist_install_manifest_bytes(target, manifest)
+            persist_observations("gitonly_mcp_tools", "offline_latch")
             repaired.append(
                 {
                     "kind": "install_step_repair",
@@ -1467,7 +1480,7 @@ def _repair_deferred_install_steps(
                     install_result.receipt_error,
                 )
                 if json.dumps(steps) != steps_before:
-                    _persist_install_manifest_bytes(target, manifest)
+                    persist_observations()
     return repaired, skipped
 
 
@@ -2484,7 +2497,10 @@ def _doctor_ledger_baseline(target: Path) -> list[Finding]:
                 "kind": "ledger_host_facts_in_tracked",
                 "path": BOOTSTRAP_MANIFEST_NAME,
                 "severity": "info",
-                "detail": f"host facts in tracked ledger: {', '.join(keys)}; installs also record these in .workbay/host-receipt.json; tracked removal follows reader migration",
+                "detail": (
+                    f"host facts in tracked ledger: {', '.join(keys)}. "
+                    "Re-run `workbay install` to migrate them to .workbay/host-receipt.json."
+                ),
             }
         )
     return findings
@@ -2643,8 +2659,11 @@ def doctor(
         return _with_claude_permissions(target, findings)
 
     try:
-        manifest = json.loads(manifest_path.read_text())
-    except json.JSONDecodeError:
+        manifest = load_ledger_view(target)
+    except InvalidHostReceipt as exc:
+        findings.append({"kind": "corrupt_host_receipt", "path": ".workbay/host-receipt.json", "detail": str(exc)})
+        return _with_claude_permissions(target, findings)
+    except ValueError:
         # A torn/corrupt manifest is exactly the failure doctor exists to
         # surface — report it instead of crashing on the read.
         findings.append({"kind": "corrupt_manifest", "path": BOOTSTRAP_MANIFEST_NAME})
@@ -6001,7 +6020,7 @@ def apply_hooks(
 
     with _bootstrap_writer_lock(target):
         # Capacity and file writes use the same locked receipt snapshot.
-        latest = _load_manifest(target, check_schema=True)
+        latest = _load_manifest(target, check_schema=True, for_partial_write=True)
         inputs = hook_inputs(latest)
         prospective_rows, changed = _preview_hook_adapters(**inputs)
         pending = _merge_hook_receipt(latest, prospective_rows, active_flags)
@@ -6322,9 +6341,9 @@ def _repair_agy_activation(
     unchanged = {**receipt, "action": "unchanged"}
     no_contract = {**receipt, "action": "skipped_no_contract"}
 
-    def read_rows() -> tuple[dict[str, object] | None, list[object], list[object]]:
+    def read_rows(*, for_partial_write: bool = False) -> tuple[dict[str, object] | None, list[object], list[object]]:
         try:
-            latest = _load_manifest(target, check_schema=True)
+            latest = _load_manifest(target, check_schema=True, for_partial_write=for_partial_write)
         except FileNotFoundError:
             if adoption_primary is None:
                 raise
@@ -6345,7 +6364,7 @@ def _repair_agy_activation(
             return no_contract
 
         with _bootstrap_writer_lock(target):
-            latest, configs, updated = read_rows()
+            latest, configs, updated = read_rows(for_partial_write=True)
             if plugin_activation_row(activation_source, "agy-cli") is None:
                 return no_contract
             problems = agy_plugin_surface_problems(target)
@@ -6404,12 +6423,13 @@ def _flip_execution_mode(
     """
     from workbay_protocol.remote_probe import probe_remote_gate, resolve_remote_gate_host
 
+    from workbay_bootstrap.embedding_provision import _bootstrap_writer_lock
+
     if with_remote and no_remote:
         raise RepairModeError("repair: --with-remote and --no-remote are mutually exclusive")
     if not with_remote and not no_remote:
         raise RepairModeError("repair: internal error — mode flip called without a flag")
 
-    manifest = _load_manifest(target, check_schema=True)
     if with_remote:
         result = probe_remote_gate(resolve_remote_gate_host(target))
         if not result.ok:
@@ -6418,13 +6438,14 @@ def _flip_execution_mode(
     else:
         new_mode = "local_ok"
 
-    if new_mode == "remote_only":
-        manifest["execution_mode"] = new_mode
-    else:
-        # Byte-compat convention: local_ok is the schema default — remove the
-        # key rather than write it, matching install's conditional write.
-        manifest.pop("execution_mode", None)
-    _persist_install_manifest_bytes(target, manifest)
+    with _bootstrap_writer_lock(target):
+        manifest = _load_manifest(target, check_schema=True, for_partial_write=True)
+        if new_mode == "remote_only":
+            manifest["execution_mode"] = new_mode
+        else:
+            # Key absence encodes the default, matching install.
+            manifest.pop("execution_mode", None)
+        _persist_install_manifest_bytes(target, manifest)
     print(f"repair: execution_mode -> {new_mode}", file=sys.stdout)
     return {
         "kind": "execution_mode",
@@ -6495,6 +6516,7 @@ def repair(
     """
     import shutil
 
+    from workbay_bootstrap.embedding_provision import _bootstrap_writer_lock
     from workbay_bootstrap.install import (
         _discover_plugin_override_root,
         _run_generator,
@@ -6601,21 +6623,18 @@ def repair(
         # The convergence re-run wrote a fresh manifest; everything below
         # (deferred-step retry, doctor, drift repair) must read it, not the
         # superseded abort snapshot.
-        manifest = _load_manifest(target)
-        # Re-apply the operator's explicit mode flip if a presync reinstall
-        # rebuilt the ledger without it (silent print suppressed by checking
-        # current value first). Honor the same pop-when-local_ok / set-when-
-        # remote_only rule as _flip_execution_mode so we stay byte-compat with
-        # the install writer (local_ok = key absence).
-        if mode_repairs:
-            desired = "remote_only" if with_remote else "local_ok"
-            current = str(manifest.get("execution_mode") or "local_ok")
-            if current != desired:
-                if desired == "remote_only":
-                    manifest["execution_mode"] = desired
-                else:
-                    manifest.pop("execution_mode", None)
-                _persist_install_manifest_bytes(target, manifest)
+        with _bootstrap_writer_lock(target):
+            manifest = _load_manifest(target, for_partial_write=True)
+            # A presync reinstall may have rebuilt the ledger. Reapply the
+            # requested mode using the same key-absence convention as install.
+            if mode_repairs:
+                desired = "remote_only" if with_remote else "local_ok"
+                if (manifest.get("execution_mode") or "local_ok") != desired:
+                    if desired == "remote_only":
+                        manifest["execution_mode"] = desired
+                    else:
+                        manifest.pop("execution_mode", None)
+                    _persist_install_manifest_bytes(target, manifest)
     deferred_repairs, deferred_skips = _repair_deferred_install_steps(target, manifest, mcp_servers)
     receipt_repairs = list(mode_repairs) + list(presync_repairs) + list(deferred_repairs)
     override_root = _discover_plugin_override_root(
@@ -6736,24 +6755,27 @@ def repair(
                     pass  # backup itself remains under .workbay/backup/
                 skipped.append(finding)
                 continue
-            surfaces_list = manifest.get("surfaces")
-            if isinstance(surfaces_list, list):
-                if new_entries is None:
-                    for entry in surfaces_list:
-                        if isinstance(entry, dict) and entry.get("path") == path:
-                            entry["source"] = "shared"
-                else:
-                    # Carved parent adopted: replace its parent-level local
-                    # entry with the per-child entries install would record.
-                    surfaces_list[:] = [e for e in surfaces_list if not (isinstance(e, dict) and e.get("path") == path)]
-                    existing = {e.get("path"): e for e in surfaces_list if isinstance(e, dict)}
-                    for new_entry in new_entries:
-                        current = existing.get(new_entry["path"])
-                        if current is not None:
-                            current["source"] = new_entry["source"]
-                        else:
-                            surfaces_list.append(new_entry)
-                _persist_install_manifest_bytes(target, manifest)
+            with _bootstrap_writer_lock(target):
+                latest = _load_manifest(target, for_partial_write=True)
+                surfaces_list = latest.get("surfaces")
+                if isinstance(surfaces_list, list):
+                    if new_entries is None:
+                        for entry in surfaces_list:
+                            if isinstance(entry, dict) and entry.get("path") == path:
+                                entry["source"] = "shared"
+                    else:
+                        # Replace a carved parent's local entry with its per-child rows.
+                        surfaces_list[:] = [
+                            entry for entry in surfaces_list if not (isinstance(entry, dict) and entry.get("path") == path)
+                        ]
+                        existing = {entry.get("path"): entry for entry in surfaces_list if isinstance(entry, dict)}
+                        for new_entry in new_entries:
+                            current = existing.get(new_entry["path"])
+                            if current is not None:
+                                current["source"] = new_entry["source"]
+                            else:
+                                surfaces_list.append(new_entry)
+                    _persist_install_manifest_bytes(target, latest)
             repaired.append(finding)
             continue
 

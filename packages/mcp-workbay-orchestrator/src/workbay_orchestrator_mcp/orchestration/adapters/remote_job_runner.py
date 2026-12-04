@@ -1485,6 +1485,7 @@ def rescue_only(
     rescue_dir: Path,
     confirm: str | None = None,
     base_tree: str = "",
+    allow_collected_ordinary: bool = False,
 ) -> dict[str, Any]:
     """Receive the dead job's snapshot into a durable, job-keyed host file."""
     identity, refusal = _identity_refusal(cmd, env)
@@ -1493,6 +1494,8 @@ def rescue_only(
     arguments = ["--attempt", str(identity.attempt), "--lane-key", lane_key, "--base", base]
     if confirm is not None:
         command = _operation_command(cmd, "rescue-confirm", identity)
+        if allow_collected_ordinary:
+            command.insert(2, "--allow-collected-ordinary")
         command.insert(2, "--require-stash-coverage")
         command.extend([*arguments, confirm])
         completed = _run_child(command, cwd=cwd, env=env, timeout=timeout)
@@ -1509,6 +1512,8 @@ def rescue_only(
     with tempfile.TemporaryDirectory(prefix=".receive-", dir=rescue_dir) as staging:
         received = Path(staging) / "receipt"
         command = _operation_command(cmd, "rescue", identity)
+        if allow_collected_ordinary:
+            command.insert(2, "--allow-collected-ordinary")
         command.extend([*arguments, str(received)])
         completed = _run_child(command, cwd=cwd, env=env, timeout=timeout)
         if completed.returncode != 0:
@@ -1679,6 +1684,284 @@ def persist_dead_job_rescue(
             ledger.confirm_rescue(job_id, observation["capture_sha256"])
     internal = {"capture_sha256", "capture_scope", "supersedes_capture"}
     return {key: value for key, value in observation.items() if key not in internal}
+
+
+def release_collected_salvaged_sandbox(
+    *,
+    job_id: str,
+    state_dir: Path | str,
+    orchestrator_root: Path | str,
+    timeout: float = 90.0,
+    env: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Transfer complete VM sandbox custody to the host for a collected ordinary exit.
+
+    Sanctioned post-salvage release path for ordinary exits whose pass settled
+    with ``commit_landed=False`` (for example ``rc=8`` wall-clock timeouts or
+    quarantined harvests) so ``LANE_WIPE_GUARD`` sees a confirmed complete
+    rescue on the next dispatch without bypassing custody checks.
+    """
+    from contextlib import ExitStack  # noqa: PLC0415
+
+    from .. import offload_pass  # noqa: PLC0415
+    from ..remote_job_ledger import RemoteJobLedgerError  # noqa: PLC0415
+    from ..remote_job_reconcile import _custody_is_held  # noqa: PLC0415
+    from . import remote_exec  # noqa: PLC0415
+
+    def _refuse(reason: str, detail: str = "", **extra: Any) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "ok": False,
+            "released": False,
+            "job_id": job_id,
+            "reason": reason,
+        }
+        if detail:
+            payload["detail"] = detail
+        payload.update(extra)
+        return payload
+
+    if not isinstance(job_id, str) or re.fullmatch(r"j[0-9a-f]{20}", job_id) is None:
+        return _refuse("invalid_job_id", "job_id must match j + 20 lowercase hex")
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not (0.0 < float(timeout) <= 600.0):
+        return _refuse("invalid_timeout", "timeout must be between 0 and 600 seconds")
+
+    deadline = time.monotonic() + float(timeout)
+
+    def remaining() -> float:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("salvaged sandbox release deadline exhausted")
+        return left
+
+    resolved_state_dir = Path(state_dir).expanduser().resolve()
+    root = Path(orchestrator_root).expanduser().resolve()
+    ledger = RemoteJobLedger(resolved_state_dir / "remote-jobs")
+    try:
+        record = ledger.read_job(job_id)
+    except RemoteJobLedgerError as exc:
+        return _refuse(str(exc))
+
+    if record.get("stage") != "completed":
+        return _refuse("job_not_completed", f"ledger stage is {record.get('stage')!r}")
+    if not RemoteJobLedger._is_collected_ordinary_exit(record):
+        return _refuse("job_not_ordinary_exit", "ledger record is not a collected ordinary exit")
+
+    spec = record.get("spec")
+    if not isinstance(spec, dict):
+        return _refuse("invalid_job_spec")
+    pass_id = spec.get("pass_id")
+    task_ref = spec.get("task_ref")
+    lane_id = spec.get("lane_id")
+    lane_key = spec.get("lane_key")
+    attempt = spec.get("attempt")
+    argv = spec.get("argv")
+    if (
+        not isinstance(pass_id, str)
+        or not pass_id
+        or not isinstance(task_ref, str)
+        or not task_ref
+        or not isinstance(lane_id, str)
+        or not lane_id
+        or not isinstance(lane_key, str)
+        or not lane_key
+        or type(attempt) is not int
+        or attempt < 0
+        or not isinstance(argv, list)
+        or len(argv) < 2
+        or not all(isinstance(part, str) for part in argv)
+    ):
+        return _refuse("invalid_job_spec")
+
+    try:
+        pass_state = offload_pass.read_pass_state(resolved_state_dir, pass_id, strict=True)
+    except Exception as exc:  # noqa: BLE001 — fail closed on unreadable pass state
+        return _refuse("pass_state_unreadable", f"{type(exc).__name__}: {exc}")
+    if not isinstance(pass_state, dict):
+        return _refuse("pass_not_found")
+    result_doc = pass_state.get("result")
+    if pass_state.get("status") != "done" or not isinstance(result_doc, dict) or result_doc.get("terminal") is not True:
+        return _refuse("pass_not_terminal")
+    if (
+        pass_state.get("job_id") != job_id
+        or pass_state.get("task_ref") != task_ref
+        or pass_state.get("lane_id") != lane_id
+        or ("attempt" in pass_state and pass_state.get("attempt") != attempt)
+        or ("job_id" in result_doc and result_doc.get("job_id") != job_id)
+        or ("pass_id" in result_doc and result_doc.get("pass_id") != pass_id)
+        or ("attempt" in result_doc and result_doc.get("attempt") != attempt)
+    ):
+        return _refuse("pass_job_mismatch")
+    if _custody_is_held(pass_state, result_doc, record):
+        return _refuse("custody_hold_active", "active custody hold blocks sandbox release")
+    if offload_pass._reharvest_open(pass_state, job_id):
+        return _refuse("reharvest_open", "open reharvest blocks sandbox release")
+    if result_doc.get("commit_landed") is not False:
+        return _refuse("commit_landed_true", "sandbox release requires commit_landed=False")
+
+    completion_config = pass_state.get("completion_config")
+    pinned_base = completion_config.get("start_head_ref") if isinstance(completion_config, dict) else None
+    if not isinstance(pinned_base, str) or re.fullmatch(r"[0-9a-f]{40}", pinned_base) is None:
+        return _refuse("pinned_source_unverified", "missing 40-hex completion_config.start_head_ref")
+
+    def _git_verify(rev: str) -> str:
+        proc = subprocess.run(
+            ["git", "--no-replace-objects", "-C", str(root), "rev-parse", "--verify", rev],
+            capture_output=True,
+            text=True,
+            timeout=min(10.0, remaining()),
+            check=False,
+        )
+        return proc.stdout.strip() if proc.returncode == 0 else ""
+
+    try:
+        if _git_verify(f"{pinned_base}^{{commit}}") != pinned_base:
+            return _refuse("pinned_source_unverified", "pinned commit not found in repository")
+        base_tree = _git_verify(f"{pinned_base}^{{tree}}")
+        if re.fullmatch(r"[0-9a-f]{40}", base_tree) is None:
+            return _refuse("pinned_source_unverified", "pinned tree unavailable")
+    except (OSError, subprocess.SubprocessError, TimeoutError) as exc:
+        return _refuse("pinned_source_unverified", f"{type(exc).__name__}: {exc}")
+
+    identity = RemoteJobIdentity(task_ref, lane_id, pass_id, attempt)
+    if identity.job_id != job_id:
+        return _refuse("job_identity_mismatch")
+    base_env = {
+        **(os.environ if env is None else env),
+        **identity.to_env(),
+        "WORKBAY_HANDOFF_STATE_DIR": str(resolved_state_dir),
+    }
+
+    try:
+        route = remote_exec.detached_recovery_route(root, base_env, timeout=min(5.0, remaining()))
+    except (OSError, ValueError, subprocess.SubprocessError, TimeoutError) as exc:
+        return _refuse("detached_recovery_route_unverified", f"{type(exc).__name__}: {exc}")
+    binding = spec.get("recovery_transport")
+    if route is None or (
+        "recovery_transport" in spec and (not isinstance(binding, dict) or binding.get("route") != route)
+    ):
+        return _refuse("detached_recovery_route_unverified")
+    base_env.update(route)
+
+    rescue_dir = resolved_state_dir / "remote-job-rescues"
+
+    def _validate_archive(obs: dict[str, Any]) -> None:
+        if (
+            not isinstance(obs, dict)
+            or type(obs.get("work_found")) is not bool
+            or type(obs.get("partial")) is not bool
+            or type(obs.get("skipped_files_count")) is not int
+            or obs["skipped_files_count"] < 0
+            or obs["partial"] is not bool(obs["skipped_files_count"])
+            or not isinstance(obs.get("capture_sha256"), str)
+            or re.fullmatch(r"[0-9a-f]{64}", obs["capture_sha256"]) is None
+        ):
+            raise ValueError("rescue observation unavailable")
+        if obs["work_found"]:
+            artifact = obs.get("rescue_artifact")
+            if not isinstance(artifact, dict):
+                raise ValueError("rescue artifact metadata missing")
+            stem = job_id
+            if "supersedes_capture" in obs:
+                previous = obs["supersedes_capture"]
+                if not isinstance(previous, str) or re.fullmatch(r"[0-9a-f]{64}", previous) is None:
+                    raise ValueError("invalid replacement capture")
+                stem += "." + previous
+            expected = rescue_dir / (stem + ".tar")
+            if artifact.get("path") != str(expected) or not rescued_archive_matches(
+                expected, size=artifact.get("bytes"), sha256=str(artifact.get("sha256") or "")
+            ):
+                raise ValueError("rescue archive changed")
+
+    with ExitStack() as stack:
+        try:
+            transport = remote_exec.resolve_transport(root, primary_repo=root, prefer_primary=True)
+            transport_command = stack.enter_context(
+                _authenticated_transport(
+                    [str(transport.path), *argv[1:]],
+                    {"transport_path": str(transport.path), "transport_digest": transport.transport_digest},
+                    admitted_source=remote_exec._read_transport_source(transport.path),
+                )
+            )
+        except (
+            OSError,
+            ValueError,
+            subprocess.SubprocessError,
+            remote_exec.TransportMissingError,
+            _TransportBindingRefused,
+        ) as exc:
+            return _refuse("detached_recovery_transport_unavailable", f"{type(exc).__name__}: {exc}")
+
+        observation = record.get("rescue")
+        if observation is not None:
+            try:
+                _validate_archive(observation)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                return _refuse("rescue_archive_invalid", f"{type(exc).__name__}: {exc}")
+        else:
+            try:
+                observation = rescue_only(
+                    transport_command,
+                    cwd=str(root),
+                    env=base_env,
+                    timeout=min(30.0, remaining()),
+                    lane_key=lane_key,
+                    base=pinned_base,
+                    base_tree=base_tree,
+                    rescue_dir=rescue_dir,
+                    allow_collected_ordinary=True,
+                )
+                _validate_archive(observation)
+                remaining()
+                ledger.record_salvaged_sandbox_rescue(job_id, observation)
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, TimeoutError, RemoteJobLedgerError) as exc:
+                return _refuse("rescue_capture_failed", f"{type(exc).__name__}: {exc}")
+
+        if observation.get("partial") is not False:
+            return _refuse(
+                "partial_rescue_cannot_release",
+                "partial rescue cannot authorize sandbox release",
+                pass_id=pass_id,
+                lane_key=lane_key,
+                work_found=observation.get("work_found"),
+                partial=True,
+                skipped_files_count=observation.get("skipped_files_count"),
+                rescue_artifact=observation.get("rescue_artifact"),
+            )
+
+        already_confirmed = record.get("rescue_confirmed") is True
+        capture_sha256 = observation["capture_sha256"]
+        try:
+            rescue_only(
+                transport_command,
+                cwd=str(root),
+                env=base_env,
+                timeout=min(30.0, remaining()),
+                lane_key=lane_key,
+                base=pinned_base,
+                rescue_dir=rescue_dir,
+                confirm=capture_sha256,
+                allow_collected_ordinary=True,
+            )
+            remaining()
+            if not already_confirmed:
+                ledger.confirm_salvaged_sandbox_rescue(job_id, capture_sha256)
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, TimeoutError, RemoteJobLedgerError) as exc:
+            return _refuse("rescue_confirm_failed", f"{type(exc).__name__}: {exc}")
+
+    return {
+        "ok": True,
+        "released": True,
+        "job_id": job_id,
+        "pass_id": pass_id,
+        "task_ref": task_ref,
+        "lane_id": lane_id,
+        "lane_key": lane_key,
+        "work_found": observation["work_found"],
+        "partial": False,
+        "capture_sha256": capture_sha256,
+        "rescue_artifact": observation.get("rescue_artifact"),
+        "already_confirmed": already_confirmed,
+    }
 
 
 def materialize_only(

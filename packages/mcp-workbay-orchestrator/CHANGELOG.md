@@ -3,6 +3,18 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.65] - 2026-12-04
+
+### Changed
+- Formalize `remote_transport_outcome` in `RemoteTransportOutcome.tla` and classify pre-model exit 78 stops as non-charging `infra_stop` outcomes for missing `scripts/vm/*` companions (`config_missing`), `flock_unavailable`, `snapshot_refusal`, and `host_unconfigured`.
+- Keep transport failures with evidence of model execution fail-closed and charge the round.
+- Batch `review_cycle_holds` ancestry and diff checks to avoid per-lane Git scans.
+
+### Fixed
+- Preserve detached custody and fold history safely when a turn is interrupted.
+- Preserve detached `job_id` and `attempt` fences across running-state writes.
+- Allow VM sandbox release after successful salvage of jobs that exited with an ordinary non-zero status.
+
 ## [0.3.64] — 2026-12-03
 
 ### Added
@@ -32,7 +44,7 @@ per change. Auto-generated from the project's release notes.
 
 ### Changed
 - Ship A2A Phase 0/1 Variant B execution plane (`a2a_dispatch_cas.py`, `a2a_backend_adapter.py` `a2a-remote` adapter, `a2a_adversarial_matrix.py` 13-scenario executable matrix, and `a2a_phase0_benchmark.py`).
-- Land `internal` terminal pub/sub commit-OID and symbolic-ref TOCTOU hardening, opt-in `ValidationReviewController` live review-gate wiring, and relocated-worktree `review_ratchet` binding normalization.
+- Land terminal pub/sub commit-OID and symbolic-ref TOCTOU hardening, opt-in `ValidationReviewController` live review-gate wiring, and relocated-worktree `review_ratchet` binding normalization.
 - Cull verified dead private helpers and sync `_BOUNDARY_RUNTIME_VERSION=0.3.62` for WorkBay `v0.2.0`.
 
 ## [0.3.61] — 2026-12-01
@@ -47,7 +59,7 @@ per change. Auto-generated from the project's release notes.
 - Fix P0 `git_control_paths.py:446` false-positive quarantine of `git format-patch` mbox patches via explicit `(state, event)` DFA supporting SHA-1 (40-hex) and SHA-256 (64-hex) envelopes (`PatchQuarantineParser.tla`, 6/6 TLC verdicts).
 - Add fail-closed `control_path_release.release_if_clean()` and CLI `release-clean` with strict `.task-state/control-path-quarantine` `O_NOFOLLOW` confinement, sidecar `lane_id`/digest provenance binding, and explicit patch-bound `accept_degraded_cause` + `expected_patch_sha256` policy (`ControlPathRelease.tla`, 7/7 TLC verdicts).
 - Fix `hook_reach._paths_in_command()` to admit literal POSIX `exit [0..255]` so WorkBay's shipped `|| exit 2` hook fallback no longer degrades `hook_reach_set()` to `hook_config_invalid`.
-- Include `internal` Phase 1 (`canon_vm_sync` and `lane_reaping` cache layout alignment).
+- Align the `canon_vm_sync` and `lane_reaping` cache layout.
 
 ## [0.3.59] — 2026-11-30
 
@@ -72,18 +84,18 @@ per change. Auto-generated from the project's release notes.
 ## [0.3.56] — 2026-11-30
 
 ### Added
-- Add `canon_vm_sync` portable read-only canon release publisher and wire `workbay_protocol.canon_pin` single-source-of-truth resolution across `lane_prompt` and `review_cycle_dispatch` (`internal`).
-- Authenticate host-owned pre-spawn refusals and `admitted_crash` operator recovery in `nonexecution_history` (`internal`).
+- Add `canon_vm_sync` portable read-only canon release publisher and wire `workbay_protocol.canon_pin` single-source-of-truth resolution across `lane_prompt` and `review_cycle_dispatch`.
+- Authenticate host-owned pre-spawn refusals and `admitted_crash` operator recovery in `nonexecution_history`.
 
 ### Fixed
-- Scope `nonexecution_history` host-artifact and reservation checks by `subject_branch` and allow historical `review_budget_exhausted` non-reserved refusal rows (`internal`, F32582).
-- Honor explicit `integration_ref`, union committed `.workbay-bootstrap.json`, and allow regenerable ignored files during landing retirement (`internal`, F32583).
-- Bound hook-reach probes across launcher scripts, console scripts, and in-repo virtualenvs (`internal`, `internal`).
+- Scope `nonexecution_history` host-artifact and reservation checks by `subject_branch` and allow historical `review_budget_exhausted` non-reserved refusal rows.
+- Honor explicit `integration_ref`, union committed `.workbay-bootstrap.json`, and allow regenerable ignored files during landing retirement.
+- Bound hook-reach probes across launcher scripts, console scripts, and in-repo virtualenvs.
 
 ## [0.3.55] — 2026-11-27
 
 ### Fixed
-- Accept the `refs/workbay/remote-agent/` transport ref namespace in source-provenance validators (internal).
+- Accept the `refs/workbay/remote-agent/` transport ref namespace in source-provenance validators.
 
 ## [0.3.54] — 2026-11-27
 
@@ -107,7 +119,7 @@ per change. Auto-generated from the project's release notes.
 ## [0.3.51] — 2026-11-26
 
 ### Changed
-- `VRE-06` Slices `s5`, `s7w`, `s9`: Preserve in-flight submit-time mode immutability across host restart (`31412`), collect finished attached gates (`31449`), and support durable nonblocking detached review/gate submit and restart collection.
+- Preserve in-flight submit-time mode immutability across host restart (`31412`), collect finished attached gates (`31449`), and support durable nonblocking detached review/gate submit and restart collection.
 - `fleetwatch01`: Add stdlib-only lightweight terminal TUI `workbay fleet watch` (~20 MB RAM, `--interval`, `--once`, `--no-alt-screen`, `--json`) over `fleet_snapshot`.
 - Wave 1 & Wave 2 tech-debt trains (`agyv105train` + `agyv105w2train`): Add `commit_subject` read-error/prose screening and dual transport prefix observation in `lane_close_observation`.
 - Refresh the protocol, handoff, system, and optional Codex bridge dependency floors for WorkBay v0.1.105.
@@ -115,14 +127,14 @@ per change. Auto-generated from the project's release notes.
 ## [0.3.50] — 2026-11-26
 
 ### Changed
-- Add the orchestrator `lane` CLI noun (`workbay lane <verb> --json` over `workbay_protocol.cli_contract`), hoist pure-core `lane_reclaim_scan.py`, and add golden CLI-vs-MCP equivalence suites (`internal`, gate `clifirstg02rr` PASS).
+- Add the orchestrator `lane` CLI noun (`workbay lane <verb> --json` over `workbay_protocol.cli_contract`), hoist pure-core `lane_reclaim_scan.py`, and add golden CLI-vs-MCP equivalence suites.
 - Refresh the protocol, handoff, system, and optional Codex bridge dependency floors for WorkBay v0.1.104.
 
 ## [0.3.49] — 2026-11-26
 
 ### Changed
-- Add `agy-remote` backend registry/spec/config and gate fixes (`internal`, `AGY-GATE-01..04`), plus Antigravity CLI (`agy`) orchestrator parity (`internal`).
-- Harden custody export-and-claim (`agycust05`: `G165-02/04/05`, `AGYCUST04-G167-01`) and enforce landing drain undo epoch guard, import replace merged guard, and `lane-gate.mk` `src_roots` (`agyc03`).
+- Add `agy-remote` backend registry/spec/config and gate fixes, plus Antigravity CLI (`agy`) orchestrator parity.
+- Harden custody export-and-claim and enforce landing drain undo epoch guard, import replace merged guard, and `lane-gate.mk` `src_roots` (`agyc03`).
 - Add VM capacity and reliability controls: `vm_compute_semaphore`, `wave_admission` CPU PSI gating, `remote_probe` capacity metrics, and `statechart_tla` host routing with `LandingDrain.tla` and `ReviewCycleHolder.tla`.
 - Refresh the protocol, handoff, system, and optional Codex bridge dependency floors for WorkBay v0.1.103.
 
@@ -273,7 +285,7 @@ per change. Auto-generated from the project's release notes.
 ### Changed
 - Authenticate the current native refusal separately from superseded charged UNKNOWN history, while accepting genuine historical v1 evidence with its original provenance and accounting.
 - Add a bounded planning-review round driver over the frozen subject and typed handoff findings/completion APIs.
-- The B4 advisor remains unimplemented and unqualified: its original UNKNOWN hold and two source charges are retained.
+- The advisor remains unimplemented and unqualified: its original UNKNOWN hold and two source charges are retained.
 
 ## [0.3.29] — 2026-11-07
 
@@ -438,7 +450,7 @@ per change. Auto-generated from the project's release notes.
 ## [0.3.8] — 2026-09-20
 
 ### Added
-- **Lane-terminal branch disposition (implementation note).** New `orchestration/lane_terminal_dispose.py` introduces a `BranchDisposition` taxonomy and an enqueue-only disposer: a lane that reaches a terminal state is classified and queued for the branch reclaimer rather than deleted inline.
+- **Lane-terminal branch disposition.** New `orchestration/lane_terminal_dispose.py` introduces a `BranchDisposition` taxonomy and an enqueue-only disposer: a lane that reaches a terminal state is classified and queued for the branch reclaimer rather than deleted inline.
 - **`lane-dispose` operator CLI** with `scan`, `backfill`, and `abandon` subcommands over the disposition queue, so an unclassified or stuck terminal lane can be inspected and resolved without hand-editing state.
 - **Dispatch gate and review-complete-close test coverage** for the offload pass, plus a bash 3.2 portability gate over the shipped worktree-lane shell paths.
 
@@ -604,9 +616,9 @@ per change. Auto-generated from the project's release notes.
 ## [0.2.20] — 2026-08-23
 
 ### Added
-- `AuthPort` credential ports declared on off-box backend rows; remote auth probes (status argv, transport-vs-credential states) are rendered from the declared port (implementation note S1–S2).
-- `0xalpha-remote` backend row with a key-info credential probe, invocation recipe, offload profile, and lane `spend_bound`; only advertised efforts are shipped (implementation note S4).
-- Budget alert at the preflight seam, wired into the spawn edge; backend telemetry pin (implementation note S5).
+- `AuthPort` credential ports declared on off-box backend rows; remote auth probes (status argv, transport-vs-credential states) are rendered from the declared port.
+- `0xalpha-remote` backend row with a key-info credential probe, invocation recipe, offload profile, and lane `spend_bound`; only advertised efforts are shipped.
+- Budget alert at the preflight seam, wired into the spawn edge; backend telemetry pin.
 
 ### Fixed
 - codex-remote `status_argv`, narrowed `AuthPort.env_file` typing, hardened key-info probe with a pre-source health check and finite output.
@@ -623,7 +635,7 @@ per change. Auto-generated from the project's release notes.
 ## [0.2.18] — 2026-08-17
 
 ### Added
-- `REMOTE_OFFLOAD_BACKENDS` is derived from `dispatchable_off_box`, and `codex-remote` and `cursor-remote` are registered as offload profiles (implementation note S1/S2).
+- `REMOTE_OFFLOAD_BACKENDS` is derived from `dispatchable_off_box`, and `codex-remote` and `cursor-remote` are registered as offload profiles.
 - Curated `cursor-remote` model allow-list covering kimi-k3 and grok-4.6, plus per-profile adapter-timeout ceilings.
 
 ### Fixed
@@ -665,12 +677,12 @@ per change. Auto-generated from the project's release notes.
 ## [0.2.14] — 2026-07-28
 
 ### Added
-- **Plan decomposition and wave scheduling (implementation note).** `plan_decomposer` turns a plan into lanes; `lane_ready_set` computes the critical path over the resulting dependency graph; a flock-backed `conflict_gate` colours conflict edges so file-overlapping lanes cannot be dispatched into the same wave.
-- **`self_verify_outcome` on the offload path (implementation note).** The remote script stamps a real self-verify outcome enum onto `raw_payload` and the engine consumes it, replacing inference from exit codes.
+- **Plan decomposition and wave scheduling.** `plan_decomposer` turns a plan into lanes; `lane_ready_set` computes the critical path over the resulting dependency graph; a flock-backed `conflict_gate` colours conflict edges so file-overlapping lanes cannot be dispatched into the same wave.
+- **`self_verify_outcome` on the offload path.** The remote script stamps a real self-verify outcome enum onto `raw_payload` and the engine consumes it, replacing inference from exit codes.
 
 ### Changed
-- **The codemap freshness gate now claims only what it measured (implementation note S6–S9).** Prior wording asserted agreement it had not established.
-- Adapter timeouts reject non-positive and non-integral values, and the invariant is enforced past construction rather than only at the boundary (implementation note) — a remote turn can no longer be dispatched unbounded.
+- **The codemap freshness gate now claims only what it measured.** Prior wording asserted agreement it had not established.
+- Adapter timeouts reject non-positive and non-integral values, and the invariant is enforced past construction rather than only at the boundary — a remote turn can no longer be dispatched unbounded.
 - `WORKBAY_DISABLE_PYTEST_PATH_GUARD` is single-sourced into the hermetic self-verify environment instead of being re-derived per call site.
 
 ### Fixed
@@ -679,7 +691,7 @@ per change. Auto-generated from the project's release notes.
 ## [0.2.13] — 2026-07-22
 
 ### Added
-- **`cursor-cli` execution backend (internal).** Registers the Cursor CLI (`cursor-agent`) as a local parallel-lane dispatch target, driving the model named by `WORKBAY_CURSOR_MODEL` (default `cursor-grok-4.5-high-fast`).
+- **`cursor-cli` execution backend.** Registers the Cursor CLI (`cursor-agent`) as a local parallel-lane dispatch target, driving the model named by `WORKBAY_CURSOR_MODEL` (default `cursor-grok-4.5-high-fast`).
 - **No structured-output flag.** Unlike grok's `--json-schema` and codex's `--output-schema`, cursor has neither, so the schema rides in the prompt and the `BackendResult` is recovered by the shared prose extractor.
 - **Binary-name collision.** Both the Cursor and grok CLIs install an `agent` binary with incompatible flags.
 - **No turn bound.** `cursor-agent` has no `--max-turns`, so the cycle is bounded by wall-clock only, enforced by a process-group kill.
@@ -687,7 +699,7 @@ per change. Auto-generated from the project's release notes.
 ### Changed
 - `offload_preflight` now resolves single-cycle bounds by the profile's declared bound **kind** (`derive_single_cycle_bounds`) rather than comparing against the `grok_derived` literal, so a backend bounded by wall-clock alone is recognised as governed instead of being refused as an ungoverned pass.
 - **New capability `supports_adapter_timeout_bounds` + predicate `backend_derives_cycle_bounds`.** `supports_token_budget_cycle_bounds` was overloaded: it meant both "derive cycle bounds" and "construct with grok ctor kwargs".
-- **Breaking (S1 semantics, implementation note):** `WORKBAY_OFFLOAD_SEMANTIC_REINJECTION=1` no longer loads the in-process embedding model in `lane_prompt` / `slice_brief_packet`.
+- **Breaking (S1 semantics):** `WORKBAY_OFFLOAD_SEMANTIC_REINJECTION=1` no longer loads the in-process embedding model in `lane_prompt` / `slice_brief_packet`.
 - Lane-prep footprint telemetry attribution field renamed to `offload_semantic_reinjection_flag` (records the env flag, not reinjection success).
 - `list_turn_metrics` default listing excludes `phase='lane_prep'` rows; pass `phase='lane_prep'` to inspect prep telemetry.
 
@@ -701,12 +713,12 @@ per change. Auto-generated from the project's release notes.
 - Offload pass: stop the `ARTIFACT_INDEXED` log emit double-binding `lane_id`, which crashed the whole pass (`TypeError`) when a large review `details` was compressed to an artifact.
 
 ### Changed
-- Host-memory admission (internal): add a fully off-box `COST_REMOTE` cost class.
+- Host-memory admission: add a fully off-box `COST_REMOTE` cost class.
 
 ## [0.2.11] — 2026-07-16
 
 ### Added
-- `grok-remote` backend (implementation note): runs each grok worker turn in a hardened, history-stripped sandbox on the remote gate VM via `scripts/remote_agent.sh`, returning the work as a patch committed locally under the engine identity.
+- `grok-remote` backend: runs each grok worker turn in a hardened, history-stripped sandbox on the remote gate VM via `scripts/remote_agent.sh`, returning the work as a patch committed locally under the engine identity.
 
 ### Changed
 - Grok cycle-governance sites are capability-gated (`backend_supports_token_budget_cycle_bounds`) instead of naming `grok-cli` literally; `remote_agent.sh` knob precedence is env-over-config-file for every `WORKBAY_*` knob.
@@ -726,7 +738,7 @@ per change. Auto-generated from the project's release notes.
 ## [0.2.8] — 2026-07-13
 
 ### Changed
-- Host-memory admission governance (internal): `host_resources` probe + policy loader, admission gates on `offload_preflight` / worker-start / `run_offload_pass`, global heavy-suite bulkhead, pre-turn re-check park, post-crash breaker, admission telemetry, and the `workbay-hostgov` CLI.
+- Host-memory admission governance: `host_resources` probe + policy loader, admission gates on `offload_preflight` / worker-start / `run_offload_pass`, global heavy-suite bulkhead, pre-turn re-check park, post-crash breaker, admission telemetry, and the `workbay-hostgov` CLI.
 - Engine self-integrity: new `server_stale_restart_required` typed outcome when the pass engine's on-disk source vanished since import (concurrent env flip) instead of crashing later.
 - Close-time per-package smoke at slice closure; `backend_transient` fault classification on the error outcome payload.
 
@@ -754,18 +766,18 @@ per change. Auto-generated from the project's release notes.
 ## [0.2.4] — 2026-07-08
 
 ### Changed
-- Grok offload review topology: two-tier review flow, per-slice dispatch guard, and malformed-handoff salvage (implementation note).
+- Grok offload review topology: two-tier review flow, per-slice dispatch guard, and malformed-handoff salvage.
 
 ## [0.2.3] — 2026-07-08
 
 ### Changed
-- Offload worker self-verify gate + Composer quarantine + max-turns checkpoint (implementation note): workers run a structured self-verify command before reporting a terminal outcome; the self-verify timeout decodes captured bytes safely.
-- Inject the semantic-reinjection packet into `lane_prompt` worker prompts and persist the reinjection cache across `lane_prompt` subprocesses (internal).
+- Offload worker self-verify gate, Composer quarantine, and max-turns checkpoint.
+- Inject the semantic-reinjection packet into `lane_prompt` worker prompts and persist the reinjection cache across `lane_prompt` subprocesses.
 
 ## [0.2.2] — 2026-07-07
 
 ### Changed
-- Capability-aware offload token governance: preflight now emits a token-governance decision and refuses silent caps (TB-002/004).
+- Capability-aware offload token governance: preflight now emits a token-governance decision and refuses silent caps.
 - Offload dispatch/worker composition hardening: outcome honesty (`needs_guidance`, timeout contract, dry-run/enum), lane-message durability, and `dispatch_id` idempotency.
 - Flush the exclude append before releasing the flock.
 
@@ -775,10 +787,10 @@ per change. Auto-generated from the project's release notes.
 - Add cross-harness `/offload` dispatch support for explicit `--agent` and `--effort` selection, including codex-subagent profiles, token-budget preflight, reviewer pins, and preferred-model manifest handling.
 
 ### Added
-- **Lane-data CLI subcommands (internal).** `mcp-workbay-orchestrator` now exposes bash-callable `lane-upsert`, `lane-list`, `lane-activity`, `lane-message{,-list,-update}`, and `lane-report{,-list}` adapters over `lanes.py`.
+- **Lane-data CLI subcommands.** `mcp-workbay-orchestrator` now exposes bash-callable `lane-upsert`, `lane-list`, `lane-activity`, `lane-message{,-list,-update}`, and `lane-report{,-list}` adapters over `lanes.py`.
 
 ### Changed
-- internal: harness launch via `mcp_launch.py` shim; session serve uses workspace `.venv` or bootstrap `uv tool` binary — no per-session PyPI/`uvx` resolve.
+- Harness launch via `mcp_launch.py` shim; session serve uses workspace `.venv` or bootstrap `uv tool` binary — no per-session PyPI/`uvx` resolve.
 
 ## [0.2.0] — 2026-06-26
 
@@ -807,7 +819,7 @@ per change. Auto-generated from the project's release notes.
 ## [0.6.6] — 2026-06-10
 
 ### Changed
-- Build: migrate sdist build backend setuptools→hatchling with at-build privacy scrub (implementation note sdist-privacy sweep).
+- Build: migrate sdist build backend setuptools→hatchling with at-build privacy scrub (sdist-privacy sweep).
 
 ## [0.6.5] — 2026-06-08
 
@@ -827,12 +839,12 @@ per change. Auto-generated from the project's release notes.
 ## [0.6.2] — 2026-06-07
 
 ### Changed
-- Dependency floors raised: `workbay-protocol>=0.2.3`, `mcp-workbay-handoff>=0.12.5` (internal grok harness parity release).
+- Dependency floors raised: `workbay-protocol>=0.2.3`, `mcp-workbay-handoff>=0.12.5` (grok harness parity release).
 
 ## [0.6.1] — 2026-06-06
 
 ### Changed
-- `run_structured_turn` kind-branched dispatch: in-process backends route via the adapter runner seam (verbatim schema pass-through, single timeout layer, recursion guard); `probe_availability` annotates downstream prerequisites and `list_available_backends` passes them through (internal).
+- `run_structured_turn` kind-branched dispatch: in-process backends route via the adapter runner seam (verbatim schema pass-through, single timeout layer, recursion guard); `probe_availability` annotates downstream prerequisites and `list_available_backends` passes them through.
 
 ## [0.6.0] — 2026-06-04
 
@@ -857,8 +869,8 @@ per change. Auto-generated from the project's release notes.
 ## [0.5.0] — 2026-05-30
 
 ### Changed
-- **MCP server identity cutover — `workbay-orchestrator-mcp` → `workbay-orchestrator-mcp` (implementation note Slice B).** Canonical registered server name updated; bootstrap collapses any stale duplicate registration to the single canonical name.
-- **Doc paths resolve through `workbay_protocol` (implementation note Slice D).** `api` now imports `HARNESS_CONTRACT_RELPATH` and `INSTRUCTIONS_RELPATH` from `workbay-protocol` (>=0.1.6), reading from the renamed `docs/workbay/` mirror.
+- **MCP server identity cutover — `workbay-orchestrator-mcp` → `workbay-orchestrator-mcp` (Slice B).** Canonical registered server name updated; bootstrap collapses any stale duplicate registration to the single canonical name.
+- **Doc paths resolve through `workbay_protocol` (Slice D).** `api` now imports `HARNESS_CONTRACT_RELPATH` and `INSTRUCTIONS_RELPATH` from `workbay-protocol` (>=0.1.6), reading from the renamed `docs/workbay/` mirror.
 
 ### Notes
 - Coordinated rebrand release with `workbay-protocol` 0.1.6, `mcp-workbay-handoff` 0.12.0, and `workbay-bootstrap` 0.6.0.
@@ -876,12 +888,12 @@ per change. Auto-generated from the project's release notes.
 ## [0.4.5] — 2026-05-10
 
 ### Changed
-- **Bump `mcp-workbay-handoff` floor to `>=0.11.0,<0.12.0`** to pick up internal BR-01/02/03 fixes (multi-active dashboard projection, malformed import-payload rejection, target_branch/worktree_path/plan_path preservation) and internal compaction env-var namespace consolidation.
+- **Bump `mcp-workbay-handoff` floor to `>=0.11.0,<0.12.0`** to pick up the multi-active dashboard fixes (projection, malformed import-payload rejection, target_branch/worktree_path/plan_path preservation) and the compaction env-var namespace consolidation.
 
 ## [0.4.4] — 2026-05-08
 
 ### Changed
-- Bump `mcp-workbay-handoff` floor to `>=0.10.0,<0.11.0` so the orchestrator picks up the implementation note surface: side-effect-free preflight validators, dashboard fragment renderer in the production render path, write-contract registry exposed via `limits.write.tools` + `validate_write` tool, and the `mcp_agent_handoff` distribution- name alias.
+- Bump `mcp-workbay-handoff` floor to `>=0.10.0,<0.11.0` so the orchestrator picks up side-effect-free preflight validators, dashboard fragment renderer in the production render path, write-contract registry exposed via `limits.write.tools` + `validate_write` tool, and the `mcp_agent_handoff` distribution- name alias.
 
 ## [0.4.3] — 2026-05-08
 
@@ -891,14 +903,14 @@ per change. Auto-generated from the project's release notes.
 ## [0.4.2] — 2026-05-07
 
 ### Changed
-- Bump `mcp-workbay-handoff` floor to `>=0.9.0,<0.10.0` so the orchestrator picks up commit-backed review-finding reconciliation (internal) and the working-tree integrity helpers (internal).
+- Bump `mcp-workbay-handoff` floor to `>=0.9.0,<0.10.0` so the orchestrator picks up commit-backed review-finding reconciliation and the working-tree integrity helpers.
 - `lane_exec` prefers bash for lane preflight invocations.
 
 ## [0.4.1] — 2026-05-04
 
 ### Changed
-- Bump `mcp-workbay-handoff` floor to `>=0.8.0,<0.9.0` so the orchestrator picks up the new `plan_resolve` / `plan_cli` surface (implementation note / internal) for plan-path resolution.
-- Identity-response baseline rebaselined (1159 → 1551 bytes) per internal / internal docs reorganization.
+- Bump `mcp-workbay-handoff` floor to `>=0.8.0,<0.9.0` so the orchestrator picks up the new `plan_resolve` / `plan_cli` surface for plan-path resolution.
+- Identity-response baseline rebaselined (1159 → 1551 bytes) after the docs reorganization.
 
 ## [0.4.0] — 2026-05-02
 

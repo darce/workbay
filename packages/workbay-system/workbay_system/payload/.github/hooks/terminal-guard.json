@@ -32,6 +32,12 @@
         "timeout": 5
       },
       {
+        "matcher": "Bash|run_in_terminal",
+        "type": "command",
+        "command": "scripts/hooks/_launch_python.sh scripts/hooks/_run_guard.py --fail-mode=closed scripts/hooks/guard-bash-remote-agent-cli.py || exit 2",
+        "timeout": 5
+      },
+      {
         "matcher": "Bash|Grep|Glob",
         "type": "command",
         "command": "scripts/hooks/_launch_python.sh scripts/hooks/_run_guard.py --fail-mode=closed --policy-aware scripts/hooks/guard-codemap-first.py || exit 2",

@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import yaml
+from workbay_protocol.bootstrap_ledger_view import load_ledger_view
 
 from workbay_bootstrap.install import (
     PLUGIN_GENERATED_ROOT,
@@ -237,8 +238,8 @@ def _resolve_base_remote_sha(target: Path, override_root: Path) -> str:
     manifest_path = target / ".workbay-bootstrap.json"
     if manifest_path.is_file():
         try:
-            payload = json.loads(manifest_path.read_text())
-        except json.JSONDecodeError:
+            payload = load_ledger_view(target)
+        except (OSError, ValueError):
             payload = {}
         sha = payload.get("remote_sha")
         if isinstance(sha, str) and len(sha) == 40:

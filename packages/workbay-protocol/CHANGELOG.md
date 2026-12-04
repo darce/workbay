@@ -3,6 +3,14 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.39] - 2026-12-04
+
+### Added
+- Add `build_host_receipt` and `host_receipt_matches` to bind host observations to tracked bootstrap declarations.
+
+### Changed
+- Read worktree `remote_sha` from a matching `.workbay/host-receipt.json` and retain support for legacy ledgers and local mirror URLs.
+
 ## [0.3.38] — 2026-12-03
 
 ### Added
@@ -32,7 +40,7 @@ per change. Auto-generated from the project's release notes.
 ## [0.3.34] — 2026-11-30
 
 ### Changed
-- Add `release_store.py` global release store and `.workbay/cache` layout consolidation (`internal` Phase 1).
+- Add `release_store.py` global release store and `.workbay/cache` layout consolidation.
 
 ## [0.3.33] — 2026-11-30
 
@@ -52,7 +60,7 @@ per change. Auto-generated from the project's release notes.
 ## [0.3.30] — 2026-11-30
 
 ### Added
-- Add `workbay_protocol.canon_pin` single-source-of-truth resolver (`resolve_canon_pin`, `read_canon_pin`, `manifest_file_digests`, `release_folder_name`) enforcing read-only published canon release links, folder-version agreement, and indexed file digest verification (`internal`).
+- Add `workbay_protocol.canon_pin` single-source-of-truth resolver (`resolve_canon_pin`, `read_canon_pin`, `manifest_file_digests`, `release_folder_name`) enforcing read-only published canon release links, folder-version agreement, and indexed file digest verification.
 
 ## [0.3.29] - 2026-11-27
 
@@ -62,18 +70,18 @@ per change. Auto-generated from the project's release notes.
 ## [0.3.28] — 2026-11-26
 
 ### Changed
-- Advance the protocol package version for the WorkBay v0.1.105 Git release (`pubrate01`, `VRE-06` `s5`/`s7w`/`s9`, `fleetwatch01`, `hygiene105`, `agyv105train`, and `agyv105w2train`).
+- Advance the protocol package version for the WorkBay v0.1.105 Git release.
 
 ## [0.3.27] — 2026-11-26
 
 ### Changed
-- Add `workbay_protocol.cli_contract` (`ExitCode` 0..6 and universal `workbay <noun> <verb> --json` envelope contracts) for `internal` (gate `clifirstg02rr` PASS).
+- Add `workbay_protocol.cli_contract` (`ExitCode` 0..6 and universal `workbay <noun> <verb> --json` envelope contracts).
 - Advance the protocol package version for the WorkBay v0.1.104 Git release.
 
 ## [0.3.26] — 2026-11-26
 
 ### Changed
-- Add Antigravity CLI (`agy`) harness and `agy-remote` backend protocol contracts (`internal`, `internal`).
+- Add Antigravity CLI (`agy`) harness and `agy-remote` backend protocol contracts.
 - Advance the protocol package version for the WorkBay v0.1.103 Git release.
 
 ## [0.3.25] — 2026-11-26
@@ -228,8 +236,8 @@ per change. Auto-generated from the project's release notes.
 - Expanded the tool-serving-index tests to pin the generated surface against both server tool-name sets rather than sampling it.
 
 ### Added
-- **`tool_serving_index` — generated `SLUG_MCP_TOOLS`, `HANDOFF_TOOL_NAMES`, `ORCHESTRATOR_TOOL_NAMES` (implementation note S0).**
-- **`convergence` — terminal-convergence contracts.** `WorkerOutcomeV2`, `ReviewAttemptOutcomeV2`, `CandidateDisposition`, `CandidateControlState`, `CandidateEvent`, `MergeCapability`, `LaneContextPacket`, `ShipStage`, `ShipCleanupPostcondition`, `admit_candidate_transition`, `TransitionAdmission`, and `TransitionRefusedError` are the shared exact-SHA types and state-first transition function for implementation note S1a.
+- **`tool_serving_index` — generated `SLUG_MCP_TOOLS`, `HANDOFF_TOOL_NAMES`, `ORCHESTRATOR_TOOL_NAMES`.**
+- **`convergence` — terminal-convergence contracts.** `WorkerOutcomeV2`, `ReviewAttemptOutcomeV2`, `CandidateDisposition`, `CandidateControlState`, `CandidateEvent`, `MergeCapability`, `LaneContextPacket`, `ShipStage`, `ShipCleanupPostcondition`, `admit_candidate_transition`, `TransitionAdmission`, and `TransitionRefusedError` are the shared exact-SHA types and state-first transition function for terminal convergence.
 
 ### Changed
 - **Tool-serving index readers fail closed.** Skill manifests must be top-level mappings with a valid `mcp_tools` list, and server entries must use a direct `ToolEntry("<literal>", ...)` call.
@@ -261,7 +269,7 @@ per change. Auto-generated from the project's release notes.
 
 ### Changed
 - Refresh the git-only contract payload metadata for the current WorkBay stack and publish the distribution contract in the 0.2.1 tag.
-- internal: delivery is git-only from `darce/workbay` tags; no PyPI publish path for stack members.
+- Delivery is git-only from `darce/workbay` tags; no PyPI publish path for stack members.
 
 ## [0.2.0] — 2026-06-26
 
@@ -276,12 +284,12 @@ per change. Auto-generated from the project's release notes.
 ## [0.3.0] — 2026-06-11
 
 ### Changed
-- Branch/worktree naming contract embeds the implementing plan id in feature branch and worktree names; lifecycle ref resolution recognizes the plan-id suffix (internal).
+- Branch/worktree naming contract embeds the implementing plan id in feature branch and worktree names; lifecycle ref resolution recognizes the plan-id suffix.
 
 ## [0.2.8] — 2026-06-10
 
 ### Changed
-- Build: migrate sdist build backend setuptools→hatchling with at-build privacy scrub (implementation note sdist-privacy sweep).
+- Build: migrate sdist build backend setuptools→hatchling with at-build privacy scrub (sdist-privacy sweep).
 
 ## [0.2.7] — 2026-06-08
 
@@ -301,7 +309,7 @@ per change. Auto-generated from the project's release notes.
 ## [0.2.3] — 2026-06-07
 
 ### Changed
-- `StructuredSummary.harness` literal gains `grok` (internal harness parity with the canonical compaction-contract harness list).
+- `StructuredSummary.harness` literal gains `grok` (for parity with the canonical compaction-contract harness list).
 
 ## [0.2.2] — 2026-06-06
 
@@ -316,21 +324,21 @@ per change. Auto-generated from the project's release notes.
 ## [0.2.0] — 2026-06-04
 
 ### Added
-- **Durable consumer recipe overrides (internal):** new `plugin-override-manifest.json` and `plugin-override-lock.json` schemas plus expanded `bootstrap-manifest.json` fields covering the override root, effective plugin tree, and `global_instructions` propagation.
+- **Durable consumer recipe overrides:** new `plugin-override-manifest.json` and `plugin-override-lock.json` schemas plus expanded `bootstrap-manifest.json` fields covering the override root, effective plugin tree, and `global_instructions` propagation.
 - `bootstrap.py` helpers for resolving and validating override manifests/locks used by `workbay-bootstrap` composition and `overrides` subcommands.
 
 ## [0.1.7] — 2026-06-01
 
 ### Added
-- **`BootstrapManifest` gains a `source_kind` discriminator (internal).** New `source_kind: "git_overlay" | "package"` field (default `"git_overlay"`) plus `package_version`, with `remote_url` / `remote_ref` / `remote_sha` now optional.
+- **`BootstrapManifest` gains a `source_kind` discriminator.** New `source_kind: "git_overlay" | "package"` field (default `"git_overlay"`) plus `package_version`, with `remote_url` / `remote_ref` / `remote_sha` now optional.
 
 ### Removed
-- **Legacy runtime-path symbols retired (implementation note Slice D cutover complete).** `LEGACY_RUNTIME_ROOT_DIRNAME`, `LEGACY_DOCS_MIRROR_DIR`, and `RUNTIME_PATH_RENAMES` are removed from the public surface.
+- **Legacy runtime-path symbols retired (Slice D cutover complete).** `LEGACY_RUNTIME_ROOT_DIRNAME`, `LEGACY_DOCS_MIRROR_DIR`, and `RUNTIME_PATH_RENAMES` are removed from the public surface.
 
 ## [0.1.6] — 2026-05-30
 
 ### Added
-- **`workbay_protocol.paths` — single source of truth for the runtime root and docs mirror (implementation note Slice D).** New module exporting `RUNTIME_ROOT_DIRNAME` (`.workbay`), `DOCS_MIRROR_DIR` (`docs/workbay`), their `LEGACY_*` counterparts (`.agentic` / `docs/workbay`), `RUNTIME_PATH_RENAMES`, `CONTRACTS_DIR`, `RULES_DIR`, `HARNESS_CONTRACT_RELPATH`, `INSTRUCTIONS_RELPATH`, and the `docs_mirror_path()` / `runtime_root_path()` helpers.
+- **`workbay_protocol.paths` — single source of truth for the runtime root and docs mirror (Slice D).** New module exporting `RUNTIME_ROOT_DIRNAME` (`.workbay`), `DOCS_MIRROR_DIR` (`docs/workbay`), their `LEGACY_*` counterparts (`.agentic` / `docs/workbay`), `RUNTIME_PATH_RENAMES`, `CONTRACTS_DIR`, `RULES_DIR`, `HARNESS_CONTRACT_RELPATH`, `INSTRUCTIONS_RELPATH`, and the `docs_mirror_path()` / `runtime_root_path()` helpers.
 
 ### Notes
 - Coordinated rebrand release with `mcp-workbay-handoff` 0.12.0, `mcp-workbay-orchestrator` 0.5.0, and `workbay-bootstrap` 0.6.0.
@@ -338,22 +346,22 @@ per change. Auto-generated from the project's release notes.
 ## [0.1.5] — 2026-05-10
 
 ### Changed
-- **Coordinated release with `mcp-workbay-handoff` 0.11.1, `mcp-workbay-orchestrator` 0.4.5, and `workbay-bootstrap` 0.4.2** to ship internal (multi-active CURRENT_TASK projection, malformed import-payload rejection, target_branch/worktree_path/plan_path preservation) and internal (compaction env-var namespace consolidation under `AGENT_HANDOFF_COMPACTION_*`, with `internal_*` retained as a deprecated alias).
+- **Coordinated release with `mcp-workbay-handoff` 0.11.1, `mcp-workbay-orchestrator` 0.4.5, and `workbay-bootstrap` 0.4.2** to ship fixes for multi-active CURRENT_TASK projection, malformed import-payload rejection, target_branch/worktree_path/plan_path preservation, and compaction env-var namespace consolidation under `AGENT_HANDOFF_COMPACTION_*`, with `internal_*` retained as a deprecated alias.
 
 ## [0.1.4] — 2026-05-08
 
 ### Added
-- **Branch-grammar registry** (internal) under `workbay_protocol.branch_naming`.
+- **Branch-grammar registry** under `workbay_protocol.branch_naming`.
 
 ## [0.1.3] — 2026-05-04
 
 ### Changed
-- Documentation refresh and minor packaging maintenance to support the internal / internal / internal release wave.
+- Documentation refresh and minor packaging maintenance to support the coordinated release.
 
 ## [0.1.2] — 2026-05-03
 
 ### Added
-- **`workbay_protocol.branch_naming` is now a documented public module** (internal).
+- **`workbay_protocol.branch_naming` is now a documented public module**.
 - `TASK_REF_RE` — canonical regex describing the conforming feature-branch grammar (`feature/<task-ref>-<slug>`, lowercase, must contain at least one digit).
 - `derive_task_ref_candidates(branch_name)` — yields every digit-bearing prefix from longest to shortest (used by the "did you mean" suggestion in the post-checkout warn).
 - `format_suggested_branch_name(task_ref)` — render a conforming branch name from a registered task ref.

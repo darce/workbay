@@ -1446,6 +1446,19 @@ def _build_parser() -> argparse.ArgumentParser:
     remote_reap_p.add_argument("--cursor", help="Resume with the previous page's next_cursor.")
     remote_reap_p.add_argument("--json", dest="json_output", action="store_true", default=False)
 
+    remote_release_p = subparsers.add_parser(
+        "remote-sandbox-release",
+        help="Capture and confirm durable host rescue custody to release a collected ordinary-exit VM sandbox.",
+    )
+    remote_release_p.add_argument("--job-id", required=True, help="Collected detached job id (j + 20 lowercase hex).")
+    remote_release_p.add_argument(
+        "--timeout",
+        type=float,
+        default=90.0,
+        help="Total bounded timeout in seconds (5..300, default 90).",
+    )
+    remote_release_p.add_argument("--json", dest="json_output", action="store_true", default=False)
+
     lane_reclaim_scan_p = subparsers.add_parser(
         "lane-reclaim-scan",
         help="Scan terminal on-disk lanes for reclaim candidates; optional single-lane nudge.",
@@ -2143,6 +2156,49 @@ def main() -> None:
                 _print_json(payload)
                 raise SystemExit(1)
         _emit_lane_payload(payload)
+        return
+
+    if cmd == "remote-sandbox-release":
+        import math  # noqa: PLC0415
+
+        from workbay_orchestrator_mcp.orchestration.adapters.remote_job_runner import (  # noqa: PLC0415
+            release_collected_salvaged_sandbox,
+        )
+
+        if not math.isfinite(args.timeout) or not (5.0 <= args.timeout <= 300.0):
+            payload: dict[str, Any] = {
+                "ok": False,
+                "released": False,
+                "job_id": args.job_id,
+                "reason": "invalid_timeout",
+                "detail": "--timeout must be a finite number between 5 and 300 seconds",
+            }
+        else:
+            payload = release_collected_salvaged_sandbox(
+                job_id=args.job_id,
+                state_dir=config.state_dir,
+                orchestrator_root=config.workspace_root,
+                timeout=args.timeout,
+            )
+        if args.json_output:
+            _print_json(payload)
+        else:
+            for key in (
+                "ok",
+                "released",
+                "job_id",
+                "pass_id",
+                "lane_key",
+                "work_found",
+                "partial",
+                "already_confirmed",
+                "reason",
+                "detail",
+            ):
+                if key in payload and payload[key] is not None:
+                    print(f"{key}: {payload[key]}")
+        if not payload.get("ok"):
+            raise SystemExit(1)
         return
 
     if cmd == "lane-census":

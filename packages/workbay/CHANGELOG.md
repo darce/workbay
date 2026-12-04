@@ -3,6 +3,11 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.118] - 2026-12-04
+
+### Changed
+- Synchronize the runtime package pins for WorkBay `v0.2.3`.
+
 ## [0.3.117] — 2026-12-03
 
 ### Added
@@ -50,13 +55,13 @@ per change. Auto-generated from the project's release notes.
 
 ### Changed
 - Pin the WorkBay v0.1.108 runtime to `workbay-protocol==0.3.31`, `mcp-workbay-handoff==0.3.53`, `mcp-workbay-orchestrator==0.3.57`, `workbay-bootstrap==0.4.49`, `workbay-system==0.4.55`, and `workbay-canon-lint>=0.1.3`.
-- Ship fail-closed PreToolUse deny guards and launcher fallback (`F32570`, `F32572`), shared-deadline VM reaping and authenticated abandonment (`F32577`, `F32578`), control-plane review-cycle route and dual-ancestry hardening (`F32571`, `F32573`, `F32576`), configured-hooks AST/mode-drift repair, and implementation note S5b/S5d/S7 embeddings health, versioned compaction anchors, and signed taxonomy expansion.
+- Ship fail-closed PreToolUse deny guards and launcher fallback (`F32570`, `F32572`), shared-deadline VM reaping and authenticated abandonment (`F32577`, `F32578`), control-plane review-cycle route and dual-ancestry hardening (`F32571`, `F32573`, `F32576`), configured-hooks AST/mode-drift repair, and the release plan S5b/S5d/S7 embeddings health, versioned compaction anchors, and signed taxonomy expansion.
 
 ## [0.3.109] — 2026-11-30
 
 ### Changed
 - Pin the WorkBay v0.1.107 runtime to `workbay-protocol==0.3.30`, `mcp-workbay-handoff==0.3.49`, `mcp-workbay-orchestrator==0.3.56`, `workbay-bootstrap==0.4.48`, `workbay-system==0.4.54`, and `workbay-canon-lint>=0.1.2`.
-- Ship canon-pin SSOT + VM canon sync (`internal`), SQLite lane state-machine guards & landing retirement fixes (`internal`), nonexecution recovery scoping (`internal`, `internal`), agy plugin/reclaim fixes (`internal`, `internal`), bounded hook reach & derived inert targets (`internal`, `internal`, `internal`), codemap freshness receipts (`internal`), and decision-influence telemetry (`internal`).
+- Ship canon-pin SSOT + VM canon sync, SQLite lane state-machine guards & landing retirement fixes, nonexecution recovery scoping, agy plugin/reclaim fixes, bounded hook reach & derived inert targets, codemap freshness receipts, and decision-influence telemetry.
 
 ## [0.3.108] — 2026-11-27
 
@@ -88,17 +93,17 @@ per change. Auto-generated from the project's release notes.
 ## [0.3.103] — 2026-11-26
 
 ### Changed
-- Refresh the exact runtime package pins for the WorkBay v0.1.105 Git release (`pubrate01`, `VRE-06` `s5`/`s7w`/`s9`, `fleetwatch01`, `hygiene105`, `agyv105train`, and `agyv105w2train`).
+- Refresh the exact runtime package pins for the WorkBay v0.1.105 Git release.
 - `pubrate01`: Reduce unauthenticated GitHub API calls in `scripts/release_publication.py` (~22 -> 3 calls/pass for 9 absent tags) via per-pass `github_profile()` deduplication and bounded `matching-refs/tags/` with fail-closed `Link`-header rejection and exact 404 fallback.
-- `VRE-06` Slices `s5`, `s7w`, `s9`: Preserve in-flight submit-time mode immutability across host restart (`31412`), collect finished attached gates (`31449`), add `scripts/verify_detached_acceptance.py` (PR330-08 exit codes `0..4`, strict `mode=ro` `turn_metrics`, unchanged `BARS`), and support durable nonblocking detached review/gate submit and restart collection.
+- Preserve in-flight submit-time mode immutability across host restart (`31412`), collect finished attached gates (`31449`), add `scripts/verify_detached_acceptance.py` (PR330-08 exit codes `0..4`, strict `mode=ro` `turn_metrics`, unchanged `BARS`), and support durable nonblocking detached review/gate submit and restart collection.
 - `fleetwatch01`: Add stdlib-only lightweight terminal TUI `workbay fleet watch` (~20 MB RAM, `--interval`, `--once`, `--no-alt-screen`, `--json`) over `fleet_snapshot`.
 - `hygiene105` + Wave 1 & Wave 2 tech-debt trains (`agyv105train` + `agyv105w2train`): Sync all 4 hook twins + `_agy_hook_adapter.py` root mirror, add lifecycle-scoped `dev_temp` reaping, canonical `terminal_guard.jsonl` spool, `commit_subject` read-error/prose screening, and dual transport prefix observation.
 
 ## [0.3.102] — 2026-11-26
 
 ### Changed
-- Refresh the exact runtime package pins for the WorkBay v0.1.104 Git release (`internal` + `origintagfix01`).
-- Add the universal `workbay <noun> <verb> --json` CLI contract (`ExitCode` 0..6, `workbay_protocol.cli_contract`, lazy front-door router, `workbay commands --json` manifest) (`internal` Wave 1 + Wave 2A/2B/2C/2D, gate `clifirstg02rr` PASS).
+- Refresh the exact runtime package pins for the WorkBay v0.1.104 Git release.
+- Add the universal `workbay <noun> <verb> --json` CLI contract (`ExitCode` 0..6, `workbay_protocol.cli_contract`, lazy front-door router, `workbay commands --json` manifest) (Wave 1 + Wave 2A/2B/2C/2D, gate `clifirstg02rr` PASS).
 - Include handoff/task/finding/continuation/search nouns over `_build_cli_registry()` (warm-only semantic search default, host-side `workbay handoff ingest --from OUTPUT/handoff.json`), orchestrator `lane` noun + pure-core `lane_reclaim_scan.py` hoist, golden CLI-vs-MCP equivalence suites, query-only Claude permission rules + `permission_audit` `workbay_action_grant` enforcement, and updated docs/portable `body.md` skills.
 - Include private-repo `origin_tag` observation via authenticated `git ls-remote --symref` in `scripts/release_publication.py` (`origin_tag_ref_sha`) without weakening public-mirror publication authority (`origintagfix01`).
 
@@ -106,8 +111,8 @@ per change. Auto-generated from the project's release notes.
 
 ### Changed
 - Refresh the exact runtime package pins for the WorkBay v0.1.103 Git release (`agyv103train` `1b6c2481934d`).
-- Include native Antigravity CLI (`agy`) harness adapter, `.agents/plugins.json` and `effective/agy/mcp_config.json` projection, hook adapter, compaction and orchestrator parity (`internal`), plus `agy-remote` backend registry/spec/config and gate fixes (`internal`, `AGY-GATE-01..04`).
-- Include custody export-and-claim hardening (`agycust05`: `G165-02/04/05`, `AGYCUST04-G167-01`) and landing drain undo epoch guard, import replace merged guard, and `lane-gate.mk` `src_roots` (`agyc03`).
+- Include native Antigravity CLI (`agy`) harness adapter, `.agents/plugins.json` and `effective/agy/mcp_config.json` projection, hook adapter, compaction and orchestrator parity, plus `agy-remote` backend registry/spec/config and gate fixes (`AGY-GATE-01..04`).
+- Include custody export-and-claim hardening and landing drain undo epoch guard, import replace merged guard, and `lane-gate.mk` `src_roots` (`agyc03`).
 - Include VM capacity and reliability updates: `vm_compute_semaphore`, `wave_admission` CPU PSI gating, `remote_probe` capacity metrics, `statechart_tla` host routing with `LandingDrain.tla` / `ReviewCycleHolder.tla`, `embedding_backfill_doctor`, and `render_tech_debt_index.py`.
 
 ## [0.3.100] — 2026-11-26
@@ -173,7 +178,7 @@ per change. Auto-generated from the project's release notes.
 ## [0.3.88] — 2026-11-12
 
 ### Changed
-- Pin the v0.1.92 member tuple: the boundary runtime pin follows the orchestrator release and releases refuse a stale pin (CAR-00), the boundary runtime probe stays bounded on macOS without GNU `timeout`, installs keep the handoff `[embeddings]` extra and skip bytecode, and the release smoke no longer reinstalls the shared uv tools.
+- Pin the v0.1.92 member tuple: the boundary runtime pin follows the orchestrator release and releases refuse a stale pin, the boundary runtime probe stays bounded on macOS without GNU `timeout`, installs keep the handoff `[embeddings]` extra and skip bytecode, and the release smoke no longer reinstalls the shared uv tools.
 
 ## [0.3.86] — 2026-11-12
 
@@ -496,12 +501,12 @@ per change. Auto-generated from the project's release notes.
 ## [0.3.21] — 2026-07-14
 
 ### Changed
-- Pin bump for workbay-bootstrap 0.3.16 (raised workbay-system floor to 0.3.15, internal).
+- Pin bump for workbay-bootstrap 0.3.16 (raised workbay-system floor to 0.3.15).
 
 ## [0.3.20] — 2026-07-14
 
 ### Changed
-- Pin bump for workbay-system 0.3.15 (stale tool/command surfaces retired from canonical skill bodies, internal).
+- Pin bump for workbay-system 0.3.15 (stale tool/command surfaces retired from canonical skill bodies).
 
 ## [0.3.19] — 2026-07-14
 
@@ -532,12 +537,12 @@ per change. Auto-generated from the project's release notes.
 ## [0.3.14] — 2026-07-08
 
 ### Changed
-- Re-sync anchor pin to workbay-bootstrap 0.3.10 (implementation note floor cascade).
+- Re-sync anchor pin to workbay-bootstrap 0.3.10 (floor cascade).
 
 ## [0.3.13] — 2026-07-08
 
 ### Changed
-- Re-sync anchor pins to mcp-workbay-orchestrator 0.2.4 and workbay-system 0.3.8 (implementation note coordinated bump).
+- Re-sync anchor pins to mcp-workbay-orchestrator 0.2.4 and workbay-system 0.3.8 (coordinated bump).
 
 ## [0.3.12] — 2026-07-08
 
@@ -572,7 +577,7 @@ per change. Auto-generated from the project's release notes.
 ## [0.3.6] — 2026-07-02
 
 ### Changed
-- Re-cut the anchor release from current `main` to refresh the public mirror, shipping the internal release-tooling hardening (stale-tag audit/guard/prune + RELEASING playbook).
+- Re-cut the anchor release from current `main` to refresh the public mirror, shipping the release-tooling hardening (stale-tag audit/guard/prune + RELEASING playbook).
 
 ## [0.3.5] — 2026-07-01
 
@@ -587,9 +592,9 @@ per change. Auto-generated from the project's release notes.
 ## [0.3.3] — 2026-06-30
 
 ### Changed
-- Bump anchor stack pins to `workbay-system==0.3.2` and `workbay-bootstrap==0.3.3`, shipping the git-only clone `--no-sources` fix (internal).
+- Bump anchor stack pins to `workbay-system==0.3.2` and `workbay-bootstrap==0.3.3`, shipping the git-only clone `--no-sources` fix.
 
 ## [0.3.2] — 2026-06-30
 
 ### Changed
-- Bump anchor stack pins to `workbay-system==0.3.1` and `workbay-bootstrap==0.3.2`, shipping the overlay tooling parameterization (internal).
+- Bump anchor stack pins to `workbay-system==0.3.1` and `workbay-bootstrap==0.3.2`, shipping the overlay tooling parameterization.

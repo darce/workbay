@@ -61,6 +61,7 @@ from workbay_protocol import (
     RULES_DIR,
     RUNTIME_ROOT_DIRNAME,
 )
+from workbay_protocol.bootstrap_ledger_view import InvalidHostReceipt, load_ledger_view
 from workbay_system.review_surface_ownership import (
     Conflict as ReviewSurfaceConflict,
 )
@@ -137,7 +138,7 @@ def _build_install_manifest(
     execution_mode: str = "local_ok",
     embeddings_mode: str = "unspecified",
 ) -> dict[str, object]:
-    """Build the dict that will be written to ``.workbay-bootstrap.json``.
+    """Build the full install ledger view.
 
     ``mcp_servers`` is the mapping that ``install()`` actually used to
     write the harness config surfaces. Persisting the sorted key list as
@@ -201,20 +202,9 @@ _RUN_LOCAL_CONFIG_ACTIONS = frozenset({"already_present", "unchanged"})
 
 
 def _stabilize_ledger_config_actions(target: Path, configs: list[dict[str, str]]) -> list[dict[str, str]]:
-    """Keep durable config actions across a no-op reinstall.
-
-    ``created`` vs ``already_present`` is a run-local outcome, not an install
-    FACT. Reinstalling an unchanged tree would otherwise rewrite the tracked
-    ledger and train operators to commit noise (RLSE-11).
-    """
-    path = target / BOOTSTRAP_MANIFEST_NAME
-    if not path.is_file():
-        return configs
-    try:
-        existing = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return configs
-    if not isinstance(existing, dict):
+    """Keep the last material config action across a no-op reinstall."""
+    existing = _read_manifest_for_install(target)
+    if existing is None:
         return configs
     prior_actions: dict[str, str] = {}
     for entry in existing.get("configs") or []:
@@ -222,7 +212,7 @@ def _stabilize_ledger_config_actions(target: Path, configs: list[dict[str, str]]
             continue
         entry_path = entry.get("path")
         action = entry.get("action")
-        if isinstance(entry_path, str) and isinstance(action, str):
+        if isinstance(entry_path, str) and isinstance(action, str) and action != "managed":
             prior_actions[entry_path] = action
     if not prior_actions:
         return configs
@@ -257,6 +247,7 @@ _MANIFEST_REBUILT_KEYS = frozenset(
         "mcp_servers",
         _MCP_SERVER_SPECS_KEY,
         "plugin_overrides_path",
+        "offline_latch",
     }
 )
 _EMBEDDINGS_OPERATOR_POLICY_KEY = "embeddings_operator_policy"
@@ -270,6 +261,25 @@ LEDGER_POLICY_KEYS = _LEDGER_POLICY_MODES.keys() | {
     "remote_exec_mode",
     "codemap_mode",
 }
+
+
+def _read_manifest_for_install(
+    target: Path, *, manifest_name: str = BOOTSTRAP_MANIFEST_NAME
+) -> dict[str, Any] | None:
+    """Recover declarations when an install can replace a broken receipt."""
+    path = target / manifest_name
+    if not path.is_file():
+        return None
+    try:
+        return load_ledger_view(target, manifest_name=manifest_name)
+    except InvalidHostReceipt:
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return payload if isinstance(payload, dict) else None
+    except (OSError, ValueError):
+        return None
 
 
 def _validate_embeddings_operator_policy(value: object) -> object:
@@ -337,14 +347,8 @@ def _preserve_existing_manifest_keys(
     """
     if isinstance(specs := manifest.get(_MCP_SERVER_SPECS_KEY), dict):
         manifest[_MCP_SERVER_SPECS_KEY] = _canonicalize_managed_servers(target, specs, harness="claude")
-    path = target / BOOTSTRAP_MANIFEST_NAME
-    if not path.is_file():
-        return
-    try:
-        existing = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
-        return
-    if not isinstance(existing, dict):
+    existing = _read_manifest_for_install(target)
+    if existing is None:
         return
 
     from workbay_bootstrap.mcp_sync import _MCP_OWNERSHIP_KEY
@@ -2342,14 +2346,8 @@ def _prime_worktree_manifest_for_init_state(target: Path, source: Any) -> None:
 
 def _load_existing_manifest_str(target: Path, key: str) -> str | None:
     for name in MANIFEST_NAME_PRECEDENCE:
-        manifest_path = target / name
-        if not manifest_path.is_file():
-            continue
-        try:
-            payload = json.loads(manifest_path.read_text())
-        except (OSError, json.JSONDecodeError):
-            continue
-        if not isinstance(payload, dict):
+        payload = _read_manifest_for_install(target, manifest_name=name)
+        if payload is None:
             continue
         value = payload.get(key)
         if isinstance(value, str) and value:
@@ -2953,12 +2951,8 @@ def _materialize_surfaces(target: Path, clone: Path) -> list[dict[str, str]]:
 
 def _existing_surface_sources(target: Path) -> dict[str, str]:
     """Read the current receipt's surface source map, if a receipt exists."""
-    manifest_path = target / BOOTSTRAP_MANIFEST_NAME
-    if not manifest_path.is_file():
-        return {}
-    try:
-        payload = json.loads(manifest_path.read_text())
-    except (OSError, json.JSONDecodeError):
+    payload = _read_manifest_for_install(target)
+    if payload is None:
         return {}
     surfaces = payload.get("surfaces")
     if not isinstance(surfaces, list):
@@ -4455,14 +4449,16 @@ def _finish_inherited_install_embeddings(target: Path, *, recorded_mode: object,
 def _clear_verified_embeddings_mode(target: Path) -> None:
     """Drop an unproven verified receipt while preserving the rest of the ledger."""
     from workbay_bootstrap.embedding_provision import _bootstrap_writer_lock
+    from workbay_bootstrap.ledger_host_facts import load_manifest_for_partial_write
 
     with _bootstrap_writer_lock(target):
-        ledger_path = target / BOOTSTRAP_MANIFEST_NAME
         try:
-            ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            ledger = load_manifest_for_partial_write(target)
+        except InvalidHostReceipt:
+            ledger = _read_manifest_for_install(target)
+        except (OSError, ValueError):
             return
-        if not isinstance(ledger, dict) or ledger.get("embeddings_mode") != "verified":
+        if ledger is None or ledger.get("embeddings_mode") != "verified":
             return
         ledger.pop("embeddings_mode")
         _persist_install_manifest_bytes(target, ledger)
@@ -4654,7 +4650,7 @@ def install(
             the operator explicitly opts in to reusing an unmanifested state DB.
 
     Returns:
-        The manifest dict that was written to ``<target>/.workbay-bootstrap.json``.
+        The full install ledger view, including host observations.
 
     Raises:
         FileNotFoundError: ``target`` does not exist.
@@ -4666,7 +4662,6 @@ def install(
     from workbay_protocol.release_store import parse_harnesses_spec
 
     from workbay_bootstrap.install_plan import InstallRequest, run_install
-    from workbay_bootstrap.ledger_host_facts import refresh_host_receipt
     from workbay_bootstrap.subcommands import _load_manifest, _preserved_hook_opt_ins
 
     normalized_harnesses = parse_harnesses_spec(harnesses) if harnesses is not None else None
@@ -4705,44 +4700,44 @@ def install(
         force_reuse_state=force_reuse_state,
         harnesses=normalized_harnesses,
     )
-    try:
-        with _lock_install_writer(target):
-            existing_manifest: dict[str, object] = {}
-            if mcp_servers == "default" or (mcp_servers is None and inherit_mcp_servers) or inherit_hook_opt_ins:
-                with suppress(FileNotFoundError):
-                    existing_manifest = _load_manifest(target)
-            mcp_servers, preserved_mcp = _resolve_install_mcp_selection(
-                target,
-                mcp_servers=mcp_servers,
-                manifest=existing_manifest,
-                inherit_mcp_servers=inherit_mcp_servers,
-                with_codebase_graph=with_codebase_graph,
-            )
-            hook_opt_ins = _preserved_hook_opt_ins(existing_manifest) if inherit_hook_opt_ins else {}
-            graph_enabled = isinstance(mcp_servers, Mapping) and _CODEBASE_GRAPH_MCP in mcp_servers
-            graph_token = _INSTALL_CODEBASE_GRAPH_TARGET.set(target if graph_enabled else None)
+    with _lock_install_writer(target):
+        existing_manifest: dict[str, object] = {}
+        if mcp_servers == "default" or (mcp_servers is None and inherit_mcp_servers) or inherit_hook_opt_ins:
             try:
-                manifest = run_install(replace(request, mcp_servers=mcp_servers, **hook_opt_ins))
-            finally:
-                _INSTALL_CODEBASE_GRAPH_TARGET.reset(graph_token)
-        if embeddings_mode != "unspecified" or no_embeddings:
-            _finish_install_embeddings(
-                target,
-                embeddings_mode=embeddings_mode,
-                no_embeddings=no_embeddings,
-            )
-        else:
-            _finish_inherited_install_embeddings(
-                target,
-                recorded_mode=manifest.get("embeddings_mode"),
-                prior_opt_out=opt_out,
-            )
-        if preserved_mcp and on_mcp_preserved is not None and isinstance(mcp_servers, Mapping):
-            on_mcp_preserved(tuple(sorted({_mcp_launch_form(name, spec) for name, spec in mcp_servers.items()})))
-        return manifest
-    finally:
-        # Policy consent and abort snapshots have their own legacy writers.
-        refresh_host_receipt(target)
+                existing_manifest = _load_manifest(target)
+            except FileNotFoundError:
+                pass
+            except InvalidHostReceipt:
+                existing_manifest = _read_manifest_for_install(target) or {}
+        mcp_servers, preserved_mcp = _resolve_install_mcp_selection(
+            target,
+            mcp_servers=mcp_servers,
+            manifest=existing_manifest,
+            inherit_mcp_servers=inherit_mcp_servers,
+            with_codebase_graph=with_codebase_graph,
+        )
+        hook_opt_ins = _preserved_hook_opt_ins(existing_manifest) if inherit_hook_opt_ins else {}
+        graph_enabled = isinstance(mcp_servers, Mapping) and _CODEBASE_GRAPH_MCP in mcp_servers
+        graph_token = _INSTALL_CODEBASE_GRAPH_TARGET.set(target if graph_enabled else None)
+        try:
+            manifest = run_install(replace(request, mcp_servers=mcp_servers, **hook_opt_ins))
+        finally:
+            _INSTALL_CODEBASE_GRAPH_TARGET.reset(graph_token)
+    if embeddings_mode != "unspecified" or no_embeddings:
+        _finish_install_embeddings(
+            target,
+            embeddings_mode=embeddings_mode,
+            no_embeddings=no_embeddings,
+        )
+    else:
+        _finish_inherited_install_embeddings(
+            target,
+            recorded_mode=manifest.get("embeddings_mode"),
+            prior_opt_out=opt_out,
+        )
+    if preserved_mcp and on_mcp_preserved is not None and isinstance(mcp_servers, Mapping):
+        on_mcp_preserved(tuple(sorted({_mcp_launch_form(name, spec) for name, spec in mcp_servers.items()})))
+    return manifest
 
 
 # ---------------------------------------------------------------------------

@@ -3,6 +3,15 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.4.63] - 2026-12-04
+
+### Changed
+- Align the remote agent boundary runtime pin with orchestrator `0.3.65`.
+- Register the raw SSH shell-parser state machine for audits.
+
+### Fixed
+- Harden the fail-closed raw SSH agent CLI guard by accounting for command occurrences, allowlisting SSH options, and inspecting commands passed through standard input, shell `eval`, and wrappers.
+
 ## [0.4.62] — 2026-12-03
 
 ### Changed
@@ -64,7 +73,7 @@ per change. Auto-generated from the project's release notes.
 
 ### Fixed
 - Pin the bundled remote agent to orchestrator boundary runtime 0.3.56 for WorkBay v0.1.107.
-- Ship derived inert Makefile targets, freshness-aware codemap hooks, bounded launcher probes, and root/payload hook parity (`internal`, `internal`, `internal`).
+- Ship derived inert Makefile targets, freshness-aware codemap hooks, bounded launcher probes, and root/payload hook parity.
 
 ## [0.4.53] — 2026-11-27
 
@@ -102,13 +111,13 @@ per change. Auto-generated from the project's release notes.
 ## [0.4.47] — 2026-11-26
 
 ### Changed
-- Update portable `body.md` skills and query-only Claude permission rules with `permission_audit` `workbay_action_grant` enforcement for the universal `workbay <noun> <verb> --json` CLI (`internal`, gate `clifirstg02rr` PASS).
+- Update portable `body.md` skills and query-only Claude permission rules with `permission_audit` `workbay_action_grant` enforcement for the universal `workbay <noun> <verb> --json` CLI.
 - Refresh the protocol development dependency floor and align the shipped remote-agent boundary pin with the WorkBay v0.1.104 orchestrator (`0.3.50`).
 
 ## [0.4.46] — 2026-11-26
 
 ### Changed
-- Add native Antigravity CLI (`agy`) harness adapter, `.agents/plugins.json` and `effective/agy/mcp_config.json` projection, hook adapter, and `agy-cli` harness-protocol sync (`internal`).
+- Add native Antigravity CLI (`agy`) harness adapter, `.agents/plugins.json` and `effective/agy/mcp_config.json` projection, hook adapter, and `agy-cli` harness-protocol sync.
 - Include `lane-gate.mk` `src_roots` (`agyc03`) and `render_tech_debt_index.py` maintenance tooling.
 - Refresh the protocol development dependency floor and align the shipped remote-agent boundary pin with the WorkBay v0.1.103 orchestrator (`0.3.49`).
 
@@ -381,7 +390,7 @@ per change. Auto-generated from the project's release notes.
 - **Remote disk pressure degrades admission rather than refusing it.** When the agent root is at or above `WORKBAY_REMOTE_AGENT_DISK_PRESSURE_PCT` (default `85`) and no `.reap-last.json` sweep receipt is present, or the last pressured sweep freed nothing, `remote_agent.sh` warns `vm_disk_pressure_reap_unattested` / `vm_disk_pressure_reap_ineffective` and proceeds.
 - Host EXIT cleanup of dispatch transients is serialized with the remote submit shell under the same per-job `.jobs/<id>/.lock` (bounded 5s wait).
 - The sandbox reaper reaps the full process tree before removal, honours merged markers, pressure-orders candidates, and snapshots `/proc` cwd links once per sweep instead of per candidate, removing a per-pid fork storm on Linux.
-- The remote disk probe resolves its root instead of assuming `/home/gate`.
+- The remote disk probe resolves its root from the remote environment.
 - The post-merge hook binds on registered integration branches, and slice-commit reuses the bound workspace instead of re-deriving it.
 
 ## [0.4.6] — 2026-09-18
@@ -454,8 +463,8 @@ per change. Auto-generated from the project's release notes.
 
 ### Added
 - CI gate verdicts are published as GitHub commit statuses (status values delivered to the remote shell as real positionals).
-- Doctor renders registry-derived auth lines per backend; 0xAlpha runbook subsection and backend/auth table row (implementation note S5).
-- `provision_remote_auth.sh`: registry-derived credential-port provisioning with probe smoke; `provision_cursor_remote_auth.sh` is now a shim over it (implementation note S3).
+- Doctor renders registry-derived auth lines per backend; 0xAlpha runbook subsection and backend/auth table row.
+- `provision_remote_auth.sh`: registry-derived credential-port provisioning with probe smoke; `provision_cursor_remote_auth.sh` is now a shim over it.
 
 ### Fixed
 - Budget-gate spawn-edge wiring, doctor rendering and alert-path hardening from the 0208 S5 review.
@@ -506,19 +515,19 @@ per change. Auto-generated from the project's release notes.
 ## [0.3.20] — 2026-07-28
 
 ### Added
-- **CRAP-score reporting (implementation note, internal).** A radon-backed complexity × coverage report with a library, a CLI, and a `make` skill.
+- **CRAP-score reporting.** A radon-backed complexity × coverage report with a library, a CLI, and a `make` skill.
 - **`/ux-map` skill.** Portable command, roster map, and a handoff critique emit path, with seeded dogfood gates.
 - **Codemap reindex trigger in the lifecycle.** `task-finish` queues a reindex against the primary root (not the worktree it is standing in), behind a receipt barrier, and stays quiet about expected optional absences instead of warning on them.
 
 ### Changed
-- **Every remote turn is bounded (implementation note).** `remote_agent.sh` grew an agent-bound ladder: off-box self-verify is bounded off the ladder deadline, a failed `MemoryMax` probe degrades to `RuntimeMaxSec`-only rather than dropping the bound entirely, and a live-lease guard spares the `EXIT`-trap cleanup from reaping a lane that is still running.
+- **Every remote turn is bounded.** `remote_agent.sh` grew an agent-bound ladder: off-box self-verify is bounded off the ladder deadline, a failed `MemoryMax` probe degrades to `RuntimeMaxSec`-only rather than dropping the bound entirely, and a live-lease guard spares the `EXIT`-trap cleanup from reaping a lane that is still running.
 - **Sandbox reaper is lock-aware.** Orphaned lane venvs are reclaimed, and outbox and dispatch refs are only reaped once the lane lock is free.
 - **Heuristics-canon sync tolerates canon v0.17.x.** Anchored headings and an absent `Consumption` line are accepted, and the sync change report matches on normalised section titles instead of raw heading text.
 - The `network-sourced-authority` guard is owned by the contract, registered as a Claude-only `pre_tool_use` guard with an explicit opt-out for the grok checker, and emits a `status_message`.
 
 ### Fixed
-- **The gate no longer fails open on a findings query (internal).** An exit-0 `{ok: false}` payload, a non-dict findings body, and an identity-query error each previously read as "no open findings" — a `ready: true` verdict with zero counts was indistinguishable from a crashed query.
-- **plan-accept and close-check self-heal hardening (internal).** Draft loss and envelope drift are refused rather than absorbed; the pre-mutation recovery gate no longer runs inverted; destructive accept recipes are suppressed on a refusal; the flock TOCTOU and the `info/exclude` separator bug are fixed and that append is now an atomic replace; `plan_path` cleanliness is judged by content; an untracked plan-path clobber is refused.
+- **The gate no longer fails open on a findings query.** An exit-0 `{ok: false}` payload, a non-dict findings body, and an identity-query error each previously read as "no open findings" — a `ready: true` verdict with zero counts was indistinguishable from a crashed query.
+- **Plan-accept and close-check self-heal hardening.** Draft loss and envelope drift are refused rather than absorbed; the pre-mutation recovery gate no longer runs inverted; destructive accept recipes are suppressed on a refusal; the flock TOCTOU and the `info/exclude` separator bug are fixed and that append is now an atomic replace; `plan_path` cleanliness is judged by content; an untracked plan-path clobber is refused.
 - Release export: `docs/specs` is excluded, a private path token is scrubbed from the shipped `ux-map` skill, and extensionless shipped scripts (git hooks) are scrubbed by shebang rather than by extension.
 
 ## [0.3.19] — 2026-07-22
@@ -548,7 +557,7 @@ per change. Auto-generated from the project's release notes.
 ## [0.3.15] — 2026-07-14
 
 ### Changed
-- Retired stale tool/command surfaces from the canonical skill bodies (security-audit, document-sync, daemon-lifecycle, investigate, auto-fix, branch-review, planning-review, review-parallel, plan-analyze, review, scope, tdd, incremental-implementation, refactor, rescue-lane) so agents no longer see references to removed tools/commands (internal).
+- Retired stale tool/command surfaces from the canonical skill bodies (security-audit, document-sync, daemon-lifecycle, investigate, auto-fix, branch-review, planning-review, review-parallel, plan-analyze, review, scope, tdd, incremental-implementation, refactor, rescue-lane) so agents no longer see references to removed tools/commands.
 
 ## [0.3.13] — 2026-07-14
 
@@ -559,7 +568,7 @@ per change. Auto-generated from the project's release notes.
 ## [0.3.12] — 2026-07-13
 
 ### Changed
-- Host-memory payload (internal): `orchestrator.host_memory` contract block, offload-skill admission brief, doctor `host_memory` facet + stdlib mini-probe.
+- Host-memory payload: `orchestrator.host_memory` contract block, offload-skill admission brief, doctor `host_memory` facet + stdlib mini-probe.
 - Reinject hook: non-strict resolver tiebreak (mirrors compact-session), root-mirror re-materialize to clear pre-existing drift.
 - Pushguard: degrade on git-status timeout and disable fsmonitor in guard scans.
 - Continuation-packet context-receipt fixture sync (0128).
@@ -587,19 +596,19 @@ per change. Auto-generated from the project's release notes.
 ## [0.3.8] — 2026-07-08
 
 ### Changed
-- Grok offload review topology skill/workflow updates: two-tier review, per-slice dispatch guard, malformed-handoff salvage (implementation note).
+- Grok offload review topology skill/workflow updates: two-tier review, per-slice dispatch guard, malformed-handoff salvage.
 
 ## [0.3.7] — 2026-07-08
 
 ### Changed
-- check-all suite-speed work (implementation note): split top-offender integration tests onto a separate gate and move real-uv build/install tests to a serial integration lane so the default check-system gate stays fast.
-- task-start plan-suffix fix (implementation note): `plan-accept` emits `PLAN=<plan_path>` in the accepted-baseline next command, and the branch-lifecycle skill now mandates `PLAN=` on task-start for plan-backed tasks.
-- Offload skill cutover to the synchronous `run_offload_pass` engine (implementation note) with the schema/skill-enum + self-verify-timeout review fixes.
+- check-all suite-speed work: split top-offender integration tests onto a separate gate and move real-uv build/install tests to a serial integration lane so the default check-system gate stays fast.
+- task-start plan-suffix fix: `plan-accept` emits `PLAN=<plan_path>` in the accepted-baseline next command, and the branch-lifecycle skill now mandates `PLAN=` on task-start for plan-backed tasks.
+- Offload skill cutover to the synchronous `run_offload_pass` engine with the schema/skill-enum + self-verify-timeout review fixes.
 
 ## [0.3.6] — 2026-07-08
 
 ### Changed
-- Refreshed the lifecycle-recovery runbook to match the implementation note git-write containment behaviour.
+- Refreshed the lifecycle-recovery runbook to match git-write containment behaviour.
 
 ## [0.3.5] — 2026-07-07
 
@@ -621,21 +630,21 @@ per change. Auto-generated from the project's release notes.
 ## [0.3.2] — 2026-06-30
 
 ### Fixed
-- Git-only init-state regression (internal): the `scripts/hooks/mcp_launch.py` `uv run --no-sync --project` fallback for a git_overlay clone now passes `--no-sources`, so the cloned package's `[tool.uv.sources] { workspace = true }` pins no longer abort `uv run` ("references a workspace ...
+- Git-only init-state regression: the `scripts/hooks/mcp_launch.py` `uv run --no-sync --project` fallback for a git_overlay clone now passes `--no-sources`, so the cloned package's `[tool.uv.sources] { workspace = true }` pins no longer abort `uv run` ("references a workspace ...
 
 ## [0.3.1] — 2026-06-30
 
 ### Changed
-- Overlay tooling parameterization (internal): uniform `--target` / `--packages-root` CLI across `check_harness_sync`, `check_skills`, and `lint_hoisted_paths`; added `ResolutionContext` and threaded `packages_root` through the fixture sites so the checks resolve against an explicit overlay root instead of an implicit cwd.
+- Overlay tooling parameterization: uniform `--target` / `--packages-root` CLI across `check_harness_sync`, `check_skills`, and `lint_hoisted_paths`; added `ResolutionContext` and threaded `packages_root` through the fixture sites so the checks resolve against an explicit overlay root instead of an implicit cwd.
 
 ## [0.3.0] — 2026-06-29
 
 ### Changed
-- internal: git-only delivery — `mcp_servers.yaml` registers `scripts/hooks/mcp_launch.py` (no `uvx …@` pins); `release_public.py` exports/tags only; MCP harness contracts document shim resolution and bootstrap one-time `uv tool install`.
+- git-only delivery — `mcp_servers.yaml` registers `scripts/hooks/mcp_launch.py` (no `uvx …@` pins); `release_public.py` exports/tags only; MCP harness contracts document shim resolution and bootstrap one-time `uv tool install`.
 
 ### Added
-- internal: portable `/workbay` guide command and `workbay` skill (Claude `AskUserQuestion` embeddings menu; positional `/workbay embeddings <on|off|status>` elsewhere) delegating to `workbay-bootstrap embeddings`.
-- implementation note (internal): `/review-parallel` slice-scoped redesign — default fan-out partitions by completed slice packets (one reviewer per slice under coordinator `…-REV-…-S<n>-…` refs), per-slice merge with source retirement, a whole-branch harmonization pass for cross-slice integration lenses, and an explicit whole-branch fallback when no `slice_complete_*` decisions exist; adversarial record-only reviewer contract; optional slice-anchored semantic context in the reviewer flow.
+- Portable `/workbay` guide command and `workbay` skill (Claude `AskUserQuestion` embeddings menu; positional `/workbay embeddings <on|off|status>` elsewhere) delegating to `workbay-bootstrap embeddings`.
+- `/review-parallel` slice-scoped redesign — default fan-out partitions by completed slice packets (one reviewer per slice under coordinator `…-REV-…-S<n>-…` refs), per-slice merge with source retirement, a whole-branch harmonization pass for cross-slice integration lenses, and an explicit whole-branch fallback when no `slice_complete_*` decisions exist; adversarial record-only reviewer contract; optional slice-anchored semantic context in the reviewer flow.
 - `workbay_system.overlay_tooling` port module plus `workbay-overlay-tooling` CLI (`check-harness-sync`, `check-skills`, `lint-hoisted-paths`, `generate-agent-workflows`); legacy `scripts/*.py` paths are thin shims.
 - Portable `/refactor` command materialized in `portable_commands.json` with regenerated router blocks (`CLAUDE.md`, `docs/workbay/instructions.md`).
 
@@ -666,7 +675,7 @@ per change. Auto-generated from the project's release notes.
 ### Changed
 - Reconcile ACE capture docs to PostToolUse hook semantics and require explicit playbook declarations at the Make surface.
 - Bump the canonical orchestrator uvx pin to `mcp-workbay-orchestrator[bridge]@0.8.0`.
-- MCP pin bump to `mcp-workbay-handoff@0.13.3` (handoff schema-skew self-heal, implementation note).
+- MCP pin bump to `mcp-workbay-handoff@0.13.3` (handoff schema-skew self-heal).
 
 ## [0.4.2] — 2026-06-18
 
@@ -684,28 +693,28 @@ per change. Auto-generated from the project's release notes.
 ## [0.4.0] — 2026-06-12
 
 ### Added
-- Cursor harness payload surfaces (internal) — workflow/MCP config emitted for the Cursor harness alongside Claude/Codex/Grok/VS Code.
+- Cursor harness payload surfaces — workflow/MCP config emitted for the Cursor harness alongside Claude/Codex/Grok/VS Code.
 
 ## [0.3.0] — 2026-06-11
 
 ### Added
-- Published-bytes release gate: A1-bit reproducible build with per-package SDE signoff + sha256 dispatch parity, fail-closed; `validate-gate` subcommand dispatches a `dry_run=true` gate-without-publish workflow (implementation note).
+- Published-bytes release gate: A1-bit reproducible build with per-package SDE signoff + sha256 dispatch parity, fail-closed; `validate-gate` subcommand dispatches a `dry_run=true` gate-without-publish workflow.
 
 ### Changed
-- Plan-id branch/worktree naming surfaced through the workflow payload (internal); compaction reinject activation (internal); `review_findings` merge status-preservation documented in contract + guide (implementation note).
+- Plan-id branch/worktree naming surfaced through the workflow payload; compaction reinject activation; `review_findings` merge status-preservation documented in contract + guide.
 - Bump canonical MCP-server pins: `mcp-workbay-handoff@0.13.0`, `mcp-workbay-orchestrator[bridge]@0.7.0`.
 
 ## [0.2.11] — 2026-06-10
 
 ### Changed
-- Build: migrate sdist build backend setuptools→hatchling with at-build privacy scrub (implementation note sdist-privacy sweep).
+- Build: migrate sdist build backend setuptools→hatchling with at-build privacy scrub (sdist-privacy sweep).
 - Feature: wholesale ownership of `.claude/settings.json` with managed-hook reconciliation and migration (plans 0035/0036).
-- Feature: compaction-feedback notify envelope plus tokens-saved telemetry (implementation note).
-- Fix: stop-hook compaction evaluation now proceeds past the 50k-token gate (internal); advisory threshold aligned to the 50k/200k canonical default.
+- Feature: compaction-feedback notify envelope plus tokens-saved telemetry.
+- Fix: stop-hook compaction evaluation now proceeds past the 50k-token gate; advisory threshold aligned to the 50k/200k canonical default.
 - MCP launch pins moved to `mcp-workbay-handoff@0.12.9` / `mcp-workbay-orchestrator[bridge]@0.6.6`.
 
 ### Removed
-- implementation note: removed shared Claude opt-in hook adapters from `portable_commands.json` (`--install-claude-stop-hook`, `--install-claude-reinject-hook`, `--install-claude-error-hook[-local]`).
+- Removed shared Claude opt-in hook adapters from `portable_commands.json` (`--install-claude-stop-hook`, `--install-claude-reinject-hook`, `--install-claude-error-hook[-local]`).
 
 ## [0.2.10] — 2026-06-08
 
@@ -725,14 +734,14 @@ per change. Auto-generated from the project's release notes.
 ## [0.2.7] — 2026-06-08
 
 ### Added
-- internal (implementation note): `LIFECYCLE_WORKTREE_BOOTSTRAP` hook — after a worktree is provisioned and adopted, `make task-start` runs an optional consumer-declared shell command (e.g.
+- `LIFECYCLE_WORKTREE_BOOTSTRAP` hook — after a worktree is provisioned and adopted, `make task-start` runs an optional consumer-declared shell command (e.g.
 
 ## [0.2.6] — 2026-06-07
 
 ### Added
-- internal: `capture-agent-errors` hook family in `portable_commands.json` (claude-code PostToolUse bridge) plus dogfood install docs for `--install-claude-error-hook`.
-- internal: `grok_command` on `capture-agent-errors` contract entry; `check_harness_sync` contract-field gate; regression test that grok plugin `hooks.json` stays PreToolUse-only.
-- implementation note review fix (REV-E-010): `_resolve_harness` in `capture-agent-errors.py` / `compact-session.py` now attributes grok via `GROK_WORKSPACE_ROOT` when `WORKBAY_HANDOFF_HARNESS` is unset — the compat-loaded `.claude/settings.json` delivery path carries no inline env export (internal), so grok-originated rows previously mislabeled as claude-code.
+- The `capture-agent-errors` hook family in `portable_commands.json` (claude-code PostToolUse bridge) plus dogfood install docs for `--install-claude-error-hook`.
+- Add `grok_command` on `capture-agent-errors` contract entry; `check_harness_sync` contract-field gate; regression test that grok plugin `hooks.json` stays PreToolUse-only.
+- `_resolve_harness` in `capture-agent-errors.py` / `compact-session.py` now attributes grok via `GROK_WORKSPACE_ROOT` when `WORKBAY_HANDOFF_HARNESS` is unset — the compat-loaded `.claude/settings.json` delivery path carries no inline env export, so grok-originated rows previously mislabeled as claude-code.
 
 ## [0.2.5] — 2026-06-07
 
@@ -747,22 +756,22 @@ per change. Auto-generated from the project's release notes.
 ## [0.2.3] — 2026-06-07
 
 ### Changed
-- implementation note: `mcp_servers.yaml` gains a per-harness `registration` ownership table (root vs plugin) as the single source for every MCP registration surface; `vscode` joins the canonical server `harnesses` lists.
+- `mcp_servers.yaml` gains a per-harness `registration` ownership table (root vs plugin) as the single source for every MCP registration surface; `vscode` joins the canonical server `harnesses` lists.
 - Plugin emission is registration-aware: `plugin.json` declares `mcpServers` (with a sibling `.mcp.json`) only under plugin ownership; `registration: plugin` is rejected for harnesses without an emitted plugin tree, and all-root composition refuses unconsumed `components.mcp_servers` overrides with a per-server consumption gate.
 
 ## [0.2.2] — 2026-06-06
 
 ### Added
-- Ship referenced rules docs canonical in payload rules (planning-review-guide + 4 companion docs) with payload-wide link-resolution and byte-equality drift guards (internal).
+- Ship referenced rules docs canonical in payload rules (planning-review-guide + 4 companion docs) with payload-wide link-resolution and byte-equality drift guards.
 
 ### Changed
 - Payload `mcp_servers.yaml` pins bumped: `mcp-workbay-handoff@0.12.4`, `mcp-workbay-orchestrator[bridge]@0.6.1`.
-- Render coherence + harness sync gates; reinject budget floor and fence sanitization (internal review fixes).
+- Render coherence + harness sync gates; reinject budget floor and fence sanitization (review fixes).
 
 ## [0.2.1] — 2026-06-04
 
 ### Fixed
-- Bash main-branch guard (implementation note, BR-17): separator-aware effective-cwd tracking (`cd` propagates through `&&`/`;` only — `|`/`||`/`&` degrade to unknown fail-closed), so the prescribed cd-into-worktree fallback pattern is no longer false-blocked; `git -C <dir>` global options parsed before subcommand detection (closes an invisible-stage bypass); Python `-c` inline write targets resolved against the stage's effective cwd.
+- Bash main-branch guard (BR-17): separator-aware effective-cwd tracking (`cd` propagates through `&&`/`;` only — `|`/`||`/`&` degrade to unknown fail-closed), so the prescribed cd-into-worktree fallback pattern is no longer false-blocked; `git -C <dir>` global options parsed before subcommand detection (closes an invisible-stage bypass); Python `-c` inline write targets resolved against the stage's effective cwd.
 
 ### Changed
 - Bypass env var renamed to `WORKBAY_ALLOW_BASH_MAIN_WRITE` (legacy `ALT_*` honored with a deprecation warning); inline leading-assignment bypass now parsed (first stage only); every bypass writes a jsonl audit record (env|inline source).
@@ -784,17 +793,17 @@ per change. Auto-generated from the project's release notes.
 ## [0.1.3] — 2026-06-03
 
 ### Changed
-- implementation note S4 release-pipeline hardening: preflight distinguishes unverifiable from missing artifacts, the publish gate locks the accepted release-state set, and `pypi_without_tag` reconciliation is provenance-verified with bidirectional byte-parity.
+- Preflight distinguishes unverifiable from missing artifacts, the publish gate locks the accepted release-state set, and `pypi_without_tag` reconciliation is provenance-verified with bidirectional byte-parity.
 - Release publishing moved from local `twine upload` to `gh workflow run` (PyPI Trusted Publishing).
-- `make dogfood` gained `DOGFOOD_SOURCE=package` to rehearse the package-source install path; managed MCP-server pins bumped for the post-Plan-0020-S4 releases.
+- `make dogfood` gained `DOGFOOD_SOURCE=package` to rehearse the package-source install path; managed MCP-server pins bumped for the coordinated release.
 
 ## [0.1.2] — 2026-06-02
 
 ### Added
-- `task-start` now adopts the bootstrap overlay into a freshly created linked worktree (implementation note S3 durable self-heal trigger), and its gate walks upward for a *materialized* overlay so nested-source layouts self-heal (implementation note S4, `revC-nested-source-marker-gate-mismatch`); the monorepo self-host (tracked marker, no clone) still skips without spawning a doomed subprocess.
+- `task-start` now adopts the bootstrap overlay into a freshly created linked worktree (S3 durable self-heal trigger), and its gate walks upward for a *materialized* overlay so nested-source layouts self-heal; the monorepo self-host (tracked marker, no clone) still skips without spawning a doomed subprocess.
 
 ### Changed
-- implementation note upstream asks D/E/G: `lifecycle.mk tasks-gc` → `archive --operation gc`; `check-agent-workflows` now validates the Codex router block; git hooks resolve guards via `GUARD_DIR` rather than `$REPO_ROOT`.
+- `lifecycle.mk tasks-gc` → `archive --operation gc`; `check-agent-workflows` now validates the Codex router block; git hooks resolve guards via `GUARD_DIR` rather than `$REPO_ROOT`.
 - Regenerated the per-harness workflow adapters so the Claude/Codex/VS Code surfaces match the manifest (review-parallel prompt drift).
 
 ## [0.1.1] — 2026-06-02
@@ -803,7 +812,7 @@ per change. Auto-generated from the project's release notes.
 - **Plugin-emission orchestrator pin realigned to `mcp-workbay-orchestrator@0.5.1`.** `config/agent-workflows/mcp_servers.yaml` — the hand-maintained source for the emitted Claude/Codex plugin `.mcp.json` server maps — still pinned `@0.5.0` after the coordinated release published orchestrator 0.5.1, so the emitted plugin trees launched the superseded wheel.
 
 ### Added
-- **implementation note — feature-branch naming enforcement.** Four-layer gate uniformly classifies every branch as protected (`main`/`master`/`release/*`/`hotfix/*`), conforming (matches `workbay_protocol.branch_naming.TASK_REF_RE`), or non-conforming.
+- **Feature-branch naming enforcement.** Four-layer gate uniformly classifies every branch as protected (`main`/`master`/`release/*`/`hotfix/*`), conforming (matches `workbay_protocol.branch_naming.TASK_REF_RE`), or non-conforming.
 
 ### Changed
 - `$branch-review` now records branch-diff review runs with `subject_kind="branch"` and explicitly forbids direct writes to `.task-state/handoff.db`; when MCP tools are unavailable, agents should use the `mcp-workbay-handoff` CLI wrapper or stop with a blocker.

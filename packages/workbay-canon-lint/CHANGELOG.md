@@ -3,6 +3,11 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.1.11] - 2026-12-04
+
+### Changed
+- Synchronize the package version and protocol dependency floor with the WorkBay `v0.2.3` stack.
+
 ## [0.1.10] — 2026-12-03
 
 ### Fixed

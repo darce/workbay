@@ -15,7 +15,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Mapping
 
-GIT_WRITE_SIDECAR_REL = Path(".workbay") / "git-writes.json"
 INSTALL_RECEIPT_REL = Path(".workbay") / "install-receipt.json"
 
 StepStatus = Literal["ok", "failed", "deferred", "skipped"]
@@ -308,11 +307,8 @@ class InstallReceipt:
             manifest["prewarm_refs"] = self.prewarm_refs
         if self.gitonly_mcp_tools:
             manifest["gitonly_mcp_tools"] = self.gitonly_mcp_tools
-        # git_writes is a run-local log (argv, absolute cwd, duration_ms). It
-        # is not a durable install FACT: a repeat install of an unchanged tree
-        # clones vs fetches and always restamps wall-clock timing, so attaching
-        # it to the tracked ledger trains operators to commit noise (RLSE-11).
-        # Persist it on the gitignored sidecar instead.
+        if self.git_writes:
+            manifest["git_writes"] = self.git_writes
         if self.offline_latch:
             manifest["offline_latch"] = True
 
@@ -328,17 +324,6 @@ class InstallReceipt:
         dest = target / INSTALL_RECEIPT_REL
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-
-    def write_git_write_measurements(self, target: Path) -> None:
-        """Write the run-local git-write log next to the tracked ledger.
-
-        ``.workbay/`` is gitignored, so timings and host paths stay local.
-        """
-        if not self.git_writes:
-            return
-        dest = Path(target) / GIT_WRITE_SIDECAR_REL
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(json.dumps(self.git_writes, indent=2) + "\n", encoding="utf-8")
 
     def write_abort_snapshot(
         self,
@@ -374,58 +359,57 @@ class InstallReceipt:
         fields (``execution_mode`` / ``embeddings_mode``) follow the same
         key-absence rules as a successful install write.
         """
-        from workbay_bootstrap.install import (
-            BOOTSTRAP_MANIFEST_NAME,
-            SCHEMA_VERSION,
-            _build_install_manifest,
-        )
+        from workbay_protocol.bootstrap_ledger_view import InvalidHostReceipt
 
-        manifest_path = target / BOOTSTRAP_MANIFEST_NAME
-        manifest: dict[str, Any] | None = None
-        if manifest_path.is_file():
+        from workbay_bootstrap.install import (
+            _build_install_manifest,
+            _lock_install_writer,
+            _read_manifest_for_install,
+            _write_install_manifest,
+        )
+        from workbay_bootstrap.ledger_host_facts import load_manifest_for_partial_write, write_install_manifest
+
+        with _lock_install_writer(target):
+            receipt_error = None
             try:
-                existing = json.loads(manifest_path.read_text())
-            except (OSError, json.JSONDecodeError):
-                existing = None
-            if isinstance(existing, dict):
-                manifest = existing
-        if manifest is None:
-            manifest = _build_install_manifest(
-                remote_url=remote_url,
-                remote_ref=remote_ref,
-                remote_sha=remote_sha,
-                source_kind=source_kind,
-                package_version=package_version,
-                profile=profile,
-                surfaces=list(surfaces or []),
-                configs=list(configs or []),
-                mcp_servers=mcp_servers,
-                plugin_overrides_path=None,
-                execution_mode=execution_mode,
-                embeddings_mode=embeddings_mode,
-            )
-            manifest["schema_version"] = SCHEMA_VERSION
-        else:
-            # Prefer the just-materialized tree when the abort fired after
-            # surfaces/configs landed (gitonly). Leave prior keys alone when
-            # the caller did not pass them (presync-before-surfaces path).
-            #
-            # Empty lists must not erase a prior non-empty manifest: this
-            # helper is bookkeeping only and cannot prove managed surfaces
-            # were removed. ``surfaces=None`` still preserves prior (presync
-            # control). Non-empty lists replace. Empty lists only land when
-            # the prior key is missing/empty (ROUND 6 / D2).
-            if surfaces:
-                manifest["surfaces"] = list(surfaces)
-            elif surfaces is not None and not manifest.get("surfaces"):
-                manifest["surfaces"] = list(surfaces)
-            if configs:
-                manifest["configs"] = list(configs)
-            elif configs is not None and not manifest.get("configs"):
-                manifest["configs"] = list(configs)
-        self.attach_to_manifest(manifest)
-        self.write_git_write_measurements(target)
-        manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
+                manifest = load_manifest_for_partial_write(target)
+            except InvalidHostReceipt as exc:
+                # Record this abort even when the previous local receipt is torn.
+                receipt_error = exc
+                manifest = _read_manifest_for_install(target)
+            except (OSError, ValueError):
+                manifest = None
+            if manifest is None:
+                manifest = _build_install_manifest(
+                    remote_url=remote_url,
+                    remote_ref=remote_ref,
+                    remote_sha=remote_sha,
+                    source_kind=source_kind,
+                    package_version=package_version,
+                    profile=profile,
+                    surfaces=list(surfaces or []),
+                    configs=list(configs or []),
+                    mcp_servers=mcp_servers,
+                    plugin_overrides_path=None,
+                    execution_mode=execution_mode,
+                    embeddings_mode=embeddings_mode,
+                )
+            else:
+                # Use just-materialized rows when supplied. An empty list does
+                # not prove the previously recorded surfaces/configs are gone.
+                if surfaces is not None and (surfaces or not manifest.get("surfaces")):
+                    manifest["surfaces"] = list(surfaces)
+                if configs is not None and (configs or not manifest.get("configs")):
+                    manifest["configs"] = list(configs)
+            self.attach_to_manifest(manifest)
+            if source_kind == "package" and receipt_error is None:
+                manifest["gitonly_closure_url"] = remote_url
+                manifest["gitonly_closure_ref"] = remote_ref
+                _write_install_manifest(target, manifest, installed_gitonly_mcp_tools=self.gitonly_mcp_tools)
+            else:
+                write_install_manifest(target, manifest)
+                if source_kind == "package" and receipt_error is not None:
+                    raise receipt_error
 
 
 class InstallPreflightError(RuntimeError):

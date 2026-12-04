@@ -3,6 +3,11 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.61] - 2026-12-04
+
+### Changed
+- Synchronize the package version and dependency floors with the WorkBay `v0.2.3` stack.
+
 ## [0.3.60] — 2026-12-03
 
 ### Changed
@@ -49,19 +54,19 @@ per change. Auto-generated from the project's release notes.
 ## [0.3.53] — 2026-11-30
 
 ### Added
-- Add `embed_dirty` and `embed_health` SQLite schema (v53) with authoritative dirty triggers, O(1) pending probes, dirty-first inference, and WAL-safe doctor checks (`implementation note S5b`).
-- Add versioned compaction anchor storage (`anchor_model_id`, `versioned_anchor_vector`, `anchor_source_hash`) with mixed-version fence triggers and `backfill-compaction-anchors` CLI (`implementation note S5d`, schema v54).
-- Add `STRICT` handoff.db taxonomy tables, Ed25519 signed operator approval gates, lineage extraction, standalone `--judgments` evaluation support, and default-off snapshot-deterministic query expansion (`implementation note S7`, schema v55).
+- Add `embed_dirty` and `embed_health` SQLite schema (v53) with authoritative dirty triggers, O(1) pending probes, dirty-first inference, and WAL-safe doctor checks.
+- Add versioned compaction anchor storage (`anchor_model_id`, `versioned_anchor_vector`, `anchor_source_hash`) with mixed-version fence triggers and `backfill-compaction-anchors` CLI (` S5d`, schema v54).
+- Add `STRICT` handoff.db taxonomy tables, Ed25519 signed operator approval gates, lineage extraction, standalone `--judgments` evaluation support, and default-off snapshot-deterministic query expansion (` S7`, schema v55).
 
 ### Fixed
-- Harden checkout-locked embedding writers with `flock`-before-publish synchronization and abandoned staging link/unlink recovery (`RECLAIM-G2-02`).
+- Harden checkout-locked embedding writers with `flock`-before-publish synchronization and abandoned staging link/unlink recovery.
 - Prevent default offline retrieval-eval CI gate reports from dirtying repository working trees.
 
 ## [0.3.49] — 2026-11-30
 
 ### Added
-- Enforce SQLite storage-level lane status state-machine transition guards (`SM-1`/`SM-2`, `internal`).
-- Add durable `codemap_freshness_receipt` and `decision_influences` telemetry tracking with Canon citation and semantic-embedding attribution (`internal`, `internal`).
+- Enforce SQLite storage-level lane status state-machine transition guards (`SM-1`/`SM-2`).
+- Add durable `codemap_freshness_receipt` and `decision_influences` telemetry tracking with Canon citation and semantic-embedding attribution.
 
 ### Fixed
 - Harden codemap reindex lease locking, HEAD verification, and stale-receipt suppression.
@@ -95,13 +100,13 @@ per change. Auto-generated from the project's release notes.
 ## [0.3.44] — 2026-11-26
 
 ### Changed
-- Add `handoff`, `task`, `finding`, `continuation`, and `search` CLI nouns over `_build_cli_registry()` with warm-only semantic search default, host-side `workbay handoff ingest --from OUTPUT/handoff.json`, and golden CLI-vs-MCP equivalence suites (`internal`, gate `clifirstg02rr` PASS).
+- Add `handoff`, `task`, `finding`, `continuation`, and `search` CLI nouns over `_build_cli_registry()` with warm-only semantic search default, host-side `workbay handoff ingest --from OUTPUT/handoff.json`, and golden CLI-vs-MCP equivalence suites.
 - Refresh the protocol and optional lifecycle orchestrator dependency floors for WorkBay v0.1.104.
 
 ## [0.3.43] — 2026-11-26
 
 ### Changed
-- Add `embedding_backfill_doctor` diagnostics and Antigravity CLI (`agy`) compaction parity (`internal`).
+- Add `embedding_backfill_doctor` diagnostics and Antigravity CLI (`agy`) compaction parity.
 - Enforce landing drain undo epoch guard and import replace merged guard (`agyc03`).
 - Refresh the protocol and optional lifecycle orchestrator dependency floors for WorkBay v0.1.103.
 
@@ -460,7 +465,7 @@ per change. Auto-generated from the project's release notes.
 ## [0.2.17] — 2026-08-10
 
 ### Fixed
-- **The SQLite write-freeze remediation (internal).** This is the bulk of the release.
+- **The SQLite write-freeze remediation.** This is the bulk of the release.
 - **Whole-call write-lock retry, with honest attribution.** The retry layer no longer reports a waiter as the holder; `write_retry` splits the two and names the real one.
 - **Shared heartbeat replaces the per-open thread.** Writer-registry liveness used one thread per open connection plus a 20 Hz poll; it is now a single process-wide pulse.
 - **Barrier reachability is established and the opt-in surface is gated.** A new gate pins which modules classify as write-lock-marker modules and what direct-blocking calls they contain, so a module that newly imports the shared connection factory cannot silently sweep pre-existing `subprocess.run` sites into the barrier's blind spot.
@@ -485,8 +490,8 @@ per change. Auto-generated from the project's release notes.
 ## [0.2.15] — 2026-07-28
 
 ### Added
-- **Codemap reindex lease and singleton runner (implementation note).** New `codemap_reindex_lease` table plus lease primitives, and a single coalescing reindex runner: concurrent reindex requests join the in-flight run instead of each spawning their own indexer.
-- **Retrieval-eval harness (`make retrieval-eval`, implementation note).** BM25 and RRF-hybrid arms scored at record level against 23 mined ground-truth cases spanning 8 `task_ref`s, with an operator-runnable eval path.
+- **Codemap reindex lease and singleton runner.** New `codemap_reindex_lease` table plus lease primitives, and a single coalescing reindex runner: concurrent reindex requests join the in-flight run instead of each spawning their own indexer.
+- **Retrieval-eval harness (`make retrieval-eval`).** BM25 and RRF-hybrid arms scored at record level against 23 mined ground-truth cases spanning 8 `task_ref`s, with an operator-runnable eval path.
 
 ### Changed
 - `verification_evidence` now advertises its length cap in the tool schema **and** enforces it before the call reaches the server, so an over-length value is rejected where the caller can see it.
@@ -500,7 +505,7 @@ per change. Auto-generated from the project's release notes.
 ## [0.2.14] — 2026-07-22
 
 ### Changed
-- Default CURRENT_TASK and dashboard `turn_metrics` projections exclude `phase='lane_prep'` footprint-telemetry rows (implementation note) so agent-turn evidence is not crowded out of LIMIT windows.
+- Default CURRENT_TASK and dashboard `turn_metrics` projections exclude `phase='lane_prep'` footprint-telemetry rows so agent-turn evidence is not crowded out of LIMIT windows.
 
 ## [0.2.10] — 2026-07-17
 
@@ -550,8 +555,8 @@ per change. Auto-generated from the project's release notes.
 ## [0.2.3] — 2026-07-08
 
 ### Changed
-- Boot-time embedding availability probe + embeddings provisioning for semantic reinjection (implementation note): typed availability signal so lane prompts degrade cleanly when the ONNX provider is absent instead of silently regressing.
-- Register the `worktree_lanes.test_cmd` column (structured self-verify command for offload lanes, implementation note) and bump `HANDOFF_SCHEMA_VERSION` 24 → 25 so the add-column migration re-runs on stamped-current DBs; `test_cmd` is also registered in `_HANDOFF_REQUIRED_COLUMNS` as the warm-start net (regression coverage in `test_schema_migrations.py`).
+- Boot-time embedding availability probe + embeddings provisioning for semantic reinjection: typed availability signal so lane prompts degrade cleanly when the ONNX provider is absent instead of silently regressing.
+- Register the `worktree_lanes.test_cmd` column (structured self-verify command for offload lanes) and bump `HANDOFF_SCHEMA_VERSION` 24 → 25 so the add-column migration re-runs on stamped-current DBs; `test_cmd` is also registered in `_HANDOFF_REQUIRED_COLUMNS` as the warm-start net (regression coverage in `test_schema_migrations.py`).
 
 ## [0.2.2] — 2026-07-07
 
@@ -566,14 +571,14 @@ per change. Auto-generated from the project's release notes.
 - Bump the protocol dependency floor to `workbay-protocol>=0.2.1` and ship the accumulated handoff close-check, plan-checklist, and projection hardening.
 
 ### Added
-- implementation note (internal): `semantic_reinjection_packet` MCP tool wrapping `build_semantic_reinjection_packet` — inputs `task_ref`, `anchor_texts` (slice changed files / rationale), optional budget override; returns bounded `relevant:` lines with `status` / `skip_reason` and clean `provider_unavailable` degradation so review-parallel never blocks on embeddings.
-- Close-check verification commands (E7 / internal): optional `close_check_required_commands` on `RuntimeConfig` (env: `WORKBAY_HANDOFF_CLOSE_CHECK_REQUIRED_COMMANDS` as JSON array or newline-separated list).
+- `semantic_reinjection_packet` MCP tool wrapping `build_semantic_reinjection_packet` — inputs `task_ref`, `anchor_texts` (slice changed files / rationale), optional budget override; returns bounded `relevant:` lines with `status` / `skip_reason` and clean `provider_unavailable` degradation so review-parallel never blocks on embeddings.
+- Close-check verification commands: optional `close_check_required_commands` on `RuntimeConfig` (env: `WORKBAY_HANDOFF_CLOSE_CHECK_REQUIRED_COMMANDS` as JSON array or newline-separated list).
 
 ### Fixed
-- Close-check verification commands (E7) review hardening (internal): on **timeout** the whole process group is now `SIGKILL`-ed (commands launch under `start_new_session=True`), so multi-process commands such as `make check-all` no longer orphan sub-make/compiler/pytest grandchildren past the timeout bound.
+- Close-check verification commands now enforce timeouts.
 
 ### Changed
-- internal: harness launch via `mcp_launch.py` shim (workspace `.venv` or bootstrap-provisioned `uv tool` binary); PyPI `uvx …@` retired.
+- Harness launch via `mcp_launch.py` shim (workspace `.venv` or bootstrap-provisioned `uv tool` binary); PyPI `uvx …@` retired.
 
 ## [0.2.0] — 2026-06-26
 
@@ -588,7 +593,7 @@ per change. Auto-generated from the project's release notes.
 ## [0.13.3] — 2026-06-19
 
 ### Fixed
-- Same-version handoff DB schema skew self-heal (implementation note): a DB stamped at the current `HANDOFF_SCHEMA_VERSION` (17, unchanged) but missing load-bearing migration columns (e.g.
+- Same-version handoff DB schema skew self-heal: a DB stamped at the current `HANDOFF_SCHEMA_VERSION` (17, unchanged) but missing load-bearing migration columns (e.g.
 
 ## [0.13.2] — 2026-06-18
 
@@ -604,19 +609,19 @@ per change. Auto-generated from the project's release notes.
 ## [0.13.0] — 2026-06-11
 
 ### Added
-- Schema v14 (`HANDOFF_SCHEMA_VERSION` 13→14): `session_reinjections` table for durable reinject firing telemetry (internal).
-- Migration doctor deadline budget + uv-build timeout so a slow build fails fast instead of hanging bootstrap (internal).
+- Schema v14 (`HANDOFF_SCHEMA_VERSION` 13→14): `session_reinjections` table for durable reinject firing telemetry.
+- Migration doctor deadline budget + uv-build timeout so a slow build fails fast instead of hanging bootstrap.
 
 ### Changed
-- Atomic bootstrap transaction: a lock failure now leaves the DB unstamped so the next boot self-heals rather than half-applying schema state (internal).
-- `review_findings` merge preserves each finding's existing status instead of reopening fixed/deferred rows on re-record (implementation note).
-- `_detect_git_write_context()` short-circuits `git rev-parse` when both branch and commit hints are already resolved from `WORKBAY_HANDOFF_DEFAULT_*` or paired `GITHUB_*` / `CI_*` fallbacks (implementation note).
+- Atomic bootstrap transaction: a lock failure now leaves the DB unstamped so the next boot self-heals rather than half-applying schema state.
+- `review_findings` merge preserves each finding's existing status instead of reopening fixed/deferred rows on re-record.
+- `_detect_git_write_context()` short-circuits `git rev-parse` when both branch and commit hints are already resolved from `WORKBAY_HANDOFF_DEFAULT_*` or paired `GITHUB_*` / `CI_*` fallbacks.
 
 ## [0.12.9] — 2026-06-10
 
 ### Changed
-- Build: migrate sdist build backend setuptools→hatchling with at-build privacy scrub (implementation note sdist-privacy sweep).
-- Fix: v13 column-add migrations are now idempotent under concurrent/skewed ALTER (internal).
+- Build: migrate sdist build backend setuptools→hatchling with at-build privacy scrub (sdist-privacy sweep).
+- Fix: v13 column-add migrations are now idempotent under concurrent/skewed ALTER.
 
 ## [0.12.8] — 2026-06-08
 
@@ -631,15 +636,15 @@ per change. Auto-generated from the project's release notes.
 ## [0.12.5] — 2026-06-07
 
 ### Changed
-- Compaction harness literals (`CompactionHarness`/`CompactionHarnessInput`/ CLI choices) gain `grok` for internal parity with the canonical harness list.
+- Compaction harness literals (`CompactionHarness`/`CompactionHarnessInput`/ CLI choices) gain `grok` for parity with the canonical harness list.
 - `agent_errors`: bind-narrowed optional text normalization and hoisted harness normalization for dedup insert-or-bump (mypy parity, no behavior change).
 
 ## [0.12.4] — 2026-06-06
 
 ### Added
-- Agent error telemetry (implementation note): `agent_errors` ledger (schema v12), `record_event` error kind with redaction, MCP server self-capture of rejected writes, `capture-agent-errors` PostToolUse hook + `errors-record`/`errors-replay-spool` CLI, and `errors-report`/`errors-export` harvest clustering by (error_class, package_name) with version ranges.
-- Compaction surfaces the latest compaction id for session-start reinjection (internal).
-- Grok harness parity via canonical plugin emission (internal).
+- Agent error telemetry: `agent_errors` ledger (schema v12), `record_event` error kind with redaction, MCP server self-capture of rejected writes, `capture-agent-errors` PostToolUse hook + `errors-record`/`errors-replay-spool` CLI, and `errors-report`/`errors-export` harvest clustering by (error_class, package_name) with version ranges.
+- Compaction surfaces the latest compaction id for session-start reinjection.
+- Grok harness parity via canonical plugin emission.
 
 ## [0.12.3] — 2026-06-04
 
@@ -654,14 +659,14 @@ per change. Auto-generated from the project's release notes.
 ## [0.12.0] — 2026-05-30
 
 ### Changed
-- **MCP server identity cutover to `workbay-handoff-mcp` (implementation note Slice B).** The canonical registered server name is `workbay-handoff-mcp`; bootstrap collapses any duplicate registration so only one canonical entry survives (fixes the duplicate-`.mcp.json` "servers not loading" symptom).
-- **Harness-contract path resolves through `workbay_protocol`.** `compaction_contract` now imports `HARNESS_CONTRACT_RELPATH` from `workbay-protocol` (>=0.1.6), so the contract is read from `docs/workbay/contracts/harness-protocol.yaml` after the implementation note Slice D path rename.
+- **MCP server identity cutover to `workbay-handoff-mcp` (Slice B).** The canonical registered server name is `workbay-handoff-mcp`; bootstrap collapses any duplicate registration so only one canonical entry survives (fixes the duplicate-`.mcp.json` "servers not loading" symptom).
+- **Harness-contract path resolves through `workbay_protocol`.** `compaction_contract` now imports `HARNESS_CONTRACT_RELPATH` from `workbay-protocol` (>=0.1.6), so the contract is read from `docs/workbay/contracts/harness-protocol.yaml` after the path rename.
 
 ### Removed (Migration)
-- **Tier-4 env-var alias shim retired (implementation note).** `resolve_env_alias` is now keyword-only and reads the canonical `WORKBAY_*` names only.
+- **Tier-4 env-var alias shim retired.** `resolve_env_alias` is now keyword-only and reads the canonical `WORKBAY_*` names only.
 
 ### Added
-- **Compaction receipt fields on operator-visible outputs (internal).** Successful `compact-session` Stop-hook runs and `make compact-now` / `workbay_handoff_mcp.compaction_cli` output now preserve `compaction_id=<id>` as the stable first line, followed by `tokens_saved_estimate=<n>`, `input_chars=<n>`, `summary_chars=<n>`, and `prose_residual_chars=<n>` on separate lines.
+- **Compaction receipt fields on operator-visible outputs.** Successful `compact-session` Stop-hook runs and `make compact-now` / `workbay_handoff_mcp.compaction_cli` output now preserve `compaction_id=<id>` as the stable first line, followed by `tokens_saved_estimate=<n>`, `input_chars=<n>`, `summary_chars=<n>`, and `prose_residual_chars=<n>` on separate lines.
 
 ## [0.11.5] — 2026-05-20
 
@@ -669,25 +674,25 @@ per change. Auto-generated from the project's release notes.
 - **ACTIVE TASK PLANS rows now keep `task_plan_path` repo-relative.** `DASHBOARD.txt` once again renders the declared `task_plan_path` verbatim under `plan:` and moves the branch/readability cue into the read hint, so root-workspace task-plan discovery matches the published contract and the consumer acceptance test.
 
 ### Added
-- **Adaptive read profiles + response budgeting (internal).** `get_handoff_state` and `load_session` now accept three layered read controls:
+- **Adaptive read profiles + response budgeting.** `get_handoff_state` and `load_session` now accept three layered read controls:
 - **Layer 1 — `read_profile`** selects a stable bundled shape under one of `identity` (active task + limits only), `hot_summary` (summary detail, `top_n_*=3/5/5/3/3`), `review_packet` (summary detail, `top_n_*=20/20/20/5/5`, additive add-ons capped at 20), `open_items` (full detail with `blockers_open`/`actions_pending`/`findings_open` required and never omitted by `auto_summary`), or `full_debug` (the legacy full shape; the only profile the budget planner may fully reshape).
 - **Layer 2 — `response_budget_bytes` / `budget_policy`** drives the server-side budget planner.
 - The compaction-style envelope advisory now names `read_profile=` and `response_budget_bytes=` as the bounded-read levers.
 - **Migration:** routine consumers (orchestrator helpers, skills, hooks) should prefer `read_profile=` over hand-rolled `sections=`/`top_n_*`.
-- **Compaction-vs-host explainer + cold-start hook test alignment (internal).** New `docs/explainers/compaction-vs-default-harness-compaction.md` covers where each mechanism runs (in-conversation vs.
-- **Typed compaction record receipt (internal).** The `compact_session` implementation (now exposed only as the typed callable `workbay_handoff_mcp.compaction.compact_session`; the `api.py` bare-string wrapper was deleted after the internal caller audit confirmed no external caller depended on it) returns a Pydantic `CompactionRecordReceipt` with `{compaction_id, summary: StructuredSummary, input_chars, summary_chars, prose_residual_chars, tokens_saved_estimate, db_row_id}`.
-- **Unified compaction runtime-disable surface (internal).** A single resolver, `resolve_compaction_disabled(env, conn, task_ref)`, now silences both internal compaction surfaces with the same precedence chain: `AGENT_HANDOFF_COMPACTION_DISABLED` env (legacy `internal_COMPACTION_DISABLED` alias) → task-scoped row in `compaction_settings` → workspace-default row → enabled.
+- **Compaction-vs-host explainer + cold-start hook test alignment.** New `docs/explainers/compaction-vs-default-harness-compaction.md` covers where each mechanism runs (in-conversation vs.
+- **Typed compaction record receipt.** The `compact_session` implementation (now exposed only as the typed callable `workbay_handoff_mcp.compaction.compact_session`; the `api.py` bare-string wrapper was deleted after the caller audit confirmed no external caller depended on it) returns a Pydantic `CompactionRecordReceipt` with `{compaction_id, summary: StructuredSummary, input_chars, summary_chars, prose_residual_chars, tokens_saved_estimate, db_row_id}`.
+- **Unified compaction runtime-disable surface.** A single resolver, `resolve_compaction_disabled(env, conn, task_ref)`, now silences both internal compaction surfaces with the same precedence chain: `AGENT_HANDOFF_COMPACTION_DISABLED` env (legacy `internal_COMPACTION_DISABLED` alias) → task-scoped row in `compaction_settings` → workspace-default row → enabled.
 
 ### Changed
 - **Compaction advisory default thresholds lowered to 70,000 tokens / 280,000 chars** in `packages/workbay-system/docs/workbay/contracts/harness-protocol.yaml` (was 120,000 / 500,000).
 
 ### Added
-- **Per-deployment compaction threshold overrides (internal).** Operators can now tune the compaction advisory's token and char gates without editing `harness-protocol.yaml`.
+- **Per-deployment compaction threshold overrides.** Operators can now tune the compaction advisory's token and char gates without editing `harness-protocol.yaml`.
 - Env vars: `AGENT_HANDOFF_COMPACTION_THRESHOLD_TOKENS`, `AGENT_HANDOFF_COMPACTION_THRESHOLD_CHARS`.
 - Overlay JSON: `.agentic-overlay.json -> compaction.thresholds.{tokens,chars}` (sibling of the existing `surfaces` key).
 - Advisory envelope gains additive `thresholds_source: {tokens, chars}` field reporting which layer (`"env"` / `"overlay"` / `"contract"`) supplied each effective threshold.
 - Invalid overrides (non-int, negative) append a `compaction_threshold_override_invalid: <source>=<key>=<value>` warning to the advisory `warnings` list and fall through to the next layer; no exception.
-- **Canonical compaction advisory at `get_handoff_state(sections="identity")` (internal / internal).** A new `compute_compaction_advisory()` evaluator reads `docs/workbay/contracts/harness-protocol.yaml`, the configured transcript path (env var first, fallback glob second), and the running `turn_metrics` token total, and returns a stable 7-key envelope: `{recommended, thresholds, observed, harness, transcript, latest_compaction_id, warnings}`.
+- **Canonical compaction advisory at `get_handoff_state(sections="identity")`.** A new `compute_compaction_advisory()` evaluator reads `docs/workbay/contracts/harness-protocol.yaml`, the configured transcript path (env var first, fallback glob second), and the running `turn_metrics` token total, and returns a stable 7-key envelope: `{recommended, thresholds, observed, harness, transcript, latest_compaction_id, warnings}`.
 
 ## [0.11.4] — 2026-05-13
 
@@ -717,20 +722,20 @@ per change. Auto-generated from the project's release notes.
 ## [0.11.1] — 2026-05-10
 
 ### Fixed
-- **internal BR-01/02/03 fixes** on the multi-active CURRENT_TASK projection landed in 0.11.0:
+- **BR-01/02/03 fixes** on the multi-active CURRENT_TASK projection landed in 0.11.0:
 - **BR-01** — multi-active dashboard rendering no longer collapses distinct active tasks into one row when their `task_ref`s collide only by case.
 - **BR-02** — `import_handoff_state` now rejects malformed v2 `single` and `workspace_ambiguous` payloads with a typed validation error instead of partially mutating the workspace.
 - **BR-03** — `import_handoff_state` preserves `target_branch`, `target_worktree_path`, and `plan_path` on imported rows rather than silently zeroing them when the import payload omits the keys.
-- **internal compaction env-var consolidation**: the `compact-session` hook now resolves every compaction-tuning value through `CompactionSettings.from_env()` so the canonical `AGENT_HANDOFF_COMPACTION_*` prefix and its deprecated `internal_*` alias share one parse/validate/warn path.
+- **Compaction env-var consolidation**: the `compact-session` hook now resolves every compaction-tuning value through `CompactionSettings.from_env()` so the canonical `AGENT_HANDOFF_COMPACTION_*` prefix and its deprecated `internal_*` alias share one parse/validate/warn path.
 
 ### Added
-- **`doctor` reports package `version` (internal)**: `run_doctor` now includes a `"version"` key at the **top level** of its returned dict, equal to `workbay_handoff_mcp.__version__`.
-- **Package `__version__` and CLI `--version` flag (internal)**: `workbay_handoff_mcp.__version__` is now exposed at module load (sourced from `importlib.metadata.version("mcp-workbay-handoff")` with a source-checkout fallback that mirrors `pyproject.toml:[project].version`).
+- **`doctor` reports package `version`**: `run_doctor` now includes a `"version"` key at the **top level** of its returned dict, equal to `workbay_handoff_mcp.__version__`.
+- **Package `__version__` and CLI `--version` flag**: `workbay_handoff_mcp.__version__` is now exposed at module load (sourced from `importlib.metadata.version("mcp-workbay-handoff")` with a source-checkout fallback that mirrors `pyproject.toml:[project].version`).
 
 ## [0.11.0] — 2026-05-08
 
 ### Changed
-- **Tool-surface flattening: 30 → 21 (internal)**: the workbay-handoff-mcp surface contracts via the discriminated-operation pattern established by ADR-005.
+- **Tool-surface flattening: 30 → 21**: the workbay-handoff-mcp surface contracts via the discriminated-operation pattern established by ADR-005.
 - `mcp-workbay-handoff validate-decision-id ...` / `mcp-workbay-handoff validate-write ...` → `mcp-workbay-handoff validate --kind decision_id|write ...`
 - `mcp-workbay-handoff compact-session ...` / `mcp-workbay-handoff get-compaction ...` / `mcp-workbay-handoff get-latest-compaction ...` → `mcp-workbay-handoff compaction --operation record|get|get_latest ...`
 - `mcp-workbay-handoff record-file-touch ...` / `mcp-workbay-handoff get-touched-files ...` → `mcp-workbay-handoff touched-files --operation record|list ...`
@@ -745,9 +750,9 @@ per change. Auto-generated from the project's release notes.
 ## [0.10.0] — 2026-05-08
 
 ### Added
-- **Side-effect-free preflight validators** (internal): `validate_review_ready` and `validate_finding_resolution` let callers preflight gate-readiness and finding-resolution requests without bouncing off the mutating path.
-- **Dashboard fragment renderer** (internal): the production dashboard render path now splits rendered markdown into per-section fragment files under `.task-state/DASHBOARD.d/` with a manifest (`dashboard_fragments.manifest.json`) so prompt-cache invalidation is scoped to the section that actually changed.
-- **Write-contract registry** (internal): the registry that describes per-tool required fields and field grammars is now exported through `limits.write.tools`, and `validate_write` is registered as a side-effect-free MCP tool (peer of `validate_decision_id`) so callers can preflight an arbitrary write payload against the registry.
+- **Side-effect-free preflight validators**: `validate_review_ready` and `validate_finding_resolution` let callers preflight gate-readiness and finding-resolution requests without bouncing off the mutating path.
+- **Dashboard fragment renderer**: the production dashboard render path now splits rendered markdown into per-section fragment files under `.task-state/DASHBOARD.d/` with a manifest (`dashboard_fragments.manifest.json`) so prompt-cache invalidation is scoped to the section that actually changed.
+- **Write-contract registry**: the registry that describes per-tool required fields and field grammars is now exported through `limits.write.tools`, and `validate_write` is registered as a side-effect-free MCP tool (peer of `validate_decision_id`) so callers can preflight an arbitrary write payload against the registry.
 - **Distribution-name alias package** `workbay_handoff_mcp` re-exports the full `workbay_handoff_mcp` public surface (via `__all__` plus `__getattr__` submodule forwarding).
 
 ### Changed
@@ -756,7 +761,7 @@ per change. Auto-generated from the project's release notes.
 ## [0.9.1] — 2026-05-08
 
 ### Changed
-- **Write-context attribution rollout completed** (internal).
+- **Write-context attribution rollout completed**.
 
 ### Migration
 - No migration needed.
@@ -764,10 +769,10 @@ per change. Auto-generated from the project's release notes.
 ## [0.9.0] — 2026-05-07
 
 ### Added
-- **Commit-backed review-finding reconciliation** (internal).
-- **Working-tree integrity helpers** (internal + working-tree assessment items E/G).
+- **Commit-backed review-finding reconciliation**.
+- **Working-tree integrity helpers.** New module `workbay_handoff_mcp.working_tree` exposes `working_tree_integrity_check` (wired into `handoff_close_check`) and `post_merge_integrity_check`.
 - **Compaction CLI** (`workbay_handoff_mcp.compaction_cli`) — bounded read surface for compacting session state from the command line; `make compact-now` driver target wraps it.
-- **Cascade archive + tasks-gc janitor**: archiving an internal parent now cascades to its `internal-*` rows; new janitor pass bulk archives status=done MAINT rows whose parent is already archived.
+- **Cascade archive + tasks-gc janitor**: archiving a handoff parent now cascades to its maintenance child rows.
 
 ### Changed
 - `handoff_close_check` now consults `working_tree_integrity_check` so the pre-merge gate refuses to pass when the tree has drifted from HEAD on paths outside the effective allowlist.
@@ -779,14 +784,14 @@ per change. Auto-generated from the project's release notes.
 ## [0.8.0] — 2026-05-04
 
 ### Added
-- **MCP-resolved task plan paths** (implementation note / internal).
+- **MCP-resolved task plan paths**.
 - `workbay_handoff_mcp.PlanLocation`, `PlanPathNotRegistered`, `resolve_plan_location`, `list_active_task_locations`, `plan_show_command` — programmatic plan-path resolution.
 - `workbay_handoff_mcp.plan_cli` — CLI driver with `{show, edit, list, register}` subcommands invoked by the `make plan-show / plan-edit / plans-list / plan-register` recipes.
 - `workbay_handoff_mcp.scripts.backfill_plan_paths` — one-shot enumerator + writer that populates `task_plan_path` on existing in-progress tasks via frontmatter discovery.
 - `set_handoff_state` now accepts and persists `task_plan_path`.
 
 ### Added (continued — pre-0.8 work that ships in this release)
-- **Re-export `workbay_protocol.branch_naming` symbols** (internal).
+- **Re-export `workbay_protocol.branch_naming` symbols.** `workbay_handoff_mcp.TASK_REF_RE`, `derive_task_ref_candidates`, and `format_suggested_branch_name` are now part of the public surface, re-exported by reference (not literal copy) from `workbay_protocol.branch_naming`.
 
 ### Changed
 - **Raise `workbay-protocol` lower bound to `>=0.1.2,<0.2.0`** (implementation note BR-01 fix).
@@ -882,4 +887,4 @@ per change. Auto-generated from the project's release notes.
 ### Removed
 - The `_make_dict_wrapper` shim in `packages/mcp-workbay-handoff/src/workbay_handoff_mcp/api.py` is gone.
 - The `_flatten_v2` helper in `core.py` is gone.
-- The legacy top-level mirror introduced by internal (where every `data` field was duplicated at the envelope root) was removed by internal; internal finishes the cleanup by deleting all the bridging shims that depended on it.
+- Every `data` field was once duplicated at the envelope root.

@@ -25,31 +25,6 @@ if TYPE_CHECKING:
     from workbay_bootstrap.install_receipt import InstallReceipt
 
 
-def _write_abort_snapshot(receipt: InstallReceipt, target: Path, **kwargs: Any) -> None:
-    """Refresh closure pins even when the receipt preserves an existing ledger.
-
-    The pins land on the tracked document the abort snapshot just wrote, so
-    receipt-only host observations never reach the tracked ledger. The host
-    view is read only as a check: a malformed host receipt raises
-    ``InvalidHostReceipt`` after the abort record is written and before the
-    pins are, for the caller to classify.
-    """
-    import json
-
-    from workbay_protocol.bootstrap_ledger_view import load_ledger_view
-
-    from workbay_bootstrap.install import BOOTSTRAP_MANIFEST_NAME, _write_install_manifest
-
-    receipt.write_abort_snapshot(target, **kwargs)
-    if kwargs.get("source_kind") == "package":
-        load_ledger_view(target)
-        manifest = json.loads((target / BOOTSTRAP_MANIFEST_NAME).read_text())
-        manifest["gitonly_closure_url"] = kwargs.get("remote_url")
-        manifest["gitonly_closure_ref"] = kwargs.get("remote_ref")
-        # Abort ledgers may be incomplete; preserve receipt validation semantics.
-        _write_install_manifest(target, manifest, installed_gitonly_mcp_tools=receipt.gitonly_mcp_tools)
-
-
 SURFACE_MODE_SYMLINK = "symlink"
 SURFACE_MODE_COPY = "copy"
 WORKTREE_WORKFLOW_PROMPTS = "packages/workbay-system/.github/prompts"
@@ -557,8 +532,7 @@ def _execute_gitonly_mcp_tools_step(
         # deferred soft-success (P0-2 / D2).
         abort_message = f"gitonly_mcp_tools failed: {abort_reason}"
         try:
-            _write_abort_snapshot(
-                receipt,
+            receipt.write_abort_snapshot(
                 target,
                 profile=plan.request.profile,
                 source_kind=source.kind,
@@ -639,8 +613,7 @@ def _execute_mcp_env_prep(
                 failure_class="system",
                 criticality="abort",
             )
-            _write_abort_snapshot(
-                receipt,
+            receipt.write_abort_snapshot(
                 target,
                 profile=plan.request.profile,
                 source_kind=source.kind,
@@ -948,7 +921,6 @@ def _finalize_install_plan_manifest(
     _enforce_hook_coherence_gate(target, manifest, package_root=clone)
     receipt.ok("finalize_manifest")
     receipt.attach_to_manifest(manifest)
-    receipt.write_git_write_measurements(target)
 
     selected_harnesses = None
     if plan.run_profile_all:

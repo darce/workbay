@@ -8711,6 +8711,7 @@ def _persisted_escalation_receipt_history(
             session=session,
             excluded_pass_ids=active_ids - covered,
             escalation_rows=rows,
+            state_dir=state_dir,
         )
         missing = covered - active_ids
         counts_complete = recovered["history_counts_complete"] and not missing
@@ -8913,8 +8914,195 @@ def _prior_terminal_receipt_history(
         orchestrator_root=orchestrator_root,
     )
     return _fold_terminal_receipt_records(
-        records, task_ref=task_ref, lane_id=lane_id, session=session, excluded_pass_ids=excluded_pass_ids
+        records,
+        task_ref=task_ref,
+        lane_id=lane_id,
+        session=session,
+        excluded_pass_ids=excluded_pass_ids,
+        state_dir=state_dir,
     )
+
+
+def _authenticated_interrupted_turn_count(
+    persisted: dict[str, Any],
+    result: dict[str, Any],
+    *,
+    pass_id: str,
+    task_ref: str,
+    lane_id: str,
+    local_counts: dict[str, int],
+    local_routes: list[dict[str, Any]],
+    state_dir: Path | None,
+) -> int | None:
+    """Derive bounded started-turn count for an authenticated mid-turn execute interruption.
+
+    Canon v0.27.1: DATA-14 (lexicons/engineering.md:242) leaves persisted pass
+    receipts immutable; FLOW-06 (lexicons/engineering.md:347) derives the fold
+    from the retained native stream; SECD-03/SECD-05 (lexicons/security.md:276,
+    :278) re-verify ledger custody and identity, full spec-argv artifact manifest,
+    provenance, regular-file digests, unknown token accounting, and uncorrupted
+    stream facts on every read, failing closed on any mismatch or exception.
+    """
+    if (
+        state_dir is None
+        or persisted.get("status") != "done"
+        or result.get("outcome") != "transport_failure"
+        or result.get("failed_stage") != "execute"
+        or result.get("token_accounting") != "unknown"
+    ):
+        return None
+    if (
+        persisted.get("task_ref") != task_ref
+        or persisted.get("lane_id") != lane_id
+        or ("pass_id" in persisted and persisted.get("pass_id") != pass_id)
+        or result.get("task_ref") != task_ref
+        or result.get("lane_id") != lane_id
+        or result.get("pass_id") != pass_id
+    ):
+        return None
+    if local_routes or local_counts.get("rounds") != 0 or local_counts.get("high_finding_count") != 0:
+        return None
+    tokens = result.get("tokens")
+    receipt = result.get("dispatch_receipt")
+    if (
+        not isinstance(tokens, dict)
+        or tokens.get("tokens_complete") is not False
+        or tokens.get("cumulative_total") is not None
+        or not isinstance(receipt, dict)
+        or receipt.get("model_process_started") is not True
+        or receipt.get("tokens_complete") is not False
+    ):
+        return None
+    evidence = result.get("terminal_evidence")
+    if not isinstance(evidence, dict):
+        return None
+    from . import offload_pass_recovery as recovery  # noqa: PLC0415
+
+    if (
+        evidence.get("status") != "authenticated"
+        or evidence.get("schema") != recovery.EVIDENCE_SCHEMA
+        or evidence.get("model_process_started") is not True
+    ):
+        return None
+    job_id = evidence.get("job_id")
+    rc = evidence.get("rc")
+    artifacts = evidence.get("artifacts")
+    native = evidence.get("native_dispatch")
+    if (
+        not isinstance(job_id, str)
+        or not job_id
+        or persisted.get("job_id") != job_id
+        or result.get("job_id") != job_id
+        or type(rc) is not int
+        or rc in (0, 75)
+        or not isinstance(artifacts, dict)
+        or not isinstance(native, dict)
+        or not isinstance(native.get("dispatch_nonce"), str)
+        or not native.get("dispatch_nonce")
+        or not isinstance(native.get("dispatch_ref"), str)
+        or not native.get("dispatch_ref")
+        or set(native) != {"dispatch_nonce", "dispatch_ref"}
+    ):
+        return None
+    if evidence.get("evidence_sha256") != recovery.canonical_sha256(
+        {"schema": recovery.EVIDENCE_SCHEMA, "artifacts": artifacts}
+    ):
+        return None
+    worktree_text = persisted.get("worktree_path")
+    if not isinstance(worktree_text, str) or not worktree_text.strip():
+        return None
+
+    try:
+        resolved_state = Path(state_dir)
+        worktree_candidate = Path(worktree_text).expanduser()
+        if not worktree_candidate.is_absolute():
+            return None
+        worktree_resolved = worktree_candidate.resolve()
+        ledger = RemoteJobLedger(resolved_state / "remote-jobs")
+        raw_job = recovery.regular_file_bytes(
+            ledger._job_path(job_id),
+            root=resolved_state / "remote-jobs" / "ledger",
+        )
+        job = json.loads(raw_job.decode("utf-8"))
+        if not isinstance(job, dict):
+            return None
+        spec = job.get("spec")
+        if (
+            not isinstance(spec, dict)
+            or job.get("stage") not in {"done", "completed"}
+            or job.get("remote_state") == "lost"
+            or job.get("supervisor_failure") is True
+            or type(job.get("rc")) is not int
+            or job.get("rc") != rc
+        ):
+            return None
+        attempt = spec.get("attempt")
+        argv = spec.get("argv")
+        if (
+            spec.get("job_id") != job_id
+            or spec.get("task_ref") != task_ref
+            or spec.get("lane_id") != lane_id
+            or spec.get("pass_id") != pass_id
+            or type(attempt) is not int
+            or attempt < 0
+            or type(persisted.get("attempt")) is not int
+            or persisted.get("attempt") != attempt
+            or type(result.get("attempt")) is not int
+            or result.get("attempt") != attempt
+            or not isinstance(argv, list)
+            or len(argv) < 2
+            or argv[1] != "build"
+        ):
+            return None
+        identity = RemoteJobIdentity(task_ref=task_ref, lane_id=lane_id, pass_id=pass_id, attempt=attempt)
+        if identity.job_id != job_id:
+            return None
+        locators = _detached_artifact_paths(argv, worktree_resolved)
+        if set(artifacts) != set(locators) or not all(
+            isinstance(artifacts.get(name), dict) for name in recovery.REQUIRED_ARTIFACTS
+        ):
+            return None
+        contents: dict[str, bytes] = {}
+        for name, entry in artifacts.items():
+            if entry is None:
+                continue
+            if not isinstance(entry, dict):
+                return None
+            artifact_path = Path(locators[name])
+            if entry.get("path") != str(artifact_path):
+                return None
+            data = recovery.regular_file_bytes(artifact_path, root=resolved_state)
+            if entry != {"path": str(artifact_path), "sha256": recovery.sha256_hex(data), "bytes": len(data)}:
+                return None
+            contents[name] = data
+        provenance_data = json.loads(contents["provenance"].decode("utf-8"))
+        if (
+            not isinstance(provenance_data, dict)
+            or provenance_data.get("model_process_started") is not True
+            or provenance_data.get("dispatch_nonce") != native["dispatch_nonce"]
+            or provenance_data.get("dispatch_ref") != native["dispatch_ref"]
+        ):
+            return None
+        stream = recovery.stream_turn_facts(contents["stream"])
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError, recovery.EvidenceHold, RemoteJobLedgerError):
+        return None
+
+    ev_stream = evidence.get("stream")
+    if (
+        not isinstance(ev_stream, dict)
+        or not all(type(value) is int for value in ev_stream.values())
+        or stream != ev_stream
+    ):
+        return None
+    if (
+        stream["malformed_lines"] != 0
+        or stream["turn_started"] <= 0
+        or stream["turn_completed"] != local_counts["turns"]
+        or stream["turn_started"] < stream["turn_completed"] + stream["turn_failed"]
+        or (stream["turn_started"] <= stream["turn_completed"] and stream["turn_failed"] == 0)
+    ):
+        return None
+    return stream["turn_started"]
 
 
 def _fold_terminal_receipt_records(
@@ -8925,6 +9113,7 @@ def _fold_terminal_receipt_records(
     session: str,
     excluded_pass_ids: set[str],
     escalation_rows: list[_EscalationReceiptRow] | None = None,
+    state_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Fold an already selected source scan, including escalation coverage."""
     sources_complete = records.complete and not records.doubtful_pass_ids
@@ -8997,11 +9186,26 @@ def _fold_terminal_receipt_records(
                 and isinstance(local_routes, list)
                 and all(isinstance(item, dict) for item in local_routes)
             ):
-                local_complete = all(_receipt_count_known(local.get(key)) for key in _RECEIPT_COUNT_KEYS)
+                counts_known = all(_receipt_count_known(local.get(key)) for key in _RECEIPT_COUNT_KEYS)
                 local_counts = {
                     key: int(local[key]) if _receipt_count_known(local.get(key)) else 0 for key in _RECEIPT_COUNT_KEYS
                 }
-                local_complete = local_complete and local.get("counts_complete", True) is True
+                local_complete = counts_known and local.get("counts_complete", True) is True
+                if counts_known and local.get("counts_complete") is False:
+                    started_turns = _authenticated_interrupted_turn_count(
+                        persisted,
+                        result,
+                        pass_id=pass_id,
+                        task_ref=task_ref,
+                        lane_id=lane_id,
+                        local_counts=local_counts,
+                        local_routes=local_routes,
+                        state_dir=state_dir,
+                    )
+                    if started_turns is not None:
+                        local_counts["turns"] = started_turns
+                        local_complete = True
+                        history["tokens_complete"] = False
                 route_turns = _route_turn_count(local_routes)
                 if local_routes and route_turns is not None and local_counts["turns"] != route_turns:
                     local_complete = False
@@ -11391,6 +11595,22 @@ def _validation_counterexample(review_output: dict[str, Any]) -> ExecutableCount
     return None
 
 
+def _with_detached_fence(
+    payload: dict[str, Any],
+    detached_job_id: str | None,
+    detached_job_attempt: int | None,
+) -> dict[str, Any]:
+    """Attach the active detached job fence when a running pass publication omits it."""
+    if (
+        detached_job_id is not None
+        and detached_job_attempt is not None
+        and payload.get("job_id") is None
+        and payload.get("attempt") is None
+    ):
+        return {**payload, "job_id": detached_job_id, "attempt": detached_job_attempt}
+    return payload
+
+
 def run_offload_pass_engine(
     *,
     orchestrator_root: Path,
@@ -11574,6 +11794,7 @@ def run_offload_pass_engine(
     production_history = OffloadProductionHistory(
         task_ref=task_ref, lane_id=lane_id, pass_id=resolved_pass_id, job_id=detached_completion_job_id
     )
+    from .pass_outcome_class import remote_pre_model_refusal_reason
     from .review_cycle_dispatch import (
         ACTIVE_DISPATCH,
         SubjectAmbiguous,
@@ -11828,6 +12049,7 @@ def run_offload_pass_engine(
     def _publish_running_state(payload: dict[str, Any]) -> None:
         if constructor_only and review_cycle_receipt is None and not production_history.access_started:
             return
+        payload = _with_detached_fence(payload, detached_job_id, detached_job_attempt)
         # The accepted token must reach the locked comparison at every write;
         # an earlier authority read cannot protect a later publication.
         if not write_pass_state(
@@ -12398,7 +12620,9 @@ def run_offload_pass_engine(
                 )
                 for evidence in (cycle_final, cycle_raw)
             )
-            process_evidence = bool(pass_process_ran) and not bridge_refused
+            process_evidence = (bool(pass_process_ran) and not bridge_refused) or (
+                result.get("pre_model_stop") is True and raw_conflict
+            )
             actual_work = model_started or process_evidence or cycle_judgment or bool(result.get("commit_landed"))
             evidence_hold = None
             # Actual model/judgment/commit evidence dominates and charges; only
@@ -13659,6 +13883,28 @@ def run_offload_pass_engine(
             # Persist the cycle-boundary token observation before any later
             # branch can stop this pass or begin review.
             _persist_running_progress(model_call_in_flight=None)
+            transport_refusal = remote_pre_model_refusal_reason(raw_payload)
+            if (
+                transport_refusal is not None
+                and exec_probe.get("handoff_action") == "needs_guidance"
+                and _backend_is_remote(run_ctx.backend)
+                and not pass_process_ran
+                and not run_ctx.cumulative_tokens
+            ):
+                # Preserve the typed refusal for settlement before worker
+                # guidance or verification can treat this as a completed turn.
+                return {
+                    **_payload(
+                        OffloadOutcome.NEEDS_GUIDANCE.value,
+                        run_ctx=run_ctx,
+                        error=_first_nonempty_blocker(exec_probe.get("blockers")),
+                        failed_stage="execute",
+                        reason=transport_refusal,
+                    ),
+                    "failure_reason": transport_refusal,
+                    "transport_failure": True,
+                    "pre_model_stop": True,
+                }
             if review_cycle_receipt is not None and not pass_process_ran and not run_ctx.cumulative_tokens:
                 # A constructor refusal is terminal before review. Consume the
                 # protected producer here, then re-read it at settlement; the

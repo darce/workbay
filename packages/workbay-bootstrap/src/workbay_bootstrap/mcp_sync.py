@@ -62,7 +62,7 @@ import tempfile
 import tomllib
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from pathlib import Path
@@ -73,9 +73,10 @@ from workbay_protocol import RUNTIME_ROOT_DIRNAME
 from workbay_protocol.bootstrap_ledger_view import (
     HOST_RECEIPT_REL,
     InvalidHostReceipt,
-    baseline_digest,
+    build_host_receipt,
     overlay_ledger_view,
     parse_host_receipt,
+    split_ledger,
 )
 from workbay_system.overlay_tooling.mcp_manifest import MCP_HARNESSES
 
@@ -109,6 +110,7 @@ from workbay_bootstrap.install import (
     _write_mcp_json,
     _write_vscode_mcp_json,
 )
+from workbay_bootstrap.ledger_host_facts import host_receipt_gitignore
 
 _MCP_OWNERSHIP_KEY = "mcp_ownership"
 _MCP_CONFIG_LOCKS = local()
@@ -1557,7 +1559,7 @@ def _rewrite_ledger_mcp_servers(
 ) -> tuple[str, ...]:
     """Atomically update MCP fields, preserving all other tracked declarations.
 
-    Writes stay under the pinned root descriptor and rebind a matching host
+    Writes stay under the pinned root descriptor and rebind the existing host
     receipt when the shared declarations change.
     """
     result = tuple(names or ())
@@ -1606,16 +1608,20 @@ def _rewrite_ledger_mcp_servers(
             updated[_MCP_OWNERSHIP_KEY] = {**scopes, "surfaces": surfaces, "graph_scopes_tracked": True}
 
         with _open_pinned_host_receipt(pinned) as receipt:
-            if updated == payload:
+            tracked, host = split_ledger(updated)
+            if updated == payload and not host:
                 return result  # Preserve the original bytes of a no-op sync.
-            data = (json.dumps(updated, indent=2) + "\n").encode("utf-8")
-            with _stage_ledger_bytes(parent_fd, dest_name, data) as (tmp_name, identity):
-                with _rebind_host_receipt(receipt if ledger_exists else None, payload, updated):
+            data = (json.dumps(tracked, indent=2) + "\n").encode("utf-8")
+            stage = _stage_ledger_bytes(parent_fd, dest_name, data) if tracked != payload else nullcontext()
+            with stage as staged:
+                with _rebind_host_receipt(pinned, receipt, tracked, host, ledger_exists=ledger_exists):
                     _assert_ledger_identity(pinned)
-                    os.replace(tmp_name, dest_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
-                _assert_replaced_destination_identity(parent_fd, dest_name, identity, dest)
-                pinned.ledger_identity = identity
-                _fsync_directory(parent_fd)
+                    if staged is not None:
+                        os.replace(staged[0], dest_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+                if staged is not None:
+                    _assert_replaced_destination_identity(parent_fd, dest_name, staged[1], dest)
+                    pinned.ledger_identity = staged[1]
+                    _fsync_directory(parent_fd)
     return result
 
 
@@ -1640,39 +1646,72 @@ def _stage_ledger_bytes(parent_fd: int, name: str, data: bytes) -> Iterator[tupl
 
 @contextmanager
 def _rebind_host_receipt(
-    receipt: _PinnedHostReceipt | None, before: Mapping[str, Any], after: Mapping[str, Any],
+    pinned: _PinnedRoot,
+    receipt: _PinnedHostReceipt | None,
+    tracked: Mapping[str, Any],
+    host: Mapping[str, Any],
+    *,
+    ledger_exists: bool,
 ) -> Iterator[None]:
-    if receipt is None or receipt.payload["baseline_digest"] != baseline_digest(before):
+    # This writer changes MCP policy only. Carry forward host facts even
+    # when an earlier Git update already changed the tracked declarations.
+    prior = receipt.payload if receipt is not None and ledger_exists else {}
+    if not prior and not host:
         yield
         return
-    digest = baseline_digest(after)
-    if digest == receipt.payload["baseline_digest"]:
+    rebound = {key: value for key, value in prior.items() if key != "declaration_digest"}
+    rebound.update(build_host_receipt(tracked, {**prior.get("facts", {}), **host}))
+    if rebound == prior:
         yield
         return
 
-    # Prepare both receipt versions before replacing either live file. The
-    # ledger rename commits the rebind. Restore the prior receipt on failure.
-    rebound = {**receipt.payload, "baseline_digest": digest}
     data = json.dumps(rebound, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "backslashreplace")
     if len(data) > _HOST_RECEIPT_MAX_BYTES:
         raise SurfacePathRefusalError(f"refusing oversized host receipt {HOST_RECEIPT_REL}")
-    parent_fd, name = receipt.parent_fd, receipt.name
-    with (
-        _stage_ledger_bytes(parent_fd, name, data) as (staged, identity),
-        _stage_ledger_bytes(parent_fd, name, receipt.data) as (backup, _),
-    ):
-        receipt.validate(require_dest=True)
-        _assert_replaced_destination_identity(parent_fd, name, receipt.identity, receipt.path)
-        os.replace(staged, name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+    _ignore_pinned_host_receipt(pinned)
+    if receipt is None:
+        parent = _pin_contained_parent(pinned, HOST_RECEIPT_REL.as_posix(), create=False)
+    else:
+        parent = nullcontext((receipt.parent_fd, receipt.name, receipt.path, receipt.validate))
+
+    # The ledger rename commits the receipt. Restore its prior bytes on failure.
+    with parent as (parent_fd, name, path, validate):
+        backup = _stage_ledger_bytes(parent_fd, name, receipt.data) if receipt is not None else nullcontext()
+        with _stage_ledger_bytes(parent_fd, name, data) as (staged, identity), backup as prior_stage:
+            validate(require_dest=receipt is not None)
+            if receipt is not None:
+                _assert_replaced_destination_identity(parent_fd, name, receipt.identity, path)
+            os.replace(staged, name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+            try:
+                validate(require_dest=True)
+                _assert_replaced_destination_identity(parent_fd, name, identity, path)
+                _fsync_directory(parent_fd)
+                yield
+            except BaseException:
+                validate(require_dest=True)
+                _assert_replaced_destination_identity(parent_fd, name, identity, path)
+                if prior_stage is None:
+                    os.unlink(name, dir_fd=parent_fd)
+                else:
+                    os.replace(prior_stage[0], name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+                _fsync_directory(parent_fd)
+                raise
+
+
+def _ignore_pinned_host_receipt(pinned: _PinnedRoot) -> None:
+    ignore = HOST_RECEIPT_REL.with_name(".gitignore").as_posix()
+    with _pin_contained_parent(pinned, ignore, create=True) as (parent_fd, name, path, validate):
         try:
-            receipt.validate(require_dest=True)
-            _assert_replaced_destination_identity(parent_fd, name, identity, receipt.path)
-            _fsync_directory(parent_fd)
-            yield
-        except BaseException:
-            # Restore only the receipt published by this writer.
-            receipt.validate(require_dest=True)
-            _assert_replaced_destination_identity(parent_fd, name, identity, receipt.path)
-            os.replace(backup, name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
-            _fsync_directory(parent_fd)
-            raise
+            data, _info = _read_file(parent_fd, name, limit=_HOST_RECEIPT_MAX_BYTES)
+            existing = data.decode("utf-8")
+        except FileNotFoundError:
+            existing = ""
+        except (OSError, UnicodeDecodeError, _Refused) as exc:
+            raise SurfacePathRefusalError(f"refusing host receipt ignore file {ignore}: {exc}") from exc
+        updated = host_receipt_gitignore(existing)
+        if updated != existing:
+            with _stage_ledger_bytes(parent_fd, name, updated.encode("utf-8")) as (staged, identity):
+                validate()
+                os.replace(staged, name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+                _assert_replaced_destination_identity(parent_fd, name, identity, path)
+                _fsync_directory(parent_fd)

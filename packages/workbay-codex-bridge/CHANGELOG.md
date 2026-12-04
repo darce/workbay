@@ -3,6 +3,11 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.32] - 2026-12-04
+
+### Changed
+- Synchronize the optional bridge version with the WorkBay `v0.2.3` stack.
+
 ## [0.3.31] — 2026-12-03
 
 ### Changed
@@ -56,12 +61,12 @@ per change. Auto-generated from the project's release notes.
 ## [0.3.21] — 2026-11-26
 
 ### Changed
-- Advance the Codex bridge package version for the WorkBay v0.1.105 Git release (`pubrate01`, `VRE-06` `s5`/`s7w`/`s9`, `fleetwatch01`, `hygiene105`, `agyv105train`, and `agyv105w2train`).
+- Advance the Codex bridge package version for the WorkBay v0.1.105 Git release.
 
 ## [0.3.20] — 2026-11-26
 
 ### Changed
-- Advance the Codex bridge package version for the WorkBay v0.1.104 Git release (`internal` + `origintagfix01`).
+- Advance the Codex bridge package version for the WorkBay v0.1.104 Git release.
 
 ## [0.3.19] — 2026-11-26
 
@@ -151,7 +156,7 @@ per change. Auto-generated from the project's release notes.
 - Metadata-only revision aligning the Codex bridge with the new v0.1.88 family tags; bridge runtime behavior is unchanged.
 
 ### Changed
-- internal: delivered as a git-mirror member of `darce/workbay`; PyPI publish retired for the stack.
+- Delivered as a git-mirror member of `darce/workbay`; PyPI publish retired for the stack.
 
 ## [0.3.1] — 2026-10-22
 
@@ -181,7 +186,7 @@ per change. Auto-generated from the project's release notes.
 ## [0.1.2] — 2026-06-10
 
 ### Changed
-- Build: migrate sdist build backend setuptools→hatchling with at-build privacy scrub (implementation note sdist-privacy sweep).
+- Build: migrate sdist build backend setuptools→hatchling with at-build privacy scrub (sdist-privacy sweep).
 
 ## [0.1.1] — 2026-05-30
 

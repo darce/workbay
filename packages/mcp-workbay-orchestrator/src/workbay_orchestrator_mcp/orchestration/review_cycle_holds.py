@@ -37,8 +37,9 @@ import sqlite3
 import subprocess
 import time
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal
@@ -66,6 +67,8 @@ _ABSENT = "absent"
 _REPLACED = "replaced"
 _EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 _LIVE_LANE_STATUSES = frozenset({"planned", "active", "blocked", "review", "validated", "gated"})
+_CHANGED_WORKERS = 8
+_MISSING = object()
 
 
 class SnapshotContended(RuntimeError):
@@ -498,13 +501,50 @@ def _batch_integration_ancestors(repo: Path, integration: str, memo: dict) -> fr
     if key in memo:
         cached = memo[key]
         return cached if isinstance(cached, frozenset) else None
-    answer = _git(repo, "rev-list", integration)
+    if not _HEX.fullmatch(integration):
+        memo[key] = None
+        return None
+    answer = _git(repo, "rev-list", f"{integration}^{{commit}}", "--")
     if answer is None or answer[0] != 0:
         memo[key] = None
         return None
     ancestors = frozenset(line for line in answer[1].decode(errors="replace").splitlines() if _HEX.fullmatch(line))
+    if not ancestors:
+        memo[key] = None
+        return None
     memo[key] = ancestors
     return ancestors
+
+
+def _batch_changed(repo: Path, integration: str, tips: list[str], memo: dict) -> None:
+    """Compute ``_changed(repo, integration, tip)`` once per unique unlanded tip."""
+    pending = [tip for tip in dict.fromkeys(tips) if ("changed", integration, tip) not in memo]
+    if not pending:
+        return
+    _remaining(_HOLD_WALK_BUDGET_S)
+    if len(pending) == 1:
+        tip = pending[0]
+        memo[("changed", integration, tip)] = _changed(repo, integration, tip)
+        return
+    workers = min(_CHANGED_WORKERS, len(pending))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {
+            pool.submit(copy_context().run, _changed, repo, integration, tip): tip
+            for tip in pending
+        }
+        try:
+            for future in as_completed(futures, timeout=max(0.0, _remaining(_HOLD_WALK_BUDGET_S))):
+                _remaining(_HOLD_WALK_BUDGET_S)
+                tip = futures[future]
+                memo[("changed", integration, tip)] = future.result()
+        except TimeoutError as exc:
+            for future in futures:
+                future.cancel()
+            raise HoldWalkTimedOut() from exc
+        except BaseException:
+            for future in futures:
+                future.cancel()
+            raise
 
 
 def _tip_facts(repo: Path, integration: str, tip: str, memo: dict | None = None) -> TipFacts:
@@ -545,7 +585,8 @@ def _tip_facts(repo: Path, integration: str, tip: str, memo: dict | None = None)
             if memo is not None:
                 memo[cache_key] = fact
             return fact
-    paths = _changed(repo, integration, tip)
+    cached_paths = memo.get(("changed", integration, tip), _MISSING) if memo is not None else _MISSING
+    paths = _changed(repo, integration, tip) if cached_paths is _MISSING else cached_paths
     if paths is None:
         fact = TipFacts(tip, _UNREADABLE)
     else:
@@ -560,12 +601,87 @@ def _is_ancestor(repo: Path, older: str, newer: str) -> bool:
     return answer is not None and answer[0] == 0
 
 
+def _batch_supersession_candidates(
+    repo: Path, integration: str, memo: dict
+) -> dict[tuple[str, str], list[tuple[str, str, object]]]:
+    """Index first-parent supersession tombstones once per integration SHA."""
+    from . import landing_log as log
+
+    key = ("supersession_index", integration)
+    if key in memo:
+        return memo[key]
+    index: dict[tuple[str, str], list[tuple[str, str, object]]] = {}
+    answer = _git(
+        repo, "log", "--first-parent", "--fixed-strings",
+        "--grep=superseded superseded_by_integration:",
+        "--format=%H%x00%B%x1e", integration, "--",
+    )
+    if answer is not None and answer[0] == 0:
+        for record in answer[1].decode(errors="replace").split("\x1e"):
+            commit, separator, message = record.lstrip("\n").partition("\x00")
+            commit = commit.strip()
+            if not separator or not _HEX.fullmatch(commit):
+                continue
+            entries = log.parse_tombstones(message)
+            if not entries or any(not isinstance(entry, log.Tombstone) for entry in entries):
+                continue
+            by_branch: dict[str, list[log.Tombstone]] = {}
+            for entry in entries:
+                short_branch = _short(entry.branch)
+                if short_branch is not None:
+                    by_branch.setdefault(short_branch, []).append(entry)
+            for short_branch, branch_entries in by_branch.items():
+                if len(branch_entries) != 1:
+                    continue
+                (entry,) = branch_entries
+                if (entry.disposition, entry.kind) == ("superseded", "superseded_by_integration"):
+                    index.setdefault((short_branch, entry.tip), []).append((commit, message, entry))
+    memo[key] = index
+    return index
+
+
+def _verify_supersession_candidate(
+    repo: Path, branch: str, tip: str, commit: str, message: str, entry: object,
+    integration: str, integration_branch: str, orchestrator_root: Path | None,
+) -> bool:
+    from . import landing_log as log
+
+    deadline = _HOLD_DEADLINE.get()
+    if any(line.startswith(log.KEY_SUPERSEDE_PLAN + ":") for line in (log._final_paragraph(message) or ())):
+        refusal = log.reviewed_supersession_hold(
+            repo, branch=branch, tip=tip, receipt=commit,
+            integration_ref="refs/heads/" + integration_branch,
+            deadline=deadline,
+        )
+        return refusal is None
+    # lane_land records declaration-backed supersessions without an operator plan.
+    # Verify against the snapshot's integration SHA and the raw object graph.
+    token = log._EXACT_OBJECT_GRAPH.set(True)
+    try:
+        with log.tombstone_verification_deadline(deadline):
+            verdict = log.verify_tombstone(
+                orchestrator_root or repo, entry, main_ref=integration, current_tip=tip
+            )
+    finally:
+        log._EXACT_OBJECT_GRAPH.reset(token)
+    return verdict.verified
+
+
 def _pinned_supersession(repo: Path, branch: str, tip: str, integration: str, integration_branch: str,
-                         orchestrator_root: Path | None = None) -> bool:
+                         orchestrator_root: Path | None = None,
+                         supersession_index: dict | None = None) -> bool:
     """Recheck first-parent supersession authority for this exact branch and tip."""
     from . import landing_log as log
 
     if not _HEX.fullmatch(tip) or len(tip) != 40:
+        return False
+    if supersession_index is not None:
+        for commit, message, entry in supersession_index.get((branch, tip), ()):
+            if _verify_supersession_candidate(
+                repo, branch, tip, commit, message, entry, integration, integration_branch, orchestrator_root
+            ):
+                return True
+            _remaining(_GIT_TIMEOUT_S)
         return False
     answer = _git(repo, "log", "--first-parent", "--fixed-strings",
                   f"--grep=@{tip} superseded superseded_by_integration:", "--format=%H%x00%B%x1e", integration, "--")
@@ -582,25 +698,10 @@ def _pinned_supersession(repo: Path, branch: str, tip: str, integration: str, in
         (entry,) = pinned
         if (entry.tip, entry.disposition, entry.kind) != (tip, "superseded", "superseded_by_integration"):
             continue
-        deadline = _HOLD_DEADLINE.get()
-        if any(line.startswith(log.KEY_SUPERSEDE_PLAN + ":") for line in (log._final_paragraph(message) or ())):
-            refusal = log.reviewed_supersession_hold(repo, branch=branch, tip=tip, receipt=commit.strip(),
-                                                     integration_ref="refs/heads/" + integration_branch,
-                                                     deadline=deadline)
-            if refusal is None:
-                return True
-        else:
-            # lane_land records declaration-backed supersessions without an operator plan.
-            # Verify against the snapshot's integration SHA and the raw object graph.
-            token = log._EXACT_OBJECT_GRAPH.set(True)
-            try:
-                with log.tombstone_verification_deadline(deadline):
-                    verdict = log.verify_tombstone(orchestrator_root or repo, entry, main_ref=integration,
-                                                   current_tip=tip)
-            finally:
-                log._EXACT_OBJECT_GRAPH.reset(token)
-            if verdict.verified:
-                return True
+        if _verify_supersession_candidate(
+            repo, branch, tip, commit.strip(), message, entry, integration, integration_branch, orchestrator_root
+        ):
+            return True
         _remaining(_GIT_TIMEOUT_S)
     return False
 
@@ -725,13 +826,20 @@ def _receipts(directory: Path) -> tuple[list[tuple[str, dict]], list[tuple[str, 
     return receipts, unreadable
 
 
-def _manifest_roots(root: Path, task_ref: object, lane_id: object) -> tuple[str, ...]:
+def _manifest_roots(
+    root: Path, task_ref: object, lane_id: object, *, cache: dict[str, dict | None] | None = None
+) -> tuple[str, ...]:
     if not isinstance(task_ref, str) or not isinstance(lane_id, str) or "/" in task_ref or task_ref.startswith("."):
         return ()
-    try:
-        manifest = json.loads((root / "config/lane-orchestration" / f"{task_ref}.json").read_text())
-    except (OSError, ValueError):
-        return ()
+    if cache is not None and task_ref in cache:
+        manifest = cache[task_ref]
+    else:
+        try:
+            manifest = json.loads((root / "config/lane-orchestration" / f"{task_ref}.json").read_text())
+        except (OSError, ValueError):
+            manifest = None
+        if cache is not None:
+            cache[task_ref] = manifest
     lanes = manifest.get("lanes") if isinstance(manifest, dict) else None
     lane = lanes.get(lane_id) if isinstance(lanes, dict) else None
     return _roots(lane.get("owned_paths")) if isinstance(lane, dict) else ()
@@ -764,7 +872,9 @@ def _receipt_identity(receipt: dict, *, allow_subject: bool = True) -> tuple[str
 
 
 def _holders(root: Path, lanes: list[dict], receipts: list[tuple[str, dict]], unreadable: list[tuple[str, str]],
-             ledger_rows: dict | None) -> list[Holder]:
+             ledger_rows: dict | None, *, manifest_cache: dict[str, dict | None] | None = None) -> list[Holder]:
+    if manifest_cache is None:
+        manifest_cache = {}
     by_branch: dict[str, dict] = {}
 
     def entry(branch: str) -> dict:
@@ -835,7 +945,10 @@ def _holders(root: Path, lanes: list[dict], receipts: list[tuple[str, dict]], un
             task_ref, lane_id = lane.get("task_ref"), lane.get("lane_id")
         roots = set()
         for row in rows:
-            roots.update(_manifest_roots(root, row.get("task_ref"), row.get("lane_id")) or _binding_roots(row))
+            roots.update(
+                _manifest_roots(root, row.get("task_ref"), row.get("lane_id"), cache=manifest_cache)
+                or _binding_roots(row)
+            )
         receipt_head = current[1]["source_head"] if current else None
         receipt_tips = {receipt["source_head"] for _, receipt, _ in group["receipts"]}
         receipt_tips.discard(receipt_head)
@@ -975,6 +1088,20 @@ def retained_subject_for(repo: Path, incoming: Incoming, incoming_tip: str | Non
             probes[key] = run()
         return probes[key]
 
+    def _is_ancestor_batched(head: str, target: str, head_state: str | None) -> bool | None:
+        key = ("ancestry", head, target)
+        if key in probes:
+            return probes[key]
+        if head_state == "ok":
+            target_anc = _batch_integration_ancestors(repo, target, memo)
+            if isinstance(target_anc, frozenset):
+                result = head in target_anc
+                probes[key] = result
+                return result
+        result = _ancestry(repo, head, target)
+        probes[key] = result
+        return result
+
     proven = incoming.proof_base is not None and _HEX.fullmatch(incoming.proof_base) is not None
     bound_tasks = {*tasks, incoming.task_ref} - {None}
     unbound = not bound_tasks and incoming.subject_branch is None and incoming.proof_subject is None
@@ -1014,7 +1141,7 @@ def retained_subject_for(repo: Path, incoming: Incoming, incoming_tip: str | Non
             if pre_state != "ok":
                 return Lineage("unknown", reason="subject_lineage_unreadable", incoming_tasks=tasks,
                                receipts=(dict(receipt=name, subject=subject, source_head=head),))
-        ancestor = probe(("ancestry", head, incoming_tip), lambda: _ancestry(repo, head, incoming_tip))
+        ancestor = _is_ancestor_batched(head, incoming_tip, pre_state)
         if ancestor is None:
             if pre_state is None:
                 state = probe(("state", head), lambda: _commit_state(repo, head, memo))
@@ -1044,8 +1171,7 @@ def retained_subject_for(repo: Path, incoming: Incoming, incoming_tip: str | Non
             excluded.append(dict(row, excluded="released_source_tip"))
             continue
         if proven and subject != expected and not own:
-            upstream = head == incoming.proof_base or probe(
-                ("ancestry", head, incoming.proof_base), lambda: _ancestry(repo, head, incoming.proof_base))
+            upstream = head == incoming.proof_base or _is_ancestor_batched(head, incoming.proof_base, pre_state)
             if upstream is None:
                 return Lineage("unknown", reason="subject_lineage_unreadable", receipts=(row,), incoming_tasks=tasks)
             if upstream and head != incoming.proof_base:
@@ -1056,7 +1182,7 @@ def retained_subject_for(repo: Path, incoming: Incoming, incoming_tip: str | Non
                 continue
             if (not upstream and integration is not None and _HEX.fullmatch(integration) is not None
                     and scope is not None and not _overlap(set(_stamped_roots(receipt)), scope)):
-                landed = probe(("ancestry", head, integration), lambda: _ancestry(repo, head, integration))
+                landed = _is_ancestor_batched(head, integration, pre_state)
                 if landed is None:
                     return Lineage("unknown", reason="subject_lineage_unreadable", receipts=(row,),
                                    incoming_tasks=tasks)
@@ -1066,7 +1192,7 @@ def retained_subject_for(repo: Path, incoming: Incoming, incoming_tip: str | Non
         if (not proven and subject != expected and not own and receipt_task not in bound_tasks
                 and integration is not None and _HEX.fullmatch(integration) is not None
                 and (head != integration or (unbound and isinstance(receipt.get("source_task_subject"), dict)))):
-            landed = probe(("ancestry", head, integration), lambda: _ancestry(repo, head, integration))
+            landed = _is_ancestor_batched(head, integration, pre_state)
             if landed is None:
                 return Lineage("unknown", reason="subject_lineage_unreadable", receipts=(row,), incoming_tasks=tasks)
             if landed is True:
@@ -1132,7 +1258,8 @@ def take_snapshot(repo: Path, incoming: Incoming, *, orchestrator_root: Path | N
     except SnapshotContended:
         return Snapshot(incoming=incoming, integration_sha=None, incoming_paths=(), incoming_unreadable=False,
                         holders=(), contended=True)
-    holders = _holders(root, lanes, receipts, unreadable, ledger_rows)
+    manifest_cache: dict[str, dict | None] = {}
+    holders = _holders(root, lanes, receipts, unreadable, ledger_rows, manifest_cache=manifest_cache)
     if incoming.row_id is None and incoming.task_ref and incoming.lane_id:
         # Resolve the supplied identity against the same registry snapshot as the holders.
         registrations = [row for row in lanes if (_short(row.get("branch")), row.get("task_ref"), row.get("lane_id"))
@@ -1147,7 +1274,10 @@ def take_snapshot(repo: Path, incoming: Incoming, *, orchestrator_root: Path | N
         # A registered incoming lane declares its scope in the registry/manifest.
         declared = set()
         for row in registered:
-            declared.update(_manifest_roots(root, row.get("task_ref"), row.get("lane_id")) or _binding_roots(row))
+            declared.update(
+                _manifest_roots(root, row.get("task_ref"), row.get("lane_id"), cache=manifest_cache)
+                or _binding_roots(row)
+            )
         if declared:
             incoming = replace(incoming, owned_roots=tuple(sorted(declared)))
     memo: dict = {}
@@ -1194,7 +1324,10 @@ def take_snapshot(repo: Path, incoming: Incoming, *, orchestrator_root: Path | N
                 if _HEX.fullmatch(tip_sha):
                     candidate_shas.add(tip_sha)
         _batch_commit_states(repo, candidate_shas, memo)
-        _batch_integration_ancestors(repo, integration, memo)
+        ancestors = _batch_integration_ancestors(repo, integration, memo)
+        supersession_index: dict | None = None
+        pending_holders: list[tuple[Holder, str | None, str | None, list[tuple[str, TipFacts | None]]]] = []
+        tips_needing_diff: set[str] = set()
         for holder in holders:
             _remaining(_HOLD_WALK_BUDGET_S)
             if holder.key not in holder_live:
@@ -1211,17 +1344,70 @@ def take_snapshot(repo: Path, incoming: Incoming, *, orchestrator_root: Path | N
             for tip_sha in holder.recorded_tips:
                 if _HEX.fullmatch(tip_sha) and tip_sha not in known:
                     known.append(tip_sha)
-            tips = []
+            resolved_tips: list[tuple[str, TipFacts | None]] = []
             for tip_sha in known:
+                state = _commit_state(repo, tip_sha, memo)
                 # Earlier receipts contained in the observed final tip add no custody.
                 if (observed is not None and observed != _UNREADABLE and tip_sha != observed
-                        and _commit_state(repo, tip_sha, memo) == "ok" and _is_ancestor(repo, tip_sha, observed)):
+                        and state == "ok"
+                        and not (isinstance(ancestors, frozenset) and tip_sha in ancestors and observed in ancestors)
+                        and _is_ancestor(repo, tip_sha, observed)):
+                    continue
+                if state == _REPLACED:
+                    resolved_tips.append((tip_sha, TipFacts(tip_sha, "ok", landed=False, paths=())))
+                    continue
+                if state != "ok":
+                    resolved_tips.append((tip_sha, TipFacts(tip_sha, state)))
+                    continue
+                if isinstance(ancestors, frozenset):
+                    if tip_sha in ancestors:
+                        fact = TipFacts(tip_sha, "ok", landed=True)
+                        if tip_sha == observed == holder.terminal_tip:
+                            released_sources[holder.branch] = tip_sha
+                        resolved_tips.append((tip_sha, fact))
+                        continue
+                    superseded = False
+                    if tip_sha == observed:
+                        if supersession_index is None:
+                            supersession_index = _batch_supersession_candidates(repo, integration, memo)
+                        superseded = _pinned_supersession(
+                            repo, holder.branch, tip_sha, integration,
+                            incoming.integration_branch, root,
+                            supersession_index=supersession_index,
+                        )
+                    if superseded:
+                        released_sources[holder.branch] = tip_sha
+                        resolved_tips.append((tip_sha, TipFacts(tip_sha, "ok", landed=False, paths=(), superseded=True)))
+                        continue
+                    if any(discard_decision_id(task, lane, tip_sha) in discarded
+                           for task, lane in holder.lane_identities):
+                        resolved_tips.append((tip_sha, TipFacts(tip_sha, "ok", landed=False, paths=())))
+                        continue
+                    tips_needing_diff.add(tip_sha)
+                    resolved_tips.append((tip_sha, None))
+                else:
+                    resolved_tips.append((tip_sha, None))
+            pending_holders.append((holder, live, observed, resolved_tips))
+        if tips_needing_diff:
+            _batch_changed(repo, integration, sorted(tips_needing_diff), memo)
+        for holder, live, observed, resolved_tips in pending_holders:
+            _remaining(_HOLD_WALK_BUDGET_S)
+            tips = []
+            for tip_sha, pre_fact in resolved_tips:
+                if pre_fact is not None:
+                    tips.append(pre_fact)
                     continue
                 fact = _tip_facts(repo, integration, tip_sha, memo)
                 if (fact.state == "ok" and fact.landed is False and tip_sha == observed
-                        and _pinned_supersession(repo, holder.branch, tip_sha, integration,
-                                                 incoming.integration_branch, root)):
-                    fact = replace(fact, superseded=True)
+                        and not isinstance(ancestors, frozenset)):
+                    if supersession_index is None:
+                        supersession_index = _batch_supersession_candidates(repo, integration, memo)
+                    if _pinned_supersession(
+                        repo, holder.branch, tip_sha, integration,
+                        incoming.integration_branch, root,
+                        supersession_index=supersession_index,
+                    ):
+                        fact = replace(fact, superseded=True)
                 if fact.superseded or (fact.landed and tip_sha == observed == holder.terminal_tip):
                     released_sources[holder.branch] = tip_sha
                 tips.append(fact)

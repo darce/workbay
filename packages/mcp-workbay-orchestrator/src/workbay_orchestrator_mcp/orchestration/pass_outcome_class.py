@@ -54,11 +54,36 @@ OUTCOME_CLASS: Mapping[str, PassOutcomeClass] = MappingProxyType({
     OffloadOutcome.GUIDANCE_CONTRACT_INVALID.value: PassOutcomeClass.VERDICT,
 })
 
-INFRA_REFUSAL_REASONS: frozenset[str] = frozenset({
+_REMOTE_PRE_MODEL_REFUSAL_REASONS = frozenset({
+    "remote_companion_config_missing",
+    "remote_flock_unavailable",
+    "remote_snapshot_refusal",
+    "remote_host_unconfigured",
+})
+
+INFRA_REFUSAL_REASONS: frozenset[str] = _REMOTE_PRE_MODEL_REFUSAL_REASONS | frozenset({
     STALE_WORKER_CONFIGURATION_REASON,
     "catalogue_unavailable",
     "provider_model_refused",
 })
+
+
+def remote_pre_model_refusal_reason(raw_payload: object) -> str | None:
+    """Read the adapter's typed transport refusal for review-cycle settlement."""
+    if (
+        not isinstance(raw_payload, dict)
+        or raw_payload.get("pre_model_stop") is not True
+        or raw_payload.get("transport_failure") is not True
+    ):
+        return None
+    reason = raw_payload.get("refusal_reason")
+    if (
+        isinstance(reason, str)
+        and reason in _REMOTE_PRE_MODEL_REFUSAL_REASONS
+        and reason == raw_payload.get("failure_reason")
+    ):
+        return reason
+    return None
 
 
 def classify_pass_outcome(outcome: str, *, refusal_reason: str | None = None) -> PassOutcomeClass:

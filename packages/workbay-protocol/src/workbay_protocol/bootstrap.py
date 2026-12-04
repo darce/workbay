@@ -628,7 +628,8 @@ class BootstrapManifest(BaseModel):
 
         ``git_overlay`` (the default, so pre-internal manifests keep
         validating) requires the git ``remote_*`` triple; ``package`` requires
-        the installed distribution ``package_version``.
+        the installed distribution ``package_version``. A worktree's HEAD
+        can be recorded in its local receipt after install.
         """
         if self.source_kind == "git_overlay":
             missing = [
@@ -640,8 +641,6 @@ class BootstrapManifest(BaseModel):
                 raise ValueError("git_overlay manifest requires " + ", ".join(missing))
         elif self.source_kind == "package" and not self.package_version:
             raise ValueError("package manifest requires package_version")
-        elif self.source_kind == "worktree" and not self.remote_sha:
-            raise ValueError("worktree manifest requires remote_sha")
         return self
 
 

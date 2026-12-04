@@ -304,7 +304,11 @@ installer implementation in
 | `.task-state/handoff.db`             | runtime    | sqlite      |
 | `.task-state/exports/`               | runtime    | dir         |
 | `.workbay/remote/`                   | bootstrap  | git clone   |
-| `.workbay-bootstrap.json`              | bootstrap  | manifest    |
+| `.workbay-bootstrap.json`            | bootstrap  | tracked declarations |
+| `.workbay/host-receipt.json`         | runtime    | ignored install observations |
+
+Status, doctor, and repair read the declarations with a matching local receipt.
+Re-run `workbay install` to migrate observations from a legacy manifest.
 
 `.task-state/` is provisioned by the handoff server's `init-state`
 subcommand at install time and is gitignored — each fresh checkout

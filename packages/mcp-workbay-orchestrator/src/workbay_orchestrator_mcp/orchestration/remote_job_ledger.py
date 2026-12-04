@@ -628,6 +628,61 @@ class RemoteJobLedger:
 
         return self._update_job(job_id, update)
 
+    @staticmethod
+    def _is_collected_ordinary_exit(record: dict) -> bool:
+        rc = record.get("rc")
+        return (
+            record.get("stage") == "completed"
+            and record.get("loss_cause") is None
+            and record.get("supervisor_failure") is not True
+            and record.get("defer_reason") is None
+            and type(rc) is int
+            and 0 <= rc <= 255
+        )
+
+    def record_salvaged_sandbox_rescue(self, job_id: str, observation: dict) -> dict:
+        """Fence a post-salvage VM sandbox rescue to a collected ordinary exit."""
+
+        def update(record: dict) -> None:
+            if not self._is_collected_ordinary_exit(record):
+                raise RemoteJobLedgerError("rescue_without_collected_ordinary_exit")
+            if (
+                not isinstance(observation, dict)
+                or type(observation.get("work_found")) is not bool
+                or type(observation.get("partial")) is not bool
+                or type(observation.get("skipped_files_count")) is not int
+                or observation["skipped_files_count"] < 0
+                or observation["partial"] is not bool(observation["skipped_files_count"])
+                or not isinstance(observation.get("capture_sha256"), str)
+                or re.fullmatch(r"[0-9a-f]{64}", observation["capture_sha256"]) is None
+            ):
+                raise RemoteJobLedgerError("rescue_receipt_conflict")
+            if record.setdefault("rescue", self._copy_record(observation)) != observation:
+                raise RemoteJobLedgerError("rescue_receipt_conflict")
+
+        return self._update_job(job_id, update)
+
+    def confirm_salvaged_sandbox_rescue(self, job_id: str, capture_sha256: str) -> dict:
+        """Record VM confirmation of a complete post-salvage sandbox rescue."""
+
+        def update(record: dict) -> None:
+            if not self._is_collected_ordinary_exit(record):
+                raise RemoteJobLedgerError("rescue_without_collected_ordinary_exit")
+            observation = record.get("rescue")
+            if (
+                not isinstance(capture_sha256, str)
+                or re.fullmatch(r"[0-9a-f]{64}", capture_sha256) is None
+                or not isinstance(observation, dict)
+                or observation.get("partial") is not False
+                or type(observation.get("skipped_files_count")) is not int
+                or observation["skipped_files_count"] != 0
+                or observation.get("capture_sha256") != capture_sha256
+            ):
+                raise RemoteJobLedgerError("rescue_receipt_conflict")
+            record["rescue_confirmed"] = True
+
+        return self._update_job(job_id, update)
+
     def mark_completed(self, job_id: str) -> dict:
         """Mark a done job as fully collected and handled."""
 

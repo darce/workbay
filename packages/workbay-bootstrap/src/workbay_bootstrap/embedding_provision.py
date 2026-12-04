@@ -691,18 +691,6 @@ def _lock_bootstrap_writer_file(directory: int, lock_mode: int) -> Iterator[int]
             return
 
 
-def _atomic_write_json(path: Path, data: dict[str, object]) -> None:
-    fd, tmp_name = tempfile.mkstemp(prefix=".manifest-", dir=path.parent)
-    os.close(fd)
-    tmp_path = Path(tmp_name)
-    try:
-        tmp_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp_path, path)
-    finally:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
-
-
 def _same_operator_intent(
     existing: dict[object, object],
     embeddings_policy: str,
@@ -729,19 +717,16 @@ def _persist_operator_policy_locked(
     path = _manifest_path_for_write(root)
     if path is None:
         raise EmbeddingPolicyError("invalid embeddings operator policy: manifest missing; cannot persist")
-    from workbay_protocol.bootstrap_ledger_view import load_ledger_view
+    from workbay_bootstrap.ledger_host_facts import load_manifest_for_partial_write, write_install_manifest
 
     try:
-        view = load_ledger_view(root, manifest_name=path.name)
-        # The view only feeds the checks below; persist the tracked document
-        # so receipt-only host observations never enter the tracked ledger.
-        data = json.loads(path.read_text(encoding="utf-8"))
+        view = load_manifest_for_partial_write(root, manifest_name=path.name)
     except OSError as exc:
         raise EmbeddingPolicyError(f"invalid embeddings operator policy: unreadable ({exc})") from exc
     except ValueError as exc:
         raise EmbeddingPolicyError(f"invalid embeddings operator policy: malformed ({exc})") from exc
 
-    existing = data.get(OPERATOR_POLICY_FIELD)
+    existing = view.get(OPERATOR_POLICY_FIELD)
     existing_dict = existing if isinstance(existing, dict) else {}
     revision = 1
     if isinstance(existing_dict.get("policy_revision"), int) and not isinstance(
@@ -768,13 +753,12 @@ def _persist_operator_policy_locked(
             "intent": intent,
         }
     )
-    data[OPERATOR_POLICY_FIELD] = record
+    view[OPERATOR_POLICY_FIELD] = record
     try:
-        BootstrapManifest.model_validate({**view, OPERATOR_POLICY_FIELD: record})
-        BootstrapManifest.model_validate(data)
+        BootstrapManifest.model_validate(view)
     except Exception as exc:  # noqa: BLE001 - surface schema failures as policy errors
         raise EmbeddingPolicyError(f"invalid embeddings operator policy: {exc}") from exc
-    _atomic_write_json(path, data)
+    write_install_manifest(root, view, manifest_name=path.name)
     return load_embeddings_policy(root)
 
 

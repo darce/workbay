@@ -30,6 +30,7 @@ _Refused = fs._Refused
 # it from the closure when the installed payload changes.
 _IMPORTS = {
     "_active_task_context.py": ("_worktree_identity.py",),
+    "_agy_hook_adapter.py": (),
     "_bash_isolation_guard.py": ("_branch_isolation_guard.py", "_harness_protocol.py", "_shell_tool_payload.py"),
     "_branch_isolation_guard.py": ("_harness_protocol.py",),
     "_guard_main_branch_inline.py": ("_branch_isolation_guard.py", "_harness_protocol.py", "_interp.py"),
@@ -50,6 +51,7 @@ _IMPORTS = {
     "guard-agent-remote-only-implementation.py": (),
     "guard-bash-lifecycle-primitives.py": ("_active_task_context.py",),
     "guard-bash-main-branch.py": ("_bash_isolation_guard.py", "_harness_protocol.py", "_interp.py", "_protocol.py", "_worktree_identity.py"),
+    "guard-bash-remote-agent-cli.py": (),
     "guard-bash-remote-gate-routing.py": (),
     "guard-codemap-first.py": (),
     "guard-generated-render-write.py": ("_protocol.py", "resolve_handoff_src.py"),
@@ -73,6 +75,7 @@ _IMPORTS = {
 # text is elided while its slot stays. All other constants are fingerprinted.
 _PYTHON_AST = {
     '_active_task_context.py': '14aa9b10611a2567f36d5c66a67f1a944b36657491fa8f0afc3528b71de7f0f8',
+    '_agy_hook_adapter.py': 'b8022a06a51162cf519e7705a47eb8e13501b98b029e207bf01a3b97cddffd23',
     '_bash_isolation_guard.py': '2f73dbad2c2ada560e17361cd454c8a3ae397d7565a561bc37fabb527271f282',
     '_branch_isolation_guard.py': 'fb7e89facfaa071e55fd1b3b2d68fc14f918d530eee4c9eadb82e3170cf98e8d',
     '_guard_main_branch_inline.py': '078d97a2de9c1253e2b99823508d2fb5543c54d2210dd8ed596230d36fd29015',
@@ -81,7 +84,7 @@ _PYTHON_AST = {
     '_interp.py': '15466f3436c46ca08a4fde61db49a5b940b33705b9b46b64b9e5b2f52a194675',
     '_make_goal_closure.py': 'cadd991ea860fbcc68e1fe91446210f140dd69318712467dd2418671268ac910',
     '_protocol.py': 'e7a18c1a2c4de3484311b5a79df4d6b6b0752b42fb6f18148fab22bd4eb3ab48',
-    '_run_guard.py': '680dbf078ab4ed1c65c492700b1b09767a84d9e7442f449bf1148db7e2b57e97',
+    '_run_guard.py': '51acbe725860bc033031614c551c58774971b769ba54bb6b8deb111f541bc03f',
     '_shell_tool_payload.py': '42c67883b3c399f2e80a31316d604d5828ef20882f0a011788d2ec3ba87a4cf3',
     '_worktree_drift.py': 'a54252bbd433d1372f423810f55052aa24199a886f2fc1d94729b2e46da0026f',
     '_worktree_identity.py': '2e536f49d0420e04bb3affdde6088ee0e52860b3b1f4d8add2ecb5316edd9213',
@@ -92,8 +95,9 @@ _PYTHON_AST = {
     'filter-test-output.py': '2c2f918a400624a762ba59f1995698b48792da6e56c8fdf36534a6864891a6b8',
     'guard-agent-remote-only-implementation.py': '50a6fd8207093ebf972766025370faf10a4010d5cc6e25048983958255386763',
     'guard-bash-lifecycle-primitives.py': '7cea79dc0ad53bb234fad2053972952465d09e691ca1b4d2c8e17f538a450d98',
-    'guard-bash-main-branch.py': '7bef349ec2aa96566373131372be80491e340f0ca039a0136b0c1ba43f109e7b',
-    'guard-bash-remote-gate-routing.py': '4910b12cd62d6f4a9d529dfcf7067fee8c0c64d85742b2ce060dc8dbeaf0fd58',
+    'guard-bash-main-branch.py': 'ae1b223eddc4c1587fa46e4e326690d7085d8c1c262a64f1d3d11c541072ce42',
+    'guard-bash-remote-agent-cli.py': 'c25f28a46c57ccc2b2067995a299d99b735e7b96d6109a7f0af4c859d52aacea',
+    'guard-bash-remote-gate-routing.py': 'b898eb7a83e5dedca161fc833446952ea72294dd79470b4993e3e933eba1af50',
     'guard-codemap-first.py': '9d9ed4b56eb5c7b05f60bc4baca6ff024dcacdb59e110b6f5c0d69840f3dd893',
     'guard-generated-render-write.py': '8fc1e326afe2e373b7b97f7533e29c1cc1732aafd6fc9c255157d4c24cbfcd73',
     'guard-network-sourced-authority.py': '2f79fb43efe929517a41cbc415d8442c35b8346b42d66d0fdf1d88d7aad2449c',
@@ -113,21 +117,28 @@ _PATH_DEPS = {
     "filter-test-output.py": ("_shell_tool_payload.py",),
     "guard-bash-lifecycle-primitives.py": ("_shell_tool_payload.py", "_harness_protocol.py"),
     "guard-bash-main-branch.py": ("_shell_tool_payload.py",),
+    "guard-bash-remote-agent-cli.py": (
+        "_agy_hook_adapter.py", "_remote_agent_clis.json", "_shell_tool_payload.py",
+    ),
     "guard-bash-remote-gate-routing.py": ("_make_goal_closure.py", "_shell_tool_payload.py"),
     "guard-codemap-first.py": ("_shell_tool_payload.py",),
     "guard-main-branch.sh": ("_resolve_repo_root.sh", "_guard_main_branch_inline.py", "_active_task_context.py"),
     "guard-worktree-drift.sh": ("_resolve_repo_root.sh", "_worktree_drift.py"),
 }
 _SHELL_DIGESTS = {
-    "_launch_python.sh": "e9761f15d086529a224794ebd3356aae60866a3a8239e6c6a3dd73c477000e78",
+    "_launch_python.sh": "4d7452aa93d6a84e082bf05c522203ccb5f456dd826f6dd331bc5399cd532b19",
     "_resolve_repo_root.sh": "d5a5c8005f59fc3137515a908fceac340b18f70e42ff3ac32b13afdcf0421cde",
     "guard-main-branch.sh": "0c6c610ce3410a196745df88e54f7f92d261af57c6b210c81654ca385134979d",
     "guard-worktree-drift.sh": "6df4312d69dda7df0a4263151e55c8e9f21e617737884aef2bfc540087e0303f",
+}
+_DATA_DIGESTS = {
+    "_remote_agent_clis.json": "e3780e1218f20b52df3dbd138eb748c418cab1325e113cea4c4c7b3c9335994a",
 }
 _TASK_PROBE_GUARDS = frozenset({"guard-main-branch.sh", "guard-worktree-drift.sh"})
 _CLOSED_GUARDS = _TASK_PROBE_GUARDS | {
     "guard-agent-remote-only-implementation.py",
     "guard-bash-lifecycle-primitives.py", "guard-bash-main-branch.py",
+    "guard-bash-remote-agent-cli.py",
     "guard-bash-remote-gate-routing.py", "guard-codemap-first.py",
     "guard-generated-render-write.py",
     "guard-network-sourced-authority.py", "guard-rationale-size.py",
@@ -546,6 +557,9 @@ def _load_sources(selected: set[str], source: dict, stack: ExitStack):
                 raise _Refused(f"source_mode: expected native 0644/0755: {name}")
             if name.endswith(".py"):
                 external.update(_validate_python(name, data))
+            elif name in _DATA_DIGESTS:
+                if _digest(data) != _DATA_DIGESTS[name]:
+                    raise _Refused(f"source_catalog: native data changed: {name}")
             else:
                 _validate_shell(name, data)
             sources[name], stamps[name], modes[name] = data, _stamp(info), mode

@@ -69,8 +69,24 @@ WORKFLOW_TARGET_ARG   := $(if $(WORKFLOW_TARGET_ROOT),--target "$(WORKFLOW_TARGE
 CODEX_ROUTER_ROOT     := $(if $(WORKFLOW_TARGET_ROOT),$(WORKFLOW_TARGET_ROOT),$(WORKBAY_REPO_ROOT))
 
 .PHONY: generate generate-agent-workflows check-agent-workflows check-claude-settings-pin
+.PHONY: generate-remote-agent-clis check-remote-agent-clis
+
+REMOTE_AGENT_CLIS_PYTHON ?= $(or $(WORKSPACE_PYTHON),$(WORKFLOWS_PYTHON))
+REMOTE_AGENT_CLIS_GENERATOR := $(WORKFLOWS_ROOT)/scripts/generate_remote_agent_clis.py
+
+# The projection is generated in the source checkout and ships in the payload.
+# Hoisted consumer repos can check their workflows without the registry source.
+ifneq ($(wildcard $(WORKBAY_REPO_ROOT)/packages/mcp-workbay-orchestrator/pyproject.toml),)
+_REMOTE_AGENT_CLIS_CHECK := check-remote-agent-clis
+endif
 
 generate: generate-agent-workflows ## implementation note S2: regenerate all agent-workflow adapters from source (entry-point alias)
+
+generate-remote-agent-clis: ## Regenerate both remote agent CLI hook projections
+	@"$(REMOTE_AGENT_CLIS_PYTHON)" "$(REMOTE_AGENT_CLIS_GENERATOR)"
+
+check-remote-agent-clis: ## Check both remote agent CLI hook projections for registry drift
+	@"$(REMOTE_AGENT_CLIS_PYTHON)" "$(REMOTE_AGENT_CLIS_GENERATOR)" --check
 
 generate-agent-workflows: ## Regenerate Claude, VS Code, and Codex workflow adapters
 	@$(WORKFLOW_GENERATOR) $(WORKFLOW_TARGET_ARG)
@@ -78,7 +94,7 @@ generate-agent-workflows: ## Regenerate Claude, VS Code, and Codex workflow adap
 check-claude-settings-pin: ## Validate .claude/settings.json source discriminator + path + enabledPlugins
 	@$(SETTINGS_PIN_CHECK) "$(SETTINGS_PIN_FILE)"
 
-check-agent-workflows: check-claude-settings-pin ## Regenerate adapters from source, then verify router blocks + facade (no committed drift possible)
+check-agent-workflows: $(_REMOTE_AGENT_CLIS_CHECK) check-claude-settings-pin ## Regenerate adapters from source, then verify router blocks + facade (no committed drift possible)
 	# implementation note S2: regenerate (write) rather than `--check` against committed
 	# copies — the adapters are gitignored since S2.2, so a fresh clone has none
 	# to compare against. Regeneration produces them deterministically from

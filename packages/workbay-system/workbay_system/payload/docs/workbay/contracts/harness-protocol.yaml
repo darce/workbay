@@ -669,6 +669,21 @@ hooks:
       cursor_command: python3 scripts/hooks/guard-bash-remote-gate-routing.py
       grok_command: python3 "${GROK_WORKSPACE_ROOT}/scripts/hooks/guard-bash-remote-gate-routing.py"
       agy_command: python3 ./hooks/run.py guard-bash-remote-gate-routing.py
+    - id: bash-remote-agent-cli
+      matcher: Bash
+      codex_matcher: Bash|exec_command|functions\.exec_command
+      cursor_matcher: Shell
+      vscode_matcher: "Bash|run_in_terminal"
+      agy_matcher: run_command
+      status_message: Guarding remote agent CLI routing
+      timeout: 5
+      fail_mode: closed
+      claude_command: python3 "$CLAUDE_PROJECT_DIR/scripts/hooks/guard-bash-remote-agent-cli.py"
+      vscode_command: python3 scripts/hooks/guard-bash-remote-agent-cli.py
+      codex_command: python3 scripts/hooks/guard-bash-remote-agent-cli.py
+      cursor_command: python3 scripts/hooks/guard-bash-remote-agent-cli.py
+      grok_command: python3 "${GROK_WORKSPACE_ROOT}/scripts/hooks/guard-bash-remote-agent-cli.py"
+      agy_command: python3 ./hooks/run.py guard-bash-remote-agent-cli.py
     - id: codemap-first
       matcher: Bash|Grep|Glob
       codex_matcher: Bash|exec_command|functions\.exec_command|Grep|Glob

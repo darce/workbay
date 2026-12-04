@@ -1,0 +1,25 @@
+{
+  "clis": {
+    "agy": [
+      "agy-remote"
+    ],
+    "claude": [
+      "claude-api-remote",
+      "claude-remote"
+    ],
+    "codex": [
+      "codex-remote",
+      "openrouter-remote"
+    ],
+    "cursor-agent": [
+      "cursor-remote"
+    ],
+    "grok": [
+      "grok-remote"
+    ],
+    "muse": [
+      "muse-remote"
+    ]
+  },
+  "schema": "workbay/remote-agent-cli@1"
+}

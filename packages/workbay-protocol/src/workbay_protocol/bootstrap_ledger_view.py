@@ -1,6 +1,6 @@
 """Read-only shared declarations and host observations for bootstrap ledgers.
 
-Legacy ledgers remain readable during expand/migrate/contract. The host receipt
+Legacy ledgers remain readable after contraction. The host receipt
 supplies observations only; shared policy and ownership come from the ledger.
 """
 
@@ -27,6 +27,8 @@ HOST_FACT_KEYS = frozenset(
     }
 )
 _CONFIG_DECLARATION_KEYS = frozenset({"path", "kind", "ownership"})
+_SOURCE_URL_KEYS = frozenset({"remote_url", "gitonly_closure_url"})
+_PATH_DECLARATION_KEYS = frozenset({"mcp_server_specs", "mcp_ownership"}) | _SOURCE_URL_KEYS
 _SHARED_DECLARATION_KEYS = frozenset(
     {
         "schema_version",
@@ -41,11 +43,12 @@ _SHARED_DECLARATION_KEYS = frozenset(
         "profile",
         "mcp_servers",
         "execution_mode",
+        "remote_exec_mode",
         "embeddings_mode",
         "codemap_mode",
         "embeddings_operator_policy",
     }
-)
+) | _PATH_DECLARATION_KEYS
 
 
 class InvalidLedgerShape(ValueError):
@@ -105,6 +108,12 @@ def split_ledger(doc: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, Any]
             ]
             if tracked[key] != value:
                 host[key] = value
+        elif key == "remote_sha":
+            # The worktree's own HEAD describes the install, not its inputs.
+            (host if doc.get("source_kind") == "worktree" else tracked)[key] = value
+        elif key in _PATH_DECLARATION_KEYS:
+            # Explicit source pins and MCP policy can contain local paths.
+            tracked[key] = value
         elif key in HOST_FACT_KEYS or _has_absolute_path(value):
             host[key] = value
         else:
@@ -113,13 +122,55 @@ def split_ledger(doc: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, Any]
 
 
 def baseline_digest(doc: Mapping[str, Any]) -> str:
-    """SHA-256 of the canonical shared-declaration projection.
-
-    Observations embedded by legacy/expand writers do not affect the binding.
-    Every shared declaration, including policy and extensions, does.
-    """
+    """Bind the shared declarations using the published consumer format."""
     tracked, _host = split_ledger(doc)
+    return _baseline_digest(tracked)
+
+
+def _declaration_digest(tracked: Mapping[str, Any]) -> str:
     return hashlib.sha256(json.dumps(tracked, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def _baseline_digest(tracked: Mapping[str, Any]) -> str:
+    if tracked.get("source_kind") == "worktree":
+        return _declaration_digest(tracked)
+    # Released readers omit path-bearing source pins and MCP policy from their
+    # digest. Keep that binding readable alongside the full declaration digest.
+    return _declaration_digest({
+        key: value for key, value in tracked.items()
+        if key not in _PATH_DECLARATION_KEYS or not _has_absolute_path(value)
+    })
+
+
+def build_host_receipt(tracked: Mapping[str, Any], facts: Mapping[str, Any]) -> dict[str, Any]:
+    """Bind host facts to tracked declarations, including explicit local paths."""
+    digest = _baseline_digest(tracked)
+    declarations = _declaration_digest(tracked)
+    receipt = {"schema_version": 1, "baseline_digest": digest, "facts": facts}
+    if digest != declarations:
+        receipt["declaration_digest"] = declarations
+    return receipt
+
+
+def host_receipt_matches(doc: Mapping[str, Any], receipt: Mapping[str, Any]) -> bool:
+    """Check the receipt binding, including bindings from the expand phase."""
+    tracked, host = split_ledger(doc)
+    digest = receipt["baseline_digest"]
+    if digest == _baseline_digest(tracked):
+        declarations = _declaration_digest(tracked)
+        if "declaration_digest" in receipt:
+            return receipt["declaration_digest"] == declarations
+        # Inline facts or source URLs repeated in the receipt identify an
+        # expand-phase ledger that predates the full digest.
+        return digest == declarations or bool(host) or any(
+            _has_absolute_path(tracked.get(key)) and _has_absolute_path(receipt["facts"].get(key))
+            for key in _SOURCE_URL_KEYS
+        )
+    if doc.get("source_kind") != "worktree" or "remote_sha" not in host or "declaration_digest" in receipt:
+        return False
+    # The expand-phase reader also projected path-bearing MCP policy out.
+    legacy = {key: value for key, value in tracked.items() if not _has_absolute_path(value)}
+    return digest == _declaration_digest({**legacy, "remote_sha": host["remote_sha"]})
 
 
 def _validate_host_receipt(receipt: object, source: object) -> Mapping[str, Any]:
@@ -130,6 +181,10 @@ def _validate_host_receipt(receipt: object, source: object) -> Mapping[str, Any]
     digest = receipt.get("baseline_digest")
     if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
         raise InvalidHostReceipt(f"{source}: baseline_digest must be a SHA-256 hex digest")
+    if "declaration_digest" in receipt:
+        digest = receipt["declaration_digest"]
+        if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+            raise InvalidHostReceipt(f"{source}: declaration_digest must be a SHA-256 hex digest")
     if not isinstance(receipt.get("facts"), Mapping):
         raise InvalidHostReceipt(f"{source}: facts is not a JSON object")
     return receipt
@@ -158,11 +213,15 @@ def overlay_ledger_view(doc: Mapping[str, Any], receipt: Mapping[str, Any] | Non
     if receipt is None:
         return dict(doc)
     receipt = _validate_host_receipt(receipt, HOST_RECEIPT_REL)
-    if receipt["baseline_digest"] != baseline_digest(doc):
+    if not host_receipt_matches(doc, receipt):
         return dict(doc)
     tracked, embedded_host = split_ledger(doc)
     declarations, candidates = split_ledger(receipt["facts"])
-    accepted = {}
+    # Earlier writers could put a local source URL only in the receipt.
+    accepted = {
+        key: value for key, value in declarations.items()
+        if key in _SOURCE_URL_KEYS and key not in tracked and isinstance(value, str) and _has_absolute_path(value)
+    }
     for key, value in candidates.items():
         if key in HOST_FACT_KEYS:
             accepted[key] = value
@@ -171,6 +230,8 @@ def overlay_ledger_view(doc: Mapping[str, Any], receipt: Mapping[str, Any] | Non
                 accepted[key] = value
         elif key not in tracked and key not in _SHARED_DECLARATION_KEYS:
             accepted[key] = value
+    if doc.get("source_kind") == "worktree" and "remote_sha" not in doc and "remote_sha" in receipt["facts"]:
+        accepted["remote_sha"] = receipt["facts"]["remote_sha"]
     # A legacy writer's explicit observations supersede an older host receipt.
     return {**doc, **accepted, **embedded_host}
 

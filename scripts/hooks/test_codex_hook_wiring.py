@@ -50,11 +50,12 @@ def test_case10_exec_command_reaches_guards():
                     "guard-bash-main-branch.py",
                     "guard-bash-lifecycle-primitives.py",
                     "guard-bash-remote-gate-routing.py",
+                    "guard-bash-remote-agent-cli.py",
                     "guard-codemap-first.py",
                 )
                 if name in json.dumps(group)
             )
-    assert len(reached) == 4
+    assert len(reached) == 5
 
 
 def test_all_stages_nested_and_anchored():

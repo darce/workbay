@@ -1555,7 +1555,7 @@ def main(argv: list[str] | None = None) -> int:
             )
         elif source_kind == "worktree":
             print(
-                f"installed workbay-system overlay: worktree@{manifest['remote_sha']} -> {args.target}",
+                f"installed workbay-system overlay: worktree@{manifest.get('remote_sha') or 'unknown'} -> {args.target}",
                 file=sys.stdout,
             )
         else:
@@ -1704,7 +1704,7 @@ def main(argv: list[str] | None = None) -> int:
             )
         elif update_kind == "worktree":
             print(
-                f"update: refreshed worktree overlay at HEAD (sha={str(manifest['remote_sha'])[:12]}).",
+                f"update: refreshed worktree overlay at HEAD (sha={str(manifest.get('remote_sha') or 'unknown')[:12]}).",
                 file=sys.stdout,
             )
         else:

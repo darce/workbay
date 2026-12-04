@@ -425,7 +425,7 @@ PROBE_TRUST_SH
 
 # The mcp-workbay-orchestrator release this transport renders against. It must
 # equal packages/mcp-workbay-orchestrator/pyproject.toml at the same tag.
-_BOUNDARY_RUNTIME_VERSION=0.3.64
+_BOUNDARY_RUNTIME_VERSION=0.3.65
 # One resolver for every WorkBay control-plane import on the VM: the codex
 # model-boundary handshake, analysis classifier and harvest, and self-verify.
 # Dispatch and doctor ship this same text, so both select the same interpreter.
@@ -2512,6 +2512,55 @@ sys.exit(0)' >/dev/null 2>&1 || _pf_rc=$?
         done
     }
 
+    _remote_job_ordinary_collected() {
+        # Verify both done.json (ordinary non-supervisor receipt with reason=null)
+        # and state.json (valid UTC collected_at timestamp) as bounded regular
+        # non-symlink files before permitting opt-in post-salvage custody transfer.
+        command -p timeout -k 1 3 python3 - "$1" "$JOB_ID" <<'PY_ORDINARY_COLLECTED'
+import json
+import os
+import re
+import stat
+import sys
+from pathlib import Path
+
+job = Path(sys.argv[1])
+expected_job_id = sys.argv[2]
+UTC_ISO_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?Z$")
+
+def read_regular_json(name):
+    fd = os.open(job / name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 8192:
+            raise ValueError("not a bounded regular file")
+        raw = stream.read(8193)
+        if len(raw) > 8192:
+            raise ValueError("metadata too large")
+    record = json.loads(raw.decode("utf-8"))
+    if not isinstance(record, dict):
+        raise ValueError("invalid json object")
+    return record
+
+try:
+    done = read_regular_json("done.json")
+    if (
+        done.get("job_id") != expected_job_id
+        or type(done.get("rc")) is not int
+        or not 0 <= done["rc"] <= 255
+        or "reason" not in done
+        or done["reason"] is not None
+    ):
+        sys.exit(1)
+    state = read_regular_json("state.json")
+    collected_at = state.get("collected_at")
+    if not isinstance(collected_at, str) or UTC_ISO_RE.fullmatch(collected_at) is None:
+        sys.exit(1)
+except (OSError, UnicodeDecodeError, ValueError, KeyError, TypeError):
+    sys.exit(1)
+PY_ORDINARY_COLLECTED
+    }
+
     _remote_job_rescue() (
         local job="$ROOT/.jobs/$JOB_ID" state unit attempt rc legacy supervisor defer_reason
         [ ! -L "$ROOT" ] && [ ! -L "$ROOT/.jobs" ] && [ -d "$job" ] && [ ! -L "$job" ] || exit 75
@@ -2550,12 +2599,19 @@ sys.exit(0)' >/dev/null 2>&1 || _pf_rc=$?
         fi
         # Exit receipts produced by the normal wrapper keep their existing
         # collection path. A supervisor record has a non-null service reason.
+        # Opt-in --allow-collected-ordinary permits post-salvage custody transfer
+        # only after ordinary collection stamped state.json and verified binding.
+        local ordinary_release=0
         if [ "$state" = done ]; then
-            [ "$supervisor" = true ] || exit 76
+            if [ "$supervisor" != true ]; then
+                [ "${RESCUE_ALLOW_ORDINARY:-0}" = 1 ] || exit 76
+                _remote_job_ordinary_collected "$job" || exit 75
+                ordinary_release=1
+            fi
         fi
         # Bound filesystem traversal, Git object decoding and transport.
         ulimit -v 524288
-        command -p timeout -k 1 22 python3 - "$ROOT" "$JOB_ID" "$RESCUE_KEY" "$RESCUE_ATTEMPT" "$RESCUE_BASE" "$unit" "$RESCUE_CONFIRM" <<'RESCUE_PY'
+        command -p timeout -k 1 22 python3 - "$ROOT" "$JOB_ID" "$RESCUE_KEY" "$RESCUE_ATTEMPT" "$RESCUE_BASE" "$unit" "$RESCUE_CONFIRM" "$ordinary_release" <<'RESCUE_PY'
 import contextlib
 import hashlib
 import io
@@ -2573,7 +2629,8 @@ import tempfile
 
 CAP = 16 * 1024 * 1024
 OID = re.compile(rb"[0-9a-f]{40}")
-ROOT, JOB, KEY, ATTEMPT, BASE, UNIT, CONFIRM = sys.argv[1:]
+ROOT, JOB, KEY, ATTEMPT, BASE, UNIT, CONFIRM, ORDINARY_RELEASE = sys.argv[1:]
+REQUIRE_BINDING = ORDINARY_RELEASE == "1"
 root = Path(ROOT)
 sandbox = root / KEY
 job = root / ".jobs" / JOB
@@ -2651,9 +2708,13 @@ def snapshot():
         marker_id = identity(os.stat(".workbay-lane-sandbox", dir_fd=sbfd, follow_symlinks=False))
         needs_fetch_base = False
         managed_inputs = {}
+        if REQUIRE_BINDING and (not BASE or not OID.fullmatch(BASE.encode())):
+            raise ValueError("ordinary release requires pinned source commit")
         try:
             bound = json.loads(read(binding, 4096))
         except FileNotFoundError:
+            if REQUIRE_BINDING:
+                raise ValueError("ordinary release requires rescue binding") from None
             # Old deployments have no external binding. Use the exact native
             # unit and the original outbox provenance when available. A legacy
             # unit alias is accepted only for a single, unambiguous lane/job.
@@ -8435,7 +8496,21 @@ STATUS_EOF
 rescue|rescue-confirm)
     # An upgraded host must never ask an older installed transport to
     # confirm a receipt whose original capture scope is unknown.
-    if [ "$cmd" = rescue-confirm ] && [ "${1:-}" = --require-stash-coverage ]; then shift; fi
+    _rescue_allow_ordinary=0
+    _rescue_seen_stash_flag=0
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --require-stash-coverage)
+                [ "$cmd" = rescue-confirm ] && [ "$_rescue_seen_stash_flag" = 0 ] || die "invalid rescue arguments"
+                _rescue_seen_stash_flag=1
+                shift ;;
+            --allow-collected-ordinary)
+                [ "$_rescue_allow_ordinary" = 0 ] || die "invalid rescue arguments"
+                _rescue_allow_ordinary=1
+                shift ;;
+            *) break ;;
+        esac
+    done
     [ "$#" = 9 ] && [ "$1" = --job-id ] && [ "$3" = --attempt ] &&
         [ "$5" = --lane-key ] && [ "$7" = --base ] || die "invalid rescue arguments"
     [[ "$2" =~ ^j[0-9a-f]{20}$ && "$4" =~ ^(0|[1-9][0-9]*)$ &&
@@ -8453,7 +8528,8 @@ rescue|rescue-confirm)
     _JOB_OPS_SRC="$(declare -f _lane_scope_cgroup_members _remote_job_ops)"
     _JOB_OPS_SRC=${_JOB_OPS_SRC/\# RESCUE_CUSTODY_SOURCE/$_rescue_python}
     _rescue_exports="$(printf 'export %q\n' "AGENT_ROOT=${AGENT_ROOT}" "JOB_ID=$2" \
-        "RESCUE_ATTEMPT=$4" "RESCUE_KEY=$6" "RESCUE_BASE=$8" "RESCUE_CONFIRM=$_rescue_confirm" "REMOTE_JOB_OP=rescue")"
+        "RESCUE_ATTEMPT=$4" "RESCUE_KEY=$6" "RESCUE_BASE=$8" "RESCUE_CONFIRM=$_rescue_confirm" \
+        "RESCUE_ALLOW_ORDINARY=${_rescue_allow_ordinary}" "REMOTE_JOB_OP=rescue")"
     (
         ulimit -f 25600
         "${SSH[@]}" bash -s > "$_rescue_stage" <<RESCUE_EOF
@@ -8465,7 +8541,7 @@ if command -p timeout -k 1 26 bash -c _remote_job_ops; then
 else
     _rescue_rc=\$?
 fi
-if [ -n "\$RESCUE_CONFIRM" ]; then
+if [ -n "\$RESCUE_CONFIRM" ] && [ "\$_rescue_rc" != 76 ]; then
     REMOTE_JOB_OP=rescue-replay bash -c _remote_job_ops
     exit "\$?"
 fi

@@ -52,6 +52,16 @@
         ]
       },
       {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR/scripts/hooks/_launch_python.sh\" \"$CLAUDE_PROJECT_DIR/scripts/hooks/_run_guard.py\" --fail-mode=closed \"$CLAUDE_PROJECT_DIR/scripts/hooks/guard-bash-remote-agent-cli.py\" || exit 2",
+            "timeout": 5
+          }
+        ]
+      },
+      {
         "matcher": "Bash|Grep|Glob",
         "hooks": [
           {
