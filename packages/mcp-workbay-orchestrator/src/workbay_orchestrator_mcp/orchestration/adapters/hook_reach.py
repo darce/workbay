@@ -32,12 +32,34 @@ from typing import Callable, Literal, NoReturn
 
 REACH_PROBE_TIMEOUT_SECONDS = 8
 _PAYLOAD_HOOK_ROOT = "packages/workbay-system/workbay_system/payload/scripts/hooks"
+_REMOTE_CLI_GUARD = "scripts/hooks/guard-bash-remote-agent-cli.py"
+_REMOTE_CLI_GUARD_SHA256 = "881ffe006145e5ab0a036220ef43919d26e9fb9e13d6813224f7f9f206d9b36f"
+_REMOTE_CLI_GUARD_SIBLINGS = ("_shell_tool_payload.py", "_agy_hook_adapter.py")
 _PYTHON_LAUNCHER = "scripts/hooks/_launch_python.sh"
 _LAUNCHER_PROBE = '"$_interp" -I "$@" </dev/null >"$_probe_stdout" 2>/dev/null &'
 _LAUNCHER_INLINE_PROBE_CALL = """_probe_viable "$_c" -c 'raise SystemExit(0)'"""
 _LAUNCHER_CACHED_PROBE_CALL = '_probe_viable /usr/bin/python3 -S "$1" --cached-policy-python'
 _LAUNCHER_PROBE_CALLS = {_LAUNCHER_INLINE_PROBE_CALL, _LAUNCHER_CACHED_PROBE_CALL}
 _LAUNCHER_EXEC = 'exec "$_chosen" -I "$@"'
+# The supervised probe and cached guard share shell state. Match their complete
+# launcher form so the writers, shifts, readiness environment, and fd handling
+# are covered by the same check as both isolated Python invocations.
+# Each delimiter starts the next section. The digest covers the exact bytes
+# leading up to that delimiter, including the preceding newline.
+_LAUNCHER_SUPERVISED_SECTIONS = (
+    (b"_claim_startup_timeout() {\n", "c537f9d5ee9c130b1a4e391084e15f5f9448d387900f41d5834cc57551841496"),
+    (b"_remove_startup_work() {\n", "2adabe978922125dca55ecaeb21cf5754cf18c64eb479f6f80edf4bbe46c7e05"),
+    (b"_bounded_start() {\n", "e5a834a14ac265d174e20709233bb9e8e0931ccf7488ae0c4f79a4916dafcaa0"),
+    (b"_probe_viable() {\n", "c008b3dc837ad22fa15cdc867075b30b75588fa86f358d49d47cb799a4d3439d"),
+    (b"_launch_stat() {\n", "4d9b40fc9d1975061a24596570ee90e6ed13e95398fcab1743b5da6fd0d92c90"),
+    (b"_read_cached_launch() {\n", "0889151bddb442061fc55a6ce7c06ec293443971c004febde1bf9552abd4e39f"),
+    (b"_consider() {\n", "8f0f5b2e25dc4a922036794151cb207e5b6e7f25de6902dd4201a55ea1d8390a"),
+    (b"_consider_workbay_shebang() {\n", "6973378dd5f0ee6f4b4ef1f520312f453a522faa5ad04307ebcdc0c1f8ee7f12"),
+    (
+        b"# Isolated interpreter options precede the original argv (guard path first).\n",
+        "bcc591a27fbe09160c8975e38283a6b3118fe884ad54aae96629933dc463e57a",
+    ),
+)
 # The forwarding rule depends on these writers and on the scope of each
 # positional-argument change in the launcher. Other writes invalidate it.
 _LAUNCHER_WRITERS = {
@@ -830,8 +852,16 @@ def _paths_in_command(
             ):
                 if (root / adapter_rel).is_file():
                     paths.setdefault(adapter_rel, set()).add(handler_context)
-            if args and (handler := _resolve_agy_run_hook_arg(args[0], root)) is not None:
+            handler_index = 0
+            while handler_index < len(args):
+                option, equals, _ = args[handler_index].partition("=")
+                if option not in {"--event", "--tools"}:
+                    break
+                handler_index += 1 if equals else 2
+            if handler_index < len(args) and (handler := _resolve_agy_run_hook_arg(args[handler_index], root)) is not None:
                 paths.setdefault(handler, set()).add(handler_context)
+                if handler_index > 0 and not (root / handler).is_file():
+                    raise ValueError("hook_config_invalid")
         if relative == "scripts/hooks/_run_guard.py":
             # This reviewed dispatcher executes its first non-option operand.
             handler = next((arg for arg in args if not arg.startswith("--")), None)
@@ -1291,6 +1321,27 @@ def _shell_targets(
         if parsed_command:
             diagnostic += f":parsed={parsed_command!r}"
         raise ValueError(f"shell_hook_unparsed:{relative}:{line_number}{diagnostic}")
+
+    def supervised_launcher_forwarding_line(shell_file: Path, payload: bytes) -> int:
+        if not (shell_file == path == root / _PYTHON_LAUNCHER):
+            fail(shell_file, 1)
+        line_number = 1
+        for delimiter, expected_digest in _LAUNCHER_SUPERVISED_SECTIONS:
+            end = payload.find(b"\n" + delimiter) + 1
+            section = payload[:end]
+            if not end or hashlib.sha256(section).hexdigest() != expected_digest:
+                fail(shell_file, line_number)
+            line_number += section.count(b"\n")
+            payload = payload[end:]
+        # The final delimiter is the reviewed comment above the cold launch.
+        _, _, payload = payload.partition(b"\n")
+        line_number += 1
+        forwarding = _LAUNCHER_EXEC.encode("ascii") + b"\n"
+        if not payload.startswith(forwarding):
+            fail(shell_file, line_number)
+        if payload != forwarding:
+            fail(shell_file, line_number + 1)
+        return line_number
 
     def normalize_path(token: str, bindings: dict[str, str | None]) -> str | None:
         value = token
@@ -2149,7 +2200,7 @@ def _shell_targets(
         return index
 
     def trace_file(shell_file: Path, bindings: dict[str, str | None]) -> None:
-        nonlocal probe_setup_line, probe_braces, inert_launcher
+        nonlocal probe_setup_line, probe_braces, inert_launcher, passthrough_line
         try:
             fingerprint, payload = _read_source(root, shell_file)
             fingerprints[shell_file] = fingerprint
@@ -2165,6 +2216,9 @@ def _shell_targets(
             return
         visited.add(resolved)
         current_rel = _relative_path(root, shell_file)
+        if current_rel == _PYTHON_LAUNCHER and b"\n_bounded_start() {\n" in payload:
+            passthrough_line = supervised_launcher_forwarding_line(shell_file, payload)
+            return
         current_dir = current_rel.rsplit("/", 1)[0] if current_rel and "/" in current_rel else ""
         bindings.setdefault("HOOK_DIR", current_dir)
         put_facts(shell_file, (False, False))
@@ -2920,6 +2974,27 @@ def _run_guard_sibling_targets(
     return targets if names and all(path.is_file() for path in targets) else None
 
 
+def _remote_cli_guard_sibling_targets(
+    root: Path,
+    source: Path,
+    source_sha256: str | None,
+    *,
+    file_bindings_opaque: bool,
+) -> set[Path] | None:
+    """Resolve the two sibling loads from the reviewed guard source."""
+    if (
+        file_bindings_opaque
+        or source_sha256 != _REMOTE_CLI_GUARD_SHA256
+        or _relative_path(root, source) != _REMOTE_CLI_GUARD
+    ):
+        return None
+    directory = (root / _REMOTE_CLI_GUARD).parent
+    targets = {directory / filename for filename in _REMOTE_CLI_GUARD_SIBLINGS}
+    if all(target.is_file() and not target.is_symlink() and _relative_path(root, target) is not None for target in targets):
+        return targets
+    return None
+
+
 def _declared_generator_target(
     tree: ast.Module, node: ast.Call, root: Path, source: Path, parents: dict[ast.AST, ast.AST]
 ) -> Path | None:
@@ -3144,6 +3219,7 @@ def _dynamic_loads(
     run_paths: dict[ast.Call, set[Path]] | None = None,
     sources: _SourceFingerprints | None = None,
     source_has_file_anchor: bool = True,
+    source_sha256: str | None = None,
     dispatch_verb: str | None = None,
 ) -> dict[ast.Call, set[str]]:
     """Fail closed on mutable names, independently of scope or execution order.
@@ -3414,6 +3490,10 @@ def _dynamic_loads(
                 if source.name == "_run_guard.py" and name == "spec_from_file_location"
                 else None
             )
+            if sibling_targets is None and name == "spec_from_file_location":
+                sibling_targets = _remote_cli_guard_sibling_targets(
+                    root, source, source_sha256, file_bindings_opaque=file_bindings_opaque
+                )
             if sibling_targets is not None:
                 local.update(sibling_targets)
                 reachable.update(sibling_targets)
@@ -4647,11 +4727,14 @@ def _imports(
     source_text: str | None = None,
     dispatch_verb: str | None = None,
 ) -> tuple[dict[Path, set[_MemberCall]], dict[str, set[_MemberCall]], set[Path]]:
+    source_sha256 = None
     try:
         if source_text is None:
-            sources[path], payload = _read_source(root, path)
+            fingerprint, payload = _read_source(root, path)
+            sources[path] = fingerprint
             if payload is None:
                 raise FileNotFoundError(path)
+            source_sha256 = fingerprint[1]
             source = payload.decode("utf-8")
         else:
             source = source_text
@@ -4675,6 +4758,7 @@ def _imports(
         run_paths=run_paths,
         sources=sources,
         source_has_file_anchor=source_text is None,
+        source_sha256=source_sha256,
         dispatch_verb=dispatch_verb,
     )
     for target in reachable:

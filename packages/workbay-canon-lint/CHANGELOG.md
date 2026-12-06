@@ -3,6 +3,15 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.1.12] - 2026-12-05
+
+### Added
+- Add digest-verified `workbay canon route`, `workbay canon search`, and `workbay canon retrieve` commands.
+
+### Changed
+- Report truncation and unknown route notices on stderr in text mode.
+- Raise the `workbay-protocol` floor to `0.3.40`.
+
 ## [0.1.11] - 2026-12-04
 
 ### Changed

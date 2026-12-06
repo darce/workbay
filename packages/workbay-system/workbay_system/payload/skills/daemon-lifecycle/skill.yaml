@@ -1,6 +1,7 @@
 name: daemon-lifecycle
 description: Start, stop, pause, resume, inspect, or recover orchestrator and worker
   daemons. Handles lock files, PID checks, and status files.
+  Do not use when dispatching one-shot work without changing a daemon.
 mode: execution
 context_budget: 150
 makefile_target: daemon-status

@@ -2265,6 +2265,33 @@ def _pre_model_phases(path: Path, *, execution: bool = False) -> bool:
     return True
 
 
+def _shell_defer_before_model(phases: str, provenance: str, *output_paths: str | None) -> bool:
+    """Consume the synchronous transport's nonce-scoped evidence for exit 75."""
+    def artifact_size(path: str | None) -> int | None:
+        if not path:
+            return None
+        try:
+            info = Path(path).lstat()
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("nonregular transport artifact")
+        return info.st_size
+
+    try:
+        if any(artifact_size(path) for path in output_paths):
+            return False
+        provenance_size = artifact_size(provenance)
+        if provenance_size is not None and (
+            provenance_size > 65536 or _model_or_unknown_evidence(json.loads(Path(provenance).read_bytes())) is not None
+        ):
+            return False
+        phase_size = artifact_size(phases)
+        return phase_size is None or (phase_size <= 65536 and _pre_model_phases(Path(phases)))
+    except (OSError, ValueError):
+        return False
+
+
 def native_collect_outcome(bundle: Path, dispatch_id: str, recorded_rc: str | None, *,
                            receipt: dict | None = None) -> str:
     """Refund only native pre-model proof bound to the retained host request.
@@ -2532,15 +2559,23 @@ def shell_entry() -> None:
             except (OSError, ValueError):
                 return {}
         result, provenance = read(result_path), read(provenance_path)
-        stream_path = sys.argv[11] if mode in {"settle", "premodel"} and len(sys.argv) == 12 else None
+        stream_path = sys.argv[11] if mode in {"settle", "premodel"} and len(sys.argv) >= 12 else None
+        phases_path = sys.argv[12] if mode == "settle" and len(sys.argv) == 13 else ""
         provider_refusal = provider_refusal_proof(stream_path, spec, result=result_path, patch=patch_path,
                                                  refusal_code=rc) if rc == "18" else None
-        started = provenance.get("model_process_started") is True
+        started = _model_or_unknown_evidence(provenance) is not None
         patch = bool(patch_path and Path(patch_path).is_file() and Path(patch_path).stat().st_size)
-        # Queue receipt is never model output. Before-model admission is the
-        # only rc-only forgiveness; unknown/partial transport fails closed.
+        # Only the synchronous build passes a phases locator after checking
+        # its VM outbox. Pending submits and interrupted transports lack it.
         outcome = "remote_job_pending" if mode == "pending" else (
             "transport_failure" if mode == "premodel" and not started and not result and not patch else "error")
+        if rc == "75" and (phases_path or mode == "premodel"):
+            if not _shell_defer_before_model(
+                phases_path, provenance_path, result_path, stream_path, patch_path,
+            ):
+                outcome = "error"
+            elif phases_path:
+                outcome = "admission_deferred"
         if provider_refusal is not None:
             outcome = "dispatch_refused"
         path = _receipt_path(repo, dispatch_id)

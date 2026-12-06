@@ -1334,11 +1334,20 @@ def _cleanup_error(result: dict[str, Any], job_id: str, reason: str, exc: Except
     _logger.warning("remote job cleanup pending job_id=%s reason=%s", job_id, reason)
 
 
-def _resume_pending_cleanup(state_dir: Path, owner: CollectionLockOwner, result: dict[str, Any]) -> None:
+def release_terminal_collection_lock_if_unclaimed(state_dir: Path, owner: CollectionLockOwner) -> dict[str, Any]:
+    """Checkpoint the local release for a durable terminal job with no live claimant."""
+    result: dict[str, Any] = {"ok": True}
+    _resume_pending_cleanup(state_dir, owner, result, local_only=True)
+    return result
+
+
+def _resume_pending_cleanup(
+    state_dir: Path, owner: CollectionLockOwner, result: dict[str, Any], *, local_only: bool = False
+) -> None:
     # Completion/reharvest and competing sweeps share this per-job guard.
     try:
         with _locked(_completion_lock_path(state_dir, owner.job_id)):
-            _reap_adopted_job(state_dir, owner, result)
+            _reap_adopted_job(state_dir, owner, result, local_only=local_only)
     except (
         RemoteJobReconcileError,
         RemoteJobLedgerError,
@@ -1350,9 +1359,15 @@ def _resume_pending_cleanup(state_dir: Path, owner: CollectionLockOwner, result:
         _cleanup_error(
             result, owner.job_id, str(getattr(exc, "reason", getattr(exc, "kind", "cleanup_unavailable"))), exc
         )
+    except Exception as exc:  # noqa: BLE001 — a cleanup error cannot undo a published terminal result
+        if not local_only:
+            raise
+        _cleanup_error(result, owner.job_id, "cleanup_unavailable", exc)
 
 
-def _reap_adopted_job(state_dir: Path, owner: CollectionLockOwner, result: dict[str, Any]) -> None:
+def _reap_adopted_job(
+    state_dir: Path, owner: CollectionLockOwner, result: dict[str, Any], *, local_only: bool = False
+) -> None:
     from .detached_auto_reap import (  # noqa: PLC0415
         DetachedReapReceipt,
         DetachedReapRefusedError,
@@ -1392,12 +1407,16 @@ def _reap_adopted_job(state_dir: Path, owner: CollectionLockOwner, result: dict[
     path = _adoption_path(state_dir, owner.job_id)
     with _locked(path.parent / ".lock"):
         record = _read_adoption_strict(path, owner.job_id, owner.pass_id, owner.attempt)
-        if "pending_cleanup" in record and not isinstance(record["pending_cleanup"], dict):
-            raise RemoteJobReconcileError("cleanup_receipt_unverified")
-        pending = record.get("pending_cleanup")
-        if pending is None and (_claim_is_live(record.get("claim")) or not record):
+        if not record or ((local_only or "pending_cleanup" not in record) and _claim_is_live(record.get("claim"))):
             return
-        if isinstance(pending, dict) and pending.get("local_done") is True and pending.get("vm_done") is True:
+        pending = record.get("pending_cleanup")
+        if "pending_cleanup" in record and not isinstance(pending, dict):
+            raise RemoteJobReconcileError("cleanup_receipt_unverified")
+        if (
+            isinstance(pending, dict)
+            and pending.get("local_done") is True
+            and (local_only or pending.get("vm_done") is True)
+        ):
             return
         state, job, disposition, expected = evidence()
         if disposition.terminal and _custody_is_held(state, state["result"], job):
@@ -1458,13 +1477,15 @@ def _reap_adopted_job(state_dir: Path, owner: CollectionLockOwner, result: dict[
         checkpoint("local_done")
         return receipt
 
-    if (hold_reason := pending.get("vm_cleanup_hold_reason")) is not None:
+    hold_reason = pending.get("vm_cleanup_hold_reason")
+    if hold_reason is not None:
         result.setdefault("vm_job_cleanup_holds", {})[owner.job_id] = hold_reason
+    if local_only or hold_reason is not None:
         if local is not None:
             if not local.name or ".." in local.parts:
                 raise DetachedReapRefusedError(ReapRefusalKind.INVALID_RECEIPT)
             release_local()
-        elif not pending["local_done"]:
+        elif pending["worktree_path"] is None and not pending["local_done"]:
             checkpoint("local_done")
         return
 

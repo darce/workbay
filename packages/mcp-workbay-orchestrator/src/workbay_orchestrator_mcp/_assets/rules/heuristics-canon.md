@@ -11,11 +11,11 @@ The canon lives in the [public repository](https://github.com/darce/heuristics-c
 ```json heuristics-canon-pin
 {
   "repository": "https://github.com/darce/heuristics-canon",
-  "release_tag": "v0.27.1",
+  "release_tag": "v0.28.0",
   "manifest": "meta/release-manifest.json",
   "manifest_schema": "heuristics-canon/release@5",
-  "release_commit": "6537a6b6f4db2710832bc1e9943fc8ed04c928ec",
-  "manifest_sha256": "92ddf97e06070ced9e9916fb83376490d27ff8090a6d3687821553d7ba7f32a7"
+  "release_commit": "ebf4b9d8b5e47b5aa1d3261643f88b305b7eb679",
+  "manifest_sha256": "6db0ea4cccad40fe8e2868c9f14a756a2f9f8bcf679effa40b331893f9a7eeea"
 }
 ```
 
@@ -39,7 +39,7 @@ means this is not that release; stop.
 
 Moving the operator's link to a verified release is the operator's bump; there is
 no silent upgrade. Refresh the shipped fallback after verifying its digests.
-A bump of the block changes all six values in one reviewed commit.
+Review all six fields together and update the tag, commit, and manifest digest in one commit.
 Rule IDs keep their meaning; withdrawing an ID or card is major, adding one is minor, and editing
 content at an existing path is patch. Before a major bump, compare every cited repository ID with
 the new manifest's ID set and withdrawn-to-successor map; citations are schema references
@@ -48,6 +48,24 @@ newer upstream release and keep the reviewed pin until the operator bumps it. Ke
 ([REF-45] **One authored token source** (Design Systems for Developers (Michael Mangialardi),
 ch. 4)); the version stays pinned and retrievable ([REF-46] **Pin the dependency version**
 (Continuous Delivery, ch. 2)).
+
+## When to consult
+
+Consult the verified release's `AGENTS.md` when the user requests a canon check
+or before deciding on or approving a change that touches any of these surfaces.
+
+- Access control, secrets, or untrusted input entering SQL, shells, paths, templates, or prompts.
+- Locks, shared state, ordering, retries, or timeouts.
+- Database schemas, migrations, or data deletion.
+- Agent instructions, prompts, tool definitions, or skills.
+- Evaluation datasets, splits, metrics, or thresholds.
+- Exported names, routes, flags, or wire formats.
+- Architecture proposals or ADRs.
+- Claims about results, safety, security, or performance.
+
+Apply the gate based on the surface affected, regardless of the size of the change.
+Use the Quick check when the affected surface is uncertain.
+[v0.28.0 standalone gate](https://github.com/darce/heuristics-canon/blob/v0.28.0/GATE.md).
 
 ## How to apply
 
@@ -77,12 +95,13 @@ tier and exemptions.
 
 ## Network-less sandboxes
 
-The dispatcher does not currently inline canon rows or cards into dispatch
-briefs. A network-less lane that cannot read the pinned release needs its brief
-to carry the fired rows and their cards, tagged with that release. Until this
-is implemented, if neither the canon contents nor inline rows and cards are
-reachable, report canon guidance as unavailable; do not guess or claim rows
-were applied. Nothing is copied into this tree.
+When the gate fires and the sandbox lacks a readable release, use a dispatch
+brief that supplies the fired rows and matching cards tagged with the pinned
+release. If the material is unavailable, continue unless the user requires a
+hard stop. Report a missing root as `Canon: not run (unavailable at <canon-path>)`
+and an unreadable root as `Canon: not run (unreadable at <canon-path>)`.
+If the manifest digest check fails, withhold citations from that copy and
+report `Canon: not run (digest mismatch at <canon-path>)`.
 
 Floating-release guidance is withdrawn. The operator's link, verified against its
 manifest, takes precedence over this block and over older skills and notes.

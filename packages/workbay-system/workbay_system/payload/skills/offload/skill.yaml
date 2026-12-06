@@ -1,13 +1,12 @@
 name: offload
 scope: harness
 description: >-
-  Use /wb-offload for a bounded cross-harness slice with explicit agent, effort, and token budget.
-  Profiles are codex-remote, codex-subagent, cursor-cli, cursor-remote, grok-cli,
-  grok-remote (discontinued), and openrouter-remote.
-  Do not use for multi-lane work or without an active feature branch.
-  Under remote_only, an omitted, local, or non-admitted backend returns remote_required.
-  No implicit fallback; operator-authorised capacity-only fallback recorded by hand,
-  not engine-enforced. The coordinator records each switch.
+  Use /wb-offload with explicit --agent, --effort, --token-budget.
+  Profiles: codex-remote, codex-subagent, cursor-cli, cursor-remote, grok-cli,
+  grok-remote (discontinued), openrouter-remote.
+  remote_only requires an admitted remote or returns remote_required.
+  Do not use when work spans lanes or lacks an active feature branch.
+  Only operator-approved capacity fallback.
 mode: execution
 context_budget: 120
 makefile_target: null

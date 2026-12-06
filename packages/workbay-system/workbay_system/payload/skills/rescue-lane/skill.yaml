@@ -1,6 +1,7 @@
 name: rescue-lane
 description: Rescue a broken or blocked lane branch. Creates rescue branch, cherry-picks
   clean commits, verifies contracts, logs MCP decision.
+  Do not use when the lane can resume through its original dispatch.
 mode: execution
 context_budget: 150
 makefile_target: null

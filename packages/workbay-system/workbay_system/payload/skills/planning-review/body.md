@@ -1,118 +1,61 @@
 # Planning Review
 
-## Trigger
+Run `make plan-review DOC=<path>` for a plan, epic, ADR, roadmap, or assessment
+that needs a readiness verdict. Do not use when reviewing implementation
+diffs. [Plan draft](../plan-draft/body.md) owns pre-review triage.
 
-Use `make plan-review DOC=<path>` for a plan, epic, ADR, roadmap, or assessment
-that needs a durable readiness verdict. Route pre-review triage to
-[plan-draft](../plan-draft/body.md) and implementation diffs to
-[branch-review](../branch-review/body.md).
-
-## Canonical Policy
-
-Use [repository instructions](../../../docs/workbay/instructions.md) for task
-identity and receipts. Apply the [planning review guide](../../docs/workbay/rules/planning-review-guide.md)
-for checklist, severity, and [heuristics canon](../../../docs/workbay/rules/heuristics-canon.md)
-procedure. Route the artifact as **architecture proposal or adr**, plus
-**estimate or forecast in a plan** when it carries estimates.
+Use the [planning review guide](../../../docs/workbay/rules/planning-review-guide.md)
+and route through the [heuristics canon pointer](../../../docs/workbay/rules/heuristics-canon.md#how-to-apply)
+as **architecture proposal or adr**, plus **estimate or forecast in a plan** as applicable.
 
 ## Core Process
 
-0. Confirm task, branch, and worktree with `make status LIFECYCLE_ARGS=--json`
-   and use `make tasks LIFECYCLE_ARGS=--json` if scope is ambiguous. Resume in
-   the task's `target_worktree_path` with explicit `task_ref`. Before an ad-hoc
-   main review, register `set_handoff_state(task_ref="MAINT-<slug>-<YYYYMMDD>", objective="...", status="in_progress", target_branch="main")`.
-   For an implementation row without a linked worktree, use that MAINT row,
-   run `make task-start` once the baseline exists, or wait for the worktree.
-   On ambiguity, pass `task_ref` explicitly. If stale rows caused it, inspect
-   `make task-reap` (dry-run) before `make task-reap REAP_ARGS=--apply` for
-   closeable rows, then rerun `make context`.
-   `make context` exits 2 on unresolved ambiguity. Verify the scoped decision
-   with `workbay handoff search --task-ref "<task-ref>" --query "<decision-id>" --json`
-   or interactive `search_handoff(task_ref=..., queries=[...], record_types=["decision"])`.
-1. Run one bounded remote round through the installed gateway from the target worktree.
+1. Confirm task, branch, and worktree with `make status LIFECYCLE_ARGS=--json`.
+   Supply explicit `task_ref` and use the owning worktree. For ad-hoc main review
+   use a `MAINT-*` row with `set_handoff_state`. If stale rows cause ambiguity,
+   dry-run `make task-reap`, apply only to closeable rows, then rerun `make context`.
+   See [lifecycle recovery, Surface 5](../../../docs/workbay/rules/lifecycle-recovery.md#surface-5-ambiguous-active-task-raise).
+   Verify the scope decision with `workbay handoff search --json` or `search_handoff`.
+2. Run one explicit bounded remote round from the target worktree:
 
-   ```sh
-   make plan-review DOC=<path> LIFECYCLE_ARGS="--task-ref <task-ref> --base-sha <full-commit> --round 1 --scope-decision <decision-id> --review-run-id <stable-id> --session <session> --json"
-   ```
+   `make plan-review DOC=<path> LIFECYCLE_ARGS="--task-ref <task> --base-sha <sha> --round 1 --scope-decision <id> --review-run-id <id> --session <session> --json"`
 
-   `workbay_orchestrator_mcp.orchestration.plan_review_driver` owns execution
-   from both root and payload gateways. Its defaults are `codex-remote`,
-   `gpt-6.1-sol`, `high`, `standard`. Explicit `--model` and `--effort` must
-   validate with the remote catalogue. An unavailable route stops the pass.
-   `--timeout` bounds native transport to 1–1800 seconds (default 900). Round 2
-   requires `--prior-adjudication <json-path>`. Later rounds also require
-   `--round-justification <reason>`. The prior JSON binds the task, preceding
-   round and run ID by its exact byte digest. Invoke each round explicitly.
-2. Check the gateway's frozen identity and qualification.
-
-   - NWI02 produces the authoritative pending DTO once. NWI01 lint checks that
-     snapshot and the immutable source tree before intent or model input.
-     `invalid` exits 1. `unknown` exits 2, including unsupported evidence.
-   - `--preflight-only` produces the pending DTO. Resume with the same
-     `--review-run-id`, base, and immutable parameters. Completed retries
-     return the canonical row without resubmitting. Changed parameters
-     conflict. Old unbound rows cannot supply proof.
-   - Native submit/status/collect carries the exact base64 bytes, digest,
-     immutable source, round, prior adjudication and scope in a read-only
-     AgentSpec. Archive transport uses `COPYFILE_DISABLE=1` and
-     `COPYINGFILE_DISABLE=1`. A packet, intent, or spool leaves review pending.
-   - Inspect prior planning history with
-     `review_runs(review={"operation": "list", "review_mode": "planning", ...})`.
-     Verify current-state accuracy, consistency, architecture ownership,
-     contracts, interfaces, naming, pipeline readiness, and testability.
-     Apply the guide's **Junior-Agent Implementability** check to `path:symbol`
-     anchors and ground every code claim in source. For `docs/tasks/` plans
-     check `docs/workbay/templates/TASK_PLAN.template.md`, including
-     `## Consolidated Checklist`, required sections, and **Implementation
-     Readiness — Junior-Agent Standard**.
-3. Inspect canonical effects in the receipt. The gateway records them once.
-
-   - Every confirmed defect goes in `findings[]`, including out-of-scope
-     `follow_up` defects with origin and rationale. Notes carry only bounded
-     non-defect observations. Independent qualification checks semantic
-     completeness, including defects hidden in prose.
-   - Expect `review_findings` batches of at most 100, committed event receipts,
-     and linked prior finding reconciliation. On partial recording, resume
-     from canonical receipts and never replay a terminal upsert. The stable verdict
-     `record_event` precedes the digest CAS on the same pending row.
-   - Confirm the job/run, source/tree, subject and packet digests, round, prior
-     digest, scope, route, finding IDs, verdict, and CAS match the frozen
-     subject. Completion and acceptance recheck the reviewed bytes at effect.
-     If that NWI02 dependency is unavailable, hold acceptance.
-   - Expect one `render_handoff(kind='dashboard')` refresh. On lost
-     acknowledgment, reconcile its unknown outcome before retrying. Delivery
-     artifacts and the native job ledger are resumable transport state.
-   - Exit 0 attests completed recording and dashboard refresh. Check the
-     separate verdict. Report stable `finding_id` values and remaining open
-     findings. `review_completed` and `plan_accepted` are separate receipts.
-
-   Gateway failure codes retain native return code and partial progress.
-
-   | Code | Outcome |
-   | --- | --- |
-   | 20 / 21 / 22 | Parameters / identity conflict / route or catalogue |
-   | 23 / 24 / 25 | Native transport or provenance / result or schema / incomplete recording |
-   | 26 / 27 / 28 / 29 | Completion CAS / dashboard unknown / busy run / subject unavailable |
-
-4. Require exactly `pass` and zero open planning findings for this subject.
-   Direct the operator to `make plan-accept TASK=<ref>` from root main before
-   `make task-start`. For a new untracked plan on root main use the receipt's
-   `LIFECYCLE_ARGS="--json --local --plan <path> --source-branch main"` to
-   commit only that plan. `task-start`, `review-ready`, and
-   `handoff-close-check` report `plan_baseline_missing` until the docs-only
-   baseline exists. `pass_with_findings`, `conditional_pass`, `fail`, or an
-   absent run keep acceptance blocked.
-5. Close an on-main MAINT row with `make plan-done TASK=<maint-ref>` from any
-   checkout. That sets `done` and runs the MAINT sweep. Reserve
+   Validate explicit route parameters against the live catalogue. Exit on
+   unavailable route. Round 2 requires `--prior-adjudication <json-path>`.
+   Later rounds also require `--round-justification <reason>`. The gateway
+   binds the prior packet by digest to its task, round, and run ID.
+3. Inspect frozen identity. NWI02 owns the pending snapshot. NWI01 qualifies
+   that exact snapshot against the immutable source before submission. Use
+   `--preflight-only` to inspect it. Resume with the same run ID and parameters.
+   Conflicts or old unbound rows do not supply a valid receipt. Native job
+   artifacts and pending rows are transport evidence.
+4. Apply the guide's **Junior-Agent Implementability** check to every
+   `path:symbol` claim. Verify scope, architecture ownership, interfaces,
+   failure paths, and tests. Inspect prior planning `review_runs`. For
+   `docs/tasks/` plans apply the task-plan template, including its consolidated
+   checklist and implementation-readiness sections.
+5. Inspect canonical effects. Every confirmed defect belongs in `findings[]`
+   with provenance, including out-of-scope follow-ups. Notes carry non-defect
+   observations. Expect linked `review_findings` batches, verdict `record_event`,
+   completion CAS on the same pending row, and `render_handoff` refresh.
+   Reconcile partial receipts before retrying and preserve the stable run ID.
+   Check identity, source/tree, subject/packet digests, round, prior digest,
+   scope, route, findings, verdict, and CAS. Hold acceptance if NWI02 cannot
+   recheck the reviewed bytes at effect.
+6. Exit zero means recording and refresh completed. Check the separate verdict
+   and report stable finding IDs. Require `pass` and zero open planning
+   findings for the same subject before `make plan-accept TASK=<ref>` from root
+   main. For a new untracked plan use the receipt's
+   `LIFECYCLE_ARGS="--json --local --plan <path> --source-branch main"`
+   to commit the docs-only baseline before `make task-start`.
+7. Close on-main maintenance with `make plan-done TASK=<maint-ref>`. Use
    `make task-finish` for feature worktrees.
 
 ## Recovery
 
-- Resume through the normal gateway with the same stable run ID and immutable
-  parameters. Keep independent remote qualification as the proof of
-  production capability. Fixtures and in-session reasoning supply support only.
-- Record a missing planning dependency as a finding. If the recording
-  surface is unavailable, stop and record the blocker when access returns.
-- For code anchor checks, when a codebase-graph MCP is connected use the
-  [shared graph evidence checks](../investigate/body.md#codebase-graph-capability-optional).
-  Verify missing or suspect symbols in source before recording an invented-API finding.
+Resume through the gateway with immutable parameters. Treat native return
+codes and partial progress as evidence and reconcile unknown dashboard refreshes.
+Keep independent qualification as production proof. Record missing dependencies
+as findings and surface a blocker when recording cannot complete. If a
+codebase-graph MCP is connected, apply the [graph evidence checks](../investigate/body.md#codebase-graph-capability-optional)
+and verify suspect anchors in source.

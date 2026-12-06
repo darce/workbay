@@ -1,6 +1,7 @@
 name: document-sync
 description: Update repository documentation to match the current code and workflow
   surfaces after code changes land.
+  Do not use when drafting plans, reviewing changes, or grouping commits.
 mode: execution
 context_budget: 180
 makefile_target: null

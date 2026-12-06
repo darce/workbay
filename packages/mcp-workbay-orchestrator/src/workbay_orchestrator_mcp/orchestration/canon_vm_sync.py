@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import os
 import re
 import shlex
+import stat
 import subprocess
+import tarfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,8 +26,8 @@ from workbay_protocol.canon_pin import (
     resolve_canon_pin,
 )
 
-_TAR_TIMEOUT_SECONDS = 120
 _SSH_TIMEOUT_SECONDS = 180
+_VM_STDERR_LIMIT = 240
 _SAFE_SSH_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@:-]{0,254}$")
 _VM_REFUSALS = {
     41: ("vm_canon_link_conflict", "VM canon link path holds a non-symlink"),
@@ -129,7 +132,14 @@ def _run_vm(
         refusal = _VM_REFUSALS.get(result.returncode)
         if refusal is not None:
             raise CanonSyncError(*refusal)
-        raise CanonSyncError("vm_canon_sync_failed", f"Canon VM command exited {result.returncode}")
+        stderr = result.stderr or ""
+        if isinstance(stderr, bytes):
+            stderr = stderr.decode("ascii", errors="replace")
+        snippet = re.sub(r"[^ -~]+", " ", stderr).strip()[-_VM_STDERR_LIMIT:].lstrip()
+        message = f"Canon VM command exited {result.returncode}"
+        if snippet:
+            message = f"{message}: {snippet}"
+        raise CanonSyncError("vm_canon_sync_failed", message)
     stdout = result.stdout or ""
     if isinstance(stdout, bytes):
         stdout = stdout.decode("ascii", errors="replace")
@@ -149,6 +159,28 @@ def _vm_checks(pin: CanonPin) -> str:
     return shlex.join([part for record in files.items() for part in record])
 
 
+def _archive_release(root: Path) -> bytes:
+    """Give VM extraction writable directories and platform-independent headers."""
+    output = io.BytesIO()
+    with tarfile.open(fileobj=output, mode="w") as archive:
+        for path in sorted([root, *root.rglob("*")]):
+            relative = path.relative_to(root)
+            if any(part.startswith("._") or part == "__MACOSX" for part in relative.parts):
+                continue
+            status = path.lstat()
+            member = tarfile.TarInfo(relative.as_posix())
+            if stat.S_ISDIR(status.st_mode):
+                member.type = tarfile.DIRTYPE
+                member.mode = 0o755
+                archive.addfile(member)
+            elif stat.S_ISREG(status.st_mode):
+                member.mode = 0o644
+                member.size = status.st_size
+                with path.open("rb") as source:
+                    archive.addfile(member, source)
+    return output.getvalue()
+
+
 def ensure_vm_canon(
     pin: CanonPin, *, run: Callable[[str, bytes | None], subprocess.CompletedProcess],
 ) -> CanonSyncReceipt:
@@ -164,12 +196,8 @@ def ensure_vm_canon(
     result = _run_vm(run, "mode=probe\n" + script, None)
     if result == "needs_archive":
         try:
-            archive = subprocess.run(
-                ["tar", "-C", str(pin.root), "-cf", "-", "."],
-                env={**os.environ, "COPYFILE_DISABLE": "1"},
-                capture_output=True, check=True, timeout=_TAR_TIMEOUT_SECONDS,
-            ).stdout
-        except (OSError, subprocess.SubprocessError) as exc:
+            archive = _archive_release(pin.root)
+        except (OSError, tarfile.TarError) as exc:
             raise CanonSyncError("vm_canon_sync_failed", "Could not archive the host canon release") from exc
         result = _run_vm(run, "mode=publish\n" + script, archive)
 

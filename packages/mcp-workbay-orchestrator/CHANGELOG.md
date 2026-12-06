@@ -3,6 +3,17 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.66] - 2026-12-05
+
+### Fixed
+- Repair `_bounded_start` hook parsing in `_launch_python.sh` and verify `guard-bash-remote-agent-cli.py` against its SHA-256 pin.
+- Persist `abandoned_pass_question_count_unknown` escalations and account for rounds before model invocation.
+- Quarantine detached control-path patches and release worktree collection locks when a terminal `complete_remote_pass` is unclaimed.
+- Prevent warm-sandbox custody deadlocks and harden task-state and VM reclamation with atomic `pass-identity.json` writes, a bounded native sandbox reaper inventory, and symlink proof pinning with `O_PATH|O_NOFOLLOW`.
+
+### Changed
+- Raise dependency floors to `mcp-workbay-handoff>=0.3.62`, `workbay-protocol>=0.3.40`, and `workbay-system>=0.4.64`.
+
 ## [0.3.65] - 2026-12-04
 
 ### Changed

@@ -1,8 +1,9 @@
 # Runbook — grok offload egress-deny (network-enforced trace-upload block)
 
-> Second trusted control for grok offload, paired with the load-bearing
-> shallow-clone sandbox (`orchestration/secure_sandbox.py`, task
-> internal).
+> The `grok-remote` default is discontinued. Network egress deny remains an
+> active defense-in-depth control against trace uploads for `grok-cli` and each
+> explicit `grok-*` profile. It pairs with the load-bearing shallow-clone
+> sandbox (internal). See [secure_sandbox.py](../../packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/secure_sandbox.py).
 
 ## Threat recap
 

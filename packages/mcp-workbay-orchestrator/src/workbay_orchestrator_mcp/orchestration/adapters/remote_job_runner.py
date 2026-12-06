@@ -1474,6 +1474,11 @@ def rescued_archive_matches(path: Path, *, size: int, sha256: str) -> bool:
         )
 
 
+_RESCUE_SCOPES = frozenset({"named-stash-stack-v1", "named-stash-stack-v2"})
+_CURRENT_RESCUE_SCOPE = "named-stash-stack-v2"
+_UPGRADEABLE_RESCUE_SCOPES: frozenset[str | None] = frozenset((_RESCUE_SCOPES - {_CURRENT_RESCUE_SCOPE}) | {None})
+
+
 def rescue_only(
     cmd: list[str],
     *,
@@ -1544,7 +1549,7 @@ def rescue_only(
             # source, measured scope and archive digest, before framing it.
             token = summary.pop("capture_sha256")
             if (
-                summary["capture_scope"] != "named-stash-stack-v1"
+                summary["capture_scope"] not in _RESCUE_SCOPES
                 or hashlib.sha256(json.dumps(summary, sort_keys=True).encode()).hexdigest() != token
             ):
                 raise ValueError("invalid scoped capture")
@@ -1897,6 +1902,42 @@ def release_collected_salvaged_sandbox(
                 _validate_archive(observation)
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 return _refuse("rescue_archive_invalid", f"{type(exc).__name__}: {exc}")
+            if (
+                observation.get("partial") is True
+                and record.get("rescue_confirmed") is not True
+                and observation.get("capture_scope") in _UPGRADEABLE_RESCUE_SCOPES
+            ):
+                try:
+                    replacement = rescue_only(
+                        transport_command,
+                        cwd=str(root),
+                        env=base_env,
+                        timeout=min(30.0, remaining()),
+                        lane_key=lane_key,
+                        base=pinned_base,
+                        base_tree=base_tree,
+                        rescue_dir=rescue_dir,
+                        allow_collected_ordinary=True,
+                    )
+                    if (
+                        replacement.get("capture_scope") != _CURRENT_RESCUE_SCOPE
+                        or replacement.get("supersedes_capture") != observation["capture_sha256"]
+                    ):
+                        raise ValueError("rescue replacement does not supersede prior capture")
+                    _validate_archive(replacement)
+                    remaining()
+                    ledger.replace_salvaged_sandbox_rescue(job_id, observation, replacement)
+                    observation = replacement
+                except (
+                    OSError,
+                    ValueError,
+                    KeyError,
+                    TypeError,
+                    subprocess.SubprocessError,
+                    TimeoutError,
+                    RemoteJobLedgerError,
+                ) as exc:
+                    return _refuse("rescue_capture_failed", f"{type(exc).__name__}: {exc}")
         else:
             try:
                 observation = rescue_only(

@@ -3282,69 +3282,251 @@ except (ValueError, TypeError, KeyError):
 """
 
 _ARTIFACT_IDENTITY_PY = r"""import hashlib, json, os, stat, sys, time
+from collections import deque
+from contextlib import ExitStack
 root, key, mode, deadline = sys.argv[1:]
 deadline = float(deadline)
 sandbox = os.path.join(root, key)
+venv_label = ".venv-lane-" + key
+venv_dir = os.path.join(root, venv_label)
+stamp_label = ".venv-sync-stamp-" + key
+lease_label = ".lane-live-" + key
+inventory_roots = (key, venv_label, stamp_label, lease_label)
+git_prefix = key + "/.git/"
+git_objects_prefix = git_prefix + "objects/"
+custody_labels = {stamp_label, lease_label, key + "/.workbay-lane-sandbox", key + "/.workbay-source-provenance"}
 hash_value = hashlib.sha256()
-count = size = 0
+count = len(inventory_roots)
+hashed_bytes = 0
+byte_limit = 256 * 1024 * 1024
 def check_time():
     if time.monotonic() >= deadline:
         raise RuntimeError("deadline")
 def record(value):
     hash_value.update(json.dumps(value, sort_keys=True).encode() + b"\n")
-def snapshot(path, label):
-    global count, size
+def identity(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_mtime_ns, info.st_ctime_ns, info.st_size, info.st_nlink)
+def read_link(path, expected, descriptors, *, parent_fd=None):
+    path_flag = getattr(os, "O_PATH", 0)
+    if not path_flag:
+        raise RuntimeError("symlink_resolution_failed")
     check_time()
-    count += 1
-    if count > 200000:
-        raise RuntimeError("inventory_limit")
+    link_fd = os.open(path, path_flag | os.O_NOFOLLOW, dir_fd=parent_fd)
+    descriptors.callback(os.close, link_fd)
+    check_time()
+    link_info = os.fstat(link_fd)
+    if not stat.S_ISLNK(link_info.st_mode) or identity(link_info) != expected:
+        raise RuntimeError("symlink_resolution_failed")
+    check_time()
+    # Linux reads the pinned symlink through readlinkat(fd, "").
+    return os.readlink("", dir_fd=link_fd)
+def check_venv_target(label, before_identity):
+    path_flag = getattr(os, "O_PATH", 0)
+    if not path_flag:
+        raise RuntimeError("symlink_resolution_failed")
+    flags = path_flag | os.O_DIRECTORY | os.O_NOFOLLOW
+    descriptors = ExitStack()
+    traversed = []
+
+    def inode(info):
+        return (info.st_dev, info.st_ino)
+
+    def binding(info):
+        return identity(info) if stat.S_ISLNK(info.st_mode) else inode(info)
+
+    def observe(parent_fd, part):
+        check_time()
+        info = os.lstat(part, dir_fd=parent_fd)
+        traversed.append((parent_fd, part, binding(info)))
+        return info
+
+    def open_directory(parent_fd, part, observed=None):
+        if observed is not None and not stat.S_ISDIR(observed.st_mode):
+            raise RuntimeError("symlink_resolution_failed")
+        check_time()
+        fd = os.open(part, flags, dir_fd=parent_fd)
+        descriptors.callback(os.close, fd)
+        check_time()
+        opened_id = inode(os.fstat(fd))
+        if observed is not None and opened_id != inode(observed):
+            raise RuntimeError("symlink_resolution_failed")
+        return fd, opened_id
+
+    def components(link):
+        parts = [part for part in link.split("/") if part]
+        if link.endswith("/"):
+            parts.append(".")
+        return parts
+
+    try:
+        fs_fd, fs_id = open_directory(None, "/")
+        root_fd, root_id = fs_fd, fs_id
+        for part in root.split("/"):
+            if part:
+                root_fd, root_id = open_directory(root_fd, part, observe(root_fd, part))
+
+        # The marker check and the inventory walk already require both owned trees.
+        owned = {}
+        for part in (key, venv_label):
+            info = observe(root_fd, part)
+            if not stat.S_ISDIR(info.st_mode):
+                raise RuntimeError("symlink_resolution_failed")
+            owned[part] = inode(info)
+
+        cur_fd, cur_id = root_fd, root_id
+        *parents, name = label.split("/")
+        for part in parents:
+            info = observe(cur_fd, part)
+            if cur_id == root_id and inode(info) != owned.get(part):
+                raise RuntimeError("symlink_resolution_failed")
+            cur_fd, cur_id = open_directory(cur_fd, part, info)
+        if cur_id == root_id:
+            raise RuntimeError("foreign_symlink")
+        if identity(observe(cur_fd, name)) != before_identity:
+            raise RuntimeError("symlink_resolution_failed")
+        target = read_link(name, before_identity, descriptors, parent_fd=cur_fd)
+        pending = deque(components(target))
+        inside_root = True
+        if target.startswith("/"):
+            cur_fd, cur_id = fs_fd, fs_id
+            inside_root = cur_id == root_id
+
+        hops = 1  # The inventory entry itself is the first link.
+        while pending:
+            check_time()
+            part = pending.popleft()
+            root_child = cur_id == root_id and part not in (".", "..")
+            if root_child and part not in owned:
+                raise RuntimeError("foreign_symlink")
+            try:
+                info = observe(cur_fd, part)
+            except FileNotFoundError:
+                if pending or inside_root or part in (".", ".."):
+                    raise
+                traversed.append((cur_fd, part, None))
+                break
+            entry_id = inode(info)
+            if root_child and entry_id != owned[part]:
+                raise RuntimeError("symlink_resolution_failed")
+            if stat.S_ISLNK(info.st_mode):
+                hops += 1
+                if hops > 40:
+                    raise RuntimeError("symlink_resolution_failed")
+                link = read_link(part, identity(info), descriptors, parent_fd=cur_fd)
+                if link.startswith("/"):
+                    cur_fd, cur_id = fs_fd, fs_id
+                    inside_root = cur_id == root_id
+                pending.extendleft(reversed(components(link)))
+                continue
+            if not pending and entry_id == root_id:
+                raise RuntimeError("foreign_symlink")
+            if pending or part == "..":
+                if cur_id == root_id and part == "..":
+                    inside_root = False
+                cur_fd, cur_id = open_directory(cur_fd, part, info)
+                inside_root = inside_root or cur_id == root_id
+
+        # Check the name bindings again through their retained parents, all
+        # the way back to '/', including the shared root and both owned trees.
+        for parent_fd, part, expected in reversed(traversed):
+            check_time()
+            try:
+                actual = binding(os.lstat(part, dir_fd=parent_fd))
+            except FileNotFoundError:
+                if expected is None:
+                    continue
+                raise
+            if actual != expected:
+                raise RuntimeError("symlink_resolution_failed")
+        check_time()
+        return target
+    except OSError as exc:
+        raise RuntimeError("symlink_resolution_failed") from exc
+    finally:
+        try:
+            descriptors.close()
+        except OSError as exc:
+            raise RuntimeError("symlink_resolution_failed") from exc
+def snapshot(path, label):
+    global count, hashed_bytes
+    check_time()
     try:
         before = os.lstat(path)
     except FileNotFoundError:
         record([label, "absent"])
         return
     kind = stat.S_IFMT(before.st_mode)
-    if label.startswith(key + "/.git/") and label.endswith(".lock"):
-        raise RuntimeError("inflight_git_write")
-    record([label, kind, before.st_dev, before.st_ino, before.st_mode,
-            before.st_mtime_ns, before.st_ctime_ns, before.st_size])
-    if stat.S_ISLNK(kind):
-        target = os.readlink(path)
-        record(target)
-        # Never follow links. .venv is the only supported outside reference.
-        resolved = os.path.abspath(os.path.join(os.path.dirname(path), target))
-        if resolved != os.path.join(root, ".venv-lane-" + key) and not (
-            resolved == sandbox or resolved.startswith(sandbox + "/")
-        ):
-            raise RuntimeError("foreign_symlink")
-    elif stat.S_ISREG(kind):
+    if label in custody_labels:
+        if not stat.S_ISREG(kind):
+            raise RuntimeError("unsupported_artifact_type")
         if before.st_nlink != 1:
             raise RuntimeError("incoming_hardlink")
+    if label == venv_label and not stat.S_ISDIR(kind):
+        raise RuntimeError("unsupported_artifact_type")
+    if label.startswith(git_prefix) and label.endswith(".lock"):
+        raise RuntimeError("inflight_git_write")
+    venv_entry = label.startswith(venv_label + "/")
+    before_identity = identity(before)
+    record([label, kind, *before_identity])
+    if stat.S_ISLNK(kind):
+        if venv_entry:
+            # A disposable venv can link to a system interpreter or editable source.
+            record(check_venv_target(label, before_identity))
+        else:
+            with ExitStack() as descriptors:
+                target = read_link(path, before_identity, descriptors)
+            record(target)
+            resolved = os.path.abspath(os.path.join(os.path.dirname(path), target))
+            # abspath preserves two leading slashes, which Linux resolves as one.
+            resolved = "/" + resolved.lstrip("/")
+            inside_sandbox = resolved == sandbox or resolved.startswith(sandbox + "/")
+            if resolved != venv_dir and not inside_sandbox:
+                raise RuntimeError("foreign_symlink")
+    elif stat.S_ISREG(kind):
+        if before.st_nlink != 1 and not (venv_entry and before.st_nlink > 1):
+            raise RuntimeError("incoming_hardlink")
+        # Working-tree payloads, Git objects and cache files still bind their full file identity.
+        hash_content = label in custody_labels or (
+            label.startswith(git_prefix) and not label.startswith(git_objects_prefix)
+        )
+        record("content" if hash_content else "stat")
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, "rb") as stream:
-            opened = os.fstat(stream.fileno())
-            if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
+        try:
+            opened = os.fstat(fd)
+            if identity(opened) != before_identity:
                 raise RuntimeError("identity_changed")
-            while True:
-                check_time()
-                block = stream.read(1024 * 1024)
-                if not block:
-                    break
-                size += len(block)
-                if size > 256 * 1024 * 1024:
+            if hash_content:
+                if hashed_bytes + opened.st_size > byte_limit:
                     raise RuntimeError("inventory_limit")
-                hash_value.update(block)
+                while True:
+                    check_time()
+                    block = os.read(fd, 1024 * 1024)
+                    if not block:
+                        break
+                    hashed_bytes += len(block)
+                    if hashed_bytes > byte_limit:
+                        raise RuntimeError("inventory_limit")
+                    hash_value.update(block)
+        finally:
+            os.close(fd)
     elif stat.S_ISDIR(kind):
+        # Bound the names retained for the sorted walk while discovering entries.
+        names = []
         with os.scandir(path) as entries:
-            names = sorted(entry.name for entry in entries)
+            for entry in entries:
+                check_time()
+                count += 1
+                if count > 200000:
+                    raise RuntimeError("inventory_limit")
+                names.append(entry.name)
+        names.sort()
         for name in names:
             snapshot(os.path.join(path, name), label + "/" + name)
     else:
         raise RuntimeError("unsupported_artifact_type")
+    check_time()
     after = os.lstat(path)
-    if (after.st_dev, after.st_ino, after.st_mtime_ns, after.st_ctime_ns, after.st_size) != (
-        before.st_dev, before.st_ino, before.st_mtime_ns, before.st_ctime_ns, before.st_size
-    ):
+    if identity(after) != before_identity:
         raise RuntimeError("identity_changed")
 try:
     if os.path.realpath(root) != root or os.path.islink(sandbox):
@@ -3353,8 +3535,16 @@ try:
     marker_stat = os.lstat(marker)
     if not stat.S_ISREG(marker_stat.st_mode):
         raise RuntimeError("marker_type")
-    marker_bytes = open(marker, "rb").read(65537)
-    if marker_bytes != ("lane_key=" + key + "\n").encode():
+    if marker_stat.st_nlink != 1:
+        raise RuntimeError("incoming_hardlink")
+    mfd = os.open(marker, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        if identity(os.fstat(mfd)) != identity(marker_stat):
+            raise RuntimeError("identity_changed")
+        marker_bytes = os.read(mfd, 65537)
+    finally:
+        os.close(mfd)
+    if len(marker_bytes) != marker_stat.st_size or marker_bytes != ("lane_key=" + key + "\n").encode():
         raise RuntimeError("marker_key_mismatch")
     if mode == "generation":
         for path in (sandbox, sandbox + "/.git", marker):
@@ -3364,7 +3554,7 @@ try:
         record(marker_bytes.hex())
     else:
         # Exact-key inventory only; never traverse another sandbox/evidence key.
-        for name in (key, ".venv-lane-" + key, ".venv-sync-stamp-" + key, ".lane-live-" + key):
+        for name in inventory_roots:
             snapshot(os.path.join(root, name), name)
     print(hash_value.hexdigest())
 except (OSError, RuntimeError, TypeError) as exc:
@@ -3457,9 +3647,12 @@ except (OSError, RuntimeError):
 
 
 _MAPPED_DELTA_PY = r"""import hashlib, os, re, stat, subprocess, sys, time
+from contextlib import contextmanager
+from itertools import chain
 root, git, deadline, base_tree, entry_limit, object_limit, byte_limit = sys.argv[1:]
 deadline = float(deadline)
 entry_limit, object_limit, byte_limit = map(int, (entry_limit, object_limit, byte_limit))
+directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
 def remaining():
     left = deadline - time.monotonic()
@@ -3496,6 +3689,69 @@ def read_tree(ref):
         if len(result) > entry_limit:
             refuse("delta_entry_limit")
     return result
+
+def identity(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_mtime_ns, info.st_ctime_ns, info.st_size, info.st_nlink)
+
+@contextmanager
+def open_parent(sandbox_fd, name):
+    parts = name.split('/')
+    parent_fd = os.dup(sandbox_fd)
+    try:
+        for part in parts[:-1]:
+            remaining()
+            next_parent = os.open(part, directory_flags, dir_fd=parent_fd)
+            os.close(parent_fd)
+            parent_fd = next_parent
+        yield parent_fd, parts[-1]
+    finally:
+        os.close(parent_fd)
+
+def hash_regular(sandbox_fd, name, before):
+    before_identity = identity(before)
+    with open_parent(sandbox_fd, name) as (parent_fd, leaf):
+        remaining()
+        fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd)
+        try:
+            opened = os.fstat(fd)
+            if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1 or identity(opened) != before_identity:
+                refuse("delta_identity_changed")
+            oid = hashlib.sha1(f"blob {opened.st_size}\0".encode())
+            read_bytes = 0
+            # The inventory charged the full size before opening any payloads.
+            while read_bytes < opened.st_size:
+                remaining()
+                block = os.read(fd, min(1024 * 1024, opened.st_size - read_bytes))
+                if not block:
+                    break
+                read_bytes += len(block)
+                oid.update(block)
+            remaining()
+            if (
+                read_bytes != opened.st_size
+                or identity(os.fstat(fd)) != before_identity
+                or identity(os.lstat(leaf, dir_fd=parent_fd)) != before_identity
+            ):
+                refuse("delta_identity_changed")
+            return oid.hexdigest()
+        finally:
+            os.close(fd)
+
+def hash_symlink(sandbox_fd, name, before):
+    path_flag = getattr(os, "O_PATH", 0)
+    if not path_flag:
+        refuse("delta_unknown")
+    with open_parent(sandbox_fd, name) as (parent_fd, leaf):
+        remaining()
+        fd = os.open(leaf, path_flag | os.O_NOFOLLOW, dir_fd=parent_fd)
+        try:
+            opened = os.fstat(fd)
+            if not stat.S_ISLNK(opened.st_mode) or identity(opened) != identity(before):
+                refuse("delta_identity_changed")
+            target = os.fsencode(os.readlink("", dir_fd=fd))
+        finally:
+            os.close(fd)
+    return hashlib.sha1(b"blob %d\0" % len(target) + target).hexdigest()
 
 try:
     objects = []
@@ -3547,7 +3803,7 @@ try:
     paths = sorted(set(head) | set(index) | untracked)
     if len(paths) > entry_limit:
         refuse("delta_entry_limit")
-    worktree, regular, identities = {}, [], {}
+    worktree, regular, symlinks = {}, {}, {}
     for name in paths:
         remaining()
         path = os.path.join(root, name)
@@ -3566,34 +3822,36 @@ try:
                 refuse("delta_non_regular")
             parent = os.path.dirname(parent)
         if stat.S_ISLNK(info.st_mode) and previous and previous[0] == '120000':
-            target = os.fsencode(os.readlink(path))
-            oid = hashlib.sha1(b'blob ' + str(len(target)).encode() + b'\0' + target).hexdigest()
-            if previous != base.get(name) or oid != previous[2]:
+            if previous != base.get(name):
                 refuse("delta_non_regular")
+            symlinks[name] = info
             continue
         if not stat.S_ISREG(info.st_mode):
             refuse("delta_non_regular")
         size += info.st_size
         if size > byte_limit:
             refuse("delta_byte_limit")
-        regular.append(name)
-        identities[name] = info
-    hashes = run_git("hash-object", "--no-filters", "--stdin-paths", data=('\n'.join(regular) + '\n').encode()) if regular else b''
-    oids = hashes.splitlines()
-    if len(oids) != len(regular):
-        refuse("delta_hash_unknown")
-    for name, oid in zip(regular, oids):
+        regular[name] = info
+    if regular or symlinks:
         remaining()
-        if not re.fullmatch(b'[0-9a-f]{40}', oid):
-            refuse("delta_hash_unknown")
-        before, after = identities[name], os.lstat(os.path.join(root, name))
-        if (before.st_dev, before.st_ino, before.st_mode, before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
-            after.st_dev, after.st_ino, after.st_mode, after.st_size, after.st_mtime_ns, after.st_ctime_ns
-        ):
-            refuse("delta_identity_changed")
-        entry = ('100755' if before.st_mode & stat.S_IXUSR else '100644', 'blob', oid.decode())
-        if entry != head.get(name):
-            worktree[name] = entry
+        sandbox_fd = os.open(root, directory_flags)
+        try:
+            for name, before in symlinks.items():
+                if hash_symlink(sandbox_fd, name, before) != head[name][2]:
+                    refuse("delta_non_regular")
+            oids = {name: hash_regular(sandbox_fd, name, before) for name, before in regular.items()}
+        finally:
+            os.close(sandbox_fd)
+        # Recheck the named paths after the whole batch has been read.
+        for name, before in chain(regular.items(), symlinks.items()):
+            remaining()
+            if identity(os.lstat(os.path.join(root, name))) != identity(before):
+                refuse("delta_identity_changed")
+            if name in symlinks:
+                continue
+            entry = ('100755' if before.st_mode & stat.S_IXUSR else '100644', 'blob', oids[name])
+            if entry != head.get(name):
+                worktree[name] = entry
     if len(worktree) + len(staged) > entry_limit:
         refuse("delta_entry_limit")
     if not worktree and not staged and not objects:
@@ -3639,6 +3897,9 @@ def refuse(reason):
     print(reason)
     sys.exit(1)
 
+def identity(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_mtime_ns, info.st_ctime_ns, info.st_size, info.st_nlink)
+
 try:
     tree = run_git("ls-tree", "-r", "-z", "HEAD")
     paths, expected = [], []
@@ -3650,7 +3911,8 @@ try:
         mode, kind, oid = meta.split()
         if kind != b"blob":
             refuse("raw_content")
-        info = os.lstat(os.path.join(os.fsencode(root), path))
+        full_path = os.path.join(os.fsencode(root), path)
+        info = os.lstat(full_path)
         if mode in (b"100644", b"100755"):
             if not stat.S_ISREG(info.st_mode):
                 refuse("raw_content")
@@ -3665,7 +3927,20 @@ try:
         elif mode == b"120000":
             if not stat.S_ISLNK(info.st_mode):
                 refuse("raw_content")
-            target = os.readlink(os.path.join(os.fsencode(root), path))
+            path_flag = getattr(os, "O_PATH", 0)
+            if not path_flag:
+                refuse("content_unknown")
+            before = identity(info)
+            fd = os.open(full_path, path_flag | os.O_NOFOLLOW)
+            try:
+                link_info = os.fstat(fd)
+                if not stat.S_ISLNK(link_info.st_mode) or identity(link_info) != before:
+                    refuse("raw_content")
+                target = os.fsencode(os.readlink("", dir_fd=fd))
+                if identity(os.lstat(full_path)) != before:
+                    refuse("raw_content")
+            finally:
+                os.close(fd)
             algorithm = "sha1" if len(oid) == 40 else "sha256"
             actual = hashlib.new(algorithm, b"blob " + str(len(target)).encode() + b"\0" + target).hexdigest().encode()
             if actual != oid:
@@ -3687,6 +3962,119 @@ except (TimeoutError, subprocess.TimeoutExpired):
 except (OSError, ValueError, subprocess.CalledProcessError):
     if time.monotonic() >= deadline:
         refuse("content_deadline")
+    refuse("content_unknown")
+"""
+
+
+_FRESH_SOURCE_BYTES_PY = r"""import hashlib, os, stat, sys, time
+root, deadline = sys.argv[1:]
+root = os.fsencode(root)
+deadline = float(deadline)
+directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+def check_time():
+    if time.monotonic() >= deadline:
+        raise TimeoutError
+
+def refuse(reason):
+    print(reason)
+    sys.exit(1)
+
+def tree_entries():
+    # Keep at most one partial tree record between reads.
+    pending = b""
+    while True:
+        check_time()
+        block = sys.stdin.buffer.read1(65536)
+        if not block:
+            if pending:
+                refuse("content_unknown")
+            return
+        *entries, pending = (pending + block).split(b"\0")
+        if len(pending) > 65536:
+            refuse("content_unknown")
+        yield from entries
+
+def identity(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_mtime_ns, info.st_ctime_ns, info.st_size, info.st_nlink)
+
+def blob_oid(parent, name, mode, algorithm, info):
+    if mode == b"120000" and stat.S_ISLNK(info.st_mode):
+        path_flag = getattr(os, "O_PATH", 0)
+        if not path_flag:
+            refuse("content_unknown")
+        before = identity(info)
+        fd = os.open(name, path_flag | os.O_NOFOLLOW, dir_fd=parent)
+        try:
+            link_info = os.fstat(fd)
+            if not stat.S_ISLNK(link_info.st_mode) or identity(link_info) != before:
+                refuse("raw_content")
+            target = os.fsencode(os.readlink("", dir_fd=fd))
+            if identity(os.lstat(name, dir_fd=parent)) != before:
+                refuse("raw_content")
+        finally:
+            os.close(fd)
+        return hashlib.new(algorithm, b"blob %d\0" % len(target) + target).hexdigest().encode()
+    if mode not in (b"100644", b"100755") or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        refuse("raw_content")
+    if bool(info.st_mode & stat.S_IXUSR) != (mode == b"100755"):
+        refuse("worktree_inventory")
+
+    before = identity(info)
+    digest = hashlib.new(algorithm, b"blob %d\0" % info.st_size)
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    try:
+        if identity(os.fstat(fd)) != before:
+            refuse("raw_content")
+        size = 0
+        while True:
+            check_time()
+            block = os.read(fd, 1024 * 1024)
+            if not block:
+                break
+            size += len(block)
+            if size > info.st_size:
+                refuse("raw_content")
+            digest.update(block)
+        if size != info.st_size or identity(os.fstat(fd)) != before:
+            refuse("raw_content")
+    finally:
+        os.close(fd)
+    return digest.hexdigest().encode()
+
+try:
+    root_fd = os.open(root, directory_flags)
+    try:
+        for entry in tree_entries():
+            check_time()
+            meta, path = entry.split(b"\t", 1)
+            mode, kind, expected = meta.split()
+            parts = path.split(b"/")
+            if kind != b"blob" or any(part in (b"", b".", b"..", b".git") for part in parts):
+                refuse("raw_content")
+            algorithm = "sha1" if len(expected) == 40 else "sha256"
+            parent = os.dup(root_fd)
+            try:
+                # Anchor the read below the sandbox even if a parent is replaced.
+                for part in parts[:-1]:
+                    check_time()
+                    child = os.open(part, directory_flags, dir_fd=parent)
+                    os.close(parent)
+                    parent = child
+                name = parts[-1]
+                before = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                if blob_oid(parent, name, mode, algorithm, before) != expected:
+                    refuse("raw_content")
+                if identity(os.lstat(os.path.join(root, path))) != identity(before):
+                    refuse("raw_content")
+            finally:
+                os.close(parent)
+        check_time()
+    finally:
+        os.close(root_fd)
+except TimeoutError:
+    refuse("content_deadline")
+except (OSError, ValueError):
     refuse("content_unknown")
 """
 
@@ -4681,7 +5069,20 @@ printf '\\n'
 def _locked_reap_custody_checks(idle_seconds: int, *, exclusion_receipt: bool = False) -> str:
     """Shared checks for callers already holding the lane and lease locks."""
     receipt = """printf 'WRITER_EXCLUDED %s\\n' "$_writer_excluded" """ if exclusion_receipt else ""
-    return f"""    for _field in _proven_tree _proven_tip _proven_artifacts; do
+    return f"""    _fresh_source_bytes_match() (
+      set -o pipefail
+      _remaining=$(_guard_remaining) || {{ echo content_deadline; exit 1; }}
+      _content_output=$(
+        git -C "$1" --git-dir="$1/.git" ls-tree -rz --full-tree "$2" -- |
+          timeout --foreground --signal=KILL "$_remaining" python3 -c {_sh_single_quote(_FRESH_SOURCE_BYTES_PY)} "$1" "$_guard_deadline"
+      ) && exit 0
+      case "$?" in
+        124|137) echo content_deadline ;;
+        *) echo "${{_content_output:-content_unknown}}" ;;
+      esac
+      exit 1
+    )
+    for _field in _proven_tree _proven_tip _proven_artifacts; do
       _value="${{!_field}}"
       if [ -z "$_value" ]; then
         echo "SKIPPED_CHANGED $_sk missing_source_proof:$_field"
@@ -4751,9 +5152,14 @@ def _locked_reap_custody_checks(idle_seconds: int, *, exclusion_receipt: bool = 
     else
       _fresh=$(_artifact_identity inventory) || {{ echo "SKIPPED_CHANGED $_sk artifact_inventory"; exit 0; }}
       [ "$_fresh" = "$_proven_artifacts" ] || {{ echo "SKIPPED_CHANGED $_sk artifact_changed"; exit 0; }}
-      if [ -n "$_proven_delta" ]; then
+      # A translated proof covers raw changes and index intent, even when empty.
+      if [ "$_proof_domain" = mapped ] && [ -n "$_translated_source_commit" ]; then
         _fresh_delta=$(_mapped_delta_safe "$_sd") || {{ echo "SKIPPED_CHANGED $_sk ${{_fresh_delta:-delta_unknown}}"; exit 0; }}
         [ "$_fresh_delta" = "$_proven_delta" ] || {{ echo "SKIPPED_CHANGED $_sk delta_changed"; exit 0; }}
+      fi
+      if [ -z "$_proven_delta" ]; then
+        # Clean source must match the proven tree byte for byte after the census.
+        _fresh_content=$(_fresh_source_bytes_match "$_sd" "$_proven_tree") || {{ echo "SKIPPED_CHANGED $_sk ${{_fresh_content:-content_unknown}}"; exit 0; }}
       fi
     fi
     # Reclaim owns the closed-domain incoming-source dependency census.

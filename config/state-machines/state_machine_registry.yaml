@@ -53,6 +53,15 @@
       "verification_tier": "unit_only"
     },
     {
+      "id": "nonexecution_history",
+      "kind": "crash_boundary",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/nonexecution_history.py"
+      ],
+      "tla_spec": "docs/specs/tla/NonexecutionHistory.tla",
+      "verification_tier": "tla_check"
+    },
+    {
       "id": "remote_transport_outcome",
       "kind": "crash_boundary",
       "authority_paths": [
@@ -63,6 +72,16 @@
       ],
       "states": ["preflight_companions", "host_config", "vm_probe", "model_dispatched", "harvest", "infra_stop", "verdict", "pending"],
       "tla_spec": "docs/specs/tla/RemoteTransportOutcome.tla",
+      "verification_tier": "tla_check"
+    },
+    {
+      "id": "warm_sandbox_custody",
+      "kind": "crash_boundary",
+      "authority_paths": [
+        "scripts/remote_agent.sh",
+        "packages/workbay-system/workbay_system/payload/scripts/remote_agent.sh"
+      ],
+      "tla_spec": "docs/specs/tla/WarmSandboxCustody.tla",
       "verification_tier": "tla_check"
     },
     {
@@ -101,6 +120,16 @@
         "packages/workbay-system/workbay_system/payload/scripts/workbay_lifecycle/handlers/task_finish.py"
       ],
       "states": ["idle", "held"],
+      "verification_tier": "unit_only"
+    },
+    {
+      "id": "embedding_reconciliation",
+      "kind": "crash_boundary",
+      "authority_paths": ["packages/mcp-workbay-handoff/src/workbay_handoff_mcp/embeddings/reconciliation.py"],
+      "states": [
+        "bounded", "cancelled", "complete", "coverage_unknown", "disabled", "inference_pending", "pending",
+        "provider_cold", "provider_unavailable", "reconciliation_unavailable", "time_budget", "timeout"
+      ],
       "verification_tier": "unit_only"
     },
     {
@@ -165,6 +194,20 @@
       "authority_paths": ["packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/a2a_backend_adapter.py"],
       "states": ["active", "reconciling", "terminal", "intent_durable", "preserved_verified", "reaped", "proof_expired"],
       "tla_spec": "docs/specs/tla/A2ASessionReap.tla",
+      "verification_tier": "tla_check"
+    },
+    {
+      "id": "task_state_reclamation",
+      "kind": "crash_boundary",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/plan_review_driver.py",
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/task_state_gc.py",
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/remote_exec_staging_reaper.py",
+        "scripts/host/workbay_host_reclaim.py",
+        "packages/workbay-system/workbay_system/payload/scripts/host/workbay_host_reclaim.py"
+      ],
+      "states": ["absent", "materialized_locked", "receipt_committed", "ephemeral_reclaimed", "abandoned_unlocked", "held_custody", "reaped"],
+      "tla_spec": "docs/specs/tla/TaskStateReclamation.tla",
       "verification_tier": "tla_check"
     },
     {

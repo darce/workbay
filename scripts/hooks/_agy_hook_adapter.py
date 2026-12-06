@@ -12,22 +12,95 @@ root from ``cwd`` or ``workspacePaths[0]``, ``os.chdir``s into it, sets
 hook payload, invokes ``<workspace>/scripts/hooks/<hook>`` with the active
 workspace Python (``.venv/bin/python`` when present else ``sys.executable``),
 and translates WorkBay hook outputs into ``agy`` stdout JSON.
+
+Bound hooks prepend --event PreToolUse --tools <csv>. They verify the host
+stage, tool and workspace, and require an explicit verdict from the guard.
 """
 
 from __future__ import annotations
 
+from contextlib import suppress
 import json
+import math
 import os
 from pathlib import Path
+import selectors
+import signal
 import subprocess
 import sys
+import time
 from typing import Any
 
 _DEFAULT_TIMEOUT_SECONDS = 30
+_MAX_STDIN_BYTES = 1 << 20
+_MAX_OUTPUT_BYTES = 64 << 10
+_MAX_REASON_CHARS = 2048
+_MAX_JSON_DEPTH = 512
+_PIPE_CHUNK_BYTES = 16 << 10
+_CLEANUP_TIMEOUT_SECONDS = 0.25
+_BINDING_FLAGS = frozenset({"--event", "--tools"})
 _TOOL_NAME_MAP: dict[str, str] = {
     "grep_search": "Grep",
     "find_by_name": "Glob",
 }
+_NATIVE_AGENT_ARGS = {
+    "invoke_subagent": {"TypeName": "subagent_type", "Prompt": "prompt", "Role": "description"},
+    "swarm": {"brief": "prompt", "name": "description"},
+}
+
+
+class _BoundDenial(ValueError):
+    """Expected, safe-to-report denial at the bound adapter boundary."""
+
+
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def _limited_int(token: str) -> int:
+    if len(token.removeprefix("-")) > 640:
+        raise ValueError("oversized JSON integer")
+    return int(token)
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON number")
+    return value
+
+
+def _validate_json_tree(value: object, depth: int = 0) -> None:
+    if depth > _MAX_JSON_DEPTH:
+        raise ValueError("JSON nesting exceeds depth limit")
+    if isinstance(value, str):
+        value.encode("utf-8")  # Reject escaped lone surrogates.
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            key.encode("utf-8")
+            _validate_json_tree(item, depth + 1)
+    elif isinstance(value, list):
+        for item in value:
+            _validate_json_tree(item, depth + 1)
+
+
+def _strict_json_object(text: str) -> dict[str, Any]:
+    data = json.loads(
+        text,
+        object_pairs_hook=_unique_object,
+        parse_int=_limited_int,
+        parse_float=_finite_float,
+        parse_constant=_finite_float,
+    )
+    if not isinstance(data, dict):
+        raise ValueError("expected JSON object")
+    _validate_json_tree(data)
+    return data
 
 
 def resolve_workspace_root(payload: dict[str, Any]) -> Path:
@@ -270,8 +343,11 @@ def translate_hook_result(
     stderr: str,
     *,
     continuation_active: bool = False,
+    strict_output: bool = False,
 ) -> dict[str, Any]:
     """Translate WorkBay hook exit/stdout/stderr into ``agy`` hook output JSON."""
+    if strict_output:
+        return _translate_bound_result(returncode, stdout, stderr)
     parsed = _parse_json_output(stdout)
 
     if event_name == "PostToolUse":
@@ -316,8 +392,252 @@ def translate_hook_result(
     return {"decision": "allow"}
 
 
-def run_adapter(argv: list[str], stdin_text: str) -> dict[str, Any]:
+def _translate_bound_result(returncode: int, stdout: str, stderr: str) -> dict[str, Any]:
+    if returncode == 0:
+        try:
+            parsed = _strict_json_object(stdout)
+        except (ValueError, RecursionError):
+            return {"decision": "deny", "reason": "bound guard stdout is not strict JSON"}
+    else:
+        try:
+            parsed = _parse_json_output(stdout)
+        except (ValueError, RecursionError):
+            parsed = None
+
+    if _is_explicit_deny(parsed) or returncode != 0:
+        reason = _extract_reason(parsed, stdout, stderr, f"bound guard denied tool call (exit {returncode})")
+        reason = reason[:_MAX_REASON_CHARS].encode("utf-8", errors="replace").decode("utf-8")
+        return {"decision": "deny", "reason": reason}
+
+    specific = parsed.get("hookSpecificOutput")
+    if parsed.get("decision") == "allow" or (
+        isinstance(specific, dict) and specific.get("permissionDecision") == "allow"
+    ):
+        return {"decision": "allow"}
+    return {"decision": "deny", "reason": "bound guard stdout has no explicit verdict"}
+
+
+def _is_bound(argv: list[str]) -> bool:
+    return bool(argv and argv[0].partition("=")[0] in _BINDING_FLAGS)
+
+
+def _parse_binding(argv: list[str]) -> tuple[set[str], list[str]]:
+    flags: dict[str, str] = {}
+    index = 0
+    while index < len(argv) and argv[index] in _BINDING_FLAGS:
+        name = argv[index]
+        if name in flags or index + 1 >= len(argv) or argv[index + 1].startswith("--"):
+            raise _BoundDenial("invalid bound hook flags")
+        flags[name] = argv[index + 1]
+        index += 2
+    hook_args = argv[index:]
+    if flags.keys() != _BINDING_FLAGS or flags["--event"] != "PreToolUse":
+        raise _BoundDenial("bound hook requires --event PreToolUse and --tools")
+    tools = [item.strip() for item in flags["--tools"].split(",")]
+    if not all(tool.isidentifier() for tool in tools) or len(set(tools)) != len(tools):
+        raise _BoundDenial("invalid bound tool matcher")
+    if not hook_args or hook_args[0].startswith("--"):
+        raise _BoundDenial("bound hook requires a script name")
+    return set(tools), hook_args
+
+
+def _read_bound_input(stdin_text: str | bytes | None) -> dict[str, Any]:
+    try:
+        if stdin_text is None:
+            raw = sys.stdin.buffer.read(_MAX_STDIN_BYTES + 1)
+        elif isinstance(stdin_text, str):
+            if len(stdin_text) > _MAX_STDIN_BYTES:
+                raise _BoundDenial("bound hook stdin exceeds 1 MiB")
+            raw = stdin_text.encode("utf-8")
+        else:
+            raw = stdin_text
+        if len(raw) > _MAX_STDIN_BYTES:
+            raise _BoundDenial("bound hook stdin exceeds 1 MiB")
+        return _strict_json_object(raw.decode("utf-8"))
+    except _BoundDenial:
+        raise
+    except (ValueError, RecursionError) as exc:
+        raise _BoundDenial("bound hook stdin is not a strict UTF-8 JSON object") from exc
+
+
+def _existing_absolute_directory(value: Any) -> Path:
+    if not isinstance(value, str) or not Path(value).is_absolute():
+        raise _BoundDenial("bound workspace paths must be absolute directories")
+    try:
+        resolved = Path(value).resolve(strict=True)
+        if resolved.is_dir():
+            return resolved
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise _BoundDenial("bound workspace path cannot be resolved") from exc
+    raise _BoundDenial("bound workspace path is not a directory")
+
+
+def _bound_workspace(payload: dict[str, Any]) -> tuple[Path, list[Path]]:
+    entries = payload.get("workspacePaths")
+    if not isinstance(entries, list) or not entries:
+        raise _BoundDenial("bound hook requires workspacePaths")
+    roots = [_existing_absolute_directory(entry) for entry in entries]
+    if "cwd" not in payload:
+        if len(roots) == 1:
+            return roots[0], roots
+        raise _BoundDenial("bound hook requires cwd for multiple workspaces")
+    cwd = _existing_absolute_directory(payload["cwd"])
+    enclosing = [root for root in roots if cwd.is_relative_to(root)]
+    if not enclosing:
+        raise _BoundDenial("bound hook cwd is outside workspacePaths")
+    return max(enclosing, key=lambda root: len(root.parts)), roots
+
+
+def _bound_payload(
+    payload: dict[str, Any], allowed_tools: set[str],
+) -> tuple[Path, dict[str, Any]]:
+    if payload.get("hookEventName", "PreToolUse") != "PreToolUse":
+        raise _BoundDenial("bound hook event mismatch")
+    call = payload.get("toolCall")
+    name = call.get("name") if isinstance(call, dict) else None
+    if not isinstance(name, str) or _TOOL_NAME_MAP.get(name, name) not in allowed_tools:
+        raise _BoundDenial("bound hook tool mismatch")
+
+    workspace, roots = _bound_workspace(payload)
+    canonical = normalize_stdin_payload(payload, workspace)
+    canonical["workspace_paths"] = [str(root) for root in roots]
+    canonical["hook_event_name"] = "PreToolUse"
+    for key in ("session_id", "tool_use_id"):
+        value = canonical.pop(key, "")
+        if value.strip():
+            canonical[key] = value.strip()
+
+    mapping = _NATIVE_AGENT_ARGS.get(name)
+    if mapping is not None:
+        args = call.get("args")
+        if isinstance(args, dict):
+            mapped = {key: value for key, value in args.items()
+                      if key not in {"prompt", "description", "subagent_type"}}
+            mapped.update({dest: args[src] for src, dest in mapping.items() if src in args})
+            args = mapped
+        canonical["tool_input"] = args
+    return workspace, canonical
+
+
+def _child_environment(canonical: dict[str, Any]) -> dict[str, str]:
+    env = os.environ.copy()
+    env["WORKBAY_HARNESS"] = "agy-cli"
+    env.setdefault("WORKBAY_HANDOFF_HARNESS", "agy-cli")
+    if isinstance(canonical.get("transcript_path"), str):
+        env.setdefault("AGY_SESSION_TRANSCRIPT_PATH", canonical["transcript_path"])
+    return env
+
+
+def _hook_command(workspace: Path, script: Path, extra_args: list[str]) -> list[str]:
+    interpreter = "bash" if script.suffix == ".sh" else resolve_workspace_python(workspace)
+    return [interpreter, str(script), *extra_args]
+
+
+def _time_left(deadline: float, command: list[str]) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise subprocess.TimeoutExpired(command, _DEFAULT_TIMEOUT_SECONDS)
+    return remaining
+
+
+def _exchange_pipes(
+    proc: subprocess.Popen[bytes], data: bytes, deadline: float,
+) -> tuple[bytearray, bytearray]:
+    pending = memoryview(data)
+    output = {"stdout": bytearray(), "stderr": bytearray()}
+    with selectors.DefaultSelector() as selector:
+        for name, events in (("stdin", selectors.EVENT_WRITE),
+                             ("stdout", selectors.EVENT_READ),
+                             ("stderr", selectors.EVENT_READ)):
+            stream = getattr(proc, name)
+            os.set_blocking(stream.fileno(), False)
+            selector.register(stream, events, name)
+
+        while selector.get_map():
+            for key, _ in selector.select(_time_left(deadline, proc.args)):
+                name = key.data
+                try:
+                    if name == "stdin":
+                        if pending:
+                            written = os.write(key.fd, pending[:_PIPE_CHUNK_BYTES])
+                            pending = pending[written:]
+                        active = bool(pending)
+                    else:
+                        buffer = output[name]
+                        chunk = os.read(key.fd, min(_PIPE_CHUNK_BYTES, _MAX_OUTPUT_BYTES + 1 - len(buffer)))
+                        buffer.extend(chunk)
+                        if len(buffer) > _MAX_OUTPUT_BYTES:
+                            raise _BoundDenial(f"bound guard {name} exceeds 64 KiB")
+                        active = bool(chunk)
+                except BlockingIOError:
+                    continue
+                except BrokenPipeError:
+                    active = False  # Child exited or closed its stdin. Evaluate its verdict.
+                if not active:
+                    selector.unregister(key.fileobj)
+                    key.fileobj.close()
+    return output["stdout"], output["stderr"]
+
+
+def _run_bound_child(
+    command: list[str], workspace: Path, env: dict[str, str], data: bytes,
+) -> tuple[int, str, str]:
+    deadline = time.monotonic() + _DEFAULT_TIMEOUT_SECONDS
+    proc = subprocess.Popen(
+        command, cwd=workspace, env=env, start_new_session=True, bufsize=0,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    completed = False
+    try:
+        stdout, stderr = _exchange_pipes(proc, data, deadline)
+        code = proc.wait(timeout=_time_left(deadline, command))
+        completed = True
+    except subprocess.TimeoutExpired as exc:
+        raise _BoundDenial("bound guard timed out") from exc
+    finally:
+        try:
+            if not completed:
+                # The group can still own a pipe after its leader has exited.
+                with suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+        finally:
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                stream.close()
+            if not completed:
+                with suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=_CLEANUP_TIMEOUT_SECONDS)
+    try:
+        return code, stdout.decode("utf-8"), stderr.decode("utf-8", errors="replace")
+    except UnicodeDecodeError as exc:
+        raise _BoundDenial("bound guard stdout is not UTF-8") from exc
+
+
+def _run_bound_adapter(argv: list[str], stdin_text: str | bytes | None) -> dict[str, Any]:
+    try:
+        allowed_tools, hook_args = _parse_binding(argv)
+        workspace, payload = _bound_payload(_read_bound_input(stdin_text), allowed_tools)
+        script = resolve_hook_script(workspace, hook_args[0])
+        command = _hook_command(workspace, script, hook_args[1:])
+        env = _child_environment(payload)
+        env.update(
+            CLAUDE_PROJECT_DIR=str(workspace),
+            WORKBAY_AGY_PLUGIN_ROOT=str(Path(__file__).resolve().parent.parent),
+            PYTHONIOENCODING="utf-8:strict",
+            PYTHONUTF8="1",
+        )
+        data = json.dumps(payload, allow_nan=False, ensure_ascii=False).encode("utf-8")
+        code, stdout, stderr = _run_bound_child(command, workspace, env, data)
+        return translate_hook_result("PreToolUse", code, stdout, stderr, strict_output=True)
+    except _BoundDenial as exc:
+        return {"decision": "deny", "reason": str(exc)}
+    except Exception as exc:  # Fail closed at the host boundary with type-only diagnostics.
+        return {"decision": "deny", "reason": f"bound hook adapter error:{type(exc).__name__}"}
+
+
+def run_adapter(argv: list[str], stdin_text: str | bytes) -> dict[str, Any]:
     """Execute the target WorkBay hook and return the ``agy`` JSON response."""
+    if _is_bound(argv):
+        return _run_bound_adapter(argv, stdin_text)
     if not argv:
         return {
             "decision": "deny",
@@ -325,8 +645,6 @@ def run_adapter(argv: list[str], stdin_text: str) -> dict[str, Any]:
         }
 
     hook_name = argv[0]
-    extra_args = argv[1:]
-
     try:
         raw_payload = json.loads(stdin_text) if stdin_text.strip() else {}
     except json.JSONDecodeError as exc:
@@ -352,18 +670,8 @@ def run_adapter(argv: list[str], stdin_text: str) -> dict[str, Any]:
         return {}
 
     canonical_payload = normalize_stdin_payload(raw_payload, workspace_root)
-    env = os.environ.copy()
-    env["WORKBAY_HARNESS"] = "agy-cli"
-    env.setdefault("WORKBAY_HANDOFF_HARNESS", "agy-cli")
-    if isinstance(canonical_payload.get("transcript_path"), str):
-        env.setdefault(
-            "AGY_SESSION_TRANSCRIPT_PATH", canonical_payload["transcript_path"]
-        )
-
-    if script_path.suffix == ".sh":
-        cmd = ["bash", str(script_path), *extra_args]
-    else:
-        cmd = [resolve_workspace_python(workspace_root), str(script_path), *extra_args]
+    env = _child_environment(canonical_payload)
+    cmd = _hook_command(workspace_root, script_path, argv[1:])
 
     if workspace_root.is_dir():
         os.chdir(workspace_root)
@@ -397,8 +705,13 @@ def run_adapter(argv: list[str], stdin_text: str) -> dict[str, Any]:
 
 
 def main() -> int:
-    response = run_adapter(sys.argv[1:], sys.stdin.read())
-    sys.stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
+    argv = sys.argv[1:]
+    if _is_bound(argv):
+        response = _run_bound_adapter(argv, None)
+        sys.stdout.buffer.write((json.dumps(response, ensure_ascii=False) + "\n").encode("utf-8"))
+    else:
+        response = run_adapter(argv, sys.stdin.read())
+        sys.stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
     return 0
 
 

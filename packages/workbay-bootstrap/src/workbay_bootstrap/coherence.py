@@ -521,10 +521,10 @@ def _resolve_every_script(target: Path, config: Path, rel: str) -> list[Coherenc
     findings: list[CoherenceFinding] = []
     for command in _iter_command_strings(data):
         for args, cwd in _hook_invocations(command, workspace=target, initial_dir=plugin_root or target):
-            handler_index = None
+            handler_index = -1
             first_script_path = True
             for index, token in _command_path_tokens(args):
-                if index == handler_index:
+                if index <= handler_index:
                     continue
                 explicit_python = index == 0 and _PYTHON_EXECUTABLE.fullmatch(Path(token).name) is not None
                 root = cwd
@@ -551,6 +551,11 @@ def _resolve_every_script(target: Path, config: Path, rel: str) -> list[Coherenc
                     )
                 if first_script_path and resolved == agy_runner:
                     handler_index = index + 1
+                    while handler_index < len(args):
+                        option, equals, _ = args[handler_index].partition("=")
+                        if option not in {"--event", "--tools"}:
+                            break
+                        handler_index += 1 if equals else 2
                     handler = args[handler_index] if handler_index < len(args) else ""
                     problem = _agy_handler_lookup_problem(target, handler)
                     if problem is not None:

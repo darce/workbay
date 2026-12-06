@@ -13,9 +13,9 @@ qualification is required; these receipts do not certify semantic review quality
 from __future__ import annotations
 
 import base64
-import fcntl
 import hashlib
 import json
+import logging
 import os
 import subprocess
 import time
@@ -29,6 +29,7 @@ from workbay_handoff_mcp import api
 from workbay_handoff_mcp.config import RuntimeConfig
 from workbay_handoff_mcp.runtime import RuntimeNotConfiguredError, get_runtime_config
 from workbay_protocol import reasoning_effort as model_routing
+from workbay_system.payload.scripts.host import workbay_host_reclaim as task_state_reclaim
 
 from . import remote_job_ledger
 from .adapters import remote_job_runner
@@ -36,6 +37,8 @@ from .backend_spec import build_agent_spec, write_agent_spec
 from .execution_preflight import analysis_argv
 from .lane_lifecycle_contracts import RemoteJobIdentity, RemoteJobSpec, lane_key_for_branch
 from .remote_job_ledger import RemoteJobLedger, RemoteJobLedgerError, plan_review_failure
+
+_LOG = logging.getLogger(__name__)
 
 # Exit statuses belong to this driver; native rc remains in the error receipt.
 FAILURES = {
@@ -321,15 +324,25 @@ def _record_decision(task: str, session: str, name: str, value: dict) -> None:
 @contextmanager
 def _lock(path: Path):
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a") as stream:
-        try:
-            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        with task_state_reclaim.task_state_lock(directory, path.name, create=True) as lock_fd:
+            yield lock_fd
+    except task_state_reclaim.Refusal as exc:
+        if exc.kind == "lock":
             raise ReviewFailure("review_busy", "same run already executing") from exc
-        try:
-            yield
-        finally:
-            fcntl.flock(stream, fcntl.LOCK_UN)
+        raise
+    finally:
+        os.close(directory)
+
+
+def _reclaim_review_source(directory: Path, lock_fd: int) -> None:
+    try:
+        task_state_reclaim.reclaim_plan_review_source(directory, lock_fd)
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError, task_state_reclaim.Refusal) as exc:
+        _LOG.warning("Plan-review source cleanup deferred for %s after %s", directory.name, exc)
 
 
 def _parameters(args: Any, subject: dict) -> dict:
@@ -1006,7 +1019,7 @@ def drive(repo: Path, subject: dict, lint: dict, args: Any) -> tuple[int, dict]:
         directory = get_runtime_config().state_dir / "plan-review-delivery" / _sha(subject["review_run_id"].encode())
         prefix = "planreview_" + _sha(subject["review_run_id"].encode())
         session = args.session
-        with _lock(directory / "operation.lock"):
+        with _lock(directory / "operation.lock") as lock_fd:
             prior_binding = _decision(subject["task_ref"], prefix + "_binding")
             if prior_binding is not None and prior_binding != binding:
                 raise ReviewFailure("review_identity_conflict", "immutable parameters changed")
@@ -1027,6 +1040,7 @@ def drive(repo: Path, subject: dict, lint: dict, args: Any) -> tuple[int, dict]:
                     raise ReviewFailure("review_completion_conflict", "completed row does not match operation")
                 ids = _completed_ids(subject["task_ref"], subject["review_run_id"], final["finding_count"])
                 receipt.update(review_completed=True, cas="complete", finding_ids=ids, **final)
+                _reclaim_review_source(directory, lock_fd)
                 _dashboard(subject["task_ref"], session, prefix)
                 receipt["ok"] = True
                 return 0, receipt
@@ -1047,6 +1061,7 @@ def drive(repo: Path, subject: dict, lint: dict, args: Any) -> tuple[int, dict]:
             manifest = _decision(subject["task_ref"], manifest_name)
             if manifest is not None and manifest != expected_final:
                 raise ReviewFailure("review_identity_conflict", "remote result differs from retained manifest")
+            task_state_reclaim.sync_plan_review_receipt(directory)
             if manifest is None:
                 _record_decision(subject["task_ref"], session, manifest_name, expected_final)
             try:
@@ -1076,6 +1091,7 @@ def drive(repo: Path, subject: dict, lint: dict, args: Any) -> tuple[int, dict]:
             _checked(completed, "review_completion_conflict")
             receipt.update(review_completed=True, cas="complete", **expected_final)
             RemoteJobLedger(get_runtime_config().state_dir / "remote-jobs").mark_completed(identity.job_id)
+            _reclaim_review_source(directory, lock_fd)
             _dashboard(subject["task_ref"], session, prefix)
             receipt["ok"] = True
             return 0, receipt

@@ -286,6 +286,24 @@ def preview_pass(*, orchestrator_root, task_ref, lane_id, worktree_path, pass_id
     return replay()
 
 
+def _constructor_source_tree(repo, source_head: str, base: str | None) -> str:
+    """Ground the source tree and lane pin in the same immutable Git graph."""
+    reason = "nonexecution_constructor_source_mismatch"
+    try:
+        tree_ref = f"{source_head}^{{tree}}"
+        tree = _git(repo, "--no-replace-objects", "rev-parse", tree_ref)
+        # A replacement must not change the source tree the lane sees.
+        _require(_git(repo, "rev-parse", tree_ref) == tree, reason)
+        if base is not None:
+            _git(repo, "--no-replace-objects", "cat-file", "-e", f"{base}^{{commit}}")
+            # A rebase can remove direct ancestry while retaining common history.
+            common = _git(repo, "--no-replace-objects", "merge-base", base, source_head)
+            _require(re.fullmatch(r"[0-9a-f]{40}", common), reason)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise NonexecutionHold(reason) from exc
+    return tree
+
+
 def constructor_result(repo, *, pass_id, task_ref, lane_id, request, result, invocation_token):
     """Called only on the engine's positive pre-exposure control-flow arm."""
     branch = _git(repo, "symbolic-ref", "--short", "HEAD")
@@ -302,14 +320,15 @@ def constructor_result(repo, *, pass_id, task_ref, lane_id, request, result, inv
         and (retained.get("task_ref"), retained.get("lane_id")) == (task_ref, lane_id),
         "nonexecution_constructor_identity_mismatch",
     )
+    source_head = _git(repo, "rev-parse", "HEAD")
     identity = dict(
         mode="admission_refusal",
         pass_id=pass_id,
         task_ref=task_ref,
         lane_id=lane_id,
         branch=branch,
-        source_head=_git(repo, "rev-parse", "HEAD"),
-        source_tree=_git(repo, "rev-parse", "HEAD^{tree}"),
+        source_head=source_head,
+        source_tree=_constructor_source_tree(repo, source_head, binding["source_base_sha"]),
         binding=binding,
         request=request,
         invocation_token=invocation_token,
@@ -1522,15 +1541,10 @@ def _authenticated_constructor(repo, state_dir, pass_id, state, raw, *, scan_aut
     # not disconfirmers of a protected past fact (DATA-14, DDIA ch. 11).
     # Fresh admission and the terminal pass publication fence still own their
     # checks at the effect boundary (CON-11, OSTEP ch. 32).
-    try:
-        _require(
-            _git(repo, "rev-parse", source_head + "^{tree}") == identity["source_tree"],
-            "nonexecution_constructor_source_mismatch",
-        )
-        if base is not None:
-            _git(repo, "merge-base", "--is-ancestor", base, source_head)
-    except subprocess.SubprocessError as exc:
-        raise NonexecutionHold("nonexecution_constructor_source_mismatch") from exc
+    _require(
+        _constructor_source_tree(repo, source_head, base) == identity["source_tree"],
+        "nonexecution_constructor_source_mismatch",
+    )
     _require_clear_disposition(state_dir, pass_id, state, raw)
     if routing_without_base:
         _require_no_host_execution_artifacts(

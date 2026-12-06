@@ -40,8 +40,8 @@ harness_capabilities:
         notes: "In-process. **Must not** shell out to an external CLI from inside an active Grok session — that inverts the cost premise when used mid-session. Fallback when `task` is unavailable: `run_structured_turn` on `workbay-orchestrator-mcp`."
       - harness_key: agy-cli
         label: Antigravity / agy (coordinator is an in-process agy agent)
-        primitive: "in-process `invoke_subagent` tool for reviewer fan-out"
-        notes: "In-process. Use `invoke_subagent` from the active session when available. Use the WorkBay CLI for orchestration outside that primitive."
+        primitive: "`remote_only` uses an admitted remote reviewer via `dispatch_wave` or `run_offload_pass`. `local_ok` can use in-process `invoke_subagent`."
+        notes: "Use the remote route for formal fan-out and harmonization under `remote_only`. Reserve `make review-run` for recording a completed review. Opt-in `[read-only]` AGY `/swarm` is advisory exploration with zero writes in either mode."
       - harness_key: external
         label: External orchestrator (no interactive harness)
         primitive: "`backend_registry.get_adapter(<kind>)` + `BackendAdapter.execute(...)`"
@@ -750,23 +750,18 @@ hooks:
       timeout: 5
       fail_mode: closed
       claude_command: python3 "$CLAUDE_PROJECT_DIR/scripts/hooks/guard-agent-remote-only-implementation.py"
-      # Claude-only: `Agent` is Claude Code's in-process subagent tool. Under
-      # execution_mode=remote_only (--with-remote) the guard refuses
-      # implementation-shaped local subagents and names dispatch_wave /
-      # run_offload_pass; `[local-ok]` in the prompt or
-      # WORKBAY_ALLOW_LOCAL_IMPLEMENT_SUBAGENT=1 is the audited override. Codex
-      # fans out via run_structured_turn, Cursor via Subagent, Grok via `task`,
-      # agy via `invoke_subagent`; none share the Agent payload shape, so
-      # delivery is opted out.
+      # Claude Agent/Task and AGY invoke_subagent/swarm have separate admission
+      # contracts. AGY binds the event and tool matcher in the launch command.
+      agy_enabled: true
+      agy_matcher: invoke_subagent|swarm
+      agy_command: python3 ./hooks/run.py --event PreToolUse --tools invoke_subagent,swarm guard-agent-remote-only-implementation.py
       vscode_enabled: false
       codex_enabled: false
       cursor_enabled: false
       grok_enabled: false
-      agy_enabled: false
       unsupported_reason: >-
-        Claude-only guard: matches the Claude Code `Agent` subagent tool payload;
-        Codex (run_structured_turn), Cursor (Subagent), Grok (task) and agy
-        (invoke_subagent) expose different fan-out primitives and payloads (tech-debt follow-up).
+        VS Code, Codex, Cursor, and Grok are opted out for their distinct
+        fan-out primitives and payloads.
     - id: rationale-size
       matcher: mcp_workbay-handoff-mcp_record_event|mcp_workbay-handoff-mcp_close_slice|mcp__workbay-handoff-mcp__record_event|mcp__workbay-handoff-mcp__close_slice
       claude_matcher: mcp__workbay-handoff-mcp__record_event|mcp__workbay-handoff-mcp__close_slice

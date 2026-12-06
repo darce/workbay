@@ -1,4 +1,4 @@
-"""Installed WorkBay entry point for deterministic canon checks."""
+"""Installed WorkBay entry point for deterministic Canon checks and queries."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import argparse
 import sqlite3
 import sys
 from pathlib import Path
+from typing import NoReturn
 
 from pydantic import ValidationError
 from workbay_protocol.canon_lint import CanonDecisionLintReport, CanonLintError, CanonLintReport
@@ -14,16 +15,37 @@ from workbay_protocol.canon_pin import (
     CanonPinError,
     resolve_canon_pin,
 )
-from workbay_protocol.cli_contract import ExitCode, JsonArgumentParser, emit_json, exit_code_for
+from workbay_protocol.cli_contract import ExitCode, JsonArgumentParser, emit_json, exit_code_for, run_json_command
 
 from . import engine, registry
 from .adapters.decision import DecisionPayload, lint_decision, lint_decision_text
-from .canon_loader import CanonLoadError, load_pinned_canon
+from .canon_loader import TRIGGER_INDEX_PATH, CanonLoadError, load_pinned_canon
 from .config import load_config
+from .query import DEFAULT_LIMIT, MAX_LIMIT, CanonQuery
+
+_QUERY_COMMANDS = {"route", "search", "retrieve"}
 
 
-def _parser(prog: str) -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog=prog)
+class _QueryJsonParser(JsonArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        print(f"{self.prog}: {message}", file=sys.stderr)
+        super().error(message)
+
+
+def _query_limit(value: str) -> int:
+    message = f"expected an integer from 1 to {MAX_LIMIT}"
+    try:
+        limit = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(message) from exc
+    if not 1 <= limit <= MAX_LIMIT:
+        raise argparse.ArgumentTypeError(message)
+    return limit
+
+
+def _parser(prog: str, *, json_query: bool = False) -> argparse.ArgumentParser:
+    parser_class = _QueryJsonParser if json_query else argparse.ArgumentParser
+    parser = parser_class(prog=prog)
     verbs = parser.add_subparsers(dest="command", required=True)
     for verb, help_text in (
         ("lint", "Check workspace files using the repository's configured adapters"),
@@ -81,6 +103,30 @@ def _parser(prog: str) -> argparse.ArgumentParser:
     sync_vm.add_argument("--host", help="SSH destination (default: WORKBAY_REMOTE_GATE_HOST)")
     sync_vm.add_argument("--canon-root", type=Path, help=f"Host canon release (default: ~/{PUBLISHED_CANON_LINK})")
     sync_vm.add_argument("--json", action="store_true", help="Emit structured JSON receipt")
+    route = verbs.add_parser("route", help="Show indexed triggers for an artifact route or list available routes")
+    route_selection = route.add_mutually_exclusive_group(required=True)
+    route_selection.add_argument("route_name", nargs="?", help="Artifact route name")
+    route_selection.add_argument("--list-routes", action="store_true", help="List the available artifact routes")
+    search = verbs.add_parser("search", help="Search indexed triggers and rule metadata")
+    search.add_argument("query", help="Case-insensitive search terms or a rule ID")
+    search.add_argument("--route", help="Filter to an artifact route")
+    retrieve = verbs.add_parser("retrieve", help="Read exact published rule rows or look up withdrawn IDs")
+    retrieve.add_argument("rule_ids", nargs="+", metavar="RULE_ID", help=f"Up to {MAX_LIMIT} Canon rule IDs")
+    retrieve.add_argument(
+        "--with-cards", action="store_true", help="Include the reasoning cards' Verification sections"
+    )
+    for query in (route, search, retrieve):
+        query.add_argument("--canon-root", type=Path, help=f"Canon release (default: ~/{PUBLISHED_CANON_LINK})")
+        query.add_argument("--require-manifest-sha256", help=argparse.SUPPRESS)
+        query.add_argument("--json", action="store_true", help="Emit one structured JSON result")
+    for query in (route, search):
+        query.add_argument("--tier", choices=("B", "S", "J"), help="Filter to a tier")
+        query.add_argument(
+            "--limit",
+            default=DEFAULT_LIMIT,
+            type=_query_limit,
+            help=f"Result limit (default {DEFAULT_LIMIT}, max {MAX_LIMIT})",
+        )
     return parser
 
 
@@ -281,9 +327,99 @@ def _sync_vm(args: argparse.Namespace) -> int:
     return int(ExitCode.OK)
 
 
+def _query_payload(args: argparse.Namespace, prog: str) -> dict:
+    try:
+        pin = resolve_canon_pin(args.canon_root, expected_manifest_sha256=args.require_manifest_sha256)
+        query = CanonQuery(pin)
+        if args.command == "search":
+            result = query.search(args.query, route=args.route, tier=args.tier, limit=args.limit)
+        elif args.command == "retrieve":
+            result = query.retrieve(args.rule_ids, with_cards=args.with_cards)
+        elif args.list_routes:
+            result = query.list_routes(tier=args.tier, limit=args.limit)
+        else:
+            result = query.route(args.route_name, tier=args.tier, limit=args.limit)
+    except (CanonPinError, CanonLoadError) as exc:
+        code, message = exc.code, str(exc)
+        path = getattr(exc, "path", None)
+        cause = exc.__cause__
+        # The published pin checks member paths before the trigger index loader runs.
+        if (
+            isinstance(exc, CanonPinError)
+            and exc.reason == "unreadable"
+            and isinstance(cause, FileNotFoundError)
+            and cause.filename
+            and Path(cause.filename).match(TRIGGER_INDEX_PATH)
+        ):
+            code, message, path = (
+                "trigger_index_missing",
+                "The release trigger index is unavailable",
+                TRIGGER_INDEX_PATH,
+            )
+        print(f"{prog}: {code}: {message}" + (f" ({path})" if path else ""), file=sys.stderr)
+        return {
+            "ok": False,
+            "command": args.command,
+            "error": {"kind": "policy_refused", "code": code, "message": message, "path": path},
+        }
+    return {
+        "ok": True,
+        "command": args.command,
+        "canon_version": pin.version,
+        "manifest_sha256": pin.manifest_sha256,
+        **result,
+    }
+
+
+def _print_query(payload: dict, args: argparse.Namespace) -> None:
+    routes = payload.get("routes", ())
+    results = payload.get("results", ())
+    if payload.get("truncated"):
+        shown = len(routes) + len(results)
+        print(
+            f"truncated: showing {shown} of {payload['total']} (limit={payload['limit']}); "
+            "raise --limit or filter with --tier",
+            file=sys.stderr,
+        )
+    if payload.get("unknown_route"):
+        route_name = args.route if args.command == "search" else args.route_name
+        print(
+            f"no such route {route_name!r}; run 'workbay canon route --list-routes' to see valid routes",
+            file=sys.stderr,
+        )
+    for name in routes:
+        print(name)
+    for result in results:
+        rule_id = result["id"]
+        match result.get("status"):
+            case "active":
+                print(result["row"])
+                for card in result.get("card_verifications", ()):
+                    print(f"\n{card['source_locator']}\n{card['verification']}")
+            case "withdrawn":
+                successor = result["superseded_by"]
+                print(f"{rule_id} withdrawn" + (f" (superseded by {successor})" if successor else ""))
+            case "not_found":
+                print(f"{rule_id} not found")
+            case _:
+                print(f"{rule_id} {result['tier']}·{result['phase']} {result['trigger']}")
+
+
 def canon_main(argv: list[str] | None = None, *, prog: str = "workbay canon") -> int:
-    parser = _parser(prog)
+    argv = sys.argv[1:] if argv is None else argv
+    options = argv[: argv.index("--")] if "--" in argv else argv
+    json_query = bool(options and options[0] in _QUERY_COMMANDS and "--json" in options)
+    parser = _parser(prog, json_query=json_query)
     args = parser.parse_args(argv)
+    if args.command in _QUERY_COMMANDS:
+        if args.command == "retrieve" and len(args.rule_ids) > MAX_LIMIT:
+            parser.error(f"retrieve accepts at most {MAX_LIMIT} rule IDs")
+        if args.json:
+            return run_json_command(lambda: _query_payload(args, prog), source=f"{prog} {args.command}")
+        payload = _query_payload(args, prog)
+        if payload["ok"]:
+            _print_query(payload, args)
+        return int(exit_code_for(payload))
     if args.command == "lint-decision":
         return _lint_decision(args, parser)
     if args.command == "reversal-metrics":

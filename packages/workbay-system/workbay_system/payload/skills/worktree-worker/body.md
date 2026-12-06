@@ -74,6 +74,9 @@ surface. Keep the orchestrator's shared state under its ownership.
 
 - Keep `turn_timeout_seconds` at or below `timeout_seconds` and finish within one
   turn. Leave time to capture the scoped verification and handoff.
+
+## Recovery
+
 - On `checkpoint`, preserve `continuation_dispatch_id` and stop for orchestrator
   redispatch. On `admission_deferred`, `admission_refused`,
   `vm_measured_saturation`, or `vm_admission_unmeasured`, report the typed outcome

@@ -1,6 +1,7 @@
 name: review
 description: 'Use when asked to review a branch diff, task plan, PR, epic, or ADR.
-  Triggers on: ''review'', ''audit'', ''flag gaps/bugs'', ''propose improvements''.'
+  Triggers on: ''review'', ''audit'', ''flag gaps/bugs'', ''propose improvements''.
+  Do not use when authoring artifacts or implementing fixes.'
 mode: execution
 context_budget: 250
 makefile_target: review-dispatch

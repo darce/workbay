@@ -109,20 +109,24 @@ def ensure_decision_influences_schema(conn: sqlite3.Connection) -> None:
         )
         if not _citation_trigger_installed(conn):
             conn.execute("DROP TRIGGER IF EXISTS decisions_invalidate_canon_citations")
-            conn.execute(
-                f"""
-                CREATE TRIGGER {_CITATION_TRIGGER}
-                AFTER UPDATE OF rationale ON decisions
-                WHEN NEW.rationale IS NOT OLD.rationale
-                BEGIN
-                    UPDATE decisions SET canon_rules_cited_json = NULL WHERE id = NEW.id;
-                END
-                """
-            )
             mutable = f" AND NOT {immutable_fact_condition()}" if {"decision", "session"} <= columns else ""
             conn.execute(
                 f"UPDATE decisions SET canon_rules_cited_json = NULL WHERE canon_rules_cited_json IS NOT NULL{mutable}"
             )
+        _install_trigger(
+            conn,
+            _CITATION_TRIGGER,
+            f"""
+            CREATE TRIGGER {_CITATION_TRIGGER}
+            AFTER UPDATE OF rationale, supersedes_decision_id, reversal_cause ON decisions
+            WHEN NEW.rationale IS NOT OLD.rationale
+                OR NEW.supersedes_decision_id IS NOT OLD.supersedes_decision_id
+                OR NEW.reversal_cause IS NOT OLD.reversal_cause
+            BEGIN
+                UPDATE decisions SET canon_rules_cited_json = NULL WHERE id = NEW.id;
+            END
+            """,
+        )
         # Older writers can change reversal fields without rebuilding the
         # derived link. Drop that link so the current fields govern reports.
         conn.execute(
@@ -921,12 +925,22 @@ def record_decision_influences(
 ) -> str:
     """Write citations and influence links within the caller's decision transaction."""
     rows = [_normalize_influence(influence) for influence in influences or ()]
-    # A text citation alone does not establish an influence or a reversal.
-    cited_json = json.dumps(extract_canon_rule_ids(rationale))
-    conn.execute("UPDATE decisions SET canon_rules_cited_json = ? WHERE id = ?", (cited_json, decision_id))
     for kind, source_ref, reversed_flag, score in rows:
         _store_influence(conn, (decision_id, kind, source_ref, reversed_flag), score, "recorded", created_at)
     reconcile_formal_influence(conn, decision_id, supersedes_decision_id, reversal_cause, created_at)
+
+    # The persisted links include earlier recorded influences and the reconciled formal rule.
+    rule_ids = set(extract_canon_rule_ids(rationale))
+    rule_ids.update(
+        source_ref
+        for (source_ref,) in conn.execute(
+            "SELECT source_ref FROM decision_influences WHERE decision_id = ? AND influence_kind = 'canon'",
+            (decision_id,),
+        )
+        if _is_canon_rule_id(source_ref)
+    )
+    cited_json = json.dumps(sorted(rule_ids))
+    conn.execute("UPDATE decisions SET canon_rules_cited_json = ? WHERE id = ?", (cited_json, decision_id))
     return cited_json
 
 
@@ -1071,7 +1085,7 @@ def read_influence_metrics(conn: sqlite3.Connection | None, *, task_ref: str | N
     columns = {row[1] for row in conn.execute("PRAGMA table_info(decisions)")}
     if not columns:
         return metrics
-    cited_by_rule: Counter[str] = Counter()
+    citations_by_decision: defaultdict[int, set[str]] = defaultdict(set)
     reversed_by_rule: defaultdict[str, set[int]] = defaultdict(set)
     influenced: defaultdict[str, set[int]] = defaultdict(set)
     reversed_decisions: defaultdict[str, set[int]] = defaultdict(set)
@@ -1090,12 +1104,13 @@ def read_influence_metrics(conn: sqlite3.Connection | None, *, task_ref: str | N
         args,
     ):
         metrics["total_decisions"] += 1
-        rule_ids = set(json.loads(citations)) if citations is not None else extract_canon_rule_ids(rationale or "")
-        metrics["canon_cited_decisions"] += bool(rule_ids)
-        cited_by_rule.update(rule_ids)
+        rule_ids = json.loads(citations) if citations is not None else extract_canon_rule_ids(rationale or "")
+        if rule_ids:
+            citations_by_decision[decision_id].update(rule_ids)
         # Formal credit comes from the current decision, including legacy rows.
         rule = formal_canon_rule(decision_id, supersedes, cause)
         if rule is not None:
+            citations_by_decision[decision_id].add(rule)
             influenced["canon"].add(decision_id)
             reversed_decisions["canon"].add(decision_id)
             reversed_by_rule[rule].add(decision_id)
@@ -1111,11 +1126,16 @@ def read_influence_metrics(conn: sqlite3.Connection | None, *, task_ref: str | N
             args,
         ):
             influenced[kind].add(decision_id)
+            cites_rule = kind == "canon" and _is_canon_rule_id(source)
+            if cites_rule:
+                citations_by_decision[decision_id].add(source)
             if reversed_flag:
                 reversed_decisions[kind].add(decision_id)
-                if kind == "canon" and _is_canon_rule_id(source):
+                if cites_rule:
                     reversed_by_rule[source].add(decision_id)
 
+    cited_by_rule = Counter(rule for rule_ids in citations_by_decision.values() for rule in rule_ids)
+    metrics["canon_cited_decisions"] = len(citations_by_decision)
     metrics["influenced_by_kind"] = {kind: len(ids) for kind, ids in sorted(influenced.items())}
     metrics["reversals_by_kind"] = {kind: len(ids) for kind, ids in sorted(reversed_decisions.items())}
     metrics["by_canon_rule"] = {

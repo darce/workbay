@@ -47,6 +47,7 @@ import uuid
 from collections.abc import Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass, field, fields, replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Literal, TypedDict
 
@@ -4819,14 +4820,14 @@ def _store_control_path_quarantine(
     *,
     lane_id: str | None,
     env: dict[str, str] | None,
+    state_root: Path | None = None,
 ) -> dict[str, Any]:
-    from datetime import datetime, timezone
-
     spool = patch_file.parent
     # Same resolver as _open_remote_exec_spool. A fallback spool's parent is
     # its tempfile root; keep the store outside the directory cleanup removes.
     fallback_root = spool.parent if spool.name.startswith("remote-exec-") else spool
-    state_root = _lane_state_dir_from_env(env) or fallback_root
+    if state_root is None:
+        state_root = _lane_state_dir_from_env(env) or fallback_root
     destination = state_root / "control-path-quarantine" / spool.name
     try:
         destination.mkdir(parents=True, exist_ok=True)
@@ -4880,6 +4881,7 @@ def _attach_control_path_review(
     *,
     lane_id: str | None = None,
     env: dict[str, str] | None = None,
+    state_root: Path | None = None,
 ) -> BackendResult:
     """Retain review input before spool cleanup on every quarantine return."""
     from .control_path_release import ReviewRequest, review_request
@@ -4919,7 +4921,13 @@ def _attach_control_path_review(
     raw.pop("control_path_quarantine_store_error", None)
     try:
         raw["control_path_quarantine_store"] = _store_control_path_quarantine(
-            patch_file, patch_bytes, quarantine.to_dict(), request.to_dict(), lane_id=lane_id, env=env
+            patch_file,
+            patch_bytes,
+            quarantine.to_dict(),
+            request.to_dict(),
+            lane_id=lane_id,
+            env=env,
+            state_root=state_root,
         )
     except Exception as exc:  # noqa: BLE001 - preserve the quarantine even when its store fails
         raw["control_path_quarantine_store_error"] = f"{type(exc).__name__}: {exc}"
@@ -6359,6 +6367,22 @@ def _open_remote_exec_spool(
                 artifact.unlink(missing_ok=True)
 
     return tmp, True, cleanup
+
+
+def _write_pass_identity(spool: Path, *, pass_id: object, task_ref: object, lane_id: object) -> None:
+    if not all(isinstance(value, str) and value.strip() for value in (pass_id, task_ref, lane_id)):
+        return
+    marker = {
+        "schema_version": 1,
+        "pass_id": pass_id,
+        "task_ref": task_ref,
+        "lane_id": lane_id,
+        "written_at": datetime.now(timezone.utc).isoformat(),
+    }
+    try:
+        _atomic_write_bytes(spool / "pass-identity.json", json.dumps(marker).encode("utf-8"))
+    except OSError as exc:
+        logger.warning("Could not publish pass identity for spool %s: %s", spool, exc)
 
 
 def _worktree_head_sha(worktree_path: Path) -> str | None:
@@ -10388,6 +10412,26 @@ class RemoteExecAdapter(BackendAdapter):
         )
         try:
             _write_owner_pid(tmp)
+            attestation_store = (
+                Path(kwargs["orchestrator_root"])
+                if kwargs.get("orchestrator_root")
+                else preflight_attestation.attestation_root(worktree_path)
+            )
+            # Give spool attribution and detached job construction the same task reference.
+            task_ref = kwargs.get("task_ref")
+            if not isinstance(task_ref, str) or not task_ref.strip():
+                task_ref = None
+                if managed_remote_dispatch:
+                    held_record = preflight_attestation.capability_receipt_record(
+                        attestation_store,
+                        kwargs.get("capability_receipt_id"),
+                        lane_id=lane_id or None,
+                        worktree_path=worktree_path,
+                    )
+                    candidate_task_ref = held_record.get("task_ref") if isinstance(held_record, Mapping) else None
+                    if isinstance(candidate_task_ref, str) and candidate_task_ref.strip():
+                        task_ref = candidate_task_ref.strip()
+            _write_pass_identity(tmp, pass_id=kwargs.get("pass_id"), task_ref=task_ref, lane_id=lane_id)
             rescue_probe: dict[str, Any] = {}
             brief_file = tmp / "brief.md"
             brief_file.write_text(full_prompt, encoding="utf-8")
@@ -11083,30 +11127,12 @@ class RemoteExecAdapter(BackendAdapter):
                 )
             live_preflight_required = live_preflight_required and not native_boundary_authority
 
-            attestation_store = (
-                Path(kwargs["orchestrator_root"])
-                if kwargs.get("orchestrator_root")
-                else preflight_attestation.attestation_root(worktree_path)
-            )
-            task_ref = kwargs.get("task_ref")
-            if not isinstance(task_ref, str) or not task_ref.strip():
-                task_ref = None
-                if managed_remote_dispatch:
-                    held_record = preflight_attestation.capability_receipt_record(
-                        attestation_store,
-                        kwargs.get("capability_receipt_id"),
-                        lane_id=lane_id or None,
-                        worktree_path=worktree_path,
-                    )
-                    candidate_task_ref = held_record.get("task_ref") if isinstance(held_record, Mapping) else None
-                    if isinstance(candidate_task_ref, str) and candidate_task_ref.strip():
-                        task_ref = candidate_task_ref.strip()
             remote_job_identity_fields: tuple[str, str, str] | None = None
             if remote_exec_mode == "detached":
                 raw_pass_id = kwargs.get("pass_id")
                 identity_values = (
                     task_ref.strip() if isinstance(task_ref, str) else "",
-                    lane_id.strip(),
+                    lane_id,
                     raw_pass_id.strip() if isinstance(raw_pass_id, str) else "",
                 )
                 if not all(identity_values):

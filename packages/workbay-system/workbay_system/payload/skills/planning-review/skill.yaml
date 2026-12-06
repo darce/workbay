@@ -2,6 +2,7 @@ name: planning-review
 scope: harness
 description: Use when reviewing task plans, epics, ADRs, or other planning documents.
   Triggers on `make plan-review` and planning review requests.
+  Do not use when reviewing implementation diffs. Use branch-review.
 mode: execution
 context_budget: 120
 makefile_target: plan-review

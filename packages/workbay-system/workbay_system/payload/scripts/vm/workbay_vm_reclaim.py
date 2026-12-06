@@ -63,6 +63,9 @@ DEFAULT_FREE_PCT = 15
 IDLE_VM_NAME = re.compile(r"(?:workbay-[A-Za-z0-9._-]+-202[A-Za-z0-9._-]*|acx-train-[A-Za-z0-9._-]+)\Z")
 IDLE_GATE_NAME = re.compile(r"[A-Za-z0-9._-]+-gate-[A-Za-z0-9._-]+\Z")
 VENV_PREFIX = ".venv-lane-"
+SANDBOX_BASE_PREFIX = ".workbay-sandbox-base-"
+SANDBOX_BASE_SIDECAR = re.compile(r"\.workbay-sandbox-base-([A-Za-z0-9-]+-[0-9a-f]{8})(?:\.tmp\..*)?\Z")
+ANALYSIS_TOMBSTONE = re.compile(r"\.reclaiming-[A-Za-z0-9-]+-[0-9a-f]{8}-[0-9]+-[0-9a-f]{16}\Z")
 IDLE_HOST_CATEGORIES = {"wbfix-": "host_wbfix", "wbscratch-": "host_wbscratch"}
 EXCLUDED = {"workbay-sandbox", "workbay-control-reviews"}
 FILE_CAP = 2 * 1024 * 1024
@@ -1739,12 +1742,13 @@ def _rescue_regular(path, limit, *, digest=False, dir_fd=None):
 
 # Minted by snapshot() after the bounded stash walk, inside the archive's
 # receipt and the fingerprinted capture confirmed by its host.
-_RESCUE_SCOPE = "named-stash-stack-v1"
+_RESCUE_SCOPES = frozenset({"named-stash-stack-v1", "named-stash-stack-v2"})
+_RESCUE_SCOPE = "named-stash-stack-v2"
 
 
 def _rescue_stash_covered(directory, receipt):
     if "capture_scope" in receipt:
-        return receipt["capture_scope"] == _RESCUE_SCOPE
+        return receipt["capture_scope"] in _RESCUE_SCOPES
     # Earlier captures measured ref tips only. They remain usable where
     # there is no named stack. Inspect literal paths without running Git.
     import contextlib
@@ -1784,7 +1788,7 @@ def _rescue_artifact(work, receipt):
     stem = receipt["job_id"]
     if "supersedes_capture" in receipt:
         previous = receipt["supersedes_capture"]
-        if receipt.get("capture_scope") != _RESCUE_SCOPE or not re.fullmatch(r"[0-9a-f]{64}", previous):
+        if receipt.get("capture_scope") not in _RESCUE_SCOPES or not re.fullmatch(r"[0-9a-f]{64}", previous):
             raise ValueError("invalid replacement capture")
         stem += "." + previous
     return work / (stem + ".tar")
@@ -1896,7 +1900,7 @@ def rescue_custody(root, key, deadline=None, *, retiring_job=None, starting_job=
     artifacts = root / ".workbay-rescue"
     if artifacts.is_symlink():
         raise ValueError("invalid rescue directory")
-    if receipt.get("capture_scope") == _RESCUE_SCOPE:
+    if receipt.get("capture_scope") in _RESCUE_SCOPES:
         # Resolve the active native capture and host acknowledgment together.
         # An old lane witness cannot designate a replacement by itself.
         job_id = receipt["job_id"]
@@ -1953,15 +1957,20 @@ def lane_record(path, root):
     if not re.fullmatch(r"(?:[0-9a-f]{64})?", data.get("proven_rescue", "")):
         raise ValueError("release rescue proof invalid")
     paths = data["paths"]
-    allowed = {str(root / key), str(root / f".venv-lane-{key}"), str(root / f".venv-sync-stamp-{key}")}
+    base = root / f"{SANDBOX_BASE_PREFIX}{key}"
+    regular = {str(root / f".venv-sync-stamp-{key}"), str(base)}
+    allowed = {str(root / key), str(root / f".venv-lane-{key}"), *regular}
     if (not isinstance(paths, list) or not paths or any(not isinstance(p, str) for p in paths)
             or len(paths) != len(set(paths)) or not set(paths) <= allowed or str(root / key) not in paths):
         raise ValueError("release paths invalid")
     for value in paths:
         info = Path(value).lstat()
-        expected = stat.S_ISREG if Path(value).name == f".venv-sync-stamp-{key}" else stat.S_ISDIR
+        expected = stat.S_ISREG if value in regular else stat.S_ISDIR
         if not expected(info.st_mode):
             raise ValueError("release path is not a real allowed child")
+    # An older release may not list the base record.
+    if os.path.lexists(base) and not stat.S_ISREG(base.lstat().st_mode):
+        raise ValueError("sandbox base is not a regular file")
     return data
 
 
@@ -2193,6 +2202,41 @@ def idle_lane_lease(root, key):
         raise Refusal("hold", "lane_lease_active")
 
 
+def unlink_sandbox_base_sidecar(path):
+    try:
+        info = path.lstat()
+        if stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid():
+            path.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def remove_sandbox_base_sidecars(root, key):
+    base = root / f"{SANDBOX_BASE_PREFIX}{key}"
+    unlink_sandbox_base_sidecar(base)
+    for path in root.glob(base.name + ".tmp.*"):
+        unlink_sandbox_base_sidecar(path)
+
+
+def reap_orphan_sandbox_base_sidecar(path, key):
+    root = path.parent
+    live_paths = (root / key, root / ".workbay-release" / f"{key}.json",
+                  root / f".workbay-rescue-binding-{key}", root / f".workbay-rescue-custody-{key}.json")
+    if any(os.path.lexists(live) for live in live_paths):
+        return
+    lock = root / f".lane-lock-{key}"
+    with ExitStack() as stack:
+        fd = idle_lock(lock, stack, True)
+        if fd is None:
+            return  # A base record is only published under an existing lane lock.
+        held = os.fstat(fd)
+        if held.st_uid != os.geteuid() or not os.path.samestat(held, lock.lstat()):
+            return
+        idle_lane_lease(root, key)
+        if not any(os.path.lexists(live) for live in live_paths):
+            unlink_sandbox_base_sidecar(path)
+
+
 def idle_tree_size(directory, identity, cutoff, host, deadline):
     """Measure allocated bytes while checking age, ownership, custody and deletion boundaries."""
     root_stat = directory.lstat()
@@ -2343,6 +2387,16 @@ def idle_retention(roots, category_for, *, apply=False, limit=10, deadline=None,
             continue
         dependency_census = DependencyCensus(deadline, sandbox_root)
         for directory in directories:
+            if root == sandbox_root and apply and limit > 0 and time.monotonic() < deadline:
+                sidecar = SANDBOX_BASE_SIDECAR.fullmatch(directory.name)
+                if sidecar:
+                    try:
+                        reap_orphan_sandbox_base_sidecar(directory, sidecar[1])
+                    except (FileNotFoundError, Refusal):
+                        continue
+                    except OSError as exc:
+                        result["errors"].append({"path": str(directory), "reason": str(exc)})
+                    continue
             category = category_for(directory)
             if not category or directory.name.endswith(".git"):
                 continue
@@ -2437,6 +2491,11 @@ def idle_retention(roots, category_for, *, apply=False, limit=10, deadline=None,
                         totals["reclaimed_bytes"] += size
                         row["verdict"] = "reclaimed"
                         dependency_census = DependencyCensus(deadline, sandbox_root)
+                        if root == sandbox_root and not orphan:
+                            try:
+                                remove_sandbox_base_sidecars(root, lane_key)
+                            except OSError as exc:
+                                result["errors"].append({"path": str(directory), "reason": str(exc)})
             except ScanDeadline:
                 row["reason"] = "scan_deadline"
             except (OSError, Refusal, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
@@ -2875,6 +2934,9 @@ def lane_cleanup_record(receipt, completing_intent):
                 return  # A writer has published a newer release for the same key.
         except FileNotFoundError:
             return
+        root = record.parent.parent
+        remove_sandbox_base_sidecars(root, receipt["lane_sandbox_key"])
+        fsync_dir(root)
         record.unlink()
         fsync_dir(record.parent)
 
@@ -3601,6 +3663,9 @@ def recover(root, state, summary, limit, budget, retry_failed=False, intents_onl
     targets = sorted((set() if intents_only else set(root.glob(".reclaiming-*"))) | set(intents))
     remaining = []
     for target in targets:
+        # These tombstones are retried by the dispatch reaper under a lane lock.
+        if ANALYSIS_TOMBSTONE.fullmatch(target.name):
+            continue
         if summary["recovered"] >= limit:
             remaining.append(target.name)
             continue

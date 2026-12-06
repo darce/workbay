@@ -3,6 +3,15 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.4.58] - 2026-12-05
+
+### Fixed
+- Handle read-only `0555` directories during macOS heuristics-canon tar sync.
+- Remove the empty `PYTHONPATH` element from the install rehearsal and stage `host_reservation.py` and `workbay-lane-queue.timer` in its fixture remote.
+
+### Changed
+- Raise dependency floors to `workbay-protocol>=0.3.40` and `workbay-system>=0.4.64`.
+
 ## [0.4.57] - 2026-12-04
 
 ### Changed

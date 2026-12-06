@@ -9,6 +9,8 @@ staged diff, use a precise outcome subject and any required lane prefix or
 helper, then check the remaining work. Leave unrelated, half-finished, and
 ambiguous hunks out.
 
+## Recovery
+
 If the staged work is mixed, unstage the affected staging and isolate the
 slice. If multiple completed slices need grouping, route to Commit2Git's
 **multi-slice mode**.

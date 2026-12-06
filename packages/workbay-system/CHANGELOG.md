@@ -3,6 +3,20 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.4.64] - 2026-12-05
+
+### Added
+- Document `workbay fleet daemon`, `workbay lane inspect`, `workbay lane plan-dag`, and `workbay canon`, and update the state-machine registry.
+
+### Changed
+- Set the bundled and source `remote_agent.sh` boundary runtime to `0.3.66`.
+- Prune over-budget skills, wire prose and skill lints, and hoist the structural AGY `remote_only` hook gate.
+
+### Fixed
+- Fix Bash 3.2 parsing in `remote_agent.sh` by correcting the `_reclaim_analysis_sandbox` case grammar and pairing a heredoc apostrophe.
+- Correct consumer wording in `frozen-acceptance-qualification.md` and remove the internal package path from the shipped `ux-map` skill.
+- Rename the duplicate `test_release_public.py` basename and align the generator round-trip assertion with the compaction payload contract.
+
 ## [0.4.63] - 2026-12-04
 
 ### Changed

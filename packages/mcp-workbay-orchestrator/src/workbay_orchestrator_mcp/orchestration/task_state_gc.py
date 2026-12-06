@@ -23,12 +23,13 @@ from typing import Literal, TypedDict
 from workbay_handoff_mcp.config import RuntimeConfig
 from workbay_handoff_mcp.shared_schema import connect_handoff_db
 from workbay_protocol.state_layout import resolve_state_layout
+from workbay_system.payload.scripts.host import workbay_host_reclaim as state_reclaim
 
 from .invocation_disposition import _LIMIT as _PASS_BYTES_LIMIT
 from .invocation_disposition import _json as _decode_pass_record
 
 DEFAULT_MAX_ITEMS = 500
-DEFAULT_TTL_SECONDS = 86400
+DEFAULT_TTL_SECONDS = state_reclaim.TASK_STATE_TTL
 _PASS_NAME = re.compile(r"offload-pass-([A-Za-z0-9][A-Za-z0-9._-]*)\.json")
 _PASS_LIFECYCLE_LOCK = re.compile(r"\.(offload-pass-.+\.json)\.(?:api-invocation|publication)\.lifecycle\.lock")
 _SCRATCH_PREFIXES = ("probe-", "preflight-")
@@ -45,6 +46,18 @@ _SAMPLE_LIMIT = 10
 _LOG = logging.getLogger(__name__)
 
 
+class GcFamily(TypedDict):
+    scanned: int
+    eligible: int
+    eligible_bytes: int
+    admitted: int
+    admitted_bytes: int
+    deleted: int
+    protected: int
+    bytes_reclaimed: int
+    skipped_held: dict[str, int]
+
+
 class GcReceipt(TypedDict):
     scanned: int
     eligible: int
@@ -53,6 +66,9 @@ class GcReceipt(TypedDict):
     skipped_held_lock: int
     bytes_reclaimed: int
     dry_run: bool
+    families: dict[str, GcFamily]
+    skipped_held: dict[str, int]
+    next_cursor: str | None
 
 
 class ArchiveAudit(TypedDict):
@@ -240,6 +256,7 @@ def scan_task_state_gc(
     ttl_seconds: int = DEFAULT_TTL_SECONDS,
     active_locks: Iterable[str | Path] = (),
     open_custody_holds: Iterable[str | Path] = (),
+    after: str | None = None,
 ) -> GcReceipt:
     """Classify a batch without creating files or removing any candidates."""
     return apply_task_state_gc(
@@ -248,6 +265,7 @@ def scan_task_state_gc(
         ttl_seconds=ttl_seconds,
         active_locks=active_locks,
         open_custody_holds=open_custody_holds,
+        after=after,
     )
 
 
@@ -259,12 +277,12 @@ def apply_task_state_gc(
     active_locks: Iterable[str | Path] = (),
     open_custody_holds: Iterable[str | Path] = (),
     dry_run: bool = True,
+    after: str | None = None,
 ) -> GcReceipt:
-    """Recheck a top-level batch in place and remove up to `max_items` files.
+    """Recheck disposable task-state entries and reclaim up to `max_items`.
 
-    Protection lists accept basenames or paths. Custody holds protect a
-    pass's sidecars and may also be named by pass ID. The limit counts
-    eligible entries, so retained entries cannot prevent batches advancing.
+    Protection lists accept basenames or paths, including a plan-review round
+    directory. Pass custody may also be named by pass ID.
     """
     if type(max_items) is not int or max_items < 1:
         raise ValueError("max_items must be a positive integer")
@@ -280,8 +298,13 @@ def apply_task_state_gc(
         skipped_held_lock=0,
         bytes_reclaimed=0,
         dry_run=dry_run,
+        families={},
+        skipped_held={},
+        next_cursor=None,
     )
     cutoff = time.time_ns() - ttl_seconds * 1_000_000_000
+    active_locks = tuple(active_locks)
+    open_custody_holds = tuple(open_custody_holds)
     active = {Path(path).name for path in active_locks}
     held_passes = {Path(path).name for path in open_custody_holds}
     root = Path(state_dir).expanduser()
@@ -290,9 +313,26 @@ def apply_task_state_gc(
     except FileNotFoundError:
         return receipt
     try:
+        sweep = state_reclaim.sweep_task_state(
+            root, max_items=max_items, ttl_seconds=ttl_seconds, dry_run=dry_run,
+            active_locks=active_locks, open_custody_holds=open_custody_holds,
+            after=after,
+        )
+        receipt["scanned"] = sweep["scanned"]
+        receipt["eligible"] = sweep["eligible"]
+        receipt["deleted"] = sweep["deleted"]
+        receipt["bytes_reclaimed"] = sweep["bytes_reclaimed"]
+        receipt["next_cursor"] = sweep["next_cursor"]
+        receipt["families"] = sweep["families"]
+        receipt["skipped_held"] = sweep["skipped_held"]
+        receipt["skipped_held_lock"] = sweep["skipped_held"].get("lock", 0)
+        receipt["protected"] = sweep["protected"] - receipt["skipped_held_lock"]
+        legacy_limit = max_items - sweep["admitted"] + sweep["eligible"]
         for name in sorted(os.listdir(directory)):
-            if receipt["eligible"] >= max_items:
+            if receipt["eligible"] >= legacy_limit:
                 break
+            if state_reclaim.task_state_family(name) is not None:
+                continue
             receipt["scanned"] += 1
             try:
                 classification, size = _gc_entry(
@@ -305,6 +345,8 @@ def apply_task_state_gc(
                 )
             except _HeldLock:
                 receipt["skipped_held_lock"] += 1
+                reasons = receipt["skipped_held"]
+                reasons["lock"] = reasons.get("lock", 0) + 1
                 continue
             except FileNotFoundError:
                 receipt["protected"] += 1
@@ -418,9 +460,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--db-path", help="Archive database. Defaults to handoff.db under the state directory.")
     parser.add_argument("--max-items", type=int, default=DEFAULT_MAX_ITEMS)
     parser.add_argument("--ttl-seconds", type=int, default=DEFAULT_TTL_SECONDS)
+    parser.add_argument("--after", help="Resume inspection from the previous receipt's next_cursor.")
     parser.add_argument("--active-lock", action="append", default=[], help="Protect a named lock. Repeat as needed.")
     parser.add_argument(
-        "--held-pass", action="append", default=[], help="Protect sidecars of a pass ID or file in external custody."
+        "--held-pass", action="append", default=[], help="Protect a pass ID or path in external custody."
     )
     parser.add_argument("--json", action="store_true", help="Emit a compact JSON receipt.")
     args = parser.parse_args(argv)
@@ -449,6 +492,7 @@ def main(argv: list[str] | None = None) -> int:
                     active_locks=args.active_lock,
                     open_custody_holds=args.held_pass,
                     dry_run=not args.apply,
+                    after=args.after,
                 )
             )
             exit_code = 0

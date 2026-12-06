@@ -1,6 +1,7 @@
 name: commit2git
 description: Split uncommitted changes into clean commits grouped by completed slice
   or sub-feature while staying in the current worktree.
+  Do not use when one isolated slice is ready to commit. Use subfeature-committer.
 mode: advisory
 context_budget: 200
 makefile_target: null

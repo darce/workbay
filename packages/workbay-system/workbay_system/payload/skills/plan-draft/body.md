@@ -54,23 +54,6 @@ This skill owns triage only. It records planning-mode findings and a planning-mo
 6. Summarize whether the artifact should proceed directly to `planning-review` or be revised first.
 7. When triage is complete and the on-main `MAINT-*` row is no longer needed, close it with `make plan-done TASK=<maint-ref>` (not `make task-finish`).
 
-## Common Rationalizations
-
-| Rationalization | Why it fails | Required action |
-|---|---|---|
-| "Analysis already found issues, so the formal review can be skipped." | Analysis is triage, not the planning gate. It does not produce the required formal planning-review run. | Still run `planning-review`. |
-| "I can just leave the issues in chat because this is only advisory." | Advisory findings still need durable ids so planners can fix or defer them. | Record them in MCP with `review_mode="planning"`. |
-| "The document is short, so detailed passes are unnecessary." | Short plans can still hide stale assumptions or missing rollout details. | Run every analysis pass anyway. |
-
-## Red Flags
-
-| Flag | Re-entry point |
-|---|---|
-| Analysis is about to approve a document without touching the constitution or code anchors | Step 1: load the missing anchor. |
-| Findings are being recorded without `review_mode="planning"` | Step 3: correct the write mode before continuing. |
-| The review run session starts with `plan-analyze-` | Step 5: drop the retired prefix; record the triage run without it. |
-| Cited `path:symbol` anchors were not looked up with search tools | Step 3: confirm each anchor via `search_graph` / `search_code` (or file read) before inventing-API findings. |
-
 ## Recovery
 
 - If the artifact is too broad, narrow the pass to the next planning slice instead of loading half the repo.

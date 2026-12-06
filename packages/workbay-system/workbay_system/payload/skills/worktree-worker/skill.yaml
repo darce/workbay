@@ -1,6 +1,7 @@
 name: worktree-worker
 description: Execute a delegated slice inside a worktree lane. Query scope from MCP,
   stay in owned paths, run lane-local tests, hand back merge-ready reports.
+  Do not use when coordinating or merging other workers' lanes.
 mode: execution
 context_budget: 180
 makefile_target: lane-run

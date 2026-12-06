@@ -950,6 +950,7 @@ def run_lane_exec(
             # remote_exec.resolve_dispatch_test_cmd). Do not fold the row
             # into test_cmd here — that would hide a falsy carrier.
             lane_test_cmd=lane_test_cmd,
+            task_ref=task_ref,
             lane_id=lane_id,
             orchestrator_root=orchestrator_root,
             # implementation note S1.3: per-cycle decision_ts for pre_spawn. Adapters that

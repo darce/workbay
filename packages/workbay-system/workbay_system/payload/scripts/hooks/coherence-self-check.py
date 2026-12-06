@@ -35,11 +35,12 @@ _PLUGIN_RUNNER_PATHS = {"./hooks/run.py", "hooks/run.py"}
 
 
 def _workspace_root() -> str:
-    from resolve_handoff_src import workspace_env_anchor
-
-    # Per-harness anchors via the shared helper; VS Code / Codex spawn hooks
-    # with cwd = workspace root.
-    return workspace_env_anchor() or os.getcwd()
+    # Match resolve_handoff_src.workspace_env_anchor's lookup order.
+    for name in ("CLAUDE_PROJECT_DIR", "GROK_WORKSPACE_ROOT"):
+        value = os.environ.get(name, "")
+        if value.strip():
+            return value
+    return os.getcwd()
 
 
 def _iter_command_strings(node: object) -> list[str]:
@@ -79,14 +80,15 @@ def _command_path_tokens(command: str, *, plugin: bool) -> list[tuple[str, bool,
             tokens.extend(_command_path_tokens(shlex.join(inner), plugin=plugin))
         return tokens
     tokens = []
+    handler_index = -1
     for index, raw_word in enumerate(words):
+        if index < handler_index:
+            continue
         word = _ENV_ANCHOR_RE.sub("", raw_word)
         if word in _INTERPRETERS or word.startswith("-"):
             continue
         runner_handler = (
-            plugin
-            and index > 0
-            and words[index - 1] in _PLUGIN_RUNNER_PATHS
+            index == handler_index
             and raw_word not in {"", ".", ".."}
             and "/" not in raw_word
             and "\\" not in raw_word
@@ -94,6 +96,13 @@ def _command_path_tokens(command: str, *, plugin: bool) -> list[tuple[str, bool,
         if runner_handler or "/" in word or word.endswith((".py", ".sh")):
             plugin_relative = plugin and (raw_word.startswith("./") or raw_word in _PLUGIN_RUNNER_PATHS)
             tokens.append((word, plugin_relative, runner_handler))
+        if plugin and raw_word in _PLUGIN_RUNNER_PATHS:
+            handler_index = index + 1
+            while handler_index < len(words):
+                option, equals, _ = words[handler_index].partition("=")
+                if option not in {"--event", "--tools"}:
+                    break
+                handler_index += 1 if equals else 2
     return tokens
 
 

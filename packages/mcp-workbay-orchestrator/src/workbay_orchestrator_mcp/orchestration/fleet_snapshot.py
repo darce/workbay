@@ -17,11 +17,12 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
+from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 
 from workbay_handoff_mcp.config import RuntimeConfig
@@ -29,6 +30,7 @@ from workbay_handoff_mcp.shared_schema import bounded_handoff_read
 from workbay_protocol import reasoning_effort as model_routing
 
 from . import host_resources as host
+from .fleet_lineage import _id as _node_id
 from .fleet_lineage import build_lineage_tree as build_lineage_tree
 
 MAX_RECORD_BYTES = 128 * 1024**2
@@ -38,6 +40,10 @@ REFRESH_SECONDS = 30.0
 CACHE_FRESH_SECONDS = 60.0
 VM_FRESH_SECONDS = 120.0
 _TERMINAL_LANES = frozenset({"merged", "closed", "closed_stale"})
+_OBSERVED_PASS_OWNERSHIP = {"running": "nonterminal", "pending": "nonterminal", "dispatching": "nonterminal"}
+_LANE_NODE_FIELDS = dict(
+    node_kind="lane", parent_id=None, level=None, in_critical_path=False, remote_exec_mode="unknown", orca_session_id=None,
+)
 _OBSERVER_SLOT = threading.Lock()
 _VM_OBSERVER_SLOT = threading.Lock()
 _NATIVE_VM_RUNNER = subprocess.run
@@ -600,6 +606,7 @@ def _passes(state, entries, budget, hours):
             markers.setdefault(data["pass_id"], []).append((_timestamp(data.get("written_at")), str(path)))
     markers_complete = not budget.issues
     passes = []
+    lane_modes = defaultdict(set)
     for path, info in entries:
         budget.check()
         if not (path.name.startswith("offload-pass-") and path.suffix == ".json") or info.st_mtime < cutoff:
@@ -655,6 +662,11 @@ def _passes(state, entries, budget, hours):
         row.update(remote_exec_mode=mode if mode in ("attached", "detached") else None,
                    remote_exec_mode_quality="known" if mode in ("attached", "detached") else "unknown",
                    remote_exec_mode_source="pass_state.remote_exec_mode" if mode in ("attached", "detached") else None)
+        selection_mode = _summary_mapping(payload.get("remote_exec_selection")).get("mode")
+        if _summary_text(row["task_ref"]) and _summary_text(row["lane_id"]):
+            for stamp in (mode, selection_mode):
+                if stamp in ("attached", "detached"):
+                    lane_modes[row["task_ref"], row["lane_id"]].add(stamp)
         matches = markers.get(pass_id, [])
         matches.sort(key=lambda pair: (pair[0] is None, pair[0] or 0, pair[1]))
         ordered = all(stamp is not None for stamp, _ in matches)
@@ -697,10 +709,8 @@ def _passes(state, entries, budget, hours):
         # Do not infer terminality from arbitrary status/outcome strings. This
         # is only a positive owner hold; absent proof remains ownership_unknown.
         for directory in directories:
-            ownership[directory] = (
-                "nonterminal" if row["status"] in {"running", "pending", "dispatching"} else "unknown"
-            )
-    return passes, ownership
+            ownership[directory] = _OBSERVED_PASS_OWNERSHIP.get(row["status"], "unknown")
+    return passes, ownership, lane_modes
 
 
 def _pass_tokens(result, source):
@@ -770,6 +780,152 @@ def _ledger(runtime, budget, hours):
     except Exception as exc:
         budget.issues.add(f"ledger:{type(exc).__name__}")
         return [], [], dict(_unknown(f"{type(exc).__name__}: {exc}"), path=str(runtime.db_path))
+
+
+def _orca_nodes(state_dir, budget):
+    if state_dir is None:
+        return [], _unknown("state_dir_unavailable")
+    path = Path(state_dir) / "orca-sessions.json"
+    try:
+        payload, source = _read(path, budget)
+    except RecursionError:
+        budget.issues.add("invalid_json")
+        return [], dict(_unknown("invalid_json"), path=str(path))
+    if payload is None:
+        return [], source
+    rows = payload.get("nodes")
+    if type(payload.get("schema_version")) is not int or payload["schema_version"] != 1 or not isinstance(rows, list):
+        budget.issues.add("invalid_orca_session_state")
+        return [], dict(source, state="unknown", reason="invalid_orca_session_state")
+    if len(rows) > MAX_FILES:
+        budget.issues.add("orca_nodes_limit")
+        return [], dict(source, state="unknown", reason="orca_nodes_limit")
+
+    nodes, duplicates = {}, set()
+    edges_read = 0
+    for row in rows:
+        budget.check()
+        if not isinstance(row, dict):
+            continue
+        kind = row.get("node_kind")
+        task_ref, local_id = _summary_text(row.get("task_ref")), _summary_text(row.get("id"))
+        if kind not in ("subagent", "swarm_worker") or task_ref is None or local_id is None:
+            continue
+        try:
+            node_id = _node_id(kind, task_ref, local_id)
+        except UnicodeError:
+            continue
+        if node_id in nodes:
+            duplicates.add(node_id)
+            continue
+        deps = row.get("depends_on")
+        if isinstance(deps, list):
+            edges_read += len(deps)
+            if edges_read > MAX_FILES:
+                budget.issues.add("orca_edges_limit")
+                return [], dict(source, state="unknown", reason="orca_edges_limit")
+        dependencies = sorted(set(deps)) if isinstance(deps, list) and all(_summary_text(d) for d in deps) else None
+        mode = row.get("remote_exec_mode")
+        nodes[node_id] = dict(
+            _LANE_NODE_FIELDS, id=node_id, task_ref=task_ref, lane_id=None, node_kind=kind,
+            parent_id=_summary_text(row.get("parent_id")), depends_on=dependencies,
+            remote_exec_mode=mode if mode in ("attached", "detached") else "unknown",
+            orca_session_id=_summary_text(row.get("orca_session_id")),
+        )
+    if duplicates or len(nodes) != len(rows):
+        budget.issues.add("invalid_orca_nodes")
+        source = dict(source, state="unknown", reason="invalid_orca_nodes")
+    return [node for node_id, node in nodes.items() if node_id not in duplicates], source
+
+
+def _rank_dag(nodes, budget):
+    """Rank explicit prerequisites with Kahn's algorithm, then mark longest paths."""
+    dependencies = {key: node["depends_on"] for key, node in nodes.items() if node["depends_on"] is not None}
+    sorter = TopologicalSorter(dependencies)
+    # The sorter can still yield the acyclic portion when a cycle prevents
+    # progress. Leave undefined predecessors unfinished so their dependents
+    # also keep a null level.
+    with suppress(CycleError):
+        sorter.prepare()
+    order = []
+    while ready := sorter.get_ready():
+        resolved = [key for key in ready if key in dependencies]
+        for key in resolved:
+            budget.check()
+            nodes[key]["level"] = max((nodes[parent]["level"] + 1 for parent in dependencies[key]), default=0)
+        sorter.done(*resolved)
+        order.extend(resolved)
+
+    if not order or len(order) != len(nodes):
+        return
+    deepest = max(nodes[key]["level"] for key in order)
+    critical = {key for key in order if nodes[key]["level"] == deepest}
+    for key in reversed(order):
+        budget.check()
+        if key in critical:
+            nodes[key]["in_critical_path"] = True
+            predecessor_level = nodes[key]["level"] - 1
+            critical.update(parent for parent in dependencies[key] if nodes[parent]["level"] == predecessor_level)
+
+
+def _dag_lane_mode(pass_modes, plan_node):
+    stamps = set(pass_modes)
+    for worker in plan_node.get("workers", ()):
+        mode = _summary_mapping(worker.get("remote_exec_mode")).get("mode")
+        if worker.get("presence_kind") == "live" and mode in ("attached", "detached"):
+            stamps.add(mode)
+    if len(stamps) == 1:
+        return stamps.pop()
+    return "unknown"
+
+
+def _project_dag(snapshot, session_nodes, lane_modes, budget):
+    lanes = {(row["task_ref"], row["lane_id"]): row for row in snapshot["lanes"]}
+    tasks = defaultdict(dict)
+
+    def add_lane(task_ref, lane_id, node_id, plan_node):
+        budget.check()
+        key = (task_ref, lane_id)
+        tasks[task_ref][node_id] = dict(
+            _LANE_NODE_FIELDS, id=node_id, task_ref=task_ref, lane_id=lane_id, depends_on=None,
+            remote_exec_mode=_dag_lane_mode(lane_modes.get(key, ()), plan_node),
+        )
+
+    for task in snapshot["plan"]["tasks"]:
+        if task["graph_state"] != "available":
+            continue
+        task_ref = task["task_ref"]
+        plan_ids = {}
+        for node in task["nodes"]:
+            lane_id = node["lane_id"]
+            node_id = _node_id("lane", task_ref, lane_id)
+            add_lane(task_ref, lane_id, node_id, node)
+            plan_ids[node["id"]] = node_id
+        if len(plan_ids) != len(task["nodes"]):
+            continue  # Ambiguous plan-item identity leaves the lane graph unresolved.
+        prerequisites = defaultdict(set)
+        for edge in task["edges"]:
+            budget.check()
+            prerequisites[plan_ids[edge["target"]]].add(plan_ids[edge["source"]])
+        for node_id in plan_ids.values():
+            tasks[task_ref][node_id]["depends_on"] = sorted(prerequisites[node_id])
+
+    for task_ref, lane_id in lanes:
+        node_id = _node_id("lane", task_ref, lane_id)
+        if node_id not in tasks[task_ref]:
+            add_lane(task_ref, lane_id, node_id, {})
+    for node in session_nodes:
+        tasks[node["task_ref"]][node["id"]] = node
+    for nodes in tasks.values():
+        _rank_dag(nodes, budget)
+
+    lane_rows = []
+    for lane in snapshot["lanes"]:
+        budget.check()
+        task_ref, lane_id = lane["task_ref"], lane["lane_id"]
+        node = tasks[task_ref][_node_id("lane", task_ref, lane_id)]
+        lane_rows.append(dict(lane, **{field: node[field] for field in _LANE_NODE_FIELDS}))
+    return sorted((node for nodes in tasks.values() for node in nodes.values()), key=lambda node: node["id"]), lane_rows
 
 
 def _positive(value, name):
@@ -1570,8 +1726,8 @@ def build_snapshot(root, *, hours=24, census_days=7, vm=True, runner=subprocess.
         admission = _admission(root, budget)
         publish(admission=admission, host=admission.get("host", seed["host"]))
         entries = _entries(runtime.state_dir, budget)
-        passes, owners = _passes(runtime.state_dir, entries, budget, hours)
-        publish(passes=passes)
+        passes, owners, lane_modes = _passes(runtime.state_dir, entries, budget, hours)
+        publish(passes=passes, _lane_modes=lane_modes)
         lanes, metrics, source = _ledger(runtime, budget, hours)
         by_lane = {}
         for row in passes:
@@ -1583,6 +1739,7 @@ def build_snapshot(root, *, hours=24, census_days=7, vm=True, runner=subprocess.
             budget.check()
             key = (lane["task_ref"], lane["lane_id"])
             lane.update(
+                _LANE_NODE_FIELDS,
                 pass_ids=by_lane.get(key, []), observed_at=lane.get("updated_at"), state=_state(lane.get("updated_at"))
             )
             updated = _timestamp(lane.get("updated_at"))
@@ -1619,6 +1776,7 @@ def build_snapshot(root, *, hours=24, census_days=7, vm=True, runner=subprocess.
         publish(spool=_census(runtime.state_dir, entries, budget, census_days, owners))
 
     snapshot = _bounded(seed, collect, max(0, deadline - time.monotonic()))
+    lane_modes = snapshot.pop("_lane_modes", {})
     if vm_observer:
         done, result = vm_observer
         done.wait(max(0, deadline - time.monotonic()))
@@ -1657,6 +1815,31 @@ def build_snapshot(root, *, hours=24, census_days=7, vm=True, runner=subprocess.
         if completed and "deadline" not in plan["limits_hit"]:
             plan["state"] = completed["state"]
         snapshot["plan"] = plan
+
+    snapshot.update(nodes=[], orca_sessions=_unknown("deadline"))
+    bytes_before_dag = snapshot.get("bytes_parsed", 0) + snapshot["plan"].get("bytes_parsed", 0)
+    dag = dict(partial=True, limits_hit=["deadline"], bytes_parsed=bytes_before_dag)
+    remaining = deadline - time.monotonic()
+    if remaining > 0:
+        def collect_dag(budget, publish):
+            budget.deadline = min(budget.deadline, deadline)
+            budget.bytes_read = bytes_before_dag
+            session_nodes, source = _orca_nodes(snapshot.get("state_dir"), budget)
+            publish(bytes_parsed=budget.bytes_read, limits_hit=sorted(budget.issues))
+            nodes, lanes = _project_dag(snapshot, session_nodes, lane_modes, budget)
+            publish(nodes=nodes, lanes=lanes, orca_sessions=source)
+
+        dag = _bounded(dag, collect_dag, remaining)
+    if "orca_sessions" in dag:
+        snapshot.update(nodes=dag["nodes"], lanes=dag["lanes"], orca_sessions=dag["orca_sessions"])
+    elif dag["limits_hit"]:
+        snapshot["orca_sessions"] = _unknown(dag["limits_hit"][0])
+    snapshot["bytes_parsed"] = dag["bytes_parsed"]
+    if dag["partial"]:
+        snapshot["partial"] = True
+        snapshot["limits_hit"] = sorted(set(snapshot["limits_hit"]).union(dag["limits_hit"]))
+        if snapshot["state"] == "fresh":
+            snapshot["state"] = "partial"
     snapshot["elapsed_s"] = time.monotonic() - started
     return snapshot
 

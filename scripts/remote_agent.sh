@@ -425,7 +425,7 @@ PROBE_TRUST_SH
 
 # The mcp-workbay-orchestrator release this transport renders against. It must
 # equal packages/mcp-workbay-orchestrator/pyproject.toml at the same tag.
-_BOUNDARY_RUNTIME_VERSION=0.3.65
+_BOUNDARY_RUNTIME_VERSION=0.3.66
 # One resolver for every WorkBay control-plane import on the VM: the codex
 # model-boundary handshake, analysis classifier and harvest, and self-verify.
 # Dispatch and doctor ship this same text, so both select the same interpreter.
@@ -705,6 +705,272 @@ _review_cycle_bridge() {
         _review_cycle_resolve_python "${_src%/packages}" || return 1
     PYTHONPATH="${_src}/mcp-workbay-orchestrator/src:${_src}/mcp-workbay-handoff/src:${_src}/workbay-protocol/src${PYTHONPATH:+:$PYTHONPATH}" \
         "${_review_cycle_python[@]}" -c 'import sys; from workbay_orchestrator_mcp.orchestration.review_cycle_dispatch import shell_entry, shell_collect; sys.argv.pop(1) if sys.argv[1] == "collect" else None; shell_collect() if len(sys.argv) == 4 else shell_entry()' "$@"
+}
+
+_sandbox_git_probe() {
+    timeout -k 1 3 env -u GIT_CONFIG -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT \
+        GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_NO_LAZY_FETCH=1 \
+        git --no-replace-objects --no-optional-locks -c core.fsmonitor=false \
+        -c core.hooksPath=/dev/null -c protocol.allow=never -c log.showSignature=false "$@"
+}
+
+# Vet the sandbox config before pristine-base probes or a warm history comparison.
+_sandbox_vet_git_config() {
+    local git_dir="$1/.git" config
+    [ -d "$git_dir" ] && [ ! -L "$git_dir" ] && [ -f "$git_dir/config" ] && [ ! -L "$git_dir/config" ] || return 2
+    config=$(_sandbox_git_probe --git-dir="$git_dir" --work-tree="$1" \
+        config --file "$git_dir/config" --no-includes --name-only --list) || return 2
+    if [[ "$config" =~ (^|$'\n')(alias|credential|diff|extensions|fetch|filter|format|gpg|http|include|includeif|protocol|remote|uploadpack|url)\. ||
+          "$config" =~ (^|$'\n')(core\.(alternaterefscommand|askpass|checkstat|editor|fsmonitor|gitproxy|hookspath|ignorestat|pager|sshcommand|worktree)|log\.showsignature)($'\n'|$) ]]; then
+        return 2
+    fi
+}
+
+# Status 2 stops warm replacement when a Git probe is unsafe or fails.
+_sandbox_is_pristine_base() {
+    local identity expected_commit expected_tree commits head tracked untracked
+    local git_dir="$1/.git" record="$2"
+    local -a probe=(_sandbox_git_probe --git-dir="$git_dir" --work-tree="$1")
+    _sandbox_vet_git_config "$1" || return 2
+    [ -f "$record" ] && [ ! -L "$record" ] && [ -O "$record" ] || return 1
+    identity=$(cat -- "$record") || return 1
+    [[ "$identity" =~ ^([0-9a-f]{40})\ ([0-9a-f]{40})$ ]] || return 1
+    expected_commit=${BASH_REMATCH[1]}
+    expected_tree=${BASH_REMATCH[2]}
+    # A detached HEAD can contain work outside --all, so check it separately.
+    commits=$("${probe[@]}" rev-list --all --max-count=2) || return 2
+    [ "$commits" = "$expected_commit" ] || return 1
+    head=$("${probe[@]}" rev-parse HEAD 'HEAD^{tree}') || return 2
+    [ "$head" = "$expected_commit"$'\n'"$expected_tree" ] || return 1
+    if [ -e "$git_dir/shallow" ] || [ -L "$git_dir/shallow" ]; then
+        [ -f "$git_dir/shallow" ] && [ ! -L "$git_dir/shallow" ] &&
+            printf '%s\n' "$expected_commit" | cmp -s -- "$git_dir/shallow" - || return 1
+    fi
+    tracked=$("${probe[@]}" status --porcelain --untracked-files=no --ignore-submodules=none) || return 2
+    [ -z "$tracked" ] || return 1
+    # Index bits can hide tracked edits from porcelain status.
+    tracked=$("${probe[@]}" ls-files -v | LC_ALL=C awk '/^[a-zS] / {hidden=1} END {print hidden+0}') || return 2
+    [ "$tracked" = 0 ] || return 1
+    untracked=$("${probe[@]}" ls-files --others --exclude-standard) || return 2
+    [ -z "$untracked" ]
+}
+
+_remove_sandbox_base_sidecars() {
+    local record="$1/.workbay-sandbox-base-$2" path
+    for path in "$record" "$record".tmp.*; do
+        if [ -f "$path" ] && [ ! -L "$path" ] && [ -O "$path" ]; then
+            rm -f -- "$path" || return 1
+        fi
+    done
+}
+
+# Analysis tombstones were authorized by the pristine-base proof at rename.
+# Follow-up dispatches inherit their own fence and probe other lanes without waiting.
+_reap_analysis_tombstones() {
+    timeout -k 1 "$4" python3 -I -S - "$1" "$2" "$3" <<'PYTOMBSTONES'
+from contextlib import ExitStack
+import errno
+import fcntl
+import os
+import re
+import stat
+import subprocess
+import sys
+
+root, lane_key, inherited_fd = sys.argv[1:]
+pattern = re.compile(r"\.reclaiming-([A-Za-z0-9-]+-[0-9a-f]{8})-[0-9]+-[0-9a-f]{16}")
+uid = os.geteuid()
+failed = False
+with os.scandir(root) as entries:
+    for entry in entries:
+        match = pattern.fullmatch(entry.name)
+        if not match or (lane_key and match[1] != lane_key):
+            continue
+        lock = os.path.join(root, ".lane-lock-" + match[1])
+        with ExitStack() as stack:
+            try:
+                original = os.lstat(lock)
+                if not stat.S_ISREG(original.st_mode) or original.st_uid != uid:
+                    failed |= bool(inherited_fd)
+                    continue
+                if inherited_fd:
+                    fd = int(inherited_fd)
+                else:
+                    fd = os.open(lock, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                    stack.callback(os.close, fd)
+                held = os.fstat(fd)
+                if not os.path.samestat(held, original):
+                    failed |= bool(inherited_fd)
+                    continue
+                if not inherited_fd:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if not os.path.samestat(held, os.lstat(lock)):
+                    failed |= bool(inherited_fd)
+                    continue
+            except OSError as exc:
+                # A non-inherited probe can encounter a missing or busy lock.
+                failed |= bool(inherited_fd) or exc.errno == errno.EBADF
+                continue
+            try:
+                info = os.lstat(entry.path)
+            except OSError:
+                continue
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid:
+                continue
+            result = subprocess.run(["rm", "-rf", "--one-file-system", "--", entry.path], pass_fds=(fd,))
+            if result.returncode or os.path.lexists(entry.path):
+                failed = True
+sys.exit(int(failed))
+PYTOMBSTONES
+}
+
+_bounded_postrun_ssh() {
+    local budget="$1"
+    shift
+    # The host can lack GNU timeout. Keep stdin for the remote script and
+    # leave the caller's dispatch time for result publication.
+    if [ "$TIMEOUT" -gt 0 ]; then
+        local remaining=$(( BUILD_START_TS + TIMEOUT - $(date +%s) - 1 ))
+        [ "$remaining" -gt 0 ] || return 125
+        [ "$remaining" -ge "$budget" ] || budget="$remaining"
+    fi
+    python3 -c '
+import subprocess
+import sys
+
+try:
+    status = subprocess.run(sys.argv[2:], timeout=int(sys.argv[1])).returncode
+    sys.exit(124 if status == 125 else status)  # 125 is reserved for pre-SSH exhaustion.
+except (OSError, subprocess.TimeoutExpired):
+    sys.exit(124)
+' "$budget" "${SSH[@]}" "$@"
+}
+
+_reclaim_analysis_sandbox() {
+    local args response reason
+    args=$(printf '%q ' "$AGENT_ROOT" "$LANE_KEY" "$DISPATCH_NONCE" "$REVIEW_KIND")
+    if response=$(
+        {
+            declare -f _sandbox_git_probe _sandbox_vet_git_config _sandbox_is_pristine_base \
+                _remove_sandbox_base_sidecars _reap_analysis_tombstones
+            cat <<'ANALYSIS_RECLAIM'
+# BEGIN ANALYSIS_SANDBOX_RECLAIM
+set -euo pipefail
+retain() { printf 'RETAIN:%s\n' "$1"; exit 0; }
+[ "$4" = analysis ] || retain review_kind
+[[ "$2" =~ ^[A-Za-z0-9-]+-[0-9a-f]{8}$ && "$3" =~ ^[0-9]+-[0-9a-f]{16}$ ]] || retain identity
+if [[ "$1" = /* ]]; then root="$1"; else root="$HOME/$1"; fi
+root=$(cd -P -- "$root" && pwd -P) || retain root_unavailable
+sbx="$root/$2"
+lock="$root/.lane-lock-$2"
+base_record="$root/.workbay-sandbox-base-$2"
+[ -f "$lock" ] && [ ! -L "$lock" ] && [ -O "$lock" ] || retain lane_lock_unavailable
+exec 8<"$lock" || retain lane_lock_unavailable
+flock -n 8 || retain lane_lock_busy
+_reap_analysis_tombstones "$root" "$2" 8 3 ||
+    echo "remote_agent: analysis tombstone sweep incomplete for lane $2" >&2
+python3 -I -S - "$lock" <<'PY' || retain lane_lock_changed
+import os, stat, sys
+held, current = os.fstat(8), os.lstat(sys.argv[1])
+sys.exit(not (stat.S_ISREG(held.st_mode) and held.st_uid == os.geteuid() and os.path.samestat(held, current)))
+PY
+for hold in "$root/.lane-live-$2" "$root/.workbay-rescue-binding-$2" "$root/.workbay-rescue-custody-$2.json"; do
+    if [ -e "$hold" ] || [ -L "$hold" ]; then retain lease_or_rescue; fi
+done
+generation="$sbx/.git/workbay-analysis-generation"
+[ -d "$sbx" ] && [ ! -L "$sbx" ] && [ -O "$sbx" ] &&
+    [ -f "$sbx/.workbay-lane-sandbox" ] && [ ! -L "$sbx/.workbay-lane-sandbox" ] &&
+    [ -d "$sbx/.git" ] && [ ! -L "$sbx/.git" ] &&
+    [ -f "$generation" ] && [ ! -L "$generation" ] || retain sandbox_generation_unknown
+IFS= read -r nonce <"$generation" && [ "$nonce" = "$3" ] || retain sandbox_generation_changed
+_sandbox_is_pristine_base "$sbx" "$base_record" || retain sandbox_not_pristine
+# Only the dispatch user can enter a freshly materialized private sandbox.
+# Check every observable cwd and keep the sandbox if an owned cwd is opaque.
+if ! python3 -I -S - "$sbx" <<'PY'
+import os
+import sys
+from pathlib import Path
+
+sandbox = sys.argv[1]
+if Path(sandbox).stat().st_mode & 0o077:
+    sys.exit(1)
+os.readlink("/proc/self/cwd")
+for pid in Path("/proc").iterdir():
+    if not pid.name.isdecimal():
+        continue
+    try:
+        cwd = os.readlink(pid / "cwd").removesuffix(" (deleted)")
+    except FileNotFoundError:
+        continue  # exited, zombie or kernel thread without a cwd
+    except PermissionError:
+        try:
+            if pid.stat().st_uid == os.getuid():
+                raise
+        except FileNotFoundError:
+            pass
+        continue
+    if cwd == sandbox or cwd.startswith(sandbox + "/"):
+        sys.exit(1)
+PY
+then
+    retain live_cwd_or_probe_unknown
+fi
+tombstone="$root/.reclaiming-$2-$nonce"
+# Keep the move atomic even if the filesystem refuses the rename.
+if [ -e "$tombstone" ] || [ -L "$tombstone" ] ||
+    ! python3 -I -S -c 'import os, sys; os.rename(sys.argv[1], sys.argv[2])' "$sbx" "$tombstone"; then
+    retain rename_failed
+fi
+printf '%s\n' DELETING
+_remove_sandbox_base_sidecars "$root" "$2"
+# The cache reaper owns the reference census for the external venv target.
+rm -rf --one-file-system -- "$tombstone"
+[ ! -e "$tombstone" ] && [ ! -L "$tombstone" ] || exit 1
+printf '%s\n' RECLAIMED
+ANALYSIS_RECLAIM
+        } | _bounded_postrun_ssh 25 "timeout -k 1 20 bash -s -- $args"
+    ); then
+        case "$response" in
+            $'DELETING\nRECLAIMED')
+                echo "remote_agent: analysis_sandbox_reclaimed key=$LANE_KEY" >&2
+                return 0 ;;
+            DELETING) reason=delete_incomplete ;;
+            *) reason=cleanup_response_unknown ;;
+        esac
+        if [[ "$response" =~ ^RETAIN:([a-z_]+)$ ]]; then
+            echo "remote_agent: analysis_sandbox_retained reason=${BASH_REMATCH[1]} key=$LANE_KEY" >&2
+            return 0
+        fi
+    elif [ "$?" -eq 125 ]; then
+        reason=cleanup_budget_exhausted
+    else
+        reason=cleanup_transport_or_deadline
+    fi
+    echo "remote_agent: analysis_sandbox_indeterminate reason=$reason key=$LANE_KEY" >&2
+    # The host can still record a disposition when the VM is unreachable or
+    # the dispatch has no SSH budget left. Keep it with the fetched evidence.
+    python3 -I -S - "$_review_spool/.reap-outcomes.jsonl" "$LANE_KEY" "$DISPATCH_NONCE" "$reason" 2>/dev/null <<'PYREAPOUTCOME' ||
+import json
+import os
+import stat
+import sys
+import time
+
+path, key, nonce, reason = sys.argv[1:]
+row = {"event": "analysis_sandbox_indeterminate", "key": key, "reason": reason,
+       "tombstone": f".reclaiming-{key}-{nonce}", "ts": int(time.time())}
+fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+try:
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+        sys.exit(1)
+    data = (json.dumps(row, separators=(",", ":")) + "\n").encode()
+    sys.exit(os.write(fd, data) != len(data))
+finally:
+    os.close(fd)
+PYREAPOUTCOME
+        echo "remote_agent: analysis sandbox outcome journal failed key=$LANE_KEY" >&2
+    return 0
 }
 
 
@@ -1370,11 +1636,21 @@ PYART
         printf '{"error":"artifact_snapshot_failed"}\n' > "${_job_dir}/artifacts.json"
     fi
     _done_reason=null
-    if [ "$_rc" = 75 ] && command -p grep -Fxq 'remote_agent: rescue_pending refusing to wipe existing sandbox' "${_job_dir}/stderr" 2>/dev/null; then
-        _done_reason='"rescue_pending"'
+    _pre_wipe_field=
+    if [ "$_rc" = 75 ]; then
+        _marker="${_job_dir}/pre_wipe_refusal"
+        if [ ! -L "$_marker" ] && [ -f "$_marker" ] && [ -O "$_marker" ] &&
+            printf 'rescue_pending\n' | command -p cmp -s -- "$_marker" -; then
+            _done_reason='"rescue_pending"'
+            _pre_wipe_field=',"pre_wipe_refusal":true'
+        elif command -p grep -Fxq 'remote_agent: rescue_pending refusing to wipe existing sandbox' "${_job_dir}/stderr" 2>/dev/null; then
+            _done_reason='"rescue_pending"'
+            # Distinguish a diagnostic-only exit from legacy receipts.
+            _pre_wipe_field=',"pre_wipe_refusal":false'
+        fi
     fi
-    printf '{"finished_at":"%s","job_id":"%s","rc":%s,"reason":%s,"schema_version":1,"stdout_bytes":%s,"stdout_sha256":"%s"}\n' \
-        "${_finished_at}" "${_job_id}" "${_rc}" "$_done_reason" "${_stdout_bytes}" "${_stdout_sha256}" > "${_job_dir}/done.json.tmp"
+    printf '{"finished_at":"%s","job_id":"%s","rc":%s,"reason":%s,"schema_version":1,"stdout_bytes":%s,"stdout_sha256":"%s"%s}\n' \
+        "${_finished_at}" "${_job_id}" "${_rc}" "$_done_reason" "${_stdout_bytes}" "${_stdout_sha256}" "$_pre_wipe_field" > "${_job_dir}/done.json.tmp"
     if ln "${_job_dir}/done.json.tmp" "${_job_dir}/done.json" 2>/dev/null; then
         rm -f "${_job_dir}/done.json.tmp"
     else
@@ -2776,7 +3052,11 @@ def snapshot():
             if fingerprint != prior["fingerprint"]:
                 raise ValueError("sandbox changed since rescue")
             data = capture_data(prior)
-            if _rescue_stash_covered(sandbox, prior):
+            prior_scope = prior.get("capture_scope")
+            can_reuse = _rescue_stash_covered(sandbox, prior) and (
+                bool(CONFIRM) or not prior.get("partial") or prior_scope == _RESCUE_SCOPE
+            )
+            if can_reuse:
                 if not CONFIRM:
                     if not os.path.lexists(custody):
                         atomic(custody, prior_raw)
@@ -2789,7 +3069,9 @@ def snapshot():
                 atomic(work / (JOB + ".confirmed"), json.dumps(acknowledged, sort_keys=True).encode())
                 atomic(custody, json.dumps({**prior, "confirmed": True}, sort_keys=True).encode())
                 return
-            if CONFIRM or "capture_scope" in prior:
+            if CONFIRM or (
+                "capture_scope" in prior and (prior_scope not in _RESCUE_SCOPES or prior_scope == _RESCUE_SCOPE)
+            ):
                 raise ValueError("stash coverage unavailable")
             # Keep the old receipt, archive, and any host acknowledgment. The
             # active capture switches atomically only after its new bytes exist.
@@ -2992,6 +3274,62 @@ def snapshot():
             if entry != before.get(path) or entry != index.get(path):
                 add("worktree", path, entry, data)
 
+        EPHEMERAL_CACHE_DIRS = frozenset({
+            "__pycache__",
+            ".mypy_cache",
+            ".pytest_cache",
+            ".ruff_cache",
+            ".hypothesis",
+        })
+        EPHEMERAL_CACHE_RELDIRS = frozenset({
+            ".workbay/generated",
+        })
+        EPHEMERAL_CACHE_SUFFIXES = (".pyc", ".pyo")
+
+        tracked_or_conflicted = from_tree | conflicts
+        tracked_dirs = set()
+        for tracked_path in tracked_or_conflicted:
+            parts = tracked_path.split("/")
+            for depth in range(1, len(parts)):
+                tracked_dirs.add("/".join(parts[:depth]))
+
+        def capture_regular_entry(path, name, fd, first):
+            if not stat.S_ISREG(first.st_mode) or first.st_nlink != 1:
+                skipped.add(path)
+                found[path] = None
+                return
+            with regular(name, dir_fd=fd) as stream:
+                mode = b"100755" if first.st_mode & stat.S_IXUSR else b"100644"
+                if path not in from_tree and path not in managed_inputs and first.st_size > remaining:
+                    skipped.add(path)
+                    found[path] = None
+                    return
+                digest = hashlib.sha1(f"blob {first.st_size}\0".encode())
+                data = bytearray() if first.st_size <= remaining else None
+                length = 0
+                for chunk in iter(lambda: stream.read(65536), b""):
+                    length += len(chunk)
+                    if length > first.st_size:
+                        raise ValueError("worktree file changed")
+                    digest.update(chunk)
+                    if data is not None:
+                        data.extend(chunk)
+                last = os.fstat(stream.fileno())
+                if length != first.st_size or (first.st_ino, first.st_dev, first.st_ctime_ns) != (
+                    last.st_ino, last.st_dev, last.st_ctime_ns
+                ):
+                    raise ValueError("worktree file changed")
+            entry = (mode, digest.hexdigest().encode())
+            if path not in from_tree and mode == b"100644" and managed_inputs.get(path) == entry[1].decode():
+                return
+            found[path] = entry
+            if entry != before.get(path) or entry != index.get(path):
+                if data is None:
+                    skipped.add(path)
+                else:
+                    add("worktree", path, entry, bytes(data))
+
+        deferred_untracked = []
         for relative, dirs, names, fd in os.fwalk(".", dir_fd=sbfd, onerror=_rescue_walk_error):
             dirs.sort()
             names.sort()
@@ -3005,55 +3343,38 @@ def snapshot():
                     skipped.add(path)
                 elif stat.S_ISLNK(mode):
                     dirs.remove(name)
-                    capture_link(path, name, fd)
+                    if path in from_tree:
+                        capture_link(path, name, fd)
+                    else:
+                        deferred_untracked.append(path)
                 elif not stat.S_ISDIR(mode):
                     dirs.remove(name)
                     skipped.add(path)
+                elif (
+                    (name in EPHEMERAL_CACHE_DIRS or path in EPHEMERAL_CACHE_RELDIRS)
+                    and path not in tracked_or_conflicted
+                    and path not in tracked_dirs
+                ):
+                    dirs.remove(name)
             for name in names:
                 path = os.path.normpath(os.path.join(relative, name))
                 if path in reserved and path not in from_tree:
                     continue
-                first = os.stat(name, dir_fd=fd, follow_symlinks=False)
                 if name.lower() == ".git":
                     skipped.add(path)
                     continue
+                if path not in tracked_or_conflicted and path not in managed_inputs and name.endswith(EPHEMERAL_CACHE_SUFFIXES):
+                    first = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                    if stat.S_ISREG(first.st_mode) and first.st_nlink == 1:
+                        continue
+                if path not in from_tree:
+                    deferred_untracked.append(path)
+                    continue
+                first = os.stat(name, dir_fd=fd, follow_symlinks=False)
                 if stat.S_ISLNK(first.st_mode):
                     capture_link(path, name, fd)
                     continue
-                if not stat.S_ISREG(first.st_mode) or first.st_nlink != 1:
-                    skipped.add(path)
-                    found[path] = None
-                    continue
-                with regular(name, dir_fd=fd) as stream:
-                    mode = b"100755" if first.st_mode & stat.S_IXUSR else b"100644"
-                    if path not in from_tree and path not in managed_inputs and first.st_size > remaining:
-                        skipped.add(path)
-                        found[path] = None
-                        continue
-                    digest = hashlib.sha1(f"blob {first.st_size}\0".encode())
-                    data = bytearray() if first.st_size <= remaining else None
-                    length = 0
-                    for chunk in iter(lambda: stream.read(65536), b""):
-                        length += len(chunk)
-                        if length > first.st_size:
-                            raise ValueError("worktree file changed")
-                        digest.update(chunk)
-                        if data is not None:
-                            data.extend(chunk)
-                    last = os.fstat(stream.fileno())
-                    if length != first.st_size or (first.st_ino, first.st_dev, first.st_ctime_ns) != (
-                        last.st_ino, last.st_dev, last.st_ctime_ns
-                    ):
-                        raise ValueError("worktree file changed")
-                entry = (mode, digest.hexdigest().encode())
-                if path not in from_tree and mode == b"100644" and managed_inputs.get(path) == entry[1].decode():
-                    continue
-                found[path] = entry
-                if entry != before.get(path) or entry != index.get(path):
-                    if data is None:
-                        skipped.add(path)
-                    else:
-                        add("worktree", path, entry, bytes(data))
+                capture_regular_entry(path, name, fd, first)
         for path in sorted(from_tree):
             if before.get(path) != committed.get(path):
                 add("committed", path, committed.get(path))
@@ -3178,6 +3499,27 @@ def snapshot():
                             skipped.add(path)
                 for oid in missing_blobs - named_blobs:
                     skipped.add(".git/objects/" + oid[:2].decode() + "/" + oid[2:].decode())
+
+        # Capture untracked working-tree entries only after committed changes,
+        # index edits, stashes, and Git history objects have claimed budget.
+        for path in deferred_untracked:
+            parts = path.split("/")
+            leaf = parts[-1]
+            opened = []
+            try:
+                cur = sbfd
+                for part in parts[:-1]:
+                    nxt = os.open(part, DIR_FLAGS, dir_fd=cur)
+                    opened.append(nxt)
+                    cur = nxt
+                first = os.stat(leaf, dir_fd=cur, follow_symlinks=False)
+                if stat.S_ISLNK(first.st_mode):
+                    capture_link(path, leaf, cur)
+                else:
+                    capture_regular_entry(path, leaf, cur, first)
+            finally:
+                for dfd in reversed(opened):
+                    os.close(dfd)
 
         summary.update(capture_scope=_RESCUE_SCOPE, work_found=bool(skipped or any(changes.values()) or history),
                        skipped_files_count=len(skipped), partial=bool(skipped))
@@ -4053,12 +4395,32 @@ except ValueError:
 # Stream directory discovery; do not sort/materialize an unbounded root, follow
 # directory symlinks, or count missing/unreadable roots as healthy empty roots.
 paths = []
+tombstone_paths = []
+tombstones = doc["reclaiming_tombstones"] = {"count": 0, "bytes": 0, "state": "known"}
+base_sidecars = doc["sandbox_base_sidecars"] = {"count": 0, "bytes": 0, "state": "known"}
 try:
     with os.scandir(root) as entries:
         for entry in entries:
             if remaining() < 5:
                 truncate("deadline")
+                tombstones["state"] = base_sidecars["state"] = "unknown"
                 break
+            if entry.name.startswith(".reclaiming-") and entry.is_dir(follow_symlinks=False):
+                tombstones["count"] += 1
+                if len(tombstone_paths) < limit:
+                    tombstone_paths.append(entry.path)
+                else:
+                    tombstones["state"] = "unknown"
+                continue
+            if entry.name.startswith(".workbay-sandbox-base-"):
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISREG(info.st_mode):
+                    base_sidecars["count"] += 1
+                    base_sidecars["bytes"] += info.st_size
+                continue
             if entry.name.startswith(".") or not entry.is_dir(follow_symlinks=False):
                 continue
             path = Path(entry.path)
@@ -4072,12 +4434,29 @@ try:
                 continue
             if len(paths) >= limit:
                 truncate("limit")
-                break
+                continue
             paths.append(path)
 except OSError:
     unknowns.add("sandboxes")
     doc["sandboxes_state"] = "unknown"
+    tombstones["state"] = base_sidecars["state"] = "unknown"
     truncate("sandbox_scan")
+
+for path in tombstone_paths:
+    if remaining() < 5:
+        tombstones["state"] = "unknown"
+        break
+    size = probe(["du", "-sbx", "--", path])
+    try:
+        measured = int(size.split()[0]) if size is not None else -1
+        if measured < 0:
+            raise ValueError("unknown tombstone size")
+        tombstones["bytes"] += measured
+    except (ValueError, IndexError):
+        tombstones["state"] = "unknown"
+for name in ("reclaiming_tombstones", "sandbox_base_sidecars"):
+    if doc[name]["state"] == "unknown":
+        unknowns.add(name)
 
 # One exact-PID metadata snapshot. Membership is by cwd boundary or the PGID
 # of a directly attributed process; command text is never used for selection.
@@ -5440,6 +5819,7 @@ try:
     if dry_run == "1":
         sys.exit(0)
     os.fchmod(release_fd, 0o700)
+    # Installed VM reclaimers validate schema 1 against these three paths.
     names = [key, ".venv-lane-" + key, ".venv-sync-stamp-" + key]
     record = {"schema": 1, "kind": "lane_sandbox_release", "key": key,
               "owner": "workbay-sandbox-reap", "reason": "completion_proven",
@@ -9467,6 +9847,9 @@ PY
     RESULT_OUT="${RESULT_OUT:-$_review_spool/result.json}"
     PROVENANCE_OUT="${PROVENANCE_OUT:-$_review_spool/provenance.json}"
     PHASES_OUT="${PHASES_OUT:-$_review_spool/phases.json}"
+    if [ "$REVIEW_KIND" = analysis ]; then
+        STREAM_OUT="${STREAM_OUT:-$_review_spool/stream.jsonl}"
+    fi
     fi
     # Off-box self-verify (item 26): base64 the caller's TEST_CMD so arbitrary shell
     # metacharacters survive interpolation into the remote heredoc intact (only
@@ -10594,6 +10977,8 @@ PRODUCTION_CONTEXT_PY
         _lane_rescue_python=$(_rescue_verifier_source) || return 78
         _LANE_WARM_RESCUE_SRC=${_LANE_WARM_RESCUE_SRC/\# RESCUE_CUSTODY_SOURCE/$_lane_rescue_python}
         printf '%s\n' "$_probe_trust_remote_sh" "$_LANE_WARM_RESCUE_SRC"
+        declare -f _sandbox_git_probe _sandbox_vet_git_config _sandbox_is_pristine_base \
+            _remove_sandbox_base_sidecars _reap_analysis_tombstones
         _boundary_runtime_preamble
         # Only base64 data enters this shell assignment; no raw binding text.
         printf "WORKBAY_PRODUCTION_CONTEXT_B64='%s'\n" "$_production_context_b64"
@@ -10922,11 +11307,11 @@ def _rescue_walk_error(error):
     raise error
 
 
-def _rescue_regular(path, limit, *, digest=False, dir_fd=None):
+def _rescue_regular(path, limit, *, digest=False, dir_fd=None, owned=False):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit or (owned and info.st_uid != os.geteuid()):
             raise ValueError("invalid rescue file")
         data = stream.read(limit + 1)
         if len(data) != info.st_size or os.fstat(stream.fileno()).st_ctime_ns != info.st_ctime_ns:
@@ -10936,12 +11321,13 @@ def _rescue_regular(path, limit, *, digest=False, dir_fd=None):
 
 # Minted by snapshot() after the bounded stash walk, inside the archive's
 # receipt and the fingerprinted capture confirmed by its host.
-_RESCUE_SCOPE = "named-stash-stack-v1"
+_RESCUE_SCOPES = frozenset({"named-stash-stack-v1", "named-stash-stack-v2"})
+_RESCUE_SCOPE = "named-stash-stack-v2"
 
 
 def _rescue_stash_covered(directory, receipt):
     if "capture_scope" in receipt:
-        return receipt["capture_scope"] == _RESCUE_SCOPE
+        return receipt["capture_scope"] in _RESCUE_SCOPES
     # Earlier captures measured ref tips only. They remain usable where
     # there is no named stack. Inspect literal paths without running Git.
     import contextlib
@@ -10981,7 +11367,7 @@ def _rescue_artifact(work, receipt):
     stem = receipt["job_id"]
     if "supersedes_capture" in receipt:
         previous = receipt["supersedes_capture"]
-        if receipt.get("capture_scope") != _RESCUE_SCOPE or not re.fullmatch(r"[0-9a-f]{64}", previous):
+        if receipt.get("capture_scope") not in _RESCUE_SCOPES or not re.fullmatch(r"[0-9a-f]{64}", previous):
             raise ValueError("invalid replacement capture")
         stem += "." + previous
     return work / (stem + ".tar")
@@ -10996,8 +11382,58 @@ def _rescue_ordinary_exit(job):
             and "reason" in done and done["reason"] is None)
 
 
+def _rescue_pre_wipe_refusal(root, key, job):
+    """Recognize a gate refusal or a legacy receipt with no evidence of execution."""
+    try:
+        for directory in (job.parent, job):
+            info = directory.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+                return False
+        done = json.loads(_rescue_regular(job / "done.json", 8192, owned=True))
+        if (not isinstance(done, dict) or done.get("job_id") != job.name
+                or type(done.get("rc")) is not int or done["rc"] != 75
+                or done.get("reason") != "rescue_pending"):
+            return False
+        if "pre_wipe_refusal" in done:
+            marker = b"rescue_pending\n"
+            if (done["pre_wipe_refusal"] is not True
+                    or _rescue_regular(job / "pre_wipe_refusal", len(marker), owned=True) != marker):
+                return False
+            stdout_bytes = done.get("stdout_bytes", 0)
+        else:
+            stdout_bytes = done.get("stdout_bytes")
+        if type(stdout_bytes) is not int or stdout_bytes != 0:
+            return False
+        try:
+            artifacts = json.loads(_rescue_regular(job / "artifacts.json", 8192, owned=True))
+        except FileNotFoundError:
+            pass
+        else:
+            if (not isinstance(artifacts, dict) or artifacts.get("job_id", job.name) != job.name
+                    or artifacts.get("files") != {}):
+                return False
+        try:
+            binding = json.loads(_rescue_regular(root / (".workbay-rescue-binding-" + key), 4096, owned=True))
+        except FileNotFoundError:
+            pass
+        else:
+            if (not isinstance(binding, dict) or not isinstance(binding.get("job_id"), str)
+                    or not re.fullmatch(r"j[0-9a-f]{20}", binding["job_id"]) or binding["job_id"] == job.name):
+                return False
+        saved = root / ".workbay-rescue" / (job.name + ".json")
+        if saved.parent.is_symlink():
+            return False
+        try:
+            saved.lstat()
+        except FileNotFoundError:
+            return True
+    except (OSError, ValueError):
+        pass
+    return False
+
+
 def _rescue_unbound_job_required(root, key, job):
-    if _rescue_ordinary_exit(job):
+    if _rescue_ordinary_exit(job) or _rescue_pre_wipe_refusal(root, key, job):
         return False
     # A retired capture and a new synchronous sandbox can coexist until
     # the native retention sweep visits the old job.
@@ -11093,7 +11529,7 @@ def rescue_custody(root, key, deadline=None, *, retiring_job=None, starting_job=
     artifacts = root / ".workbay-rescue"
     if artifacts.is_symlink():
         raise ValueError("invalid rescue directory")
-    if receipt.get("capture_scope") == _RESCUE_SCOPE:
+    if receipt.get("capture_scope") in _RESCUE_SCOPES:
         # Resolve the active native capture and host acknowledgment together.
         # An old lane witness cannot designate a replacement by itself.
         job_id = receipt["job_id"]
@@ -11529,13 +11965,25 @@ try:
             raise ValueError("stamp_generation_changed")
         delete_attempted = True
         os.unlink(stamp, dir_fd=root_fd)
-    if paired and before[key] is not None:
+    if paired:
         # Source/cache/stamp are one guarded custody decision. Inherited
         # global/key plus lease and incoming-domain locks stay open until here.
         if identity(key) != before[key]:
             raise ValueError("source_generation_changed")
-        delete_attempted = True
-        shutil.rmtree(key, dir_fd=root_fd)
+        if before[key] is not None:
+            delete_attempted = True
+            shutil.rmtree(key, dir_fd=root_fd)
+        base = f".workbay-sandbox-base-{key}"
+        for name in os.listdir(root_fd):
+            if name != base and not name.startswith(base + ".tmp."):
+                continue
+            try:
+                info = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+                if stat.S_ISREG(info.st_mode) and info.st_uid == uid:
+                    delete_attempted = True
+                    os.unlink(name, dir_fd=root_fd)
+            except FileNotFoundError:
+                continue
     journal("reaped", "complete_unreferenced_census", age=age, bytes_freed=size)
 except SystemExit:
     raise
@@ -14087,7 +14535,7 @@ if [ '${DISPATCH_TTL_SEC}' -gt 0 ] 2>/dev/null; then
             _lane_lock_release
         done <<< "\$_ref_list"
         # Per-lane sandbox reaper [RES-07]: marker-gated age TTL for \$ROOT/<LANE_KEY>
-        # worktrees and their .venv-lane-* / .venv-sync-stamp-* siblings. Only
+        # worktrees and their .venv-lane-* / .venv-sync-stamp-* / base-record siblings. Only
         # directories this script marked are candidates — never a name heuristic
         # (archive-20260719 ends in 8 hex-valid chars). Own \$SBX and live leases
         # are excluded. 0 disables only this sweep; DISPATCH_TTL_SEC=0 is the
@@ -14291,6 +14739,13 @@ if [ '${DISPATCH_TTL_SEC}' -gt 0 ] 2>/dev/null; then
             else
                 _DISPATCH_SWEEP_DEADLINE=\$(( _sweep_started + _sweep_budget ))
                 _DISPATCH_SWEEP_PER_CANDIDATE=1
+                # Interrupted analysis deletion has already passed custody
+                # checks. Retry under its lane lock even if /proc is opaque.
+                if _tombstone_budget=\$(_dispatch_sweep_remaining); then
+                    [ "\$_tombstone_budget" -le 3 ] || _tombstone_budget=3
+                    _reap_analysis_tombstones "\$ROOT" "" "" "\$_tombstone_budget" ||
+                        echo 'remote_agent: analysis tombstone sweep incomplete' >&2
+                fi
                 _sweep_cursor_file="\$ROOT/.reap-sweep-cursor"
                 _sweep_cursor=\$(sed -n '1p' "\$_sweep_cursor_file" 2>/dev/null || true)
                 _sweep_keys=()
@@ -14577,6 +15032,95 @@ fi
 resolve_agent_bound
 _custody_source_ref='refs/workbay/remote-agent/${LANE_KEY}-${DISPATCH_NONCE}'
 # BEGIN LANE_WIPE_GUARD
+_refuse_pre_wipe() {
+    local job_dir="\${WORKBAY_REMOTE_JOB_DIR:-}" pending
+    # Only the detached wrapper's own job directory can hold this receipt.
+    if [ "\${job_dir%/*}" = "\$ROOT/.jobs" ] && [[ "\${job_dir##*/}" =~ ^j[0-9a-f]{20}\$ ]] &&
+        [ ! -L "\$ROOT/.jobs" ] && [ -O "\$ROOT/.jobs" ] &&
+        [ ! -L "\$job_dir" ] && [ -d "\$job_dir" ] && [ -O "\$job_dir" ] &&
+        pending=\$(mktemp "\$job_dir/.pre-wipe-refusal.XXXXXX"); then
+        if ! chmod 0600 -- "\$pending" || ! printf 'rescue_pending\n' > "\$pending" ||
+            ! mv -fT -- "\$pending" "\$job_dir/pre_wipe_refusal"; then
+            rm -f -- "\$pending"
+        fi
+    fi
+    echo 'remote_agent: rescue_pending refusing to wipe existing sandbox' >&2
+    exit 75
+}
+
+_sandbox_commits_harvested_by_patch_id() (
+    local git_dir="\$1/.git" source="\$2" source_ref="\$3" base="\$4" record="\$5"
+    shift 5
+    local tree commit parents identity="" view history ids stable verbatim origin repeated
+    local -A trees=() source_ids=()
+    local -a commits diff_flags=(--binary --no-ext-diff --no-textconv --full-index --no-renames
+        --no-color --no-relative --src-prefix=a/ --dst-prefix=b/)
+    local has_worker_commit=0
+    while IFS= read -r tree; do
+        [[ "\$tree" =~ ^[0-9a-f]{40}\$ ]] || return 1
+        trees[\$tree]=1
+    done
+    if [ -z "\$base" ] && [ ! -L "\$record" ] && [ -f "\$record" ] && [ -O "\$record" ]; then
+        identity=\$(cat -- "\$record") || return 1
+        [[ "\$identity" =~ ^[0-9a-f]{40}\ [0-9a-f]{40}\$ ]] || return 1
+    fi
+
+    # Read only the sandbox's objects and refs. This view has no worker
+    # config, shallow boundaries, grafts, index, or work tree.
+    unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_OBJECT_DIRECTORY GIT_INDEX_FILE \
+        GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_GRAFT_FILE GIT_SHALLOW_FILE GIT_NAMESPACE
+    export GIT_ATTR_NOSYSTEM=1
+    [ ! -L "\$git_dir/HEAD" ] && [ -f "\$git_dir/HEAD" ] || return 1
+    view=\$(mktemp -d) || return 1
+    trap 'rm -rf -- "\$view"' EXIT
+    cp -- "\$git_dir/HEAD" "\$view/HEAD" &&
+        ln -s -- "\$git_dir/objects" "\$git_dir/refs" "\$view" || return 1
+    if [ -e "\$git_dir/packed-refs" ] || [ -L "\$git_dir/packed-refs" ]; then
+        [ ! -L "\$git_dir/packed-refs" ] && [ -f "\$git_dir/packed-refs" ] &&
+            ln -s -- "\$git_dir/packed-refs" "\$view/packed-refs" || return 1
+    fi
+    local -a probe=(_sandbox_git_probe --git-dir="\$view" -c core.bare=true -c core.attributesFile=/dev/null)
+    history=\$("\${probe[@]}" log --format='%H %T %P' --max-count=201 "\$@" --) || return 1
+    [ -n "\$history" ] || return 1
+    mapfile -t commits <<< "\$history"
+    [ "\${#commits[@]}" -le 200 ] || return 1
+
+    # Stable patch-id folds whitespace. Require a second, whitespace-preserving
+    # ID for the same source commit. Bound the spool for the one Git log scan.
+    ulimit -f 65536 || return 1
+    _sandbox_patch_id_pairs() {
+        _sandbox_git_probe "\$@" | tee "\$view/patch" | "\${probe[@]}" patch-id --stable > "\$view/stable" || return 1
+        "\${probe[@]}" patch-id --verbatim < "\$view/patch" > "\$view/verbatim" || return 1
+        paste "\$view/stable" "\$view/verbatim"
+    }
+    ids=\$(_sandbox_patch_id_pairs -C "\$source" -c core.attributesFile=/dev/null log -p \
+        --max-count=200 --no-merges --min-parents=1 --format='commit %H' "\${diff_flags[@]}" "\$source_ref" --) || return 1
+    while read -r stable origin verbatim repeated; do
+        [ -n "\$stable" ] || continue
+        [[ "\$stable \$origin \$verbatim" =~ ^[0-9a-f]{40}\ [0-9a-f]{40}\ [0-9a-f]{40}\$ &&
+            "\$origin" = "\$repeated" ]] || return 1
+        source_ids["\$stable:\$verbatim"]=1
+    done <<< "\$ids"
+    for history in "\${commits[@]}"; do
+        read -r commit tree parents <<< "\$history"
+        [[ "\$commit \$tree" =~ ^[0-9a-f]{40}\ [0-9a-f]{40}\$ ]] || return 1
+        if [ -z "\$parents" ] && [ "\$commit \$tree" = "\$identity" ]; then
+            continue
+        fi
+        has_worker_commit=1
+        [ -z "\${trees[\$tree]:-}" ] || continue
+        [[ "\$parents" =~ ^[0-9a-f]{40}\$ ]] || return 1
+        ids=\$(_sandbox_patch_id_pairs --git-dir="\$view" -c core.bare=true -c core.attributesFile=/dev/null \
+            diff-tree -p "\${diff_flags[@]}" "\$commit" --) || return 1
+        read -r stable origin verbatim repeated <<< "\$ids"
+        [[ "\$ids" != *\$'\n'* && "\$stable \$verbatim" =~ ^[0-9a-f]{40}\ [0-9a-f]{40}\$ &&
+            "\$origin" = "\$commit" && "\$repeated" = "\$commit" ]] || return 1
+        [ -n "\${source_ids["\$stable:\$verbatim"]:-}" ] || return 1
+    done
+    # A base-only sandbox still needs the pristine proof above.
+    [ "\$has_worker_commit" = 1 ]
+)
+
 # Occupancy re-check after lock [CON-11][RES-10]: a prior same-key dispatch may
 # have lost its shell (and the lock) while its agent still holds an unexpired
 # lease. Never wipe a live sandbox — defer on the exit-75 contract. Malformed
@@ -14606,32 +15150,61 @@ for _started in "\$ROOT"/.jobs/j*/started; do
 done
 _previous_binding="\$ROOT/.workbay-rescue-binding-${LANE_KEY}"
 _previous_custody="\$ROOT/.workbay-rescue-custody-${LANE_KEY}.json"
+_sandbox_base_record="\$ROOT/.workbay-sandbox-base-${LANE_KEY}"
 if [ -d "\$SBX" ] && { [ -e "\$_previous_binding" ] || [ -L "\$_previous_binding" ] ||
          [ -e "\$_previous_custody" ] || [ -L "\$_previous_custody" ] || [ "\$_previous_native" = 1 ]; }; then
     if ! _previous_rescue=\$(_lane_warm_rescue "\$ROOT" '${LANE_KEY}' "\${WORKBAY_REMOTE_JOB_DIR:-}"); then
-        echo 'remote_agent: rescue_pending refusing to wipe existing sandbox' >&2
-        exit 75
+        _refuse_pre_wipe
     fi
 fi
 if [ "\$_previous_rescue" != complete ] && [ -f "\$SBX/.workbay-lane-sandbox" ] && [ -d "\$SBX/.git" ]; then
     _previous_base="\${_previous_rescue:-}"
-    # Without a trusted binding, include the boundary itself in the host
-    # comparison. An in-sandbox sidecar or shallow file is not a receipt.
-    _previous_range=(--all HEAD)
-    if [[ "\$_previous_base" =~ ^[0-9a-f]{40}\$ ]]; then
-        _previous_range+=("^\$_previous_base")
+    _pristine_rc=1
+    # A retained native record has already passed warm rescue above.
+    if [ -z "\$_previous_base" ] &&
+            [ ! -e "\$_previous_binding" ] && [ ! -L "\$_previous_binding" ] &&
+            [ ! -e "\$_previous_custody" ] && [ ! -L "\$_previous_custody" ]; then
+        _pristine_rc=0
+        _sandbox_is_pristine_base "\$SBX" "\$_sandbox_base_record" || _pristine_rc=\$?
+        if [ "\$_pristine_rc" -eq 2 ]; then
+            _refuse_pre_wipe
+        fi
     fi
-    if ! _previous_trees=\$(timeout -k 1 3 git --no-replace-objects --no-optional-locks -C "\$SBX" log --format=%T "\${_previous_range[@]}" | LC_ALL=C sort -u); then
-        echo 'remote_agent: rescue_pending refusing to wipe existing sandbox' >&2
-        exit 75
-    fi
-    if [ -n "\$_previous_trees" ]; then
-        # The pushed source ref is host-owned. A locally applied format-patch
-        # may change commit IDs while preserving each intermediate tree.
-        if ! _harvested_trees=\$(timeout -k 1 3 git --no-replace-objects --no-optional-locks -C "\${SRC:-.}" log --format=%T "\${_custody_source_ref:-HEAD}" | LC_ALL=C sort -u) ||
-            [ -n "\$(LC_ALL=C comm -23 <(printf '%s\n' "\$_previous_trees") <(printf '%s\n' "\$_harvested_trees"))" ]; then
-            echo 'remote_agent: rescue_pending refusing to wipe existing sandbox' >&2
-            exit 75
+    if [ "\$_pristine_rc" -ne 0 ]; then
+        if ! _sandbox_vet_git_config "\$SBX"; then
+            _refuse_pre_wipe
+        fi
+        # Without a trusted binding, include the boundary itself in the host
+        # comparison unless the old sandbox is just a clean synthetic base.
+        _previous_range=(--all HEAD)
+        if [[ "\$_previous_base" =~ ^[0-9a-f]{40}\$ ]]; then
+            _previous_range+=("^\$_previous_base")
+        fi
+        if ! _previous_trees=\$(_sandbox_git_probe -C "\$SBX" log --format=%T "\${_previous_range[@]}" | LC_ALL=C sort -u); then
+            _refuse_pre_wipe
+        fi
+        if [ -n "\$_previous_trees" ]; then
+            # The pushed source ref is host-owned. A locally applied format-patch
+            # may change commit IDs while preserving each intermediate tree.
+            if ! _harvested_trees=\$(_sandbox_git_probe -C "\${SRC:-.}" log --format=%T "\${_custody_source_ref:-HEAD}" | LC_ALL=C sort -u) ||
+                ! _unharvested_trees=\$(LC_ALL=C comm -23 <(printf '%s\n' "\$_previous_trees") <(printf '%s\n' "\$_harvested_trees")); then
+                _refuse_pre_wipe
+            fi
+            if [ -n "\$_unharvested_trees" ]; then
+                # Status/diff can omit tracked edits hidden by index flags.
+                if ! _visible_index=\$(_sandbox_git_probe -C "\$SBX" ls-files -v |
+                    LC_ALL=C awk '/^[a-zS] / {hidden=1} END {print hidden+0}') ||
+                    [ "\$_visible_index" != 0 ] ||
+                    ! (
+                        export -f _sandbox_git_probe _sandbox_commits_harvested_by_patch_id
+                        command -p timeout -k 1 8 env -u BASH_ENV "\$BASH" -euo pipefail -c \
+                            '_sandbox_commits_harvested_by_patch_id "\$@"' patch-custody \
+                            "\$SBX" "\${SRC:-.}" "\${_custody_source_ref:-HEAD}" "\$_previous_base" \
+                            "\$_sandbox_base_record" "\${_previous_range[@]}" <<< "\$_harvested_trees"
+                    ); then
+                    _refuse_pre_wipe
+                fi
+            fi
         fi
     fi
 fi
@@ -14642,13 +15215,20 @@ if [ "\$_previous_rescue" != complete ] && ! _snapshot_dirty_sandbox; then
     echo 'remote_agent: warm sandbox dirty snapshot failed — refusing to wipe' >&2
     exit 78
 fi
+_reap_analysis_tombstones "\$ROOT" '${LANE_KEY}' 9 3 ||
+    echo 'remote_agent: analysis tombstone sweep incomplete for lane ${LANE_KEY}' >&2
 rm -rf "\$SBX"
+_remove_sandbox_base_sidecars "\$ROOT" '${LANE_KEY}'
 if [ -e "\$_previous_binding" ] || [ -L "\$_previous_binding" ] ||
    [ -e "\$_previous_custody" ] || [ -L "\$_previous_custody" ]; then
     rm -f -- "\$_previous_binding" "\$_previous_custody"
 fi
 # END LANE_WIPE_GUARD
-mkdir -p "\$SBX"
+if [ '${REVIEW_KIND}' = analysis ]; then
+    mkdir -p -m 700 "\$SBX"
+else
+    mkdir -p "\$SBX"
+fi
 # Sandbox marker: the ONLY thing that makes a directory a reap candidate.
 # Marker-gated (not name-gated) so operator dirs like archive-20260719 are safe.
 # mtime of this file is the sandbox sweep's age source.
@@ -14725,6 +15305,9 @@ _phase_record archive_extract "\$_archive_start" "\$_archive_end"
 cd "\$SBX"
 _git_init_start=\$(date +%s)
 git init -q
+if [ '${REVIEW_KIND}' = analysis ]; then
+    printf '%s\n' '${DISPATCH_NONCE}' > .git/workbay-analysis-generation
+fi
 # A history-stripped repository otherwise inherits the VM's init.defaultBranch
 # (commonly master), so the worker sees the wrong branch despite --branch.
 # BRANCH is validated before the local push and expanded while constructing this
@@ -14763,6 +15346,20 @@ printf 'source_commit=%s\nsource_tree=%s\nsandbox_base_commit=%s\nsandbox_base_t
     > .workbay-source-provenance
 _git_init_end=\$(date +%s)
 _phase_record git_init "\$_git_init_start" "\$_git_init_end"
+# Publish the verified identity outside the worker's writable sandbox while
+# the lane lock is held.
+_sandbox_base_record="\$ROOT/.workbay-sandbox-base-${LANE_KEY}"
+if ! _base_tmp=\$(mktemp "\$_sandbox_base_record.tmp.XXXXXX"); then
+    echo 'remote_agent: sandbox base record creation failed' >&2
+    exit 1
+fi
+if ! chmod 600 "\$_base_tmp" ||
+    ! printf '%s %s\n' "\$SANDBOX_BASE_COMMIT" "\$SANDBOX_BASE_TREE" > "\$_base_tmp" ||
+    ! mv -fT -- "\$_base_tmp" "\$_sandbox_base_record"; then
+    rm -f -- "\$_base_tmp"
+    echo 'remote_agent: sandbox base record publication failed' >&2
+    exit 1
+fi
 # Gate-authored durable receipt. This complete chain remains meaningful after
 # both the history-stripped sandbox and nonce ref are removed:
 # AgentSpec head -> exact requested ref label -> nonce dispatch ref -> verified
@@ -18655,6 +19252,7 @@ SUBMIT_EOF
         # $SBX), so fetch it even on a no-change / agent-fail exit — the caller can
         # still surface the summary/blockers. Missing file is non-fatal.
         if _fetch_outbox_artifact "$RESULT_OUT" 0 .agent-result.json .grok-result.json; then
+            [ ! -s "$RESULT_OUT" ] || _result_fetched=1
             echo "remote_agent: result written -> $RESULT_OUT" >&2
         else
             echo "remote_agent: no result json fetched (agent emitted no stdout?)" >&2
@@ -18676,8 +19274,8 @@ SUBMIT_EOF
 
     fetch_stream() {
         [ -n "$STREAM_OUT" ] || return 0
-        if _scp_with_deadline \
-                "${REMOTE_HOST}:${AGENT_ROOT}/.lane-out-${LANE_KEY}-${DISPATCH_NONCE}/.agent-stream.jsonl" "$STREAM_OUT" 2>/dev/null; then
+        if _fetch_outbox_artifact "$STREAM_OUT" 0 .agent-stream.jsonl; then
+            _stream_fetched=1
             echo "remote_agent: agent stream written -> $STREAM_OUT" >&2
         else
             echo "remote_agent: no agent stream fetched" >&2
@@ -18749,11 +19347,48 @@ SUBMIT_EOF
                 "$_provenance_fetch_tmp" 2>/dev/null \
             && [ -s "$_provenance_fetch_tmp" ] \
             && mv -f "$_provenance_fetch_tmp" "$PROVENANCE_OUT"; then
+            _provenance_fetched=1
             echo "remote_agent: provenance receipt written -> $PROVENANCE_OUT" >&2
         else
             rm -f "$_provenance_fetch_tmp" "$PROVENANCE_OUT" 2>/dev/null || true
             echo "remote_agent: no provenance receipt fetched" >&2
         fi
+    }
+
+    _deferred_outbox_clear() {
+        # On exit 75, absent local bytes can also mean a failed transfer.
+        # Verify absence in this nonce's outbox before forgiving a round.
+        local args
+        args=$(printf '%q ' "$AGENT_ROOT" "$LANE_KEY" "$DISPATCH_NONCE" "$_phases_fetch_rc" "$_provenance_fetched")
+        _bounded_postrun_ssh 5 "timeout -k 1 3 bash -s -- $args" <<'DEFERRED_OUTBOX' 2>/dev/null
+# BEGIN DEFERRED_OUTBOX_PROBE
+set -euo pipefail
+case "$1" in /*) root="$1" ;; *) root="$HOME/$1" ;; esac
+outbox="$root/.lane-out-$2-$3"
+[ -d "$root" ] && [ -r "$root" ] && [ -x "$root" ] || exit 1
+[ ! -L "$outbox" ] || exit 1
+if [ -e "$outbox" ]; then
+    [ -d "$outbox" ] && [ -r "$outbox" ] && [ -x "$outbox" ] || exit 1
+    for name in .agent-result.json .grok-result.json .agent-stream.jsonl .grok-debug.log \
+                .grok-selfverify.json committed.patch uncommitted.patch uncommitted-remainder.patch; do
+        path="$outbox/$name"
+        [ ! -L "$path" ] && { [ ! -e "$path" ] || { [ -f "$path" ] && [ ! -s "$path" ]; }; } || exit 1
+    done
+    seen_phase=0
+    for name in .agent-phases.json .grok-phases.json .workbay-source-provenance.json; do
+        path="$outbox/$name"
+        [ ! -L "$path" ] || exit 1
+        [ -e "$path" ] || continue
+        [ -f "$path" ] || exit 1
+        case "$name" in
+            .workbay-source-provenance.json) [ "$5" = 1 ] || exit 1 ;;
+            *) [ "$4" = 0 ] && [ "$seen_phase" = 0 ] || exit 1
+               seen_phase=1 ;;
+        esac
+    done
+fi
+printf '%s\n' clear
+DEFERRED_OUTBOX
     }
 
     rc=0
@@ -18786,6 +19421,7 @@ SUBMIT_EOF
     # behind the existing 75/78 gate (lock-loser must not pull another's outbox).
     _phases_fetch_rc=0
     if fetch_phases; then _phases_fetch_rc=0; else _phases_fetch_rc=$?; fi
+    _result_fetched=0 _stream_fetched=0 _provenance_fetched=0
     if [ "$rc" -ne 75 ] && [ "$rc" -ne 78 ]; then
         fetch_result
         fetch_debug
@@ -18793,6 +19429,15 @@ SUBMIT_EOF
         fetch_selfverify
         fetch_uncommitted
         fetch_provenance
+    fi
+    _settlement_phases=
+    if [ "$rc" -eq 75 ]; then
+        if _fetch_outbox_artifact "$PROVENANCE_OUT" 1 .workbay-source-provenance.json; then
+            _provenance_fetched=1
+        fi
+        if [ -z "${WORKBAY_REVIEW_CYCLE_TOKEN:-}" ] && [ "$(_deferred_outbox_clear)" = clear ]; then
+            _settlement_phases="$PHASES_OUT"
+        fi
     fi
     # A read-only analysis is mediated again after the run (SECD-03): any
     # returned patch (commits, or the uncommitted tree diff of an exit-4 run),
@@ -18829,6 +19474,14 @@ PY
             mv -f "$_review_patch_evidence" "$OUT"
             _review_patch_evidence="$OUT"
         fi
+        if [ "$rc" -eq 0 ] || [ "$rc" -eq 5 ]; then
+            if [ "$_result_fetched" = 1 ] && [ "$_stream_fetched" = 1 ] &&
+                    [ "$_provenance_fetched" = 1 ] && [ "$_phases_fetch_rc" = 0 ]; then
+                _reclaim_analysis_sandbox
+            else
+                echo "remote_agent: analysis_sandbox_reclaim_skipped reason=artifact_fetch_incomplete key=$LANE_KEY" >&2
+            fi
+        fi
     fi
     # One compact summary ≤200 chars; last body write before exit (EXIT trap may
     # follow — that shape is green, not a defect) [REV0192R3-A6].
@@ -18846,7 +19499,7 @@ PY
     echo "remote_agent: phases summary rc=${rc} phases=${_phases_status} fetch_rc=${_phases_fetch_rc}" >&2
     _review_cycle_finished=1
     if [ -z "${WORKBAY_REVIEW_CYCLE_TOKEN:-}" ]; then
-        _review_cycle_bridge settle "$JOB_ID" "$REVIEW_SUBJECT_BRANCH" "$REVIEW_KIND" "$AGENT_SPEC" "$CANON_PROPOSAL_PATH" "$rc" "$RESULT_OUT" "$PROVENANCE_OUT" "${_review_patch_evidence:-${OUT:-$_review_spool/patch}}" "${STREAM_OUT:-}" || true
+        _review_cycle_bridge settle "$JOB_ID" "$REVIEW_SUBJECT_BRANCH" "$REVIEW_KIND" "$AGENT_SPEC" "$CANON_PROPOSAL_PATH" "$rc" "$RESULT_OUT" "$PROVENANCE_OUT" "${_review_patch_evidence:-${OUT:-$_review_spool/patch}}" "${STREAM_OUT:-}" "$_settlement_phases" || true
     fi
     exit "$rc"
     # END BUILD_DISPATCH

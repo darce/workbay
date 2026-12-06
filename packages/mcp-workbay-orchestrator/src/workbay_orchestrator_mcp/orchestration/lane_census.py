@@ -60,6 +60,8 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
+from workbay_handoff_mcp.enums import LaneStatus
+
 from workbay_orchestrator_mcp.lanes_support import TERMINAL_LANE_STATUSES
 from workbay_orchestrator_mcp.orchestration.backend_registry import (
     _remote_host_is_malformed,
@@ -123,7 +125,7 @@ REVIEW_OR_MERGED = frozenset({"review", "merged"})
 # Status-level census sinks: already parked, no planned repair, must not pin max_batch.
 # planned is waiting for dispatch, not a census repair (leftover staging-dir
 # started_at must not re-classify a reset row as stale_no_result).
-CENSUS_SINK_STATUSES = frozenset({"blocked", "review", "planned"})
+CENSUS_SINK_STATUSES = frozenset({LaneStatus.BLOCKED.value, LaneStatus.REVIEW.value, LaneStatus.PLANNED.value})
 
 VERDICT_RUNNING = "running"
 VERDICT_IN_REVIEW = "in_review"
@@ -371,10 +373,23 @@ def _ensure_handoff_runtime(root: Path | str) -> None:
         ) from exc
 
 
-def _authorized_reap_rows(root: Path | str) -> list[dict[str, Any]]:
-    """Default terminal-key authority read, with the runtime it depends on."""
+def _authorized_reap_rows(root: Path | str, *, deadline: float | None = None) -> list[dict[str, Any]]:
+    """Read the custody columns in one snapshot under the sweep deadline."""
+    from workbay_handoff_mcp.runtime import get_runtime_config
+    from workbay_handoff_mcp.shared_schema import bounded_handoff_read
+
     _ensure_handoff_runtime(root)
-    return _default_list_rows(None, include_terminal=True)
+    expires = time.monotonic() + REMOTE_REAP_TIMEOUT_S if deadline is None else deadline
+    try:
+        return bounded_handoff_read(
+            get_runtime_config().db_path,
+            lambda conn: [dict(row) for row in conn.execute(
+                "SELECT task_ref, lane_id, branch, status, branch_tip_sha, landing_commit_sha FROM worktree_lanes"
+            )],
+            deadline=expires,
+        )
+    except TimeoutError as exc:
+        raise _ReapDeadlineExhausted("remote sandbox reap registry deadline exhausted") from exc
 
 
 def _fit_reap_receipt(summary: Mapping[str, Any], limit: int) -> str:
@@ -612,25 +627,6 @@ def run_remote_sandbox_reap(
         argv.extend(("--idle-seconds", str(max(0, int(idle_seconds)))))
     if not apply:
         argv.append("--dry-run")
-    rows_fn = list_rows if list_rows is not None else lambda: _authorized_reap_rows(root)
-    try:
-        rows = list(rows_fn())
-        terminal_keys = set(_terminal_reap_allowlist(rows, task_ref=owner_task_ref))
-        if eligible_keys is not None:
-            terminal_keys.intersection_update(eligible_keys)
-    except Exception as exc:  # noqa: BLE001 — missing authority must fail closed
-        # Both cases stay fail-closed; only the label differs. An unreadable
-        # runtime is a wiring bug and must not hide inside the string a denied
-        # authorization uses, or it reads as normal fail-closed behaviour forever.
-        unconfigured = _runtime_unconfigured(exc)
-        return {
-            "ok": False,
-            "applied": False,
-            "task_ref": task_ref,
-            "error": "reap_authorization_unconfigured" if unconfigured else "reap_authorization_failed",
-            "authorization_error_kind": "runtime_not_configured" if unconfigured else "authorization_failed",
-            "authorization_error": _cap_reap_error(exc),
-        }
     argv.extend(("--authorized-only", "--eligible-keys-stdin"))
 
     def run_reap_ssh(script: str, *, timeout: float | None = None) -> Any:
@@ -640,39 +636,50 @@ def run_remote_sandbox_reap(
             return evidence_runner(script, timeout=wait)
         return _default_sandbox_ssh_runner(script, timeout=wait, workspace_root=root)
 
-    page_keys: list[str] = []
+    terminal_keys: set[str] = set()
+    present_authorized_key_count = 0
     continuation: dict[str, Any] = {}
     probe_refusals: dict[str, tuple[str, tuple[str, ...]]] = {}
     try:
-        # Intersect the key-free VM inventory with repository authority before
-        # paging. Archived rows for absent sandboxes never fill a page.
+        try:
+            rows = list_rows() if list_rows is not None else _authorized_reap_rows(root, deadline=deadline)
+            terminal_keys, rows_by_key = _reap_authority(rows, task_ref=owner_task_ref)
+            if eligible_keys is not None:
+                terminal_keys.intersection_update(eligible_keys)
+        except _ReapDeadlineExhausted:
+            raise
+        except Exception as exc:  # noqa: BLE001 — missing authority must fail closed
+            unconfigured = _runtime_unconfigured(exc)
+            return {
+                "ok": False,
+                "applied": False,
+                "task_ref": task_ref,
+                "error": "reap_authorization_unconfigured" if unconfigured else "reap_authorization_failed",
+                "authorization_error_kind": "runtime_not_configured" if unconfigured else "authorization_failed",
+                "authorization_error": _cap_reap_error(exc),
+            }
+
+        after_cursor = cursor or ""
+        present_keys: set[str] = set()
+        inventory_error = None
         sandbox_root = native._resolve_sandbox_root(None)
-        if sandbox_root is not None and any(key > (cursor or "") for key in terminal_keys):
+        if sandbox_root is not None and any(key > after_cursor for key in terminal_keys):
             try:
                 inventory, inventory_error = native._list_remote_sandboxes(
-                    run_reap_ssh, sandbox_root, inventory_only=True, timeout=_reap_remaining(deadline)
+                    run_reap_ssh, sandbox_root, inventory_only=True, timeout=_reap_remaining(deadline),
                 )
             except RuntimeError as exc:
                 inventory, inventory_error = native._RemoteSandboxListing(), _cap_reap_error(exc)
             if inventory_error is None:
-                present = sorted(
-                    {
-                        item.key
-                        for item in inventory
-                        if isinstance(item, native._ListedSandbox)
-                        and item.key in terminal_keys
-                        and item.key > (cursor or "")
-                    }
-                )
-                page_keys = present[:limit]
-                if len(present) > limit:
-                    continuation = {"partial": True, "next_cursor": page_keys[-1]}
-            else:
-                continuation = {
-                    "partial": True,
-                    "next_cursor": cursor or "",
-                    "inventory_error": _cap_reap_error(inventory_error),
-                }
+                present_keys = {item.key for item in inventory if isinstance(item, native._ListedSandbox)}
+        present_authorized = present_keys & terminal_keys
+        present_authorized_key_count = len(present_authorized)
+        remaining_keys = sorted(key for key in present_authorized if key > after_cursor)
+        page_keys = remaining_keys[:limit]
+        if len(remaining_keys) > limit:
+            continuation = {"partial": True, "next_cursor": page_keys[-1]}
+        elif inventory_error is not None:
+            continuation = {"partial": True, "next_cursor": after_cursor, "inventory_error": _cap_reap_error(inventory_error)}
         # A private, short-lived host script is streamed with the remote body;
         # no VM path or environment sentinel can confer deletion authority.
         with tempfile.TemporaryDirectory(prefix="workbay-reap-custody-") as proof_dir:
@@ -680,7 +687,7 @@ def run_remote_sandbox_reap(
             custody_file.write_text(
                 _standalone_reap_custody_script(
                     workspace,
-                    rows,
+                    [row for key in page_keys for row in rows_by_key[key]],
                     page_keys,
                     run_reap_ssh,
                     idle_seconds=max(0, int(idle_seconds if idle_seconds is not None else 21_600)),
@@ -729,6 +736,7 @@ def run_remote_sandbox_reap(
             "next_cursor": cursor or "",
             "partial_reason": "deadline_exhausted",
             "authorized_key_count": len(terminal_keys),
+            "present_authorized_key_count": present_authorized_key_count,
         }
     except OSError as exc:
         return {"ok": False, "applied": False, "task_ref": task_ref, "error": f"{type(exc).__name__}: {exc}"}
@@ -944,6 +952,7 @@ def run_remote_sandbox_reap(
         # nothing; it is not the authority read failing. Report the count so the
         # two are distinguishable from the receipt alone.
         "authorized_key_count": len(terminal_keys),
+        "present_authorized_key_count": present_authorized_key_count,
         "evidence_error": evidence_error,
         **continuation,
     }
@@ -1385,30 +1394,30 @@ def remote_disk_floor_check(*, root: Path | str, floor_mb: int, log: LogFn) -> d
     }
 
 
-def _terminal_reap_allowlist(rows: Sequence[Mapping[str, Any]], *, task_ref: str | None = None) -> list[str]:
-    """Return keys whose every repository mapping is terminal.
-
-    Absence from this repository is not global ownership proof because the VM
-    sandbox root is shared by multiple repositories.
-    """
+def _reap_authority(
+    rows: Sequence[Mapping[str, Any]], *, task_ref: str | None
+) -> tuple[set[str], dict[str, list[Mapping[str, Any]]]]:
+    """Keep global alias holds and group terminal rows for page proofs."""
     from workbay_orchestrator_mcp.orchestration.remote_sandbox_reap import (  # noqa: PLC0415
         TERMINAL_ROW_STATUSES,
         _derive_lane_key,
     )
 
-    statuses_by_key: dict[str, set[str]] = {}
+    nonterminal_keys: set[str] = set()
     scoped_keys: set[str] = set()
+    rows_by_key: dict[str, list[Mapping[str, Any]]] = {}
     for row in rows:
         branch = str(row.get("branch") or "").strip()
         if not branch:
             continue
         key = _derive_lane_key(branch)
-        statuses_by_key.setdefault(key, set()).add(str(row.get("status") or "").strip().lower())
+        if str(row.get("status") or "").strip().lower() not in TERMINAL_ROW_STATUSES:
+            nonterminal_keys.add(key)
+            continue
         if task_ref is None or row.get("task_ref") == task_ref:
             scoped_keys.add(key)
-    return sorted(
-        key for key in scoped_keys if statuses_by_key[key].issubset(TERMINAL_ROW_STATUSES)
-    )
+        rows_by_key.setdefault(key, []).append(row)
+    return scoped_keys - nonterminal_keys, rows_by_key
 
 
 def _default_record_reap_decision(**kwargs: Any) -> Any:

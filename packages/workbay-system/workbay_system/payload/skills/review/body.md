@@ -12,11 +12,14 @@ route each requested target using the first matching row.
 | Source under `apps/`, `packages/`, `scripts/`, or `mk/`, a code or workflow diff, feature branch, or PR | `/wb-review-code` via [branch-review](../branch-review/body.md) |
 
 For a request covering both implementation and planning artifacts, run the
-matching passes separately. If the target still has no clear mode after
-inspection, ask once which pass the user wants.
+matching passes separately.
 
 ## Core Process
 
 Use the [managed command map](../../../docs/workbay/instructions.md) to invoke
 the selected route. Forward the branch, candidate, slice, or document scope as
 applicable. Follow that skill for findings, verdict, run recording, and receipts.
+
+## Recovery
+
+Ask once which pass the user wants if the mode remains unclear after inspection.

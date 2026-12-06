@@ -3,6 +3,15 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.62] - 2026-12-05
+
+### Fixed
+- Resume embedding reconciliation after a `partial_reconcile` timeout using a keyset pagination cursor.
+- Keep `decision_influences` and `canon_rules_cited_json` consistent (`DATA-14`).
+
+### Changed
+- Raise the `workbay-protocol` floor to `0.3.40` and the optional orchestrator lifecycle floor to `0.3.66`.
+
 ## [0.3.61] - 2026-12-04
 
 ### Changed

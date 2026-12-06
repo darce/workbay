@@ -2,7 +2,9 @@ name: wb-tombstone
 scope: harness
 description: Shared redirect for retired portable command ids. Echo the invoking
   tombstone row's description and replaces; do not invent per-id branches.
+  Do not use when the command is live or the manifest has no tombstone.
 mode: advisory
+tombstone: true
 context_budget: 40
 makefile_target: null
 mcp_tools: []

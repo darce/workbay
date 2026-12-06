@@ -1,6 +1,7 @@
 name: security-audit
 description: Run a structured security audit over the monorepo and record actionable
   findings with credible exploit paths.
+  Do not use when the request is a general code or planning review.
 mode: execution
 context_budget: 220
 makefile_target: null

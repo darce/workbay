@@ -1,6 +1,7 @@
 name: worktree-orchestrator
 description: Split a task across Git worktrees. Decompose into bounded lanes, create
   worktrees, render worker briefs, enforce ownership, coordinate merge order.
+  Do not use when executing an already assigned worker lane.
 mode: execution
 context_budget: 200
 makefile_target: lane-open

@@ -80,14 +80,19 @@ _FALLBACK_WORKBAY_ACTION_FLAGS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
 )
 _FALLBACK_WORKBAY_QUERY_VERBS: frozenset[tuple[str, str]] = frozenset(
     {
+        ("audit-state-machines", "scan"),
+        ("canon-telemetry", "report"),
         ("continuation", "load"),
         ("finding", "list"),
         ("handoff", "load-session"),
         ("handoff", "search"),
+        ("lane", "inspect"),
         ("lane", "list"),
+        ("lane", "plan-dag"),
         ("lane", "reclaim-scan"),
         ("lane", "status"),
         ("search", "prior-work"),
+        ("sim-curate", "report"),
         ("task", "state"),
     }
 )

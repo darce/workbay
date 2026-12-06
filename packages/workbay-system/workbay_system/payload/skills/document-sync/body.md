@@ -128,62 +128,10 @@ Fix any broken cross-references found.
 
 ## Phase 5 — Record and Close
 
-1. Record the sync decision:
-
-```
-record_event(event={
-  "event_kind": "decision",
-  "session": "<session-id>",
-  "decision": "document_sync_<date>_<slug>",
-  "rationale": "## Changes\n<list of files updated with one-line summaries>\n\n## Verification\n- Cross-doc consistency check: pass\n- Broken references fixed: <count>\n\n## Schema / Contract Changes\n<contract updates if any, else '- none.'>\n\n## Open Threads\n<remaining stale docs if any, else '- none.'>"
-})
-```
-
-2. If any docs are still stale but require user input, record them as findings:
-
-```
-review_findings(review={
-  "operation": "record",
-  "session": "<session-id>",
-  "finding_id": "DOCSYNC-<n>",
-  "severity": "low",
-  "file_path": "<stale-doc-path>",
-  "description": "Doc drift detected but requires user judgment: <description>.",
-  "review_mode": "planning"
-})
-```
-
-3. Refresh the operator view with `render_handoff(kind='dashboard')`; render `CURRENT_TASK.json` only for an explicit legacy export request.
-
-## Response Format
-
-Present a doc health summary:
-
-```
-Documentation sync complete:
-  contracts/workbay-handoff-mcp.md  [Updated] (added new_tool signature)
-  maps/tech-stack.md              [Current] (no drift)
-  CLAUDE.md                       [Updated] (fixed role table path)
-  ...
-
-Updated: <count> files
-Current: <count> files
-Needs user input: <count> items
-```
-
-End with the MCP write receipt (row ids from the tool responses) defined in the handoff contract.
-
-## Common Rationalizations
-
-- "This doc drift is small, so it can wait." Small documentation mismatches compound quickly across instructions, skills, and contracts.
-- "I already know what changed." Diff-based verification is safer than relying on session memory.
-- "Task plans should be rewritten while I am here." Task plans only get status and factual-sync updates unless the user explicitly asks for scope changes.
-
-## Red Flags
-
-- The requested "sync" would actually change scope or design intent.
-- A contract or instruction surface disagrees with the implementation and the discrepancy was not verified from code.
-- The update spans multiple documentation layers but only one was checked.
+- Record the sync decision with `record_event` using `document_sync_<date>_<slug>`. Include changed files, verification, contract updates, and open threads.
+- Record drift requiring user judgment with `review_findings` using `DOCSYNC-<n>`, the affected path, and `review_mode="planning"`.
+- Refresh `render_handoff(kind="dashboard")`. Render `CURRENT_TASK.json` only for an explicit legacy export.
+- Report updated and current files, items awaiting judgment, and the actual write receipts.
 
 ## Recovery
 

@@ -11,7 +11,7 @@ instructions alone do not enforce evaluation in the lifecycle runtime.
    owns the original criteria, logical case IDs, immutable criteria/case hashes,
    denominator, expected outcomes, and required scope. Include required real
    entry points, runtime paths, and negative cases. Read semantic prior work,
-   current codemap/source, and the current pinned canon first; record retrieval
+   current codemap/source, and the current pinned canon via [heuristics-canon.md](heuristics-canon.md) first. Record retrieval
    limitations. The author cannot redefine the bar or qualify their own work.
    Preserve an existing prose freeze byte-for-byte. If it has no executable
    cases, mark that PROCESS coverage gap and independently implement its
@@ -127,10 +127,10 @@ both histories. A shallow-clone receiver setup refusal is environment evidence,
 not product RED. Sources 353/354 stopped before RED/production edits; that
 history does not authorize another individual repair in place of qualification.
 
-The ownership rule applies Canon v0.26.2 [OBS-09, **Independent watcher the
-optimizer cannot tune**](https://github.com/darce/heuristics-canon/blob/v0.26.2/lexicons/engineering.md#obs-09)
+The ownership rule applies Canon v0.26.2
+[OBS-09] **Independent watcher the optimizer cannot tune**
 (*Thinking in Systems*, ch. 6), CARD-11 / Principle 15. Train qualification applies
-[TEST-22, **Test the assembled version tuple**](https://github.com/darce/heuristics-canon/blob/v0.26.2/lexicons/engineering.md#test-22)
+[TEST-22] **Test the assembled version tuple**
 (*Continuous Delivery*, ch. 13). Follow the installed
-`docs/workbay/rules/heuristics-canon.md` consumer pointer for the currently
+[heuristics-canon.md](heuristics-canon.md) consumer pointer for the currently
 pinned, digest-verified release before each proposal.

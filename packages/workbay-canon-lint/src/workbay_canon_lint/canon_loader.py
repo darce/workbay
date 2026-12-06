@@ -16,7 +16,8 @@ from workbay_protocol.canon_pin import CANON_MANIFEST_FILENAME, CANON_MANIFEST_G
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _RULE_ID = re.compile(r"[A-Z][A-Z0-9]*-[0-9]+")
 _RULE_ROW = re.compile(rb'^\|[ \t]*([A-Z][A-Z0-9]*-[0-9]+)(?:<a name="[a-z0-9-]+"></a>)?[ \t]*\|')
-_TIER_CELL = re.compile(rb"([BSJ])\xc2\xb7[a-z]+")
+_TIER_CELL = re.compile(rb"([BSJ])\xc2\xb7([a-z]+)")
+TRIGGER_INDEX_PATH = "meta/trigger-index.jsonl"
 Tier = Literal["B", "S", "J"]
 
 
@@ -99,12 +100,12 @@ def _withdrawn_rules(entries: object, active_ids: set[str]) -> dict[str, str | N
     return withdrawn
 
 
-def _lexicon_rules(raw: bytes, relative: str) -> dict[str, CanonRule]:
+def _lexicon_rows(raw: bytes, relative: str) -> dict[str, tuple[bytes, Tier, str]]:
     try:
         raw.decode("utf-8")
     except UnicodeError as exc:
         raise CanonLoadError("lexicon_invalid", "Lexicon is not UTF-8", path=relative) from exc
-    rules = {}
+    rows = {}
     for line in raw.splitlines():
         match = _RULE_ROW.match(line)
         if not match:
@@ -114,10 +115,17 @@ def _lexicon_rules(raw: bytes, relative: str) -> dict[str, CanonRule]:
         tier = _TIER_CELL.fullmatch(cells[1].strip()) if len(cells) == 4 else None
         if tier is None or cells[3].strip():
             raise CanonLoadError("lexicon_invalid", f"Invalid tier cell for {rule_id}", path=relative)
-        if rule_id in rules:
+        if rule_id in rows:
             raise CanonLoadError("manifest_rule_index_invalid", f"Duplicate rule {rule_id}", path=relative)
-        rules[rule_id] = CanonRule(rule_id, _sha256(line), cast(Tier, tier.group(1).decode("ascii")))
-    return rules
+        rows[rule_id] = line, cast(Tier, tier.group(1).decode("ascii")), tier.group(2).decode("ascii")
+    return rows
+
+
+def _lexicon_rules(raw: bytes, relative: str) -> dict[str, CanonRule]:
+    return {
+        rule_id: CanonRule(rule_id, _sha256(line), tier)
+        for rule_id, (line, tier, _) in _lexicon_rows(raw, relative).items()
+    }
 
 
 def _read_manifest(root: Path, expected_version: str, expected_sha256: str) -> tuple[dict, str]:
@@ -136,6 +144,18 @@ def _read_manifest(root: Path, expected_version: str, expected_sha256: str) -> t
     return data, digest
 
 
+def _verified_file(
+    root: Path, relative: str, record: object, *, unreadable_code: str = "manifest_file_unreadable"
+) -> bytes:
+    expected = record.get("sha256") if isinstance(record, dict) else None
+    if not isinstance(expected, str) or _SHA256.fullmatch(expected) is None:
+        raise CanonLoadError("manifest_invalid", "Expected a SHA-256 file digest", path=relative)
+    data = _read_release_file(root, relative, unreadable_code)
+    if _sha256(data) != expected:
+        raise CanonLoadError("manifest_file_digest_mismatch", "Canon file SHA-256 differs from manifest", path=relative)
+    return data
+
+
 def _verified_files(root: Path, manifest: dict) -> dict[str, bytes]:
     lexicons = {}
     seen = set()
@@ -147,14 +167,7 @@ def _verified_files(root: Path, manifest: dict) -> dict[str, bytes]:
             if relative in seen or not isinstance(record, dict):
                 raise CanonLoadError("manifest_invalid", "Invalid or repeated file record", path=relative)
             seen.add(relative)
-            expected = record.get("sha256")
-            if not isinstance(expected, str) or _SHA256.fullmatch(expected) is None:
-                raise CanonLoadError("manifest_invalid", "Expected a SHA-256 file digest", path=relative)
-            data = _read_release_file(root, relative, "manifest_file_unreadable")
-            if _sha256(data) != expected:
-                raise CanonLoadError(
-                    "manifest_file_digest_mismatch", "Canon file SHA-256 differs from manifest", path=relative
-                )
+            data = _verified_file(root, relative, record)
             if group == "lexicons":
                 lexicons[relative] = data
     return lexicons
@@ -193,3 +206,54 @@ def load_canon(root: Path, *, expected_version: str, expected_manifest_sha256: s
 
 def load_pinned_canon(pin: CanonPin) -> CanonRelease:
     return load_canon(pin.root, expected_version=pin.version, expected_manifest_sha256=pin.manifest_sha256)
+
+
+@dataclass(frozen=True, slots=True)
+class CanonQuerySources:
+    """Read specific members of an authenticated release for indexed queries."""
+
+    pin: CanonPin
+    _manifest: dict
+
+    def _file_record(self, group: str, relative: str, missing_code: str) -> dict:
+        entries = self._manifest.get(group, {})
+        if not isinstance(entries, dict):
+            raise CanonLoadError("manifest_invalid", f"Invalid manifest file index {group}", path=relative)
+        if relative not in entries:
+            raise CanonLoadError(missing_code, "File is absent from the release manifest", path=relative)
+        record = entries[relative]
+        if not isinstance(record, dict):
+            raise CanonLoadError("manifest_invalid", "Invalid manifest file record", path=relative)
+        return record
+
+    def trigger_index(self) -> bytes:
+        record = self._file_record("docs", TRIGGER_INDEX_PATH, "trigger_index_missing")
+        return _verified_file(self.pin.root, TRIGGER_INDEX_PATH, record, unreadable_code="trigger_index_missing")
+
+    def rule_ids(self) -> set[str]:
+        return _rule_index(self._manifest.get("rule_ids"), self._manifest.get("rules"), CANON_MANIFEST_FILENAME)
+
+    def withdrawn_rules(self, active_ids: set[str]) -> dict[str, str | None]:
+        return _withdrawn_rules(self._manifest.get("withdrawn", {}), active_ids)
+
+    def lexicon_rows(self, slug: str) -> dict[str, tuple[bytes, Tier, str]]:
+        relative = f"lexicons/{slug}.md"
+        record = self._file_record("lexicons", relative, "manifest_file_unreadable")
+        raw = _verified_file(self.pin.root, relative, record)
+        expected_ids = _rule_index(record.get("rule_ids"), record.get("rules"), relative)
+        rows = _lexicon_rows(raw, relative)
+        if rows.keys() != expected_ids:
+            raise CanonLoadError(
+                "manifest_rule_index_invalid", "Lexicon rows differ from the rule index", path=relative
+            )
+        return rows
+
+    def reasoning_card(self, slug: str) -> bytes:
+        relative = f"reasoning/{slug}.md"
+        record = self._file_record("reasoning", relative, "manifest_file_unreadable")
+        return _verified_file(self.pin.root, relative, record)
+
+
+def load_query_sources(pin: CanonPin) -> CanonQuerySources:
+    manifest, _ = _read_manifest(pin.root, pin.version, pin.manifest_sha256)
+    return CanonQuerySources(pin, manifest)

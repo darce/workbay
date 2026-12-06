@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate skill anatomy and wiring for `.claude/skills/*/SKILL.md`."""
+"""Validate skill anatomy and wiring in the neutral payload layout."""
 
 from __future__ import annotations
 
@@ -57,18 +57,7 @@ REQUIRED_FIELDS = (
     "tdd_gate",
 )
 VALID_SCOPES = {"harness", "project"}
-REQUIRED_SECTIONS = (
-    "## Overview",
-    "## Trigger",
-    "## Goal",
-    "## Canonical Policy",
-    "## Core Process",
-    "## Common Rationalizations",
-    "## Red Flags",
-    "## Recovery",
-    "## Convergence Criteria",
-    "## See Also",
-)
+REQUIRED_SECTIONS = ("## Core Process", "## Recovery")
 VALID_MODES = {"advisory", "execution"}
 
 
@@ -309,10 +298,11 @@ def _validate_frontmatter(
 
 
 def _validate_sections(body: str) -> list[str]:
+    headings = [line.rstrip() for line in body.splitlines() if line.startswith("## ")]
     return [
         f"missing required section `{section}`"
         for section in REQUIRED_SECTIONS
-        if section not in body
+        if not any(heading == section or heading.startswith(f"{section} ") for heading in headings)
     ]
 
 
@@ -426,8 +416,10 @@ def check_skills(
 
         for error in _validate_frontmatter(structured, make_targets, known_tools):
             failures.append(f"{skill_dir.relative_to(repo_root)}: {error}")
-        for error in _validate_sections(body):
-            failures.append(f"{skill_dir.relative_to(repo_root)}: {error}")
+        # Tombstone manifests describe redirects and can omit workflow sections.
+        if structured.get("tombstone") is not True:
+            for error in _validate_sections(body):
+                failures.append(f"{skill_dir.relative_to(repo_root)}: {error}")
 
     return failures, 0 if not failures else 1
 

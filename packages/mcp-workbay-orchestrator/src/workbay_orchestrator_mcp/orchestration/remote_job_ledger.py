@@ -683,6 +683,46 @@ class RemoteJobLedger:
 
         return self._update_job(job_id, update)
 
+    def replace_salvaged_sandbox_rescue(
+        self, job_id: str, expected_prior: dict, replacement: dict
+    ) -> dict:
+        """Atomically supersede an unconfirmed partial rescue with a newer-scope capture."""
+
+        def update(record: dict) -> None:
+            if not self._is_collected_ordinary_exit(record):
+                raise RemoteJobLedgerError("rescue_without_collected_ordinary_exit")
+            prior = record.get("rescue")
+            if (
+                not isinstance(expected_prior, dict)
+                or prior != expected_prior
+                or record.get("rescue_confirmed") is True
+                or prior.get("partial") is not True
+                or not isinstance(prior.get("capture_sha256"), str)
+                or re.fullmatch(r"[0-9a-f]{64}", prior["capture_sha256"]) is None
+            ):
+                raise RemoteJobLedgerError("rescue_receipt_conflict")
+            if (
+                not isinstance(replacement, dict)
+                or type(replacement.get("work_found")) is not bool
+                or type(replacement.get("partial")) is not bool
+                or type(replacement.get("skipped_files_count")) is not int
+                or replacement["skipped_files_count"] < 0
+                or replacement["partial"] is not bool(replacement["skipped_files_count"])
+                or not isinstance(replacement.get("capture_sha256"), str)
+                or re.fullmatch(r"[0-9a-f]{64}", replacement["capture_sha256"]) is None
+                or replacement["capture_sha256"] == prior["capture_sha256"]
+                or replacement.get("supersedes_capture") != prior["capture_sha256"]
+                or not isinstance(replacement.get("capture_scope"), str)
+                or not replacement["capture_scope"]
+                or replacement["capture_scope"] == prior.get("capture_scope")
+            ):
+                raise RemoteJobLedgerError("rescue_receipt_conflict")
+            record["superseded_rescue"] = {"receipt": self._copy_record(prior), "confirmed": False}
+            record["rescue"] = self._copy_record(replacement)
+            record["rescue_confirmed"] = False
+
+        return self._update_job(job_id, update)
+
     def mark_completed(self, job_id: str) -> dict:
         """Mark a done job as fully collected and handled."""
 

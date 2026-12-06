@@ -120,6 +120,7 @@ from workbay_protocol.review_impact import is_blocking
 from workbay_orchestrator_mcp.lanes import BRIEF_ACK_SUCCESS_OUTCOMES
 from workbay_orchestrator_mcp.lanes_support import TERMINAL_LANE_STATUSES
 from workbay_orchestrator_mcp.orchestration import remote_job_ledger
+from workbay_orchestrator_mcp.orchestration.backend_adapter import BackendResult
 from workbay_orchestrator_mcp.orchestration.backend_registry import (
     BACKENDS,
     COST_REMOTE,
@@ -2699,16 +2700,52 @@ def _install_detached_result(
         authenticated_head = start_head or source_provenance.get("remote_source_commit")
         pass_state = read_pass_state(state_dir, str(spec.get("pass_id") or "unknown")) or {}
         checkpoint_receipt = pass_state.get("detached_checkpoint")
-        refusal = _apply_detached_patch_once(
-            worktree_path=worktree_path,
-            patch_file=paths.get("patch"),
-            lane_id=str(spec.get("lane_id") or run_ctx.config.lane_id),
-            summary=str(result_payload.get("summary") or ""),
-            job_id=job_id,
-            start_head=authenticated_head,
-            checkpoint_head=_recorded_detached_checkpoint(pass_state, job_id),
-            checkpoint_prepared=isinstance(checkpoint_receipt, dict) and checkpoint_receipt.get("prepared") is True,
-        )
+        patch_file = paths.get("patch")
+        lane_id = str(spec.get("lane_id") or run_ctx.config.lane_id)
+        try:
+            refusal = _apply_detached_patch_once(
+                worktree_path=worktree_path,
+                patch_file=patch_file,
+                lane_id=lane_id,
+                summary=str(result_payload.get("summary") or ""),
+                job_id=job_id,
+                start_head=authenticated_head,
+                checkpoint_head=_recorded_detached_checkpoint(pass_state, job_id),
+                checkpoint_prepared=isinstance(checkpoint_receipt, dict) and checkpoint_receipt.get("prepared") is True,
+            )
+        except remote_exec.PatchUnreadableError as exc:
+            # The host's refusal supersedes the producer's original verdict.
+            for key in ("handoff_action", "merge_ready", "outcome"):
+                raw_payload.pop(key, None)
+            raw_payload.update(failure_reason="salvage_read_error", salvage_patch_cause="salvage_read_error")
+            result_payload.update(
+                handoff_action="needs_guidance",
+                summary="Detached remote patch could not be read (patch_unreadable)",
+                details=str(exc).strip()[-500:] or "The host failed to read the collected patch.",
+                merge_ready=False,
+                blockers=["salvage_read_error", "patch_unreadable"],
+                changed_files=[],
+                tests_run=[],
+            )
+        except RuntimeError as exc:
+            if "quarantined:" not in str(exc):
+                raise
+            quarantined = BackendResult(
+                handoff_action="needs_guidance",
+                summary="Detached remote patch touches git control paths",
+                details=str(exc).strip()[-500:],
+                merge_ready=False,
+                blockers=["control_path_quarantine"],
+                changed_files=[],
+                raw_payload={**raw_payload, "failure_reason": "control_path_quarantine"},
+                off_box_self_verify=result_payload.get("off_box_self_verify"),
+            )
+            if patch_file is not None:
+                quarantined = remote_exec._attach_control_path_review(
+                    quarantined, patch_file, worktree_path, lane_id=lane_id, state_root=state_dir
+                )
+            result_payload.update(quarantined.to_dict())
+            raw_payload = result_payload["raw_payload"]
     if refusal is not None:
         _refuse_detached_result(result_payload, raw_payload, refusal)
     result_payload["raw_payload"] = raw_payload
@@ -9406,26 +9443,33 @@ def _mark_abandoned_question_count_escalated(state_dir: Path, pass_ids: Sequence
     """Durably remember that legacy unknown question history was surfaced once."""
 
     for pass_id in sorted({str(value) for value in pass_ids if str(value).strip()}):
-        current = read_pass_state(state_dir, pass_id)
-        if not isinstance(current, dict) or current.get("status") != "abandoned":
-            continue
-        result_value = current.get("result")
-        if not isinstance(result_value, dict) or result_value.get("question_count_escalation_emitted") is True:
-            continue
-        result = dict(result_value)
-        question_count = result.get("producer_question_count")
-        if isinstance(question_count, int) and not isinstance(question_count, bool) and question_count >= 0:
-            continue
-        result["question_count_escalation_emitted"] = True
-        result["question_count_escalation_emitted_at"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-        latest = read_pass_state(state_dir, pass_id)
-        if (
-            not isinstance(latest, dict)
-            or latest.get("status") != "abandoned"
-            or latest.get("dispatch_id") != current.get("dispatch_id")
-        ):
-            continue
-        write_pass_state(state_dir, pass_id, {**latest, "result": result})
+        try:
+            latest = read_pass_state(state_dir, pass_id, strict=True)
+            if latest is None or latest.get("status") != "abandoned":
+                continue
+            result_value = latest.get("result")
+            if not isinstance(result_value, dict) or result_value.get("question_count_escalation_emitted") is True:
+                continue
+            question_count = result_value.get("producer_question_count")
+            if isinstance(question_count, int) and not isinstance(question_count, bool) and question_count >= 0:
+                continue
+            result = {
+                **result_value,
+                "question_count_escalation_emitted": True,
+                "question_count_escalation_emitted_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            }
+            if not write_pass_state(
+                state_dir,
+                pass_id,
+                {**latest, "result": result},
+                expected_invocation_token=latest.get("invocation_token"),
+                expected_record=latest,
+            ):
+                logger.warning(
+                    "could not persist abandoned question-count escalation for pass %s: publication refused", pass_id
+                )
+        except (LanePassPublicationRefused, OSError, PassStateUnreadable) as exc:
+            logger.warning("could not persist abandoned question-count escalation for pass %s: %s", pass_id, exc)
 
 
 def _turn_evidence_from_result(result: dict[str, Any]) -> Any:
@@ -12625,6 +12669,7 @@ def run_offload_pass_engine(
             )
             actual_work = model_started or process_evidence or cycle_judgment or bool(result.get("commit_landed"))
             evidence_hold = None
+            settlement_result = result
             # Actual model/judgment/commit evidence dominates and charges; only
             # then is the one positive pre-model proof reader consulted, for
             # both the adapter constructor and native host phases (history).
@@ -12658,10 +12703,16 @@ def run_offload_pass_engine(
                     ):
                         refusal = None  # a spawned transport is forgiven only by its own bridge proof
                     if refusal is not None:
-                        result["worker_outcome"] = result["outcome"]
+                        settlement_result = refusal
                         result["pre_dispatch_refusal"] = refusal
-                        result["outcome"] = refusal["outcome"]
-                        result["reason"] = refusal["reason"]
+                        # Preserve the operator's history guidance alongside the settlement proof.
+                        if (
+                            refusal.get("phase") != "history"
+                            or result.get("reason") != "abandoned_pass_question_count_unknown"
+                        ):
+                            result["worker_outcome"] = result["outcome"]
+                            result["outcome"] = refusal["outcome"]
+                            result["reason"] = refusal["reason"]
                     elif bridge_refused:
                         process_evidence = True  # exit 76 without positive proof stays charged
                 except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -12691,11 +12742,11 @@ def run_offload_pass_engine(
             settled = evidence_hold or settle_actual(
                 Path(worktree_path),
                 review_cycle_receipt["identity"],
-                outcome=result["outcome"],
+                outcome=settlement_result["outcome"],
                 model_started=model_started or process_evidence,
                 judgment=cycle_judgment,
                 commit_landed=bool(result.get("commit_landed")),
-                refusal_reason=result.get("reason"),
+                refusal_reason=settlement_result.get("reason"),
                 harvest=result.get("findings_harvest"),
                 provider_refusal=provider_refusal,
             )
@@ -12748,6 +12799,10 @@ def run_offload_pass_engine(
             expected_invocation_token=publication_authority["invocation_token"],
         ):
             return result
+        if result.get("reason") == "abandoned_pass_question_count_unknown":
+            unknown_pass_ids = result.get("abandoned_pass_question_count_unknown_pass_ids", ())
+            if isinstance(unknown_pass_ids, (list, tuple)):
+                _mark_abandoned_question_count_escalated(resolved_state_dir, unknown_pass_ids)
         cumulative_tokens = int(getattr(run_ctx, "cumulative_tokens", 0) or 0)
         if detached_completion_job_id is not None and cumulative_tokens > 0:
             snapshot = getattr(run_ctx, "final_result_snapshot", None)
@@ -12832,10 +12887,6 @@ def run_offload_pass_engine(
                 lane_id,
                 exc,
             )
-        if result.get("reason") == "abandoned_pass_question_count_unknown":
-            unknown_pass_ids = result.get("abandoned_pass_question_count_unknown_pass_ids", ())
-            if isinstance(unknown_pass_ids, (list, tuple)):
-                _mark_abandoned_question_count_escalated(resolved_state_dir, unknown_pass_ids)
         _attach_failure_prior_art(result)
         if "failure_prior_art" in result:
             write_pass_state(
@@ -13648,17 +13699,20 @@ def run_offload_pass_engine(
             outcome = "error"
             failed_stage = "history"
             error_reason = f"persisted offload pass history is incomplete; refusing a new turn ({source_detail})"
-            if review_cycle_receipt is not None and isinstance(review_cycle_receipt.get("managed_identity"), dict):
-                # No model turn follows this guard. Record the positive native
-                # pre-model proof under the dispatch receipt lock BEFORE
-                # settlement (CON-11); _finish's shared reader classifies it.
-                # A failed write is an evidence hold, never a refund (SECD-05).
-                from .review_cycle_dispatch import record_native_pre_model_refusal
+        if (
+            not history_counts_complete
+            and review_cycle_receipt is not None
+            and isinstance(review_cycle_receipt.get("managed_identity"), dict)
+        ):
+            # No model turn follows either history guard. Record the positive
+            # pre-model proof under the dispatch receipt lock before settlement
+            # (CON-11). A failed proof write leaves an evidence hold (SECD-05).
+            from .review_cycle_dispatch import record_native_pre_model_refusal
 
-                try:
-                    record_native_pre_model_refusal(Path(worktree_path), phase="history")
-                except (OSError, ValueError, KeyError, TypeError) as exc:
-                    review_cycle_evidence["error"] = f"native_pre_model_refusal_unrecorded: {exc}"
+            try:
+                record_native_pre_model_refusal(Path(worktree_path), phase="history")
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                review_cycle_evidence["error"] = f"native_pre_model_refusal_unrecorded: {exc}"
         # None = post-review lane-check never ran (review did not converge).
         post_review_gate: Any = None
         review_output: dict[str, Any] | None = None
@@ -16037,19 +16091,26 @@ def complete_remote_pass(
     The per-job lock also contains synchronous calls that fail to honor timeout:
     an expired adoption lease cannot admit another collector until they unwind.
     """
-    from .remote_job_reconcile import RemoteJobReconcileError, _locked  # noqa: PLC0415
+    from .remote_job_reconcile import (  # noqa: PLC0415
+        CollectionLockOwner,
+        RemoteJobReconcileError,
+        _completion_lock_path,
+        _locked,
+        release_terminal_collection_lock_if_unclaimed,
+    )
 
     started = time.monotonic()
+    state_path = Path(state_dir)
     try:
-        job = RemoteJobLedger(Path(state_dir) / "remote-jobs").read_job(job_id)
+        job = RemoteJobLedger(state_path / "remote-jobs").read_job(job_id)
     except (OSError, RemoteJobLedgerError):
         # Preserve the existing typed ledger refusal; no completion runs.
         return _complete_remote_pass(job_id, state_dir=state_dir, orchestrator_root=orchestrator_root)
+    spec = job.get("spec")
+    spec = spec if isinstance(spec, dict) else {}
     if completion_deadline is None:
-        spec = job.get("spec") or {}
-        spec = spec if isinstance(spec, dict) else {}
         try:
-            state = read_pass_state(Path(state_dir), str(spec.get("pass_id")), strict=True) or {}
+            state = read_pass_state(state_path, str(spec.get("pass_id")), strict=True) or {}
         except PassStateUnreadable as exc:
             return exc.hold(job_id)
         completion_deadline = started + completion_timeout_seconds(state)
@@ -16057,12 +16118,9 @@ def complete_remote_pass(
     try:
         _completion_remaining()
         try:
-            with _locked(
-                Path(state_dir) / "remote-jobs" / f".{job_id}.completion.lock",
-                timeout_seconds=_completion_remaining(),
-            ):
+            with _locked(_completion_lock_path(state_path, job_id), timeout_seconds=_completion_remaining()):
                 _completion_remaining()
-                return _held_production_view(
+                completed = _held_production_view(
                     _complete_remote_pass(job_id, state_dir=state_dir, orchestrator_root=orchestrator_root)
                 )
         except PassStateUnreadable as exc:
@@ -16072,6 +16130,20 @@ def complete_remote_pass(
             raise
     finally:
         _ACTIVE_COMPLETION_DEADLINE.reset(token)
+
+    # Terminal publication has released its lock and deadline. Cleanup takes
+    # the same lock again to validate custody and checkpoint the local release.
+    if isinstance(completed, dict) and completed.get("terminal") is True:
+        pass_id = completed.get("pass_id", spec.get("pass_id"))
+        completed_job_id = completed.get("job_id", spec.get("job_id"))
+        attempt = completed.get("attempt", spec.get("attempt"))
+        if isinstance(pass_id, str) and pass_id and completed_job_id == job_id and type(attempt) is int:
+            try:
+                owner = CollectionLockOwner(pass_id, job_id, attempt)
+            except ValueError:
+                return completed
+            release_terminal_collection_lock_if_unclaimed(state_path, owner)
+    return completed
 
 
 _REHARVEST_TRIGGER_OUTCOME = OffloadOutcome.SELF_VERIFY_INCONCLUSIVE.value

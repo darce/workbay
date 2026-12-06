@@ -13,7 +13,7 @@ from collections import Counter, deque
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import asynccontextmanager
 from contextvars import copy_context
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any, TypedDict
 from uuid import uuid4
 
@@ -64,14 +64,43 @@ class _Marks:
 
 
 @dataclass
+class _CoverageCheckpoint:
+    model_id: str
+    dim: int
+    started_at_ms: int = field(default_factory=health.utc_now_ms)
+    scan: store._CoverageScan = field(default_factory=store._CoverageScan)
+
+    @classmethod
+    def restore(cls, value: object, model_id: str, dim: int) -> _CoverageCheckpoint | None:
+        if not isinstance(value, dict) or (value.get("model_id"), value.get("dim")) != (model_id, dim):
+            return None
+        started_at_ms, scan = value.get("started_at_ms"), value.get("scan")
+        if type(started_at_ms) is not int or started_at_ms < 0 or not isinstance(scan, dict):
+            return None
+        table_index, after, total, current = (scan.get(key) for key in ("table_index", "after", "total", "current"))
+        if not all(type(number) is int for number in (table_index, total, current)):
+            return None
+        if not 0 <= table_index <= len(store._COVERAGE_SOURCE_TABLES) or not 0 <= current <= total:
+            return None
+        if after is not None:
+            if table_index == len(store._COVERAGE_SOURCE_TABLES):
+                return None
+            key = store._COVERAGE_SOURCE_TABLES[table_index][1]
+            valid_key = type(after) is int and -(1 << 63) <= after < (1 << 63) if key == "id" else isinstance(after, str)
+            if not valid_key:
+                return None
+        return cls(model_id, dim, started_at_ms, store._CoverageScan(table_index, after, total, current))
+
+
+@dataclass
 class ReconciliationCursor:
     """Worker memory for discovery; source rows and vectors decide coverage.
 
     ``source`` rotates the round-robin start. ``marks`` let a surviving worker
     skip previously scanned INTEGER keys and finding updates, until coverage
     reopens discovery or ``mark_ttl_seconds`` pass. A fresh cursor finds pending rows
-    by scanning. Live inference is bounded separately at process scope, so
-    replacing this cursor cannot duplicate an outstanding inference.
+    by scanning. ``coverage_checkpoint`` tracks fully measured pages, backed by
+    ``embed_health`` when available. Live inference is bounded at process scope.
     """
 
     source: int = 0
@@ -81,6 +110,7 @@ class ReconciliationCursor:
     dirty_after: tuple[int, str, str] | None = None
     dirty_failures: set[tuple[str, str, int, int, str]] = field(default_factory=set, repr=False)
     reverse_after: dict[store.ProjectionTable, store.ProjectionKey | None] = field(default_factory=dict, repr=False)
+    coverage_checkpoint: _CoverageCheckpoint | None = field(default=None, repr=False)
 
 
 class ReconciliationCounts(TypedDict):
@@ -278,15 +308,19 @@ def _prepare_dirty(
 
 
 def _read_coverage(
-    conn: sqlite3.Connection, model_id: str, dim: int, stopped: Callable[[], bool]
-) -> dict[str, object]:
+    conn: sqlite3.Connection, model_id: str, dim: int, stopped: Callable[[], bool], scan: store._CoverageScan
+) -> dict[str, object] | None:
+    def before_page() -> None:
+        if stopped():
+            raise TimeoutError("embedding reconciliation coverage budget exhausted")
+
     conn.set_progress_handler(lambda: int(stopped()), 1000)
     try:
-        conn.execute("BEGIN")
-        return store.concept_embedding_coverage(conn, model_id, expected_dim=dim)
+        return scan.measure(
+            conn, model_id, expected_dim=dim, batch=store._RECONCILIATION_SOURCE_PAGE_ROWS, before_page=before_page
+        )
     finally:
         conn.set_progress_handler(None, 0)
-        store._end_deferred_read_txn(conn)
 
 
 def reconcile_concept_embeddings(
@@ -380,11 +414,13 @@ def reconcile_concept_embeddings(
     durable_health = False
     reverse_complete = False
     coverage_attempted = False
+    coverage_snapshot = False
+    checkpoint_read = False
     lexical_indexes: frozenset[str] = frozenset()
     transient_reason: str | None = None
 
     def pulse(*, final: bool = False) -> None:
-        nonlocal latest_heartbeat
+        nonlocal latest_heartbeat, sweep_at
         if not durable_health or (not final and time.monotonic() - latest_heartbeat < _HEARTBEAT_INTERVAL_SECONDS):
             return
         now = health.utc_now_ms()
@@ -409,27 +445,38 @@ def reconcile_concept_embeddings(
             if not tracked:
                 conn.execute(f"PRAGMA busy_timeout={max(0, int((write_deadline - time.monotonic()) * 1000))}")
             pending = health.pending_dirty_count(conn) if outbox else None
-            if final and pending and result["status"] == "complete":
-                result["status"] = "bounded"  # Semantic coverage can finish before lexical acknowledgement.
-            error = error or lexical_error
-            if final and coverage_attempted and sweep_at is None and result["status"] != "cancelled":
-                error = error or "coverage_unknown"
-            if result["status"] == "reconciliation_unavailable":
-                error = error or "reconciliation_unavailable"
-            if (
-                final and pending and _visit_dirty and progress_at is None
-                and not policy_disabled and result["status"] != "cancelled"
-            ):
-                error = error or "dirty_reconciliation_stalled"
-            counters: dict[str, object] = {
-                **result, **outcomes, "failed": outcomes["failed"], "model_id": model_id, "dim": dim,
-                "pending_dirty": pending,
-            }
-            if sweep_counts is not None:
-                counters["sweep_coverage"] = sweep_counts
-            if lexical_error is not None:
-                counters["lexical_error"] = lexical_error
             with conn:
+                if not conn.in_transaction:
+                    if coverage_snapshot:
+                        raise sqlite3.OperationalError("coverage snapshot ended before its checkpoint")
+                    conn.execute("BEGIN IMMEDIATE")
+                if final and pending and result["status"] == "complete":
+                    result["status"] = "bounded"  # Semantic coverage can finish before lexical acknowledgement.
+                error = error or lexical_error
+                if final and coverage_attempted and sweep_at is None and result["status"] != "cancelled":
+                    error = error or "coverage_unknown"
+                if result["status"] == "reconciliation_unavailable":
+                    error = error or "reconciliation_unavailable"
+                if (
+                    final and pending and _visit_dirty and progress_at is None
+                    and not policy_disabled and result["status"] != "cancelled"
+                ):
+                    error = error or "dirty_reconciliation_stalled"
+                counters: dict[str, object] = {
+                    **result, **outcomes, "failed": outcomes["failed"], "model_id": model_id, "dim": dim,
+                    "pending_dirty": pending,
+                }
+                if sweep_counts is not None:
+                    counters["sweep_coverage"] = sweep_counts
+                if lexical_error is not None:
+                    counters["lexical_error"] = lexical_error
+                if checkpoint_read:
+                    if cursor.coverage_checkpoint is not None:
+                        counters["coverage_cursor"] = asdict(cursor.coverage_checkpoint)
+                else:
+                    _, previous = store._reconcile_health_row(conn)
+                    if "coverage_cursor" in previous:
+                        counters["coverage_cursor"] = previous["coverage_cursor"]
                 health.record_embed_health(
                     conn,
                     owner="reconcile",
@@ -454,6 +501,11 @@ def reconcile_concept_embeddings(
                     error_code=error,
                 )
         except (sqlite3.Error, TimeoutError):
+            if coverage_snapshot:
+                cursor.coverage_checkpoint = None
+                if sweep_at is not None and result["status"] in {"complete", "bounded"}:
+                    result["status"] = "coverage_unknown"
+                sweep_at = None
             _log.warning("embedding reconciliation could not record its heartbeat", exc_info=True)
         finally:
             conn.set_progress_handler(None, 0)
@@ -483,7 +535,7 @@ def reconcile_concept_embeddings(
         )
 
     def measure_coverage() -> None:
-        nonlocal coverage, sweep_at, sweep_counts, coverage_attempted
+        nonlocal coverage, sweep_at, sweep_counts, coverage_attempted, coverage_snapshot, checkpoint_read
         if model_id is None or stopped():
             return
         coverage_attempted = True
@@ -493,11 +545,27 @@ def reconcile_concept_embeddings(
                 if stopped():
                     return
                 pulse()
-            measured = _read_coverage(conn, model_id, dim, stopped)
-            if not stopped() and (target is None or target.is_current()):
+            # Publish the next key and the tally together. Upgrading this
+            # snapshot to write the heartbeat fails if a writer interleaved.
+            conn.execute("BEGIN")
+            coverage_snapshot = True
+            checkpoint = cursor.coverage_checkpoint
+            if durable_health:
+                _, counters = store._reconcile_health_row(conn)
+                checkpoint = _CoverageCheckpoint.restore(counters.get("coverage_cursor"), model_id, dim)
+            if (
+                checkpoint is None or (checkpoint.model_id, checkpoint.dim) != (model_id, dim)
+                or (outbox and store._has_dirty_work(conn, since_ms=checkpoint.started_at_ms))
+            ):
+                checkpoint = _CoverageCheckpoint(model_id, dim)
+            cursor.coverage_checkpoint = checkpoint
+            checkpoint_read = True
+            measured = _read_coverage(conn, model_id, dim, stopped, checkpoint.scan)
+            if measured is not None and not stopped() and (target is None or target.is_current()):
                 coverage = health.coverage_state(measured)
-                sweep_counts = measured
+                sweep_counts = {**measured, "dim": dim}
                 sweep_at = health.utc_now_ms()
+                cursor.coverage_checkpoint = None
                 result["status"] = "pending" if coverage == "partial" else "complete"
         except (sqlite3.Error, TimeoutError):
             if not stopped():
@@ -608,6 +676,7 @@ def reconcile_concept_embeddings(
                 return
             conn.set_progress_handler(lambda: int(stopped()), 1000)
             try:
+                conn.execute("BEGIN")
                 sources = _discover(conn, target, cursor, discovery_limit, stopped)
             except (sqlite3.Error, TimeoutError):
                 if stopped():
@@ -814,8 +883,8 @@ def reconcile_concept_embeddings(
                     outcomes["write_lock_deferred"] += 1
         cursor.source = (cursor.source + 1) % source_count
         if exhausted and result["status"] == "bounded" and charged < max_rows and not stopped():
-            # Cursor marks and bounded candidate pages only guide discovery.
-            # Verify completion from a single source/vector snapshot.
+            # Discovery marks guide repair. Coverage comes from source and
+            # vector pages counted at committed checkpoint boundaries.
             measure_coverage()
     except (sqlite3.Error, TimeoutError):
         if not stopped():
@@ -824,7 +893,12 @@ def reconcile_concept_embeddings(
     finally:
         if progress_at is None and outcomes["dirty_progress"]:
             progress_at = health.utc_now_ms()
-        pulse(final=True)
+        try:
+            if not coverage_snapshot:
+                store._end_deferred_read_txn(conn)
+            pulse(final=True)
+        finally:
+            store._end_deferred_read_txn(conn)
         if reverse_complete and (not coverage_attempted or sweep_at is not None):
             cursor.reverse_after.clear()
         if model_id is not None and result["status"] == "pending" and sweep_at is not None:

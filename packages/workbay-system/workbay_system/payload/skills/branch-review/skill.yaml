@@ -3,6 +3,7 @@ scope: harness
 description: Use for exact-candidate branch review and individually verified finding
   closure. Triggers on `make review-run` for lane/local working-tree review, branch
   diff review requests, or pre-merge audit passes.
+  Do not use when reviewing a planning artifact. Use planning-review.
 mode: execution
 context_budget: 150
 makefile_target: review-run

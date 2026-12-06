@@ -19,8 +19,10 @@ run the post-loop gate once. Exhaustion leaves a blocker and the commits.
 ## Canonical Policy
 
 - [Development workflow](../../../docs/workbay/rules/development-workflow.md) governs verification and commit evidence.
-- Heuristics: follow the [heuristics canon pointer](../../../docs/workbay/rules/heuristics-canon.md) (one pinned, digest-verified release). Route this skill's artifact as **failing test or incident investigation**, keep only the rows whose trigger fires, apply the Verification of every card that lists a kept ID, and cite `[FAM-NN]` with the rule's bold name and Source cell. `B` blocks, `S` needs a named exemption, and a `J` rule you lack context for is escalated, not skipped.
-- Use [allocation and gate policy](../../docs/workbay/rules/offload-remote-playbook.md#allocation-and-gate-policy) when considering re-offload. For eligible slices under `remote_only`, go through `/wb-offload` with an **explicit** remote backend that its preflight probe reports available; `grok-remote` is discontinued and never a default for dispatch. A `remote_required` refusal (or a failed remote probe) is surfaced as a recorded blocker, never silently downgraded to a local backend. See the [remote playbook](../../docs/workbay/rules/offload-remote-playbook.md).
+- Heuristics: route **failing test or incident investigation** via the [heuristics canon pointer](../../../docs/workbay/rules/heuristics-canon.md#how-to-apply).
+- Under `remote_only`, use `/wb-offload` with an explicit preflight-admitted remote
+  backend for eligible work. Record `remote_required` or a failed probe as a
+  blocker. Follow the [offload playbook](../../docs/workbay/rules/offload-remote-playbook.md).
 
 ## Precondition
 
@@ -53,18 +55,9 @@ Iterate inline on Codex and Copilot. On Claude Code, use `ScheduleWakeup`
 only while waiting for an external signal. Use `delaySeconds<270` for a
 warm-cache wait or `delaySeconds>=1200` for idle waits. Never wait 300 seconds.
 
-## Common Rationalizations
-
-Use the committed HEAD test row as the loop exit. The close gate belongs
-after slice closure and task status.
-
-## Red Flags
-
-A regression outside the scoped test stops the loop. Record it with
-`review_findings(review={"operation":"record","review_mode":"branch", ...})`
-and exit non-zero for triage.
-
 ## Recovery
+
+Record out-of-scope regressions with `review_findings(review={"operation":"record","review_mode":"branch", ...})` and exit nonzero for triage.
 
 On cancellation, retain WIP commits without finalizing. For a refused close,
 resolve only the named conditions, refresh affected evidence, and retry

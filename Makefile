@@ -710,6 +710,11 @@ check-canon-drift: ## Verify the published canon against the registered rule pin
 check-canon-lint: ## Lint tracked sources against the configured canon rules
 	@"$(JUDGE_PYTHON)" -c "$$WORKBAY_CANON_GATE_SCRIPT" .venv/bin/workbay lint
 
+.PHONY: check-agent-prose
+check-agent-prose: ## Check agent instructions, retired references, and tracked skill directories
+	@"$(JUDGE_PYTHON)" scripts/check_agent_prose_contracts.py
+	@"$(JUDGE_PYTHON)" -m pytest -q tests/test_check_agent_prose_contracts.py
+
 # RLSE-05 guard: `check-protocol` (below) routes through the
 # $(call workbay_checkall_cache,...) macro from payload/Makefile.d/check.mk,
 # auto-loaded via the `-include ...Makefile.d/*.mk` near the top. GNU make
@@ -726,7 +731,7 @@ ifndef WORKBAY_LANE_GATE_MK_LOADED
 $(error payload/Makefile.d/lane-gate.mk did not load: a silent -include would drop lane-check and hand failing lanes off as skipped/merge_ready)
 endif
 
-check-all: check-disk-space check-review-pipeline ## Format+lint+mypy+tests for every package; expensive suites stamp-skip when unchanged (CHECK_ALL_FRESH=1 forces full run)
+check-all: check-agent-prose check-disk-space check-review-pipeline ## Format+lint+mypy+tests for every package; expensive suites stamp-skip when unchanged (CHECK_ALL_FRESH=1 forces full run)
 	@# check-system also runs this gate, but the direct prerequisite survives a fresh cache stamp.
 	$(MAKE) check-runtime-state
 	$(MAKE) check-dev-editables

@@ -47,22 +47,6 @@ This skill owns spec shape and traceability. It does not approve implementation 
 - Put slice order, branch, lane ownership, and command evidence in a task plan.
 - Put observations and code-verified problems in an assessment before writing a broad new spec.
 
-## Common Rationalizations
-
-| Rationalization | Why it fails | Required action |
-|---|---|---|
-| "The task plan already explains the behavior, so no spec is needed." | Task plans own execution order, not durable requirements or cross-boundary contracts. | Extract stable requirements into a spec, then let the task plan reference them. |
-| "This can go straight to ADR." | ADRs decide among alternatives; they do not replace testable user-facing requirements. | Write or update the spec first unless the only missing artifact is an explicit design decision. |
-| "Implementation tiers mean low-risk items can start now." | Tiers describe risk; they do not grant permission to skip planning gates. | Keep implementation blocked until ADR/task-plan/review gates are satisfied. |
-
-## Red Flags
-
-| Flag | Re-entry point |
-|---|---|
-| A requirement has no code, assessment, finding, or user-decision trace | Step 1: load or record the missing source before drafting. |
-| The spec chooses an owner for uncertain event semantics or cross-boundary data | Spec Boundaries: move that decision into an ADR gate. |
-| Deferred alternatives are only implied by omission | Step 6: add a Deferred or Rejected section explicitly. |
-
 ## Recovery
 
 - If the source artifact is missing or too vague, stop and use `scope` or an assessment before drafting the spec.
@@ -70,24 +54,12 @@ This skill owns spec shape and traceability. It does not approve implementation 
 - If ADR ownership is unclear, write the spec requirement with `ADR gate: required` and name the blocked decision.
 - If MCP is unavailable, draft only provisional text and treat durable finding/decision closure as blocked.
 
-## Convergence Criteria
-
-- Every major requirement has a stable ID, trace, priority, ADR gate, rationale, and done-when criteria.
-- Every source finding or assessment item is mapped to a requirement or explicitly deferred/rejected.
-- Contract-changing requirements name owner and consumer surfaces.
-- Validation commands and downstream ADR/task-plan guidance are present.
-- The spec is ready for planning review, not implementation.
-
 ## Review Readiness
 
-Before declaring a spec ready for planning review, check:
-
-- Every finding or assessment item is either mapped to a requirement or explicitly deferred.
-- Requirement priorities do not conflict with stated implementation gates.
-- Contract-changing items identify the owner and consumer surfaces.
-- Fixture strategy is named for regression-critical examples.
-- UI requirements define navigation and empty/error states, not just labels.
-- Validation commands are deterministic enough for the next agent to run.
+Require stable IDs, source traces, priorities, ADR gates, and observable
+done-when checks. Map or defer each finding. Name contract owners and consumers,
+regression fixtures, UI navigation and empty/error states where applicable,
+and deterministic validation commands.
 
 ## See Also
 

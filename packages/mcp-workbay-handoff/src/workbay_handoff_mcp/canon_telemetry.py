@@ -31,7 +31,7 @@ _RECENT_DECISIONS = 200
 _RULE_ID = r"[A-Z][A-Z0-9]*-[0-9]{2,}"
 _CANON_CITATION = re.compile(rf"\[({_RULE_ID})\]", re.IGNORECASE)
 
-# These IDs had the most reversals in internal. The Canon v0.27.1
+# These IDs had the most reversals in internal. The Canon v0.28.0
 # manifest lists them in lexicons/engineering.md and lexicons/security.md.
 _HIGH_REVERSAL_RULES = frozenset({"DATA-14", "DBG-10", "SECD-05", "TEST-15", "ARCH-13"})
 _EXPLICIT_REVERSAL = re.compile(
@@ -52,7 +52,7 @@ _STOP_WORDS = frozenset(
     "they this those use used using was were what when which while will with would you".split()
 )
 
-# Canon v0.27.1 path cues use stable IDs from the release's lexicon index.
+# Canon v0.28.0 path cues use stable IDs from the release's lexicon index.
 _MAX_PATH_RULES = 8
 _PATH_RULES = (
     (

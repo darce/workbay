@@ -15,16 +15,9 @@ Use this skill when a lane has one of these failure modes:
 
 Do **not** use this skill when a plain re-dispatch would resume correctly (see Decision rule below).
 
-## Goal
-
-Recover the lane through a bounded rescue branch and a documented MCP trail instead of improvising fixes directly on the broken branch.
-
-## Canonical Policy
-
-- Use [../../instructions.md](../../instructions.md) for startup and handoff policy.
-- Use [../../rules/development-workflow.md](../../rules/development-workflow.md) for cross-boundary change rules and review-readiness expectations.
-- Treat this skill as the rescue execution recipe; project-wide policy stays in the linked canonical docs.
-- Heuristics: follow the [heuristics canon pointer](../../../docs/workbay/rules/heuristics-canon.md) (one pinned, digest-verified release) when recovery stalls — stop and record a blocker rather than guess, keep only the rows whose trigger fires, cite `[FAM-NN]` with the rule's bold name and Source cell, and escalate a `J` rule you lack context for instead of skipping it.
+Follow [handoff lifecycle](../handoff-lifecycle/body.md) for records and
+the [heuristics canon pointer](../../../docs/workbay/rules/heuristics-canon.md)
+for recovery decisions.
 
 ## Decision rule: rescue vs re-dispatch
 
@@ -39,8 +32,6 @@ Prefer the lighter path first. Cross-check [../offload/SKILL.md](../offload/SKIL
 | Outcome is `self_verify_failed` once, tree still coherent | Fix the failing TEST_CMD evidence and re-dispatch; rescue only after repeated self-verify failures leave the branch unusable. |
 | Bad cherry-pick / merge conflict / corrupt worktree / history rewrite risk | **Rescue**: new branch from last known-good commit, cherry-pick only clean fix commits. |
 | Merge-ready commits exist but intake/verification regressed without history corruption | Prefer MCP handback repair (`worker_reports` / `lane_communication`) over rescue; rescue only if the branch itself is damaged. |
-
-Hand-cherry-picking commits that a preserved `dispatch_id` would resume correctly is an anti-pattern — it forks history the offload pass already owns.
 
 ## Core Process
 
@@ -62,7 +53,8 @@ Hand-cherry-picking commits that a preserved `dispatch_id` would resume correctl
    - `record_event(event={"event_kind": "decision", ...})` with the rescue branch name, known-good base, verification command, and remaining follow-up
    - open a blocker via `record_event(event={"event_kind": "blocker", ...})` when rescue cannot complete cleanly
    - notify the orchestrator with `lane_communication(kind="message", operation="record", direction="worker_to_orchestrator", ...)` when intake should resume on the rescue branch
-9. Refresh the operator view per [../handoff-lifecycle/SKILL.md](../handoff-lifecycle/SKILL.md) step 5 after state-changing writes.
+9. After state-changing writes, refresh the dashboard per step 4 of
+   [Handoff Lifecycle](../handoff-lifecycle/body.md#core-process).
 
 ## Safety Constraints
 
@@ -71,20 +63,6 @@ Hand-cherry-picking commits that a preserved `dispatch_id` would resume correctl
 - Do not declare the rescue complete until the rescue branch passes the lane-local verification pack.
 - Do not skip contract-diff checks when the rescued change touches a boundary.
 - Do not hand-cherry-pick a commit that re-dispatch with a preserved `dispatch_id` would resume correctly.
-
-## Common Rationalizations
-
-- "I can fix the broken lane in place faster." Rescue work is safer on a fresh branch than on a corrupted history.
-- "The last good commit is probably obvious." Rescue branches need an explicit known-good base, not a guess.
-- "I will skip the contract diff because this is only cleanup." Rescues often cross exactly the boundaries most likely to regress.
-- "I'll just cherry-pick what the worker almost finished." If the outcome was `checkpoint`, re-dispatch with `continuation_dispatch_id` instead.
-
-## Red Flags
-
-- The rescue is about to rewrite or force-push the original broken lane.
-- The known-good base was not verified.
-- Verification is failing and the workflow is still trying to declare the rescue complete.
-- A resumable offload outcome is being treated as a rescue candidate.
 
 ## Recovery
 

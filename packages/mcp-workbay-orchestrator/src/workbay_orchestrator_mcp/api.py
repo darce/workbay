@@ -18,6 +18,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import wraps
 from pathlib import Path
@@ -33,6 +34,7 @@ from workbay_orchestrator_mcp import lanes as _lanes
 from workbay_orchestrator_mcp.lanes_support import TERMINAL_LANE_STATUSES
 from workbay_orchestrator_mcp.orchestration import host_reservation_client as _host_reservation_client
 from workbay_orchestrator_mcp.orchestration import lane_status as _lane_status
+from workbay_orchestrator_mcp.orchestration import wave_scheduler
 from workbay_orchestrator_mcp.orchestration._env import resolve_lane_python
 from workbay_orchestrator_mcp.orchestration.lane_test_cmd import classify_test_cmd, requires_ui_test_browser
 from workbay_orchestrator_mcp.orchestration.offload_timeout_ssot import (
@@ -560,6 +562,17 @@ def lane_status(task_ref: str | None = None, limit: int = 20, byte_cap: int = 24
         limit=limit,
         byte_cap=byte_cap,
     )
+
+
+def plan_dag(
+    spec_path: Path | str,
+    states_path: Path | str | None = None,
+    active_lanes: Sequence[str] = (),
+    *,
+    width: int | None = None,
+) -> dict[str, Any]:
+    """Validate and plan a wave DAG using the stateless scheduler."""
+    return wave_scheduler.plan_dag(spec_path, states_path, active_lanes, width=width)
 
 
 def fleet_tree(root_id: str | None = None, limit: int = 200, byte_cap: int = 65_536) -> dict[str, Any]:

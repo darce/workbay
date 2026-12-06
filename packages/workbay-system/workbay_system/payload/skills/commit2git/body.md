@@ -52,8 +52,7 @@ ownership, evidence, and lifecycle gates.
 
 4. Use `git add -- path/to/file` only when the whole file belongs to the slice.
    Use `git add -p` for separable hunks. Read `git diff --cached --stat` and
-   `git diff --cached`. If the staged diff covers unrelated paths or outcomes,
-   unstage the offending changes and regroup before committing.
+   `git diff --cached`.
 5. Name the outcome precisely, for example `fix(scope): preserve finding provenance`.
    When `git-dir` and `git-common-dir` identify a linked worktree, prefix the
    subject with `basename "$(git rev-parse --show-toplevel)"` as
@@ -64,3 +63,8 @@ ownership, evidence, and lifecycle gates.
 6. Recheck `git status --short` and the remaining staged/unstaged work. Stop after
    one commit in single-isolated-slice mode. In multi-slice mode repeat only
    for the next clearly completed slice.
+
+## Recovery
+
+If the staged diff covers unrelated paths or outcomes, unstage those changes
+and regroup before committing.

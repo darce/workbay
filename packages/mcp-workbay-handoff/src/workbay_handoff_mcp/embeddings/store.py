@@ -27,6 +27,7 @@ embedding metadata and blob bytes.
 from __future__ import annotations
 
 import itertools
+import json
 import logging
 import math
 import os
@@ -43,9 +44,11 @@ from typing import TYPE_CHECKING, Any, Literal, NotRequired, Protocol, TypedDict
 
 from workbay_handoff_mcp.bounded_call import run_with_daemon_timeout
 from workbay_handoff_mcp.embeddings.health import (
+    DEFAULT_STALE_AFTER_MS,
     embedding_policy_disabled,
     read_embed_health,
     record_anchor_backfill_health,
+    utc_now_ms,
 )
 from workbay_handoff_mcp.embeddings.model_pin import (
     MODEL_ID,
@@ -75,7 +78,7 @@ from workbay_handoff_mcp.embeddings.provider import (
     resolve_embedding_env,
     truncate_embed_text,
 )
-from workbay_handoff_mcp.embeddings.scan import iter_source_concepts
+from workbay_handoff_mcp.embeddings.scan import SourceConcept, _source_tables, iter_source_concepts
 from workbay_handoff_mcp.embeddings.sources import (
     CONCEPT_BACKFILL_SOURCES as CONCEPT_BACKFILL_SOURCES,
 )
@@ -132,6 +135,7 @@ ENV_EMBED_SIDECAR_DISABLED = "WORKBAY_EMBED_SIDECAR_DISABLED"
 
 _LOOKUP_COVERAGE_SECONDS = 0.5
 _LOOKUP_COVERAGE_BATCH_ROWS = 128
+_LOOKUP_COVERAGE_PAGES = 4
 _COVERAGE_BUSY_TIMEOUT_MS = 100
 _RECONCILIATION_SOURCE_PAGE_ROWS = 128
 _lookup_coverage = ContextVar("bounded_embedding_lookup_coverage", default=False)
@@ -281,12 +285,13 @@ def prefetch_owned_vector_blobs(
     for part in cast(Iterable[Sequence[tuple[str, str]]], parts):
         rows = conn.execute(
             f"""
+            WITH wanted(hash, model) AS ({values_placeholders(len(part), 2)})
             SELECT text_hash, model_id, vector
-            FROM concept_embeddings
-            WHERE LENGTH(vector) > 0 AND typeof(vector) = 'blob' AND LENGTH(vector) IN (dim, dim * 4) {dimension_sql}
-              AND (text_hash, model_id) IN ({values_placeholders(len(part), 2)})
+            FROM wanted CROSS JOIN concept_embeddings
+            WHERE text_hash = wanted.hash AND model_id = wanted.model
+              AND LENGTH(vector) > 0 AND typeof(vector) = 'blob' AND LENGTH(vector) IN (dim, dim * 4) {dimension_sql}
             """,
-            (*dimension_params, *(value for pair in part for value in pair)),
+            (*(value for pair in part for value in pair), *dimension_params),
         ).fetchall()
         for text_hash_value, model_id, vector in rows:
             key = (str(text_hash_value), str(model_id))
@@ -482,6 +487,7 @@ def _upsert_concept_embedding_row(
         """,
         (entity_kind, entity_id, task_ref, new_hash, dim, blob, model_id),
     )
+    _invalidate_coverage_checkpoint(conn)
 
 
 def store_concept_embedding(
@@ -1314,14 +1320,166 @@ def _coverage_rows_for_keys(
     found: dict[tuple[str, str], tuple[object, ...]] = {}
     parts = split_for_in_list(keys, max_in_list_items(conn, arity=2))
     for part in cast(Iterable[Sequence[tuple[str, str]]], parts):
-        params: list[object] = [model_id, *(value for pair in part for value in pair)]
+        params: list[object] = [*(value for pair in part for value in pair), model_id]
         for row in conn.execute(
-            "SELECT entity_kind, entity_id, task_ref, text_hash, model_id, vector, dim FROM concept_embeddings "
-            f"WHERE model_id = ? AND typeof(vector) = 'blob' AND (entity_kind, entity_id) IN ({values_placeholders(len(part), 2)})",
+            f"""WITH wanted(kind, id) AS ({values_placeholders(len(part), 2)})
+                SELECT entity_kind, entity_id, task_ref, text_hash, model_id, vector, dim
+                FROM wanted CROSS JOIN concept_embeddings
+                WHERE entity_kind = wanted.kind AND entity_id = wanted.id
+                  AND model_id = ? AND typeof(vector) = 'blob'""",
             params,
         ).fetchall():
             found[(str(row[0]), str(row[1]))] = tuple(row)
     return found
+
+
+def _reconcile_health_row(conn: sqlite3.Connection) -> tuple[int | None, dict[str, Any]]:
+    """Read the worker's observation by owner PK, including on pre-outbox databases."""
+    try:
+        row = conn.execute("SELECT last_sweep_at_ms, counters_json FROM embed_health WHERE owner = 'reconcile'").fetchone()
+    except sqlite3.OperationalError as exc:
+        if str(exc) != "no such table: embed_health":
+            raise
+        return None, {}
+    if row is None:
+        return None, {}
+    try:
+        counters = json.loads(row[1])
+    except (TypeError, ValueError):
+        counters = {}
+    return row[0], counters if isinstance(counters, dict) else {}
+
+
+def _invalidate_coverage_checkpoint(conn: sqlite3.Connection) -> None:
+    """Retire mixed-snapshot progress in the same transaction as a projection change."""
+    try:
+        conn.execute(
+            """UPDATE embed_health SET counters_json = json_remove(
+                   CASE WHEN json_type(counters_json, '$.sweep_coverage') = 'object'
+                        THEN json_set(counters_json, '$.sweep_coverage.invalidated', 1)
+                        ELSE counters_json END,
+                   '$.coverage_cursor')
+               WHERE owner = 'reconcile' AND CASE WHEN json_valid(counters_json) THEN
+                   json_type(counters_json, '$.coverage_cursor') IS NOT NULL OR
+                   (json_type(counters_json, '$.sweep_coverage') = 'object' AND
+                    json_extract(counters_json, '$.sweep_coverage.invalidated') IS NULL)
+               END"""
+        )
+    except sqlite3.OperationalError as exc:
+        if str(exc) != "no such table: embed_health":
+            raise
+
+
+def _recent_coverage_observation(
+    conn: sqlite3.Connection, model_id: str | None, expected_dim: int | None
+) -> dict[str, Any]:
+    if model_id is None:
+        return {}
+    swept_at, counters = _reconcile_health_row(conn)
+    if type(swept_at) is not int or not 0 <= utc_now_ms() - swept_at <= DEFAULT_STALE_AFTER_MS:
+        return {}
+    measured = counters.get("sweep_coverage")
+    if (
+        not isinstance(measured, dict)
+        or measured.get("scope", "all_source_concepts") != "all_source_concepts"
+        or measured.get("model_id") != model_id
+        or (expected_dim is not None and measured.get("dim", counters.get("dim")) != expected_dim)
+    ):
+        return {}
+    total, current, pending = (measured.get(key) for key in ("total", "current", "pending"))
+    if not all(type(value) is int for value in (total, current, pending)):
+        return {}
+    if not 0 <= current <= total or pending != total - current:
+        return {}
+    return measured
+
+
+def _has_dirty_work(conn: sqlite3.Connection, *, since_ms: int | None = None) -> bool:
+    bounds = "AND changed_at_ms >= ?" if since_ms is not None else ""
+    params = (since_ms,) if since_ms is not None else ()
+    return conn.execute(
+        f"SELECT 1 FROM embed_dirty WHERE {_EMBED_DIRTY_PENDING_SQL} {bounds} LIMIT 1", params
+    ).fetchone() is not None
+
+
+_COVERAGE_SOURCE_TABLES = _source_tables()
+_COVERAGE_SOURCE_TABLES.append(
+    ("task_archives", "task_ref", next(fields for table, _, fields in _COVERAGE_SOURCE_TABLES if table == "handoff_state"))
+)
+
+
+@dataclass
+class _CoverageScan:
+    """Tallies through the last fully measured primary-key page."""
+
+    table_index: int = 0
+    after: int | str | None = None
+    total: int = 0
+    current: int = 0
+
+    def measure(
+        self,
+        conn: sqlite3.Connection,
+        model_id: str | None,
+        *,
+        expected_dim: int | None,
+        batch: int,
+        before_page: Callable[[], None],
+        task_ref: str | None = None,
+        max_pages: int | None = None,
+    ) -> dict[str, object] | None:
+        if batch < 1:
+            raise ValueError(f"batch must be >= 1, got {batch}")
+        pages = 0
+        while self.table_index < len(_COVERAGE_SOURCE_TABLES):
+            before_page()
+            table, key, fields = _COVERAGE_SOURCE_TABLES[self.table_index]
+            bounds = f"WHERE {key} > ?" if self.after is not None else ""
+            after = (self.after,) if self.after is not None else ()
+            if max_pages is not None and pages >= max_pages:
+                if conn.execute(f"SELECT 1 FROM {table} {bounds} LIMIT 1", after).fetchone():
+                    return None
+                self.table_index += 1
+                self.after = None
+                continue
+            eligible = source_row_eligibility_sql(conn, table)
+            columns = ", ".join(column for _, column in fields)
+            if table == "task_archives":
+                eligible = "NOT EXISTS (SELECT 1 FROM handoff_state WHERE task_ref = task_archives.task_ref)"
+                columns = ", ".join(archive_text_sql("snapshot_json", column) for _, column in fields)
+            rows = conn.execute(
+                f"SELECT {key}, task_ref, {eligible}, {columns} FROM {table} {bounds} ORDER BY {key} LIMIT ?",
+                (*after, batch),
+            ).fetchall()
+            concepts: list[SourceConcept] = [
+                (kind, str(row[0]), str(row[1]), row[3 + offset])
+                for row in rows
+                if row[2] and (not task_ref or row[1] == task_ref)
+                for offset, (kind, _) in enumerate(fields)
+            ]
+            total, current = _coverage_page_counts(conn, concepts, model_id, expected_dim)
+            self.total += total
+            self.current += current
+            if len(rows) < batch:
+                self.table_index += 1
+                self.after = None
+            else:
+                self.after = rows[-1][0]
+            pages += bool(rows)
+        return _coverage_result(model_id, task_ref, self.total, self.current)
+
+
+def _coverage_result(
+    model_id: str | None, task_ref: str | None, total: int, current: int
+) -> dict[str, object]:
+    return {
+        "status": "unknown" if model_id is None else "pending" if current < total else "complete",
+        "model_id": model_id,
+        "total": total,
+        "current": current if model_id is not None else None,
+        "pending": total - current if model_id is not None else None,
+        "scope": "all_source_concepts" if task_ref is None else "task_source_concepts",
+    }
 
 
 def concept_embedding_coverage(
@@ -1347,9 +1505,9 @@ def concept_embedding_coverage(
     ``cancel`` stops it between pages with
     :class:`~workbay_handoff_mcp.embeddings.scan.ScanCancelled`.
 
-    Interactive lookup runs the census on a separate read-only snapshot.
-    A deadline or transient SQLite interruption returns ``partial_reconcile``
-    with a reason and unknown counts.
+    Interactive lookup probes a fixed number of pages on a separate snapshot.
+    If it cannot finish, it can still report the most recent matching sweep's
+    counts. A transient SQLite error or deadline explicitly degrades coverage.
     """
     from .scan import DEFAULT_SOURCE_BATCH_ROWS, check_cancelled
 
@@ -1359,34 +1517,57 @@ def concept_embedding_coverage(
 
     check_cancelled(cancel)
     deadline = time.monotonic() + _LOOKUP_COVERAGE_SECONDS
-    try:
-        # A census has its own snapshot, lock patience and SQLite progress
-        # handler. Its deadline cannot interrupt the ranked read or a writer.
-        with closing(connect_handoff_db(get_runtime_config().db_path, read_only=True, deadline=deadline)) as reader:
-            remaining_ms = int((deadline - time.monotonic()) * 1000)
-            reader.execute(f"PRAGMA busy_timeout={max(0, min(_COVERAGE_BUSY_TIMEOUT_MS, remaining_ms))}")
-            reader.execute("BEGIN")
-            measured = _measure_concept_embedding_coverage(
-                reader, model_id, cancel, min(batch, _LOOKUP_COVERAGE_BATCH_ROWS), task_ref, expected_dim, deadline
-            )
+    observation: dict[str, Any] = {}
+    reason = "page_budget"
+    probe = _CoverageScan()
+
+    def before_page() -> None:
         check_cancelled(cancel)
-        if time.monotonic() >= deadline:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             raise TimeoutError("embedding lookup coverage deadline exceeded")
-        return measured
+        # A previous statement's lock allowance cannot be reused near the deadline.
+        reader.execute(f"PRAGMA busy_timeout={min(_COVERAGE_BUSY_TIMEOUT_MS, int(remaining * 1000))}")
+
+    try:
+        # The probe's deadline cannot interrupt the ranked read or a writer.
+        with closing(connect_handoff_db(get_runtime_config().db_path, read_only=True, deadline=deadline)) as reader:
+            before_page()
+            reader.execute("BEGIN")
+            if task_ref is None:
+                observation = _recent_coverage_observation(reader, model_id, expected_dim)
+            measured = probe.measure(
+                reader, model_id, expected_dim=expected_dim, batch=min(batch, _LOOKUP_COVERAGE_BATCH_ROWS),
+                before_page=before_page, task_ref=task_ref, max_pages=_LOOKUP_COVERAGE_PAGES,
+            )
+            before_page()
+            if measured is not None:
+                return measured
+            if (
+                observation
+                and not observation.get("invalidated")
+                and probe.current <= observation["current"]
+                and probe.total - probe.current <= observation["pending"]
+                and reader.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='embed_dirty'").fetchone()
+                and not _has_dirty_work(reader)
+            ):
+                before_page()
+                return _coverage_result(model_id, task_ref, observation["total"], observation["current"])
     except (sqlite3.OperationalError, TimeoutError) as exc:
         check_cancelled(cancel)
-        reason = _partial_reconcile_reason(exc)
-        if reason is None:
+        failure = _partial_reconcile_reason(exc)
+        if failure is None:
             raise
-        return {
-            "status": "partial_reconcile",
-            "reason": "timeout" if time.monotonic() >= deadline else reason,
-            "model_id": model_id,
-            "total": None,
-            "current": None,
-            "pending": None,
-            "scope": "all_source_concepts" if task_ref is None else "task_source_concepts",
-        }
+        reason = "timeout" if time.monotonic() >= deadline else failure
+    return {
+        "status": "partial_reconcile",
+        "reason": reason,
+        "model_id": model_id,
+        "total": observation.get("total"),
+        "current": observation.get("current"),
+        "pending": observation.get("pending"),
+        "scope": "all_source_concepts" if task_ref is None else "task_source_concepts",
+    }
 
 
 def _measure_concept_embedding_coverage(
@@ -1396,43 +1577,42 @@ def _measure_concept_embedding_coverage(
     batch: int,
     task_ref: str | None,
     expected_dim: int | None,
-    deadline: float | None = None,
 ) -> dict[str, object]:
     from .scan import check_cancelled
 
     total = current = 0
     for page in iter_source_concepts(conn, task_ref, batch=batch, cancel=cancel):
-        if deadline is not None and time.monotonic() >= deadline:
-            raise TimeoutError("embedding lookup coverage deadline exceeded")
-        live = [concept for concept in page if concept[3] is not None and str(concept[3]).strip()]
-        total += len(live)
-        if model_id is None or not live:
-            continue
         check_cancelled(cancel)
-        index = _coverage_rows_for_keys(conn, [(kind, entity_id) for kind, entity_id, _tref, _text in live], model_id)
-        owner_keys = [(str(r[3]), str(r[4])) for r in index.values() if not r[5]]
-        owners = prefetch_owned_vector_blobs(conn, owner_keys, expected_dim=expected_dim) if owner_keys else {}
-        for kind, entity_id, source_task_ref, text in live:
-            row = index.get((kind, entity_id))
-            if row is None or str(row[2]) != source_task_ref:
-                continue
-            dim = int(row[6])  # type: ignore[call-overload]
-            if dim <= 0 or (expected_dim is not None and dim != expected_dim):
-                continue
-            outcome, _ = classify_coverage_row(text, (str(row[3]), str(row[4])), model_id)
-            if outcome != "skipped":
-                continue
-            blob = resolve_vector_blob(conn, row[5], str(row[3]), str(row[4]), owned_cache=owners)  # type: ignore[arg-type]
-            if len(blob) in (dim, dim * 4):
-                current += 1
-    return {
-        "status": "unknown" if model_id is None else "pending" if current < total else "complete",
-        "model_id": model_id,
-        "total": total,
-        "current": current if model_id is not None else None,
-        "pending": total - current if model_id is not None else None,
-        "scope": "all_source_concepts" if task_ref is None else "task_source_concepts",
-    }
+        seen, covered = _coverage_page_counts(conn, page, model_id, expected_dim)
+        total += seen
+        current += covered
+    return _coverage_result(model_id, task_ref, total, current)
+
+
+def _coverage_page_counts(
+    conn: sqlite3.Connection, page: list[SourceConcept], model_id: str | None, expected_dim: int | None
+) -> tuple[int, int]:
+    live = [concept for concept in page if concept[3] is not None and str(concept[3]).strip()]
+    if model_id is None or not live:
+        return len(live), 0
+    index = _coverage_rows_for_keys(conn, [(kind, entity_id) for kind, entity_id, _tref, _text in live], model_id)
+    owner_keys = [(str(r[3]), str(r[4])) for r in index.values() if not r[5]]
+    owners = prefetch_owned_vector_blobs(conn, owner_keys, expected_dim=expected_dim) if owner_keys else {}
+    current = 0
+    for kind, entity_id, source_task_ref, text in live:
+        row = index.get((kind, entity_id))
+        if row is None or str(row[2]) != source_task_ref:
+            continue
+        dim = int(row[6])  # type: ignore[call-overload]
+        if dim <= 0 or (expected_dim is not None and dim != expected_dim):
+            continue
+        outcome, _ = classify_coverage_row(text, (str(row[3]), str(row[4])), model_id)
+        if outcome != "skipped":
+            continue
+        blob = resolve_vector_blob(conn, row[5], str(row[3]), str(row[4]), owned_cache=owners)  # type: ignore[arg-type]
+        if len(blob) in (dim, dim * 4):
+            current += 1
+    return len(live), current
 
 
 # Reconciliation recency per source table. INTEGER AUTOINCREMENT keys order
@@ -1475,6 +1655,8 @@ def _purge_concept_embedding(conn: sqlite3.Connection, kind: str, entity_id: str
     deleted = conn.execute(
         "DELETE FROM concept_embeddings WHERE entity_kind = ? AND entity_id = ? RETURNING task_ref", (kind, entity_id)
     ).fetchone()
+    if deleted is not None:
+        _invalidate_coverage_checkpoint(conn)
     spec = CONCEPT_SOURCES.get(kind)
     if source_missing and deleted is not None and spec and spec[0] in {"decisions", "review_findings", "handoff_state"}:
         if conn.execute(
@@ -1717,11 +1899,13 @@ def publish_dirty_concept(
                 (lexical, semantic, marker.kind, marker.entity_id, marker.epoch),
             )
         if lexical == semantic == marker.epoch:
-            conn.execute(
+            deleted = conn.execute(
                 """DELETE FROM embed_dirty WHERE entity_kind = ? AND entity_id = ?
                    AND marker_epoch = ? AND lexical_epoch = ? AND semantic_epoch = ?""",
                 (marker.kind, marker.entity_id, marker.epoch, marker.epoch, marker.epoch),
-            )
+            ).rowcount
+            if deleted:
+                _invalidate_coverage_checkpoint(conn)
             progressed = True
     return stored, progressed
 
@@ -1802,14 +1986,13 @@ def reconciliation_candidates(
     table, key, column = CONCEPT_SOURCES[entity_kind]
     conn.create_function("workbay_concept_hash", 1, _concept_hash_or_none, deterministic=True)
     order = RECONCILIATION_RECENCY[table]
-    bounds = [f"s.{column} IS NOT NULL"]
+    bounds = ["1"]
     params: list[object] = []
     if changed_since is not None:
         order = "updated_at"
         bounds.append("s.updated_at >= ?")
         params.append(changed_since)
     else:
-        bounds.append(source_row_eligibility_sql(conn, table, alias="s"))
         if above is not None:
             bounds.append(f"s.{key} > ?")
             params.append(above)
@@ -1821,13 +2004,13 @@ def reconciliation_candidates(
     rows = _scan_reconciliation_source(
         conn,
         table=table, key=key, order=order, text=f"s.{column}", where=" AND ".join(bounds),
-        params=params, identity=identity, limit=limit,
+        eligible=source_row_eligibility_sql(conn, table, alias="s"), params=params, identity=identity, limit=limit,
     )
     if table == "handoff_state" and changed_since is None and len(rows) < limit:
         rows.extend(_scan_reconciliation_source(
             conn,
             table="task_archives", key="task_ref", order="archived_at", text=archive_text_sql("s.snapshot_json", column),
-            where="NOT EXISTS (SELECT 1 FROM handoff_state WHERE task_ref = s.task_ref)",
+            where="1", eligible="NOT EXISTS (SELECT 1 FROM handoff_state WHERE task_ref = s.task_ref)",
             params=(), identity=identity, limit=limit - len(rows),
         ))
     return rows
@@ -1841,51 +2024,61 @@ def _scan_reconciliation_source(
     order: str,
     text: str,
     where: str,
+    eligible: str,
     params: Sequence[object],
     identity: tuple[str, str, int],
     limit: int,
 ) -> list[tuple[object, object, object]]:
-    """Check vector currency in pages from one ordered source cursor."""
+    """Seek to each source page and retry only the interrupted page."""
     from .scan import max_in_list_items, values_placeholders
 
-    order_by = f"s.{order} DESC" if key == order else f"s.{order} DESC, s.{key} DESC"
-    keys_sql = f"SELECT s.{key} FROM {table} AS s WHERE {where} ORDER BY {order_by}"
+    key_columns = f"s.{key}" if key == order else f"s.{order}, s.{key}"
+    order_by = f"s.{key} DESC" if key == order else f"s.{order} DESC, s.{key} DESC"
     batch = min(_RECONCILIATION_SOURCE_PAGE_ROWS, max_in_list_items(conn))
+    selected: list[tuple[object, object, object]] = []
+    after: tuple[object, ...] = ()
 
-    def read() -> list[tuple[object, object, object]]:
-        selected: list[tuple[object, object, object]] = []
-        # Keep SQLite's ordered cursor open across pages so timestamp lanes
-        # without a matching index only sort once. Scan keys before prose.
-        with closing(conn.execute(keys_sql, params)) as keys:
-            while len(selected) < limit and (page := keys.fetchmany(batch)):
-                sql = f"""
-                    WITH page(source_id) AS ({values_placeholders(len(page), 1)}),
-                    hashed(source_id, task_ref, body, recency, source_hash) AS MATERIALIZED (
-                        SELECT s.{key}, s.task_ref, {text}, s.{order}, workbay_concept_hash({text})
-                        FROM page CROSS JOIN {table} AS s ON s.{key} = page.source_id
-                    )
-                    SELECT source_id, task_ref, body FROM hashed
-                    WHERE source_hash IS NOT NULL AND NOT EXISTS (
-                        SELECT 1 FROM concept_embeddings AS e
-                        WHERE e.entity_kind = ? AND e.entity_id = CAST(hashed.source_id AS TEXT)
-                          AND e.model_id = ? AND e.dim = ? AND e.task_ref = hashed.task_ref
-                          AND e.text_hash = hashed.source_hash AND {_USABLE_VECTOR_SQL}
-                    )
-                    ORDER BY recency DESC, source_id DESC LIMIT ?"""
-                args = (*(row[0] for row in page), *identity, limit - len(selected))
-                with closing(conn.execute(sql, args)) as candidates:
-                    selected.extend((row[0], row[1], row[2]) for row in candidates)
-        return selected
+    def read_page() -> tuple[list[tuple[object, ...]], list[tuple[object, object, object]]]:
+        boundary = f"AND ({key_columns}) < ({', '.join('?' for _ in after)})" if after else ""
+        with closing(conn.execute(
+            f"SELECT {key_columns} FROM {table} AS s WHERE {where} {boundary} ORDER BY {order_by} LIMIT ?",
+            (*params, *after, batch),
+        )) as keys:
+            page = [tuple(row) for row in keys]
+        if not page:
+            return [], []
+        sql = f"""
+            WITH page(source_id) AS ({values_placeholders(len(page), 1)}),
+            hashed(source_id, task_ref, body, recency, source_hash) AS MATERIALIZED (
+                SELECT s.{key}, s.task_ref, {text}, s.{order}, workbay_concept_hash({text})
+                FROM page CROSS JOIN {table} AS s ON s.{key} = page.source_id
+                WHERE {eligible}
+            )
+            SELECT source_id, task_ref, body FROM hashed
+            WHERE source_hash IS NOT NULL AND NOT EXISTS (
+                SELECT 1 FROM concept_embeddings AS e
+                WHERE e.entity_kind = ? AND e.entity_id = CAST(hashed.source_id AS TEXT)
+                  AND e.model_id = ? AND e.dim = ? AND e.task_ref = hashed.task_ref
+                  AND e.text_hash = hashed.source_hash AND {_USABLE_VECTOR_SQL}
+            )
+            ORDER BY recency DESC, source_id DESC LIMIT ?"""
+        args = (*(row[-1] for row in page), *identity, limit - len(selected))
+        with closing(conn.execute(sql, args)) as candidates:
+            return page, [(row[0], row[1], row[2]) for row in candidates]
 
-    # Replay once under the worker's SQLite budget. Closing both cursors
-    # first clears SQLITE_INTERRUPT and leaves the caller's marks untouched.
-    try:
-        return read()
-    except sqlite3.OperationalError as exc:
-        deadline = getattr(conn, "_handoff_deadline", None)
-        if _partial_reconcile_reason(exc) is None or (deadline is not None and time.monotonic() >= deadline):
-            raise
-    return read()
+    while len(selected) < limit:
+        try:
+            page, candidates = read_page()
+        except sqlite3.OperationalError as exc:
+            deadline = getattr(conn, "_handoff_deadline", None)
+            if _partial_reconcile_reason(exc) is None or (deadline is not None and time.monotonic() >= deadline):
+                raise
+            page, candidates = read_page()
+        selected.extend(candidates)
+        if len(page) < batch:
+            break
+        after = page[-1]
+    return selected
 
 
 def _end_deferred_read_txn(conn: sqlite3.Connection) -> None:

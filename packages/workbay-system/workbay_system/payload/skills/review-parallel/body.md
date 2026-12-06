@@ -26,15 +26,21 @@ merge, with content retained for audit.
 
 ## Harness Routing
 
-Use the current harness's in-process primitive. Reserve `ClaudeCodeAdapter`
-and the `BackendAdapter` registry for external orchestration. Do not shell out
-to a second CLI from an interactive coordinator.
+Choose the formal review route for the active harness and execution mode.
+Reserve `ClaudeCodeAdapter` and the `BackendAdapter` registry for external
+orchestration. Keep interactive coordination inside the active CLI.
 
 <!-- BEGIN GENERATED: harness-routing-table -->
 | Harness detected | Primitive the coordinator uses | Notes |
 | --- | --- | --- |
 | _routing table rendered from harness-protocol.yaml at plugin emission time_ | | |
 <!-- END GENERATED: harness-routing-table -->
+
+For AGY under `remote_only`, dispatch formal steps 5–7, including harmonization,
+to an admitted remote reviewer via `dispatch_wave` or `run_offload_pass`.
+Use `make review-run` to record a completed review. Under `local_ok`, the
+coordinator can dispatch formal review with in-process `invoke_subagent`. Opt-in `[read-only]`
+AGY `/swarm` is advisory exploration with zero writes in either mode.
 
 ### Capability detection & deterministic degradation contract
 

@@ -103,6 +103,12 @@ Every group needs explicit inputs and a structured output contract ([GRPH-33] **
 
 Dispatch independent ready groups through the `/wb-offload` protocol, which owns backend probing, preflight/materialization, pass submission and joins over the existing `scripts/remote_agent.sh` transport; the live registry/AgentSpec resolves capabilities, model, effort and timeouts. Join only this investigation's passes; a wait deadline or still-running result is not completion. Admit concurrency according to measured capacity and actual conflicts, without a fixed model roster or guessed worker cap. Read-only diagnosis precedes implementation within each component; independent components have no artificial global barrier.
 
+AGY coordinators may opt into advisory exploration using verified built-in
+`invoke_subagent(TypeName="research")` or a leading `[read-only]` token followed
+by a non-empty brief for an AGY `/swarm` worker. These workers report observations
+to the coordinator and never edit files or write to `handoff.db`. Dispatch fixes
+remotely through `dispatch_wave` or `run_offload_pass`.
+
 Require each result to identify the component/hypotheses, predictions, experiments/commands/outputs, confirmed/refuted/inconclusive outcomes, source anchors, finding IDs, changes and commit SHA, verification, blockers and next discriminator. The coordinator adjudicates and owns finding record/resolve writes, resolving only accepted IDs. If dispatch is unavailable, record the capability/coverage limit and work within the available bounded scope; honor any remote-required mode without silently substituting a backend.
 
 ## Codebase-graph capability (optional)

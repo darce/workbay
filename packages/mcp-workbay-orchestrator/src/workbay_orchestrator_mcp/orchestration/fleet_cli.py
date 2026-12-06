@@ -9,6 +9,8 @@ import sys
 import time
 from pathlib import Path
 
+from workbay_protocol.cli_contract import JsonArgumentParser, emit_json, exit_code_for
+
 from . import fleet_lineage
 from .fleet_snapshot import (
     NATIVE_RETIRE_FAILED_EXIT,
@@ -358,6 +360,30 @@ def _checklist_command(argv):
         return 2
 
 
+def _daemon_command(argv: list[str]) -> int:
+    from .fleet_launchd import DEFAULT_PORT, manage_daemon
+
+    parser_type = JsonArgumentParser if "--json" in argv else argparse.ArgumentParser
+    parser = parser_type(prog="workbay fleet daemon", description="Manage the macOS Fleet LaunchAgent.")
+    parser.add_argument("operation", choices=("install", "status", "restart", "uninstall"))
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"loopback port for install (default {DEFAULT_PORT})")
+    parser.add_argument("--root", type=Path, default=Path.cwd(), help="workspace served by the installed agent")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    if not 1 <= args.port <= 65535:
+        parser.error("--port must be between 1 and 65535")
+
+    result = manage_daemon(args.operation, workspace_root=args.root, port=args.port)
+    if args.json:
+        emit_json(result)
+    elif result["ok"]:
+        endpoint = f" at 127.0.0.1:{result['port']}" if result["port"] is not None else ""
+        print(f"{result['label']} {result['state']}{endpoint}")
+    else:
+        print(result["error"]["message"], file=sys.stderr)
+    return int(exit_code_for(result))
+
+
 def workbay_front_door(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv[:1] == ["summarize"]:
@@ -366,6 +392,8 @@ def workbay_front_door(argv=None) -> int:
         return _tree_command(argv[1:])
     if argv[:1] == ["checklist"]:
         return _checklist_command(argv[1:])
+    if argv[:1] == ["daemon"]:
+        return _daemon_command(argv[1:])
     if argv[:1] == ["watch"]:
         from . import fleet_watch
 
@@ -373,6 +401,7 @@ def workbay_front_door(argv=None) -> int:
     parser = argparse.ArgumentParser(
         prog="workbay fleet",
         description="Launch graphical Fleet with read-only VM inventory; use --json or --text for finite output.",
+        epilog="Use 'workbay fleet daemon --help' to manage the macOS LaunchAgent.",
     )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--json", action="store_true")

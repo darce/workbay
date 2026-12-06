@@ -3,6 +3,14 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.40] - 2026-12-05
+
+### Added
+- Add contracts for digest-verified canon routing and telemetry, and for implementation note lane DAGs and overlap checks.
+
+### Changed
+- Align canon pin verification with heuristics-canon `v0.31.1`.
+
 ## [0.3.39] - 2026-12-04
 
 ### Added

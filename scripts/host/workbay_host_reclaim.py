@@ -10,14 +10,17 @@ import fcntl
 import json
 import os
 import plistlib
+import re
 import secrets
 import shutil
 import socket
+import sqlite3
 import stat
 import subprocess
 import sys
 import tempfile
 import time
+from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from xml.parsers.expat import ExpatError
@@ -31,6 +34,21 @@ PRIVACY_EXCLUDES = ('Desktop', 'Documents', 'Downloads', 'Library/Safari', 'Libr
                     'Library/Cookies', 'Library/HomeKit', 'Library/Suggestions')
 EXCLUDES = ('Library/Mail', 'Library/Messages', 'Library/Mobile Documents',
             'Library/Containers', 'Library/Group Containers', 'Pictures/Photos Library.photoslibrary') + PRIVACY_EXCLUDES
+TASK_STATE_BATCH = 64
+TASK_STATE_SCAN = 4096
+TASK_STATE_SECONDS = 30
+TASK_STATE_TTL = 86400
+_REMOTE_RETENTION = 7 * TASK_STATE_TTL
+_TASK_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+_TASK_FILE = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+_TASK_RESERVED = {'operator-custody', 'tla', 'adjudication', 'remote-job-rescues'}
+_TASK_HOLD_MARKERS = ('custody-hold.json', '.custody-hold', 'RETENTION.json')
+_TERMINAL_LANES = ('merged', 'closed', 'closed_stale')
+_REMOTE_MARKERS = ('result.json', 'spec.json', 'completion.json')
+_REMOTE_TOMBSTONE_PREFIX = '.reap-tombstone-remote-exec-'
+_REMOTE_TOMBSTONE = re.compile(re.escape(_REMOTE_TOMBSTONE_PREFIX) + r'([0-9a-f]+)-([0-9a-f]+)-[0-9a-f]{32}')
+_PROBE_LOCK = re.compile(r'probe-launch-[0-9a-f]{32}-[0-9a-f]{32}\.lock')
+_OID = re.compile(r'[0-9a-f]{40}|[0-9a-f]{64}')
 
 
 class Refusal(Exception):
@@ -105,6 +123,697 @@ def within(path, prefix):
 def real_directory(path):
     """Reject symlinks in every component, including ancestors of a root."""
     return path.is_absolute() and str(path) == os.path.realpath(str(path)) and stat.S_ISDIR(path.lstat().st_mode)
+
+
+def _task_stat(directory, name):
+    return os.stat(name, dir_fd=directory, follow_symlinks=False)
+
+
+def _task_exists(directory, name):
+    try:
+        _task_stat(directory, name)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _task_identity(info):
+    return info.st_dev, info.st_ino
+
+
+def _task_version(info):
+    return _task_identity(info), info.st_mode, info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+@contextmanager
+def _task_fd(name, flags, directory=None):
+    fd = os.open(name, flags, 0o600, dir_fd=directory)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _task_take_lock(fd):
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as exc:
+        raise Refusal('lock') from exc
+
+
+@contextmanager
+def task_state_lock(directory, name, *, create=False):
+    """Use a producer's persistent sidecar without following links."""
+    flags = _TASK_FILE
+    if create:
+        flags |= os.O_CREAT | os.O_RDWR
+    with ExitStack() as stack:
+        try:
+            fd = stack.enter_context(_task_fd(name, flags, directory))
+        except FileNotFoundError:
+            if create:
+                raise
+            yield None
+            return
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise Refusal('unsafe_entry')
+        _task_take_lock(fd)
+        if _task_identity(info) != _task_identity(_task_stat(directory, name)):
+            raise Refusal('changed')
+        yield fd
+
+
+def _task_record(fd, limit=16 * 1024 ** 2):
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+        raise Refusal('unverified_record')
+    with os.fdopen(os.dup(fd), 'rb') as stream:
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise Refusal('unverified_record')
+    record = json.loads(data, object_pairs_hook=_task_json_object, parse_constant=_invalid_task_constant)
+    if not isinstance(record, dict):
+        raise Refusal('unverified_record')
+    return record
+
+
+def _task_json_object(pairs):
+    record = dict(pairs)
+    if len(record) != len(pairs):
+        raise ValueError('duplicate record key')
+    return record
+
+
+def _invalid_task_constant(_value):
+    raise ValueError('invalid JSON constant')
+
+
+def _task_read(directory, name):
+    with _task_fd(name, _TASK_FILE, directory) as fd:
+        return _task_record(fd)
+
+
+def _check_task_deadline(deadline, monotonic):
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        raise Refusal('time_limit')
+    return remaining
+
+
+def _linux_task_activity(path, own_fds, timeout):
+    deadline = time.monotonic() + timeout
+    uid = os.getuid()
+    with os.scandir('/proc') as processes:
+        for process in processes:
+            if not process.name.isdecimal():
+                continue
+            _check_task_deadline(deadline, time.monotonic)
+            pid_path = Path(process.path)
+            try:
+                process_uid = os.stat(pid_path).st_uid
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            try:
+                _check_task_anchor(pid_path / 'cwd', path)
+                with os.scandir(pid_path / 'fd') as descriptors:
+                    for descriptor in descriptors:
+                        _check_task_deadline(deadline, time.monotonic)
+                        if int(process.name) != os.getpid() or int(descriptor.name) not in own_fds:
+                            _check_task_anchor(descriptor.path, path)
+            except (FileNotFoundError, ProcessLookupError):
+                continue  # The process exited during the snapshot.
+            except PermissionError:
+                # /proc exposes foreign PIDs even when it restricts their anchors.
+                if process_uid == uid:
+                    raise
+
+
+def _check_task_anchor(link, target):
+    try:
+        anchor = os.readlink(link)
+    except (FileNotFoundError, ProcessLookupError):
+        return  # The descriptor closed or this process has no cwd.
+    if anchor.startswith('/') and within(Path(anchor.removesuffix(' (deleted)')), target):
+        raise Refusal('live_process')
+
+
+def _task_activity(path, *, is_dir, own_fds, lsof, timeout):
+    """Check cwd and FD holders, excluding only descriptors opened for this sweep."""
+    executable = '/usr/sbin/lsof' if sys.platform == 'darwin' else 'lsof'
+    selector = ['+D'] if is_dir else ['--']
+    try:
+        if sys.platform == 'linux' and lsof is command:
+            _linux_task_activity(path, own_fds, timeout)
+            return
+        response = lsof([executable, '-nP', '-F', 'pf', *selector, str(path)], timeout=timeout)
+        pid = None
+        for line in os.fsencode(response.stdout).splitlines():
+            if line.startswith(b'p') and line[1:].isdigit():
+                pid = int(line[1:])
+                if pid != os.getpid():
+                    raise Refusal('live_process')
+            elif line.startswith(b'f') and pid == os.getpid():
+                descriptor = line[1:]
+                if not descriptor.isdigit() or int(descriptor) not in own_fds:
+                    raise Refusal('live_process')
+            else:
+                raise Refusal('activity_unknown')
+        if response.stderr or response.returncode not in (0, 1) or (response.returncode == 0 and pid is None):
+            raise Refusal('activity_unknown')
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise Refusal('activity_unknown') from exc
+
+
+def _task_protected_name(name):
+    return name.startswith('handoff.db') or name in _TASK_RESERVED
+
+
+def _task_tree(fd, device, deadline, monotonic, snapshot, *, remove=False, prefix=(), keep=()):
+    """Walk one filesystem using directory descriptors. Symlinks are leaves."""
+    if len(prefix) > 128:
+        raise Refusal('tree_limit')
+    size = 0
+    with os.scandir(fd) as entries:
+        for entry in entries:
+            _check_task_deadline(deadline, monotonic)
+            name = entry.name
+            if name in keep:
+                continue
+            key = (*prefix, name)
+            info = entry.stat(follow_symlinks=False)
+            if info.st_dev != device:
+                raise Refusal('other_device')
+            # Keep state databases even if an abandoned tree contains a nested
+            # runtime. The other reserved names are state-root scopes, and may
+            # occur as tracked repository content in a review checkout.
+            if name.startswith('handoff.db'):
+                raise Refusal('protected')
+            if remove:
+                if snapshot.get(key) != _task_version(info):
+                    raise Refusal('changed')
+            else:
+                if len(snapshot) >= 100_000:
+                    raise Refusal('tree_limit')
+                snapshot[key] = _task_version(info)
+            if stat.S_ISDIR(info.st_mode):
+                size += info.st_blocks * 512
+                with _task_fd(name, _TASK_DIR, fd) as child:
+                    identity = _task_identity(info)
+                    if _task_version(os.fstat(child)) != _task_version(info):
+                        raise Refusal('changed')
+                    size += _task_tree(child, device, deadline, monotonic, snapshot, remove=remove, prefix=key)
+                    if remove:
+                        if _task_identity(_task_stat(fd, name)) != identity:
+                            raise Refusal('changed')
+                        os.rmdir(name, dir_fd=fd)
+            else:
+                if info.st_nlink == 1:
+                    size += info.st_blocks * 512
+                if remove:
+                    if _task_version(_task_stat(fd, name)) != _task_version(info):
+                        raise Refusal('changed')
+                    os.unlink(name, dir_fd=fd)
+    return size
+
+
+def _task_scope_held(root, relative, supplied):
+    path = root / relative
+    for hold in supplied:
+        if len(hold.parts) == 1 and hold.name in relative.parts:
+            return True
+        absolute = root / hold
+        if within(path, absolute) or within(absolute, path):
+            return True
+    return False
+
+
+def _task_custody(directory, name, target=None):
+    if any(_task_exists(directory, f'{name}{suffix}') for suffix in ('.hold', '.custody-hold.json')):
+        raise Refusal('custody')
+    if target is not None and any(_task_exists(target, marker) for marker in _TASK_HOLD_MARKERS):
+        raise Refusal('custody')
+
+
+def _task_record_custody(record):
+    hold = record.get('custody_hold')
+    return (hold is not None and (not isinstance(hold, dict) or hold.get('active') is not False)
+            or any(record.get(key) for key in ('custody_holds', 'source_holds', 'administration')))
+
+
+def _task_lane_rows(root, directory, deadline, monotonic):
+    try:
+        info = _task_stat(directory, 'handoff.db')
+    except FileNotFoundError as exc:
+        raise Refusal('lane_state_unknown') from exc
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise Refusal('lane_state_unknown')
+    sidecars = ('handoff.db-wal', 'handoff.db-shm')
+    present = [name for name in sidecars if _task_exists(directory, name)]
+    if present and (len(present) != 2 or any(not stat.S_ISREG(_task_stat(directory, name).st_mode) for name in present)):
+        raise Refusal('lane_state_unknown')
+    if _task_exists(directory, 'handoff.db-journal'):
+        raise Refusal('lane_state_unknown')
+    # SQLite otherwise creates WAL sidecars even in mode=ro. Only read an
+    # immutable snapshot when there is no journal and the checkpoint stays put.
+    uri = (root / 'handoff.db').as_uri() + ('?mode=ro' if present else '?mode=ro&immutable=1')
+    try:
+        with closing(sqlite3.connect(uri, uri=True, timeout=0.25)) as db:
+            db.set_progress_handler(lambda: monotonic() >= deadline, 1000)
+            rows = db.execute(
+                'SELECT lane_id, branch FROM worktree_lanes WHERE status NOT IN (?, ?, ?)',
+                _TERMINAL_LANES,
+            ).fetchall()
+    except sqlite3.Error as exc:
+        raise Refusal('lane_state_unknown') from exc
+    if any(not isinstance(lane, str) or not isinstance(branch, str) for lane, branch in rows):
+        raise Refusal('lane_state_unknown')
+    if not present and (
+            _task_version(info) != _task_version(_task_stat(directory, 'handoff.db'))
+            or any(_task_exists(directory, name) for name in (*sidecars, 'handoff.db-journal'))):
+        raise Refusal('lane_state_unknown')
+    return rows
+
+
+def _task_lane_holds(root, directory, names, deadline, monotonic):
+    rows = _task_lane_rows(root, directory, deadline, monotonic)
+    lanes = {lane for lane, _ in rows}
+    branches = {branch.removeprefix('refs/heads/') for _, branch in rows}
+    paths = set()
+    for name in names:
+        if not (name.startswith('offload-pass-') and name.endswith('.json')):
+            continue
+        _check_task_deadline(deadline, monotonic)
+        try:
+            record = _task_read(directory, name)
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, Refusal) as exc:
+            raise Refusal('custody_unknown') from exc
+        result = record.get('result')
+        sources = (record, result) if isinstance(result, dict) else (record,)
+        if not any(_task_record_custody(source) for source in sources):
+            continue
+        for source in sources:
+            lane, branch = source.get('lane_id'), source.get('branch')
+            if isinstance(lane, str):
+                lanes.add(lane)
+            if isinstance(branch, str):
+                branches.add(branch.removeprefix('refs/heads/'))
+            for key in ('result_path', 'spool_path'):
+                if isinstance(source.get(key), str) and source[key]:
+                    paths.add(Path(source[key]))
+            hold = source.get('custody_hold')
+            if isinstance(hold, dict) and isinstance(hold.get('receive_directories'), list):
+                paths.update(Path(p) for p in hold['receive_directories'] if isinstance(p, str) and p)
+    return lanes, branches, paths
+
+
+def _task_remote_terminal(root, fd, branches, lanes, deadline, monotonic):
+    result, spec, completion = (_task_read(fd, name) for name in _REMOTE_MARKERS)
+    if any(_task_record_custody(record) for record in (result, spec, completion)):
+        raise Refusal('custody')
+    if result.get('terminal') is False:
+        raise Refusal('incomplete')
+    if _task_exists(fd, 'owner.pid'):
+        with _task_fd('owner.pid', _TASK_FILE, fd) as owner_fd:
+            if not stat.S_ISREG(os.fstat(owner_fd).st_mode):
+                raise Refusal('owner_unknown')
+            pid = os.read(owner_fd, 64).strip()
+        if pid:
+            if not pid.isdigit() or not 0 < int(pid) < 2 ** 31:
+                raise Refusal('owner_unknown')
+            try:
+                os.kill(int(pid), 0)
+            except ProcessLookupError:
+                pass
+            except PermissionError as exc:
+                raise Refusal('live_owner') from exc
+            else:
+                raise Refusal('live_owner')
+    branch, tip = completion.get('branch'), completion.get('branch_tip_sha')
+    lane, task = completion.get('lane_id'), completion.get('task_ref')
+    if (not isinstance(branch, str) or not branch or branch != spec.get('branch')
+            or not isinstance(spec.get('head_sha'), str) or not _OID.fullmatch(spec['head_sha'])
+            or not isinstance(tip, str) or not _OID.fullmatch(tip)
+            or not isinstance(task, str) or not task or not isinstance(lane, str) or not lane):
+        raise Refusal('unverified_completion')
+    ref = 'refs/heads/' + branch.removeprefix('refs/heads/')
+    if branch in branches or ref.removeprefix('refs/heads/') in branches or lane in lanes:
+        raise Refusal('active_lane')
+    # This standalone route admits the live-ref subset of staging retention.
+    # The dedicated reaper owns proofs for deleted refs.
+    env = dict(os.environ, GIT_NO_LAZY_FETCH='1', GIT_NO_REPLACE_OBJECTS='1', GIT_GRAFT_FILE=os.devnull)
+    for key in ('GIT_DIR', 'GIT_COMMON_DIR', 'GIT_WORK_TREE', 'GIT_SHALLOW_FILE'):
+        env.pop(key, None)
+    git = shutil.which('git')
+    if git is None:
+        raise Refusal('integration_unverified')
+    for older, newer in ((tip, ref), (ref, 'refs/heads/main')):
+        result = subprocess.run(
+            [git, '-C', str(root.parent), 'merge-base', '--is-ancestor', older, newer],
+            capture_output=True, check=False, env=env, timeout=min(2, _check_task_deadline(deadline, monotonic)),
+        )
+        if result.returncode != 0:
+            raise Refusal('integration_unverified')
+
+
+def _task_family(name):
+    if name.startswith('remote-exec-') or _REMOTE_TOMBSTONE.fullmatch(name):
+        return 'remote_exec'
+    if name.startswith('lane-exec-') and name.endswith('.json'):
+        return 'lane_exec'
+    if name.startswith('probe-launch-') and name.endswith(('.json', '.lock')):
+        return 'probe_launch'
+    return None
+
+
+def task_state_family(name):
+    """Namespaces handled by the shared sweep, including the two container directories."""
+    return {'plan-review-delivery': 'plan_review_source', 'tmp': 'tmp'}.get(name) or _task_family(name)
+
+
+def _task_state_candidates(directory, names, receipt):
+    for container, family in (('plan-review-delivery', 'plan_review_source'), ('tmp', 'tmp')):
+        try:
+            with _task_fd(container, _TASK_DIR, directory) as parent:
+                for name in sorted(os.listdir(parent)):
+                    if not _task_protected_name(name):
+                        parts = (container, name, 'source') if family == 'plan_review_source' else (container, name)
+                        yield family, Path(*parts)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            _record_task_skip(receipt, 'unsafe_entry')
+    for name in names:
+        family = _task_family(name)
+        if family:
+            yield family, Path(name)
+
+
+def _task_state_summary():
+    return dict(scanned=0, eligible=0, eligible_bytes=0, deleted=0, bytes_reclaimed=0,
+                admitted=0, admitted_bytes=0, protected=0, skipped_held={})
+
+
+def _record_task_skip(row, reason):
+    row['protected'] += 1
+    reasons = row['skipped_held']
+    reasons[reason] = reasons.get(reason, 0) + 1
+
+
+def _add_task_state_summary(target, source):
+    for key in _task_state_summary():
+        if key == 'skipped_held':
+            for reason, count in source[key].items():
+                target[key][reason] = target[key].get(reason, 0) + count
+        else:
+            target[key] += source[key]
+
+
+def _review_operation_receipt(directory, *, sync):
+    for name in ('result.json', 'provenance.json'):
+        with _task_fd(name, _TASK_FILE, directory) as fd:
+            _task_record(fd)
+            if sync:
+                os.fsync(fd)
+    if sync:
+        os.fsync(directory)
+
+
+def sync_plan_review_receipt(round_dir):
+    """Persist receipt payloads and the directory entries leading to them."""
+    with _task_fd(round_dir, _TASK_DIR) as directory:
+        _review_operation_receipt(directory, sync=True)
+    for parent in (round_dir.parent, round_dir.parent.parent):
+        with _task_fd(parent, _TASK_DIR) as directory:
+            os.fsync(directory)
+
+
+def _delete_task_file(parent, name, info):
+    # Inspect the object that actually moved before unlinking it. Link a racing
+    # publication back without overwriting a newer value at the original name.
+    moved = '.task-state-gc-quarantine-' + secrets.token_hex(16)
+    os.rename(name, moved, src_dir_fd=parent, dst_dir_fd=parent)
+    after = _task_stat(parent, moved)
+    if (_task_identity(info), info.st_size, info.st_mtime_ns) != (
+            _task_identity(after), after.st_size, after.st_mtime_ns):
+        os.link(moved, name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
+        os.unlink(moved, dir_fd=parent)
+        raise Refusal('changed')
+    os.unlink(moved, dir_fd=parent)
+
+
+def _tombstone_remote_markers(parent, name, fd, identity, snapshot, deadline, monotonic):
+    # Keep the spool terminal through payload deletion. Commit the namespace
+    # change before removing any markers so a retry can finish their cleanup.
+    os.fsync(fd)
+    _check_task_deadline(deadline, monotonic)
+    _task_custody(parent, name, fd)
+    if set(os.listdir(fd)) != set(_REMOTE_MARKERS):
+        raise Refusal('changed')
+    if any(_task_version(_task_stat(fd, marker)) != snapshot.get((marker,)) for marker in _REMOTE_MARKERS):
+        raise Refusal('changed')
+    if _task_identity(_task_stat(parent, name)) != identity:
+        raise Refusal('changed')
+    device, inode = identity
+    moved = f'{_REMOTE_TOMBSTONE_PREFIX}{device:x}-{inode:x}-{secrets.token_hex(16)}'
+    os.rename(name, moved, src_dir_fd=parent, dst_dir_fd=parent)
+    if _task_identity(_task_stat(parent, moved)) != identity:
+        raise Refusal('changed')
+    os.fsync(parent)
+    return moved
+
+
+def _task_state_effect(parent, name, fd, path, *, dry_run, lsof, deadline, monotonic, admit,
+                       own_fds=(), operation_fd=None, remote_exec=False):
+    info = os.fstat(fd)
+    identity = _task_identity(info)
+    is_dir = stat.S_ISDIR(info.st_mode)
+    size = info.st_blocks * 512
+    snapshot = {}
+    tombstone = remote_exec and name.startswith(_REMOTE_TOMBSTONE_PREFIX)
+    if is_dir:
+        size += _task_tree(fd, info.st_dev, deadline, monotonic, snapshot)
+    if tombstone:
+        for key in snapshot:
+            if len(key) != 1 or key[0] not in _REMOTE_MARKERS:
+                raise Refusal('unsafe_entry')
+            if _task_record_custody(_task_read(fd, key[0])):
+                raise Refusal('custody')
+    if not real_directory(path.parent) or _task_identity(path.lstat()) != identity:
+        raise Refusal('changed')
+    _task_activity(path, is_dir=is_dir, own_fds={fd, *own_fds}, lsof=lsof,
+                   timeout=min(10, _check_task_deadline(deadline, monotonic)))
+    if _task_version(_task_stat(parent, name)) != _task_version(info):
+        raise Refusal('changed')
+    _task_custody(parent, name, fd if is_dir else None)
+    if operation_fd is not None:
+        if _task_identity(os.fstat(operation_fd)) != _task_identity(_task_stat(parent, 'operation.lock')):
+            raise Refusal('changed')
+        for receipt in ('result.json', 'provenance.json'):
+            if not stat.S_ISREG(_task_stat(parent, receipt).st_mode):
+                raise Refusal('unverified_record')
+    admit(size)
+    if not dry_run:
+        if is_dir:
+            keep = _REMOTE_MARKERS if remote_exec and not tombstone else ()
+            if tombstone:
+                os.fsync(parent)  # A previous run may have stopped immediately after rename.
+            _task_tree(fd, info.st_dev, deadline, monotonic, snapshot, remove=True, keep=keep)
+            if keep:
+                marker_snapshot = {(marker,): snapshot.get((marker,)) for marker in keep}
+                name = _tombstone_remote_markers(parent, name, fd, identity, marker_snapshot, deadline, monotonic)
+                _task_tree(fd, info.st_dev, deadline, monotonic, marker_snapshot, remove=True)
+            if _task_identity(_task_stat(parent, name)) != identity:
+                raise Refusal('changed')
+            os.rmdir(name, dir_fd=parent)
+        else:
+            _delete_task_file(parent, name, info)
+    return size
+
+
+def reclaim_plan_review_source(round_dir, operation_fd, *, lsof=command):
+    """Producer-only cleanup after verified receipt commit under operation.lock."""
+    with _task_fd(round_dir, _TASK_DIR) as parent, _task_fd('source', _TASK_DIR, parent) as fd:
+        if _task_identity(os.fstat(operation_fd)) != _task_identity(_task_stat(parent, 'operation.lock')):
+            raise Refusal('changed')
+        _task_take_lock(operation_fd)
+        _task_take_lock(fd)
+        _review_operation_receipt(parent, sync=True)
+        _task_custody(parent, 'source', fd)
+        _task_custody(parent, 'operation.lock', parent)
+        return _task_state_effect(parent, 'source', fd, round_dir / 'source', dry_run=False, lsof=lsof,
+                                  deadline=time.monotonic() + TASK_STATE_SECONDS, monotonic=time.monotonic,
+                                  admit=lambda _size: None, operation_fd=operation_fd)
+
+
+def _sweep_task_candidate(root, directory, family, relative, *, cutoff, dry_run, lsof, monotonic,
+                          deadline, active, holds, lane_holds, admit):
+    path = root / relative
+    name = relative.name
+    is_dir = family in ('plan_review_source', 'tmp', 'remote_exec')
+    tombstone = _REMOTE_TOMBSTONE.fullmatch(name) if family == 'remote_exec' else None
+    with ExitStack() as stack:
+        parent = directory
+        for component in relative.parts[:-1]:
+            parent = stack.enter_context(_task_fd(component, _TASK_DIR, parent))
+        initial = _task_stat(parent, name)
+        if tombstone is None and initial.st_mtime_ns >= cutoff:
+            return None
+        if not (stat.S_ISDIR(initial.st_mode) if is_dir else stat.S_ISREG(initial.st_mode) and initial.st_nlink == 1):
+            raise Refusal('unsafe_entry')
+        if initial.st_dev != os.fstat(directory).st_dev:
+            raise Refusal('other_device')
+        if _task_scope_held(root, relative, holds):
+            raise Refusal('custody')
+        if _task_scope_held(root, relative, active):
+            raise Refusal('lock')
+
+        fd = stack.enter_context(_task_fd(name, _TASK_DIR if is_dir else _TASK_FILE, parent))
+        if _task_version(os.fstat(fd)) != _task_version(initial):
+            raise Refusal('changed')
+        _task_take_lock(fd)
+        _task_custody(parent, name, fd if is_dir else None)
+        if family == 'plan_review_source':
+            lock_names = ('operation.lock',)
+            _task_custody(parent, 'operation.lock', parent)
+        elif family == 'probe_launch':
+            # Real probe launch JSON is durable ownership. Its producer has
+            # no authenticated release transition. Orphan sidecars can expire.
+            if not _PROBE_LOCK.fullmatch(name) or _task_exists(parent, name.removesuffix('.lock') + '.json'):
+                raise Refusal('probe_custody')
+            lock_names = ()
+        else:
+            lock_names = (name + '.lock', name.removesuffix('.json') + '.lock')
+        operation_fd = None
+        for lock_name in dict.fromkeys(lock_names):
+            if _task_scope_held(root, relative.parent / lock_name, active):
+                raise Refusal('lock')
+            sidecar = stack.enter_context(task_state_lock(parent, lock_name,
+                                                          create=family == 'plan_review_source' and not dry_run))
+            if family == 'plan_review_source':
+                operation_fd = sidecar
+        if is_dir:
+            # These sidecars stay in place except when contained in the
+            # disposable tree itself, and their descriptors stay locked.
+            inner_locks = [stack.enter_context(task_state_lock(fd, entry)) for entry in ('operation.lock', '.lock')]
+        else:
+            inner_locks = []
+        if family == 'plan_review_source':
+            try:
+                _review_operation_receipt(parent, sync=not dry_run)
+            except FileNotFoundError as exc:
+                raise Refusal('receipt_missing') from exc
+        elif family != 'probe_launch':
+            lanes, branches, custody_paths = lane_holds()
+            if _task_scope_held(root, relative, custody_paths):
+                raise Refusal('custody')
+            if family == 'tmp' and name in {lane.split('/')[0] for lane in lanes}:
+                raise Refusal('active_lane')
+            if family == 'lane_exec':
+                if any(name.startswith('lane-exec-' + ''.join(
+                    c if c.isalnum() or c in '-_.' else '-' for c in lane
+                ) + '-') for lane in lanes):
+                    raise Refusal('active_lane')
+                if _task_record_custody(_task_record(fd)):
+                    raise Refusal('custody')
+            if family == 'remote_exec':
+                if tombstone:
+                    if _task_identity(initial) != tuple(int(part, 16) for part in tombstone.groups()):
+                        raise Refusal('changed')
+                else:
+                    try:
+                        _task_remote_terminal(root, fd, branches, lanes, deadline, monotonic)
+                    except FileNotFoundError as exc:
+                        raise Refusal('incomplete') from exc
+        return _task_state_effect(parent, name, fd, path, dry_run=dry_run, lsof=lsof,
+                                  deadline=deadline, monotonic=monotonic, admit=admit,
+                                  own_fds=inner_locks, operation_fd=operation_fd, remote_exec=family == 'remote_exec')
+
+
+def _task_cursor_key(path):
+    order = {'plan-review-delivery': 0, 'tmp': 1}
+    return order.get(path.parts[0], 2), str(path)
+
+
+def sweep_task_state(root, *, max_items=TASK_STATE_BATCH, ttl_seconds=TASK_STATE_TTL, dry_run=True,
+                     active_locks=(), open_custody_holds=(), lsof=command, now=None, monotonic=time.monotonic,
+                     deadline=None, byte_cap=50 * GIB, after=None):
+    """Sweep only allowlisted namespaces with a per-tick inspection and deletion budget."""
+    root = Path(root).absolute()
+    receipt = dict(**_task_state_summary(), families={}, next_cursor=after)
+    active = {Path(path) for path in active_locks}
+    holds = {Path(path) for path in open_custody_holds}
+    cutoff = (time.time_ns() if now is None else int(now * 10 ** 9)) - ttl_seconds * 10 ** 9
+    remote_cutoff = cutoff - max(0, _REMOTE_RETENTION - ttl_seconds) * 10 ** 9
+    if deadline is None:
+        deadline = monotonic() + TASK_STATE_SECONDS
+    try:
+        if not real_directory(root):
+            raise Refusal('unsafe_entry')
+        with _task_fd(root, _TASK_DIR) as directory:
+            names = sorted(os.listdir(directory))
+            candidates = list(_task_state_candidates(directory, names, receipt))
+            cursor_key = _task_cursor_key(Path(after)) if after and Path(after).parts else None
+            start = next((i for i, (_, p) in enumerate(candidates)
+                          if cursor_key is None or _task_cursor_key(p) > cursor_key), 0)
+            lane_index = None
+            admitted_items = admitted_bytes = 0
+
+            def lane_holds():
+                nonlocal lane_index
+                if lane_index is None:
+                    lane_index = _task_lane_holds(root, directory, names, deadline, monotonic)
+                return lane_index
+
+            for scanned, (family, relative) in enumerate(candidates[start:] + candidates[:start]):
+                if scanned >= TASK_STATE_SCAN or admitted_items >= max_items or monotonic() >= deadline:
+                    break
+                receipt['next_cursor'] = str(relative)
+                family_row = receipt['families'].setdefault(family, _task_state_summary())
+                family_row['scanned'] += 1
+
+                def admit(size, row=family_row):
+                    nonlocal admitted_items, admitted_bytes
+                    if admitted_bytes + size > byte_cap:
+                        raise Refusal('byte_limit')
+                    admitted_items += 1
+                    admitted_bytes += size
+                    row['admitted'] += 1
+                    row['admitted_bytes'] += size
+
+                try:
+                    size = _sweep_task_candidate(
+                        root, directory, family, relative,
+                        cutoff=remote_cutoff if family == 'remote_exec' else cutoff, dry_run=dry_run, lsof=lsof,
+                        monotonic=monotonic, deadline=deadline, active=active, holds=holds,
+                        lane_holds=lane_holds, admit=admit,
+                    )
+                except Refusal as exc:
+                    _record_task_skip(family_row, exc.kind)
+                except FileNotFoundError:
+                    family_row['protected'] += 1
+                except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+                    _record_task_skip(family_row, 'unverified')
+                else:
+                    if size is None:
+                        family_row['protected'] += 1
+                    else:
+                        family_row['eligible'] += 1
+                        family_row['eligible_bytes'] += size
+                        if not dry_run:
+                            family_row['deleted'] += 1
+                            family_row['bytes_reclaimed'] += size
+            else:
+                receipt['next_cursor'] = None
+    except FileNotFoundError:
+        receipt['next_cursor'] = None
+    except (OSError, Refusal):
+        _record_task_skip(receipt, 'unsafe_entry')
+    for row in receipt['families'].values():
+        _add_task_state_summary(receipt, row)
+    return receipt
 
 
 def marker(path, release=False):
@@ -594,6 +1303,8 @@ class HostReclaimer:
 
     def verdict(self, path, root, config):
         try:
+            if path.name == '.task-state':
+                return 'hold_task_state'
             info = self.lstat(path)
             if not stat.S_ISDIR(info.st_mode):
                 return 'hold_not_directory'
@@ -783,6 +1494,33 @@ class HostReclaimer:
         report['recover_failed'] = bool(pending)
         return report
 
+    def reclaim_task_state(self, config, apply, previous, byte_cap):
+        summary = dict(**_task_state_summary(), families={}, cursors={})
+        roots = sorted(set(config['roots']))
+        last_root = previous.get('last_root')
+        start = roots.index(last_root) + 1 if last_root in roots else 0
+        cursors = previous.get('cursors', {})
+        summary['cursors'] = {root: cursors[root] for root in roots if root in cursors}
+        deadline = self.monotonic() + TASK_STATE_SECONDS
+        for root in roots[start:] + roots[:start]:
+            remaining = TASK_STATE_BATCH - summary['admitted']
+            if not remaining or self.monotonic() >= deadline:
+                break
+            result = sweep_task_state(
+                Path(root) / '.task-state', max_items=remaining, dry_run=not apply,
+                now=self.clock(), monotonic=self.monotonic, deadline=deadline, lsof=self.lsof,
+                byte_cap=byte_cap - summary['admitted_bytes'], after=cursors.get(root),
+            )
+            _add_task_state_summary(summary, result)
+            for family, row in result['families'].items():
+                _add_task_state_summary(summary['families'].setdefault(family, _task_state_summary()), row)
+            if result['next_cursor'] is None:
+                summary['cursors'].pop(root, None)
+            else:
+                summary['cursors'][root] = result['next_cursor']
+            summary['last_root'] = root
+        return summary
+
     def notification(self, receipt, config):
         path = self.state / 'notify-state.json'
         previous = saved_json(path, {})
@@ -843,6 +1581,14 @@ class HostReclaimer:
                         old.unlink()
                 report['reclaim'] = (dict(hold=hold, entries=[], reclaimed_bytes=0) if hold else
                                      self.reclaim(config, apply))
+                if not hold:
+                    reclaimed = report['reclaim']
+                    last_task_state = (receipt['last_reclaim'] or {}).get('task_state', {})
+                    reclaimed['task_state'] = self.reclaim_task_state(
+                        config, apply, last_task_state, config['per_run_byte_cap'] - reclaimed['admitted_bytes'],
+                    )
+                    reclaimed['reclaimed_bytes'] += reclaimed['task_state']['bytes_reclaimed']
+                    reclaimed['admitted_bytes'] += reclaimed['task_state']['admitted_bytes']
                 if apply:
                     receipt['last_reclaim'] = dict(observed_at=receipt['observed_at'], **report['reclaim'])
                 if report['reclaim'].get('recover_failed'):
