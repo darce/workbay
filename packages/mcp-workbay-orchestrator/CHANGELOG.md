@@ -3,6 +3,14 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.67] — 2026-12-07
+
+### Changed
+- Added compare-and-swap fenced custody disposition, fail-closed tiered gate routing, and stdio output isolation.
+- Added elastic per-turn routing, catalogue-driven model admission, and stronger hook import analysis.
+- Improved lineage and post-merge processing with bounded caching, batched probes, and active-set selection.
+- Added opt-in threat-model landing enforcement, a four-condition fast path, operator approval, and review context binding.
+
 ## [0.3.66] - 2026-12-05
 
 ### Fixed

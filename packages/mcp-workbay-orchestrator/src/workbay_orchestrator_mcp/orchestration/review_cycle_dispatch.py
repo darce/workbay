@@ -17,7 +17,7 @@ import stat
 import subprocess
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
@@ -29,7 +29,20 @@ from workbay_protocol.canon_pin import CANON_MANIFEST_FILENAME, CanonPin, CanonP
 
 from .review_cycle_holder_diagnostics import format_holder_diagnostics
 from .review_cycle_holds import HOLD_WALK_TIMEOUT, HoldWalkTimedOut, hold_walk_budget
-from .review_cycle_ledger import KINDS, LedgerDecision, ReviewCycleLedger, ReviewCycleRoutesError, TrustedPolicy, _Hold
+from .review_cycle_ledger import (
+    KINDS,
+    ROUTE_EFFORT_UNPROVABLE,
+    ROUTE_MODEL_QUARANTINED,
+    SLUG_EFFORT_BACKENDS,
+    LedgerDecision,
+    ReviewCycleLedger,
+    ReviewCycleRoutesError,
+    TrustedPolicy,
+    _Hold,
+    canonical_route,
+    model_quarantined,
+    published_slug_effort,
+)
 from .review_loop_fsm import ExecutableCounterexample, ReviewLoopPhase
 from .review_ratchet import at_review_source, review_source_ref
 from .transport_ref import is_transport_ref
@@ -469,20 +482,27 @@ def _read_checkout_review_cycle_routes(path: Path) -> bytes | None:
         os.close(directory)
 
 
+#: Route files in reader preference order (Canon v0.31.1 DATA-03 expand-contract).
+#: The v2 file carries elastic/floor policies; the v1 file stays strictly v1 so
+#: older readers keep reading and settling. Within one authority source the v2
+#: file wins when present; a lower-authority source never overrides a higher one.
+REVIEW_CYCLE_ROUTE_FILES = ("config/review-cycle-routes.v2.json", "config/review-cycle-routes.json")
+
+
 def _repository_review_cycle_routes(repo: Path) -> bytes | None:
-    relative = "config/review-cycle-routes.json"
     main_ref = "refs/heads/main"
     main = _subject_probe(repo, "show-ref", "--verify", "--quiet", main_ref)
     if main.returncode != 1:
         main.check_returncode()
         # Pin the commit and read its blob regardless of checkout or Git storage layout.
         commit = _git(repo, "show-ref", "--verify", "--hash", main_ref)
-        entry = _git(repo, "ls-tree", "--full-tree", commit, "--", relative)
-        if entry:
-            mode, _, blob = entry.split("\t", 1)[0].split()
-            if mode not in {"100644", "100755"}:
-                raise OSError(f"committed review cycle route file must be regular: {relative}")
-            return _subject_probe(repo, "cat-file", "blob", blob, check=True, text_mode=False).stdout
+        for relative in REVIEW_CYCLE_ROUTE_FILES:
+            entry = _git(repo, "ls-tree", "--full-tree", commit, "--", relative)
+            if entry:
+                mode, _, blob = entry.split("\t", 1)[0].split()
+                if mode not in {"100644", "100755"}:
+                    raise OSError(f"committed review cycle route file must be regular: {relative}")
+                return _subject_probe(repo, "cat-file", "blob", blob, check=True, text_mode=False).stdout
 
     root = Path(_git(repo, "rev-parse", "--show-toplevel"))
     common_dir = authority(repo).parent
@@ -497,10 +517,15 @@ def _repository_review_cycle_routes(repo: Path) -> bytes | None:
             suffix = f"\n{common_dir}\n"
             if checkout.returncode == 0 and checkout.stdout.endswith(suffix):
                 primary = Path(checkout.stdout.removesuffix(suffix))
-                routes = _read_checkout_review_cycle_routes(primary / relative)
-                if routes is not None:
-                    return routes
-    return _read_checkout_review_cycle_routes(root / relative)
+                for relative in REVIEW_CYCLE_ROUTE_FILES:
+                    routes = _read_checkout_review_cycle_routes(primary / relative)
+                    if routes is not None:
+                        return routes
+    for relative in REVIEW_CYCLE_ROUTE_FILES:
+        routes = _read_checkout_review_cycle_routes(root / relative)
+        if routes is not None:
+            return routes
+    return None
 
 
 def _configured_review_cycle(repo: Path) -> dict:
@@ -531,11 +556,125 @@ def _configured_review_cycle(repo: Path) -> dict:
     return value
 
 
+#: Manifest read bound; equal to ``capability_mode.MANIFEST_READ_LIMIT_BYTES``.
+EXECUTION_MODE_READ_LIMIT = 64 * 1024
+EXECUTION_MODE_UNREADABLE = "review_cycle_execution_mode_unreadable"
+EXECUTION_MODE_NON_REGULAR = "review_cycle_execution_mode_non_regular"
+EXECUTION_MODE_OVERSIZED = "review_cycle_execution_mode_oversized"
+EXECUTION_MODE_MALFORMED = "review_cycle_execution_mode_malformed"
+EXECUTION_MODE_ROOT_UNAVAILABLE = "review_cycle_execution_mode_root_unavailable"
+
+
+def _execution_mode_root(repo: Path) -> tuple[Path | None, str | None]:
+    """The Git worktree root whose bootstrap manifest decides the execution mode.
+
+    Canon v0.31.1 SECD-03: dispatch from a nested subdirectory must read the
+    same ``remote_only`` manifest as the repository root. A root that cannot
+    be established is a typed fail-closed hold, never a silent ``local_ok``.
+    """
+    try:
+        probe = _subject_probe(repo, "rev-parse", "--show-toplevel")
+    except ValueError:
+        return None, EXECUTION_MODE_ROOT_UNAVAILABLE
+    root = probe.stdout.strip() if probe.returncode == 0 and isinstance(probe.stdout, str) else ""
+    if not root or not Path(root).is_absolute():
+        return None, EXECUTION_MODE_ROOT_UNAVAILABLE
+    return Path(root), None
+
+
+def _read_execution_mode(repo: Path) -> tuple[Literal["local_ok", "remote_only"] | None, str | None]:
+    """Bounded, nonblocking read of the bootstrap ``execution_mode``.
+
+    Returns ``(mode, None)`` or ``(None, hold_reason)``. Canon v0.31.1 RES-02:
+    the open never follows a symlink and never blocks on a FIFO, only a
+    regular file is read, and at most ``EXECUTION_MODE_READ_LIMIT`` bytes.
+    A missing manifest keeps the sanctioned ``local_ok`` default; a manifest
+    that exists but cannot be proven is a typed fail-closed hold.
+    """
+    from workbay_protocol import paths  # noqa: PLC0415
+
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
+    for name in paths.MANIFEST_NAME_PRECEDENCE:
+        try:
+            descriptor = os.open(Path(repo) / name, flags)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return None, EXECUTION_MODE_UNREADABLE
+        try:
+            info = os.fstat(descriptor)
+            if not stat.S_ISREG(info.st_mode):
+                return None, EXECUTION_MODE_NON_REGULAR
+            if info.st_size > EXECUTION_MODE_READ_LIMIT:
+                return None, EXECUTION_MODE_OVERSIZED
+            chunks, size = [], 0
+            while size <= EXECUTION_MODE_READ_LIMIT:
+                chunk = os.read(descriptor, EXECUTION_MODE_READ_LIMIT + 1 - size)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                size += len(chunk)
+        except OSError:
+            return None, EXECUTION_MODE_UNREADABLE
+        finally:
+            os.close(descriptor)
+        if size > EXECUTION_MODE_READ_LIMIT:
+            return None, EXECUTION_MODE_OVERSIZED
+        try:
+            data = json.loads(b"".join(chunks).decode("utf-8"))
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            # ARCH-13: a deeply nested (still bounded) manifest is malformed,
+            # never an uncaught crash that also blocks replay and settlement.
+            return None, EXECUTION_MODE_MALFORMED
+        if not isinstance(data, dict):
+            return None, EXECUTION_MODE_MALFORMED
+        return ("remote_only" if data.get("execution_mode") == "remote_only" else "local_ok"), None
+    return "local_ok", None
+
+
+def _remote_only_backends(repo: Path) -> tuple[frozenset[str] | None, str | None]:
+    """Admitted off-box backends under ``remote_only`` (else ``None``), and any hold.
+
+    Elastic/floor reservations narrow their pool by this set (fail closed: a
+    local backend never binds a remote_only turn). The set is registry-derived.
+    An unprovable manifest yields a hold that refuses new elastic/floor binds
+    only, so existing reservations still replay, recover and settle. The
+    manifest is read at the Git worktree root, never the caller's subdirectory.
+    """
+    root, hold = _execution_mode_root(repo)
+    if root is None:
+        return None, hold
+    mode, hold = _read_execution_mode(root)
+    if mode != "remote_only":
+        return None, hold
+    from .provider_catalogue_ssot import off_box_backends  # noqa: PLC0415
+
+    return off_box_backends(), None
+
+
+def trusted_context_hold(repo: Path) -> str | None:
+    """Read-only trusted-context check, ``None`` when reservation may proceed.
+
+    The adapter runs it BEFORE any live catalogue access so a turn whose
+    canon pin or route configuration is untrusted never reaches discovery;
+    ``prepare`` then re-checks the same authorities and returns the typed hold.
+    No ledger or lock file is created here.
+    """
+    try:
+        trusted_policy()
+        _configured_review_cycle(repo)
+    except (ReviewCycleRoutesError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        return str(exc) or type(exc).__name__
+    return None
+
+
 def runtime_ledger(repo: Path) -> ReviewCycleLedger:
     # Validate both authorities before creating any ledger or lock files.
     config = _configured_review_cycle(repo)
+    remote_backends, execution_mode_hold = _remote_only_backends(repo)
     policy = replace(trusted_policy(), routes=config.get("routes", {}),
-                     approval_thresholds=config.get("approval_thresholds", {}))
+                     approval_thresholds=config.get("approval_thresholds", {}),
+                     remote_backends=remote_backends, execution_mode_hold=execution_mode_hold)
     root = authority(repo)
     root.mkdir(parents=True, exist_ok=True)
     ledger = ReviewCycleLedger(root / "review_cycle_ledger.json", policy, repo=repo)
@@ -552,7 +691,7 @@ def dispatch(request: dict, *, repo: Path | None = None, _verify_close=None) -> 
         if operation in {"inspect_unjudged", "settle_unjudged"}:
             return unjudged_gate(request, repo=repo or Path.cwd())
         allowed = {"operation", "dispatch_id", "subject_branch", "kind"}
-        allowed |= ({"canon_proposal_path"} if operation == "reserve" else
+        allowed |= ({"canon_proposal_path", "requested_route"} if operation == "reserve" else
                     {"outcome", "refusal_reason", "blocking_ids", "blocking_fingerprints", "legacy_blocking_fingerprints"})
         if operation not in {"reserve", "settle"} or set(request) - allowed:
             return LedgerDecision("ledger_hold", "invalid_protocol")
@@ -570,6 +709,7 @@ def dispatch(request: dict, *, repo: Path | None = None, _verify_close=None) -> 
                     return held
             proposal = request.get("canon_proposal_path")
             return ledger.reserve(**identity, canon_proposal_path=Path(proposal) if proposal else None,
+                                  requested_route=request.get("requested_route"),
                                   **({"_verify_close": _verify_close} if _verify_close is not None else {}))
         return ledger.settle(**identity, **{key: value for key, value in request.items()
                                           if key not in {"operation", *identity}})
@@ -822,6 +962,338 @@ def _validation_dispatch_hold(
     }
 
 
+#: Pass-state read bound for the engine's route projection (RES-02).
+PASS_STATE_ROUTE_READ_LIMIT = 4 * 1024 * 1024
+_PASS_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,255}")
+
+
+def _bounded_regular_bytes(path: Path, limit: int) -> bytes | None:
+    """Nonblocking, symlink-refusing read of one regular file of at most ``limit`` bytes."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
+    try:
+        descriptor = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+            return None
+        chunks, size = [], 0
+        while size <= limit:
+            chunk = os.read(descriptor, limit + 1 - size)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+    except OSError:
+        return None
+    finally:
+        os.close(descriptor)
+    return None if size > limit else b"".join(chunks)
+
+
+def _concrete_route(value: object) -> dict | None:
+    if not isinstance(value, dict):
+        return None
+    route = {key: value.get(key) for key in ("backend", "model", "effort")}
+    if not all(isinstance(item, str) and item.strip() for item in route.values()):
+        return None
+    return route if route["effort"] in model_routing.CONCRETE_EFFORTS else None
+
+
+def _kind_route_configured(repo: Path, kind: str) -> bool:
+    """Whether deployment routing constrains ``kind``; unreadable policy counts as yes."""
+    try:
+        return _configured_review_cycle(repo).get("routes", {}).get(kind) is not None
+    except (ValueError, AttributeError):
+        return True
+
+
+def pass_state_route(state_dir: Path | None, pass_id: object) -> dict | None:
+    """The engine pass's concrete route, read from its published pass state.
+
+    ``run_offload_pass`` publishes ``routing_resolved`` (and the caller's
+    ``routing_requested``) before it prepares the review-cycle reservation.
+    ``routing_resolved`` is authoritative; ``routing_requested`` is read only
+    when no resolution was published. Anything unprovable is ``None``, which
+    binds the policy default and leaves ``enforce_route`` fail-closed.
+    """
+    if state_dir is None or not isinstance(pass_id, str) or not _PASS_ID.fullmatch(pass_id):
+        return None
+    raw = _bounded_regular_bytes(Path(state_dir) / f"offload-pass-{pass_id}.json", PASS_STATE_ROUTE_READ_LIMIT)
+    if raw is None:
+        return None
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    resolved = data.get("routing_resolved")
+    return _concrete_route(resolved if isinstance(resolved, dict) else data.get("routing_requested"))
+
+
+# --- Threat-model base pin ---------------------------------------------------------
+# Canon v0.31.1 [ARCH-13] Architecture hoisting (Just Enough Software Architecture, ch. 2):
+# the one integration-tip resolver shared by dispatch, lane prompts and review.
+# Canon v0.31.1 [OBS-09] Independent watcher the optimizer cannot tune (Thinking in
+# Systems, ch. 6): the registry is read only from ``refs/heads/<integration>``, never
+# from the candidate branch's working tree or commits.
+THREAT_MODEL_REGISTRY_INVALID = "threat_model_registry_invalid"
+THREAT_MODEL_TIP_UNRESOLVED = "threat_model_integration_tip_unresolved"
+_REGULAR_BLOB_MODES = frozenset({"100644", "100755"})
+_GLOB_CHARS = frozenset("*?[")
+_COMMIT_SHA_RE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+
+
+def _threat_model_integration_branch(integration_branch: str | None, task_ref: str | None, lane_id: str | None,
+                                     orchestrator_root: Path | None, repo: Path) -> str:
+    from .review_ratchet import _manifest_lane, _short_branch
+
+    if integration_branch:
+        return _short_branch(integration_branch) or "main"
+    if task_ref and lane_id:
+        located = _manifest_lane(orchestrator_root or repo, task_ref, lane_id)
+        if located is not None:
+            return _short_branch(located[0].get("integration_branch")) or "main"
+    return "main"
+
+
+def _integration_tip(repo: Path, branch: str, *, exact_sha: str | None = None) -> str:
+    """Resolve the integration tip; a pinned SHA must name itself exactly."""
+    if exact_sha is not None:
+        refs = [f"{exact_sha}^{{commit}}"] if _COMMIT_SHA_RE.fullmatch(exact_sha) else []
+    else:
+        refs = [f"refs/heads/{branch}^{{commit}}", f"{branch}^{{commit}}"]
+    for ref in refs:
+        probe = _subject_probe(repo, "rev-parse", "--verify", "--quiet", "--end-of-options", ref)
+        sha = probe.stdout.strip() if probe.returncode == 0 else ""
+        if _COMMIT_SHA_RE.fullmatch(sha) and (exact_sha is None or sha == exact_sha):
+            return sha
+    raise ValueError(THREAT_MODEL_TIP_UNRESOLVED)
+
+
+def _tree_entries(repo: Path, tip: str, paths: Sequence[str]) -> dict[str, tuple[str, str, str]]:
+    """``git ls-tree`` rows (mode, type, oid) for ``paths`` and the trees leading to them at ``tip``."""
+    probe = _subject_probe(repo, "ls-tree", "-t", "-z", "--full-tree", tip, "--", *paths, text_mode=False)
+    if probe.returncode:
+        raise ValueError("threat_model_base_tree_unreadable")
+    entries: dict[str, tuple[str, str, str]] = {}
+    for record in probe.stdout.split(b"\0"):
+        if not record:
+            continue
+        meta, _, name = record.partition(b"\t")
+        fields = meta.decode("ascii", "replace").split(" ")
+        if len(fields) != 3:
+            raise ValueError("threat_model_base_tree_unreadable")
+        entries[name.decode("utf-8", "surrogateescape")] = (fields[0], fields[1], fields[2])
+    return entries
+
+
+def _registry_entry_present(entries: dict[str, tuple[str, str, str]], rel_path: str) -> bool:
+    """Mirror the working-tree loader: a symlinked ancestor counts as present (and unsafe)."""
+    parts = rel_path.split("/")
+    for index in range(1, len(parts) + 1):
+        entry = entries.get("/".join(parts[:index]))
+        if entry is None:
+            return False
+        if index == len(parts) or entry[0] == "120000":
+            return True
+        if entry[1] != "tree":
+            return False
+    return False
+
+
+def resolve_threat_model_base(
+    repo: Path,
+    *,
+    integration_branch: str | None = None,
+    task_ref: str | None = None,
+    lane_id: str | None = None,
+    orchestrator_root: Path | None = None,
+    integration_tip_sha: str | None = None,
+) -> dict | None:
+    """Load the threat-model registry committed at the integration tip.
+
+    Returns ``None`` only when neither registry location exists at the tip.
+    Dual, non-regular, oversized or invalid registries raise ``ValueError``
+    (Canon v0.31.1 [SECD-05] Fail-safe defaults, Security Engineering).
+    ``integration_tip_sha`` re-reads an already pinned tip instead of the branch.
+    """
+    from workbay_protocol.threat_model import (
+        _FALLBACK_REGISTRY_PATH,
+        _MAX_REGISTRY_BYTES,
+        DEFAULT_THREAT_MODEL_REGISTRY_PATH,
+        parse_threat_model_registry_bytes,
+    )
+
+    branch = _threat_model_integration_branch(integration_branch, task_ref, lane_id, orchestrator_root, repo)
+    tip = _integration_tip(repo, branch, exact_sha=integration_tip_sha)
+    candidates = (DEFAULT_THREAT_MODEL_REGISTRY_PATH, _FALLBACK_REGISTRY_PATH)
+    probe_paths = sorted({"/".join(path.split("/")[:index])
+                          for path in candidates for index in range(1, path.count("/") + 2)})
+    entries = _tree_entries(repo, tip, probe_paths)
+    present = [path for path in candidates if _registry_entry_present(entries, path)]
+    if len(present) > 1:
+        raise ValueError("threat_model_dual_registry_at_base")
+    if not present:
+        return None
+    rel_path = present[0]
+    entry = entries.get(rel_path)
+    if entry is None or entry[0] not in _REGULAR_BLOB_MODES or entry[1] != "blob":
+        raise ValueError("threat_model_base_registry_unsafe")
+    oid = entry[2]
+    # Canon v0.31.1 [RES-05] Unbounded result set (Release It!, ch. 4): size before bytes.
+    size = _subject_probe(repo, "cat-file", "-s", oid)
+    if size.returncode or not size.stdout.strip().isdigit():
+        raise ValueError("threat_model_base_registry_unreadable")
+    if int(size.stdout.strip()) > _MAX_REGISTRY_BYTES:
+        raise ValueError("threat_model_base_registry_oversized")
+    blob = _subject_probe(repo, "cat-file", "blob", oid, text_mode=False)
+    if blob.returncode or len(blob.stdout) > _MAX_REGISTRY_BYTES:
+        raise ValueError("threat_model_base_registry_unreadable")
+    try:
+        registry, registry_sha256 = parse_threat_model_registry_bytes(blob.stdout)
+    except ValueError as exc:  # pydantic ValidationError and JSON/UTF-8 errors are ValueErrors
+        raise ValueError("threat_model_base_registry_invalid") from exc
+    return {"registry_path": rel_path, "integration_tip_sha": tip, "registry_sha256": registry_sha256,
+            "registry": registry}
+
+
+def _tracked_paths_at(repo: Path, tip: str) -> tuple[str, ...]:
+    probe = _subject_probe(repo, "ls-tree", "-r", "-z", "--full-tree", "--name-only", tip, text_mode=False)
+    if probe.returncode:
+        raise ValueError("threat_model_base_tree_unreadable")
+    return tuple(name.decode("utf-8", "surrogateescape") for name in probe.stdout.split(b"\0") if name)
+
+
+def expand_paths_at_base(repo: Path, integration_tip_sha: str, paths: Iterable[str]) -> tuple[str, ...]:
+    """Expand declared globs and owned directories against the tip's tracked files.
+
+    Concrete repo-relative paths are kept verbatim (a new file need not exist at
+    the tip); invalid entries are dropped. The result is sorted and unique.
+    """
+    from workbay_protocol.validation_contract import _matches, _repo_relative_posix
+
+    declared = [path.strip() for path in paths if isinstance(path, str) and path.strip()]
+    if not declared:
+        return ()
+    tracked = _tracked_paths_at(repo, integration_tip_sha)
+    expanded: set[str] = set()
+    for item in declared:
+        if _GLOB_CHARS & set(item):
+            pattern = item.strip("/")
+            expanded.update(path for path in tracked if _matches(tuple(path.split("/")), pattern))
+            continue
+        try:
+            literal = _repo_relative_posix(item.rstrip("/"))
+        except ValueError:
+            continue
+        expanded.add(literal)
+        prefix = literal + "/"
+        expanded.update(path for path in tracked if path.startswith(prefix))
+    return _valid_repo_paths(expanded)
+
+
+def _valid_repo_paths(paths: Iterable[str]) -> tuple[str, ...]:
+    from workbay_protocol.validation_contract import _repo_relative_posix
+
+    valid: set[str] = set()
+    for path in paths:
+        try:
+            valid.add(_repo_relative_posix(path))
+        except ValueError:
+            continue
+    return tuple(sorted(valid))
+
+
+def diff_paths_from_base(repo: Path, integration_tip_sha: str, head_sha: str | None) -> tuple[str, ...]:
+    """Paths changed between the integration tip and ``head_sha`` (none when equal)."""
+    if not head_sha or head_sha == integration_tip_sha:
+        return ()
+    probe = _subject_probe(repo, "diff", "--name-only", "--no-renames", "-z",
+                           f"{integration_tip_sha}..{head_sha}", "--", text_mode=False)
+    if probe.returncode:
+        raise ValueError("threat_model_candidate_diff_unavailable")
+    return tuple(name.decode("utf-8", "surrogateescape") for name in probe.stdout.split(b"\0") if name)
+
+
+def build_base_threat_model_pin(
+    repo: Path,
+    *,
+    paths: Iterable[str],
+    integration_branch: str | None = None,
+    task_ref: str | None = None,
+    lane_id: str | None = None,
+    orchestrator_root: Path | None = None,
+    head_sha: str | None = None,
+) -> dict | None:
+    """The JSON-serializable ``threat_model_pin`` for ``paths`` (plus the tip..head diff)."""
+    from workbay_protocol.threat_model import resolve_surfaces_for_paths
+
+    base = resolve_threat_model_base(repo, integration_branch=integration_branch, task_ref=task_ref,
+                                     lane_id=lane_id, orchestrator_root=orchestrator_root)
+    if base is None:
+        return None
+    tip = base["integration_tip_sha"]
+    candidate = {*expand_paths_at_base(repo, tip, paths),
+                 *_valid_repo_paths(diff_paths_from_base(repo, tip, head_sha))}
+    scope = resolve_surfaces_for_paths(base["registry"], candidate, registry_path=base["registry_path"],
+                                       registry_sha256=base["registry_sha256"])
+    return {"registry_path": base["registry_path"], "integration_tip_sha": tip,
+            "registry_sha256": base["registry_sha256"], "matched_surface_ids": list(scope.surface_ids)}
+
+
+def _declared_lane_paths(lane: object) -> list[str]:
+    if not isinstance(lane, dict):
+        return []
+    return [path for key in ("owned_paths", "target_paths") if isinstance(lane.get(key), list)
+            for path in lane[key] if isinstance(path, str)]
+
+
+def _dispatch_threat_model_pin(repo: Path, *, kind: str, head_sha: str | None, registered,
+                               managed_identity: dict | None, orchestrator_root: Path | None,
+                               changed_paths: Sequence[str] | None) -> dict | None:
+    """Bind the base pin before any reservation; invalid base registries refuse.
+
+    Canon v0.31.1 [SECD-05] Fail-safe defaults (Security Engineering): a corrupt,
+    dual, non-regular or oversized registry at the integration tip raises
+    ``threat_model_registry_invalid`` so no ledger row is ever reserved. A missing
+    integration branch has no base registry to honour and binds no pin.
+    """
+    from .review_ratchet import _manifest_lane
+
+    task_ref = lane_id = None
+    root = orchestrator_root
+    if registered is not None:
+        config, lane = registered
+        task_ref, lane_id, root = lane.get("task_ref"), lane.get("lane_id"), config.workspace_root
+    elif isinstance(managed_identity, dict):
+        task_ref, lane_id = managed_identity.get("task_ref"), managed_identity.get("lane_id")
+    paths = [path for path in (changed_paths or ()) if isinstance(path, str)]
+    if kind != "gate" and isinstance(task_ref, str) and isinstance(lane_id, str):
+        located = _manifest_lane(root or repo, task_ref, lane_id)
+        paths.extend(_declared_lane_paths(located[1] if located else None))
+        if registered is not None:
+            paths.extend(_declared_lane_paths(registered[1]))
+    try:
+        return build_base_threat_model_pin(
+            repo, paths=paths, task_ref=task_ref if isinstance(task_ref, str) else None,
+            lane_id=lane_id if isinstance(lane_id, str) else None, orchestrator_root=root, head_sha=head_sha)
+    except ValueError as exc:
+        if str(exc) == THREAT_MODEL_TIP_UNRESOLVED:
+            return None
+        if str(exc) == SUBJECT_PROBE_TIMEOUT:
+            raise
+        raise ValueError(THREAT_MODEL_REGISTRY_INVALID) from exc
+
+
+def _threat_model_refusal(exc: ValueError, identity: dict) -> dict:
+    cause = exc.__cause__
+    detail = {"cause": str(cause)[:_DETAIL_LIMIT]} if cause is not None else None
+    return {"decision": asdict(LedgerDecision("ledger_hold", str(exc), detail)), "identity": identity}
+
+
 def prepare(
     repo: Path,
     *,
@@ -838,11 +1310,31 @@ def prepare(
     validation_operation_id: str | None = None,
     changed_paths: Sequence[str] | None = None,
     cycle_start_sha: str | None = None,
+    requested_route: dict | None = None,
 ) -> dict:
     """Resolve the worktree identity before issuing a round.
 
     Discovery for a review uses the operation issued before candidate execution.
+    ``requested_route`` is this turn's concrete (backend, model, effort); an
+    elastic or floor kind binds it immutably on the new row (v1 ignores it).
+    An engine caller that names none has it read from its own pass state.
+    Slug-effort backends (Cursor) bind the published slug and its encoded
+    effort; an unprovable slug refuses before any receipt is created.
     """
+    if requested_route is None and managed_identity is not None:
+        requested_route = pass_state_route(state_dir, managed_identity.get("pass_id"))
+    if _concrete_route(requested_route) is not None and set(requested_route) == {"backend", "model", "effort"}:
+        try:
+            requested_route = canonical_route(requested_route)
+        except ValueError as exc:
+            if not _kind_route_configured(repo, kind):
+                # Unconfigured kinds bind no route; the request is not consumed.
+                requested_route = None
+            else:
+                return {
+                    "decision": asdict(LedgerDecision("ledger_hold", str(exc), {"requested_route": requested_route})),
+                    "identity": dict(dispatch_id=dispatch_id, subject_branch=subject_branch, kind=kind),
+                }
     if auto_discover_validation and validation_controller is None:
         refusal = None
         try:
@@ -890,6 +1382,22 @@ def prepare(
             **_dispatch_refusal(repo, exc, kind),
             "identity": dict(dispatch_id=dispatch_id, subject_branch=subject_branch, kind=kind),
         }
+    # Pin the integration-tip threat model before validation or reservation can
+    # leave any durable effect; a refused base registry strands no ledger row.
+    try:
+        head_sha = source["head_sha"] if source is not None else None
+        if head_sha is None:
+            # Bare analysis has no managed source; its candidate is the checkout HEAD.
+            head = _subject_probe(repo, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+            head_sha = head.stdout.strip() if head.returncode == 0 else None
+        threat_model_pin = _dispatch_threat_model_pin(
+            repo, kind=kind, head_sha=head_sha, registered=registered, managed_identity=managed_identity,
+            orchestrator_root=orchestrator_root, changed_paths=changed_paths)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        identity = dict(dispatch_id=dispatch_id, subject_branch=subject_branch, kind=kind)
+        if isinstance(exc, ValueError) and str(exc) == THREAT_MODEL_REGISTRY_INVALID:
+            return _threat_model_refusal(exc, identity)
+        return {**_dispatch_refusal(repo, exc, kind), "identity": identity}
     validation = None
     if kind == "gate" and validation_controller is not None:
         assert source is not None
@@ -921,6 +1429,8 @@ def prepare(
         scope=scope,
         registered=registered,
         close_releases=close_releases,
+        requested_route=requested_route,
+        threat_model_pin=threat_model_pin,
     )
     if validation is not None and receipt["decision"]["status"] == "reserved":
         receipt.update(validation)
@@ -930,9 +1440,12 @@ def prepare(
 def _reserve_resolved(repo: Path, *, dispatch_id: str, subject_branch: str, kind: str,
                       canon_proposal_path: str | None, settlement_owner: str, scope: dict | None,
                       managed_identity: dict | None = None, managed_source: dict | None = None, registered=None,
-                      close_releases: list | None = None) -> dict:
+                      close_releases: list | None = None, requested_route: dict | None = None,
+                      threat_model_pin: dict | None = None) -> dict:
     identity = dict(dispatch_id=dispatch_id, subject_branch=subject_branch, kind=kind)
     request = dict(operation="reserve", **identity, canon_proposal_path=canon_proposal_path)
+    if requested_route is not None:
+        request["requested_route"] = requested_route
     path = _receipt_path(repo, dispatch_id)
     # Lock order: dispatch.lock -> close locks -> ledger.
     with path.with_suffix(".lock").open("a+b") as lock:
@@ -996,6 +1509,10 @@ def _reserve_resolved(repo: Path, *, dispatch_id: str, subject_branch: str, kind
             receipt["managed_source"] = managed_source
         if scope is not None:
             receipt["source_review_scope"] = scope
+        if threat_model_pin is not None:
+            # Bound before reservation from the integration tip; a token transfer
+            # carries this exact pin forward and never recomputes it (DATA-14).
+            receipt["threat_model_pin"] = dict(threat_model_pin)
         _save(path, receipt)
     return receipt
 
@@ -1865,37 +2382,119 @@ def normalized_model(value: object) -> object:
     return {model_routing.ModelId.CLAUDE_OPUS: model_routing.ModelId.CLAUDE_OPUS_SHORT, model_routing.ModelId.CLAUDE_OPUS_DOTTED: model_routing.ModelId.CLAUDE_OPUS_SHORT}.get(value, value)
 
 
-def executed_route(spec: dict) -> dict:
-    """Read the requested route from executed argv, without imposing a default."""
+def _slug_encoded_effort(slug: str) -> str | None:
+    """The concrete effort a published Cursor slug encodes, else ``None``.
+
+    Exact membership in the published variant table (``-fast`` included):
+    an unpublished twin never decodes from its published stem.
+    """
+    return published_slug_effort(slug)
+
+
+def _argv_route_parts(argv: list[str]) -> tuple[list[str], list[str]]:
+    """Every model and effort value the argv names (flag or ``-c`` config form)."""
+    models = [argv[i + 1] for i, item in enumerate(argv[:-1]) if item in {"-m", "--model"}]
+    efforts = [argv[i + 1] for i, item in enumerate(argv[:-1]) if item in {"--effort", "--reasoning-effort"}]
+    efforts += [item.split("=", 1)[1].strip('"\'') for item in argv
+                if item.startswith("model_reasoning_effort=")]
+    return models, efforts
+
+
+def refuse_quarantined_argv(spec: dict) -> None:
+    """SECD-03: no executed argv may name a quarantined (grok-build) model."""
+    argv = spec.get("argv") if isinstance(spec, dict) else None
+    if isinstance(argv, list) and all(isinstance(item, str) for item in argv):
+        if any(model_quarantined(model) for model in _argv_route_parts(argv)[0]):
+            raise ValueError(ROUTE_MODEL_QUARANTINED)
+
+
+def decode_argv_route(spec: dict) -> dict:
+    """ONE backend-aware decoder of the concrete route executed argv names.
+
+    Shared by reservation (``_requested_route``) and ``enforce_route`` so the
+    route that binds a turn is read exactly as it is later enforced. Flag
+    backends name ``--model``/``-m`` and one effort flag; a slug-effort
+    backend (Cursor) names only ``--model`` and its effort is decoded from the
+    published slug table. An unknown slug, or an effort flag that disagrees
+    with the slug, is ``review_cycle_route_effort_unprovable``.
+    """
     argv = spec.get("argv")
     if not isinstance(argv, list) or not all(isinstance(item, str) for item in argv):
         raise ValueError("review_cycle_route_invalid")
-    models = [argv[i + 1] for i, item in enumerate(argv[:-1]) if item in {"-m", "--model"}]
-    efforts = [argv[i + 1] for i, item in enumerate(argv[:-1]) if item in {"--effort", "--reasoning-effort"}]
-    efforts += [item.split("=", 1)[1].strip('"\'') for item in argv
-                if item.startswith("model_reasoning_effort=")]
-    if len(models) != 1 or not models[0] or len(efforts) != 1 or not efforts[0]:
+    backend = spec.get("backend_id")
+    models, efforts = _argv_route_parts(argv)
+    if len(models) != 1 or not models[0]:
         raise ValueError("review_cycle_route_unavailable")
-    return dict(backend=spec.get("backend_id"), model=models[0], effort=efforts[0].casefold())
+    if backend in SLUG_EFFORT_BACKENDS:
+        encoded = _slug_encoded_effort(models[0])
+        named = [effort.casefold() for effort in efforts if effort]
+        if encoded is None or len(named) > 1 or (named and named[0] != encoded):
+            raise ValueError(ROUTE_EFFORT_UNPROVABLE)
+        return dict(backend=backend, model=models[0], effort=encoded)
+    if len(efforts) != 1 or not efforts[0]:
+        raise ValueError("review_cycle_route_unavailable")
+    return dict(backend=backend, model=models[0], effort=efforts[0].casefold())
+
+
+def executed_route(spec: dict) -> dict:
+    """Read the requested route from executed argv, without imposing a default."""
+    return decode_argv_route(spec)
+
+
+def _requested_route(spec: dict) -> dict | None:
+    """The executed argv's concrete route, or ``None`` when argv names no route.
+
+    Only elastic/floor kinds consume it; ``enforce_route`` re-checks the same
+    argv with the same decoder against the bound row, so this read never
+    widens admission. A slug-effort backend whose slug is unprovable raises
+    ``review_cycle_route_effort_unprovable`` instead (callers refuse before
+    any receipt exists).
+
+    Canon v0.31.1 AGT-10: an ABSENT route (argv names no model) is ``None``,
+    but an EXPLICIT route whose effort cannot be proven (exactly one model and
+    no effort, e.g. a provider-default effort the builder omits) is also
+    ``review_cycle_route_effort_unprovable``. The route policy grammar has no
+    provider-default effort, so such a turn never silently binds the policy
+    default; a kind with no configured route still binds nothing.
+    """
+    try:
+        route = decode_argv_route(spec)
+    except ValueError as exc:
+        if str(exc) == ROUTE_EFFORT_UNPROVABLE:
+            raise
+        if str(exc) == "review_cycle_route_unavailable":
+            models, efforts = _argv_route_parts(spec["argv"])
+            if len(models) == 1 and models[0] and not efforts:
+                raise ValueError(ROUTE_EFFORT_UNPROVABLE) from None
+        return None
+    except (AttributeError, TypeError):
+        return None
+    return route if all(isinstance(value, str) and value for value in route.values()) else None
 
 
 def enforce_route(spec: dict, row: dict) -> None:
-    """Check executed argv, not the spec's descriptive routing receipt."""
+    """Check executed argv, not the spec's descriptive routing receipt.
+
+    Elastic and floor rows carry the turn's bound ``required_route``; argv must
+    equal it exactly (model aliases aside), so a turn cannot be downgraded or
+    switched after reservation. Such a row without a bound route fails closed.
+    The argv is read by ``decode_argv_route`` (Cursor effort from its slug).
+    """
     required = row["required_route"]
     if required is None:
+        if row.get("route_mode") is not None:
+            raise ValueError("review_cycle_required_route_mismatch")
         return  # The operator's own dispatch route has no deployment constraint.
-    argv = spec["argv"]
-    if not isinstance(argv, list) or not all(isinstance(item, str) for item in argv):
-        raise ValueError("review_cycle_route_invalid")
-    models = [argv[i + 1] for i, item in enumerate(argv[:-1]) if item in {"-m", "--model"}]
-    efforts = [argv[i + 1] for i, item in enumerate(argv[:-1]) if item in {"--effort", "--reasoning-effort"}]
-    efforts += [item.split("=", 1)[1].strip('"\'') for item in argv
-                if item.startswith("model_reasoning_effort=")]
+    try:
+        executed = decode_argv_route(spec)
+    except ValueError as exc:
+        if str(exc) == "review_cycle_route_invalid":
+            raise
+        raise ValueError("review_cycle_required_route_mismatch") from exc
     expected = required["model"]
     # Registry uses claude-opus-5-5 / opus-5.5 spellings for the same model.
     normalized = normalized_model
-    if (len(models) != 1 or normalized(models[0]) != normalized(expected)
-            or len(efforts) != 1 or efforts[0].casefold() != required["effort"]):
+    if normalized(executed["model"]) != normalized(expected) or executed["effort"] != required["effort"]:
         raise ValueError("review_cycle_required_route_mismatch")
     backend = spec.get("backend_id")
     if "backend" in required:
@@ -1918,6 +2517,9 @@ def shell_reserve(repo: Path, spec_path: Path, *, dispatch_id: str, subject_bran
     """
     try:
         spec = json.loads(spec_path.read_text())
+        # SECD-03: the shared grok-build quarantine refuses a raw-shell
+        # reservation and an engine transfer alike, before any receipt.
+        refuse_quarantined_argv(spec)
         registered = source_proof = issuer_scope = None
         close_releases = []
         if kind != "analysis":
@@ -1927,10 +2529,27 @@ def shell_reserve(repo: Path, spec_path: Path, *, dispatch_id: str, subject_bran
             if source_proof is not None and registered is not None:
                 issuer_scope = _source_issuer_scope(repo, spec, subject_branch, registered)
         if not token:
+            # Decode before reserving: an unprovable slug-effort route refuses
+            # here, before any receipt or ledger row can exist.
+            try:
+                requested = _requested_route(spec)
+            except ValueError:
+                if _kind_route_configured(repo, kind):
+                    raise
+                requested = None  # an unconfigured kind binds no route
             scope = source_review_scope(repo, spec, subject_branch, registered=registered) if kind == "gate" else None
+            head_sha = spec.get("head_sha")
+            if not isinstance(head_sha, str) or _COMMIT_SHA_RE.fullmatch(head_sha) is None:
+                head = _subject_probe(repo, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+                head_sha = head.stdout.strip() if head.returncode == 0 else None
+            # Same pre-reservation fail-closed pin as prepare: no row on refusal.
+            threat_model_pin = _dispatch_threat_model_pin(
+                repo, kind=kind, head_sha=head_sha, registered=registered, managed_identity=None,
+                orchestrator_root=None, changed_paths=None)
             receipt = _reserve_resolved(repo, dispatch_id=dispatch_id, subject_branch=subject_branch, kind=kind,
                                         canon_proposal_path=canon_proposal_path, settlement_owner="shell",
-                                        scope=scope, registered=registered, close_releases=close_releases)
+                                        scope=scope, registered=registered, close_releases=close_releases,
+                                        requested_route=requested, threat_model_pin=threat_model_pin)
             if receipt["decision"]["status"] != "reserved":
                 return receipt
             enforce_route(spec, receipt["decision"]["row"])
@@ -1960,6 +2579,10 @@ def shell_reserve(repo: Path, spec_path: Path, *, dispatch_id: str, subject_bran
             if "native_pre_model_refusal" in receipt:
                 # A transfer already proven refused before transport stays refused.
                 raise ValueError("dispatch_transfer_refused_pre_model")
+            pin = receipt.get("threat_model_pin")
+            if pin is not None and not isinstance(pin, dict):
+                # The prepared pin is reused verbatim, never recomputed (DATA-14).
+                raise ValueError("dispatch_threat_model_pin_invalid")
             if kind == "gate":
                 scope = receipt.get("source_review_scope")
                 if not isinstance(scope, dict):
@@ -2768,17 +3391,6 @@ class _ReceiptHolder:
     @property
     def unresolved(self) -> tuple[dict, ...]:
         return tuple(row for row in self.competing if row.get("status") != "closed")
-
-    def terminal_retries(self) -> bool:
-        from workbay_handoff_mcp.lanes_recording import CLOSEABLE_LANE_STATUSES
-
-        from .review_ratchet import _same_worktree
-
-        return self.lane is not None and all(
-            row.get("status") in CLOSEABLE_LANE_STATUSES and row["task_ref"] == self.task_ref
-            and _same_worktree(row.get("worktree_path"), self.lane.get("worktree_path"))
-            for row in (self.lane, *self.competing)
-        )
 
 
 def _registration_history(conn, task_ref: str | None = None) -> list[dict]:

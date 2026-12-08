@@ -3,6 +3,13 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.41] — 2026-12-07
+
+### Changed
+- Added a declarative threat-model registry schema, deployment presets, semantic weakening rules, and review-impact scoping.
+- Added detached control-plane bootstrap policy and fail-closed schema compatibility reading.
+- Added elastic model-routing defaults and custody disposition state-machine coverage.
+
 ## [0.3.40] - 2026-12-05
 
 ### Added

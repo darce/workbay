@@ -237,8 +237,12 @@ test-contract: ## Run the cross-package protocol contract test
 # so `workbay_protocol` resolves inside those subprocesses too. Use the
 # workspace root ``.venv`` (implementation note D5). Override with
 # ``make check-system SYSTEM_PYTHON=/path/to/python``.
+# check-protocol, check-dead-code and check-ssot-contracts run
+# test_ssot_dedup_contracts.py, which imports all four candidate trees below;
+# each one sits ahead of site-packages so an editable install from another
+# checkout in the shared interpreter cannot answer for this candidate [TEST-20].
 SYSTEM_PYTHON ?= $(WORKSPACE_PYTHON)
-SYSTEM_PYTHONPATH := $(CURDIR)/packages/workbay-protocol/src:$(CURDIR)/packages/mcp-workbay-handoff/src$(if $(PYTHONPATH),:$(PYTHONPATH))
+SYSTEM_PYTHONPATH := $(CURDIR)/packages/workbay-protocol/src:$(CURDIR)/packages/mcp-workbay-handoff/src:$(CURDIR)/packages/workbay-bootstrap/src:$(CURDIR)/packages/mcp-workbay-orchestrator/src$(if $(PYTHONPATH),:$(PYTHONPATH))
 
 DISK_FLOOR_MB ?= 3072
 .PHONY: check-disk-space
@@ -295,6 +299,29 @@ check-system: check-disk-space check-review-pipeline check-duplicate-test-basena
 check-duplicate-test-basenames: ## Fail when check-system's collected test roots share a test-module basename
 	@scripts/assert_gate_interpreter.sh "$(SYSTEM_PYTHON)" "check-duplicate-test-basenames"
 	@"$(SYSTEM_PYTHON)" scripts/check_duplicate_test_basenames.py
+
+# Anti-accretion gate: every package source module needs a production import,
+# a literal dispatch/entry-point reference, or a dated owner entry in
+# docs/specs/dead-code-allowlist.json. Exit 1 names each new unwired module.
+# The second step is the strict allowlist validator: every entry that is not a
+# standalone entry point needs a YYYY-MM-DD date, an owner and a resolvable
+# ADR/decision/task/path reference ("later" fails).
+SSOT_CONTRACTS_TEST := packages/workbay-protocol/tests/test_ssot_dedup_contracts.py
+.PHONY: check-dead-code
+check-dead-code: ## Fail when a package source module has no production caller and no dated allowlist entry (docs/specs/dead-code-allowlist.json)
+	@scripts/assert_gate_interpreter.sh "$(SYSTEM_PYTHON)" "check-dead-code"
+	@"$(SYSTEM_PYTHON)" scripts/dead_code_candidates.py --check-test-only-modules --fail-on-test-only
+	@PYTHONPATH="$(SYSTEM_PYTHONPATH)" "$(SYSTEM_PYTHON)" -m pytest -q -p no:cacheprovider "$(SSOT_CONTRACTS_TEST)::test_dead_code_allowlist_entries_are_dated_and_owned"
+
+# SSOT contracts read copies outside packages/workbay-protocol (the two
+# _declared_fastmcp shims, the _validate_headref script copies, the lane-key
+# callers, the culled modules) and run the whole-checkout dead-code scan, so
+# check-all keys this target on the full tree rather than on check-protocol's
+# protocol-only stamp.
+.PHONY: check-ssot-contracts
+check-ssot-contracts: ## Run the internal SSOT/dedup contracts (declared_fastmcp, git_ref_guard, lane key, dead-code gate)
+	@scripts/assert_gate_interpreter.sh "$(SYSTEM_PYTHON)" "check-ssot-contracts"
+	@PYTHONPATH="$(SYSTEM_PYTHONPATH)" "$(SYSTEM_PYTHON)" -m pytest -q "$(SSOT_CONTRACTS_TEST)"
 
 .PHONY: check-review-pipeline
 check-review-pipeline: check-disk-space ## Run the deterministic review-pipeline tests (explicit collection; no wildcard)
@@ -531,6 +558,11 @@ statechart-check: ## Fail (exit 1) when the generated statechart docs drift from
 TLA_PIN ?= config/tla/tla2tools.pin.json
 TLA_JAVA ?= java
 TLA_DIR := docs/specs/tla
+# cfgs checked concurrently ('auto' = cpu count, max 8) and TLC -workers per cfg ('auto' or N).
+TLA_JOBS ?= auto
+TLA_WORKERS ?= 1
+TLA_CHANGED_BASE ?= origin/main
+TLA_CHECK_ARGS = --pin $(TLA_PIN) --specs $(TLA_DIR) --expected $(TLA_DIR)/expected_verdicts.json --scratch .task-state/tla/scratch --java $(TLA_JAVA) --jobs $(TLA_JOBS) --tlc-workers $(TLA_WORKERS)
 
 .PHONY: tla-generate
 tla-generate: ## Regenerate the chart TLA+ modules and cfgs in docs/specs/tla from lifecycle_statechart.json
@@ -542,11 +574,29 @@ tla-drift-check: ## Fail (exit 1) when generated TLA+ modules drift from the cha
 
 .PHONY: tla-check
 tla-check: tla-drift-check ## TLC on every cfg vs expected_verdicts.json with the pinned jar (exit 2 = tlc_unavailable, 3 = refused; never PASS without TLC)
-	.venv/bin/python scripts/check_tla.py --pin $(TLA_PIN) --specs $(TLA_DIR) --expected $(TLA_DIR)/expected_verdicts.json --scratch .task-state/tla/scratch --java $(TLA_JAVA) --report .task-state/tla/tla-check.json
+	.venv/bin/python scripts/check_tla.py $(TLA_CHECK_ARGS) --report .task-state/tla/tla-check.json
+
+.PHONY: tla-check-changed
+tla-check-changed: tla-drift-check ## TLC only on specs affected since TLA_CHANGED_BASE (subset_pass / subset_no_affected_specs, never PASS)
+	.venv/bin/python scripts/check_tla.py $(TLA_CHECK_ARGS) --changed-from $(TLA_CHANGED_BASE) --report .task-state/tla/tla-check-changed.json
+
+# Remote parallelism comes from concurrent JVMs (TLA_JOBS); TLC -workers stays 1 so violation
+# traces and distinct-state counts match the 1-worker calibration in expected_verdicts.json.
+# Each JVM takes the pin's java_opts heap: size TLA_REMOTE_JOBS to the VM's memory headroom.
+TLA_REMOTE_JOBS ?= auto
+TLA_REMOTE_WORKERS ?= 1
+
+.PHONY: tla-check-remote
+tla-check-remote: ## Full tla-check on the OCI remote gate (TLA_JOBS=$(TLA_REMOTE_JOBS), TLA_WORKERS=$(TLA_REMOTE_WORKERS))
+	WORKBAY_REMOTE_GATE_ENV="TLA_JOBS=$(TLA_REMOTE_JOBS) TLA_WORKERS=$(TLA_REMOTE_WORKERS)" scripts/remote_gate.sh run tla-check
 
 .PHONY: audit-state-machines
 audit-state-machines: ## Audit changed files for undeclared state machines against state_machine_registry.yaml
 	.venv/bin/workbay audit-state-machines --changed $(AUDIT_SM_ARGS)
+
+.PHONY: audit-threat-models
+audit-threat-models: ## Audit changed files for threat-model weakening or governance TCB edits against threat_model_registry.yaml
+	.venv/bin/workbay audit-threat-models scan --changed $(AUDIT_TM_ARGS)
 
 .PHONY: check-boundary-runtime-pin
 check-boundary-runtime-pin: ## Verify the shipped boundary runtime pins match the orchestrator version
@@ -763,6 +813,10 @@ check-all: check-agent-prose check-disk-space check-review-pipeline ## Format+li
 	$(JUDGE_PYTHON) packages/workbay-system/workbay_system/payload/scripts/workbay/check_all_cache.py run --key check-orchestrator --fingerprint "pytest-workers=$(PYTEST_WORKERS)" --paths packages/mcp-workbay-orchestrator packages/workbay-protocol/src packages/workbay-protocol/pyproject.toml packages/mcp-workbay-handoff/src packages/mcp-workbay-handoff/pyproject.toml packages/workbay-codex-bridge/src packages/workbay-codex-bridge/pyproject.toml packages/workbay-system/workbay_system/payload Makefile pyproject.toml uv.lock -- $(MAKE) -C packages/mcp-workbay-orchestrator check-orchestrator
 	$(JUDGE_PYTHON) packages/workbay-system/workbay_system/payload/scripts/workbay/check_all_cache.py run --key check-bridge --paths packages/workbay-codex-bridge packages/workbay-protocol/src packages/workbay-protocol/pyproject.toml Makefile pyproject.toml uv.lock -- $(MAKE) -C packages/workbay-codex-bridge check-bridge
 	$(call workbay_checkall_cache,check-protocol,packages/workbay-protocol packages/workbay-system/workbay_system/payload Makefile pyproject.toml uv.lock,$(MAKE) check-protocol)
+	@# The scan reads the whole checkout, so its stamp keys on every tracked and untracked path.
+	$(call workbay_checkall_cache,check-dead-code,.,$(MAKE) check-dead-code)
+	@# The SSOT contracts read copies across the checkout (and rerun the scan), so key on every path too.
+	$(call workbay_checkall_cache,check-ssot-contracts,.,$(MAKE) check-ssot-contracts)
 	$(JUDGE_PYTHON) packages/workbay-system/workbay_system/payload/scripts/workbay/check_all_cache.py run --key check-system --fingerprint "pytest-workers=$(PYTEST_WORKERS)" --paths packages/workbay-system scripts config .claude docs/workbay docs/tech-debt Makefile pyproject.toml uv.lock packages/mcp-workbay-handoff/src/workbay_handoff_mcp/api.py packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/api.py packages/workbay-protocol/src/workbay_protocol/tool_serving_index.py -- $(MAKE) check-system
 	$(JUDGE_PYTHON) packages/workbay-system/workbay_system/payload/scripts/workbay/check_all_cache.py run --key check-hooks --paths scripts/hooks packages/workbay-system/workbay_system/payload/scripts/hooks Makefile -- $(MAKE) -o check-hook-twin-parity check-hooks
 	$(JUDGE_PYTHON) packages/workbay-system/workbay_system/payload/scripts/workbay/check_all_cache.py run --key check-system-integration --paths packages/workbay-system scripts config .claude docs/workbay Makefile pyproject.toml uv.lock -- $(MAKE) check-system-integration

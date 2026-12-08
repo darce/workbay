@@ -3,6 +3,13 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.4.59] — 2026-12-07
+
+### Changed
+- Added detached control-plane defaults, lean server profile syncing, and read-only host footprint checks.
+- Added an atomic release-tag guard to prevent accidental update downgrades.
+- Aligned doctor remedies with on-main classification and integration-ref resolution, and added threat-model permission auditing.
+
 ## [0.4.58] - 2026-12-05
 
 ### Fixed

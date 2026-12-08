@@ -20,6 +20,10 @@ class ModelId:
     CODEX_JUNIOR = "gpt-6-luna"
     CODEX_UNENTITLED = "gpt-5.3-sparx"
     CODEX_SUMMARY = "gpt-6.1-terra"
+    # Merge-gate floor route (review-cycle ``gate`` kind) and the 6.2 senior
+    # slug. Routing data only: the authenticated catalogue still admits them.
+    CODEX_GATE = "gpt-6.2-astra"
+    CODEX_SENIOR_NEXT = "gpt-6.2-sol"
     CODEX_GPT_54 = "gpt-5.4"
     CODEX_GPT_5 = "gpt-5"
     CODEX_O3 = "o3"
@@ -53,6 +57,7 @@ class ModelId:
     CLAUDE_OPUS_SHORT = "opus-5.5"
     CLAUDE_SONNET = "claude-sonnet-5-5"
     CLAUDE_FABLE = "claude-fable-5-1"
+    CLAUDE_GATE = "claude-fable-5-2"
     CLAUDE_LEGACY_HAIKU = "claude-haiku-4-5-20251001"
     CLAUDE_HAIKU = "claude-haiku-5-5"
     CLAUDE_SONNET_4 = "claude-sonnet-4"
@@ -87,6 +92,11 @@ MODEL_ROUTING_DEFAULTS: dict[str, str] = {
     "plan_review": ModelId.CODEX_SENIOR,
     "preflight_probe": ModelId.CODEX_LEGACY_SENIOR,
     "fleet_summary": ModelId.CODEX_SUMMARY,
+    # Canonical off-box SSOT defaults (provider_catalogue_ssot reads these keys).
+    "codex_gate": ModelId.CODEX_GATE,
+    "claude_gate": ModelId.CLAUDE_GATE,
+    "muse_remote": ModelId.MUSE,
+    "grok_remote": ModelId.GROK_CURRENT,
 }
 
 CODEX_REASONING_EFFORTS = ("low", "medium", "high", "xhigh", "max")

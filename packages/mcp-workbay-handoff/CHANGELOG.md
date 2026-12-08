@@ -3,6 +3,13 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.63] — 2026-12-07
+
+### Changed
+- Unified on-main task classification and integration-ref resolution, removed an unreachable close path, and gated stale close remedies on unlanded lanes.
+- Hardened shell command rendering and added threat-model ingress sanitization and review precedent isolation.
+- Added compare-and-swap fenced custody disposition transitions.
+
 ## [0.3.62] - 2026-12-05
 
 ### Fixed

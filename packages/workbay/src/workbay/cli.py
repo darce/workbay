@@ -1,7 +1,7 @@
 """``workbay`` console-script entry point.
 
 The front door handles embeddings, command discovery, auto-fix, handoff reports,
-consumer defect reporting, state-machine audits, and installed command plugins. It delegates bootstrap
+consumer defect reporting, state-machine and threat-model audits, and installed command plugins. It delegates bootstrap
 commands to ``workbay_bootstrap.cli`` and defaults ``workbay install`` to the
 published overlay payload when the caller omits ``--source``.
 """
@@ -13,7 +13,7 @@ import sys
 from collections.abc import Mapping
 from importlib.metadata import EntryPoint, entry_points
 from pathlib import Path
-from types import MappingProxyType
+from types import MappingProxyType, ModuleType
 
 # Static mirror of ``workbay_bootstrap.cli._build_parser()`` subcommand choices so
 # the plugin dispatch path never pays the ``workbay_bootstrap.cli`` import cost.
@@ -53,6 +53,7 @@ NOUN_OWNERS: Mapping[str, str] = MappingProxyType(
         "search": "mcp-workbay-handoff",
         "lane": "mcp-workbay-orchestrator",
         "fleet": "mcp-workbay-orchestrator",
+        "canon": "workbay-canon-lint",
     }
 )
 
@@ -61,6 +62,7 @@ _HANDOFF_REPORT_COMMANDS = {
     "sim-curate": "Review recurring findings, blockers, and decision reversals from handoff.db.",
 }
 _STATE_MACHINE_AUDIT = "audit-state-machines"
+_THREAT_MODEL_AUDIT = "audit-threat-models"
 
 
 def _has_explicit_source(argv: list[str]) -> bool:
@@ -213,6 +215,11 @@ def collect_commands_manifest() -> list[dict[str, object]]:
         _STATE_MACHINE_AUDIT: [
             {"noun": _STATE_MACHINE_AUDIT, "verb": "scan", "surface_class": "query", "owner_package": "workbay"}
         ],
+        _THREAT_MODEL_AUDIT: [
+            {"noun": _THREAT_MODEL_AUDIT, "verb": "scan", "surface_class": "query", "owner_package": "workbay"},
+            {"noun": _THREAT_MODEL_AUDIT, "verb": "land-branch", "surface_class": "action", "owner_package": "workbay"},
+            {"noun": _THREAT_MODEL_AUDIT, "verb": "land-main", "surface_class": "action", "owner_package": "workbay"},
+        ],
         "report-defect": [
             {"noun": "report-defect", "verb": "submit", "surface_class": "action", "owner_package": "workbay"}
         ],
@@ -237,7 +244,11 @@ def collect_commands_manifest() -> list[dict[str, object]]:
     manifest: list[dict[str, object]] = []
     for noun in sorted(discovered_nouns):
         if noun in known_providers:
-            built_in = noun in _HANDOFF_REPORT_COMMANDS or noun in {"report-defect", _STATE_MACHINE_AUDIT}
+            built_in = noun in _HANDOFF_REPORT_COMMANDS or noun in {
+                "report-defect",
+                _STATE_MACHINE_AUDIT,
+                _THREAT_MODEL_AUDIT,
+            }
             ep = None if built_in else plugins.get(noun)
             owner_override = _entry_point_owner(ep, noun) if ep is not None else None
             for item in known_providers[noun]:
@@ -440,7 +451,9 @@ def _run_state_machine_audit(argv: list[str]) -> int:
         allow_abbrev=False,
     )
     parser.add_argument("verb", nargs="?", choices=("scan",), help=argparse.SUPPRESS)
-    parser.add_argument("--repo", type=Path, default=Path("."), help="Repository root (default is the current directory).")
+    parser.add_argument(
+        "--repo", type=Path, default=Path("."), help="Repository root (default is the current directory)."
+    )
     parser.add_argument(
         "--registry",
         type=Path,
@@ -451,7 +464,9 @@ def _run_state_machine_audit(argv: list[str]) -> int:
     mode.add_argument("--paths", nargs="+", help="Audit the supplied repository paths.")
     mode.add_argument("--all", action="store_true", help="Sweep tracked Python files in the release scope.")
     parser.add_argument("--base", help="Git base ref for --changed (default: main).")
-    parser.add_argument("--roots", nargs="+", help="Scope --all to repository paths (defaults to registry authority directories).")
+    parser.add_argument(
+        "--roots", nargs="+", help="Scope --all to repository paths (defaults to registry authority directories)."
+    )
     parser.add_argument(
         "--defect-counts",
         type=Path,
@@ -512,6 +527,253 @@ def _run_state_machine_audit(argv: list[str]) -> int:
     return int(ExitCode.REFUSED if strict and report.status == "fail" else ExitCode.OK)
 
 
+_TM_AUDIT_VERBS = ("scan", "land-branch", "land-main")
+
+
+def _threat_model_parser(verb: str, json_mode: bool) -> argparse.ArgumentParser:
+    from workbay_protocol.cli_contract import JsonArgumentParser
+
+    parser_type = JsonArgumentParser if json_mode else argparse.ArgumentParser
+    parser = parser_type(
+        prog=f"workbay {_THREAT_MODEL_AUDIT} {verb}",
+        description="Audit threat-model weakening against the integration tip, or land an audited branch.",
+        allow_abbrev=False,
+    )
+    parser.add_argument(
+        "--repo", type=Path, default=Path("."), help="Repository path (default is the current directory)."
+    )
+    parser.add_argument("--json", action="store_true", help="Emit the result as compact JSON.")
+    if verb == "scan":
+        # No --approvals-dir: approvals always come from <git-common-dir>/workbay/threat_model_approvals.
+        mode = parser.add_mutually_exclusive_group(required=True)
+        mode.add_argument("--changed", action="store_true", help="Audit the checkout merged into --base.")
+        mode.add_argument(
+            "--all", action="store_true", help="Validate the working-tree registry against tracked files."
+        )
+        parser.add_argument("--base", help="Integration ref for --changed (default: main).")
+        parser.add_argument(
+            "--strict",
+            action=argparse.BooleanOptionalAction,
+            help="Exit 1 for findings (enabled by default for --changed).",
+        )
+    elif verb == "land-branch":
+        parser.add_argument("branch", help="Branch to audit and merge with --no-ff.")
+        parser.add_argument("--base", default="main", help="Checked-out integration branch (default: main).")
+        parser.add_argument("--push", action="store_true", help="Push --base to origin after the merge.")
+    else:
+        parser.add_argument("--base", default="origin/main", help="Protected remote tip (default: origin/main).")
+        parser.add_argument("--push", action="store_true", help="Push main to origin after the audit passes.")
+    return parser
+
+
+def _threat_model_branch(tma: ModuleType, repo: Path) -> str | None:
+    result = tma._run_git(repo, "symbolic-ref", "--short", "-q", "HEAD", accept=frozenset({0, 1}))
+    return result.stdout.decode("utf-8", "surrogateescape").strip() or None
+
+
+def _threat_model_clean_checkout(tma: ModuleType, repo: Path, branch: str) -> str:
+    current = _threat_model_branch(tma, repo)
+    if current != branch:
+        raise tma.ThreatModelAuditError(
+            "threat_model_land_wrong_branch", f"checkout is on {current or 'a detached HEAD'}, not {branch}"
+        )
+    if tma._git_bytes(repo, "status", "--porcelain=v1", "-z", "--untracked-files=no"):
+        raise tma.ThreatModelAuditError("threat_model_land_dirty", "tracked files have uncommitted changes")
+    return tma._resolve_commit(repo, "HEAD")
+
+
+def _threat_model_print(result: dict[str, object], json_mode: bool) -> None:
+    import json
+
+    if json_mode:
+        print(json.dumps(result, sort_keys=True, separators=(",", ":")))
+        return
+    audit = result.get("audit", result)
+    print(f"Threat-model audit {audit.get('status', 'fail')} ({audit.get('mode')}).")
+    for finding in audit.get("findings") or ():
+        subject = finding.get("path") or finding.get("surface_id") or ", ".join(finding.get("changed_paths", ()))
+        print(f"  {finding['kind']} {subject}".rstrip())
+    if audit.get("approval_id"):
+        print(f"  approval {audit['approval_id']}: {audit.get('approval_status')}")
+    for key in ("merge_sha", "consumed", "pushed"):
+        if key in result:
+            print(f"  {key}: {result[key]}")
+    if isinstance(error := result.get("error"), dict):
+        print(f"  refused: {error.get('message')}")
+
+
+def _threat_model_scan(tma: ModuleType, repo: Path, args: argparse.Namespace) -> int:
+    import os
+
+    from workbay_protocol.threat_model import audit_threat_model_release_paths
+
+    try:
+        if args.all:
+            raw = tma._git_bytes(repo, "ls-files", "--cached", "-z", "--")
+            tracked = [os.fsdecode(path) for path in raw.split(b"\0") if path]
+            result = audit_threat_model_release_paths(repo, tracked).model_dump(mode="json")
+            result["mode"] = "release"
+        else:
+            dirty = bool(tma._git_bytes(repo, "status", "--porcelain=v1", "-z", "--untracked-files=all"))
+            result = tma.run_base_commit_threat_model_audit(
+                repo,
+                args.base if args.base is not None else "main",
+                tma.WORKTREE if dirty else "HEAD",
+                subject_branch=_threat_model_branch(tma, repo),
+                use_merge_tree=True,
+            )
+    except tma.ThreatModelAuditError as exc:
+        result = tma.fault_report(exc)
+    except (OSError, ValueError) as exc:
+        result = tma.fault_report(
+            tma.ThreatModelAuditError("threat_model_audit_failed", f"{type(exc).__name__}: {exc}")
+        )
+    _threat_model_print(result, args.json)
+    strict = args.strict if args.strict is not None else not args.all
+    # Canon v0.31.1 [AGT-21] Exit status is the outcome contract: a probe fault never exits 0.
+    return 1 if "error" in result or (strict and result["status"] == "fail") else 0
+
+
+# ``git merge`` and ``git push`` may run hooks that spawn their own isolated audit (60s budget),
+# so they get a longer budget than the 30s used for plumbing queries.
+_TM_LANDING_GIT_TIMEOUT = 180
+
+
+def _threat_model_merge(tma: ModuleType, repo: Path, branch: str, base_tip: str, branch_tip: str, tree: str) -> str:
+    """``git merge --no-ff`` of the audited commit; refuses unless it lands exactly the audited tree."""
+    every_exit = frozenset(range(256))
+    if not tma._run_git(repo, "merge-base", "--is-ancestor", branch_tip, base_tip, accept=every_exit).returncode:
+        raise tma.ThreatModelAuditError("threat_model_land_nothing_to_merge", f"{branch} is already merged")
+    if tma._resolve_commit(repo, "HEAD") != base_tip:
+        raise tma.ThreatModelAuditError("threat_model_land_head_moved", "HEAD moved during the audit")
+    merged = tma._run_git(
+        repo,
+        "merge",
+        "--no-ff",
+        "--no-edit",
+        "-m",
+        f"Merge branch '{branch}'",
+        branch_tip,
+        accept=every_exit,
+        timeout=_TM_LANDING_GIT_TIMEOUT,
+    )
+    if merged.returncode:
+        tma._run_git(repo, "merge", "--abort", accept=every_exit, timeout=_TM_LANDING_GIT_TIMEOUT)
+        detail = (merged.stderr or merged.stdout).decode("utf-8", "replace").strip()[-2000:]
+        raise tma.ThreatModelAuditError("threat_model_land_merge_failed", detail)
+    merge_sha = tma._resolve_commit(repo, "HEAD")
+    parents = tma._git_text(repo, "rev-list", "--parents", "-n", "1", merge_sha).split()[1:]
+    if parents != [base_tip, branch_tip] or tma._git_text(repo, "rev-parse", f"{merge_sha}^{{tree}}") != tree:
+        # Landing a tree other than the audited one would bypass the gate: undo our own merge commit.
+        tma._run_git(repo, "reset", "--hard", "--quiet", base_tip)
+        raise tma.ThreatModelAuditError("threat_model_land_tree_mismatch", "merge result differs from the audited tree")
+    return merge_sha
+
+
+def _threat_model_audit_passed(tma: ModuleType, audit: dict[str, object]) -> None:
+    if audit["status"] == "fail":
+        reason = audit.get("approval_status") or "unapproved threat-model weakening or governance change"
+        raise tma.ThreatModelAuditError("threat_model_weakening_refused", str(reason))
+
+
+def _threat_model_require_unmoved(tma: ModuleType, repo: Path, audited: str, *refs: str) -> None:
+    """Refuse when any ref no longer names the audited commit (re-checked immediately before a push)."""
+    for ref in refs:
+        if tma._resolve_commit(repo, ref) != audited:
+            raise tma.ThreatModelAuditError("threat_model_land_head_moved", f"{ref} moved away from {audited}")
+
+
+def _threat_model_land_branch(tma: ModuleType, repo: Path, args: argparse.Namespace, result: dict[str, object]) -> None:
+    result.update(branch=args.branch, base=args.base, merged=False, consumed=False, pushed=False)
+    base_tip = _threat_model_clean_checkout(tma, repo, args.base)
+    branch_tip = tma._resolve_commit(repo, args.branch)
+    approvals_dir = tma.approvals_dir_for_repo(repo)
+    # Lock held across verify -> merge -> consume; a failed merge never burns the approval.
+    with tma.hold_approvals_lock(approvals_dir):
+        audit = tma.run_base_commit_threat_model_audit(
+            repo, base_tip, branch_tip, subject_branch=args.branch, use_merge_tree=True
+        )
+        result["audit"] = audit
+        _threat_model_audit_passed(tma, audit)
+        merge_sha = _threat_model_merge(tma, repo, args.branch, base_tip, branch_tip, str(audit["merged_tree"]))
+        result.update(merged=True, merge_sha=merge_sha)
+        if audit.get("approval_status") == "approved":
+            result["consumed"] = tma.consume_approval_record(
+                approvals_dir, str(audit["approval_id"]), landed_tip_sha=branch_tip, merge_sha=merge_sha
+            )
+    if args.push:
+        # Pushed after releasing the lock so the pre-push hook can take it for its own audit.
+        # Canon v0.31.1 [SECD-03] Check every access: push the exact merge OID, never the mutable name.
+        _threat_model_require_unmoved(tma, repo, merge_sha, f"refs/heads/{args.base}")
+        tma._run_git(repo, "push", "origin", f"{merge_sha}:refs/heads/{args.base}", timeout=_TM_LANDING_GIT_TIMEOUT)
+        result["pushed"] = True
+
+
+def _threat_model_land_main(tma: ModuleType, repo: Path, args: argparse.Namespace, result: dict[str, object]) -> None:
+    result.update(base=args.base, consumed=False, pushed=False)
+    head = _threat_model_clean_checkout(tma, repo, "main")
+    approvals_dir = tma.approvals_dir_for_repo(repo)
+    with tma.hold_approvals_lock(approvals_dir):
+        audit = tma.run_base_commit_threat_model_audit(
+            repo, args.base, head, subject_branch="main", use_merge_tree=False
+        )
+        result["audit"] = audit
+        _threat_model_audit_passed(tma, audit)
+        # The audit diffs trees (no merge), so only a descendant of the audited base may land.
+        audited_base = str(audit["integration_tip_sha"])
+        every_exit = frozenset(range(256))
+        if tma._run_git(repo, "merge-base", "--is-ancestor", audited_base, head, accept=every_exit).returncode:
+            raise tma.ThreatModelAuditError(
+                "threat_model_land_not_descendant", f"{head} does not descend from the audited base {audited_base}"
+            )
+    if args.push:
+        # The pre-push hook takes the lock itself, so the push runs outside it.
+        # Canon v0.31.1 [SECD-03] Check every access: push the exact audited OID, never the mutable name.
+        _threat_model_require_unmoved(tma, repo, head, "HEAD", "refs/heads/main")
+        tma._run_git(repo, "push", "origin", f"{head}:refs/heads/main", timeout=_TM_LANDING_GIT_TIMEOUT)
+        result["pushed"] = True
+        if audit.get("approval_status") == "approved":
+            with tma.hold_approvals_lock(approvals_dir):
+                result["consumed"] = tma.consume_approval_record(
+                    approvals_dir, str(audit["approval_id"]), landed_tip_sha=head, merge_sha=head
+                )
+
+
+def _run_threat_model_audit(argv: list[str]) -> int:
+    from workbay_protocol.cli_contract import ExitCode
+
+    from . import threat_model_audit as tma
+
+    verb, rest = (argv[0], argv[1:]) if argv[:1] and argv[0] in _TM_AUDIT_VERBS else ("scan", argv)
+    parser = _threat_model_parser(verb, _wants_json(rest))
+    try:
+        args = parser.parse_args(rest)
+        if verb == "scan" and args.base is not None and not args.changed:
+            parser.error("--base requires --changed")
+        if not args.repo.is_dir():
+            parser.error("--repo must name a directory")
+        try:
+            repo = Path(tma._git_text(args.repo.resolve(), "rev-parse", "--show-toplevel")).resolve()
+        except tma.ThreatModelAuditError as exc:
+            parser.error(f"--repo must be inside a Git worktree ({exc.kind})")
+    except SystemExit as exc:
+        return exc.code if isinstance(exc.code, int) else int(ExitCode.USAGE)
+
+    if verb == "scan":
+        return _threat_model_scan(tma, repo, args)
+    lander = _threat_model_land_branch if verb == "land-branch" else _threat_model_land_main
+    result: dict[str, object] = {"verb": verb}
+    try:
+        lander(tma, repo, args, result)
+        result["ok"] = True
+    except tma.ThreatModelAuditError as exc:
+        result.update(ok=False, error={"kind": exc.kind, "message": str(exc)})
+    except (OSError, ValueError) as exc:
+        result.update(ok=False, error={"kind": "threat_model_audit_failed", "message": f"{type(exc).__name__}: {exc}"})
+    _threat_model_print(result, args.json)
+    return int(ExitCode.OK if result["ok"] is True else ExitCode.REFUSED)
+
+
 def main(argv: list[str] | None = None) -> int:
     if argv is None:
         argv = sys.argv[1:]
@@ -521,6 +783,8 @@ def main(argv: list[str] | None = None) -> int:
         return _run_commands(argv)
     if argv[:1] == [_STATE_MACHINE_AUDIT]:
         return _run_state_machine_audit(argv[1:])
+    if argv[:1] == [_THREAT_MODEL_AUDIT]:
+        return _run_threat_model_audit(argv[1:])
     if argv[:1] == ["report-defect"]:
         from .report_defect import run_report_defect
 
@@ -534,11 +798,12 @@ def main(argv: list[str] | None = None) -> int:
 
     plugins = _plugin_commands()
     bootstrap_names = _bootstrap_subcommand_names()
-    visible = sorted(set(plugins) - bootstrap_names - {"report-defect", _STATE_MACHINE_AUDIT})
+    visible = sorted(set(plugins) - bootstrap_names - {"report-defect", _STATE_MACHINE_AUDIT, _THREAT_MODEL_AUDIT})
 
     if not argv or argv[0] in ("-h", "--help"):
         print("Built-in command: report-defect (submit consumer defects to a configured private GitHub repository)")
         print(f"Built-in command: {_STATE_MACHINE_AUDIT} (audit state-machine declarations and TLA+ coverage)")
+        print(f"Built-in command: {_THREAT_MODEL_AUDIT} (audit threat-model weakening; land approved branches)")
         if visible:
             print("Installed commands: " + ", ".join(visible))
     elif argv[0] in plugins:

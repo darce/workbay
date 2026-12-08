@@ -55,8 +55,16 @@ from workbay_protocol import reasoning_effort as model_routing
 from workbay_orchestrator_mcp.orchestration.offload_timeout_ssot import (
     GROK_TIMEOUT_CAP,  # noqa: F401  # re-exported for existing importers (worker_daemon, tests)
 )
+from workbay_orchestrator_mcp.orchestration.provider_catalogue_ssot import PROVIDER_SPECS
 
 logger = logging.getLogger(__name__)
+
+#: grok-remote's provider SSOT row: canonical default, effort grammar and
+#: catalogue admission are read from provider_catalogue_ssot, never re-declared
+#: here (parity with claude-remote / codex-remote; adapters stay intact).
+GROK_REMOTE_SPEC = PROVIDER_SPECS["grok-remote"]
+#: Concrete reasoning-effort tiers grok declares (REQUEST A1), SSOT-sourced.
+GROK_REASONING_EFFORTS: frozenset[str] = frozenset(GROK_REMOTE_SPEC.effort_grammar)
 
 _ATTRIBUTION_ENV_KEY = "WORKBAY_HANDOFF_DEFAULT_AGENT"
 _GROK_CONFIG_RELPATH = ".grok/config.toml"
@@ -71,6 +79,8 @@ _GROK_CONFIG_RELPATH = ".grok/config.toml"
 # — `grok models` reports "Default model: grok-4.6" with grok-4.6 marked
 # (default) and grok-4.5 demoted to a plain legacy entry.
 TRACKED_GROK_MODEL = model_routing.MODEL_ROUTING_DEFAULTS["grok"]
+# GROK_REMOTE_SPEC.default_model reads the protocol's ``grok_remote`` default,
+# the same ModelId.GROK_CURRENT pin (parity is asserted by the elastic tests).
 WORKBAY_GROK_MODEL_ENV = "WORKBAY_GROK_MODEL"
 # VM catalogue probe (implementation note M2). Fixture-driven in tests; never invent a slug.
 GROK_LIST_MODELS_ARGV: tuple[str, ...] = ("grok", "models")

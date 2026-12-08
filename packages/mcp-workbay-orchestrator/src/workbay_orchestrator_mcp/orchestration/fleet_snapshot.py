@@ -7,29 +7,36 @@ from __future__ import annotations
 
 import errno
 import fcntl
+import hashlib
 import json
 import math
 import os
+import re
 import signal
+import site
 import socket
 import stat
 import subprocess
-import tempfile
+import sys
 import threading
 import time
 from collections import Counter, defaultdict
 from collections.abc import Mapping
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
+from types import SimpleNamespace
+from uuid import uuid4
 
 from workbay_handoff_mcp.config import RuntimeConfig
 from workbay_handoff_mcp.shared_schema import bounded_handoff_read
 from workbay_protocol import reasoning_effort as model_routing
+from workbay_protocol.state_layout import resolve_state_layout
 
 from . import host_resources as host
+from .fleet_launchd import _checked_path
 from .fleet_lineage import _id as _node_id
 from .fleet_lineage import build_lineage_tree as build_lineage_tree
 
@@ -123,9 +130,9 @@ class _Budget:
             self.issues.add("deadline")
             raise TimeoutError("deadline")
 
-    def read(self, path: Path):
+    def read(self, path: Path, *, dir_fd: int | None = None):
         self.check()
-        info = path.lstat()
+        info = os.lstat(path, dir_fd=dir_fd)
         if not stat.S_ISREG(info.st_mode):
             raise ValueError("not_regular_file")
         if info.st_size > MAX_RECORD_BYTES:
@@ -134,7 +141,7 @@ class _Budget:
         if info.st_size > MAX_TOTAL_BYTES - self.bytes_read:
             self.issues.add("total_bytes")
             raise ValueError("total_bytes")
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
         try:
             # Recheck after open: a producer may have replaced/grown the file.
             opened = os.fstat(fd)
@@ -172,9 +179,37 @@ class _Budget:
             os.close(fd)
 
 
-def _read(path, budget):
+def _at(path, ledger):
+    """The name and directory descriptor that reach a reported ledger path.
+
+    Without a pinned ledger, the reported path is opened as before. With one,
+    the path is resolved below ``ledger.fd``, never through its pathname.
+    """
+    if ledger is None:
+        return path, None
+    relative = Path(path).relative_to(ledger.directory)
+    return (str(relative) if relative.parts else "."), ledger.fd
+
+
+@contextmanager
+def _scandir(path, ledger):
+    name, dir_fd = _at(path, ledger)
+    if dir_fd is None:
+        with os.scandir(name) as entries:
+            yield entries
+        return
+    fd = os.open(name, _DIRECTORY_FLAGS, dir_fd=dir_fd)
     try:
-        payload, info = budget.read(path)
+        with os.scandir(fd) as entries:
+            yield entries
+    finally:
+        os.close(fd)
+
+
+def _read(path, budget, ledger=None):
+    try:
+        name, dir_fd = _at(path, ledger)
+        payload, info = budget.read(name, dir_fd=dir_fd)
         return payload, {"state": _state(info.st_mtime), "observed_at": _iso(info.st_mtime), "path": str(path)}
     except (OSError, ValueError, UnicodeError, TimeoutError) as exc:
         reason = str(exc) if isinstance(exc, (ValueError, TimeoutError)) else type(exc).__name__
@@ -249,7 +284,16 @@ def _swap_disk_path(resources):
     return None
 
 
-def _host_disk(root, resources, policy, budget):
+def _pinned_volume(ledger):
+    """The pinned ledger's volume: device and mount walk use only its descriptor."""
+    device = os.fstat(ledger.fd).st_dev
+    mount, up = ledger.directory, ".."
+    while mount.parent != mount and os.stat(up, dir_fd=ledger.fd).st_dev == device:
+        mount, up = mount.parent, f"{up}/.."
+    return dict(device=device, mount=str(mount))
+
+
+def _host_disk(root, resources, policy, budget, ledger=None):
     identity = dict(kind="host", hostname=socket.gethostname())
     loaded = dict(
         values=asdict(policy),
@@ -261,7 +305,8 @@ def _host_disk(root, resources, policy, budget):
         },
     )
     swap = _swap_disk_path(resources)
-    state = RuntimeConfig.for_repo(root).state_dir
+    # A pinned ledger is named by its verified path and measured through its descriptor.
+    state = RuntimeConfig.for_repo(root).state_dir if ledger is None else ledger.directory
     rows = []
     for kind, path, free, source, key, classes in (
         (
@@ -288,16 +333,20 @@ def _host_disk(root, resources, policy, budget):
         # producer's legacy zero sentinel does not distinguish a failed probe.
         if path is not None:
             try:
-                resolved = path.resolve(strict=True)
-                device = resolved.stat().st_dev
-                mount = resolved
-                while mount.parent != mount and mount.parent.stat().st_dev == device:
-                    mount = mount.parent
-                volume = dict(device=device, mount=str(mount))
+                if kind == "state" and ledger is not None:
+                    volume = _pinned_volume(ledger)
+                else:
+                    resolved = path.resolve(strict=True)
+                    device = resolved.stat().st_dev
+                    mount = resolved
+                    while mount.parent != mount and mount.parent.stat().st_dev == device:
+                        mount = mount.parent
+                    volume = dict(device=device, mount=str(mount))
             except OSError:
                 pass
             try:
-                stats = os.statvfs(path)
+                # A pinned ledger's volume is measured through its descriptor.
+                stats = os.statvfs(ledger.fd if kind == "state" and ledger is not None else path)
                 total = stats.f_blocks * stats.f_frsize
                 if free is None:
                     free = stats.f_bavail * stats.f_frsize
@@ -338,7 +387,7 @@ def _host_disk(root, resources, policy, budget):
     return dict(state=_state(resources.probed_at), observed_at=_iso(), identity=identity, disk=rows, policy=loaded)
 
 
-def _admission(root: Path, budget: _Budget) -> dict:
+def _admission(root: Path, budget: _Budget, ledger=None) -> dict:
     answer = dict(_unknown(), decision="unknown", held_slots=None, width=None, stock="not_evaluated")
     try:
         budget.check()
@@ -348,7 +397,7 @@ def _admission(root: Path, budget: _Budget) -> dict:
         answer["snapshot"] = asdict(resources)
         answer["observed_at"] = _iso(resources.probed_at) if resources.probed_at else None
         policy = host.load_host_memory_policy(root)
-        answer["host"] = _host_disk(root, resources, policy, budget)
+        answer["host"] = _host_disk(root, resources, policy, budget, ledger)
         answer["policy"] = answer["host"]["policy"]
         if resources.probe_error or resources.available_ram is None or resources.pressure == "unknown":
             raise ValueError(resources.probe_error or "host_resources_unknown")
@@ -419,11 +468,11 @@ def probe_admission(root) -> dict:
     return _bounded(seed, lambda b, p: p(**_admission(Path(root), b)), REFRESH_SECONDS)
 
 
-def _entries(state: Path, budget: _Budget):
+def _entries(state: Path, budget: _Budget, ledger=None):
     entries = []
     inspected = 0
     try:
-        with os.scandir(state) as scan:
+        with _scandir(state, ledger) as scan:
             for entry in scan:
                 budget.check()
                 if inspected >= MAX_FILES:
@@ -431,7 +480,7 @@ def _entries(state: Path, budget: _Budget):
                     break
                 inspected += 1
                 try:
-                    entries.append((Path(entry.path), entry.stat(follow_symlinks=False)))
+                    entries.append((Path(state) / entry.name, entry.stat(follow_symlinks=False)))
                 except OSError as exc:
                     budget.issues.add(type(exc).__name__)
     except OSError as exc:
@@ -446,7 +495,7 @@ def _family(name):
     return name if name in {"fleet", "handoff.db", "handoff.db-wal", "handoff.db-shm"} else "other"
 
 
-def _census(state: Path, entries, budget: _Budget, days: float, owners=None):
+def _census(state: Path, entries, budget: _Budget, days: float, owners=None, ledger=None):
     families = {}
     scanned = 0
     partial = bool(budget.issues)
@@ -478,14 +527,14 @@ def _census(state: Path, entries, budget: _Budget, days: float, owners=None):
                 scanned += 1
                 if stat.S_ISDIR(item.st_mode):
                     # Retain only bounded entries; never follow directory symlinks.
-                    with os.scandir(current) as children:
+                    with _scandir(current, ledger) as children:
                         for child in children:
                             budget.check()
                             if scanned + len(stack) >= MAX_FILES:
                                 budget.issues.add("files")
                                 partial = True
                                 break
-                            stack.append((Path(child.path), child.stat(follow_symlinks=False)))
+                            stack.append((current / child.name, child.stat(follow_symlinks=False)))
                 else:
                     family["bytes"] += item.st_size
             if partial:
@@ -534,11 +583,11 @@ def census_spool(root, *, census_days=7, deadline_s=30) -> dict:
     return _bounded(seed, collect, min(deadline_s, REFRESH_SECONDS))
 
 
-def _phases(directories, budget):
+def _phases(directories, budget, ledger=None):
     rows = []
     keys = set()
     for directory in directories:
-        data, source = _read(Path(directory) / "phases.json", budget)
+        data, source = _read(Path(directory) / "phases.json", budget, ledger)
         values = {}
         if data and isinstance(data.get("phases"), dict):
             for name, phase in data["phases"].items():
@@ -569,7 +618,21 @@ def _phases(directories, budget):
     )
 
 
-def _safe_directory(value, state):
+def _safe_directory(value, state, ledger=None):
+    if ledger is not None:
+        # Names select an entry of the pinned ledger; its descriptor proves it.
+        try:
+            raw = Path(value)
+            path = raw.parent.resolve() / raw.name
+            if (
+                path.parent == ledger.directory
+                and path.name.startswith("remote-exec-")
+                and stat.S_ISDIR(os.lstat(path.name, dir_fd=ledger.fd).st_mode)
+            ):
+                return str(path)
+        except (OSError, ValueError, TypeError):
+            pass
+        return None
     try:
         path = Path(value).resolve()
         if (
@@ -584,7 +647,7 @@ def _safe_directory(value, state):
     return None
 
 
-def _passes(state, entries, budget, hours):
+def _passes(state, entries, budget, hours, ledger=None):
     cutoff = time.time() - hours * 3600
     markers = {}
     ownership = {}
@@ -594,14 +657,15 @@ def _passes(state, entries, budget, hours):
             continue
         marker = path / "pass-identity.json"
         try:
-            if marker.lstat().st_mtime < cutoff:
+            name, dir_fd = _at(marker, ledger)
+            if os.lstat(name, dir_fd=dir_fd).st_mtime < cutoff:
                 continue
         except FileNotFoundError:
             continue
         except OSError as exc:
             budget.issues.add(type(exc).__name__)
             continue
-        data, _ = _read(marker, budget)
+        data, _ = _read(marker, budget, ledger)
         if data and data.get("schema_version") == 1 and isinstance(data.get("pass_id"), str) and data["pass_id"]:
             markers.setdefault(data["pass_id"], []).append((_timestamp(data.get("written_at")), str(path)))
     markers_complete = not budget.issues
@@ -611,7 +675,7 @@ def _passes(state, entries, budget, hours):
         budget.check()
         if not (path.name.startswith("offload-pass-") and path.suffix == ".json") or info.st_mtime < cutoff:
             continue
-        payload, source = _read(path, budget)
+        payload, source = _read(path, budget, ledger)
         if payload is None:
             passes.append(
                 dict(
@@ -676,7 +740,7 @@ def _passes(state, entries, budget, hours):
             stream = Path(payload["agent_stream_path"])
             if not stream.is_absolute():
                 stream = state.parent / stream
-            fallback = _safe_directory(stream.parent, state)
+            fallback = _safe_directory(stream.parent, state, ledger)
             if fallback:
                 directories, link = [fallback], "agent_stream_path"
         row.update(
@@ -685,7 +749,7 @@ def _passes(state, entries, budget, hours):
             link=link,
             link_order="known" if ordered else "unknown",
         )
-        row["phases"] = _phases(directories, budget)
+        row["phases"] = _phases(directories, budget, ledger)
         row["link_complete"] = markers_complete
         if not markers_complete:
             # The scan may have omitted further cycles for this very pass.
@@ -696,7 +760,7 @@ def _passes(state, entries, budget, hours):
         row["tokens"] = _pass_tokens(row["outcome"], source)
         row["routing"] = _unknown("no_linked_spec")
         if row["remote_exec_dir"]:
-            spec, spec_source = _read(Path(row["remote_exec_dir"]) / "spec.json", budget)
+            spec, spec_source = _read(Path(row["remote_exec_dir"]) / "spec.json", budget, ledger)
             if spec and isinstance(spec.get("routing_effective"), dict):
                 row["routing"] = dict(spec_source, routing_effective=spec["routing_effective"])
         passes.append(row)
@@ -735,8 +799,10 @@ def _pass_tokens(result, source):
     )
 
 
-def _ledger(runtime, budget, hours):
+def _ledger(runtime, budget, hours, ledger=None):
     cutoff = _iso(time.time() - hours * 3600)
+    # A pinned read is reported by the ledger's verified canonical name.
+    db_path = runtime.db_path if ledger is None else ledger.directory / _HANDOFF_DB
 
     def read(conn):
         # Columns and terminal states verified in shared_schema.HANDOFF_SCHEMA_SQL.
@@ -769,25 +835,28 @@ def _ledger(runtime, budget, hours):
         return lanes, metrics, roots
 
     try:
-        lanes, metrics, roots = bounded_handoff_read(runtime.db_path, read, deadline=budget.deadline)
+        if ledger is None:
+            lanes, metrics, roots = bounded_handoff_read(db_path, read, deadline=budget.deadline)
+        else:
+            lanes, metrics, roots = _pinned_handoff_read(ledger, read, deadline=budget.deadline)
         if len(lanes) > MAX_FILES or len(metrics) > MAX_FILES or len(roots) > MAX_FILES:
             budget.issues.add("db_rows")
         return (
             lanes[:MAX_FILES],
             metrics[:MAX_FILES],
-            dict(state="fresh", observed_at=_iso(), path=str(runtime.db_path), worktree_roots=roots[:MAX_FILES]),
+            dict(state="fresh", observed_at=_iso(), path=str(db_path), worktree_roots=roots[:MAX_FILES]),
         )
     except Exception as exc:
         budget.issues.add(f"ledger:{type(exc).__name__}")
-        return [], [], dict(_unknown(f"{type(exc).__name__}: {exc}"), path=str(runtime.db_path))
+        return [], [], dict(_unknown(f"{type(exc).__name__}: {exc}"), path=str(db_path))
 
 
-def _orca_nodes(state_dir, budget):
+def _orca_nodes(state_dir, budget, ledger=None):
     if state_dir is None:
         return [], _unknown("state_dir_unavailable")
     path = Path(state_dir) / "orca-sessions.json"
     try:
-        payload, source = _read(path, budget)
+        payload, source = _read(path, budget, ledger)
     except RecursionError:
         budget.issues.add("invalid_json")
         return [], dict(_unknown("invalid_json"), path=str(path))
@@ -1138,7 +1207,7 @@ def _vm_unknown(reason="not_observed"):
     )
 
 
-def _run_vm_command(argv, *, timeout, **kwargs):
+def _run_vm_command(argv, *, timeout, cwd=None, **kwargs):
     """Bound the entire local bash/SSH process group, including inherited pipes.
 
     subprocess.run kills only its direct child on timeout and can then wait
@@ -1154,6 +1223,7 @@ def _run_vm_command(argv, *, timeout, **kwargs):
             raise ChildProcessError("native runner retired by a stop signal")
         proc = subprocess.Popen(
             argv,
+            cwd=cwd,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -1608,20 +1678,30 @@ def _vm_freshness(vm):
     return vm
 
 
-def collect_vm_inventory(root, *, runner=subprocess.run, timeout_s=30) -> dict:
-    """Observe B1's read-only, one-SSH inventory arm. Never infer empty health."""
-    _positive(timeout_s, "timeout_s")
-    argv = [
-        "bash",
-        str(Path(root).absolute() / "scripts" / "remote_agent.sh"),
-        "inventory",
-        "--json",
-        "--deadline-seconds",
-        "20",
-    ]
+def _installed_remote_agent() -> Path | None:
     try:
-        run = _run_vm_command if runner is _NATIVE_VM_RUNNER else runner
-        result = run(argv, capture_output=True, text=True, check=False, timeout=timeout_s)
+        source = Path(__file__).resolve().parent.parent.parent
+        if source.parts[-3:] != ("packages", "mcp-workbay-orchestrator", "src"):
+            return None
+        script = _checked_path(source.parents[2] / "scripts/remote_agent.sh", "remote agent", directory=False)
+        return script if script.is_file() else None
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def collect_vm_inventory(root, *, runner=subprocess.run, timeout_s=30) -> dict:
+    """Observe B1's read-only inventory using the script from the installation."""
+    _positive(timeout_s, "timeout_s")
+    script = _installed_remote_agent()
+    if script is None:
+        return _vm_unknown("remote_agent_unavailable")
+    argv = ["bash", str(script), "inventory", "--json", "--deadline-seconds", "20"]
+    try:
+        if runner is _NATIVE_VM_RUNNER:
+            # The transport finds its Git and VM configuration from cwd.
+            result = _run_vm_command(argv, timeout=timeout_s, cwd=script.parent.parent)
+        else:
+            result = runner(argv, capture_output=True, text=True, check=False, timeout=timeout_s)
         if result.returncode not in (0, 3):
             return _vm_unknown(f"ssh_rc_{result.returncode}")
         if len(result.stdout) > MAX_RECORD_BYTES:
@@ -1687,18 +1767,8 @@ def _apply_vm_headline(snapshot):
     return snapshot
 
 
-def build_snapshot(root, *, hours=24, census_days=7, vm=True, runner=subprocess.run) -> dict:
-    """Join the configured handoff ledger and bounded pass/spool observations.
-
-    Returns a v1 dict even when sources fail. VM inventory is opt-out; no writes.
-    """
-    _positive(hours, "hours")
-    _positive(census_days, "census_days")
-    root = Path(root).absolute()
-    started = time.monotonic()
-    deadline = started + REFRESH_SECONDS
-    vm_observer = _start_vm_observer(root, runner, deadline) if vm else None
-    seed = dict(
+def _snapshot_seed(root, *, hours, census_days, vm):
+    return dict(
         schema_version=1,
         observed_at=_iso(),
         state="fresh",
@@ -1719,16 +1789,42 @@ def build_snapshot(root, *, hours=24, census_days=7, vm=True, runner=subprocess.
         **{key: normalize() for key, normalize in _VM_SUMMARIES.items()},
     )
 
+
+def build_snapshot(root, *, hours=24, census_days=7, vm=True, runner=subprocess.run, ledger=None) -> dict:
+    """Join the configured handoff ledger and bounded pass/spool observations.
+
+    Returns a v1 dict even when sources fail. VM inventory is opt-out; no writes.
+    A ``ledger`` from ``pinned_snapshot_ledger`` binds every ledger-backed read
+    (spool entries, pass state, handoff.db and plan host jobs) to that pinned
+    directory inode: collection runs in a child that inherits the descriptor
+    and pins its working directory to it, so no read re-resolves the ledger path.
+    """
+    _positive(hours, "hours")
+    _positive(census_days, "census_days")
+    root = Path(root).absolute()
+    if ledger is not None and not ledger.cwd_pinned:
+        return _collect_in_pinned_child(root, ledger, hours=hours, census_days=census_days, vm=vm)
+    started = time.monotonic()
+    budget_s = REFRESH_SECONDS if ledger is None or ledger.budget_s is None else min(REFRESH_SECONDS, ledger.budget_s)
+    deadline = started + budget_s
+    vm_observer = _start_vm_observer(root, runner, deadline) if vm else None
+    seed = _snapshot_seed(root, hours=hours, census_days=census_days, vm=vm)
+
+    # Unpinned collection keeps the helpers' original call signatures.
+    pinned = () if ledger is None else (ledger,)
+
     def collect(budget, publish):
-        runtime = RuntimeConfig.for_repo(root)
-        publish(state_dir=str(runtime.state_dir))
+        # A pinned collection never re-resolves the ledger by pathname.
+        runtime = RuntimeConfig.for_repo(root) if ledger is None else None
+        state_dir = runtime.state_dir if ledger is None else ledger.directory
+        publish(state_dir=str(state_dir))
         publish(dispatch_defaults=_dispatch_defaults(root, budget))
-        admission = _admission(root, budget)
+        admission = _admission(root, budget, *pinned)
         publish(admission=admission, host=admission.get("host", seed["host"]))
-        entries = _entries(runtime.state_dir, budget)
-        passes, owners, lane_modes = _passes(runtime.state_dir, entries, budget, hours)
+        entries = _entries(state_dir, budget, *pinned)
+        passes, owners, lane_modes = _passes(state_dir, entries, budget, hours, *pinned)
         publish(passes=passes, _lane_modes=lane_modes)
-        lanes, metrics, source = _ledger(runtime, budget, hours)
+        lanes, metrics, source = _ledger(runtime, budget, hours, *pinned)
         by_lane = {}
         for row in passes:
             by_lane.setdefault((row.get("task_ref"), row.get("lane_id")), []).append(row["pass_id"])
@@ -1773,7 +1869,7 @@ def build_snapshot(root, *, hours=24, census_days=7, vm=True, runner=subprocess.
                     and row.get("link_complete")
                 ):
                     owners[directory] = "terminal"
-        publish(spool=_census(runtime.state_dir, entries, budget, census_days, owners))
+        publish(spool=_census(state_dir, entries, budget, census_days, owners, *pinned))
 
     snapshot = _bounded(seed, collect, max(0, deadline - time.monotonic()))
     lane_modes = snapshot.pop("_lane_modes", {})
@@ -1790,7 +1886,10 @@ def build_snapshot(root, *, hours=24, census_days=7, vm=True, runner=subprocess.
         snapshot["vm"] = _vm_unknown()
     # OBS-07 S2: a derived plan projection rebuilt from its sources after the
     # VM observation it joins, inside the same absolute deadline. Never cached.
-    snapshot["plan"] = dict(version=1, state="unknown", partial=True, limits_hit=["deadline"], sources=[], tasks=[])
+    snapshot["plan"] = dict(
+        version=1, state="unknown", partial=True, limits_hit=["deadline"], sources=[],
+        observed_at=None, bytes_parsed=0, tasks=[],
+    )
     if time.monotonic() < deadline:
         completed = {}
 
@@ -1802,7 +1901,8 @@ def build_snapshot(root, *, hours=24, census_days=7, vm=True, runner=subprocess.
             from .fleet_plan import collect_plan_projection
 
             plan = collect_plan_projection(
-                root, vm=snapshot["vm"], budget=budget, publish=lambda value: publish(**value)
+                root, vm=snapshot["vm"], budget=budget, publish=lambda value: publish(**value),
+                **({} if ledger is None else {"runtime": _PINNED_PLAN_RUNTIME}),
             )
             if plan["partial"]:
                 budget.issues.update(plan["limits_hit"] or {"incomplete_plan_sources"})
@@ -1810,6 +1910,8 @@ def build_snapshot(root, *, hours=24, census_days=7, vm=True, runner=subprocess.
             completed["state"] = plan["state"]
 
         plan = _bounded(snapshot["plan"], collect_plan, max(0, deadline - time.monotonic()))
+        if ledger is not None:
+            plan = _report_pinned_plan_paths(plan, ledger)
         # Collection duration is not part of the projected picture.
         plan.pop("elapsed_s", None)
         if completed and "deadline" not in plan["limits_hit"]:
@@ -1824,7 +1926,7 @@ def build_snapshot(root, *, hours=24, census_days=7, vm=True, runner=subprocess.
         def collect_dag(budget, publish):
             budget.deadline = min(budget.deadline, deadline)
             budget.bytes_read = bytes_before_dag
-            session_nodes, source = _orca_nodes(snapshot.get("state_dir"), budget)
+            session_nodes, source = _orca_nodes(snapshot.get("state_dir"), budget, *pinned)
             publish(bytes_parsed=budget.bytes_read, limits_hit=sorted(budget.issues))
             nodes, lanes = _project_dag(snapshot, session_nodes, lane_modes, budget)
             publish(nodes=nodes, lanes=lanes, orca_sessions=source)
@@ -1844,16 +1946,431 @@ def build_snapshot(root, *, hours=24, census_days=7, vm=True, runner=subprocess.
     return snapshot
 
 
+_DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+_SNAPSHOT_NAME = Path("snapshot.json")
+
+
+def _open_directory_at(parent_fd, name, *, create=False):
+    try:
+        try:
+            return os.open(name, _DIRECTORY_FLAGS, dir_fd=parent_fd)
+        except FileNotFoundError:
+            if not create:
+                raise
+            with suppress(FileExistsError):
+                os.mkdir(name, 0o700, dir_fd=parent_fd)
+            return os.open(name, _DIRECTORY_FLAGS, dir_fd=parent_fd)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise PermissionError(f"Fleet cache path requires a directory without symlinks: {name}") from exc
+        raise
+
+
+@contextmanager
+def _open_verified_directory(path, identity):
+    fd = os.open(path, _DIRECTORY_FLAGS)
+    try:
+        if not os.path.samestat(identity, os.fstat(fd)):
+            raise PermissionError("Fleet ledger changed before opening")
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _create_ledger(configured, state_dir):
+    for ancestor in configured.parents:
+        suffix = configured.relative_to(ancestor)
+        if ".." in suffix.parts:
+            raise PermissionError("Fleet ledger path traverses a missing directory")
+        try:
+            identity = ancestor.stat()
+        except FileNotFoundError:
+            continue
+        directory = ancestor.resolve(strict=True)
+        if directory / suffix != state_dir:
+            raise PermissionError("configured Fleet ledger changed")
+        with _open_verified_directory(directory, identity) as ancestor_fd, ExitStack() as descriptors:
+            parent_fd = ancestor_fd
+            for part in suffix.parts:
+                parent_fd = _open_directory_at(parent_fd, part, create=True)
+                descriptors.callback(os.close, parent_fd)
+        return
+    raise FileNotFoundError(f"Fleet ledger has no existing ancestor: {configured}")
+
+
+@dataclass(frozen=True)
+class _FleetLedger:
+    directory: Path
+    fd: int
+    # True only in a collector whose working directory is fchdir'd to ``fd``.
+    cwd_pinned: bool = False
+    # A pinned collector's share of its writer's caller deadline, in seconds.
+    budget_s: float | None = None
+
+
+# A Fleet writer passes its pinned ledger directory to the collector child.
+LEDGER_FD_ENV = "WORKBAY_FLEET_LEDGER_FD"
+LEDGER_DEV_INO_ENV = "WORKBAY_FLEET_LEDGER_DEV_INO"
+# The writer's verified canonical name for that descriptor. The child reports
+# it verbatim and never re-resolves the ledger pathname.
+LEDGER_DISPLAY_DIR_ENV = "WORKBAY_FLEET_LEDGER_DISPLAY_DIR"
+# Seconds of collection the writer leaves the child inside its caller deadline.
+COLLECTION_BUDGET_ENV = "WORKBAY_FLEET_COLLECTION_BUDGET_S"
+_HANDOFF_DB = "handoff.db"
+# Inside the 30 s caller deadline the writer reserves, in order: the child's
+# interpreter startup, SIGTERM grace for the collector to retire the VM
+# inventory groups it started in their own sessions, and a SIGKILL reap.
+_PINNED_CHILD_STARTUP_S = 1.0
+_PINNED_CHILD_STOP_GRACE_S = 2.0
+_PINNED_CHILD_REAP_S = 1.0
+# fleet_plan reads ``runtime.db_path`` and ``runtime.state_dir``. Relative names
+# resolve below the collector's working directory: the pinned ledger inode.
+_PINNED_PLAN_RUNTIME = SimpleNamespace(state_dir=Path("."), db_path=Path(_HANDOFF_DB))
+_PINNED_COLLECTOR_MAIN = """\
+import json
+import runpy
+import sys
+
+sys.path[:0] = json.loads(sys.argv.pop(1))
+runpy.run_module("workbay_orchestrator_mcp.orchestration.fleet_cli", run_name="__main__", alter_sys=True)
+"""
+
+
+def _identity(info):
+    return info.st_dev, info.st_ino
+
+
+def inherited_snapshot_ledger(root):
+    """Adopt the ledger descriptor a Fleet writer passed to this collector.
+
+    Returns None when no descriptor was passed. Otherwise the descriptor must
+    still name the writer's ledger inode; this process's working directory is
+    pinned to it, so even SQLite's relative names resolve inside that inode.
+    """
+    raw, expected = os.environ.pop(LEDGER_FD_ENV, None), os.environ.pop(LEDGER_DEV_INO_ENV, None)
+    display, budget = os.environ.pop(LEDGER_DISPLAY_DIR_ENV, None), os.environ.pop(COLLECTION_BUDGET_ENV, None)
+    if raw is None and expected is None:
+        return None
+    try:
+        fd = int(raw)
+        identity = tuple(int(part) for part in expected.split(":"))
+        info = os.fstat(fd)
+        budget_s = None if budget is None else float(budget)
+    except (AttributeError, TypeError, ValueError, OSError) as exc:
+        raise PermissionError("inherited Fleet ledger descriptor is invalid") from exc
+    if not stat.S_ISDIR(info.st_mode) or _identity(info) != identity:
+        raise PermissionError("inherited Fleet ledger descriptor does not name the leased ledger")
+    if budget_s is not None and not (math.isfinite(budget_s) and budget_s > 0):
+        raise PermissionError("inherited Fleet collection budget is invalid")
+    if display is not None:
+        # The writer verified this canonical name against the descriptor.
+        directory = Path(display)
+        if not directory.is_absolute() or str(directory) != display or ".." in directory.parts:
+            raise PermissionError("inherited Fleet ledger display path is not canonical")
+    else:
+        directory = None
+    os.set_inheritable(fd, False)  # Observation commands never inherit it.
+    os.fchdir(fd)
+    if directory is None:
+        # A writer that names no display path keeps the configured resolution.
+        directory = RuntimeConfig.for_repo(Path(root)).state_dir
+    return _FleetLedger(directory, fd, cwd_pinned=True, budget_s=budget_s)
+
+
+def _open_regular_files():
+    """Identities of the regular files this process has open."""
+    found = set()
+    for name in os.listdir("/dev/fd"):
+        try:
+            info = os.fstat(int(name))
+        except (OSError, ValueError):
+            continue
+        if stat.S_ISREG(info.st_mode):
+            found.add(_identity(info))
+    return found
+
+
+def _pinned_handoff_read(ledger, reader, *, deadline):
+    """Read handoff.db below the pinned working directory, then prove the source.
+
+    SQLite opens a relative name, so the open resolves inside the pinned inode.
+    While the connection is still open, the database (and WAL, in WAL mode) it
+    holds must be the entries of the pinned ledger; otherwise nothing is returned.
+    """
+    if not ledger.cwd_pinned or not os.path.samestat(os.stat("."), os.fstat(ledger.fd)):
+        raise PermissionError("handoff.db reads require a working directory pinned to the ledger")
+
+    def pinned_entry(name):
+        info = os.stat(name, dir_fd=ledger.fd, follow_symlinks=False)
+        if not stat.S_ISREG(info.st_mode):
+            raise PermissionError(f"Fleet ledger entry must be a regular file: {name}")
+        return _identity(info)
+
+    pinned_entry(_HANDOFF_DB)
+
+    def verified(conn):
+        value = reader(conn)
+        names = [_HANDOFF_DB]
+        if str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower() == "wal":
+            names.append(f"{_HANDOFF_DB}-wal")
+        held = _open_regular_files()
+        if any(pinned_entry(name) not in held for name in names):
+            raise PermissionError("handoff.db read was not served by the pinned Fleet ledger")
+        return value
+
+    return bounded_handoff_read(Path(_HANDOFF_DB), verified, deadline=deadline)
+
+
+def _report_pinned_plan_paths(plan, ledger):
+    """Report plan sources read through the pinned ledger by its canonical path."""
+    jobs = str(_PINNED_PLAN_RUNTIME.state_dir / "remote-jobs/ledger")
+    sources = []
+    for row in plan.get("sources", []):
+        path = row.get("path") if isinstance(row, dict) else None
+        if path == str(_PINNED_PLAN_RUNTIME.db_path) or path == jobs or (
+            isinstance(path, str) and path.startswith(jobs + "/")
+        ):
+            row = dict(row, path=str(ledger.directory / path))
+        sources.append(row)
+    return dict(plan, sources=sources) if "sources" in plan else plan
+
+
+def _signal_pinned_child(child, signum):
+    with suppress(ProcessLookupError):
+        os.killpg(child.pid, signum)
+
+
+def _isolated_collector_python():
+    """Interpreter flags, environment and source paths for a WorkBay collector.
+
+    Matches the Fleet refresher's default collector: ``-E -P`` and no inherited
+    ``PYTHON*`` variable, so neither the caller's working directory, its
+    ``PYTHONPATH`` nor its ``PYTHONHOME`` shapes the child's startup or imports.
+    The active installation (and user site, when this process uses one) stays
+    available; WorkBay sources loaded from a checkout are prepended explicitly.
+    """
+    modules = ("workbay_orchestrator_mcp", "workbay_handoff_mcp", "workbay_protocol")
+    installed_roots = {Path(directory).resolve() for directory in site.getsitepackages()}
+    env = {key: value for key, value in os.environ.items() if not key.startswith("PYTHON")}
+    flags = ["-E", "-P"]
+    user_site = site.getusersitepackages()
+    if site.ENABLE_USER_SITE and user_site and os.path.abspath(user_site) in sys.path:
+        installed_roots.add(Path(user_site).resolve())
+        user_base = Path(site.getuserbase())
+        if user_base.is_absolute():
+            # site reads its user base separately from Python's startup flags.
+            env["PYTHONUSERBASE"] = str(user_base)
+    if "PYTHONUSERBASE" not in env:
+        flags.append("-s")
+    roots = dict.fromkeys(Path(sys.modules[name].__file__).resolve().parent.parent for name in modules)
+    return flags, env, [str(path) for path in roots if path not in installed_roots]
+
+
+def _pinned_child_unknown(root, ledger, reason, *, started, hours, census_days, vm):
+    """A contract-complete v1 snapshot for a collector that produced no document."""
+    unknown = _snapshot_seed(root, hours=hours, census_days=census_days, vm=vm)
+    unknown.update(
+        # The parent verified the pinned ledger; only its observation is unknown.
+        ledger=dict(unknown["ledger"], path=str(ledger.directory / "handoff.db")),
+        state="unknown", partial=True, passes_quantity="lower_bound", limits_hit=["collector_failed"],
+        reason=reason, state_dir=str(ledger.directory), vm=_vm_unknown("collector_failed" if vm else "not_observed"),
+        plan=dict(version=1, state="unknown", partial=True, limits_hit=["collector_failed"], sources=[],
+                  observed_at=None, bytes_parsed=0, tasks=[]),
+        nodes=[], orca_sessions=_unknown("collector_failed"),
+        # This process consumed no observation bytes; the child's are unknown.
+        bytes_parsed=0, elapsed_s=round(max(0.0, time.monotonic() - started), 3),
+    )
+    return unknown
+
+
+def _collect_in_pinned_child(root, ledger, *, hours, census_days, vm, timeout_s=None):
+    """Run one bounded collection in a child that inherits only ``ledger.fd``.
+
+    The child verifies the descriptor names the pinned inode, fchdirs to it,
+    and reads nothing through the ledger's pathname; it reports this process's
+    verified ``ledger.directory``. This process's working directory never
+    changes. One absolute deadline (the 30 s caller deadline by default) bounds
+    collection, the collector's SIGTERM grace and the final SIGKILL reap. Any
+    failure yields an explicit, contract-complete unknown snapshot; an interrupt
+    retires the collector the same bounded way and is re-raised.
+    """
+    started = time.monotonic()
+    timeout_s = REFRESH_SECONDS if timeout_s is None else timeout_s
+    deadline = started + timeout_s
+    grace_s, reap_s = min(_PINNED_CHILD_STOP_GRACE_S, timeout_s / 4), min(_PINNED_CHILD_REAP_S, timeout_s / 8)
+    collect_until = deadline - grace_s - reap_s
+    info = os.fstat(ledger.fd)
+    flags, env, paths = _isolated_collector_python()
+    value = str(ledger.directory)
+    env.pop("WORKBAY_FLEET_REFRESH_COLLECTION", None)
+    env.update({
+        "WORKBAY_HANDOFF_STATE_DIR": value if value == value.rstrip() else f"{value}{os.sep}.",
+        LEDGER_FD_ENV: str(ledger.fd),
+        LEDGER_DEV_INO_ENV: "{}:{}".format(*_identity(info)),
+        LEDGER_DISPLAY_DIR_ENV: value,
+        COLLECTION_BUDGET_ENV: repr(max(0.1, collect_until - min(_PINNED_CHILD_STARTUP_S, timeout_s / 8) - started)),
+    })
+    argv = [
+        sys.executable, *flags, "-c", _PINNED_COLLECTOR_MAIN, json.dumps(paths),
+        "--vm" if vm else "--no-vm", f"--hours={hours}", f"--census-days={census_days}",
+        "--json", "--no-cache", "--root", str(root),
+    ]
+    reason = None
+    try:
+        child = subprocess.Popen(
+            argv, cwd="/", env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            pass_fds=(ledger.fd,), start_new_session=True,
+        )
+    except (OSError, ValueError) as exc:
+        reason = f"collector_failed: {exc}"
+    else:
+        interrupted = False
+        try:
+            try:
+                stdout, stderr = child.communicate(timeout=max(0.1, collect_until - time.monotonic()))
+            except (subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
+                interrupted = isinstance(exc, KeyboardInterrupt)
+                reason = "collector_failed: interrupted" if interrupted else \
+                    f"collector_failed: timeout: collector exceeded {timeout_s:g}s"
+                # SIGTERM first: the collector retires its own VM inventory groups.
+                _signal_pinned_child(child, signal.SIGTERM)
+                with suppress(subprocess.TimeoutExpired):
+                    child.communicate(timeout=max(0.0, min(grace_s, deadline - reap_s - time.monotonic())))
+        finally:
+            _signal_pinned_child(child, signal.SIGKILL)  # Retire descendants of an exited leader too.
+            try:
+                child.wait(timeout=reap_s)
+            except subprocess.TimeoutExpired:
+                reason = f"{reason or 'collector_failed'}; unreaped after SIGKILL"
+            finally:
+                # Never read again: an escaped descendant could hold a pipe open.
+                child.stdout.close()
+                child.stderr.close()
+        if interrupted:
+            raise KeyboardInterrupt
+        if reason is None and child.returncode:
+            detail = stderr.decode("utf-8", errors="replace").strip()[-500:]
+            reason = f"collector_failed: exit {child.returncode}: {detail}"
+        if reason is None:
+            decoded = _decode_pinned_document(stdout, deadline)
+            if isinstance(decoded, dict):
+                return decoded
+            reason = decoded or f"collector_failed: timeout: collector exceeded {timeout_s:g}s"
+    return _pinned_child_unknown(root, ledger, reason, started=started, hours=hours, census_days=census_days, vm=vm)
+
+
+def _decode_pinned_document(stdout, deadline):
+    """Decode and validate the collector's document within the caller deadline.
+
+    Returns the v1 snapshot, an ``invalid_document`` reason, or None when the
+    deadline expired first (the daemon decoder is abandoned, never awaited).
+    """
+    outcome = {}
+
+    def decode():
+        try:
+            snapshot = json.loads(stdout, parse_constant=_reject_constant)
+            if isinstance(snapshot, dict) and type(snapshot.get("schema_version")) is int \
+                    and snapshot["schema_version"] == 1:
+                outcome["result"] = snapshot
+            else:
+                outcome["result"] = "invalid_document: expected a schema_version 1 JSON object"
+        except (ValueError, UnicodeError, RecursionError) as exc:
+            outcome["result"] = f"invalid_document: {exc}"
+        except BaseException as exc:  # Re-raised by the caller, as an inline decode would.
+            outcome["error"] = exc
+
+    if time.monotonic() >= deadline:
+        return None
+    worker = threading.Thread(target=decode, name="workbay-fleet-decode", daemon=True)
+    worker.start()
+    worker.join(timeout=max(0.0, deadline - time.monotonic()))
+    if worker.is_alive():
+        return None
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome["result"]
+
+
+def _reject_constant(value):
+    raise ValueError(f"non-finite JSON number: {value}")
+
+
+def _verified_directory(raw):
+    """Kernel and lexical resolution must name one directory; see fleet_http."""
+    raw = os.fspath(raw)
+    original = os.stat(raw)
+    if not stat.S_ISDIR(original.st_mode):
+        raise NotADirectoryError(raw)
+    resolved = Path(raw).resolve(strict=True)
+    if not os.path.samefile(raw, resolved) or not os.path.samestat(original, resolved.stat()):
+        raise PermissionError("directory identity changed during resolution")
+    return resolved, original
+
+
+def _configured_ledger(root):
+    runtime = RuntimeConfig.for_repo(Path(root))
+    # Validate the original path in the kernel before using RuntimeConfig's resolved name.
+    return resolve_state_layout(runtime.workspace_root).state_dir, runtime.state_dir
+
+
+def _require_configured_ledger(root, ledger):
+    """The configured ledger alias must still name the pinned ledger inode."""
+    configured, state_dir = _configured_ledger(root)
+    try:
+        resolved, identity = _verified_directory(configured)
+    except FileNotFoundError as exc:
+        raise PermissionError("configured Fleet ledger changed") from exc
+    if (
+        state_dir != ledger.directory
+        or resolved != ledger.directory
+        or not os.path.samestat(identity, os.fstat(ledger.fd))
+    ):
+        raise PermissionError("configured Fleet ledger changed")
+
+
+@contextmanager
+def _open_fleet_ledger(root, *, create=False):
+    configured, state_dir = _configured_ledger(root)
+    try:
+        identity = configured.stat()
+    except FileNotFoundError:
+        if not create:
+            raise
+        _create_ledger(configured, state_dir)
+        identity = configured.stat()
+    if configured.resolve(strict=True) != state_dir:
+        raise PermissionError("configured Fleet ledger changed")
+    with _open_verified_directory(state_dir, identity) as state_fd:
+        yield _FleetLedger(state_dir, state_fd)
+
+
+@contextmanager
+def _open_fleet_cache(ledger, *, create=False):
+    fleet_fd = _open_directory_at(ledger.fd, "fleet", create=create)
+    try:
+        yield fleet_fd
+    finally:
+        os.close(fleet_fd)
+
+
+def _read_cached_snapshot(fleet_fd):
+    budget = _Budget(time.monotonic() + REFRESH_SECONDS)
+    return budget.read(_SNAPSHOT_NAME, dir_fd=fleet_fd)[0]
+
+
 def read_snapshot_cache(root):
     """Return None for missing cache; malformed/unreadable caches are explicit unknown."""
-    runtime = RuntimeConfig.for_repo(Path(root))
-    path = runtime.state_dir / "fleet" / "snapshot.json"
-    if not path.exists():
+    try:
+        with _open_fleet_ledger(root) as ledger, _open_fleet_cache(ledger) as fleet_fd:
+            payload = _read_cached_snapshot(fleet_fd)
+    except FileNotFoundError:
         return None
-    budget = _Budget(time.monotonic() + REFRESH_SECONDS)
-    payload, source = _read(path, budget)
-    if payload is None or payload.get("schema_version") != 1:
-        return dict(_unknown(source.get("reason", "unsupported_schema")), partial=True)
+    except (OSError, ValueError, RuntimeError) as exc:
+        reason = str(exc) if isinstance(exc, (ValueError, TimeoutError)) else type(exc).__name__
+        return dict(_unknown(reason), partial=True)
+    if payload.get("schema_version") != 1:
+        return dict(_unknown("unsupported_schema"), partial=True)
     cache_state = _state(payload.get("observed_at"))
     state = cache_state if cache_state != "fresh" else payload.get("state", "unknown")
     if "vm" in payload:
@@ -1881,49 +2398,71 @@ _SNAPSHOT_WRITERS = {}
 
 
 class SnapshotWriterLease:
-    """An open directory flock, released explicitly or by process exit.
+    """Directory and file flocks, released explicitly or by process exit.
 
     Descriptors are non-inheritable; collection children must not keep a server's
     lease alive. The registry lets the holding process use the existing writer
     signature while other processes must acquire the same kernel lock.
     """
 
-    def __init__(self, directory, fd):
+    def __init__(self, directory, fd, key, descriptors):
         self.directory = directory
         self.fd = fd
         self.pid = os.getpid()
+        self._key = key
+        self._descriptors = descriptors
 
     def close(self):
         with _SNAPSHOT_WRITER_GUARD:
             if self.fd is None:
                 return
-            if _SNAPSHOT_WRITERS.get(self.directory) is self:
-                del _SNAPSHOT_WRITERS[self.directory]
-            os.close(self.fd)
+            if _SNAPSHOT_WRITERS.get(self._key) is self:
+                del _SNAPSHOT_WRITERS[self._key]
             self.fd = None
+            self._descriptors.close()
 
 
-def _take_snapshot_writer(directory):
-    directory = directory.resolve()
-    with _SNAPSHOT_WRITER_GUARD:
-        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+def _directory_key(fd):
+    info = os.fstat(fd)
+    return info.st_dev, info.st_ino
+
+
+@contextmanager
+def _snapshot_writer_locks(fleet_fd, directory):
+    lock_fd = os.open(
+        "snapshot.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=fleet_fd,
+    )
+    try:
+        if not stat.S_ISREG(os.fstat(lock_fd).st_mode):
+            raise PermissionError("Fleet writer lock must be a regular file")
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # Older Orchestrator writers coordinate on the directory inode.
+            fcntl.flock(fleet_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
-            os.close(fd)
             if exc.errno in (errno.EACCES, errno.EAGAIN):
-                raise SnapshotWriterBusy(f"writer-busy: {directory / 'snapshot.json'}") from exc
+                raise SnapshotWriterBusy(f"writer-busy: {directory / _SNAPSHOT_NAME}") from exc
             raise
-        lease = SnapshotWriterLease(directory, fd)
-        _SNAPSHOT_WRITERS[directory] = lease
+        yield
+    finally:
+        os.close(lock_fd)
+
+
+def _take_snapshot_writer(root):
+    with _SNAPSHOT_WRITER_GUARD, ExitStack() as descriptors:
+        ledger = descriptors.enter_context(_open_fleet_ledger(root, create=True))
+        fleet_fd = descriptors.enter_context(_open_fleet_cache(ledger, create=True))
+        directory = ledger.directory / "fleet"
+        descriptors.enter_context(_snapshot_writer_locks(fleet_fd, directory))
+        key = _directory_key(fleet_fd)
+        lease = SnapshotWriterLease(directory, fleet_fd, key, descriptors.pop_all())
+        _SNAPSHOT_WRITERS[key] = lease
         return lease
 
 
 def acquire_snapshot_writer(root):
     """Take the per-cache, non-blocking writer lease; caller must release it."""
-    directory = RuntimeConfig.for_repo(Path(root)).state_dir / "fleet"
-    directory.mkdir(parents=True, exist_ok=True)
-    return _take_snapshot_writer(directory)
+    return _take_snapshot_writer(root)
 
 
 def release_snapshot_writer(lease):
@@ -1932,38 +2471,66 @@ def release_snapshot_writer(lease):
 
 
 @contextmanager
-def _snapshot_write_access(directory):
-    # Keep an ephemeral lease through os.replace, rather than check then write:
-    # a Fleet session cannot acquire its lease between those two operations.
-    with _SNAPSHOT_WRITER_GUARD:
-        lease = _SNAPSHOT_WRITERS.get(directory.resolve())
+def _snapshot_write_access(root):
+    with _SNAPSHOT_WRITER_GUARD, _open_fleet_ledger(root, create=True) as ledger:
+        with _snapshot_write_access_at(ledger) as fleet_fd:
+            yield fleet_fd
+
+
+@contextmanager
+def _snapshot_write_access_at(ledger):
+    # Keep both flocks through os.replace and bind lease reuse to the directory inode.
+    with _SNAPSHOT_WRITER_GUARD, _open_fleet_cache(ledger, create=True) as fleet_fd:
+        lease = _SNAPSHOT_WRITERS.get(_directory_key(fleet_fd))
         if lease is not None and lease.pid == os.getpid():
-            yield
+            yield fleet_fd
         else:
-            lease = _take_snapshot_writer(directory)
-            try:
-                yield
-            finally:
-                release_snapshot_writer(lease)
+            with _snapshot_writer_locks(fleet_fd, ledger.directory / "fleet"):
+                yield fleet_fd
 
 
-def write_snapshot_cache(root, snapshot):
-    """Atomically replace only fleet/snapshot.json. Source and ledger stay authoritative."""
-    runtime = RuntimeConfig.for_repo(Path(root))
-    directory = runtime.state_dir / "fleet"
-    directory.mkdir(parents=True, exist_ok=True)
-    with _snapshot_write_access(directory):
-        fd, name = tempfile.mkstemp(prefix=".snapshot-", suffix=".tmp", dir=directory)
+def _atomic_json_at(directory_fd, name, document):
+    temporary = f".{Path(name).stem}-{uuid4().hex}.tmp"
+    fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=directory_fd)
+    try:
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                json.dump(snapshot, stream, sort_keys=True, allow_nan=False)
+            with os.fdopen(fd, "w", encoding="utf-8", closefd=False) as stream:
+                json.dump(document, stream, sort_keys=True, allow_nan=False)
                 stream.write("\n")
-            os.replace(name, directory / "snapshot.json")
+                stream.flush()
+                os.fsync(fd)
         finally:
-            try:
-                os.unlink(name)
-            except FileNotFoundError:
-                pass
+            os.close(fd)
+        with suppress(FileNotFoundError):
+            if not stat.S_ISREG(os.lstat(name, dir_fd=directory_fd).st_mode):
+                raise PermissionError(f"Fleet cache target must be a regular file: {name}")
+        os.replace(temporary, name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+    finally:
+        with suppress(FileNotFoundError):
+            os.unlink(temporary, dir_fd=directory_fd)
+
+
+def write_snapshot_cache(root, snapshot, *, ledger=None):
+    """Atomically replace only fleet/snapshot.json. Source and ledger stay authoritative.
+
+    A ``ledger`` from ``pinned_snapshot_ledger`` publishes through that pinned
+    descriptor, and only while the configured ledger path still names it.
+    """
+    if ledger is None:
+        with _snapshot_write_access(root) as fleet_fd:
+            _atomic_json_at(fleet_fd, _SNAPSHOT_NAME, snapshot)
+        return
+    _require_configured_ledger(root, ledger)  # Before creating fleet/ or taking its locks.
+    with _snapshot_write_access_at(ledger) as fleet_fd:
+        _require_configured_ledger(root, ledger)
+        _atomic_json_at(fleet_fd, _SNAPSHOT_NAME, snapshot)
+
+
+@contextmanager
+def pinned_snapshot_ledger(root):
+    """Open the configured ledger (creating it) and pin it for collection and publication."""
+    with _open_fleet_ledger(root, create=True) as ledger:
+        yield ledger
 
 
 # Offline summary jobs are seeded by the coordinator. This module never calls a model.
@@ -1973,94 +2540,83 @@ MAX_SUMMARY_CHARS = 600
 SUMMARY_MODEL = model_routing.MODEL_ROUTING_DEFAULTS["fleet_summary"]  # Declared coordinator route; import is not provider telemetry.
 
 
-def _open_directory_no_symlinks(path):
-    """Open every absolute component with O_NOFOLLOW, including workspace ancestors.
-
-    dir_fd traversal keeps the check and read on the same inode under rename races.
-    The caller owns the returned descriptor.
-    """
-    path = Path(os.path.abspath(path))
-    fd = os.open(path.anchor, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        for part in path.parts[1:]:
-            next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-            os.close(fd)
-            fd = next_fd
-        return fd
-    except OSError as exc:
-        os.close(fd)
-        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
-            raise PermissionError("symlink component refused") from exc
-        raise
-
-
-def _read_no_symlinks(path, *, limit):
-    fd = _open_directory_no_symlinks(Path(path).parent)
-    try:
+def _read_ledger_file(parent_fd, path, *, limit):
+    if not path.parts or path.is_absolute() or ".." in path.parts:
+        raise PermissionError("Fleet file path escapes the ledger")
+    with ExitStack() as descriptors:
+        directory_fd = parent_fd
+        for part in path.parts[:-1]:
+            directory_fd = _open_directory_at(directory_fd, part)
+            descriptors.callback(os.close, directory_fd)
         try:
-            file_fd = os.open(Path(path).name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+            file_fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
         except OSError as exc:
             if exc.errno == errno.ELOOP:
-                raise PermissionError("symlink file refused") from exc
+                raise PermissionError("Fleet file symlink refused") from exc
             raise
-        with os.fdopen(file_fd, "rb") as stream:
-            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                raise PermissionError("regular files only")
+        descriptors.callback(os.close, file_fd)
+        if not stat.S_ISREG(os.fstat(file_fd).st_mode):
+            raise PermissionError("Fleet files must be regular files")
+        with os.fdopen(file_fd, "rb", closefd=False) as stream:
             data = stream.read(limit + 1)
             if len(data) > limit:
-                raise ValueError("file too large")
+                raise ValueError("Fleet file too large")
             return data
-    finally:
-        os.close(fd)
+
+
+def _brief_links(snapshot, *, limit=None):
+    links = {}
+    for index, row in enumerate(snapshot.get("passes", [])):
+        if not isinstance(row, dict) or not isinstance(pass_id := row.get("pass_id"), str):
+            continue
+        if pass_id in links:
+            links[pass_id] = None
+        elif limit is None or index < limit:
+            links[pass_id] = row.get("remote_exec_dir")
+    return links
+
+
+def _read_cached_brief(ledger, workspace, link, *, limit):
+    if not link:
+        raise KeyError("unknown pass or link")
+    candidate = workspace / link / "brief.md"
+    if not candidate.is_relative_to(ledger.directory):
+        raise PermissionError("brief path escape")
+    return _read_ledger_file(ledger.fd, candidate.relative_to(ledger.directory), limit=limit)
+
+
+def _brief_workspace(root):
+    raw = Path(root).expanduser()
+    workspace = Path(os.path.abspath(raw))
+    if not stat.S_ISDIR(raw.stat().st_mode) or workspace != raw.resolve(strict=True):
+        raise PermissionError("symlink workspace refused")
+    return workspace
 
 
 def read_fleet_brief(root, snapshot, pass_id, *, limit=MAX_RECORD_BYTES):
     """Read only a cached pass's linked brief; unknown identity/link raises KeyError."""
-    rows = [p for p in snapshot.get("passes", []) if isinstance(p, dict) and p.get("pass_id") == pass_id]
-    if len(rows) != 1 or not rows[0].get("remote_exec_dir"):
-        raise KeyError("unknown pass or link")
-    workspace = Path(os.path.abspath(root))
-    state = workspace / ".task-state"
-    directory = Path(rows[0]["remote_exec_dir"])
-    if not directory.is_absolute():
-        directory = workspace / directory
-    candidate = directory / "brief.md"
-    # Refuse '..' rather than normalize away a symlink component before traversal.
-    if ".." in candidate.parts:
-        raise PermissionError("brief path escape")
-    try:
-        candidate.relative_to(state)
-    except ValueError as exc:
-        raise PermissionError("brief path escape") from exc
-    return _read_no_symlinks(candidate, limit=limit)
+    link = _brief_links(snapshot)[pass_id]
+    with _open_fleet_ledger(root) as ledger:
+        return _read_cached_brief(ledger, _brief_workspace(root), link, limit=limit)
 
 
-def _current_briefs(root, snapshot):
-    import hashlib
-
+def _current_briefs(ledger, workspace, snapshot):
     found = {}
-    for row in snapshot.get("passes", [])[:10_000]:
-        if not isinstance(row, dict) or not isinstance(row.get("pass_id"), str):
-            continue
+    for link in _brief_links(snapshot, limit=10_000).values():
         try:
-            raw = read_fleet_brief(root, snapshot, row["pass_id"], limit=MAX_BRIEF_BYTES)
+            raw = _read_cached_brief(ledger, workspace, link, limit=MAX_BRIEF_BYTES)
             brief = raw.decode("utf-8")
-        except (OSError, ValueError, KeyError, UnicodeError):
+        except (OSError, ValueError, KeyError, TypeError):
             continue
         sha = hashlib.sha256(raw).hexdigest()
         found[sha] = {"brief_sha256": sha, "brief": brief}
     return found
 
 
-def read_prompt_summary(root, sha):
-    """Bounded cache read; malformed, missing or unsafe caches are no summary."""
-    import re
-
-    if not isinstance(sha, str) or re.fullmatch(r"[0-9a-f]{64}", sha) is None:
-        return None
-    path = Path(root) / ".task-state/fleet/summaries" / (sha + ".json")
+def _read_cached_summary(fleet_fd, sha):
+    path = Path("summaries") / f"{sha}.json"
     try:
-        row = json.loads(_read_no_symlinks(path, limit=8192))
+        row = json.loads(_read_ledger_file(fleet_fd, path, limit=8192))
         if (
             isinstance(row, dict)
             and row.get("brief_sha256") == sha
@@ -2071,32 +2627,71 @@ def read_prompt_summary(root, sha):
             and isinstance(row.get("generated_at"), str)
         ):
             return row
-    except (OSError, ValueError, UnicodeError):
+    except (OSError, ValueError, RecursionError):
         pass
     return None
 
 
+def read_prompt_summary(root, sha):
+    """Bounded cache read; malformed, missing or unsafe caches are no summary."""
+    if not isinstance(sha, str) or re.fullmatch(r"[0-9a-f]{64}", sha) is None:
+        return None
+    try:
+        with _open_fleet_ledger(root) as ledger, _open_fleet_cache(ledger) as fleet_fd:
+            return _read_cached_summary(fleet_fd, sha)
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
 def prompt_summaries(root, snapshot):
     """Read-only pass-id -> cached AI evidence; raw briefs remain the authority."""
-    import hashlib
-
     summaries = {}
-    for row in snapshot.get("passes", [])[:10_000]:
-        try:
-            pass_id = row["pass_id"]
-            raw = read_fleet_brief(root, snapshot, pass_id, limit=MAX_BRIEF_BYTES)
-            cached = read_prompt_summary(root, hashlib.sha256(raw).hexdigest())
-            if cached is not None:
-                summaries[pass_id] = cached
-        except (OSError, ValueError, KeyError, TypeError):
-            continue
+    try:
+        workspace = _brief_workspace(root)
+        with _open_fleet_ledger(root) as ledger, _open_fleet_cache(ledger) as fleet_fd:
+            for pass_id, link in _brief_links(snapshot, limit=10_000).items():
+                try:
+                    raw = _read_cached_brief(ledger, workspace, link, limit=MAX_BRIEF_BYTES)
+                except (OSError, ValueError, KeyError, TypeError):
+                    continue
+                if (cached := _read_cached_summary(fleet_fd, hashlib.sha256(raw).hexdigest())) is not None:
+                    summaries[pass_id] = cached
+    except (OSError, RuntimeError, ValueError):
+        return {}
     return summaries
 
 
+def _summary_snapshot(fleet_fd, snapshot, root):
+    """Return the snapshot only when it describes the requested workspace.
+
+    Linked worktrees share one ledger, so the last publisher may be another
+    workspace. Its passes must not authorize brief reads or summary writes here.
+    """
+    _, requested = _verified_directory(Path(root).expanduser())
+    if snapshot is None:
+        snapshot = _read_cached_snapshot(fleet_fd)
+    if not isinstance(snapshot, dict) or not isinstance(snapshot.get("passes", []), list):
+        raise ValueError("invalid snapshot")
+    published = snapshot.get("root")
+    if not isinstance(published, str) or not os.path.isabs(published):
+        raise PermissionError("Fleet snapshot does not name an absolute workspace root")
+    try:
+        _, identity = _verified_directory(published)
+    except OSError as exc:
+        raise PermissionError(f"Fleet snapshot workspace cannot be verified: {published!r}") from exc
+    if not os.path.samestat(identity, requested):
+        raise PermissionError(f"Fleet snapshot describes another workspace: {published!r}")
+    return snapshot
+
+
 def emit_summary_batch(root, snapshot, output):
-    """Emit at most fifty unique missing summaries with exact-byte SHA and inline text."""
-    missing = [row for sha, row in _current_briefs(root, snapshot).items() if read_prompt_summary(root, sha) is None]
-    selected = missing[:MAX_SUMMARIES]
+    """Emit up to fifty missing summaries. A None snapshot reads the current cache."""
+    workspace = _brief_workspace(root)
+    with _open_fleet_ledger(root) as ledger, _open_fleet_cache(ledger) as fleet_fd:
+        snapshot = _summary_snapshot(fleet_fd, snapshot, root)
+        current = _current_briefs(ledger, workspace, snapshot)
+        missing = [row for sha, row in current.items() if _read_cached_summary(fleet_fd, sha) is None]
+        selected = missing[:MAX_SUMMARIES]
     with Path(output).open("w", encoding="utf-8", newline="\n") as stream:
         for row in selected:
             stream.write(json.dumps(row, ensure_ascii=True) + "\n")
@@ -2106,10 +2701,25 @@ def emit_summary_batch(root, snapshot, output):
 def import_summary_results(root, snapshot, results):
     """Validate the whole bounded result batch before writing its derived cache.
 
-    Input is coordinator-provided output; sha must still identify a CURRENT brief.
-    No source path is accepted from the results. Cache writes use no-follow dir fds.
+    A None snapshot reads the current cache. The supplied SHA must identify a
+    current brief in the same ledger used to publish the imported summary.
     """
-    current = _current_briefs(root, snapshot)
+    workspace = _brief_workspace(root)
+    with _open_fleet_ledger(root) as ledger, _open_fleet_cache(ledger) as fleet_fd:
+        snapshot = _summary_snapshot(fleet_fd, snapshot, root)
+        current = _current_briefs(ledger, workspace, snapshot)
+        accepted = _validate_summary_results(results, current)
+        cache_fd = _open_directory_at(fleet_fd, "summaries", create=True)
+        try:
+            for sha, row in accepted.items():
+                _atomic_json_at(cache_fd, f"{sha}.json", row)
+                os.fsync(cache_fd)
+        finally:
+            os.close(cache_fd)
+        return len(accepted)
+
+
+def _validate_summary_results(results, current):
     accepted = {}
     with Path(results).open("rb") as stream:
         for index in range(MAX_SUMMARIES + 1):
@@ -2131,36 +2741,4 @@ def import_summary_results(root, snapshot, results):
             accepted[sha] = dict(
                 brief_sha256=sha, summary=summary, model=SUMMARY_MODEL, generated_at=_iso(), source="ai"
             )
-    parent = Path(root) / ".task-state/fleet"
-    fd = _open_directory_no_symlinks(parent)
-    try:
-        try:
-            os.mkdir("summaries", dir_fd=fd)
-        except FileExistsError:
-            pass
-        try:
-            cache_fd = os.open("summaries", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-        except OSError as exc:
-            raise PermissionError("summary cache symlink refused") from exc
-        try:
-            for sha, row in accepted.items():
-                name = "." + sha + "." + os.urandom(8).hex() + ".tmp"
-                file_fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=cache_fd)
-                try:
-                    with os.fdopen(file_fd, "w", encoding="utf-8") as stream:
-                        json.dump(row, stream, ensure_ascii=True)
-                        stream.write("\n")
-                        stream.flush()
-                        os.fsync(stream.fileno())
-                    os.replace(name, sha + ".json", src_dir_fd=cache_fd, dst_dir_fd=cache_fd)
-                    os.fsync(cache_fd)
-                finally:
-                    try:
-                        os.unlink(name, dir_fd=cache_fd)
-                    except FileNotFoundError:
-                        pass
-        finally:
-            os.close(cache_fd)
-    finally:
-        os.close(fd)
-    return len(accepted)
+    return accepted

@@ -3,6 +3,11 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.1.49] — 2026-12-07
+
+### Changed
+- Improved the Fleet loopback HTTP server, background snapshot refresher, and local web request guarding for the native daemon and web UI.
+
 ## [0.1.48] - 2026-12-05
 
 ### Changed

@@ -1,0 +1,36 @@
+{
+  "routes": {
+    "implement": {
+      "mode": "elastic",
+      "allowed_backends": [
+        "claude-remote",
+        "codex-remote",
+        "cursor-remote",
+        "agy-remote",
+        "openrouter-remote",
+        "muse-remote",
+        "grok-remote"
+      ],
+      "default": {
+        "backend": "claude-remote",
+        "model": "claude-opus-5-5",
+        "effort": "high"
+      }
+    },
+    "gate": {
+      "mode": "floor",
+      "allowed_routes": [
+        {
+          "backend": "claude-remote",
+          "model": "claude-fable-5-2",
+          "effort": "high"
+        },
+        {
+          "backend": "codex-remote",
+          "model": "gpt-6.2-astra",
+          "effort": "xhigh"
+        }
+      ]
+    }
+  }
+}

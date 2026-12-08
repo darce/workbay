@@ -3,6 +3,11 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.1.13] — 2026-12-07
+
+### Changed
+- Raised the minimum workbay-protocol dependency to 0.3.41 for WorkBay v0.2.5 stack alignment.
+
 ## [0.1.12] - 2026-12-05
 
 ### Added

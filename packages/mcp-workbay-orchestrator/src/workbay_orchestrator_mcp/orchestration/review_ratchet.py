@@ -24,7 +24,13 @@ from pathlib import Path
 from typing import Any
 
 from workbay_handoff_mcp.shared_write_context import assert_no_write_lock_held
-from workbay_protocol.review_impact import is_blocking
+from workbay_protocol.review_impact import (
+    THREAT_MODEL_ESCALATION_EXECUTED_PREFIX,
+    THREAT_MODEL_ESCALATION_PREFIX,
+    THREAT_MODEL_OUT_OF_SCOPE_PREFIX,
+    is_blocking,
+    is_threat_model_reason,
+)
 
 from . import worktree_root
 
@@ -1378,8 +1384,16 @@ def _validate_settlement_sequences(data: dict) -> None:
         seen.add(settled)
 
 
-def _authenticated_superseded_history(repo: Path, state_dir: Path, pass_id: str, raw: bytes) -> tuple[bool, list[dict]]:
-    """Return committed recovery status and any authenticated charged predecessors."""
+def _authenticated_superseded_history(
+    repo: Path, state_dir: Path, pass_id: str, raw: bytes, *, _ledger: dict | None = None
+) -> tuple[bool, list[dict]]:
+    """Return committed recovery status and any authenticated charged predecessors.
+
+    ``_ledger`` is the decoded native ledger a caller already holds under the
+    ledger's transaction lock (``ReviewCycleLedger.reserve``). It is used
+    verbatim instead of re-reading the ledger file, so the charge is computed
+    on exactly the state the caller is about to commit against ([CON-05]).
+    """
     import hashlib
 
     from .invocation_disposition import _json, regular_bytes
@@ -1401,24 +1415,41 @@ def _authenticated_superseded_history(repo: Path, state_dir: Path, pass_id: str,
         if prior == []:
             return False, []
         scope = _authenticated_invocation_scope(repo, state_dir, pass_id, state, raw)
+        # Issue #63 (SECD-05): the operator-attested legacy abandonment keeps the
+        # terminal pass as executed history and charges every predecessor. Each
+        # one is carried below under its own invocation token: a known request
+        # keeps the exact native join, and a request-less one is reconciled with
+        # any remaining native charge before the conservative charge applies.
+        legacy = scope == "legacy_abandonment"
         if scope in {"recovery", "abandonment"}:
             return True, []
         if scope is None:
             raise ValueError("current_invocation_unproven")
-        if not prior or (state_dir / f"review-receipt-{pass_id}.json").exists():
+        if not prior or (not legacy and (state_dir / f"review-receipt-{pass_id}.json").exists()):
             raise ValueError("superseded_history_unproven")
-        binding = state["lane_cycle_binding"]
+        # R2-03: an omitted binding is the same legacy shape as an explicit None.
+        binding = state.get("lane_cycle_binding")
+        if legacy and binding is None:
+            # Records written before lane_cycle_binding keep their outer identity.
+            binding = dict(branch=state["branch"], worktree_path=state["worktree_path"])
         managed = dict(
             task_ref=state["task_ref"],
             lane_id=state["lane_id"],
             pass_id=pass_id,
             worktree_path=binding["worktree_path"],
         )
+        own_dispatches = _current_invocation_dispatch_ids(state) if legacy else set()
+        ledger_kind = _pass_ledger_kind(state)
         policy = trusted_policy()
         ledger_path = authority(repo) / "review_cycle_ledger.json"
-        ledger_raw = _history_ledger_bytes(ledger_path)
-        data = _decode_history_ledger(ReviewCycleLedger(ledger_path, policy), ledger_raw)
-        _validate_settlement_sequences(data)
+        ledger_raw = data = None
+        if _ledger is not None:
+            data = _ledger
+            _validate_settlement_sequences(data)
+        elif not legacy or any(item["completion_config"] is not None for item in prior) or os.path.lexists(ledger_path):
+            ledger_raw = _history_ledger_bytes(ledger_path)
+            data = _decode_history_ledger(ReviewCycleLedger(ledger_path, policy), ledger_raw)
+            _validate_settlement_sequences(data)
         candidates = []
         directory = authority(repo) / "review_cycle_dispatch"
         for path in sorted(directory.glob("*.json")):
@@ -1433,10 +1464,16 @@ def _authenticated_superseded_history(repo: Path, state_dir: Path, pass_id: str,
                 continue
             if regular_bytes(path) != content:
                 raise ValueError("native_history_changed")
+            if legacy and receipt["identity"]["dispatch_id"] in own_dispatches:
+                continue  # the terminal invocation's own charge stays in executed history
             candidates.append((path, receipt, content))
+        if candidates and data is None:
+            raise ValueError("native_ledger_missing")
         used, records, previous_sequence = set(), [], 0
         for invocation in prior:
             request = invocation["completion_config"]
+            if legacy and request is None:
+                continue  # reconciled against any remaining native charge below
             head = request.get("start_head_ref")
             if (
                 request.get("dry_run") is not False
@@ -1479,7 +1516,7 @@ def _authenticated_superseded_history(repo: Path, state_dir: Path, pass_id: str,
                 or not isinstance(protected["token"], str)
                 or not re.fullmatch("[0-9a-f]{48}", protected["token"])
                 or path.name != hashlib.sha256(dispatch_id.encode()).hexdigest() + ".json"
-                or identity != dict(dispatch_id=dispatch_id, subject_branch=binding["branch"], kind="implement")
+                or identity != dict(dispatch_id=dispatch_id, subject_branch=binding["branch"], kind=ledger_kind)
                 or protected["managed_source"]
                 != dict(
                     branch=binding["branch"],
@@ -1491,7 +1528,7 @@ def _authenticated_superseded_history(repo: Path, state_dir: Path, pass_id: str,
                 or reserved["outcome_class"] != "pending"
                 or reserved["completion"] is not None
                 or reserved["dispatch_id"] != dispatch_id
-                or reserved["kind"] != "implement"
+                or reserved["kind"] != ledger_kind
                 or reserved["subject_branch"] != binding["branch"]
                 or _encoded(row)
                 != _encoded(
@@ -1536,11 +1573,23 @@ def _authenticated_superseded_history(repo: Path, state_dir: Path, pass_id: str,
                     producer=dict(path=str(path), sha256=hashlib.sha256(content).hexdigest()),
                 )
             )
-        if len(used) != len(candidates):
+        if legacy:
+            records = _legacy_predecessor_charges(
+                repo, pass_id, prior, records, [c for c in candidates if c[1]["identity"]["dispatch_id"] not in used],
+                data, binding["branch"], ambiguous, kind=ledger_kind,
+            )
+        elif len(used) != len(candidates):
             raise RatchetRefused(ambiguous)
         if (
             regular_bytes(state_dir / f"offload-pass-{pass_id}.json") != raw
-            or _history_ledger_bytes(ledger_path) != ledger_raw
+            or (
+                _ledger is None
+                and (
+                    os.path.lexists(ledger_path)
+                    if ledger_raw is None
+                    else _history_ledger_bytes(ledger_path) != ledger_raw
+                )
+            )
             or any(
                 regular_file_bytes(path, root=directory) != content or regular_bytes(path) != content
                 for path, _, content in candidates
@@ -1565,6 +1614,236 @@ def _authenticated_superseded_history(repo: Path, state_dir: Path, pass_id: str,
         raise RatchetRefused(unavailable, str(exc)) from exc
 
 
+_LEGACY_SCOPE = "legacy_abandonment"
+
+
+def _pass_ledger_kind(state: dict) -> str:
+    """The native ledger kind the pass producer reserves for this pass (R2-04).
+
+    ``run_offload_pass`` reserves ``kind="gate"`` for a ``review`` lane and
+    ``kind="implement"`` otherwise; ``lane_spec.lane_kind`` keeps the lane's
+    own vocabulary. Every predecessor join and aggregation uses this one
+    canonical mapping. Anything else is unproven and refuses (ARCH-13).
+    """
+    spec = state.get("lane_spec")
+    if spec is None:
+        spec = {}
+    if not isinstance(spec, dict):
+        raise ValueError("lane_kind")
+    lane_kind = spec.get("lane_kind")
+    if lane_kind in (None, "implement"):
+        return "implement"
+    if lane_kind == "review":
+        return "gate"
+    raise ValueError("lane_kind")
+
+
+def _legacy_charged(records: list[dict]) -> bool:
+    return any(record.get("scope") == _LEGACY_SCOPE for record in records)
+
+
+def _current_invocation_dispatch_ids(state: dict) -> set[str]:
+    """Native dispatch ids the current (terminal) invocation itself reserved."""
+    result = state.get("result") if isinstance(state.get("result"), dict) else {}
+    final = result.get("review_cycle") if isinstance(result.get("review_cycle"), dict) else {}
+    values = [state.get("review_cycle_dispatch_id")]
+    for decision in (state.get("review_cycle"), final.get("reservation")):
+        if isinstance(decision, dict) and isinstance(decision.get("row"), dict):
+            values.append(decision["row"].get("dispatch_id"))
+    return {value for value in values if isinstance(value, str) and value}
+
+
+def _legacy_predecessor_charges(
+    repo: Path,
+    pass_id: str,
+    prior: list[dict],
+    joined: list[dict],
+    leftover: list[tuple],
+    data: dict | None,
+    subject_branch: str,
+    ambiguous: str,
+    *,
+    kind: str = "implement",
+) -> list[dict]:
+    """Every authenticated legacy predecessor, in lineage order, under its own token.
+
+    ``joined`` already holds the exact native join for each known request. A
+    remaining native reservation of this pass can only belong to a request-less
+    predecessor; while the ledger still charges it, that predecessor is not
+    charged a second time (``native_charge``). Every other request-less
+    predecessor carries the conservative charge from the committed receipt.
+    The mapping among request-less predecessors is ordinal; the total is exact.
+    """
+    from .nonexecution_history import _paths, _private_bytes, _sha
+    from .pass_outcome_class import PassOutcomeClass
+    from .review_cycle_ledger import effective_outcome_class
+
+    custody_path = _paths(repo, pass_id)[1]
+    custody_raw = _private_bytes(custody_path)
+    custody = json.loads(custody_raw)
+    requestless = [item["invocation_token"] for item in prior if item["completion_config"] is None]
+    if custody["charge"]["charged_invocations"] != requestless:
+        raise ValueError("legacy_charge_mismatch")
+    if len(leftover) > len(requestless):
+        raise RatchetRefused(ambiguous)
+    natives = []
+    for path, protected, content in leftover:
+        dispatch_id = protected["identity"]["dispatch_id"]
+        row = data["rows"][dispatch_id]
+        if (
+            path.name != hashlib.sha256(dispatch_id.encode()).hexdigest() + ".json"
+            or protected["identity"] != dict(dispatch_id=dispatch_id, subject_branch=subject_branch, kind=kind)
+            or protected.get("settlement_owner") != "engine"
+            or row["dispatch_id"] != dispatch_id
+            or row["subject_branch"] != subject_branch
+            or row["kind"] != kind
+            or type(row.get("issued_sequence")) is not int
+        ):
+            raise ValueError("native_reservation_source_mismatch")
+        charged = row["decision"] == "reserved" and effective_outcome_class(data, row) != PassOutcomeClass.INFRA_STOP.value
+        natives.append((row["issued_sequence"], dispatch_id, charged, row, path, content))
+    natives.sort(key=lambda item: item[0])
+    provenance = dict(path=str(custody_path), sha256=_sha(custody_raw), schema=custody["schema"])
+    by_token = {record["invocation_token"]: record for record in joined}
+    attributed = dict(zip(requestless, natives, strict=False))
+    records = []
+    for item in prior:
+        token = item["invocation_token"]
+        if item["completion_config"] is not None:
+            records.append({**by_token[token], "native_charge": True, "charge_source": "native_reservation",
+                            "scope": _LEGACY_SCOPE, "custody": provenance})
+            continue
+        native = attributed.get(token)
+        native_charge = native is not None and native[2]
+        records.append(
+            dict(
+                dispatch_id=native[1] if native is not None else None,
+                invocation_token=token,
+                completion_config=None,
+                charged=True,
+                execution="UNKNOWN",
+                native_charge=native_charge,
+                charge_source="native_reservation" if native_charge else "legacy_conservative",
+                attribution="ordinal" if native is not None else None,
+                reservation=native[3] if native is not None else None,
+                producer=(
+                    dict(path=str(native[4]), sha256=hashlib.sha256(native[5]).hexdigest())
+                    if native is not None
+                    else None
+                ),
+                scope=_LEGACY_SCOPE,
+                custody=provenance,
+            )
+        )
+    return records
+
+
+def authenticated_legacy_predecessor_charges(
+    repo: Path, state_dir: Path, subject_branch: str, *, ledger: dict | None = None
+) -> tuple[dict[str, int], list[dict]]:
+    """Request-less authenticated legacy predecessor charges of ``subject_branch``.
+
+    Issue #63 (SECD-05): a committed legacy abandonment charges each
+    request-less predecessor as an executed round. The native ledger has no
+    row for it, so exactly the predecessors that no native reservation still
+    charges are returned as ``extra[kind]`` plus one invocation entry each.
+
+    ``ledger`` is the decoded native ledger the caller already holds (e.g.
+    ``ReviewCycleLedger.reserve`` under its transaction lock). It is used
+    verbatim, never re-read, so the charge and the reservation see one state
+    (no TOCTOU). ``ledger is None`` reads and re-verifies the ledger file per
+    pass as before. Unproven or damaged history raises ``RatchetRefused``.
+    """
+    from .invocation_disposition import _json, regular_bytes
+    from .nonexecution_history import _legacy_superseded_candidate
+    from .review_cycle_ledger import KINDS
+
+    if ledger is not None and (not isinstance(ledger, dict) or not isinstance(ledger.get("rows"), dict)):
+        raise RatchetRefused("review_ratchet_superseded_native_history_unavailable", "ledger")
+    extra = dict.fromkeys(sorted(KINDS), 0)
+    invocations: list[dict] = []
+    for path in sorted(Path(state_dir).glob("offload-pass-*.json")):
+        pass_id = path.name.removeprefix("offload-pass-").removesuffix(".json")
+        try:
+            raw = regular_bytes(path)
+            state = _json(raw)
+        except (OSError, ValueError) as exc:
+            if _provably_foreign_oversized_pass(path, exc, subject_branch):
+                continue
+            raise RatchetRefused("review_ratchet_superseded_native_history_unavailable", str(exc)) from exc
+        if not isinstance(state, dict) or _historical_pass_branch(state) != subject_branch:
+            continue
+        if not _legacy_superseded_candidate(state):
+            continue
+        _, records = _authenticated_superseded_history(repo, state_dir, pass_id, raw, _ledger=ledger)
+        try:
+            kind = _pass_ledger_kind(state)
+        except ValueError as exc:
+            raise RatchetRefused("review_ratchet_superseded_native_history_unavailable", "lane_kind") from exc
+        if kind not in KINDS:
+            raise RatchetRefused("review_ratchet_superseded_native_history_unavailable", "lane_kind")
+        for record in records:
+            if record.get("scope") == _LEGACY_SCOPE and not record.get("native_charge"):
+                extra[kind] += 1
+                invocations.append(dict(pass_id=pass_id, invocation_token=record["invocation_token"], kind=kind))
+    return extra, invocations
+
+
+def _provably_foreign_oversized_pass(path: Path, exc: Exception, subject_branch: str) -> bool:
+    """R2-02 (DATA-03): skip an oversized pass only on a provably foreign branch.
+
+    The bounded identity reader never loads the record in full. A record whose
+    retained branch is missing, contradictory, unreadable or this subject's own
+    is not provably foreign and still fails closed.
+    """
+    from .invocation_disposition import DispositionHold, legacy_pass_identity
+
+    if not (isinstance(exc, DispositionHold) and str(exc) == "record_too_large"):
+        return False
+    try:
+        branch = _historical_pass_branch(legacy_pass_identity(path, include_bindings=True))
+    except (OSError, ValueError, RatchetRefused):
+        return False
+    return branch is not None and branch != subject_branch
+
+
+def effective_subject_accounting(repo: Path, state_dir: Path, subject_branch: str) -> dict:
+    """Native subject accounting plus authenticated legacy predecessor charges.
+
+    Charges only ever increase the native view (see
+    :func:`authenticated_legacy_predecessor_charges`); unproven or damaged
+    history holds (RatchetRefused), never reads as zero.
+    """
+    from .review_cycle_dispatch import trusted_policy
+    from .review_cycle_ledger import _Hold, _required_route, subject_accounting
+
+    policy = trusted_policy()
+    try:
+        ledger = _read_native_history_ledger(repo)
+    except FileNotFoundError:
+        ledger = {"rows": {}, "subjects": {}}
+    except (_Hold, OSError, ValueError, KeyError, TypeError) as exc:
+        raise RatchetRefused("review_ratchet_superseded_native_history_unavailable", str(exc)) from exc
+    account = subject_accounting(ledger, subject_branch, policy)
+    extra, invocations = authenticated_legacy_predecessor_charges(repo, state_dir, subject_branch)
+    charged = {kind: account["charged_rows"][kind] + extra[kind] for kind in account["charged_rows"]}
+    number = charged["implement"] + 1
+    threshold = policy.threshold("implement")
+    terminal = bool(account.get("terminal"))
+    return {
+        **account,
+        "charged_rows": charged,
+        "native_charged_rows": account["charged_rows"],
+        "superseded_conservative_rounds": extra,
+        "superseded_conservative_invocations": invocations,
+        "next_implement_round": number,
+        "remaining_implement_rounds": max(0, threshold - charged["implement"]),
+        "next_implement_needs_operator_approval": terminal or number > threshold,
+        "next_implement_route": _required_route(policy, "implement", number),
+        "next_implement_needs_canon_correction": number >= threshold or bool(account.get("repeated")),
+    }
+
+
 def _nonexecution_proof_refusal(pass_id: str, exc: Exception) -> RatchetRefused:
     detail = f"pass_id={pass_id!r}, {type(exc).__name__}: {exc}"
     if isinstance(exc, ValueError) and str(exc).startswith("trusted_canon_"):
@@ -1579,8 +1858,10 @@ def _pass_nonexecution_proven(
 
     try:
         recovered, charged = _authenticated_superseded_history(repo, state_dir, pass_id, raw)
-        if recovered or charged:
+        if recovered or (charged and not _legacy_charged(charged)):
             return True  # charged native rows remain in their accounting authority
+        # A legacy abandonment keeps the terminal pass as executed history; its
+        # predecessors are charged through effective_subject_accounting.
         scan_auth = None
         if _scan_cache is not None:
             if not _scan_cache:
@@ -2126,6 +2407,9 @@ def _load_context(
                 # The receipt classifier re-enters this reader with its retained pass.
                 return super().classify(record, source=source)
             row = self.native_row(record)
+            completion = row.get("completion") if isinstance(row, dict) else None
+            if isinstance(completion, dict) and completion.get("outcome") == "gate_abandoned_no_verdict":
+                return self._classify_abandoned_gate(record, row)
             result, harvest = record.get("result"), record.get("findings_harvest")
             if (
                 isinstance(result, dict)
@@ -2137,6 +2421,30 @@ def _load_context(
             ):
                 return self._classify_unjudged(record, result, row)
             return super().classify(record, source=source)
+
+        def _classify_abandoned_gate(self, record: dict, row: dict) -> str:
+            """A charged ``gate_abandoned_no_verdict`` gate: history with no review verdict.
+
+            Only the committed settlement authenticated against its immutable
+            intent, attestation, protected receipt and retained pass bytes
+            qualifies; an unauthenticated marker refuses (ARCH-13, SECD-05).
+            """
+            from .review_cycle_terminal_recovery import authenticated_gate_abandonment
+
+            try:
+                authenticated_gate_abandonment(self.repo, self.state_dir, row, record)
+            except (
+                _Hold,
+                EvidenceHold,
+                OSError,
+                ValueError,
+                KeyError,
+                TypeError,
+                AttributeError,
+                subprocess.SubprocessError,
+            ) as exc:
+                raise RatchetRefused(unavailable) from exc
+            return NONREVIEW_HISTORY
 
         def _classify_unjudged(self, record: dict, result: dict, row: dict | None) -> str:
             verdict = result.get("harvest_verdict", record.get("harvest_verdict"))
@@ -2599,6 +2907,71 @@ def execute_damage(repo: Path, context: ReviewContext, finding: dict) -> Execute
     return proof
 
 
+# Human dispositions stay authoritative whatever the finding's threat-model reason.
+_HUMAN_DISPOSITIONS = frozenset({"deferred", "wontfix"})
+
+
+def _valid_damage(proof: object, item: dict, context: ReviewContext) -> bool:
+    """True only for engine-minted, finding-bound proof at this exact tip and baseline."""
+    return (
+        isinstance(proof, ExecutedDamage)
+        and proof._authority is _DAMAGE_AUTHORITY
+        and proof._finding == _damage_key(item)
+        and proof.tip == context.reviewed_tip
+        and proof.baseline == context.baseline_tip
+        and proof.merge_exit == 1
+    )
+
+
+def _attribute_threat_model(item: dict, proof: object, context: ReviewContext) -> None:
+    """D1 for an engine-minted ``threat_model_*`` row (internal).
+
+    Canon v0.31.1 [OBS-09] Independent watcher the optimizer cannot tune: only
+    executed both-arm proof promotes. Real lane damage always overrides an
+    out-of-scope downgrade; a ``high`` escalation promotes to its own reason; a
+    ``medium`` escalation stays a tracked follow-up. Without proof the original
+    engine reason is kept, never overwritten with ``round_n_candidate``.
+    """
+    reason = str(item.get("impact_reason") or "").strip()
+    folded = reason.casefold()
+    valid = _valid_damage(proof, item, context)
+    if valid and proof.baseline_exit == 0:
+        severity = str(item.get("severity") or "").strip().casefold()
+        if folded.startswith(THREAT_MODEL_OUT_OF_SCOPE_PREFIX):
+            item.update(origin="introduced", impact="blocking", impact_reason="executed_lane_damage")
+            return
+        surface = None
+        if folded.startswith(THREAT_MODEL_ESCALATION_EXECUTED_PREFIX):
+            surface = reason[len(THREAT_MODEL_ESCALATION_EXECUTED_PREFIX) :]
+        elif folded.startswith(THREAT_MODEL_ESCALATION_PREFIX):
+            surface = reason[len(THREAT_MODEL_ESCALATION_PREFIX) :]
+        if surface and severity == "high":
+            item.update(
+                origin="introduced",
+                impact="blocking",
+                impact_reason=f"{THREAT_MODEL_ESCALATION_EXECUTED_PREFIX}{surface}",
+            )
+            return
+        item["impact"] = "follow_up"
+        return
+    if valid and proof.baseline_exit == 1:
+        item.update(origin="pre_existing", impact="follow_up", impact_reason="baseline_damage")
+        return
+    item["impact"] = "follow_up"
+
+
+def _precedent_applies(item: dict, row: dict) -> bool:
+    """A prior follow-up row overrides this finding unless engine threat-model state must survive.
+
+    Human ``deferred``/``wontfix`` rows always apply (symmetric with or without a
+    registry). A prior open non-human follow-up never masks an engine-minted
+    threat-model row, so ``attribute`` can still evaluate its executed proof.
+    ``apply`` decides this once, before attribution, and the post-attribution
+    restore honours the same decision, so an engine promotion is never reverted.
+    """
+    return row.get("status") in _HUMAN_DISPOSITIONS or not is_threat_model_reason(item.get("impact_reason"))
+
+
 def attribute(
     findings: list[dict], context: ReviewContext, *, executed: dict[int, ExecutedDamage] | None = None
 ) -> list[dict]:
@@ -2617,6 +2990,8 @@ def attribute(
         )
         if fingerprint in listed:
             item["origin"] = "listed_open"
+        elif is_threat_model_reason(item.get("impact_reason")):
+            _attribute_threat_model(item, (executed or {}).get(index), context)
         elif is_blocking({**item, "origin": "introduced"}):
             proof = (executed or {}).get(index)
             valid = (
@@ -2647,7 +3022,19 @@ def apply(
 ) -> list[dict]:
     if context is None:
         # Explicit first-review policy: model claims alone never create blockers.
-        return [{**item, "impact": "follow_up", "impact_reason": "execution_unavailable"} for item in findings]
+        # Engine-minted threat-model reasons survive as the follow-up's reason.
+        return [
+            {
+                **item,
+                "impact": "follow_up",
+                "impact_reason": (
+                    item["impact_reason"]
+                    if is_threat_model_reason(item.get("impact_reason"))
+                    else "execution_unavailable"
+                ),
+            }
+            for item in findings
+        ]
     from workbay_handoff_mcp.review_findings_recording import _finding_content_fingerprint
     from workbay_handoff_mcp.shared_schema import _get_db_connection
 
@@ -2655,17 +3042,24 @@ def apply(
         known = [
             dict(row) for row in conn.execute("SELECT * FROM review_findings WHERE task_ref = ?", (context.task_ref,))
         ]
+    # Only *open* threat-model rows are engine state; human ``deferred``/``wontfix``
+    # rows stay precedents whatever their reason, matching ``_reusable_review_finding``
+    # (review_findings_recording.py) so dispositions are symmetric with or without a registry.
     followups = {
         _finding_content_fingerprint(row["file_path"], row["description"]): row
         for row in known
         if row["impact"] == "follow_up"
+        and (row["status"] in _HUMAN_DISPOSITIONS or not is_threat_model_reason(row.get("impact_reason")))
     }
     findings = [dict(item) for item in findings]
-    for item in findings:
+    engine_owned: set[int] = set()
+    for index, item in enumerate(findings):
         key = _finding_content_fingerprint(
             item.get("file_path", ""), f"[{item.get('category') or 'GAP'}] {item.get('description') or ''}"
         )
-        if key in followups:
+        if key in followups and not _precedent_applies(item, followups[key]):
+            engine_owned.add(index)
+        elif key in followups:
             row = followups[key]
             item.update(impact="follow_up", origin=row["origin"], impact_reason=row["impact_reason"])
     executed = {}
@@ -2683,11 +3077,11 @@ def apply(
         elif isinstance(proof, DamageUnavailable) and evidence_log is not None:
             evidence_log.append({"finding_index": index, **asdict(proof)})
     attributed = attribute(findings, context, executed=executed)
-    for item in attributed:
+    for index, item in enumerate(attributed):
         key = _finding_content_fingerprint(
             item.get("file_path", ""), f"[{item.get('category') or 'GAP'}] {item.get('description') or ''}"
         )
-        if key in followups:
+        if key in followups and index not in engine_owned:
             row = followups[key]
             item.update(impact="follow_up", origin=row["origin"], impact_reason=row["impact_reason"])
     return attributed
@@ -2705,7 +3099,11 @@ def reopen_new_damage(root: Path, findings: list[dict], context: ReviewContext, 
 
     configure_runtime(RuntimeConfig.for_repo(root))
     for item in findings:
-        if item.get("impact_reason") not in ("fix_delta", "executed_lane_damage") or not is_blocking(item):
+        reason = str(item.get("impact_reason") or "")
+        engine_fact = reason in ("fix_delta", "executed_lane_damage") or reason.startswith(
+            THREAT_MODEL_ESCALATION_EXECUTED_PREFIX
+        )
+        if not engine_fact or not is_blocking(item):
             continue
         with _get_db_connection() as conn:
             row = _reusable_review_finding(
@@ -2725,7 +3123,9 @@ def reopen_new_damage(root: Path, findings: list[dict], context: ReviewContext, 
                 "status": "open",
                 "finding_id": row["finding_id"],
                 "task_ref": task_ref,
-                "reopen_reason": reason,
+                # The handoff accepts a reopen reason only on a transition back to open;
+                # a still-open follow-up row is promoted in place.
+                **({} if row["status"] == "open" else {"reopen_reason": reason}),
                 "impact": "blocking",
                 "origin": "introduced",
                 "impact_reason": item["impact_reason"],

@@ -74,6 +74,11 @@ class InstallRequest:
     embeddings_mode: str = "unspecified"
     force_reuse_state: bool = False
     harnesses: tuple[str, ...] | None = None
+    # Set only by the locked update seam: member specs were resolved (and
+    # release-floor checked) under the writer lock, so the git-only MCP step
+    # must use them verbatim and never re-read ``uv-receipt.toml``.
+    gitonly_member_specs_resolved: bool = False
+    resolved_gitonly_member_specs: Mapping[str, str] | None = None
 
     @classmethod
     def from_install_kwargs(
@@ -439,12 +444,16 @@ def _execute_gitonly_mcp_tools_step(
     abort_reason: str | None = None
     abort_failure_class: str = "application"
     try:
-        member_specs = _resolve_gitonly_member_specs(
-            target,
-            source_kind=source.kind,
-            remote_url=source.remote_url or request.remote_url,
-            remote_ref=source.remote_ref or request.remote_ref,
-        )
+        if getattr(request, "gitonly_member_specs_resolved", False):
+            resolved = getattr(request, "resolved_gitonly_member_specs", None)
+            member_specs = dict(resolved) if resolved else None
+        else:
+            member_specs = _resolve_gitonly_member_specs(
+                target,
+                source_kind=source.kind,
+                remote_url=source.remote_url or request.remote_url,
+                remote_ref=source.remote_ref or request.remote_ref,
+            )
         if member_specs:
             receipt.gitonly_mcp_tools = _install_gitonly_mcp_tools(
                 target,

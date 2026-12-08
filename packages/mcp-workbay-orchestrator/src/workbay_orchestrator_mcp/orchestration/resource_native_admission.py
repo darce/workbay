@@ -152,29 +152,3 @@ class ResourceEffectBinding:
     authorization: Proof
     device: int
     inode: int
-
-
-class NativeResourceAuthorizer:
-    def __init__(self, *, bridge, request, expected, resource_producer):
-        self.bridge, self.request, self.expected = bridge, request, expected
-        self.resource_producer = resource_producer
-
-    def authorize(self, plan, probe, *, now):
-        result = self.bridge.observe(self.request, self.expected, now=now)
-        if isinstance(result.outcome, Held) or result.holds:
-            return False
-        binding = self.resource_producer.current(plan.registration, self.expected)
-        return (
-            isinstance(binding, ResourceEffectBinding)
-            and binding.native_identity == self.expected
-            and binding.resource == plan.registration.resource
-            and binding.source == plan.registration.source
-            and binding.operation == plan.registration.operation
-            and binding.policy_version == plan.registration.policy_version == self.expected.policy_version
-            and proof_problem(binding.authorization, now=now) is None
-            and self.resource_producer.matches_descriptor(binding)
-        )
-
-    def authorize_recovery(self, record, *, now):
-        # Recovery authority is separately qualified; target absence grants none.
-        return self.resource_producer.authorize_recovery(record, self.expected, now=now) is True

@@ -52,14 +52,16 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
+import logging
 import math
 import os
 import subprocess
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -1575,6 +1577,184 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+_SERVE_COMMANDS = (None, "serve", "serve-stdio")
+
+
+def _flush_streams(streams: tuple[object, ...]) -> None:
+    """Flush each stream, ignoring closed or broken ones."""
+    for stream in streams:
+        with contextlib.suppress(Exception):
+            stream.flush()  # type: ignore[attr-defined]
+
+
+def _retarget_stdout_log_handlers(stdout_streams: tuple[object, ...]) -> list[tuple[logging.StreamHandler, object]]:
+    """Point every logging StreamHandler writing to stdout at stderr instead."""
+    loggers: list[logging.Logger] = [logging.getLogger()]
+    loggers.extend(
+        logger for logger in list(logging.Logger.manager.loggerDict.values()) if isinstance(logger, logging.Logger)
+    )
+    moved: list[tuple[logging.StreamHandler, object]] = []
+    for logger in loggers:
+        for handler in list(logger.handlers):
+            if isinstance(handler, logging.StreamHandler) and any(
+                handler.stream is stream for stream in stdout_streams
+            ):
+                moved.append((handler, handler.stream))
+                handler.setStream(sys.stderr)
+    return moved
+
+
+@contextlib.contextmanager
+def _isolated_protocol_stdout(*, restore_fd1: bool = True) -> Iterator[int]:
+    """Reserve the process's real stdout exclusively for MCP JSON-RPC framing.
+
+    agent_error #2513: worker/offload threads (``[INFO] daemon_start``),
+    libraries, C extensions and child processes inheriting fd 1 all wrote into
+    the stdio transport and broke JSON-RPC framing. On entry the real stdout
+    is dup'ed to a private, non-inheritable descriptor (yielded), fd 1 is
+    re-pointed at stderr, ``sys.stdout`` becomes ``sys.stderr`` and logging
+    StreamHandlers on stdout move to stderr. Only
+    :func:`_run_mcp_on_protocol_fd` writes to the yielded descriptor.
+
+    Buffered text in the ``sys.stdout`` / ``sys.__stdout__`` wrappers is
+    flushed only while fd 1 is bound to stderr -- right after the redirect
+    (anything buffered before serve started is not a JSON-RPC frame) and again
+    on exit BEFORE fd 1 is restored -- so no buffered write can reach the
+    protocol channel later, including the interpreter's shutdown flush.
+    ``restore_fd1=False`` (serve) keeps fd 1 on stderr until the process
+    exits, so a daemon thread that outlives the transport cannot reach the
+    client either. Everything else is restored on exit.
+    """
+    original_stdout = sys.stdout
+    stdout_streams = tuple(
+        stream
+        for index, stream in enumerate((original_stdout, sys.__stdout__))
+        if stream is not None and (index == 0 or stream is not original_stdout)
+    )
+    protocol_fd = os.dup(1)  # dup() descriptors are non-inheritable
+    try:
+        os.dup2(2, 1)
+    except OSError:
+        os.close(protocol_fd)
+        raise
+    # fd 1 is stderr now: pre-serve buffered stdout text drains there.
+    _flush_streams(stdout_streams)
+    sys.stdout = sys.stderr
+    moved = _retarget_stdout_log_handlers(stdout_streams)
+    try:
+        yield protocol_fd
+    finally:
+        for handler, stream in moved:
+            with contextlib.suppress(Exception):
+                handler.setStream(stream)
+        # Still bound to stderr: drain everything written during isolation
+        # (including direct sys.__stdout__ writes) before fd 1 changes.
+        _flush_streams((sys.stdout, *stdout_streams, sys.stderr))
+        sys.stdout = original_stdout
+        try:
+            if restore_fd1:
+                os.dup2(protocol_fd, 1)
+        finally:
+            os.close(protocol_fd)
+
+
+def _require_rebound_stdio_server(run_stdio: Any, protocol_stdio_server: Any) -> None:
+    """Fail closed unless ``run_stdio`` will resolve the protocol-fd server.
+
+    p4a NB-1: ``run_stdio_async`` looks ``stdio_server`` up in its own
+    ``__globals__``. If that namespace holds a reference we did not rebind
+    (a re-export, a wrapper, a module whose name does not match
+    ``__module__``), the transport would silently run unwrapped on fd 1 --
+    which is stderr under isolation, so the client would hang with no frames.
+    Refuse instead of serving on the wrong descriptor.
+    """
+    import inspect
+
+    if run_stdio is None:
+        return
+    targets = [run_stdio]
+    with contextlib.suppress(ValueError):  # unwrap() raises on a __wrapped__ cycle
+        unwrapped = inspect.unwrap(run_stdio)
+        if unwrapped is not run_stdio:
+            targets.append(unwrapped)
+    for target in targets:
+        namespace = getattr(target, "__globals__", None)
+        if not isinstance(namespace, dict) or "stdio_server" not in namespace:
+            continue
+        if namespace["stdio_server"] is not protocol_stdio_server:
+            raise RuntimeError(
+                "serve-stdio isolation: stdio_server in "
+                f"{namespace.get('__name__', '?')} (used by {getattr(target, '__qualname__', target)!r}) "
+                "was not rebound to the protocol descriptor; refusing to run the MCP transport on fd 1"
+            )
+
+
+def _run_mcp_on_protocol_fd(mcp: Any, protocol_fd: int) -> None:
+    """Run ``mcp`` over stdio, binding its transport to ``protocol_fd``.
+
+    FastMCP's stdio transport wraps ``sys.stdout.buffer`` by default, which
+    :func:`_isolated_protocol_stdout` has pointed at stderr; the
+    ``stdio_server`` it resolves is replaced for this call with one whose
+    default stdout is a private dup of the protocol descriptor (closed when
+    the transport ends).
+    """
+    import importlib
+    from io import TextIOWrapper
+
+    import anyio
+    import mcp.server.stdio as mcp_stdio
+
+    original_stdio_server = mcp_stdio.stdio_server
+
+    @contextlib.asynccontextmanager
+    async def protocol_stdio_server(stdin: Any = None, stdout: Any = None) -> Any:
+        protocol_stream = None
+        if stdout is None:
+            protocol_stream = TextIOWrapper(open(os.dup(protocol_fd), "wb"), encoding="utf-8")
+            stdout = anyio.wrap_file(protocol_stream)
+        try:
+            async with original_stdio_server(stdin=stdin, stdout=stdout) as streams:
+                yield streams
+        finally:
+            if protocol_stream is not None:
+                with contextlib.suppress(Exception):
+                    protocol_stream.close()
+
+    run_stdio = getattr(type(mcp), "run_stdio_async", None)
+    modules = [mcp_stdio]
+    transport_module_name = getattr(run_stdio, "__module__", None)
+    if transport_module_name:
+        transport_module = importlib.import_module(transport_module_name)
+        if getattr(transport_module, "stdio_server", None) is original_stdio_server:
+            modules.append(transport_module)
+    for module in modules:
+        module.stdio_server = protocol_stdio_server
+    try:
+        _require_rebound_stdio_server(run_stdio, protocol_stdio_server)
+        mcp.run()
+    finally:
+        for module in modules:
+            module.stdio_server = original_stdio_server
+
+
+def _serve_stdio(args: argparse.Namespace) -> None:
+    """``serve`` / ``serve-stdio``: stdout carries JSON-RPC and nothing else."""
+    with _isolated_protocol_stdout(restore_fd1=False) as protocol_fd:
+        config = _build_config(
+            args.workspace_root,
+            state_dir=args.state_dir,
+            current_task_path=args.current_task_path,
+            exports_dir=args.exports_dir,
+        )
+        configure_runtime(config)
+        from workbay_orchestrator_mcp.orchestration.offload_queue_worker import wake
+
+        mcp = build_orchestrator_mcp(config)
+        if config.state_dir.is_dir():
+            wake(config)
+        _run_mcp_on_protocol_fd(mcp, protocol_fd)
+
+
 def main() -> None:
     parser = _build_parser()
     args = parser.parse_args()
@@ -1619,6 +1799,10 @@ def main() -> None:
             raise SystemExit(2)
         return
 
+    if args.command in _SERVE_COMMANDS:
+        _serve_stdio(args)
+        return
+
     config = _build_config(
         args.workspace_root,
         state_dir=args.state_dir,
@@ -1628,16 +1812,6 @@ def main() -> None:
     configure_runtime(config)
 
     cmd = args.command
-
-    # --- serve ---
-    if cmd in (None, "serve", "serve-stdio"):
-        from workbay_orchestrator_mcp.orchestration.offload_queue_worker import wake
-
-        mcp = build_orchestrator_mcp(config)
-        if config.state_dir.is_dir():
-            wake(config)
-        mcp.run()
-        return
 
     # --- doctor ---
     if cmd == "doctor":

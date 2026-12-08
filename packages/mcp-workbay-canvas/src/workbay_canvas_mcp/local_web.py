@@ -287,6 +287,7 @@ def build_local_http_app(
     allow_origins: tuple[str, ...] | list[str] = (),
     bind_host: str = "127.0.0.1",
     session_token: str | None = None,
+    fleet_mode: bool = False,
 ) -> Any:
     token = session_token if session_token is not None else LocalRequestPolicy.new_token()
     origins = tuple(allow_origins)
@@ -300,7 +301,7 @@ def build_local_http_app(
 
     from workbay_canvas_mcp.fleet_http import register_fleet_api
 
-    register_fleet_api(server, workspace_root=workspace_root)
+    register_fleet_api(server, workspace_root=workspace_root, fleet_mode=fleet_mode)
 
     @server.custom_route("/api/session", methods=["GET"])
     async def api_session(_request: Request) -> Response:
@@ -410,6 +411,7 @@ def run_local(
                 web_dist=dist,
                 allow_origins=origins,
                 bind_host=bind_host,
+                fleet_mode=view == "fleet",
             )
             # The shell resolves '#' to its existing default map selection.
             fragment = {None: "", "flows": "#", "library": "#/library/components", "lab": "#/lab", "fleet": "#/fleet"}[view]

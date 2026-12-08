@@ -472,6 +472,34 @@ class RemoteExecModePolicy(BaseModel):
         return value
 
 
+# Backends whose remote turns run detached by default on the detached control
+# plane: the local host keeps no attached remote_exec process per turn (VRE-06
+# host-flip receipt: 0.0 MB detached vs 5.87 MB attached).
+DETACHED_CONTROL_PLANE_BACKENDS: frozenset[str] = frozenset(
+    {"agy-remote", "claude-api-remote", "claude-remote", "codex-remote", "cursor-remote"}
+)
+
+# Host-level budget of WorkBay-managed MCP stdio servers for the lean profile,
+# and the only managed servers that profile keeps. ``control_plane_profile`` is
+# a staged declaration: install/update do not enforce it yet, so these values
+# drive the doctor preview and the host census, not live config writes.
+MCP_FOOTPRINT_BUDGET_DEFAULT = 2
+LEAN_CONTROL_PLANE_MCP_SERVERS: tuple[str, ...] = ("workbay-handoff-mcp", "workbay-orchestrator-mcp")
+
+ControlPlaneProfile = Literal["standard", "detached_lean"]
+
+
+def default_detached_remote_exec_mode() -> RemoteExecModePolicy:
+    """Return the detached control-plane policy: every known remote backend detached.
+
+    The policy is a value only; nothing here writes it to a live manifest.
+    """
+    return RemoteExecModePolicy(
+        default="detached",
+        per_backend={backend: "detached" for backend in sorted(DETACHED_CONTROL_PLANE_BACKENDS)},
+    )
+
+
 class BootstrapManifest(BaseModel):
     """Top-level shape of ``.workbay-overlay.json``.
 
@@ -542,6 +570,22 @@ class BootstrapManifest(BaseModel):
         description=(
             "Repository remote execution policy. Absent means no policy "
             "(built-in attached); an explicit null is refused."
+        ),
+    )
+    control_plane_profile: ControlPlaneProfile | SkipJsonSchema[None] = Field(
+        default=None,
+        exclude_if=_is_unset,
+        json_schema_extra=_drop_schema_default,
+        description=(
+            "Reserved, staged control-plane footprint profile. The schema "
+            "accepts it now, but install and update do NOT enforce it yet: "
+            "setting 'detached_lean' alone does not trim managed MCP servers "
+            "or change remote_exec_mode until a later integration wires the "
+            "profile into install. 'detached_lean' is meant to keep at most "
+            "two managed MCP servers (workbay-handoff-mcp, "
+            "workbay-orchestrator-mcp); 'standard' keeps the full managed set. "
+            "doctor reports an explicit 'detached_lean' as not yet enforced. "
+            "Absent means standard; an explicit null is refused."
         ),
     )
     surfaces: list[OverlaySurface] = Field(default_factory=list)
@@ -620,6 +664,13 @@ class BootstrapManifest(BaseModel):
     def _refuse_null_remote_exec_mode(cls, value: object) -> object:
         if value is None:
             raise ValueError("remote_exec_mode must be a policy object; omit the key for no policy")
+        return value
+
+    @field_validator("control_plane_profile", mode="before")
+    @classmethod
+    def _refuse_null_control_plane_profile(cls, value: object) -> object:
+        if value is None:
+            raise ValueError("control_plane_profile must be a profile name; omit the key for standard")
         return value
 
     @model_validator(mode="after")

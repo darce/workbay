@@ -17,7 +17,23 @@ Exit codes (the outcome contract):
                       or its root module is missing, or no cfg ran at all
   2  tlc_unavailable  java or the pinned jar is absent, or the runner cannot
                       execute TLC or read its output
-  3  refused          pin or table malformed/unset, or the jar sha256 differs
+  3  refused          pin or table malformed/unset, the jar sha256 differs, an
+                      option is invalid, or a subset selection cannot be resolved
+
+Subset runs (``--only-modules`` or ``--changed-from``) check only the cfgs whose
+root module is selected. They report ``"mode": "subset"`` and never ``pass``: a
+clean subset reports ``subset_pass`` (exit 0), and a ``--changed-from`` diff that
+touches no TLA spec reports ``subset_no_affected_specs`` (exit 0). Only a full
+run can PASS [SECD-05][CAL-02]. ``--changed-from`` maps changed ``.tla``/``.cfg``
+files and state-machine registry ``authority_paths`` to modules, then adds every
+module whose text names an affected module (an over-approximation of
+EXTENDS/INSTANCE); a changed expected table, pin, registry or runner selects
+broadly. A failing ``git`` invocation, an unknown module, an unreadable
+registry, or a live cfg of an affected module that has no expected-table entry
+(``changed_cfg_unlisted``) refuses (exit 3) rather than shrinking the selection.
+
+``--jobs`` runs cfgs concurrently (results stay in sorted cfg order) and
+``--tlc-workers`` sets TLC's own ``-workers``; both default to ``1``.
 
 The expected verdicts are ``pass``, ``deadlock``, ``invariant_violated:<Name>``,
 ``action_property_violated:<Name>``, and ``property_violated`` (an unnamed
@@ -48,12 +64,22 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
 SCHEMA = "gdntla00/tla-check-report@1"
 TABLE_SCHEMA = "gdntla00/expected-verdicts@1"
-EXIT = {"pass": 0, "mismatch": 1, "tlc_unavailable": 2, "refused": 3}
+EXIT = {
+    "pass": 0,
+    "subset_pass": 0,
+    "subset_no_affected_specs": 0,
+    "mismatch": 1,
+    "tlc_unavailable": 2,
+    "refused": 3,
+}
+# Statuses that claim success; each one needs a recorded report.
+_SUCCESS_STATUSES = frozenset({"pass", "subset_pass", "subset_no_affected_specs"})
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _NAME = r"[A-Za-z_][A-Za-z0-9_]*"
 _VERDICT = re.compile(rf"(?:pass|property_violated|deadlock|(?:invariant|action_property)_violated:{_NAME})")
@@ -144,6 +170,13 @@ _TLC_IO_FAILURE = re.compile(
     r"|java\.(?:io\.(?:IOException|FileNotFoundException)|nio\.file\.FileSystemException):"
     r".*\b(?:Read-only file system|Permission denied|No space left on device)\b)"
 )
+_MODULE_NAME = re.compile(rf"{_NAME}")
+_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_MAX_JOBS = 64
+_AUTO_JOBS_CAP = 8
+_GIT_TIMEOUT = 60
+DEFAULT_REGISTRY = Path("config/state-machines/state_machine_registry.yaml")
+_RUNNER_PATH = "scripts/check_tla.py"
 _DEFAULT_TIMEOUT = 300
 _MAX_TIMEOUT = 86_400
 _DEFAULT_BUDGET = 100_000
@@ -461,19 +494,239 @@ def _module_of(cfg: str) -> str:
     return cfg[: -len(".cfg")].split("__", 1)[0]
 
 
-def run_cfg(java: str, pin: dict[str, Any], workdir: Path, cfg: str, expected: dict[str, Any]) -> dict[str, Any]:
+def parse_jobs(value: object) -> int:
+    """``auto`` -> min(cpu_count, 8); a positive integer up to 64; anything else refuses."""
+    if value == "auto":
+        return max(1, min(os.cpu_count() or 1, _AUTO_JOBS_CAP))
+    text = str(value)
+    if not (text.isascii() and text.isdigit()) or not 0 < int(text) <= _MAX_JOBS:
+        raise Refused("invalid_jobs", f"--jobs must be 'auto' or an integer from 1 to {_MAX_JOBS}, got {value!r}")
+    return int(text)
+
+
+def parse_tlc_workers(value: object) -> str:
+    """Return the ``-workers`` argument for TLC: ``auto`` or a positive integer up to 64."""
+    if value == "auto":
+        return "auto"
+    text = str(value)
+    if not (text.isascii() and text.isdigit()) or not 0 < int(text) <= _MAX_JOBS:
+        raise Refused(
+            "invalid_tlc_workers", f"--tlc-workers must be 'auto' or an integer from 1 to {_MAX_JOBS}, got {value!r}"
+        )
+    return str(int(text))
+
+
+def _parse_module_list(value: str) -> list[str]:
+    names = [part.strip() for part in value.split(",")]
+    if not names or any(not _MODULE_NAME.fullmatch(name) for name in names):
+        raise Refused("invalid_only_modules", f"--only-modules must be comma-separated module names, got {value!r}")
+    return sorted(set(names))
+
+
+def _git(directory: Path, *argv: str) -> bytes:
+    """Run git in ``directory`` and return stdout; any failure refuses (fail closed)."""
+    git = shutil.which("git")
+    if git is None:
+        raise Refused("changed_from_git_failed", "git executable not found on PATH")
+    try:
+        proc = subprocess.run(
+            [git, "-C", str(directory), *argv],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=_GIT_TIMEOUT,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        raise Refused("changed_from_git_failed", f"git {argv[0]}: {type(exc).__name__}: {exc}") from exc
+    if proc.returncode != 0:
+        detail = proc.stderr.decode("utf-8", errors="replace").strip()[-_TAIL:]
+        raise Refused("changed_from_git_failed", f"git {argv[0]} exited {proc.returncode}: {detail}")
+    return proc.stdout
+
+
+def _git_toplevel(specs: Path) -> Path:
+    top = _git(specs, "rev-parse", "--show-toplevel").decode("utf-8", errors="replace").strip()
+    if not top:
+        raise Refused("changed_from_git_failed", f"{specs} is not inside a git work tree")
+    return Path(top).resolve()
+
+
+def _changed_paths(toplevel: Path, ref: str) -> set[str]:
+    """Tracked changes against ``ref`` plus untracked files; any git failure refuses."""
+    if not ref or ref.startswith("-") or any(ch.isspace() or ch == "\0" for ch in ref):
+        raise Refused("invalid_changed_from", f"--changed-from must be a git revision, got {ref!r}")
+    _git(toplevel, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
+    tracked = _git(toplevel, "diff", "--name-only", "--no-renames", "--no-ext-diff", "-z", ref, "--")
+    untracked = _git(toplevel, "ls-files", "--others", "--exclude-standard", "-z")
+    try:
+        return {path for path in (tracked + untracked).decode("utf-8").split("\0") if path}
+    except UnicodeDecodeError as exc:
+        raise Refused("changed_from_git_failed", f"git output is not UTF-8: {exc}") from exc
+
+
+def _relative_to(path: Path, toplevel: Path) -> str | None:
+    try:
+        return path.resolve().relative_to(toplevel).as_posix()
+    except (OSError, ValueError):
+        return None
+
+
+def _load_registry(path: Path) -> list[dict[str, Any]]:
+    # The registry is JSON-formatted YAML; JSON keeps the runner stdlib-only.
+    try:
+        registry = json.loads(path.read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise Refused("registry_unreadable", f"{path}: {exc}") from exc
+    except ValueError as exc:
+        raise Refused("registry_invalid", f"{path}: {exc}") from exc
+    machines = registry.get("machines") if isinstance(registry, dict) else None
+    if not isinstance(machines, list) or not all(isinstance(m, dict) for m in machines):
+        raise Refused("registry_invalid", f"{path}: needs a 'machines' list of objects")
+    for machine in machines:
+        paths = machine.get("authority_paths", [])
+        spec = machine.get("tla_spec")
+        if not isinstance(paths, list) or not all(isinstance(p, str) for p in paths):
+            raise Refused("registry_invalid", f"{path}: {machine.get('id')!r} authority_paths must be strings")
+        if spec is not None and not isinstance(spec, str):
+            raise Refused("registry_invalid", f"{path}: {machine.get('id')!r} tla_spec must be a string")
+    return machines
+
+
+def _module_dependents(specs: Path, modules: set[str]) -> dict[str, set[str]]:
+    """Map each module to the modules whose text names it (a superset of EXTENDS/INSTANCE)."""
+    dependents: dict[str, set[str]] = {name: set() for name in modules}
+    for name in sorted(modules):
+        try:
+            text = (specs / f"{name}.tla").read_text(encoding="utf-8")
+        except FileNotFoundError:
+            continue
+        except (OSError, UnicodeError) as exc:
+            raise Refused("specs_unreadable", f"{name}.tla: {exc}") from exc
+        for word in set(_WORD.findall(text)) & modules:
+            if word != name:
+                dependents[word].add(name)
+    return dependents
+
+
+def _changed_modules(args: argparse.Namespace, table: dict[str, dict[str, Any]]) -> list[str]:
+    specs = Path(args.specs)
+    toplevel = _git_toplevel(specs)
+    specs_rel = _relative_to(specs, toplevel)
+    if specs_rel is None:
+        raise Refused("specs_outside_repo", f"{specs} is not inside {toplevel}")
+    registry_arg = getattr(args, "registry", None)
+    registry_path = Path(registry_arg) if registry_arg is not None else toplevel / DEFAULT_REGISTRY
+    machines = _load_registry(registry_path)
+    changed = _changed_paths(toplevel, args.changed_from)
+
+    table_modules = {_module_of(cfg) for cfg in table}
+    try:
+        names = [p.name for p in specs.iterdir()]
+    except OSError as exc:
+        raise Refused("specs_unreadable", f"{specs}: {exc}") from exc
+    tla_modules = {name[: -len(".tla")] for name in names if name.endswith(".tla")}
+    live_cfgs = sorted(name for name in names if name.endswith(".cfg"))
+    modules = table_modules | tla_modules
+
+    def spec_module(tla_spec: str | None) -> str | None:
+        if not tla_spec or not tla_spec.endswith(".tla"):
+            return None
+        parent, _, name = tla_spec.rpartition("/")
+        return name[: -len(".tla")] if parent == specs_rel else None
+
+    global_inputs = {_relative_to(Path(p), toplevel) for p in (args.expected, args.pin)} | {_RUNNER_PATH}
+    affected: set[str] = set()
+    for path in changed:
+        if path in global_inputs:
+            affected |= modules
+            continue
+        parent, _, name = path.rpartition("/")
+        if parent == specs_rel and name.endswith(".tla"):
+            affected.add(name[: -len(".tla")])
+        elif parent == specs_rel and name.endswith(".cfg"):
+            affected.add(_module_of(name))
+    registry_rel = _relative_to(registry_path, toplevel)
+    registry_changed = registry_rel is not None and registry_rel in changed
+    for machine in machines:
+        module = spec_module(machine.get("tla_spec"))
+        if module is None:
+            continue
+        owned = machine.get("authority_paths", [])
+        if registry_changed or any(
+            path == owned_path or path.startswith(owned_path.rstrip("/") + "/")
+            for path in changed
+            for owned_path in owned
+        ):
+            affected.add(module)
+
+    # Affected names join the universe so a deleted helper module still selects its dependents.
+    modules |= affected
+    dependents = _module_dependents(specs, modules)
+    frontier = sorted(affected)
+    closure = set(frontier)
+    while frontier:
+        for dependent in sorted(dependents.get(frontier.pop(), ())):
+            if dependent not in closure:
+                closure.add(dependent)
+                frontier.append(dependent)
+    # A live cfg whose root module has no table entry can never be selected below, so the
+    # subset would silently skip it (possibly down to subset_no_affected_specs). Fail closed
+    # instead: a full run reports it as unlisted_cfg, and a subset must not be weaker [CAL-02].
+    unlisted = [cfg for cfg in live_cfgs if _module_of(cfg) in closure - table_modules]
+    if unlisted:
+        raise Refused(
+            "changed_cfg_unlisted",
+            f"cfgs of changed modules missing from {Path(args.expected).name}: {', '.join(unlisted)}",
+        )
+    # Removed root modules stay selected so their listed cfgs surface missing_module.
+    return sorted(closure & table_modules)
+
+
+def resolve_selection(args: argparse.Namespace, table: dict[str, dict[str, Any]]) -> list[str] | None:
+    """Return the selected root modules for a subset run, or None for a full run."""
+    only = getattr(args, "only_modules", None)
+    changed_from = getattr(args, "changed_from", None)
+    if only is not None and changed_from is not None:
+        raise Refused("subset_selector_conflict", "--only-modules and --changed-from are mutually exclusive")
+    table_modules = {_module_of(cfg) for cfg in table}
+    if only is not None:
+        names = _parse_module_list(only)
+        unknown = [name for name in names if name not in table_modules]
+        if unknown:
+            raise Refused("unknown_module", f"no expected-table cfg has root module {', '.join(unknown)}")
+        return names
+    if changed_from is not None:
+        return _changed_modules(args, table)
+    return None
+
+
+def run_cfg(
+    java: str,
+    pin: dict[str, Any],
+    workdir: Path,
+    cfg: str,
+    expected: dict[str, Any],
+    tlc_workers: str = "1",
+) -> dict[str, Any]:
     module = _module_of(cfg)
-    metadir = workdir / ".tlc-meta" / cfg[: -len(".cfg")]
+    stem = cfg[: -len(".cfg")]
+    metadir = workdir / ".tlc-meta" / stem
+    # TLC unpacks the standard modules (Naturals.tla, FiniteSets.tla, ...) into java.io.tmpdir and
+    # deletes them on JVM exit, so concurrent cfgs sharing the OS temp dir delete or truncate a module
+    # a sibling is still parsing. Each cfg gets its own tmpdir inside workdir, which check() retains
+    # on failure. The flag follows the pin's java_opts because the JVM keeps the last definition.
+    tmpdir = workdir / ".tlc-tmp" / stem
     command = [
         java,
         "-Duser.language=en",
         "-Duser.country=US",
         *pin["java_opts"],
+        f"-Djava.io.tmpdir={tmpdir}",
         "-cp",
         str(pin["jar"]),
         "tlc2.TLC",
         "-workers",
-        "1",
+        tlc_workers,
         "-metadir",
         str(metadir),
         "-config",
@@ -484,9 +737,12 @@ def run_cfg(java: str, pin: dict[str, Any], workdir: Path, cfg: str, expected: d
     diagnostics: dict[str, list[str]] = {"stdout": [], "stderr": []}
     raw_stdout = raw_stderr = b""
     try:
+        # An unusable tmpdir is an infrastructure failure; never fall back to the shared temp dir.
+        tmpdir.mkdir(parents=True, exist_ok=True)
         proc = subprocess.run(
             command,
             cwd=workdir,
+            env={**os.environ, "TMPDIR": str(tmpdir), "TEMP": str(tmpdir), "TMP": str(tmpdir)},
             stdin=subprocess.DEVNULL,
             capture_output=True,
             timeout=expected["timeout_seconds"],
@@ -553,15 +809,26 @@ def _report_inputs(args: argparse.Namespace) -> dict[str, Any]:
 
 def check(args: argparse.Namespace) -> dict[str, Any]:
     report = _report_inputs(args)
+    report["mode"] = "full"
     input_digests: dict[str, str] = report["input_digests"]
     workdir: Path | None = None
     try:
-        for field in ("pin", "specs", "expected", "scratch", "java", "report"):
+        for field in ("pin", "specs", "expected", "scratch", "java", "report", "registry", "changed_from"):
             _require_no_nul(getattr(args, field, None), f"--{field}")
+        if getattr(args, "only_modules", None) is not None or getattr(args, "changed_from", None) is not None:
+            report["mode"] = "subset"
+        jobs = parse_jobs(getattr(args, "jobs", "1"))
+        tlc_workers = parse_tlc_workers(getattr(args, "tlc_workers", "1"))
+        report["jobs"], report["tlc_workers"] = jobs, tlc_workers
         pin = load_pin(args.pin)
         report["pin"] = {"jar": str(pin["jar"]), "sha256": pin["sha256"], "version": pin["version"]}
         table, table_digest = _load_table_with_digest(args.expected)
         input_digests["expected_table"] = table_digest
+        selected_modules = resolve_selection(args, table)
+        if selected_modules is not None:
+            report["selected_modules"] = selected_modules
+            if not selected_modules:
+                return {**report, "status": "subset_no_affected_specs", "results": [], "problems": [], "ran": 0}
         try:
             if not pin["jar"].is_file():
                 raise Unavailable("jar_missing", str(pin["jar"]))
@@ -583,6 +850,7 @@ def check(args: argparse.Namespace) -> dict[str, Any]:
             shutil.rmtree(workdir, ignore_errors=True)
         status = "refused" if isinstance(exc, Refused) else "tlc_unavailable"
         return {**report, "status": status, "reason": exc.reason, "detail": exc.detail, "results": []}
+    subset = selected_modules is not None
 
     problems = []
     try:
@@ -602,16 +870,33 @@ def check(args: argparse.Namespace) -> dict[str, Any]:
     copied_cfgs = sorted(name for name in input_digests if name.endswith(".cfg"))
     problems += [{"cfg": n, "reason": "unlisted_cfg"} for n in copied_cfgs if n not in table]
     problems += [{"cfg": n, "reason": "missing_cfg"} for n in sorted(table) if n not in discovered_cfgs]
-    selected = [n for n in copied_cfgs if n in table]  # no subset mode: a partial run is never PASS
+    selected = [n for n in copied_cfgs if n in table]
+    if subset:  # a subset run is never PASS; see _finish_status
+        selected = [n for n in selected if _module_of(n) in selected_modules]
     report["workdir"] = str(workdir)
     run_pin = {**pin, "jar": run_jar}
-    results = []
+    runnable = []
     for name in selected:
         module = _module_of(name)
         if f"{module}.tla" not in input_digests:
             problems.append({"cfg": name, "module": module, "reason": "missing_module"})
             continue
-        results.append(run_cfg(java, run_pin, workdir, name, table[name]))
+        runnable.append(name)
+    if jobs == 1 or len(runnable) <= 1:
+        results = [run_cfg(java, run_pin, workdir, name, table[name], tlc_workers) for name in runnable]
+    else:
+        pool = ThreadPoolExecutor(max_workers=min(jobs, len(runnable)), thread_name_prefix="tlc")
+        try:
+            futures = [
+                pool.submit(run_cfg, java, run_pin, workdir, name, table[name], tlc_workers) for name in runnable
+            ]
+            # Collect in the sorted submission order, not completion order [PERF-10][GRPH-39].
+            results = [future.result() for future in futures]
+        except BaseException:
+            # Ctrl-C (or any abort): drop queued cfgs so no further JVMs start [RES-08].
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
+        pool.shutdown(wait=True)
     # Infrastructure failures invalidate the run. Keep actual mismatches visible in the same report.
     mismatches = [r for r in results if not r["match"] and r["observed"] != "tlc_unavailable"] + problems
     if not results:
@@ -620,7 +905,8 @@ def check(args: argparse.Namespace) -> dict[str, Any]:
         status = "tlc_unavailable"
     else:
         status = "mismatch" if mismatches else "pass"
-    retained = status != "pass"
+    status = _finish_status(status, subset)
+    retained = status not in _SUCCESS_STATUSES
     if not retained:
         shutil.rmtree(workdir, ignore_errors=True)
     return {
@@ -633,6 +919,11 @@ def check(args: argparse.Namespace) -> dict[str, Any]:
         "ran": len(results),
         "workdir_retained": retained,
     }
+
+
+def _finish_status(status: str, subset: bool) -> str:
+    """A subset run can succeed only as ``subset_pass``; it never reports ``pass``."""
+    return "subset_pass" if subset and status == "pass" else status
 
 
 def _write_report(path: Path, report: dict[str, Any]) -> None:
@@ -653,6 +944,11 @@ def _write_report(path: Path, report: dict[str, Any]) -> None:
         raise
 
 
+def _refuse_subset_pass(report: dict[str, Any]) -> None:
+    if report.get("mode") == "subset" and report.get("status") == "pass":
+        report["status"], report["reason"] = "refused", "subset_claimed_pass"
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--pin", type=Path, required=True, help="tla2tools pin JSON {jar, sha256, java_opts}")
@@ -661,6 +957,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--scratch", type=Path, required=True, help="scratch root for TLC working copies")
     parser.add_argument("--java", default="java", help="java executable (name on PATH or path)")
     parser.add_argument("--report", type=Path, default=None, help="also write the JSON report here")
+    parser.add_argument("--jobs", default="1", help="cfgs checked concurrently: 'auto' (cpu count, max 8) or N")
+    parser.add_argument("--tlc-workers", default="1", help="TLC -workers per cfg: 'auto' or N (default 1)")
+    # Not an argparse group: a selector conflict must refuse (exit 3), not exit 2 like tlc_unavailable.
+    parser.add_argument("--only-modules", default=None, help="subset run: comma-separated root modules")
+    parser.add_argument("--changed-from", default=None, help="subset run: modules affected since this git ref")
+    parser.add_argument(
+        "--registry",
+        type=Path,
+        default=None,
+        help=f"state-machine registry for --changed-from (default: <repo>/{DEFAULT_REGISTRY})",
+    )
     args = parser.parse_args(argv)
     try:
         report = check(args)
@@ -672,6 +979,8 @@ def main(argv: list[str] | None = None) -> int:
             "detail": f"{type(exc).__name__}: {exc}",
             "results": [],
         }
+    # Defense in depth [SECD-05]: applied before the report is written so the file never records PASS.
+    _refuse_subset_pass(report)
     if args.report is not None and "\0" not in str(args.report):
         try:
             _write_report(args.report, report)
@@ -681,9 +990,10 @@ def main(argv: list[str] | None = None) -> int:
             report["reason"] = "report_unavailable"
         except OSError as exc:
             report["report_error"] = f"{type(exc).__name__}: {exc}"
-            if report["status"] == "pass":  # an unrecorded PASS is not a PASS
+            if report["status"] in _SUCCESS_STATUSES:  # an unrecorded PASS is not a PASS
                 report["status"] = "mismatch"
                 report["reason"] = "report_unavailable"
+    _refuse_subset_pass(report)
     print(json.dumps(report, indent=2, sort_keys=True))
     return EXIT[report["status"]]
 

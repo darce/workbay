@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import sqlite3
 import subprocess
 import time
@@ -21,6 +22,7 @@ from contextlib import ExitStack, closing
 from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
+from types import MappingProxyType
 from typing import cast
 
 from workbay_protocol import resolve_env_alias
@@ -105,6 +107,7 @@ from .shared_write_context import (
     ResolvedWriteContext,
     WorktreeNotFoundError,
     WriteActor,
+    WriteLockHeldAcrossBlockingWorkError,
     _canonical_worktree_for_task,
     _detect_git_write_context,
     _resolve_core_override,
@@ -3231,31 +3234,16 @@ def tasks_gc(apply: bool = False) -> dict:
                     continue
             # Skip done rows that are not on the integration branch: a done row
             # pinned to an unmerged feature branch is not safely archivable.
-            if row["target_branch"] and not _is_integration_target_branch(row["target_branch"]):
+            if row["target_branch"] and not is_onmain_row(row["target_branch"]):
                 continue
 
             child_ref = str(row["task_ref"])
-            search_text = " ".join(str(row[col] or "") for col in ("task_ref", "objective", "task_plan_path"))
-            parent_refs = sorted(
-                {parent_ref for parent_ref in _internal_TASK_REF_RE.findall(search_text) if parent_ref != child_ref}
-            )
-            archived_parent: str | None
-            if parent_refs:
-                # Parented planning-review rows only archive once their parent
-                # task is itself archived; skip while the parent is still live.
-                archived_parent = None
-                for parent_ref in parent_refs:
-                    exists = conn.execute(
-                        "SELECT 1 FROM task_archives WHERE task_ref = ?",
-                        (parent_ref,),
-                    ).fetchone()
-                    if exists is not None:
-                        archived_parent = parent_ref
-                        break
-                if archived_parent is None:
-                    continue
-            else:
-                archived_parent = child_ref
+            # Parented planning-review rows only archive once their parent
+            # task is itself archived; skip while the parent is still live.
+            # Shared with ``onmain_row_remedy`` so plan-done advice agrees.
+            archived_parent = _tasks_gc_archived_parent(conn, row)
+            if archived_parent is None:
+                continue
 
             # internal: skip rows with open high findings (same gate
             # as archive_task_state) rather than severity-blind-superseding.
@@ -3632,7 +3620,21 @@ def _deleted_branch_merge_proof(
     return None
 
 
-def _is_integration_target_branch(target_branch: str | None, integration_ref: str = "main") -> bool:
+def is_onmain_row(target_branch: str | None, *, integration_ref: str = "main") -> bool:
+    """Canonical on-main predicate: the single definition every surface shares.
+
+    A row is on-main when its target branch is the integration ref itself
+    (``main``/``master``, the configured integration ref, or its ``origin/``
+    tracking name). Task-ref prefix is deliberately irrelevant: ``MAINT-*``,
+    ``internal-*`` and ``WB-*`` rows on main share one definition.
+
+    ``reap_tasks``, ``workbay doctor``, the ``shared_primitives`` resolver
+    demotion and the ``plan-done`` lifecycle gate all call this predicate, with
+    the integration ref from :func:`resolve_integration_ref`, so every surface
+    counts the same rows. Membership is not closability: ``plan-done``'s
+    explicit close gate still accepts ``MAINT-*`` rows only until the non-MAINT
+    on-main coordination exit lands (S1+S3); see :func:`onmain_stale_remedy`.
+    """
     branch = _normalize_optional_text(target_branch)
     integration = _normalize_optional_text(integration_ref)
     protected = {"main", "master"}
@@ -3641,14 +3643,273 @@ def _is_integration_target_branch(target_branch: str | None, integration_ref: st
     return bool(branch and branch in protected)
 
 
+def resolve_integration_ref(repo: Path | str | None = None) -> str:
+    """Return the integration branch name ``origin/HEAD`` names, or ``"main"``.
+
+    Reads ``git -C <repo> symbolic-ref --short -q refs/remotes/origin/HEAD`` and
+    strips ``origin/`` (``origin/trunk`` -> ``trunk``), the same resolution the
+    ``plan-done`` handler uses. ``repo=None`` uses the configured handoff
+    runtime's git workspace root. Fail-safe: an unconfigured runtime, a non-git
+    directory, a missing ``origin/HEAD`` or any git failure yields ``"main"``.
+    """
+    if repo is None:
+        try:
+            repo = get_runtime_config().git_workspace_root
+        except Exception:  # noqa: BLE001 - unconfigured runtime keeps the main default
+            return "main"
+        if repo is None:
+            return "main"
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo), "symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (FileNotFoundError, OSError, ValueError, subprocess.TimeoutExpired):
+        return "main"
+    if proc.returncode != 0:
+        return "main"
+    branch = (proc.stdout or "").strip().removeprefix("origin/")
+    return branch or "main"
+
+
 DEFAULT_MAINT_ON_MAIN_REAP_DAYS = 7
+
+# Advisory reason code for a live on-main row past the retention threshold.
+# Age is a retention threshold, never a completion signal for live work
+# (HandoffTaskLifecycle.tla ``NoAgeOnlyCompletion``): such rows stay in the
+# ``active`` bucket and only an explicit operator close may complete them.
+ONMAIN_STALE_REASON_CODE = "onmain_stale_explicit_close_required"
+
+# Bare task refs only (``internal``). ``branch_naming.TASK_REF_RE`` matches
+# ``feature/...`` branch names, not task refs, so it cannot gate this.
+_SAFE_TASK_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+# Remedy codes for a stale live on-main row, keyed state first ([GRPH-27]).
+# Only ``plan_done_ready`` carries a ``close_command``.
+ONMAIN_REMEDY_PLAN_DONE_READY = "plan_done_ready"
+ONMAIN_REMEDY_INVALID_TASK_REF = "close_command_unavailable_invalid_task_ref"
+ONMAIN_REMEDY_UNBLOCK = "unblock_required"
+ONMAIN_REMEDY_REVIEW = "review_resolution_required"
+ONMAIN_REMEDY_STATUS = "status_not_closeable"
+ONMAIN_REMEDY_OPEN_FINDINGS = "open_findings_must_resolve"
+ONMAIN_REMEDY_COORD_EXIT = "onmain_coord_exit_unavailable"
+# State-first table ([GRPH-27]): the live status alone decides the remedy,
+# except ``in_progress`` (``None``), which falls through to the findings and
+# scope gates. Any status not listed is not closeable.
+_ONMAIN_STATUS_REMEDY: Mapping[str, str | None] = MappingProxyType(
+    {
+        "in_progress": None,
+        "blocked": ONMAIN_REMEDY_UNBLOCK,
+        "review": ONMAIN_REMEDY_REVIEW,
+    }
+)
+# Row-level gates (:func:`onmain_row_remedy`) for persistent DB state that
+# ``plan-done`` refuses even when every state-keyed gate passes.
+ONMAIN_REMEDY_TARGET = "target_not_plan_done_closeable"
+ONMAIN_REMEDY_PARENT = "parent_archive_required"
+ONMAIN_REMEDY_UNLANDED_LANES = "lanes_must_land_or_discard"
+
+# Stored targets ``plan-done`` can close today: its explicit-completion check
+# requires ``refs/heads/<target>`` checked out at the workspace root (never an
+# ``origin/*`` spelling), and the main-anchored ``tasks_gc`` archive step only
+# qualifies these integration targets.
+_PLAN_DONE_CLOSEABLE_TARGETS = frozenset({"main", "master"})
+
+
+def onmain_close_command(task_ref: str) -> str | None:
+    """Return the explicit ``plan-done`` command, or ``None`` for an unsafe ref.
+
+    Task refs are untrusted data ([SEC-02]): only a bare ``[A-Za-z0-9._-]`` ref
+    is ever interpolated, and it is ``shlex``-quoted as defense in depth (a
+    no-op for refs that pass the validator).
+    """
+    if not isinstance(task_ref, str) or _SAFE_TASK_REF_RE.fullmatch(task_ref) is None:
+        return None
+    return f"make plan-done TASK={shlex.quote(task_ref)}"
+
+
+def onmain_stale_remedy(
+    task_ref: str,
+    *,
+    status: str,
+    open_findings_count: int,
+) -> tuple[str | None, str]:
+    """Return ``(close_command, remedy_code)`` for a stale live on-main row.
+
+    Keyed on ``(status, open_findings_count, scope, safe_ref)``, state first
+    ([GRPH-27]), mirroring what ``plan-done`` completes today: an
+    ``in_progress`` ``MAINT-*`` row with no open findings. ``close_command`` is
+    non-``None`` only for ``plan_done_ready``. Callers holding a row should use
+    :func:`onmain_row_remedy`, which adds the row-level ``plan-done`` gates.
+    """
+    command = onmain_close_command(task_ref)
+    if command is None:
+        return None, ONMAIN_REMEDY_INVALID_TASK_REF
+    state_remedy = _ONMAIN_STATUS_REMEDY.get(status, ONMAIN_REMEDY_STATUS)
+    if state_remedy is not None:
+        return None, state_remedy
+    if open_findings_count > 0:
+        return None, ONMAIN_REMEDY_OPEN_FINDINGS
+    if not task_ref.startswith("MAINT-"):
+        # Non-MAINT on-main coordination exit is deferred (S1+S3): plan-done
+        # refuses these rows with ``not_onmain_maint_task``.
+        return None, ONMAIN_REMEDY_COORD_EXIT
+    return command, ONMAIN_REMEDY_PLAN_DONE_READY
+
+
+def _row_value(row: Mapping[str, object] | sqlite3.Row, key: str) -> object:
+    try:
+        return row[key]
+    except (KeyError, IndexError):
+        return None
+
+
+def _count_open_findings_if_tracked(conn: sqlite3.Connection, task_ref: str) -> int:
+    """Open findings for ``task_ref``; ``0`` when the DB has no findings table.
+
+    Positional reads: doctor passes a read-only connection without
+    ``sqlite3.Row``. A minimal DB without ``review_findings`` records none.
+    """
+    tracked = conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'review_findings'").fetchone()
+    if tracked is None:
+        return 0
+    row = conn.execute(
+        "SELECT COUNT(*) FROM review_findings WHERE task_ref = ? AND status = 'open'",
+        (task_ref,),
+    ).fetchone()
+    return int(row[0]) if row is not None else 0
+
+
+def _tasks_gc_archived_parent(conn: sqlite3.Connection, row: Mapping[str, object] | sqlite3.Row) -> str | None:
+    """Return the archive authority ``tasks_gc`` uses for an on-main MAINT row.
+
+    Parentless rows are their own authority; a parented planning-review row
+    (``internal-<n>`` in its ref/objective/plan path) needs an archived parent.
+    ``None`` means ``tasks_gc`` leaves the row live.
+    """
+    child_ref = str(row["task_ref"])
+    search_text = " ".join(str(row[col] or "") for col in ("task_ref", "objective", "task_plan_path"))
+    parent_refs = sorted(
+        {parent_ref for parent_ref in _internal_TASK_REF_RE.findall(search_text) if parent_ref != child_ref}
+    )
+    if not parent_refs:
+        return child_ref
+    for parent_ref in parent_refs:
+        exists = conn.execute(
+            "SELECT 1 FROM task_archives WHERE task_ref = ?",
+            (parent_ref,),
+        ).fetchone()
+        if exists is not None:
+            return parent_ref
+    return None
+
+
+def _onmain_parent_archived(conn: sqlite3.Connection, task_ref: str) -> bool:
+    """Fail closed: an unreadable row/schema never proves ``tasks_gc`` eligibility."""
+    try:
+        cursor = conn.cursor()
+        cursor.row_factory = sqlite3.Row
+        row = cursor.execute(
+            "SELECT task_ref, objective, task_plan_path FROM handoff_state WHERE task_ref = ?",
+            (task_ref,),
+        ).fetchone()
+        return row is not None and _tasks_gc_archived_parent(conn, row) is not None
+    except sqlite3.OperationalError:
+        return False
+
+
+def _onmain_lanes_landed(conn: sqlite3.Connection, task_ref: str, *, sql_only: bool = False) -> bool:
+    """``True`` only when no registered lane of ``task_ref`` holds an unlanded tip.
+
+    The default asks the shared landing predicate
+    (:func:`_integration_target_landing_hold` over :func:`unlanded_lane_tips`),
+    the one ``plan-done``'s ``done`` write refuses with ``unlanded_lanes``; a
+    task with no lane rows answers from SQL alone, without Git [DBG-10].
+
+    ``sql_only=True`` never runs Git (the ambiguity hint past its
+    classification cap): any lane row fails closed, since SQL alone proves
+    neither a landed tip nor a scratch-only review lane [CAL-02].
+
+    Unknown is ``False``: a database fault or missing table (a minimal doctor
+    DB without ``worktree_lanes``), an unconfigured runtime or a failed probe
+    never yields a ``close_command``. The write-lock barrier is a caller defect
+    and propagates [CON-21].
+    """
+    if sql_only:
+        try:
+            lane = conn.execute("SELECT 1 FROM worktree_lanes WHERE task_ref = ? LIMIT 1", (task_ref,)).fetchone()
+        except sqlite3.Error:
+            return False
+        return lane is None
+    # The shared predicate reads lane rows by name; doctor passes a plain
+    # read-only connection, so name access is lent for this call only.
+    row_factory = conn.row_factory
+    conn.row_factory = sqlite3.Row
+    try:
+        return _integration_target_landing_hold(conn, task_ref) is None
+    except WriteLockHeldAcrossBlockingWorkError:
+        raise
+    except (sqlite3.Error, OSError, RuntimeError, ValueError, LookupError, subprocess.SubprocessError):
+        return False
+    finally:
+        conn.row_factory = row_factory
+
+
+def onmain_row_remedy(
+    conn: sqlite3.Connection,
+    row: Mapping[str, object] | sqlite3.Row,
+    *,
+    sql_only_lanes: bool = False,
+) -> tuple[str | None, str, int]:
+    """Return ``(close_command, remedy_code, open_findings_count)`` for a live on-main row.
+
+    The single remedy source for ``reap_tasks``, ``doctor`` and the
+    ``shared_primitives`` ambiguity hint. :func:`onmain_stale_remedy` decides
+    first; a ``plan_done_ready`` result must also clear the persistent gates
+    ``plan-done`` applies after its own identity check, so a ``close_command``
+    is only emitted for a row ``plan-done`` actually closes:
+
+    * the stored target is a local ``main``/``master`` spelling
+      (``target_not_plan_done_closeable``);
+    * ``tasks_gc`` has an archive authority, i.e. a parented review row's
+      parent is archived (``parent_archive_required``);
+    * no registered lane of the task holds an unlanded tip
+      (``lanes_must_land_or_discard``), via :func:`_integration_target_landing_hold`,
+      the landing predicate ``plan-done``'s ``done`` write applies.
+      ``sql_only_lanes=True`` keeps this gate Git-free and fails closed on any
+      lane row (see :func:`_onmain_lanes_landed`).
+
+    Transient workspace state (dirty or differently checked-out root) is not
+    modelled; ``plan-done`` re-qualifies and fails closed on it.
+    """
+    task_ref = str(row["task_ref"])
+    open_findings = _count_open_findings_if_tracked(conn, task_ref)
+    command, remedy = onmain_stale_remedy(
+        task_ref,
+        status=str(row["status"]),
+        open_findings_count=open_findings,
+    )
+    if command is None:
+        return None, remedy, open_findings
+    if _normalize_optional_text(_row_value(row, "target_branch")) not in _PLAN_DONE_CLOSEABLE_TARGETS:
+        return None, ONMAIN_REMEDY_TARGET, open_findings
+    if not _onmain_parent_archived(conn, task_ref):
+        return None, ONMAIN_REMEDY_PARENT, open_findings
+    if not _onmain_lanes_landed(conn, task_ref, sql_only=sql_only_lanes):
+        return None, ONMAIN_REMEDY_UNLANDED_LANES, open_findings
+    return command, remedy, open_findings
 
 
 def _maint_on_main_reap_days() -> int:
-    """Return the age threshold for auto-reaping stale MAINT-on-main rows.
+    """Return the age threshold for flagging stale live on-main rows.
 
-      ``WORKBAY_HANDOFF_MAINT_ON_MAIN_REAP_DAYS`` gates the feature; ``0``
-    disables auto-reap. Unset env falls back to :data:`DEFAULT_MAINT_ON_MAIN_REAP_DAYS`.
+    ``WORKBAY_HANDOFF_MAINT_ON_MAIN_REAP_DAYS`` gates the advisory; ``0``
+    disables it. Unset env falls back to :data:`DEFAULT_MAINT_ON_MAIN_REAP_DAYS`.
+    The threshold only selects rows for the
+    ``onmain_stale_explicit_close_required`` advisory; it never closes them.
     """
     raw = resolve_env_alias("WORKBAY_HANDOFF_MAINT_ON_MAIN_REAP_DAYS")
     if raw is None or str(raw).strip() == "":
@@ -3659,43 +3920,52 @@ def _maint_on_main_reap_days() -> int:
         return DEFAULT_MAINT_ON_MAIN_REAP_DAYS
 
 
-def _is_ad_hoc_maint_on_main_row(task_ref: str, target_branch: str | None, *, integration_ref: str = "main") -> bool:
-    """Return True for parentless ad-hoc ``MAINT-*`` rows targeting main."""
-    if not task_ref.startswith("MAINT-"):
-        return False
-    if task_ref.startswith("internal-"):
-        return False
-    return _is_integration_target_branch(target_branch, integration_ref)
-
-
 def _row_is_older_than_days(conn: sqlite3.Connection, updated_at: object, days: int) -> bool:
+    # Fail safe: a NULL or unparseable timestamp (``datetime()`` -> NULL) is
+    # never stale. Positional read: doctor passes a plain read-only connection
+    # without ``sqlite3.Row`` as its row factory.
+    if updated_at is None:
+        return False
     row = conn.execute(
         "SELECT datetime(?) < datetime('now', ?) AS stale",
         (str(updated_at), f"-{days} days"),
     ).fetchone()
-    return bool(row is not None and row["stale"])
+    return bool(row is not None and row[0])
 
 
-def _stale_maint_on_main_closeable(
+def is_stale_live_onmain_row(
     conn: sqlite3.Connection,
-    row: sqlite3.Row,
+    row: Mapping[str, object] | sqlite3.Row,
+    *,
     integration_ref: str = "main",
+    days: int | None = None,
 ) -> tuple[bool, str]:
-    """Age is a retention threshold, never a completion signal for live work."""
-    if row["status"] != HandoffStatus.DONE.value:
+    """Return ``(True, reason)`` for a live on-main row older than the threshold.
+
+    Keyed state first ([GRPH-27]): only ``LIVE_ACTIVE_STATUSES`` rows qualify,
+    then the target must satisfy :func:`is_onmain_row`, then the age gate.
+    ``days`` defaults to :func:`_maint_on_main_reap_days`; ``<= 0`` disables.
+    The result is advisory only: callers must keep the row ``active``.
+
+    The reason names the ``plan-done`` command only when
+    :func:`onmain_row_remedy` says ``plan-done`` closes the row; otherwise it
+    names the ``remedy_code``. The task ref itself is never interpolated.
+    """
+    if row["status"] not in LIVE_ACTIVE_STATUSES:
         return False, ""
-    task_ref = str(row["task_ref"])
-    target_branch = _normalize_optional_text(row["target_branch"])
-    if not _is_ad_hoc_maint_on_main_row(task_ref, target_branch, integration_ref=integration_ref):
+    target_branch = row["target_branch"]
+    if not is_onmain_row(None if target_branch is None else str(target_branch), integration_ref=integration_ref):
         return False, ""
-    if _count_open_findings(conn, task_ref) > 0:
+    threshold = _maint_on_main_reap_days() if days is None else days
+    if threshold <= 0:
         return False, ""
-    days = _maint_on_main_reap_days()
-    if days <= 0:
+    if not _row_is_older_than_days(conn, row["updated_at"], threshold):
         return False, ""
-    if not _row_is_older_than_days(conn, row["updated_at"], days):
-        return False, ""
-    return True, f"stale MAINT-on-main row older than {days} days with no open findings"
+    command, remedy, _open = onmain_row_remedy(conn, row)
+    prefix = f"{ONMAIN_STALE_REASON_CODE}: live on-main row older than {threshold} days; age never completes live work"
+    if command is not None:
+        return True, f"{prefix}, close explicitly with `{command}`"
+    return True, f"{prefix} (remedy={remedy})"
 
 
 def planning_completion_hold_reason(
@@ -3906,7 +4176,7 @@ def task_completion_hold_reason(
         return "task status unknown"
     if not branch:
         return "target branch unknown"
-    integration_target = _is_integration_target_branch(branch, integration_ref)
+    integration_target = is_onmain_row(branch, integration_ref=integration_ref)
     if supersession_receipt is not None and (
         not explicit_completion
         or integration_target
@@ -4056,7 +4326,7 @@ def _reap_hold(code: str, detail: str) -> str:
 
 def _reap_reason_code(reason: str) -> str | None:
     code = reason.split(":", 1)[0]
-    if code in _REAP_HOLD_CODES:
+    if code in _REAP_HOLD_CODES or code == ONMAIN_STALE_REASON_CODE:
         return code
     if reason == "branch missing with no merge proof":
         return "abandonment_unproven"
@@ -4251,7 +4521,7 @@ def _reap_source_names(lanes: Iterable[Mapping[str, object]], target_branch: str
     names = _source_branch_names(target_branch)
     for lane in lanes:
         branch = _normalize_optional_text(lane.get("branch"))
-        if branch and not _is_integration_target_branch(branch, integration_ref):
+        if branch and not is_onmain_row(branch, integration_ref=integration_ref):
             names |= _source_branch_names(branch)
     return names
 
@@ -4522,13 +4792,19 @@ def _classify_live_row(
     task_ref = str(row["task_ref"])
     target_branch = _normalize_optional_text(row["target_branch"])
     target_worktree_path = _normalize_optional_text(row["target_worktree_path"])
+    if is_onmain_row(target_branch, integration_ref=integration_ref):
+        # A live on-main row is never closeable: there is no branch landing to
+        # prove, and age is a retention threshold, never a completion signal
+        # (NoAgeOnlyCompletion / ReapNeverClosesUnlanded). Past the threshold
+        # it stays active with an explicit-close advisory.
+        stale, stale_reason = is_stale_live_onmain_row(conn, row, integration_ref=integration_ref)
+        if stale:
+            return "active", stale_reason
+        if row["status"] in {"review", "blocked"}:
+            return "active", f"task remains {row['status']}"
+        return "active", "main-target maintenance/planning row"
     if row["status"] in {"review", "blocked"}:
         return "active", f"task remains {row['status']}"
-    stale_maint, stale_reason = _stale_maint_on_main_closeable(conn, row, integration_ref)
-    if stale_maint:
-        return "closeable", stale_reason
-    if _is_integration_target_branch(target_branch, integration_ref):
-        return "active", "main-target maintenance/planning row"
     merged = _branch_is_merged(target_branch, integration_ref)
     branch_ref_resolves: bool | None = None
     merge_proof: bool | None | _MergeProofDegraded = None
@@ -4624,6 +4900,13 @@ def _classify_live_rows(
         reason_code = _reap_reason_code(reason) if bucket != "closeable" else None
         if reason_code is not None:
             entry["reason_code"] = reason_code
+        if reason_code == ONMAIN_STALE_REASON_CODE:
+            close_command, remedy_code, open_findings = onmain_row_remedy(conn, row)
+            entry["remedy_code"] = remedy_code
+            entry["open_findings_count"] = open_findings
+            # Only a row plan-done actually closes carries a command.
+            if close_command is not None:
+                entry["close_command"] = close_command
         if bucket == "closeable":
             closeable.append(entry)
         elif bucket == "active":
@@ -4645,9 +4928,15 @@ def _reap_error(result: dict) -> str:
 
 def classify_live_tasks(
     task_ref: str | None = None,
-    integration_ref: str = "main",
+    integration_ref: str | None = None,
 ) -> dict:
-    """Partition live handoff rows into closeable, active, and ambiguous buckets."""
+    """Partition live handoff rows into closeable, active, and ambiguous buckets.
+
+    ``integration_ref=None`` resolves ``origin/HEAD`` exactly like
+    :func:`reap_tasks`, so both report the same on-main membership.
+    """
+    if integration_ref is None:
+        integration_ref = resolve_integration_ref()
     with _get_db_connection() as conn:
         buckets = _classify_live_rows(conn, task_ref=task_ref, integration_ref=integration_ref)
     return _envelope(
@@ -4680,9 +4969,16 @@ def _run_terminal_review_findings_archive() -> BaseException | None:
 def reap_tasks(
     apply: bool = False,
     task_ref: str | None = None,
-    integration_ref: str = "main",
+    integration_ref: str | None = None,
 ) -> dict:
-    """Classify live rows and optionally close+archive the closeable set."""
+    """Classify live rows and optionally close+archive the closeable set.
+
+    ``integration_ref=None`` resolves ``origin/HEAD`` for the configured
+    workspace (:func:`resolve_integration_ref`, ``"main"`` fallback) so the
+    reaper, doctor and ``plan-done`` share one on-main membership.
+    """
+    if integration_ref is None:
+        integration_ref = resolve_integration_ref()
     with _get_db_connection() as conn:
         selected = {
             str(row["task_ref"]): dict(row)
@@ -4690,14 +4986,27 @@ def reap_tasks(
             if task_ref is None or row["task_ref"] == task_ref
         }
         buckets = _classify_live_rows(conn, task_ref=task_ref, integration_ref=integration_ref)
+        reap_days = _maint_on_main_reap_days()
+        # Advisory only: stale live on-main rows stay in ``active`` and are
+        # never in ``closeable``, so the apply loop below cannot touch them.
+        # The remedy (and any close_command) is the one _classify_live_rows
+        # attached from onmain_row_remedy; nothing is recomputed here.
+        advisory_stale_onmain = [
+            {
+                "task_ref": entry["task_ref"],
+                "target_branch": entry.get("target_branch"),
+                "reason_code": ONMAIN_STALE_REASON_CODE,
+                "remedy_code": entry["remedy_code"],
+                **({"close_command": entry["close_command"]} if "close_command" in entry else {}),
+                "open_findings_count": entry["open_findings_count"],
+                "age_days_threshold": reap_days,
+            }
+            for entry in buckets["active"]
+            if entry.get("reason_code") == ONMAIN_STALE_REASON_CODE
+        ]
 
     reaped: list[str] = []
     failed: list[dict[str, object]] = []
-    stale_maint_closeable = [
-        entry
-        for entry in buckets["closeable"]
-        if isinstance((reason := entry.get("reason")), str) and reason.startswith("stale MAINT-on-main row")
-    ]
     if apply:
         for entry in buckets["closeable"]:
             ref = str(entry["task_ref"])
@@ -4790,9 +5099,18 @@ def reap_tasks(
             "reaped": reaped,
             "failed": failed,
             "stale_maint_on_main": {
-                "reap_days": _maint_on_main_reap_days(),
-                "closeable_count": len(stale_maint_closeable),
-                "closeable": stale_maint_closeable,
+                "reap_days": reap_days,
+                # Kept for API compatibility: age never makes a live row
+                # closeable, so these stay empty by construction.
+                "closeable_count": 0,
+                "closeable": [],
+                "advisory_stale_onmain_count": len(advisory_stale_onmain),
+                "advisory_stale_onmain": advisory_stale_onmain,
+                "note": (
+                    "stale live on-main rows are advisory only and never auto-closed; "
+                    "follow each entry's remedy_code (run its close_command only when "
+                    "remedy_code == 'plan_done_ready')"
+                ),
             },
             "plan_cursors": plan_cursor_data,
         },
@@ -5288,7 +5606,7 @@ def _classify_done_nonscratch_handoff_rows(
                     "reason": "done row with no branch pointer; merge status unprovable",
                 }
             )
-        elif _is_integration_target_branch(target_branch):
+        elif is_onmain_row(target_branch):
             hold = _integration_target_landing_hold(conn, ref) or task_completion_hold_reason(
                 task_ref=ref,
                 status="done",
@@ -5715,7 +6033,7 @@ def _done_reap_with_ref_identities(
     identities: _QualifiedRefIdentities | None = None
     unreadable = None
     branch = _normalize_optional_text(row.get("target_branch"))
-    if branch and not _is_integration_target_branch(branch):
+    if branch and not is_onmain_row(branch):
         try:
             identities = _QualifiedRefIdentities.capture(conn, row, "main")
         except _RefUnreadable as exc:
@@ -7364,9 +7682,9 @@ def _arch_c_archive_hold(conn: sqlite3.Connection, row: Mapping[str, object], ki
     if kind == "done_reap":
         if _count_open_findings(conn, str(row["task_ref"])):
             return "done row with open findings"
-        if not branch or not (_is_integration_target_branch(branch) or _branch_is_merged(branch)):
+        if not branch or not (is_onmain_row(branch) or _branch_is_merged(branch)):
             return "done row without current integration evidence"
-        if not _is_integration_target_branch(branch):
+        if not is_onmain_row(branch):
             # The same final-source predicate reap uses (every lane terminal,
             # sibling and remote-tracking refs in integration, roster custody),
             # so a row reap held is not archived by the done-row sweep [GRPH-14].

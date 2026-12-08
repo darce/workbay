@@ -67,6 +67,8 @@ _CANON = {
 # Fallback action surface table used only when ``workbay.cli`` cannot be
 # imported in a minimal environment, ensuring ``permission_audit`` fails closed.
 _FALLBACK_WORKBAY_ACTION_VERBS: tuple[tuple[str, str], ...] = (
+    ("audit-threat-models", "land-branch"),
+    ("audit-threat-models", "land-main"),
     ("continuation", "save"),
     ("finding", "record"),
     ("fleet", "*"),
@@ -81,6 +83,7 @@ _FALLBACK_WORKBAY_ACTION_FLAGS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
 _FALLBACK_WORKBAY_QUERY_VERBS: frozenset[tuple[str, str]] = frozenset(
     {
         ("audit-state-machines", "scan"),
+        ("audit-threat-models", "scan"),
         ("canon-telemetry", "report"),
         ("continuation", "load"),
         ("finding", "list"),

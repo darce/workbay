@@ -3,6 +3,12 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.120] — 2026-12-07
+
+### Changed
+- Synchronized exact stack pins for WorkBay v0.2.5 and raised the canon extra minimum to 0.1.13.
+- Added the audit-threat-models CLI for semantic weakening audits and registered the canon command plugin owner.
+
 ## [0.3.119] - 2026-12-05
 
 ### Changed

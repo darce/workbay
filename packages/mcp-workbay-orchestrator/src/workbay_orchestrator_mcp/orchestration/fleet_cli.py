@@ -3,25 +3,82 @@
 from __future__ import annotations
 
 import argparse
+import errno
+import fcntl
+import http.client
+import io
 import json
 import math
+import os
+import socket
 import sys
 import time
+import webbrowser
+from contextlib import contextmanager
 from pathlib import Path
+from typing import NamedTuple, cast
 
-from workbay_protocol.cli_contract import JsonArgumentParser, emit_json, exit_code_for
+from workbay_handoff_mcp.config import RuntimeConfig
+from workbay_protocol.cli_contract import ExitCode, JsonArgumentParser, emit_json
+from workbay_protocol.cli_contract import exit_code_for as protocol_exit_code_for
 
 from . import fleet_lineage
 from .fleet_snapshot import (
     NATIVE_RETIRE_FAILED_EXIT,
+    _open_fleet_cache,
+    _open_fleet_ledger,
     _vm_unknown,
     build_lineage_tree,
     build_snapshot,
+    inherited_snapshot_ledger,
+    pinned_snapshot_ledger,
     read_snapshot_cache,
     retire_native_groups,
     retire_native_groups_on_sigterm,
     write_snapshot_cache,
 )
+
+_REFRESH_COLLECTION_ENV = "WORKBAY_FLEET_REFRESH_COLLECTION"
+_FLEET_PROBE_SECONDS = 1.0
+_IDENTITY_PROBE_BYTES = 64 * 1024
+_SNAPSHOT_PROBE_BYTES = 1024 * 1024
+_DAEMON_USAGE_ERRORS = {"studio_unavailable", "stale_executable", "loaded_identity_unverified", "incompatible_startup"}
+
+
+_STATE_DIR_ENV = "WORKBAY_HANDOFF_STATE_DIR"
+
+
+@contextmanager
+def _collect_from_ledger(state_dir):
+    """Point in-process collection at the pinned canonical ledger path."""
+    value = str(state_dir)
+    if value != value.rstrip():
+        value = f"{value}{os.sep}."  # RuntimeConfig strips the environment value.
+    previous = os.environ.get(_STATE_DIR_ENV)
+    os.environ[_STATE_DIR_ENV] = value
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop(_STATE_DIR_ENV, None)
+        else:
+            os.environ[_STATE_DIR_ENV] = previous
+
+
+def _collect_and_publish(root, *, hours, census_days, vm):
+    """Collect from and publish to one pinned ledger; refuse if its alias moves.
+
+    Collection reads the ledger through the pinned descriptor (in a child that
+    inherits it), so a ledger path swapped and restored mid-collection cannot
+    supply another directory's observations.
+    """
+    with pinned_snapshot_ledger(root) as ledger:
+        with _collect_from_ledger(ledger.directory):
+            snapshot = build_snapshot(root, hours=hours, census_days=census_days, vm=vm, ledger=ledger)
+        if not vm:
+            snapshot = dict(snapshot, vm=_vm_unknown(), host_only=True)
+        write_snapshot_cache(root, snapshot, ledger=ledger)
+    return snapshot
 
 
 def _positive(value):
@@ -249,18 +306,14 @@ def _summarize_command(argv):
     operation.add_argument("--import", dest="results", type=Path)
     args = parser.parse_args(argv)
     try:
-        # Exact cached observation; do not refresh or infer missing work.
-        snapshot = json.loads((args.root / ".task-state/fleet/snapshot.json").read_bytes())
-        if not isinstance(snapshot, dict) or not isinstance(snapshot.get("passes", []), list):
-            raise ValueError("invalid snapshot")
         count = (
-            emit_summary_batch(args.root, snapshot, args.emit_batch)
+            emit_summary_batch(args.root, None, args.emit_batch)
             if args.emit_batch
-            else import_summary_results(args.root, snapshot, args.results)
+            else import_summary_results(args.root, None, args.results)
         )
         print(json.dumps({"rows": count}))
         return 0
-    except (OSError, ValueError, TypeError, KeyError) as exc:
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
         print(f"workbay fleet summarize: {exc}", file=sys.stderr)
         return 2
 
@@ -360,6 +413,14 @@ def _checklist_command(argv):
         return 2
 
 
+def exit_code_for(result: dict) -> ExitCode:
+    """Map Fleet refusals that require a configuration change to CLI usage."""
+    error = result.get("error")
+    if result.get("ok") is False and isinstance(error, dict) and error.get("kind") in _DAEMON_USAGE_ERRORS:
+        return ExitCode.USAGE
+    return protocol_exit_code_for(result)
+
+
 def _daemon_command(argv: list[str]) -> int:
     from .fleet_launchd import DEFAULT_PORT, manage_daemon
 
@@ -376,15 +437,245 @@ def _daemon_command(argv: list[str]) -> int:
     result = manage_daemon(args.operation, workspace_root=args.root, port=args.port)
     if args.json:
         emit_json(result)
-    elif result["ok"]:
+    if not result["ok"]:
+        error = result["error"]
+        if not args.json or error["kind"] == "studio_unavailable":
+            print(error["message"], file=sys.stderr)
+    elif not args.json:
         endpoint = f" at 127.0.0.1:{result['port']}" if result["port"] is not None else ""
         print(f"{result['label']} {result['state']}{endpoint}")
-    else:
-        print(result["error"]["message"], file=sys.stderr)
     return int(exit_code_for(result))
 
 
+def _probe_time_left(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Fleet identity probe timed out")
+    return remaining
+
+
+class _FleetProbeStream(io.RawIOBase):
+    """Give HTTPResponse a byte budget and one deadline across all socket reads."""
+
+    def __init__(self, connection: socket.socket, deadline: float, limit: int) -> None:
+        super().__init__()
+        self.connection = connection
+        self.deadline = deadline
+        self.remaining = limit
+
+    def makefile(self, _mode: str) -> io.BufferedReader:
+        return io.BufferedReader(self)
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer) -> int:
+        if self.remaining <= 0:
+            raise ValueError("Fleet probe exceeded its byte limit")
+        self.connection.settimeout(_probe_time_left(self.deadline))
+        chunk = self.connection.recv(min(len(buffer), self.remaining))
+        buffer[:len(chunk)] = chunk
+        self.remaining -= len(chunk)
+        return len(chunk)
+
+
+def _read_fleet_probe(port: int, route: str, deadline: float, limit: int) -> tuple[int, bytes]:
+    # Use the literal loopback address directly. There is no redirect or proxy client.
+    address = "127.0.0.1"
+    with socket.create_connection((address, port), timeout=_probe_time_left(deadline)) as connection:
+        connection.settimeout(_probe_time_left(deadline))
+        connection.sendall(
+            f"GET /api/fleet/{route} HTTP/1.1\r\nHost: {address}:{port}\r\nConnection: close\r\n\r\n".encode("ascii")
+        )
+        stream = _FleetProbeStream(connection, deadline, limit)
+        with http.client.HTTPResponse(cast(socket.socket, stream)) as response:
+            response.begin()
+            if response.status != 200:
+                return response.status, b""
+            body = response.read(limit + 1)
+            if response.length or len(body) > limit:
+                raise ValueError("Fleet probe received an incomplete or oversized response")
+            return response.status, body
+
+
+class _FleetEndpoint(NamedTuple):
+    root: object
+    legacy: bool
+    scoped_brief_header: bool
+    state_dir_matches: bool | None = None
+    scoped_ledger_header: bool = False
+
+    @property
+    def has_scoped_headers(self) -> bool:
+        return self.scoped_brief_header and self.scoped_ledger_header
+
+
+def _launch_agent_owns_fleet(
+    port: int, workspace_root: Path, deadline: float, *, daemon_status: dict | None = None,
+) -> bool:
+    from . import fleet_launchd
+
+    if daemon_status is None:
+        daemon_status = fleet_launchd.manage_daemon(
+            "status", workspace_root=workspace_root, port=port, status_timeout=_probe_time_left(deadline),
+        )
+    return fleet_launchd._loaded_state_dir_matches(daemon_status, workspace_root) and fleet_launchd._daemon_owns_listener(
+        daemon_status, workspace_root, port, timeout=_probe_time_left(deadline),
+    )
+
+
+def _probe_running_fleet(
+    port: int, workspace_root: Path, *, daemon_status: dict | None = None,
+) -> _FleetEndpoint | None:
+    """Read Fleet identity, or read a legacy snapshot from a verified Fleet job."""
+    deadline = time.monotonic() + _FLEET_PROBE_SECONDS
+    try:
+        status, body = _read_fleet_probe(port, "identity", deadline, _IDENTITY_PROBE_BYTES)
+        legacy = status == 404
+        if legacy:
+            if not _launch_agent_owns_fleet(port, workspace_root, deadline, daemon_status=daemon_status):
+                return None
+            status, body = _read_fleet_probe(port, "snapshot", deadline, _SNAPSHOT_PROBE_BYTES)
+        if status != 200:
+            return None
+        document = json.loads(body)
+        if not isinstance(document, dict) or type(document.get("schema_version")) is not int:
+            return None
+        if document["schema_version"] != 1:
+            return None
+        if legacy:
+            if (
+                document.get("state") not in ("fresh", "partial", "stale", "unknown")
+                or not isinstance(document.get("lanes"), list)
+                or not isinstance(document.get("passes"), list)
+            ):
+                return None
+        elif document.get("kind") != "fleet":
+            return None
+        state_dir_matches = None
+        if not legacy and "state_dir" in document:
+            state_dir_matches = _fleet_path_matches(document["state_dir"], RuntimeConfig.for_repo(workspace_root).state_dir)
+        return _FleetEndpoint(
+            document.get("root"), legacy, not legacy and document.get("scoped_brief_header") is True, state_dir_matches,
+            not legacy and document.get("scoped_ledger_header") is True,
+        )
+    except ConnectionRefusedError:
+        raise
+    except (OSError, ValueError, http.client.HTTPException, RecursionError):
+        return None
+
+
+def _same_fleet_path(path: str, selected: Path) -> bool:
+    """Compare existing filesystem objects, with exact spelling for unresolved paths."""
+    try:
+        return os.path.samefile(path, selected)
+    except (OSError, ValueError):
+        return path == str(selected)
+
+
+def _fleet_path_matches(path: object, selected: Path) -> bool:
+    return (
+        isinstance(path, str) and os.path.isabs(path)
+        and not any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in path)
+        and _same_fleet_path(path, selected)
+    )
+
+
+def _open_running_fleet(workspace_root: Path, port: int, *, open_browser: bool, reuse: bool) -> bool:
+    from . import fleet_launchd
+
+    status = fleet_launchd.manage_daemon("status", workspace_root=workspace_root, port=port or fleet_launchd.DEFAULT_PORT)
+    if status.get("state") not in ("running", "loaded"):
+        return False
+    existing_port = fleet_launchd.matching_daemon_port(status, workspace_root, port or None)
+    if existing_port is None:
+        return False
+    if "loaded_state_dir_override" not in status:
+        raise RuntimeError(
+            f"The Fleet daemon on port {existing_port} could not verify its loaded state directory. "
+            "Run `workbay fleet daemon install` with the intended WORKBAY_HANDOFF_STATE_DIR."
+        )
+    if not (
+        fleet_launchd._state_dir_matches(workspace_root, status.get("state_dir_override"))
+        and fleet_launchd._loaded_state_dir_matches(status, workspace_root)
+    ):
+        raise RuntimeError(
+            f"The Fleet daemon on port {existing_port} uses a different state directory. "
+            "Run `workbay fleet daemon install` with the intended WORKBAY_HANDOFF_STATE_DIR."
+        )
+    try:
+        existing = _probe_running_fleet(existing_port, workspace_root, daemon_status=status)
+    except ConnectionRefusedError:
+        existing = None
+    if existing is None or not _fleet_path_matches(existing.root, workspace_root):
+        raise RuntimeError(
+            f"The matching Fleet daemon on port {existing_port} is still starting or unreachable. "
+            "Run `workbay fleet daemon status` for details."
+        )
+    if existing.state_dir_matches is False:
+        raise RuntimeError(
+            f"The Fleet server responding on port {existing_port} uses a different state directory. "
+            "Stop that server or pass `--port <other>`."
+        )
+    if not reuse:
+        return False
+    if (
+        existing.state_dir_matches is None and not existing.legacy
+        and not fleet_launchd._daemon_owns_listener(status, workspace_root, existing_port, timeout=_FLEET_PROBE_SECONDS)
+    ):
+        raise RuntimeError(
+            f"Port {existing_port} does not have a verified Fleet LaunchAgent listener. "
+            "Run `workbay fleet daemon status` for details."
+        )
+
+    url = f"http://127.0.0.1:{existing_port}/#/fleet"
+    print(json.dumps({"url": url}), flush=True)
+    if open_browser:
+        try:
+            webbrowser.open(url)
+        except (webbrowser.Error, OSError):
+            pass
+    return True
+
+
+def _snapshot_has_writer(workspace_root: Path) -> bool:
+    # Check an existing cache directory without creating it or taking a writer lease.
+    try:
+        with _open_fleet_ledger(workspace_root) as ledger, _open_fleet_cache(ledger) as fleet_fd:
+            try:
+                fcntl.flock(fleet_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                    raise
+                return True
+    except FileNotFoundError:
+        return False
+    return False
+
+
+def _serve_fresh_fleet(argv: list[str], *, vm: bool, hours: float, census_days: float) -> int:
+    from .fleet_launchd import STUDIO_INSTALL_REMEDY
+
+    previous = os.environ.get(_REFRESH_COLLECTION_ENV)
+    # Studio starts an isolated collector process for each refresh.
+    os.environ[_REFRESH_COLLECTION_ENV] = f"{int(vm)} {hours} {census_days}"
+    try:
+        from workbay_canvas_mcp.cli import serve_fleet
+
+        return serve_fleet(argv)
+    except ImportError:
+        print(STUDIO_INSTALL_REMEDY, file=sys.stderr)
+        return 2
+    finally:
+        if previous is None:
+            os.environ.pop(_REFRESH_COLLECTION_ENV, None)
+        else:
+            os.environ[_REFRESH_COLLECTION_ENV] = previous
+
+
 def workbay_front_door(argv=None) -> int:
+    from . import fleet_launchd
+
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv[:1] == ["summarize"]:
         return _summarize_command(argv[1:])
@@ -400,66 +691,114 @@ def workbay_front_door(argv=None) -> int:
         return fleet_watch.main(argv[1:])
     parser = argparse.ArgumentParser(
         prog="workbay fleet",
-        description="Launch graphical Fleet with read-only VM inventory; use --json or --text for finite output.",
+        description=(
+            "Launch the Fleet desktop app on macOS or the browser UI on other platforms. "
+            "Use --web for the browser UI on macOS, or --json or --text for finite output."
+        ),
         epilog="Use 'workbay fleet daemon --help' to manage the macOS LaunchAgent.",
     )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--json", action="store_true")
     mode.add_argument("--text", action="store_true", help="finite text table")
-    mode.add_argument("--serve", action="store_true", help="Refresh and launch Fleet (the default).")
+    mode.add_argument(
+        "--serve", action="store_true", help="Refresh and serve the Fleet web UI without opening a browser by default."
+    )
+    mode.add_argument(
+        "--web", action="store_true", help="Open the Fleet web UI, reusing a matching macOS daemon when available."
+    )
     parser.add_argument("--root", type=Path, default=Path.cwd())
-    parser.add_argument("--hours", type=_positive, default=24)
-    parser.add_argument("--census-days", type=_positive, default=7)
+    parser.add_argument("--hours", type=_positive, default=None)
+    parser.add_argument("--census-days", type=_positive, default=None)
     parser.add_argument("--no-cache", action="store_true", help="refresh without writing the snapshot cache")
     parser.add_argument("--cached", action="store_true", help="read existing cache without refreshing")
+    parser.add_argument(fleet_launchd._STUDIO_PROBE_FLAG, action="store_true", help=argparse.SUPPRESS)
     parser.add_argument(
         "--vm",
         action=argparse.BooleanOptionalAction,
-        default=True,
+        default=None,
         help="observe VM inventory (default on); --no-vm skips SSH",
     )
-    parser.add_argument("--port", type=int, default=0, help="Web port (default: 0, a free port).")
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=0,
+        help="Fleet port (0 uses the LaunchAgent default port or a free port for web).",
+    )
     browser = parser.add_mutually_exclusive_group()
     browser.add_argument("--open", dest="open_browser", action="store_true")
     browser.add_argument("--no-open", dest="open_browser", action="store_false")
     parser.set_defaults(open_browser=None)
     args = parser.parse_args(argv)
-    if args.serve and (args.cached or args.no_cache):
-        parser.error("--serve requires a refreshed, written snapshot")
-    serve = not (args.json or args.text or args.cached or args.no_cache)
-    try:
-        snapshot = (
-            read_snapshot_cache(args.root)
-            if args.cached
-            else build_snapshot(args.root, hours=args.hours, census_days=args.census_days, vm=args.vm)
-        )
-        if snapshot is None:
-            print("workbay fleet: snapshot cache missing", file=sys.stderr)
-            return 2
-        if not args.vm:
-            snapshot = dict(snapshot, vm=_vm_unknown(), host_only=True)
-        if not args.cached and not args.no_cache:
-            write_snapshot_cache(args.root, snapshot)
-        if serve:
-            launch = ["--workspace-root", str(args.root), "--port", str(args.port)]
-            if args.open_browser is not None:
-                launch.append("--open" if args.open_browser else "--no-open")
-            try:
-                from workbay_canvas_mcp.cli import serve_fleet
+    if args.launchd_preflight:
+        return fleet_launchd._studio_startup_probe()
+    if (args.serve or args.web) and (args.cached or args.no_cache):
+        flag = "--web" if args.web else "--serve"
+        parser.error(f"{flag} requires a refreshed, written snapshot")
+    finite = args.json or args.text or args.cached or args.no_cache
+    web_requested = args.serve or args.web or args.open_browser is not None
+    collection_requested = any(value is not None for value in (args.vm, args.hours, args.census_days))
+    if sys.platform == "darwin" and not finite and not web_requested and not collection_requested:
+        from . import fleet_app
+        from .fleet_launchd import DEFAULT_PORT
 
-                return serve_fleet(launch)
-            except ImportError:
+        if not 0 <= args.port <= 65535:
+            parser.error("--port must be between 0 and 65535")
+        return fleet_app.launch_native_app(workspace_root=args.root, port=args.port or DEFAULT_PORT)
+
+    try:
+        open_browser = args.open_browser
+        if open_browser is None and (args.serve or args.web):
+            open_browser = args.web
+        if sys.platform == "darwin" and not finite and not args.serve:
+            if _open_running_fleet(args.root, args.port, open_browser=open_browser, reuse=not collection_requested):
+                return 0
+            if _snapshot_has_writer(args.root):
                 print(
-                    "workbay fleet --serve needs Studio; from a checkout run: bash scripts/install-workbay-studio.sh <checkout>",
+                    "workbay fleet: the snapshot writer is already active for this workspace. "
+                    "Run `workbay fleet daemon status` for details.",
                     file=sys.stderr,
                 )
-                print("Or run: make dogfood DOGFOOD_SOURCE=worktree DOGFOOD_STUDIO=1", file=sys.stderr)
                 return 2
+
+        vm = True if args.vm is None else args.vm
+        hours = 24 if args.hours is None else args.hours
+        census_days = 7 if args.census_days is None else args.census_days
+        if args.cached or args.no_cache:
+            if args.cached:
+                snapshot = read_snapshot_cache(args.root)
+            else:
+                # A Fleet writer's collector reads only the ledger descriptor it passed.
+                inherited = inherited_snapshot_ledger(args.root)
+                pinned = {} if inherited is None else {"ledger": inherited}
+                snapshot = build_snapshot(args.root, hours=hours, census_days=census_days, vm=vm, **pinned)
+            if snapshot is None:
+                print("workbay fleet: snapshot cache missing", file=sys.stderr)
+                return 2
+            if not vm:
+                snapshot = dict(snapshot, vm=_vm_unknown(), host_only=True)
+        else:
+            # Pin the ledger before collection and publish through that descriptor.
+            snapshot = _collect_and_publish(args.root, hours=hours, census_days=census_days, vm=vm)
+        if not finite:
+            launch = ["--workspace-root", str(args.root), "--port", str(args.port)]
+            if open_browser is not None:
+                launch.append("--open" if open_browser else "--no-open")
+            return _serve_fresh_fleet(launch, vm=vm, hours=hours, census_days=census_days)
         print(json.dumps(snapshot, sort_keys=True, allow_nan=False) if args.json else _text(snapshot))
         return 0  # An explicit UNKNOWN/partial observation is a valid report, not admission authorization.
     except (OSError, ValueError, RuntimeError) as exc:
         print(f"workbay fleet: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
+
+
+def _refresh_collector_args(argv: list[str]) -> list[str]:
+    settings = os.environ.get(_REFRESH_COLLECTION_ENV)
+    if settings is None or argv[:2] != ["--json", "--no-cache"]:
+        return argv
+    vm, hours, census_days = settings.split()
+    if vm not in ("0", "1"):
+        raise ValueError("expected a Fleet refresh VM setting of 0 or 1")
+    return ["--vm" if vm == "1" else "--no-vm", f"--hours={hours}", f"--census-days={census_days}", *argv]
 
 
 def _main() -> int:
@@ -470,7 +809,12 @@ def _main() -> int:
     """
     retire_native_groups_on_sigterm()
     try:
-        status = workbay_front_door()
+        argv = _refresh_collector_args(sys.argv[1:])
+    except ValueError as exc:
+        print(f"workbay fleet: invalid refresh collection settings: {exc}", file=sys.stderr)
+        status = 2
+    else:
+        status = workbay_front_door(argv)
     finally:
         leaked = retire_native_groups()
         for failure in leaked:

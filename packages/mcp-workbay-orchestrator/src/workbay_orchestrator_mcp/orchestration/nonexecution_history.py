@@ -63,6 +63,13 @@ _SUPERSEDED_UNKNOWN = "nonexecution_superseded_execution_unknown"
 _ATTESTATION_REQUIRED = "trusted_attestation_required"
 _ADMITTED_CRASH = "admitted_crash"
 _ENGINE_REFUSAL_UNPROVEN = "nonexecution_engine_refusal_unproven"
+# Issue #63 / Blocker #121: a terminal settled pass whose superseded
+# predecessors never recorded a request. Non-execution of those predecessors
+# is unprovable, so the disposition is an operator-attested abandonment that
+# charges each of them as executed (conservative) and keeps the terminal pass
+# in history; it never proves non-execution and never erases history.
+LEGACY_SUPERSEDED_ABANDONABLE = "legacy_superseded_abandonable"
+_LEGACY_ABANDONMENT_SCHEMA = "workbay/offload-legacy-superseded-abandonment@1"
 
 
 def _require(value, reason):
@@ -114,9 +121,30 @@ def _entry_exists(path):
     return True
 
 
+# Receipts retain the original pass record base64-encoded (4/3 of it) beside an
+# identity whose strings are copied from that record; JSON re-encoding can
+# escape each one at most a few times over. One bound, used by the publisher
+# and by every receipt reader, keeps any record admitted at the pass bound
+# readable as retained custody (T2-08, [RES-19]).
+_RECEIPT_OVERHEAD_BYTES = 64 * 1024
+_RECEIPT_STAGING_PREFIX = ".receipt-"
+
+
+def receipt_limit() -> int:
+    """The custody-receipt byte bound, read at call time from the pass bound."""
+    from . import invocation_disposition
+
+    return 4 * int(invocation_disposition._LIMIT) + _RECEIPT_OVERHEAD_BYTES
+
+
 def _private_bytes(path):
     # Same owner-only canonical host custody as approval/dispatch authority.
-    raw = regular_bytes(path)
+    from .custody_disposition import _reconcile_staging_links
+
+    # A staging name an interrupted publisher left on the committed inode is
+    # dropped first; any unrelated extra link still fails the strict reader.
+    _reconcile_staging_links(Path(path), prefix=_RECEIPT_STAGING_PREFIX)
+    raw = regular_bytes(path, limit=receipt_limit())
     for p in (path, path.parent):
         info = p.stat()
         _require(info.st_uid == os.getuid() and not info.st_mode & 0o077, "nonexecution_custody_invalid")
@@ -124,12 +152,20 @@ def _private_bytes(path):
 
 
 def _append(path, raw):
-    """Publish complete bytes without replacing an existing identity."""
+    """Publish complete bytes once, crash-recoverably, never replacing an identity.
+
+    Bytes the strict reader would refuse are never published. The fully
+    synced staging file is linked to the final name and its staging name is
+    unlinked before the directory sync; a crash between the two leaves a
+    same-inode staging link that :func:`_private_bytes` reconciles on the next
+    read or retry (T2-09, [RES-19]).
+    """
+    _require(len(raw) <= receipt_limit(), "nonexecution_receipt_too_large")
     ensure_state_directory(path.parent)
     if os.path.lexists(path):
         _require(_private_bytes(path) == raw, "nonexecution_identity_conflict")
         return
-    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".receipt-", delete=False) as stream:
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=_RECEIPT_STAGING_PREFIX, delete=False) as stream:
         temporary = Path(stream.name)
         try:
             stream.write(raw)
@@ -138,7 +174,9 @@ def _append(path, raw):
             try:
                 os.link(temporary, path)
             except FileExistsError:
+                temporary.unlink(missing_ok=True)
                 _require(_private_bytes(path) == raw, "nonexecution_identity_conflict")
+            temporary.unlink(missing_ok=True)
             fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
             try:
                 os.fsync(fd)
@@ -1116,7 +1154,88 @@ def _validate_superseded_invocations(prior, pass_id, current_token, reason):
         tokens.add(token)
 
 
+def _legacy_superseded_candidate(state) -> bool:
+    """A terminal settled pass carrying at least one request-less predecessor."""
+    prior = state.get("superseded_invocations")
+    return (
+        state.get("status") == "done"
+        and isinstance(state.get("result"), dict)
+        and isinstance(prior, list)
+        and bool(prior)
+        and any(isinstance(item, dict) and item.get("completion_config") is None for item in prior)
+    )
+
+
+def _legacy_superseded_subject(repo, state_dir, pass_id, state, raw):
+    """Exact-record identity for the conservative legacy abandonment (Issue #63).
+
+    Binds the original bytes (``record_sha256``), the complete ordered
+    predecessor lineage and the current invocation. The charge counts every
+    request-less predecessor as executed with UNKNOWN usage; nothing is
+    excluded from history and no non-execution conclusion follows.
+    """
+    reason = _SUPERSEDED_UNKNOWN
+    _require(administrative_view(state_dir, pass_id, state, raw) is None, "nonexecution_closed_unknown")
+    token = state.get("invocation_token")
+    _require(isinstance(token, str) and re.fullmatch("[0-9a-f]{32}", token), reason)
+    prior = state["superseded_invocations"]
+    _validate_superseded_invocations(prior, pass_id, token, reason)
+    result = state["result"]
+    binding = state.get("lane_cycle_binding")
+    _require(binding is None or isinstance(binding, dict), reason)
+    branch = state.get("branch")
+    bound = (binding or {}).get("branch")
+    _require(branch is None or bound is None or branch == bound, "nonexecution_binding_mismatch")
+    task_ref, lane_id = state.get("task_ref"), state.get("lane_id")
+    _require(
+        all(isinstance(value, str) and value for value in (task_ref, lane_id))
+        and result.get("pass_id", pass_id) == pass_id
+        and result.get("task_ref", task_ref) == task_ref
+        and result.get("lane_id", lane_id) == lane_id,
+        "nonexecution_result_contradiction",
+    )
+    unknown = [item["invocation_token"] for item in prior if item["completion_config"] is None]
+    identity = dict(
+        repository=str(authority(repo)),
+        pass_id=pass_id,
+        task_ref=task_ref,
+        lane_id=lane_id,
+        branch=branch if branch is not None else bound,
+        invocation_token=token,
+        superseded_invocations=prior,
+        record_sha256=_sha(raw),
+        charge=dict(
+            policy="conservative",
+            execution="UNKNOWN",
+            charged_invocations=unknown,
+            charged_rounds=len(unknown),
+            excluded_from_history=False,
+        ),
+    )
+    return identity, LEGACY_SUPERSEDED_ABANDONABLE
+
+
+def legacy_hold_token(identity):
+    """The CustodyDisposition hold token an operator attests for this record."""
+    from .custody_disposition import legacy_superseded_token
+
+    return legacy_superseded_token(identity)
+
+
+def _legacy_attestation_bytes(repo, identity, expected_sha256=None):
+    from .custody_disposition import DispositionRefused, operator_attestation_bytes
+
+    try:
+        return operator_attestation_bytes(
+            repo, legacy_hold_token(identity), "abandon_conservative_charge", expected_sha256=expected_sha256
+        )
+    except DispositionRefused as exc:
+        raise NonexecutionHold(str(exc)) from exc
+
+
 def _attestation_subject(repo, state_dir, pass_id, state, raw, constructor):
+    if constructor is None and _legacy_superseded_candidate(state):
+        return _legacy_superseded_subject(repo, state_dir, pass_id, state, raw)
     if constructor is None:
         _require_clear_disposition(state_dir, pass_id, state, raw)
     prior = state.get("superseded_invocations", [])
@@ -1217,6 +1336,18 @@ def _validate_attestation(raw, identity, record_raw, classification):
 
 
 def _recovery_record(raw, identity, classification, attestation):
+    if classification == LEGACY_SUPERSEDED_ABANDONABLE:
+        # The authenticated 'abandonment' custody receipt: same exact-record
+        # custody contract, distinct schema, explicit conservative charge.
+        return dict(
+            schema=_LEGACY_ABANDONMENT_SCHEMA,
+            identity=identity,
+            classification=classification,
+            record_sha256=_sha(raw),
+            original_base64=base64.b64encode(raw).decode(),
+            attestation_sha256=_sha(attestation),
+            charge=identity["charge"],
+        )
     return dict(
         schema="workbay/offload-nonexecution-recovery@1",
         identity=identity,
@@ -1240,8 +1371,11 @@ def _authenticated_recovery(repo, state_dir, pass_id, state, raw, paths):
     _require(custody.get("record_sha256") == _sha(raw), "nonexecution_custody_mismatch")
     constructor = _authenticated_constructor(repo, state_dir, pass_id, state, raw)
     identity, classification = _attestation_subject(repo, state_dir, pass_id, state, raw, constructor)
-    attestation = _private_bytes(_attestation_path(attestation_path, raw, classification))
-    _validate_attestation(attestation, identity, raw, classification)
+    if classification == LEGACY_SUPERSEDED_ABANDONABLE:
+        attestation = _legacy_attestation_bytes(repo, identity, expected_sha256=custody.get("attestation_sha256"))
+    else:
+        attestation = _private_bytes(_attestation_path(attestation_path, raw, classification))
+        _validate_attestation(attestation, identity, raw, classification)
     _require(
         custody_raw == _encoded(_recovery_record(raw, identity, classification, attestation)),
         "nonexecution_custody_mismatch",
@@ -1263,23 +1397,29 @@ def _authenticated_abandonment(state_dir, pass_id, state, raw) -> bool:
     return True
 
 
-def authenticated_nonexecution(repo, state_dir, pass_id, raw, *, _scan_authority: _ScanAuthority | None = None):
-    """Read-only, exact bytes + current subject + retained authority. No labels."""
+def _authenticated_disposition(repo, state_dir, pass_id, raw, *, _scan_authority: _ScanAuthority | None = None):
+    """Return ``(publication_fenced, nonexecution)`` for these exact bytes.
+
+    The two answers are distinct (RES-19). Every authenticated exact-record
+    disposition fences the original bytes against ordinary publication, while
+    only a non-execution disposition removes the pass from executed history.
+    A legacy abandonment is fenced yet remains executed history.
+    """
     state = _json(raw)
-    if (
-        _authenticated_recovery(
-            repo, state_dir, pass_id, state, raw, _paths(repo, pass_id, scan_auth=_scan_authority)
-        )
-        is not None
-    ):
-        return True
+    recovered = _authenticated_recovery(
+        repo, state_dir, pass_id, state, raw, _paths(repo, pass_id, scan_auth=_scan_authority)
+    )
+    if recovered is not None:
+        # A legacy abandonment settles the predecessor hold only; the
+        # terminal pass remains executed history (conservative charge).
+        return True, recovered[1] != LEGACY_SUPERSEDED_ABANDONABLE
     if _authenticated_abandonment(state_dir, pass_id, state, raw):
-        return True
+        return True, True
     constructor = _authenticated_constructor(repo, state_dir, pass_id, state, raw, scan_auth=_scan_authority)
     prior = state.get("superseded_invocations", [])
     if constructor is not None:
         _require(not prior, _SUPERSEDED_UNKNOWN)
-        return True
+        return True, True
     if state.get("status") == "done" and isinstance(prior, list):
         _require(
             not any(isinstance(item, dict) and item.get("completion_config") is None for item in prior),
@@ -1291,7 +1431,23 @@ def authenticated_nonexecution(repo, state_dir, pass_id, raw, *, _scan_authority
             repo, state_dir, pass_id, _ENGINE_REFUSAL_UNPROVEN, subject_branch=state["lane_cycle_binding"]["branch"]
         )
         raise NonexecutionHold(_ATTESTATION_REQUIRED)
-    return False
+    return False, False
+
+
+def authenticated_nonexecution(repo, state_dir, pass_id, raw, *, _scan_authority: _ScanAuthority | None = None):
+    """Read-only, exact bytes + current subject + retained authority. No labels."""
+    return _authenticated_disposition(repo, state_dir, pass_id, raw, _scan_authority=_scan_authority)[1]
+
+
+def authenticated_publication_fence(repo, state_dir, pass_id, raw) -> bool:
+    """Whether committed exact-record custody makes these original bytes immutable.
+
+    Ordinary publishers (``write_pass_state``) consult this, never the
+    execution classification: a legacy abandonment keeps the pass executed but
+    its receipt binds ``record_sha256``, so a same-invocation rewrite would make
+    every later authentication fail closed. Invalid custody raises.
+    """
+    return _authenticated_disposition(repo, state_dir, pass_id, raw)[0]
 
 
 def authenticated_current_invocation(repo, state_dir, pass_id, raw) -> bool:
@@ -1300,15 +1456,21 @@ def authenticated_current_invocation(repo, state_dir, pass_id, raw) -> bool:
     A constructor proof covers the current invocation alone. Use
     ``authenticated_nonexecution`` for whole-pass classification.
     """
-    return _authenticated_invocation_scope(repo, state_dir, pass_id, _json(raw), raw) is not None
+    scope = _authenticated_invocation_scope(repo, state_dir, pass_id, _json(raw), raw)
+    return scope is not None and scope != "legacy_abandonment"
 
 
 def _authenticated_invocation_scope(
     repo, state_dir, pass_id, state, raw
-) -> Literal["recovery", "abandonment", "constructor"] | None:
-    """Resolve committed whole-pass custody before current-only proof."""
-    if _authenticated_recovery(repo, state_dir, pass_id, state, raw, _paths(repo, pass_id)) is not None:
-        return "recovery"
+) -> Literal["recovery", "abandonment", "legacy_abandonment", "constructor"] | None:
+    """Resolve committed whole-pass custody before current-only proof.
+
+    ``legacy_abandonment`` authenticates only the conservative charge of
+    request-less predecessors; it proves nothing about the current invocation.
+    """
+    recovered = _authenticated_recovery(repo, state_dir, pass_id, state, raw, _paths(repo, pass_id))
+    if recovered is not None:
+        return "legacy_abandonment" if recovered[1] == LEGACY_SUPERSEDED_ABANDONABLE else "recovery"
     if _authenticated_abandonment(state_dir, pass_id, state, raw):
         return "abandonment"
     constructor = _authenticated_constructor(repo, state_dir, pass_id, state, raw)
@@ -1576,13 +1738,64 @@ def _recovery_lock(state_dir, pass_id):
         raise NonexecutionHold(exc.reason) from exc
 
 
-def reconcile(
-    repo, state_dir, pass_id, *, operation="inspect", expected_record_sha256=None, expected_attestation_sha256=None
+# CustodyDisposition actions that commit through ``reconcile('apply')`` and the
+# classifications each may commit or acknowledge (API-04).
+_ACTION_CLASSIFICATIONS = {
+    "abandon_conservative_charge": frozenset({LEGACY_SUPERSEDED_ABANDONABLE}),
+    "proven_nonexec_recovery": frozenset({"preview", "pre_model_refusal", _ADMITTED_CRASH}),
+}
+
+
+class _ApplyMismatch(ValueError):
+    """A typed apply refusal: the request is not the committed/committable identity."""
+
+    def __init__(self, status, reason):
+        super().__init__(reason)
+        self.status = status
+
+
+def _require_exact_apply(
+    raw, classification, attestation_sha256, *, action, expected_classification, expected_record, expected_attestation
 ):
-    """SDK inspect/apply consumes authority; it cannot create an attestation."""
+    """Match every apply, including replay, to one exact authenticated identity.
+
+    A stale record digest is ``stale``; any other disagreement (action,
+    classification, operator attestation) is ``conflict``. Neither result
+    acknowledges the request, and neither writes.
+    """
+    if action is not None and classification not in _ACTION_CLASSIFICATIONS.get(action, ()):
+        raise _ApplyMismatch("conflict", "nonexecution_apply_action_conflict")
+    if expected_classification is not None and expected_classification != classification:
+        raise _ApplyMismatch("conflict", "nonexecution_apply_classification_conflict")
+    if expected_record != _sha(raw):
+        raise _ApplyMismatch("stale", "nonexecution_apply_stale_record")
+    if expected_attestation != attestation_sha256:
+        raise _ApplyMismatch("conflict", "nonexecution_apply_attestation_conflict")
+
+
+def reconcile(
+    repo,
+    state_dir,
+    pass_id,
+    *,
+    operation="inspect",
+    expected_record_sha256=None,
+    expected_attestation_sha256=None,
+    action=None,
+    expected_classification=None,
+):
+    """SDK inspect/apply consumes authority; it cannot create an attestation.
+
+    ``apply`` (first commit and every replay) succeeds only for the exact
+    authenticated identity: action, classification, record digest and
+    operator attestation digest. Mismatches return typed ``stale`` or
+    ``conflict`` results.
+    """
     result = dict(ok=False, status="hold", pass_id=pass_id, outcome="nonexecution_hold")
     try:
-        _require(operation in ("inspect", "apply"), "nonexecution_invalid_operation")
+        # "preview" is the CustodyDisposition spelling of the read-only inspect.
+        _require(operation in ("inspect", "preview", "apply"), "nonexecution_invalid_operation")
+        _require(action is None or action in _ACTION_CLASSIFICATIONS, "nonexecution_invalid_action")
         path = _pass_path(state_dir, pass_id)
         lock = _recovery_lock(state_dir, pass_id) if operation == "apply" else nullcontext()
         with lock:
@@ -1593,6 +1806,8 @@ def reconcile(
             if recovered is None:
                 constructor = _authenticated_constructor(repo, state_dir, pass_id, state, raw)
                 if constructor is not None and not state.get("superseded_invocations"):
+                    if operation == "apply" and expected_record_sha256 != _sha(raw):
+                        raise _ApplyMismatch("stale", "nonexecution_apply_stale_record")
                     return {
                         **result,
                         "ok": True,
@@ -1608,21 +1823,55 @@ def reconcile(
                 record_sha256=_sha(raw), request_sha256=_sha(_encoded(identity)), classification=classification
             )
             attestation_path, custody_path = paths
+            legacy = classification == LEGACY_SUPERSEDED_ABANDONABLE
+            if legacy:
+                token = legacy_hold_token(identity)
+                result.update(hold_token=token.as_dict(), hold_token_sha256=token.sha256, charge=identity["charge"])
             if recovered is None:
-                attestation_path = _attestation_path(attestation_path, raw, classification)
                 hold = _SUPERSEDED_UNKNOWN if state.get("superseded_invocations") else _ATTESTATION_REQUIRED
-                _require(os.path.lexists(attestation_path), hold)
-                attestation = _private_bytes(attestation_path)
-                _validate_attestation(attestation, identity, raw, classification)
+                if legacy:
+                    # One operator signature: the CustodyDisposition attestation
+                    # for abandon_conservative_charge bound to this exact record.
+                    from .custody_disposition import attestation_path as disposition_attestation_path
+
+                    _require(
+                        os.path.lexists(disposition_attestation_path(repo, token, "abandon_conservative_charge")), hold
+                    )
+                    attestation = _legacy_attestation_bytes(repo, identity)
+                else:
+                    attestation_path = _attestation_path(attestation_path, raw, classification)
+                    _require(os.path.lexists(attestation_path), hold)
+                    attestation = _private_bytes(attestation_path)
+                    _validate_attestation(attestation, identity, raw, classification)
                 _require(regular_bytes(path) == raw, "nonexecution_record_changed")
                 result["attestation_sha256"] = _sha(attestation)
-                if operation == "inspect":
+                if operation in ("inspect", "preview"):
                     return {**result, "ok": True, "status": "ready", "outcome": "nonexecution_recovery_ready"}
-                _require(
-                    expected_record_sha256 == _sha(raw) and expected_attestation_sha256 == _sha(attestation),
-                    "nonexecution_expected_digest_mismatch",
+                _require_exact_apply(
+                    raw,
+                    classification,
+                    _sha(attestation),
+                    action=action,
+                    expected_classification=expected_classification,
+                    expected_record=expected_record_sha256,
+                    expected_attestation=expected_attestation_sha256,
                 )
                 _append(custody_path, _encoded(_recovery_record(raw, identity, classification, attestation)))
+            else:
+                # Replay: the committed receipt was authenticated above; its
+                # attestation digest is the only one this apply may echo.
+                committed = _json(_private_bytes(custody_path)).get("attestation_sha256")
+                result["attestation_sha256"] = committed
+                if operation == "apply":
+                    _require_exact_apply(
+                        raw,
+                        classification,
+                        committed,
+                        action=action,
+                        expected_classification=expected_classification,
+                        expected_record=expected_record_sha256,
+                        expected_attestation=expected_attestation_sha256,
+                    )
             return {
                 **result,
                 "ok": True,
@@ -1630,6 +1879,8 @@ def reconcile(
                 "outcome": "nonexecution_reconciled",
                 "custody_path": str(custody_path),
             }
+    except _ApplyMismatch as exc:
+        return {**result, "status": exc.status, "outcome": f"nonexecution_apply_{exc.status}", "reason": str(exc)}
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         return {**result, "reason": str(exc)}
 

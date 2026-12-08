@@ -23,6 +23,29 @@ def _json(value: Any) -> str:
     return json.dumps(value, sort_keys=True, ensure_ascii=False)
 
 
+# v2 carrier metadata only ``run_review`` mints; a native model must never supply it.
+_ENGINE_CARRIER_KEYS = frozenset({"carrier_schema", "ratchet_context_identity"})
+
+
+def _native_review_carrier(result: dict[str, Any]) -> dict[str, Any]:
+    """The canonical-parser carrier for a native structured review result.
+
+    Retained raw evidence is never rewritten or elided. Raw
+    ``threat_model_escalations`` travel beside the findings (even when there are
+    no findings) and the harvest pipeline converts each exactly once.
+    Canon v0.31.1 [SECD-03]: model-supplied ``carrier_schema`` /
+    ``ratchet_context_identity`` keys are stripped so a non-strict model cannot
+    spoof v2 carrier metadata on the native route.
+    """
+    result = {key: value for key, value in result.items() if key not in _ENGINE_CARRIER_KEYS}
+    if not isinstance(result.get("findings"), list) or result.get("result_parse") == "degraded":
+        return result
+    payload: dict[str, Any] = {"findings": result["findings"]}
+    if isinstance(result.get("threat_model_escalations"), list):
+        payload["threat_model_escalations"] = result["threat_model_escalations"]
+    return {**result, "details": "GROK_REVIEW_FINDINGS_JSON\n" + _json(payload)}
+
+
 def _git(repo: Path, *args: str) -> str:
     return subprocess.run(
         ["git", "-C", str(repo), *args], check=True, text=True, capture_output=True, timeout=5
@@ -534,13 +557,16 @@ def harvest_native_review(repo: Path, receipt: dict, result: dict) -> dict:
                 started_at=host["decision"]["row"]["activated_at"],
                 source_task_subject=host.get("source_task_subject"),
             )
-            from .offload_pass import _PASSING_HARVEST_VERDICTS, _harvest_review_findings, _harvest_verdict
+            from .offload_pass import (
+                _PASSING_HARVEST_VERDICTS,
+                _harvest_review_findings,
+                _harvest_verdict,
+                _threat_model_identity,
+            )
 
-            # The native structured format needs a carrier for the canonical
-            # parser. Retained raw evidence above is never rewritten or elided.
-            carrier = result
-            if isinstance(result.get("findings"), list) and result.get("result_parse") != "degraded":
-                carrier = {**result, "details": "GROK_REVIEW_FINDINGS_JSON\n" + _json(result["findings"])}
+            # internal: the gate's pre-reservation pin scopes this harvest.
+            identity.update(_threat_model_identity(host))
+            carrier = _native_review_carrier(result)
             harvest = _harvest_review_findings(
                 carrier,
                 None,

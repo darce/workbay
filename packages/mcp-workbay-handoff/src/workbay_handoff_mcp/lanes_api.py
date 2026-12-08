@@ -9,6 +9,11 @@ from pydantic import BaseModel, Field, StrictInt
 from workbay_handoff_mcp.coordination_declaration import ExecutionDomain
 
 from .api_contract_shared import ActorParam, TaskRefParam, dump_actor
+from .lanes_custody import branch_lane_consolidation_preview as _branch_lane_consolidation_preview
+from .lanes_custody import consolidate_branch_lanes as _consolidate_branch_lanes
+from .lanes_custody import open_lane as _open_lane
+from .lanes_custody import resolve_lane_by_branch as _resolve_lane_by_branch
+from .lanes_custody import update_lane as _update_lane
 from .lanes_recording import branch_reclaim_candidate_decision_id as _branch_reclaim_candidate_decision_id
 from .lanes_recording import close_lane as _close_lane
 from .lanes_recording import get_lane as _get_lane
@@ -17,11 +22,8 @@ from .lanes_recording import latest_lane_landing as _latest_lane_landing
 from .lanes_recording import latest_reclaim_candidate as _latest_reclaim_candidate
 from .lanes_recording import list_lanes as _list_lanes
 from .lanes_recording import list_lanes_by_branch as _list_lanes_by_branch
-from .lanes_recording import open_lane as _open_lane
 from .lanes_recording import rebind_lane as _rebind_lane
 from .lanes_recording import reclaim_candidate_decision_id as _reclaim_candidate_decision_id
-from .lanes_recording import resolve_lane_by_branch as _resolve_lane_by_branch
-from .lanes_recording import update_lane as _update_lane
 
 # closed_stale is the reaper terminal status the schema stores; include it so
 # the typed port can round-trip every CHECK-legal value. CloseLaneStatus stays
@@ -204,7 +206,11 @@ def dispatch_lanes(payload: LanesOp) -> dict:
     return _list_lanes(**list_kwargs)
 
 
-# Direct public callables for cross-package contract tests.
+# Direct public callables for cross-package contract tests. open_lane,
+# update_lane and resolve_lane_by_branch are the lanes_custody wrappers
+# (Issue #62): every public mutation that registers, moves or reactivates a
+# lane passes the same serialized same-task branch uniqueness guard [CON-11],
+# and resolution honours multi-row consolidation markers.
 open_lane = _open_lane
 update_lane = _update_lane
 close_lane = _close_lane
@@ -213,6 +219,8 @@ list_lanes = _list_lanes
 list_lanes_by_branch = _list_lanes_by_branch
 resolve_lane_by_branch = _resolve_lane_by_branch
 rebind_lane = _rebind_lane
+consolidate_branch_lanes = _consolidate_branch_lanes
+branch_lane_consolidation_preview = _branch_lane_consolidation_preview
 latest_lane_landing = _latest_lane_landing
 latest_reclaim_candidate = _latest_reclaim_candidate
 latest_branch_reclaim_candidate = _latest_branch_reclaim_candidate

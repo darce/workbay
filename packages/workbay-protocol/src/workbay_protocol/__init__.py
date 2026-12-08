@@ -11,6 +11,7 @@ from . import branch_naming as branch_naming  # re-exported submodule
 from . import cli_contract as cli_contract  # re-exported submodule
 from . import release_store as release_store  # re-exported submodule
 from . import review_impact as review_impact  # re-exported submodule
+from . import threat_model as threat_model  # re-exported submodule
 from .bootstrap import BootstrapManifest, OverlayConfigEntry, OverlaySurface
 from .branch_naming import (
     TASK_REF_RE,
@@ -156,4 +157,5 @@ __all__ = [
     "review_impact",
     "run_json_command",
     "runtime_root_path",
+    "threat_model",
 ]

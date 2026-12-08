@@ -65,6 +65,7 @@ from workbay_orchestrator_mcp.orchestration.openrouter_lane_config import (
     OPENROUTER_TIMEOUT_CAP,
 )
 from workbay_orchestrator_mcp.orchestration.probe_deadline import bounded_probe_many
+from workbay_orchestrator_mcp.orchestration.provider_catalogue_ssot import PROVIDER_SPECS
 
 GROK_OFFLOAD_MODEL = DEFAULT_GROK_MODEL
 CURSOR_OFFLOAD_BACKEND = "cursor-cli"
@@ -141,14 +142,14 @@ MIN_TIMEOUT_SECONDS = 60
 # ``derive_single_cycle_bounds`` dispatches on these; each kind maps to either
 # a token-budget-derived pair (turns+timeout), a wall-clock-only adapter kill,
 # or "bounded elsewhere" (bridge path owns its own timeout_seconds).
-BOUND_GROK_DERIVED = "grok_derived"  # max_turns/timeout derived from token_budget
+BOUND_GROK_DERIVED = PROVIDER_SPECS["grok-remote"].single_cycle_bound  # max_turns/timeout derived from token_budget
 BOUND_BRIDGE_TIMEOUT = "bridge_timeout"  # AppServerClient.timeout_seconds bridge path
 # Wall-clock ONLY, enforced by the adapter's process-group kill. For a CLI that
 # exposes no turn-count flag (cursor-agent has no --max-turns), where a derived
 # max_turns would be a bound nothing enforces. Still a real [FM-08] bound — a
 # cycle cannot run forever — so it satisfies the no-ungoverned-pass check in
 # offload_preflight rather than being lumped in with "carries no bounds".
-BOUND_ADAPTER_TIMEOUT = "adapter_timeout"
+BOUND_ADAPTER_TIMEOUT = PROVIDER_SPECS["muse-remote"].single_cycle_bound
 
 
 class OffloadPreflightError(RuntimeError):
@@ -341,10 +342,13 @@ OFFLOAD_AGENT_PROFILES: dict[str, OffloadAgentProfile] = {
     # forward by whichever implements first). Same model pin and
     # token-budget-derived single-cycle bounds as grok-cli; the VM enforces
     # its own transport-side MAX_TURNS/admission floors in remote_agent.sh.
+    # Effort grammar and bound kind come from provider_catalogue_ssot (parity
+    # with codex-remote: inherit|auto|low..max). timeout_cap stays None: the
+    # turn-derived kind owns its ceiling, GROK_TIMEOUT_CAP == the SSOT row's.
     "grok-remote": OffloadAgentProfile(
         agent="grok-remote",
-        allowed_efforts=STANDARD_WORKER_REASONING_EFFORT_CHOICES,
-        single_cycle_bound=BOUND_GROK_DERIVED,
+        allowed_efforts=PROVIDER_SPECS["grok-remote"].profile_efforts,
+        single_cycle_bound=PROVIDER_SPECS["grok-remote"].single_cycle_bound,
         pinned_model=GROK_OFFLOAD_MODEL,
         default_model=GROK_OFFLOAD_MODEL,
     ),
@@ -414,13 +418,14 @@ OFFLOAD_AGENT_PROFILES: dict[str, OffloadAgentProfile] = {
     ),
     # Muse Code on the VM: wall-clock-only bound (muse exec has no
     # --max-turns), device-login credential port (see backend_registry).
+    # Every field is read from the provider SSOT row (parity with claude-remote).
     "muse-remote": OffloadAgentProfile(
         agent="muse-remote",
-        allowed_efforts=("low", "medium", "high", "xhigh", "max"),
-        single_cycle_bound=BOUND_ADAPTER_TIMEOUT,
-        pinned_model=model_routing.MODEL_ROUTING_DEFAULTS["muse"],
-        default_model=model_routing.MODEL_ROUTING_DEFAULTS["muse"],
-        timeout_cap=BACKEND_TIMEOUT_BOUNDS["muse-remote"][1],
+        allowed_efforts=PROVIDER_SPECS["muse-remote"].profile_efforts,
+        single_cycle_bound=PROVIDER_SPECS["muse-remote"].single_cycle_bound,
+        pinned_model=PROVIDER_SPECS["muse-remote"].default_model,
+        default_model=PROVIDER_SPECS["muse-remote"].default_model,
+        timeout_cap=PROVIDER_SPECS["muse-remote"].timeout_cap,
     ),
     # Antigravity CLI on the VM: wall-clock-only bound (agy has no
     # --max-turns), device-login credential port (see backend_registry).

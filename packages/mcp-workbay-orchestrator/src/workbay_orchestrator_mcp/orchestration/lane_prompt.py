@@ -8,7 +8,7 @@ import logging
 import os
 import re
 import sys
-from collections.abc import Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -856,6 +856,113 @@ def _engineering_guidance_lines(worktree_path: str, *, paths: Sequence[str] = ()
     return lines
 
 
+THREAT_MODEL_SECTION_HEADER = "--- THREAT MODEL ---"
+_DISPATCH_MODULE = "workbay_orchestrator_mcp.orchestration.review_cycle_dispatch"
+
+
+def _expand_declared_paths_at_base(
+    repo: Path, integration_tip_sha: str, declared_paths: Iterable[str]
+) -> tuple[str, ...]:
+    """Expand declared owned/target globs against the integration tip's tracked files.
+
+    Canon v0.31.1 [ARCH-13] Architecture hoisting: delegates to the one dispatch helper.
+    """
+    dispatch = importlib.import_module(_DISPATCH_MODULE)
+    return dispatch.expand_paths_at_base(repo, integration_tip_sha, declared_paths)
+
+
+def _pinned_scope(base: Mapping[str, Any], pin: Mapping[str, Any]) -> Any:
+    """The scope for exactly the pinned surface IDs of the re-read pinned registry."""
+    from workbay_protocol.threat_model import ResolvedSurfaceScope, _merge_scopes
+
+    if base["registry_path"] != pin.get("registry_path") or base["registry_sha256"] != pin.get("registry_sha256"):
+        raise ValueError("threat_model_pin_mismatch")
+    wanted = pin.get("matched_surface_ids")
+    if not isinstance(wanted, list) or not all(isinstance(item, str) for item in wanted):
+        raise ValueError("threat_model_pin_mismatch")
+    surfaces = tuple(sorted((s for s in base["registry"].surfaces if s.id in set(wanted)), key=lambda s: s.id))
+    if len(surfaces) != len(set(wanted)):
+        raise ValueError("threat_model_pin_mismatch")
+    in_scope, out_of_scope = _merge_scopes(surfaces)
+    return ResolvedSurfaceScope(
+        registry_path=base["registry_path"],
+        registry_sha256=base["registry_sha256"],
+        matched_paths=(),
+        surfaces=surfaces,
+        surface_ids=tuple(surface.id for surface in surfaces),
+        effective_in_scope=in_scope,
+        effective_out_of_scope=out_of_scope,
+    )
+
+
+def _threat_model_lines(
+    *,
+    repo: Path,
+    task_ref: str,
+    lane_id: str,
+    lane_config: Mapping[str, Any] | None,
+    orchestrator_root: Path,
+    threat_model_pin: Mapping[str, Any] | None = None,
+) -> list[str]:
+    """Packet lines for the integration tip's threat model, or ``[]`` (zero bytes).
+
+    Canon v0.31.1 [OBS-09] Independent watcher the optimizer cannot tune: the
+    registry is always read from the integration tip, never the lane's branch.
+    Canon v0.31.1 [SEC-03] Delimit untrusted prompt segments: the protocol renderer
+    bounds the packet to 2,048 UTF-8 bytes of sanitized prose.
+    """
+    if threat_model_pin is not None and not isinstance(threat_model_pin, Mapping):
+        return _threat_model_unavailable("threat_model_pin_mismatch")
+    if not repo.is_dir():
+        return []
+    from workbay_protocol.threat_model import render_threat_model_packet, resolve_surfaces_for_paths
+
+    dispatch = importlib.import_module(_DISPATCH_MODULE)
+    try:
+        if threat_model_pin is not None:
+            tip = threat_model_pin.get("integration_tip_sha")
+            if not isinstance(tip, str):
+                raise ValueError("threat_model_pin_mismatch")
+            base = dispatch.resolve_threat_model_base(repo, integration_tip_sha=tip)
+            if base is None:
+                raise ValueError("threat_model_pin_mismatch")
+            scope = _pinned_scope(base, threat_model_pin)
+        else:
+            base = dispatch.resolve_threat_model_base(
+                repo, task_ref=task_ref, lane_id=lane_id, orchestrator_root=orchestrator_root
+            )
+            if base is None:
+                return []
+            tip = base["integration_tip_sha"]
+            head = dispatch._subject_probe(repo, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+            head_sha = head.stdout.strip() if head.returncode == 0 else None
+            declared = _declared_canon_paths(dict(lane_config or {}))
+            paths = {
+                *_expand_declared_paths_at_base(repo, tip, declared),
+                *dispatch._valid_repo_paths(dispatch.diff_paths_from_base(repo, tip, head_sha)),
+            }
+            scope = resolve_surfaces_for_paths(
+                base["registry"],
+                paths,
+                registry_path=base["registry_path"],
+                registry_sha256=base["registry_sha256"],
+            )
+    except ValueError as exc:
+        if str(exc) == dispatch.THREAT_MODEL_TIP_UNRESOLVED and threat_model_pin is None:
+            return []
+        return _threat_model_unavailable(str(exc))
+    if not scope.surfaces:
+        return []
+    packet = render_threat_model_packet(scope, integration_tip_sha=tip)
+    return packet.splitlines() if packet else []
+
+
+def _threat_model_unavailable(cause: str) -> list[str]:
+    # A refused registry or pin is named, never silently replaced by a weaker one.
+    logger.warning("threat model packet unavailable: %s", cause)
+    return [f"threat model: UNAVAILABLE ({cause[:120]})"]
+
+
 def _relevant_concepts_section(
     *,
     activity: dict[str, Any],
@@ -1296,6 +1403,7 @@ def _build_prompt_sections(
     include_global_context: bool = False,
     backend: str | None = None,
     lane_config: dict[str, Any] | None = None,
+    threat_model_pin: Mapping[str, Any] | None = None,
 ) -> dict[str, list[str]]:
     lane_value = activity.get("lane")
     lane: dict[str, Any] = lane_value if isinstance(lane_value, dict) else {}
@@ -1443,6 +1551,16 @@ def _build_prompt_sections(
         "latest_report": latest_report_lines,
         "reporting_contract": reporting_contract,
     }
+    threat_model = _threat_model_lines(
+        repo=Path(worktree_path),
+        task_ref=task_ref,
+        lane_id=lane_id,
+        lane_config=lane_config,
+        orchestrator_root=orchestrator_root,
+        threat_model_pin=threat_model_pin,
+    )
+    # Zero bytes when absent or unmatched (orientation-readout 2026-12-07 freeze).
+    sections["threat_model"] = [THREAT_MODEL_SECTION_HEADER, *threat_model] if threat_model else []
     if include_lane_history:
         sections["recent_lane_history"] = [*recent_decisions, *recent_tests]
     if include_global_context:
@@ -1462,6 +1580,7 @@ def _build_prompt(
     model_context_window: int = 128_000,
     backend: str | None = None,
     model: str | None = None,
+    threat_model_pin: Mapping[str, Any] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Return ``(rendered_prompt, context_utilization_metrics)``."""
     state = _actionable_state(activity)
@@ -1480,6 +1599,7 @@ def _build_prompt(
         include_global_context=include_global_context,
         backend=backend,
         lane_config=lane_config,
+        threat_model_pin=threat_model_pin,
     )
     lane_value = activity.get("lane")
     lane_row: dict[str, Any] = lane_value if isinstance(lane_value, dict) else {}
@@ -1504,6 +1624,8 @@ def _build_prompt(
     else:
         lines.extend(_render_section("Relevant concepts", relevant_concepts))
     lines.extend(["", *engineering_guidance])
+    if sections["threat_model"]:
+        lines.extend(["", *sections["threat_model"]])
     lines.extend(_render_section("Recent Lane History", list(sections.get("recent_lane_history", []))))
     lines.extend(_render_section("Escalated Task Context", list(sections.get("global_context", []))))
     lines.extend(_render_section("Latest Worker Report", list(sections["latest_report"])))

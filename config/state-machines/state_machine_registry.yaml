@@ -50,7 +50,8 @@
         "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/nonexecution_history.py"
       ],
       "states": ["submitted", "admitted", "running", "done", "abandoned", "error", "failed", "refused"],
-      "verification_tier": "unit_only"
+      "tla_spec": "docs/specs/tla/CustodyProgressComposition.tla",
+      "verification_tier": "tla_check"
     },
     {
       "id": "nonexecution_history",
@@ -93,7 +94,8 @@
         "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/review_cycle_approval.py",
         "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/review_ratchet.py"
       ],
-      "verification_tier": "unit_only"
+      "tla_spec": "docs/specs/tla/ElasticRoutePolicy.tla",
+      "verification_tier": "tla_check"
     },
     {
       "id": "review_cycle_holds",
@@ -239,6 +241,26 @@
       ],
       "states": ["subject", "in", "pattern", "body"],
       "verification_tier": "unit_only"
+    },
+    {
+      "id": "custody_disposition",
+      "kind": "crash_boundary",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/custody_disposition.py"
+      ],
+      "states": ["held", "attested", "disposed"],
+      "tla_spec": "docs/specs/tla/CustodyProgressComposition.tla",
+      "verification_tier": "tla_check"
+    },
+    {
+      "id": "host_footprint_verdict",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/workbay-bootstrap/src/workbay_bootstrap/host_footprint.py"
+      ],
+      "states": ["within_budget", "over_budget", "unmeasured"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Stateless per-call census verdict computed from one bounded ps snapshot; never persisted, no transitions; fails closed to unmeasured (covered by test_host_footprint_control_plane.py)."
     }
   ],
   "exempt_paths": ["docs/**", "packages/*/tests/**", "scripts/tests/**", "tests/**"]

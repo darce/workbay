@@ -27,21 +27,34 @@ from . import _common
 
 
 def _integration_ref(repo: Path) -> str:
+    """``origin/HEAD`` of the primary checkout, via the shared handoff resolver."""
     primary = resolver.canonical_workspace_root(repo) or repo
-    proc = _common.run_subprocess(
-        ["git", "-C", str(primary), "symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD"]
-    )
-    branch = (proc.stdout or "").strip().removeprefix("origin/") if proc.returncode == 0 else ""
-    return branch or "main"
+    try:
+        from workbay_handoff_mcp.import_export import resolve_integration_ref
+    except ImportError:
+        # Minimal fallback only when the handoff package is unavailable.
+        proc = _common.run_subprocess(
+            ["git", "-C", str(primary), "symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD"]
+        )
+        branch = (proc.stdout or "").strip().removeprefix("origin/") if proc.returncode == 0 else ""
+        return branch or "main"
+    return resolve_integration_ref(primary)
 
 
 def _is_integration_target_branch(target_branch: str | None, repo: Path) -> bool:
-    branch = (target_branch or "").strip()
-    if not branch:
-        return False
+    """On-main membership via the canonical handoff ``is_onmain_row`` predicate.
+
+    Shared with ``reap_tasks``, doctor and the resolver; the ``MAINT-*`` close
+    policy stays in :func:`_is_onmain_maint_identity`.
+    """
     integration = _integration_ref(repo)
-    protected = {"main", "master", integration, f"origin/{integration}"}
-    return branch in protected
+    try:
+        from workbay_handoff_mcp.import_export import is_onmain_row
+    except ImportError:
+        # Minimal fallback only when the handoff package is unavailable.
+        branch = (target_branch or "").strip()
+        return bool(branch) and branch in {"main", "master", integration, f"origin/{integration}"}
+    return is_onmain_row(target_branch, integration_ref=integration)
 
 
 def _resolve_task_ref(repo: Path, raw: str) -> tuple[str, list[str]]:
@@ -147,6 +160,8 @@ def _archived_snapshot_exists(repo: Path, task_ref: str) -> bool:
 
 
 def _is_onmain_maint_identity(identity: dict[str, Any], repo: Path) -> bool:
+    # Core Cut close policy: on-main membership is shared, but plan-done closes
+    # MAINT-* rows only until the non-MAINT coordination exit lands (S1+S3).
     task_ref = str(identity.get("task_ref") or "")
     target_branch = str(identity.get("target_branch") or "")
     return task_ref.startswith("MAINT-") and _is_integration_target_branch(target_branch, repo)
@@ -235,9 +250,7 @@ def _archive_done_row(
 
 def _run_tasks_gc(repo: Path, *, apply: bool) -> tuple[bool, dict[str, list[str]] | None, str | None]:
     """Run ``tasks_gc``; ``None`` data means the envelope was unparseable."""
-    argv = _common.handoff_command_argv(
-        repo, "archive", "--operation", "gc", *(["--apply"] if apply else [])
-    )
+    argv = _common.handoff_command_argv(repo, "archive", "--operation", "gc", *(["--apply"] if apply else []))
     proc = _common.run_handoff_subprocess(repo, argv)
     if proc.returncode != 0:
         return False, None, (proc.stderr or proc.stdout or "").strip()[:300]

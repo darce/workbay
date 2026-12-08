@@ -306,6 +306,15 @@
       "title": "Configs",
       "type": "array"
     },
+    "control_plane_profile": {
+      "description": "Reserved, staged control-plane footprint profile. The schema accepts it now, but install and update do NOT enforce it yet: setting 'detached_lean' alone does not trim managed MCP servers or change remote_exec_mode until a later integration wires the profile into install. 'detached_lean' is meant to keep at most two managed MCP servers (workbay-handoff-mcp, workbay-orchestrator-mcp); 'standard' keeps the full managed set. doctor reports an explicit 'detached_lean' as not yet enforced. Absent means standard; an explicit null is refused.",
+      "enum": [
+        "standard",
+        "detached_lean"
+      ],
+      "title": "Control Plane Profile",
+      "type": "string"
+    },
     "embeddings_inference_receipt": {
       "anyOf": [
         {

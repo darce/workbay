@@ -3,6 +3,14 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.4.65] — 2026-12-07
+
+### Changed
+- Updated the remote agent boundary runtime to 0.3.67, with major-version wire negotiation and version-keyed environment caching.
+- Made the archived-plan checklist guard fail open with bounded timeouts when the handoff command is unavailable.
+- Removed blocking local threat-model ceremony, added a four-condition fast path, and aligned plan completion with on-main classification.
+- Batched post-merge ref checks and added threat-model permission policy rules.
+
 ## [0.4.64] - 2026-12-05
 
 ### Added

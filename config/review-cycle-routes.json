@@ -1,9 +1,9 @@
 {
   "routes": {
     "implement": {
-      "backend": "codex-remote",
-      "model": "gpt-6.2-sol",
-      "effort": "max"
+      "backend": "claude-remote",
+      "model": "claude-opus-5-5",
+      "effort": "high"
     }
   }
 }

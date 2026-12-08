@@ -2353,7 +2353,13 @@ def _terminal_alias_product(
 
 
 def _derive_lane_key(branch: str) -> str:
-    """Mirror ``remote_agent.sh`` / ``offload_pass._remote_lane_key``."""
+    """Self-contained copy of ``lane_lifecycle_contracts.lane_key_for_branch`` (the SSOT).
+
+    Not a binding: ``vm_work_complete_reaper.render_reaper_script`` ships this
+    function's source verbatim into the stdlib-only VM reaper, so the body must
+    not reference module globals. ``test_ssot_dedup_contracts`` pins this copy
+    and the rendered VM script to the SSOT [REF-09].
+    """
     digest = hashlib.sha256(branch.encode("utf-8", errors="surrogatepass")).hexdigest()[:8]
     key = re.sub(r"[^A-Za-z0-9-]", "-", branch)[:40]
     while key.startswith("-"):

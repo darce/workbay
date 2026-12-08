@@ -1,6 +1,10 @@
 {
   "schema": 1,
   "rules": [
+    {"rule": "Bash(*threat_model_approval grant*)", "effect": "deny", "canon": ["SECD-02 lexicons/security.md:252", "SECD-03 lexicons/security.md:253", "SECD-05 lexicons/security.md:255"], "why": "Granting threat-model weakening or governance approvals is operator-only."},
+    {"rule": "Bash(*.git/workbay/threat_model_approvals*)", "effect": "deny", "canon": ["SECD-02 lexicons/security.md:252", "SECD-03 lexicons/security.md:253", "SECD-05 lexicons/security.md:255"], "why": "Threat-model approval records are operator-owned custody artifacts."},
+    {"rule": "Write(.git/workbay/threat_model_approvals/**)", "effect": "deny", "canon": ["SECD-02 lexicons/security.md:252", "SECD-03 lexicons/security.md:253", "SECD-05 lexicons/security.md:255"], "why": "Agents must not write threat-model approval records directly."},
+    {"rule": "Edit(.git/workbay/threat_model_approvals/**)", "effect": "deny", "canon": ["SECD-02 lexicons/security.md:252", "SECD-03 lexicons/security.md:253", "SECD-05 lexicons/security.md:255"], "why": "Agents must not modify threat-model approval records directly."},
     {"rule": "Bash(git push *)", "effect": "deny", "canon": ["SECD-05 lexicons/security.md:255", "SEC-04 lexicons/security.md:69"], "why": "Publishing changes is operator-only and reaches an external repository."},
     {"rule": "Bash(make task-finish *)", "effect": "deny", "canon": ["SECD-05 lexicons/security.md:255", "SECD-03 lexicons/security.md:253"], "why": "Task completion is an operator-owned lifecycle transition."},
     {"rule": "Bash(git branch -D *)", "effect": "deny", "canon": ["SECD-05 lexicons/security.md:255", "SEC-04 lexicons/security.md:69"], "why": "Force-deleting a branch can irreversibly discard work."},
@@ -99,6 +103,7 @@
     {"rule": "Bash(make test-tier-fast)", "effect": "allow", "canon": ["SECD-08 lexicons/security.md:258", "SEC-04 lexicons/security.md:69"], "why": "Run this exact project test without command-line overrides."},
 
     {"rule": "Bash(workbay audit-state-machines scan *)", "effect": "allow", "canon": ["SECD-08 lexicons/security.md:258", "SEC-04 lexicons/security.md:69"], "why": "Read state-machine audit results through the query-only CLI verb."},
+    {"rule": "Bash(workbay audit-threat-models scan *)", "effect": "allow", "canon": ["SECD-08 lexicons/security.md:258", "SEC-04 lexicons/security.md:69"], "why": "Read threat-model audit results through the query-only CLI verb."},
     {"rule": "Bash(workbay canon-telemetry report *)", "effect": "allow", "canon": ["SECD-08 lexicons/security.md:258", "SEC-04 lexicons/security.md:69"], "why": "Summarize Canon lint telemetry through the read-only CLI report."},
     {"rule": "Bash(workbay continuation load *)", "effect": "allow", "canon": ["SECD-08 lexicons/security.md:258", "SEC-04 lexicons/security.md:69"], "why": "Read a saved continuation packet through the query-only CLI verb."},
     {"rule": "Bash(workbay finding list *)", "effect": "allow", "canon": ["SECD-08 lexicons/security.md:258", "SEC-04 lexicons/security.md:69"], "why": "List review findings through the query-only CLI verb."},

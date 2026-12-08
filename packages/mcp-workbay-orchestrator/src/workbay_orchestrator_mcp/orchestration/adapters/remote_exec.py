@@ -9540,7 +9540,7 @@ class RemoteExecAdapter(BackendAdapter):
         # shared module-level resolver so every dispatch path is mediated
         # identically (finding P0199-S3-allowed-models-gated-behind-pin-presence;
         # [WEB-33] deny-by-default, [SECD-03] complete mediation on each use).
-        effective_model = model  # discovery can SSH; defer until after reservation
+        effective_model = model  # discovery can SSH; defer until after the trusted-context check
 
         # The legacy attached runner remains the default. Validate before any
         # worktree or transport preflight so an unknown value cannot fall
@@ -9713,9 +9713,26 @@ class RemoteExecAdapter(BackendAdapter):
         branch = _worktree_branch(worktree_path)
         head_sha = _worktree_head_sha(worktree_path)
         head_tree = _worktree_tree_sha(worktree_path, head_sha)
-        from ..review_cycle_dispatch import ACTIVE_DISPATCH, enforce_route, prepare, settle_actual
+        from ..review_cycle_dispatch import (
+            ACTIVE_DISPATCH,
+            _kind_route_configured,
+            canonical_route,
+            enforce_route,
+            prepare,
+            settle_actual,
+            trusted_context_hold,
+        )
         cycle_receipt = ACTIVE_DISPATCH.get()
         cycle_engine_owned = cycle_receipt is not None
+        selected_model: str | None = None
+        selected_effort: str | None = None
+
+        def _select_effort(selected: str) -> str | None:
+            # Only a truly omitted effort takes the recipe default; a supplied
+            # but invalid effort stays unresolved and is refused (AGT-10).
+            if reasoning_effort is None:
+                return default_effort_for_model(self.backend_id, selected)
+            return applied_effort
         first_attempt = 0
         if remote_exec_mode == "detached":
             token = str(mode_env.get("WORKBAY_REMOTE_JOB_ATTEMPT", "0"))
@@ -9732,9 +9749,55 @@ class RemoteExecAdapter(BackendAdapter):
                 fields = [kwargs.get(key) for key in ("task_ref", "lane_id", "pass_id")]
                 if all(isinstance(value, str) and value.strip() for value in fields):
                     dispatch_id = RemoteJobIdentity(*(value.strip() for value in fields), first_attempt).job_id
+            # Resolve ONE concrete provider selection (backend, model, effort)
+            # BEFORE reserving, and reuse it for the constructor check and the
+            # argv (Canon v0.31.1 ARCH-13): an omitted model is the live
+            # catalogue / recipe default (never the stale registry pin) and an
+            # omitted effort is the recipe's concrete default effort. The
+            # read-only trusted-context check runs first, so an untrusted turn
+            # never reaches live catalogue access; prepare() returns its hold.
+            turn_route = None
+            if trusted_context_hold(worktree_path) is None:
+                # A model refusal here precedes any reservation: nothing to settle.
+                selected_model = resolve_effective_model(row, self.backend_id, model)
+                selected_effort = _select_effort(selected_model)
+                if selected_model and selected_effort:
+                    turn_route = dict(backend=self.backend_id, model=selected_model, effort=selected_effort)
+                elif selected_model and _kind_route_configured(worktree_path, "implement"):
+                    # An explicitly selected route (this adapter's backend +
+                    # a resolved model) whose effort is neither supplied nor
+                    # a recipe default is unprovable, not absent. Refuse it
+                    # BEFORE prepare(): reserving the policy default here
+                    # would only be refused by the constructor afterwards and
+                    # consume dispatch_id for the corrected retry (AGT-10).
+                    # Only a kind whose policy binds a route (v1 singleton,
+                    # elastic or floor) needs a provable effort; an
+                    # unconstrained role keeps the provider's supported
+                    # omitted-effort execution, exactly as shell_reserve does
+                    # (requested_route=None; API-09).
+                    from ..review_cycle_ledger import ROUTE_EFFORT_UNPROVABLE
+
+                    unproven = dict(backend=self.backend_id, model=selected_model, effort=reasoning_effort)
+                    return _attribute_refusal(
+                        BackendResult(
+                            handoff_action="needs_guidance",
+                            summary="ledger_hold",
+                            details=ROUTE_EFFORT_UNPROVABLE,
+                            blockers=[ROUTE_EFFORT_UNPROVABLE],
+                            response_model=selected_model,
+                            raw_payload={
+                                "outcome": "dispatch_refused",
+                                "review_cycle": {"status": "ledger_hold", "reason": ROUTE_EFFORT_UNPROVABLE,
+                                                 "detail": {"requested_route": unproven}},
+                                REFUSAL_CAUSE_KEY: POLICY_OR_CLASSIFIER_REFUSAL,
+                            },
+                        ),
+                        backend_id=self.backend_id,
+                    )
             cycle_receipt = prepare(
                 worktree_path, dispatch_id=dispatch_id or ("j" + os.urandom(10).hex()),
                 subject_branch=branch, kind="implement", settlement_owner="adapter",
+                requested_route=turn_route,
             )
         cycle_decision = cycle_receipt["decision"]
         if cycle_decision["status"] != "reserved":
@@ -9742,12 +9805,15 @@ class RemoteExecAdapter(BackendAdapter):
                 handoff_action="needs_guidance", summary=cycle_decision["status"], details=cycle_decision["reason"],
                 blockers=[cycle_decision["status"]], raw_payload={"review_cycle": cycle_decision, "outcome": "dispatch_refused"},
             )
-        try:
-            effective_model = resolve_effective_model(row, self.backend_id, model)
-        except RuntimeError:
-            if not cycle_engine_owned:
-                settle_actual(worktree_path, cycle_receipt["identity"], outcome="dispatch_refused")
-            raise
+        if selected_model is None:
+            try:
+                selected_model = resolve_effective_model(row, self.backend_id, model)
+            except RuntimeError:
+                if not cycle_engine_owned:
+                    settle_actual(worktree_path, cycle_receipt["identity"], outcome="dispatch_refused")
+                raise
+            selected_effort = _select_effort(selected_model)
+        effective_model = selected_model
         # Transport + recipe preflight share one chokepoint: resolve_transport
         # is called after argv construction so it can carry recipe_argv.
         transport: TransportResolution | None = None
@@ -9779,7 +9845,7 @@ class RemoteExecAdapter(BackendAdapter):
         )
 
         run_env = dict(env) if env else os.environ.copy()
-        requested_route = dict(backend=self.backend_id, model=effective_model, effort=applied_effort or "")
+        requested_route = dict(backend=self.backend_id, model=effective_model, effort=selected_effort or "")
 
         def _route_constructor_refusal(spec: dict, reason: str) -> dict:
             """Retain the constructor's own observation before any temp cleanup.
@@ -9803,9 +9869,17 @@ class RemoteExecAdapter(BackendAdapter):
                     raw["native_pre_model_refusal_error"] = type(exc).__name__
             return raw
 
+        # Slug-effort backends (Cursor) execute the published slug for the
+        # requested effort; enforce that same canonical route.
+        constructed = dict(model=effective_model, effort=selected_effort or "")
+        if effective_model and selected_effort:
+            try:
+                constructed = canonical_route(dict(backend=self.backend_id, **constructed))
+            except ValueError:
+                pass  # enforce_route below refuses the unprovable route
         requested_spec = {
             "backend_id": self.backend_id,
-            "argv": ["--model", effective_model, "--effort", applied_effort or ""],
+            "argv": ["--model", constructed["model"], "--effort", constructed["effort"]],
         }
         try:
             enforce_route(requested_spec, cycle_decision["row"])
@@ -10830,9 +10904,8 @@ class RemoteExecAdapter(BackendAdapter):
                     f"reasoning_effort {reasoning_effort!r} not in {_REMOTE_EFFORTS}; "
                     "refusing to ship a substituted effort [AGT-10]"
                 )
-            spec_effort = (
-                default_effort_for_model(self.backend_id, effective_model) if applied_effort is None else applied_effort
-            )
+            # The same selection the reservation bound and the constructor checked.
+            spec_effort = selected_effort
             max_turns = stamped_max_turns
             # Always pass the brief for emptiness checks; recipes reference it via
             # {brief_file}/{brief_inline}/stdin — operator text is never baked into

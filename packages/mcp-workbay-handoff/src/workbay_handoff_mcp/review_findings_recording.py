@@ -76,8 +76,13 @@ def _reusable_review_finding(conn: sqlite3.Connection, task_ref: str, file_path:
     Fixed/integrated findings can recur as real regressions. Only a tracked
     follow-up, deferred item or wontfix disposition may suppress new rework.
     The caller owns the write transaction; reusing a row never rewrites history.
+    An open row whose follow-up came from threat-model scoping or escalation
+    (``threat_model_*`` impact reason) is engine state, not a disposition, so it
+    never suppresses a new finding; human ``deferred``/``wontfix`` rows stay
+    reusable whatever their reason. Canon v0.31.1 [SECD-05] Fail-safe defaults
+    (Security Engineering).
     """
-    from workbay_protocol.review_impact import classify_impact
+    from workbay_protocol.review_impact import classify_impact, is_threat_model_reason
 
     fingerprint = _finding_content_fingerprint(file_path, description)
     rows = conn.execute(
@@ -89,7 +94,9 @@ def _reusable_review_finding(conn: sqlite3.Connection, task_ref: str, file_path:
     for row in rows:
         if _canonicalize_finding_path(row["file_path"]) != _canonicalize_finding_path(file_path):
             continue
-        if row["status"] == "open" and classify_impact(dict(row))[0] != "follow_up":
+        if row["status"] == "open" and (
+            is_threat_model_reason(row["impact_reason"]) or classify_impact(dict(row))[0] != "follow_up"
+        ):
             continue
         if _finding_content_fingerprint(row["file_path"], row["description"]) == fingerprint:
             return row

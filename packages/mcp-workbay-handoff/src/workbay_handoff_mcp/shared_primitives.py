@@ -541,13 +541,29 @@ def _get_handoff_row_for_task(conn: sqlite3.Connection, task_ref: str) -> sqlite
     return matched
 
 
-def _is_onmain_maint_row(row: sqlite3.Row) -> bool:
-    from .import_export import _is_integration_target_branch  # noqa: PLC0415
+def _resolved_integration_ref() -> str:
+    """``origin/HEAD`` of the configured git workspace root (``"main"`` fallback).
+
+    The same integration ref ``reap_tasks``, doctor and ``plan-done`` resolve.
+    """
+    from .import_export import resolve_integration_ref  # noqa: PLC0415
+
+    return resolve_integration_ref()
+
+
+def _is_onmain_maint_row(row: sqlite3.Row, integration_ref: str = "main") -> bool:
+    """Resolver demotion filter: an on-main row that is also a ``MAINT-*`` pass.
+
+    On-main membership is the canonical :func:`import_export.is_onmain_row`;
+    the ``MAINT-`` prefix here is only this resolver's demotion policy (which
+    rows yield to contention), not the definition of on-main.
+    """
+    from .import_export import is_onmain_row  # noqa: PLC0415
 
     task_ref = str(row["task_ref"])
     if not task_ref.startswith("MAINT-"):
         return False
-    return _is_integration_target_branch(row["target_branch"])
+    return is_onmain_row(row["target_branch"], integration_ref=integration_ref)
 
 
 def _pick_onmain_maint_tiebreak(rows: list[sqlite3.Row]) -> sqlite3.Row:
@@ -568,8 +584,12 @@ class _DemotedContentionResolution:
 
 def _resolve_demoted_contention(rows: list[sqlite3.Row]) -> _DemotedContentionResolution:
     """Demote on-main MAINT rows from ambiguity contention without hiding them."""
-    contention_rows = [row for row in rows if not _is_onmain_maint_row(row)]
-    onmain_rows = [row for row in rows if _is_onmain_maint_row(row)]
+    # Resolve origin/HEAD once, and only when a MAINT row can be demoted.
+    integration_ref = (
+        _resolved_integration_ref() if any(str(row["task_ref"]).startswith("MAINT-") for row in rows) else "main"
+    )
+    onmain_rows = [row for row in rows if _is_onmain_maint_row(row, integration_ref)]
+    contention_rows = [row for row in rows if not _is_onmain_maint_row(row, integration_ref)]
     if len(contention_rows) == 1:
         return _DemotedContentionResolution(row=contention_rows[0])
     if len(contention_rows) > 1:
@@ -775,7 +795,7 @@ def _raise_ambiguous(
     reason: str,
     hint: str | None = None,
 ) -> NoReturn:
-    from .import_export import _classify_live_row  # noqa: PLC0415
+    from .import_export import _classify_live_row, is_onmain_row, onmain_row_remedy  # noqa: PLC0415
     from .shared_write_context import AmbiguousWorkspaceContextError  # noqa: PLC0415
 
     # This raise fires on the hot fail-fast read path (get_handoff_state /
@@ -793,6 +813,10 @@ def _raise_ambiguous(
     candidates: list[dict[str, object]] = []
     classifications: list[str] = []
     closeable_refs: list[str] = []
+    # One integration ref for the classification and the plan-done hint, so
+    # reaper_reason and the hint agree on membership and remedy.
+    integration_ref = _resolved_integration_ref()
+    plan_done_commands: dict[str, str] = {}
     for idx, row in enumerate(rows):
         ref = str(row["task_ref"])
         candidate: dict[str, object] = {
@@ -803,8 +827,15 @@ def _raise_ambiguous(
             "status": _normalize_optional_text(row["status"]),
             "updated_at": _normalize_optional_text(row["updated_at"]),
         }
+        if is_onmain_row(row["target_branch"], integration_ref=integration_ref):
+            # Only rows plan-done actually closes, with a validated ref, get
+            # a command; never interpolate an unvalidated task_ref ([SEC-02]).
+            # Past the cap the lane gate stays Git-free and fails closed.
+            command, _remedy, _open = onmain_row_remedy(conn, row, sql_only_lanes=idx >= _CLASSIFY_CAP)
+            if command is not None:
+                plan_done_commands[ref] = command
         if idx < _CLASSIFY_CAP:
-            bucket, bucket_reason = _classify_live_row(conn, row)
+            bucket, bucket_reason = _classify_live_row(conn, row, integration_ref)
             candidate["reaper_bucket"] = bucket
             candidate["reaper_reason"] = bucket_reason
             classifications.append(f"{ref}={bucket}")
@@ -824,18 +855,10 @@ def _raise_ambiguous(
         parts.append(f"Reaper classification: {', '.join(classifications)}.")
     if closeable_refs:
         parts.append(f"Closeable now: {', '.join(sorted(closeable_refs))}.")
-    from .import_export import _is_integration_target_branch  # noqa: PLC0415
-
-    onmain_maint_refs = sorted(
-        str(candidate["task_ref"])
-        for candidate in candidates
-        if str(candidate.get("task_ref") or "").startswith("MAINT-")
-        and _is_integration_target_branch(_normalize_optional_text(candidate.get("target_branch")))
-    )
-    if onmain_maint_refs:
+    if plan_done_commands:
         parts.append(
             "On-main MAINT passes close explicitly with "
-            + ", ".join(f"`make plan-done TASK={ref}`" for ref in onmain_maint_refs)
+            + ", ".join(f"`{plan_done_commands[ref]}`" for ref in sorted(plan_done_commands))
             + "."
         )
     raise AmbiguousWorkspaceContextError(" ".join(parts), candidates=candidates)

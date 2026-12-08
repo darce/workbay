@@ -9,6 +9,11 @@ No worker result, scope, route, outcome or authority path is an input.
 stranded_preview / stranded_apply (same key sets) settle a reservation whose
 pass is provably dead, from native death evidence instead of a terminal result,
 with the started-model charge (VERDICT, never an INFRA_STOP refund).
+gate_abandon_preview / gate_abandon_apply (apply adds expected_receipt_sha256 and
+operator_attestation_sha256) settle a stranded, unharvestable kind=='gate' row
+as terminal ``gate_abandoned_no_verdict``: charged, judgment-free, never a merge
+approval, so the next gate pass is fresh (CustodyDisposition
+settle_unharvested_gate, Consumer Blocker #2).
 
 The immutable recovery record is an intent, not another accounting ledger. It
 becomes usable only when the canonical ledger has its charged terminal fact.
@@ -327,6 +332,37 @@ def _preexisting_canonical_task(runtime, corrected: dict, started_at: object) ->
     )
 
 
+_REBIND_IDENTITY = (("row_id", "id"), ("task_ref", "task_ref"), ("lane_id", "lane_id"),
+                    ("branch", "branch"), ("worktree_path", "worktree_path"), ("identity_seq", "identity_seq"))
+
+
+def _authenticated_rebind(registered: dict, corrected: dict, links: list) -> dict:
+    """The producer rebind marker proving ``registered -> corrected``, else hold.
+
+    Only an edge in the exact legacy rebind shape counts, and the corrected
+    row's own producer-written ``registry_correction`` must name the original
+    row's exact identity. A same-task consolidation link (which carries its
+    canonical endpoint and ``lane_consolidation`` provenance) is ordinary
+    registry custody, never authority to release an original source ([DATA-03]).
+    """
+    from workbay_handoff_mcp.lane_notes import REGISTRY_CORRECTION_KEY, notes_envelope
+
+    edges = [link for link in links if isinstance(link, dict) and link.get("row_id") == registered["id"]]
+    marker = (notes_envelope(corrected.get("notes")) or {}).get(REGISTRY_CORRECTION_KEY)
+    supersedes = marker.get("supersedes") if isinstance(marker, dict) else None
+    _require(
+        edges == [dict(row_id=registered["id"], superseded_by=corrected["id"])]
+        and isinstance(supersedes, dict)
+        and (marker.get("task_ref"), marker.get("lane_id")) == (corrected.get("task_ref"), corrected.get("lane_id"))
+        and set(supersedes) == {key for key, _ in _REBIND_IDENTITY}
+        and all(supersedes[key] == registered.get(field) for key, field in _REBIND_IDENTITY)
+        and corrected.get("task_ref") != registered.get("task_ref"),
+        "source_registry_correction_unproven",
+        "validated producer rebind of the original native row identity",
+    )
+    return marker
+
+
 def _corrected_source_scope(
     repo: Path,
     primary: Path,
@@ -358,11 +394,7 @@ def _corrected_source_scope(
     corrected = current[0]
     links = response["data"].get("superseded") or []
     same = corrected["id"] == registered["id"]
-    _require(
-        same or dict(row_id=registered["id"], superseded_by=corrected["id"]) in links,
-        "source_registry_correction_unproven",
-        "validated producer rebind of the original native row identity",
-    )
+    correction = None if same else _authenticated_rebind(registered, corrected, links)
     canonical_task = None if same else _preexisting_canonical_task(runtime, corrected, started_at)
     original = ratchet.task_subject_binding(corrected)
     _require(
@@ -383,7 +415,6 @@ def _corrected_source_scope(
         "source_scope_custody_invalid",
         "protected scope publication belonging to the exact native worktree",
     )
-    correction = None if same else json.loads(corrected["notes"])["registry_correction"]
     authority = dict(
         kind="original_empty_source" if same else "registry_corrected_empty_source",
         original_registry_identity={
@@ -464,8 +495,13 @@ def _detached_source(
     ), records
 
 
-def _reservation(repo: Path, data: dict, dispatch_id: str) -> SimpleNamespace:
-    """The protected engine-owned reservation receipt joined to its native ledger row."""
+def _reservation(repo: Path, data: dict, dispatch_id: str, *, allow_gate: bool = False) -> SimpleNamespace:
+    """The protected engine-owned reservation receipt joined to its native ledger row.
+
+    ``allow_gate`` is used only by the unharvested-gate abandonment, which
+    settles a gate row without any verdict; every other recovery keeps the
+    ``gate_harvest_required`` hold.
+    """
     from workbay_handoff_mcp import RuntimeConfig, configure_runtime
 
     primary, private = _host(repo)
@@ -494,7 +530,7 @@ def _reservation(repo: Path, data: dict, dispatch_id: str) -> SimpleNamespace:
         "original engine transfer and immutable native reservation",
     )
     _require(
-        row["kind"] in {"implement", "analysis"},
+        row["kind"] in ({"implement", "analysis", "gate"} if allow_gate else {"implement", "analysis"}),
         "gate_harvest_required",
         "canonical review/gate harvest; synchronous source recovery cannot establish a review verdict",
     )
@@ -1091,18 +1127,442 @@ def _stranded_recover(request: dict, ledger: ReviewCycleLedger, repo: Path) -> L
             raise EvidenceHold(exc.reason, getattr(exc, "needed", None) or "native publication/cycle fence") from exc
 
 
+_GATE_ABANDON_SCHEMA = "workbay/gate-abandoned-no-verdict@1"
+GATE_ABANDONED_OUTCOME = "gate_abandoned_no_verdict"
+
+
+def _gate_abandon_path(repo: Path, dispatch_id: str) -> Path:
+    return cycle.authority(repo) / "review_cycle_gate_abandonment" / (_digest(dispatch_id.encode()) + ".json")
+
+
+def gate_abandon_completion(evidence: dict) -> dict:
+    """The terminal completion of an abandoned, unharvested gate (Consumer Blocker #2).
+
+    Mirrors ``ReviewCycleLedger.settle_unjudged``: ``judgment="incomplete"``
+    excludes the row from completed gates, empty blockers never become a clear
+    verdict, ``last_gate`` is untouched, and the VERDICT class keeps the round
+    charged. No receipt, harvest or approval is minted, so a fresh gate pass is
+    the only way to obtain merge judgment.
+    """
+    return dict(
+        outcome=GATE_ABANDONED_OUTCOME,
+        refusal_reason=None,
+        blocking_ids=[],
+        blocking_fingerprints=[],
+        judgment="incomplete",
+        usage="UNKNOWN",
+        merge_approval=False,
+        evidence=evidence,
+    )
+
+
+def _unharvested_gate(repo: Path, data: dict, dispatch_id: str) -> SimpleNamespace:
+    """Evidence that an engine-owned gate reservation can never be harvested.
+
+    The protected reservation (terminal-recovery identity checks) whose own pass
+    record is readable under custody and terminal, or absent while its issuing
+    lane is terminal; no canonical review receipt exists (that one must be
+    harvested instead) and no other recovery intent claims the row. The issuer
+    is the exact registry row recorded at dispatch (protected ``source_issuer``
+    and/or the pass's first-publication ``lane_cycle_binding``), never a lane
+    that merely shares its task and lane names (CON-11, SECD-03).
+    """
+    from workbay_handoff_mcp.enums import TERMINAL_LANE_STATUSES
+
+    from .offload_pass import _terminal_pass_terminal_at
+    from .review_cycle_bootstrap import _lane
+
+    held = _reservation(repo, data, dispatch_id, allow_gate=True)
+    receipt, row, managed, source = held.receipt, held.row, held.managed, held.source
+    _require(row["kind"] == "gate", "gate_abandon_not_gate", "an unharvested gate reservation")
+    for path, reason in (
+        (_recovery_path(repo, dispatch_id), "terminal_recovery_present"),
+        (_stranded_path(repo, dispatch_id), "stranded_settlement_present"),
+    ):
+        _require(not path.exists() and not path.is_symlink(), reason, "no other recovery intent for this gate")
+    _require(
+        all(isinstance(managed.get(k), str) and managed[k] for k in ("task_ref", "lane_id", "worktree_path")),
+        "pass_identity_mismatch",
+        "original native managed gate identity",
+    )
+    state_dir = held.runtime.state_dir
+    review_receipt = state_dir / f"review-receipt-{held.pass_id}.json"
+    _require(
+        not review_receipt.exists() and not review_receipt.is_symlink(),
+        "gate_harvest_available",
+        "harvest the canonical review receipt instead of abandoning the gate",
+    )
+    row_ids, epoch = set(), None
+    if "source_issuer" in receipt:
+        _require(
+            cycle._matches_issuer_binding(receipt["source_issuer"], managed["task_ref"], managed["lane_id"]),
+            "gate_issuer_mismatch",
+            "protected source issuer of the managed gate lane",
+        )
+        row_ids.add(receipt["source_issuer"]["row_id"])
+    pass_path = state_dir / f"offload-pass-{held.pass_id}.json"
+    if pass_path.exists() or pass_path.is_symlink():
+        state, pass_sha = _read(pass_path, state_dir)
+        _require(
+            all(state.get(k) == managed[k] for k in ("task_ref", "lane_id", "worktree_path"))
+            and state.get("review_cycle_dispatch_id") == dispatch_id
+            and state.get("review_cycle_subject_branch") == row["subject_branch"]
+            and state.get("review_cycle") == held.decision,
+            "pass_identity_mismatch",
+            "native pass record of this gate reservation",
+        )
+        _require(_terminal_pass_terminal_at(state) is not None, "gate_pass_live", "terminal native gate pass record")
+        binding = state.get("lane_cycle_binding")
+        if binding is not None:
+            _require(
+                isinstance(binding, dict)
+                and binding.get("v") == 1
+                and type(binding.get("row_id")) is int
+                and type(binding.get("cycle_epoch")) is int
+                and all(binding.get(k) == managed[k] for k in ("task_ref", "lane_id", "worktree_path"))
+                and binding.get("branch") == source.get("branch"),
+                "gate_issuer_mismatch",
+                "native first-publication row/cycle binding of the gate pass",
+            )
+            row_ids.add(binding["row_id"])
+            epoch = binding["cycle_epoch"]
+        pass_evidence = dict(state="terminal", status=state.get("status"), sha256=pass_sha)
+    else:
+        pass_evidence = dict(state="absent")
+    _require(len(row_ids) == 1, "gate_issuer_unproven", "one native issuing registry row id recorded at dispatch")
+    row_id = row_ids.pop()
+    lane, fence = _lane(held.runtime, row_id), None
+    if lane is None:
+        task = ratchet.task_record(managed["task_ref"])
+        archived = task is not None and task.get("source") == "archive"
+        lane = ratchet.archived_lane_row(managed["task_ref"], managed["lane_id"]) if archived else None
+        _require(
+            lane is not None,
+            "gate_issuer_unavailable",
+            "the exact issuing registry row, or the archived task's archived lane snapshot",
+        )
+    else:
+        fence = dict(row_id=row_id, **{k: lane.get(k) for k in ("task_ref", "lane_id", "branch", "worktree_path",
+                                                               "cycle_epoch")})
+    _require(
+        lane.get("id") == row_id
+        and all(lane.get(k) == managed[k] for k in ("task_ref", "lane_id", "worktree_path"))
+        and lane.get("branch") == source.get("branch"),
+        "gate_issuer_mismatch",
+        "exact issuing registry row identity of the managed gate lane",
+    )
+    # identity_seq advances on every insert or path/branch change of the row.
+    issuing_lane = {k: lane.get(k) for k in ("id", "identity_seq", "task_ref", "lane_id", "branch", "worktree_path")}
+    if pass_evidence["state"] == "absent":
+        _require(
+            lane.get("status") in TERMINAL_LANE_STATUSES
+            and type(lane.get("cycle_epoch")) is int
+            and (epoch is None or lane["cycle_epoch"] >= epoch),
+            "gate_pass_unproven",
+            "terminal gate pass record, or an absent record with its exact issuing lane terminal",
+        )
+        issuing_lane.update(status=lane["status"], cycle_epoch=lane["cycle_epoch"])
+    pass_evidence["issuing_lane"] = issuing_lane
+    evidence = dict(schema=_GATE_ABANDON_SCHEMA, receipt_sha256=held.receipt_sha, pass_evidence=pass_evidence)
+    completion = gate_abandon_completion(evidence)
+    if row.get("completion") is not None:
+        _require(
+            row["completion"] == completion and row.get("outcome_class") == "verdict",
+            "existing_settlement",
+            "pending gate reservation or its own abandoned settlement",
+        )
+    proof = dict(
+        schema=_GATE_ABANDON_SCHEMA,
+        dispatch_id=dispatch_id,
+        charged_subject=row["subject_branch"],
+        native_round=row["round"],
+        kind="gate",
+        issued_sequence=row.get("issued_sequence"),
+        managed_identity=managed,
+        receipt_sha256=held.receipt_sha,
+        transfer_sha256=_digest(receipt["token"].encode()),
+        pass_evidence=pass_evidence,
+        settlement_completion=completion,
+        outcome_class="verdict",
+        merge_approval=False,
+    )
+    return SimpleNamespace(
+        proof=proof, receipt_path=held.path, pass_path=pass_path, state_dir=state_dir, fence=fence
+    )
+
+
+def _gate_abandon_event(repo: Path, dispatch_id: str) -> dict | None:
+    path = _gate_abandon_path(repo, dispatch_id)
+    if not path.exists() and not path.is_symlink():
+        return None
+    record, _ = _read(path, cycle.authority(repo))
+    _require(
+        record.get("schema") == _GATE_ABANDON_SCHEMA
+        and record.get("dispatch_id") == dispatch_id
+        and record.get("observation_sha256") == _digest(_encoded(record.get("observation"))),
+        "gate_abandon_integrity",
+        "immutable gate abandonment intent",
+    )
+    return record
+
+
+def _gate_token(proof: dict):
+    from .custody_disposition import unharvested_gate_token
+
+    return unharvested_gate_token(proof)
+
+
+def authenticated_gate_abandonment(repo: Path, state_dir: Path, row: dict, record: dict) -> dict:
+    """History authority: ``record`` is the pass of the committed, charged abandoned gate ``row``.
+
+    A gate settled as ``gate_abandoned_no_verdict`` is history with no review
+    verdict (ARCH-13). The ledger marker alone is never trusted: the immutable
+    intent, its operator attestation, the committed charged completion, the
+    protected reservation receipt bytes and the retained terminal pass bytes
+    are all re-read, and no canonical review receipt may exist. Read-only;
+    raises ``EvidenceHold`` on any gap or mismatch (SECD-03, SECD-05).
+    """
+    from .custody_disposition import DispositionRefused, verify_operator_attestation
+
+    dispatch_id = row["dispatch_id"]
+    intent = _gate_abandon_event(repo, dispatch_id)
+    _require(intent is not None, "gate_abandon_uncommitted", "immutable gate abandonment intent")
+    observation = intent["observation"]
+    completion = observation.get("settlement_completion")
+    evidence = completion.get("evidence") if isinstance(completion, dict) else None
+    pass_evidence = observation.get("pass_evidence")
+    managed = observation.get("managed_identity")
+    _require(
+        observation.get("schema") == _GATE_ABANDON_SCHEMA
+        and observation.get("dispatch_id") == dispatch_id
+        and observation.get("kind") == "gate" == row.get("kind")
+        and observation.get("charged_subject") == row.get("subject_branch")
+        and observation.get("native_round") == row.get("round")
+        and observation.get("issued_sequence") == row.get("issued_sequence")
+        and observation.get("outcome_class") == "verdict"
+        and observation.get("merge_approval") is False
+        and intent.get("merge_approval") is False
+        and isinstance(pass_evidence, dict)
+        and evidence
+        == dict(schema=_GATE_ABANDON_SCHEMA, receipt_sha256=observation.get("receipt_sha256"),
+                pass_evidence=pass_evidence)
+        and completion == gate_abandon_completion(evidence)
+        and row.get("completion") == completion
+        and row.get("outcome_class") == "verdict"
+        and row.get("settlement_status") == "settled",
+        "gate_abandon_uncommitted",
+        "canonical charged gate_abandoned_no_verdict settlement of the committed intent",
+    )
+    pass_id = managed.get("pass_id") if isinstance(managed, dict) else None
+    _require(
+        isinstance(pass_id, str)
+        and _ID.fullmatch(pass_id) is not None
+        and record.get("pass_id") == pass_id
+        and pass_evidence.get("state") == "terminal",
+        "gate_abandon_pass_mismatch",
+        "the terminal pass record the abandonment settled",
+    )
+    _, private = _host(repo)
+    _, receipt_sha = _read(private / "review_cycle_dispatch" / (_digest(dispatch_id.encode()) + ".json"), private)
+    _require(receipt_sha == observation["receipt_sha256"], "gate_abandon_receipt_changed",
+             "exact protected gate reservation receipt of the settlement")
+    root = Path(state_dir).resolve()
+    review = root / f"review-receipt-{pass_id}.json"
+    _require(not review.exists() and not review.is_symlink(), "gate_harvest_available",
+             "no canonical review receipt for an abandoned gate")
+    state, pass_sha = _read(root / f"offload-pass-{pass_id}.json", root)
+    _require(
+        pass_sha == pass_evidence.get("sha256") and ratchet.review_pass_view(state) == record,
+        "gate_abandon_pass_changed",
+        "unchanged terminal pass bytes of the settlement",
+    )
+    try:
+        verify_operator_attestation(
+            repo, _gate_token(observation), "settle_unharvested_gate", intent["operator_attestation_sha256"]
+        )
+    except DispositionRefused as exc:
+        raise EvidenceHold(str(exc), "operator attestation of the committed gate abandonment") from exc
+    return intent
+
+
+def _gate_abandon_recover(request: dict, ledger: ReviewCycleLedger, repo: Path) -> LedgerDecision:
+    """settle_unharvested_gate: preview, or settle once as ``gate_abandoned_no_verdict``.
+
+    Apply CAS-fences the canonical ledger bytes, the observation, the exact
+    protected receipt SHA-256 and an operator attestation bound to the hold
+    token. The evidence is re-read under the dispatch lock, the detached per-job
+    completion lock, lane publication SH, pass publication EX and the exact
+    issuing row's epoch fence, all held until the settled ledger is durable
+    (CON-11). The intent is written before settlement. A pending intent replays
+    against the exact still-pending reservation it was written for, by its
+    original request or a fresh preview, even after unrelated ledger progress
+    (RES-19); changed evidence or attestation conflicts. A settled replay
+    preserves ledger bytes exactly. A late harvest for the same dispatch meets
+    the settle completion fence and is refused (RES-10).
+    """
+    dispatch_id = request["dispatch_id"]
+    receipt_path = cycle.authority(repo) / "review_cycle_dispatch" / (_digest(dispatch_id.encode()) + ".json")
+    if request["operation"] == "gate_abandon_preview":
+        raw = ledger.path.read_bytes()
+        with _dispatch_lock(receipt_path):
+            observed = _unharvested_gate(repo, ledger._decode(raw), dispatch_id)
+        _require(ledger.path.read_bytes() == raw, "stale_ledger", "unchanged canonical ledger")
+        token = _gate_token(observed.proof)
+        return LedgerDecision(
+            "preview",
+            "",
+            dict(
+                expected_ledger_sha256=_digest(raw),
+                expected_observation_sha256=_digest(_encoded(observed.proof)),
+                expected_receipt_sha256=observed.proof["receipt_sha256"],
+                hold_token=token.as_dict(),
+                hold_token_sha256=token.sha256,
+                observation=observed.proof,
+                native_admission=False,
+                merge_approval=False,
+            ),
+        )
+    for field in (
+        "expected_ledger_sha256",
+        "expected_observation_sha256",
+        "expected_receipt_sha256",
+        "operator_attestation_sha256",
+    ):
+        _require(isinstance(request.get(field), str) and _SHA.fullmatch(request[field]), "invalid_protocol", field)
+    from .custody_disposition import DispositionRefused, verify_operator_attestation
+    from .offload_pass_recovery import EvidenceHold as NativeHold
+    from .remote_job_reconcile import RemoteJobReconcileError, _locked
+    from .terminal_history_repair import _epoch_fence, _lane_publication, _pass_publication
+
+    def verify(data: dict, observed: SimpleNamespace) -> tuple[str, dict | None, dict, bool]:
+        """Every request and intent CAS for one observation; writes nothing."""
+        digest = _digest(_encoded(observed.proof))
+        _require(
+            observed.proof["receipt_sha256"] == request["expected_receipt_sha256"],
+            "stale_receipt",
+            "exact protected gate receipt SHA-256 from preview",
+        )
+        try:
+            verify_operator_attestation(
+                repo, _gate_token(observed.proof), "settle_unharvested_gate", request["operator_attestation_sha256"]
+            )
+        except DispositionRefused as exc:
+            raise EvidenceHold(str(exc), "operator attestation for this exact gate hold token") from exc
+        record = _gate_abandon_event(repo, dispatch_id)
+        row = data["rows"][dispatch_id]
+        pending = row.get("completion") is None
+        current = _digest(ledger.path.read_bytes())
+        if record is None:
+            _require(current == request["expected_ledger_sha256"], "stale_ledger", "canonical ledger bytes from preview")
+            _require(digest == request["expected_observation_sha256"], "stale_observation",
+                     "gate evidence from preview")
+            _require(pending, "existing_settlement", "pending gate reservation")
+            return digest, None, row, pending
+        # A committed intent is replayable by its original request or by a fresh
+        # preview of the same gate, evidence and attestation (RES-19). Once
+        # settled a replay writes nothing, so its ledger digest is only the
+        # idempotency key of whichever request committed the settlement.
+        _require(
+            record["observation_sha256"] == digest == request["expected_observation_sha256"]
+            and record.get("operator_attestation_sha256") == request["operator_attestation_sha256"]
+            and (not pending or request["expected_ledger_sha256"] in {record.get("ledger_sha256_before"), current}),
+            "gate_abandon_conflict",
+            "same gate evidence, operator attestation and intent or current ledger CAS",
+        )
+        if pending:
+            # Unrelated ledger progress cannot strand the intent; the target
+            # reservation itself must be exactly the one the intent was written for.
+            exact = (
+                record["row_sha256_before"] == _digest(_encoded(row))
+                if "row_sha256_before" in record
+                else current == record.get("ledger_sha256_before")
+            )
+            _require(exact, "gate_abandon_conflict", "the exact still-pending reservation of the committed intent")
+        return digest, record, row, pending
+
+    with ExitStack() as locks:
+
+        def apply(data):
+            # Keep every producer fence until the settled ledger is durable (CON-11).
+            locks.enter_context(_dispatch_lock(receipt_path))
+            hint = _unharvested_gate(repo, data, dispatch_id)
+            # A stale or unattested request refuses before any fence is named.
+            verify(data, hint)
+            managed = hint.proof["managed_identity"]
+            try:
+                # The detached collector's per-job completion publication lock.
+                locks.enter_context(
+                    _locked(hint.state_dir / "remote-jobs" / f".{dispatch_id}.completion.lock", timeout_seconds=0.0)
+                )
+            except RemoteJobReconcileError as exc:
+                raise EvidenceHold("completion_busy", "gate detached completion publication fence") from exc
+            locks.enter_context(_lane_publication(hint.state_dir, managed["task_ref"], managed["lane_id"]))
+            locks.enter_context(_pass_publication(hint.pass_path))
+            if hint.fence is not None:
+                locks.enter_context(_epoch_fence(repo, SimpleNamespace(lane=hint.fence)))
+            # Re-read pass, receipt, harvest and issuer under the fences.
+            observed = _unharvested_gate(repo, data, dispatch_id)
+            digest, record, row, pending = verify(data, observed)
+            if record is None:
+                record = dict(
+                    schema=_GATE_ABANDON_SCHEMA,
+                    dispatch_id=dispatch_id,
+                    observation=observed.proof,
+                    observation_sha256=digest,
+                    ledger_sha256_before=request["expected_ledger_sha256"],
+                    row_sha256_before=_digest(_encoded(row)),
+                    operator_attestation_sha256=request["operator_attestation_sha256"],
+                    native_admission=False,
+                    merge_approval=False,
+                )
+                destination = _gate_abandon_path(repo, dispatch_id)
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                cycle._save(destination, record)
+            decision = LedgerDecision(
+                "gate_abandoned" if pending else "already_abandoned",
+                "",
+                dict(
+                    gate_abandon_path=str(_gate_abandon_path(repo, dispatch_id)),
+                    observation_sha256=digest,
+                    charged_subject=row["subject_branch"],
+                    native_round=row["round"],
+                    outcome=GATE_ABANDONED_OUTCOME,
+                    merge_approval=False,
+                    native_admission=False,
+                ),
+            )
+            if not pending:
+                raise _Unchanged(decision)  # Preserve settled ledger bytes exactly.
+            # The settle_unjudged transition, with the abandonment completion.
+            row.update(
+                completion=observed.proof["settlement_completion"],
+                outcome_class="verdict",
+                settlement_status="settled",
+            )
+            data["sequence"] += 1
+            row["settled_sequence"] = data["sequence"]
+            return decision
+
+        try:
+            return ledger._transaction(apply)
+        except NativeHold as exc:
+            raise EvidenceHold(exc.reason, getattr(exc, "needed", None) or "native publication/cycle fence") from exc
+
+
 def recover(request: dict, *, repo: Path) -> LedgerDecision:
     """Bounded local preview or CAS apply; no transport, model or admission."""
     try:
         operation, dispatch_id = request.get("operation"), request.get("dispatch_id")
         expected = {"operation", "dispatch_id"}
         source_authority = operation in {"source_preview", "source_apply"}
-        if operation in {"terminal_apply", "source_apply", "stranded_apply"}:
+        if operation in {"terminal_apply", "source_apply", "stranded_apply", "gate_abandon_apply"}:
             expected |= {"expected_ledger_sha256", "expected_observation_sha256"}
+        if operation == "gate_abandon_apply":
+            expected |= {"expected_receipt_sha256", "operator_attestation_sha256"}
         _require(
             operation
             in {"terminal_preview", "terminal_apply", "source_preview", "source_apply", "stranded_preview",
-                "stranded_apply"}
+                "stranded_apply", "gate_abandon_preview", "gate_abandon_apply"}
             and set(request) == expected
             and isinstance(dispatch_id, str)
             and bool(dispatch_id)
@@ -1113,6 +1573,8 @@ def recover(request: dict, *, repo: Path) -> LedgerDecision:
         ledger = _ledger(repo)
         if operation in {"stranded_preview", "stranded_apply"}:
             return _stranded_recover(request, ledger, repo)
+        if operation in {"gate_abandon_preview", "gate_abandon_apply"}:
+            return _gate_abandon_recover(request, ledger, repo)
         if operation in {"terminal_preview", "source_preview"}:
             raw = ledger.path.read_bytes()
             with _dispatch_lock(

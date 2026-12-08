@@ -14,8 +14,8 @@ import subprocess
 import sys
 import time
 from collections import Counter
-from collections.abc import Callable, Mapping
-from contextlib import closing
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -310,6 +310,382 @@ def _blocking_review_hold(db_path: Path, task_ref: str, branch: str, tip: str) -
     except (OSError, sqlite3.Error):
         return "blocking_review_evidence_unavailable"
     return None
+
+
+# --- Threat-model promotion watcher (internal) ----------------------
+#
+# Canon v0.31.1 [SECD-03] Check every access at the reference monitor and [OBS-09] Independent
+# watcher the optimizer cannot tune: the lane -> integration-branch edge audits the merge with the
+# audit code materialized from ``<integration_tip_sha>^{commit}`` (``workbay.threat_model_audit``
+# runs it under ``<python> -I -B -S``), never with the candidate's copy. [SECD-05] Fail-safe
+# defaults: every probe fault is a typed hold reason, never a pass.
+
+_HOST_MODULE_FILE = Path(__file__)
+_HOST_BRANCH_DRIFT = "lane_land_host_branch_drift"
+_HOST_TCB_PATHSPECS = ("packages/workbay-protocol/", "packages/workbay/", "packages/mcp-workbay-orchestrator/")
+_THREAT_MODEL_REGISTRY_PATHS = (
+    "config/threat-models/threat_model_registry.yaml",
+    ".workbay/threat_model_registry.yaml",
+)
+_THREAT_MODEL_GIT_TIMEOUT_SECONDS = 30
+_TM_SCRUBBED_GIT_ENV = frozenset(
+    {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR", "GIT_NAMESPACE"}
+)
+
+
+def _tm_git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    env = {key: value for key, value in os.environ.items() if key not in _TM_SCRUBBED_GIT_ENV}
+    env["GIT_NO_LAZY_FETCH"] = "1"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return subprocess.run(
+        ["git", "--no-optional-locks", "-C", str(cwd), *args],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=_THREAT_MODEL_GIT_TIMEOUT_SECONDS,
+        env=env,
+    )
+
+
+def _enclosed_by_git_checkout(path: Path) -> bool:
+    """Whether any ancestor of ``path`` carries a checkout marker: a gitfile or a ``.git/HEAD``.
+
+    A stray empty ``.git`` directory is not a repository to git either; anything that does look
+    like a checkout must then be probed successfully or the caller fails closed.
+    """
+    return any(
+        (candidate / ".git").is_file() or (candidate / ".git" / "HEAD").exists() for candidate in (path, *path.parents)
+    )
+
+
+def _assert_host_checkout_pinned(
+    root: Path, integration_tip_sha: str, *, module_file: Path | None = None
+) -> str | None:
+    """Refuse when this process runs code from a drifted checkout of ``root``'s own repository.
+
+    TM01-R5-02 / S2W-M1: "this host" is identified by repository identity, not path containment.
+    Canon v0.31.1 [OBS-09] Independent watcher the optimizer cannot tune: any worktree of the same
+    repository (``--git-common-dir`` equal to ``root``'s), inside or outside ``root`` -- WorkBay's
+    sibling ``git worktree add`` layout -- must sit exactly on ``integration_tip_sha`` with no
+    tracked or untracked edits under the watcher's own TCB packages; otherwise the watcher would
+    judge the merge with code the integration tip never contained. A copy outside every git
+    checkout (a non-editable install) or inside a foreign repository is not this host and returns
+    ``None``. [SECD-05] Fail-safe defaults: every git probe fault is ``lane_land_host_branch_drift``.
+    """
+    try:
+        module = Path(module_file or _HOST_MODULE_FILE).resolve()
+        if not _enclosed_by_git_checkout(module.parent):
+            return None
+        host_probe = _tm_git(
+            module.parent, "rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel"
+        )
+        host_lines = host_probe.stdout.splitlines()
+        if host_probe.returncode != 0 or len(host_lines) != 2 or not all(line.strip() for line in host_lines):
+            return _HOST_BRANCH_DRIFT
+        root_probe = _tm_git(Path(root), "rev-parse", "--path-format=absolute", "--git-common-dir")
+        root_common = root_probe.stdout.strip()
+        if root_probe.returncode != 0 or not root_common or "\n" in root_common:
+            return _HOST_BRANCH_DRIFT
+        if Path(host_lines[0]).resolve() != Path(root_common).resolve():
+            return None
+        host = Path(host_lines[1])
+        head = _tm_git(host, "rev-parse", "--verify", "--end-of-options", "HEAD^{commit}")
+        if head.returncode != 0 or head.stdout.strip() != integration_tip_sha:
+            return _HOST_BRANCH_DRIFT
+        status = _tm_git(host, "status", "--porcelain=v1", "--untracked-files=all", "--", *_HOST_TCB_PATHSPECS)
+        if status.returncode != 0 or status.stdout.strip():
+            return _HOST_BRANCH_DRIFT
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return _HOST_BRANCH_DRIFT
+    return None
+
+
+def _threat_model_registry_present(root: Path, commit: str) -> bool:
+    """Whether ``commit`` carries a threat-model registry slot.
+
+    A non-directory at any ancestor of a registry path counts as present so the audit, which
+    refuses such trees, runs instead of the slot being read as absent. Probe faults raise.
+    """
+    for rel_path in _THREAT_MODEL_REGISTRY_PATHS:
+        parts = rel_path.split("/")
+        for depth in range(1, len(parts) + 1):
+            prefix = "/".join(parts[:depth])
+            proc = _tm_git(root, "ls-tree", "-z", "--full-tree", "--end-of-options", commit, "--", prefix)
+            if proc.returncode != 0:
+                raise RuntimeError(f"ls-tree {prefix} exited {proc.returncode}")
+            entry = next((rec for rec in proc.stdout.split("\0") if rec.partition("\t")[2] == prefix), None)
+            if entry is None:
+                break
+            if depth == len(parts) or entry.split(" ")[1] != "tree":
+                return True
+    return False
+
+
+_GOVERNANCE_SURFACE_ID = "threat_model_governance_v1"
+# Every proper ancestor directory of a registry path (``config``, ``config/threat-models``, ``.workbay``).
+_THREAT_MODEL_REGISTRY_ANCESTORS = tuple(
+    sorted(
+        {path.rsplit("/", depth)[0] for path in _THREAT_MODEL_REGISTRY_PATHS for depth in range(1, path.count("/") + 1)}
+    )
+)
+_MAX_FAST_PATH_REGISTRY_BYTES = 1_048_576
+
+
+def _tm_tree_entry(root: Path, treeish: str, path: str) -> tuple[str, str, str] | None:
+    """``(mode, type, oid)`` of ``path`` in ``treeish`` without following it; probe faults raise."""
+    proc = _tm_git(root, "ls-tree", "-z", "--full-tree", "--end-of-options", treeish, "--", path)
+    if proc.returncode != 0:
+        raise RuntimeError(f"ls-tree {path} exited {proc.returncode}")
+    for record in proc.stdout.split("\0"):
+        meta, _, name = record.partition("\t")
+        if name == path:
+            mode, kind, oid = meta.split(" ")
+            return mode, kind, oid
+    return None
+
+
+def _tm_fast_path_base_registry_oids(root: Path, integration_tip_sha: str) -> list[str] | None:
+    """Regular-file registry blob oids at the tip; ``None`` when any registry slot is unsafe."""
+    oids: list[str] = []
+    for rel_path in _THREAT_MODEL_REGISTRY_PATHS:
+        parts = rel_path.split("/")
+        for depth in range(1, len(parts) + 1):
+            entry = _tm_tree_entry(root, integration_tip_sha, "/".join(parts[:depth]))
+            if entry is None:
+                break
+            if depth < len(parts):
+                if entry[1] != "tree":
+                    return None
+            elif entry[1] != "blob" or entry[0] not in {"100644", "100755"}:
+                return None
+            else:
+                oids.append(entry[2])
+    return oids
+
+
+def _tm_unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """Reject duplicate JSON keys like the protocol parser, so a shadowed ``surfaces`` fails closed."""
+    keys = [key for key, _ in pairs]
+    if len(set(keys)) != len(keys):
+        msg = "duplicate key in threat-model registry"
+        raise ValueError(msg)
+    return dict(pairs)
+
+
+def _tm_registry_declares_governance(root: Path, oid: str) -> bool | None:
+    """Whether the registry blob declares the governance surface; ``None`` when it is unreadable."""
+    size = _tm_git(root, "cat-file", "-s", oid)
+    if size.returncode != 0 or not size.stdout.strip().isdigit():
+        return None
+    if int(size.stdout.strip()) > _MAX_FAST_PATH_REGISTRY_BYTES:
+        return None
+    blob = _tm_git(root, "cat-file", "blob", oid)
+    if blob.returncode != 0:
+        return None
+    try:
+        payload = json.loads(blob.stdout, object_pairs_hook=_tm_unique_keys)
+    except (ValueError, RecursionError):
+        return None
+    surfaces = payload.get("surfaces") if isinstance(payload, dict) else None
+    if not isinstance(surfaces, list) or not all(isinstance(s, dict) for s in surfaces):
+        return None
+    ids = [surface.get("id") for surface in surfaces]
+    if not all(isinstance(surface_id, str) for surface_id in ids):
+        return None
+    return _GOVERNANCE_SURFACE_ID in ids
+
+
+def _threat_model_fast_path(root: Path, integration_tip_sha: str, candidate_sha: str) -> bool:
+    """Whether landing ``candidate_sha`` on ``integration_tip_sha`` needs no threat-model audit.
+
+    Canon v0.31.1 [SECD-08]: routine local tooling merges must not pay for the governance watcher
+    (host-checkout pin, approvals lock, ``-I -B -S`` audit) when nothing it guards can change. That
+    holds only when the tip carries a well-formed registry that does not opt in to
+    ``threat_model_governance_v1``, the candidate diff leaves both registry paths and their ancestor
+    directories untouched (no ancestor swapped for a symlink), and nothing is deleted or renamed
+    (``--no-renames`` reports a rename as a delete), since a removed path can leave a surface's
+    ``authority_paths`` pattern unmatched. [SECD-05] Fail-safe defaults: every probe fault, unsafe
+    entry, or unreadable registry returns ``False`` and the full audit runs.
+    """
+    try:
+        oids = _tm_fast_path_base_registry_oids(root, integration_tip_sha)
+        if not oids:
+            return False
+        diff_args = ("diff", "--no-renames", "--no-ext-diff", "--no-textconv", "--name-only", "-z")
+        revisions = ("--end-of-options", integration_tip_sha, candidate_sha, "--")
+        removed = _tm_git(root, *diff_args, "--diff-filter=D", *revisions)
+        changed = _tm_git(root, *diff_args, *revisions)
+        if removed.returncode != 0 or removed.stdout or changed.returncode != 0:
+            return False
+        for path in changed.stdout.split("\0"):
+            if path in _THREAT_MODEL_REGISTRY_ANCESTORS:
+                return False
+            if any(path == registry or path.startswith(registry + "/") for registry in _THREAT_MODEL_REGISTRY_PATHS):
+                return False
+        for ancestor in _THREAT_MODEL_REGISTRY_ANCESTORS:
+            entry = _tm_tree_entry(root, candidate_sha, ancestor)
+            if entry is not None and entry[1] != "tree":
+                return False
+        return all(_tm_registry_declares_governance(root, oid) is False for oid in oids)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return False
+
+
+@dataclass
+class _ThreatModelLandingGate:
+    """Outcome of the locked threat-model audit; ``hold`` is a typed refusal or ``None``."""
+
+    hold: str | None = None
+    integration_tip_sha: str | None = None
+    approval_id: str | None = None
+    approvals_dir: Path | None = None
+    consume_error: str | None = None
+
+    def consume_if_landed(self, root: Path, *, merged: object, expected_tip: str) -> None:
+        """Consume the used approval once, only after a verified ``--no-ff`` merge of ``expected_tip``.
+
+        Runs while ``_threat_model_landing_hold`` still holds the approvals lock. A failed merge
+        never consumes. A consumption fault after a landed merge cannot reopen the approval: it is
+        bound to the pre-merge integration tip, which the merge just advanced.
+        """
+        if self.approval_id is None or self.approvals_dir is None or not merged:
+            return
+        try:
+            from .threat_model_approval import consume_threat_model_approval_locked
+
+            first = _tm_git(root, "rev-parse", "--verify", "HEAD^1")
+            second = _tm_git(root, "rev-parse", "--verify", "HEAD^2")
+            head = _tm_git(root, "rev-parse", "--verify", "HEAD")
+            if (
+                first.stdout.strip() != self.integration_tip_sha
+                or second.stdout.strip() != expected_tip
+                or _HEX40.fullmatch(head.stdout.strip()) is None
+            ):
+                return
+            consume_threat_model_approval_locked(
+                self.approvals_dir,
+                self.approval_id,
+                landed_tip_sha=expected_tip,
+                merge_sha=head.stdout.strip(),
+            )
+        except Exception as exc:
+            self.consume_error = f"{type(exc).__name__}: {exc}"
+            logging.getLogger(__name__).warning(
+                "threat_model_approval_consume_failed approval_id=%s error=%s", self.approval_id, self.consume_error
+            )
+
+
+def _threat_model_findings_detail(result: Mapping[str, object]) -> str:
+    findings = result.get("findings")
+    kinds = sorted(
+        {str(item.get("kind")) for item in findings if isinstance(item, dict)} if isinstance(findings, list) else set()
+    )
+    approval = result.get("approval_status")
+    suffix = ",".join(kinds[:4]) or "unknown"
+    if isinstance(approval, str):
+        suffix += f";approval={approval}"
+    return f"threat_model_weakening_blocked:{suffix}"
+
+
+def _evaluate_threat_model_gate(
+    stack: ExitStack,
+    root: Path,
+    orchestrator_lanes: object,
+    integration_ref: str,
+    expected_tip: str,
+    *,
+    integration_before: str,
+    subject_branch: str,
+    fast_path: bool = False,
+) -> _ThreatModelLandingGate:
+    if fast_path:
+        # No lock, no audit; the merge must still land on the tip the fast path judged.
+        integration_tip_sha, error = _ref_oid(orchestrator_lanes, root, integration_ref)
+        if error or integration_tip_sha is None:
+            return _ThreatModelLandingGate(hold="threat_model_audit_failed:integration_tip_unresolved")
+        if integration_tip_sha != integration_before:
+            return _ThreatModelLandingGate(hold="threat_model_integration_tip_moved")
+        return _ThreatModelLandingGate(integration_tip_sha=integration_tip_sha)
+    try:
+        present = _threat_model_registry_present(root, integration_before)
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        return _ThreatModelLandingGate(hold="threat_model_audit_failed:registry_probe_failed")
+    try:
+        from workbay import threat_model_audit as tma
+
+        from .threat_model_approval import approval_lock, approvals_dir_for_repo
+    except ImportError:
+        # Without the audit driver only a tip that never adopted a registry may land.
+        return _ThreatModelLandingGate(hold="threat_model_audit_unavailable" if present else None)
+    approvals_dir = None
+    if present:
+        try:
+            approvals_dir = approvals_dir_for_repo(root)
+            stack.enter_context(approval_lock(approvals_dir))
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return _ThreatModelLandingGate(hold="threat_model_audit_failed:approvals_lock_unavailable")
+    # Re-resolve the integration tip under the lock: the audit, the merge, and the approval
+    # binding must all name the same commit.
+    integration_tip_sha, error = _ref_oid(orchestrator_lanes, root, integration_ref)
+    if error or integration_tip_sha is None:
+        return _ThreatModelLandingGate(hold="threat_model_audit_failed:integration_tip_unresolved")
+    if integration_tip_sha != integration_before:
+        return _ThreatModelLandingGate(hold="threat_model_integration_tip_moved")
+    try:
+        result = tma.run_base_commit_threat_model_audit(
+            root, integration_tip_sha, expected_tip, subject_branch=subject_branch, use_merge_tree=True, strict=True
+        )
+    except tma.ThreatModelAuditError as exc:
+        return _ThreatModelLandingGate(hold=f"threat_model_audit_failed:{exc.kind}")
+    except Exception as exc:
+        return _ThreatModelLandingGate(hold=f"threat_model_audit_failed:{type(exc).__name__}")
+    # ``outcome`` mirrors the driver's closed ``AuditOutcome`` (pass | fail | bootstrap).
+    outcome = result.get("status") if isinstance(result, dict) else None
+    if not isinstance(result, dict) or "error" in result or outcome not in {"pass", "fail", "bootstrap"}:
+        return _ThreatModelLandingGate(hold="threat_model_audit_failed:invalid_report")
+    if outcome == "fail":
+        return _ThreatModelLandingGate(hold=_threat_model_findings_detail(result))
+    approval_id = result.get("approval_id") if outcome == "pass" else None
+    if approval_id is not None and approvals_dir is None:
+        # An approval can only be honoured under the lock that will consume it.
+        return _ThreatModelLandingGate(hold="threat_model_audit_failed:approval_without_lock")
+    return _ThreatModelLandingGate(
+        integration_tip_sha=integration_tip_sha,
+        approval_id=approval_id if isinstance(approval_id, str) else None,
+        approvals_dir=approvals_dir,
+    )
+
+
+@contextmanager
+def _threat_model_landing_hold(
+    root: Path,
+    orchestrator_lanes: object,
+    integration_ref: str,
+    expected_tip: str,
+    *,
+    integration_before: str,
+    subject_branch: str,
+    fast_path: bool = False,
+) -> Iterator[_ThreatModelLandingGate]:
+    """Audit the merge of ``expected_tip`` and keep ``threat_model_approvals/.lock`` held.
+
+    The caller runs the ``--no-ff`` merge and ``consume_if_landed`` inside the block, so an
+    approval is verified, used, and consumed under one ``fcntl.LOCK_EX`` (TM01-R4-01). The lock is
+    only taken when the integration tip carries a registry; otherwise no approval can apply.
+    ``fast_path`` (see ``_threat_model_fast_path``) skips the lock and the audit entirely.
+    """
+    with ExitStack() as stack:
+        yield _evaluate_threat_model_gate(
+            stack,
+            root,
+            orchestrator_lanes,
+            integration_ref,
+            expected_tip,
+            integration_before=integration_before,
+            subject_branch=subject_branch,
+            fast_path=fast_path,
+        )
 
 
 def _ref_oid(orchestrator_lanes: object, root: Path, ref: str) -> tuple[str | None, str | None]:
@@ -3196,6 +3572,22 @@ def _land_once(
                     pin_ref=pin_ref,
                 )
 
+            # [SECD-08]: an ungoverned tip with an untouched registry needs no host pin, lock, or audit.
+            threat_model_fast_path = _threat_model_fast_path(root, integration_before, tip_value)
+            host_hold = None if threat_model_fast_path else _assert_host_checkout_pinned(root, integration_before)
+            if host_hold is not None:
+                return _land_envelope(
+                    "merge_refused",
+                    task_ref=task_value,
+                    lane_id=lane_value,
+                    expected_tip=tip_value,
+                    run_id=request_run_id,
+                    detail=host_hold,
+                    gate_id=gate_id,
+                    integration_before=integration_before,
+                    pin_ref=pin_ref,
+                )
+
             try:
                 merge_tree = orchestrator_lanes._run_no_ff_git(
                     root,
@@ -3340,28 +3732,52 @@ def _land_once(
                 if event == "lane_no_ff_merge_fallback":
                     captured.update(fields)
 
-            append_started = True
-            helper_error: Exception | None = None
-            try:
-                merged = orchestrator_lanes._merge_lane_no_ff(
-                    root,
-                    task_value,
-                    lane_value,
-                    tested_sha=tip_value,
-                    trailers=landing_log.format_landing_trailers(
+            # Locked verify -> --no-ff merge -> consume: the approvals lock spans all three.
+            with _threat_model_landing_hold(
+                root,
+                orchestrator_lanes,
+                integration_value,
+                tip_value,
+                integration_before=integration_before,
+                subject_branch=branch.removeprefix("refs/heads/"),
+                fast_path=threat_model_fast_path,
+            ) as threat_model_gate:
+                if threat_model_gate.hold is not None:
+                    return _land_envelope(
+                        "merge_refused",
                         task_ref=task_value,
                         lane_id=lane_value,
-                        tip=tip_value,
-                        gate_id=gate_id,
+                        expected_tip=tip_value,
                         run_id=request_run_id,
-                    ),
-                    run_id=request_run_id,
-                    _lock_held=True,
-                    log=capture,
-                )
-            except Exception as exc:
-                merged = False
-                helper_error = exc
+                        detail=threat_model_gate.hold,
+                        gate_id=gate_id,
+                        integration_before=integration_before,
+                        pin_ref=pin_ref,
+                        bundle_path=bundle_path,
+                    )
+                append_started = True
+                helper_error: Exception | None = None
+                try:
+                    merged = orchestrator_lanes._merge_lane_no_ff(
+                        root,
+                        task_value,
+                        lane_value,
+                        tested_sha=tip_value,
+                        trailers=landing_log.format_landing_trailers(
+                            task_ref=task_value,
+                            lane_id=lane_value,
+                            tip=tip_value,
+                            gate_id=gate_id,
+                            run_id=request_run_id,
+                        ),
+                        run_id=request_run_id,
+                        _lock_held=True,
+                        log=capture,
+                    )
+                except Exception as exc:
+                    merged = False
+                    helper_error = exc
+                threat_model_gate.consume_if_landed(root, merged=merged, expected_tip=tip_value)
 
             if captured.get("reason") == "merge_finalization_unverified":
                 return _land_envelope(

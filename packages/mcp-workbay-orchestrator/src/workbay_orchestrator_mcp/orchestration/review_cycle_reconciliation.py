@@ -12,6 +12,12 @@ after the current host receipt, registry and Git checks all pass. Every later
 hold walk reopens those facts and the decision. No authority paths, replacement
 snapshots, routes, counters, or bypass flags are request parameters.
 
+``gate_abandon_preview`` / ``gate_abandon_apply`` route to the native terminal
+recovery: a stranded ``kind=='gate'`` reservation that can never be harvested
+settles as terminal ``gate_abandoned_no_verdict`` under exact ledger,
+observation and receipt SHA-256 CAS plus an operator attestation bound to its
+CustodyDisposition hold token. It never grants merge approval.
+
 Canon v0.26.2: DATA-14 No dual writes (DDIA, ch. 11); REF-09 Mutable/
 derived-data drift (Refactoring, 2nd ed., ch. 9); SECD-03 Check every access at
 the reference monitor / SECD-05 Fail-safe defaults (Security Engineering).
@@ -1257,7 +1263,8 @@ def reconcile(request: dict, *, repo: Path | None = None) -> LedgerDecision:
                                   dict(dispatch_ids=list(ids), events_written=0,
                                        authority="review_cycle_holds.holder_blocks"))
         if isinstance(request, dict) and request.get("operation") in {"terminal_preview", "terminal_apply", "source_preview", "source_apply",
-                                                                      "stranded_preview", "stranded_apply"}:
+                                                                      "stranded_preview", "stranded_apply",
+                                                                      "gate_abandon_preview", "gate_abandon_apply"}:
             from .review_cycle_terminal_recovery import recover
 
             return recover(request, repo=Path(repo or Path.cwd()).resolve())

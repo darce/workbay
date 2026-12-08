@@ -95,6 +95,9 @@ from workbay_bootstrap.install import (
     self_host_payload_root,
     validate_stack_source,
 )
+from workbay_bootstrap.install import (
+    UpdateDowngradeRefusedError as UpdateDowngradeRefusedError,
+)
 from workbay_bootstrap.install_plan import WORKTREE_WORKFLOW_PROMPTS
 from workbay_bootstrap.ledger_host_facts import load_manifest_for_partial_write
 from workbay_bootstrap.mcp_sync import (
@@ -102,6 +105,7 @@ from workbay_bootstrap.mcp_sync import (
     SurfacePathRefusalError,
     _McpOwnership,
     _PinnedRoot,
+    resolve_mcp_profile_servers,
 )
 from workbay_bootstrap.mcp_sync import _SURFACE_PATHS as _CONFIG_PATH_BY_MANAGED_SURFACE
 from workbay_bootstrap.surfaces import surfaces_for_kind
@@ -403,7 +407,9 @@ def _server_env(spec: object) -> Mapping[str, str]:
 
 
 def _recover_mcp_launch_spec(
-    name: str, wiring: dict[str, Any], projections: Iterable[Mapping[str, Any]],
+    name: str,
+    wiring: dict[str, Any],
+    projections: Iterable[Mapping[str, Any]],
 ) -> dict[str, Any]:
     """Resolve the ledger's launch spec before handing it to a renderer."""
     args = wiring.get("args", [])
@@ -441,7 +447,9 @@ def _recover_mcp_launch_spec(
 
 
 def _recover_legacy_mcp_headers(
-    name: str, spec: Mapping[str, Any], projections: tuple[Mapping[str, Any], ...],
+    name: str,
+    spec: Mapping[str, Any],
+    projections: tuple[Mapping[str, Any], ...],
 ) -> dict[str, str]:
     """Infer shared HTTP headers from agreeing managed registrations."""
     headers = spec.get("headers", {}) if "url" in spec else {}
@@ -449,14 +457,22 @@ def _recover_legacy_mcp_headers(
         return {}
 
     origin = _mcp_http_origin(spec.get("url"))
-    if origin is None or not projections or any(
-        _mcp_http_origin(candidate.get("url")) != origin or candidate.get("headers", {}) != headers
-        for candidate in projections
+    if (
+        origin is None
+        or not projections
+        or any(
+            _mcp_http_origin(candidate.get("url")) != origin or candidate.get("headers", {}) != headers
+            for candidate in projections
+        )
     ):
         raise _ManagedMcpSpecUnavailable(BOOTSTRAP_MANIFEST_NAME, f"cannot establish shared headers for {name}")
-    if not isinstance(headers, dict) or _snapshot_mcp_headers(headers) != headers or any(
-        not value.strip() or "\r" in value or "\n" in value or _is_literal_mcp_credential(value)
-        for value in headers.values()
+    if (
+        not isinstance(headers, dict)
+        or _snapshot_mcp_headers(headers) != headers
+        or any(
+            not value.strip() or "\r" in value or "\n" in value or _is_literal_mcp_credential(value)
+            for value in headers.values()
+        )
     ):
         raise _ManagedMcpSpecUnavailable(BOOTSTRAP_MANIFEST_NAME, f"cannot recover portable headers for {name}")
     return headers
@@ -505,9 +521,7 @@ def _legacy_mcp_env_snapshot(
     use_builtin_keys: bool,
 ) -> dict[str, Any]:
     """Recover legacy env declarations from recorded keys and the built-in map."""
-    scoped_keys = {
-        harness: entries.get(name, {}).get("scoped_env_keys", ()) for harness, entries in ownership.items()
-    }
+    scoped_keys = {harness: entries.get(name, {}).get("scoped_env_keys", ()) for harness, entries in ownership.items()}
     builtin_keys = set(_server_env(DEFAULT_MCP_SERVERS.get(name))) if use_builtin_keys else set()
     shared_keys = {
         harness: builtin_keys.union(entries.get(name, {}).get("env_keys", ())) - set(scoped_keys[harness])
@@ -523,7 +537,8 @@ def _legacy_mcp_env_snapshot(
         siblings = {
             env[key]
             for harness, servers in projections.items()
-            if key in shared_keys.get(harness, builtin_keys) and key in (env := _server_env(servers.get(name)))
+            if key in shared_keys.get(harness, builtin_keys)
+            and key in (env := _server_env(servers.get(name)))
             and isinstance(env[key], str)
         }
         if len(siblings) == 1:
@@ -554,7 +569,11 @@ def _preserved_mcp_servers(
     with _pin_consumer_root(target) as pinned, _lock_mcp_configs(pinned, shared=True):
         ownership = _read_mcp_ownership(pinned, _preflight_ledger(pinned, tracked_only=True))
         return _preserved_mcp_servers_pinned(
-            pinned, manifest, ownership, recover_missing=recover_missing, require_ownership=require_ownership,
+            pinned,
+            manifest,
+            ownership,
+            recover_missing=recover_missing,
+            require_ownership=require_ownership,
         )
 
 
@@ -617,7 +636,9 @@ def _preserved_mcp_servers_pinned(
 
     preserved: dict[str, Mapping[str, Any]] = {}
     for name in sorted(managed_names):
-        source = next((harness for harness, servers in projections.items() if isinstance(servers.get(name), dict)), None)
+        source = next(
+            (harness for harness, servers in projections.items() if isinstance(servers.get(name), dict)), None
+        )
         recorded_wiring = recorded.get(name)
         wiring = recorded_wiring
         spec = projections[source][name] if source is not None else {}
@@ -640,16 +661,25 @@ def _preserved_mcp_servers_pinned(
             elif _mcp_url_origin_changed(recorded_wiring.get("url"), wiring.get("url")):
                 if spec.get("headers", {}) != {}:
                     raise _ManagedMcpSpecUnavailable(
-                        BOOTSTRAP_MANIFEST_NAME, f"headers for {name} require an explicit spec after an origin change",
+                        BOOTSTRAP_MANIFEST_NAME,
+                        f"headers for {name} require an explicit spec after an origin change",
                     )
             elif "headers" in recorded_wiring:
                 wiring["headers"] = recorded_wiring["headers"]
         launch_changed = source == "claude" and not recover_missing and wiring != recorded_wiring
         wiring = _recover_mcp_launch_spec(name, wiring, managed_projections)
         if ownership.env_specs is None:
-            snapshot = _legacy_mcp_env_snapshot(
-                name, source, projections, ownership.surfaces, use_builtin_keys=recorded_wiring is None,
-            ) if source else {}
+            snapshot = (
+                _legacy_mcp_env_snapshot(
+                    name,
+                    source,
+                    projections,
+                    ownership.surfaces,
+                    use_builtin_keys=recorded_wiring is None,
+                )
+                if source
+                else {}
+            )
         else:
             snapshot = ownership.env_specs.get(name, {})
         if launch_changed:
@@ -776,6 +806,10 @@ def status(*, target: Path) -> str:
     if state_lines:
         lines.append("  handoff state:")
         lines.extend(f"    {line}" for line in state_lines)
+
+    from workbay_bootstrap.host_footprint import summarize_host_footprint
+
+    lines.append(f"  host footprint: {summarize_host_footprint(host_footprint_summary(target))}")
 
     return "\n".join(lines) + "\n"
 
@@ -2513,6 +2547,130 @@ def doctor(
     plugin_overrides: Path | None = None,
     include_embedding_state: bool = False,
 ) -> list[Finding]:
+    """Return drift findings for ``target``; see ``_doctor_findings`` for kinds.
+
+    With ``include_embedding_state`` (the CLI ``doctor`` path) one more
+    observability finding is appended on every branch:
+
+    - ``host_footprint`` — read-only census of local WorkBay MCP stdio
+      servers, coordinator sessions, attached remote turns and (under
+      ``remote_only``) stray local test runs. ``severity`` is ``info`` when
+      within budget or unmeasured and ``warning`` when over budget; the kind is
+      never exit-gating. The full JSON report rides under ``host_footprint``.
+      Like embedding state it stays off repair's drift loop.
+    - ``control_plane_profile_unwired`` — only when the ledger explicitly sets
+      ``control_plane_profile: "detached_lean"``. That field is a staged
+      declaration install/update do not enforce yet, so doctor says so rather
+      than silently ignoring the operator setting. ``status`` is
+      ``not_yet_enforced``; ``mcp_profile_preview`` carries the
+      ``resolve_mcp_profile_servers`` diff (servers kept and dropped) the
+      profile would apply. Severity ``warning``, never exit-gating, and off
+      repair's drift loop.
+    """
+    findings = _doctor_findings(
+        target=target,
+        mcp_servers=mcp_servers,
+        plugin_overrides=plugin_overrides,
+        include_embedding_state=include_embedding_state,
+    )
+    if include_embedding_state:
+        resolved = Path(target).resolve()
+        findings.append(_doctor_host_footprint(resolved))
+        profile_finding = _doctor_control_plane_profile(resolved, mcp_servers)
+        if profile_finding is not None:
+            findings.append(profile_finding)
+    return findings
+
+
+def _doctor_control_plane_profile(
+    target: Path,
+    mcp_servers: Mapping[str, Mapping[str, Any]] | None,
+) -> Finding | None:
+    """Report an explicit ``detached_lean`` profile as not yet enforced.
+
+    ``control_plane_profile`` is accepted by the ledger schema but install and
+    update do not apply it yet. When the operator sets ``detached_lean`` this
+    returns a non-gating finding with the server diff the profile would apply,
+    computed by ``resolve_mcp_profile_servers``. The preview starts from the
+    ``--mcp-servers`` map when one is given, otherwise from the ledger's
+    recorded ``mcp_servers`` list. An absent, ``standard`` or unreadable
+    profile returns ``None``; other doctor checks own ledger validity.
+    """
+    try:
+        manifest = _load_manifest(target)
+    except Exception:  # noqa: BLE001 - ledger validity is reported by other doctor checks
+        return None
+    if manifest.get("control_plane_profile") != "detached_lean":
+        return None
+    if mcp_servers is not None:
+        source = "--mcp-servers"
+        configured = [str(name) for name in mcp_servers]
+    else:
+        source = "ledger"
+        recorded = manifest.get("mcp_servers")
+        configured = [name for name in recorded if isinstance(name, str)] if isinstance(recorded, list) else []
+    configured = list(dict.fromkeys(configured))
+    kept = list(resolve_mcp_profile_servers("detached_lean", configured))
+    dropped = [name for name in configured if name not in kept]
+    finding: dict[str, Any] = {
+        "kind": "control_plane_profile_unwired",
+        "path": BOOTSTRAP_MANIFEST_NAME,
+        "severity": "warning",
+        "status": "not_yet_enforced",
+        "control_plane_profile": "detached_lean",
+        "detail": (
+            "control_plane_profile=detached_lean is set but not yet enforced: install/update do not "
+            "apply it, so managed MCP servers are not trimmed. "
+            f"Preview from {source}: keep [{', '.join(kept)}]; would drop [{', '.join(dropped)}]. "
+            "To apply it today, run `workbay-bootstrap mcp-sync --apply --prune-removed-managed` "
+            "with an explicit --mcp-servers JSON mapping holding only the kept servers."
+        ),
+        "mcp_profile_preview": {"source": source, "configured": configured, "kept": kept, "dropped": dropped},
+    }
+    return finding  # type: ignore[return-value]  # additive nested preview
+
+
+def host_footprint_summary(target: Path) -> dict[str, Any]:
+    """Fail-open host footprint report for ``target``; never raises.
+
+    Any unexpected error becomes an ``unmeasured`` report so the census can
+    never break ``doctor`` or ``status``.
+    """
+    from workbay_bootstrap.host_footprint import measure_host_footprint
+
+    try:
+        return dict(measure_host_footprint(repo_root=Path(target)))
+    except Exception as exc:  # noqa: BLE001 - observability must not break doctor/status
+        reason = f"census error: {exc.__class__.__name__}"
+        return {
+            "ok": False,
+            "status": "unmeasured",
+            "reason": reason,
+            "remediation": [f"host footprint unmeasured: {reason}"],
+        }
+
+
+def _doctor_host_footprint(target: Path) -> Finding:
+    from workbay_bootstrap.host_footprint import summarize_host_footprint
+
+    report = host_footprint_summary(target)
+    finding: dict[str, Any] = {
+        "kind": "host_footprint",
+        "path": "host",
+        "severity": "warning" if report.get("status") == "over_budget" else "info",
+        "detail": "; ".join([summarize_host_footprint(report), *report.get("remediation", [])]),
+        "host_footprint": report,
+    }
+    return finding  # type: ignore[return-value]  # additive nested report
+
+
+def _doctor_findings(
+    *,
+    target: Path,
+    mcp_servers: Mapping[str, Mapping[str, Any]] | None = None,
+    plugin_overrides: Path | None = None,
+    include_embedding_state: bool = False,
+) -> list[Finding]:
     """Return a list of drift findings for the overlay at ``target``.
 
     Each finding is a dict with at least ``kind`` and ``path``. Recognized
@@ -2929,10 +3087,14 @@ def _doctor_embedding_artifacts(target: Path) -> list[Finding]:
     except _EmbeddingEnvUnavailable:
         return findings
     except (OSError, UnicodeError):
-        return [{
-            "kind": "embedding_artifact_env_unreadable", "path": rel_env, "severity": "warning",
-            "message": "Embedding settings are unreadable. Run `workbay embeddings --enable` to regenerate them.",
-        }]
+        return [
+            {
+                "kind": "embedding_artifact_env_unreadable",
+                "path": rel_env,
+                "severity": "warning",
+                "message": "Embedding settings are unreadable. Run `workbay embeddings --enable` to regenerate them.",
+            }
+        ]
 
     model = env_vars.get("WORKBAY_HANDOFF_EMBEDDING_MODEL", "").strip()
     tokenizer = env_vars.get("WORKBAY_HANDOFF_EMBEDDING_TOKENIZER", "").strip()
@@ -3790,7 +3952,8 @@ def _registered_managed_surfaces(manifest: Mapping[str, object]) -> list[str]:
     ownership = manifest.get(_MCP_OWNERSHIP_KEY)
     if manifest.get("mcp_servers") and isinstance(ownership, dict) and isinstance(ownership.get("surfaces"), dict):
         registered.extend(
-            surface for surface in _CONFIG_PATH_BY_MANAGED_SURFACE
+            surface
+            for surface in _CONFIG_PATH_BY_MANAGED_SURFACE
             if surface in ownership["surfaces"] and surface not in registered
         )
     return registered
@@ -3846,7 +4009,10 @@ cli.main(launch_args)
 
 
 def _probe_direct_handoff_embeddings(
-    target: Path, command: str, args: tuple[str, ...], env_overrides: Mapping[str, str],
+    target: Path,
+    command: str,
+    args: tuple[str, ...],
+    env_overrides: Mapping[str, str],
 ) -> str:
     from workbay_bootstrap.external import ExternalCallTimeout, run_external
     from workbay_bootstrap.runtime_interp import resolve_tool_console, resolve_tool_python
@@ -3861,8 +4027,13 @@ def _probe_direct_handoff_embeddings(
     try:
         proc = run_external(
             [python, "-I", "-B", "-c", _DIRECT_HANDOFF_EMBEDDINGS_PROBE, *args],
-            call_class="probe", timeout_override=10, cwd=target,
-            env={**os.environ, **env_overrides}, check=False, capture_output=True, text=True,
+            call_class="probe",
+            timeout_override=10,
+            cwd=target,
+            env={**os.environ, **env_overrides},
+            check=False,
+            capture_output=True,
+            text=True,
         )
     except ExternalCallTimeout:
         return "timeout"
@@ -3885,7 +4056,9 @@ def _doctor_mcp_launch_readiness(target: Path, manifest: Mapping[str, object]) -
     policy = manifest.get("embeddings_operator_policy")
     selected_policy = policy.get("embeddings_policy") if isinstance(policy, dict) else None
     expect_embeddings = selected_policy != "off" and (
-        selected_policy in ("preferred", "required") or manifest.get("embeddings_mode") == "verified" or env_path.is_file()
+        selected_policy in ("preferred", "required")
+        or manifest.get("embeddings_mode") == "verified"
+        or env_path.is_file()
     )
     file_env = {}
     if expect_embeddings:
@@ -3916,17 +4089,21 @@ def _doctor_mcp_launch_readiness(target: Path, manifest: Mapping[str, object]) -
                 continue
             args = spec.get("args")
             if not isinstance(args, list) or "serve-stdio" not in args or not all(isinstance(arg, str) for arg in args):
-                findings.append({
-                    "kind": "mcp_launch_readiness", "path": path, "severity": "warning",
-                    "message": f"{name} is registered directly without `serve-stdio`. "
-                    "Correct the args and run `workbay mcp-sync --target . --mcp-servers PATH --apply`.",
-                })
+                findings.append(
+                    {
+                        "kind": "mcp_launch_readiness",
+                        "path": path,
+                        "severity": "warning",
+                        "message": f"{name} is registered directly without `serve-stdio`. "
+                        "Correct the args and run `workbay mcp-sync --target . --mcp-servers PATH --apply`.",
+                    }
+                )
                 continue
             overrides = {
-                key: value for key, value in _server_env(spec).items()
-                if isinstance(value, str) and (
-                    key.startswith("WORKBAY_HANDOFF_EMBEDDING") or key == "WORKBAY_REINJECT_SEMANTIC"
-                )
+                key: value
+                for key, value in _server_env(spec).items()
+                if isinstance(value, str)
+                and (key.startswith("WORKBAY_HANDOFF_EMBEDDING") or key == "WORKBAY_REINJECT_SEMANTIC")
             }
             if selected_policy == "off" or not (expect_embeddings or overrides):
                 continue
@@ -3934,7 +4111,7 @@ def _doctor_mcp_launch_readiness(target: Path, manifest: Mapping[str, object]) -
                 reason = f"{EMBEDDING_ENV_REL} could not be read"
             else:
                 gate = "WORKBAY_HANDOFF_EMBEDDINGS_DISABLED"
-                disabled = (overrides.get(gate, os.environ.get(gate, "")).strip() or file_env.get(gate, ""))
+                disabled = overrides.get(gate, os.environ.get(gate, "")).strip() or file_env.get(gate, "")
                 if disabled.strip().lower() in {"1", "true", "yes"}:
                     continue
                 cwd_spec = spec.get("cwd")
@@ -3949,16 +4126,25 @@ def _doctor_mcp_launch_readiness(target: Path, manifest: Mapping[str, object]) -
                 if status == "ready":
                     continue
                 reason = statuses.get(status, "the serving interpreter returned an invalid embedding receipt")
-            findings.append({
-                "kind": "mcp_embedding_readiness", "path": path, "severity": "warning",
-                "message": f"{name} direct launch cannot confirm embeddings from {EMBEDDING_ENV_REL} because {reason}. "
-                "Refresh the handoff runtime with `workbay install --target . --with-embeddings` or restore the launcher "
-                "with `workbay mcp-sync --target . --mcp-servers default --apply`.",
-            })
-    findings.extend({
-        "kind": "mcp_launch_form", "path": BOOTSTRAP_MANIFEST_NAME, "severity": "info",
-        "message": f"{name} is registered as {', '.join(sorted(registered_forms))}.",
-    } for name, registered_forms in sorted(forms.items()))
+            findings.append(
+                {
+                    "kind": "mcp_embedding_readiness",
+                    "path": path,
+                    "severity": "warning",
+                    "message": f"{name} direct launch cannot confirm embeddings from {EMBEDDING_ENV_REL} because {reason}. "
+                    "Refresh the handoff runtime with `workbay install --target . --with-embeddings` or restore the launcher "
+                    "with `workbay mcp-sync --target . --mcp-servers default --apply`.",
+                }
+            )
+    findings.extend(
+        {
+            "kind": "mcp_launch_form",
+            "path": BOOTSTRAP_MANIFEST_NAME,
+            "severity": "info",
+            "message": f"{name} is registered as {', '.join(sorted(registered_forms))}.",
+        }
+        for name, registered_forms in sorted(forms.items())
+    )
     return findings
 
 
@@ -4246,6 +4432,47 @@ def _doctor_unharvested_agent_errors(target: Path) -> list[Finding]:
     ]
 
 
+def _doctor_stale_live_onmain_refs(conn: Any, repo_root: Path | None = None) -> list[str] | None:
+    """Return live on-main rows past the advisory threshold, or ``None``.
+
+    Uses the handoff server's canonical ``is_stale_live_onmain_row`` (built on
+    ``is_onmain_row``) with the integration ref ``resolve_integration_ref``
+    reads from ``origin/HEAD`` of ``repo_root``, so this set equals
+    ``reap_tasks``'s ``advisory_stale_onmain`` on the same DB and repo (same
+    statuses, integration targets and ``WORKBAY_HANDOFF_MAINT_ON_MAIN_REAP_DAYS``
+    threshold). ``repo_root=None`` falls back to ``"main"``. When
+    ``workbay_handoff_mcp`` is not importable the set is reported unknown
+    rather than recomputed from a second, drift-prone copy of the predicate.
+    """
+    import sqlite3
+
+    try:
+        from workbay_handoff_mcp.import_export import (  # noqa: PLC0415
+            LIVE_ACTIVE_STATUSES,
+            is_stale_live_onmain_row,
+            resolve_integration_ref,
+        )
+    except Exception:  # noqa: BLE001 - doctor must never raise on import drift
+        return None
+    integration_ref = resolve_integration_ref(repo_root) if repo_root is not None else "main"
+    cursor = conn.cursor()
+    cursor.row_factory = sqlite3.Row
+    status_marks = ",".join("?" * len(LIVE_ACTIVE_STATUSES))
+    rows = cursor.execute(
+        f"SELECT task_ref, status, target_branch, updated_at FROM handoff_state WHERE status IN ({status_marks})",
+        tuple(LIVE_ACTIVE_STATUSES),
+    ).fetchall()
+    return [
+        str(row["task_ref"]) for row in rows if is_stale_live_onmain_row(conn, row, integration_ref=integration_ref)[0]
+    ]
+
+
+def _doctor_stale_live_onmain_count(conn: Any, repo_root: Path | None = None) -> int | None:
+    """Count of :func:`_doctor_stale_live_onmain_refs`, or ``None`` when unknown."""
+    refs = _doctor_stale_live_onmain_refs(conn, repo_root)
+    return None if refs is None else len(refs)
+
+
 def _doctor_agent_errors_silence(target: Path) -> list[Finding]:
     """Warn when error telemetry is silent while other ledgers keep growing."""
     import sqlite3
@@ -4271,31 +4498,26 @@ def _doctor_agent_errors_silence(target: Path) -> list[Finding]:
                     "SELECT COUNT(*) FROM decisions WHERE created_at >= datetime('now', '-7 days')"
                 ).fetchone()[0]
             )
-            stale_maint = 0
+            stale_onmain: int | None = 0
             if "handoff_state" in tables:
-                stale_maint = int(
-                    conn.execute(
-                        "SELECT COUNT(*) FROM handoff_state "
-                        "WHERE status = 'in_progress' "
-                        "AND target_branch = 'main' "
-                        "AND updated_at < datetime('now', '-7 days')"
-                    ).fetchone()[0]
-                )
+                stale_onmain = _doctor_stale_live_onmain_count(conn, target)
         finally:
             conn.close()
     except sqlite3.Error:
         return []
     if recent_errors or not recent_decisions:
         return []
+    stale_note = (
+        f"{stale_onmain} stale live on-main rows (onmain_stale_explicit_close_required)"
+        if stale_onmain is not None
+        else "stale live on-main row count unavailable (workbay_handoff_mcp not importable)"
+    )
     return [
         {
             "kind": "agent_errors_silence",
             "path": ".task-state/handoff.db",
             "severity": "warning",
-            "detail": (
-                f"0 agent_errors rows in the last 7 days while {recent_decisions} decisions rows grew; "
-                f"{stale_maint} stale MAINT-on-main rows"
-            ),
+            "detail": f"0 agent_errors rows in the last 7 days while {recent_decisions} decisions rows grew; {stale_note}",
         }
     ]
 
@@ -6059,6 +6281,7 @@ def update(
     enforce_required_surfaces: bool = True,
     adopt_redundant: bool = True,
     allow_member_skew: bool = False,
+    allow_downgrade: bool | None = None,
 ) -> dict[str, object]:
     """Re-run ``install`` against ``target`` from its recorded source.
 
@@ -6092,6 +6315,14 @@ def update(
     ``adopt_redundant`` (implementation note, default True) adopts every
     ``local_redundant`` surface after the refresh and reports them in the
     returned manifest's ``adopted_redundant`` list.
+
+    Monotonic guard (SECD-03 / DATA-14): ``install`` re-reads the ledger
+    under its writer lock and, before any mutation, refuses a source-kind or
+    closure-pin race and any strict ``vX.Y.Z`` release tag below the floor
+    with :class:`UpdateDowngradeRefusedError`. ``allow_downgrade=True`` (or
+    ``WORKBAY_UPDATE_ALLOW_DOWNGRADE=1`` when ``None``) overrides the floor.
+    Inherited hook opt-ins and plugin overrides are delegated from the pre-lock
+    read but re-derived authoritatively from that locked ledger.
     """
     from workbay_bootstrap.install import (
         _discover_plugin_override_root,
@@ -6129,12 +6360,21 @@ def update(
         raise ValueError(
             "update for a git_overlay install requires --remote-ref (the new tag/branch/sha to refresh the overlay to)."
         )
-    override_root = _discover_plugin_override_root(
-        target,
-        manifest=manifest,
-        plugin_overrides=plugin_overrides,
-    )
+    # The recorded override root and hook opt-ins are delegated from this
+    # pre-lock snapshot (the update -> install contract), but only as hints:
+    # install() re-derives both from the ledger it re-reads under its writer
+    # lock, so a concurrent writer's add/revoke wins (SECD-03, zero TOCTOU).
+    # An explicit plugin_overrides root is validated here and kept as is.
+    override_root = _discover_plugin_override_root(target, manifest=manifest, plugin_overrides=plugin_overrides)
     hook_kwargs = _preserved_hook_opt_ins(manifest)
+    locked_seam: dict[str, Any] = {
+        "enforce_monotonic": True,
+        "allow_downgrade": allow_downgrade,
+        "inherit_hook_opt_ins": True,
+        "inherit_plugin_overrides": plugin_overrides is None,
+        "plugin_overrides": override_root,
+        **hook_kwargs,
+    }
     # Preserve the recorded offload policy across refreshes, same as hook
     # opt-ins: update without this silently demotes a remote_only install to
     # local_ok (the rebuilt manifest would omit the field). remote_only also
@@ -6152,14 +6392,13 @@ def update(
             mcp_servers=mcp_servers,
             with_codebase_graph=None,
             inherit_mcp_servers=mcp_servers is None,
-            plugin_overrides=override_root,
             reset_overrides=reset_overrides,
             backup_overrides=backup_overrides,
             enforce_required_surfaces=enforce_required_surfaces,
             allow_member_skew=allow_member_skew,
             profile=profile,
             execution_mode=execution_mode,
-            **hook_kwargs,
+            **locked_seam,
         )
     elif source_kind == "worktree":
         result = install(
@@ -6168,14 +6407,13 @@ def update(
             mcp_servers=mcp_servers,
             with_codebase_graph=None,
             inherit_mcp_servers=mcp_servers is None,
-            plugin_overrides=override_root,
             reset_overrides=reset_overrides,
             backup_overrides=backup_overrides,
             enforce_required_surfaces=enforce_required_surfaces,
             allow_member_skew=allow_member_skew,
             profile=profile,
             execution_mode=execution_mode,
-            **hook_kwargs,
+            **locked_seam,
         )
     else:
         if remote_url is None:
@@ -6191,14 +6429,13 @@ def update(
             mcp_servers=mcp_servers,
             with_codebase_graph=None,
             inherit_mcp_servers=mcp_servers is None,
-            plugin_overrides=override_root,
             reset_overrides=reset_overrides,
             backup_overrides=backup_overrides,
             enforce_required_surfaces=enforce_required_surfaces,
             allow_member_skew=allow_member_skew,
             profile=profile,
             execution_mode=execution_mode,
-            **hook_kwargs,
+            **locked_seam,
         )
 
     # ``install`` refreshes the uv-tool closure, but the launcher gives a repo
@@ -6673,7 +6910,9 @@ def repair(
         if drifted_surfaces:
             try:
                 mcp_sync_report = sync_mcp_configs(
-                    target, None if use_recorded_mcp else mcp_servers, surfaces=drifted_surfaces,
+                    target,
+                    None if use_recorded_mcp else mcp_servers,
+                    surfaces=drifted_surfaces,
                 )
             except _ManagedMcpSpecUnavailable as exc:
                 skipped.append(exc.finding())
@@ -6766,7 +7005,9 @@ def repair(
                     else:
                         # Replace a carved parent's local entry with its per-child rows.
                         surfaces_list[:] = [
-                            entry for entry in surfaces_list if not (isinstance(entry, dict) and entry.get("path") == path)
+                            entry
+                            for entry in surfaces_list
+                            if not (isinstance(entry, dict) and entry.get("path") == path)
                         ]
                         existing = {entry.get("path"): entry for entry in surfaces_list if isinstance(entry, dict)}
                         for new_entry in new_entries:
@@ -6980,7 +7221,8 @@ def repair(
                 stamped["detail"] = surface.action
                 skipped.append(stamped)
             elif surface is not None and (
-                surface.action in {"created", "merged"} or (mcp_sync_report is not None and not mcp_sync_report.exit_code)
+                surface.action in {"created", "merged"}
+                or (mcp_sync_report is not None and not mcp_sync_report.exit_code)
             ):
                 repaired.append(finding)
             else:

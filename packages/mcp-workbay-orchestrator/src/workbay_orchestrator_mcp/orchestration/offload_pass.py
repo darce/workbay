@@ -47,7 +47,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
 from dataclasses import field as dataclass_field
@@ -1345,6 +1345,65 @@ def _terminal_attempt_facts(state_dir: Path, record: dict, previous: dict | None
         return
 
 
+def _pass_record_bytes_match(path: Path, expected_sha256: str) -> bool:
+    """Exact-bytes CAS, read by the strict reader under the per-pass lock."""
+    from .invocation_disposition import DispositionHold, regular_bytes
+
+    try:
+        return hashlib.sha256(regular_bytes(path)).hexdigest() == expected_sha256
+    except (OSError, DispositionHold):
+        return False
+
+
+def _crashed_disposition_charge(record: Any) -> tuple[int, int] | None:
+    """The (questions, rounds) floor a CustodyDisposition crashed-pass record charges.
+
+    Never below the conservative constants, whatever the marker claims, so a
+    reduced count on a disposed record is not silently trusted ([SECD-03]).
+    """
+    if not isinstance(record, dict) or record.get("status") != "abandoned":
+        return None
+    from .custody_disposition import (  # noqa: PLC0415
+        ABANDON_CONSERVATIVE_CHARGE,
+        CONSERVATIVE_PRODUCER_QUESTION_CHARGE,
+        CONSERVATIVE_ROUND_CHARGE,
+    )
+
+    result = record.get("result")
+    marker = result.get("custody_disposition") if isinstance(result, dict) else None
+    if not isinstance(marker, dict) or marker.get("action") != ABANDON_CONSERVATIVE_CHARGE:
+        return None
+    charge = marker.get("charge") if isinstance(marker.get("charge"), dict) else {}
+    questions, rounds = charge.get("producer_question_count"), charge.get("rounds")
+    return (
+        max(CONSERVATIVE_PRODUCER_QUESTION_CHARGE, int(questions) if _receipt_count_known(questions) else 0),
+        max(CONSERVATIVE_ROUND_CHARGE, int(rounds) if _receipt_count_known(rounds) else 0),
+    )
+
+
+def _custody_disposition_preserved(previous: Any, published: dict[str, Any]) -> bool:
+    """Terminal custody fence: a disposed crashed pass keeps its marker and charge."""
+    charge = _crashed_disposition_charge(previous)
+    if charge is None:
+        return True
+    result = published.get("result")
+    if (
+        published.get("status") != "abandoned"
+        or not isinstance(result, dict)
+        or result.get("custody_disposition") != previous["result"]["custody_disposition"]
+    ):
+        return False
+    count = result.get("producer_question_count")
+    receipt = result.get("dispatch_receipt")
+    return (
+        type(count) is int
+        and count >= charge[0]
+        and isinstance(receipt, dict)
+        and _receipt_count_known(receipt.get("rounds"))
+        and int(receipt["rounds"]) >= charge[1]
+    )
+
+
 def _publish_pass_record(path: Path, record: dict[str, Any]) -> None:
     try:
         # The strict reader refuses nonfinite numbers.
@@ -1484,6 +1543,93 @@ def _authenticated_abandoned_nonexecution(state_dir: Path, pass_id: str, record:
     )
 
 
+# Keys a pass record can carry before the engine publishes execution inputs
+# (``completion_config``) or its first progress write; the model is invoked only
+# after both, so a record shaped like this proves zero execution.
+_PREFLIGHT_RECORD_KEYS = frozenset(
+    {
+        "status",
+        "task_ref",
+        "lane_id",
+        "started_at",
+        "session",
+        "lane_cycle_binding",
+        "invocation_token",
+        "completion_config",
+        "queue_intent",
+        "queue_intent_committed",
+        "queue_claim",
+    }
+)
+
+
+_PREFLIGHT_HISTORY_OUTCOMES = frozenset({"error", "dispatch_refused", "run_pass_error"})
+
+
+def _zero_execution_receipt() -> dict[str, Any]:
+    local = {"turns": 0, "rounds": 0, "high_finding_count": 0, "routing_history": []}
+    return {
+        **local,
+        "observed_tokens": 0,
+        "tokens_complete": True,
+        "pass_history": dict(local, routing_history=[]),
+    }
+
+
+def _zero_execution_tokens() -> dict[str, Any]:
+    return {
+        "usage_source": "unavailable",
+        "token_telemetry": False,
+        "cumulative_total": None,
+        "summary": {"observed_total": 0},
+    }
+
+
+def _preflight_terminal_with_history(
+    published: dict[str, Any], previous_record: dict[str, Any] | None
+) -> dict[str, Any]:
+    """Give a preflight terminal record the zero-execution history facts it lacks.
+
+    Live 0.3.66 deadlock #5 (Finding #32535 SSHG-HD-03): a preflight exception
+    or refusal published ``status=done`` with no ``dispatch_receipt``,
+    ``tokens`` or ``producer_question_count``, so every later history fold
+    read the lane as incomplete forever. Only a record whose locked
+    predecessor proves the engine never started (no execution inputs, no
+    progress, no predecessors) is completed, and only with zero counts;
+    fields a writer did supply are never replaced.
+    """
+    result = published.get("result")
+    if published.get("status") != "done" or not isinstance(result, dict):
+        return published
+    # Typed refusals with their own attested shapes (e.g. worktree guards) keep them.
+    if result.get("outcome") not in _PREFLIGHT_HISTORY_OUTCOMES:
+        return published
+    if all(key in result for key in ("dispatch_receipt", "tokens", "producer_question_count")):
+        return published
+    if previous_record is not None and (
+        previous_record.get("status") not in {*_PROCESS_OWNED_ACCEPTANCE_STATUSES, "running"}
+        or previous_record.get("completion_config") is not None
+        or previous_record.get("superseded_invocations")
+        or not previous_record.keys() <= _PREFLIGHT_RECORD_KEYS | {"superseded_invocations"}
+    ):
+        return published
+    if published.get("completion_config") is not None or published.get("superseded_invocations"):
+        return published
+    if (published.keys() - {"result", "terminal_at"}) - _PREFLIGHT_RECORD_KEYS:
+        return published
+    completed = dict(result)
+    completed.setdefault("dispatch_receipt", _zero_execution_receipt())
+    completed.setdefault("tokens", _zero_execution_tokens())
+    completed.setdefault("producer_question_count", 0)
+    completed.setdefault("model_dispatched", False)
+    record = {**published, "result": completed}
+    task_ref, lane_id = record.get("task_ref"), record.get("lane_id")
+    if record.get("session") is None and isinstance(task_ref, str) and isinstance(lane_id, str):
+        # The engine's own default session for a pass that never set one.
+        record["session"] = f"{task_ref}-{lane_id}"
+    return record
+
+
 def write_pass_state(
     state_dir: Path,
     pass_id: str,
@@ -1492,6 +1638,7 @@ def write_pass_state(
     invocation_token: str | None = None,
     expected_invocation_token: str | None = None,
     expected_record: dict[str, Any] | None = None,
+    expected_record_sha256: str | None = None,
     enqueue_intent: dict[str, Any] | None = None,
     queue_claim: str | None = None,
     abandonment_attempts: list[dict[str, Any]] | None = None,
@@ -1502,6 +1649,10 @@ def write_pass_state(
     or when a NEW invocation would supersede a terminal review-cycle-bound
     first publication: that record is the reservation's immutable source
     binding (DATA-14, GRPH-14) and the engine answers the retry read-only.
+    ``expected_record_sha256`` is an exact-bytes CAS checked under the
+    per-pass lock (decoded records can compare equal for different bytes).
+    A CustodyDisposition crashed-pass record is a terminal custody fence:
+    no publication may drop its marker or lower its charge.
     """
     _completion_remaining()
     assert_no_write_lock_held("pass publication")
@@ -1539,11 +1690,15 @@ def write_pass_state(
                 previous_record = read_pass_state(state_dir, pass_id)
                 if expected_record is not None and previous_record != expected_record:
                     return False
+                if expected_record_sha256 is not None and not _pass_record_bytes_match(path, expected_record_sha256):
+                    return False
                 if previous_record is not None:
-                    from .nonexecution_history import authenticated_nonexecution
+                    from .nonexecution_history import authenticated_publication_fence
 
-                    # A reconciled constructor's original bytes are immutable.
-                    # This uses configured host authority, never payload paths.
+                    # Bytes bound by committed exact-record custody (a reconciled
+                    # constructor, a non-execution recovery or a legacy
+                    # abandonment) are immutable, whether or not execution
+                    # occurred. This uses configured host authority, never payload paths.
                     try:
                         runtime_config = get_runtime_config()
                     except RuntimeError:
@@ -1554,7 +1709,7 @@ def write_pass_state(
                         and Path(runtime_config.state_dir).resolve() == Path(state_dir).resolve()
                     ):
                         try:
-                            if authenticated_nonexecution(
+                            if authenticated_publication_fence(
                                 Path(runtime_config.workspace_root), Path(state_dir), pass_id, path.read_bytes()
                             ):
                                 return False
@@ -1625,6 +1780,9 @@ def write_pass_state(
                 published = _merge_pass_state(
                     pass_id, payload, previous_record, invocation_token, hint, validated_completion, not path.exists()
                 )
+                published = _preflight_terminal_with_history(published, previous_record)
+                if not _custody_disposition_preserved(previous_record, published):
+                    return False
                 if enqueue_intent is not None:
                     published["queue_intent"] = enqueue_intent
                 if queue_claim is not None:
@@ -5115,12 +5273,17 @@ def _tolerant_harvest_items(raw_items: Any) -> tuple[list[dict[str, Any]], int]:
     """
     if not isinstance(raw_items, list):
         return [], 0
+    from workbay_protocol.review_impact import sanitize_model_impact_reason  # noqa: PLC0415
+
     kept: list[dict[str, Any]] = []
     dropped = 0
-    for item in raw_items:
-        if not isinstance(item, dict):
+    for raw_item in raw_items:
+        if not isinstance(raw_item, dict):
             dropped += 1
             continue
+        # Untrusted ingress (internal, Canon v0.31.1 [SEC-01]): reserved
+        # threat_model_* reasons and [threat_model_escalation:] tags are engine-only.
+        item = sanitize_model_impact_reason(raw_item)
         file_path = item.get("file_path")
         description = item.get("description")
         if not isinstance(file_path, str) or not file_path.strip():
@@ -5162,6 +5325,9 @@ def _tolerant_harvest_items(raw_items: Any) -> tuple[list[dict[str, Any]], int]:
         fix = item.get("fix")
         if isinstance(fix, str):
             normalized["fix"] = fix
+        threat_class = item.get("threat_class")
+        if isinstance(threat_class, str) and threat_class:
+            normalized["threat_class"] = threat_class
         kept.append(normalized)
     return kept, dropped
 
@@ -5252,6 +5418,106 @@ def _parse_findings_from_text(text: str) -> tuple[str, list[dict[str, Any]] | No
     if not kept:
         return "no_valid_findings", None, dropped
     return "ok", kept, dropped
+
+
+def _parse_review_payload_from_text(
+    text: str,
+) -> tuple[str, list[dict[str, Any]] | None, list[dict[str, Any]], int]:
+    """Scan one carrier text, keeping both ``findings`` and ``threat_model_escalations``.
+
+    Returns ``(status, findings_or_none, escalations, dropped)`` with the same
+    statuses as ``_parse_findings_from_text``. Findings are sanitized at this
+    ingress; escalations are validated but left raw so the harvest pipeline
+    converts each exactly once. An escalation-only block is ``ok``, never empty.
+    """
+    from workbay_orchestrator_mcp.orchestration.review_runner import (  # noqa: PLC0415
+        _escalation_document_error,
+    )
+
+    parsed, extract_status = _extract_findings_json(text)
+    if extract_status == "no_marker":
+        return "no_marker", None, [], 0
+    if extract_status == "unparseable_block" or parsed is None:
+        return "unparseable_block", None, [], 0
+    raw_escalations: Any = []
+    if isinstance(parsed, dict):
+        raw_escalations = parsed.get("threat_model_escalations") or []
+        parsed = parsed.get("findings")
+    # Fail closed on roots without an explicit findings list; they must never
+    # become a "reviewed clean" empty array (implementation note review, grok/B2).
+    if not isinstance(parsed, list) or not isinstance(raw_escalations, list):
+        return "unparseable_block", None, [], 0
+    kept, dropped = _tolerant_harvest_items(parsed)
+    escalations: list[dict[str, Any]] = []
+    for item in raw_escalations:
+        if _escalation_document_error(item) is None:
+            escalations.append(dict(item))
+        else:
+            dropped += 1
+    if not kept and not escalations:
+        return "no_valid_findings", None, [], dropped
+    return "ok", kept, escalations, dropped
+
+
+def _threat_model_identity(receipt: Any) -> dict[str, Any]:
+    """Optional identity fields carrying a dispatch receipt's ``threat_model_pin``.
+
+    Empty for pre-upgrade receipts, so legacy identities keep their exact shape.
+    ``threat_model_registry_sha256`` is the replay-checked pin digest; it is not
+    a declarable identity field, so receipt identity matching is unchanged.
+    """
+    pin = receipt.get("threat_model_pin") if isinstance(receipt, dict) else None
+    if not isinstance(pin, dict):
+        return {}
+    return {"threat_model_pin": dict(pin), "threat_model_registry_sha256": pin.get("registry_sha256")}
+
+
+# Harvest reasons that leave the review ceremony failed (the pass outcome itself stands).
+_CEREMONY_FAILED_HARVEST_REASONS = frozenset({"record_failed", "record_pending", "review_ratchet_context_mismatch"})
+
+
+def _harvest_ceremony_failed(findings_harvest: Any) -> bool:
+    """True when finding persistence did not complete, including a refused v2 carrier binding."""
+    return isinstance(findings_harvest, dict) and findings_harvest.get("reason") in _CEREMONY_FAILED_HARVEST_REASONS
+
+
+def _carrier_ratchet_plan(
+    result: dict[str, Any], review_context: Any, *, reconcile_committed: bool
+) -> tuple[bool, Any] | dict[str, Any]:
+    """Reconcile a host carrier's ratchet binding with the harvest-time ``review_context``.
+
+    Returns ``(run_apply, context)`` or a terminal harvest. Non-carrier documents
+    and legacy pre-upgrade carriers (neither ``carrier_schema`` nor
+    ``ratchet_context_identity``) keep the exact pre-upgrade rule: apply only
+    with a context. A v2 carrier holds pre-ratchet findings, so it binds the
+    stable ``(preceding_pass_id, reviewed_tip)`` receipt identity, never the
+    moving ``baseline_tip``. Canon v0.31.1 [SECD-05] Fail-safe defaults: a
+    malformed or disagreeing binding refuses before any write, leaving the
+    recorded blocker in place.
+    """
+    mismatch = {"status": "record_pending", "reason": "review_ratchet_context_mismatch"}
+    is_carrier = result.get("review_result_carrier") is True
+    if not is_carrier or ("carrier_schema" not in result and "ratchet_context_identity" not in result):
+        return review_context is not None, review_context
+    schema = result.get("carrier_schema")
+    binding = result.get("ratchet_context_identity")
+    if type(schema) is not int or schema != 2 or not isinstance(binding, dict):
+        return mismatch
+    mode = binding.get("mode")
+    if mode == "context_none" and set(binding) == {"mode"}:
+        # No context at review time: apply's D1 demotion runs with whatever the
+        # harvest loaded (None, or a first-review empty context).
+        return True, review_context
+    preceding, tip = binding.get("preceding_pass_id"), binding.get("reviewed_tip")
+    if mode != "ratcheted" or not isinstance(preceding, str) or not isinstance(tip, str) or not tip:
+        return mismatch
+    if not reconcile_committed:
+        # The runner already recorded this ratcheted product; a redundant
+        # receipt-less harvest must not overwrite it.
+        return {"status": "skipped", "reason": "recorded_by_runner"}
+    if review_context is None or (review_context.preceding_pass_id, review_context.reviewed_tip) != (preceding, tip):
+        return mismatch
+    return True, review_context
 
 
 def _harvest_resolution_metadata(text: str) -> dict[str, Any]:
@@ -5668,16 +5934,44 @@ def _harvest_structured_degraded_findings(
     }
 
 
-def _stamp_schema_degraded_review(review_output: Any, **kwargs: Any) -> Any:
-    """Persist a schema-valid degraded review onto a copy of the review output."""
+def _structured_degraded_rows(document: dict[str, Any], threat_model: Any) -> list[dict[str, Any]]:
+    """The shared ingress pipeline for a schema-valid degraded document.
+
+    Sanitize model findings, convert raw escalations exactly once, then apply
+    the pinned threat-model scope (``review_runner.threat_model_review_findings``).
+    """
+    from workbay_orchestrator_mcp.orchestration.review_runner import (  # noqa: PLC0415
+        threat_model_review_findings,
+    )
+
+    rows, _invalid = threat_model_review_findings(
+        document["findings"], document.get("threat_model_escalations"), threat_model
+    )
+    return rows
+
+
+def _stamp_schema_degraded_review(review_output: Any, *, threat_model_pin: Any = None, **kwargs: Any) -> Any:
+    """Persist a schema-valid degraded review onto a copy of the review output.
+
+    Dormant on ``run_review`` outputs: their extra keys never match the review
+    document schema, so only a bare (3- or 4-key) degraded document is stamped.
+    """
     if not isinstance(review_output, dict):
         return review_output
     from workbay_orchestrator_mcp.orchestration.review_runner import (  # noqa: PLC0415
         finding_stable_id,
-        schema_degraded_findings,
+        schema_degraded_document,
+        threat_model_review_context,
     )
 
-    findings = schema_degraded_findings(review_output)
+    document = schema_degraded_document(review_output)
+    if document is None:
+        return review_output
+    orchestrator_root = kwargs.get("orchestrator_root")
+    threat_model = threat_model_review_context(
+        Path(orchestrator_root) if orchestrator_root is not None else None, threat_model_pin
+    )
+    findings = _structured_degraded_rows(document, threat_model)
     if not findings:
         return review_output
     harvest = _harvest_structured_degraded_findings(findings, **kwargs)
@@ -5787,22 +6081,27 @@ def _harvest_review_findings(
                 return {"status": "refused", "reason": "identity_incomplete"}
             if not _review_identity_matches(saved_identity, identity) or any(
                 saved_identity.get(key) != identity.get(key)
-                for key in ("branch", "worktree_path")
+                for key in ("branch", "worktree_path", "threat_model_registry_sha256")
                 if saved_identity.get(key) is not None or identity.get(key) is not None
             ):
+                # Absent and None are the same legacy value; a one-sided or differing
+                # threat-model registry pin cannot replay this receipt.
                 return {"status": "refused", "reason": "review_receipt_identity_mismatch"}
             if receipt.get("status") == "recorded":
                 return receipt["harvest"]
             result, report, kwargs = receipt["result"], receipt["report"], receipt["kwargs"]
+            # The pin is derived from the current identity only; saved kwargs never supply it.
+            kwargs = {key: value for key, value in kwargs.items() if key != "threat_model_pin"}
         else:
             _atomic_write(receipt_path, json.dumps(receipt))
     from workbay_orchestrator_mcp.orchestration.review_runner import (  # noqa: PLC0415
-        schema_degraded_findings,
+        schema_degraded_document,
     )
 
+    threat_model_pin = identity.get("threat_model_pin")
     # A schema-valid degraded document is harvested from its findings. Do not
     # promote result_parse to ok or replace the document with a stream marker.
-    structured_degraded = schema_degraded_findings(result)
+    structured_degraded = schema_degraded_document(result)
     try:
         stream_text = None if structured_degraded is not None else _review_stream_text(identity)
     except _IncompleteReviewStream:
@@ -5833,10 +6132,18 @@ def _harvest_review_findings(
         operation_token=receipt.get("operation_token") if receipt_path is not None else None,
         review_context=review_context,
         review_repo=Path(identity.get("worktree_path") or orchestrator_root),
+        threat_model_pin=threat_model_pin,
         **kwargs,
     )
     if receipt_path is not None and harvest.get("reason") == "record_failed":
         harvest = {**harvest, "status": "record_pending"}
+    if harvest.get("reason") == "review_ratchet_context_mismatch":
+        # Refused before any write: no carried-list blending, receipt stays record_pending.
+        receipt["harvest"] = harvest
+        receipt["status"] = "record_pending"
+        if receipt_path is not None:
+            _atomic_write(receipt_path, json.dumps(receipt))
+        return harvest
     if review_context is not None:
         from workbay_orchestrator_mcp.orchestration.review_ratchet import unresolved_listed
 
@@ -5895,8 +6202,14 @@ def _harvest_review_findings_once(
     operation_token: str | None = None,
     review_context: Any = None,
     review_repo: Path | None = None,
+    threat_model_pin: Any = None,
 ) -> dict[str, Any]:
     """Scan terminal pass result for ``GROK_REVIEW_FINDINGS_JSON`` and record findings.
+
+    internal: every parsed product runs sanitize -> escalation
+    conversion -> pinned threat-model scope before the ratchet, and a host
+    carrier's ratchet binding is reconciled by ``_carrier_ratchet_plan`` before
+    any record.
 
     Fail-open: never raises, never mutates pass outcome. Carrier order (first
     that yields ≥1 parseable finding wins): details → summary →
@@ -5916,16 +6229,30 @@ def _harvest_review_findings_once(
             _persist_shortfall_block,
             review_result_is_harvestable,
             review_schema_document,
-            schema_degraded_findings,
+            schema_degraded_document,
+            threat_model_review_context,
+            threat_model_review_findings,
         )
 
-        structured = schema_degraded_findings(result)
-        if structured is not None:
-            if review_context is not None:
+        plan = _carrier_ratchet_plan(result, review_context, reconcile_committed=reconcile_committed)
+        if isinstance(plan, dict):
+            return plan
+        run_apply, ratchet_context = plan
+        threat_model = (
+            threat_model_review_context(review_repo or Path(orchestrator_root), threat_model_pin)
+            if threat_model_pin is not None
+            else None
+        )
+
+        document = schema_degraded_document(result)
+        if document is not None:
+            structured = _structured_degraded_rows(document, threat_model)
+            if run_apply:
                 from workbay_orchestrator_mcp.orchestration.review_ratchet import apply, reopen_new_damage
 
-                structured = apply(review_repo or Path(orchestrator_root), structured, review_context)
-                reopen_new_damage(Path(orchestrator_root), structured, review_context, task_ref=task_ref)
+                structured = apply(review_repo or Path(orchestrator_root), structured, ratchet_context)
+                if ratchet_context is not None:
+                    reopen_new_damage(Path(orchestrator_root), structured, ratchet_context, task_ref=task_ref)
             return _harvest_structured_degraded_findings(
                 structured,
                 task_ref=task_ref,
@@ -6014,7 +6341,7 @@ def _harvest_review_findings_once(
                     dispatch_refusal_carrier = carrier_name
                     dispatch_refusal_by = "text"
                 continue
-            status, findings, dropped = _parse_findings_from_text(text)
+            status, findings, escalations, dropped = _parse_review_payload_from_text(text)
             if status == "no_marker":
                 if salvage_carrier is None:
                     salvage_carrier = (carrier_name, text.strip())
@@ -6035,14 +6362,17 @@ def _harvest_review_findings_once(
                 continue
             # status == "ok"
             assert findings is not None
+            # Escalations convert once here (v2 carriers hold them raw), then scope.
+            findings, _invalid = threat_model_review_findings(findings, escalations, threat_model)
             attribution_evidence = []
-            if review_context is not None:
+            if run_apply:
                 from workbay_orchestrator_mcp.orchestration.review_ratchet import apply, reopen_new_damage
 
                 findings = apply(
-                    review_repo or Path(orchestrator_root), findings, review_context, evidence_log=attribution_evidence
+                    review_repo or Path(orchestrator_root), findings, ratchet_context, evidence_log=attribution_evidence
                 )
-                reopen_new_damage(Path(orchestrator_root), findings, review_context, task_ref=task_ref)
+                if ratchet_context is not None:
+                    reopen_new_damage(Path(orchestrator_root), findings, ratchet_context, task_ref=task_ref)
             findings = _link_prior_findings(findings, task_ref=task_ref, orchestrator_root=Path(orchestrator_root))
             finding_links = _harvest_finding_links(findings, lane_id)
             try:
@@ -7918,6 +8248,7 @@ class _MatchingTerminalPasses(list[tuple[float, str, dict[str, Any]]]):
     complete: bool
     doubtful_pass_ids: tuple[str, ...]
     abandoned_pass_ids: tuple[str, ...]
+    orchestrator_root: Path | None
 
     def __init__(
         self,
@@ -7926,11 +8257,14 @@ class _MatchingTerminalPasses(list[tuple[float, str, dict[str, Any]]]):
         complete: bool,
         doubtful_pass_ids: tuple[str, ...] = (),
         abandoned_pass_ids: tuple[str, ...] = (),
+        orchestrator_root: Path | None = None,
     ) -> None:
         super().__init__(records)
         self.complete = complete
         self.doubtful_pass_ids = doubtful_pass_ids
         self.abandoned_pass_ids = abandoned_pass_ids
+        # The trusted authority a fold authenticates custody receipts against.
+        self.orchestrator_root = orchestrator_root
 
 
 _TERMINAL_NON_DONE_PASS_STATUSES = frozenset({"abandoned", "error", "failed", "refused"})
@@ -8090,7 +8424,36 @@ def _matching_terminal_passes(
         complete=complete,
         doubtful_pass_ids=tuple(sorted(doubtful_pass_ids)),
         abandoned_pass_ids=tuple(sorted(abandoned_pass_ids)),
+        orchestrator_root=Path(orchestrator_root) if orchestrator_root is not None else None,
     )
+
+
+def _current_invocation_custody_rounds(
+    orchestrator_root: Path | None, state_dir: Path | None, pass_id: str
+) -> int | None:
+    """Rounds a committed CustodyDisposition current-invocation receipt charges (R2-14).
+
+    The receipt binds the pass's exact on-disk bytes (kept immutable by the
+    predecessor custody). Anything unproven, unreadable or tampered answers
+    ``None`` and the pass stays doubtful (fail closed, [SECD-05]).
+    """
+    if orchestrator_root is None or state_dir is None:
+        return None
+    from . import custody_disposition as disposition  # noqa: PLC0415
+    from .invocation_disposition import DispositionHold, regular_bytes  # noqa: PLC0415
+
+    try:
+        raw = regular_bytes(Path(state_dir) / f"offload-pass-{pass_id}.json")
+        charge = disposition.authenticated_current_invocation_charge(
+            Path(orchestrator_root), Path(state_dir), pass_id, raw
+        )
+    except (disposition.DispositionRefused, DispositionHold, OSError, ValueError, RuntimeError):
+        return None
+    if charge is None:
+        return None
+    rounds = charge.get("rounds")
+    known = int(rounds) if _receipt_count_known(rounds) else 0
+    return max(known, disposition.CONSERVATIVE_ROUND_CHARGE)
 
 
 def _pass_admitted_token_budget(persisted: dict[str, Any]) -> int | None:
@@ -8446,12 +8809,15 @@ def _publish_abandoned_pass_if_unchanged(
         or (latest.get("session") is not None and latest.get("session") != session)
     ):
         return False
-    write_pass_state(
+    # CON-11: the running record observed here is the CAS precondition under
+    # the per-pass lock, so an overlapping CustodyDisposition (or any other
+    # publication) is never overwritten by this stale read.
+    return write_pass_state(
         state_dir,
         pass_id,
         {**latest, "status": "abandoned", "terminal_at": abandoned_at, "result": result},
+        expected_record=latest,
     )
-    return True
 
 
 def _finalize_abandoned_passes(
@@ -9201,12 +9567,29 @@ def _fold_terminal_receipt_records(
             continue
         receipt = result.get("dispatch_receipt")
         tokens = result.get("tokens")
+        # A CustodyDisposition crashed-pass charge floors this pass's rounds.
+        disposed_charge = _crashed_disposition_charge(persisted)
+        disposed_rounds = disposed_charge[1] if disposed_charge is not None else 0
         if not isinstance(receipt, dict) or not isinstance(tokens, dict):
+            custody_rounds = (
+                None
+                if excluded
+                else _current_invocation_custody_rounds(
+                    getattr(records, "orchestrator_root", None), state_dir, pass_id
+                )
+            )
+            if custody_rounds is not None:
+                # Counted once, conservatively; its usage stays unknown.
+                history["tokens_complete"] = False
+                history["pass_ids"].append(pass_id)
+                history["rounds"] += max(custody_rounds, disposed_rounds)
+                continue
             if not excluded:
                 history["history_counts_complete"] = False
                 history["doubtful_pass_ids"] = sorted({*history["doubtful_pass_ids"], pass_id})
                 history["tokens_complete"] = False
                 history["pass_ids"].append(pass_id)
+                history["rounds"] += disposed_rounds
             continue
         stored_counts, _counts_parsed = _receipt_counts(receipt)
         stored_routes = receipt.get("routing_history")
@@ -9301,8 +9684,10 @@ def _fold_terminal_receipt_records(
         if own is not None:
             own_counts, appended_routes, _counts_complete = own
             history["turns"] += own_counts["turns"]
-            history["rounds"] += own_counts["rounds"]
+            history["rounds"] += max(own_counts["rounds"], disposed_rounds)
             history["high_findings"] += own_counts["high_finding_count"]
+        else:
+            history["rounds"] += disposed_rounds
         abandoned = persisted.get("status") == "abandoned"
         tokens_incomplete = _terminal_pass_receipt_tokens_incomplete(persisted) or (
             abandoned and _abandoned_pass_tokens_incomplete(persisted)
@@ -9418,10 +9803,16 @@ def _persisted_producer_question_count(
         result = persisted.get("result")
         if not isinstance(result, dict):
             continue
+        # A CustodyDisposition crashed-pass charge is a floor the record's
+        # own (possibly reduced) count can never lower.
+        disposed = _crashed_disposition_charge(persisted)
+        if disposed is not None:
+            total = max(total, disposed[0])
         try:
             question_count = result.get("producer_question_count")
             if (
-                persisted.get("status") == "abandoned"
+                disposed is None
+                and persisted.get("status") == "abandoned"
                 and (isinstance(question_count, bool) or not isinstance(question_count, int) or question_count < 0)
                 and result.get("question_count_escalation_emitted") is not True
             ):
@@ -9616,7 +10007,7 @@ def _review_consumes_bounded_round(review_output: dict[str, Any] | None) -> bool
     return any(isinstance(finding, dict) and is_blocking(finding) for finding in findings)
 
 
-def _list_all_worktree_lanes(*, task_ref: str | None) -> dict[str, Any]:
+def _list_all_worktree_lanes(*, task_ref: str | None, exclude_terminal: bool = False) -> dict[str, Any]:
     """Collect every worktree_lanes page before any mutation.
 
     When *task_ref* is set, pages the task-scoped list envelope. When absent,
@@ -9628,9 +10019,14 @@ def _list_all_worktree_lanes(*, task_ref: str | None) -> dict[str, Any]:
     then process. Cap pages so an unbounded ``has_more`` cannot hang —
     truncation is reported on the envelope rather than returned as a quiet
     short list.
+
+    *exclude_terminal* narrows the cross-task universe to non-terminal rows in
+    SQL (``_list_lanes(exclude_terminal=True)``). The task-scoped list is
+    already bounded by one task and is returned unfiltered; the caller drops
+    terminal rows from it.
     """
     if task_ref is None:
-        return _list_all_worktree_lanes_cross_task()
+        return _list_all_worktree_lanes_cross_task(exclude_terminal=exclude_terminal)
     return _list_all_worktree_lanes_for_task(task_ref=task_ref)
 
 
@@ -9694,7 +10090,7 @@ def _list_all_worktree_lanes_for_task(*, task_ref: str) -> dict[str, Any]:
     }
 
 
-def _list_all_worktree_lanes_cross_task() -> dict[str, Any]:
+def _list_all_worktree_lanes_cross_task(*, exclude_terminal: bool = False) -> dict[str, Any]:
     """Page the entire ``worktree_lanes`` table with no active-task resolution.
 
     Mirrors the ownership-sweep completeness contract in ``lane_worktree``:
@@ -9703,17 +10099,23 @@ def _list_all_worktree_lanes_cross_task() -> dict[str, Any]:
     rather than claiming a proven-complete universe. ``sqlite3.Error`` is
     named explicitly so a lock/schema fault becomes a structured list
     failure instead of escaping to the hook's catch-everything.
+
+    ``exclude_terminal=True`` asks ``_list_lanes`` to filter terminal rows in
+    SQL; ``total_matching`` is then the count of the filtered universe, so the
+    same completeness oracle applies. The default call is unchanged.
     """
     from workbay_orchestrator_mcp.orchestration.lane_worktree import (  # noqa: PLC0415
         _list_lanes,
     )
+
+    list_kwargs: dict[str, Any] = {"exclude_terminal": True} if exclude_terminal else {}
 
     all_lanes: list[Any] = []
     after_id: int | None = None
     last_total: object = None
     for page_idx in range(_MERGECLOSE_LIST_MAX_PAGES):
         try:
-            env = _list_lanes(after_id=after_id, limit=_MERGECLOSE_LIST_PAGE_SIZE)
+            env = _list_lanes(after_id=after_id, limit=_MERGECLOSE_LIST_PAGE_SIZE, **list_kwargs)
         except (ImportError, RuntimeError, AttributeError, OSError, sqlite3.Error) as exc:
             return {
                 "ok": False,
@@ -10311,6 +10713,8 @@ def close_lanes_merged_into_integration(
     orchestrator_root: Path | str,
     task_ref: str | None = None,
     integration_refs: Sequence[str] | None = None,
+    active_only: bool = False,
+    merged_tips: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """Bind merge → row close: terminalise lanes whose branch is in the tip.
 
@@ -10346,8 +10750,26 @@ def close_lanes_merged_into_integration(
     source is returned as ``integration_ref_source``. Ancestry is scored
     against each resolved ref; the first ref that contains the lane tip is
     recorded as ``containing_ref``.
+
+    ``active_only=True`` (post-merge hook fast path) restricts the sweep to
+    non-terminal rows: the cross-task listing filters terminal statuses in
+    SQL and any terminal row that still reaches the loop (task-scoped list,
+    non-canonical spelling) is counted in ``terminal_rows_filtered`` instead
+    of being re-probed via ``close_offload_lane_merged``. Terminal rows are
+    therefore not reported under ``already_terminal`` in this mode. Every
+    non-terminal row goes through the identical ancestry / receipt /
+    empty-cut / stale / force-close path as the default mode. Default
+    ``False`` is unchanged.
+
+    *merged_tips* is advisory observability only: it is normalised and echoed
+    as ``merged_tips`` on the envelope and never used to authorise, skip, or
+    reorder a close (ancestry against the integration tip stays the sole
+    discriminator).
     """
     root = Path(orchestrator_root)
+    merged_tip_hint: list[str] | None = None
+    if merged_tips is not None:
+        merged_tip_hint = sorted({tip.strip() for tip in merged_tips if isinstance(tip, str) and tip.strip()})
 
     from workbay_orchestrator_mcp.orchestration.lane_postmerge import (  # noqa: PLC0415
         ManifestResolutionError,
@@ -10396,7 +10818,11 @@ def close_lanes_merged_into_integration(
             error=(f"integration_tip_unresolvable: cannot rev-parse {named} at orchestrator_root"),
         )
 
-    listed = _list_all_worktree_lanes(task_ref=task_ref)
+    listed = (
+        _list_all_worktree_lanes(task_ref=task_ref, exclude_terminal=True)
+        if active_only
+        else _list_all_worktree_lanes(task_ref=task_ref)
+    )
     if listed.get("ok") is not True:
         return _merge_close_envelope(
             ok=False,
@@ -10413,6 +10839,7 @@ def close_lanes_merged_into_integration(
     skipped: list[dict[str, Any]] = []
     already_terminal: list[dict[str, Any]] = []
     failed: list[dict[str, Any]] = []
+    terminal_rows_filtered = 0
 
     list_truncated = listed.get("list_truncated") is True
     if list_truncated:
@@ -10448,6 +10875,11 @@ def close_lanes_merged_into_integration(
             continue
 
         status = str(row.get("status") or "").strip().lower()
+        if active_only and status in TERMINAL_LANE_STATUSES:
+            # Fast path: a terminal row needs no ancestry probe and no durable
+            # re-read; counted so the filter stays visible [OBS-08].
+            terminal_rows_filtered += 1
+            continue
         if status in TERMINAL_LANE_STATUSES:
             terminal = close_offload_lane_merged(task_ref=row_task, lane_id=lane_id, lane_row=row)
             if terminal.get("already_terminal") is True:
@@ -10686,6 +11118,12 @@ def close_lanes_merged_into_integration(
         error=(str(listed.get("list_truncation_reason") or "list_page_cap_reached") if list_truncated else None),
         list_truncated=list_truncated,
     )
+    if active_only:
+        result["active_only"] = True
+        result["lanes_scanned"] = len(listed.get("lanes") or [])
+        result["terminal_rows_filtered"] = terminal_rows_filtered
+    if merged_tip_hint is not None:
+        result["merged_tips"] = merged_tip_hint
     try:
         _trigger_background_retire_sweep(root)
     except Exception:  # noqa: BLE001 — post-merge cleanup cannot change close result
@@ -11653,6 +12091,76 @@ def _with_detached_fence(
     ):
         return {**payload, "job_id": detached_job_id, "attempt": detached_job_attempt}
     return payload
+
+
+def _requested_route_kwargs(prepare_fn: Any, *, backend: object, model: object, effort: object) -> dict:
+    """The already-resolved in-memory route for a fresh managed ``prepare`` (P2-R2-01).
+
+    Passed only when the installed ``review_cycle_dispatch.prepare`` accepts
+    ``requested_route``, so this stays compatible before and after the
+    elastic-routes lane lands. The route is the one this engine resolved
+    before ``_publish_running_state``; nothing is re-resolved here ([ARCH-13]).
+    """
+    import inspect
+
+    try:
+        parameters = inspect.signature(prepare_fn).parameters
+    except (TypeError, ValueError):
+        return {}
+    if "requested_route" not in parameters:
+        return {}
+    if not all(isinstance(value, str) and value for value in (backend, model)):
+        # R2-10: never a partial route; an absent route is genuinely absent.
+        return {"requested_route": None}
+    return {"requested_route": {"backend": backend, "model": model, "effort": effort}}
+
+
+_EFFORT_POLICIES = frozenset({"auto", "inherit", ""})
+
+
+def _concrete_turn_effort(
+    *,
+    backend: str,
+    model: str | None,
+    requested: object,
+    orchestrator_root: Path,
+    task_ref: str,
+    lane_id: str,
+) -> str | None:
+    """The concrete turn effort an effort *policy* resolves to, before reservation.
+
+    T2-06 (ARCH-13): a managed v2 ``prepare(requested_route=...)`` reserves a
+    concrete route, so the policies ``"auto"`` and ``"inherit"`` are resolved
+    here exactly once and the same concrete value is executed. ``"auto"`` uses
+    the shared first-cycle auto resolver; ``"inherit"`` uses the curated
+    profile/model default. An explicit effort is kept. ``None`` means no
+    concrete default is known for this model: the caller keeps the policy and
+    the reservation refuses it before any execution (fail-closed).
+    """
+    from workbay_protocol.reasoning_effort import validate_reasoning_effort
+
+    from ._env import resolve_auto_reasoning_effort
+    from .effort_policy import default_effort_for_model
+
+    try:
+        normalized = validate_reasoning_effort(requested) if isinstance(requested, str) else None
+    except ValueError:
+        return None
+    normalized = normalized or "inherit"
+    if normalized not in _EFFORT_POLICIES:
+        return normalized
+    if normalized == "auto":
+        effort, _reasons = resolve_auto_reasoning_effort(
+            orchestrator_root=Path(orchestrator_root),
+            task_ref=task_ref,
+            lane_id=lane_id,
+            requested="auto",
+            cycle=0,
+            prompt_override=None,
+        )
+        if effort:
+            return effort
+    return default_effort_for_model(backend, model or "")
 
 
 def run_offload_pass_engine(
@@ -13075,6 +13583,9 @@ def run_offload_pass_engine(
         if review_lane and validation_controller is not None:
             validation_gate = _validation_gate_refusal("implementation_candidate_required", validation_operation_id)
             return _payload("dispatch_refused", reason=validation_gate["reason"], failed_stage="execute")
+        # The executed effort. A fresh managed reservation pins it to the one
+        # concrete value it reserves (T2-06); the policy stays as metadata.
+        execution_effort = resolved_routing.effort or "inherit"
         if backend.endswith("-remote") and not dry_run:
             try:
                 cycle_id = detached_completion_job_id or detached_job_id or dispatch_id or resolved_pass_id
@@ -13094,6 +13605,34 @@ def run_offload_pass_engine(
                     if review_cycle_receipt["identity"]["subject_branch"] != cycle_subject:
                         raise ValueError("review_cycle_completion_subject_mismatch")
                 else:
+                    # R2-10 (API-09): a managed reservation names one complete
+                    # route. With no model on the caller, lane row or manifest,
+                    # the provider's supported default is selected once here
+                    # and that exact selection is also executed.
+                    if resolved_routing.model is None:
+                        from .offload_preflight import _profile_model_for_backend, _route_with_profile_model
+
+                        default_model = _profile_model_for_backend(resolved_routing.backend or backend)
+                        if default_model is not None:
+                            resolved_routing = _route_with_profile_model(resolved_routing, default_model)
+                            rescue_identity["routing_resolved"] = {
+                                **resolved_routing.as_dict(),
+                                "source_by_field": resolved_routing.source_by_field,
+                            }
+                    concrete_effort = _concrete_turn_effort(
+                        backend=resolved_routing.backend or backend,
+                        model=resolved_routing.model,
+                        requested=execution_effort,
+                        orchestrator_root=Path(orchestrator_root),
+                        task_ref=task_ref,
+                        lane_id=lane_id,
+                    )
+                    rescue_identity["routing_effort_policy"] = {
+                        "requested": execution_effort,
+                        "concrete": concrete_effort,
+                    }
+                    if concrete_effort is not None:
+                        execution_effort = concrete_effort
                     review_cycle_receipt = prepare(
                         Path(worktree_path),
                         dispatch_id=cycle_id,
@@ -13108,6 +13647,12 @@ def run_offload_pass_engine(
                             lane_id=lane_id,
                             pass_id=resolved_pass_id,
                             worktree_path=str(Path(worktree_path).resolve()),
+                        ),
+                        **_requested_route_kwargs(
+                            prepare,
+                            backend=resolved_routing.backend or backend,
+                            model=resolved_routing.model,
+                            effort=execution_effort,
                         ),
                     )
                 if review_cycle_receipt["decision"]["status"] != "reserved":
@@ -13130,6 +13675,9 @@ def run_offload_pass_engine(
                     review_cycle_subject_branch=cycle_subject,
                     review_cycle=review_cycle_receipt["decision"],
                 )
+                # internal: the pre-reservation pin rides on the rescue identity,
+                # so every review_carrier_path publication and receipt replay scopes with it.
+                rescue_identity.update(_threat_model_identity(review_cycle_receipt))
             except (SubjectResolutionHeld, SubjectScopeUnauthenticated, SubjectAmbiguous) as exc:
                 return {
                     **_payload("dispatch_refused", reason="subject_resolution_hold", error=str(exc)),
@@ -13375,12 +13923,22 @@ def run_offload_pass_engine(
             single_pass=True,
             backend=resolved_routing.backend or backend,
             session_mode=session_mode,
-            reasoning_effort=resolved_routing.effort or "inherit",
+            reasoning_effort=execution_effort,
             speed=canonical_speed,
             tier=resolved_routing.tier,
             model=resolved_routing.model,
-            # Execute the validated speed; routing_resolved keeps provenance.
-            resolved_routing=replace(resolved_routing, speed=canonical_speed),
+            # Execute the validated speed and the one concrete reserved effort
+            # (R2-09): worker_daemon re-reads resolved_routing.effort on every
+            # follow-up cycle. The policy stays in routing_requested/provenance.
+            resolved_routing=replace(
+                resolved_routing,
+                speed=canonical_speed,
+                effort=(
+                    resolved_routing.effort
+                    if execution_effort == (resolved_routing.effort or "inherit")
+                    else execution_effort
+                ),
+            ),
             grok_timeout=grok_timeout,
             adapter_timeout=adapter_timeout,
             grok_max_turns=grok_max_turns,
@@ -13671,9 +14229,15 @@ def run_offload_pass_engine(
             history_escalation_reason = "abandoned_pass_question_count_unknown"
             outcome = OffloadOutcome.NEEDS_GUIDANCE.value
             failed_stage = "history"
+            # Finding #32578: the count can never be recovered from the record
+            # itself. CustodyDisposition abandon_conservative_charge settles it
+            # at the escalation trigger under an operator attestation.
             error_reason = (
                 "a legacy abandoned pass has no persisted producer-question count; "
-                "review its context before explicitly redispatching the lane"
+                "review its context before explicitly redispatching the lane, or settle it with "
+                "custody_disposition abandon_conservative_charge ("
+                + ", ".join(unknown_question_pass_ids)
+                + ")"
             )
         history_counts_complete = (
             history_counts_complete and producer_question_count.complete and not unknown_question_pass_ids
@@ -14651,6 +15215,7 @@ def run_offload_pass_engine(
                     review_harvestable = review_result_is_harvestable(review_output)
                     review_output = _stamp_schema_degraded_review(
                         review_output,
+                        threat_model_pin=rescue_identity.get("threat_model_pin"),
                         task_ref=task_ref,
                         lane_id=lane_id,
                         session=session,
@@ -15639,7 +16204,7 @@ def run_offload_pass_engine(
         # Finding persistence is post-pass ceremony.  A uniqueness collision or
         # other batch write failure must never rewrite the worker's established
         # outcome or erase commit_landed; expose the independent ceremony axis.
-        if isinstance(findings_harvest, dict) and findings_harvest.get("reason") in {"record_failed", "record_pending"}:
+        if _harvest_ceremony_failed(findings_harvest):
             payload["ceremony_status"] = CEREMONY_STATUS_FAILED
         if outcome == "admission_deferred" and admission_defer_reason:
             payload["defer_reason"] = admission_defer_reason

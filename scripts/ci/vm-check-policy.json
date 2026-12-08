@@ -12,7 +12,8 @@
             "pyproject.toml",
             "uv.lock",
             "config/vm-ci/**",
-            ".workbay/canon-lint.toml"
+            ".workbay/canon-lint.toml",
+            "docs/specs/dead-code-allowlist.json"
           ]
         },
         "push": {
@@ -25,7 +26,8 @@
             "pyproject.toml",
             "uv.lock",
             "config/vm-ci/**",
-            ".workbay/canon-lint.toml"
+            ".workbay/canon-lint.toml",
+            "docs/specs/dead-code-allowlist.json"
           ]
         }
       },

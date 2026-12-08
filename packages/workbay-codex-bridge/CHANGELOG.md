@@ -3,6 +3,11 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.34] — 2026-12-07
+
+### Changed
+- Synchronize the optional bridge version with the WorkBay `v0.2.5` stack.
+
 ## [0.3.33] - 2026-12-05
 
 ### Changed

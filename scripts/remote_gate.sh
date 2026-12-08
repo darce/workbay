@@ -184,6 +184,73 @@ RUN_CPU_QUOTA="${_env_cpuquota:-200%}"
 
 die() { echo "remote_gate: $*" >&2; exit 2; }
 
+# Warm-venv reuse, executed on the REMOTE inside the workdir [STOR-07][RES-08].
+# The key is a SHA-256 over uv.lock, .python-version, uv.toml and every tracked
+# pyproject.toml (path + content digest, C-sorted), the uv version and the venv's
+# Python minor version. `uv sync` is skipped only when .venv/bin/python is
+# executable and .remote-gate-venv-stamp holds exactly that key. Otherwise the
+# stamp is removed BEFORE syncing (a failed or interrupted sync can never leave
+# a matching stamp) and rewritten atomically (temp file + mv) after success.
+# POSIX sh; held in a quoted heredoc so nothing expands locally (bash 3.2 safe:
+# no heredoc inside $(...)). scripts/tests/test_remote_gate_cache.py extracts
+# and runs this block verbatim.
+REMOTE_VENV_SYNC=''
+IFS= read -r -d '' REMOTE_VENV_SYNC <<'REMOTE_VENV_SYNC_END' || true
+        rg_uv="$HOME/.local/bin/uv"
+        rg_stamp_file=.remote-gate-venv-stamp
+        rg_sha256() {
+            if command -v sha256sum >/dev/null 2>&1; then sha256sum | cut -d' ' -f1
+            else shasum -a 256 | cut -d' ' -f1; fi
+        }
+        rg_inputs_digest() {
+            rg_tracked=$(git ls-files -- pyproject.toml '*/pyproject.toml') || return 1
+            {
+                for rg_f in uv.lock .python-version uv.toml $rg_tracked; do
+                    [ -f "$rg_f" ] || continue
+                    printf '%s %s\n' "$rg_f" "$(rg_sha256 < "$rg_f")"
+                done | LC_ALL=C sort
+                printf 'uv %s\n' "$("$rg_uv" --version 2>/dev/null)"
+            } | rg_sha256
+        }
+        rg_python_minor() {
+            [ -x .venv/bin/python ] || return 1
+            .venv/bin/python -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null
+        }
+        rg_key() {
+            printf 'remote-gate-venv@1\ninputs=%s\npython=%s\n' "$1" "$2" | rg_sha256
+        }
+        if [ -f pyproject.toml ]; then
+            rg_inputs=$(rg_inputs_digest) || rg_inputs=''
+            rg_want=''
+            if [ -n "$rg_inputs" ] && rg_py=$(rg_python_minor) && [ -n "$rg_py" ]; then
+                rg_want=$(rg_key "$rg_inputs" "$rg_py")
+            fi
+            rg_have=''
+            [ -f "$rg_stamp_file" ] && rg_have=$(cat "$rg_stamp_file")
+            if [ -n "$rg_want" ] && [ "$rg_have" = "$rg_want" ]; then
+                echo "remote-gate: warm venv hit ($(printf '%s' "$rg_want" | cut -c1-12)) — skipping uv sync"
+            else
+                rm -f "$rg_stamp_file"
+                "$rg_uv" sync -q || { echo 'remote-gate: uv sync failed' >&2; exit 1; }
+                if [ -n "$rg_inputs" ] && rg_py=$(rg_python_minor) && [ -n "$rg_py" ]; then
+                    rg_want=$(rg_key "$rg_inputs" "$rg_py")
+                    rg_tmp="$rg_stamp_file.tmp.$$"
+                    if printf '%s\n' "$rg_want" > "$rg_tmp" && mv -f "$rg_tmp" "$rg_stamp_file"; then
+                        echo "remote-gate: venv synced; stamp $(printf '%s' "$rg_want" | cut -c1-12)"
+                    else
+                        rm -f "$rg_tmp"
+                        echo 'remote-gate: venv stamp not written — next run will sync again' >&2
+                    fi
+                else
+                    echo 'remote-gate: venv key unavailable — stamp not written' >&2
+                fi
+            fi
+        else
+            echo 'remote-gate: no pyproject.toml in workdir — skipping uv sync'
+        fi
+REMOTE_VENV_SYNC_END
+[ -n "$REMOTE_VENV_SYNC" ] || die "internal: remote venv sync snippet failed to load"
+
 # --- validation (everything below is interpolated into a remote shell) -------
 case "$REMOTE_DIR" in
     ""|.|/*|*..*) die "invalid REMOTE_DIR '${REMOTE_DIR}' (empty/./absolute/.. rejected)" ;;
@@ -379,7 +446,9 @@ run)
         exec 9>.gate.lock
         flock -n 9 || { echo 'remote-gate: gate busy (another run holds the clone lock)' >&2; exit 75; }
         git checkout -qf ${sha} || exit 1
-        git clean -fdq -e .venv -e .venv-handoff -e ${CLONE_SENTINEL} -e .gate.lock || exit 1
+        # .pytest_cache and the venv stamp survive the clean so warm runs reuse them.
+        git clean -fdq -e .venv -e .venv-handoff -e ${CLONE_SENTINEL} -e .gate.lock \
+            -e .pytest_cache -e .remote-gate-venv-stamp || exit 1
         cd \"${WORKDIR}\" || exit 1
         # docs/workbay/{rules,contracts} are install-materialized mirrors of
         # the payload canon (implementation note; rules fully gitignored, contracts
@@ -395,11 +464,7 @@ run)
                 cp -R \"\$canon\" \"docs/workbay/\$surf\" || exit 1
             fi
         done
-        if [ -f pyproject.toml ]; then
-            \"\$HOME/.local/bin/uv\" sync -q || { echo 'remote-gate: uv sync failed' >&2; exit 1; }
-        else
-            echo 'remote-gate: no pyproject.toml in workdir — skipping uv sync'
-        fi
+${REMOTE_VENV_SYNC}
         # Admission gate (internal): refuse to start under memory pressure —
         # a deferred run is recoverable; an OOM-killed co-resident service is
         # not. Runs AFTER uv sync so the console script the sync installs into

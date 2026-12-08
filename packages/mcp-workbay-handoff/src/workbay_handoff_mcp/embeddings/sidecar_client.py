@@ -486,7 +486,14 @@ class EmbeddingClient:
 
 
 def _serve_detached(state_dir: str, load_timeout_seconds: float) -> None:
-    """Compatibility entry point for the prior detached launch command."""
+    """Compatibility entry point for the prior detached launch command.
+
+    Clients started before the ``-m workbay_handoff_mcp.embeddings.sidecar``
+    launch still spawn ``python -c "from ...sidecar_client import
+    _serve_detached; _serve_detached(sys.argv[1], float(sys.argv[2]))"``
+    against the upgraded install. Forward that argv to the current sidecar
+    entry point so an in-place upgrade keeps them starting.
+    """
     from .sidecar import main
 
     result = main(["--state-dir", state_dir, "--load-timeout-seconds", str(load_timeout_seconds)])

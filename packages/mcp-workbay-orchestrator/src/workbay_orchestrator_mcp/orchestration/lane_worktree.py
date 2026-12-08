@@ -561,6 +561,7 @@ def _list_lanes(
     after_id: int | None = None,
     limit: int = _LIST_LANES_PAGE_SIZE,
     conn: sqlite3.Connection | None = None,
+    exclude_terminal: bool = False,
 ) -> dict[str, Any]:
     """One keyset page of every ``worktree_lanes`` row (cross-task).
 
@@ -587,6 +588,15 @@ def _list_lanes(
     are dropped here and counted in ``dropped_non_dict`` so the sweep can stamp
     rather than treat a narrowed universe as complete. Pass ``conn`` to reuse
     one connection across a multi-page sweep (cost); omit it for a one-shot page.
+
+    ``exclude_terminal=True`` drops rows whose stored ``status`` is exactly one
+    of ``TERMINAL_LANE_STATUSES`` (``closed`` / ``closed_stale`` / ``merged``)
+    in SQL, so a sweep that only acts on live rows does not page the whole
+    terminal history [PERF-05]. The same predicate binds both the ``COUNT``
+    and the page fetch, so ``total_matching`` stays the completeness oracle
+    for the filtered universe. ``NULL`` / unknown statuses are kept (fail
+    toward the caller's own triage, never silently hidden). Default ``False``
+    is the unfiltered table, byte-for-byte the prior query.
     """
     # Import list_lanes so a missing handoff symbol still surfaces as
     # ImportError at call time (proceed-and-stamp), even though the body
@@ -596,24 +606,52 @@ def _list_lanes(
     from workbay_handoff_mcp.shared_schema import _get_db_connection  # noqa: PLC0415
 
     page_limit = max(1, int(limit))
+    # Terminal filter: identical predicate on COUNT and page so total_matching
+    # remains a valid completeness oracle. ``status IS NULL`` is kept because
+    # ``NULL NOT IN (...)`` is NULL (would silently drop the row).
+    if exclude_terminal:
+        terminal_params: tuple[str, ...] = tuple(sorted(_TERMINAL_LANE_STATUSES))
+        placeholders = ", ".join("?" for _ in terminal_params)
+        status_clause = f"(status IS NULL OR status NOT IN ({placeholders}))"
+    else:
+        terminal_params = ()
+        status_clause = ""
 
     def _page(active_conn: sqlite3.Connection) -> dict[str, Any]:
-        count_row = active_conn.execute("SELECT COUNT(*) AS count FROM worktree_lanes").fetchone()
+        if status_clause:
+            count_row = active_conn.execute(
+                f"SELECT COUNT(*) AS count FROM worktree_lanes WHERE {status_clause}",
+                terminal_params,
+            ).fetchone()
+        else:
+            count_row = active_conn.execute("SELECT COUNT(*) AS count FROM worktree_lanes").fetchone()
         try:
             total = int(count_row["count"])
         except (TypeError, KeyError, IndexError):
             total = int(count_row[0])
 
         if after_id is None:
-            fetched_rows = active_conn.execute(
-                "SELECT * FROM worktree_lanes ORDER BY id DESC LIMIT ?",
-                (page_limit + 1,),
-            ).fetchall()
+            if status_clause:
+                fetched_rows = active_conn.execute(
+                    f"SELECT * FROM worktree_lanes WHERE {status_clause} ORDER BY id DESC LIMIT ?",
+                    (*terminal_params, page_limit + 1),
+                ).fetchall()
+            else:
+                fetched_rows = active_conn.execute(
+                    "SELECT * FROM worktree_lanes ORDER BY id DESC LIMIT ?",
+                    (page_limit + 1,),
+                ).fetchall()
         elif type(after_id) is int:
-            fetched_rows = active_conn.execute(
-                "SELECT * FROM worktree_lanes WHERE id < ? ORDER BY id DESC LIMIT ?",
-                (after_id, page_limit + 1),
-            ).fetchall()
+            if status_clause:
+                fetched_rows = active_conn.execute(
+                    f"SELECT * FROM worktree_lanes WHERE id < ? AND {status_clause} ORDER BY id DESC LIMIT ?",
+                    (after_id, *terminal_params, page_limit + 1),
+                ).fetchall()
+            else:
+                fetched_rows = active_conn.execute(
+                    "SELECT * FROM worktree_lanes WHERE id < ? ORDER BY id DESC LIMIT ?",
+                    (after_id, page_limit + 1),
+                ).fetchall()
         else:
             return {
                 "ok": False,

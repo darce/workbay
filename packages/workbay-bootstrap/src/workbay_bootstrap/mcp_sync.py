@@ -70,6 +70,7 @@ from threading import local
 from typing import Any, Literal, NotRequired, TypedDict
 
 from workbay_protocol import RUNTIME_ROOT_DIRNAME
+from workbay_protocol.bootstrap import LEAN_CONTROL_PLANE_MCP_SERVERS, MCP_FOOTPRINT_BUDGET_DEFAULT
 from workbay_protocol.bootstrap_ledger_view import (
     HOST_RECEIPT_REL,
     InvalidHostReceipt,
@@ -80,6 +81,7 @@ from workbay_protocol.bootstrap_ledger_view import (
 )
 from workbay_system.overlay_tooling.mcp_manifest import MCP_HARNESSES
 
+from workbay_bootstrap._mcp_pins import DEFAULT_MCP_SERVERS, OPTIONAL_MCP_SERVERS
 from workbay_bootstrap.hook_helpers import _read_file, _Refused
 from workbay_bootstrap.install import (
     _CODEBASE_GRAPH_MCP,
@@ -143,6 +145,38 @@ class _PinnedRoot:
     published: bool = False
     ledger_identity: tuple[int, int] | None = None
     published_identities: dict[str, tuple[int, int]] = field(default_factory=dict)
+
+
+# Every server name bootstrap manages; anything else in a client config is a
+# third-party server that no profile removes.
+WORKBAY_MANAGED_MCP_SERVERS: frozenset[str] = frozenset(
+    {*DEFAULT_MCP_SERVERS, *OPTIONAL_MCP_SERVERS, *LEAN_CONTROL_PLANE_MCP_SERVERS}
+)
+MCP_PROFILES: tuple[str, ...] = ("standard", "detached_lean")
+
+
+def resolve_mcp_profile_servers(profile: str, configured: Sequence[str]) -> tuple[str, ...]:
+    """Return the configured server names a control-plane profile keeps, in order.
+
+    ``standard`` keeps every configured name. ``detached_lean`` keeps only the
+    lean managed servers (at most ``MCP_FOOTPRINT_BUDGET_DEFAULT``) and every
+    third-party name. Duplicates collapse to their first occurrence. An
+    unknown profile raises ``ValueError``; it is never read as ``standard``.
+    """
+    if profile not in MCP_PROFILES:
+        raise ValueError(f"unknown MCP profile {profile!r}; expected one of {', '.join(MCP_PROFILES)}")
+    kept = tuple(dict.fromkeys(configured))
+    if profile == "standard":
+        return kept
+    lean = tuple(
+        name
+        for name in kept
+        if name not in WORKBAY_MANAGED_MCP_SERVERS or name in LEAN_CONTROL_PLANE_MCP_SERVERS
+    )
+    managed = sum(1 for name in lean if name in WORKBAY_MANAGED_MCP_SERVERS)
+    if managed > MCP_FOOTPRINT_BUDGET_DEFAULT:  # pragma: no cover - guarded by the lean tuple's size
+        raise ValueError(f"detached_lean kept {managed} managed MCP servers; budget is {MCP_FOOTPRINT_BUDGET_DEFAULT}")
+    return lean
 
 
 def _is_refusal(action: str) -> bool:

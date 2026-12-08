@@ -372,6 +372,117 @@ def _resolve_branch_tip(repo: Path, branch: str) -> str:
     return ""
 
 
+_BRANCH_REF_PREFIXES = ("refs/heads/", "refs/remotes/origin/")
+_GIT_BATCH_TIMEOUT_S = 10
+
+
+def _batch_branch_tips(repo: Path) -> dict[str, str] | None:
+    """Snapshot local and ``origin`` branch tips with ONE bounded git call.
+
+    Returns ``{branch: sha}`` where ``refs/heads/<branch>`` wins over
+    ``refs/remotes/origin/<branch>`` — the same precedence as
+    ``_resolve_branch_tip``. ``None`` means the snapshot is unavailable
+    (non-zero exit, timeout, unspawnable git, malformed output); callers
+    then fall back to per-branch resolution rather than read a partial map
+    as "branch absent".
+    """
+    cmd = [
+        "git",
+        "for-each-ref",
+        "--format=%(refname)%00%(objectname)",
+        "refs/heads",
+        "refs/remotes/origin",
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=_GIT_BATCH_TIMEOUT_S, check=False, cwd=repo)
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    if proc.returncode != 0:
+        return None
+    heads: dict[str, str] = {}
+    remotes: dict[str, str] = {}
+    for line in proc.stdout.splitlines():
+        if not line:
+            continue
+        refname, sep, sha = line.partition("\0")
+        sha = sha.strip()
+        if not sep or not sha:
+            return None
+        if refname.startswith(_BRANCH_REF_PREFIXES[0]):
+            name, bucket = refname[len(_BRANCH_REF_PREFIXES[0]) :], heads
+        elif refname.startswith(_BRANCH_REF_PREFIXES[1]):
+            name, bucket = refname[len(_BRANCH_REF_PREFIXES[1]) :], remotes
+        else:
+            continue
+        if name:
+            bucket[name] = sha
+    tips = dict(remotes)
+    tips.update(heads)
+    return tips
+
+
+def _batch_resolve_names(repo: Path, names: list[str]) -> dict[str, str] | None:
+    """Resolve non-standard spellings (``git rev-parse <name>`` DWIM) in one call.
+
+    ``git cat-file --batch-check`` applies the same object-name resolution as
+    ``rev-parse`` to each stdin line. ``None`` means the batch is unavailable
+    and the caller must fall back to ``_resolve_branch_tip`` per name.
+    """
+    if not names:
+        return {}
+    if any("\n" in name or "\r" in name for name in names):
+        return None
+    cmd = ["git", "cat-file", "--batch-check=%(objectname)"]
+    try:
+        proc = subprocess.run(
+            cmd,
+            input="".join(f"{name}\n" for name in names),
+            capture_output=True,
+            text=True,
+            timeout=_GIT_BATCH_TIMEOUT_S,
+            check=False,
+            cwd=repo,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    if proc.returncode != 0:
+        return None
+    lines = proc.stdout.splitlines()
+    if len(lines) != len(names):
+        return None
+    resolved: dict[str, str] = {}
+    for index, name in enumerate(names):
+        token = lines[index].strip()
+        # Unresolvable names print "<name> missing" / "<name> ambiguous".
+        if token and " " not in token and all(ch in "0123456789abcdef" for ch in token):
+            resolved[name] = token
+    return resolved
+
+
+def _resolve_branch_tips(repo: Path, branches: Iterable[str]) -> dict[str, str]:
+    """Resolve many target branches in O(1) git subprocesses (two at most).
+
+    One ``for-each-ref`` snapshot answers standard spellings; one batched
+    ``cat-file`` answers the rest. Each degraded step falls back to the
+    per-branch ``_resolve_branch_tip`` so a git hiccup costs speed, never
+    correctness.
+    """
+    wanted = list(dict.fromkeys(branches))
+    snapshot = _batch_branch_tips(repo)
+    if snapshot is None:
+        return {branch: _resolve_branch_tip(repo, branch) for branch in wanted}
+    tips = {branch: snapshot[branch] for branch in wanted if branch in snapshot}
+    missing = [branch for branch in wanted if branch not in tips]
+    if not missing:
+        return tips
+    resolved = _batch_resolve_names(repo, missing)
+    if resolved is None:
+        tips.update({branch: _resolve_branch_tip(repo, branch) for branch in missing})
+        return tips
+    tips.update({branch: resolved.get(branch, "") for branch in missing})
+    return tips
+
+
 def _live_task_refs_for_merged_tips(repo: Path, tips: set[str]) -> list[str]:
     from workbay_handoff_mcp.api import list_handoff_rows
     from workbay_handoff_mcp.shared_primitives import LIVE_ACTIVE_STATUSES
@@ -381,13 +492,19 @@ def _live_task_refs_for_merged_tips(repo: Path, tips: set[str]) -> list[str]:
 
     refs: list[str] = []
     rows = list_handoff_rows(status_filter=list(LIVE_ACTIVE_STATUSES))
+    candidates: list[tuple[dict, str]] = []
     for row in rows:
         if not isinstance(row, dict):
             continue
         target_branch = row.get("target_branch")
         if not isinstance(target_branch, str) or not target_branch:
             continue
-        tip = _resolve_branch_tip(repo, target_branch)
+        candidates.append((row, target_branch))
+    # One ref snapshot for every active task instead of up to three
+    # ``git rev-parse`` calls per task [PERF-05].
+    branch_tips = _resolve_branch_tips(repo, (branch for _row, branch in candidates)) if candidates else {}
+    for row, target_branch in candidates:
+        tip = branch_tips.get(target_branch, "")
         if tip not in tips:
             continue
         ref = row.get("task_ref")
@@ -435,11 +552,15 @@ def _reap_scoped(task_ref: str, integration_ref: str) -> bool:
     return saw_failure
 
 
-def _close_merged_lanes_safe(repo: Path) -> None:
+def _close_merged_lanes_safe(repo: Path, merged_tips: Iterable[str] | None = None) -> None:
     """Bind merge → worktree_lanes terminal via close_offload_lane_merged.
 
     Best-effort: ImportError / exceptions are recorded and swallowed so the
     merge never fails. Does not delete worktrees or branches.
+
+    ``active_only=True`` (and ``merged_tips`` when supplied) are forwarded only
+    when the installed binder names those parameters, so a skewed orchestrator
+    install keeps the legacy full-table call instead of raising TypeError.
     """
     try:
         from workbay_orchestrator_mcp.orchestration.offload_pass import (  # noqa: PLC0415
@@ -452,9 +573,19 @@ def _close_merged_lanes_safe(repo: Path) -> None:
         return
     try:
         branch = _current_branch(repo)
+        kwargs: dict[str, object] = {}
+        try:
+            parameters = inspect.signature(close_lanes_merged_into_integration).parameters
+        except (TypeError, ValueError):
+            parameters = {}
+        if "active_only" in parameters:
+            kwargs["active_only"] = True
+        if merged_tips is not None and "merged_tips" in parameters:
+            kwargs["merged_tips"] = sorted(set(merged_tips))
         result = close_lanes_merged_into_integration(
             orchestrator_root=repo,
             integration_refs=[branch] if branch else None,
+            **kwargs,
         )
     except Exception as exc:  # noqa: BLE001 -- never break the merge
         detail = f"lane_merge_close {type(exc).__name__}: {exc}"

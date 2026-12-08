@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import math
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any
 
 PHASE_BUDGET_INVALID = "phase_budget_invalid"
@@ -176,22 +176,3 @@ def plan_dispatch_clocks(
         remote_seconds=remote_bound_seconds(remaining, int(headroom_seconds)),
         model_seconds=int(model_seconds),
     )
-
-
-def plan_fallback_clocks(
-    budget: Any,
-    *,
-    model_seconds: int,
-    headroom_seconds: int,
-    now: float | None = None,
-) -> DispatchClocks:
-    """Clocks for a legacy transport that runs the model clock as its whole body.
-
-    The legacy body is still part of the caller's one lifecycle: it is the
-    smaller of the model clock and the ORIGINAL remainder, and a spent deadline
-    is the same typed refusal as for a carrier-bearing spawn. The fallback never
-    sets the deadline aside or grants a fresh model allowance [RES-02].
-    """
-    clocks = plan_dispatch_clocks(budget, model_seconds=model_seconds, headroom_seconds=headroom_seconds, now=now)
-    body = min(clocks.model_seconds, clocks.remaining_seconds)
-    return replace(clocks, transport_seconds=body, remote_seconds=remote_bound_seconds(body, int(headroom_seconds)))

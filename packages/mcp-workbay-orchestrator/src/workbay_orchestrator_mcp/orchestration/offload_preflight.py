@@ -4681,6 +4681,16 @@ def offload_preflight(
     else:
         selected_model = normalized_model
 
+    # Catalogue-driven admission audit (provider_catalogue_ssot). It never
+    # refuses by static string: a model outside the SSOT (e.g. a newly listed
+    # codex slug) is logged loudly and left to the authenticated catalogue
+    # checks below, which remain the fail-closed authority.
+    from workbay_orchestrator_mcp.orchestration.provider_catalogue_ssot import (  # noqa: PLC0415
+        audit_requested_route,
+    )
+
+    audit_requested_route(profile.agent, selected_model, normalized_effort)
+
     # The resolver check needs the exact recipe argv.  The earlier transport
     # lookup establishes a usable candidate before probing availability; now
     # that model/effort are pinned, validate the candidate's token arms before

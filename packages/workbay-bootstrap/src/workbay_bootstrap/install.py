@@ -2567,12 +2567,19 @@ def _resolve_ref_to_sha(clone: Path, remote_ref: str) -> str:
          <branch>`` falls into after ``fetch``.
     2. ``refs/tags/<ref>`` — tag refs.
     3. ``<ref>`` raw — last-resort for SHAs and exotic refspecs.
+
+    A strict ``vX.Y.Z`` / ``refs/tags/vX.Y.Z`` release tag resolves ONLY in
+    ``refs/tags/`` so a same-named branch can never shadow the release.
     """
-    candidates = (
-        f"refs/remotes/origin/{remote_ref}",
-        f"refs/tags/{remote_ref}",
-        remote_ref,
-    )
+    release = _canonical_release_tag(remote_ref)
+    if release is not None:
+        candidates: tuple[str, ...] = (f"refs/tags/{release[1]}",)
+    else:
+        candidates = (
+            f"refs/remotes/origin/{remote_ref}",
+            f"refs/tags/{remote_ref}",
+            remote_ref,
+        )
     for candidate in candidates:
         try:
             return _git("rev-parse", "--verify", f"{candidate}^{{commit}}", cwd=clone)
@@ -3192,15 +3199,15 @@ def _stack_source_from_direct_url(data: object) -> StackSource:
     return {"resolved_from": "unknown"}
 
 
-def _stack_source() -> StackSource:
-    """``stack_source`` for the installed stack anchor (implementation note).
+def _distribution_git_source(dist_name: str) -> StackSource:
+    """``stack_source``-shaped provenance for any installed distribution.
 
-    Reads the anchor distribution's on-disk ``direct_url.json`` — information
-    the installer already resolved — so this NEVER makes a network call and
-    never raises: any failure degrades to ``{"resolved_from": "unknown"}``.
+    Reads the distribution's on-disk ``direct_url.json`` — information the
+    installer already resolved — so this NEVER makes a network call and never
+    raises: any failure degrades to ``{"resolved_from": "unknown"}``.
     """
     try:
-        dist = importlib_metadata.distribution(STACK_DISTRIBUTION)
+        dist = importlib_metadata.distribution(dist_name)
     except importlib_metadata.PackageNotFoundError:
         return {"resolved_from": "unknown"}
     try:
@@ -3209,6 +3216,207 @@ def _stack_source() -> StackSource:
     except Exception:  # noqa: BLE001 - degrade, never fail the install
         data = None
     return _stack_source_from_direct_url(data)
+
+
+def _stack_source() -> StackSource:
+    """``stack_source`` for the installed stack anchor (implementation note)."""
+    return _distribution_git_source(STACK_DISTRIBUTION)
+
+
+# ---------------------------------------------------------------------------
+# Monotonic update guard (SECD-03 / CON-11 / DATA-14 / SECD-05)
+# ---------------------------------------------------------------------------
+
+# Strict repo release tags only (``v0.2.4`` / ``refs/tags/v0.2.4``). Python
+# distribution versions (``0.3.119``), branches, SHAs and pre-releases never
+# match: CHANGELOG ``v0.2.4`` ships distribution ``0.3.119``, so the two
+# sequences are never compared. ``[0-9]`` keeps the match ASCII-only.
+_RELEASE_TAG_RE = re.compile(r"(?:refs/tags/)?v([0-9]+)\.([0-9]+)\.([0-9]+)")
+UPDATE_ALLOW_DOWNGRADE_ENV = "WORKBAY_UPDATE_ALLOW_DOWNGRADE"
+_PEP508_NAME_PREFIX_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*(?:\[[^\]]*\])?\s*@\s*")
+
+ReleaseFloor = tuple[tuple[int, int, int], str, str]
+
+
+def _canonical_release_tag(ref: object) -> tuple[tuple[int, int, int], str] | None:
+    """Return ``((X, Y, Z), tag)`` for a strict ``vX.Y.Z`` repo release tag.
+
+    ``tag`` is the bare tag name (``refs/tags/`` stripped) so it names the
+    exact ref git stores.
+    """
+    if not isinstance(ref, str):
+        return None
+    match = _RELEASE_TAG_RE.fullmatch(ref)
+    if match is None:
+        return None
+    major, minor, patch = (int(group) for group in match.groups())
+    return (major, minor, patch), ref.removeprefix("refs/tags/")
+
+
+def _parse_release_semver(ref: object) -> tuple[int, int, int] | None:
+    canonical = _canonical_release_tag(ref)
+    return canonical[0] if canonical is not None else None
+
+
+class UpdateDowngradeRefusedError(ValueError):
+    """Update refused before mutation: downgrade, race, or unparseable pin.
+
+    ``diagnostic`` is URL-free: strict tags, fixed source labels, and the
+    supported overrides only (downgrade reasons only).
+    """
+
+    _NOT_OVERRIDABLE = frozenset({"source_kind_changed", "ledger_changed", "unparseable_git_spec"})
+
+    def __init__(self, reason: str, *, ref: str, ref_source: str, floor: ReleaseFloor | None) -> None:
+        overridable = reason not in self._NOT_OVERRIDABLE
+        self.reason = reason
+        self.diagnostic: dict[str, object] = {
+            "reason": reason,
+            "ref": ref,
+            "ref_source": ref_source,
+            "floor": floor[1] if floor else None,
+            "floor_source": floor[2] if floor else None,
+            "overridable": overridable,
+        }
+        detail = f"update refused ({reason}): {ref_source} {ref!r}"
+        if floor:
+            detail += f" is below release floor {floor[1]!r} ({floor[2]})"
+        if overridable:
+            self.diagnostic["allow_downgrade_arg"] = "allow_downgrade=True"
+            self.diagnostic["allow_downgrade_env"] = f"{UPDATE_ALLOW_DOWNGRADE_ENV}=1"
+            detail += f"; to downgrade deliberately pass allow_downgrade=True or set {UPDATE_ALLOW_DOWNGRADE_ENV}=1"
+        else:
+            detail += "; nothing was changed, re-run update"
+        super().__init__(detail)
+
+
+def _source_release_tag(source: object) -> object:
+    """The requested ref of a git ``stack_source``-shaped mapping, else None."""
+    if isinstance(source, Mapping) and source.get("resolved_from") == "git":
+        return source.get("ref")
+    return None
+
+
+def _higher_floor(floor: ReleaseFloor | None, ref: object, label: str) -> ReleaseFloor | None:
+    canonical = _canonical_release_tag(ref)
+    if canonical is None or (floor is not None and canonical[0] <= floor[0]):
+        return floor
+    return canonical[0], canonical[1], label
+
+
+def _release_floor(manifest: Mapping[str, object], source_kind: str) -> ReleaseFloor | None:
+    """Highest strict repo release tag across runtime + ledger provenance."""
+    floor: ReleaseFloor | None = None
+    for ref, label in (
+        (_source_release_tag(_distribution_git_source(STACK_DISTRIBUTION)), "runtime direct_url.json"),
+        (_source_release_tag(_distribution_git_source("workbay-system")), "workbay-system direct_url.json"),
+        (_source_release_tag(manifest.get("stack_source")), "ledger stack_source"),
+    ):
+        floor = _higher_floor(floor, ref, label)
+    if source_kind == "git_overlay":
+        floor = _higher_floor(floor, manifest.get("remote_ref"), "ledger remote_ref")
+    return floor
+
+
+def _guard_release_ref(ref: object, floor: ReleaseFloor | None, *, ref_source: str, reason: str = "downgrade") -> None:
+    canonical = _canonical_release_tag(ref)
+    if floor is not None and canonical is not None and canonical[0] < floor[0]:
+        raise UpdateDowngradeRefusedError(reason, ref=canonical[1], ref_source=ref_source, floor=floor)
+
+
+def _extract_git_spec_ref(spec: str) -> tuple[bool, str | None]:
+    """Return ``(is_git_spec, ref)`` for a member spec (pip ``@rev`` semantics).
+
+    Handles ``https``/``http``/``ssh``/``file`` URLs and scp shorthand; the
+    authority (and its userinfo ``@``) is never mistaken for the ref.
+    """
+    text = spec.strip()
+    prefix = _PEP508_NAME_PREFIX_RE.match(text)
+    if prefix is not None:
+        text = text[prefix.end() :]
+    if not text.startswith("git+"):
+        return False, None
+    url = text[len("git+") :].split("#", 1)[0].split("?", 1)[0]
+    if "://" in url:
+        rest = url.split("://", 1)[1]
+        slash = rest.find("/")
+        path = rest[slash:] if slash >= 0 else ""
+    else:
+        path = url.split(":", 1)[1] if ":" in url else ""
+    if "@" not in path:
+        return True, None
+    ref = path.rpartition("@")[2]
+    return True, ref or None
+
+
+def _guard_member_specs(member_specs: Mapping[str, str], floor: ReleaseFloor | None) -> None:
+    """Refuse unparseable git specs always; refuse older release tags vs ``floor``."""
+    for name, spec in sorted(member_specs.items()):
+        is_git, ref = _extract_git_spec_ref(spec)
+        if not is_git:
+            continue
+        if ref is None:
+            raise UpdateDowngradeRefusedError(
+                "unparseable_git_spec", ref="<unparseable>", ref_source=f"member spec {name}", floor=floor
+            )
+        _guard_release_ref(ref, floor, ref_source=f"member spec {name}")
+
+
+def _enforce_monotonic_update(
+    target: Path,
+    locked: Mapping[str, object],
+    *,
+    source: str,
+    requested_pin: tuple[str | None, str | None],
+    remote_url: str | None,
+    remote_ref: str | None,
+    package_root: Path | None,
+    mcp_servers: object,
+    allow_downgrade: bool | None,
+) -> tuple[bool, dict[str, str] | None]:
+    """Run under ``_lock_install_writer`` against the locked ledger, pre-mutation.
+
+    Returns ``(resolved, member_specs)``: when ``resolved`` the git-only member
+    specs were resolved (and checked) here and must be used verbatim.
+    """
+    from workbay_bootstrap.subcommands import _persisted_gitonly_closure_pin
+
+    locked_kind = str(locked.get("source_kind") or "git_overlay")
+    if locked_kind != source:
+        raise UpdateDowngradeRefusedError(
+            "source_kind_changed", ref=locked_kind, ref_source="locked ledger source_kind", floor=None
+        )
+    allow = allow_downgrade if allow_downgrade is not None else os.environ.get(UPDATE_ALLOW_DOWNGRADE_ENV) == "1"
+    floor = None if allow else _release_floor(locked, locked_kind)
+    if source == "git_overlay":
+        _guard_release_ref(remote_ref, floor, ref_source="--remote-ref")
+        return False, None
+    if source != "package":
+        return False, None
+    locked_url, locked_ref = _persisted_gitonly_closure_pin(locked)
+    if tuple(requested_pin) != (locked_url, locked_ref):
+        raise UpdateDowngradeRefusedError(
+            "ledger_changed", ref="<changed>", ref_source="ledger gitonly closure pin", floor=None
+        )
+    _guard_release_ref(locked_ref, floor, ref_source="ledger gitonly_closure_ref")
+    ledger_ref = _source_release_tag(locked.get("stack_source"))
+    ledger_floor = None if allow else _higher_floor(None, ledger_ref, "ledger stack_source")
+    payload_sources = [(STACK_DISTRIBUTION, "runtime direct_url.json")]
+    if package_root is None:
+        # An explicit package_root is a local directory override (no git tag);
+        # the payload materialized is then not the installed workbay-system.
+        payload_sources.append(("workbay-system", "workbay-system direct_url.json"))
+    for dist_name, label in payload_sources:
+        ref = _source_release_tag(_distribution_git_source(dist_name))
+        _guard_release_ref(ref, ledger_floor, ref_source=label, reason="runtime_downgrade")
+    if not (isinstance(mcp_servers, Mapping) and mcp_servers and _mcp_specs_use_launch_shim(mcp_servers)):
+        return False, None
+    member_specs = _resolve_gitonly_member_specs(
+        target, source_kind="package", remote_url=remote_url, remote_ref=remote_ref
+    )
+    if member_specs:
+        _guard_member_specs(member_specs, floor)
+    return True, member_specs
 
 
 def _stack_member_drift_findings(
@@ -4559,6 +4767,9 @@ def install(
     enforce_required_surfaces: bool = False,
     profile: str = PROFILE_ALL,
     inherit_hook_opt_ins: bool = False,
+    inherit_plugin_overrides: bool = False,
+    enforce_monotonic: bool = False,
+    allow_downgrade: bool | None = None,
     install_claude_stop_hook_local: bool = False,
     install_codex_stop_hook: bool = False,
     install_vscode_stop_hook: bool = False,
@@ -4613,8 +4824,19 @@ def install(
         profile: Install profile selecting how much overlay surface to
             materialize. One of :data:`PROFILE_MINIMAL`,
             :data:`PROFILE_LIFECYCLE`, or :data:`PROFILE_ALL` (default).
-        inherit_hook_opt_ins: Include recorded hook adapters alongside the
-            explicitly enabled adapters.
+        inherit_hook_opt_ins: Include recorded hook adapters (from the ledger
+            read under the writer lock) alongside the explicitly enabled
+            adapters. With ``enforce_monotonic`` the locked ledger replaces
+            the explicit adapters, which are then only a pre-lock hint.
+        inherit_plugin_overrides: Resolve the plugin override root from the
+            ledger read under the writer lock (``plugin_overrides`` is only a
+            pre-lock hint and is replaced).
+        enforce_monotonic: Update-only. Under the writer lock and before any
+            mutation, refuse a source-kind/pin race or a downgrade below the
+            strict ``vX.Y.Z`` release floor (:class:`UpdateDowngradeRefusedError`).
+            Off by default so a fresh ``install`` is unchanged.
+        allow_downgrade: Override the release floor; ``None`` reads
+            ``WORKBAY_UPDATE_ALLOW_DOWNGRADE=1``.
         install_claude_stop_hook_local: When True, write the user-owned,
             gitignored Claude stop-hook wiring at
             ``.claude/settings.local.json``. Off by default.
@@ -4662,12 +4884,13 @@ def install(
     from workbay_protocol.release_store import parse_harnesses_spec
 
     from workbay_bootstrap.install_plan import InstallRequest, run_install
-    from workbay_bootstrap.subcommands import _load_manifest, _preserved_hook_opt_ins
+    from workbay_bootstrap.subcommands import _HOOK_OPT_IN_KWARGS, _load_manifest, _preserved_hook_opt_ins
 
     normalized_harnesses = parse_harnesses_spec(harnesses) if harnesses is not None else None
     target = Path(target).resolve()
     if not target.is_dir():
         raise FileNotFoundError(f"target directory does not exist: {target}")
+    requested_pin = (remote_url, remote_ref)
     remote_url, opt_out = _preflight_install_inputs(target, source, remote_url, remote_ref, embeddings_mode)
     _preflight_install_modes(
         target,
@@ -4701,12 +4924,21 @@ def install(
         harnesses=normalized_harnesses,
     )
     with _lock_install_writer(target):
+        # One ledger read under the writer lock feeds every inherited input and
+        # the monotonic guard, so nothing is derived from a pre-lock snapshot.
         existing_manifest: dict[str, object] = {}
-        if mcp_servers == "default" or (mcp_servers is None and inherit_mcp_servers) or inherit_hook_opt_ins:
+        if (
+            enforce_monotonic
+            or inherit_hook_opt_ins
+            or inherit_plugin_overrides
+            or mcp_servers == "default"
+            or (mcp_servers is None and inherit_mcp_servers)
+        ):
             try:
                 existing_manifest = _load_manifest(target)
             except FileNotFoundError:
-                pass
+                if enforce_monotonic:
+                    raise
             except InvalidHostReceipt:
                 existing_manifest = _read_manifest_for_install(target) or {}
         mcp_servers, preserved_mcp = _resolve_install_mcp_selection(
@@ -4716,11 +4948,35 @@ def install(
             inherit_mcp_servers=inherit_mcp_servers,
             with_codebase_graph=with_codebase_graph,
         )
-        hook_opt_ins = _preserved_hook_opt_ins(existing_manifest) if inherit_hook_opt_ins else {}
+        overrides: dict[str, Any] = {}
+        if inherit_hook_opt_ins:
+            if enforce_monotonic:
+                # update() passes its pre-lock hook opt-ins only as a hint; the
+                # locked ledger is authoritative, so an adapter added or revoked
+                # by a concurrent writer is neither dropped nor resurrected.
+                overrides.update(dict.fromkeys(_HOOK_OPT_IN_KWARGS.values(), False))
+            overrides.update(_preserved_hook_opt_ins(existing_manifest))
+        if inherit_plugin_overrides:
+            overrides["plugin_overrides"] = _discover_plugin_override_root(target, manifest=existing_manifest)
+        if enforce_monotonic:
+            resolved, member_specs = _enforce_monotonic_update(
+                target,
+                existing_manifest,
+                source=source,
+                requested_pin=requested_pin,
+                remote_url=request.remote_url,
+                remote_ref=request.remote_ref,
+                package_root=package_root,
+                mcp_servers=mcp_servers,
+                allow_downgrade=allow_downgrade,
+            )
+            if resolved:
+                overrides["gitonly_member_specs_resolved"] = True
+                overrides["resolved_gitonly_member_specs"] = member_specs
         graph_enabled = isinstance(mcp_servers, Mapping) and _CODEBASE_GRAPH_MCP in mcp_servers
         graph_token = _INSTALL_CODEBASE_GRAPH_TARGET.set(target if graph_enabled else None)
         try:
-            manifest = run_install(replace(request, mcp_servers=mcp_servers, **hook_opt_ins))
+            manifest = run_install(replace(request, mcp_servers=mcp_servers, **overrides))
         finally:
             _INSTALL_CODEBASE_GRAPH_TARGET.reset(graph_token)
     if embeddings_mode != "unspecified" or no_embeddings:

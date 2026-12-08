@@ -11,7 +11,7 @@ The score function also serves opt-in taxonomy search.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from typing import Hashable, TypeVar
 
 RefT = TypeVar("RefT", bound=Hashable)
@@ -100,10 +100,3 @@ def rrf_fuse_semantic_lexical(
         weights=(original_query_weight, original_query_weight),
         top_k=top_k,
     )
-
-
-def rrf_score_breakdown(
-    scores: Mapping[RefT, float],
-) -> list[tuple[RefT, float]]:
-    """Deterministic (score desc, ref str) view of an RRF score map."""
-    return sorted(scores.items(), key=lambda item: (-item[1], str(item[0])))

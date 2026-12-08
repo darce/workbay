@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections.abc import Iterable, Mapping
 from copy import deepcopy
@@ -29,6 +30,13 @@ _CODE_ALIASES = {
     "holder_tip_unreadable": "evidence_unavailable",
     "integration_unreadable": "evidence_unavailable",
 }
+#: Hold-walk phases timed by ``review_cycle_hold_cache.HoldWalkPhaseTimer``.
+PHASE_TIMING_PHASES = ("registry", "holders", "tombstone_index", "git_diff", "lineage")
+PHASE_TIMING_COUNTERS = ("unlanded_tips", "short_circuited_tips", "cache_hits", "cache_misses")
+#: The only keys accepted in ``format_holder_diagnostics(metrics=...)``.
+PHASE_TIMING_FIELDS = (*(f"{name}_ms" for name in PHASE_TIMING_PHASES), "total_ms", *PHASE_TIMING_COUNTERS)
+_MAX_PHASE_MS = 86_400_000.0  # one day: anything larger is not a hold-walk timing
+_MAX_PHASE_COUNT = 1_000_000_000
 
 
 def _blocker(row: Mapping[str, Any]) -> str:
@@ -42,11 +50,36 @@ def _blocker(row: Mapping[str, Any]) -> str:
     return "unknown"
 
 
+def _phase_timings(metrics: Mapping[str, Any]) -> dict[str, float | int]:
+    """Validate hold-walk telemetry: known keys, finite non-negative bounded numbers."""
+    if not isinstance(metrics, Mapping):
+        raise ValueError("holder diagnostics metrics must be a mapping")
+    unknown = set(metrics) - set(PHASE_TIMING_FIELDS)
+    if unknown:
+        raise ValueError(f"unknown holder diagnostics metrics: {sorted(map(str, unknown))}")
+    timings: dict[str, float | int] = {}
+    for key in PHASE_TIMING_FIELDS:
+        if key not in metrics:
+            continue
+        value = metrics[key]
+        if key.endswith("_ms"):
+            if (type(value) not in (int, float) or not math.isfinite(value)
+                    or not 0 <= value <= _MAX_PHASE_MS):
+                raise ValueError(f"holder diagnostics metric {key} must be a finite duration in milliseconds")
+            timings[key] = round(float(value), 3)
+        else:
+            if type(value) is not int or not 0 <= value <= _MAX_PHASE_COUNT:
+                raise ValueError(f"holder diagnostics metric {key} must be a non-negative integer count")
+            timings[key] = value
+    return timings
+
+
 def format_holder_diagnostics(
     rows: Iterable[Mapping[str, Any]],
     *,
     limit: int = 10,
     cursor: str | None = None,
+    metrics: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Return one page of retained holders and blocker counts across all rows.
 
@@ -60,9 +93,18 @@ def format_holder_diagnostics(
     ``limit`` must be positive and is capped at 50. Pass ``next_cursor`` back
     with the same evaluated rows (in any order) to read the next page. Invalid
     cursors and cursors for changed rows raise ``ValueError``.
+
+    ``metrics`` (optional) is hold-walk telemetry, for example
+    ``HoldWalkPhaseTimer.metrics()``. Only ``PHASE_TIMING_FIELDS`` are
+    accepted: ``*_ms`` as finite durations up to one day, and the counters as
+    non-negative integers. Anything else raises ``ValueError``. The validated
+    subset is returned as ``phase_timings``. It is never part of the cursor
+    fingerprint, so a cursor stays valid whether or not metrics are passed.
+    Without ``metrics`` the result is unchanged.
     """
     if type(limit) is not int or limit < 1:
         raise ValueError("holder diagnostics limit must be a positive integer")
+    timings = None if metrics is None else _phase_timings(metrics)
     limit = min(limit, _MAX_PAGE_SIZE)
 
     # Use the full identity to distinguish holders that share an individual ID.
@@ -95,10 +137,13 @@ def format_holder_diagnostics(
         dict(deepcopy(dict(row)), blocker=blocker, next_action=_ACTIONS[blocker])
         for _, _, blocker, row in ordered[offset:end]
     ]
-    return {
+    result = {
         "holders": holders,
         "total_count": total,
         "returned_count": len(holders),
         "blocker_counts": blocker_counts,
         "next_cursor": f"v1.{fingerprint}.{end}" if end < total else None,
     }
+    if timings is not None:
+        result["phase_timings"] = timings
+    return result

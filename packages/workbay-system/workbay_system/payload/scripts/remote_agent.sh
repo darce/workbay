@@ -425,7 +425,10 @@ PROBE_TRUST_SH
 
 # The mcp-workbay-orchestrator release this transport renders against. It must
 # equal packages/mcp-workbay-orchestrator/pyproject.toml at the same tag.
-_BOUNDARY_RUNTIME_VERSION=0.3.66
+_BOUNDARY_RUNTIME_VERSION=0.3.67
+# Wire-protocol major this transport speaks. A boundary runtime declares its own
+# as workbay_protocol.BOUNDARY_PROTOCOL_MAJOR (absent on older releases: 1).
+_BOUNDARY_PROTOCOL_MAJOR=1
 # One resolver for every WorkBay control-plane import on the VM: the codex
 # model-boundary handshake, analysis classifier and harvest, and self-verify.
 # Dispatch and doctor ship this same text, so both select the same interpreter.
@@ -440,16 +443,22 @@ IFS= read -r -d '' _boundary_runtime_sh <<'BOUNDARY_RUNTIME_SH' || [ -n "$_bound
 # in the rendered text: the host ladder and doctor eval the same resolver.
 _boundary_runtime_probe() {
     local _probe_seconds="${_boundary_runtime_probe_seconds:-60}" _probe_grace="${_boundary_runtime_probe_grace:-5}"
-    if command -v timeout >/dev/null 2>&1; then
-        timeout -k "$_probe_grace" "$_probe_seconds" "$@"
+    # Never a caller-PATH timeout: only the system directories are trusted.
+    local _probe_timeout='' _probe_dir
+    for _probe_dir in /usr/bin /bin /usr/sbin /sbin; do
+        [ ! -x "$_probe_dir/timeout" ] || { _probe_timeout=$_probe_dir/timeout; break; }
+    done
+    if [ -n "$_probe_timeout" ]; then
+        "$_probe_timeout" -k "$_probe_grace" "$_probe_seconds" "$@"
         return $?
     fi
     local _probe_pid _watchdog_pid _probe_rc=0 _watchdog_rc=0
     "$@" &
     _probe_pid=$!
     # A fresh shell closes Bash's saved redirection descriptors on exec as
-    # well as redirecting fd 1/2, so it cannot retain the capture pipe.
-    "$BASH" --noprofile --norc -c '
+    # well as redirecting fd 1/2, so it cannot retain the capture pipe. A fixed
+    # system PATH finds sleep under a minimal caller PATH and never a shadow.
+    PATH=/usr/bin:/bin:/usr/sbin:/sbin "$BASH" --noprofile --norc -c '
         _probe_pid=$1 _expired=0
         # wait is interruptible in Bash 3.2. Cancel AND reap the active sleep
         # before exiting, including when the candidate answers immediately.
@@ -478,35 +487,57 @@ _boundary_runtime_probe() {
     return "$_probe_rc"
 }
 
+# True only when both absolute paths name one interpreter file in one physical
+# bin directory: two venvs may symlink the same base interpreter.
+_boundary_same_interpreter() {
+    local _a _b
+    [[ "$1" == /* && "$2" == /* && "$1$2" != *[[:cntrl:]]* ]] && [ "$1" -ef "$2" ] || return 1
+    _a=$(CDPATH='' cd -P -- "${1%/*}/" 2>/dev/null && pwd -P) &&
+        _b=$(CDPATH='' cd -P -- "${2%/*}/" 2>/dev/null && pwd -P) && [ "$_a" = "$_b" ]
+}
+
 # _boundary_runtime_resolve [REPO_PYTHON [SANDBOX LANE_PYTHON [MODULE]]]
 # A sandbox that carries the orchestrator source runs it from its
 # origin-verified lane venv, because the native handshake refuses any other
-# import origin there; its version is the one that source declares. Otherwise
-# an explicit override is authoritative. With no override, try the uv tool
-# and then the repo interpreter. All three must hold this rendering tag.
-# The probe and consumers run isolated (-I). MODULE selects a probe for an
-# auxiliary command. Sets _boundary_runtime_python or returns a typed refusal.
+# import origin there; its version is the one that source declares. An
+# explicit override naming a different interpreter there is refused, never
+# ignored. Otherwise an explicit override is authoritative. With no override,
+# try the version-keyed boundary venv, the uv tools, then the repo interpreter.
+# Each must hold this rendering tag and wire-protocol major. The probe and
+# consumers run isolated (-I). MODULE selects a probe for an auxiliary command.
+# Sets _boundary_runtime_python or returns a typed refusal.
 _boundary_runtime_resolve() {
-    local _expected="$_BOUNDARY_RUNTIME_VERSION" _pyproject='' _candidate _source _out _rc
+    local _expected="$_BOUNDARY_RUNTIME_VERSION" _major="${_BOUNDARY_PROTOCOL_MAJOR:-1}" _pyproject=''
+    local _candidate _source _out _rc _primary='' _tried=''
     local _sources=() _repo_python="${1:-}" _sandbox="${2:-}" _lane_python="${3:-}" _module="${4:-}"
+    local _tools="${UV_TOOL_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/uv/tools}"
+    local _keyed="${WORKBAY_REMOTE_BOUNDARY_VENV_ROOT:-${XDG_DATA_HOME:-$HOME/.local/share}}/workbay-boundary-$_BOUNDARY_RUNTIME_VERSION"
     _boundary_runtime_python=''
     _boundary_runtime_refusal=''
     if [ -n "$_lane_python" ] && [ "${_ORIGIN_GUARD_STATUS:-}" = verified_roots ] &&
         [ -f "$_sandbox/packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/__init__.py" ]; then
+        if [ -n "${WORKBAY_BOUNDARY_PYTHON:-}" ] &&
+            ! _boundary_same_interpreter "$_lane_python" "$WORKBAY_BOUNDARY_PYTHON"; then
+            _boundary_runtime_refusal="boundary_pin_conflicts_lane_source pin=${WORKBAY_BOUNDARY_PYTHON//[[:cntrl:]]/?} source=lane_source interpreter=$_lane_python"
+            printf 'remote_agent: %s (non-retryable; unset WORKBAY_REMOTE_BOUNDARY_PYTHON for this checkout)\n' \
+                "$_boundary_runtime_refusal" >&2
+            return 7
+        fi
         _sources=(lane_source)
         _pyproject="$_sandbox/packages/mcp-workbay-orchestrator/pyproject.toml"
         _expected=''
     elif [ -n "${WORKBAY_BOUNDARY_PYTHON:-}" ]; then
         _sources=(operator_override)
     else
-        _sources=(uv_tool)
+        _sources=(version_keyed uv_tool:workbay uv_tool:mcp-workbay-orchestrator)
         [ ! -x "$_repo_python" ] || _sources+=(repo_venv)
     fi
     for _source in "${_sources[@]}"; do
         case "$_source" in
             lane_source) _candidate=$_lane_python ;;
             operator_override) _candidate=$WORKBAY_BOUNDARY_PYTHON ;;
-            uv_tool) _candidate="${UV_TOOL_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/uv/tools}/mcp-workbay-orchestrator/bin/python" ;;
+            version_keyed) _candidate=$_keyed/bin/python ;;
+            uv_tool:*) _candidate=$_tools/${_source#uv_tool:}/bin/python ;;
             repo_venv) _candidate=$_repo_python ;;
         esac
         _rc=0
@@ -521,7 +552,7 @@ import importlib.metadata
 import sys
 import tomllib
 
-expected, pyproject, module = sys.argv[1:4]
+expected, pyproject, module, major = sys.argv[1:5]
 
 
 def refuse(kind, **fields):
@@ -541,6 +572,19 @@ except importlib.metadata.PackageNotFoundError as exc:
     refuse("boundary_runtime_missing", error_type=type(exc).__name__, module="mcp-workbay-orchestrator")
 if found != expected:
     refuse("boundary_runtime_version_mismatch", expected=expected, found=found)
+try:
+    found_major = getattr(importlib.import_module("workbay_protocol"), "BOUNDARY_PROTOCOL_MAJOR", 1)
+except ModuleNotFoundError as exc:
+    if exc.name != "workbay_protocol":
+        refuse("boundary_runtime_missing", error_type=type(exc).__name__, module=exc.name)
+    found_major = 1
+except Exception as exc:
+    refuse("boundary_runtime_missing", error_type=type(exc).__name__, module="workbay_protocol")
+# Exactly int: a bool, string or object never reaches the one-line reply.
+if type(found_major) is not int:
+    refuse("boundary_protocol_incompatible", expected_major=major, found_major=type(found_major).__name__)
+if str(found_major) != major:
+    refuse("boundary_protocol_incompatible", expected_major=major, found_major=found_major)
 # Every module the VM control plane imports, so a broken install refuses
 # here instead of after a paid model turn.
 for name in (module,) if module else (
@@ -554,10 +598,11 @@ for name in (module,) if module else (
     except Exception as exc:
         refuse("boundary_runtime_missing", error_type=type(exc).__name__, module=getattr(exc, "name", None) or name)
 print("boundary_runtime_ok version=" + found)
-' "$_expected" "$_pyproject" "$_module" </dev/null 2>/dev/null) || _rc=$?
+' "$_expected" "$_pyproject" "$_module" "$_major" </dev/null 2>/dev/null) || _rc=$?
             _out=${_out##*$'\n'}
             case "$_rc:$_out" in
                 "0:boundary_runtime_ok "*|"3:boundary_runtime_missing "*|"3:boundary_runtime_version_mismatch "*) ;;
+                "3:boundary_protocol_incompatible "*) ;;
                 *) _out="boundary_runtime_missing error_type=probe_exit_$_rc module=-" ;;
             esac
         fi
@@ -565,31 +610,59 @@ print("boundary_runtime_ok version=" + found)
             _boundary_runtime_python=$_candidate
             _boundary_runtime_refusal=''
             printf 'remote_agent: boundary_runtime selected source=%s interpreter=%s %s\n' \
-                "$_source" "$_candidate" "${_out#boundary_runtime_ok }" >&2
+                "${_source%%:*}" "$_candidate" "${_out#boundary_runtime_ok }" >&2
             return 0
         fi
-        _boundary_runtime_refusal="$_out source=$_source interpreter=$_candidate"
+        _tried="${_tried:+$_tried,}$_source:${_out%% *}"
+        _boundary_runtime_refusal="$_out source=${_source%%:*} interpreter=$_candidate"
+        # Name the first candidate that exists; with none, the last rung.
+        [ -n "$_primary" ] || [[ "$_out" == *FileNotFoundError\ module=python ]] ||
+            _primary=$_boundary_runtime_refusal
     done
-    printf 'remote_agent: %s (non-retryable; provision the WorkBay runtime or set WORKBAY_REMOTE_BOUNDARY_PYTHON)\n' \
-        "$_boundary_runtime_refusal" >&2
+    _boundary_runtime_refusal=${_primary:-$_boundary_runtime_refusal}
+    if [ "${#_sources[@]}" -ge 2 ]; then
+        printf 'remote_agent: %s (non-retryable; provision the WorkBay runtime or set WORKBAY_REMOTE_BOUNDARY_PYTHON) tried=%s expected_version=%s expected_protocol_major=%s provision=%s\n' \
+            "$_boundary_runtime_refusal" "$_tried" "${_expected:--}" "$_major" "${_keyed//[[:cntrl:]]/?}" >&2
+    else
+        printf 'remote_agent: %s (non-retryable; provision the WorkBay runtime or set WORKBAY_REMOTE_BOUNDARY_PYTHON)\n' \
+            "$_boundary_runtime_refusal" >&2
+    fi
     return 7
 }
 BOUNDARY_RUNTIME_SH
 _boundary_runtime_sh=${_boundary_runtime_sh%$'\n'}
 
+# Print the first VM-path setting that is not an absolute path made only of
+# [A-Za-z0-9._/+-]; those values are single-quoted into the remote shell.
+_boundary_invalid_setting() {
+    local _setting
+    for _setting in WORKBAY_REMOTE_BOUNDARY_PYTHON WORKBAY_REMOTE_BOUNDARY_VENV_ROOT; do
+        case "${!_setting:-}" in
+            ''|/*) ;;
+            *) printf '%s' "$_setting"; return 0 ;;
+        esac
+        case "${!_setting:-}" in
+            *[!A-Za-z0-9._/+-]*) printf '%s' "$_setting"; return 0 ;;
+        esac
+    done
+    return 1
+}
+
 # Host values the VM resolver reads, rendered before its first use. The
-# override is a VM path; it is single-quoted into the remote shell.
+# override and venv root are VM paths, validated by _boundary_invalid_setting.
 _boundary_runtime_preamble() {
-    case "${WORKBAY_REMOTE_BOUNDARY_PYTHON:-}" in
-        ''|/*) ;;
-        *) echo "remote_agent: invalid WORKBAY_REMOTE_BOUNDARY_PYTHON (need an absolute VM path)" >&2; return 2 ;;
-    esac
-    case "${WORKBAY_REMOTE_BOUNDARY_PYTHON:-}" in
-        *[!A-Za-z0-9._/+-]*) echo "remote_agent: invalid WORKBAY_REMOTE_BOUNDARY_PYTHON (characters outside [A-Za-z0-9._/+-])" >&2; return 2 ;;
-    esac
+    local _bad
+    if _bad=$(_boundary_invalid_setting); then
+        echo "remote_agent: invalid $_bad (need an absolute VM path of characters [A-Za-z0-9._/+-])" >&2
+        return 2
+    fi
     printf "_BOUNDARY_RUNTIME_VERSION='%s'\n" "$_BOUNDARY_RUNTIME_VERSION"
     if [ -n "${WORKBAY_REMOTE_BOUNDARY_PYTHON:-}" ]; then
         printf "WORKBAY_BOUNDARY_PYTHON='%s'\n" "$WORKBAY_REMOTE_BOUNDARY_PYTHON"
+    fi
+    printf "_BOUNDARY_PROTOCOL_MAJOR='%s'\n" "${_BOUNDARY_PROTOCOL_MAJOR:-1}"
+    if [ -n "${WORKBAY_REMOTE_BOUNDARY_VENV_ROOT:-}" ]; then
+        printf "WORKBAY_REMOTE_BOUNDARY_VENV_ROOT='%s'\n" "$WORKBAY_REMOTE_BOUNDARY_VENV_ROOT"
     fi
     printf '%s\n' "$_boundary_runtime_sh"
 }
@@ -637,11 +710,14 @@ _host_workbay_resolve_python() {
                 # env -i prefix also applies to this probe, keeping host secrets
                 # out of every interpreter it starts. Arguments carry only the
                 # declared runtime configuration through that clean environment.
+                # The boundary venv root is a VM path; the host never reads it.
                 if _resolved="$(${_environment[@]+"${_environment[@]}"} "$BASH" --noprofile --norc -c '
+unset WORKBAY_REMOTE_BOUNDARY_VENV_ROOT
 _BOUNDARY_RUNTIME_VERSION=$1
 WORKBAY_BOUNDARY_PYTHON=$2
 UV_TOOL_DIR=$3
 XDG_DATA_HOME=$4
+_BOUNDARY_PROTOCOL_MAJOR=$6
 eval "$5"
 if _boundary_runtime_resolve 2>/dev/null; then
     printf "%s" "$_boundary_runtime_python"
@@ -650,11 +726,13 @@ else
     exit 1
 fi
 ' host-runtime "$_BOUNDARY_RUNTIME_VERSION" "${WORKBAY_BOUNDARY_PYTHON:-}" \
-                    "${UV_TOOL_DIR:-}" "${XDG_DATA_HOME:-}" "$_boundary_runtime_sh")"; then
+                    "${UV_TOOL_DIR:-}" "${XDG_DATA_HOME:-}" "$_boundary_runtime_sh" \
+                    "${_BOUNDARY_PROTOCOL_MAJOR:-1}")"; then
                     set -- "$_resolved" -I
                 else
                     case "$_resolved" in
-                        boundary_runtime_missing\ *|boundary_runtime_version_mismatch\ *)
+                        boundary_runtime_missing\ *|boundary_runtime_version_mismatch\ *|\
+                        boundary_protocol_incompatible\ *|boundary_pin_conflicts_lane_source\ *)
                             _host_workbay_refusal="$_resolved" ;;
                         *) _host_workbay_refusal='boundary_runtime_missing error_type=resolver_failed module=python' ;;
                     esac
@@ -4660,7 +4738,7 @@ writable-roots-probe|workspace-write-probe)
         # cancellable process group. Pass shell code and paths separately.
         export _probe_lookup_sh="$(declare -f _preflight_read_model _host_workbay_resolve_python)"
         export _probe_script="${BASH_SOURCE[0]}"
-        export _probe_bash="$BASH" _BOUNDARY_RUNTIME_VERSION _boundary_runtime_sh
+        export _probe_bash="$BASH" _BOUNDARY_RUNTIME_VERSION _BOUNDARY_PROTOCOL_MAJOR _boundary_runtime_sh
     fi
     { IFS= read -r -d '' _preflight_driver || [ -n "$_preflight_driver" ]; } <<'PREFLIGHT_DRIVER_EOF'
 import base64
@@ -5119,7 +5197,10 @@ DOCTOR_BOUNDARY_EOF
             echo 'boundary: PROBE FAILED (ssh; remote probe unavailable)'
         fi
     else
-        echo 'boundary: REFUSED invalid WORKBAY_REMOTE_BOUNDARY_PYTHON'
+        # Stdout alone was captured above: host stderr (a set -x trace) never
+        # enters the remote shell. Name the offending setting from its validator.
+        _doc_bad=$(_boundary_invalid_setting || printf WORKBAY_REMOTE_BOUNDARY_PYTHON)
+        echo "boundary: REFUSED invalid $_doc_bad"
     fi
     if "${SSH[@]}" 'g="$HOME/.grok/bin/grok"
         [ -x "$g" ] && echo "grok    : $("$g" --version)" || echo "grok    : MISSING (install per runbook)"
@@ -17047,8 +17128,9 @@ if [ -n '${SELFVERIFY_CMD_B64}' ] && command -v base64 >/dev/null 2>&1 && comman
             fi
             ;;
     esac
-    if [ -n "\$_sv_compute_slots" ] && [ "\$_sv_budget" -gt 6 ]; then
-        # The two candidate probes each have a two-second limit and one second of kill grace.
+    if [ -n "\$_sv_compute_slots" ] && [ "\$_sv_budget" -gt 12 ]; then
+        # Up to four candidate probes, each with a two-second limit and one second
+        # of kill grace: 12s worst case.
         _sv_probe_started=\$(date +%s)
         if ! _sv_sem_python=\$(
             _boundary_runtime_probe_seconds=2

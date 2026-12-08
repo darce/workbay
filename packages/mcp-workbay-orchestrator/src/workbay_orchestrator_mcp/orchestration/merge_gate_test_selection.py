@@ -227,24 +227,6 @@ class MergeGateTestSelection:
     package_root: str | None = None
 
 
-def infer_merge_gate_runner(command: str) -> str:
-    """Infer vitest/pytest from a stored row command; anything else is unknown."""
-    try:
-        tokens = [token.lower() for token in shlex.split(command or "")]
-    except ValueError:
-        tokens = (command or "").strip().lower().split()
-    if any(token == "vitest" or token.endswith("vitest") for token in tokens):
-        return "vitest"
-    if "npm" in tokens and "test" in tokens:
-        return "vitest"
-    if any(token == "pytest" or token.endswith("pytest") for token in tokens):
-        return "pytest"
-    text = (command or "").strip().lower()
-    if "npm test" in text or "npm run test" in text:
-        return "vitest"
-    return "unknown"
-
-
 def parse_row_execution_context(
     command: str,
     *,

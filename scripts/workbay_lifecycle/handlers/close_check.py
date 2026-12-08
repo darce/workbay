@@ -10,6 +10,7 @@ required-close-decision checks plus the ``handoff-close-check`` alias.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import subprocess
 import sys
@@ -320,6 +321,453 @@ def _probe_state_machine_audit(repo: Path, base: str) -> _StateMachineAuditProbe
     )
 
 
+# --- Threat-model pre-flight (internal) --------------------------------------
+#
+# Canon v0.31.1 [SECD-03]/[OBS-09]: the audit code (``workbay_protocol/**`` and
+# ``workbay/threat_model_audit.py``) is materialized from ``<integration_tip_sha>^{commit}`` and run by
+# ``<resolved_python> -I -B -S``, so the candidate's own copy never judges itself. [SECD-05]: every
+# probe fault refuses with ``threat_model_audit_failed``; the only skip is the
+# fail-closed ``_tm_fast_path`` for ungoverned tips whose registry the candidate leaves untouched.
+
+_THREAT_MODEL_REGISTRY = "config/threat-models/threat_model_registry.yaml"
+_THREAT_MODEL_FALLBACK_REGISTRY = ".workbay/threat_model_registry.yaml"
+_THREAT_MODEL_PROTOCOL = "packages/workbay-protocol/src/workbay_protocol"
+_THREAT_MODEL_DRIVER = "packages/workbay/src/workbay/threat_model_audit.py"
+_THREAT_MODEL_SOURCES = (f"{_THREAT_MODEL_PROTOCOL}/threat_model.py", _THREAT_MODEL_DRIVER)
+_THREAT_MODEL_COMMANDS = "Run `workbay audit-threat-models scan --changed --base <base>` for details."
+_TM_SCRUBBED_ENV = frozenset(
+    {
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_NAMESPACE",
+        "GIT_REPLACE_REF_BASE",
+    }
+)
+_THREAT_MODEL_AUDIT_TIMEOUT = 600
+# Runs under ``-I -B -S``: no site.py, no ``.pth`` files, no PYTHON* variables, no cwd entry.
+_THREAT_MODEL_TRAMPOLINE = r"""
+import json, sys
+from pathlib import Path
+cfg = json.loads(sys.stdin.read())
+if cfg["root"]:
+    sys.path.insert(0, cfg["root"])
+sys.path.extend(cfg["site_packages"])
+def fault(kind, message):
+    sys.stdout.write(json.dumps({"status": "fail", "error": {"kind": kind, "message": message[:2000]}}))
+    raise SystemExit(3)
+try:
+    import workbay_protocol, workbay_protocol.threat_model
+    from workbay import threat_model_audit as tma
+except Exception as exc:
+    fault("threat_model_audit_import_failed", type(exc).__name__ + ": " + str(exc))
+allowed = [Path(p).resolve() for p in ([cfg["root"]] if cfg["root"] else cfg["site_packages"])]
+for module in (workbay_protocol, workbay_protocol.threat_model, tma):
+    origin = getattr(module, "__file__", None)
+    if origin is None or not any(Path(origin).resolve().is_relative_to(a) for a in allowed):
+        fault("threat_model_audit_import_escape", module.__name__ + " resolved to " + str(origin))
+raise SystemExit(tma.main(cfg["argv"]))
+"""
+
+
+class _ThreatModelProbeError(RuntimeError):
+    """A fail-closed threat-model probe fault."""
+
+
+@dataclass(frozen=True)
+class _ThreatModelAuditProbe:
+    summary: dict[str, object]
+    reason: str | None = None
+    warning: str | None = None
+
+
+def _tm_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    env = {
+        key: value for key, value in os.environ.items() if key not in _TM_SCRUBBED_ENV and not key.startswith("PYTHON")
+    }
+    env.update(GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1", GIT_TERMINAL_PROMPT="0")
+    env.update(extra or {})
+    return env
+
+
+def _tm_git(
+    repo: Path, *args: str, extra_env: dict[str, str] | None = None, accept: frozenset[int] = frozenset({0})
+) -> subprocess.CompletedProcess[bytes]:
+    try:
+        proc = subprocess.run(  # noqa: S603 - fixed Git argv, never a shell
+            ["git", "--no-optional-locks", "-C", str(repo), *args],  # noqa: S607 - Git is resolved on PATH
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=False,
+            timeout=60,
+            env=_tm_env(extra_env),
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        msg = f"git {args[0]} failed: {exc}"
+        raise _ThreatModelProbeError(msg) from exc
+    if proc.returncode not in accept:
+        detail = proc.stderr.decode("utf-8", "replace").strip()[-500:]
+        msg = f"git {args[0]} exited {proc.returncode}: {detail}"
+        raise _ThreatModelProbeError(msg)
+    return proc
+
+
+def _tm_entry(
+    repo: Path, treeish: str, path: str, extra_env: dict[str, str] | None = None
+) -> tuple[str, str, str] | None:
+    raw = _tm_git(repo, "ls-tree", "-z", "--full-tree", "--end-of-options", treeish, "--", path, extra_env=extra_env)
+    for record in raw.stdout.split(b"\0"):
+        meta, _, name = record.partition(b"\t")
+        if os.fsdecode(name) == path:
+            mode, kind, oid = meta.decode("ascii").split(" ")
+            return mode, kind, oid
+    return None
+
+
+def _tm_registry_present(repo: Path, treeish: str, extra_env: dict[str, str] | None = None) -> bool:
+    """Whether ``treeish`` has a registry slot; a non-directory at a registry ancestor is a fault."""
+    found = False
+    for rel_path in (_THREAT_MODEL_REGISTRY, _THREAT_MODEL_FALLBACK_REGISTRY):
+        parts = rel_path.split("/")
+        for depth in range(1, len(parts)):
+            prefix = "/".join(parts[:depth])
+            ancestor = _tm_entry(repo, treeish, prefix, extra_env)
+            if ancestor is None:
+                break
+            if ancestor[1] != "tree":
+                msg = f"unsafe registry ancestor {prefix} ({ancestor[0]} {ancestor[1]})"
+                raise _ThreatModelProbeError(msg)
+        else:
+            found = found or _tm_entry(repo, treeish, rel_path, extra_env) is not None
+    return found
+
+
+def _tm_regular_blob(entry: tuple[str, str, str] | None, path: str) -> str:
+    if entry is None or entry[1] != "blob" or entry[0] not in {"100644", "100755"}:
+        msg = f"unsafe audit source {path} at the integration tip"
+        raise _ThreatModelProbeError(msg)
+    return entry[2]
+
+
+def _tm_write_private(root: Path, rel_path: str, data: bytes) -> None:
+    parts = rel_path.split("/")
+    if any(part in {"", ".", ".."} for part in parts):
+        msg = f"unsafe audit source path {rel_path}"
+        raise _ThreatModelProbeError(msg)
+    target = root.joinpath(*parts)
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(descriptor, "wb") as stream:
+        stream.write(data)
+
+
+def _tm_materialize(repo: Path, commit: str, root: Path) -> None:
+    """Write ``workbay_protocol/**/*.py`` and ``workbay/threat_model_audit.py`` from ``commit`` only."""
+    listing = _tm_git(
+        repo, "ls-tree", "-r", "-z", "--full-tree", "--end-of-options", commit, "--", _THREAT_MODEL_PROTOCOL
+    )
+    for record in listing.stdout.split(b"\0"):
+        if not record:
+            continue
+        meta, _, name = record.partition(b"\t")
+        path = os.fsdecode(name)
+        if not path.endswith(".py"):
+            continue
+        mode, kind, oid = meta.decode("ascii").split(" ")
+        blob = _tm_git(repo, "cat-file", "blob", _tm_regular_blob((mode, kind, oid), path)).stdout
+        _tm_write_private(root, "workbay_protocol/" + path.removeprefix(_THREAT_MODEL_PROTOCOL + "/"), blob)
+    _tm_write_private(root, "workbay/__init__.py", b"")
+    oid = _tm_regular_blob(_tm_entry(repo, commit, _THREAT_MODEL_DRIVER), _THREAT_MODEL_DRIVER)
+    _tm_write_private(root, "workbay/threat_model_audit.py", _tm_git(repo, "cat-file", "blob", oid).stdout)
+
+
+def _tm_audit_python(repo: Path) -> str:
+    """``<git-common-dir>/../.venv/bin/python``, else the Studio wheel Python; no ambient fallback.
+
+    Mirrors ``workbay.threat_model_audit.resolve_isolated_audit_python``. Canon v0.31.1 [SECD-05]
+    Fail-safe defaults: the interpreter running close_check is never trusted as the auditor, so a
+    repository with neither interpreter fails closed instead of auditing under ``sys.executable``.
+    """
+    common = _tm_git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.decode().strip()
+    candidates = (
+        Path(common).parent / ".venv" / "bin" / "python",
+        Path.home() / ".local" / "share" / "uv" / "tools" / "workbay" / "bin" / "python",
+    )
+    for candidate in candidates:
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            # Keep the venv-relative path (no resolve) so site-packages is found beside it.
+            return os.path.abspath(candidate)
+    raise _ThreatModelProbeError("no audit interpreter among " + ", ".join(map(str, candidates)))
+
+
+def _tm_site_packages(python: str) -> list[str]:
+    probe = subprocess.run(  # noqa: S603 - resolved interpreter, fixed argv
+        [python, "-I", "-B", "-S", "-c", "import sys; print('%d.%d' % sys.version_info[:2])"],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        check=False,
+        timeout=60,
+        env=_tm_env(),
+    )
+    version = probe.stdout.decode("ascii", "replace").strip()
+    if probe.returncode or not version:
+        msg = f"audit interpreter {python} failed its version probe"
+        raise _ThreatModelProbeError(msg)
+    prefix = Path(python).parent.parent
+    found: list[str] = []
+    for lib in ("lib", "lib64"):
+        candidate = prefix / lib / f"python{version}" / "site-packages"
+        if candidate.is_dir() and all(os.path.realpath(candidate) != os.path.realpath(seen) for seen in found):
+            found.append(str(candidate))
+    if not found:
+        msg = f"no site-packages beside audit interpreter {python}"
+        raise _ThreatModelProbeError(msg)
+    return found
+
+
+def _run_base_protocol_audit(
+    repo: Path, integration_tip_sha: str, candidate: str, *, subject_branch: str, base_sourced: bool
+) -> dict[str, object]:
+    """Run the integration tip's own audit code (or, when the tip does not track it, the installed
+    non-editable wheel; ``-S`` keeps editable ``.pth`` checkouts unreachable) under ``-I -B -S``."""
+    python = _tm_audit_python(repo)
+    argv = [
+        "--repo",
+        str(repo),
+        "--base-sha",
+        integration_tip_sha,
+        "--candidate",
+        candidate,
+        "--subject-branch",
+        subject_branch,
+        "--json",
+    ]
+    with tempfile.TemporaryDirectory(prefix="wb-tm-close-check-") as scratch:
+        root = None
+        if base_sourced:
+            root = Path(scratch) / "src"
+            root.mkdir(mode=0o700)
+            _tm_materialize(repo, integration_tip_sha, root)
+            argv.append("--no-isolated")
+        config = {"root": str(root) if root else None, "site_packages": _tm_site_packages(python), "argv": argv}
+        try:
+            proc = subprocess.run(  # noqa: S603 - resolved interpreter, fixed argv, no shell
+                [python, "-I", "-B", "-S", "-c", _THREAT_MODEL_TRAMPOLINE],
+                input=json.dumps(config).encode(),
+                capture_output=True,
+                check=False,
+                timeout=_THREAT_MODEL_AUDIT_TIMEOUT,
+                cwd=scratch,
+                env=_tm_env(),
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            msg = f"audit interpreter failed: {exc}"
+            raise _ThreatModelProbeError(msg) from exc
+    try:
+        report = json.loads(proc.stdout.decode("utf-8").strip().splitlines()[-1])
+    except (ValueError, IndexError, UnicodeDecodeError):
+        report = None
+    if not isinstance(report, dict):
+        detail = proc.stderr.decode("utf-8", "replace").strip()[-500:]
+        msg = f"audit produced no JSON report (exit {proc.returncode}): {detail}"
+        raise _ThreatModelProbeError(msg)
+    report["exit_code"] = proc.returncode
+    return report
+
+
+def _tm_merged_tree_has_registry(repo: Path, integration_tip_sha: str, candidate: str) -> bool:
+    """Whether the merge of ``candidate`` into the tip carries a registry (objects stay in a scratch odb)."""
+    objects = _tm_git(repo, "rev-parse", "--path-format=absolute", "--git-path", "objects").stdout.decode().strip()
+    with tempfile.TemporaryDirectory(prefix="wb-tm-close-check-odb-") as scratch:
+        env = {"GIT_OBJECT_DIRECTORY": scratch, "GIT_ALTERNATE_OBJECT_DIRECTORIES": objects}
+        merged = _tm_git(
+            repo, "merge-tree", "--write-tree", "--no-messages", integration_tip_sha, candidate,
+            extra_env=env, accept=frozenset({0, 1}),
+        )  # fmt: skip
+        if merged.returncode:
+            msg = f"{candidate[:12]} conflicts with {integration_tip_sha[:12]}"
+            raise _ThreatModelProbeError(msg)
+        tree = merged.stdout.decode("ascii").split("\n", 1)[0].strip()
+        return _tm_registry_present(repo, tree, env)
+
+
+_GOVERNANCE_SURFACE_ID = "threat_model_governance_v1"
+_TM_REGISTRY_PATHS = (_THREAT_MODEL_REGISTRY, _THREAT_MODEL_FALLBACK_REGISTRY)
+# Every proper ancestor directory of a registry path (``config``, ``config/threat-models``, ``.workbay``).
+_TM_REGISTRY_ANCESTORS = tuple(
+    sorted({path.rsplit("/", depth)[0] for path in _TM_REGISTRY_PATHS for depth in range(1, path.count("/") + 1)})
+)
+_TM_MAX_REGISTRY_BYTES = 1_048_576
+
+
+def _tm_fast_path_registry_oids(repo: Path, treeish: str) -> list[str] | None:
+    """Regular-file registry blob oids in ``treeish``; ``None`` when any registry slot is unsafe."""
+    oids: list[str] = []
+    for rel_path in _TM_REGISTRY_PATHS:
+        parts = rel_path.split("/")
+        for depth in range(1, len(parts) + 1):
+            entry = _tm_entry(repo, treeish, "/".join(parts[:depth]))
+            if entry is None:
+                break
+            if depth < len(parts):
+                if entry[1] != "tree":
+                    return None
+            elif entry[1] != "blob" or entry[0] not in {"100644", "100755"}:
+                return None
+            else:
+                oids.append(entry[2])
+    return oids
+
+
+def _tm_unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """Reject duplicate JSON keys like the protocol parser, so a shadowed ``surfaces`` fails closed."""
+    keys = [key for key, _ in pairs]
+    if len(set(keys)) != len(keys):
+        msg = "duplicate key in threat-model registry"
+        raise ValueError(msg)
+    return dict(pairs)
+
+
+def _tm_declares_governance(repo: Path, oid: str) -> bool | None:
+    """Whether the registry blob declares the governance surface; ``None`` when it is unreadable."""
+    size = _tm_git(repo, "cat-file", "-s", oid).stdout.decode("ascii").strip()
+    if not size.isdigit() or int(size) > _TM_MAX_REGISTRY_BYTES:
+        return None
+    try:
+        raw = _tm_git(repo, "cat-file", "blob", oid).stdout.decode("utf-8")
+        payload = json.loads(raw, object_pairs_hook=_tm_unique_keys)
+    except (ValueError, RecursionError):
+        return None
+    surfaces = payload.get("surfaces") if isinstance(payload, dict) else None
+    if not isinstance(surfaces, list) or not all(isinstance(surface, dict) for surface in surfaces):
+        return None
+    ids = [surface.get("id") for surface in surfaces]
+    if not all(isinstance(surface_id, str) for surface_id in ids):
+        return None
+    return _GOVERNANCE_SURFACE_ID in ids
+
+
+def _tm_fast_path(repo: Path, integration_tip_sha: str, candidate: str) -> bool:
+    """Whether ``candidate`` needs no threat-model audit against ``integration_tip_sha``.
+
+    Canon v0.31.1 [SECD-08]: routine local tooling edits skip the ``-I -B -S`` audit when nothing it
+    guards can change: the tip carries a well-formed registry that does not opt in to
+    ``threat_model_governance_v1``, the candidate diff leaves both registry paths and their ancestor
+    directories untouched (no ancestor swapped for a symlink), and nothing is deleted or renamed
+    (``--no-renames`` reports a rename as a delete), since a removed path can leave a surface's
+    ``authority_paths`` pattern unmatched. [SECD-05] Fail-safe defaults: every probe fault, unsafe
+    entry, or unreadable registry returns ``False`` and the full audit runs.
+    """
+    try:
+        oids = _tm_fast_path_registry_oids(repo, integration_tip_sha)
+        if not oids:
+            return False
+        diff_args = ("diff", "--no-renames", "--no-ext-diff", "--no-textconv", "--name-only", "-z")
+        revisions = ("--end-of-options", integration_tip_sha, candidate, "--")
+        if _tm_git(repo, *diff_args, "--diff-filter=D", *revisions).stdout:
+            return False
+        for raw_path in _tm_git(repo, *diff_args, *revisions).stdout.split(b"\0"):
+            path = os.fsdecode(raw_path)
+            if path in _TM_REGISTRY_ANCESTORS:
+                return False
+            if any(path == registry or path.startswith(registry + "/") for registry in _TM_REGISTRY_PATHS):
+                return False
+        for ancestor in _TM_REGISTRY_ANCESTORS:
+            entry = _tm_entry(repo, candidate, ancestor)
+            if entry is not None and entry[1] != "tree":
+                return False
+        return all(_tm_declares_governance(repo, oid) is False for oid in oids)
+    except (_ThreatModelProbeError, OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+
+def _tm_integration_report(repo: Path, base: str) -> tuple[str, dict[str, object]] | _ThreatModelAuditProbe | None:
+    """Resolve the integration tip and run its audit; ``None``/a probe short-circuit the report."""
+    tip = _tm_git(
+        repo, "rev-parse", "--verify", "--quiet", "--end-of-options", f"{base}^{{commit}}", accept=frozenset({0, 1})
+    )
+    candidate = _tm_git(repo, "rev-parse", "--verify", "--end-of-options", "HEAD^{commit}").stdout.decode().strip()
+    if tip.returncode:
+        # No integration tip to protect locally; a candidate that ships a registry still refuses.
+        if _tm_registry_present(repo, candidate):
+            msg = f"integration tip {base!r} does not resolve to a commit"
+            raise _ThreatModelProbeError(msg)
+        return None
+    integration_tip_sha = tip.stdout.decode().strip()
+    if _tm_fast_path(repo, integration_tip_sha, candidate):
+        return None
+    present = _tm_registry_present(repo, integration_tip_sha)
+    sourced = all(_tm_entry(repo, integration_tip_sha, path) is not None for path in _THREAT_MODEL_SOURCES)
+    if not present and not sourced:
+        if not _tm_merged_tree_has_registry(repo, integration_tip_sha, candidate):
+            return None
+        return _ThreatModelAuditProbe(
+            {"status": "bootstrap", "mode": "bootstrap", "integration_tip_sha": integration_tip_sha},
+            warning=f"Threat-model registry adoption (bootstrap) against {base}. {_THREAT_MODEL_COMMANDS}",
+        )
+    subject_branch = resolver.current_branch(repo) or "HEAD"
+    report = _run_base_protocol_audit(
+        repo, integration_tip_sha, candidate, subject_branch=subject_branch, base_sourced=sourced
+    )
+    return integration_tip_sha, report
+
+
+def _probe_threat_model_audit(repo: Path, base: str) -> _ThreatModelAuditProbe | None:
+    """Audit ``HEAD`` merged into ``<base>^{commit}`` with the base's own threat-model audit code.
+
+    ``None`` (clean no-op) when neither the integration tip nor the merge result has a registry, or
+    when ``_tm_fast_path`` proves the audit has nothing to judge. ``"bootstrap"`` only when the tip
+    has no registry (and no audit code) while the merge adds one; any other registry present at the
+    tip is enforced.
+    """
+    try:
+        outcome = _tm_integration_report(repo.resolve(), base)
+    except (_ThreatModelProbeError, OSError, ValueError, subprocess.SubprocessError) as exc:
+        return _ThreatModelAuditProbe(
+            {"status": "error", "error": str(exc)[:500]},
+            reason="threat_model_audit_failed",
+            warning=f"Threat-model audit could not complete ({exc}). {_THREAT_MODEL_COMMANDS}",
+        )
+    if not isinstance(outcome, tuple):
+        return outcome
+    integration_tip_sha, report = outcome
+    # ``outcome`` mirrors the driver's closed ``AuditOutcome`` (pass | fail | bootstrap).
+    outcome = report.get("status")
+    raw_findings = report.get("findings")
+    findings = [item for item in raw_findings if isinstance(item, dict)] if isinstance(raw_findings, list) else []
+    kinds = sorted({str(item.get("kind")) for item in findings})
+    summary: dict[str, object] = {
+        "status": outcome if isinstance(outcome, str) else "error",
+        "mode": report.get("mode"),
+        "integration_tip_sha": integration_tip_sha,
+        "finding_count": len(findings),
+        "finding_kinds": kinds,
+        "approval_status": report.get("approval_status"),
+    }
+    error = report.get("error")
+    if error is not None or report["exit_code"] or outcome not in {"pass", "bootstrap"}:
+        if error is None and outcome == "fail":
+            return _ThreatModelAuditProbe(
+                summary,
+                reason="threat_model_weakening_blocked",
+                warning=f"Threat-model audit refused the merge into {base}: {', '.join(kinds) or 'unknown'}. "
+                f"{_THREAT_MODEL_COMMANDS}",
+            )
+        summary["status"] = "error"
+        summary["error"] = error
+        return _ThreatModelAuditProbe(
+            summary,
+            reason="threat_model_audit_failed",
+            warning=f"Threat-model audit failed ({error or outcome}). {_THREAT_MODEL_COMMANDS}",
+        )
+    if report.get("base_registry_sha256") is None and report.get("candidate_registry_sha256") is None:
+        return None
+    return _ThreatModelAuditProbe(summary)
+
+
 def run(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="lifecycle close-check", add_help=True)
     parser.add_argument("--json", dest="emit_json", action="store_true", default=False)
@@ -422,6 +870,13 @@ def run(argv: list[str]) -> int:
             reasons.append(audit.reason)
         if audit.warning is not None:
             warnings.append(audit.warning)
+    threat_model = _probe_threat_model_audit(repo, args.base)
+    if threat_model is not None:
+        extras["threat_model_audit"] = threat_model.summary
+        if threat_model.reason is not None:
+            reasons.append(threat_model.reason)
+        if threat_model.warning is not None:
+            warnings.append(threat_model.warning)
 
     review_ready._emit(
         command="close-check",

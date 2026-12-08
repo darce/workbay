@@ -4646,6 +4646,16 @@ def run_offload_pass(
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value < math.inf:
             return core._json_response({"ok": False, "error": f"{name} must be a positive finite number."})
 
+    # Catalogue-driven admission (provider_catalogue_ssot): an explicit model
+    # such as gpt-6.2-astra is never refused by a static string here. Models
+    # outside the SSOT are audited loudly; the authenticated provider
+    # catalogue downstream remains the only model/effort admission authority.
+    _import_orchestration_module("provider_catalogue_ssot").audit_requested_route(
+        backend.strip() if isinstance(backend, str) else None,
+        model.strip() if isinstance(model, str) else None,
+        reasoning_effort if isinstance(reasoning_effort, str) else None,
+    )
+
     run_args = dict(
         lane_id=lane_id,
         task_ref=task_ref,

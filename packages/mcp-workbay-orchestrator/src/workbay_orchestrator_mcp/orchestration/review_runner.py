@@ -14,7 +14,7 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, NotRequired, TypedDict
+from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, NotRequired, TypedDict, get_args
 
 PACKAGE_SRC = Path(__file__).resolve().parents[2]
 if str(PACKAGE_SRC) not in sys.path:
@@ -22,10 +22,15 @@ if str(PACKAGE_SRC) not in sys.path:
 
 from workbay_protocol.review_impact import (
     FORMAT_STAGE_REASON,
+    ThreatModelReviewContext,
+    apply_threat_model_scope,
     classify_impact,
     effective_origin,
+    escalation_to_finding,
     is_blocking,
+    sanitize_model_impact_reason,
 )
+from workbay_protocol.threat_model import ThreatClass
 
 from workbay_orchestrator_mcp.orchestration._env import WORKER_REASONING_EFFORT_CHOICES, apply_backend_runtime_hints
 from workbay_orchestrator_mcp.orchestration.backend_registry import (
@@ -70,10 +75,13 @@ STACK_GUIDES: dict[str, str] = {
     ".php": "branch-review-php.md",
 }
 
+# internal: the closed threat-class vocabulary owned by workbay-protocol.
+_THREAT_CLASSES: tuple[str, ...] = get_args(ThreatClass)
+
 REVIEW_OUTPUT_SCHEMA: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,
-    "required": ["findings", "summary", "result_parse"],
+    "required": ["findings", "summary", "result_parse", "threat_model_escalations"],
     "properties": {
         "findings": {
             "type": "array",
@@ -93,6 +101,7 @@ REVIEW_OUTPUT_SCHEMA: dict[str, Any] = {
                     "failure_scenario",
                     "impact_reason",
                     "evidence",
+                    "threat_class",
                 ],
                 "properties": {
                     "severity": {"type": "string", "enum": ["high", "medium", "low"]},
@@ -117,6 +126,38 @@ REVIEW_OUTPUT_SCHEMA: dict[str, Any] = {
                     "evidence": {"type": ["object", "null"], "additionalProperties": False,
                                  "required": ["test_node_id"],
                                  "properties": {"test_node_id": {"type": "string"}}},
+                    # internal: the threat this defect exercises, scoped against the
+                    # integration-tip registry. Null when the finding is not a security threat.
+                    "threat_class": {"type": ["string", "null"], "enum": [*_THREAT_CLASSES, None]},
+                },
+            },
+        },
+        # Observed code that contradicts a declared surface assumption. Each entry is
+        # recorded as a follow_up finding; only executed proof promotes a high one.
+        "threat_model_escalations": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": [
+                    "surface_id",
+                    "threat_class",
+                    "severity",
+                    "file_path",
+                    "line_start",
+                    "contradicted_claim",
+                    "evidence_summary",
+                    "test_node_id",
+                ],
+                "properties": {
+                    "surface_id": {"type": "string", "minLength": 1},
+                    "threat_class": {"type": ["string", "null"], "enum": [*_THREAT_CLASSES, None]},
+                    "severity": {"type": "string", "enum": ["high", "medium"]},
+                    "file_path": {"type": "string", "minLength": 1},
+                    "line_start": {"type": "integer"},
+                    "contradicted_claim": {"type": "string", "minLength": 1},
+                    "evidence_summary": {"type": "string", "minLength": 1},
+                    "test_node_id": {"type": ["string", "null"]},
                 },
             },
         },
@@ -174,9 +215,18 @@ def strict_output_schema_violations(schema: dict[str, Any]) -> list[str]:
 
 
 _REVIEW_DOCUMENT_KEYS = frozenset({"findings", "summary", "result_parse"})
+# internal document key. Strict output requires it; legacy 3-key documents stay valid.
+_REVIEW_DOCUMENT_OPTIONAL_KEYS = frozenset({"threat_model_escalations"})
 _REVIEW_FINDING_KEYS = frozenset({"severity", "category", "file_path", "line_start", "line_end", "description", "fix"})
-# Review scope v2 fields. Strict output requires them; older harvested results omit them and stay valid.
-_REVIEW_FINDING_OPTIONAL_KEYS = frozenset({"impact", "origin", "failure_scenario", "impact_reason", "evidence"})
+# Review scope v2 fields (and the threat-model ``threat_class``). Strict output requires them;
+# older harvested results omit them and stay valid.
+_REVIEW_FINDING_OPTIONAL_KEYS = frozenset(
+    {"impact", "origin", "failure_scenario", "impact_reason", "evidence", "threat_class"}
+)
+_ESCALATION_KEYS = frozenset(
+    {"surface_id", "severity", "file_path", "line_start", "contradicted_claim", "evidence_summary"}
+)
+_ESCALATION_OPTIONAL_KEYS = frozenset({"threat_class", "test_node_id"})
 _REVIEW_SEVERITIES = frozenset({"high", "medium", "low"})
 _REVIEW_CATEGORIES = frozenset({"ANTIPATTERN", "DEAD_CODE", "COMPLEXITY", "GAP", "STYLE"})
 # Harvest tag for format-stage findings (D6). The reason is not a column: it lives in the stored description.
@@ -187,13 +237,67 @@ def _json_schema_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def _valid_threat_class(value: Any) -> bool:
+    return value is None or (isinstance(value, str) and value in _THREAT_CLASSES)
+
+
+def _escalation_document_error(item: Any) -> str | None:
+    """Why one ``threat_model_escalations`` entry is invalid, else ``None``.
+
+    Canon v0.31.1 [FM-04] Structured output is a contract: the entry must have the
+    exact schema keys and convert cleanly through ``escalation_to_finding``.
+    """
+    if not isinstance(item, dict):
+        return "escalation must be an object"
+    keys = set(item)
+    if not _ESCALATION_KEYS <= keys <= _ESCALATION_KEYS | _ESCALATION_OPTIONAL_KEYS:
+        return "escalation keys do not match the schema"
+    if not _valid_threat_class(item.get("threat_class")):
+        return "escalation threat_class is not a declared threat class"
+    try:
+        escalation_to_finding(item)
+    except ValueError as exc:
+        return str(exc)
+    return None
+
+
+def threat_model_review_findings(
+    findings: list[dict[str, Any]],
+    escalations: Any,
+    threat_model: ThreatModelReviewContext | None,
+) -> tuple[list[dict[str, Any]], int]:
+    """Sanitize model findings, convert escalations, then scope every row (one shared pipeline).
+
+    Canon v0.31.1 [SEC-01] Validate at every trust boundary: model findings lose
+    any reserved ``threat_model_*`` reason or ``[threat_model_escalation:`` tag,
+    and only this engine step mints them, so escalations are converted exactly
+    once from the raw ``threat_model_escalations`` entries. Repeating the
+    sanitize step on already-sanitized model rows is a no-op. Returns the rows
+    and the number of escalation entries that failed validation.
+    """
+    rows = [sanitize_model_impact_reason(item) for item in findings if isinstance(item, dict)]
+    dropped = 0
+    for escalation in escalations if isinstance(escalations, list) else ():
+        if _escalation_document_error(escalation) is not None:
+            dropped += 1
+            continue
+        rows.append(escalation_to_finding(escalation))
+    return [apply_threat_model_scope(row, threat_model) for row in rows], dropped
+
+
 def review_schema_document(payload: Any) -> dict[str, Any] | None:
-    """Return a copy of ``payload`` when it matches ``REVIEW_OUTPUT_SCHEMA``.
+    """Return a sanitized copy of ``payload`` when it matches ``REVIEW_OUTPUT_SCHEMA``.
 
     Strict: extra keys fail, and booleans are not integers. A self-reported
     ``result_parse`` of ``degraded`` is valid when the rest of the document is.
+    Legacy 3-key documents and 4-key documents carrying
+    ``threat_model_escalations`` are both valid. This is an untrusted ingress:
+    reserved threat-model reasons and description tags are stripped here.
     """
-    if not isinstance(payload, dict) or set(payload) != _REVIEW_DOCUMENT_KEYS:
+    if not isinstance(payload, dict):
+        return None
+    keys = set(payload)
+    if not _REVIEW_DOCUMENT_KEYS <= keys <= _REVIEW_DOCUMENT_KEYS | _REVIEW_DOCUMENT_OPTIONAL_KEYS:
         return None
     summary = payload.get("summary")
     if not isinstance(summary, str) or not summary:
@@ -227,23 +331,46 @@ def review_schema_document(payload: Any) -> dict[str, Any] | None:
         fix = item.get("fix")
         if fix is not None and not isinstance(fix, str):
             return None
-        normalized.append(dict(item))
-    return {"findings": normalized, "summary": summary, "result_parse": result_parse}
+        if not _valid_threat_class(item.get("threat_class")):
+            return None
+        normalized.append(sanitize_model_impact_reason(item))
+    document: dict[str, Any] = {"findings": normalized, "summary": summary, "result_parse": result_parse}
+    if "threat_model_escalations" in payload:
+        escalations = payload["threat_model_escalations"]
+        if not isinstance(escalations, list) or any(_escalation_document_error(item) is not None for item in escalations):
+            return None
+        document["threat_model_escalations"] = [dict(item) for item in escalations]
+    return document
 
 
-def schema_degraded_findings(result: Any) -> list[dict[str, Any]] | None:
-    """Findings on a schema-valid self-reported degraded review, else None.
+def schema_degraded_document(result: Any) -> dict[str, Any] | None:
+    """A schema-valid self-reported degraded review with something to record, else None.
 
-    Empty findings stay unharvestable: a degraded document with nothing to
-    record is not a clean review (OBS-08).
+    Empty findings and empty escalations stay unharvestable: a degraded document
+    with nothing to record is not a clean review (OBS-08). An escalation-only
+    document is harvestable. ``run_review``'s extra-key output never matches.
     """
     document = review_schema_document(result)
     if document is None or document.get("result_parse") != "degraded":
         return None
-    findings = document.get("findings")
-    if not isinstance(findings, list) or not findings:
+    if not document["findings"] and not document.get("threat_model_escalations"):
         return None
-    return findings
+    return document
+
+
+def schema_degraded_findings(result: Any) -> list[dict[str, Any]] | None:
+    """Rows of a schema-valid self-reported degraded review, else None.
+
+    Model findings come back sanitized and each escalation is converted exactly
+    once (unscoped; harvest scopes with its pinned registry).
+    """
+    document = schema_degraded_document(result)
+    if document is None:
+        return None
+    rows, _dropped = threat_model_review_findings(
+        document["findings"], document.get("threat_model_escalations"), None
+    )
+    return rows or None
 
 
 def review_result_is_harvestable(result: dict[str, Any] | None) -> bool:
@@ -258,7 +385,7 @@ def review_result_is_harvestable(result: dict[str, Any] | None) -> bool:
     """
     if not isinstance(result, dict):
         return False
-    if schema_degraded_findings(result):
+    if schema_degraded_document(result) is not None:
         return True
     parse = result.get("result_parse")
     if parse is not None and parse != "ok":
@@ -944,6 +1071,144 @@ def _render_related_prior_work(prior_work: Mapping[str, Any] | None) -> list[str
     return rendered
 
 
+THREAT_MODEL_SECTION_HEADER = "--- THREAT MODEL ---"
+_THREAT_MODEL_REVIEW_INSTRUCTION = (
+    "Threat model. The packet above is read from the integration tip, never from this branch. For each finding "
+    "set threat_class to the declared threat class it exercises, or null. Report code that contradicts a "
+    "surface's declared assumption in threat_model_escalations (surface_id, threat_class, severity high or "
+    "medium, file_path, line_start, contradicted_claim, evidence_summary, test_node_id or null), never as a "
+    "finding whose description starts with [threat_model_escalation:. Re-report every previously promoted "
+    "escalation blocker that is still open through threat_model_escalations. A medium or low finding whose "
+    "threat_class is out of scope for every surface covering its file is recorded as follow_up; high severity "
+    "is never downgraded."
+)
+
+
+def _pinned_threat_model_base(repo: Path, pin: Mapping[str, Any]) -> dict[str, Any]:
+    """Re-read the pinned registry at the pinned integration tip; any drift raises ``ValueError``.
+
+    Canon v0.31.1 [OBS-09] Independent watcher the optimizer cannot tune: the
+    registry comes from the pinned integration-tip commit, never this branch.
+    """
+    from workbay_orchestrator_mcp.orchestration.review_cycle_dispatch import (  # noqa: PLC0415
+        resolve_threat_model_base,
+    )
+
+    tip = pin.get("integration_tip_sha")
+    if not isinstance(tip, str) or not tip:
+        raise ValueError("threat_model_pin_mismatch")
+    base = resolve_threat_model_base(repo, integration_tip_sha=tip)
+    if (
+        base is None
+        or base["registry_path"] != pin.get("registry_path")
+        or base["registry_sha256"] != pin.get("registry_sha256")
+    ):
+        raise ValueError("threat_model_pin_mismatch")
+    return base
+
+
+def threat_model_review_context(repo: Path | None, pin: Any) -> ThreatModelReviewContext | None:
+    """The scoping context for an exact dispatch pin, or ``None`` (no scoping).
+
+    ``None`` never downgrades anything, so an absent, malformed or drifted pin
+    fails safe: every finding keeps its blocking classification.
+    """
+    if repo is None or not isinstance(pin, Mapping):
+        return None
+    try:
+        base = _pinned_threat_model_base(Path(repo), pin)
+    except ValueError as exc:
+        logger.warning("threat-model review scope unavailable: %s", exc)
+        return None
+    return ThreatModelReviewContext(
+        registry=base["registry"],
+        registry_path=base["registry_path"],
+        registry_sha256=base["registry_sha256"],
+        integration_tip_sha=base["integration_tip_sha"],
+    )
+
+
+def _threat_model_packet_lines(repo: Path | None, pin: Any) -> list[str]:
+    """The bounded (<= 2,048 UTF-8 bytes) packet for the pinned surfaces, or ``[]`` (zero bytes)."""
+    if repo is None or not isinstance(pin, Mapping):
+        return []
+    from workbay_protocol.threat_model import render_threat_model_packet  # noqa: PLC0415
+
+    from workbay_orchestrator_mcp.orchestration.lane_prompt import _pinned_scope  # noqa: PLC0415
+
+    try:
+        base = _pinned_threat_model_base(Path(repo), pin)
+        scope = _pinned_scope(base, pin)
+        if not scope.surfaces:
+            return []
+        packet = render_threat_model_packet(scope, integration_tip_sha=base["integration_tip_sha"])
+    except ValueError as exc:
+        logger.warning("threat-model review packet unavailable: %s", exc)
+        return []
+    return packet.splitlines() if packet else []
+
+
+def resolve_review_threat_model_pin(
+    worktree_path: Path,
+    *,
+    task_ref: str | None,
+    lane_id: str | None,
+    orchestrator_root: Path | None,
+    changed_files: list[str],
+) -> dict[str, Any] | None:
+    """The dispatch pin for this review, resolved from the integration tip when not supplied.
+
+    The active dispatch receipt for this exact lane wins (its pin was bound
+    before reservation). Otherwise the one hoisted ``resolve_threat_model_base``
+    resolver pins ``refs/heads/<integration>`` and the tip..HEAD diff; the lane's
+    committed base is never used. A missing integration branch binds no pin.
+    """
+    from workbay_orchestrator_mcp.orchestration.review_cycle_dispatch import (  # noqa: PLC0415
+        ACTIVE_DISPATCH,
+        THREAT_MODEL_TIP_UNRESOLVED,
+        build_base_threat_model_pin,
+    )
+
+    active = ACTIVE_DISPATCH.get()
+    if isinstance(active, dict) and isinstance(active.get("threat_model_pin"), dict):
+        owner = active.get("managed_identity") or {}
+        if (owner.get("task_ref"), owner.get("lane_id")) == (task_ref, lane_id):
+            return dict(active["threat_model_pin"])
+    head_sha = _git_stdout(worktree_path, "rev-parse", "--verify", "--end-of-options", "HEAD^{commit}") or None
+    try:
+        return build_base_threat_model_pin(
+            Path(worktree_path),
+            paths=[path for path in changed_files if isinstance(path, str)],
+            task_ref=task_ref,
+            lane_id=lane_id,
+            orchestrator_root=Path(orchestrator_root) if orchestrator_root is not None else None,
+            head_sha=head_sha,
+        )
+    except ValueError as exc:
+        if str(exc) != THREAT_MODEL_TIP_UNRESOLVED:
+            logger.warning("threat-model review pin unavailable: %s", exc)
+        return None
+
+
+def _ratchet_context_identity(ratchet_context: Any) -> dict[str, Any]:
+    """Carrier binding to the stable receipt identity, never the moving ``baseline_tip``."""
+    if ratchet_context is None:
+        return {"mode": "context_none"}
+    return {
+        "mode": "ratcheted",
+        "preceding_pass_id": ratchet_context.preceding_pass_id,
+        "reviewed_tip": ratchet_context.reviewed_tip,
+    }
+
+
+def _carrier_details(carrier_findings: list[dict[str, Any]], carrier_escalations: list[dict[str, Any]]) -> str:
+    """The v2 marker block: pre-ratchet findings plus raw escalations (converted once at harvest)."""
+    payload: Any = carrier_findings
+    if carrier_escalations:
+        payload = {"findings": carrier_findings, "threat_model_escalations": carrier_escalations}
+    return "GROK_REVIEW_FINDINGS_JSON\n" + json.dumps(payload)
+
+
 def _build_review_prompt(
     *,
     changed_files: list[str],
@@ -958,8 +1223,15 @@ def _build_review_prompt(
     prior_work: Mapping[str, Any] | None = None,
     orchestrator_root: str | Path | None = None,
     rules_dir: str | Path | None = None,
+    threat_model_pin: Mapping[str, Any] | None = None,
+    threat_model_repo: str | Path | None = None,
 ) -> str:
-    """Assemble the full review prompt from guide content, stack guides, and diff context."""
+    """Assemble the full review prompt from guide content, stack guides, and diff context.
+
+    With a ``threat_model_pin`` matching at least one surface, a bounded
+    ``--- THREAT MODEL ---`` packet follows the review subject. Without one the
+    section is omitted entirely (zero bytes).
+    """
     sections: list[str] = []
 
     sections.append("You are a code reviewer. Review the following lane changes using the checklist below.")
@@ -998,6 +1270,14 @@ def _build_review_prompt(
     if review_subject is not None:
         sections.append("\n--- REVIEW SUBJECT ---\n")
         sections.append(json.dumps(dict(review_subject), sort_keys=True))
+
+    packet_lines = _threat_model_packet_lines(
+        Path(threat_model_repo) if threat_model_repo is not None else None, threat_model_pin
+    )
+    if packet_lines:
+        sections.append(f"\n{THREAT_MODEL_SECTION_HEADER}\n")
+        sections.append("\n".join(packet_lines))
+        sections.append(_THREAT_MODEL_REVIEW_INSTRUCTION)
 
     sections.append("\n--- CHANGED FILES ---\n")
     if changed_files:
@@ -1266,6 +1546,23 @@ def _finding_field_error(finding: Any, index: int) -> str | None:
     return None
 
 
+def _tolerant_escalations(raw: Any) -> tuple[list[dict[str, Any]], list[str]]:
+    """Schema-valid ``threat_model_escalations`` copies plus a note for every dropped entry."""
+    if raw is None:
+        return [], []
+    if not isinstance(raw, list):
+        return [], ["threat_model_escalations is not an array"]
+    kept: list[dict[str, Any]] = []
+    dropped: list[str] = []
+    for i, escalation in enumerate(raw):
+        err = _escalation_document_error(escalation)
+        if err is None:
+            kept.append(dict(escalation))
+        else:
+            dropped.append(f"Escalation [{i}] is invalid: {err}")
+    return kept, dropped
+
+
 def _validate_review_result(result: Any, *, tolerant: bool = False) -> dict[str, Any]:
     """Validate the review result against the expected schema shape.
 
@@ -1297,6 +1594,14 @@ def _validate_review_result(result: Any, *, tolerant: bool = False) -> dict[str,
             out = dict(result)
             harvested = _findings_from_blockers(result)
             out["raw_tail"] = _raw_tail(result)
+            if "threat_model_escalations" in result:
+                # [FM-04]: never forward raw model escalations; keep only schema-valid
+                # entries and note every drop, exactly like the findings-present branch.
+                kept, escalation_drops = _tolerant_escalations(result.get("threat_model_escalations"))
+                out["threat_model_escalations"] = kept
+                if escalation_drops:
+                    note = f"dropped {len(escalation_drops)} invalid escalation(s): "
+                    out["raw_tail"] = f"{out['raw_tail']}\n{note}{_raw_tail('; '.join(escalation_drops))}"
             if harvested:
                 out["findings"] = harvested
                 out["result_parse"] = "ok"
@@ -1316,17 +1621,41 @@ def _validate_review_result(result: Any, *, tolerant: bool = False) -> dict[str,
         for i, finding in enumerate(findings):
             err = _finding_field_error(finding, i)
             if err is None:
-                normalized = dict(finding)
+                # Untrusted ingress (internal, Canon v0.31.1 [SEC-01]): only the
+                # engine mints threat_model_* reasons and [threat_model_escalation:] tags.
+                normalized = sanitize_model_impact_reason(finding)
                 normalized["severity"] = str(finding["severity"]).lower()
+                if not _valid_threat_class(normalized.get("threat_class")):
+                    # An unknown class cannot be scoped; null keeps the finding unscoped (fail safe).
+                    normalized["threat_class"] = None
                 salvaged.append(normalized)
                 continue
             if not tolerant:
                 raise RuntimeError(err)
             dropped.append(err)
 
+        escalations: list[dict[str, Any]] = []
+        raw_escalations = result.get("threat_model_escalations")
+        if raw_escalations is not None and not isinstance(raw_escalations, list):
+            if not tolerant:
+                raise RuntimeError("Review result 'threat_model_escalations' must be an array.")
+            dropped.append("threat_model_escalations is not an array")
+            raw_escalations = None
+        for i, escalation in enumerate(raw_escalations or ()):
+            err = _escalation_document_error(escalation)
+            if err is None:
+                escalations.append(dict(escalation))
+                continue
+            message = f"Escalation [{i}] is invalid: {err}"
+            if not tolerant:
+                raise RuntimeError(message)
+            dropped.append(message)
+
         if not dropped:
             out = dict(result)
             out["findings"] = salvaged
+            if raw_escalations is not None:
+                out["threat_model_escalations"] = escalations
             return out
 
         # Tolerant salvage: keep valid findings; note drops in raw_tail ([OBS-04]).
@@ -1335,6 +1664,8 @@ def _validate_review_result(result: Any, *, tolerant: bool = False) -> dict[str,
         # (50KB+ observed); the drop COUNT survives ahead of the capped detail.
         out = dict(result)
         out["findings"] = salvaged
+        if raw_escalations is not None or "threat_model_escalations" in result:
+            out["threat_model_escalations"] = escalations
         note = f"dropped {len(dropped)} invalid finding(s): {_raw_tail('; '.join(dropped))}"
         prior_tail = out.get("raw_tail")
         if isinstance(prior_tail, str) and prior_tail.strip():
@@ -2156,8 +2487,13 @@ def run_review(
     rules_dir: str | Path | None = None,
     expected_preceding_pass_id: str | None = None,
     nonblocking: bool = False,
+    threat_model_pin: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run a full review cycle: discover changes, build prompt, execute backend, validate, optionally record.
+
+    internal: ``threat_model_pin`` is the dispatch's integration-tip
+    pin. When omitted it is resolved by ``resolve_review_threat_model_pin`` (the
+    active dispatch receipt, else the hoisted integration-tip resolver).
 
     implementation note S3 (GK-0145-02): when the lane manifest pins ``preferred_backend``, that
     pin is authoritative from *any* starting backend (defense-in-depth; the pin is
@@ -2292,6 +2628,15 @@ def run_review(
         changed_files=changed,
         task_ref=task_ref,
     )
+    if threat_model_pin is None:
+        threat_model_pin = resolve_review_threat_model_pin(
+            worktree_path,
+            task_ref=task_ref,
+            lane_id=lane_id,
+            orchestrator_root=orchestrator_root,
+            changed_files=list(changed),
+        )
+    threat_model_pin = dict(threat_model_pin) if isinstance(threat_model_pin, Mapping) else None
     prompt = _build_review_prompt(
         changed_files=changed,
         diff_stat=stat,
@@ -2307,6 +2652,8 @@ def run_review(
         prior_work=prior_work,
         orchestrator_root=orchestrator_root,
         rules_dir=rules_dir,
+        threat_model_pin=threat_model_pin,
+        threat_model_repo=worktree_path,
     )
 
     if ratchet_context is not None:
@@ -2556,6 +2903,8 @@ def run_review(
             "branch": branch,
             "started_at": started_at,
             "prompt_digest": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
+            # The exact dispatch pin, so finalize scopes against what the prompt carried.
+            "threat_model_pin": threat_model_pin,
         }
         review_gate_pass_state = {
             "status": "running",
@@ -2725,6 +3074,21 @@ def run_review(
     validated = _validate_review_result(raw_result, tolerant=tolerant)
     review_status = validated.get("review")
     findings = [_mark_format_stage(item) for item in validated.get("findings") or []]
+    scope_files = None if review_subject.get("scope_kind") == "unresolved_base" else changed
+    # v2 carrier snapshot (internal): pre-ratchet findings, tagged exactly as the
+    # unresolved-scope set below, plus raw escalations converted once by every harvest.
+    carrier_findings = (
+        findings
+        if scope_files is not None
+        else _findings_within_lane_scope(findings, owned_paths=lane_cfg.get("owned_paths"), changed_files=None)[0]
+    )
+    raw_escalations = validated.get("threat_model_escalations")
+    carrier_escalations = [
+        dict(item) for item in (raw_escalations if isinstance(raw_escalations, list) else []) if isinstance(item, dict)
+    ]
+    findings, _invalid_escalations = threat_model_review_findings(
+        findings, carrier_escalations, threat_model_review_context(worktree_path, threat_model_pin)
+    )
     attribution_evidence = []
     findings = apply(worktree_path, findings, ratchet_context, evidence_log=attribution_evidence)
     if ratchet_context is not None and record_findings:
@@ -2735,7 +3099,6 @@ def run_review(
     result_parse = str(validated.get("result_parse") or "ok")
     if review_status == REVIEW_SKIPPED_UNPARSEABLE:
         result_parse = "degraded"
-    scope_files = None if review_subject.get("scope_kind") == "unresolved_base" else changed
     in_scope_findings, excluded_findings_count = _findings_within_lane_scope(
         findings,
         # Preserve manifest-owned findings for convergence; routing and receipt
@@ -2821,7 +3184,9 @@ def run_review(
             "review_result_carrier": True,
             "review_operation_token": operation_token,
             "raw_payload": raw_result,
-            "details": "GROK_REVIEW_FINDINGS_JSON\n" + json.dumps(findings),
+            "details": _carrier_details(carrier_findings, carrier_escalations),
+            "carrier_schema": 2,
+            "ratchet_context_identity": _ratchet_context_identity(ratchet_context),
         }
         final_result_path.parent.mkdir(parents=True, exist_ok=True)
         _atomic_write(final_result_path, json.dumps(carrier))
@@ -2842,8 +3207,11 @@ def run_review(
             from workbay_handoff_mcp import RuntimeConfig, configure_runtime
             from workbay_handoff_mcp.shared_write_context import build_write_actor
 
-            from .native_review_evidence import project_branch_judgment, publish_branch_judgment
-            from .review_cycle_dispatch import ACTIVE_DISPATCH
+            from workbay_orchestrator_mcp.orchestration.native_review_evidence import (
+                project_branch_judgment,
+                publish_branch_judgment,
+            )
+            from workbay_orchestrator_mcp.orchestration.review_cycle_dispatch import ACTIVE_DISPATCH
 
             configure_runtime(RuntimeConfig.for_repo(Path(orchestrator_root)))
             tip = review_subject["tip_ref"]
@@ -2967,8 +3335,14 @@ def finalize_detached_review_gate(
     result_file: Path | None,
     debug_file: Path | None = None,
     stream_file: Path | None = None,
+    threat_model_pin: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Validate and materialize a collected detached review/gate result under its original identity."""
+    """Validate and materialize a collected detached review/gate result under its original identity.
+
+    The threat-model scope uses ``threat_model_pin`` when given, else the exact
+    pin ``run_review`` persisted in ``review_gate_context`` at dispatch (never a
+    fresh resolution, so the scope matches the prompt the reviewer saw).
+    """
     from workbay_orchestrator_mcp.orchestration.adapters import remote_exec as _remote_exec_mod  # noqa: PLC0415
     from workbay_orchestrator_mcp.orchestration.pass_rescue import _atomic_write  # noqa: PLC0415
 
@@ -3063,6 +3437,21 @@ def finalize_detached_review_gate(
     if review_status == REVIEW_SKIPPED_UNPARSEABLE:
         result_parse = "degraded"
     scope_files = None if review_subject.get("scope_kind") == "unresolved_base" else changed
+    carrier_findings = (
+        findings
+        if scope_files is not None
+        else _findings_within_lane_scope(findings, owned_paths=owned_paths, changed_files=None)[0]
+    )
+    raw_escalations = validated.get("threat_model_escalations")
+    carrier_escalations = [
+        dict(item) for item in (raw_escalations if isinstance(raw_escalations, list) else []) if isinstance(item, dict)
+    ]
+    if threat_model_pin is None and isinstance(ctx.get("threat_model_pin"), Mapping):
+        threat_model_pin = ctx["threat_model_pin"]
+    # Scope before convergence: a non-ratcheted gate decides its verdict here.
+    findings, _invalid_escalations = threat_model_review_findings(
+        findings, carrier_escalations, threat_model_review_context(worktree_path, threat_model_pin)
+    )
     in_scope_findings, excluded_findings_count = _findings_within_lane_scope(
         findings,
         owned_paths=owned_paths,
@@ -3110,7 +3499,9 @@ def finalize_detached_review_gate(
             **output,
             "review_result_carrier": True,
             "raw_payload": raw_result,
-            "details": "GROK_REVIEW_FINDINGS_JSON\n" + json.dumps(findings),
+            "details": _carrier_details(carrier_findings, carrier_escalations),
+            "carrier_schema": 2,
+            "ratchet_context_identity": _ratchet_context_identity(None),
         }
         final_result_path.parent.mkdir(parents=True, exist_ok=True)
         _atomic_write(final_result_path, json.dumps(carrier))

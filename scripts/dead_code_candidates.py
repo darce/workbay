@@ -9,6 +9,12 @@ in Python, project entry points, Make recipes, shell scripts, and payload config
 These signals form a review worklist. Computed names and external callers can
 fall outside the scan.
 
+Inside a Git work tree the scan skips Git-ignored paths. The check-all cache
+stamp fingerprints tracked and untracked-but-not-ignored files only, so a
+machine-local ignored file (say config/lane-orchestration/<lane>.json) must not
+count as caller evidence: deleting it would change the verdict without
+invalidating the stamp.
+
 The optional module check inventories package source files with no production
 import or literal dispatch reference. Operator exceptions live in
 docs/specs/dead-code-allowlist.json in this script's checkout. Test imports are
@@ -22,7 +28,9 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import os
 import re
+import subprocess
 import sys
 import tokenize
 import tomllib
@@ -248,17 +256,59 @@ class Evidence:
             self.symbol(name, reference.path, reference.line, reference.kind)
 
 
+def _git(root: Path, *args: str) -> subprocess.CompletedProcess[bytes] | None:
+    """Run git in *root*; ``None`` when git itself is not installed."""
+    try:
+        return subprocess.run(  # noqa: S603 — fixed git argv, no shell
+            ["git", "-C", str(root), *args],  # noqa: S607 — git from PATH, as the check-all stamp engine runs it
+            capture_output=True,
+            check=False,
+            timeout=120,
+            env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
+        )
+    except FileNotFoundError:
+        return None
+
+
+def git_ignored_paths(root: Path) -> tuple[frozenset[str], frozenset[str]] | None:
+    """``(files, directories)`` Git ignores under *root*, relative to *root*.
+
+    ``None`` when *root* is not inside a Git work tree (or git is absent): no
+    stamp can key on such a tree, so there is nothing to stay consistent with.
+    Inside a work tree a failing listing is a scan error, never an empty set.
+    """
+    probe = _git(root, "rev-parse", "--is-inside-work-tree")
+    if probe is None or probe.returncode != 0 or probe.stdout.strip() != b"true":
+        return None
+    listing = _git(root, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory", "--", ".")
+    if listing is None or listing.returncode != 0:
+        detail = listing.stderr.decode(errors="replace").strip() if listing is not None else "git vanished"
+        raise ScanError(root, f"cannot list Git-ignored paths: {detail}")
+    entries = [os.fsdecode(entry) for entry in listing.stdout.split(b"\0") if entry]
+    files = frozenset(entry for entry in entries if not entry.endswith("/"))
+    directories = frozenset(entry.rstrip("/") for entry in entries if entry.endswith("/"))
+    return files, directories
+
+
 def scan_inputs(root: Path) -> Iterator[Path]:
     def walk_error(error: OSError) -> None:
         raise error
 
+    ignored_files, ignored_directories = git_ignored_paths(root) or (frozenset(), frozenset())
     for directory, subdirectories, filenames in root.walk(on_error=walk_error):
+        relative = directory.relative_to(root)
         subdirectories[:] = sorted(
-            name for name in subdirectories if name not in SKIP_DIRECTORIES and not name.startswith(".venv")
+            name
+            for name in subdirectories
+            if name not in SKIP_DIRECTORIES
+            and not name.startswith(".venv")
+            and (relative / name).as_posix() not in ignored_directories
         )
         for name in sorted(filenames):
             absolute = directory / name
             path = absolute.relative_to(root)
+            if path.as_posix() in ignored_files:
+                continue
             if input_kind(path) and not absolute.is_symlink() and absolute.is_file():
                 yield path
 

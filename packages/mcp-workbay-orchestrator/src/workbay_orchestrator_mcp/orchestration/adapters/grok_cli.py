@@ -42,6 +42,7 @@ from ..backend_adapter import BackendAdapter, BackendResult
 from ..grok_lane_config import (
     DEFAULT_GROK_MODEL,
     GROK_MAX_TURNS_CAP,
+    GROK_REASONING_EFFORTS,
     GROK_TIMEOUT_CAP,
     RETIRED_GROK_MODELS,
     retired_model_warning,
@@ -104,8 +105,9 @@ _GROK_BUILD_RE = re.compile(r"grok[\w.\-]*build", re.IGNORECASE)
 _MODEL_OVERRIDE_RE = re.compile(r"(^|\s)(-m|--model)(\s|=|$)|(^|\s)-c\s*[\"']?[\w.]*model", re.IGNORECASE)
 
 #: Reasoning-effort tiers grok declares (REQUEST A1). Anything else is dropped
-#: from argv rather than passed through to a fail-fast at exec.
-_VALID_REASONING_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
+#: from argv rather than passed through to a fail-fast at exec. Sourced from
+#: provider_catalogue_ssot via grok_lane_config (no adapter-local copy).
+_VALID_REASONING_EFFORTS = GROK_REASONING_EFFORTS
 
 #: macOS malloc-debug ambient vars — must never reach the grok child (stderr noise).
 _MALLOC_DEBUG_ENV_KEYS = ("MallocStackLogging", "MallocStackLoggingNoCompact")

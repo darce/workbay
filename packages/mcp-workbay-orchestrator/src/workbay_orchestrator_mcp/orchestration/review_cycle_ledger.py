@@ -24,6 +24,19 @@ clear a stored terminal flag, for any kind. Analysis is never a source pass or
 budget forgiveness. Routes below apply to new rows only; a
 replay returns the stored row, so historical ``required_route`` is immutable.
 
+Route policy per kind is either a v1 exact triple ``{backend, model, effort}``
+(unchanged semantics) or v2: ``{"mode": "elastic", "allowed_backends": [...],
+"default"?: route}`` binds the caller's per-turn ``requested_route`` when its
+backend is in the pool (else the default), and ``{"mode": "floor",
+"allowed_routes": [...], "default"?: route}`` binds only a listed route. The
+bound route is written once on the new row (``route_mode`` marks v2 rows);
+replay with a different request is ``review_cycle_reserved_route_immutable``
+and ``enforce_route`` holds executed argv to it, so no mid-turn downgrade.
+Route refusals never write a row or charge a round. Under ``remote_only`` the
+trusted runtime narrows any v2 pool to the registry's off-box backends.
+The ``gate`` role is never elastic: every gate route (v1 or floor) must meet
+``GATE_ROUTE_FLOOR`` or policy construction fails before ledger I/O.
+
 Pre-activation sources enter only through ``import_legacy_source_history``,
 which consumes the A17 verified lineage producer's ``list[dict]`` and keeps
 original IDs, routes and charges. Once a subject has source or gate rows, this
@@ -214,13 +227,182 @@ class ReviewCycleRoutesError(ValueError):
     """Invalid deployment routing; construction must fail before ledger I/O."""
 
 
-def _validated_routes(routes: object) -> dict[str, dict[str, str]]:
+ROUTE_KEYS = frozenset({"backend", "model", "effort"})
+ROUTE_MODES = frozenset({"elastic", "floor"})
+_ELASTIC_KEYS = frozenset({"mode", "allowed_backends", "default"})
+_FLOOR_KEYS = frozenset({"mode", "allowed_routes", "default"})
+
+
+def _is_route(route: object) -> bool:
+    """A concrete v1 triple: exactly backend/model/effort, nonempty strings."""
+    return (isinstance(route, dict) and set(route) == ROUTE_KEYS
+            and all(isinstance(value, str) and value.strip() for value in route.values()))
+
+
+def _same_route(left: dict, right: dict) -> bool:
+    """Equality under the registry's spellings of one model (opus-5.5 aliases)."""
+    from workbay_protocol.reasoning_effort import ModelId  # noqa: PLC0415
+
+    aliases = {ModelId.CLAUDE_OPUS: ModelId.CLAUDE_OPUS_SHORT, ModelId.CLAUDE_OPUS_DOTTED: ModelId.CLAUDE_OPUS_SHORT}
+    return (left["backend"] == right["backend"] and left["effort"] == right["effort"]
+            and aliases.get(left["model"], left["model"]) == aliases.get(right["model"], right["model"]))
+
+
+#: Backends whose CLI encodes effort in the published model slug (no effort flag).
+SLUG_EFFORT_BACKENDS = frozenset({"cursor-remote", "cursor-cli"})
+ROUTE_EFFORT_UNPROVABLE = "review_cycle_route_effort_unprovable"
+ROUTE_MODEL_QUARANTINED = "review_cycle_route_model_quarantined"
+
+
+def published_slug_effort(slug: object) -> str | None:
+    """The concrete effort a Cursor slug encodes, by EXACT published membership.
+
+    The slug (including any ``-fast`` tail) must itself be a value of the
+    published variant table; a stem match never proves an unpublished twin
+    (``cursor-grok-4.6-xhigh-fast`` is not ``cursor-grok-4.6-xhigh``).
+    Canon v0.31.1 TEST-15.
+    """
+    from workbay_protocol.reasoning_effort import CONCRETE_EFFORTS  # noqa: PLC0415
+
+    from .cursor_lane_config import CURSOR_EFFORT_VARIANTS  # noqa: PLC0415
+
+    if not isinstance(slug, str) or not slug:
+        return None
+    for efforts in CURSOR_EFFORT_VARIANTS.values():
+        for effort, variants in efforts.items():
+            if slug in variants.values():
+                return effort if effort in CONCRETE_EFFORTS else None
+    return None
+
+
+def canonical_route(route: dict) -> dict:
+    """The concrete route a backend will actually execute for ``route``.
+
+    Flag-effort backends are unchanged. A slug-effort backend executes the
+    published slug for (model, effort) — exactly what
+    ``build_agent_spec("cursor-remote", ...)`` resolves — and the effort that
+    slug encodes; a request the published table cannot honour exactly is
+    unprovable and refused (never silently re-bound to another effort).
+    """
+    route = dict(route)
+    if route["backend"] not in SLUG_EFFORT_BACKENDS:
+        return route
+    from .cursor_lane_config import resolve_cursor_model  # noqa: PLC0415
+
+    slug, encoded, downgrade = resolve_cursor_model(route["model"], route["effort"])
+    if downgrade is not None or encoded != route["effort"] or published_slug_effort(slug) != encoded:
+        raise ValueError(ROUTE_EFFORT_UNPROVABLE)
+    return dict(backend=route["backend"], model=slug, effort=encoded)
+
+
+def model_quarantined(model: object) -> bool:
+    """The shared grok-build family quarantine (one pattern with the provider SSOT)."""
+    from .provider_catalogue_ssot import GROK_BUILD_FAMILY  # noqa: PLC0415
+
+    return isinstance(model, str) and GROK_BUILD_FAMILY.search(model) is not None
+
+
+def _canonical_or_self(route: dict) -> dict:
+    try:
+        return canonical_route(route)
+    except (ValueError, KeyError, TypeError):
+        return route
+
+
+def _same_bound_route(requested: dict, bound: object) -> bool:
+    """Replay comparison at the v2 binding boundary.
+
+    A historical row keeps whatever route it bound; the request matches it
+    verbatim or after the same Cursor canonicalization the binding applies.
+    """
+    if not _is_route(bound):
+        return False
+    return _same_route(requested, bound) or _same_route(_canonical_or_self(requested), _canonical_or_self(bound))
+
+
+def _validated_route_policy(policy: object) -> None:
+    """Validate one kind's route: a v1 exact triple, or an elastic/floor v2 policy.
+
+    v2 policies are additive (backward compatible): a v1 singleton keeps its
+    exact semantics byte for byte. ``elastic`` admits any concrete route on an
+    allowed backend per turn; ``floor`` admits only listed routes. Any default
+    must itself be admissible, so the fallback can never widen the pool.
+    """
+    if _is_route(policy):
+        return
+    if not isinstance(policy, dict) or policy.get("mode") not in ROUTE_MODES:
+        raise ReviewCycleRoutesError("review_cycle_routes_invalid_route")
+    if policy["mode"] == "elastic":
+        backends = policy.get("allowed_backends")
+        if (set(policy) - _ELASTIC_KEYS or not isinstance(backends, list) or not backends
+                or not all(isinstance(item, str) and item.strip() and item == item.strip() for item in backends)
+                or len(set(backends)) != len(backends)):
+            raise ReviewCycleRoutesError("review_cycle_routes_invalid_route")
+        default = policy.get("default")
+        if "default" in policy and (not _is_route(default) or default["backend"] not in backends
+                                    or not _canonical_effort(default["effort"])):
+            raise ReviewCycleRoutesError("review_cycle_routes_invalid_route")
+        return
+    allowed = policy.get("allowed_routes")
+    if (set(policy) - _FLOOR_KEYS or not isinstance(allowed, list) or not allowed
+            or not all(_is_route(route) and _canonical_effort(route["effort"]) for route in allowed)
+            or any(_same_route(a, b) for i, a in enumerate(allowed) for b in allowed[i + 1:])):
+        raise ReviewCycleRoutesError("review_cycle_routes_invalid_route")
+    if "default" in policy and not (_is_route(policy["default"])
+                                    and any(_same_route(policy["default"], route) for route in allowed)):
+        raise ReviewCycleRoutesError("review_cycle_routes_invalid_route")
+
+
+def _canonical_effort(effort: object) -> bool:
+    from workbay_protocol.reasoning_effort import CONCRETE_EFFORTS  # noqa: PLC0415
+
+    return isinstance(effort, str) and effort in CONCRETE_EFFORTS
+
+
+#: The approved merge-gate floor: model -> (minimum concrete effort, backends
+#: that execute it). A gate route meets the floor only on a listed backend at
+#: or above the minimum effort (Canon v0.31.1 ARCH-13: the gate role, not the
+#: file shape, decides admission).
+GATE_ROUTE_FLOOR: dict[str, tuple[str, frozenset[str]]] = {
+    "claude-fable-5-2": ("high", frozenset({"claude-remote"})),
+    "gpt-6.2-astra": ("xhigh", frozenset({"codex-remote"})),
+}
+
+
+def meets_gate_floor(route: dict) -> bool:
+    """Whether a concrete route meets the approved merge-gate floor."""
+    from workbay_protocol.reasoning_effort import CODEX_REASONING_EFFORTS  # noqa: PLC0415
+
+    floor = GATE_ROUTE_FLOOR.get(route.get("model"))
+    if floor is None or route.get("backend") not in floor[1] or route.get("effort") not in CODEX_REASONING_EFFORTS:
+        return False
+    return CODEX_REASONING_EFFORTS.index(route["effort"]) >= CODEX_REASONING_EFFORTS.index(floor[0])
+
+
+def _validated_gate_policy(policy: dict) -> None:
+    """The gate role is never elastic and every route it can bind meets the floor.
+
+    Applies to v1 singletons and v2 floor policies alike, from the committed
+    file or a ``WORKBAY_REVIEW_CYCLE_ROUTES`` override, before any ledger I/O.
+    Stored rows are never re-validated, so historical reservations still read.
+    """
+    if _is_route(policy):
+        candidates = [policy]
+    elif policy.get("mode") == "floor":
+        candidates = [*policy["allowed_routes"], *([policy["default"]] if "default" in policy else [])]
+    else:
+        raise ReviewCycleRoutesError("review_cycle_routes_gate_elastic_refused")
+    if not all(meets_gate_floor(route) for route in candidates):
+        raise ReviewCycleRoutesError("review_cycle_routes_gate_below_floor")
+
+
+def _validated_routes(routes: object) -> dict[str, dict]:
     if not isinstance(routes, dict) or set(routes) - KINDS:
         raise ReviewCycleRoutesError("review_cycle_routes_invalid_kinds")
-    for route in routes.values():
-        if (not isinstance(route, dict) or set(route) != {"backend", "model", "effort"}
-                or not all(isinstance(value, str) and value.strip() for value in route.values())):
-            raise ReviewCycleRoutesError("review_cycle_routes_invalid_route")
+    for role, entry in routes.items():
+        _validated_route_policy(entry)
+        if role == "gate":
+            _validated_gate_policy(entry)
     return copy.deepcopy(routes)
 
 
@@ -240,8 +422,15 @@ class TrustedPolicy:
     rule_ids: frozenset[str]
     dispatch_stop_at: int = 3
     claude_exhausted: bool = False
-    routes: dict[str, dict[str, str]] = field(default_factory=dict)
+    routes: dict[str, dict] = field(default_factory=dict)
     approval_thresholds: dict[str, int] = field(default_factory=dict)
+    #: Off-box backends admitted under bootstrap ``remote_only``; ``None`` means
+    #: the deployment is ``local_ok`` and elastic/floor pools need no narrowing.
+    remote_backends: frozenset[str] | None = None
+    #: Typed fail-closed hold when the bootstrap manifest that decides the
+    #: execution mode could not be read safely. It refuses only new
+    #: elastic/floor bindings; replay, recovery and settlement are unaffected.
+    execution_mode_hold: str | None = None
 
     def __post_init__(self):
         object.__setattr__(self, "rule_ids", frozenset(self.rule_ids))
@@ -253,6 +442,8 @@ class TrustedPolicy:
             raise ValueError("invalid trusted rule index")
         object.__setattr__(self, "routes", _validated_routes(self.routes))
         object.__setattr__(self, "approval_thresholds", _validated_thresholds(self.approval_thresholds))
+        if self.remote_backends is not None:
+            object.__setattr__(self, "remote_backends", frozenset(self.remote_backends))
 
     def threshold(self, kind: str) -> int:
         return self.approval_thresholds.get(kind, self.dispatch_stop_at if kind == "implement" else 3)
@@ -265,6 +456,9 @@ class TrustedPolicy:
         # Deployment routing also changes prospectively; historical rows retain it.
         value.pop("routes")
         value.pop("approval_thresholds")
+        # Execution mode is deployment state, like routes: prospective only.
+        value.pop("remote_backends")
+        value.pop("execution_mode_hold")
         return value
 
     def accepts_binding(self, stored: object) -> bool:
@@ -449,7 +643,73 @@ def _subject_fixes(data: dict, subject_branch: str) -> int:
 
 
 def _required_route(policy: TrustedPolicy, kind: str, number: int) -> dict | None:
-    return copy.deepcopy(policy.routes.get(kind))
+    """The route a new row binds when the caller requests none (v1 route or v2 default)."""
+    spec = policy.routes.get(kind)
+    if spec is None or _is_route(spec):
+        return copy.deepcopy(spec)
+    if spec["mode"] == "floor":
+        return copy.deepcopy(spec.get("default") or spec["allowed_routes"][0])
+    return copy.deepcopy(spec.get("default"))
+
+
+def _provider_admits_effort(backend: str, effort: str) -> bool:
+    """The provider SSOT's concrete effort grammar; backends it does not cover
+    (an operator's local pool member) are bounded by the canonical set only."""
+    from workbay_orchestrator_mcp.orchestration.provider_catalogue_ssot import (  # noqa: PLC0415
+        PROVIDER_SPECS,
+        admits_effort,
+    )
+
+    return backend not in PROVIDER_SPECS or admits_effort(backend, effort)
+
+
+def _route_refusal(reason: str, detail: dict) -> _Unchanged:
+    """A route refusal is a typed hold that never writes a row or charges a round."""
+    return _Unchanged(LedgerDecision("ledger_hold", reason, detail))
+
+
+def _bind_route(policy: TrustedPolicy, kind: str, number: int, requested: dict | None) -> tuple[dict | None, str | None]:
+    """Resolve the immutable ``required_route`` for one new turn, failing closed.
+
+    A v1 singleton (and an unconfigured kind) keeps its exact historical
+    behaviour: the configured route binds and the request is ignored here, so
+    ``enforce_route`` remains the only v1 check. ``elastic`` binds the caller's
+    concrete route when its backend is in the pool, otherwise the configured
+    default; ``floor`` binds only a listed route. Under ``remote_only`` a
+    backend outside the admitted off-box set is refused for either mode.
+    """
+    spec = policy.routes.get(kind)
+    if spec is None or _is_route(spec):
+        return _required_route(policy, kind, number), None
+    mode = spec["mode"]
+    if policy.execution_mode_hold is not None:
+        # The execution mode decides pool narrowing; unknown mode binds nothing.
+        raise _route_refusal(policy.execution_mode_hold, {"kind": kind, "mode": mode})
+    route = copy.deepcopy(requested) if requested is not None else _required_route(policy, kind, number)
+    detail = {"kind": kind, "mode": mode, "requested_route": copy.deepcopy(requested)}
+    if route is None:
+        raise _route_refusal("review_cycle_route_request_required", detail)
+    if not _canonical_effort(route["effort"]) or not _provider_admits_effort(route["backend"], route["effort"]):
+        raise _route_refusal("review_cycle_route_effort_invalid", detail)
+    if model_quarantined(route["model"]):
+        # SECD-03: the grok-build family never binds, requested or default.
+        raise _route_refusal(ROUTE_MODEL_QUARANTINED, detail)
+    try:
+        # ARCH-13: explicit requests and policy defaults bind the same
+        # concrete route the backend's spec builder will execute.
+        route = canonical_route(route)
+    except ValueError:
+        raise _route_refusal(ROUTE_EFFORT_UNPROVABLE, detail) from None
+    if mode == "elastic" and route["backend"] not in spec["allowed_backends"]:
+        raise _route_refusal("review_cycle_route_backend_outside_pool",
+                             {**detail, "allowed_backends": list(spec["allowed_backends"])})
+    if mode == "floor" and not any(_same_bound_route(route, allowed) for allowed in spec["allowed_routes"]):
+        raise _route_refusal("review_cycle_route_below_floor",
+                             {**detail, "allowed_routes": copy.deepcopy(spec["allowed_routes"])})
+    if policy.remote_backends is not None and route["backend"] not in policy.remote_backends:
+        raise _route_refusal("review_cycle_route_remote_required",
+                             {**detail, "admitted_remote_backends": sorted(policy.remote_backends)})
+    return route, mode
 
 
 def subject_accounting(data: dict, subject_branch: str, policy: TrustedPolicy) -> dict:
@@ -640,6 +900,60 @@ def _gate_overlap(previous: dict, latest: dict) -> tuple[int, int, bool]:
     return common, union, False
 
 
+def _legacy_state_dir(repo: Path) -> Path:
+    """The authoritative handoff ``state_dir`` for ``repo``'s legacy history.
+
+    Resolved exactly as custody writes it (``RuntimeConfig.for_repo``): a
+    linked lane worktree shares its PRIMARY repository's ``.task-state`` (the
+    Git common dir), never a lane-local directory that does not exist. A
+    resolver failure is unproven history, so it is a typed hold, never a
+    silent zero (Canon v0.31.1 SECD-05).
+    """
+    try:
+        from workbay_handoff_mcp.config import RuntimeConfig
+
+        return Path(RuntimeConfig.for_repo(repo).state_dir)
+    except Exception as exc:  # resolver unavailable/refused: fail closed
+        raise _Unchanged(LedgerDecision(
+            "ledger_hold", "review_cycle_legacy_predecessor_accounting_unavailable",
+            {"detail": f"handoff state authority unresolved: {str(exc) or type(exc).__name__}"})) from None
+
+
+def _authenticated_legacy_predecessor_charges(repo: Path, data: dict, subject_branch: str, kind: str) -> int:
+    """Charged legacy predecessor rounds for ``kind``, read against the locked ``data``.
+
+    Once a subject has native rows the legacy import no longer scans, so the
+    ratchet's authenticated request-less predecessors are counted here. A repo
+    without handoff state, or a checkout whose ratchet has no such reader, has
+    none. Any failure reading existing history is a typed hold, never zero:
+    damaged or unproven history must not reopen the automatic allowance (SECD-05).
+    Only a resolved authoritative (primary-repo) ``state_dir`` that truly does
+    not exist on disk means "no predecessors".
+    """
+    state_dir = _legacy_state_dir(repo)
+    if not state_dir.is_dir():
+        return 0
+    from workbay_orchestrator_mcp.orchestration import review_ratchet
+
+    try:
+        reader = getattr(review_ratchet, "authenticated_legacy_predecessor_charges", None)
+        if reader is not None:
+            extra_map, _ = reader(repo, state_dir, subject_branch, ledger=data)
+            value = extra_map.get(kind, 0)
+        elif (accounting := getattr(review_ratchet, "effective_subject_accounting", None)) is not None:
+            acct = accounting(repo, state_dir, subject_branch)
+            value = (acct.get("superseded_conservative_rounds") or {}).get(kind, 0)
+        else:
+            return 0
+        if type(value) is not int or value < 0:
+            raise TypeError(f"invalid legacy predecessor charge count: {value!r}")
+        return value
+    except Exception as exc:  # RatchetRefused included: fail closed
+        raise _Unchanged(LedgerDecision(
+            "ledger_hold", "review_cycle_legacy_predecessor_accounting_unavailable",
+            {"detail": str(exc) or type(exc).__name__})) from None
+
+
 class ReviewCycleLedger:
     def __init__(self, authority_path: Path, policy: TrustedPolicy, *, repo: Path | None = None):
         self.path = Path(authority_path)
@@ -661,8 +975,12 @@ class ReviewCycleLedger:
                              and effective_outcome_class(data, row) == PassOutcomeClass.INFRA_STOP.value
                              for row in uses.get(record["approval_id"], []))), None)
 
-    def _announcement(self, data: dict, subject: str, kind: str, number: int) -> dict:
+    def _announcement(self, data: dict, subject: str, kind: str, number: int, *, extra_legacy: int = 0) -> dict:
         account = subject_accounting(data, subject, self.policy)
+        charged_rows = dict(account["charged_rows"])
+        # Authenticated legacy predecessors are charged rounds too: the operator
+        # command must target the exact round reserve() computed (SECD-05).
+        charged_rows[kind] = charged_rows.get(kind, 0) + extra_legacy
         # Direct ledger clients can run from their repo; runtime always supplies
         # the actual repository, including when its authority is shared by worktrees.
         repo = str(self.repo) if self.repo is not None else "."
@@ -670,7 +988,7 @@ class ReviewCycleLedger:
                               "grant", "--repo", repo, "--subject", subject, "--kind", kind,
                               "--round", str(number), "--reason", "Operator authorizes this additional round"])
         return dict(subject_branch=subject, kind=kind, round=number, threshold=self.policy.threshold(kind),
-                    charged_rows=account["charged_rows"],
+                    charged_rows=charged_rows,
                     last_gate_blocking_ids=(data["subjects"][subject]["last_gate"] or {}).get("blocking_ids", []),
                     operator_command=command)
 
@@ -842,11 +1160,28 @@ class ReviewCycleLedger:
 
     def reserve(
         self, dispatch_id: str, subject_branch: str, kind: str, *, canon_proposal_path: Path | None = None,
+        requested_route: dict | None = None,
+        extra_charged_rounds: int | None = None,
         _verify_close: Callable[[dict], None] | None = None,
     ) -> LedgerDecision:
-        """Reserve before spawn, checking the allowance and repeated gate state."""
+        """Reserve before spawn, checking the allowance and repeated gate state.
+
+        ``requested_route`` is the caller's concrete (backend, model, effort)
+        for this turn. Elastic and floor kinds validate and bind it on the new
+        row; v1 kinds ignore it. A replay never rebinds: a different request
+        for an existing elastic/floor row is a typed immutability hold.
+
+        ``extra_charged_rounds`` overrides the authenticated legacy predecessor
+        count that source/gate rounds otherwise read, under this lock, from the
+        repo's review ratchet. Analysis never counts source predecessors.
+        """
         if not dispatch_id or not subject_branch or kind not in KINDS:
             return LedgerDecision("ledger_hold", "invalid_identity")
+        if extra_charged_rounds is not None and (
+                type(extra_charged_rounds) is not int or extra_charged_rounds < 0):
+            return LedgerDecision("ledger_hold", "invalid_extra_charged_rounds")
+        if requested_route is not None and not _is_route(requested_route):
+            return LedgerDecision("ledger_hold", "review_cycle_requested_route_invalid")
 
         def operation(data):
             if _verify_close is not None:
@@ -855,6 +1190,11 @@ class ReviewCycleLedger:
             if old is not None:
                 if (old["subject_branch"], old["kind"]) != (subject_branch, kind):
                     return LedgerDecision("ledger_hold", "dispatch_identity_mismatch")
+                if (requested_route is not None and old.get("route_mode") in ROUTE_MODES
+                        and not _same_bound_route(requested_route, old["required_route"])):
+                    # Mid-turn downgrade/upgrade: the turn's route was bound once.
+                    raise _Unchanged(LedgerDecision(
+                        "ledger_hold", "review_cycle_reserved_route_immutable", copy.deepcopy(old)))
                 return LedgerDecision(old["decision"], "replay", copy.deepcopy(old))
             state = self._subject(data, subject_branch)
             rows = [row for row in data["rows"].values() if row["subject_branch"] == subject_branch]
@@ -865,7 +1205,14 @@ class ReviewCycleLedger:
                 and row["decision"] == "reserved"
                 and effective_outcome_class(data, row) != PassOutcomeClass.INFRA_STOP.value
             ]
-            number = len(charged) + 1
+            extra_legacy = 0
+            if kind != "analysis":
+                if extra_charged_rounds is not None:
+                    extra_legacy = extra_charged_rounds
+                elif self.repo is not None:
+                    extra_legacy = _authenticated_legacy_predecessor_charges(self.repo, data, subject_branch, kind)
+            number = len(charged) + extra_legacy + 1
+            route, route_mode = _bind_route(self.policy, kind, number, requested_route)
             proposal = None
             status, reason = "reserved", ""
             threshold = self.policy.threshold(kind)
@@ -927,15 +1274,20 @@ class ReviewCycleLedger:
                 "completion": None,
                 "proposal": proposal or {},
                 "loud_decision": proposal is not None,
-                "required_route": _required_route(self.policy, kind, number),
+                "required_route": route,
                 "listed_open_only": kind == "gate" and number == threshold,
                 "listed_blocking_ids": (state["last_gate"] or {}).get("blocking_ids", []),
                 "activated_at": data["activated_at"],
                 "issued_sequence": data["issuance_sequence"],
                 "approval_threshold": threshold,
             }
+            if route_mode is not None:
+                # v2 rows only; v1 rows stay byte-identical to their history.
+                row["route_mode"] = route_mode
+                row["route_requested"] = requested_route is not None
             if status == "approval_required":
-                row["announcement"] = self._announcement(data, subject_branch, kind, number)
+                row["announcement"] = self._announcement(data, subject_branch, kind, number,
+                                                         extra_legacy=extra_legacy)
                 row["loud_decision"] = True
             if completed_gates:
                 row["previous_gate_dispatch_id"] = completed_gates[-1]["dispatch_id"]
