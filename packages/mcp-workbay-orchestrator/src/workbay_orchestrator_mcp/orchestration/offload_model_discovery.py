@@ -1068,7 +1068,9 @@ def _resolve_from_listing(
         if failure_cause:
             # Exit 0 and zero slugs must not look like an empty catalogue (OBS-08).
             _LOGGER.warning("%s", failure_cause)
-    native_caps: tuple[tuple[str, str], ...] | None = ()
+    spec = backend_registry.BACKENDS.get(backend_id)
+    has_native_producer = bool(getattr(spec, "native_metadata_producer_path", None))
+    native_caps: tuple[tuple[str, str], ...] | None = () if has_native_producer else None
     native_efforts: tuple[tuple[tuple[str, str], tuple[str, ...]], ...] | None = None
     native_version: str | None = None
     native_captured_at: float | None = None

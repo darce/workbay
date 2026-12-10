@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Callable, Literal, Mapping, cast
 
 from fastmcp import FastMCP
-from pydantic import Field
+from pydantic import Field, StrictBool
 from workbay_handoff_mcp.bounded_call import BoundedCallDeadlineError, validate_timeout_seconds
 from workbay_handoff_mcp.coordination_declaration import ExecutionDomain
 from workbay_protocol import BRAND_NAME, HARNESS_CONTRACT_RELPATH, INSTRUCTIONS_RELPATH
@@ -575,17 +575,27 @@ def plan_dag(
     return wave_scheduler.plan_dag(spec_path, states_path, active_lanes, width=width)
 
 
-def fleet_tree(root_id: str | None = None, limit: int = 200, byte_cap: int = 65_536) -> dict[str, Any]:
-    """Return bounded lineage from live read-only host observations."""
-    from workbay_orchestrator_mcp.orchestration.fleet_lineage import (
-        bound_tree_bytes,
-        build_lineage_tree,
-        read_lineage_snapshot,
-    )
+def fleet_tree(
+    root_id: str | None = None,
+    limit: int = 200,
+    byte_cap: int = 65_536,
+    active_only: StrictBool = False,
+    task_ref: str | None = None,
+) -> dict[str, Any]:
+    """Return bounded lineage from live read-only host observations.
 
+    ``active_only`` and ``task_ref`` are pushed into the SQLite lane read, so
+    terminal history never consumes ``limit``; the envelope reports ``filters``.
+    """
+    from workbay_orchestrator_mcp.orchestration import fleet_lineage
+
+    # Fail closed before any host read; a coerced filter would widen the view.
+    filters = fleet_lineage.validate_lineage_filters(active_only, task_ref)
     runtime = get_runtime_config()
-    snapshot = read_lineage_snapshot(runtime.workspace_root, runtime=runtime)
-    return bound_tree_bytes(build_lineage_tree(snapshot, root_id=root_id, limit=limit), byte_cap)
+    snapshot = fleet_lineage.read_lineage_snapshot(runtime.workspace_root, runtime=runtime, **filters)
+    return fleet_lineage.bound_tree_bytes(
+        fleet_lineage.build_lineage_tree(snapshot, root_id=root_id, limit=limit, **filters), byte_cap
+    )
 
 
 worker_reports = _lanes.worker_reports
@@ -749,7 +759,7 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
     ),
     "host_reservation": "Manage leased host reservations through the VM authority; reserve/renew/release mutate the VM-side store and are not read-only. Returns typed success, refusal, configuration, transport, lock-timeout, or invalid-response outcomes.",
     "lane_status": "Read a bounded snapshot of non-terminal lane status using read-only census helpers. Optional task_ref limits the snapshot to one task; limit defaults to 20 and is clamped to 50; byte_cap defaults to 24576 and is clamped to 1024–65536. The call does not advance the persistent census window and returns truncation metadata.",
-    "fleet_tree": "Read live host lineage as a deterministic graph of sessions, tasks, lanes, passes and jobs. Optional root_id follows containment and lineage edges; limit defaults to 200 (1–2000), byte_cap to 65536 (1024–65536). Missing or ambiguous evidence remains unknown. No SSH, provisioning, cache writes or reaping.",
+    "fleet_tree": "Read live host lineage as a deterministic graph of sessions, tasks, lanes, passes and jobs. Optional root_id follows containment and lineage edges; limit defaults to 200 (1–2000), byte_cap to 65536 (1024–65536). active_only=true keeps only lanes the ledger reports non-terminal (manifest lanes/passes need a live ledger row); task_ref keeps one task. Both filter inside the SQLite read, so terminal history never consumes limit; the envelope reports filters. Missing or ambiguous evidence remains unknown. No SSH, provisioning, cache writes or reaping.",
     "list_available_backends": "List supported execution backends and their capabilities. By default includes probed is_available plus availability_state/detail per backend so skills can route safely. Probing is NOT cheap: remote backends each make an SSH round-trip to the gate VM and openrouter-remote additionally calls an external HTTPS key-info endpoint, so a cold call can take tens of seconds. Probes are bounded — per-probe deadline 20s (WORKBAY_BACKEND_PROBE_TIMEOUT_S) and aggregate deadline 45s (WORKBAY_BACKEND_PROBE_AGGREGATE_TIMEOUT_S); backends that miss a deadline report availability_state=unknown with is_available=false. Pass probe=false for the cheap static declaration-only view (no SSH, no network, no subprocesses).",
     "get_metrics_summary": (
         "Return an ACE metrics snapshot for the active task covering token burn, context pressure, FTS5 "

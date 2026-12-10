@@ -44,7 +44,7 @@ from .review_cycle_ledger import (
     published_slug_effort,
 )
 from .review_loop_fsm import ExecutableCounterexample, ReviewLoopPhase
-from .review_ratchet import at_review_source, review_source_ref
+from .review_ratchet import _short_branch, at_review_source, review_source_ref
 from .transport_ref import is_transport_ref
 from .validation_gate_bridge import (
     BridgeStepResult,
@@ -3294,6 +3294,10 @@ def _preceding_subject(repo: Path, state_dir: Path, prior_pass: str, branch: str
                          # A git-derived hold (holder_blocks) is never discharged by a prior review.
                          and retained.holding[0].get("blocks") not in (True, "unknown"))
         return SubjectResolution("continuation_proven", subject, retained.holding) if previous_only else retained
+    if retained.status == "continuation_proven" and retained.same_task_terminal_continuation:
+        continued = _same_task_preceding_review(identity, branch, retained)
+        if continued is not None:
+            return continued
     if retained.holding and any(row.get("subject") != subject for row in retained.holding):
         named = _named_subject_holders(repo, orchestrator_root, list(retained.holding))
         return SubjectResolution("held_missing_proof", subject, retained.holding,
@@ -3307,6 +3311,34 @@ def _preceding_subject(repo: Path, state_dir: Path, prior_pass: str, branch: str
     named = _named_subject_holders(repo, orchestrator_root, [holder])
     return SubjectResolution("held_missing_proof", subject, (holder,),
                              "authenticated preceding review subject continuation proof", holders=tuple(named))
+
+
+def _same_task_preceding_review(identity: dict, branch: str, retained: SubjectResolution) -> SubjectResolution | None:
+    """The replacement's own published review continues its typed same-task account.
+
+    ``retained`` was authorized by ``_terminal_same_task_continuation`` (the
+    typed marker), so the incoming branch is charged to the terminal, settled
+    account ``retained.subject_branch``. A review pass published from the
+    incoming branch itself does not name a new subject:
+
+    * a gate/external review receipt names the charged account explicitly
+      (``review_cycle_subject_branch``) and must name exactly that account;
+    * an internal-review receipt names only its branch; it is charged to the
+      retained account, never reset to the incoming branch.
+
+    Every retained row must charge that same account. Anything else (another
+    branch's receipt, a foreign or different subject, a missing account)
+    returns ``None`` so the unchanged fail-closed paths decide.
+    """
+    account = retained.subject_branch
+    if not isinstance(account, str) or not account or identity.get("branch") != branch:
+        return None
+    if any(row.get("subject") != account for row in retained.holding):
+        return None
+    named = identity.get("review_cycle_subject_branch")
+    if named and named != account:
+        return None
+    return SubjectResolution("continuation_proven", account, retained.holding, same_task_terminal_continuation=True)
 
 
 def canonical_subject(repo: Path, state_dir: Path, *, task_ref: str, branch: str,
@@ -3733,6 +3765,12 @@ class SubjectResolution:
     #: Typed refusal cause when held (HG01-F2): holder_blocks, subject_lineage_mismatch,
     #: subject_lineage_ambiguous or subject_lineage_unreadable.
     reason: str | None = None
+    #: True only when ``_terminal_same_task_continuation`` authorized this
+    #: ``continuation_proven`` (a pinned same-task replacement charged to a
+    #: terminal, settled account it is not named after). Only this marker lets
+    #: ``_preceding_subject`` accept the replacement's own published review
+    #: receipt; it never widens any other continuation.
+    same_task_terminal_continuation: bool = False
 
 
 class HolderLedgerUnavailable(ValueError):
@@ -4016,10 +4054,98 @@ def retained_subject_resolution(repo: Path, branch: str, proof: dict | None = No
         # Charge the lineage account: a re-registered lane of the same task or
         # an unregistered branch continues the subject its tip descends from.
         return SubjectResolution("continuation_proven", lineage.subject, rows)
+    if proof is not None and _terminal_same_task_continuation(lineage, proof, branch, holding):
+        # A pinned same-task replacement of a terminal, settled source: typed so
+        # its own later review receipts keep charging this account.
+        return SubjectResolution("continuation_proven", lineage.subject, rows, same_task_terminal_continuation=True)
     return SubjectResolution("held_missing_proof", None if (proof is None and foreign_task) else lineage.subject, rows,
                              "authenticated source-time task, scope and continuation proof",
                              holders=tuple(_named_subject_holders(repo, root, list(rows))),
                              reason="subject_lineage_mismatch")
+
+
+def _terminal_same_task_continuation(lineage, proof: dict | None, branch: str, holding: list) -> bool:
+    """A pinned replacement lane continues its own task's terminal, settled account.
+
+    Without this a task whose previous branch was closed and settled (its
+    receipt reconciled, its unlanded tips discarded) could never dispatch
+    again from a freshly pinned branch at the same base: the retained receipt
+    charges the old subject and the authenticated proof names the new one.
+    Every condition is required (SECD-05, finding 31645):
+
+    * no holder holds (``holding`` is empty);
+    * the proof names a task, every charged receipt was issued for exactly that
+      task, and the registry binds the incoming branch to exactly that task
+      (positive evidence: an unregistered incoming branch never qualifies);
+    * the charged subject itself is not the incoming branch and, in the same
+      snapshot, its holder is readable, no transport sourced from that branch
+      is unsettled, and it is registered only by terminal rows of that task
+      (``Lineage.terminal_settled_sources``), so a multi-hop
+      ``old -> r2 -> r3`` lineage validates ``old`` as well as ``r2``;
+    * every other charged receipt's source branch is likewise terminal and
+      settled for that task;
+    * a charged receipt from the incoming branch itself (the replacement's own
+      earlier pass, stamped by ``shell_reserve``) counts only when its issuer
+      is a registry row of that task on the incoming branch: the incoming
+      lane's own row, or a terminal predecessor row of a re-registered lane
+      (``_own_continuation_issuer``); an unstamped, foreign or live sibling
+      issuer refuses.
+
+    The round account of ``lineage.subject`` is charged, never reset.
+    """
+    if proof is None or holding or lineage.status != "retained" or not lineage.receipts:
+        return False
+    task = proof.get("task_ref")
+    if not isinstance(task, str) or not task:
+        return False
+    if lineage.incoming_tasks != (task,):
+        return False
+    charged = lineage.charged_tasks
+    if len(charged) != len(lineage.receipts) or any(item != task for item in charged):
+        return False
+    incoming = _short_branch(branch)
+    subject = _short_branch(lineage.subject)
+    settled = lineage.terminal_settled_sources
+    if not incoming or not subject or subject == incoming or (task, subject) not in settled:
+        return False
+    for row in lineage.receipts:
+        source = _short_branch(row.get("source_branch"))
+        if not source or _short_branch(row.get("subject")) != subject:
+            return False
+        if source == incoming:
+            if not _own_continuation_issuer(row, task, proof.get("lane_id"), lineage.incoming_lane_identities):
+                return False
+        elif (task, source) not in settled:
+            return False
+    return True
+
+
+def _own_continuation_issuer(row: dict, task: str, proof_lane: object,
+                             identities: tuple[tuple[str, str, int | None, bool], ...]) -> bool:
+    """The incoming branch's own receipt was issued by a registry row of ``task`` on the incoming branch.
+
+    The issuer comes from the receipt's issuer stamp (``source_issuer`` or
+    ``managed_identity``), never from its subject proof. It must name
+    ``task`` and a ``(task_ref, lane_id, id, is_terminal)`` registry row on the
+    incoming branch in the same snapshot (an unstamped row id matches that
+    lane's rows). The issuer lane equals the proof's lane when the proof names
+    one, except for a terminal predecessor of a re-registered replacement
+    branch (``new-r1`` closed, ``new-r2`` active): then every matching row must
+    be terminal, so a live sibling lane can never impersonate it. Fails closed.
+    """
+    issuer_task, issuer_lane = row.get("source_task_ref"), row.get("source_lane_id")
+    issuer_row = row.get("source_lane_row_id")
+    if issuer_task != task or not isinstance(issuer_lane, str) or not issuer_lane:
+        return False
+    if issuer_row is not None and type(issuer_row) is not int:
+        return False
+    matches = [terminal for row_task, row_lane, row_id, terminal in identities
+               if (row_task, row_lane) == (task, issuer_lane) and (issuer_row is None or issuer_row == row_id)]
+    if not matches:
+        return False
+    if proof_lane is None or issuer_lane == proof_lane:
+        return True
+    return all(terminal is True for terminal in matches)
 
 
 def _require_resolved_subject(result: SubjectResolution) -> str:
@@ -4140,9 +4266,14 @@ def _reanchor_diagnosis(repo: Path, orchestrator_root: Path, lane: dict, integra
     Only a pinned binding whose base the integration has moved past is
     diagnosed; otherwise the record is unchanged. Diagnosis never refuses the
     mint: an unverifiable condition is reported under its refusal reason.
+    A ``dispatch_receipt_exists`` refusal also names its receipt verdict in
+    ``receipt_blocker``: ``dispatch_receipt_model_started`` (a model ran on the
+    old binding: re-provision) or ``dispatch_receipt_unverified`` (no
+    orchestrator proof the dispatch stopped before the model: reconcile it).
     """
     from .review_ratchet import (
         RatchetRefused,
+        _binding_dispatch_reanchor_blocker,
         _short_branch,
         derive_task_subject,
         task_subject_binding,
@@ -4164,6 +4295,17 @@ def _reanchor_diagnosis(repo: Path, orchestrator_root: Path, lane: dict, integra
     moved = f"task subject pinned at {pinned['base_sha']}; {integration} moved to {landed}"
     if blocker is None:
         return dict(reanchor_blocker=None, detail=f"{moved}; every re-anchor condition holds: re-upsert the lane")
+    if blocker == "dispatch_receipt_exists":
+        try:
+            receipt_blocker = _binding_dispatch_reanchor_blocker(repo, pinned)[0]
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            receipt_blocker = None
+        # The receipts changed between the two reads; nothing is proven either way.
+        receipt_blocker = receipt_blocker or "dispatch_receipt_unverified"
+        action = (f"re-provision the lane at {landed}" if receipt_blocker == "dispatch_receipt_model_started"
+                  else f"reconcile the old binding's dispatch receipt or re-provision the lane at {landed}")
+        return dict(reanchor_blocker=blocker, receipt_blocker=receipt_blocker,
+                    detail=f"{moved}; re-anchor refused: {blocker} ({receipt_blocker}); {action}")
     return dict(reanchor_blocker=blocker,
                 detail=f"{moved}; re-anchor refused: {blocker}; re-provision the lane at {landed}")
 

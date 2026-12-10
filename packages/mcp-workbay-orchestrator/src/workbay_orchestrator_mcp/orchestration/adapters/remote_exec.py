@@ -49,6 +49,7 @@ from contextlib import ExitStack
 from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import datetime, timezone
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Callable, Literal, TypedDict
 
 from workbay_protocol import reasoning_effort as model_routing
@@ -261,6 +262,365 @@ _VM_ADMISSION_SCOPE_RE = re.compile(
     r"(?P<memory_field>memory_current)=(?P<memory_value>[0-9]+))"
 )
 _VM_PID_SATURATION_RE = re.compile(r"\bvm_pid_saturation\b")
+
+# Exit 78 is remote_agent.sh's shared pre-model refusal status (issue #65). Each
+# producer cause keeps its own typed reason; WORKBAY_REMOTE_GATE_HOST advice is
+# reserved for the host guard (or a silent exit) [OBS-08][SECD-05]. The
+# boundary-runtime verdicts are NOT exit-78 producers: _boundary_runtime_resolve
+# refuses with exit 7 (_RC_POLICY_REFUSED) and is decoded on that path
+# (_classify_boundary_policy_refusal). Every reason either decoder emits must be
+# on pass_outcome_class.REMOTE_PRE_MODEL_REFUSAL_REASONS, the single
+# authoritative allow-list. It is read lazily (_pre_model_refusal_allow_list) so
+# importing this adapter never loads pass_outcome_class / offload_pass and the
+# handoff settlement stack they pull in.
+_GENERIC_PRE_MODEL_REFUSAL_REASON = "remote_pre_model_refusal"
+_EXIT_78_LEGACY_REASONS = frozenset(
+    {
+        "remote_companion_config_missing",
+        "remote_flock_unavailable",
+        "remote_snapshot_refusal",
+        "remote_host_unconfigured",
+    }
+)
+_EXIT_78_CONFIG_MISSING_RE = re.compile(r"\bconfig_missing[ \t]+(scripts/vm/\S+)", re.IGNORECASE)
+_EXIT_78_HOST_UNCONFIGURED_RE = re.compile(
+    r"\b(?:workbay_)?remote_gate_host\b|\bhost\b.*\b(?:not configured|unconfigured)\b"
+)
+_EXIT_78_FIELD_RE = re.compile(
+    r"\b(expected|found|expected_major|found_major|error_type|module|source|scope|expected_version|pin)"
+    r"=([^\s,;()]+)"
+)
+_EXIT_78_DIAGNOSTIC_MAX_CHARS = 400
+# Host-side instrumentation remote_agent.sh prints AFTER the remote exit, for
+# exit 78 and exit 7 alike: the post-SSH / post-submit phase stamps, the phases
+# fetch and summary, the EXIT trap's review-cycle echo, the transient cleanup
+# notice and the job-lock race bash reports (``/bin/bash: line 1: ...`` on the
+# VM's login shell, ``bash: line 1: ...`` / ``bash: ...`` under stock OpenSSH).
+# Only these explicit trailers are dropped when locating the terminating
+# refusal line; every other line is evidence, so a real refusal is never
+# skipped past. The remote _remote_agent_exit_hook (nonzero-exit header plus
+# stderr/run-log tails) is installed after every body exit-78 site, so it is
+# never an exit-78 trailer; the exit-7 decoder handles it explicitly.
+_HOST_POST_EXIT_TRAILER_RES: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^remote_agent: review_cycle \{.*\}$"),
+    re.compile(r"^remote_agent: phase (?:ssh_return_ts|submit_return_ts)\b"),
+    re.compile(r"^remote_agent: phases (?:written ->|summary rc=)"),
+    re.compile(r"^remote_agent: no phases json fetched\b"),
+    re.compile(r"^remote_agent: dispatch transient cleanup failed\b"),
+    re.compile(r"^(?:/\S*/)?bash: (?:line \d+: )?.*\.jobs/.*\.lock: No such file or directory$"),
+)
+# Exit 7 only: remote_agent.sh runs fetch_result/debug/stream/selfverify/
+# uncommitted/provenance after SSH returns whenever rc is neither 75 nor 78, so
+# their "written ->" / "no ... fetched" lines trail an exit-7 refusal (never an
+# exit-78 one, where they stay evidence).
+_EXIT_7_FETCH_TRAILER_RES: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"^remote_agent: (?:result|debug log|agent stream|self-verify result|uncommitted remainder"
+        r"|provenance receipt) written -> "
+    ),
+    re.compile(
+        r"^remote_agent: no (?:result json|debug log|agent stream|self-verify result|uncommitted remainder"
+        r"|provenance receipt) fetched\b"
+    ),
+)
+# _remote_agent_exit_hook -> _emit_nonzero_exit_diagnostics on a remote exit 7:
+# the header, then optional tail blocks whose content is agent/run-log output
+# (untrusted, never verdict evidence).
+_EXIT_7_HOOK_HEADER = "remote_agent: nonzero exit 7 — remote diagnostics follow"
+_EXIT_HOOK_TAIL_HEADERS = frozenset({"remote_agent: agent stderr tail:", "remote_agent: run log tail:"})
+_EXIT_78_REFRESH_RUNTIME_ADVICE = (
+    "Run `workbay update --target .` and check that no stale `.venv/bin/mcp-workbay-*` "
+    "entry point shadows the pinned runtime before re-dispatching."
+)
+
+
+def _pre_model_refusal_allow_list() -> frozenset[str]:
+    """Read pass_outcome_class's authoritative allow-list at call time."""
+    from ..pass_outcome_class import REMOTE_PRE_MODEL_REFUSAL_REASONS
+
+    return REMOTE_PRE_MODEL_REFUSAL_REASONS
+
+
+def _remote_pre_model_refusal_reason(raw_payload: object) -> str | None:
+    """Lazy proxy for pass_outcome_class.remote_pre_model_refusal_reason."""
+    from ..pass_outcome_class import remote_pre_model_refusal_reason
+
+    return remote_pre_model_refusal_reason(raw_payload)
+
+
+@dataclass(frozen=True)
+class Exit78Refusal:
+    """One decoded pre-model refusal: typed reason, operator text and evidence.
+
+    Produced for every exit 78 and for the exit-7 boundary-runtime verdicts.
+    """
+
+    reason: str
+    summary: str
+    blocker: str
+    raw_payload: dict[str, Any] | None = None
+
+
+def _exit_78_diagnostic(line: str) -> str:
+    """Bound one stderr line for operator text; drop control characters."""
+    text = "".join(ch if ch.isprintable() else "?" for ch in line.strip())
+    if len(text) > _EXIT_78_DIAGNOSTIC_MAX_CHARS:
+        text = text[: _EXIT_78_DIAGNOSTIC_MAX_CHARS - 3] + "..."
+    return text
+
+
+def _is_host_post_exit_trailer(line: str, extra: tuple[re.Pattern[str], ...] = ()) -> bool:
+    return any(pattern.match(line) for pattern in (*_HOST_POST_EXIT_TRAILER_RES, *extra))
+
+
+def _refusal_stderr_lines(
+    stderr_text: str, extra_trailers: tuple[re.Pattern[str], ...] = ()
+) -> tuple[list[str], list[str]]:
+    """Return (every printed line, lines up to the terminating refusal line).
+
+    Only explicit host post-exit trailers (plus ``extra_trailers`` for the
+    caller's exit code) are popped off the end; anything else stops the scan,
+    so an unrecognised refusal is never skipped past.
+    """
+    text = stderr_text if isinstance(stderr_text, str) else ""
+    printed = [line.strip() for line in text.splitlines() if line.strip()]
+    lines = list(printed)
+    while lines and _is_host_post_exit_trailer(lines[-1], extra_trailers):
+        lines.pop()
+    return printed, lines
+
+
+def _exit_7_refusal_lines(stderr_text: str) -> list[str] | None:
+    """Exit-7 stderr up to the terminating body line, or None when ambiguous.
+
+    Pops the shared and exit-7 ``fetch_*`` host trailers, then drops the
+    remote exit hook block: the ``nonzero exit 7`` header and everything after
+    it, but only when the header ends the stderr (no tails) or is directly
+    followed by a tail header. A header followed by any other line is not the
+    hook's block and is left as evidence. The hook prints its header once per
+    run, so more than one header means tail content repeats it: the block's
+    boundary is then unprovable and the caller must not decode (fail-closed).
+    """
+    _printed, lines = _refusal_stderr_lines(stderr_text, _EXIT_7_FETCH_TRAILER_RES)
+    headers = [index for index, line in enumerate(lines) if line == _EXIT_7_HOOK_HEADER]
+    if len(headers) > 1:
+        return None
+    if headers:
+        idx = headers[0]
+        if idx == len(lines) - 1 or lines[idx + 1] in _EXIT_HOOK_TAIL_HEADERS:
+            lines = lines[:idx]
+    return lines
+
+
+# Ordered (cause, producer tokens): the first cause whose token appears in the
+# terminating line wins. Every token is printed by remote_agent.sh at an exit-78
+# producer site (exit-code adjacency pinned by
+# test_issue65_remote_exec_exit78_and_detached_rc75.py).
+_EXIT_78_CAUSE_TOKENS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("remote_companion_config_missing", ("config_missing",)),
+    ("remote_flock_unavailable", ("flock unavailable", "flock_unavailable", "flock required")),
+    ("remote_snapshot_refusal", ("snapshot_refusal=", "refusing to wipe")),
+    ("remote_vm_linger_disabled", ("vm_linger_disabled",)),
+    ("remote_production_history_unavailable", ("production_history_unavailable",)),
+    ("remote_production_context_runtime_missing", ("production_context_runtime_missing",)),
+    ("remote_reservation_reader_unavailable", ("reservation reader unavailable",)),
+)
+
+
+def _exit_78_line_cause(line: str) -> str | None:
+    """Map one stderr line to its exit-78 producer cause, if it names one."""
+    lowered = line.casefold()
+    for cause, tokens in _EXIT_78_CAUSE_TOKENS:
+        if any(token in lowered for token in tokens):
+            return cause
+    if _EXIT_78_HOST_UNCONFIGURED_RE.search(lowered):
+        return "remote_host_unconfigured"
+    return None
+
+
+def _refusal_payload(evidence: str, fields_found: dict[str, str], exit_code: int) -> dict[str, Any]:
+    payload: dict[str, Any] = {"pre_model_refusal_diagnostic": evidence, "remote_agent_exit_code": exit_code}
+    if fields_found:
+        payload["pre_model_refusal_fields"] = fields_found
+    return payload
+
+
+def _classify_exit_78_refusal(stderr_text: str) -> Exit78Refusal:
+    """Decode remote_agent.sh's exit-78 stderr into one typed pre-model refusal.
+
+    Pure and fail-closed. Pass the FULL stderr, never a character-bounded tail:
+    a long trailer must not truncate the refusal line it follows. Only the
+    terminating line decides the cause: the last non-empty stderr line after
+    dropping the explicit host post-exit trailers (``_HOST_POST_EXIT_TRAILER_RES``).
+    Every producer prints its refusal immediately before ``exit 78``, so an
+    earlier line (a non-fatal ``...; using legacy path`` notice, or any mention
+    of REMOTE_GATE_HOST) can never re-attribute a refusal whose own line is
+    unrecognised; that line is quoted verbatim as ``remote_pre_model_refusal``,
+    never as a missing host. Boundary-runtime verdicts are exit 7 producers, so
+    a boundary line here is likewise quoted verbatim as the generic refusal.
+
+    Empty stderr keeps the pre-#65 ``remote_host_unconfigured`` reading because
+    that is the contract existing callers and tests pin for a bare exit 78. It
+    is a compatibility default, not producer evidence: the real host guard
+    prints a WORKBAY_REMOTE_GATE_HOST line, and a few exit-78 sites exit
+    without any diagnostic. The detached submit path strips its
+    ``remote_job_submit_failed rc=78`` wrapper first, so both paths read an
+    empty diagnostic identically.
+    """
+    printed, lines = _refusal_stderr_lines(stderr_text)
+    if not printed:
+        cause, evidence = "remote_host_unconfigured", ""
+    elif not lines:
+        # Only trailers: something was printed, so never claim a missing host.
+        cause, evidence = _GENERIC_PRE_MODEL_REFUSAL_REASON, _exit_78_diagnostic(printed[-1])
+    else:
+        evidence = _exit_78_diagnostic(lines[-1])
+        cause = _exit_78_line_cause(lines[-1]) or _GENERIC_PRE_MODEL_REFUSAL_REASON
+    fields_found = dict(_EXIT_78_FIELD_RE.findall(evidence))
+    raw_payload: dict[str, Any] | None = None
+    if cause not in _EXIT_78_LEGACY_REASONS:
+        raw_payload = _refusal_payload(evidence, fields_found, _RC_HOST_UNCONFIGURED)
+
+    if cause == "remote_companion_config_missing":
+        # The companion check prints one line per missing file, contiguously,
+        # just before exiting; only that terminating block names the paths.
+        block: list[str] = []
+        for line in reversed(lines):
+            if _exit_78_line_cause(line) != cause:
+                break
+            block.append(line)
+        paths = [
+            _exit_78_diagnostic(path)
+            for line in reversed(block)
+            for path in _EXIT_78_CONFIG_MISSING_RE.findall(line)
+        ]
+        missing = _exit_78_diagnostic(", ".join(dict.fromkeys(paths))) or "scripts/vm/*"
+        return Exit78Refusal(
+            cause,
+            "local remote-agent companion missing (config_missing)",
+            f"remote_agent.sh config_missing (exit 78): {missing}. "
+            "Run workbay adopt-worktree or repair the local remote-agent companions before re-dispatching.",
+        )
+    if cause == "remote_flock_unavailable":
+        return Exit78Refusal(
+            cause,
+            "flock missing on the VM",
+            "flock unavailable on the remote VM (remote_agent.sh exit 78): "
+            "the VM image lacks util-linux/flock required for the same-branch "
+            "collision guard and the sandbox reaper lock — install util-linux "
+            "on the VM image.",
+        )
+    if cause == "remote_snapshot_refusal":
+        return Exit78Refusal(
+            cause,
+            "warm dirty sandbox snapshot refused",
+            "remote sandbox refused warm dirty snapshot (remote_agent.sh exit 78); "
+            "inspect the preserved salvage artifact before re-dispatching",
+            {"snapshot_refusal": True},
+        )
+    if cause == "remote_host_unconfigured":
+        return Exit78Refusal(
+            cause,
+            "remote gate host not configured",
+            "remote gate host not configured (remote_agent.sh exit 78); set "
+            "WORKBAY_REMOTE_GATE_HOST. Normally gated by the availability probe.",
+        )
+    if cause == "remote_production_history_unavailable":
+        return Exit78Refusal(
+            cause,
+            "lane production history unavailable",
+            f"remote_agent.sh production_history_unavailable (exit 78): {evidence}. "
+            "The lane's production admission history could not be read; repair the lane "
+            "admission/handoff store before re-dispatching.",
+            raw_payload,
+        )
+    if cause == "remote_production_context_runtime_missing":
+        return Exit78Refusal(
+            cause,
+            "production context runtime missing",
+            f"remote_agent.sh production_context_runtime_missing (exit 78): {evidence}. "
+            + _EXIT_78_REFRESH_RUNTIME_ADVICE,
+            raw_payload,
+        )
+    if cause == "remote_reservation_reader_unavailable":
+        return Exit78Refusal(
+            cause,
+            "host reservation reader unavailable",
+            f"remote_agent.sh reservation reader unavailable (exit 78): {evidence}. "
+            "Run workbay adopt-worktree or repair scripts/vm/host_reservation.py before re-dispatching.",
+            raw_payload,
+        )
+    if cause == "remote_vm_linger_disabled":
+        return Exit78Refusal(
+            cause,
+            "VM user linger disabled",
+            "remote_agent.sh vm_linger_disabled (exit 78): enable linger for the VM service user "
+            "(loginctl enable-linger) before re-dispatching.",
+            raw_payload,
+        )
+    return Exit78Refusal(
+        _GENERIC_PRE_MODEL_REFUSAL_REASON,
+        "remote_agent.sh refused pre-model (exit 78)",
+        f"remote_agent.sh refused pre-model (exit 78): {evidence}",
+        raw_payload,
+    )
+
+
+# _boundary_runtime_resolve prints ``remote_agent: <verdict> ...`` and the
+# remote body exits 7 (_RC_POLICY_REFUSED) before the model starts. Verdict
+# token -> typed reason; the token must be the terminating line's first word.
+_BOUNDARY_POLICY_REFUSAL_CAUSES: Mapping[str, str] = MappingProxyType(
+    {
+        "boundary_runtime_version_mismatch": "remote_boundary_runtime_version_mismatch",
+        "boundary_protocol_incompatible": "remote_boundary_protocol_incompatible",
+        "boundary_runtime_missing": "remote_boundary_runtime_missing",
+        "boundary_pin_conflicts_lane_source": "remote_boundary_pin_conflicts_lane_source",
+    }
+)
+_BOUNDARY_REFUSAL_LINE_RE = re.compile(r"^remote_agent: (boundary_[a-z_]+)(?:[ \t]|$)")
+
+
+def _classify_boundary_policy_refusal(stderr_text: str) -> Exit78Refusal | None:
+    """Decode an exit-7 boundary-runtime verdict, or None for any other exit 7.
+
+    Pure and fail-closed: only a terminating body line (after the explicit
+    host post-exit trailers, the exit-7 ``fetch_*`` trailers and the remote
+    exit hook block, see _exit_7_refusal_lines) that starts with one of
+    _boundary_runtime_resolve's verdicts is decoded. Hook tail content is
+    never evidence. Every other exit 7 keeps the existing policy_refused
+    contract untouched.
+    """
+    lines = _exit_7_refusal_lines(stderr_text)
+    if not lines:
+        return None
+    match = _BOUNDARY_REFUSAL_LINE_RE.match(lines[-1])
+    token = match.group(1) if match else None
+    cause = _BOUNDARY_POLICY_REFUSAL_CAUSES.get(token) if token else None
+    if cause is None:
+        return None
+    evidence = _exit_78_diagnostic(lines[-1])
+    fields_found = dict(_EXIT_78_FIELD_RE.findall(evidence))
+    raw_payload = _refusal_payload(evidence, fields_found, _RC_POLICY_REFUSED)
+
+    def detail(*keys: str) -> str:
+        return " ".join(f"{key}={fields_found[key]}" for key in keys if key in fields_found) or evidence
+
+    if cause == "remote_boundary_runtime_version_mismatch":
+        summary, shown, advice = "boundary runtime version mismatch", detail("expected", "found"), ""
+    elif cause == "remote_boundary_protocol_incompatible":
+        summary, shown, advice = "boundary protocol incompatible", detail("expected_major", "found_major"), ""
+    elif cause == "remote_boundary_runtime_missing":
+        summary, shown = "boundary runtime missing", detail("module", "error_type")
+        advice = "Provision the WorkBay boundary runtime or set WORKBAY_REMOTE_BOUNDARY_PYTHON. "
+    else:
+        summary, shown = "boundary pin conflicts with lane source", detail("pin", "source")
+        advice = "Unset WORKBAY_REMOTE_BOUNDARY_PYTHON for this checkout. "
+    return Exit78Refusal(
+        cause,
+        summary,
+        f"remote_agent.sh {token} (exit 7): {shown}. {advice}{_EXIT_78_REFRESH_RUNTIME_ADVICE}",
+        raw_payload,
+    )
 
 
 def _remote_lane_key_for_branch(branch: str) -> str:
@@ -1174,7 +1534,18 @@ def _detached_begin_result(
     stderr = (completed.stderr or "").strip()
     # A native admission refusal precedes queue publication. A transport
     # exit or unusable success reply alone says nothing about acceptance.
-    native_stderr = stderr.removeprefix(f"remote_job_submit_failed rc={close_rc} ")
+    # submit_only wraps a failed submit as ``remote_job_submit_failed rc=N``
+    # plus `` <stderr>`` only when stderr was non-empty; strip both shapes so
+    # an empty diagnostic reads the same as on the attached path.
+    native_stderr = re.sub(rf"\Aremote_job_submit_failed rc={close_rc}(?=\s|\Z)", "", stderr).lstrip()
+    # Exit 78 is decoded by the same classifier as attached runs (issue #65).
+    # The diagnosis is evidence only: it never decides submit custody below.
+    exit_78 = _classify_exit_78_refusal(native_stderr) if close_rc == _RC_HOST_UNCONFIGURED else None
+    exit_78_payload = (
+        {"exit_78_refusal": {"reason": exit_78.reason, "summary": exit_78.summary, "blocker": exit_78.blocker}}
+        if exit_78 is not None
+        else {}
+    )
     refused = (
         close_rc == 75
         and re.search(
@@ -1202,7 +1573,7 @@ def _detached_begin_result(
         result = _ledger_update_deferred_result(
             backend_id, identity, details=detail, ambiguous=True, defer_reason=defer_reason
         )
-        payload = {**result.raw_payload, "failure_reason": "remote_job_launch_no_receipt"}
+        payload = {**result.raw_payload, "failure_reason": "remote_job_launch_no_receipt", **exit_78_payload}
         if close_rc == 0 and (completed.stdout or "").strip():
             payload.update(outcome="error", remote_job_submit_error="remote_job_submit_invalid_response")
         return replace(result, raw_payload=payload)
@@ -1267,15 +1638,17 @@ def _detached_begin_result(
     detail = stderr or f"remote job submit exited {close_rc}"
     return BackendResult(
         handoff_action="needs_guidance",
-        summary=f"{backend_id} detached job submit failed",
+        summary=f"{backend_id} detached job submit failed"
+        + (f": {exit_78.summary}" if exit_78 is not None else ""),
         details=detail,
-        blockers=["remote_job_submit_failed"],
+        blockers=["remote_job_submit_failed", *([exit_78.blocker] if exit_78 is not None else [])],
         raw_payload={
             "outcome": "error",
             "remote_job_submit_error": detail,
             "job_id": identity.job_id,
             "attempt": identity.attempt,
             "remote_exec_mode": "detached",
+            **exit_78_payload,
         },
     )
 
@@ -2187,7 +2560,7 @@ def _stream_event_dict(line: str) -> dict[str, Any] | None:
     """Parse one JSONL line as an object, or None when it cannot be read."""
     try:
         event = json.loads(line)
-    except (json.JSONDecodeError, TypeError, ValueError):
+    except (json.JSONDecodeError, TypeError, ValueError, RecursionError):
         return None
     return event if isinstance(event, dict) else None
 
@@ -2244,35 +2617,61 @@ def _stream_line_is_tool_work(line: str) -> bool:
     return _stream_update_kind(line) in _TOOL_CALL_UPDATE_KINDS
 
 
+def _is_cli_usage_sidecar(event: Any) -> bool:
+    """True for the VM-appended ``workbay.cli_usage`` telemetry record.
+
+    The record is host-bound usage telemetry, not agent stream evidence. It
+    must never count as a tool event nor as a scored stream line [CAL-02].
+    """
+    return isinstance(event, dict) and event.get("type") == _CLI_USAGE_RECORD_TYPE
+
+
 def _score_stream_tool_call_updates(stream_file: Path) -> tuple[int | None, str | None]:
-    """Score tool-work events and retain why a stream is unknown."""
+    """Score tool-work events and retain why a stream is unknown.
+
+    Records are LF-framed only: ``str.splitlines`` would also split on
+    U+2028/U+0085/form feed, which valid JSON strings may carry raw, and turn
+    one readable event into two unreadable halves. A ``workbay.cli_usage``
+    sidecar is excluded before scoring, so a stream holding nothing else stays
+    ``stream_unavailable`` exactly as before the sidecar existed. A zero beside
+    an unreadable record is unknown: that record may have been tool work.
+    """
     try:
         if not stream_file.is_file():
             return None, "stream_unavailable"
         if stream_file.stat().st_size > _RESULT_FILE_MAX_BYTES:
             return None, "stream_over_cap"
-        lines = stream_file.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+        with stream_file.open(encoding="utf-8-sig", errors="replace", newline="") as handle:
+            lines = handle.read().split("\n")
     except OSError:
         return None, "stream_unreadable"
     count = 0
     nonempty_lines = 0
     parsed_lines = 0
+    sidecar_lines = 0
     for line in lines:
         if not line.strip():
             continue
-        nonempty_lines += 1
         try:
-            json.loads(line)
-        except (json.JSONDecodeError, TypeError, ValueError):
-            pass
+            parsed = json.loads(line)
+        except (json.JSONDecodeError, TypeError, ValueError, RecursionError):
+            parsed_ok = False
         else:
+            if _is_cli_usage_sidecar(parsed):
+                sidecar_lines += 1
+                continue
+            parsed_ok = True
+        nonempty_lines += 1
+        if parsed_ok:
             parsed_lines += 1
         if _stream_line_is_tool_work(line):
             count += 1
     if not nonempty_lines:
-        return None, "empty_stream"
-    if nonempty_lines and not parsed_lines:
+        return None, "stream_unavailable" if sidecar_lines else "empty_stream"
+    if not parsed_lines:
         return None, "unparseable_stream"
+    if count == 0 and parsed_lines < nonempty_lines:
+        return None, "partially_unparseable_stream"
     return count, None
 
 
@@ -2445,7 +2844,7 @@ def _count_tool_events(source: Any, *, depth: int = 0) -> int:
         return sum(_count_tool_events(item, depth=depth + 1) for item in source)
     if not isinstance(source, dict):
         return 0
-    if _is_worker_result_document(source):
+    if _is_worker_result_document(source) or _is_cli_usage_sidecar(source):
         return 0
     if _dict_is_tool_event(source):
         return 1
@@ -5713,9 +6112,15 @@ def _remote_unavailable_result(
     while keeping ``handoff_action="needs_guidance"`` as the fail-safe default.
 
     A pre-model transport refusal carries one reason for diagnosis, retry
-    policy, and review-cycle settlement.
+    policy, and review-cycle settlement. The reason must be on
+    pass_outcome_class's authoritative allow-list (read lazily); an unlisted
+    one is stamped as the listed generic ``remote_pre_model_refusal`` so it can
+    never fall through to a charged verdict [SECD-05].
     """
     payload = _typed_payload(raw_payload)
+    if pre_model_refusal_reason is not None and pre_model_refusal_reason not in _pre_model_refusal_allow_list():
+        payload["pre_model_refusal_unlisted_reason"] = pre_model_refusal_reason
+        pre_model_refusal_reason = _GENERIC_PRE_MODEL_REFUSAL_REASON
     if pre_model_refusal_reason is not None:
         payload.update({
             "failure_reason": pre_model_refusal_reason,
@@ -6929,8 +7334,15 @@ def _receiver_num_turns_from_stream(stream_file: Path | None) -> int | None:
     return count_observed_turn_events(completed_events)
 
 
-def _token_usage_from_stream(stream_file: Path | None) -> dict[str, Any] | None:
-    """Recover the largest completed Codex turn usage without summing rollups."""
+def _token_usage_from_stream(
+    stream_file: Path | None, *, backend_id: str | None = "codex-remote"
+) -> dict[str, Any] | None:
+    """Recover usage from the bounded agent stream artifact.
+
+    Codex: the largest completed turn usage, never a sum of rollups. CLI-envelope
+    backends (``_CLI_USAGE_ENVELOPE_BACKENDS``): the largest usage envelope --
+    the VM's ``workbay.cli_usage`` sidecar or a raw CLI ``result`` line.
+    """
     if stream_file is None:
         return _harvest_miss(stream_file, "stream_absent")
     try:
@@ -6945,6 +7357,8 @@ def _token_usage_from_stream(stream_file: Path | None) -> dict[str, Any] | None:
         events = _iter_agent_stream_events(stream_file)
     except (RecursionError, ValueError) as exc:
         return _harvest_miss(stream_file, "parse_failed", error=type(exc).__name__)
+    if backend_id in _CLI_USAGE_ENVELOPE_BACKENDS:
+        return _cli_usage_from_events(stream_file, events)
     turns = [
         event["usage"]
         for _line, event in events
@@ -6989,6 +7403,323 @@ def _token_usage_from_stream(stream_file: Path | None) -> dict[str, Any] | None:
     return best
 
 
+
+#: Backends whose CLI prints ONE JSON usage envelope per turn (``--output-format
+#: json``) instead of a Codex ``turn.completed`` stream. The VM classifier keeps
+#: that outer envelope as a ``workbay.cli_usage`` stream record, because result
+#: promotion overwrites ``.agent-result.json`` with the inner handoff (T1).
+_CLI_USAGE_ENVELOPE_BACKENDS = frozenset({"claude-remote", "claude-api-remote", "agy-remote"})
+_CLI_USAGE_RECORD_TYPE = "workbay.cli_usage"
+_CLI_USAGE_KEYS = ("usage", "modelUsage", "stats", "usageMetadata")
+#: A turn interval longer than this is a clock fault, not a duration.
+_MAX_PLAUSIBLE_TURN_SECONDS = 7 * 24 * 3600
+
+
+def _first_count(src: Mapping[str, Any], *names: str) -> int | None:
+    for name in names:
+        count = _coerce_count(src.get(name))
+        if count is not None:
+            return count
+    return None
+
+
+def _anthropic_counts(src: Mapping[str, Any], *, camel: bool) -> dict[str, int | None] | None:
+    """Anthropic usage: ``input_tokens`` EXCLUDES cache reads and cache writes.
+
+    The canonical breakdown treats cached input as a subset of input, so the
+    cache counts are folded into ``input_tokens`` here and ``cached_input_tokens``
+    names the cache-read share. Nothing is double counted in the total.
+    """
+    names = (
+        ("inputTokens", "cacheCreationInputTokens", "cacheReadInputTokens", "outputTokens")
+        if camel
+        else ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens")
+    )
+    raw_input, cache_write, cache_read, output = (_coerce_count(src.get(name)) for name in names)
+    if raw_input is None and cache_write is None and cache_read is None and output is None:
+        return None
+    return {
+        "input_tokens": (raw_input or 0) + (cache_write or 0) + (cache_read or 0),
+        "cached_input_tokens": cache_read or 0,
+        "cache_write_input_tokens": cache_write or 0,
+        "output_tokens": output or 0,
+        "reasoning_output_tokens": 0,
+        "total_tokens": None,
+    }
+
+
+def _flat_counts(src: Mapping[str, Any]) -> dict[str, int | None] | None:
+    """Flat usage (AGY ``usage``, Gemini ``usageMetadata``): input already includes cache."""
+    counts = {
+        "input_tokens": _first_count(src, "input_tokens", "inputTokens", "prompt_tokens", "promptTokenCount"),
+        "cached_input_tokens": _first_count(
+            src, "cached_input_tokens", "cachedInputTokens", "cachedContentTokenCount"
+        ),
+        "cache_write_input_tokens": None,
+        "output_tokens": _first_count(
+            src, "output_tokens", "outputTokens", "completion_tokens", "candidatesTokenCount"
+        ),
+        "reasoning_output_tokens": _first_count(
+            src, "reasoning_output_tokens", "reasoningOutputTokens", "thoughtsTokenCount"
+        ),
+        "total_tokens": _first_count(src, "total_tokens", "totalTokens", "totalTokenCount"),
+    }
+    return counts if any(value is not None for value in counts.values()) else None
+
+
+def _summed_counts(parts: list[dict[str, int | None]]) -> dict[str, int | None] | None:
+    if not parts:
+        return None
+    summed: dict[str, int | None] = {}
+    for key in parts[0]:
+        values = [part.get(key) for part in parts]
+        # A total is only a vendor total when EVERY part reported one.
+        if key == "total_tokens" and any(value is None for value in values):
+            summed[key] = None
+        else:
+            summed[key] = sum(value or 0 for value in values)
+    return summed
+
+
+def _cli_envelope_candidates(record: Mapping[str, Any]) -> list[tuple[str, dict[str, int | None]]]:
+    candidates: list[tuple[str, dict[str, int | None]]] = []
+    usage = record.get("usage")
+    if isinstance(usage, Mapping):
+        anthropic = any(key in usage for key in ("cache_creation_input_tokens", "cache_read_input_tokens"))
+        counts = _anthropic_counts(usage, camel=False) if anthropic else _flat_counts(usage)
+        if counts is not None:
+            candidates.append(("result_usage", counts))
+    model_usage = record.get("modelUsage")
+    if isinstance(model_usage, Mapping):
+        parts = [
+            counts
+            for entry in model_usage.values()
+            if isinstance(entry, Mapping) and (counts := _anthropic_counts(entry, camel=True)) is not None
+        ]
+        summed = _summed_counts(parts)
+        if summed is not None:
+            candidates.append(("model_usage_sum", summed))
+    stats = record.get("stats")
+    models = stats.get("models") if isinstance(stats, Mapping) else None
+    if isinstance(models, Mapping):
+        parts = []
+        for entry in models.values():
+            tokens = entry.get("tokens") if isinstance(entry, Mapping) else None
+            if not isinstance(tokens, Mapping):
+                continue
+            counts = {
+                "input_tokens": _coerce_count(tokens.get("prompt")),
+                "cached_input_tokens": _coerce_count(tokens.get("cached")),
+                "cache_write_input_tokens": None,
+                "output_tokens": _coerce_count(tokens.get("candidates")),
+                "reasoning_output_tokens": _coerce_count(tokens.get("thoughts")),
+                "total_tokens": _coerce_count(tokens.get("total")),
+            }
+            if any(value is not None for value in counts.values()):
+                parts.append(counts)
+        summed = _summed_counts(parts)
+        if summed is not None:
+            candidates.append(("stats_models_sum", summed))
+    metadata = record.get("usageMetadata")
+    if isinstance(metadata, Mapping):
+        counts = _flat_counts(metadata)
+        if counts is not None:
+            candidates.append(("usage_metadata", counts))
+    return candidates
+
+
+def _cli_envelope_usage(record: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Normalize ONE Claude/AGY CLI usage envelope into the canonical shape.
+
+    The envelope may carry several views of the same spend (Claude ``usage`` is
+    the primary model, ``modelUsage`` every model; AGY ``usage`` and
+    ``stats.models``). They are alternatives, never addends: the largest positive
+    view wins and its ``basis`` is recorded [OBS-08].
+    """
+    best: tuple[int, str, dict[str, int | None], bool] | None = None
+    for basis, counts in _cli_envelope_candidates(record):
+        derived_total = (
+            (counts["input_tokens"] or 0) + (counts["output_tokens"] or 0) + (counts["reasoning_output_tokens"] or 0)
+        )
+        vendor_total = counts.get("total_tokens")
+        total = vendor_total if vendor_total else derived_total
+        if total <= 0 or total > _MAX_PLAUSIBLE_COUNT:
+            continue
+        if best is None or total > best[0]:
+            best = (total, basis, counts, not vendor_total)
+    if best is None:
+        return None
+    total, basis, counts, derived = best
+    breakdown = {
+        "input_tokens": counts["input_tokens"] or 0,
+        "cached_input_tokens": counts["cached_input_tokens"] or 0,
+        "output_tokens": counts["output_tokens"] or 0,
+        "reasoning_output_tokens": counts["reasoning_output_tokens"] or 0,
+        "total_tokens": total,
+    }
+    rec: dict[str, Any] = {
+        "total": breakdown,
+        "last": dict(breakdown),
+        "available": True,
+        "source": "remote_cli_usage_envelope",
+        "unit": "tokens",
+        "basis": basis,
+        "total_tokens_derived": derived,
+        "model_context_window": None,
+        # Same coarse provenance bucket as the debug-log scrape: the measured
+        # party wrote these counts; ``source``/``basis`` above keep it legible.
+        "usage_source": "observed",
+    }
+    if counts.get("cache_write_input_tokens"):
+        rec["cache_write_input_tokens"] = counts["cache_write_input_tokens"]
+    for name in ("duration_ms", "duration_api_ms", "num_turns"):
+        count = _coerce_count(record.get(name))
+        if count is not None:
+            rec[name] = count
+    cost = _finite_float(record.get("total_cost_usd"))
+    if cost is not None and cost >= 0:
+        rec["total_cost_usd"] = cost
+    session_id = record.get("session_id")
+    if isinstance(session_id, str) and session_id.strip() and len(session_id) <= 128:
+        rec["session_id"] = session_id.strip()
+    names: set[str] = set()
+    for container in (record.get("modelUsage"), (record.get("stats") or {}).get("models")
+                      if isinstance(record.get("stats"), Mapping) else None):
+        if isinstance(container, Mapping):
+            names.update(str(name)[:128] for name in container)
+    if names:
+        rec["models"] = sorted(names)[:32]
+    if isinstance(record.get("agent_rc"), int) and not isinstance(record.get("agent_rc"), bool):
+        rec["agent_rc"] = record["agent_rc"]
+    return rec
+
+
+def _cli_usage_from_events(
+    stream_file: Path, events: list[tuple[str, dict[str, Any]]]
+) -> dict[str, Any] | None:
+    """Largest usage envelope in the stream (sidecar or raw CLI result line)."""
+    envelopes = 0
+    best: dict[str, Any] | None = None
+    for _line, event in events:
+        event_type = _event_type(event)
+        if event_type not in (_CLI_USAGE_RECORD_TYPE, "result", None):
+            continue
+        if not any(isinstance(event.get(key), Mapping) for key in _CLI_USAGE_KEYS):
+            continue
+        envelopes += 1
+        usage = _cli_envelope_usage(event)
+        if usage is not None and (best is None or usage["total"]["total_tokens"] > best["total"]["total_tokens"]):
+            best = usage
+    if best is None:
+        reason = "no_cli_usage_record" if not envelopes else "no_positive_count"
+        return _harvest_miss(stream_file, reason, events=len(events), envelopes=envelopes)
+    best["usage_envelopes"] = envelopes
+    return best
+
+
+def harvest_remote_token_usage(
+    *,
+    debug_file: Path | None,
+    stream_file: Path | None,
+    backend_id: str | None,
+) -> dict[str, Any] | None:
+    """Canonical observed usage from a remote turn's fetched artifacts, or None.
+
+    Artifact-only: it needs no parsed result, so a turn whose ``result.json`` is
+    absent or unparseable (rc=4 salvage) still reports its spend (T4).
+    """
+    usage = None
+    if backend_id == "codex-remote" or backend_id in _CLI_USAGE_ENVELOPE_BACKENDS:
+        usage = _token_usage_from_stream(stream_file, backend_id=backend_id)
+    if usage is None and debug_file is not None:
+        usage = _token_usage_from_debug_log(debug_file)
+    return usage
+
+
+def _finite_float(value: Any) -> float | None:
+    """The JSON number as a finite float, or None.
+
+    Remote-authored numbers are unbounded: ``math.isfinite``/``float`` raise
+    ``OverflowError`` on an integer past the float range, and JSON admits
+    ``NaN``/``Infinity``. Neither may escape a telemetry read [B2].
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except (OverflowError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _timestamp_seconds(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return _finite_float(value)
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return _finite_float(parsed.timestamp())
+        except (ValueError, OverflowError, OSError):
+            return None
+    return None
+
+
+def _interval_seconds(start: Any, end: Any) -> float | None:
+    begin, finish = _timestamp_seconds(start), _timestamp_seconds(end)
+    if begin is None or finish is None:
+        return None
+    seconds = finish - begin
+    # A negative or absurd interval is a clock fault: report no duration, never a wrong one.
+    return round(seconds, 3) if 0 <= seconds <= _MAX_PLAUSIBLE_TURN_SECONDS else None
+
+
+def _phases_agent_turn_seconds(phases_file: Path | None) -> float | None:
+    if phases_file is None:
+        return None
+    try:
+        if not phases_file.is_file() or phases_file.stat().st_size > _RESULT_FILE_MAX_BYTES:
+            return None
+        record = json.loads(phases_file.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    phases = record.get("phases") if isinstance(record, dict) else None
+    turn = phases.get("agent_turn") if isinstance(phases, dict) else None
+    if not isinstance(turn, dict):
+        return None
+    return _interval_seconds(turn.get("start_ts"), turn.get("end_ts"))
+
+
+def remote_turn_duration_seconds(
+    *,
+    state: Mapping[str, Any] | None = None,
+    phases_file: Path | None = None,
+    token_usage: Mapping[str, Any] | None = None,
+) -> float | None:
+    """Non-negative wall-clock seconds of one remote turn, from VM evidence (T3).
+
+    Precedence: VM ``state.json`` ``started_at`` -> ``ended_at``/``finished_at``;
+    the VM phases record's ``agent_turn`` interval; the CLI usage envelope's
+    ``duration_ms``. None when no source yields a trustworthy interval.
+    """
+    if isinstance(state, Mapping):
+        end = state.get("ended_at") if state.get("ended_at") is not None else state.get("finished_at")
+        seconds = _interval_seconds(state.get("started_at"), end)
+        if seconds is not None:
+            return seconds
+    seconds = _phases_agent_turn_seconds(phases_file)
+    if seconds is not None:
+        return seconds
+    if isinstance(token_usage, Mapping):
+        millis = _coerce_count(token_usage.get("duration_ms"))
+        if millis is not None and millis / 1000.0 <= _MAX_PLAUSIBLE_TURN_SECONDS:
+            return round(millis / 1000.0, 3)
+    return None
+
+
 def _stamp_backend_result_token_usage(
     result: BackendResult,
     *,
@@ -7002,7 +7733,8 @@ def _stamp_backend_result_token_usage(
     ``_stamp_backend_result_path``). An existing ``token_usage`` always wins so a
     future transport that reports usage inline is never overwritten by a scrape.
     Codex counts completed stream turns; other backends keep the gateway debug
-    count. Turn evidence is stamped even when usage is already present, and is
+    count. Codex and the CLI-envelope backends (claude/agy) read usage from the
+    stream artifact first; every backend falls back to the gateway debug log. Turn evidence is stamped even when usage is already present, and is
     left unset when the relevant artifact does not carry it.
     """
     receiver_num_turns = (
@@ -7014,10 +7746,7 @@ def _stamp_backend_result_token_usage(
     )
     usage = None
     if not result.token_usage:
-        if backend_id == "codex-remote":
-            usage = _token_usage_from_stream(stream_file)
-        if usage is None and debug_file is not None:
-            usage = _token_usage_from_debug_log(debug_file)
+        usage = harvest_remote_token_usage(debug_file=debug_file, stream_file=stream_file, backend_id=backend_id)
     if usage is None and receiver_num_turns is None:
         return result
 
@@ -10343,9 +11072,7 @@ class RemoteExecAdapter(BackendAdapter):
             # reopen them under its receipt lock; a dictionary is never proof.
             raw["provider_refusal_proof"] = provider_refusal
             if not cycle_engine_owned:
-                from ..pass_outcome_class import remote_pre_model_refusal_reason
-
-                transport_refusal = remote_pre_model_refusal_reason(raw)
+                transport_refusal = _remote_pre_model_refusal_reason(raw)
                 actual_outcome = ("dispatch_refused" if provider_refusal else
                                   detached_pass_outcome(raw) or ("dispatch_refused" if constructor_refusal else "error"))
                 provenance_evidence = raw.get("source_provenance")
@@ -13217,51 +13944,20 @@ class RemoteExecAdapter(BackendAdapter):
 
             if rc == _RC_HOST_UNCONFIGURED:
                 # All exit-78 causes stop before the model. Decode the shell's
-                # diagnostics once here and share one typed refusal envelope.
-                stderr_l_78 = stderr_tail.lower()
-                raw_payload = None
-                if "config_missing" in stderr_l_78:
-                    companions = re.findall(r"\bconfig_missing[ \t]+(scripts/vm/\S+)", stderr_tail, re.IGNORECASE)
-                    missing = ", ".join(dict.fromkeys(companions)) or "scripts/vm/*"
-                    reason = "remote_companion_config_missing"
-                    summary = "local remote-agent companion missing (config_missing)"
-                    blocker = (
-                        f"remote_agent.sh config_missing (exit 78): {missing}. "
-                        "Run workbay adopt-worktree or repair the local remote-agent companions before re-dispatching."
-                    )
-                elif any(token in stderr_l_78 for token in ("flock unavailable", "flock_unavailable", "flock required")):
-                    reason = "remote_flock_unavailable"
-                    summary = "flock missing on the VM"
-                    blocker = (
-                        "flock unavailable on the remote VM (remote_agent.sh exit 78): "
-                        "the VM image lacks util-linux/flock required for the same-branch "
-                        "collision guard and the sandbox reaper lock — install util-linux "
-                        "on the VM image."
-                    )
-                elif "snapshot_refusal=" in stderr_l_78 or "refusing to wipe" in stderr_l_78:
-                    reason = "remote_snapshot_refusal"
-                    summary = "warm dirty sandbox snapshot refused"
-                    blocker = (
-                        "remote sandbox refused warm dirty snapshot (remote_agent.sh exit 78); "
-                        "inspect the preserved salvage artifact before re-dispatching"
-                    )
-                    raw_payload = {"snapshot_refusal": True}
-                else:
-                    reason = "remote_host_unconfigured"
-                    summary = "remote gate host not configured"
-                    blocker = (
-                        "remote gate host not configured (remote_agent.sh exit 78); set "
-                        "WORKBAY_REMOTE_GATE_HOST. Normally gated by the availability probe."
-                    )
+                # diagnostics once, in the shared classifier (issue #65). The
+                # FULL stderr is classified: a 500-char tail could truncate the
+                # refusal line behind a long host trailer. stderr_tail stays
+                # the operator-facing details only.
+                refusal_78 = _classify_exit_78_refusal(stderr_text)
                 return _envelope(
                     _remote_unavailable_result(
-                        summary=f"{self.backend_id} unavailable: {summary}",
-                        blocker=blocker,
+                        summary=f"{self.backend_id} unavailable: {refusal_78.summary}",
+                        blocker=refusal_78.blocker,
                         details=stderr_tail,
                         model=effective_model,
                         effort=applied_effort,
-                        raw_payload=raw_payload,
-                        pre_model_refusal_reason=reason,
+                        raw_payload=refusal_78.raw_payload,
+                        pre_model_refusal_reason=refusal_78.reason,
                     )
                 )
             if rc == _RC_UNSAFE_HARVEST:
@@ -13439,6 +14135,22 @@ class RemoteExecAdapter(BackendAdapter):
                     )
                 )
             if rc == _RC_POLICY_REFUSED:
+                # _boundary_runtime_resolve's verdicts exit 7 before the model
+                # starts: decode them as typed pre-model refusals. Any other
+                # exit 7 keeps the policy_refused contract below untouched.
+                boundary_refusal = _classify_boundary_policy_refusal(stderr_text)
+                if boundary_refusal is not None:
+                    return _envelope(
+                        _remote_unavailable_result(
+                            summary=f"{self.backend_id} unavailable: {boundary_refusal.summary}",
+                            blocker=boundary_refusal.blocker,
+                            details=stderr_tail,
+                            model=effective_model,
+                            effort=applied_effort,
+                            raw_payload=boundary_refusal.raw_payload,
+                            pre_model_refusal_reason=boundary_refusal.reason,
+                        )
+                    )
                 return _envelope(
                     _remote_unavailable_result(
                         summary=f"{self.backend_id} policy refused the remote turn",

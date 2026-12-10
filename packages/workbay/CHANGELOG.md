@@ -3,6 +3,12 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.121] — 2026-12-10
+
+### Changed
+- Synchronized exact stack pins for WorkBay v0.2.6 (`workbay-protocol==0.3.42`, `mcp-workbay-handoff==0.3.64`, `mcp-workbay-orchestrator==0.3.68`, `workbay-bootstrap==0.4.60`, `workbay-system==0.4.66`) and raised the `canon` extra floor to `workbay-canon-lint>=0.1.14`.
+- Wired updated CLI fleet/lineage and Canon telemetry surfaces.
+
 ## [0.3.120] — 2026-12-07
 
 ### Changed

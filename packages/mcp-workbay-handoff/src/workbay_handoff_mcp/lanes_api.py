@@ -2,13 +2,21 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Literal
+from collections.abc import Iterable
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field, StrictInt
 
 from workbay_handoff_mcp.coordination_declaration import ExecutionDomain
 
 from .api_contract_shared import ActorParam, TaskRefParam, dump_actor
+from .lane_archival import DEFAULT_ARCHIVE_BATCH_LIMIT as _DEFAULT_ARCHIVE_BATCH_LIMIT
+from .lane_archival import DEFAULT_ARCHIVE_MIN_AGE_DAYS as _DEFAULT_ARCHIVE_MIN_AGE_DAYS
+from .lane_archival import DEFAULT_ARCHIVE_REASON as _DEFAULT_ARCHIVE_REASON
+from .lane_archival import archive_settled_terminal_lanes as _archive_settled_terminal_lanes
+from .lane_archival import list_active_lanes_fast as _list_active_lanes_fast
+from .lane_archival import query_lanes_for_branches as _query_lanes_for_branches
+from .lane_archival import restore_archived_lanes as _restore_archived_lanes
 from .lanes_custody import branch_lane_consolidation_preview as _branch_lane_consolidation_preview
 from .lanes_custody import consolidate_branch_lanes as _consolidate_branch_lanes
 from .lanes_custody import open_lane as _open_lane
@@ -24,6 +32,7 @@ from .lanes_recording import list_lanes as _list_lanes
 from .lanes_recording import list_lanes_by_branch as _list_lanes_by_branch
 from .lanes_recording import rebind_lane as _rebind_lane
 from .lanes_recording import reclaim_candidate_decision_id as _reclaim_candidate_decision_id
+from .shared_schema import _get_db_connection
 
 # closed_stale is the reaper terminal status the schema stores; include it so
 # the typed port can round-trip every CHECK-legal value. CloseLaneStatus stays
@@ -226,3 +235,56 @@ latest_reclaim_candidate = _latest_reclaim_candidate
 latest_branch_reclaim_candidate = _latest_branch_reclaim_candidate
 reclaim_candidate_decision_id = _reclaim_candidate_decision_id
 branch_reclaim_candidate_decision_id = _branch_reclaim_candidate_decision_id
+
+
+# Opt 1C lane archival partition (lane_archival). Runtime-bound entry points
+# over the configured handoff.db; the module-level functions stay available
+# for explicit-path / explicit-connection callers.
+archive_settled_terminal_lanes_at = _archive_settled_terminal_lanes
+restore_archived_lanes_at = _restore_archived_lanes
+query_lanes_for_branches_on = _query_lanes_for_branches
+list_active_lanes_fast_on = _list_active_lanes_fast
+
+
+def archive_settled_terminal_lanes(
+    *,
+    apply: bool = False,
+    min_age_days: int = _DEFAULT_ARCHIVE_MIN_AGE_DAYS,
+    limit: int = _DEFAULT_ARCHIVE_BATCH_LIMIT,
+    excluded_branches: Iterable[str] = frozenset(),
+    archive_reason: str = _DEFAULT_ARCHIVE_REASON,
+) -> dict[str, Any]:
+    """Dry-run (default) or apply the settled terminal lane archival move."""
+    with _get_db_connection() as conn:
+        return _archive_settled_terminal_lanes(
+            conn,
+            apply=apply,
+            min_age_days=min_age_days,
+            limit=limit,
+            excluded_branches=excluded_branches,
+            archive_reason=archive_reason,
+        )
+
+
+def restore_archived_lanes(
+    *,
+    task_ref: str | None = None,
+    lane_ids: Iterable[str] | str | None = None,
+    limit: int = _DEFAULT_ARCHIVE_BATCH_LIMIT,
+    apply: bool = False,
+) -> dict[str, Any]:
+    """Dry-run (default) or apply the un-archive of archived lanes back into ``worktree_lanes``."""
+    with _get_db_connection() as conn:
+        return _restore_archived_lanes(conn, task_ref=task_ref, lane_ids=lane_ids, limit=limit, apply=apply)
+
+
+def query_lanes_for_branches(branches: Iterable[str] | str, *, include_archive: bool = True) -> list[dict[str, Any]]:
+    """Hot (and by default archived) lane rows for *branches* on the runtime DB."""
+    with _get_db_connection() as conn:
+        return _query_lanes_for_branches(conn, branches, include_archive=include_archive)
+
+
+def list_active_lanes_fast(*, task_ref: str | None = None) -> list[dict[str, Any]]:
+    """Non-terminal lane rows on the runtime DB via the active partial index."""
+    with _get_db_connection() as conn:
+        return _list_active_lanes_fast(conn, task_ref=task_ref)

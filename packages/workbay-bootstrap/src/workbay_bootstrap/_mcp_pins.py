@@ -24,7 +24,7 @@ MCP_REGISTRATION: dict[str, str] = {
     "cursor": "root",
     "vscode": "root",
     "grok": "root",
-    "agy": "plugin",
+    "agy": "root",
 }
 
 # Managed-server launch specs (bootstrap `type: stdio` shape).

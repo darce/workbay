@@ -20,10 +20,12 @@ stage, tool and workspace, and require an explicit verdict from the guard.
 from __future__ import annotations
 
 from contextlib import suppress
+import importlib.util
 import json
 import math
 import os
 from pathlib import Path
+import re
 import selectors
 import signal
 import subprocess
@@ -39,6 +41,7 @@ _MAX_JSON_DEPTH = 512
 _PIPE_CHUNK_BYTES = 16 << 10
 _CLEANUP_TIMEOUT_SECONDS = 0.25
 _BINDING_FLAGS = frozenset({"--event", "--tools"})
+_CANONICAL_HOOK_NAME = re.compile(r"[A-Za-z0-9_.][A-Za-z0-9_.-]*")
 _TOOL_NAME_MAP: dict[str, str] = {
     "grep_search": "Grep",
     "find_by_name": "Glob",
@@ -132,23 +135,93 @@ def resolve_workspace_python(workspace_root: Path) -> str:
     return sys.executable
 
 
+def is_canonical_hook_name(hook_name: object) -> bool:
+    """Accept only a plain file name; never strip or otherwise rewrite it.
+
+    The release classifier resolves bound handlers by their exact name, so the
+    runtime must refuse any name it would have to rewrite to dispatch.
+    """
+    return (
+        isinstance(hook_name, str)
+        and _CANONICAL_HOOK_NAME.fullmatch(hook_name) is not None
+        and hook_name not in {".", ".."}
+    )
+
+
+def _git_common_dir(workspace_dir: Path) -> Path | None:
+    """Return the resolved git common dir of a linked worktree, else ``None``."""
+    if not (workspace_dir / ".git").is_file():
+        return None
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update({"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0"})
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(workspace_dir), "rev-parse", "--git-common-dir"],  # noqa: S607 - fixed argv, scrubbed GIT_* env
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+            env=env,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    value = proc.stdout.strip()
+    if proc.returncode != 0 or not value:
+        return None
+    common_dir = Path(value)
+    if not common_dir.is_absolute():
+        common_dir = workspace_dir / common_dir
+    return common_dir.resolve()
+
+
+def _package_hooks_dir() -> Path | None:
+    """Return ``workbay_system.data_root()/scripts/hooks`` without importing it."""
+    try:
+        spec = importlib.util.find_spec("workbay_system")
+    except (ImportError, ValueError):
+        return None
+    if spec is None or not spec.origin or not spec.submodule_search_locations:
+        return None
+    return (Path(spec.origin).resolve().parent / "payload" / "scripts" / "hooks").resolve()
+
+
+def _is_allowed_hooks_dir(workspace_dir: Path, hooks_dir: Path) -> bool:
+    """Accept an in-workspace hooks dir or one of the two bootstrap-owned roots.
+
+    Adopted linked worktrees link ``scripts/hooks`` to the primary's
+    ``.workbay/remote`` clone; package installs link it to the installed
+    ``workbay_system`` payload. Any other external target fails closed.
+    """
+    if hooks_dir.is_relative_to(workspace_dir):
+        return True
+    common_dir = _git_common_dir(workspace_dir)
+    if common_dir is not None and common_dir.name == ".git":
+        primary = common_dir.parent
+        if (primary / ".workbay-bootstrap.json").is_file():
+            remote_root = (primary / ".workbay" / "remote").resolve()
+            if remote_root.is_relative_to(primary) and hooks_dir == (remote_root / "scripts" / "hooks").resolve():
+                return True
+    package_hooks = _package_hooks_dir()
+    return package_hooks is not None and hooks_dir == package_hooks
+
+
 def resolve_hook_script(workspace_root: Path, hook_name: str) -> Path:
     """Resolve ``<hook_name>`` strictly under ``<workspace>/scripts/hooks/``."""
-    cleaned = hook_name.strip()
-    if not cleaned or "/" in cleaned or "\\" in cleaned or cleaned in {".", ".."}:
+    if not is_canonical_hook_name(hook_name):
         raise ValueError(f"invalid hook script name: {hook_name!r}")
 
+    workspace_dir = workspace_root.resolve()
     hooks_dir = (workspace_root / "scripts" / "hooks").resolve()
-    candidates = [hooks_dir / cleaned]
-    if not cleaned.endswith((".py", ".sh")):
-        candidates.append(hooks_dir / f"{cleaned}.py")
+    if not _is_allowed_hooks_dir(workspace_dir, hooks_dir):
+        raise ValueError(f"scripts/hooks escapes the workspace: {hook_name!r}")
+    candidates = [hooks_dir / hook_name]
+    if not hook_name.endswith((".py", ".sh")):
+        candidates.append(hooks_dir / f"{hook_name}.py")
 
     for candidate in candidates:
         resolved = candidate.resolve()
-        try:
-            resolved.relative_to(hooks_dir)
-        except ValueError as exc:
-            raise ValueError(f"hook script escapes scripts/hooks: {hook_name!r}") from exc
+        if not resolved.is_relative_to(hooks_dir):
+            raise ValueError(f"hook script escapes scripts/hooks: {hook_name!r}")
         if resolved.is_file():
             return resolved
 
@@ -422,21 +495,30 @@ def _is_bound(argv: list[str]) -> bool:
 
 
 def _parse_binding(argv: list[str]) -> tuple[set[str], list[str]]:
+    """Parse ``--event``/``--tools`` in separate or ``=value`` form, failing closed."""
     flags: dict[str, str] = {}
     index = 0
-    while index < len(argv) and argv[index] in _BINDING_FLAGS:
-        name = argv[index]
-        if name in flags or index + 1 >= len(argv) or argv[index + 1].startswith("--"):
+    while index < len(argv):
+        name, separator, value = argv[index].partition("=")
+        if name not in _BINDING_FLAGS:
+            break
+        if separator:
+            index += 1
+        elif index + 1 < len(argv):
+            value = argv[index + 1]
+            index += 2
+        else:
             raise _BoundDenial("invalid bound hook flags")
-        flags[name] = argv[index + 1]
-        index += 2
+        if name in flags or not value or value.startswith("-"):
+            raise _BoundDenial("invalid bound hook flags")
+        flags[name] = value
     hook_args = argv[index:]
     if flags.keys() != _BINDING_FLAGS or flags["--event"] != "PreToolUse":
         raise _BoundDenial("bound hook requires --event PreToolUse and --tools")
     tools = [item.strip() for item in flags["--tools"].split(",")]
     if not all(tool.isidentifier() for tool in tools) or len(set(tools)) != len(tools):
         raise _BoundDenial("invalid bound tool matcher")
-    if not hook_args or hook_args[0].startswith("--"):
+    if not hook_args or not is_canonical_hook_name(hook_args[0]):
         raise _BoundDenial("bound hook requires a script name")
     return set(tools), hook_args
 

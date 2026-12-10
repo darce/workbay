@@ -3,6 +3,14 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.4.66] — 2026-12-10
+
+### Changed
+- Updated the remote agent boundary runtime to 0.3.68 and shipped rollback-safe VM venv cache fences (`.cache-recheck-*` / `.reclaiming-venv-lane-*`), `session_infra` analysis-sandbox reclaim exemptions, and Issue #66 doctor exit-code fixes.
+- Fixed consumer package-mode hook Python fallback (`_interp.py` `uv`-tool resolution) and allowlisted `ssh://` / `git+ssh://` repository URLs in `guard-bash-remote-agent-cli.py`.
+- Neutralized offensive-security trigger vocabulary in `/wb-review-slice` default reviewer prompts, `review-parallel`, and `review-blocking-scope.md` for remote provider content classifiers (#78).
+- Wired bounded post-merge `review_stage_reap` backlog clearing, AGY hook adapter / self-check hardening, and `update.sh` monotonic downgrade guard + locking (#67).
+
 ## [0.4.65] — 2026-12-07
 
 ### Changed

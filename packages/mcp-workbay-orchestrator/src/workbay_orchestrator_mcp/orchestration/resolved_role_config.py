@@ -15,10 +15,12 @@ import os
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Any
 
 from workbay_protocol import reasoning_effort as model_routing
 
+from workbay_orchestrator_mcp.orchestration.agy_lane_config import AGY_REMOTE_ALLOWED_MODELS
 from workbay_orchestrator_mcp.orchestration.offload_timeout_ssot import CODEX_TIMEOUT_CAP
 
 RESOLVED_ROLE_CONFIG_VERSION = 1
@@ -398,6 +400,36 @@ def _model_family(model: str) -> str | None:
     return None
 
 
+#: Backends that legitimately serve several model families, mapped to their
+#: *curated, code-reviewed* cross-family slugs. Deliberately not derived from
+#: ``BackendSpec.allowed_models``: rows such as ``claude-remote`` extend that
+#: set from the environment (``WORKBAY_CLAUDE_REMOTE_ALLOWED_MODELS``), which
+#: must never be able to bypass the family check ([SECD-05]).
+_CURATED_MULTI_FAMILY_MODELS: Mapping[str, frozenset[str]] = MappingProxyType(
+    {"agy-remote": AGY_REMOTE_ALLOWED_MODELS}
+)
+
+
+def _model_owned_by_backend(backend: str, model: str) -> bool:
+    """Whether a curated multi-family ``backend`` explicitly owns ``model``.
+
+    A multi-family backend (``agy-remote`` serves Gemini, Claude and GPT slugs)
+    owns the exact slugs on its curated list (:data:`_CURATED_MULTI_FAMILY_MODELS`)
+    that its registry row also still allows; the slug-prefix family heuristic
+    must not refuse them. Anything else keeps the family check, so
+    ``gpt-6.2-sol`` on ``agy-remote`` and an env-injected ``gpt-*`` slug on
+    ``claude-remote`` both still conflict ([SECD-05]).
+    """
+    curated = _CURATED_MULTI_FAMILY_MODELS.get(backend)
+    if not curated or model not in curated:
+        return False
+    from workbay_orchestrator_mcp.orchestration import backend_registry
+
+    spec = backend_registry.BACKENDS.get(backend)
+    allowed = getattr(spec, "allowed_models", None)
+    return bool(allowed and model in allowed)
+
+
 def _merge_explicit_layers(layers: Sequence[tuple[str, RoleIdentity | None]]) -> tuple[dict[str, str], dict[str, str]]:
     values: dict[str, str] = {}
     sources: dict[str, str] = {}
@@ -609,7 +641,7 @@ def resolve_role_config(
     model = values.get("model")
     if model is not None:
         model_family = _model_family(model)
-        if model_family is not None and model_family != family:
+        if model_family is not None and model_family != family and not _model_owned_by_backend(backend, model):
             raise RoleIdentityConflictError(
                 f"conflicting_role_identity: model {model!r} family {model_family!r} "
                 f"is incompatible with backend {backend!r}"

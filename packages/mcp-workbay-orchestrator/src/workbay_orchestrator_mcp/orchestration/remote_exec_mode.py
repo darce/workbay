@@ -72,6 +72,16 @@ def resolve_remote_exec_mode(
     Explicit environments, including empty mappings, are authoritative. Validate
     every policy entry before selecting a winner so an override cannot mask a
     broken repository policy. No read is cached across separate invocations.
+
+    VRE-06 completed the detached cutover in repository policy
+    (``.workbay-bootstrap.json``), not here: that policy keeps
+    ``default: "attached"`` and pins every
+    ``workbay_protocol.bootstrap.DETACHED_CONTROL_PLANE_BACKENDS`` entry to
+    ``"detached"`` in ``per_backend``, so local, ACE and other non-control-plane
+    backends stay attached. The built-in fallback (``builtin_default``) is
+    ``attached`` so repositories without a policy keep the safe legacy mode.
+    ``WORKBAY_REMOTE_EXEC_MODE=attached`` and a per-backend ``"attached"``
+    entry remain the instant rollback switches.
     """
     root = Path(repo_root).resolve()
     try:
@@ -95,5 +105,6 @@ def resolve_remote_exec_mode(
     elif policy is not None and policy.default is not None:
         mode, source = policy.default, "config_default"
     else:
+        # No repository policy: unconfigured repos and fixtures stay attached.
         mode, source = "attached", "builtin_default"
     return RemoteExecSelection(mode, backend_id, source, root, identity)

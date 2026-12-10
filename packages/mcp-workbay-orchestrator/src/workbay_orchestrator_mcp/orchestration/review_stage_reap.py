@@ -6,7 +6,8 @@ import hashlib
 import os
 import re
 import subprocess
-from collections.abc import Callable, Iterable, Mapping
+import time
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -25,8 +26,25 @@ _LEGACY_STAGE_FIELDS = {"slug", "subject", "subject_tip", "patch", "keys", "stag
 _ARCHIVE_STAGING_DIR = ".task-state/branch-archive/.review-stage-staging"
 
 
+#: Default and bound for review candidates claimed per invocation (Decision #52476).
+REVIEW_STAGE_DEFAULT_MAX_BATCH = 8
+#: ``cleanup_pending`` value for a bounded run that left eligible candidates for the next run.
+REVIEW_STAGE_BACKLOG = "review_stage_backlog"
+#: Budget reserved per candidate: a candidate is claimed only while this much deadline remains.
+_CANDIDATE_RESERVE_S = 3.0
+#: Raw diff entries ``review_inputs_only`` inspects before it calls the change set unbounded.
+_REVIEW_INPUT_ENTRY_CAP = 256
+_REVIEW_PATCH_RE = re.compile(r"^_input-[A-Za-z0-9._-]+-[0-9a-f]+\.patch$")
+_REGULAR_FILE_MODE = b"100644"
+
+
+def _exact_env() -> dict[str, str]:
+    """One bound repository and its exact object graph: the monitor's atomic-delete environment."""
+    return branch_reclaim_delete._atomic_delete_env()
+
+
 def _git(root: Path, *args: str):
-    return lane_reaping._run_reclaim_command(["git", "-C", str(root), *args])
+    return lane_reaping._run_reclaim_command(["git", "-C", str(root), *args], env=_exact_env())
 
 
 def _stdout(result: Any) -> str:
@@ -80,7 +98,7 @@ def _git_bytes(root: Path, *args: str) -> bytes | None:
     timeout = 10 if remaining is None else min(10, remaining)
     try:
         result = subprocess.run(  # noqa: S603 - fixed Git command with validated object names
-            ["git", "-C", str(root), *args], capture_output=True, check=False, timeout=timeout
+            ["git", "-C", str(root), *args], capture_output=True, check=False, timeout=timeout, env=_exact_env()
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -521,8 +539,116 @@ def _review_archive_binding(root: Path, branch: str, tip: str, archive: Path, pi
     return {"branch": branch, "tip": tip, "bundle_path": str(archive), "bundle_identity": identity, "pin_ref": pin}
 
 
-def review_branch_delete_guard(root: Path, branch: str, tip: str) -> tuple[bool, str, str]:
-    """Require native stage evidence and preservation before the shared monitor deletes a review ref."""
+def review_archive_path(root: Path, branch: str, tip: str) -> Path | None:
+    """The verified-bundle location the guard binds for ``branch`` at ``tip``; ``None`` for non-review refs."""
+    parts = _review_branch_parts(branch)
+    evidence_root = _review_evidence_root(root)
+    if parts is None or evidence_root is None:
+        return None
+    return _archive_path(evidence_root, parts[0], parts[1], tip)
+
+
+def _raw_tree_changes(root: Path, base: str, tip: str) -> list[tuple[bytes, bytes, bytes, bytes]] | None:
+    """``(old_mode, new_mode, status, path)`` raw entries from ``base`` to ``tip``; ``None`` when unknown.
+
+    Raw entries (never ``--name-only``) keep submodule gitlinks and mode/type changes
+    visible; the NUL-delimited byte stream is split on ``\\0`` only, so a newline in a
+    path is part of that path.
+    """
+    raw = _git_bytes(
+        root,
+        "diff-tree",
+        "-r",
+        "-z",
+        "--raw",
+        "--no-renames",
+        "--ignore-submodules=none",
+        "--no-commit-id",
+        base,
+        tip,
+        "--",
+    )
+    if raw is None:
+        return None
+    fields = raw.split(b"\x00")
+    if fields and fields[-1] == b"":
+        fields.pop()
+    if len(fields) % 2:
+        return None
+    changes: list[tuple[bytes, bytes, bytes, bytes]] = []
+    for header, path in zip(fields[0::2], fields[1::2], strict=True):
+        parts = header.split(b" ")
+        if len(parts) != 5 or not parts[0].startswith(b":") or not path:
+            return None
+        changes.append((parts[0][1:], parts[1], parts[4], path))
+        if len(changes) > _REVIEW_INPUT_ENTRY_CAP:
+            return None
+    return changes
+
+
+def review_inputs_only(root: Path, branch: str, tip: str, integration_oid: str) -> tuple[bool | None, str]:
+    """Affirmatively prove the review branch adds only review inputs over its base on ``integration_oid``.
+
+    ``True`` only when every raw change from the single merge base to ``tip`` is a
+    regular-file (``100644``) addition of a ``docs/reviews`` Markdown document or stage
+    input patch, or a regular-file modification of this branch's own review document.
+    Product paths, deletions, type or mode changes, symlinks, executables and submodule
+    gitlinks are ``False``; a probe that cannot answer is ``None`` [SECD-05].
+    """
+    parts = _review_branch_parts(branch)
+    if parts is None:
+        return False, "review_inputs_not_review_branch"
+    if not _FULL_SHA_RE.fullmatch(tip) or not _FULL_SHA_RE.fullmatch(integration_oid or ""):
+        return None, "review_inputs_identity_invalid"
+    evidence_root = _review_evidence_root(root)
+    if evidence_root is None:
+        return None, "review_stage_evidence_root_unknown"
+    rev, slug = parts
+    bases = _git(evidence_root, "merge-base", "--all", tip, integration_oid)
+    if bases is None or bases.returncode != 0:
+        return None, "review_inputs_base_unavailable"
+    base_list = [line.strip().lower() for line in _stdout(bases).splitlines() if line.strip()]
+    if len(base_list) != 1 or not _FULL_SHA_RE.fullmatch(base_list[0]):
+        return None, "review_inputs_base_ambiguous"
+    changes = _raw_tree_changes(evidence_root, base_list[0], tip)
+    if changes is None:
+        return None, "review_inputs_probe_failed"
+    if not changes:
+        return False, "review_inputs_empty"
+    own_document = f"rev{rev}-{slug}"
+    for old_mode, new_mode, status, raw_path in changes:
+        path = raw_path.decode("utf-8", "surrogateescape")
+        components = path.split("/")
+        name = components[-1]
+        in_reviews = (
+            len(components) >= 3
+            and components[:2] == ["docs", "reviews"]
+            and not any(not part or part.startswith(".") for part in components[2:])
+        )
+        document = in_reviews and name.endswith(".md")
+        stage_patch = in_reviews and len(components) == 3 and _REVIEW_PATCH_RE.fullmatch(name) is not None
+        if status == b"A" and new_mode == _REGULAR_FILE_MODE and (document or stage_patch):
+            continue
+        if (
+            status == b"M"
+            and old_mode == new_mode == _REGULAR_FILE_MODE
+            and document
+            # Exact stem or an explicit delimiter: ``rev1-widget`` never owns ``rev1-widget-two.md`` [SECD-05].
+            and (name.startswith(f"{own_document}.") or name.startswith(f"{own_document}_"))
+        ):
+            continue
+        return False, f"non_review_change:{status.decode('ascii', 'replace')}:{path}"[:400]
+    return True, f"review_inputs_only:{len(changes)}"
+
+
+def review_branch_delete_guard(
+    root: Path, branch: str, tip: str, *, integration_oid: str | None = None
+) -> tuple[bool, str, str]:
+    """Require native stage evidence and preservation before the shared monitor deletes a review ref.
+
+    ``integration_oid`` is the caller's captured ``main`` commit: the subject proof is
+    evaluated against exactly that commit, so eligibility and the act verify one OID.
+    """
     if not review_stage_deferral(root, branch, tip):
         return False, "", ""
     evidence_root = _review_evidence_root(root)
@@ -535,7 +661,12 @@ def review_branch_delete_guard(root: Path, branch: str, tip: str) -> tuple[bool,
     if parts is None:
         return True, "review_stage_ownership_unknown", ""
     rev, slug = parts
-    main = _resolve_commit(root, "refs/heads/main")
+    if integration_oid is not None:
+        main = integration_oid.strip().lower()
+        if not _FULL_SHA_RE.fullmatch(main) or _resolve_commit(root, main) != main:
+            return True, "integration_oid_unavailable", ""
+    else:
+        main = _resolve_commit(root, "refs/heads/main")
     if main is None:
         return True, "main_ref_unavailable", ""
     proof, reason, subject = _subject_merge_proof(root, branch, rev, tip, main)
@@ -650,6 +781,21 @@ def _bind_review_branch_deletion(
     )
 
 
+def _review_custody_hold(root: Path, branch: str, worktree_path: str | None) -> tuple[str, str]:
+    """Hold a review resource a live task or a task manifest still claims; unknown also holds."""
+    refusal, detail = lane_reaping._live_task_target_refusal(root, branch, worktree_path)
+    if refusal == "refused_owned":
+        return "live_task_custody", detail
+    if refusal:
+        return "live_task_custody_unknown", detail
+    protected, manifest_detail = lane_reaping._declared_integration_branches(root)
+    if protected is None:
+        return "manifest_integration_branches_unknown", manifest_detail
+    if branch in protected:
+        return "manifest_integration_branch", branch
+    return "", ""
+
+
 def reap_review_stage_worktrees(
     repo: Path | str,
     *,
@@ -657,8 +803,27 @@ def reap_review_stage_worktrees(
     slug: str | None = None,
     deadline: float | None = None,
     schedule_candidates: Callable[[Iterable[str]], Iterable[str]] | None = None,
+    max_batch: int | None = None,
+    include_ref_only: bool = True,
 ) -> dict[str, Any]:
     """Report or retire review-stage branches whose subject proof is on ``main``.
+
+    Decision #52476: every caller, automated or CLI, also inspects review refs with no
+    registered checkout; checkouts are claimed first. ``max_batch`` bounds actuations per
+    run: a candidate spends a slot only once it passes the cheap subject-proof and worktree
+    pre-checks (a retirement, a would-retire preview or a failure). A non-retirable branch
+    (unmerged subject, held checkout, ref-only reference-monitor refusal) is recorded as
+    ``kept`` without spending one, so a kept population never reads as a backlog: a scan
+    that reaches the end is complete [API-09]. Once the slots are spent, a run that still
+    has unclaimed names reports ``deferred`` (with the exact unclaimed count) and
+    ``cleanup_pending: REVIEW_STAGE_BACKLOG`` with ``ok`` intact; the slot check runs
+    before a name is claimed, so the scheduler cursor resumes there. A candidate is
+    claimed only while ``_CANDIDATE_RESERVE_S`` of the deadline remains. An automated run
+    (``deadline`` or ``schedule_candidates`` given) defaults ``max_batch`` to
+    ``REVIEW_STAGE_DEFAULT_MAX_BATCH``; a direct run with neither and no ``max_batch`` is
+    exhaustive, so a manual invocation never silently truncates its candidates [AGT-10].
+    Live task custody and manifest-declared integration branches hold both the
+    worktree removal and the ref deletion [SECD-03].
 
     Apply preserves each branch tip in a verified bundle and a CAS-written
     ``refs/reclaimed/`` pin before removing its clean, unlocked, unowned linked
@@ -688,6 +853,16 @@ def reap_review_stage_worktrees(
         if release and release != "released":
             payload.setdefault("fence_release", []).append({"branch": branch, "step": step, "release": release})
             payload["cleanup_pending"] = "reclaim_fence_release"
+
+    batch_limit: int | None = max_batch
+    if batch_limit is None and (deadline is not None or schedule_candidates is not None):
+        batch_limit = REVIEW_STAGE_DEFAULT_MAX_BATCH
+    if batch_limit is not None and (type(batch_limit) is not int or batch_limit < 1):
+        return {**payload, "ok": False, "error": "invalid_max_batch"}
+
+    def defer(reason: str, remaining: int, attempted: int) -> None:
+        payload["deferred"] = {"reason": reason, "remaining": remaining, "attempted": attempted}
+        payload.setdefault("cleanup_pending", REVIEW_STAGE_BACKLOG)
 
     token = lane_reaping._REGISTRY_REAP_DEADLINE.set(deadline) if deadline is not None else None
     try:
@@ -720,9 +895,8 @@ def reap_review_stage_worktrees(
                     registry_error,
                 )
             return {**payload, "ok": False, "error": registry_error}
-        branches = _review_branches(
-            local_branches, registry, include_ref_only=deadline is None or schedule_candidates is None
-        )
+        branches = _review_branches(local_branches, registry, include_ref_only=include_ref_only)
+        checked_out = {entry.get("branch") for entry in registry if isinstance(entry.get("branch"), str)}
         main_tip = _resolve_commit(root, "refs/heads/main")
         if main_tip is None:
             for branch, tip in sorted(branches.items()):
@@ -736,12 +910,47 @@ def reap_review_stage_worktrees(
                 )
             return {**payload, "ok": False, "error": "main_ref_unavailable"}
 
-        keys = [
-            branch for branch in sorted(branches) if slug is None or _review_branch_parts(branch)[1] == slug.strip()
-        ]
-        scheduled = schedule_candidates(keys) if schedule_candidates is not None else keys
-        for branch in scheduled:
+        keys = sorted(
+            (branch for branch in branches if slug is None or _review_branch_parts(branch)[1] == slug.strip()),
+            key=lambda name: (name not in checked_out, name),
+        )
+
+        def staged() -> Iterator[str]:
+            # Checkouts are claimed first. The scheduler orders its own input, so each
+            # stage is a separate lazy scan: ref-only names are not claimed until every
+            # checkout has been.
+            for stage_keys in (
+                [key for key in keys if key in checked_out],
+                [key for key in keys if key not in checked_out],
+            ):
+                if stage_keys:
+                    yield from schedule_candidates(stage_keys) if schedule_candidates is not None else stage_keys
+
+        scheduled = staged()
+        claimed: set[str] = set()
+        failure_floor = len(failures)
+
+        def actuated() -> int:
+            # Branches that spent a slot: retired, previewed as retirable, or failed.
+            return len({item.get("branch") for item in (*retired, *would_retire, *failures[failure_floor:])})
+
+        while True:
+            # Bound before claiming: a scheduler claims each name as it yields it, so a
+            # deferred name keeps its place and the durable cursor still rotates.
+            remaining = len([key for key in keys if key not in claimed])
+            if remaining and batch_limit is not None and actuated() >= batch_limit:
+                defer("max_batch", remaining, actuated())
+                break
+            if remaining and deadline is not None and deadline - time.monotonic() < _CANDIDATE_RESERVE_S:
+                defer("deadline_reserve", remaining, actuated())
+                break
+            branch = next(scheduled, None)
+            if branch is None:
+                break
+            claimed.add(branch)
             lane_reaping._registry_reap_remaining()
+            if branch not in branches:
+                continue
             tip = branches[branch]
             parts = _review_branch_parts(branch)
             if parts is None:
@@ -885,6 +1094,12 @@ def reap_review_stage_worktrees(
                     if refusal == REVIEW_INVOCATION_LOCK_HELD:
                         payload.setdefault("cleanup_pending", refusal)
                     continue
+                custody, custody_detail = _review_custody_hold(root, branch, original_path)
+                if custody:
+                    _keep(kept, candidate, custody, custody_detail)
+                    if _reason_is_probe_failure(custody):
+                        failures.append({**candidate, "reason": custody, "detail": custody_detail})
+                    continue
                 if stage is not None:
                     assert checkout_binding is not None
                     removed, remove_detail = branch_reclaim_delete.remove_worktree_under_close_authority(
@@ -923,8 +1138,11 @@ def reap_review_stage_worktrees(
                 try:
                     if branch_binding is None:
                         branch_binding = _bind_review_branch_deletion(root, branch, tip, fallback_lane_id)
+                    custody, custody_detail = _review_custody_hold(root, branch, None)
                     if branch_binding.refusal:
                         monitor_result = {"deleted": False, "reason": branch_binding.refusal}
+                    elif custody:
+                        monitor_result = {"deleted": False, "reason": custody, "detail": custody_detail}
                     else:
                         monitor_result = branch_reclaim_delete.delete_authorized_branch(
                             orchestrator_root=root,
@@ -934,6 +1152,7 @@ def reap_review_stage_worktrees(
                             apply=True,
                             **({"task_ref": branch_binding.task_ref} if branch_binding.task_ref else {}),
                             integration_ref="main",
+                            _require_unowned_task_target=True,
                         )
                 except Exception as exc:  # noqa: BLE001 - monitor failures preserve the ref
                     monitor_result = None

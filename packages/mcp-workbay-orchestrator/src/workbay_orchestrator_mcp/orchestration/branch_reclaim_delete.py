@@ -671,6 +671,176 @@ class _AuthorizedDeletePlan:
     require_unowned_task_target: bool = False
     effect_guard: Callable[[], str | None] | None = None
     supersession_effect: dict[str, str] = field(default_factory=dict)
+    #: ``main`` OID captured before the review guard; eligibility and the act verify this one commit.
+    integration_oid: str = ""
+    #: Set only by :func:`_decide_review_aware` after an affirmative ``review_inputs_only`` proof.
+    review_retire: bool = False
+    review_inputs: str = ""
+
+
+#: Variables that could rebind Git to another repository, object store or object graph.
+_GIT_REBINDING_ENV = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_SHALLOW_FILE",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+)
+
+
+def _atomic_delete_env() -> dict[str, str]:
+    """The one Git environment used for review eligibility, hook probe and the delete itself.
+
+    The repository is bound only by ``-C <root>``; replace refs and grafts are disabled so
+    every proof reads the repository's exact object graph [SECD-03].
+    """
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in _GIT_REBINDING_ENV and not key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
+    }
+    env.update(GIT_NO_REPLACE_OBJECTS="1", GIT_GRAFT_FILE=os.devnull, GIT_TERMINAL_PROMPT="0")
+    return env
+
+
+#: Per-worktree sequencer files naming a branch (``head-name``/``update-refs``/``BISECT_START``)
+#: or a commit (``*_HEAD``) that an in-progress operation will write back.
+_SEQUENCER_BRANCH_FILES = ("rebase-merge/head-name", "rebase-apply/head-name", "rebase-merge/update-refs", "BISECT_START")
+_SEQUENCER_COMMIT_FILES = ("CHERRY_PICK_HEAD", "MERGE_HEAD", "REVERT_HEAD")
+
+
+def _read_sequencer_file(path: Path) -> str | None:
+    """File text, ``""`` when conclusively absent; raises ``OSError`` when indeterminate."""
+    try:
+        return path.read_text(encoding="utf-8", errors="surrogateescape")
+    except FileNotFoundError:
+        return ""
+
+
+def branch_attachment_refusal(root: Path, branch_ref: str, tip: str, *, env: Mapping[str, str]) -> str:
+    """``""`` only when no worktree has ``branch_ref`` checked out or under an in-progress sequencer.
+
+    Fails closed: an unreadable registry, worktree admin directory or sequencer file
+    (including ``NotADirectoryError``) is a hold, never absence [SECD-05].
+    """
+    short = branch_ref.removeprefix("refs/heads/")
+    listing = _git(root, "worktree", "list", "--porcelain", "-z", env=dict(env))
+    if listing.returncode != 0:
+        return "worktree_registry_unavailable"
+    records = (listing.stdout or "").split("\0")
+    if not records or not records[0].startswith("worktree "):
+        return "worktree_registry_unavailable"
+    if f"branch {branch_ref}" in records:
+        return "branch_checked_out"
+    common = _git(root, "rev-parse", "--path-format=absolute", "--git-common-dir", env=dict(env))
+    common_text = (common.stdout or "").strip()
+    if common.returncode != 0 or not common_text:
+        return "git_common_dir_unavailable"
+    common_dir = Path(common_text)
+    admin_dirs = [common_dir]
+    try:
+        with os.scandir(common_dir / "worktrees") as entries:
+            admin_dirs.extend(Path(entry.path) for entry in entries if entry.is_dir(follow_symlinks=False))
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        return f"worktree_admin_unreadable:{type(exc).__name__}"
+    for admin in admin_dirs:
+        try:
+            for name in _SEQUENCER_BRANCH_FILES:
+                text = _read_sequencer_file(admin / name)
+                lines = {line.strip() for line in (text or "").splitlines()}
+                if branch_ref in lines or (name == "BISECT_START" and short in lines):
+                    return f"branch_sequencer_in_progress:{name}"
+            for name in _SEQUENCER_COMMIT_FILES:
+                text = _read_sequencer_file(admin / name)
+                if tip in {line.strip().lower() for line in (text or "").splitlines()}:
+                    return f"branch_sequencer_in_progress:{name}"
+        except OSError as exc:
+            return f"sequencer_state_unknown:{type(exc).__name__}"
+    return ""
+
+
+def _is_direct_ref(root: Path, ref: str, env: Mapping[str, str]) -> bool | None:
+    proc = _git(root, "symbolic-ref", "--quiet", ref, env=dict(env))
+    if proc.returncode == 1:
+        return True
+    if proc.returncode == 0:
+        return False
+    return None
+
+
+def _capture_review_integration(root: Path, plan: _AuthorizedDeletePlan) -> None:
+    """Capture the direct ``refs/heads/main`` OID once, before the review guard first runs."""
+    env = _atomic_delete_env()
+    if _is_direct_ref(root, _DEFAULT_INTEGRATION_REF, env) is not True:
+        plan.integration_oid = ""
+        return
+    plan.integration_oid = _resolve_ref(root, _DEFAULT_INTEGRATION_REF, env=env).sha or ""
+
+
+def _review_guard(root: Path, plan: _AuthorizedDeletePlan) -> tuple[bool, str, str]:
+    from .review_stage_reap import review_branch_delete_guard  # noqa: PLC0415
+
+    if plan.integration_oid:
+        return review_branch_delete_guard(root, plan.short_branch, plan.sha, integration_oid=plan.integration_oid)
+    return review_branch_delete_guard(root, plan.short_branch, plan.sha)
+
+
+#: Monitor holds a proven review stage may supersede: review-input commits read as unique work.
+_REVIEW_SUPERSEDABLE_HOLDS = frozenset({"unique_work_no_receipt"})
+#: Disposition row recorded for a review-aware retirement; outside the shared rule table.
+_REVIEW_RETIRE_RULE = 13
+
+
+def _decide_review_aware(
+    root: Path, plan: _AuthorizedDeletePlan, decision: lane_disposition.Disposition
+) -> lane_disposition.Disposition:
+    """Decision #52476: let a proven review stage supersede a review-input-only "unique work" hold.
+
+    Runs before the plan token is formed. Only an affirmative ``review_inputs_only`` proof
+    against the captured ``main`` OID converts the decision; product work, or a false or
+    indeterminate proof, leaves the original decision (and its refusal) untouched.
+    """
+    if not plan.review_stage or decision.branch_action == "delete_d":
+        return decision
+    if decision.branch_action == "keep" and decision.reason not in _REVIEW_SUPERSEDABLE_HOLDS:
+        return decision
+    from .review_stage_reap import review_inputs_only  # noqa: PLC0415
+
+    if not plan.integration_oid:
+        plan.review_inputs = "integration_oid_unavailable"
+        return decision
+    proven, detail = review_inputs_only(root, plan.short_branch, plan.sha, plan.integration_oid)
+    plan.review_inputs = detail
+    if proven is not True:
+        return decision
+    from .lane_terminal_dispose import BranchDisposition as _Kind  # noqa: PLC0415
+
+    plan.review_retire = True
+    return lane_disposition.Disposition(
+        kind=_Kind.REVIEW_PERSISTED,
+        reason="review_stage_proven",
+        evidence={
+            **decision.evidence,
+            "superseded_reason": decision.reason,
+            "review_inputs": detail,
+            "integration_oid": plan.integration_oid,
+            "review_subject": plan.review_subject,
+        },
+        branch_action="delete_D_after_pin",
+        work_item="not_landed:review_stage_proven",
+        next_action="retire:review_pin_bundle_then_delete_D",
+        rule=_REVIEW_RETIRE_RULE,
+    )
 
 
 def _decode_timeout_output(raw: object) -> str:
@@ -884,6 +1054,19 @@ if [ \"$WORKBAY_AUTH_REQUIRE_MAIN\" = 1 ]; then
         git -c advice.graftFileDeprecated=false merge-base --is-ancestor \"$WORKBAY_AUTH_REVIEW_SUBJECT\" \"$main\" || exit 95
     fi
 fi
+if [ -n \"$WORKBAY_AUTH_MAIN_OID\" ]; then
+    # Bind the act to the eligibility proof's exact integration ref and commit.
+    git symbolic-ref --quiet \"$WORKBAY_AUTH_MAIN_REF\" >/dev/null 2>&1
+    [ $? -eq 1 ] || exit 97
+    bound=$(git show-ref --verify --hash \"$WORKBAY_AUTH_MAIN_REF\") || exit 97
+    [ \"$bound\" = \"$WORKBAY_AUTH_MAIN_OID\" ] || exit 97
+    if [ \"$WORKBAY_AUTH_BOUND_ANCESTRY\" = 1 ]; then
+        git -c advice.graftFileDeprecated=false merge-base --is-ancestor \"$actual\" \"$bound\" || exit 97
+    fi
+    if [ -n \"$WORKBAY_AUTH_REVIEW_SUBJECT\" ]; then
+        git -c advice.graftFileDeprecated=false merge-base --is-ancestor \"$WORKBAY_AUTH_REVIEW_SUBJECT\" \"$bound\" || exit 97
+    fi
+fi
 if [ -n "$WORKBAY_AUTH_SUPERSESSION_PYTHON" ]; then
     "$WORKBAY_AUTH_SUPERSESSION_PYTHON" -I - <<'PY' || exit 96
 import hashlib, json, os, stat, subprocess
@@ -925,6 +1108,10 @@ try:
 except (OSError, ValueError, subprocess.CalledProcessError) as error:
     raise SystemExit(str(error))
 PY
+fi
+if [ -n \"$WORKBAY_AUTH_ATTEST\" ]; then
+    # Proof for the caller that this guard, not an unguarded transaction, admitted the act.
+    printf '%s\\n' \"$WORKBAY_AUTH_SHA\" > \"$WORKBAY_AUTH_ATTEST\" || exit 98
 fi
 """,
         encoding="utf-8",
@@ -1107,7 +1294,7 @@ def _decide(
 
     try:
         snapshot = lane_disposition.collect_snapshot(root, plan.short_branch, integration_ref=integration_ref)
-        decision = lane_disposition.decide(snapshot)
+        decision = _decide_review_aware(root, plan, lane_disposition.decide(snapshot))
         token = lane_disposition.plan_token(snapshot, decision)
     except Exception as exc:  # noqa: BLE001 - instrument failure must be typed
         plan.rule = 0
@@ -1180,6 +1367,9 @@ def _apply_disposition_checks(
     ):
         return _delete_result(plan, deleted=False, reason="live_proof_failed", detail="payload_branch_kept")
     if decision.branch_action == "delete_D_after_pin":
+        # A proven review retirement (``review_persisted``) is a forced delete too: the
+        # terminal-dispose kill switch and apply allow-list govern it in both dry-run and
+        # apply, before _apply_review_retire re-proves it under the branch-open lock [SECD-03].
         authorized, detail = terminal_dispose_authorized(decision)
         if not authorized:
             return _delete_result(plan, deleted=False, reason="would_delete", detail=detail)
@@ -1355,9 +1545,7 @@ def _run_guarded_branch_delete(
     if plan.effect_guard is not None and (hold := plan.effect_guard()):
         return _delete_result(plan, deleted=False, reason="live_proof_failed", detail=hold)
     if plan.review_stage:
-        from .review_stage_reap import review_branch_delete_guard  # noqa: PLC0415
-
-        owned, hold, subject = review_branch_delete_guard(root, plan.short_branch, plan.sha)
+        owned, hold, subject = _review_guard(root, plan)
         if not owned or hold or subject != plan.review_subject:
             return subprocess.CompletedProcess([], 1, "", hold or "review_ownership_changed")
     if plan.force_delete:
@@ -1373,10 +1561,15 @@ def _run_guarded_branch_delete(
         if ancestry.returncode != 0:
             return subprocess.CompletedProcess([], 1, "", "main_ancestry_required")
     flag = "-D" if plan.force_delete else "-d"
-    with tempfile.TemporaryDirectory(prefix="workbay-reclaim-hook-") as hook_dir:
+    with (
+        tempfile.TemporaryDirectory(prefix="workbay-reclaim-hook-") as hook_dir,
+        tempfile.TemporaryDirectory(prefix="workbay-reclaim-attest-") as attest_dir,
+    ):
         hook_path = Path(hook_dir)
         _write_sha_guard_hook(hook_path)
+        attestation = Path(attest_dir) / "admitted"
         env = os.environ.copy()
+        env["WORKBAY_AUTH_ATTEST"] = str(attestation)
         env["WORKBAY_AUTH_REF"] = plan.branch_ref
         env["WORKBAY_AUTH_SHA"] = plan.sha
         env["WORKBAY_AUTH_PIN"] = plan.reclaim_ref if plan.force_delete or plan.review_stage else ""
@@ -1388,7 +1581,7 @@ def _run_guarded_branch_delete(
         custody = _task_target_refusal(root, plan)
         if custody is not None:
             return custody
-        return _git(
+        deleted = _git(
             root,
             "-c",
             f"core.hooksPath={hook_path}",
@@ -1398,6 +1591,35 @@ def _run_guarded_branch_delete(
             plan.short_branch,
             env=env,
         )
+        if deleted.returncode == 0:
+            return _require_guard_attestation(root, plan, deleted, attestation)
+        return deleted
+
+
+def _require_guard_attestation(
+    root: Path, plan: _AuthorizedDeletePlan, deleted: subprocess.CompletedProcess[str], attestation: Path
+) -> subprocess.CompletedProcess[str]:
+    """A success counts only if the prepared-phase guard wrote its attestation.
+
+    Git skips a hook it cannot execute (for example from a ``noexec`` temporary
+    directory) without failing the transaction. An unattested delete is undone by
+    recreating the ref at the authorized tip, and reported as a failed delete [SECD-05].
+    """
+    try:
+        attested = attestation.read_text(encoding="utf-8").strip() == plan.sha
+    except OSError:
+        attested = False
+    if attested:
+        return deleted
+    from workbay_orchestrator_mcp import lane_reaping  # noqa: PLC0415
+
+    lane_reaping._run_reclaim_command(
+        ["git", "-C", str(root), "update-ref", "--no-deref", "--stdin"],
+        mutating=True,
+        stdin_text=f"create {plan.branch_ref} {plan.sha}\n",
+        env=_atomic_delete_env(),
+    )
+    return subprocess.CompletedProcess(deleted.args, 1, deleted.stdout, "guard_hook_unattested")
 
 
 def _retry_guarded_branch_delete(
@@ -1679,13 +1901,13 @@ def _landing_policy_preflight(plan: _AuthorizedDeletePlan, root: Path) -> Branch
 
 
 def _review_plan_refusal(root: Path, plan: _AuthorizedDeletePlan) -> BranchDeleteResult | None:
-    from .review_stage_reap import review_branch_delete_guard  # noqa: PLC0415
     from .supersession_retirement import supersession_deferral  # noqa: PLC0415
 
     if hold := supersession_deferral(root, branch=plan.short_branch, tip=plan.sha):
         return _delete_result(plan, deleted=False, reason="live_proof_failed", detail=hold)
 
-    plan.review_stage, hold, plan.review_subject = review_branch_delete_guard(root, plan.short_branch, plan.sha)
+    _capture_review_integration(root, plan)
+    plan.review_stage, hold, plan.review_subject = _review_guard(root, plan)
     if hold:
         return _delete_result(plan, deleted=False, reason="live_proof_failed", detail=hold)
     if plan.review_stage:
@@ -1752,8 +1974,125 @@ def _decide_and_act(
     if decision.branch_action == "delete_d":
         return _apply_authorized_delete(root, plan)
     if plan.review_stage:
-        return _delete_result(plan, deleted=False, reason="live_proof_failed", detail="review_tip_requires_safe_delete")
+        if plan.review_retire:
+            return _apply_review_retire(root, plan)
+        detail = "review_tip_requires_safe_delete"
+        if plan.review_inputs:
+            detail = f"{detail};{plan.review_inputs}"
+        return _delete_result(plan, deleted=False, reason="live_proof_failed", detail=detail)
     return _apply_force_delete(root, plan)
+
+
+def _apply_review_retire(root: Path, plan: _AuthorizedDeletePlan) -> BranchDeleteResult:
+    """Retire a proven review branch: re-prove everything under the branch-open lock, then one transaction.
+
+    The lock is taken first. Under it the lane binding and generation, live-task custody
+    (always, whatever the caller asked), manifest integration-branch protection, review
+    removal intents, the review guard against the captured ``main`` OID, the affirmative
+    ``review_inputs_only`` proof, direct target/integration/pin refs and worktree or
+    sequencer attachment are proven again. The delete is a single ``update-ref --stdin``
+    transaction that verifies ``main`` at the captured OID and the pin at the tip, and
+    deletes the target at the tip, run through the shared reclaim runner (fence custody and
+    lock-descriptor inheritance) under the attesting guard hook [CON-11][SECD-03].
+    """
+    from workbay_orchestrator_mcp import lane_reaping  # noqa: PLC0415
+
+    from . import review_stage_reap  # noqa: PLC0415
+
+    def hold(detail: str) -> BranchDeleteResult:
+        return _delete_result(plan, deleted=False, reason="live_proof_failed", detail=detail)
+
+    with lane_reaping._branch_open_lock(root, operation="review_branch_retire", lane=plan.short_branch) as locked:
+        if locked is not True:
+            detail = "branch_open_lock_unavailable" if locked is None else "branch_open_lock_held"
+            return _delete_result(plan, deleted=False, reason="lock_held", detail=detail)
+        unbound = _act_refusal(plan)
+        if unbound is not None:
+            return unbound
+        custody, custody_detail = lane_reaping._live_task_target_refusal(root, plan.short_branch)
+        if custody is not None:
+            reason: DeleteReason = "refused_owned" if custody == "refused_owned" else "refused_owner_unknown"
+            return _delete_result(plan, deleted=False, reason=reason, detail=custody_detail)
+        protected, manifest_detail = lane_reaping._declared_integration_branches(root)
+        if protected is None:
+            return _delete_result(plan, deleted=False, reason="probe_failed", detail=manifest_detail)
+        if plan.short_branch in protected:
+            return hold("manifest_integration_branch")
+        if lane_reaping._review_removal_pending(root, plan.short_branch, include_legacy=True):
+            return hold("review_removal_intent_pending")
+        if not plan.integration_oid:
+            return hold("integration_oid_unavailable")
+        owned, guard_hold, subject = _review_guard(root, plan)
+        if not owned or guard_hold or subject != plan.review_subject:
+            return hold(guard_hold or "review_ownership_changed")
+        proven, inputs = review_stage_reap.review_inputs_only(root, plan.short_branch, plan.sha, plan.integration_oid)
+        if proven is not True:
+            return hold(inputs or "review_inputs_unproven")
+        archive = review_stage_reap.review_archive_path(root, plan.short_branch, plan.sha)
+        if archive is None:
+            return hold("review_stage_preservation_unverified")
+        plan.bundle_path = str(archive)
+        env = _atomic_delete_env()
+        for ref in (plan.branch_ref, _DEFAULT_INTEGRATION_REF, plan.reclaim_ref):
+            direct = _is_direct_ref(root, ref, env)
+            if direct is None:
+                return _delete_result(plan, deleted=False, reason="probe_failed", detail=f"direct_ref_probe:{ref}")
+            if not direct:
+                return hold(f"symbolic_ref:{ref}")
+        if not review_pin_matches(root, plan.reclaim_ref, plan.sha):
+            return hold("review_stage_preservation_unverified")
+        attached = branch_attachment_refusal(root, plan.branch_ref, plan.sha, env=env)
+        if attached:
+            return hold(attached)
+        hooked = _refuse_if_repo_hook(root, plan)
+        if hooked is not None:
+            return hooked
+        return _run_review_retire_transaction(root, plan, env)
+
+
+def _run_review_retire_transaction(
+    root: Path, plan: _AuthorizedDeletePlan, env: dict[str, str]
+) -> BranchDeleteResult:
+    from workbay_orchestrator_mcp import lane_reaping  # noqa: PLC0415
+
+    transaction = (
+        f"verify {_DEFAULT_INTEGRATION_REF} {plan.integration_oid}\n"
+        f"verify {plan.reclaim_ref} {plan.sha}\n"
+        f"delete {plan.branch_ref} {plan.sha}\n"
+    )
+    with (
+        tempfile.TemporaryDirectory(prefix="workbay-reclaim-hook-") as hook_dir,
+        tempfile.TemporaryDirectory(prefix="workbay-reclaim-attest-") as attest_dir,
+    ):
+        _write_sha_guard_hook(Path(hook_dir))
+        attestation = Path(attest_dir) / "admitted"
+        hook_env = {
+            **env,
+            "WORKBAY_AUTH_REF": plan.branch_ref,
+            "WORKBAY_AUTH_SHA": plan.sha,
+            "WORKBAY_AUTH_PIN": plan.reclaim_ref,
+            "WORKBAY_AUTH_REQUIRE_MAIN": "",
+            "WORKBAY_AUTH_REVIEW_SUBJECT": plan.review_subject,
+            "WORKBAY_AUTH_MAIN_REF": _DEFAULT_INTEGRATION_REF,
+            "WORKBAY_AUTH_MAIN_OID": plan.integration_oid,
+            "WORKBAY_AUTH_BOUND_ANCESTRY": "",
+            "WORKBAY_AUTH_SUPERSESSION_PYTHON": "",
+            "WORKBAY_AUTH_ATTEST": str(attestation),
+        }
+        argv = ["git", "-C", str(root), "-c", f"core.hooksPath={hook_dir}", "update-ref", "--no-deref", "--stdin"]
+        try:
+            proc = lane_reaping._run_reclaim_command(
+                argv, timeout=GIT_SUBPROCESS_TIMEOUT_S, mutating=True, stdin_text=transaction, env=hook_env
+            )
+        except Exception as exc:  # noqa: BLE001 - the runner's failures are failed deletes
+            proc = subprocess.CompletedProcess(argv, 127, "", f"{type(exc).__name__}: {exc}")
+        if proc is None:
+            proc = subprocess.CompletedProcess(argv, 127, "", "git mutation could not run")
+        if proc.returncode == 0:
+            proc = _require_guard_attestation(root, plan, proc, attestation)
+    if proc.returncode == 0 and _resolve_ref(root, plan.branch_ref, env=env).missing:
+        return _delete_result(plan, deleted=True, reason="deleted")
+    return _reconcile_failed_delete(root, plan, proc, {})
 
 
 def _decide_and_act_bound(
@@ -1852,19 +2191,21 @@ def delete_authorized_branch(
     policy_refusal = _landing_policy_preflight(parsed, root)
     if policy_refusal is not None:
         return policy_refusal
+    from workbay_orchestrator_mcp import lane_reaping  # noqa: PLC0415
+
     if _lock_held:
-        return _decide_and_act_bound(
-            root,
-            parsed,
-            task_ref=task_ref,
-            lane_id=lane_id,
-            integration_ref=integration_ref,
-            expected_plan=expected_plan,
-        )
+        # The caller holds the landing (branch-open) lock; record it so nested acts reuse it.
+        with lane_reaping._branch_open_lock(root, held=True):
+            return _decide_and_act_bound(
+                root,
+                parsed,
+                task_ref=task_ref,
+                lane_id=lane_id,
+                integration_ref=integration_ref,
+                expected_plan=expected_plan,
+            )
 
-    from workbay_orchestrator_mcp.orchestration import orchestrator_lanes  # noqa: PLC0415
-
-    with orchestrator_lanes._landing_mutation_lock(root) as acquired:
+    with lane_reaping._branch_open_lock(root) as acquired:
         if acquired is None:
             return _delete_result(parsed, deleted=False, reason="lock_held", detail="landing_lock_unavailable")
         if acquired is False:

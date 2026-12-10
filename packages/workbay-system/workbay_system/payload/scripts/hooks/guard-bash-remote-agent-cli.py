@@ -10,8 +10,17 @@ executable of a judged SSH invocation, or unmodelled. Quoted heredocs and
 operand positions on a closed inert-program table can prove data. Command
 options cannot. Judge an SSH-shaped operand of an unknown program as if it
 ran, in argv or as shell text. A trailing SSH operand without a destination
-is data. Use the same rules inside substitutions, including those nested in
-parameter expansions and arrays. An explicit work stack visits bodies once.
+is data. So is a literal ssh:// or git+ssh:// repository URL (with a path)
+in an operand position of a known repository consumer: workbay install/update
+--remote-url, git clone/fetch/pull/ls-remote and remote/submodule add/set-url,
+uv tool install/pip install/add/sync (uv run only via --with), and pip
+install/download/wheel. Each consumer has a closed option table, and no git
+option or config may select a remote program, SSH command or URL rewrite. The
+command must have no expansion, name no projected CLI, and not select the SSH
+program in text, and the inherited environment must not either (GIT_SSH,
+GIT_SSH_COMMAND, GIT_CONFIG_*). Git transport then runs a fixed remote
+command. Any other program keeps the refusal. Use the same rules inside
+substitutions, including those nested in parameter expansions and arrays. An explicit work stack visits bodies once.
 The scan deadline and an unaccounted occurrence both lead to refusal.
 
 At each judged invocation, require a valid, nonempty CLI projection, allowlisted
@@ -34,10 +43,12 @@ substitutions used as commands, are outside this static check. Complete
 mediation belongs at the VM reference monitor.
 """
 
+# ruff: noqa: TRY003 -- each refusal names the unresolved construct at the raise site.
 from __future__ import annotations
 
 import datetime
 import importlib.util
+import ipaddress
 import json
 import os
 import re
@@ -98,6 +109,43 @@ _RG_FLAGS = "inivwSsuFlcoqnN"
 _RG_VALUES = "efgtTAmBC"
 _STDIN_PATHS = frozenset({"/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"})
 _INPUT_LAUNCHERS = frozenset({"xargs", "parallel"})
+# A literal SSH-transport repository URL (git clone, pip/uv git+ssh installs).
+# A path is required: bare ssh://host is the destination form ssh itself takes.
+# The host is a name or a bracketed IPv6 literal, checked by ipaddress.
+_SSH_URL = re.compile(
+    r"(?:git\+)?ssh://(?:[A-Za-z0-9_.~%+:-]+@)?"
+    r"(?:[A-Za-z0-9_.~%+-]+|\[(?P<ipv6>[0-9A-Fa-f:.]+)\])(?::[0-9]+)?"
+    r"(?:/[A-Za-z0-9_.~%+@:#=,-]+)+/?"
+)
+# Text that selects the program git runs for SSH transport, a remote program,
+# git configuration, or a URL rewrite.
+_SSH_PROGRAM = re.compile(
+    r"git_ssh|sshcommand|git_config|uploadpack|upload-pack|receivepack|receive-pack|insteadof",
+    re.IGNORECASE,
+)
+# Inherited variables that make git run another SSH program or read other config.
+_GIT_TRANSPORT_ENV = ("GIT_SSH", "GIT_SSH_COMMAND", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG")
+_GIT_CONFIG_FILE_ENV = ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM")
+# Options that select a remote program or configuration, for every consumer.
+_URL_DENIED_OPTIONS = ("--upload-pack", "--receive-pack", "--exec", "--config", "--template", "-c", "-C", "-u")
+# Closed option tables per repository-URL consumer: flags and value options.
+_GIT_URL_COMMANDS = frozenset({"clone", "fetch", "pull", "ls-remote", "remote", "submodule"})
+_GIT_URL_ACTIONS = {"remote": frozenset({"add", "set-url"}), "submodule": frozenset({"add", "set-url"})}
+_GIT_URL_OPTIONS = frozenset({
+    "--", "-q", "-v", "-n", "-f", "-b", "-o", "-t", "--quiet", "--verbose", "--progress", "--no-progress",
+    "--bare", "--mirror", "--no-checkout", "--single-branch", "--no-single-branch", "--tags", "--no-tags",
+    "--recurse-submodules", "--no-recurse-submodules", "--shallow-submodules", "--no-shallow-submodules",
+    "--sparse", "--all", "--prune", "--force", "--dry-run", "--heads", "--refs", "--rebase", "--no-rebase",
+    "--ff-only", "--ff", "--no-ff", "--append", "--unshallow", "--depth", "--branch", "--origin", "--filter",
+    "--jobs", "--shallow-since", "--shallow-exclude", "--fetch",
+})
+_PACKAGE_URL_OPTIONS = frozenset({
+    "--", "-e", "-U", "-q", "-v", "-p", "--editable", "--upgrade", "--user", "--no-deps", "--force-reinstall",
+    "--reinstall", "--quiet", "--verbose", "--no-cache", "--no-cache-dir", "--pre", "--system", "--dev",
+    "--frozen", "--locked", "--dry-run", "--from", "--with", "--python",
+})
+_UV_URL_COMMANDS = (("tool", "install"), ("pip", "install"), ("add",), ("sync",), ("run",))
+_PIP_URL_COMMANDS = frozenset({"install", "download", "wheel"})
 _FIND_EXEC = frozenset({"-exec", "-execdir", "-ok", "-okdir"})
 
 
@@ -125,6 +173,85 @@ def _basename(word: str) -> str:
 
 def _strip_quotes(text: str) -> str:
     return text.replace("\\\n", "").translate(_QUOTES)
+
+
+def _ssh_url(text: str) -> bool:
+    match = _SSH_URL.fullmatch(text)
+    if match is None:
+        return False
+    if match["ipv6"] is not None:
+        try:
+            ipaddress.IPv6Address(match["ipv6"])
+        except ValueError:
+            return False
+    return True
+
+
+def _git_transport_env(env: Mapping[str, str]) -> bool:
+    """Whether the inherited environment can change what git runs or reads for SSH."""
+    if any(env.get(name) for name in _GIT_TRANSPORT_ENV):
+        return True
+    if env.get("GIT_CONFIG_COUNT", "0").strip() not in {"", "0"}:
+        return True
+    if any(name.startswith("GIT_CONFIG_KEY_") or name.startswith("GIT_CONFIG_VALUE_") for name in env):
+        return True
+    return any(env.get(name) not in (None, "", os.devnull) for name in _GIT_CONFIG_FILE_ENV)
+
+
+def _options_known(args, allowed) -> bool:
+    """Every option word is in ``allowed`` (None: any long option), none denied."""
+    for arg in args:
+        if not arg.startswith("-") or arg == "-":
+            continue
+        key = arg.partition("=")[0]
+        if key.startswith(_URL_DENIED_OPTIONS) and key != "--":
+            return False
+        if allowed is None:
+            if not key.startswith("--"):
+                return False
+        elif key not in allowed:
+            return False
+    return True
+
+
+def _url_consumer(name, args, position) -> bool:
+    """Whether ``args[position]`` is a repository URL operand of a known consumer.
+
+    ``args`` follow the program ``name``. The subcommand must come first, with
+    no global option before it, and every option must be in the consumer's
+    closed table. Unknown programs and subcommands are not consumers.
+    """
+    if position < 1:
+        return False
+    word = args[position]
+    if name == "workbay":
+        if args[0] not in {"install", "update"} or not _options_known(args[1:], None):
+            return False
+        return word.startswith("--remote-url=") or args[position - 1] == "--remote-url"
+    if word.startswith("-") and (name != "uv" or not word.startswith(("--with=", "--from="))):
+        return False
+    if name == "git":
+        command = args[0]
+        if command not in _GIT_URL_COMMANDS:
+            return False
+        actions = _GIT_URL_ACTIONS.get(command)
+        if actions is not None and (len(args) < 2 or args[1] not in actions):
+            return False
+        return _options_known(args[1:], _GIT_URL_OPTIONS)
+    if name == "uv":
+        for command in _UV_URL_COMMANDS:
+            if tuple(args[:len(command)]) == command:
+                break
+        else:
+            return False
+        if position < len(command) or not _options_known(args[len(command):], _PACKAGE_URL_OPTIONS):
+            return False
+        if command == ("run",):
+            return word.startswith("--with=") or args[position - 1] == "--with"
+        return True
+    if name in {"pip", "pip3"}:
+        return args[0] in _PIP_URL_COMMANDS and _options_known(args[1:], _PACKAGE_URL_OPTIONS)
+    return False
 
 
 def _is_cat_substitution(word: _Word) -> bool:
@@ -336,7 +463,7 @@ def _lex(text, check):
         if char == "\\":
             if not following:
                 raise _Unmodelled("unfinished escape")
-            if shell or following in ('\n', '\\', '$', '\x60') or quote == '"' and following == '"':
+            if shell or following in ('\n', '\\', '$', '\x60') or (quote == '"' and following == '"'):
                 if following != "\n":
                     frame.parts.append(following)
                     if shell:
@@ -762,6 +889,7 @@ class _Scanner:
         self.deadline = time.monotonic() + _SCAN_SECONDS
         self.work = []
         self.parsed = {}
+        self.root = ""
 
     def check(self):
         if time.monotonic() >= self.deadline:
@@ -791,7 +919,7 @@ class _Scanner:
             return _UNAVAILABLE, None
         text = None
         if not (argv[0].dynamic or appends_input):
-            try:
+            try:  # noqa: SIM105 -- an unresolved form falls through to the opaque check.
                 text = _ssh_command(argv[1:])
             except _Unmodelled:
                 pass
@@ -824,6 +952,44 @@ class _Scanner:
             self.work.append(_Job(operand.text, remote, stdin))
             return None, (stdin is not None and stdin.text is not None)
         return None, False
+
+    def ssh_url_data(self, job, stage, start, name, index, appends, execution_output):
+        """Whether the word at ``index`` is a literal SSH-transport URL passed as data.
+
+        Only an operand of a known repository consumer (``_url_consumer``) or a
+        plain variable assignment qualifies. Git transport runs a fixed remote
+        command unless the text or the inherited environment selects the SSH
+        program, git configuration, or a remote program. Any expansion, a
+        projected CLI name, a launcher, appended input, or an unavailable
+        projection keeps the refusal.
+        """
+        words = stage.words
+        if job.remote or execution_output or appends or index == start:
+            return False
+        if any(word.dynamic for word in words):
+            return False
+        text = words[index].text
+        if start < len(words):
+            # An option value (--remote-url=URL) or a bare operand.
+            field = _FIELD.match(text) if text.startswith("-") else None
+            if index < start or not _ssh_url(text[field.end():] if field else text):
+                return False
+            if not _url_consumer(name, [word.text for word in words[start + 1:]], index - start - 1):
+                return False
+        else:
+            # A plain variable assignment (REMOTE=URL) with no command.
+            field = _FIELD.match(text)
+            if not words[index].assignment or field is None or not _ssh_url(text[field.end():]):
+                return False
+        if self.projection.clis is None or _git_transport_env(os.environ):
+            return False
+        for source in (self.root, job.text):
+            plain = _strip_quotes(source)
+            if "$" in source or "\x60" in source or _SSH_PROGRAM.search(plain):
+                return False
+            if self.projection.markers.search(plain):
+                return False
+        return True
 
     def account(self, stage, marker, job, stdin, bare, execution_output, executable_outputs):
         if stage.data_only and not job.remote:
@@ -862,7 +1028,7 @@ class _Scanner:
             operand = value[field.end():] if field else value
             if i == start and name == "sshpass":
                 continue
-            if _basename(operand) == "ssh":
+            if _basename(operand) == "ssh":  # noqa: SIM102 -- the comment below scopes the inner test.
                 # A path can contain spaces. In an operand, also consider whether
                 # those spaces separate words in a string of shell code.
                 if i == start or not re.search(r"\s", operand) or i + 1 < len(words):
@@ -877,6 +1043,8 @@ class _Scanner:
                     continue
             if not words[i].dynamic and re.search(r"[\s;|&()'\"]", operand) and operand != job.text:
                 self.work.append(_Job(operand, appends_input=appends))
+                continue
+            if self.ssh_url_data(job, stage, start, name, i, appends, execution_output):
                 continue
             return _UNMODELLED, None
 
@@ -927,6 +1095,7 @@ class _Scanner:
         return None
 
     def scan(self, command):
+        self.root = command
         self.work.append(_Job(command, root=True))
         done = set()
         while self.work:
@@ -936,7 +1105,7 @@ class _Scanner:
                 continue
             done.add(job)
             marker = self.projection.markers if job.remote else _SSH
-            if not job.root and not job.remote and not marker.search(_strip_quotes(job.text)):
+            if not job.root and not job.remote and not marker.search(_strip_quotes(job.text)):  # noqa: SIM102
                 if job.stdin is None or not marker.search(_strip_quotes(job.stdin.text or job.stdin.evidence)):
                     continue
             if job.text not in self.parsed:
@@ -968,7 +1137,7 @@ class _Scanner:
                                 text = _literal_stdout(
                                     cmd0, [word.text for word in stage.words[1:]], self.check,
                                 )
-                            elif _basename(cmd0) == "cat" and [w.text for w in stage.words[1:]] in (
+                            elif _basename(cmd0) == "cat" and [w.text for w in stage.words[1:]] in (  # noqa: SIM102
                                 [], ["-"], ["--"], ["--", "-"],
                             ):
                                 if stdin is not None:
@@ -1020,7 +1189,7 @@ def _audit_override(payload: dict) -> None:
         "reason": "operator_override",
         "bypass_var": _BYPASS_ENV,
         "bypass_source": "env",
-        "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),  # noqa: UP017 -- hooks may run on Python 3.10
     }
     with (directory / "remote_agent_cli_guard_bypass.jsonl").open("a", encoding="utf-8") as stream:
         stream.write(json.dumps(record) + "\n")
@@ -1077,7 +1246,7 @@ def main() -> int:
             signal.setitimer(signal.ITIMER_REAL, _HOOK_SECONDS)
             payload = json.load(sys.stdin)
             if not isinstance(payload, dict):
-                raise ValueError("hook payload must be an object")
+                raise ValueError("hook payload must be an object")  # noqa: TRY004 -- reported by type name
             call = _shell_call(payload)
             if call is None:
                 return 0
@@ -1092,7 +1261,7 @@ def main() -> int:
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)
             signal.signal(signal.SIGALRM, previous_handler)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 -- any guard failure must refuse
         # Report the exception type without echoing shell text or credentials.
         print(f"BLOCKED: remote agent CLI guard itself failed ({type(exc).__name__}).", file=sys.stderr)
         return 2

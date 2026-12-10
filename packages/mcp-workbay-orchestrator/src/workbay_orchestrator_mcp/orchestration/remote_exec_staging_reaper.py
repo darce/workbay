@@ -90,8 +90,26 @@ _COMPRESSION_MIN_BYTES = 1024 * 1024
 _COMPRESSIBLE_LOGS = (DEBUG_LOG_NAME,)
 
 _SCAN_CURSOR_NAME = ".remote-exec-reaper-cursor"
+# Matches the cursor file and its ``mkstemp`` siblings, which churn per call.
+_CURSOR_METADATA_STEM = _SCAN_CURSOR_NAME.lstrip(".")
 _MAX_CURSOR_BYTES = 512
+# Room for the newline-separated offset line inside ``_MAX_CURSOR_BYTES``.
+_MAX_CURSOR_NAME_BYTES = _MAX_CURSOR_BYTES - 32
 _MAX_SCAN_OFFSET = 100_000
+# Hard per-call bound on raw ``os.scandir`` entries walked past the cursor
+# (RES-02 / ALG-02). Only ``remote-exec-*`` children past the cursor are
+# examined and charged to ``SCAN_LIMIT``. Non-prefix siblings are cheap
+# in-memory name checks with no stat or git cost, and they are bounded only by
+# this cap. That way a 50k-100k entry ``.task-state/`` reaches its staging dirs
+# in one call. Charging them to ``SCAN_LIMIT`` caused starvation and walked the
+# cursor backwards. The cap fires only on a real entry past the budget, so a
+# directory of exactly this size is read to EOF and is not truncated.
+_MAX_RAW_SCAN_ENTRIES = 250_000
+# Pre-cursor fast-forward has its own budget, a multiple of the walk window.
+# A shared budget let a late cursor spend the whole call re-reaching itself and
+# rewrite the same cursor forever. A cursor beyond this budget is cleared so the
+# next call wraps to the start (see ``_resume_cursor``).
+_FAST_FORWARD_FACTOR = 4
 logger = logging.getLogger(__name__)
 
 
@@ -105,6 +123,14 @@ class _ScanState:
     last_examined: str | None = None
     productive: int = 0
     offset: int = 0
+    raw_visited: int = 0
+    raw_capped: bool = False
+    ff_visited: int = 0
+    # Last post-cursor name that survives this call and can round-trip through
+    # the cursor file: a retained candidate or a non-prefix sibling.
+    last_raw_name: str | None = None
+    # Entry read past an exhausted budget. A kept CLI iterator replays it.
+    pending: os.DirEntry[str] | None = None
 
 
 @dataclass(frozen=True)
@@ -674,14 +700,29 @@ def _debug_log_target(staging_dir: Path) -> Path | None:
 
 
 def _valid_cursor_name(cursor: str) -> str | None:
+    # ``isprintable`` rejects control chars, line separators (``\x85``,
+    # ``\u2028``), non-space whitespace and surrogate escapes. ``strip`` and
+    # ``splitlines`` on read would otherwise change the stored name.
     if (
         not cursor
         or cursor in {".", "..", _SCAN_CURSOR_NAME}
-        or Path(cursor).name != cursor
-        or any(ord(character) < 32 for character in cursor)
+        or "/" in cursor
+        or cursor != cursor.strip()
+        or not cursor.isprintable()
     ):
         return None
     return cursor
+
+
+def _is_persistable_cursor_name(name: str) -> bool:
+    """True only for a child name that survives a cursor write/read round-trip."""
+    if _valid_cursor_name(name) != name or name.lstrip(".").startswith(_CURSOR_METADATA_STEM):
+        return False
+    try:
+        encoded = name.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return len(encoded) <= _MAX_CURSOR_NAME_BYTES
 
 
 def _read_scan_progress(staging_root: Path) -> tuple[str | None, int]:
@@ -705,7 +746,8 @@ def _read_scan_progress(staging_root: Path) -> tuple[str | None, int]:
         lines = raw.decode("utf-8").splitlines()
     except UnicodeError:
         return None, 0
-    name = _valid_cursor_name(lines[0].strip()) if lines else None
+    first = lines[0].strip() if lines else ""
+    name = first if _is_persistable_cursor_name(first) else None
     offset_text = lines[1].strip() if len(lines) > 1 else ""
     if offset_text.isdigit():
         offset = int(offset_text)
@@ -726,6 +768,9 @@ def _write_scan_cursor(staging_root: Path, cursor: str | None, offset: int = 0) 
     cursor_path = staging_root / _SCAN_CURSOR_NAME
     temporary_path: Path | None = None
     try:
+        if cursor is not None and not _is_persistable_cursor_name(cursor):
+            logger.warning("Refusing non-round-trippable remote-exec reaper cursor %r; clearing it", cursor)
+            cursor = None
         if cursor is None:
             cursor_path.unlink(missing_ok=True)
             return
@@ -746,7 +791,7 @@ def _write_scan_cursor(staging_root: Path, cursor: str | None, offset: int = 0) 
             os.close(fd)
         os.replace(temporary_path, cursor_path)
         temporary_path = None
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:
         logger.warning("Could not persist remote-exec reaper cursor %s: %s", cursor_path, exc)
     finally:
         if temporary_path is not None:
@@ -799,28 +844,135 @@ def _next_dir_entry(entries: Iterator[os.DirEntry[str]]) -> os.DirEntry[str] | N
         return None
 
 
+def _max_fast_forward_entries() -> int:
+    return _MAX_RAW_SCAN_ENTRIES * _FAST_FORWARD_FACTOR
+
+
+def _pull_entry(state: _ScanState) -> os.DirEntry[str] | None:
+    if state.pending is not None:
+        entry, state.pending = state.pending, None
+        return entry
+    return _next_dir_entry(state.entries)
+
+
+def _budget_exhausted(state: _ScanState, entry: os.DirEntry[str]) -> bool:
+    """Charge one real entry to its phase budget (RES-02).
+
+    Runs only after a non-``None`` read, so reaching EOF exactly at the cap is
+    not reported as truncation. An entry past the budget is kept in
+    ``pending`` and is not processed; the resume cursor stays before it.
+    """
+    if state.past_cursor:
+        spent = state.raw_visited >= _MAX_RAW_SCAN_ENTRIES
+    else:
+        spent = state.ff_visited >= _max_fast_forward_entries()
+    if spent:
+        state.raw_capped = True
+        state.pending = entry
+        return True
+    if state.past_cursor:
+        state.raw_visited += 1
+    else:
+        state.ff_visited += 1
+    return False
+
+
+def _restart_scan(state: _ScanState, staging_root: Path) -> None:
+    """The saved cursor vanished mid-pass: rescan once from the start."""
+    _close_entries(state.entries)
+    state.entries = os.scandir(staging_root)
+    state.past_cursor = True
+    state.wrapped = True
+
+
 def _next_window_entry(state: _ScanState, staging_root: Path) -> os.DirEntry[str] | None:
-    """Yield the next entry in this bounded window, counting prefix visits."""
-    while state.traversed < SCAN_LIMIT:
-        entry = _next_dir_entry(state.entries)
+    """Yield the next post-cursor ``remote-exec-*`` candidate in this window.
+
+    Only yielded candidates count toward ``SCAN_LIMIT``. Pre-cursor entries
+    are skipped by name and charged to the fast-forward budget. Post-cursor
+    non-prefix entries are charged to ``_MAX_RAW_SCAN_ENTRIES``.
+    """
+    while state.traversed < SCAN_LIMIT and not state.raw_capped:
+        entry = _pull_entry(state)
         if entry is None:
             if state.past_cursor or state.wrapped:
                 return None
-            _close_entries(state.entries)
-            state.entries = os.scandir(staging_root)
-            state.past_cursor = True
-            state.wrapped = True
+            _restart_scan(state, staging_root)
             continue
-        state.last_examined = entry.name
+        if _budget_exhausted(state, entry):
+            return None
+        name = entry.name
         if not state.past_cursor:
-            if entry.name == state.cursor:
+            if name == state.cursor:
                 state.past_cursor = True
-                continue
-            state.traversed += 1
+                state.last_examined = state.last_raw_name = name
+            continue
+        if not name.startswith(STAGING_DIR_PREFIX):
+            if _is_persistable_cursor_name(name):
+                state.last_raw_name = name
             continue
         state.traversed += 1
         return entry
     return None
+
+
+def _note_survivor(state: _ScanState, name: str) -> None:
+    """Record an examined candidate that still exists as a safe resume point."""
+    if _is_persistable_cursor_name(name):
+        state.last_examined = state.last_raw_name = name
+
+
+def _scan_truncated(state: _ScanState) -> bool:
+    return state.traversed >= SCAN_LIMIT or state.productive >= BATCH_LIMIT or state.raw_capped
+
+
+def _resume_cursor(state: _ScanState) -> str | None:
+    """Return the name to resume after, or ``None`` to wrap to the start.
+
+    Never returns a name behind the saved cursor. Without a cap,
+    ``last_examined`` is the last examined candidate that still exists.
+    Entries examined after it were all removed, so resuming after it matches
+    resuming after the window. After a cap, the resume point is the last
+    surviving name walked, so a non-prefix block larger than the cap is
+    crossed over successive calls. When a capped call cannot move past the
+    saved cursor (fast-forward budget spent first, or nothing persistable
+    walked), the cursor is cleared. The next call then re-examines the prefix
+    instead of rewriting the same cursor forever (ALG-02 liveness).
+    """
+    if not state.raw_capped:
+        return state.last_examined if state.past_cursor else None
+    if not state.past_cursor or state.last_raw_name == state.cursor:
+        return None
+    return state.last_raw_name
+
+
+def _log_cap_outcome(staging_root: Path, state: _ScanState, new_cursor: str | None) -> None:
+    """Report whether a capped call advanced or wrapped (OBS-08)."""
+    if not state.raw_capped:
+        return
+    phase = "walk" if state.past_cursor else "fast_forward"
+    if new_cursor is None:
+        logger.warning(
+            "remote-exec reaper hit raw scan cap %d with no forward progress; cursor cleared so the next call "
+            "wraps to the start (entries beyond the cap were skipped this cycle) "
+            "(staging_root=%s, phase=%s, traversed=%d, old_cursor=%r, new_cursor=None, wrapped=True)",
+            _MAX_RAW_SCAN_ENTRIES,
+            staging_root,
+            phase,
+            state.traversed,
+            state.cursor,
+        )
+        return
+    logger.warning(
+        "remote-exec reaper hit raw scan cap %d and advanced the cursor "
+        "(staging_root=%s, phase=%s, traversed=%d, old_cursor=%r, new_cursor=%r, wrapped=False)",
+        _MAX_RAW_SCAN_ENTRIES,
+        staging_root,
+        phase,
+        state.traversed,
+        state.cursor,
+        new_cursor,
+    )
 
 
 def _commit_scan_progress(
@@ -830,14 +982,12 @@ def _commit_scan_progress(
     apply: bool,
     result: StagingReapResult,
 ) -> None:
-    result.truncated = state.traversed >= SCAN_LIMIT or state.productive >= BATCH_LIMIT
-    if apply and result.truncated:
-        _close_entries(state.entries)
-        _write_scan_cursor(staging_root, state.last_examined, state.offset + state.traversed)
-        return
+    result.truncated = _scan_truncated(state)
     _close_entries(state.entries)
+    resume = _resume_cursor(state) if result.truncated else None
+    _log_cap_outcome(staging_root, state, resume)
     if apply:
-        _write_scan_cursor(staging_root, None)
+        _write_scan_cursor(staging_root, resume, state.offset + state.traversed)
 
 
 def _candidate_merge_status(
@@ -1014,11 +1164,15 @@ def _finish_staging_reap(
     else:
         # Both CLI modes keep their iterator across batches. Apply also
         # persists progress for a later independent reaper invocation.
-        result.truncated = state.traversed >= SCAN_LIMIT or state.productive >= BATCH_LIMIT
+        # A budget-stopping entry stays in ``pending`` for the next batch.
+        result.truncated = _scan_truncated(state)
         state.offset += state.traversed
+        resume = _resume_cursor(state) if result.truncated else None
+        _log_cap_outcome(root, state, resume)
         if apply:
-            _write_scan_cursor(root, state.last_examined if result.truncated else None, state.offset)
-        state.traversed = state.productive = 0
+            _write_scan_cursor(root, resume, state.offset)
+        state.traversed = state.productive = state.raw_visited = state.ff_visited = 0
+        state.raw_capped = False
 
 
 def reap_remote_exec_staging(
@@ -1041,8 +1195,7 @@ def reap_remote_exec_staging(
             entry = _next_window_entry(state, resolved_root)
             if entry is None:
                 break
-            if not entry.name.startswith(STAGING_DIR_PREFIX):
-                continue
+            removed = len(result.removed)
             state.productive += _reap_one_candidate(
                 Path(entry.path),
                 staging_root=resolved_root,
@@ -1054,6 +1207,8 @@ def reap_remote_exec_staging(
                 under_pressure=result.under_pressure,
                 landing_state=landing_state,
             )
+            if len(result.removed) == removed:
+                _note_survivor(state, entry.name)
     finally:
         _finish_staging_reap(resolved_root, state, apply, result, external_scan=_scan_state is not None)
     return result

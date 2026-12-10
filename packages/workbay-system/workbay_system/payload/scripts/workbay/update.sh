@@ -11,11 +11,28 @@
 #      `uv sync`), refuse before any mutation (exit 3). A failed install
 #      adapter exits 4 and prints the adapter's own status. WorkBay is
 #      released git-only, so no member is resolved from a package index. To
-#      move to another release, re-run install with --remote-ref;
+#      move to another release, re-run install with --remote-ref. A
+#      package pin that is an older release tag than one the owning runtime
+#      already has installed is a silent downgrade: refused before mutation
+#      (exit 3) with the remedy (`workbay update --target .` records the
+#      installed release when it is one release), unless
+#      WORKBAY_ALLOW_DOWNGRADE=1. Before any receipt is read the updater
+#      takes three exclusive locks on the owning runtime (outer: under the
+#      passwd home, keyed on the canonical sys.prefix; prefix: inside it;
+#      legacy: the earlier updater's), held through the install adapter. The
+#      outer lock records the running adapter's pid: while an interrupted
+#      update's adapter still runs, a new update refuses (exit 1,
+#      active_adapter_still_running). A pipx runtime is mutated only when
+#      PIPX_LOCAL_VENVS/<owner> is the locked prefix itself (never a symlink),
+#      probed after every local refusal. Adapter output is captured through
+#      write-only pipes (at most 64 KiB per stream kept, the excess discarded)
+#      and, like every printed command and diagnostic, has URL credentials
+#      redacted;
 #   3. refresh the overlay: `workbay update --target <repo>`
 #      (package sources take no ref; worktree sources are refused in step 2;
 #      git_overlay takes REMOTE_REF=<tag> or refuses before mutation and
-#      exits 2);
+#      exits 2). WORKBAY_UPDATE_ALLOW_DOWNGRADE=1 is forwarded only when
+#      step 2 accepted a runtime downgrade under WORKBAY_ALLOW_DOWNGRADE=1;
 #   4. run doctor through the same console;
 #   5. print the stack version table and exit with doctor's code.
 #
@@ -23,10 +40,15 @@
 #   REMOTE_REF=<tag>           git_overlay consumers: ref to update to
 #   WORKBAY_UPDATE_DRY_RUN=1 print each mutating step instead of running it
 #                            (a preview never clones the recorded ref)
+#   WORKBAY_ALLOW_DOWNGRADE=1  deliberately reinstall an older recorded
+#                            package pin over a newer owning runtime
 #
 # This file is a managed payload surface: it self-updates with the stack.
 
 set -eu
+# The bootstrap downgrade override reaches a child only when step 2 accepted a
+# downgrade under WORKBAY_ALLOW_DOWNGRADE=1 (step 3 forwards it explicitly).
+unset WORKBAY_UPDATE_ALLOW_DOWNGRADE
 
 DRY_RUN="${WORKBAY_UPDATE_DRY_RUN:-}"
 # The `workbay` front door is the version anchor: it carries the exact `==`
@@ -135,6 +157,16 @@ done
 [ -n "$RUNTIME_PY" ] || fail "$RUNTIME_ERROR. Install the WorkBay CLI with scripts/install-workbay-cli.sh (docs/CONSUMER.md), then retry."
 log "runtime: $RUNTIME_PY (owns $CLI_BIN)"
 
+# Step 2 creates the marker only when it accepted a runtime downgrade under
+# WORKBAY_ALLOW_DOWNGRADE=1; step 3 forwards the bootstrap override on it alone.
+STATE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/workbay-update.XXXXXX")" ||
+    fail "cannot create a private state directory"
+trap 'rm -rf "$STATE_DIR"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+DOWNGRADE_MARKER="$STATE_DIR/runtime-downgrade-accepted"
+
 # --- 2. ground the member closure in its recorded source, then install it --
 # WorkBay is released git-only: every member is installed from the source the
 # manifest pin or the owning runtime's install receipts record, never from a
@@ -143,21 +175,29 @@ log "runtime: $RUNTIME_PY (owns $CLI_BIN)"
 # closure helpers; with no grounded source the update refuses before any
 # mutation. Editable checkouts are refused, not reinstalled as static copies.
 # Exit 2: REMOTE_REF usage error; exit 3: no grounded, a contradictory or an
-# editable source; exit 4: the install adapter failed (its status is printed).
+# editable source, or a refused runtime downgrade; exit 4: the install adapter
+# failed (its status is printed).
 # Every embedded interpreter call after the version check passes -P (Python
 # >= 3.11, as tomllib already requires) so a module or dist-info in the
 # caller's cwd cannot shadow imports or the installed-metadata grounding.
 "$RUNTIME_PY" -P - "$MANIFEST" "$TARGET" "$RUNTIME_PY" "$CLI_BIN" \
-    "$DRY_RUN" "${REMOTE_REF:-}" <<'PY'
+    "$DRY_RUN" "${REMOTE_REF:-}" "${WORKBAY_ALLOW_DOWNGRADE:-}" "$DOWNGRADE_MARKER" <<'PY'
+import fcntl
 import hashlib
 import importlib.metadata as metadata
 import json
+import os
+import pwd
 import re
+import selectors
 import shlex
 import shutil
+import signal
+import stat
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 import zipfile
 from email.parser import Parser
@@ -167,13 +207,130 @@ from urllib.parse import unquote, urlparse
 USAGE_STATUS = 2
 SOURCE_STATUS = 3
 ADAPTER_STATUS = 4
+LOCK_WAIT_SECONDS = 600
+CAPTURE_LIMIT = 64 * 1024  # adapter output kept per stream; the excess is drained and discarded
+EXIT_DRAIN_SECONDS = 0.25  # pipe drain once the direct adapter has exited
+RECEIPT_LIMIT = 1024 * 1024
+PIPX_PROBE_SECONDS = 60
+RELEASE_TAG = re.compile(r"(?:refs/tags/)?v([0-9]+)\.([0-9]+)\.([0-9]+)")
+
+# The bootstrap downgrade override is never inherited: step 3 forwards it
+# explicitly, and only after this step accepted a downgrade.
+os.environ.pop("WORKBAY_UPDATE_ALLOW_DOWNGRADE", None)
+
+
+# --- credential scrubbing (inline on purpose: an installed runtime's helper may
+# --- predate a fix, so it is never imported) ---------------------------------
+REDACTED = "***"
+REDACTED_LINE = "[workbay-update: line redacted: it carried an unparseable credential-bearing URL]"
+URL_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
+URL_HOST = re.compile(r"(\[[0-9A-Fa-f:.]*\]|[^\[\]:@]*)(:[0-9]*)?")
+SCP_REMOTE = re.compile(r"([^\s/:@]+)@[^\s/:@]+:")
+SELECTOR_KEY = re.compile(r"[A-Za-z0-9_.-]+")
+SAFE_SELECTOR_KEYS = frozenset({"subdirectory", "egg", "rev", "ref", "tag", "branch", "sha256", "sha384", "sha512", "md5"})
+SAFE_SELECTOR_VALUE = re.compile(r"[A-Za-z0-9._/+-]+")
+TOKEN_OPENERS = "'\"([{<"
+TOKEN_CLOSERS = "'\")]}>,;"
+
+
+class AmbiguousCredential(Exception):
+    """Text that might carry a credential this scrubber cannot delimit."""
+
+
+def safe_selector_value(value):
+    decoded = unquote(value)
+    return "://" not in decoded and "@" not in decoded and SAFE_SELECTOR_VALUE.fullmatch(decoded) is not None
+
+
+def scrub_selectors(component):
+    """Keep only allowlisted query/fragment selectors whose values are plain, non-URL text."""
+    if not component:
+        return component
+    kept = []
+    for item in component.split("&"):
+        key, sep, value = item.partition("=")
+        if not sep:
+            kept.append(item if safe_selector_value(item) else REDACTED)  # a bare `#ref`
+        elif key in SAFE_SELECTOR_KEYS and safe_selector_value(value):
+            kept.append(item)
+        else:
+            kept.append(f"{key}={REDACTED}" if SELECTOR_KEY.fullmatch(key) else REDACTED)
+    return "&".join(kept)
+
+
+def scrub_url(url):
+    """``url`` starts at its ``scheme://`` and runs to the end of its whitespace token.
+
+    The authority ends at the first ``/``, ``?`` or ``#`` only: an apostrophe or
+    other punctuation is valid userinfo, never a boundary.
+    """
+    # Closing quotes/brackets after the URL (e.g. shlex or repr quoting) are not
+    # part of it; userinfo always precedes an `@`, never the token's end.
+    body = url.rstrip(TOKEN_CLOSERS)
+    url, closers = body, url[len(body) :]
+    head = url.index("://") + 3
+    rest = url[head:]
+    cut = min((i for i in (rest.find(c) for c in "/?#") if i >= 0), default=len(rest))
+    authority, tail = rest[:cut], rest[cut:]
+    userinfo, at, host = authority.rpartition("@")
+    if URL_HOST.fullmatch(host) is None:
+        raise AmbiguousCredential  # e.g. `user:pa/ss@host`: the password holds a `/`
+    path, hashmark, fragment = tail.partition("#")
+    path, qmark, query = path.partition("?")
+    if "://" in path or ("@" in path and ":" in path.rpartition("@")[0]):
+        raise AmbiguousCredential  # a nested URL or userinfo-shaped text in the path
+    cleaned = url[:head] + (f"{REDACTED}@{host}" if at else authority) + path
+    if qmark:
+        cleaned += "?" + scrub_selectors(query)
+    if hashmark:
+        cleaned += "#" + scrub_selectors(fragment)
+    return cleaned + closers
+
+
+def scrub_token(token):
+    match = URL_SCHEME.search(token)
+    if match:
+        if "@" in token[: match.start()]:
+            raise AmbiguousCredential
+        return token[: match.start()] + scrub_url(token[match.start() :])
+    if "://" in token:
+        raise AmbiguousCredential
+    body = token.lstrip(TOKEN_OPENERS)
+    lead = token[: len(token) - len(body)]
+    scp = SCP_REMOTE.match(body)
+    if scp:
+        # scp-form remote: the SSH user name is redacted like any other userinfo.
+        return lead + REDACTED + body[len(scp.group(1)) :]
+    if "@" in token and ":" in token.rpartition("@")[0]:
+        raise AmbiguousCredential  # `user:token@host...` with no scheme
+    return token
+
+
+def scrub_git_spec_userinfo(text):
+    """Redact URL userinfo (SSH user names included) and unsafe selectors, line by line.
+
+    A line this scrubber cannot delimit is replaced whole; it never returns a
+    credential it could not prove absent.
+    """
+    out = []
+    for line in str(text).splitlines(keepends=True) or [""]:
+        body = line.rstrip("\r\n")
+        try:
+            body = "".join(part if not part or part.isspace() else scrub_token(part) for part in re.split(r"(\s+)", body))
+        except AmbiguousCredential:
+            body = REDACTED_LINE
+        out.append(body + line[len(line.rstrip("\r\n")) :])
+    return "".join(out)
 
 
 def refuse(code, detail, status=SOURCE_STATUS, remedy=None):
-    print(f"workbay-update: ERROR: source_provenance[{code}]: {detail}", file=sys.stderr)
+    print(
+        f"workbay-update: ERROR: source_provenance[{code}]: " + scrub_git_spec_userinfo(detail),
+        file=sys.stderr,
+    )
     print(
         "workbay-update: no package was changed; "
-        + (
+        + scrub_git_spec_userinfo(
             remedy
             or "WorkBay members are never installed from a package index. Re-establish a "
             "grounded source with `workbay-bootstrap install --source package --remote-url "
@@ -204,17 +361,22 @@ def refuse_editable(what, checkout):
     )
 
 
-manifest_path, target_arg, runtime, console, dry_run, requested_ref = sys.argv[1:]
+manifest_path, target_arg, runtime, console, dry_run, requested_ref, allow_downgrade, downgrade_marker = sys.argv[1:]
+# The runtime this updater mutates, canonical: every lock and the pipx
+# destination check are keyed on it.
+resolved_prefix = Path(sys.prefix).resolve()
 try:
     from workbay_bootstrap.gitonly_closure import (
         GITONLY_BRIDGE_MEMBER,
         GITONLY_FRONT_DOOR,
         GITONLY_RUNTIME_MEMBERS,
         _directory_field_to_member_spec,
+        _git_base_from_field,
         _git_url_field_to_member_spec,
+        _parent_repo_root_from_member_dir,
         build_uv_tool_install_argv,
+        git_member_spec,
         member_specs_from_git_ref,
-        member_specs_from_uv_receipt,
     )
     from workbay_bootstrap.install import (
         SCHEMA_VERSION,
@@ -229,6 +391,7 @@ except ImportError as exc:
 
 # The members base's workspace maps: runtime members, front door, codex bridge.
 MEMBERS = (*GITONLY_RUNTIME_MEMBERS, GITONLY_FRONT_DOOR, GITONLY_BRIDGE_MEMBER)
+SPEC_MAP_MEMBERS = (*GITONLY_RUNTIME_MEMBERS, GITONLY_BRIDGE_MEMBER)
 
 
 def with_front_door(specs):
@@ -305,15 +468,65 @@ def grounded_anchor(specs, anchor_spec):
     return specs
 
 
+def receipt_member_specs(entries):
+    """workbay_bootstrap's uv-receipt coherence reader over rows already in memory.
+
+    The same contract as ``member_specs_from_uv_receipt`` (every runtime member
+    grounded; one source kind, one checkout root and one Git pin; the bridge
+    derived from the shared pin or checkout), without reopening a receipt by
+    path. None when the rows are incomplete or contradictory.
+    """
+    specs, git_bases, kinds, roots = {}, set(), set(), set()
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.get("name") not in MEMBERS:
+            continue
+        name, git_field, directory = entry["name"], entry.get("git"), entry.get("directory")
+        if isinstance(git_field, str) and git_field.strip():
+            spec = _git_url_field_to_member_spec(name, git_field)
+            if spec is None:
+                continue
+            specs[name] = spec
+            kinds.add("git")
+            base = _git_base_from_field(git_field)
+            if base is not None:
+                git_bases.add(base)
+        elif isinstance(directory, str) and directory.strip():
+            spec = _directory_field_to_member_spec(name, directory)
+            if spec is not None:
+                specs[name] = spec
+                kinds.add("directory")
+                root = _parent_repo_root_from_member_dir(Path(spec))
+                roots.add(str(Path(spec).resolve()) if root is None else str(root))
+    if any(m not in specs for m in GITONLY_RUNTIME_MEMBERS) or len(kinds) > 1 or len(roots) > 1 or len(git_bases) > 1:
+        return None
+    if GITONLY_BRIDGE_MEMBER not in specs:
+        if git_bases:
+            url, rev = next(iter(git_bases))
+            specs[GITONLY_BRIDGE_MEMBER] = git_member_spec(GITONLY_BRIDGE_MEMBER, repo_url=url, tag=rev)
+        else:
+            sample = Path(next(iter(specs.values())))
+            bridge = sample.parent / GITONLY_BRIDGE_MEMBER
+            if not (
+                sample.is_absolute()
+                and sample.is_dir()
+                and sample.name in MEMBERS
+                and sample.parent.name == "packages"
+                and (bridge / "pyproject.toml").is_file()
+            ):
+                return None
+            specs[GITONLY_BRIDGE_MEMBER] = str(bridge)
+    return {member: specs[member] for member in SPEC_MAP_MEMBERS if member in specs}
+
+
 def uv_receipt_specs(receipt):
-    entries = tomllib.loads(receipt.read_text(encoding="utf-8"))["tool"]["requirements"]
+    entries = receipt["tool"]["requirements"]
     if not isinstance(entries, list):
         refuse("invalid_source", "the owning uv receipt has no requirements list")
     known = [e for e in entries if isinstance(e, dict) and e.get("name") in MEMBERS]
     names = [e["name"] for e in known]
     if len(names) != len(set(names)) or any("git" in e and "directory" in e for e in known):
         refuse("invalid_source", "the owning uv receipt has ambiguous member sources")
-    specs = member_specs_from_uv_receipt(receipt)
+    specs = receipt_member_specs(entries)
     if specs is None:
         refuse("invalid_source", "the owning uv receipt is incomplete or contradictory")
     # The receipt reader validates the runtime siblings but does not return the
@@ -387,28 +600,60 @@ def pep610_specs():
             refuse("invalid_source", "the owning runtime's receipts are mixed or incomplete")
         url, ref = git_pins.pop()
         return with_front_door(member_specs_from_git_ref(repo_url=url, tag=ref))
-    # The temporary TOML only adapts the receipts to the canonical coherence
-    # reader; no receipt or runtime is modified.
-    with tempfile.TemporaryDirectory(prefix="workbay-update-source-") as temp:
-        receipt = Path(temp) / "uv-receipt.toml"
-        receipt.write_text(
-            "[tool]\nrequirements = [\n"
-            + ",\n".join("{" + ", ".join(f"{k} = {json.dumps(v)}" for k, v in e.items()) + "}" for e in entries)
-            + "\n]\n",
-            encoding="utf-8",
-        )
-        specs = member_specs_from_uv_receipt(receipt)
+    specs = receipt_member_specs(entries)
     if specs is None:
         refuse("invalid_source", "the owning runtime's receipts are mixed or incomplete")
     anchor = next(e for e in entries if e["name"] == GITONLY_FRONT_DOOR)
     return grounded_anchor(specs, str(Path(anchor["directory"]).resolve()))
 
 
+def read_owning_uv_receipt():
+    """The locked runtime's own ``uv-receipt.toml``, parsed from one validated snapshot.
+
+    None only when the receipt is genuinely absent (PEP 610 receipts then
+    ground the closure). A symlink (dangling included), a non-regular file, a
+    receipt another principal owns or can write, or an oversized one refuses:
+    install-source authority never moves outside the locked prefix. The bytes
+    are read from the checked descriptor and parsed in memory; the receipt is
+    never copied or reopened by path.
+    """
+    path = resolved_prefix / "uv-receipt.toml"
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        try:
+            os.lstat(path)
+        except FileNotFoundError:
+            return None
+        except OSError:
+            pass
+        refuse("invalid_source", f"the owning uv receipt {path} vanished or is not a regular file")
+    except OSError as exc:
+        refuse("invalid_source", f"the owning uv receipt {path} is a symlink or unreadable ({exc.strerror})")
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            refuse("invalid_source", f"the owning uv receipt {path} is not a regular file")
+        if info.st_uid != os.getuid():
+            refuse("invalid_source", f"the owning uv receipt {path} is not owned by this user")
+        if stat.S_IMODE(info.st_mode) & 0o022:
+            refuse("invalid_source", f"the owning uv receipt {path} is writable by group or others")
+        chunks, size = [], 0
+        while chunk := os.read(fd, 65536):
+            size += len(chunk)
+            if size > RECEIPT_LIMIT:
+                refuse("invalid_source", f"the owning uv receipt {path} exceeds {RECEIPT_LIMIT} bytes")
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
+    return tomllib.loads(b"".join(chunks).decode("utf-8"))
+
+
 def owning_receipt_specs():
     # Only the owning runtime's own receipt: a default uv tools root could
     # belong to a different interpreter.
-    receipt = Path(runtime).parent.parent / "uv-receipt.toml"
-    return uv_receipt_specs(receipt) if receipt.exists() else pep610_specs()
+    receipt = read_owning_uv_receipt()
+    return pep610_specs() if receipt is None else uv_receipt_specs(receipt)
 
 
 def read_ledger():
@@ -436,124 +681,489 @@ def read_ledger():
     return load_ledger_view(Path(target_arg))
 
 
-try:
-    manifest = read_ledger()
-    if not isinstance(manifest, dict) or manifest.get("schema_version") != SCHEMA_VERSION:
-        refuse("invalid_manifest", "unsupported manifest schema; re-run workbay-bootstrap install to regenerate it")
-    if "stack_source" in manifest:
-        validate_stack_source(manifest["stack_source"])
-    source_kind = manifest.get("source_kind") or "git_overlay"
-    target = Path(target_arg).resolve()
-    if source_kind not in {"package", "worktree", "git_overlay"}:
-        refuse("invalid_manifest", f"unrecognized source_kind={source_kind!r}")
-    if source_kind == "git_overlay" and not requested_ref:
-        refuse("remote_ref_required", "this overlay is git_overlay-sourced; pass REMOTE_REF=<tag> to update it",
-               USAGE_STATUS)
-    if source_kind != "git_overlay" and requested_ref:
-        refuse("remote_ref_invalid", f"REMOTE_REF is invalid for source_kind={source_kind}; replace the pin "
-               "with install --remote-url/--remote-ref instead", USAGE_STATUS)
+def release_tag(ref):
+    """``(X, Y, Z)`` for a strict ``vX.Y.Z`` repo release tag, else None.
 
-    # Every local availability check precedes the source resolution (a URL
-    # resolver may read the managed clone) and the FastMCP pin resolution
-    # below, which may clone the recorded ref.
-    pipx_owner = None
-    if "/pipx/venvs/" in console or "/pipx/venvs/" in runtime:
-        if not shutil.which("pipx"):
-            refuse("adapter_unavailable", "the runtime is pipx-owned but pipx is not on PATH")
-        pipx_owner = Path(runtime if "/pipx/venvs/" in runtime else console).parent.parent.name
-        adapter = "pipx inject"
-    elif shutil.which("uv"):
-        adapter = "uv pip (runtime-pinned)"
+    Branches, SHAs and distribution versions are never compared (the same
+    strict tags the bootstrap update's monotonic guard compares).
+    """
+    match = RELEASE_TAG.fullmatch(ref) if isinstance(ref, str) else None
+    return tuple(int(group) for group in match.groups()) if match else None
+
+
+def installed_release_tags():
+    """Each installed member's release tag from its PEP 610 receipt."""
+    tags = {}
+    for name in MEMBERS:
+        try:
+            raw = metadata.distribution(name).read_text("direct_url.json")
+            vcs = (json.loads(raw) if raw else {}).get("vcs_info") or {}
+            ref = vcs.get("requested_revision") if vcs.get("vcs") == "git" else None
+        except (metadata.PackageNotFoundError, ValueError, AttributeError):
+            continue  # no readable receipt: nothing to compare
+        if release_tag(ref):
+            tags[name] = ref.removeprefix("refs/tags/")
+    return tags
+
+
+def refuse_runtime_downgrade(manifest, pin_ref):
+    """Refuse reinstalling an older recorded release over a newer runtime (#67).
+
+    Runs under the runtime locks, so the receipts read here are the ones the
+    install adapter replaces. WORKBAY_ALLOW_DOWNGRADE=1 accepts the downgrade
+    and leaves the marker that lets step 3 forward the bootstrap override.
+    """
+    pin = release_tag(pin_ref)
+    if pin is None:
+        return
+    tags = installed_release_tags()
+    newer = {name: tag for name, tag in tags.items() if release_tag(tag) > pin}
+    if not newer:
+        return
+    listing = ", ".join(f"{name} {tag}" for name, tag in sorted(tags.items()))
+    if allow_downgrade == "1":
+        print(
+            f"workbay-update: WARNING: WORKBAY_ALLOW_DOWNGRADE=1: downgrading the owning runtime ({listing}) "
+            f"to the recorded gitonly_closure_ref {pin_ref}",
+            file=sys.stderr,
+            flush=True,
+        )
+        Path(downgrade_marker).touch(exist_ok=False)
+        return
+    # `workbay update` records the installed release as the new pin only when
+    # workbay and workbay-system share it, it is the highest installed one,
+    # and it is not below the ledger stack_source; anything else is mixed.
+    front, system = tags.get(GITONLY_FRONT_DOOR), tags.get("workbay-system")
+    highest = max(release_tag(tag) for tag in tags.values())
+    stack_source = manifest.get("stack_source")
+    git_stack = isinstance(stack_source, dict) and stack_source.get("resolved_from") == "git"
+    stack = release_tag(stack_source.get("ref")) if git_stack else None
+    override = f"or set WORKBAY_ALLOW_DOWNGRADE=1 to reinstall {pin_ref} deliberately."
+    if front and front == system and release_tag(front) == highest and (stack is None or highest >= stack):
+        remedy = (
+            f"the runtime is one release ({front}): run `workbay update --target .` in {target_arg} "
+            f"to advance the recorded gitonly_closure_ref to {front}, then re-run update.sh; {override}"
+        )
     else:
-        adapter = "python -m pip (runtime-pinned)"
+        remedy = (
+            "the runtime is mixed (workbay and workbay-system must share its highest release, not below the "
+            "ledger stack_source), so `workbay update` cannot record it: first reinstall the owning CLI closure "
+            "at one chosen release (scripts/install-workbay-cli.sh, docs/CONSUMER.md), then refresh the overlay "
+            f"with `workbay update --target .` in {target_arg}; {override}"
+        )
+    refuse(
+        "runtime_downgrade",
+        f"the owning runtime has a newer release installed ({listing}) than the recorded "
+        f"gitonly_closure_ref {pin_ref}; reinstalling it would silently downgrade the runtime",
+        remedy=remedy,
+    )
 
-    if source_kind == "worktree":
-        refuse_editable(f"the worktree source {target}", target)
-    elif source_kind == "git_overlay":
-        # install resolves a missing URL (managed clone origin, manifest,
-        # bootstrap default) before writing the overlay; resolve it the same way.
-        specs = git_specs(_resolve_git_overlay_remote_url(target, manifest.get("remote_url")), requested_ref)
-    else:
-        pin = ledger_pin(manifest, target)
-        specs = git_specs(*pin) if pin else owning_receipt_specs()
-    if not specs["workbay-bootstrap"].startswith(("git+", "workbay-bootstrap @ ")):
-        validate_paths(specs)
 
-    if dry_run:
-        # A preview never clones: the declared FastMCP pin comes from the
-        # native resolver's local sources only (a local member checkout, the
-        # installed handoff metadata), else install resolves it from the ref.
-        import workbay_bootstrap.gitonly_closure as closure
-        from workbay_bootstrap._declared_fastmcp import resolve_declared_fastmcp_requirement
+# --- runtime locks --------------------------------------------------------------
+def lock_failure(detail, code="runtime_lock"):
+    print(f"workbay-update: ERROR: {code}: {detail}; nothing was changed", file=sys.stderr)
+    raise SystemExit(1)
 
-        def preview_fastmcp_requirement(member_specs=None):
-            local = {k: v for k, v in (member_specs or {}).items() if not v.startswith("git+")}
-            return resolve_declared_fastmcp_requirement(local) or "<fastmcp pin resolved at install time>"
 
-        closure._require_declared_fastmcp_requirement = preview_fastmcp_requirement
+def open_private_lock(directory, name, *, private_dir):
+    """This user's private regular lock file ``directory/name``; never a followed symlink.
 
-    # The native installer owns the closure argv and the declared FastMCP pin;
-    # reuse its --with/--from requirements for this runtime's adapter.
-    argv = build_uv_tool_install_argv(package=GITONLY_FRONT_DOOR, from_spec=specs[GITONLY_FRONT_DOOR],
-                                      member_specs=specs)
-    requirements = [argv[i + 1] for i, value in enumerate(argv) if value in {"--with", "--from"}]
-    requirements.append(specs[GITONLY_BRIDGE_MEMBER])
-    owner_at = requirements.index(specs[pipx_owner]) if pipx_owner in specs else None
-    if manifest.get("embeddings_mode") == "verified" and not _persisted_embeddings_opted_out(target):
-        handoff = specs["mcp-workbay-handoff"]
-        source = handoff.removeprefix("mcp-workbay-handoff @ ")
-        if Path(source).is_absolute():
-            source = Path(source).as_uri()
-        requirements[requirements.index(handoff)] = "mcp-workbay-handoff[embeddings] @ " + source
-
-    commands = []
-    if pipx_owner is not None:
-        # pipx inject installs each spec in its own pip call, in sorted order,
-        # so the front door's `==` member pins would be resolved by name before
-        # those members are reinstalled. Install the whole closure (an owner
-        # extra included, so its dependencies resolve) in ONE resolution first;
-        # the pipx commands below then only record already-satisfied packages.
-        commands.append(["pipx", "runpip", pipx_owner, "install", "--upgrade", *requirements])
-        if owner_at is not None:
-            # The venv's main package is itself a member: an inject would also
-            # record it as injected, so reinstall it as the main package.
-            # --no-deps: its dependencies come from the resolution above,
-            # never from resolving their names.
-            commands.append(["pipx", "install", "--force", "--pip-args=--no-deps", requirements.pop(owner_at)])
-        # --force: pipx skips a package it already tracks, so without it the
-        # anchor could keep its previous build instead of the recorded source.
-        commands.append(["pipx", "inject", "--force", "--include-apps", pipx_owner, *requirements,
-                         "--pip-args=--upgrade"])
-    elif adapter.startswith("uv pip"):
-        commands.append(["uv", "pip", "install", "--no-sources", "--python", runtime, "--upgrade", *requirements])
-    else:
-        commands.append([runtime, "-P", "-m", "pip", "install", "--upgrade", *requirements])
-except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, zipfile.BadZipFile) as exc:
-    refuse("invalid_source", str(exc))
-
-print(f"workbay-update: adapter: {adapter}", flush=True)
-for applied, command in enumerate(commands):
-    print("workbay-update: + " + shlex.join(command), flush=True)
-    if dry_run:
-        continue
+    Returns ``(fd, dir_fd)``; ``dir_fd`` pins the directory for the inode
+    parity check after the lock is taken.
+    """
     try:
-        status = subprocess.run(command).returncode
+        dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError as exc:
-        print(f"workbay-update: ERROR: cannot run {command[0]}: {exc}", file=sys.stderr)
-        raise SystemExit(1)
-    if status:
-        # The adapter's own status (uv exits 2 on install errors) would
-        # collide with the REMOTE_REF usage status, so report it and exit 4.
-        message = f"adapter_failed: {command[0]} exited with status {status}; the overlay was not updated"
-        if command[:2] == ["pipx", "install"]:
-            # pipx removes the owner venv when its install fails, so a re-run
-            # needs the owner reinstalled before either console can be resolved.
-            message += (f"; pipx removes the {pipx_owner} venv when its install fails: reinstall the "
-                        "closure (docs/CONSUMER.md), then re-run update.sh")
-        elif applied:
-            message += f"; {applied} earlier step(s) already applied: re-run update.sh to converge"
-        print(f"workbay-update: ERROR: {message}", file=sys.stderr)
-        raise SystemExit(ADAPTER_STATUS)
+        lock_failure(f"cannot open the lock directory {directory}: {exc.strerror}")
+    try:
+        if private_dir:
+            info = os.fstat(dir_fd)
+            if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o022:
+                lock_failure(f"the lock directory {directory} is not a private directory owned by this user")
+        try:
+            fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=dir_fd)
+        except OSError as exc:
+            lock_failure(f"cannot open {directory / name}: {exc.strerror}")
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077:
+            os.close(fd)
+            lock_failure(f"{directory / name} is not a private regular file owned by this user")
+        return fd, dir_fd
+    except BaseException:
+        os.close(dir_fd)
+        raise
+
+
+def acquire_update_locks():
+    """The three update locks, in one global order, before any receipt is read.
+
+    1. outer: keyed on the canonical runtime prefix under the passwd home
+       directory, so every process of this user agrees on it whatever its
+       HOME, XDG_STATE_HOME or TMPDIR; it also carries the adapter record;
+    2. prefix: inside the runtime prefix itself;
+    3. legacy: the earlier updater's per-runtime lock, so an older update.sh
+       and this one exclude each other during a rollout.
+    One bounded wait covers all three.
+    """
+    home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    outer_dir = home / ".local" / "state" / "workbay" / "update-locks"
+    try:
+        outer_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    except OSError as exc:
+        lock_failure(f"cannot create the lock directory {outer_dir}: {exc.strerror}")
+    prefix_key = hashlib.sha256(str(resolved_prefix).encode()).hexdigest()
+    legacy_key = hashlib.sha256(os.path.realpath(runtime).encode()).hexdigest()[:16]
+    plan = (
+        (outer_dir, f"{prefix_key}.lock", True),
+        (resolved_prefix, ".workbay-update.lock", False),
+        (Path(tempfile.gettempdir()), f"workbay-update-{os.getuid()}-{legacy_key}.lock", False),
+    )
+    deadline = time.monotonic() + LOCK_WAIT_SECONDS
+    waiting = False
+    held = []
+    try:
+        for directory, name, private_dir in plan:
+            fd, dir_fd = open_private_lock(directory, name, private_dir=private_dir)
+            held.append(fd)
+            try:
+                while True:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if time.monotonic() >= deadline:
+                            lock_failure(f"another update of {runtime} still holds {directory / name} "
+                                         f"after {LOCK_WAIT_SECONDS}s")
+                        if not waiting:
+                            print(f"workbay-update: waiting for another update of {runtime} to finish", flush=True)
+                            waiting = True
+                        time.sleep(0.2)
+                # The locked descriptor must still be the file at that name.
+                try:
+                    current = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                except OSError:
+                    current = None
+                locked = os.fstat(fd)
+                if current is None or (current.st_dev, current.st_ino) != (locked.st_dev, locked.st_ino):
+                    lock_failure(f"{directory / name} was replaced while this update waited for it")
+            finally:
+                os.close(dir_fd)
+        return held
+    except BaseException:
+        for fd in held:
+            os.close(fd)
+        raise
+
+
+def write_adapter_record(fd, pid):
+    """Record (or clear) the running adapter in the outer lock file, durably."""
+    payload = b"" if pid is None else json.dumps({"pid": pid, "prefix": str(resolved_prefix)}).encode()
+    os.ftruncate(fd, 0)
+    if payload:
+        os.pwrite(fd, payload, 0)
+    os.fsync(fd)
+
+
+def adapter_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True  # the pid now belongs to another principal: fail closed
+    try:  # an exited adapter its new parent has not reaped yet (Linux)
+        with open(f"/proc/{pid}/stat", "rb") as proc_stat:
+            data = proc_stat.read()
+        return data[data.rindex(b")") + 2 :][:1] != b"Z"
+    except (OSError, ValueError):
+        return True
+
+
+def clear_stale_adapter_record(fd):
+    """Refuse while an interrupted update's adapter still runs; clear its record once it exited.
+
+    A supervisor killed mid-mutation releases its locks, but its adapter (in
+    its own session) may still be installing into this runtime.
+    """
+    raw = os.pread(fd, 4096, 0)
+    if not raw.strip():
+        return
+    try:
+        record = json.loads(raw)
+        pid = record["pid"]
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+            raise ValueError(pid)
+    except (ValueError, KeyError, TypeError):
+        lock_failure("the update lock holds an unreadable adapter record; remove its content once no "
+                     f"update of {resolved_prefix} is running")
+    if adapter_alive(pid):
+        lock_failure(
+            f"the install adapter (pid {pid}) of an interrupted update of {record.get('prefix')} is still "
+            "running; re-run update.sh once it has exited",
+            code="runtime_lock[active_adapter_still_running]",
+        )
+    write_adapter_record(fd, None)
+
+
+# --- bounded, write-only adapter capture -----------------------------------------
+def run_captured(command, *, on_spawn=None, timeout=None):
+    """Run ``command`` with write-only stdout/stderr pipes; ``(status, stdout, stderr)``.
+
+    The child holds only the pipes' write ends, so it can never read back what
+    was written before. At most CAPTURE_LIMIT trailing bytes per stream are kept
+    in memory; the excess is drained and discarded (nothing is spooled to
+    disk). Once the direct child exits, the pipes get one bounded drain and are
+    closed, so a detached descendant still holding them cannot stall the update.
+    """
+    proc = subprocess.Popen(
+        command,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        close_fds=True,
+        start_new_session=True,
+    )
+    streams = {proc.stdout.fileno(): [bytearray(), False], proc.stderr.fileno(): [bytearray(), False]}
+    try:
+        if on_spawn is not None:
+            on_spawn(proc)
+        deadline = None if timeout is None else time.monotonic() + timeout
+        drain_until = None
+        with selectors.DefaultSelector() as selector:
+            for pipe_fd in streams:
+                os.set_blocking(pipe_fd, False)
+                selector.register(pipe_fd, selectors.EVENT_READ)
+            while True:
+                now = time.monotonic()
+                if drain_until is None and proc.poll() is not None:
+                    drain_until = now + EXIT_DRAIN_SECONDS
+                if drain_until is not None and (now >= drain_until or not selector.get_map()):
+                    break
+                if deadline is not None and now >= deadline:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    proc.wait()
+                    deadline = None
+                    continue
+                if not selector.get_map():
+                    time.sleep(0.05)  # the child closed both pipes but still runs
+                    continue
+                wait = 0.05 if drain_until is None else min(0.05, drain_until - now)
+                for key, _ in selector.select(wait):
+                    try:
+                        chunk = os.read(key.fd, 65536)
+                    except BlockingIOError:
+                        continue
+                    if not chunk:
+                        selector.unregister(key.fd)
+                        continue
+                    kept = streams[key.fd]
+                    kept[0] += chunk
+                    if len(kept[0]) > CAPTURE_LIMIT:
+                        del kept[0][: len(kept[0]) - CAPTURE_LIMIT]
+                        kept[1] = True
+    finally:
+        proc.stdout.close()
+        proc.stderr.close()
+
+    def text(kept):
+        data, cut = bytes(kept[0]), kept[1]
+        if cut:
+            # Drop the partial first line, so no URL is split at the cut.
+            data = data[data.find(b"\n") + 1 :] if b"\n" in data else b""
+            data = f"[workbay-update: earlier output truncated to the last {CAPTURE_LIMIT} bytes]\n".encode() + data
+        return data.decode("utf-8", "replace")
+
+    out, err = (text(streams[fd]) for fd in streams)
+    return proc.returncode, out, err
+
+
+def run_adapter(command, record_fd):
+    """Run one install adapter, recording its pid in the outer lock until it exits."""
+    spawned = []
+
+    def record(proc):
+        spawned.append(proc)
+        write_adapter_record(record_fd, proc.pid)
+
+    try:
+        return run_captured(command, on_spawn=record)
+    finally:
+        # Cleared only once the adapter itself exited; an interrupted
+        # supervisor leaves the record, which refuses the next update until then.
+        if spawned and spawned[0].poll() is not None:
+            write_adapter_record(record_fd, None)
+
+
+def verify_pipx_destination(owner):
+    """The venv pipx would mutate for ``owner`` is the locked runtime itself, not an alias.
+
+    Runs only after every local check passed, so a refused request never
+    invokes pipx.
+    """
+    try:
+        status, out, _ = run_captured(["pipx", "environment", "--value", "PIPX_LOCAL_VENVS"],
+                                      timeout=PIPX_PROBE_SECONDS)
+    except OSError as exc:
+        status, out = None, str(exc)
+    remedy = (f"reinstall the WorkBay CLI with pipx so its {owner} venv is the real directory that owns "
+              f"{console} (scripts/install-workbay-cli.sh, docs/CONSUMER.md), then re-run update.sh.")
+    lines = out.strip().splitlines()
+    if status != 0 or not lines or not Path(lines[-1].strip()).is_absolute():
+        refuse("pipx_destination", "`pipx environment --value PIPX_LOCAL_VENVS` did not name a venvs directory",
+               remedy=remedy)
+    destination = Path(lines[-1].strip()) / owner
+    try:
+        entry = os.lstat(destination)
+    except OSError as exc:
+        refuse("pipx_destination", f"pipx has no venv for {owner} at {destination} ({exc.strerror})", remedy=remedy)
+    if stat.S_ISLNK(entry.st_mode):
+        refuse("pipx_destination", f"the pipx venv {destination} is a symlink; pipx would mutate whatever it "
+               f"points at, not the locked runtime {resolved_prefix}", remedy=remedy)
+    if destination.resolve() != resolved_prefix:
+        refuse("pipx_destination", f"pipx would mutate {destination}, not the locked runtime {resolved_prefix}",
+               remedy=remedy)
+
+
+lock_fds = acquire_update_locks()
+try:
+    clear_stale_adapter_record(lock_fds[0])
+    try:
+        manifest = read_ledger()
+        if not isinstance(manifest, dict) or manifest.get("schema_version") != SCHEMA_VERSION:
+            refuse("invalid_manifest", "unsupported manifest schema; re-run workbay-bootstrap install to regenerate it")
+        if "stack_source" in manifest:
+            validate_stack_source(manifest["stack_source"])
+        source_kind = manifest.get("source_kind") or "git_overlay"
+        target = Path(target_arg).resolve()
+        if source_kind not in {"package", "worktree", "git_overlay"}:
+            refuse("invalid_manifest", f"unrecognized source_kind={source_kind!r}")
+        if source_kind == "git_overlay" and not requested_ref:
+            refuse("remote_ref_required", "this overlay is git_overlay-sourced; pass REMOTE_REF=<tag> to update it",
+                   USAGE_STATUS)
+        if source_kind != "git_overlay" and requested_ref:
+            refuse("remote_ref_invalid", f"REMOTE_REF is invalid for source_kind={source_kind}; replace the pin "
+                   "with install --remote-url/--remote-ref instead", USAGE_STATUS)
+
+        # Every local availability check precedes the source resolution (a URL
+        # resolver may read the managed clone) and the FastMCP pin resolution
+        # below, which may clone the recorded ref.
+        pipx_owner = None
+        if "/pipx/venvs/" in console or "/pipx/venvs/" in runtime:
+            if not shutil.which("pipx"):
+                refuse("adapter_unavailable", "the runtime is pipx-owned but pipx is not on PATH")
+            # PEP 503 name: pipx addresses (and names) its venvs by it.
+            owner_dir = Path(runtime if "/pipx/venvs/" in runtime else console).parent.parent.name
+            pipx_owner = re.sub(r"[-_.]+", "-", owner_dir).lower()
+            adapter = "pipx inject"
+        elif shutil.which("uv"):
+            adapter = "uv pip (runtime-pinned)"
+        else:
+            adapter = "python -m pip (runtime-pinned)"
+
+        if source_kind == "worktree":
+            refuse_editable(f"the worktree source {target}", target)
+        elif source_kind == "git_overlay":
+            # install resolves a missing URL (managed clone origin, manifest,
+            # bootstrap default) before writing the overlay; resolve it the same way.
+            specs = git_specs(_resolve_git_overlay_remote_url(target, manifest.get("remote_url")), requested_ref)
+        else:
+            # A locally decidable refusal precedes the URL resolution, which
+            # may read the managed clone.
+            refuse_runtime_downgrade(manifest, _persisted_gitonly_closure_pin(manifest)[1])
+            pin = ledger_pin(manifest, target)
+            specs = git_specs(*pin) if pin else owning_receipt_specs()
+        if not specs["workbay-bootstrap"].startswith(("git+", "workbay-bootstrap @ ")):
+            validate_paths(specs)
+
+        if dry_run:
+            # A preview never clones: the declared FastMCP pin comes from the
+            # native resolver's local sources only (a local member checkout, the
+            # installed handoff metadata), else install resolves it from the ref.
+            import workbay_bootstrap.gitonly_closure as closure
+            from workbay_bootstrap._declared_fastmcp import resolve_declared_fastmcp_requirement
+
+            def preview_fastmcp_requirement(member_specs=None):
+                local = {k: v for k, v in (member_specs or {}).items() if not v.startswith("git+")}
+                return resolve_declared_fastmcp_requirement(local) or "<fastmcp pin resolved at install time>"
+
+            closure._require_declared_fastmcp_requirement = preview_fastmcp_requirement
+
+        # The native installer owns the closure argv and the declared FastMCP pin;
+        # reuse its --with/--from requirements for this runtime's adapter.
+        argv = build_uv_tool_install_argv(package=GITONLY_FRONT_DOOR, from_spec=specs[GITONLY_FRONT_DOOR],
+                                          member_specs=specs)
+        requirements = [argv[i + 1] for i, value in enumerate(argv) if value in {"--with", "--from"}]
+        requirements.append(specs[GITONLY_BRIDGE_MEMBER])
+        owner_at = requirements.index(specs[pipx_owner]) if pipx_owner in specs else None
+        if manifest.get("embeddings_mode") == "verified" and not _persisted_embeddings_opted_out(target):
+            handoff = specs["mcp-workbay-handoff"]
+            source = handoff.removeprefix("mcp-workbay-handoff @ ")
+            if Path(source).is_absolute():
+                source = Path(source).as_uri()
+            requirements[requirements.index(handoff)] = "mcp-workbay-handoff[embeddings] @ " + source
+
+        commands = []
+        if pipx_owner is not None:
+            # pipx inject installs each spec in its own pip call, in sorted order,
+            # so the front door's `==` member pins would be resolved by name before
+            # those members are reinstalled. Install the whole closure (an owner
+            # extra included, so its dependencies resolve) in ONE resolution first;
+            # the pipx commands below then only record already-satisfied packages.
+            commands.append(["pipx", "runpip", pipx_owner, "install", "--upgrade", *requirements])
+            if owner_at is not None:
+                # The venv's main package is itself a member: an inject would also
+                # record it as injected, so reinstall it as the main package.
+                # --no-deps: its dependencies come from the resolution above,
+                # never from resolving their names.
+                commands.append(["pipx", "install", "--force", "--pip-args=--no-deps", requirements.pop(owner_at)])
+            # --force: pipx skips a package it already tracks, so without it the
+            # anchor could keep its previous build instead of the recorded source.
+            commands.append(["pipx", "inject", "--force", "--include-apps", pipx_owner, *requirements,
+                             "--pip-args=--upgrade"])
+        elif adapter.startswith("uv pip"):
+            commands.append(["uv", "pip", "install", "--no-sources", "--python", runtime, "--upgrade", *requirements])
+        else:
+            commands.append([runtime, "-P", "-m", "pip", "install", "--upgrade", *requirements])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, zipfile.BadZipFile) as exc:
+        refuse("invalid_source", str(exc))
+
+    if pipx_owner is not None:
+        # Last, after every local check: a refused request never runs pipx.
+        verify_pipx_destination(pipx_owner)
+
+    print(f"workbay-update: adapter: {adapter}", flush=True)
+    for applied, command in enumerate(commands):
+        print("workbay-update: + " + shlex.join(scrub_git_spec_userinfo(arg) for arg in command), flush=True)
+        if dry_run:
+            continue
+        try:
+            status, out, err = run_adapter(command, lock_fds[0])
+        except OSError as exc:
+            print(scrub_git_spec_userinfo(f"workbay-update: ERROR: cannot run {command[0]}: {exc}"), file=sys.stderr)
+            raise SystemExit(1)
+        # The adapter's own output, scrubbed: a credentialed source URL echoed
+        # by pip or git never reaches the terminal.
+        sys.stdout.write(scrub_git_spec_userinfo(out))
+        sys.stdout.flush()
+        sys.stderr.write(scrub_git_spec_userinfo(err))
+        sys.stderr.flush()
+        if status:
+            # The adapter's own status (uv exits 2 on install errors) would
+            # collide with the REMOTE_REF usage status, so report it and exit 4.
+            message = f"adapter_failed: {command[0]} exited with status {status}; the overlay was not updated"
+            if command[:2] == ["pipx", "install"]:
+                # pipx removes the owner venv when its install fails, so a re-run
+                # needs the owner reinstalled before either console can be resolved.
+                message += (f"; pipx removes the {pipx_owner} venv when its install fails: reinstall the "
+                            "closure (docs/CONSUMER.md), then re-run update.sh")
+            elif applied:
+                message += f"; {applied} earlier step(s) already applied: re-run update.sh to converge"
+            print(f"workbay-update: ERROR: {message}", file=sys.stderr)
+            raise SystemExit(ADAPTER_STATUS)
+finally:
+    for lock_fd in reversed(lock_fds):
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
 PY
 
 # Verify the anchor and its exact member pins resolve in the SAME runtime before
@@ -614,7 +1224,13 @@ print(json.load(open(sys.argv[1])).get('source_kind') or 'git_overlay')
 # Step 2 refuses a worktree source (exit 3); this guard is defence-in-depth for a
 # manifest rewritten to a worktree between the two reads.
 if [ "$SOURCE_KIND" = "package" ]; then
-    run "$CLI_BIN" update --target "$TARGET"
+    if [ "${WORKBAY_ALLOW_DOWNGRADE:-}" = 1 ] && [ -f "$DOWNGRADE_MARKER" ]; then
+        # Step 2 reinstalled an older release over a newer runtime on the
+        # operator's override; the bootstrap update's own floor needs it too.
+        run env WORKBAY_UPDATE_ALLOW_DOWNGRADE=1 "$CLI_BIN" update --target "$TARGET"
+    else
+        run "$CLI_BIN" update --target "$TARGET"
+    fi
 elif [ "$SOURCE_KIND" = "worktree" ]; then
     fail "source_kind changed to worktree during the update; re-run update.sh"
 elif [ -n "${REMOTE_REF:-}" ]; then

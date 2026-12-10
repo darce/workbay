@@ -425,7 +425,7 @@ PROBE_TRUST_SH
 
 # The mcp-workbay-orchestrator release this transport renders against. It must
 # equal packages/mcp-workbay-orchestrator/pyproject.toml at the same tag.
-_BOUNDARY_RUNTIME_VERSION=0.3.67
+_BOUNDARY_RUNTIME_VERSION=0.3.68
 # Wire-protocol major this transport speaks. A boundary runtime declares its own
 # as workbay_protocol.BOUNDARY_PROTOCOL_MAJOR (absent on older releases: 1).
 _BOUNDARY_PROTOCOL_MAJOR=1
@@ -924,6 +924,42 @@ except (OSError, subprocess.TimeoutExpired):
 ' "$budget" "${SSH[@]}" "$@"
 }
 
+# [SECD-05] NeverDropUnspooledAnalysisEvidence. Fetched artifacts live in the
+# host spool and --*-out paths, outside the analysis sandbox. A clean
+# read-only run (rc 0 or 5) reclaims once result, provenance and phases were
+# fetched; a backend that writes no stream file never blocks reclaim. A
+# refused run reclaims only after its refusal patch is non-empty and synced
+# in the spool; otherwise the sandbox stays as the only evidence copy.
+_analysis_sandbox_reclaim_gate() {
+    local refusal="$1" status="$2" evidence
+    if [ -n "$refusal" ]; then
+        evidence="$_review_spool/refused-analysis.patch"
+        if [ -L "$evidence" ] || [ ! -f "$evidence" ] || [ ! -s "$evidence" ] ||
+                ! python3 -I -S -c '
+import os, sys
+# The patch and its directory entry: the spool rename must survive a crash.
+for path, flags in ((sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW),
+                    (os.path.dirname(sys.argv[1]), os.O_RDONLY | os.O_DIRECTORY)):
+    fd = os.open(path, flags)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+' "$evidence" 2>/dev/null; then
+            echo "remote_agent: analysis_sandbox_reclaim_skipped reason=refusal_evidence_unspooled key=$LANE_KEY" >&2
+            return 0
+        fi
+    elif [ "$status" -ne 0 ] && [ "$status" -ne 5 ]; then
+        return 0
+    fi
+    if [ "${_result_fetched:-0}" = 1 ] && [ "${_provenance_fetched:-0}" = 1 ] &&
+            [ "${_phases_fetch_rc:-1}" = 0 ]; then
+        _reclaim_analysis_sandbox
+    else
+        echo "remote_agent: analysis_sandbox_reclaim_skipped reason=artifact_fetch_incomplete key=$LANE_KEY" >&2
+    fi
+}
+
 _reclaim_analysis_sandbox() {
     local args response reason
     args=$(printf '%q ' "$AGENT_ROOT" "$LANE_KEY" "$DISPATCH_NONCE" "$REVIEW_KIND")
@@ -966,14 +1002,87 @@ _sandbox_is_pristine_base "$sbx" "$base_record" || retain sandbox_not_pristine
 # Check every observable cwd and keep the sandbox if an owned cwd is opaque.
 if ! python3 -I -S - "$sbx" <<'PY'
 import os
+import re
 import sys
 from pathlib import Path
 
 sandbox = sys.argv[1]
+proc = Path(os.environ.get("WORKBAY_REMOTE_AGENT_PROC_ROOT") or "/proc")
+uid = os.getuid()
+
+
+def pid_stat(pid):
+    # (comm, rest-after-comm) from the first stat line; comm may hold ") ".
+    line = (proc / pid / "stat").read_bytes().split(b"\n", 1)[0].decode("utf-8", "surrogateescape")
+    match = re.fullmatch(re.escape(pid) + r" \((.*)\) (.*)", line, re.S)
+    if match is None:
+        raise ValueError("stat_unparseable")
+    return match[1], match[2]
+
+
+def nul_args(pid):
+    # Only NUL-terminated arguments count; a trailing fragment does not.
+    data = (proc / pid / "cmdline").read_bytes()
+    return data.split(b"\0")[:-1], not data or data.endswith(b"\0")
+
+
+def session_infra(pid, parent=None):
+    # Mirrors _proc_cwd_session_infra: own-UID login/session plumbing whose
+    # cwd is unreadable (non-dumpable). Anything else stays opaque [SECD-05].
+    comm, rest = pid_stat(pid)
+    fields = rest.split()
+    if len(fields) < 2 or not re.fullmatch(r"[0-9]+", fields[1]):
+        return False
+    ppid = fields[1]
+    if comm == "gpg-agent":
+        if parent == "systemd" or len(fields) < 20 or not re.fullmatch(r"[0-9]+", fields[19]):
+            return False
+        start = fields[19]
+        rows = [line.split() for line in (proc / pid / "status").read_text().splitlines()]
+        uids = [row for row in rows if row and row[0] == "Uid:"]
+        if len(uids) != 1 or uids[0][1:] != [str(uid)] * 4:
+            return False
+        cgroup = f"0::/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/gpg-agent.service\n"
+        if (proc / pid / "cgroup").read_bytes() != cgroup.encode():
+            return False
+        args, terminated = nul_args(pid)
+        if not terminated or b"--supervised" not in args:
+            return False
+        if not session_infra(ppid, "systemd"):
+            return False
+        again_comm, again_rest = pid_stat(pid)
+        again = again_rest.split()
+        return again_comm == comm and len(again) >= 20 and again[19] == start
+    args, _ = nul_args(pid)
+    if not args:
+        return False
+    parent_uids = [line.split() for line in (proc / ppid / "status").read_text().splitlines()]
+    parent_uids = [row for row in parent_uids if row and row[0] == "Uid:"]
+    if not parent_uids or len(parent_uids[-1]) < 2 or not re.fullmatch(r"[0-9]+", parent_uids[-1][1]):
+        return False
+    root_parent = parent_uids[-1][1] == "0"
+    if parent == "systemd" and comm != "systemd":
+        return False
+    if comm == "systemd":
+        return b"--user" in args and root_parent
+    if comm == "(sd-pam)":
+        return session_infra(ppid, "systemd")
+    if comm in ("sshd", "tailscaled"):
+        return root_parent
+    return False
+
+
+def verified_session_infra(pid):
+    try:
+        return session_infra(pid)
+    except (OSError, ValueError, UnicodeError):
+        return False  # unknown identity: fail closed
+
+
 if Path(sandbox).stat().st_mode & 0o077:
     sys.exit(1)
-os.readlink("/proc/self/cwd")
-for pid in Path("/proc").iterdir():
+os.readlink(proc / "self" / "cwd")
+for pid in proc.iterdir():
     if not pid.name.isdecimal():
         continue
     try:
@@ -982,7 +1091,7 @@ for pid in Path("/proc").iterdir():
         continue  # exited, zombie or kernel thread without a cwd
     except PermissionError:
         try:
-            if pid.stat().st_uid == os.getuid():
+            if pid.stat().st_uid == uid and not verified_session_infra(pid.name):
                 raise
         except FileNotFoundError:
             pass
@@ -5135,6 +5244,21 @@ fi
 
 _remote_agent_configure "$@"
 
+# Bash 3.2 (macOS /bin/bash) scans a $(...) body for its closing paren
+# without skipping heredoc text, so the probe's case arms would end the
+# substitution early. The heredoc lives in this function instead; doctor
+# captures the function's output.
+_doctor_boundary_probe() {
+    { printf '%s\n' "$1"; printf 'agent_root=%q\n' "$AGENT_ROOT"; cat <<'DOCTOR_BOUNDARY_EOF'; } | "${SSH[@]}" 'bash -s'
+case "$agent_root" in /*) ;; *) agent_root="$HOME/$agent_root" ;; esac
+if _boundary_runtime_resolve "$agent_root/.venv/bin/python" 2>/dev/null; then
+    echo "boundary: ok interpreter=$_boundary_runtime_python version=$_BOUNDARY_RUNTIME_VERSION"
+else
+    echo "boundary: REFUSED $_boundary_runtime_refusal"
+fi
+DOCTOR_BOUNDARY_EOF
+}
+
 cmd="${1:-}"; [ "$#" -gt 0 ] && shift
 
 case "$cmd" in
@@ -5184,23 +5308,32 @@ doctor)
     _remote_agent_check_companions || true
     # First VM probe: the boundary runtime every codex/analysis dispatch
     # resolves, through the same resolver text, before anything is dispatched.
+    # Issue #66: a refused or unprobed boundary fails doctor's exit status
+    # after every remaining diagnostic has still been printed.
+    _doctor_boundary_failed=0
     if _doc_boundary=$(_boundary_runtime_preamble); then
-        if ! { printf '%s\n' "$_doc_boundary"; printf 'agent_root=%q\n' "$AGENT_ROOT"; cat <<'DOCTOR_BOUNDARY_EOF'; } | "${SSH[@]}" 'bash -s'
-case "$agent_root" in /*) ;; *) agent_root="$HOME/$agent_root" ;; esac
-if _boundary_runtime_resolve "$agent_root/.venv/bin/python" 2>/dev/null; then
-    echo "boundary: ok interpreter=$_boundary_runtime_python version=$_BOUNDARY_RUNTIME_VERSION"
-else
-    echo "boundary: REFUSED $_boundary_runtime_refusal"
-fi
-DOCTOR_BOUNDARY_EOF
-        then
+        # Capture the probe so its verdict, not the transport alone, decides
+        # the exit status. The printed boundary line is unchanged.
+        _doc_probe_rc=0
+        _doc_probe_out="$(_doctor_boundary_probe "$_doc_boundary")" || _doc_probe_rc=$?
+        [ -z "$_doc_probe_out" ] || printf '%s\n' "$_doc_probe_out"
+        if [ "$_doc_probe_rc" -ne 0 ]; then
+            _doctor_boundary_failed=1
             echo 'boundary: PROBE FAILED (ssh; remote probe unavailable)'
+        else
+            # Only an affirmative ok line passes; REFUSED or no verdict fails.
+            case $'\n'"$_doc_probe_out"$'\n' in
+                *$'\n''boundary: REFUSED'*) _doctor_boundary_failed=1 ;;
+                *$'\n''boundary: ok '*) ;;
+                *) _doctor_boundary_failed=1 ;;
+            esac
         fi
     else
         # Stdout alone was captured above: host stderr (a set -x trace) never
         # enters the remote shell. Name the offending setting from its validator.
         _doc_bad=$(_boundary_invalid_setting || printf WORKBAY_REMOTE_BOUNDARY_PYTHON)
         echo "boundary: REFUSED invalid $_doc_bad"
+        _doctor_boundary_failed=1
     fi
     if "${SSH[@]}" 'g="$HOME/.grok/bin/grok"
         [ -x "$g" ] && echo "grok    : $("$g" --version)" || echo "grok    : MISSING (install per runbook)"
@@ -5364,6 +5497,12 @@ try:
                f"counts={json.dumps(counts, sort_keys=True)} unmarked={unmarked_count} size={size}")
     if unmarked_bytes is None:
         summary += f" reason={clean(unmarked_reason)}"
+    # Leftover rollback-only cache staging or delete tombstones (newer reclaimers).
+    for field in ("cache_recheck_orphans", "venv_reclaiming_tombstones"):
+        if field in data:
+            integer(data[field], field)
+            if data[field]:
+                summary += f" {field}={data[field]}"
 except (KeyError, TypeError, ValueError, OverflowError) as error:
     failed("invalid_status", error)
     sys.exit(0)
@@ -5381,6 +5520,13 @@ actions = {
     ),
     "scan_incomplete": "status hit its deadline before classifying every dir (counts.unclassified); "
     "check systemctl --user is-system-running for a hung user bus, then rerun doctor",
+    "cache_recheck_orphans": "a .cache-recheck-* lane cache staging dir is present in the sandbox root; "
+    "if it persists across reclaim passes, the rollback failed or is ambiguous: inspect "
+    "last_run.cache_recheck_held and restore or remove it by hand (never beside a live .venv-lane-*)",
+    "venv_tombstones_pending": "a .reclaiming-venv-lane-* cache tombstone is present in the sandbox root; "
+    "the next reclaim pass or cache reap finishes it; if it persists, inspect last_run.venv_tombstones_held",
+    "cache_recovery_held": "the last reclaim pass held a lane cache recovery (ambiguous or failed rollback, "
+    "irregular lock or failed delete): inspect last_run.cache_recheck_held and last_run.venv_tombstones_held",
 }
 stuck = last.get("recover_failed") if isinstance(last, dict) else None
 if isinstance(stuck, list) and stuck and all(isinstance(name, str) for name in stuck):
@@ -5432,11 +5578,19 @@ DOCTOR_RECLAIM_EOF
     _doc_render='from workbay_orchestrator_mcp.orchestration.backend_registry import render_doctor_auth_script; print(render_doctor_auth_script(), end="")'
     if _host_workbay_resolve_python "$_doc_root" "$_doc_render" render \
         env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-}" ${UV_CACHE_DIR:+UV_CACHE_DIR="$UV_CACHE_DIR"}; then
-        printf '%s\n' "$_host_workbay_output" | "${SSH[@]}" 'bash -s'
+        _doc_auth_rc=0
+        printf '%s\n' "$_host_workbay_output" | "${SSH[@]}" 'bash -s' || _doc_auth_rc=$?
     else
+        _doc_auth_rc=0
         printf 'auth    : registry unavailable on this host (%s; tried: %s; last error: %s); set WORKBAY_PYTHON or WORKBAY_BOUNDARY_PYTHON; per-port auth lines skipped\n' \
             "$_host_workbay_refusal" "${_host_workbay_rungs:-none}" "$_host_workbay_error" >&2
     fi
+    # Issue #66: keep a failed auth transport's own status; otherwise a
+    # refused or unprobed boundary is still a failed doctor run.
+    if [ "$_doc_auth_rc" -eq 0 ] && [ "$_doctor_boundary_failed" -ne 0 ]; then
+        _doc_auth_rc=1
+    fi
+    exit "$_doc_auth_rc"
     ;;
 reap)
     _reap_host_started=$SECONDS
@@ -11349,7 +11503,9 @@ import fcntl
 import json
 import os
 import re
+import secrets
 import shutil
+import signal
 import stat
 import sys
 import time
@@ -11714,26 +11870,6 @@ def open_fence(name):
         raise ValueError("custody_lock_generation_changed")
     return retain_fence(fd, (name,))
 
-def probe_incoming_lock(name):
-    before = identity(name, stat.S_ISREG)
-    fd = os.open(name, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root_fd)
-    try:
-        s = os.fstat(fd)
-        if not stat.S_ISREG(s.st_mode) or s.st_uid != uid:
-            raise ValueError("custody_lock_type_or_owner_unknown")
-        if before is None or before[:2] != (s.st_dev, s.st_ino):
-            raise ValueError("custody_lock_generation_changed")
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise ValueError(f"incoming_lock_busy:{name}") from None
-        current = identity(name, stat.S_ISREG)
-        if current is None or current[:2] != (s.st_dev, s.st_ino):
-            raise ValueError("custody_lock_generation_changed")
-    finally:
-        # Never register this transient probe for later validation or closing.
-        os.close(fd)
-
 def validate_fences():
     for fd, name in retained_fences:
         s = os.fstat(fd)
@@ -11741,20 +11877,29 @@ def validate_fences():
         if current is None or current[:2] != (s.st_dev, s.st_ino):
             raise ValueError("custody_lock_generation_changed")
 
-def snapshot():
+def snapshot(moved=None):
     # Source and native lease generation are rechecked with cache and stamp.
+    # After the rollback-only rename, the cache generation is re-based on its
+    # staging name; the live name must then stay absent.
     names = (cache, stamp, key, f".lane-live-{key}", f".lane-lock-{key}",
              f".lane-lease-{key}.lock", ".reap.lock", ".reap-sweep.lock",
              f"{key}/.git", f"{key}/pyproject.toml", f"{key}/uv.lock",
              f"{key}/.workbay-lane-sandbox")
     result = {name: identity(name) for name in names}
-    identity(cache, stat.S_ISDIR)
+    location = {cache: cache, key: key}
+    if moved is not None:
+        if result[cache] is not None:
+            raise ValueError("cache_generation_changed")
+        result[cache] = identity(moved)
+        location[cache] = moved
+    identity(location[cache], stat.S_ISDIR)
     identity(stamp, stat.S_ISREG)
     entries = {}
     inodes = set()
     for tree in (cache, key) if paired else (cache,):
       if result[tree] is not None:
-        for parent, dirs, files in os.walk(Path(root) / tree, followlinks=False,
+        base = Path(root) / location[tree]
+        for parent, dirs, files in os.walk(base, followlinks=False,
                                            onerror=lambda e: (_ for _ in ()).throw(e)):
             for name in [Path(parent), *(Path(parent) / n for n in dirs + files)]:
                 s = name.lstat()
@@ -11765,10 +11910,24 @@ def snapshot():
                 # Shared hardlink storage cannot be attributed to this cache.
                 if stat.S_ISREG(s.st_mode) and s.st_nlink != 1:
                     raise ValueError("shared_cache_entry")
-                entries[str(name)] = (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+                # Keyed by the tree's live name so a moved tree compares.
+                entries[str(Path(tree) / name.relative_to(base))] = (
+                    s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
                 inodes.add((s.st_dev, s.st_ino))
     result["entries"] = entries
     return result, inodes
+
+def moved_generation(result):
+    # rename(2) may update only the moved directory's own ctime. Every other
+    # field, every entry and every inode must be unchanged by the move.
+    result = dict(result)
+    if result[cache] is not None:
+        result[cache] = result[cache][:6]
+    entries = dict(result["entries"])
+    if cache in entries:
+        entries[cache] = entries[cache][:4]
+    result["entries"] = entries
+    return result
 
 def lease_idle():
     name = f".lane-live-{key}"
@@ -11791,20 +11950,341 @@ def lease_idle():
         return False
     return released == "1" or time.time() >= expiry
 
-def references(inodes):
-    targets = [str(Path(root) / n) for n in (cache, stamp, key)]
+# Targeted sibling census (the remote_sandbox_custody.py shape): top-level
+# root entries, each venv's interpreter metadata and site directories, and
+# each sandbox's direct entries. Package and source bodies are never walked,
+# so an ordinary uv venv cannot exhaust the bound or read as partial.
+INVENTORY_LIMIT = 50000
+METADATA_BYTES = 2 * 1024 * 1024
+# Import lines a stock uv venv ships, pinned by exact content. Any other
+# import line (or a changed digest) is executable metadata: UNKNOWN.
+IMPORT_PTH = {
+    "_virtualenv.pth": "69ac3d8f27e679c81b94ab30b3b56e9cd138219b1ba94a1fa3606d5a76a1433d",
+    "a1_coverage.pth": "ef2ed06d19867ec669c09a804060666a9cd5e383af0a9d11aa2de79b77d448e8",
+}
+
+
+def static_editable_mappings(tree):
+    # Ported from remote_sandbox_custody.py: True only when MAPPING and
+    # NAMESPACES are literal, bound once and read (never rebound or mutated).
+    names = {"MAPPING", "NAMESPACES"}
+    bindings = {name: [] for name in names}
+    literal_nodes = (ast.Constant, ast.Dict, ast.List, ast.Tuple, ast.Set, ast.Load)
+    for statement in tree.body:
+        if isinstance(statement, ast.Assign) and len(statement.targets) == 1:
+            target = statement.targets[0]
+        elif isinstance(statement, ast.AnnAssign):
+            target = statement.target
+        else:
+            continue
+        if isinstance(target, ast.Name) and target.id in names:
+            value = statement.value
+            if value is None or any(not isinstance(node, literal_nodes) for node in ast.walk(value)):
+                return False
+            bindings[target.id].append(target)
+    if any(len(targets) > 1 for targets in bindings.values()) or not any(bindings.values()):
+        return False
+    binding_nodes = {targets[0] for targets in bindings.values() if targets}
+    unbound = {name for name, targets in bindings.items() if not targets}
+    dynamic = {"globals", "vars", "locals", "exec", "eval", "compile", "getattr", "setattr",
+               "delattr", "__import__", "attrgetter", "__dict__", "f_globals", "f_locals"}
+    named = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.ExceptHandler) + tuple(
+        getattr(ast, kind) for kind in ("MatchAs", "MatchStar") if hasattr(ast, kind))
+    match_mapping = getattr(ast, "MatchMapping", ())
+    parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+    for node in ast.walk(tree):
+        if isinstance(node, named):
+            bound = [node.name]
+        elif isinstance(node, ast.alias):
+            if node.name == "*":
+                return False
+            bound = [node.asname or node.name.partition(".")[0]]
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            bound = node.names
+        elif isinstance(node, ast.arg):
+            bound = [node.arg]
+        elif isinstance(node, match_mapping):
+            bound = [node.rest]
+        else:
+            bound = []
+        if names.intersection(bound):
+            return False
+        if isinstance(node, ast.Attribute) and (node.attr in names or node.attr in dynamic):
+            return False
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value in names:
+            return False
+        if isinstance(node, ast.Name) and node.id in dynamic:
+            return False
+        if not isinstance(node, ast.Name) or node.id not in names or node in binding_nodes:
+            continue
+        if node.id in unbound or not isinstance(node.ctx, ast.Load):
+            return False
+        parent = parents[node]
+        read = None
+        if isinstance(parent, ast.Subscript) and parent.value is node and isinstance(parent.ctx, ast.Load):
+            read = parent
+        if isinstance(parent, ast.Compare) and any(
+                comparator is node and isinstance(op, (ast.In, ast.NotIn))
+                for op, comparator in zip(parent.ops, parent.comparators)):
+            continue
+        test = parent
+        if isinstance(parent, ast.UnaryOp) and isinstance(parent.op, ast.Not):
+            test = parents.get(parent)
+        if isinstance(test, ast.If) and test.test in (node, parent):
+            continue
+        if isinstance(parent, ast.Attribute) and parent.value is node and parent.attr in (
+                "get", "items", "keys", "values", "copy"):
+            call = parents.get(parent)
+            if isinstance(call, ast.Call) and call.func is parent:
+                read = call
+        outer = parents.get(read)
+        if read is None or (isinstance(outer, (ast.Attribute, ast.Subscript)) and outer.value is read):
+            return False
+    return True
+
+
+def sibling_census(matches, staging):
+    # Returns a hit detail or None; raises ValueError for UNKNOWN metadata.
+    from urllib.parse import unquote, urlsplit
+
+    listed = [0]
+
+    def points_at(value, parent):
+        joined = os.path.join(str(parent), value)
+        if matches(os.path.normpath(joined)):
+            return True
+        # realpath(strict=False) follows existing links and never raises on
+        # a dangling or looping one; a NUL cannot name a real path.
+        return chr(0) not in joined and matches(os.path.realpath(joined))
+
+    def children(path):
+        names = []
+        with os.scandir(path) as stream:
+            for entry in stream:
+                listed[0] += 1
+                if listed[0] > INVENTORY_LIMIT:
+                    raise ValueError("incoming_inventory_partial")
+                names.append(entry.name)
+        return sorted(names)
+
+    def link(path, name):
+        # The lexical target is matched first: a link into the moved live
+        # path dangles after the rename and must never mask its hit.
+        value = os.readlink(path)
+        if points_at(value, path.parent):
+            return "warm_cache_alias" if name == ".venv" else "incoming_package_link"
+        resolved = os.path.realpath(os.path.join(str(path.parent), value))
+        if name.endswith((".pth", ".egg-link")) or (
+                os.path.isdir(resolved) and resolved != root and not resolved.startswith(root + "/")):
+            raise ValueError("incoming_link_domain_unfenced")
+        return None
+
+    def read(path, s, limit=METADATA_BYTES):
+        if not stat.S_ISREG(s.st_mode) or s.st_size > limit:
+            raise ValueError("incoming_metadata_partial")
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            opened = os.fstat(stream.fileno())
+            if (opened.st_dev, opened.st_ino) != (s.st_dev, s.st_ino):
+                raise ValueError("incoming_domain_changed")
+            data = stream.read(limit + 1)
+        if len(data) > limit:
+            raise ValueError("incoming_metadata_partial")
+        return data
+
+    def shebang(path, s):
+        # Bound the bytes read, never the file: an ordinary venv holds a
+        # 24 MB native bin/ruff. Only a "#!" first line is metadata.
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            opened = os.fstat(stream.fileno())
+            if (opened.st_dev, opened.st_ino) != (s.st_dev, s.st_ino):
+                raise ValueError("incoming_domain_changed")
+            if stream.read(2) != b"#!":
+                return None
+            line = stream.readline(4096)
+        if len(line) >= 4096:
+            raise ValueError("incoming_shebang_unknown")
+        command = line.decode("utf-8").split()
+        if not command:
+            raise ValueError("incoming_shebang_unknown")
+        return command[0]
+
+    def metadata(path, s, name):
+        raw = read(path, s)
+        text = raw.decode("utf-8")
+        if name.endswith(".py"):
+            tree = ast.parse(text)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Constant) and isinstance(node.value, str) and points_at(node.value, path.parent):
+                    return "incoming_editable_finder"
+            # Benign static setuptools finders pass; executable ones are UNKNOWN.
+            if not static_editable_mappings(tree):
+                raise ValueError("dynamic_editable_metadata_unknown")
+            return None
+        lines = text.splitlines()
+        if name.endswith(".egg-link"):
+            lines = lines[:1]
+        imports = any(line.startswith(("import ", "import\t")) for line in lines)
+        if (imports or name in IMPORT_PTH) and IMPORT_PTH.get(name) != hashlib.sha256(raw).hexdigest():
+            raise ValueError("dynamic_pth_metadata_unknown")
+        for line in lines:
+            line = line.rstrip()
+            if not line or line.startswith("#") or line.startswith(("import ", "import\t")):
+                continue
+            if points_at(line, path.parent):
+                return "incoming_pth_reference"
+        return None
+
+    def is_metadata(name):
+        return name.endswith((".pth", ".egg-link")) or (name.startswith("__editable__") and name.endswith(".py"))
+
+    def site_packages(path):
+        for name in children(path):
+            item = path / name
+            s = item.lstat()
+            if stat.S_ISLNK(s.st_mode):
+                hit = link(item, name)
+            elif name.endswith(".dist-info") and stat.S_ISDIR(s.st_mode):
+                direct = item / "direct_url.json"
+                try:
+                    ds = direct.lstat()
+                except FileNotFoundError:
+                    continue
+                doc = json.loads(read(direct, ds).decode("utf-8"))
+                if not isinstance(doc, dict) or not isinstance(doc.get("url"), str):
+                    raise ValueError("incoming_url_unknown")
+                url = urlsplit(doc["url"])
+                hit = None
+                if url.scheme == "file":
+                    if url.netloc not in ("", "localhost") or not url.path.startswith("/"):
+                        raise ValueError("incoming_url_unknown")
+                    if points_at(unquote(url.path), item):
+                        hit = "incoming_direct_url"
+            elif is_metadata(name):
+                hit = metadata(item, s, name)
+            else:
+                hit = None
+            if hit:
+                return hit
+        return None
+
+    def venv(path):
+        for name in children(path):
+            item = path / name
+            s = item.lstat()
+            hit = None
+            if stat.S_ISLNK(s.st_mode):
+                # uv's lib64 -> lib is a duplicate, not another domain.
+                if name == "lib64" and os.path.realpath(item) == os.path.realpath(path / "lib"):
+                    continue
+                hit = link(item, name)
+            elif name == "pyvenv.cfg":
+                for line in read(item, s).decode("utf-8").splitlines():
+                    field, sep, value = line.partition("=")
+                    if sep and field.strip() == "home" and points_at(value.strip(), path):
+                        hit = "incoming_pyvenv_home"
+            elif name == "bin" and stat.S_ISDIR(s.st_mode):
+                for child in children(item):
+                    executable = item / child
+                    es = executable.lstat()
+                    if stat.S_ISLNK(es.st_mode):
+                        hit = link(executable, child)
+                    elif stat.S_ISREG(es.st_mode):
+                        command = shebang(executable, es)
+                        if command is not None and points_at(command, item):
+                            hit = "incoming_shebang"
+                    if hit:
+                        break
+            elif name in ("lib", "lib64") and stat.S_ISDIR(s.st_mode):
+                # One interpreter metadata directory each, never package bodies.
+                for version in children(item):
+                    vpath = item / version
+                    vs = vpath.lstat()
+                    if stat.S_ISLNK(vs.st_mode):
+                        hit = link(vpath, version)
+                    elif stat.S_ISDIR(vs.st_mode) and re.fullmatch("python[0-9]+[.][0-9]+[a-z]*", version):
+                        for sub in children(vpath):
+                            spath = vpath / sub
+                            ss = spath.lstat()
+                            if stat.S_ISLNK(ss.st_mode):
+                                hit = link(spath, sub)
+                            elif sub in ("site-packages", "dist-packages") and stat.S_ISDIR(ss.st_mode):
+                                hit = site_packages(spath)
+                            if hit:
+                                break
+                    if hit:
+                        break
+            elif name in ("site-packages", "dist-packages") and stat.S_ISDIR(s.st_mode):
+                hit = site_packages(item)
+            elif is_metadata(name) and stat.S_ISREG(s.st_mode):
+                hit = metadata(item, s, name)
+            if hit:
+                return hit
+        return None
+
+    def sandbox(path):
+        # Direct entries only: a .venv link or directory and top-level
+        # .pth/.egg-link/finder files. Git source trees are never walked.
+        for name in children(path):
+            item = path / name
+            s = item.lstat()
+            if stat.S_ISLNK(s.st_mode):
+                hit = link(item, name)
+            elif stat.S_ISDIR(s.st_mode) and name == ".venv":
+                hit = venv(item)
+            elif is_metadata(name):
+                hit = metadata(item, s, name)
+            else:
+                hit = None
+            if hit:
+                return hit
+        return None
+
+    skipped = {cache, staging} | ({key} if paired else set())
+    for name in children(Path(root)):
+        # Promoted tombstones passed their own recheck and have no live name.
+        if name in skipped or name.startswith(".reclaiming-"):
+            continue
+        path = Path(root) / name
+        try:
+            s = path.lstat()
+        except FileNotFoundError:
+            continue  # vanished between listing and inspection
+        if stat.S_ISLNK(s.st_mode):
+            hit = link(path, name)
+        elif stat.S_ISDIR(s.st_mode):
+            if name.startswith((".venv-lane-", ".cache-recheck-")) or name == ".venv":
+                hit = venv(path)
+            else:
+                hit = sandbox(path)
+        elif is_metadata(name):
+            hit = metadata(path, s, name)
+        else:
+            hit = None
+        if hit:
+            return hit
+    return None
+
+def references(inodes, staging=None):
+    # After the rollback-only rename both names are targets: the live path
+    # still names late .pth/VIRTUAL_ENV/PYTHONPATH/finder/link borrowers, and
+    # /proc cwd/exe/root/maps/fd paths follow the moved directory. FDs are
+    # matched by unchanged inode as well.
+    names = (cache, stamp, key) + ((staging,) if staging else ())
+    targets = [str(Path(root) / n) for n in names]
     def matches(value):
         value = value.removesuffix(" (deleted)")
         return any(value == t or value.startswith(t + "/") for t in targets)
-    def inventory(directory, *, native=False):
+    def inventory(directory):
+        # External environment domains of live processes (VIRTUAL_ENV,
+        # PYTHONPATH, interpreter site dirs) outside the native root.
         # Incoming dependency metadata remains meaningful after all import
         # files close. Never execute .pth/finder code to inspect it. Unsupported
         # executable/dynamic metadata is UNKNOWN, not a negative reference.
         count = 0
         for parent, dirs, files in os.walk(directory, followlinks=False,
                                          onerror=lambda e: (_ for _ in ()).throw(e)):
-            if native and Path(parent) == Path(root):
-                dirs[:] = [n for n in dirs if n != cache and not (paired and n == key)]
             for name in dirs + files:
                 count += 1
                 if count > 50000:
@@ -11812,6 +12292,11 @@ def references(inodes):
                 path = Path(parent) / name
                 s = path.lstat()
                 if stat.S_ISLNK(s.st_mode):
+                    # A link into the moved live path dangles after the
+                    # rename; match its lexical target before strict
+                    # resolution can fail on it, so the hit is never masked.
+                    if matches(str(path.resolve(strict=False))):
+                        return "warm_cache_alias" if name == ".venv" else "incoming_package_link"
                     # Strict resolution detects broken/looping metadata too.
                     resolved = path.resolve(strict=True)
                     if matches(str(resolved)):
@@ -11844,11 +12329,12 @@ def references(inodes):
                             return "incoming_pth_reference"
                     # External metadata has no native reader/writer fence.
                     # Even disjoint metadata could acquire a new target later.
-                    if not native and s.st_uid == uid:
+                    if s.st_uid == uid:
                         raise ValueError("external_metadata_unfenced")
         return None
 
-    incoming = inventory(Path(root), native=True)
+    # Sibling venvs and sandboxes under the native root: targeted, bounded.
+    incoming = sibling_census(matches, staging)
     if incoming:
         return incoming
     # A mount inside the tree is outside this directory's deletion authority.
@@ -11953,6 +12439,136 @@ def references(inodes):
         raise ValueError(unknown_detail)
     return None
 
+staging = None
+staged = None
+rolled_back = False
+interrupted_by = None
+JOURNALED = (OSError, ValueError, KeyError, IndexError, SyntaxError, UnicodeError, RuntimeError)
+
+def interrupted(number, frame):
+    # timeout(1), a hangup or ^C inside the staged window must roll back.
+    global interrupted_by
+    interrupted_by = signal.Signals(number).name
+    raise SystemExit(128 + number)
+
+def rollback():
+    # Restore the candidate under its live name before any HOLD. The
+    # lane key lock is still held, so nothing can legitimately recreate it.
+    global staged, rolled_back
+    if staged is None or rolled_back:
+        return
+    # A second signal must not interrupt the restoring rename itself.
+    for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(number, signal.SIG_IGN)
+    if identity(staged) is None and identity(cache) is not None:
+        staged = None  # the staging rename never happened
+        return
+    if identity(cache) is not None:
+        raise ValueError("cache_recheck_rollback_target_exists")
+    os.rename(staged, cache, src_dir_fd=root_fd, dst_dir_fd=root_fd)
+    os.fsync(root_fd)
+    rolled_back = True
+    staged = None
+
+def rollback_failed(exc):
+    # The staged directory stays for host orphan rollback; never delete it.
+    detail = (f"os_error:{errno.errorcode.get(exc.errno, 'UNKNOWN')}" if isinstance(exc, OSError)
+              else str(exc) if isinstance(exc, ValueError) else type(exc).__name__)
+    print(f"remote_agent: cache recheck rollback failed for {key}: {staged}: {detail}", file=sys.stderr)
+    try:
+        journal("held", "cache_recheck_rollback_failed", staging=staged, error=detail)
+    except (OSError, ValueError):
+        pass
+
+def recover_recheck_orphan():
+    # Pre-recreate orphan guard, under the retained key lock: a crash before
+    # tombstone promotion leaves the intact candidate as .cache-recheck-*.
+    # With the live name absent, restore it before any census so a fresh
+    # venv can never coexist with an ambiguous rollback-only copy.
+    pattern = re.compile(f"[.]cache-recheck-{key}-[0-9a-f]{{16}}")
+    orphans = sorted(name for name in os.listdir(root_fd) if pattern.fullmatch(name))
+    if not orphans or identity(cache) is not None:
+        return
+    if len(orphans) != 1:
+        hold("cache_recheck_orphans_ambiguous")
+    identity(orphans[0], stat.S_ISDIR)
+    os.rename(orphans[0], cache, src_dir_fd=root_fd, dst_dir_fd=root_fd)
+    os.fsync(root_fd)
+    journal("restored", "cache_recheck_orphan_rolled_back", staging=orphans[0])
+
+def finish_cache_tombstones():
+    # Under the retained key lock: a .reclaiming-venv-lane-<key>-* tombstone
+    # passed its post-rename recheck before a crash inside rmtree. Finish it
+    # here as well, so a later pass cleans its own interrupted delete without
+    # waiting for the VM reclaimer. Only an owned real directory is removed.
+    pattern = re.compile(f"[.]reclaiming-venv-lane-{key}-[0-9a-f]{{16,64}}")
+    for name in sorted(os.listdir(root_fd)):
+        if not pattern.fullmatch(name):
+            continue
+        try:
+            if identity(name, stat.S_ISDIR) is None:
+                continue
+        except ValueError:
+            continue  # a symlink, foreign owner or non-directory is never touched
+        try:
+            shutil.rmtree(name, dir_fd=root_fd)
+        except OSError as exc:
+            # A partly deleted tombstone stays a tombstone: the VM reclaimer's
+            # delete_tree repairs same-owner modes and finishes it. It never
+            # blocks the reap of this lane's live cache.
+            detail = f"os_error:{errno.errorcode.get(exc.errno, 'UNKNOWN')}"
+            print(f"remote_agent: cache tombstone delete failed for {key}: {name}: {detail}", file=sys.stderr)
+            journal("incomplete", "tombstone_delete_failed", tombstone=name, error=detail)
+            continue
+        os.fsync(root_fd)
+        journal("recovered", "cache_tombstone_finished", tombstone=name)
+
+def promote(staging, recheck_nonce):
+    # Two-phase delete: only a candidate whose post-rename recheck passed
+    # becomes a .reclaiming-* tombstone. The VM reclaimer finishes tombstones
+    # and rolls back .cache-recheck-* orphans, so a crash before this rename
+    # restores the intact cache and a crash inside rmtree finishes deleting it.
+    global staged, delete_attempted
+    tombstone = f".reclaiming-venv-lane-{key}-{recheck_nonce}"
+    if identity(tombstone) is not None:
+        raise ValueError("cache_tombstone_exists")
+    blocked = {signal.SIGTERM, signal.SIGHUP, signal.SIGINT}
+    signal.pthread_sigmask(signal.SIG_BLOCK, blocked)
+    try:
+        os.rename(staging, tombstone, src_dir_fd=root_fd, dst_dir_fd=root_fd)
+        staged = None  # never roll a tombstone back
+        delete_attempted = True
+    finally:
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, blocked)
+    os.fsync(root_fd)
+    return tombstone
+
+def post_rename_recheck(staging, before, inodes):
+    # The final census runs with the candidate already unreachable by its
+    # live name, closing the recheck-to-rename window. Any UNKNOWN raises.
+    moved, moved_inodes = snapshot(staging)
+    if moved_generation(moved) != moved_generation(before) or moved_inodes != inodes:
+        return "cache_generation_changed"
+    if not lease_idle():
+        return "live_native_lease"
+    detail = references(inodes, staging)
+    if detail:
+        return detail
+    moved, moved_inodes = snapshot(staging)
+    if moved_generation(moved) != moved_generation(before) or moved_inodes != inodes:
+        return "cache_generation_changed"
+    if not lease_idle():
+        return "live_native_lease"
+    validate_fences()
+    fd = os.open(staging, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
+    try:
+        s = os.fstat(fd)
+        if (s.st_dev, s.st_ino) != before[cache][:2] or (identity(staging) or ())[:6] != before[cache][:6]:
+            return "cache_generation_changed"
+    finally:
+        os.close(fd)
+    return None
+
 try:
     if not re.fullmatch(r"[A-Za-z0-9-]+-[0-9a-f]{8}", key):
         raise ValueError("cache_key_unknown")
@@ -11985,29 +12601,12 @@ try:
     publication_fd = open_fence(".queue-publication.lock")
     lease_name = f".lane-lease-{key}.lock"
     lease_fd = open_fence(lease_name)
-    # Fence native incoming-reference writers, not merely two observations of
-    # them. Retain locks for present sandboxes/caches through the actual delete.
-    # Publication stays fenced, so a free lock-only key cannot publish a new
-    # reader after its transient probe. Busy incoming locks still force HOLD.
-    # An external metadata domain without these fences is always HOLD above.
-    incoming_fds = []
-    incoming_keys = set()
-    for entry in Path(root).iterdir():
-        name = entry.name
-        other = name
-        for prefix in (".venv-lane-", ".lane-lock-"):
-            if name.startswith(prefix):
-                other = name.removeprefix(prefix)
-        if other in {key, initiating_lane} or other in incoming_keys or not re.fullmatch(r"[A-Za-z0-9-]+-[0-9a-f]{8}", other):
-            continue
-        incoming_keys.add(other)
-        lock = f".lane-lock-{other}"
-        if identity(other, stat.S_ISDIR) is not None or identity(f".venv-lane-{other}", stat.S_ISDIR) is not None:
-            fd = open_fence(lock)
-            incoming_fds.append(fd)
-        else:
-            probe_incoming_lock(lock)
+    # Unrelated sibling lanes are not fenced here: a busy sibling lock or a
+    # foreign/symlink sibling entry never blocks this dead candidate. A late
+    # incoming reference is caught by the rollback-only rename recheck below.
     validate_fences()
+    recover_recheck_orphan()
+    finish_cache_tombstones()
     if paired:
         try:
             rescue_custody(Path(root), key)
@@ -12035,12 +12634,55 @@ try:
     validate_fences()
     if before[cache] is not None:
         fd = os.open(cache, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
-        s = os.fstat(fd)
-        if (s.st_dev, s.st_ino) != before[cache][:2] or identity(cache) != before[cache]:
-            hold("cache_generation_changed")
-        os.close(fd)
-        delete_attempted = True
-        shutil.rmtree(cache, dir_fd=root_fd)
+        try:
+            s = os.fstat(fd)
+            if (s.st_dev, s.st_ino) != before[cache][:2] or identity(cache) != before[cache]:
+                hold("cache_generation_changed")
+        finally:
+            os.close(fd)
+        # Rollback-only staging name. Never a .reclaiming-* tombstone until
+        # the recheck passes: the VM reclaimer deletes orphan tombstones as if
+        # it had. A crash before promote() leaves .cache-recheck-* for rollback.
+        recheck_nonce = secrets.token_hex(8)
+        staging = f".cache-recheck-{key}-{recheck_nonce}"
+        if identity(staging) is not None:
+            raise ValueError("cache_recheck_staging_exists")
+        previous_signals = {}
+        for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            previous_signals[number] = signal.signal(number, interrupted)
+        staged = staging
+        try:
+            os.rename(cache, staging, src_dir_fd=root_fd, dst_dir_fd=root_fd)
+            os.fsync(root_fd)
+            late = post_rename_recheck(staging, before, inodes)
+            if late:
+                rollback()
+                hold(late)
+            # The recheck passed: commit to deletion before any byte is removed.
+            tombstone = promote(staging, recheck_nonce)
+            for number, previous in previous_signals.items():
+                signal.signal(number, previous)
+        except BaseException as failure:
+            try:
+                rollback()
+            except BaseException as exc:
+                rollback_failed(exc)
+            else:
+                # The outer handler journals its own types; anything else
+                # (a signal, ^C, an unexpected error) is journaled here so
+                # the restored cache never reads as an incomplete deletion.
+                if interrupted_by is not None or not isinstance(failure, (SystemExit, *JOURNALED)):
+                    cause = interrupted_by or type(failure).__name__
+                    try:
+                        if delete_attempted:
+                            # Promoted: the reclaimer finishes the tombstone.
+                            journal("incomplete", f"cache_delete_interrupted:{cause}", step="delete", status=1)
+                        else:
+                            journal("held", f"cache_recheck_interrupted:{cause}")
+                    except (OSError, ValueError):
+                        pass
+            raise
+        shutil.rmtree(tombstone, dir_fd=root_fd)
     if before[stamp] is not None:
         if identity(stamp) != before[stamp]:
             raise ValueError("stamp_generation_changed")
@@ -12048,7 +12690,7 @@ try:
         os.unlink(stamp, dir_fd=root_fd)
     if paired:
         # Source/cache/stamp are one guarded custody decision. Inherited
-        # global/key plus lease and incoming-domain locks stay open until here.
+        # global/key plus publication and lease locks stay open until here.
         if identity(key) != before[key]:
             raise ValueError("source_generation_changed")
         if before[key] is not None:
@@ -12068,7 +12710,7 @@ try:
     journal("reaped", "complete_unreferenced_census", age=age, bytes_freed=size)
 except SystemExit:
     raise
-except (OSError, ValueError, KeyError, IndexError, SyntaxError, UnicodeError, RuntimeError) as exc:
+except JOURNALED as exc:
     if journal_fd is not None:
         try:
             journal("incomplete" if delete_attempted else "held",
@@ -15821,6 +16463,40 @@ if [ -n "\$_UV_PROJECT_REFUSAL" ]; then
     echo 'remote_agent: uv sync failed (uv_sync_failed) reason=no_project_manifest' >&2
     exit 1
 fi
+# BEGIN LANE_CACHE_RECHECK_ORPHAN_GUARD
+# Pre-recreate orphan guard, under the held .lane-lock-<key>: a cache reaper
+# that died before tombstone promotion leaves this lane's intact venv as
+# .cache-recheck-<key>-<nonce>. With the live name absent, restore exactly
+# one such orphan instead of materializing a second venv beside it; uv sync
+# below then reconciles it. An orphan is never deleted here.
+if [ ! -e "\$LANE_VENV" ] && [ ! -L "\$LANE_VENV" ]; then
+    _recheck_key="\${LANE_VENV##*/.venv-lane-}"
+    _recheck_orphans=()
+    for _recheck_orphan in "\${LANE_VENV%/*}/.cache-recheck-\$_recheck_key-"*; do
+        _recheck_nonce="\${_recheck_orphan##*/.cache-recheck-\$_recheck_key-}"
+        case "\$_recheck_nonce" in ''|*[!0-9a-f]*) continue ;; esac
+        [ "\${#_recheck_nonce}" -eq 16 ] || continue
+        [ -d "\$_recheck_orphan" ] && [ ! -L "\$_recheck_orphan" ] && [ -O "\$_recheck_orphan" ] || continue
+        _recheck_orphans+=("\$_recheck_orphan")
+    done
+    if [ "\${#_recheck_orphans[@]}" -eq 1 ]; then
+        # -T: a live name that appeared concurrently is never a parent.
+        if mv -T -- "\${_recheck_orphans[0]}" "\$LANE_VENV"; then
+            echo "remote_agent: cache_recheck_orphan_rolled_back key=\$_recheck_key" >&2
+        else
+            # Fail closed like the ambiguous case: never build a fresh venv
+            # beside a rollback-only copy whose restore just failed.
+            echo "remote_agent: cache_recheck_orphan_rollback_failed key=\$_recheck_key" >&2
+            exit 78
+        fi
+    elif [ "\${#_recheck_orphans[@]}" -gt 1 ]; then
+        # Fail closed before the scope bind: building a fresh venv beside
+        # ambiguous rollback-only copies would leave them to leak silently.
+        echo "remote_agent: cache_recheck_orphans_ambiguous key=\$_recheck_key count=\${#_recheck_orphans[@]}" >&2
+        exit 78
+    fi
+fi
+# END LANE_CACHE_RECHECK_ORPHAN_GUARD
 if command -v sha256sum >/dev/null 2>&1; then
     _dep_hash=\$( { cat uv.lock 2>/dev/null; find . -name pyproject.toml -not -path './.venv/*' 2>/dev/null | sort | xargs cat 2>/dev/null; } | sha256sum | cut -d' ' -f1 )
 fi
@@ -18413,6 +19089,129 @@ rate_exit_codes = {int(x) for x in (rate_limit.get("exit_codes") or [])}
 refusal_patterns = [str(p) for p in (provider_refusal.get("patterns") or []) if str(p)]
 service_tier_warning_patterns = [str(p) for p in (service_tier_warning.get("patterns") or []) if str(p)]
 
+
+def _emit_cli_usage_sidecar():
+    # T1 [OBS-24][OBS-08]: claude/agy JSON envelopes carry the turn's token
+    # usage on the OUTER object, and the ok path below promotes only the inner
+    # handoff onto the artifact. Append one bounded workbay.cli_usage record to
+    # the stream file (fetched on success and on failure) BEFORE any
+    # classification exit, so usage survives promotion, degrade and agent
+    # failure alike. Telemetry only: it never changes the outcome token.
+    import math
+    import os
+    import stat
+
+    if os.environ.get("WORKBAY_NATIVE_REVIEW_KIND") == "analysis":
+        return  # analysis validates its own stream; add nothing to it
+    # Boundary [CAL-02]: only a stdout-sourced CLI envelope (claude/agy JSON)
+    # carries outer usage the promotion drops. An output_last_message backend
+    # (codex) already streams its own usage, and its stream is its stdout.
+    if str(spec.get("result_source") or "stdout") != "stdout":
+        return
+    stream_target = os.environ.get("AGENT_SPEC_STREAM_FILE") or ""
+    source = stdout_path
+    if not stream_target or not source:
+        return
+    # Never append into a file the classifier below reads as provider output.
+    if os.path.abspath(stream_target) in {os.path.abspath(source), os.path.abspath(stderr_path)}:
+        return
+    try:
+        if os.path.getsize(source) > 16 * 1024 * 1024:
+            print("remote_agent: cli usage sidecar skipped: result artifact oversized", file=sys.stderr)
+            return
+        # newline="": no universal-newline translation; records are LF-framed.
+        with open(source, encoding="utf-8", errors="replace", newline="") as handle:
+            raw = handle.read()
+    except OSError:
+        return
+    usage_keys = ("usage", "modelUsage", "stats", "usageMetadata")
+
+    def _carries_usage(obj):
+        return isinstance(obj, dict) and any(isinstance(obj.get(k), dict) for k in usage_keys)
+
+    envelope = None
+    try:
+        whole = json.loads(raw)
+    except (ValueError, RecursionError):
+        whole = None
+        # stream-json or concatenated output: the last usage-bearing LF record
+        # wins. Each record is parsed raw: str.strip()/splitlines() would also
+        # strip or split on non-JSON Unicode whitespace (NEL, U+2028).
+        for text_line in raw.split("\n"):
+            if not text_line.lstrip(" \t\r").startswith("{"):
+                continue
+            try:
+                obj = json.loads(text_line)
+            except (ValueError, RecursionError):
+                continue
+            if _carries_usage(obj):
+                envelope = obj
+    if _carries_usage(whole):
+        envelope = whole
+    if envelope is None:
+        return
+
+    def _finite_number(value):
+        # NaN/Infinity and out-of-range integers are not telemetry [B2].
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return False
+        try:
+            return math.isfinite(float(value))
+        except (OverflowError, ValueError):
+            return False
+
+    record = {"type": "workbay.cli_usage", "schema_version": 1, "agent_rc": agent_rc}
+    for key in usage_keys:
+        if isinstance(envelope.get(key), dict):
+            record[key] = envelope[key]
+    for key in ("duration_ms", "duration_api_ms", "num_turns", "total_cost_usd"):
+        value = envelope.get(key)
+        if _finite_number(value):
+            record[key] = value
+    for key in ("session_id", "subtype"):
+        value = envelope.get(key)
+        if isinstance(value, str) and len(value) <= 128:
+            record[key] = value
+    if isinstance(envelope.get("is_error"), bool):
+        record["is_error"] = envelope["is_error"]
+    # Bounded [RES-05]: shed the per-model maps before the core usage block.
+    # ensure_ascii: the record is one LF-framed ASCII line, so no reader that
+    # also splits on U+2028/NEL can tear it. allow_nan=False: strict JSON only.
+    limit = 64 * 1024
+
+    def _encode(rec):
+        return json.dumps(rec, ensure_ascii=True, allow_nan=False, separators=(",", ":")).encode("ascii")
+
+    encoded = _encode(record)
+    for bulky in ("stats", "modelUsage", "usageMetadata"):
+        if len(encoded) <= limit:
+            break
+        if record.pop(bulky, None) is not None:
+            record.setdefault("dropped", []).append(bulky)
+            encoded = _encode(record)
+    if len(encoded) > limit:
+        print("remote_agent: cli usage sidecar skipped: record oversized", file=sys.stderr)
+        return
+    # O_NOFOLLOW + regular-file check: never write through a planted link.
+    fd = os.open(stream_target, os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            print("remote_agent: cli usage sidecar skipped: stream is not a regular file", file=sys.stderr)
+            return
+        lead = b""
+        if info.st_size > 0 and os.pread(fd, 1, info.st_size - 1) != b"\n":
+            lead = b"\n"  # keep a torn last stream line from swallowing the record
+        os.write(fd, lead + encoded + b"\n")
+    finally:
+        os.close(fd)
+
+
+try:
+    _emit_cli_usage_sidecar()
+except Exception as exc:  # telemetry must never change classification
+    print("remote_agent: cli usage sidecar skipped: " + type(exc).__name__ + ": " + str(exc)[:200], file=sys.stderr)
+
 def _auth_stdout(text, *, error_records_only=False):
     # internal: JSONL tool output is data, not the agent's error channel.
     errors = []
@@ -19556,14 +20355,7 @@ PY
             mv -f "$_review_patch_evidence" "$OUT"
             _review_patch_evidence="$OUT"
         fi
-        if [ "$rc" -eq 0 ] || [ "$rc" -eq 5 ]; then
-            if [ "$_result_fetched" = 1 ] && [ "$_stream_fetched" = 1 ] &&
-                    [ "$_provenance_fetched" = 1 ] && [ "$_phases_fetch_rc" = 0 ]; then
-                _reclaim_analysis_sandbox
-            else
-                echo "remote_agent: analysis_sandbox_reclaim_skipped reason=artifact_fetch_incomplete key=$LANE_KEY" >&2
-            fi
-        fi
+        _analysis_sandbox_reclaim_gate "$_analysis_refusal" "$rc"
     fi
     # One compact summary ≤200 chars; last body write before exit (EXIT trap may
     # follow — that shape is green, not a defect) [REV0192R3-A6].

@@ -31,7 +31,11 @@ _LANE_STATES = _CONFLICT_HOLDING_STATES | _TERMINAL_STATES | {"pending"}
 _PLAN_SOURCE = "workbay lane plan-dag"
 _MAX_INPUT_BYTES = 16 * 1024 * 1024
 _MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+# One deterministic budget, refused as max_overlap_work, bounds each overlap
+# phase: pricing unique globs before compilation, the literal-path index, and
+# the remaining glob comparisons.
 _MAX_OVERLAP_WORK = 200_000
+_GLOB_CLASS_COMPILE_COST = 16
 _MAX_ACTIVE_LANES = 10_000
 _MAX_CONFLICT_PAIRS = 5_000
 _MAX_LANES = 500
@@ -340,6 +344,19 @@ def _compile_glob(pattern: str) -> tuple[_GlobToken, ...]:
     return tuple(tokens)
 
 
+def _glob_compile_cost(pattern: str) -> int:
+    """Price _compile_glob without compiling: its length plus 16 per class."""
+    classes = 0
+    index = pattern.find("[")
+    while index >= 0:
+        end = _class_end(pattern, index)
+        if end < 0:
+            break
+        classes += 1
+        index = pattern.find("[", end + 1)
+    return len(pattern) + _GLOB_CLASS_COMPILE_COST * classes
+
+
 @dataclass(slots=True)
 class _OverlapWork:
     used: int = 0
@@ -412,6 +429,29 @@ def _glob_matches_descendant(
     return False
 
 
+def _glob_matches_ancestor(literal: str, pattern: str, work: _OverlapWork | None = None) -> bool:
+    """Match the glob against proper ancestor directories of a literal path.
+
+    A literal ancestor such as ``src/a`` owns ``src/a/b.py``, so a glob naming
+    that directory (``src/?``, ``src/[a]``) owns it too. Only ancestors that
+    extend the glob's fixed prefix can match; checking longest first, the first
+    one that does not extend it proves no shorter one can. Each match attempt
+    is charged one unit.
+    """
+    prefix = _glob_literal_prefix(pattern)
+    cut = literal.rfind("/")
+    while cut > 0:
+        ancestor = literal[:cut]
+        if not ancestor.startswith(prefix):
+            return False
+        if work is not None:
+            work.charge(1)
+        if fnmatch.fnmatchcase(ancestor, pattern):
+            return True
+        cut = literal.rfind("/", 0, cut)
+    return False
+
+
 def _path_overlap(
     left: str,
     right: str,
@@ -435,8 +475,10 @@ def _path_overlap(
 
     if left_glob != right_glob:
         literal, pattern = (right, left) if left_glob else (left, right)
-        return fnmatch.fnmatchcase(literal, pattern) or _glob_matches_descendant(
-            literal.rstrip("/"), pattern if compiled is None else compiled[pattern], work
+        return (
+            fnmatch.fnmatchcase(literal, pattern)
+            or _glob_matches_ancestor(literal.rstrip("/"), pattern, work)
+            or _glob_matches_descendant(literal.rstrip("/"), pattern if compiled is None else compiled[pattern], work)
         )
 
     if fnmatch.fnmatchcase(left, right) or fnmatch.fnmatchcase(right, left):
@@ -458,22 +500,109 @@ def conflicts(spec: WaveSpec | Mapping[str, Any]) -> set[frozenset[str]]:
     return _conflicts_for_valid_paths(wave_spec)
 
 
+def _add_conflict(result: set[frozenset[str]], left: str, right: str, work: _OverlapWork | None) -> None:
+    result.add(frozenset({left, right}))
+    if work is not None and len(result) > _MAX_CONFLICT_PAIRS:
+        _limit("max_conflict_pairs", _MAX_CONFLICT_PAIRS)
+
+
+def _literal_conflicts(
+    lanes: Sequence[tuple[str, Sequence[str]]],
+    result: set[frozenset[str]],
+    work: _OverlapWork | None = None,
+) -> None:
+    """Add literal-vs-literal overlaps found through an exact-path index.
+
+    Two literals overlap when they are equal or one is a proper ancestor
+    directory of the other, so probing the index with every literal and each
+    of its proper ancestors finds every overlap in O(total path length).
+    Indexing a lane path and every ancestor probe cost one unit each.
+
+    Lanes sharing many paths repeat the same owner sets, so owner sets (and
+    ancestor/descendant owner-set pairs) are coalesced before any lane pair is
+    enumerated; each enumerated lane pair then costs one unit.
+    """
+    owners: dict[str, set[str]] = {}
+    for lane_id, literals in lanes:
+        for literal in literals:
+            if work is not None:
+                work.charge(1)
+            if key := literal.rstrip("/"):
+                owners.setdefault(key, set()).add(lane_id)
+
+    frozen = {key: frozenset(lane_ids) for key, lane_ids in owners.items()}
+    # Insertion-ordered dictionaries keep the refusal point deterministic.
+    shared: dict[frozenset[str], None] = {}
+    nested: dict[tuple[frozenset[str], frozenset[str]], None] = {}
+    for key, owner_set in frozen.items():
+        if len(owner_set) > 1:
+            shared[owner_set] = None
+        cut = key.rfind("/")
+        while cut > 0:
+            # Charge every probe: slicing, hashing and looking up an ancestor.
+            if work is not None:
+                work.charge(1)
+            ancestor_owners = frozen.get(key[:cut])
+            if ancestor_owners is not None and ancestor_owners != owner_set:
+                nested[ancestor_owners, owner_set] = None
+            cut = key.rfind("/", 0, cut)
+
+    for owner_set in shared:
+        ordered = sorted(owner_set)
+        for index, left in enumerate(ordered):
+            for right in ordered[index + 1 :]:
+                if work is not None:
+                    work.charge(1)
+                _add_conflict(result, left, right, work)
+    for ancestor_owners, descendant_owners in nested:
+        for left in sorted(ancestor_owners):
+            for right in sorted(descendant_owners):
+                if left == right:
+                    continue
+                if work is not None:
+                    work.charge(1)
+                _add_conflict(result, left, right, work)
+
+
 def _conflicts_for_valid_paths(spec: WaveSpec, *, work: _OverlapWork | None = None) -> set[frozenset[str]]:
     paths = {path for lane in spec.lanes.values() for path in lane.paths}
-    compiled = {path: _compile_glob(path) for path in sorted(paths) if _is_glob_pattern(path)}
+    globs = sorted(path for path in paths if _is_glob_pattern(path))
+    if work is not None:
+        # Price every unique glob against its own budget before compiling any.
+        compile_work = _OverlapWork()
+        for pattern in globs:
+            compile_work.charge(_glob_compile_cost(pattern))
+    compiled = {pattern: _compile_glob(pattern) for pattern in globs}
     # Both lane IDs and each lane's deduplicated paths are sorted by WaveSpec.
-    lanes = list(spec.lanes.items())
+    lanes = [
+        (
+            lane_id,
+            lane.paths,
+            [path for path in lane.paths if path not in compiled],
+            [path for path in lane.paths if path in compiled],
+        )
+        for lane_id, lane in spec.lanes.items()
+    ]
     result: set[frozenset[str]] = set()
-    for index, (left_id, left) in enumerate(lanes):
-        for right_id, right in lanes[index + 1 :]:
+    _literal_conflicts(
+        [(lane_id, literals) for lane_id, _, literals, _ in lanes],
+        result,
+        None if work is None else _OverlapWork(),
+    )
+    # Only comparisons involving a glob remain; literal pairs were indexed.
+    for index, (left_id, _, left_literals, left_globs) in enumerate(lanes):
+        for right_id, right_paths, _, right_globs in lanes[index + 1 :]:
+            if not (left_globs or right_globs) or frozenset({left_id, right_id}) in result:
+                continue
+            comparisons = chain(
+                ((left_path, right_path) for left_path in left_globs for right_path in right_paths),
+                ((left_path, right_path) for left_path in left_literals for right_path in right_globs),
+            )
             if any(
                 _path_overlap(left_path, right_path, compiled=compiled, work=work)
-                for left_path in left.paths
-                for right_path in right.paths
+                for left_path, right_path in comparisons
             ):
-                result.add(frozenset({left_id, right_id}))
-                if work is not None and len(result) > _MAX_CONFLICT_PAIRS:
-                    _limit("max_conflict_pairs", _MAX_CONFLICT_PAIRS)
+                _add_conflict(result, left_id, right_id, work)
     return result
 
 
@@ -952,7 +1081,13 @@ def plan_dag(
     *,
     width: int | None = None,
 ) -> dict[str, Any]:
-    """Validate input files and plan a conflict-free wave without runtime state."""
+    """Validate input files and plan a conflict-free wave without runtime state.
+
+    Refusal payloads keep two problem discriminators for [API-09]
+    compatibility: graph validation problems (self/dangling dependencies,
+    non-canonical paths, cycles) use ``"type"``, while input, limit and state
+    refusals use ``"kind"``. Consumers must accept both.
+    """
     problems = _PlanProblems()
     try:
         data = _read_plan_json(spec_path, "spec_file")

@@ -313,14 +313,14 @@ def run(command: str, argv: list[str]) -> int:
         parser.add_argument("--review-route", default="codex-remote")
         parser.add_argument("--model")
         parser.add_argument("--effort", default="high")
-        parser.add_argument("--speed", default="standard")
+        parser.add_argument("--speed")
         parser.add_argument("--timeout", type=int, default=900)
         parser.add_argument("--review-run-id")
         parser.add_argument("--session", default="lifecycle-plan-review")
         parser.add_argument("--preflight-only", action="store_true")
     args = parser.parse_args(argv)
 
-    if command == "plan-review" and args.model is None:
+    if command == "plan-review" and args.model is None and args.review_route == "codex-remote":
         try:
             from workbay_protocol.reasoning_effort import MODEL_ROUTING_DEFAULTS
 
@@ -455,10 +455,15 @@ def run(command: str, argv: list[str]) -> int:
         from workbay_orchestrator_mcp.orchestration.plan_review_driver import drive
 
         rc, execution = drive(repo_root, review_subject, anchor_lint, args)
+        # Attribute the backend the driver admitted and ran, never a static
+        # vendor. [PROV-01]: a refused route has no admitted model_route, so
+        # attribution is None -- never echo the operator's requested backend.
+        route = execution.get("model_route")
+        backend = route.get("backend") if isinstance(route, dict) else None
         receipt.update(
             execution,
             delegation_mode="remote_plan_review",
-            delegated_to="codex-remote",
+            delegated_to=backend if isinstance(backend, str) and backend else None,
             skill_command=f"/{slash_command}",
         )
         _common.emit(receipt)

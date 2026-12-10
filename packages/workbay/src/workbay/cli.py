@@ -330,21 +330,76 @@ def _handoff_report_db_path() -> Path:
     return resolve_state_layout(_resolve_primary_worktree_root(start) or start).state_dir / "handoff.db"
 
 
-def _canon_telemetry_report(db_path: Path, task_ref: str | None) -> dict[str, object]:
-    import sqlite3
-    from contextlib import closing
+def _canon_rule_ids_for_usage() -> tuple[frozenset[str] | None, list[str]]:
+    """Load active rule IDs from the pinned release, degrading to a diagnostic ([AGT-10])."""
+    from workbay_handoff_mcp.canon_telemetry import load_canon_rule_ids
+    from workbay_protocol.canon_pin import CanonPinError, resolve_canon_pin
 
-    from workbay_handoff_mcp.canon_telemetry import summarize_canon_lint_telemetry
-
-    if not db_path.is_file():
-        return summarize_canon_lint_telemetry(None)
     try:
-        with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)) as conn:
-            return summarize_canon_lint_telemetry(conn, task_ref=task_ref)
-    except (OSError, sqlite3.Error, TypeError, ValueError) as exc:
-        report = summarize_canon_lint_telemetry(None)
-        report["diagnostics"] = [f"Cannot read Canon lint telemetry ({type(exc).__name__})"]
-        return report
+        return load_canon_rule_ids(resolve_canon_pin()), []
+    except CanonPinError as exc:
+        return None, [f"canon_rule_ids_unavailable: {exc.code}: {exc}"]
+    except OSError as exc:
+        return None, [f"canon_rule_ids_unavailable: {type(exc).__name__}"]
+
+
+def _canon_telemetry_report(
+    db_path: Path, task_ref: str | None, *, include_usage: bool = False, since: str | None = None
+) -> dict[str, object]:
+    import sqlite3
+    from contextlib import closing, nullcontext
+
+    from workbay_handoff_mcp.canon_telemetry import summarize_canon_lint_telemetry, summarize_canon_usage_telemetry
+
+    read_errors = (OSError, sqlite3.Error, TypeError, ValueError)
+    conn: sqlite3.Connection | None = None
+    open_error: Exception | None = None
+    if db_path.is_file():
+        try:
+            conn = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)
+        except read_errors as exc:
+            open_error = exc
+
+    # The lint summary and the usage funnel fail independently, so a usage-side
+    # error never replaces valid lint numbers ([AGT-10]).
+    with closing(conn) if conn is not None else nullcontext():
+        try:
+            if open_error is not None:
+                raise open_error
+            report = summarize_canon_lint_telemetry(conn, task_ref=task_ref)
+        except read_errors as exc:
+            report = summarize_canon_lint_telemetry(None)
+            report["diagnostics"] = [f"Cannot read Canon lint telemetry ({type(exc).__name__})"]
+        # Without --include-usage the report keeps its original keys ([API-09]).
+        if not include_usage:
+            return report
+        valid_rule_ids, diagnostics = _canon_rule_ids_for_usage()
+        try:
+            if open_error is not None:
+                raise open_error
+            funnel = summarize_canon_usage_telemetry(
+                conn, task_ref=task_ref, since=since, valid_rule_ids=valid_rule_ids
+            )
+        except read_errors as exc:
+            funnel = summarize_canon_usage_telemetry(
+                None, task_ref=task_ref, since=since, valid_rule_ids=valid_rule_ids
+            )
+            diagnostics = [*diagnostics, f"Cannot read Canon usage telemetry ({type(exc).__name__})"]
+    if diagnostics:
+        funnel["diagnostics"] = diagnostics
+    report["usage_funnel"] = funnel
+    return report
+
+
+def _iso_since(value: str) -> str:
+    from workbay_handoff_mcp.canon_telemetry import normalize_usage_since
+
+    try:
+        normalize_usage_since(value)
+    except ValueError as exc:
+        message = "expected an ISO 8601 date or datetime, such as 2026-12-01"
+        raise argparse.ArgumentTypeError(message) from exc
+    return value.strip()
 
 
 def _sim_curator_report(db_path: Path, task_ref: str | None) -> dict[str, object]:
@@ -382,16 +437,31 @@ def _run_handoff_report(argv: list[str]) -> int:
         else "Show proposals whose sampled evidence includes this task."
     )
     parser.add_argument("--task-ref", help=task_help)
+    if name == "canon-telemetry":
+        parser.add_argument(
+            "--include-usage",
+            action="store_true",
+            help="Add a usage_funnel section joining Canon exposure events with decision, review, and lint outcomes.",
+        )
+        parser.add_argument(
+            "--since", type=_iso_since, metavar="ISO-DATE", help="Limit the usage funnel to rows from this time on."
+        )
     parser.add_argument("--json", action="store_true", help="Emit the report as a compact JSON envelope.")
     try:
         args = parser.parse_args(argv[1:])
+        if getattr(args, "since", None) is not None and not args.include_usage:
+            parser.error("--since requires --include-usage")
     except SystemExit as exc:
         return exc.code if isinstance(exc.code, int) else int(ExitCode.USAGE)
 
-    reader = _canon_telemetry_report if name == "canon-telemetry" else _sim_curator_report
+    def read_report() -> dict[str, object]:
+        db_path = _handoff_report_db_path()
+        if name == "canon-telemetry":
+            return _canon_telemetry_report(db_path, args.task_ref, include_usage=args.include_usage, since=args.since)
+        return _sim_curator_report(db_path, args.task_ref)
 
     def payload() -> dict[str, object]:
-        return {"ok": True, "source": source, "data": reader(_handoff_report_db_path(), args.task_ref)}
+        return {"ok": True, "source": source, "data": read_report()}
 
     if args.json:
         return run_json_command(payload, source=source)

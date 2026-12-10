@@ -133,7 +133,16 @@ NOUN_VERBS: tuple[VerbSpec, ...] = (
         cli_entry_name="continuation",
         fixed_args={"operation": "save"},
         surface_class="action",
-        help="Save a continuation packet.",
+        help="Save a continuation packet (--prepared-id merges a prepared draft).",
+    ),
+    VerbSpec(
+        noun="continuation",
+        path=("prepare",),
+        cli_entry_name="continuation",
+        fixed_args={"operation": "prepare"},
+        # Stores a bounded draft artifact, so it is a write: never auto-allowed.
+        surface_class="action",
+        help="Prepare a deterministic local-only continuation draft from handoff rows.",
     ),
     # search
     VerbSpec(

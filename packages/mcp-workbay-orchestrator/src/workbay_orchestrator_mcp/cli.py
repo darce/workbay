@@ -153,6 +153,16 @@ def _nonblank_review_slug(raw: str) -> str:
     return value
 
 
+def _positive_review_max_batch(raw: str) -> int:
+    try:
+        value = int(raw)
+    except ValueError:
+        raise argparse.ArgumentTypeError("--max-batch must be a positive integer") from None
+    if value < 1:
+        raise argparse.ArgumentTypeError("--max-batch must be a positive integer")
+    return value
+
+
 def _build_config(
     workspace_root: Path,
     state_dir: Path | None = None,
@@ -779,6 +789,34 @@ def _handle_lane_dispose_abandon(args: argparse.Namespace, *, root: Path) -> Non
         raise SystemExit(1)
 
 
+def _orca_missing_path_gauge() -> dict[str, Any]:
+    """REQUEST-20261107 doctor gauge: configured-host Orca setups whose path is confirmed missing.
+
+    Read-only and host-aware: only a declared local host is probed on this machine; every
+    other host's paths stay ``unknown``. Without a configured catalogue nothing is called.
+    """
+    from .orchestration import orca_resource_views  # noqa: PLC0415
+
+    try:
+        configured = orca_resource_views.configured_orca_release()
+    except Exception as exc:  # noqa: BLE001 - diagnostics never raise
+        configured = None
+        reason = f"orca_configuration_invalid:{type(exc).__name__}"
+    else:
+        reason = "orca_not_configured"
+    if configured is None:
+        return {
+            "status": "unavailable",
+            "reason": reason,
+            "count": 0,
+            "setup_ids": [],
+            "unknown": [],
+            "line": "Orca setups whose path is missing on their host: unavailable",
+        }
+    catalogue, host = configured
+    return orca_resource_views.missing_path_orca_setups(catalogue, host=host)
+
+
 def _handle_lane_reap_cross_session(args: argparse.Namespace) -> None:
     """Print the cross-session reap report; exit 0 / 3 as documented in --help."""
     if args.task_ref is not None and args.task_ref.strip() == "":
@@ -1275,12 +1313,12 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     lane_reap_p.add_argument(
         "--reclaim-worktrees",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
         default=False,
         help=(
             "Operator opt-in: attempt guarded git worktree remove for the "
-            "merged-branch/live-worktree deadlock (default off; daemon never "
-            "sets this)."
+            "merged-branch/live-worktree deadlock (default off; daemon never sets "
+            "this). --no-reclaim-worktrees states the default explicitly."
         ),
     )
     lane_reap_p.add_argument(
@@ -1320,6 +1358,15 @@ def _build_parser() -> argparse.ArgumentParser:
         type=_nonblank_review_slug,
         default=None,
         help="Limit candidates to one review subject slug.",
+    )
+    review_stage_reap_p.add_argument(
+        "--max-batch",
+        type=_positive_review_max_batch,
+        default=None,
+        help=(
+            "Retire at most N eligible review branches this run; the rest are reported as deferred. "
+            "Default: exhaustive (non-retirable branches never count)."
+        ),
     )
     review_stage_reap_p.add_argument("--json", dest="json_output", action="store_true", default=False)
 
@@ -1816,6 +1863,7 @@ def main() -> None:
     # --- doctor ---
     if cmd == "doctor":
         result = run_doctor(config)
+        result["orca_missing_paths"] = _orca_missing_path_gauge()
         if getattr(args, "json_output", False):
             print(json.dumps(result, indent=2))
         else:
@@ -1823,6 +1871,7 @@ def main() -> None:
             print(f"tool_count: {result.get('tool_count', '?')}")
             for name in sorted(result.get("tools", [])):
                 print(f"  - {name}")
+            print(result["orca_missing_paths"]["line"])
         return
 
     if cmd == "tools-snapshot":
@@ -2159,6 +2208,7 @@ def main() -> None:
             config.workspace_root,
             apply=args.apply,
             slug=args.slug,
+            max_batch=args.max_batch,
         )
         if args.json_output:
             _print_json(payload)
@@ -2173,6 +2223,17 @@ def main() -> None:
                 print(f"  error: {payload['error']}")
             if payload.get("detail"):
                 print(f"  detail: {payload['detail']}")
+            deferred = payload.get("deferred")
+            if deferred or payload.get("cleanup_pending"):
+                # A bounded run that left work must say so, never a silent partial pass [AGT-10].
+                info = deferred if isinstance(deferred, Mapping) else {}
+                print(
+                    "  DEFERRED: "
+                    f"reason={info.get('reason', 'unknown')} "
+                    f"remaining={info.get('remaining', 'unknown')} "
+                    f"attempted={info.get('attempted', 'unknown')} "
+                    f"cleanup_pending={payload.get('cleanup_pending') or 'none'}; rerun to continue"
+                )
             for candidate in payload.get("kept", []):
                 if isinstance(candidate, Mapping):
                     print(f"  kept {candidate.get('branch', '?')}: {candidate.get('reason', 'unknown')}")

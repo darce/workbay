@@ -30,6 +30,12 @@ the build config:
 
 Run standalone (`make check-release-version-drift`), via ``release.sh``
 preflight / the single-package path, or the git-mirror release plan step.
+
+``--check-unreleased`` (opt-in; default behaviour is unchanged) additionally
+refuses when any checked git-mirror package still carries a version whose
+``<package>-v<version>`` release tag already exists. That is the ``v0.2.5`` B1
+miss: ``workbay-codex-bridge`` sat at an already-tagged ``0.3.33``, so a
+release would re-cut a published tag instead of shipping a new version.
 """
 
 from __future__ import annotations
@@ -57,6 +63,13 @@ class Drift:
     version_set_commit: str
     changed_files: list[str] = field(default_factory=list)
     reason: str = "shipped payload changed since the version was set"
+
+
+@dataclass
+class AlreadyTagged:
+    name: str
+    version: str
+    tag: str
 
 
 def _publishable_packages(repo_root: Path) -> list[dict]:
@@ -334,6 +347,59 @@ def check(repo_root: Path, only: str | None = None) -> list[Drift]:
     return drifts
 
 
+class ReleaseTagLookupError(RuntimeError):
+    """Git could not answer whether a release tag exists; the gate fails closed."""
+
+    def __init__(self, tag: str, detail: str) -> None:
+        super().__init__(f"cannot determine whether release tag {tag!r} exists: {detail}")
+
+
+def release_tag(name: str, version: str) -> str:
+    """The per-package release tag ``release.sh`` cuts: ``<package>-v<version>``."""
+    return f"{name}-v{version}"
+
+
+def _tag_exists(repo_root: Path, tag: str) -> bool:
+    """Whether ``refs/tags/<tag>`` exists. Fails closed on any git error."""
+    proc = _git(repo_root, "show-ref", "--verify", "--quiet", f"refs/tags/{tag}")
+    if proc.returncode == 0:
+        return True
+    if proc.returncode == 1:
+        return False
+    raise ReleaseTagLookupError(tag, (proc.stderr or proc.stdout).strip() or f"git show-ref exited {proc.returncode}")
+
+
+def already_tagged(repo_root: Path, only: str | None = None) -> list[AlreadyTagged]:
+    """Git-mirror packages whose current version's ``<package>-v<version>`` tag already exists.
+
+    A release must ship a version that has never been tagged; any entry here
+    means the package needs a version bump before the release is cut. When
+    ``only`` is given, restrict the check to that single publishable package.
+    """
+    packages = _publishable_packages(repo_root)
+    if only is not None:
+        packages = [p for p in packages if p["name"] == only]
+    tagged: list[AlreadyTagged] = []
+    for pkg in packages:
+        version = _package_version(repo_root, pkg["path"])
+        tag = release_tag(pkg["name"], version)
+        if _tag_exists(repo_root, tag):
+            tagged.append(AlreadyTagged(name=pkg["name"], version=version, tag=tag))
+    return tagged
+
+
+def _print_drift_report(drifts: list[Drift]) -> None:
+    print("release version drift — these git-mirror packages are not safe to release as-is:")
+    for d in drifts:
+        print(f"  - {d.name} @ {d.version} (version set at {d.version_set_commit})")
+        print(f"      {d.reason}")
+        for f in d.changed_files[:20]:
+            print(f"        {f}")
+        if len(d.changed_files) > 20:
+            print(f"        … and {len(d.changed_files) - 20} more")
+    print("Bump each package's version (+ CHANGELOG) so the shipped artifact matches HEAD.")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="check-release-version-drift")
     parser.add_argument(
@@ -358,6 +424,16 @@ def main(argv: list[str] | None = None) -> int:
             "package). The git-mirror release syncs only the dist tag it is about "
             "to cut so an unrelated package's drift cannot block a decoupled "
             "single-package release."
+        ),
+    )
+    parser.add_argument(
+        "--check-unreleased",
+        action="store_true",
+        help=(
+            "Also refuse (exit 1) when a checked git_mirror:true package's current "
+            "version already has a <package>-v<version> release tag, i.e. it was "
+            "never bumped since its last release. With --json, adds an "
+            '"already_tagged" name list. Off by default; without it the CLI is unchanged.'
         ),
     )
     args = parser.parse_args(argv)
@@ -394,27 +470,39 @@ def main(argv: list[str] | None = None) -> int:
 
     drifts = check(repo_root, only=args.package)
 
+    tagged: list[AlreadyTagged] = []
+    if args.check_unreleased:
+        try:
+            tagged = already_tagged(repo_root, only=args.package)
+        except ReleaseTagLookupError as exc:
+            sys.stderr.write(f"check-release-version-drift: refusing: {exc}\n")
+            return 2
+
     if args.json:
         # Machine-readable projection for release.sh: the drifted names only.
         # Exit code still signals drift (1) so callers that care can branch on
         # it, but release.sh reads the name list from stdout regardless.
-        print(json.dumps({"drifted": [d.name for d in drifts]}))
-        return 1 if drifts else 0
+        report: dict[str, list[str]] = {"drifted": [d.name for d in drifts]}
+        if args.check_unreleased:
+            report["already_tagged"] = [t.name for t in tagged]
+        print(json.dumps(report))
+        return 1 if drifts or tagged else 0
 
     if not drifts:
         print("ok: no git-mirror package has shipped-payload drift since its version was set")
-        return 0
+    else:
+        _print_drift_report(drifts)
 
-    print("release version drift — these git-mirror packages are not safe to release as-is:")
-    for d in drifts:
-        print(f"  - {d.name} @ {d.version} (version set at {d.version_set_commit})")
-        print(f"      {d.reason}")
-        for f in d.changed_files[:20]:
-            print(f"        {f}")
-        if len(d.changed_files) > 20:
-            print(f"        … and {len(d.changed_files) - 20} more")
-    print("Bump each package's version (+ CHANGELOG) so the shipped artifact matches HEAD.")
-    return 1
+    if args.check_unreleased:
+        if not tagged:
+            print("ok: every git-mirror package version is unreleased (no <package>-v<version> tag exists)")
+        else:
+            print("release version reuse — these git-mirror packages still carry an already-released version:")
+            for t in tagged:
+                print(f"  - {t.name} @ {t.version} (release tag {t.tag} already exists)")
+            print("Bump each package's version (+ CHANGELOG) before cutting the release.")
+
+    return 1 if drifts or tagged else 0
 
 
 if __name__ == "__main__":

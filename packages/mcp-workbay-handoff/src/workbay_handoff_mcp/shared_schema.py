@@ -4162,6 +4162,9 @@ def _apply_handoff_migrations(conn: sqlite3.Connection) -> None:
     _migrate_add_worker_report_delivery_claim(conn)
     _migrate_add_blockers_task_lane_status_index(conn)
     _migrate_native_validation(conn)
+    # Opt 1C: last, so any earlier worktree_lanes/handoff_state rebuild has
+    # already happened and the partial indexes attach to the final tables.
+    _migrate_add_worktree_lanes_active_set_and_archive(conn)
 
 
 def _migrate_add_blockers_task_lane_status_index(conn: sqlite3.Connection) -> None:
@@ -4227,6 +4230,281 @@ def _migrate_add_review_findings_archive(conn: sqlite3.Connection) -> None:
     """
     conn.execute(_REVIEW_FINDINGS_ARCHIVE_CREATE_SQL)
     _add_review_findings_column_extensions(conn, "review_findings_archive")
+
+
+# ---------------------------------------------------------------------------
+# Opt 1C: active-set partial indexes and the terminal lane archive partition.
+# ---------------------------------------------------------------------------
+
+#: Lane statuses the archive partition may hold. Literal SQL (not bound
+#: parameters) so SQLite can prove a query predicate implies the partial
+#: index predicate; pinned to ``enums.TERMINAL_LANE_STATUSES`` by test.
+WORKTREE_LANES_TERMINAL_STATUS_SQL = "('closed', 'closed_stale', 'merged')"
+WORKTREE_LANES_ACTIVE_STATUS_INDEX = "idx_worktree_lanes_active_status"
+HANDOFF_STATE_ACTIVE_STATUS_INDEX = "idx_handoff_state_active_status"
+WORKTREE_LANES_ARCHIVE_TABLE = "worktree_lanes_archive"
+
+_WORKTREE_LANES_ACTIVE_STATUS_INDEX_SQL = f"""
+CREATE INDEX IF NOT EXISTS {WORKTREE_LANES_ACTIVE_STATUS_INDEX}
+ON worktree_lanes(status, task_ref, updated_at DESC)
+WHERE status NOT IN {WORKTREE_LANES_TERMINAL_STATUS_SQL}
+"""
+_HANDOFF_STATE_ACTIVE_STATUS_INDEX_SQL = f"""
+CREATE INDEX IF NOT EXISTS {HANDOFF_STATE_ACTIVE_STATUS_INDEX}
+ON handoff_state(status, updated_at DESC)
+WHERE status != 'done'
+"""
+# Cold twin of ``worktree_lanes``. ``archive_id`` is the archive's own key;
+# the hot ``worktree_lanes.id`` is carried as ``source_lane_row_id`` (UNIQUE,
+# so a replayed copy is an ``INSERT OR IGNORE`` no-op). No UNIQUE(task_ref,
+# lane_id): a lane id may be archived, reopened hot and archived again. The
+# status CHECK keeps the partition terminal-only, so a reader that unions the
+# archive never needs it for active-set holds. Columns added to the hot table
+# later are mirrored as nullable columns by ``_mirror_worktree_lanes_archive_columns``.
+_WORKTREE_LANES_ARCHIVE_CREATE_SQL = f"""
+CREATE TABLE IF NOT EXISTS {WORKTREE_LANES_ARCHIVE_TABLE} (
+    archive_id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_lane_row_id     INTEGER UNIQUE,
+    task_ref               TEXT NOT NULL,
+    lane_id                TEXT NOT NULL,
+    title                  TEXT,
+    objective              TEXT,
+    worktree_path          TEXT NOT NULL,
+    branch                 TEXT NOT NULL,
+    owner_agent            TEXT,
+    model                  TEXT,
+    backend                TEXT,
+    reasoning_effort       TEXT,
+    speed                  TEXT,
+    tier                   TEXT,
+    status                 TEXT NOT NULL CHECK (status IN {WORKTREE_LANES_TERMINAL_STATUS_SQL}),
+    lane_kind              TEXT,
+    branch_tip_sha         TEXT,
+    branch_tip_observed_at TEXT,
+    branch_tip_source      TEXT,
+    landing_commit_sha     TEXT,
+    notes                  TEXT,
+    created_at             TEXT,
+    updated_at             TEXT,
+    test_cmd               TEXT,
+    identity_seq           INTEGER,
+    reclaim_fence          TEXT,
+    cycle_epoch            INTEGER,
+    archived_at            TEXT NOT NULL DEFAULT (datetime('now')),
+    archive_reason         TEXT NOT NULL
+)
+"""
+_WORKTREE_LANES_ARCHIVE_INDEX_SQL = (
+    f"CREATE INDEX IF NOT EXISTS idx_worktree_lanes_archive_task_lane "
+    f"ON {WORKTREE_LANES_ARCHIVE_TABLE}(task_ref, lane_id)",
+    f"CREATE INDEX IF NOT EXISTS idx_worktree_lanes_archive_branch "
+    f"ON {WORKTREE_LANES_ARCHIVE_TABLE}(trim(branch))",
+)
+_WORKTREE_LANES_ARCHIVE_INDEXES = frozenset(
+    {"idx_worktree_lanes_archive_task_lane", "idx_worktree_lanes_archive_branch"}
+)
+#: Every archived lane keeps its identity anchor: no writer may re-create its
+#: ``(task_ref, lane_id)`` hot row, whatever terminal shape it was archived in
+#: (``merged``, landing-stamped, ``released_no_work:*``, plain ``closed`` /
+#: ``closed_stale``). A bare re-insert would split one lane identity across a
+#: hot row and an archive row -- a second registration custody readers
+#: cannot reconcile and an exact restore must refuse. The guard lives in
+#: SQLite so every writer obeys it with no code change ([ARCH-13]) and is
+#: keyed on the archived state alone ([GRPH-27]);
+#: ``lane_archival.restore_archived_lanes`` deletes the archive row first
+#: inside its own transaction, so an exact operator restore still works.
+#: The names predate the widening (they once guarded ``merged`` only) and are
+#: kept so the presence probe and an older narrower install converge on one
+#: trigger per name; ``_install_worktree_lanes_archived_guards`` replaces a
+#: stale body in place.
+WORKTREE_LANES_ARCHIVED_MERGED_GUARD_TRIGGERS: tuple[tuple[str, str], ...] = (
+    (
+        "trg_worktree_lanes_reject_archived_merged_reinsert",
+        f"""
+        CREATE TRIGGER IF NOT EXISTS trg_worktree_lanes_reject_archived_merged_reinsert
+        BEFORE INSERT ON worktree_lanes
+        WHEN EXISTS (SELECT 1 FROM {WORKTREE_LANES_ARCHIVE_TABLE} AS a
+                     WHERE a.task_ref = NEW.task_ref AND a.lane_id = NEW.lane_id)
+        BEGIN
+            SELECT RAISE(ABORT, 'lane_reopen_forbidden: terminal lane is archived');
+        END
+        """,
+    ),
+    (
+        "trg_worktree_lanes_reject_archived_merged_rekey",
+        f"""
+        CREATE TRIGGER IF NOT EXISTS trg_worktree_lanes_reject_archived_merged_rekey
+        BEFORE UPDATE OF task_ref, lane_id ON worktree_lanes
+        WHEN (NEW.task_ref IS NOT OLD.task_ref OR NEW.lane_id IS NOT OLD.lane_id)
+         AND EXISTS (SELECT 1 FROM {WORKTREE_LANES_ARCHIVE_TABLE} AS a
+                     WHERE a.task_ref = NEW.task_ref AND a.lane_id = NEW.lane_id)
+        BEGIN
+            SELECT RAISE(ABORT, 'lane_reopen_forbidden: terminal lane is archived');
+        END
+        """,
+    ),
+)
+#: Archive-only columns; every other archive column mirrors a hot column.
+WORKTREE_LANES_ARCHIVE_OWN_COLUMNS = frozenset(
+    {"archive_id", "source_lane_row_id", "archived_at", "archive_reason"}
+)
+_SQL_IDENTIFIER_SAFE = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")
+
+
+def _normalized_trigger_sql(sql: str) -> str:
+    """Whitespace-collapsed trigger DDL; SQLite stores it without ``IF NOT EXISTS``."""
+    text = " ".join(sql.split())
+    return text.replace("CREATE TRIGGER IF NOT EXISTS ", "CREATE TRIGGER ", 1)
+
+
+_WORKTREE_LANES_ARCHIVED_GUARD_SQL = {
+    name: _normalized_trigger_sql(create_sql) for name, create_sql in WORKTREE_LANES_ARCHIVED_MERGED_GUARD_TRIGGERS
+}
+
+
+def _stale_worktree_lanes_archived_guards(conn: sqlite3.Connection) -> list[str]:
+    """Guard trigger names that are missing or whose stored body is not the current one."""
+    stored = {
+        str(row[0]): str(row[1] or "")
+        for row in conn.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'worktree_lanes'"
+        )
+    }
+    return [
+        name
+        for name, expected in _WORKTREE_LANES_ARCHIVED_GUARD_SQL.items()
+        if name not in stored or _normalized_trigger_sql(stored[name]) != expected
+    ]
+
+
+def _install_worktree_lanes_archived_guards(conn: sqlite3.Connection) -> None:
+    """Create each archived-lane guard, replacing an older (narrower) body in place.
+
+    ``CREATE TRIGGER IF NOT EXISTS`` alone would keep a database installed
+    with the ``status = 'merged'``-only predicate on that predicate forever.
+    Write-mode only: callers are the bootstrap / prepared-open migration, and
+    the steady state is DDL-free because the presence probe compares bodies.
+    """
+    stale = set(_stale_worktree_lanes_archived_guards(conn))
+    if not stale:
+        return
+    # One savepoint: no other writer ever sees a dropped, not-yet-recreated guard.
+    conn.execute("SAVEPOINT worktree_lanes_archived_guards")
+    try:
+        for name, create_sql in WORKTREE_LANES_ARCHIVED_MERGED_GUARD_TRIGGERS:
+            if name in stale:
+                conn.execute(f"DROP TRIGGER IF EXISTS {name}")
+                conn.execute(create_sql)
+    except BaseException:
+        try:
+            conn.execute("ROLLBACK TO SAVEPOINT worktree_lanes_archived_guards")
+            conn.execute("RELEASE SAVEPOINT worktree_lanes_archived_guards")
+        except sqlite3.OperationalError:
+            pass
+        raise
+    conn.execute("RELEASE SAVEPOINT worktree_lanes_archived_guards")
+
+
+def _table_columns(conn: sqlite3.Connection, table_name: str) -> list[tuple[str, str]]:
+    return [(str(row[1]), str(row[2] or "")) for row in conn.execute(f"PRAGMA table_info({table_name})")]
+
+
+def _mirror_worktree_lanes_archive_columns(conn: sqlite3.Connection) -> list[str]:
+    """Expand-only: add every hot ``worktree_lanes`` column the archive lacks.
+
+    Mirrored columns are nullable with the hot column's declared type and no
+    constraint, so ALTER ADD COLUMN never fails on existing archive rows.
+    Returns the names added. The hot ``id`` is carried as ``source_lane_row_id``.
+    """
+    archive = {name for name, _type in _table_columns(conn, WORKTREE_LANES_ARCHIVE_TABLE)}
+    added: list[str] = []
+    for name, declared_type in _table_columns(conn, "worktree_lanes"):
+        if name == "id" or name in archive:
+            continue
+        if not name or set(name) - _SQL_IDENTIFIER_SAFE:
+            # Never abort bootstrap over an exotic name. The archival writer
+            # refuses to run while any hot column is unmirrored, so no data
+            # can be dropped by skipping it here.
+            _log.warning("worktree_lanes column %r not mirrored onto the lane archive", name)
+            continue
+        column_type = declared_type if declared_type and not set(declared_type) - _SQL_IDENTIFIER_SAFE else ""
+        if _add_column_if_missing(conn, WORKTREE_LANES_ARCHIVE_TABLE, name, column_type):
+            added.append(name)
+    return added
+
+
+def worktree_lanes_active_set_schema_present(conn: sqlite3.Connection) -> bool:
+    """True when both partial indexes, the indexed archive partition and its current archived-lane guards exist."""
+    names = {
+        str(row[0])
+        for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE (type = 'index' AND name IN (?, ?, ?, ?)) "
+            "OR (type = 'table' AND name = ?)",
+            (
+                WORKTREE_LANES_ACTIVE_STATUS_INDEX,
+                HANDOFF_STATE_ACTIVE_STATUS_INDEX,
+                *sorted(_WORKTREE_LANES_ARCHIVE_INDEXES),
+                WORKTREE_LANES_ARCHIVE_TABLE,
+            ),
+        )
+    }
+    required = {
+        WORKTREE_LANES_ACTIVE_STATUS_INDEX,
+        HANDOFF_STATE_ACTIVE_STATUS_INDEX,
+        WORKTREE_LANES_ARCHIVE_TABLE,
+        *_WORKTREE_LANES_ARCHIVE_INDEXES,
+    }
+    if names != required:
+        return False
+    if _stale_worktree_lanes_archived_guards(conn):
+        return False
+    hot = {name for name, _type in _table_columns(conn, "worktree_lanes")} - {"id"}
+    archive = {name for name, _type in _table_columns(conn, WORKTREE_LANES_ARCHIVE_TABLE)}
+    return hot <= archive
+
+
+def _migrate_add_worktree_lanes_active_set_and_archive(conn: sqlite3.Connection) -> None:
+    """Opt 1C [DATA-03] expand-only: active-set partial indexes + lane archive.
+
+    Idempotent (``IF NOT EXISTS`` + column mirroring), no version bump: the
+    objects are not in ``_HANDOFF_REQUIRED_TABLES``, so an older reader never
+    re-enters bootstrap over them, and ``_prepare_handoff_connection`` installs
+    them on warm databases already stamped current. Runs after every
+    ``worktree_lanes`` / ``handoff_state`` rebuild so a rebuilt table regains
+    its partial index in the same transaction.
+    """
+    if _sqlite_table_exists(conn, "worktree_lanes"):
+        conn.execute(_WORKTREE_LANES_ACTIVE_STATUS_INDEX_SQL)
+        conn.execute(_WORKTREE_LANES_ARCHIVE_CREATE_SQL)
+        for statement in _WORKTREE_LANES_ARCHIVE_INDEX_SQL:
+            conn.execute(statement)
+        _mirror_worktree_lanes_archive_columns(conn)
+        # After the archive table: a ``worktree_lanes`` rebuild drops its
+        # triggers, and this migration runs after every rebuild.
+        _install_worktree_lanes_archived_guards(conn)
+    if _sqlite_table_exists(conn, "handoff_state") and _has_column(conn, "handoff_state", "updated_at"):
+        conn.execute(_HANDOFF_STATE_ACTIVE_STATUS_INDEX_SQL)
+
+
+def _ensure_worktree_lanes_active_set_schema(conn: sqlite3.Connection) -> None:
+    """Post-bootstrap repair on every prepared open; a no-op when present.
+
+    The presence probe keeps the steady state free of DDL (no write lock on a
+    warm open). Lock contention is fail-open: the next open retries, and every
+    reader of the archive checks for the table before querying it.
+    """
+    try:
+        if worktree_lanes_active_set_schema_present(conn):
+            return
+        _migrate_add_worktree_lanes_active_set_and_archive(conn)
+    except sqlite3.OperationalError as exc:
+        if is_lock_contention_error(exc):
+            _log.warning(
+                "DB locked installing worktree lane active-set indexes/archive during prepare; "
+                "IF NOT EXISTS DDL will retry on next open"
+            )
+            return
+        raise
 
 
 def _migrate_findings_fts_write_amplification(conn: sqlite3.Connection) -> None:
@@ -6609,6 +6887,9 @@ def _prepare_handoff_connection(conn: sqlite3.Connection) -> sqlite3.Connection:
             )
         else:
             raise
+    # Opt 1C: warm databases stamped current never re-enter bootstrap, so the
+    # additive active-set indexes and lane archive are installed here.
+    _ensure_worktree_lanes_active_set_schema(conn)
     if conn.in_transaction:
         conn.commit()
     # Sole post-COMMIT installer for fresh, version-behind and stamped DBs; one

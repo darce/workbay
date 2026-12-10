@@ -957,6 +957,24 @@ class GitonlyClosurePinError(ValueError):
     """Persisted gitonly closure pin cannot be silently replaced or nulled."""
 
 
+class UpdateMcpVerificationError(ValueError):
+    """Opted-in, strict live MCP verification after ``update`` failed (OBS-08).
+
+    Raised only once the update *and* its post-update launcher-coherence and
+    redundant-surface adoption steps have completed on disk — the refreshed
+    install stays in place; only the boot check failed. A ``ValueError`` so
+    the ``update`` CLI prints the diagnostics to stderr and exits ``1``
+    without a traceback. ``mcp_health_report`` carries the
+    :class:`~workbay_bootstrap.mcp_health.McpLifecycleVerificationReport` and
+    ``manifest`` the returned manifest (with ``mcp_health`` attached).
+    """
+
+    def __init__(self, message: str, *, report: Any = None, manifest: Mapping[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.mcp_health_report = report
+        self.manifest = manifest
+
+
 class RecordedProfileError(ValueError):
     """The ledger's recorded install ``profile`` is not a supported profile.
 
@@ -1580,7 +1598,10 @@ def _repair_failed_presync_install(
 
     try:
         # Recovery path is deliberately lenient: required-surface enforcement
-        # belongs to first install / update, not to abort convergence.
+        # belongs to first install / update, not to abort convergence. Live
+        # MCP verification is suppressed mid-repair (verify_mcp=False), the
+        # same as repair's adopt_worktree / sync_mcp_configs calls: a boot
+        # failure here would mask a converged manifest as a skipped repair.
         install(
             target=target,
             remote_url=str(remote_url),
@@ -1588,6 +1609,7 @@ def _repair_failed_presync_install(
             profile=profile,
             mcp_servers=mcp_servers,
             enforce_required_surfaces=False,
+            verify_mcp=False,
         )
     except InstallExecutionError as exc:
         return [], [
@@ -2546,6 +2568,8 @@ def doctor(
     mcp_servers: Mapping[str, Mapping[str, Any]] | None = None,
     plugin_overrides: Path | None = None,
     include_embedding_state: bool = False,
+    verify_mcp_health: bool | None = None,
+    verify_mcp_timeout_s: float = 60.0,
 ) -> list[Finding]:
     """Return drift findings for ``target``; see ``_doctor_findings`` for kinds.
 
@@ -2566,6 +2590,20 @@ def doctor(
       ``resolve_mcp_profile_servers`` diff (servers kept and dropped) the
       profile would apply. Severity ``warning``, never exit-gating, and off
       repair's drift loop.
+
+    ``verify_mcp_health`` boots every managed MCP server through
+    ``mcp_health.verify_installed_mcp_servers`` (under
+    ``verify_mcp_timeout_s``, CAL-02) and appends one ``mcp_health`` finding
+    carrying the full report: ``info``/``ok`` when every probed server booted;
+    ``warning``/``unverifiable`` (advisory, never exit-gating) when a recorded
+    spec is an operator-customized command this gate cannot verify
+    (``unsupported_launch_form``) and nothing really failed;
+    ``warning``/``optional_degraded`` when only an optional server failed; and
+    ``error``/``failed`` (exit-gating) when a required server really failed
+    (timeout, handshake/resolve error, invalid or escaping spec …) or the
+    manifest is unreadable / invalid (OBS-08, CAL-02). ``None`` runs it on the CLI path
+    (``include_embedding_state``) unless ``WORKBAY_BOOTSTRAP_SKIP_MCP_VERIFY``
+    is set; an explicit ``True`` / ``False`` always wins.
     """
     findings = _doctor_findings(
         target=target,
@@ -2579,7 +2617,48 @@ def doctor(
         profile_finding = _doctor_control_plane_profile(resolved, mcp_servers)
         if profile_finding is not None:
             findings.append(profile_finding)
+    if _doctor_should_verify_mcp(verify_mcp_health, include_embedding_state=include_embedding_state):
+        findings.append(_doctor_mcp_health(Path(target).resolve(), timeout_s=verify_mcp_timeout_s))
     return findings
+
+
+_SKIP_MCP_VERIFY_ENV = "WORKBAY_BOOTSTRAP_SKIP_MCP_VERIFY"
+
+
+def _doctor_should_verify_mcp(verify_mcp_health: bool | None, *, include_embedding_state: bool) -> bool:
+    """Explicit choice wins; ``None`` follows the CLI path minus operator opt-out."""
+    if verify_mcp_health is not None:
+        return bool(verify_mcp_health)
+    if not include_embedding_state:
+        return False
+    return os.environ.get(_SKIP_MCP_VERIFY_ENV, "").strip().lower() not in {"1", "true", "yes"}
+
+
+def _doctor_mcp_health(target: Path, *, timeout_s: float) -> Finding:
+    """One typed ``mcp_health`` finding from a live boot of the managed servers."""
+    from workbay_bootstrap.mcp_health import verify_installed_mcp_servers
+
+    report = verify_installed_mcp_servers(target, timeout_s=timeout_s)
+    finding: dict[str, Any] = {
+        "kind": "mcp_health",
+        "path": BOOTSTRAP_MANIFEST_NAME,
+        "mcp_health": report.as_dict(),
+    }
+    manifest_failed = report.manifest_status not in ("ok", "absent")
+    # A vacuous failure (nothing verified on a non-``ok`` ledger) with no
+    # unverifiable spec to explain it stays a hard failure (fail closed).
+    vacuous = not report.ok and not report.results
+    if manifest_failed or report.hard_failed_server_ids or vacuous:
+        finding.update(severity="error", status="failed", message=report.format_diagnostics())
+    elif report.unverifiable_server_ids:
+        # "Cannot verify" is not "failed to boot" (CAL-02 / API-09): advisory.
+        finding.update(severity="warning", status="unverifiable", message=report.format_diagnostics())
+    elif report.optional_warnings:
+        finding.update(severity="warning", status="optional_degraded", message=report.format_diagnostics())
+    else:
+        booted = ", ".join(f"{r.server_id} ({r.tool_count} tools)" for r in report.results) or "none declared"
+        finding.update(severity="info", status="ok", message=f"managed MCP servers booted: {booted}")
+    return finding  # type: ignore[return-value]
 
 
 def _doctor_control_plane_profile(
@@ -6282,6 +6361,9 @@ def update(
     adopt_redundant: bool = True,
     allow_member_skew: bool = False,
     allow_downgrade: bool | None = None,
+    verify_mcp: bool | None = None,
+    verify_mcp_timeout_s: float = 60.0,
+    verify_mcp_strict: bool = True,
 ) -> dict[str, object]:
     """Re-run ``install`` against ``target`` from its recorded source.
 
@@ -6298,7 +6380,13 @@ def update(
     persisted explicit ``gitonly_closure_url`` / ``gitonly_closure_ref``
     ledger pin forward unchanged unless the caller supplies a replacement
     via a fresh ``install --source package --remote-url/--remote-ref``.
-    There is no path that silently nulls the pin. ``--remote-ref`` remains
+    The one exception is a forward upgrade: when the installed ``workbay``
+    and ``workbay-system`` both report the same strict ``vX.Y.Z`` release
+    tag, strictly above a release-tag ``gitonly_closure_ref`` and not below
+    the ledger ``stack_source``, the locked guard advances
+    ``gitonly_closure_ref`` to that installed tag (URL unchanged), resolves
+    the git-only member specs at it, and persists it (Decision #52481).
+    There is no path that silently nulls or lowers the pin. ``--remote-ref`` remains
     git_overlay-only. If the persisted pin cannot be used with the upgraded
     package, update refuses with :class:`GitonlyClosurePinError` naming the
     pin fields and those replacement flags; it never falls back to clone or
@@ -6319,10 +6407,24 @@ def update(
     Monotonic guard (SECD-03 / DATA-14): ``install`` re-reads the ledger
     under its writer lock and, before any mutation, refuses a source-kind or
     closure-pin race and any strict ``vX.Y.Z`` release tag below the floor
-    with :class:`UpdateDowngradeRefusedError`. ``allow_downgrade=True`` (or
+    with :class:`UpdateDowngradeRefusedError`; an installed runtime below the
+    ledger ``stack_source`` or ``gitonly_closure_ref`` is a
+    ``runtime_downgrade``. ``allow_downgrade=True`` (or
     ``WORKBAY_UPDATE_ALLOW_DOWNGRADE=1`` when ``None``) overrides the floor.
     Inherited hook opt-ins and plugin overrides are delegated from the pre-lock
     read but re-derived authoritatively from that locked ledger.
+
+    Live MCP verification (OBS-08, additive like ``install`` /
+    ``adopt_worktree``): ``verify_mcp`` (``None`` reads
+    ``WORKBAY_BOOTSTRAP_VERIFY_MCP=1``) boots every managed MCP server exactly
+    once, *after* the refresh, launcher-coherence check and redundant-surface
+    adoption, and attaches the report as ``manifest["mcp_health"]``; the nested
+    ``install`` never verifies. ``verify_mcp_timeout_s`` is the per-server boot
+    budget (CAL-02). On failure with ``verify_mcp_strict`` (default ``True``)
+    it raises :class:`UpdateMcpVerificationError` (a ``ValueError``; the CLI
+    prints the diagnostics to stderr and exits ``1``) — the completed update
+    stays on disk. With ``verify_mcp_strict=False`` the failure is only
+    recorded and the diagnostics go to stderr.
     """
     from workbay_bootstrap.install import (
         _discover_plugin_override_root,
@@ -6398,6 +6500,7 @@ def update(
             allow_member_skew=allow_member_skew,
             profile=profile,
             execution_mode=execution_mode,
+            verify_mcp=False,  # verified once below, after coherence + adoption
             **locked_seam,
         )
     elif source_kind == "worktree":
@@ -6413,6 +6516,7 @@ def update(
             allow_member_skew=allow_member_skew,
             profile=profile,
             execution_mode=execution_mode,
+            verify_mcp=False,  # verified once below, after coherence + adoption
             **locked_seam,
         )
     else:
@@ -6435,6 +6539,7 @@ def update(
             allow_member_skew=allow_member_skew,
             profile=profile,
             execution_mode=execution_mode,
+            verify_mcp=False,  # verified once below, after coherence + adoption
             **locked_seam,
         )
 
@@ -6455,7 +6560,63 @@ def update(
                 post_adoption[transient_key] = result[transient_key]
         result = post_adoption
     result["adopted_redundant"] = adopted
+    _verify_updated_mcp(
+        target, result, verify_mcp=verify_mcp, timeout_s=verify_mcp_timeout_s, strict=verify_mcp_strict
+    )
     return result
+
+
+def _verify_updated_mcp(
+    target: Path,
+    result: dict[str, object],
+    *,
+    verify_mcp: bool | None,
+    timeout_s: float,
+    strict: bool,
+) -> None:
+    """Live MCP boot verification of a completed ``update`` (OBS-08).
+
+    Attaches ``result["mcp_health"]``. A failed report raises
+    :class:`UpdateMcpVerificationError` under ``strict`` (the update stays on
+    disk); otherwise the diagnostics go to stderr so the failure is never silent.
+    """
+    from workbay_bootstrap.mcp_sync import _verify_mcp_requested
+
+    if not _verify_mcp_requested(verify_mcp):
+        return
+    from workbay_bootstrap.mcp_health import verify_installed_mcp_servers
+
+    report = verify_installed_mcp_servers(target, timeout_s=timeout_s)
+    result["mcp_health"] = report.as_dict()
+    if report.ok:
+        return
+    if strict:
+        raise UpdateMcpVerificationError(
+            f"update applied on disk ({_update_source_label(result)}); post-update MCP server verification failed:\n"
+            f"{report.format_diagnostics()}",
+            report=report,
+            manifest=result,
+        )
+    print(report.format_diagnostics(), file=sys.stderr)
+
+
+def _update_source_label(result: Mapping[str, object]) -> str:
+    """``source_kind=… ref=… sha=…`` of the applied update, from its ledger view.
+
+    Names what is now on disk so a strict-verification exit ``1`` is never read
+    as "nothing changed" (OBS-08). Fields absent from the ledger are omitted.
+    """
+    kind = str(result.get("source_kind") or "git_overlay")
+    parts = [f"source_kind={kind}"]
+    if kind == "package":
+        fields = (("version", "package_version"), ("closure_ref", "gitonly_closure_ref"))
+    else:
+        fields = (("ref", "remote_ref"), ("sha", "remote_sha"))
+    for label, key in fields:
+        value = result.get(key)
+        if isinstance(value, str) and value:
+            parts.append(f"{label}={value[:12] if label == 'sha' else value}")
+    return " ".join(parts)
 
 
 # ---------------------------------------------------------------------------
@@ -6785,7 +6946,7 @@ def repair(
     # _load_manifest, which would fail when the marker is gitignored.
     unadopted_primary = _unadopted_worktree_primary(target)
     if unadopted_primary is not None:
-        from workbay_bootstrap.adopt import adopt_worktree
+        from workbay_bootstrap.adopt import AgyMcpConfigRefusedError, adopt_worktree
 
         # force_dirty / mcp_servers / plugin_overrides are intentionally NOT
         # threaded here: adoption never force-removes local content (it honors
@@ -6794,8 +6955,17 @@ def repair(
         def activate_agy(worktree: Path, clone: Path) -> dict[str, str]:
             return _repair_agy_activation(worktree, activation_source=clone, adoption_primary=unadopted_primary)
 
-        adoption = adopt_worktree(target=target, primary=unadopted_primary, agy_activation=activate_agy)
         finding = {"kind": "unadopted_worktree", "path": str(unadopted_primary)}
+        try:
+            # Repair never live-boots MCP servers mid-flight (OBS-08).
+            adoption = adopt_worktree(
+                target=target, primary=unadopted_primary, agy_activation=activate_agy, verify_mcp=False
+            )
+        except AgyMcpConfigRefusedError as exc:
+            # A refused carrier (e.g. a symlinked ``.agents``) is a skipped
+            # repair with its cause, never a crash or a silent success.
+            finding["message"] = str(exc)
+            return _finish_repair(target, no_embeddings=no_embeddings, repaired=mode_repairs, skipped=[finding])
         if not adoption["ok"]:
             finding["message"] = str(adoption["reason"])
             return _finish_repair(target, no_embeddings=no_embeddings, repaired=mode_repairs, skipped=[finding])
@@ -6913,6 +7083,11 @@ def repair(
                     target,
                     None if use_recorded_mcp else mcp_servers,
                     surfaces=drifted_surfaces,
+                    # Never live-boot mid-repair (OBS-08): the surface /
+                    # generator / hook / agy repairs below have not run yet,
+                    # and a boot failure here would be misreported as an
+                    # mcp-sync refusal.
+                    verify_mcp=False,
                 )
             except _ManagedMcpSpecUnavailable as exc:
                 skipped.append(exc.finding())

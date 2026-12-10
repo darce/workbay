@@ -3,6 +3,12 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.1.14] — 2026-12-10
+
+### Changed
+- Added Canon rule usage telemetry helpers (`telemetry.py`) and updated query support (`query.py`) for WorkBay v0.2.6.
+- Updated `workbay-protocol` (>=0.3.42) dependency floor.
+
 ## [0.1.13] — 2026-12-07
 
 ### Changed

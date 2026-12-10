@@ -32,7 +32,16 @@ from fastmcp import FastMCP
 from fastmcp.client import Client, PythonStdioTransport
 from fastmcp.tools import FunctionTool, ToolResult
 from mcp.types import TextContent
-from pydantic import BaseModel, BeforeValidator, Field, PrivateAttr, TypeAdapter
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    StrictStr,
+    TypeAdapter,
+    model_validator,
+)
 from workbay_protocol import BRAND_NAME, StructuredSummary, resolve_env_alias
 from workbay_protocol.reasoning_effort import WORKER_REASONING_EFFORT_CHOICES as WORKER_REASONING_EFFORT_CHOICES
 from workbay_protocol.tool_serving_index import HANDOFF_TOOL_NAMES
@@ -365,7 +374,17 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
         "Set operation to 'save' to upsert schema'd sections (done_do_not_redo, next_actions, "
         "verified_anchors, gotchas; at least one required) with supersedes-lineage, or 'load' to "
         "fetch the newest packet for the task/lane key or a specific packet by id. Absent load "
-        "returns ok with packet=null. Packets reuse the artifacts sidecar (source_kind=continuation)."
+        "returns ok with packet=null. Packets reuse the artifacts sidecar (source_kind=continuation). "
+        "Saves accept optional typed pointers (compaction_id, doc_refs, finding_refs, remote_handles, "
+        "canon_release) and report data.budget_check: transport_bytes is the dual-carrier MCP size the "
+        "packet adds to a bare load_session, compared with the bare-call budget minus its envelope reserve, "
+        "with a loud warnings entry when load_session may or will omit it. "
+        "Set operation to 'prepare' for a deterministic local-only draft derived from the task's handoff rows "
+        "(pending next actions, agent decisions, newest test runs, open blockers and findings, latest compaction; "
+        "no embeddings, no network), stored as a bounded continuation_prepared artifact (newest 10 per "
+        "task/lane) and returned with a content-digest prepared_id. Pass that prepared_id to 'save' to merge "
+        "the draft: caller-supplied sections and pointer keys win key by key. Successful saves add "
+        "data.console_receipt: continuation_id, compaction_id, active_remote_handles, budget_bytes_used, prepared_id and a one-line summary."
     ),
     "search_handoff": "Search decisions, findings, blockers, actions, and verified tests by keyword with BM25 ranking. The default scope='task' filters to an explicit task_ref or the implicitly resolved active task; pass scope='all' to opt out and search across all task refs. If implicit active-task resolution is ambiguous, search degrades to scope='all' and reports scope_degraded_reason. Every successful payload reports scope_applied and scoped_task_ref so an empty result reveals where the tool searched. Pass detail='summary' to truncate snippets and fields='record_type,snippet' to project per-result fields. Pass decision_fields=['decision','branch','commit_sha','lane_id',...] to merge decision-table columns onto decision rows for discovery use cases (allowlist; non-decision rows unchanged). Pass include_system=True to include decision rows with decision_origin='system' (default False filters them out in FTS before LIMIT; NULL origins remain searchable). Pass use_taxonomy_expansion=True to query approved synonyms and return taxonomy_rev_id for the resolved task. On zero hits, pass the original phrase to find_related_prior_work.",
     "list_tool_domains": "List this server's declarative tool domains without parameter schemas.",
@@ -1088,6 +1107,53 @@ _COMPACTION_ADAPTER: TypeAdapter[
 ] = TypeAdapter(CompactionParam)
 
 
+_NonBlankStrictStr = Annotated[StrictStr, Field(min_length=1, pattern=r"\S")]
+
+
+class ContinuationPointers(BaseModel):
+    """Optional typed references carried by a continuation packet ([DATA-14]).
+
+    Every key is optional; unknown keys and wrong types are rejected ([API-04]).
+    The field types document the schema; validation and normalization have one
+    authority, ``continuation._normalize_pointers``, run before field checks so
+    the MCP model, both CLIs and direct callers accept and reject the same
+    inputs ([ARCH-13]).
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize(cls, value: object) -> object:
+        normalized = _continuation_module._normalize_pointers(value)
+        if normalized is None:
+            return {}
+        if "error" in normalized:
+            raise ValueError(str(normalized["error"]))  # noqa: TRY004 - surfaced as ValidationError
+        return normalized
+
+    compaction_id: Annotated[
+        _NonBlankStrictStr | None,
+        Field(description="Compaction id the packet continues from (compaction(operation=record))."),
+    ] = None
+    doc_refs: Annotated[
+        list[_NonBlankStrictStr] | None,
+        Field(description="Repo-relative doc paths or doc#anchor references."),
+    ] = None
+    finding_refs: Annotated[
+        list[_NonBlankStrictStr] | None,
+        Field(description="Review finding ids the next agent should consult."),
+    ] = None
+    remote_handles: Annotated[
+        list[_NonBlankStrictStr] | None,
+        Field(description="Remote handles (issues, PRs, remote sessions) relevant to the resume."),
+    ] = None
+    canon_release: Annotated[
+        _NonBlankStrictStr | dict[str, Any] | None,
+        Field(description="Heuristics canon release tag, or an object describing the pinned release."),
+    ] = None
+
+
 class ContinuationSaveOp(BaseModel):
     operation: Literal["save"]
     task_ref: TaskRefParam = None
@@ -1111,6 +1177,34 @@ class ContinuationSaveOp(BaseModel):
         str | None,
         Field(description="Markdown: traps, non-obvious constraints, and coordination notes."),
     ] = None
+    pointers: Annotated[
+        ContinuationPointers | None,
+        Field(
+            description=(
+                "Optional typed pointers (compaction_id, doc_refs, finding_refs, remote_handles, "
+                "canon_release) persisted in the packet body and returned on load and load_session."
+            )
+        ),
+    ] = None
+    prepared_id: Annotated[
+        str | None,
+        Field(
+            description=(
+                "Optional id returned by operation='prepare' for the same task_ref/lane_id. The stored draft is "
+                "merged key by key before validation: caller-supplied sections and pointer keys win, all other "
+                "keys come from the draft. Unknown or pruned ids refuse with code prepared_not_found."
+            )
+        ),
+    ] = None
+
+
+class ContinuationPrepareOp(BaseModel):
+    operation: Literal["prepare"]
+    task_ref: TaskRefParam = None
+    lane_id: Annotated[
+        str | None,
+        Field(description="Optional lane scope; the draft reads the lane's rows plus task-wide rows."),
+    ] = None
 
 
 class ContinuationLoadOp(BaseModel):
@@ -1127,11 +1221,13 @@ class ContinuationLoadOp(BaseModel):
 
 
 ContinuationParam = Annotated[
-    ContinuationSaveOp | ContinuationLoadOp,
+    ContinuationSaveOp | ContinuationLoadOp | ContinuationPrepareOp,
     Field(discriminator="operation"),
 ]
 
-_CONTINUATION_ADAPTER: TypeAdapter[ContinuationSaveOp | ContinuationLoadOp] = TypeAdapter(ContinuationParam)
+_CONTINUATION_ADAPTER: TypeAdapter[ContinuationSaveOp | ContinuationLoadOp | ContinuationPrepareOp] = TypeAdapter(
+    ContinuationParam
+)
 
 
 class TouchedFilesRecordOp(BaseModel):
@@ -1657,7 +1753,7 @@ def _validate_compaction(
 
 def _validate_continuation(
     payload: ContinuationParam,
-) -> ContinuationSaveOp | ContinuationLoadOp:
+) -> ContinuationSaveOp | ContinuationLoadOp | ContinuationPrepareOp:
     return _CONTINUATION_ADAPTER.validate_python(payload)
 
 
@@ -2626,8 +2722,10 @@ def continuation(
         Field(
             description=(
                 "Typed continuation payload. operation selects 'save' (upsert schema'd sections "
-                "with supersedes-lineage) or 'load' (newest packet for task/lane, or by exact packet_id). "
-                "Results include phase_timings_ns; saves report a saved or refused outcome."
+                "with supersedes-lineage, optionally merged with a prepared draft via prepared_id), 'load' "
+                "(newest packet for task/lane, or by exact packet_id) or 'prepare' (deterministic local-only "
+                "draft from handoff rows, returned with its prepared_id). Results include phase_timings_ns; "
+                "saves report a saved or refused outcome and a structured console_receipt."
             )
         ),
     ],
@@ -2641,7 +2739,13 @@ def continuation(
             next_actions=op.next_actions,
             verified_anchors=op.verified_anchors,
             gotchas=op.gotchas,
+            # Plain dump (not exclude_none) keeps None values inside a canon_release
+            # object; save_continuation re-normalizes through the same authority.
+            pointers=op.pointers.model_dump() if op.pointers is not None else None,
+            prepared_id=op.prepared_id,
         )
+    if isinstance(op, ContinuationPrepareOp):
+        return _continuation_module.prepare_continuation(task_ref=op.task_ref, lane_id=op.lane_id)
     return _continuation_module.load_continuation(
         task_ref=op.task_ref,
         lane_id=op.lane_id,
@@ -3979,14 +4083,27 @@ def _lifecycle_tool_entries() -> list[ToolEntry]:
             profile="extended",
             cli_name="continuation",
             cli_args=[
-                ArgSpec("--operation", required=True, choices=["save", "load"]),
+                ArgSpec("--operation", required=True, choices=["save", "load", "prepare"]),
                 ArgSpec("--task-ref"),
                 ArgSpec("--lane-id"),
                 ArgSpec("--packet-id", dest="packet_id"),
+                ArgSpec(
+                    "--prepared-id",
+                    dest="prepared_id",
+                    help="Draft id from --operation=prepare to merge on save (explicit section flags win).",
+                ),
                 ArgSpec("--done-do-not-redo", dest="done_do_not_redo"),
                 ArgSpec("--next-actions", dest="next_actions"),
                 ArgSpec("--verified-anchors", dest="verified_anchors"),
                 ArgSpec("--gotchas"),
+                ArgSpec(
+                    "--pointers-json",
+                    dest="pointers_json",
+                    help=(
+                        "JSON object of typed pointers for save (compaction_id, doc_refs, finding_refs, "
+                        "remote_handles, canon_release)."
+                    ),
+                ),
             ],
             surface_class="action",
             entity_family="artifacts",

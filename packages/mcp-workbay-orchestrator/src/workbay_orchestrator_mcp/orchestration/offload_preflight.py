@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import heapq
+import inspect
 import json
 import logging
 import os
@@ -3458,6 +3459,54 @@ def enforce_key_info_budget(
     raise OffloadPreflightError(description)
 
 
+def _lane_boundary_transport_script(remote_exec_mod: Any, worktree: Path, resolution: Any) -> Path | None:
+    """The transport this lane's managed dispatch runs, for the boundary-runtime pin (issue #66).
+
+    Preflight's own resolution searches the primary checkout first, but managed
+    dispatch executes ``resolve_transport(worktree, prefer_primary=False)``:
+    the lane worktree's own ``scripts/remote_agent.sh`` wins, then the primary,
+    then the packaged payload. Only a ``primary`` hit can differ, so only then
+    is the lane-first order re-resolved. Never raises; falls back to the
+    preflight resolution.
+    """
+    try:
+        path = Path(resolution.path)
+    except (AttributeError, TypeError):
+        return None
+    if getattr(resolution, "source", None) != getattr(remote_exec_mod, "TRANSPORT_SOURCE_PRIMARY", "primary"):
+        return path
+    try:
+        lane_resolution = remote_exec_mod.resolve_transport(worktree, prefer_primary=False)
+        return Path(lane_resolution.path)
+    except Exception:  # noqa: BLE001 - the pin source must never turn into a new preflight failure
+        return path
+
+
+def _boundary_probe_kwargs(
+    probe: Callable[..., dict[str, Any]],
+    *,
+    transport_script: Path | None,
+    lane_root: Path | None,
+) -> dict[str, Path]:
+    """The boundary-gate context ``probe`` accepts, as value kwargs for ``bounded_probe``.
+
+    Issue #66 ([CON-05]): the context is forwarded through ``bounded_probe``'s
+    ``probe_kwargs`` — never bound into a fresh ``functools.partial`` — so the
+    single-flight key stays value-based: concurrent preflights for the same
+    ``(backend, transport_script, lane_root)`` share one in-flight probe.
+    Injected stubs that only take ``(name)`` or ``(name, *, workspace_root)``
+    get no extra context (an empty mapping), so the seam stays backward
+    compatible. ``None`` values are dropped.
+    """
+    try:
+        parameters = inspect.signature(probe).parameters
+    except (TypeError, ValueError):
+        return {}
+    accepts_any = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters.values())
+    context = {"transport_script": transport_script, "lane_root": lane_root}
+    return {key: value for key, value in context.items() if value is not None and (accepts_any or key in parameters)}
+
+
 def key_info_admission_gate(
     *,
     backend: str,
@@ -4401,7 +4450,11 @@ def offload_preflight(
     transport_resolution: Any | None = None
     transport_source: str | None = None
     transport_digest: str | None = None
-    if backend_spec is not None and bool(getattr(backend_spec.capabilities, "dispatchable_off_box", False)):
+    boundary_transport_script: Path | None = None
+    dispatchable_off_box = backend_spec is not None and bool(
+        getattr(backend_spec.capabilities, "dispatchable_off_box", False)
+    )
+    if dispatchable_off_box:
         from workbay_orchestrator_mcp.orchestration.adapters import remote_exec as remote_exec_mod  # noqa: PLC0415
         from workbay_orchestrator_mcp.orchestration.codex_capabilities import (  # noqa: PLC0415
             CodexCapabilityError,
@@ -4433,6 +4486,9 @@ def offload_preflight(
             raise refusal from exc
         transport_source = transport_resolution.source
         transport_digest = transport_resolution.transport_digest
+        boundary_transport_script = _lane_boundary_transport_script(
+            remote_exec_mod, resolved_worktree, transport_resolution
+        )
 
     # Remote lanes: the local pre-push guard (mirrored from
     # scripts/hooks/check_branch_naming.py) rejects branches outside the admitted
@@ -4487,8 +4543,24 @@ def offload_preflight(
         probe_availability = _probe
     availability = bounded_probe(
         profile.agent,
+        # Issue #66: for a dispatchable_off_box row the boundary gate reads the
+        # pin from the transport this lane's managed dispatch will run and
+        # decides the lane_source exemption from the lane checkout, not the
+        # orchestrator root. That context rides as value-keyed probe_kwargs on
+        # the singleton probe ([CON-05]) so concurrent preflights for the same
+        # (backend, transport, lane) coalesce onto one in-flight probe; a local
+        # row carries no boundary context and coalesces on (backend, probe).
         probe=probe_availability,
         workspace_root=orchestrator_root,
+        probe_kwargs=(
+            _boundary_probe_kwargs(
+                probe_availability,
+                transport_script=boundary_transport_script,
+                lane_root=resolved_worktree,
+            )
+            if dispatchable_off_box
+            else None
+        ),
     )
     # implementation note S5: a key-info backend below its spend threshold is an ALERT
     # (task blocker) plus a refusal, before the generic unavailability raise.
@@ -4519,6 +4591,31 @@ def offload_preflight(
         remote_probe_state = "not_applicable"
     if not availability.get("is_available"):
         detail = availability.get("detail") or "unavailable"
+        # Issue #66: a boundary-runtime refusal is typed with the refusal token
+        # remote_agent.sh prints, so dispatch is refused before a review round
+        # or remote transport is spent. boundary_runtime["scope"] says which
+        # ladder would refuse: "host" — _host_workbay_resolve_python, run for
+        # every RemoteExecAdapter backend, exits 76 at the review-cycle reserve
+        # and 78 at prepare-submit; "vm" — _boundary_runtime_resolve exits 7 for
+        # codex-remote/analysis turns, and the remote playbook requires VM
+        # parity for every remote offload, so preflight enforces it for all
+        # remote rows. A lane_source workspace is exempt (ADR-006) and never
+        # reaches here. Reuses the verdict already attached to this probe
+        # result — no second SSH hop.
+        boundary = availability.get("boundary_runtime")
+        if isinstance(boundary, dict):
+            from workbay_orchestrator_mcp.orchestration.backend_registry import (  # noqa: PLC0415
+                BOUNDARY_REFUSAL_CODES,
+                boundary_refusal_detail,
+            )
+
+            refusal_code = BOUNDARY_REFUSAL_CODES.get(str(boundary.get("status")))
+            if refusal_code is not None:
+                raise OffloadPreflightError(
+                    f"{profile.agent} backend unavailable: {refusal_code}: {boundary_refusal_detail(boundary)}",
+                    execution_mode=execution_mode,
+                    remote_probe_state=remote_probe_state,
+                )
         # implementation note residual R0152-1: attach already-computed capability echo so
         # api.py can surface structured fields on ok:false (no second probe).
         raise OffloadPreflightError(
@@ -5074,8 +5171,17 @@ def offload_preflight(
         # Native metadata was merged ahead of the pin gate. Do not probe again.
         catalogue_snapshot = authoritative_catalogue_snapshot(model_discovery)
     clock = now if now is not None else _time.monotonic()
-    if catalogue_snapshot is None:
-        catalogue_snapshot = _catalogue_from_non_grok_discovery(profile.agent, model_discovery, captured_at=clock)
+    if catalogue is None and (
+        catalogue_snapshot is None
+        or (
+            not catalogue_snapshot.capabilities
+            and backend_spec is not None
+            and not getattr(backend_spec, "native_metadata_producer_path", None)
+        )
+    ):
+        live_snapshot = _catalogue_from_non_grok_discovery(profile.agent, model_discovery, captured_at=clock)
+        if live_snapshot is not None:
+            catalogue_snapshot = live_snapshot
     if catalogue_snapshot is None and curated_only_backend:
         from workbay_orchestrator_mcp.orchestration.resolved_role_config import (  # noqa: PLC0415
             make_catalogue_snapshot,

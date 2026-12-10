@@ -115,6 +115,7 @@ node_modules/
 # source = workbay-system payload + materialize_grok_plugin). Mirrors .cursor/.
 .grok/
 /.agents/plugins.json
+/.agents/mcp_config.json
 /CLAUDE.local.md
 
 # Generated per-lane orchestration manifests (machine-local; embed absolute worktree

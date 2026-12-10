@@ -227,13 +227,22 @@ def _registered_integration(
     return registered or target or _RELEASE_LINE, target
 
 
-def _lane_rows(conn: sqlite3.Connection, task_ref: str, lane_ids: Iterable[str] | None) -> list[sqlite3.Row]:
-    rows = conn.execute(
-        "SELECT * FROM worktree_lanes WHERE task_ref = ? ORDER BY lane_id",
-        (task_ref,),
-    ).fetchall()
+def _lane_rows(conn: sqlite3.Connection, task_ref: str, lane_ids: Iterable[str] | None) -> list[Mapping[str, object]]:
+    """Every lane registration of ``task_ref``: hot rows and Opt 1C archived rows.
+
+    Archival moves settled terminal rows into ``worktree_lanes_archive``; an
+    archived lane is still the task's registration and its tip must still be
+    proven landed, so the landing proof, its roster fence and every refusal
+    built on them (``archive`` / ``done`` / integration-target hold) read the
+    same union as the reap readers (``import_export._task_lanes``) [SECD-05]
+    [DATA-14]. A corrupt archive row comes back as ``archive_unreadable`` and
+    :func:`unlanded_lane_tips` keeps it unlanded (fail closed).
+    """
+    from .import_export import _task_lanes  # noqa: PLC0415
+
+    rows = sorted(_task_lanes(conn, task_ref), key=lambda row: (str(row.get("lane_id")), str(row.get("id"))))
     if lane_ids is None:
-        return list(rows)
+        return rows
     wanted = set(lane_ids)
     return [row for row in rows if row["lane_id"] in wanted]
 
@@ -423,7 +432,7 @@ def unlanded_lane_tips(
     ``reason``, the integration ref and the exact discard decision that would
     release it.
     """
-    from .import_export import _resolve_integration_sha  # noqa: PLC0415
+    from .import_export import _ARCHIVED_LANE_UNREADABLE, _resolve_integration_sha  # noqa: PLC0415
 
     lanes = _lane_rows(conn, task_ref, None if lane_ids is None else list(lane_ids))
     if not lanes:
@@ -462,6 +471,12 @@ def unlanded_lane_tips(
             }
 
         observed: list[str] = []
+        if lane["status"] == _ARCHIVED_LANE_UNREADABLE:
+            # A corrupt archived registration proves nothing; it stays unlanded
+            # without Git so archival can never release its hold [SECD-05].
+            named = [tip for tip in (_text((extra_tips or {}).get(lane_id)), _text(lane["branch_tip_sha"])) if tip]
+            unlanded.append(entry(named[0] if named else None, _ARCHIVED_LANE_UNREADABLE))
+            continue
         if unregistered is not None:
             # A named landed ref the task does not register proves nothing, so
             # every lane it would close stays unlanded; no Git runs [SECD-05].
@@ -490,7 +505,7 @@ def unlanded_lane_tips(
 def _lane_unlanded_entry(
     conn: sqlite3.Connection,
     task_ref: str,
-    lane: sqlite3.Row,
+    lane: Mapping[str, object],
     root: Path,
     branch: str | None,
     registered: str,

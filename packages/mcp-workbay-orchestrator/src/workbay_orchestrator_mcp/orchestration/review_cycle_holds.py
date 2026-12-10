@@ -29,22 +29,30 @@ complete mediation on every dispatch.
 from __future__ import annotations
 
 import hashlib
+import heapq
 import json
+import math
 import os
 import random
 import re
 import sqlite3
 import subprocess
+import threading
 import time
+import weakref
+from collections import OrderedDict
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from workbay_handoff_mcp.enums import TERMINAL_LANE_STATUSES
+
+if TYPE_CHECKING:
+    from .review_cycle_hold_cache import ActiveLaneQuery, BoundedShaFactCache, HoldWalkPhaseTimer
 
 BLOCKS = Literal[True, False, "unknown", "retry"]
 REASONS = (
@@ -60,6 +68,11 @@ DISCARD_DECISION_PREFIX = "lane_discarded_"
 _HEX = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 _GIT_TIMEOUT_S = 30
 _HOLD_WALK_BUDGET_S = 30.0
+#: Operator override of the hold-walk budget in seconds, clamped to
+#: ``_HOLD_WALK_BUDGET_BOUNDS``. A blank, unparsable or non-finite value is
+#: ignored (the default applies): an override can never disable the deadline (RES-01).
+HOLD_WALK_BUDGET_ENV = "WORKBAY_HOLD_WALK_BUDGET_S"
+_HOLD_WALK_BUDGET_BOUNDS = (5.0, 300.0)
 _HOLD_DEADLINE: ContextVar[float | None] = ContextVar("review_cycle_hold_deadline", default=None)
 _SNAPSHOT_ATTEMPTS = 3
 _UNREADABLE = "unreadable"
@@ -92,14 +105,35 @@ def _remaining(limit: float) -> float:
     return min(remaining, limit)
 
 
+def hold_walk_budget_s() -> float:
+    """The hold-walk budget: ``WORKBAY_HOLD_WALK_BUDGET_S`` clamped to [5, 300] s, else the default.
+
+    A negative, zero or oversized override is clamped into the bounds; a blank,
+    unparsable, NaN or infinite one is ignored. The walk is therefore always
+    bounded by a finite, positive deadline (RES-01).
+    """
+    raw = os.environ.get(HOLD_WALK_BUDGET_ENV)
+    if raw is None or not raw.strip():
+        return _HOLD_WALK_BUDGET_S
+    try:
+        value = float(raw.strip())
+    except ValueError:
+        return _HOLD_WALK_BUDGET_S
+    if not math.isfinite(value):
+        return _HOLD_WALK_BUDGET_S
+    low, high = _HOLD_WALK_BUDGET_BOUNDS
+    return min(max(value, low), high)
+
+
 @contextmanager
 def hold_walk_budget() -> Iterator[None]:
     deadline = _HOLD_DEADLINE.get()
-    token = _HOLD_DEADLINE.set(time.monotonic() + _HOLD_WALK_BUDGET_S if deadline is None else deadline)
+    budget = hold_walk_budget_s()
+    token = _HOLD_DEADLINE.set(time.monotonic() + budget if deadline is None else deadline)
     try:
-        _remaining(_HOLD_WALK_BUDGET_S)
+        _remaining(budget)
         yield
-        _remaining(_HOLD_WALK_BUDGET_S)
+        _remaining(budget)
     finally:
         _HOLD_DEADLINE.reset(token)
 
@@ -165,7 +199,12 @@ class Holder:
     receipt_error: str | None = None
     other_receipt_tips: tuple[str, ...] = ()
     row_id: int | None = None
-    terminal_tip: str | None = None  # typed final tip from the unique terminal lane row
+    terminal_tip: str | None = None  # typed final tip from the branch's terminal lane rows
+    #: Every non-review registry row on this branch is terminal (``False`` with no rows).
+    all_lanes_terminal: bool = False
+    #: The task each non-review registry row on this branch was registered for
+    #: (``""`` for a row without a task), sorted and de-duplicated.
+    lane_tasks: tuple[str, ...] = ()
 
     @property
     def key(self) -> tuple[str, str, str]:
@@ -211,7 +250,12 @@ class Snapshot:
     #: Receipts from the incoming branch for round accounting, sorted by receipt name.
     own_receipts: tuple[dict, ...] = ()
     #: Round accounting by git lineage (decision 48657); never read by holder_blocks.
-    lineage: "Lineage | None" = None
+    lineage: Lineage | None = None
+    #: Registry rows the accelerated walk left out because their whole branch
+    #: group is terminal and landed (``0`` on the ``accelerate=False`` walk).
+    archived_lanes: int = 0
+    #: ``HoldWalkPhaseTimer.metrics()`` for this walk; telemetry, never a hold input.
+    metrics: dict = field(default_factory=dict, compare=False)
 
 
 @dataclass(frozen=True)
@@ -237,6 +281,25 @@ class Lineage:
     #: The task each nearest receipt was issued for (``None``: unattributable),
     #: aligned with ``receipts``.
     charged_tasks: tuple[str | None, ...] = ()
+    #: ``(task_ref, source_branch)`` pairs whose holder, in the same snapshot, is
+    #: readable, has no unsettled transport and whose registry rows are all
+    #: terminal and registered for exactly ``task_ref`` (accounting only, never a
+    #: hold input): a same-task pinned replacement lane may continue such a
+    #: retained account instead of deadlocking on ``subject_lineage_mismatch``.
+    terminal_settled_sources: frozenset[tuple[str, str]] = frozenset()
+    #: ``(task_ref, lane_id, id, is_terminal)`` of every non-review registry row
+    #: on the incoming branch, from the same lock-free registry read as
+    #: ``incoming_tasks`` (accounting only): the only issuers that can
+    #: authenticate the incoming branch's own continuation receipt.
+    #: ``is_terminal`` lets a terminal predecessor row of a re-registered
+    #: replacement branch authenticate its earlier receipt; a live sibling never.
+    incoming_lane_identities: tuple[tuple[str, str, int | None, bool], ...] = ()
+    #: Git subprocesses this accounting spawned, by kind (diagnostics, never a
+    #: hold input and never compared): ``merge_base``, ``rev_list_count`` and
+    #: ``commit_state`` are serial per-receipt fallbacks, so a count that grows
+    #: with the receipt history exposes an O(N) regression (PERF-06);
+    #: ``batched`` counts the one-shot batched ``rev-list``/``cat-file`` probes.
+    git_fallbacks: dict = field(default_factory=dict, compare=False)
 
 
 @dataclass(frozen=True)
@@ -290,8 +353,8 @@ def _git(repo: Path, *args: str) -> tuple[int, bytes] | None:
            "GIT_GRAFT_FILE": os.devnull}
     env.pop("GIT_SHALLOW_FILE", None)
     try:
-        proc = subprocess.run(["git", "--no-replace-objects", "-C", str(repo), *args], capture_output=True,
-                              timeout=_remaining(_GIT_TIMEOUT_S), env=env)
+        proc = subprocess.run(["git", "--no-replace-objects", "-C", str(repo), *args], capture_output=True,  # noqa: S603, S607 - fixed git argv, no shell
+                              timeout=_remaining(_GIT_TIMEOUT_S), env=env, check=False)
     except subprocess.TimeoutExpired as exc:
         if _HOLD_DEADLINE.get() is not None:
             raise HoldWalkTimedOut() from exc
@@ -299,6 +362,225 @@ def _git(repo: Path, *args: str) -> tuple[int, bytes] | None:
     except (OSError, subprocess.SubprocessError):
         return None
     return proc.returncode, proc.stdout
+
+
+def _git_stdin(repo: Path, payload: str, *args: str) -> tuple[int, bytes] | None:
+    """:func:`_git` with ``payload`` on standard input (one batched probe, RES-12)."""
+    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1",
+           "GIT_GRAFT_FILE": os.devnull}
+    env.pop("GIT_SHALLOW_FILE", None)
+    try:
+        proc = subprocess.run(["git", "--no-replace-objects", "-C", str(repo), *args], input=payload.encode(),  # noqa: S603, S607 - fixed git argv, no shell
+                              capture_output=True, timeout=_remaining(_GIT_TIMEOUT_S), env=env, check=False)
+    except subprocess.TimeoutExpired as exc:
+        if _HOLD_DEADLINE.get() is not None:
+            raise HoldWalkTimedOut() from exc
+        return None
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return proc.returncode, proc.stdout
+
+
+def _unlanded_graph(repo: Path, tips: set[str], integration: str) -> dict[str, tuple[str, ...]] | None:
+    """Parent links of every commit reachable from ``tips`` but not from ``integration``.
+
+    One ``git rev-list --parents --stdin`` call, however many tips. ``None`` is
+    unreadable, never an empty graph (CAL-02).
+    """
+    roots = sorted(tip for tip in tips if _HEX.fullmatch(tip))
+    if not roots or not _HEX.fullmatch(integration):
+        return None
+    answer = _git_stdin(repo, "".join(f"{tip}\n" for tip in roots) + f"^{integration}\n",
+                        "rev-list", "--parents", "--stdin")
+    graph = _parent_lines(answer)
+    return graph if graph is not None and all(tip in graph for tip in roots) else None
+
+
+def _parent_lines(answer: tuple[int, bytes] | None) -> dict[str, tuple[str, ...]] | None:
+    """Parse ``git rev-list --parents`` output into ``commit -> parents``.
+
+    Any failed probe, blank line or field that is not a full object name is
+    unreadable (``None``), never a partial or empty graph (CAL-02).
+    """
+    if answer is None or answer[0] != 0:
+        return None
+    graph: dict[str, tuple[str, ...]] = {}
+    for line in answer[1].decode(errors="replace").splitlines():
+        fields = line.split()
+        if not fields:
+            return None  # a blank line is malformed output: unreadable, never an empty graph
+        commit, *parents = fields
+        if not _HEX.fullmatch(commit) or not all(_HEX.fullmatch(parent) for parent in parents):
+            return None
+        graph[commit] = tuple(parents)
+    return graph
+
+
+class _AncestryGraph:
+    """Exact ``git merge-base --is-ancestor`` answers from one walk's batched parent links.
+
+    ``landed`` is the whole history of the integration commit (one
+    ``rev-list --parents``) and ``unlanded`` the commits reachable from chosen
+    tips but not from the integration commit (:func:`_unlanded_graph`). Every
+    ancestor of a covered commit is therefore covered too, so a readable commit
+    outside both maps is never an ancestor of a covered one. Reachability is a
+    generation-pruned search per query: memory stays linear in the graph, never
+    one reach set per start (PERF-06). ``None`` means "not answerable here": the
+    caller asks git instead, so an incomplete graph is never read as ``False``
+    (CAL-02).
+    """
+
+    _BUDGET_CHECK = 4096
+
+    def __init__(self, landed: dict[str, tuple[str, ...]], unlanded: dict[str, tuple[str, ...]] | None) -> None:
+        self.landed = landed
+        self.unlanded = dict(unlanded or {})
+        self._generation: dict[str, int] = {}
+
+    def covers(self, commit: str) -> bool:
+        return commit in self.landed or commit in self.unlanded
+
+    def _parents(self, commit: str) -> tuple[str, ...] | None:
+        parents = self.landed.get(commit)
+        return self.unlanded.get(commit) if parents is None else parents
+
+    def generation(self, commit: str) -> int | None:
+        """``1 + max(parent generations)``; ``None`` on a missing parent or a cycle (malformed graph)."""
+        known = self._generation
+        if commit in known:
+            return known[commit]
+        stack, visiting, steps = [commit], set(), 0
+        while stack:
+            steps += 1
+            if steps % self._BUDGET_CHECK == 0:
+                _remaining(_HOLD_WALK_BUDGET_S)
+            top = stack[-1]
+            if top in known:
+                stack.pop()
+                continue
+            parents = self._parents(top)
+            if parents is None:
+                return None
+            pending = [parent for parent in parents if parent not in known]
+            if pending:
+                if top in visiting or any(parent in visiting for parent in pending):
+                    return None
+                visiting.add(top)
+                stack.extend(pending)
+                continue
+            known[top] = 1 + max((known[parent] for parent in parents), default=0)
+            visiting.discard(top)
+            stack.pop()
+        return known[commit]
+
+    def seed(self, unlanded: dict[str, tuple[str, ...]]) -> None:
+        """Add another closed unlanded region (:func:`_unlanded_graph` against the same integration).
+
+        Each region is closed under parents down to the landed history, so the
+        union still covers every ancestor of every covered commit; generations
+        already computed stay exact because a commit's ancestors never change.
+        """
+        self.unlanded.update(unlanded)
+
+    def symmetric_distance(self, left: str, right: str) -> int | None:
+        """``git rev-list --count left...right`` from the parent links; ``None`` is not answerable here.
+
+        Commits are visited in decreasing generation order, so every child of a
+        commit is visited before it and its side flags are final when it is
+        counted. The walk stops once every queued commit is reachable from both
+        sides: all their ancestors are common. ``None`` (either commit or one of
+        its ancestors uncovered, or a malformed graph) sends the caller to git,
+        never to a guessed distance (CAL-02).
+        """
+        if left == right:
+            return 0
+        if not (self.covers(left) and self.covers(right)):
+            return None
+        left_generation, right_generation = self.generation(left), self.generation(right)
+        if left_generation is None or right_generation is None:
+            return None
+        both = 3
+        known = self._generation
+        flags = {left: 1, right: 2}
+        heap = [(-left_generation, left), (-right_generation, right)]
+        heapq.heapify(heap)
+        one_sided, count, steps = 2, 0, 0
+        while heap and one_sided:
+            steps += 1
+            if steps % self._BUDGET_CHECK == 0:
+                _remaining(_HOLD_WALK_BUDGET_S)
+            _, commit = heapq.heappop(heap)
+            flag = flags[commit]
+            if flag != both:
+                one_sided -= 1
+                count += 1
+            for parent in self._parents(commit) or ():
+                old = flags.get(parent)
+                if old is None:
+                    generation = known.get(parent)
+                    if generation is None:
+                        return None
+                    flags[parent] = flag
+                    heapq.heappush(heap, (-generation, parent))
+                    if flag != both:
+                        one_sided += 1
+                elif old | flag != old:
+                    flags[parent] = old | flag  # still queued: a parent is popped after all its children
+                    if old | flag == both:
+                        one_sided -= 1
+        return count
+
+    def is_ancestor(self, older: str, newer: str) -> bool | None:
+        """Whether readable commit ``older`` is ``newer`` or one of its ancestors."""
+        if older == newer:
+            return True
+        if not self.covers(newer):
+            return None
+        top = self.generation(newer)  # also proves every ancestor of ``newer`` is covered
+        if top is None:
+            return None
+        if newer in self.landed and older in self.unlanded:
+            return False  # an unlanded commit is never an ancestor of a landed one
+        if not self.covers(older):
+            return False  # not among the (covered) ancestors of ``newer``
+        floor = self.generation(older)
+        if floor is None:
+            return None
+        if floor >= top:
+            return False  # generations strictly decrease along parent links
+        known = self._generation
+        stack, seen, steps = [newer], {newer}, 0
+        while stack:
+            steps += 1
+            if steps % self._BUDGET_CHECK == 0:
+                _remaining(_HOLD_WALK_BUDGET_S)
+            for parent in self._parents(stack.pop()) or ():
+                if parent == older:
+                    return True
+                if parent in seen:
+                    continue
+                generation = known.get(parent)
+                if generation is None:
+                    return None
+                if generation > floor:
+                    seen.add(parent)
+                    stack.append(parent)
+        return False
+
+
+def _graph_reaches(graph: dict[str, tuple[str, ...]], start: str, target: str, reach: dict[str, set[str]]) -> bool:
+    """Whether ``target`` is ``start`` or one of its ancestors inside the unlanded ``graph``."""
+    seen = reach.get(start)
+    if seen is None:
+        seen, pending = set(), [start]
+        while pending:
+            commit = pending.pop()
+            if commit in seen or commit not in graph:
+                continue
+            seen.add(commit)
+            pending.extend(graph[commit])
+        reach[start] = seen
+    return target in seen
 
 
 def _live_ref(repo: Path, branch: str) -> str | None:
@@ -316,6 +598,34 @@ def _live_ref(repo: Path, branch: str) -> str | None:
     if symbolic is None or symbolic[0] not in (0, 1):
         return _UNREADABLE
     return _UNREADABLE if symbolic[0] == 0 else None
+
+
+def _non_symbolic_ref_sha(repo: Path, branch: str, memo: dict | None = None, *, fresh: bool = False) -> str | None:
+    """The full object name ``refs/heads/<branch>`` stores directly; ``None`` if symbolic or unreadable.
+
+    Mirrors ``landing_log._exact_supersession_hold``: a symbolic integration ref
+    is refused (``symbolic-ref -q`` must exit ``1``), never followed. The value
+    comes from a ``for-each-ref`` that also reports ``%(symref)``, so a ref that
+    turns symbolic between the two probes still reads ``None`` (CAL-02). Read
+    once per walk through ``memo``; ``fresh`` re-reads and records the newer
+    observation.
+    """
+    key = ("non_symbolic_ref", branch)
+    if memo is not None and not fresh and key in memo:
+        return memo[key]
+    ref = "refs/heads/" + branch
+    found: str | None = None
+    symbolic = _git(repo, "symbolic-ref", "-q", ref)
+    if symbolic is not None and symbolic[0] == 1:
+        answer = _git(repo, "for-each-ref", "--format=%(objectname)%00%(symref)%00%(refname)", ref)
+        if answer is not None and answer[0] == 0:
+            rows = [line.split("\0") for line in answer[1].decode(errors="replace").splitlines()]
+            matched = [row for row in rows if len(row) == 3 and row[2] == ref]
+            if len(matched) == 1 and not matched[0][1] and _HEX.fullmatch(matched[0][0]):
+                found = matched[0][0]
+    if memo is not None:
+        memo[key] = found
+    return found
 
 
 def _batch_live_refs(repo: Path) -> tuple[dict[str, str], Path | None] | None:
@@ -350,7 +660,13 @@ def _lookup_live_ref(
         return _live_ref(repo, branch)
     live_map, common_dir = batch
     ref = "refs/heads/" + branch
-    if ref not in live_map and common_dir is not None and ".." not in branch.split("/"):
+    found = live_map.get(ref)
+    if found is not None:
+        # for-each-ref lists only canonical, readable names, so a listed ref is
+        # answered from the batch. Misspelled (``a//b``, ``a/../b``), dangling
+        # and unlisted names still fall through to the per-branch read.
+        return found
+    if common_dir is not None and ".." not in branch.split("/"):
         try:
             if not os.path.lexists(common_dir / "refs" / "heads" / branch):
                 return None
@@ -432,9 +748,9 @@ def _batch_commit_states(repo: Path, shas: set[str], memo: dict) -> None:
     env.pop("GIT_SHALLOW_FILE", None)
     payload = "\n".join(pending) + "\n"
     try:
-        proc = subprocess.run(
-            ["git", "--no-replace-objects", "-C", str(repo), "cat-file", "--batch-check=%(objecttype)"],
-            input=payload, capture_output=True, text=True, timeout=_remaining(_GIT_TIMEOUT_S), env=env,
+        proc = subprocess.run(  # noqa: S603 - fixed git argv, no shell
+            ["git", "--no-replace-objects", "-C", str(repo), "cat-file", "--batch-check=%(objecttype)"],  # noqa: S607
+            input=payload, capture_output=True, text=True, timeout=_remaining(_GIT_TIMEOUT_S), env=env, check=False,
         )
     except subprocess.TimeoutExpired as exc:
         raise HoldWalkTimedOut() from exc
@@ -484,8 +800,20 @@ def _commit_state(repo: Path, sha: str, memo: dict | None = None) -> str:
 
 
 def _changed(repo: Path, integration: str, tip: str) -> tuple[str, ...] | None:
+    """Paths changed on ``merge-base(integration, tip)..tip``; ``None`` is unreadable.
+
+    One ``git diff --merge-base`` answers the common case. It exits non-zero
+    when there is no single merge base (unrelated or criss-cross histories) or
+    the git is too old; only then the two-probe ``merge-base`` + ``diff`` path
+    runs, which also stays ``None`` on a real git error (CAL-02).
+    """
     if integration == tip:
         return ()
+    diff = _git(repo, "diff", "--merge-base", "--name-only", "--no-renames", "-z", integration, tip, "--")
+    if diff is None:
+        return None
+    if diff[0] == 0:
+        return tuple(sorted({os.fsdecode(item) for item in diff[1].split(b"\0") if item}))
     base = _git(repo, "merge-base", integration, tip)
     if base is None or base[0] not in (0, 1):
         return None
@@ -496,23 +824,34 @@ def _changed(repo: Path, integration: str, tip: str) -> tuple[str, ...] | None:
     return tuple(sorted({os.fsdecode(item) for item in diff[1].split(b"\0") if item}))
 
 
-def _batch_integration_ancestors(repo: Path, integration: str, memo: dict) -> frozenset[str] | None:
+def _batch_integration_ancestors(repo: Path, integration: str, memo: dict, *,
+                                 store_parents: bool = False) -> frozenset[str] | None:
+    """Every ancestor of ``integration`` from one ``rev-list --parents``; ``None`` is unreadable.
+
+    Only the walk's own integration call keeps the parent links
+    (``store_parents``): other targets would pin a full-history dict in
+    ``memo`` that nothing reads.
+    """
     key = ("ancestors", integration)
     if key in memo:
         cached = memo[key]
-        return cached if isinstance(cached, frozenset) else None
+        if not isinstance(cached, frozenset):
+            return None
+        if not store_parents or ("parents", integration) in memo:
+            return cached
     if not _HEX.fullmatch(integration):
         memo[key] = None
         return None
-    answer = _git(repo, "rev-list", f"{integration}^{{commit}}", "--")
-    if answer is None or answer[0] != 0:
+    # One probe yields both the ancestor set and its parent links (the
+    # in-memory ancestry graph): no extra git spawn for either.
+    parents = _parent_lines(_git(repo, "rev-list", "--parents", f"{integration}^{{commit}}", "--"))
+    if not parents:
         memo[key] = None
         return None
-    ancestors = frozenset(line for line in answer[1].decode(errors="replace").splitlines() if _HEX.fullmatch(line))
-    if not ancestors:
-        memo[key] = None
-        return None
+    ancestors = frozenset(parents)
     memo[key] = ancestors
+    if store_parents:
+        memo[("parents", integration)] = parents
     return ancestors
 
 
@@ -587,10 +926,7 @@ def _tip_facts(repo: Path, integration: str, tip: str, memo: dict | None = None)
             return fact
     cached_paths = memo.get(("changed", integration, tip), _MISSING) if memo is not None else _MISSING
     paths = _changed(repo, integration, tip) if cached_paths is _MISSING else cached_paths
-    if paths is None:
-        fact = TipFacts(tip, _UNREADABLE)
-    else:
-        fact = TipFacts(tip, "ok", landed=False, paths=paths)
+    fact = TipFacts(tip, _UNREADABLE) if paths is None else TipFacts(tip, "ok", landed=False, paths=paths)
     if memo is not None:
         memo[cache_key] = fact
     return fact
@@ -616,6 +952,9 @@ def _batch_supersession_candidates(
         "--grep=superseded superseded_by_integration:",
         "--format=%H%x00%B%x1e", integration, "--",
     )
+    # An unreadable scan proves nothing superseded; it is an empty index for
+    # this walk only and never a cacheable fact (CAL-02).
+    memo[("supersession_index_readable", integration)] = answer is not None and answer[0] == 0
     if answer is not None and answer[0] == 0:
         for record in answer[1].decode(errors="replace").split("\x1e"):
             commit, separator, message = record.lstrip("\n").partition("\x00")
@@ -669,17 +1008,39 @@ def _verify_supersession_candidate(
 
 def _pinned_supersession(repo: Path, branch: str, tip: str, integration: str, integration_branch: str,
                          orchestrator_root: Path | None = None,
-                         supersession_index: dict | None = None) -> bool:
-    """Recheck first-parent supersession authority for this exact branch and tip."""
+                         supersession_index: dict | None = None, *,
+                         view: _FactCacheView | None = None, memo: dict | None = None) -> bool:
+    """Recheck first-parent supersession authority for this exact branch and tip.
+
+    With ``view`` (accelerated walk, complete storage) a candidate verified
+    before for the same immutable object names is answered from the fact
+    cache's verdict store; only positive verdicts are ever stored (CAL-02).
+    """
     from . import landing_log as log
 
     if not _HEX.fullmatch(tip) or len(tip) != 40:
         return False
     if supersession_index is not None:
+        memo_key = ("supersession_verdict", integration, integration_branch, branch, tip)
+        if memo is not None and memo.get(memo_key) is True:
+            return True
+        verify_root = orchestrator_root or repo
         for commit, message, entry in supersession_index.get((branch, tip), ()):
-            if _verify_supersession_candidate(
-                repo, branch, tip, commit, message, entry, integration, integration_branch, orchestrator_root
-            ):
+            candidate = (verify_root, integration, integration_branch, branch, tip, commit)
+            if view is not None and view.verified_supersession(repo, *candidate, memo=memo):
+                verified = True
+            elif view is not None:
+                verified = view.verify_supersession(
+                    repo, *candidate, message, entry,
+                    lambda commit=commit, message=message, entry=entry: _verify_supersession_candidate(
+                        repo, branch, tip, commit, message, entry, integration, integration_branch, orchestrator_root),
+                    memo=memo)
+            else:
+                verified = _verify_supersession_candidate(
+                    repo, branch, tip, commit, message, entry, integration, integration_branch, orchestrator_root)
+            if verified:
+                if memo is not None:
+                    memo[memo_key] = True
                 return True
             _remaining(_GIT_TIMEOUT_S)
         return False
@@ -738,13 +1099,33 @@ def _retrying(read):
         except SnapshotContended:
             if attempt + 1 == _SNAPSHOT_ATTEMPTS:
                 raise
-            time.sleep(_remaining(random.uniform(0.02, 0.1) * (attempt + 1)))
+            time.sleep(_remaining(random.uniform(0.02, 0.1) * (attempt + 1)))  # noqa: S311 - retry jitter, not a secret
     raise SnapshotContended(SNAPSHOT_CONTENDED)  # pragma: no cover
 
 
-def _registry(db_path: Path) -> tuple[list[dict], frozenset[str]]:
+def _registry(db_path: Path, query: ActiveLaneQuery | None = None,
+              counts: dict | None = None) -> tuple[list[dict], frozenset[str]]:
+    """Lane rows and discard decisions: every row, or only ``query``'s active set.
+
+    ``counts["archived"]`` (when given) receives the rows the active set left out.
+    """
+    lanes, discarded, archived = _registry_read(db_path, query)
+    if counts is not None:
+        counts["archived"] = archived
+    return lanes, discarded
+
+
+def _registry_read(
+    db_path: Path, query: ActiveLaneQuery | None,
+) -> tuple[list[dict], frozenset[str], int]:
+    """``(lanes, discarded, archived)`` from one read-only registry snapshot.
+
+    With ``query`` only the active set is read (``fetch_active_lanes``) and
+    ``archived`` counts the rows it left out. A selection over its row bound
+    falls back to the full read rather than a truncated registry (SECD-05).
+    """
     if not db_path.exists():
-        return [], frozenset()
+        return [], frozenset(), 0
 
     def read():
         try:
@@ -775,22 +1156,38 @@ def _registry(db_path: Path) -> tuple[list[dict], frozenset[str]]:
             conn.row_factory = sqlite3.Row
             if deadline is not None:
                 conn.set_progress_handler(stop_at_deadline, 1_000)
+            if query is not None:
+                conn.execute("BEGIN")  # one snapshot for the selection, its row count and the decisions
             tables = {row[0] for row in rows("SELECT name FROM sqlite_master WHERE type='table'")}
-            lanes = ([dict(row) for row in rows(
-                "SELECT id, task_ref, lane_id, branch, status, lane_kind, branch_tip_sha, branch_tip_source, "
-                "worktree_path, notes "
-                "FROM worktree_lanes ORDER BY id")] if "worktree_lanes" in tables else [])
+            lanes: list[dict] | None = None
+            archived = 0
+            if query is not None and "worktree_lanes" in tables:
+                from .review_cycle_hold_cache import fetch_active_lanes
+
+                try:
+                    lanes = fetch_active_lanes(conn, query)
+                except ValueError:
+                    lanes = None
+                if lanes is not None:
+                    (total,) = next(rows("SELECT count(*) FROM worktree_lanes"))
+                    archived = max(0, total - len(lanes))
+            if lanes is None:
+                lanes = ([dict(row) for row in rows(
+                    "SELECT id, task_ref, lane_id, branch, status, lane_kind, branch_tip_sha, branch_tip_source, "
+                    "worktree_path, notes "
+                    "FROM worktree_lanes ORDER BY id")] if "worktree_lanes" in tables else [])
             discarded = (frozenset(row[0] for row in rows(
                 "SELECT decision FROM decisions WHERE decision LIKE ?", (DISCARD_DECISION_PREFIX + "%",)))
                 if "decisions" in tables else frozenset())
             _remaining(_HOLD_WALK_BUDGET_S)
-            return lanes, discarded
         except sqlite3.OperationalError as exc:
             if interrupted_by_deadline and getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT:
                 raise HoldWalkTimedOut() from exc
             if "locked" in str(exc) or "busy" in str(exc):
                 raise SnapshotContended(SNAPSHOT_CONTENDED) from exc
             raise
+        else:
+            return lanes, discarded, archived
         finally:
             if deadline is not None:
                 conn.set_progress_handler(None, 0)
@@ -864,6 +1261,21 @@ def _receipt_issuer(receipt: dict, *, allow_subject: bool = True) -> tuple[str |
     if isinstance(stamp, dict) and isinstance(stamp.get("task_ref"), str) and isinstance(stamp.get("lane_id"), str):
         return stamp["task_ref"], stamp["lane_id"], None
     return None, None, None
+
+
+def _receipt_source_issuer(receipt: dict) -> tuple[str | None, str | None, int | None]:
+    """The registry row that issued ``receipt``; ``(None, None, None)`` unless stamped and consistent.
+
+    Only the issuer stamps (``source_issuer``, ``managed_identity``) count; the
+    ``source_task_subject`` proof names the charged subject, never the issuer.
+    Both stamps present but naming different ``(task_ref, lane_id)`` is unproven.
+    """
+    stamps = [receipt.get(key) for key in ("source_issuer", "managed_identity") if receipt.get(key) is not None]
+    if any(not isinstance(stamp, dict) for stamp in stamps):
+        return None, None, None
+    if len({(stamp.get("task_ref"), stamp.get("lane_id")) for stamp in stamps}) > 1:
+        return None, None, None
+    return _receipt_issuer(receipt, allow_subject=False)
 
 
 def _receipt_identity(receipt: dict, *, allow_subject: bool = True) -> tuple[str | None, str | None]:
@@ -955,7 +1367,12 @@ def _holders(root: Path, lanes: list[dict], receipts: list[tuple[str, dict]], un
         source_issuers = {_receipt_issuer(receipt, allow_subject=False) for _, receipt, _ in group["receipts"]}
         receipt_issuers = issuers | source_issuers
         terminal_tip = None
-        terminal = rows[0] if len(rows) == 1 and rows[0].get("status") in TERMINAL_LANE_STATUSES else None
+        all_terminal = bool(rows) and all(row.get("status") in TERMINAL_LANE_STATUSES for row in rows)
+        lane_tasks = tuple(sorted({row["task_ref"] if isinstance(row.get("task_ref"), str) else ""
+                                   for row in rows}))
+        terminal = rows[0] if len(rows) == 1 and all_terminal else None
+        if all_terminal and len(rows) > 1:
+            terminal_tip = _multi_row_terminal_tip(rows, source_issuers)
         if terminal is not None:
             recorded_tip = terminal.get("branch_tip_sha")
             terminal_identity = (terminal.get("task_ref"), terminal.get("lane_id"))
@@ -986,6 +1403,8 @@ def _holders(root: Path, lanes: list[dict], receipts: list[tuple[str, dict]], un
             other_receipt_tips=tuple(sorted(receipt_tips)),
             row_id=row_id,
             terminal_tip=terminal_tip,
+            all_lanes_terminal=all_terminal,
+            lane_tasks=lane_tasks,
         ))
     for name, error in unreadable:
         # A receipt we cannot decode may be the only record of a holder's tip.
@@ -993,6 +1412,65 @@ def _holders(root: Path, lanes: list[dict], receipts: list[tuple[str, dict]], un
                               lane_tips=(), lane_identities=(), dispatch_id=None, receipt=name, subject=None,
                               receipt_head=None, in_flight=False, unreadable=True, receipt_error=error))
     return holders
+
+
+def _multi_row_terminal_tip(rows: list[dict], source_issuers: set) -> str | None:
+    """The final tip several terminal rows of one task agree on; ``None`` unless proven.
+
+    Every row must be terminal, carry an integer registry ``id`` and be
+    registered for the same task. Every row that recorded any
+    ``branch_tip_sha`` must have recorded it typed (``branch``/``backfill``
+    source) as a full object name, and all of them the same one; the newest
+    row (highest ``id``) must carry that agreed tip itself. Every stamped
+    receipt issuer must name one of those terminal ``(task_ref, lane_id, id)``
+    rows. An untyped, malformed or disagreeing recorded tip on any row, a
+    newest incarnation without the agreed tip, a live row, or an issuer from
+    another incarnation leaves the tip unproven, exactly like the single-row
+    rule refuses an untyped tip (CAL-02).
+    """
+    if len(rows) < 2 or not all(row.get("status") in TERMINAL_LANE_STATUSES for row in rows):
+        return None
+    if not all(type(row.get("id")) is int for row in rows):
+        return None
+    tasks = {row.get("task_ref") for row in rows}
+    if len(tasks) != 1:
+        return None
+    (task,) = tasks
+    if not isinstance(task, str) or not task:
+        return None
+    tips = set()
+    for row in rows:
+        recorded = row.get("branch_tip_sha")
+        if recorded is None or recorded == "":
+            continue
+        if (row.get("branch_tip_source") not in ("branch", "backfill") or not isinstance(recorded, str)
+                or not _HEX.fullmatch(recorded)):
+            return None
+        tips.add(recorded)
+    if len(tips) != 1:
+        return None
+    (tip,) = tips
+    if max(rows, key=lambda row: row["id"]).get("branch_tip_sha") != tip:
+        return None
+    identities = {(row.get("task_ref"), row.get("lane_id"), row.get("id")) for row in rows}
+    for issuer_task, issuer_lane, issuer_row in source_issuers:
+        if issuer_task is None:
+            continue  # a legacy unstamped receipt names no other incarnation
+        if not any((issuer_task, issuer_lane) == (row_task, row_lane) and issuer_row in (None, row_id)
+                   for row_task, row_lane, row_id in identities):
+            return None
+    return tip
+
+
+def _terminal_settled_sources(holders: list[Holder]) -> frozenset[tuple[str, str]]:
+    """``(task_ref, branch)`` for every holder settled and terminal for exactly one task (accounting only)."""
+    settled = set()
+    for holder in holders:
+        if (holder.unreadable or holder.in_flight or not holder.all_lanes_terminal or not holder.branch
+                or len(holder.lane_tasks) != 1 or not holder.lane_tasks[0]):
+            continue
+        settled.add((holder.lane_tasks[0], holder.branch))
+    return frozenset(settled)
 
 
 def _same_terminal_subject(incoming: Incoming, holder: Holder) -> bool:
@@ -1076,29 +1554,157 @@ def retained_subject_for(repo: Path, incoming: Incoming, incoming_tip: str | Non
     unreadable lineage, never skipped (CAL-02). Ancestry and distance are
     probed once per distinct head (``memo``). Runs before any lock (CON-21);
     never a hold input (rule R5): ``holder_blocks`` uses its own tip proof.
+
+    Probe cost stays O(1) in the receipt history (PERF-06): ancestry and
+    distance come from the walk's batched parent links (``_AncestryGraph``),
+    seeded once with the unlanded regions above the incoming tip, the released
+    final tips and the readable own heads. A released-source receipt whose
+    ancestry those links cannot answer meets the in-memory ``proof_base`` and
+    integration exclusions before any serial ``merge-base``. Every remaining
+    serial git probe is counted in ``Lineage.git_fallbacks``. The reference
+    walk (``memo[_REFERENCE_PROBES]``) keeps one git probe per question.
     """
+    calls = dict.fromkeys(_LINEAGE_GIT_KINDS, 0)
+    lineage = _retained_subject_lineage(repo, incoming, incoming_tip, receipts, incoming_paths,
+                                        integration=integration, incoming_tasks=incoming_tasks,
+                                        released_sources=released_sources, memo=memo, calls=calls)
+    return replace(lineage, git_fallbacks=calls)
+
+
+#: ``Lineage.git_fallbacks`` keys (see there).
+_LINEAGE_GIT_KINDS = ("merge_base", "rev_list_count", "commit_state", "batched")
+#: Memo flag of the reference walk (``accelerate=False``): per-question git probes, no in-memory graph.
+_REFERENCE_PROBES = "reference_probes"
+
+
+def _retained_subject_lineage(repo: Path, incoming: Incoming, incoming_tip: str | None,
+                              receipts: list[tuple[str, dict]], incoming_paths: tuple[str, ...] | None, *,
+                              integration: str | None, incoming_tasks: tuple[str, ...],
+                              released_sources: dict[str, str] | None, memo: dict | None,
+                              calls: dict[str, int]) -> Lineage:
+    """:func:`retained_subject_for`, counting every git subprocess it spawns into ``calls``."""
     tasks = tuple(sorted(set(incoming_tasks)))
     if incoming_tip is None:
         return Lineage("unknown", reason="subject_lineage_unreadable", incoming_tasks=tasks)
     memo = {} if memo is None else memo
     probes: dict = memo.setdefault("lineage", {})
+    reference = memo.get(_REFERENCE_PROBES) is True
+    landed_target = integration if integration is not None and _HEX.fullmatch(integration) else None
+    released_tips = sorted({tip for tip in (released_sources or {}).values()
+                            if isinstance(tip, str) and _HEX.fullmatch(tip)})
+    own_heads = sorted({receipt["source_head"] for _, receipt in receipts
+                        if incoming.branch and _short(receipt.get("source_branch")) == incoming.branch
+                        and isinstance(receipt.get("source_head"), str) and _HEX.fullmatch(receipt["source_head"])})
 
     def probe(key: tuple, run):
         if key not in probes:
             probes[key] = run()
         return probes[key]
 
+    def commit_state(head: str) -> str:
+        if head not in memo.get("states", {}):
+            calls["commit_state"] += 1
+        return _commit_state(repo, head, memo)
+
+    def ancestors_of(target: str, *, store: bool = False) -> frozenset[str] | None:
+        cached = memo.get(("ancestors", target), _MISSING)
+        if cached is _MISSING or (store and isinstance(cached, frozenset) and ("parents", target) not in memo):
+            calls["batched"] += 1
+        return _batch_integration_ancestors(repo, target, memo, store_parents=store)
+
     def _is_ancestor_batched(head: str, target: str, head_state: str | None) -> bool | None:
         key = ("ancestry", head, target)
         if key in probes:
             return probes[key]
         if head_state == "ok":
-            target_anc = _batch_integration_ancestors(repo, target, memo)
+            # The walk's integration keeps its parent links: the in-memory graph reuses them.
+            target_anc = ancestors_of(target, store=target == landed_target)
             if isinstance(target_anc, frozenset):
                 result = head in target_anc
                 probes[key] = result
                 return result
+        calls["merge_base"] += 1
         result = _ancestry(repo, head, target)
+        probes[key] = result
+        return result
+
+    graph_box: list[_AncestryGraph | None] = []
+
+    def ancestry_graph() -> _AncestryGraph | None:
+        """The walk's parent links, seeded once (one batched probe) with every root lineage asks about."""
+        if graph_box:
+            return graph_box[0]
+        graph = None
+        if not reference and landed_target is not None:
+            graph = memo.get(("ancestry_graph", landed_target))
+            if not isinstance(graph, _AncestryGraph):
+                ancestors_of(landed_target, store=True)
+                parents = memo.get(("parents", landed_target))
+                graph = _AncestryGraph(parents, None) if isinstance(parents, dict) else None
+                if graph is not None:
+                    memo[("ancestry_graph", landed_target)] = graph
+        if graph is not None:
+            states = memo.get("states", {})
+            untyped = {tip for tip in released_tips if tip not in states}
+            if untyped:
+                calls["batched"] += 1
+                _batch_commit_states(repo, untyped, memo)
+                states = memo.get("states", {})
+            # Only readable commits: one absent root would make the whole batch unreadable.
+            roots = {tip for tip in (*released_tips, *own_heads) if states.get(tip) == "ok"}
+            if states.get(incoming_tip) in (None, "ok"):
+                roots.add(incoming_tip)
+            roots = {root for root in roots if not graph.covers(root)}
+            region = None
+            if roots:
+                calls["batched"] += 1
+                region = _unlanded_graph(repo, roots, landed_target)
+                if region is None and incoming_tip in roots and len(roots) > 1:
+                    # An unreadable incoming tip must not cost the released tips their in-memory answer.
+                    calls["batched"] += 1
+                    region = _unlanded_graph(repo, roots - {incoming_tip}, landed_target)
+            if region is not None:
+                graph.seed(region)
+        graph_box.append(graph)
+        return graph
+
+    def released_in_memory(head: str, released_tip: str) -> bool | None:
+        """``head`` is an ancestor of the released final tip, from parent links only; ``None``: ask git."""
+        if head == released_tip:
+            return True
+        key = ("ancestry", head, released_tip)
+        if key in probes:
+            return probes[key]
+        graph = ancestry_graph()  # also types every released tip, in one batch
+        states = memo.get("states", {})
+        # Only readable commits: an absent head is unknown to git, never "not an ancestor".
+        if (graph is None or states.get(released_tip) != "ok"
+                or not (states.get(head) == "ok" or graph.covers(head))):
+            return None
+        result = graph.is_ancestor(head, released_tip)
+        if result is not None:
+            probes[key] = result
+        return result
+
+    def released_by_git(head: str, released_tip: str) -> bool:
+        key = ("ancestry", head, released_tip)
+        if key not in probes:
+            calls["merge_base"] += 1
+            probes[key] = _ancestry(repo, head, released_tip)
+        return probes[key] is True
+
+    def distance_to_tip(head: str) -> int | None:
+        """``git rev-list --count head...incoming_tip``: from parent links when covered, else one git probe."""
+        key = ("distance", head, incoming_tip)
+        if key in probes:
+            return probes[key]
+        result = 0 if head == incoming_tip else None
+        if result is None and not reference:
+            graph = ancestry_graph()
+            result = graph.symmetric_distance(head, incoming_tip) if graph is not None else None
+        if result is None:
+            calls["rev_list_count"] += 1
+            result = _rev_count(repo, f"{head}...{incoming_tip}")
         probes[key] = result
         return result
 
@@ -1144,7 +1750,7 @@ def retained_subject_for(repo: Path, incoming: Incoming, incoming_tip: str | Non
         ancestor = _is_ancestor_batched(head, incoming_tip, pre_state)
         if ancestor is None:
             if pre_state is None:
-                state = probe(("state", head), lambda: _commit_state(repo, head, memo))
+                state = probe(("state", head), lambda head=head: commit_state(head))
                 if state == _ABSENT and not own:
                     continue
             return Lineage("unknown", reason="subject_lineage_unreadable", incoming_tasks=tasks,
@@ -1152,27 +1758,44 @@ def retained_subject_for(repo: Path, incoming: Incoming, incoming_tip: str | Non
         if not ancestor and not own:
             continue
         if not ancestor and own and pre_state is None:
-            state = probe(("state", head), lambda: _commit_state(repo, head, memo))
+            state = probe(("state", head), lambda head=head: commit_state(head))
             if state != "ok":
                 return Lineage("unknown", reason="subject_lineage_unreadable", incoming_tasks=tasks,
                                receipts=(dict(receipt=name, subject=subject, source_head=head),))
+        issuer_task, issuer_lane, issuer_row = _receipt_source_issuer(receipt)
         row = dict(receipt=name, dispatch_id=identity.get("dispatch_id"), subject=subject,
                    source_branch=receipt.get("source_branch"), source_head=head,
                    has_source_task_subject=receipt.get("source_task_subject") is not None,
+                   source_task_ref=issuer_task, source_lane_id=issuer_lane, source_lane_row_id=issuer_row,
                    predicates_tried=["retained_subject_for"])
         receipt_task = _receipt_identity(receipt)[0]
         released_tip = (released_sources or {}).get(_short(receipt.get("source_branch")) or "")
+        released: bool | None = False
         if (released_tip is not None and subject != expected and not own
-                and (proven or bound_tasks) and receipt_task not in bound_tasks
-                and (head == released_tip or probe(("ancestry", head, released_tip),
-                                                   lambda: _ancestry(repo, head, released_tip)) is True)):
-            # A time-of-source scope stamp is unnecessary once the foreign
-            # lane's final tip and this receipt's ancestry have been resolved.
-            excluded.append(dict(row, excluded="released_source_tip"))
-            continue
+                and (proven or bound_tasks) and receipt_task not in bound_tasks):
+            released = released_in_memory(head, released_tip)
+            if released is None and reference:
+                released = released_by_git(head, released_tip)
+            if released is True:
+                # A time-of-source scope stamp is unnecessary once the foreign
+                # lane's final tip and this receipt's ancestry have been resolved.
+                excluded.append(dict(row, excluded="released_source_tip"))
+                continue
+        # ``None``: only a serial git probe can still release this receipt. The
+        # in-memory exclusions below run first; git is asked only when they keep
+        # the receipt, or before they would refuse the whole lineage (PERF-06).
+        deferred = released is None and released_tip is not None
+
+        def released_late(head: str = head, released_tip: str | None = released_tip,
+                          deferred: bool = deferred) -> bool:
+            return deferred and released_tip is not None and released_by_git(head, released_tip)
+
         if proven and subject != expected and not own:
             upstream = head == incoming.proof_base or _is_ancestor_batched(head, incoming.proof_base, pre_state)
             if upstream is None:
+                if released_late():
+                    excluded.append(dict(row, excluded="released_source_tip"))
+                    continue
                 return Lineage("unknown", reason="subject_lineage_unreadable", receipts=(row,), incoming_tasks=tasks)
             if upstream and head != incoming.proof_base:
                 excluded.append(dict(row, excluded="upstream_of_task_base"))
@@ -1184,6 +1807,9 @@ def retained_subject_for(repo: Path, incoming: Incoming, incoming_tip: str | Non
                     and scope is not None and not _overlap(set(_stamped_roots(receipt)), scope)):
                 landed = _is_ancestor_batched(head, integration, pre_state)
                 if landed is None:
+                    if released_late():
+                        excluded.append(dict(row, excluded="released_source_tip"))
+                        continue
                     return Lineage("unknown", reason="subject_lineage_unreadable", receipts=(row,),
                                    incoming_tasks=tasks)
                 if landed:
@@ -1194,11 +1820,17 @@ def retained_subject_for(repo: Path, incoming: Incoming, incoming_tip: str | Non
                 and (head != integration or (unbound and isinstance(receipt.get("source_task_subject"), dict)))):
             landed = _is_ancestor_batched(head, integration, pre_state)
             if landed is None:
+                if released_late():
+                    excluded.append(dict(row, excluded="released_source_tip"))
+                    continue
                 return Lineage("unknown", reason="subject_lineage_unreadable", receipts=(row,), incoming_tasks=tasks)
             if landed is True:
                 excluded.append(dict(row, excluded="landed_on_integration"))
                 continue
-        distance = probe(("distance", head, incoming_tip), lambda: _rev_count(repo, f"{head}...{incoming_tip}"))
+        if released_late():
+            excluded.append(dict(row, excluded="released_source_tip"))
+            continue
+        distance = distance_to_tip(head)
         if distance is None:
             return Lineage("unknown", reason="subject_lineage_unreadable", receipts=(row,), incoming_tasks=tasks)
         nearest.append((distance, name, dict(row, distance=distance), receipt_task))
@@ -1237,17 +1869,295 @@ def _declared_replacements(root: Path, branch: str, registered: list[dict]) -> f
             if isinstance(predecessors, list) else frozenset())
 
 
+_PROCESS_FACT_CACHE: BoundedShaFactCache | None = None
+_PROCESS_FACT_CACHE_LOCK = threading.Lock()
+
+
+def _process_fact_cache() -> BoundedShaFactCache:
+    """The process-memory SHA fact cache shared by every accelerated walk (bounded, PERF-04)."""
+    global _PROCESS_FACT_CACHE  # noqa: PLW0603 - one lazily built process-wide cache, guarded by its lock
+    with _PROCESS_FACT_CACHE_LOCK:
+        if _PROCESS_FACT_CACHE is None:
+            from .review_cycle_hold_cache import BoundedShaFactCache
+
+            _PROCESS_FACT_CACHE = BoundedShaFactCache()
+        return _PROCESS_FACT_CACHE
+
+
+class _SupersessionVerdicts:
+    """Bounded LRU of positively verified supersession candidates for one fact cache (PERF-04).
+
+    ``verdicts`` maps ``(store, verify_root, integration_sha, integration_branch,
+    branch, tip_sha, candidate_sha)`` to its mutable dependency: ``None`` when
+    the verdict is a pure function of those object names, ``_OPERATOR_PLAN``
+    for an operator-reviewed plan whose integration ref must still be
+    non-symbolic and name ``integration_sha`` on every hit, else ``(task_ref,
+    manifest_digest)`` for a landing declaration that must still read the same
+    on every hit. ``successors`` maps a carrier commit to its parsed landing
+    identity (an immutable object read). A negative or unreadable verification
+    is never stored (CAL-02).
+    """
+
+    def __init__(self, max_entries: int = 4096) -> None:
+        self._max = max_entries
+        self._lock = threading.Lock()
+        self.verdicts: OrderedDict[tuple, tuple[str, ...] | None] = OrderedDict()
+        self.successors: OrderedDict[tuple, object] = OrderedDict()
+        self.hits = self.misses = 0
+
+    def get(self, table: OrderedDict, key: tuple) -> object:
+        with self._lock:
+            if key not in table:
+                return _MISSING
+            table.move_to_end(key)
+            return table[key]
+
+    def put(self, table: OrderedDict, key: tuple, value: object) -> None:
+        with self._lock:
+            table[key] = value
+            table.move_to_end(key)
+            while len(table) > self._max:
+                table.popitem(last=False)
+
+    def discard(self, key: tuple) -> None:
+        with self._lock:
+            self.verdicts.pop(key, None)
+
+    def counted(self, hit: bool) -> bool:
+        with self._lock:
+            if hit:
+                self.hits += 1
+            else:
+                self.misses += 1
+        return hit
+
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            return dict(hits=self.hits, misses=self.misses, verdict_entries=len(self.verdicts),
+                        successor_entries=len(self.successors))
+
+
+#: Verdict dependency of an operator-reviewed plan: the live integration ref
+#: (non-symbolic, naming the keyed integration SHA), re-read on every hit.
+_OPERATOR_PLAN = ("operator_plan",)
+
+_SUPERSESSION_VERDICTS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_SUPERSESSION_VERDICTS_LOCK = threading.Lock()
+
+
+def _supersession_verdicts(cache: BoundedShaFactCache) -> _SupersessionVerdicts:
+    """The verdict store owned by ``cache``: it lives and dies with that fact cache."""
+    with _SUPERSESSION_VERDICTS_LOCK:
+        store = _SUPERSESSION_VERDICTS.get(cache)
+        if store is None:
+            store = _SUPERSESSION_VERDICTS[cache] = _SupersessionVerdicts()
+        return store
+
+
+def _manifest_digest(root: Path, task_ref: str) -> str | None:
+    """Digest of the declaration manifest the landing-declaration check reads; ``None`` if unreadable."""
+    from . import lane_supersede_auth as auth
+
+    manifest = auth.read_declaration_manifest(root, task_ref, deadline=time.monotonic() + _remaining(_GIT_TIMEOUT_S))
+    if not isinstance(manifest, dict):
+        return None
+    try:
+        encoded = json.dumps(manifest, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    except (TypeError, ValueError):
+        return None
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+class _FactCacheView:
+    """One walk's view of the SHA fact cache for one object store.
+
+    Only built over complete, unshallow storage with a resolved common dir, so
+    every stored value is a pure function of its full object names (SECD-05,
+    DATA-14). Unreadable answers are never stored (CAL-02). Hits and misses are
+    counted on this walk's timer, independent of concurrent walks.
+    """
+
+    def __init__(self, cache: BoundedShaFactCache, identity: str, timer: HoldWalkPhaseTimer) -> None:
+        self.cache, self.identity, self.timer = cache, identity, timer
+        self.verdicts = _supersession_verdicts(cache)
+
+    def _verdict_key(self, verify_root: Path, integration: str, integration_branch: str, branch: str, tip: str,
+                     commit: str) -> tuple | None:
+        if not (_HEX.fullmatch(integration) and _HEX.fullmatch(tip) and _HEX.fullmatch(commit)
+                and isinstance(branch, str) and branch and isinstance(integration_branch, str) and integration_branch):
+            return None  # only full object names key a verdict, never a movable name
+        return (self.identity, str(verify_root), integration, integration_branch, branch, tip, commit)
+
+    def verified_supersession(self, repo: Path, verify_root: Path, integration: str, integration_branch: str,
+                              branch: str, tip: str, commit: str, memo: dict | None = None) -> bool:
+        """Whether this exact candidate was verified before and its mutable dependency still reads the same.
+
+        An operator-plan hit re-reads the integration ref (once per walk via
+        ``memo``): a moved, symbolic, or unreadable ref discards the verdict so
+        the fresh verifier decides, fail-closed (CAL-02, SECD-05).
+        """
+        key = self._verdict_key(verify_root, integration, integration_branch, branch, tip, commit)
+        if key is None:
+            return False
+        dependency = self.verdicts.get(self.verdicts.verdicts, key)
+        if dependency == _OPERATOR_PLAN:
+            if _non_symbolic_ref_sha(repo, integration_branch, memo) != integration:
+                self.verdicts.discard(key)  # the reviewed integration ref changed: verify again
+                dependency = _MISSING
+        elif dependency is not _MISSING and dependency is not None and _manifest_digest(
+                verify_root, dependency[0]) != dependency[1]:
+            self.verdicts.discard(key)  # the declaration changed: verify again
+            dependency = _MISSING
+        hit = self.verdicts.counted(dependency is not _MISSING)
+        self.timer.count("cache_hits" if hit else "cache_misses")
+        return hit
+
+    def _carrier_successor(self, verify_root: Path, entry: object) -> object:
+        """The carrier's landing identity (``_MISSING``: unreadable, so nothing is stored)."""
+        from . import landing_log as log
+
+        carrier = getattr(entry, "ref", None)
+        if not isinstance(carrier, str) or not _HEX.fullmatch(carrier):
+            return _MISSING
+        key = (self.identity, str(verify_root), carrier)
+        found = self.verdicts.get(self.verdicts.successors, key)
+        if found is not _MISSING:
+            return found
+        token = log._EXACT_OBJECT_GRAPH.set(True)
+        try:
+            message, error = log._read_commit_message(verify_root, carrier, _remaining(_GIT_TIMEOUT_S))
+        finally:
+            log._EXACT_OBJECT_GRAPH.reset(token)
+        if error or message is None:
+            return _MISSING
+        successor = log._carrier_successor(message)
+        self.verdicts.put(self.verdicts.successors, key, successor)
+        return successor
+
+    def verify_supersession(self, repo: Path, verify_root: Path, integration: str, integration_branch: str,
+                            branch: str, tip: str, commit: str, message: str, entry: object, verify,
+                            memo: dict | None = None) -> bool:
+        """Run ``verify`` and store a positive verdict only with every input it read pinned.
+
+        An operator-plan candidate reads the integration ref: it is stored only
+        if that ref is still non-symbolic and names ``integration`` afterwards
+        (a fresh read, recorded in ``memo`` for this walk's later hits). A landing-declaration
+        carrier reads its task manifest: the manifest digest must match before
+        and after the verification, and is re-read on every hit.
+        """
+        from . import landing_log as log
+
+        key = self._verdict_key(verify_root, integration, integration_branch, branch, tip, commit)
+        if key is None:
+            return verify()
+        final = log._final_paragraph(message) or ()
+        if any(line.startswith(log.KEY_SUPERSEDE_PLAN + ":") for line in final):
+            verified = verify()
+            if verified and _non_symbolic_ref_sha(repo, integration_branch, memo, fresh=True) == integration:
+                self.verdicts.put(self.verdicts.verdicts, key, _OPERATOR_PLAN)
+            return verified
+        successor = self._carrier_successor(verify_root, entry)
+        if successor is _MISSING:
+            return verify()
+        if isinstance(successor, tuple):
+            task_ref = successor[0]
+            before = _manifest_digest(verify_root, task_ref)
+            verified = verify()
+            if verified and before is not None and _manifest_digest(verify_root, task_ref) == before:
+                self.verdicts.put(self.verdicts.verdicts, key, (task_ref, before))
+            return verified
+        verified = verify()
+        if verified:
+            self.verdicts.put(self.verdicts.verdicts, key, None)
+        return verified
+
+    def _counted(self, value: object) -> object:
+        self.timer.count("cache_misses" if value is None else "cache_hits")
+        return value
+
+    def diff(self, repo: Path, integration: str, tip: str) -> tuple[str, ...] | None:
+        paths = self._counted(self.cache.get_diff_paths(self.identity, integration, tip))
+        if paths is None:
+            paths = _changed(repo, integration, tip)
+            self.cache.put_diff_paths(self.identity, integration, tip, paths)
+        return paths
+
+    def load_diff(self, integration: str, tip: str, memo: dict) -> bool:
+        paths = self._counted(self.cache.get_diff_paths(self.identity, integration, tip))
+        if paths is None:
+            return False
+        memo[("changed", integration, tip)] = paths
+        return True
+
+    def store_diff(self, integration: str, tip: str, memo: dict) -> None:
+        self.cache.put_diff_paths(self.identity, integration, tip, memo.get(("changed", integration, tip)))
+
+    def tombstones(self, repo: Path, integration: str, memo: dict) -> dict:
+        key = ("supersession_index", integration)
+        if key in memo:
+            return memo[key]
+        index = self._counted(self.cache.get_tombstone_index(self.identity, integration))
+        if index is not None:
+            memo[key] = index
+            return index
+        index = _batch_supersession_candidates(repo, integration, memo)
+        if memo.get(("supersession_index_readable", integration)) is True:
+            self.cache.put_tombstone_index(self.identity, integration, index)
+        return index
+
+
+def _integration_sha(repo: Path, branch: str) -> str | None:
+    answer = _git(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}^{{commit}}")
+    integration = answer[1].decode().strip() if answer is not None and answer[0] == 0 else None
+    return integration if integration is not None and _HEX.fullmatch(integration) else None
+
+
 @hold_walk_budget()
-def take_snapshot(repo: Path, incoming: Incoming, *, orchestrator_root: Path | None = None) -> Snapshot:
-    """Read every input once, then run every git probe. Takes no lock."""
+def take_snapshot(repo: Path, incoming: Incoming, *, orchestrator_root: Path | None = None,
+                  accelerate: bool = True, fact_cache: BoundedShaFactCache | None = None) -> Snapshot:
+    """Read every input once, then run every git probe. Takes no lock.
+
+    The default walk is accelerated (implementation note opt1a): receipt and holder tips
+    are typed with one ``cat-file --batch-check``, landedness and containment
+    come from batched ``rev-list`` sets instead of per-tip ``merge-base``
+    probes, and diff paths plus the tombstone index come from a bounded
+    SHA-keyed fact cache (``fact_cache``, else the process cache). The cache is
+    bypassed on shallow or partial storage. An archived lane group is not
+    read. That needs every row terminal and landed, no receipt or incoming
+    match, and a canonical branch name that ``_lookup_live_ref`` resolves,
+    without reading, to an absent or settled ref. A name the reference walk
+    would read as unknown (``arch/../x``, ``a//b``) is never archived.
+    ``accelerate=False`` is the reference walk: full registry read, per-tip
+    probes, no fact cache. Both walks classify every holder they share
+    identically. Each archived holder would classify as
+    ``no_unlanded_commits`` on the reference walk (SECD-05, CAL-02).
+    ``Snapshot.metrics`` carries the walk's phase timings (PERF-06).
+    """
+    from .review_cycle_hold_cache import HoldWalkPhaseTimer
+
+    timer = HoldWalkPhaseTimer()
+    cache = (fact_cache if fact_cache is not None else _process_fact_cache()) if accelerate else None
+    with timer:
+        snapshot = _walk(repo, incoming, orchestrator_root, accelerate=accelerate, cache=cache, timer=timer)
+    return replace(snapshot, metrics=timer.metrics())
+
+
+def _walk(repo: Path, incoming: Incoming, orchestrator_root: Path | None, *, accelerate: bool,
+          cache: BoundedShaFactCache | None, timer: HoldWalkPhaseTimer) -> Snapshot:
     from workbay_handoff_mcp.config import RuntimeConfig
 
     from .review_cycle_dispatch import authority
 
     private = authority(repo)
     root = orchestrator_root or private.parent.parent
-    try:
-        lanes, discarded = _registry(RuntimeConfig.for_repo(root).db_path)
+    # The reference walk keeps one git probe per lineage question (no in-memory graph).
+    memo: dict = {} if accelerate else {_REFERENCE_PROBES: True}
+    integration: str | None = None
+    live_batch: tuple[dict[str, str], Path | None] | None = None
+    ancestors: frozenset[str] | None = None
+    archived = 0
+
+    def read_files():
         receipts, unreadable = _receipts(private / "review_cycle_dispatch")
         try:
             ledger_rows = _ledger_rows(_json_file(private / "review_cycle_ledger.json"))
@@ -1255,163 +2165,299 @@ def take_snapshot(repo: Path, incoming: Incoming, *, orchestrator_root: Path | N
             raise
         except (SnapshotContended, OSError, ValueError, TypeError):
             ledger_rows = None
+        return receipts, unreadable, ledger_rows
+
+    try:
+        if accelerate:
+            with timer.phase("registry"):
+                receipts, unreadable, ledger_rows = read_files()
+            with timer.phase("lineage"):
+                integration = _integration_sha(repo, incoming.integration_branch)
+                if integration is not None:
+                    found = _batch_integration_ancestors(repo, integration, memo, store_parents=True)
+                    ancestors = found if isinstance(found, frozenset) else None
+                live_batch = _batch_live_refs(repo)
+            with timer.phase("registry"):
+                query = None
+                if ancestors is not None and not unreadable:
+                    from .review_cycle_hold_cache import active_worktree_lanes_query, custody_branches
+
+                    custody = custody_branches(
+                        receipts=receipts, live_refs=live_batch, settled_tips=ancestors,
+                        incoming_branches=(incoming.branch, incoming.subject_branch, incoming.proof_subject))
+                    if custody is not None:
+                        query = active_worktree_lanes_query(custody=custody, settled_tips=ancestors,
+                                                            live_refs=live_batch)
+                counts: dict = {}
+                lanes, discarded = _registry(RuntimeConfig.for_repo(root).db_path, query, counts)
+                archived = counts.get("archived", 0)
+        else:
+            with timer.phase("registry"):
+                lanes, discarded = _registry(RuntimeConfig.for_repo(root).db_path)
+                receipts, unreadable, ledger_rows = read_files()
     except SnapshotContended:
         return Snapshot(incoming=incoming, integration_sha=None, incoming_paths=(), incoming_unreadable=False,
                         holders=(), contended=True)
-    manifest_cache: dict[str, dict | None] = {}
-    holders = _holders(root, lanes, receipts, unreadable, ledger_rows, manifest_cache=manifest_cache)
-    if incoming.row_id is None and incoming.task_ref and incoming.lane_id:
-        # Resolve the supplied identity against the same registry snapshot as the holders.
-        registrations = [row for row in lanes if (_short(row.get("branch")), row.get("task_ref"), row.get("lane_id"))
-                         == (_short(incoming.branch), incoming.task_ref, incoming.lane_id)]
-        if len(registrations) == 1:
-            incoming = replace(incoming, row_id=registrations[0]["id"])
-    registered = [row for row in lanes
-                  if _short(row.get("branch")) == incoming.branch and row.get("lane_kind") != "review"]
-    incoming = replace(incoming, supersedes=_declared_replacements(root, incoming.branch, registered))
-    incoming_tasks = tuple(sorted({row["task_ref"] for row in registered if isinstance(row.get("task_ref"), str)}))
-    if incoming.owned_roots is None:
-        # A registered incoming lane declares its scope in the registry/manifest.
-        declared = set()
-        for row in registered:
-            declared.update(
-                _manifest_roots(root, row.get("task_ref"), row.get("lane_id"), cache=manifest_cache)
-                or _binding_roots(row)
-            )
-        if declared:
-            incoming = replace(incoming, owned_roots=tuple(sorted(declared)))
-    memo: dict = {}
+    with timer.phase("holders"):
+        manifest_cache: dict[str, dict | None] = {}
+        holders = _holders(root, lanes, receipts, unreadable, ledger_rows, manifest_cache=manifest_cache)
+        if incoming.row_id is None and incoming.task_ref and incoming.lane_id:
+            # Resolve the supplied identity against the same registry snapshot as the holders.
+            registrations = [row for row in lanes
+                             if (_short(row.get("branch")), row.get("task_ref"), row.get("lane_id"))
+                             == (_short(incoming.branch), incoming.task_ref, incoming.lane_id)]
+            if len(registrations) == 1:
+                incoming = replace(incoming, row_id=registrations[0]["id"])
+        registered = [row for row in lanes
+                      if _short(row.get("branch")) == incoming.branch and row.get("lane_kind") != "review"]
+        incoming = replace(incoming, supersedes=_declared_replacements(root, incoming.branch, registered))
+        incoming_tasks = tuple(sorted({row["task_ref"] for row in registered if isinstance(row.get("task_ref"), str)}))
+        incoming_lane_identities = tuple(sorted(
+            {(row["task_ref"], row["lane_id"], row.get("id") if type(row.get("id")) is int else None,
+              row.get("status") in TERMINAL_LANE_STATUSES)
+             for row in registered
+             if isinstance(row.get("task_ref"), str) and row["task_ref"]
+             and isinstance(row.get("lane_id"), str) and row["lane_id"]},
+            key=lambda item: (item[0], item[1], -1 if item[2] is None else item[2], item[3])))
+        if incoming.owned_roots is None:
+            # A registered incoming lane declares its scope in the registry/manifest.
+            declared = set()
+            for row in registered:
+                declared.update(
+                    _manifest_roots(root, row.get("task_ref"), row.get("lane_id"), cache=manifest_cache)
+                    or _binding_roots(row)
+                )
+            if declared:
+                incoming = replace(incoming, owned_roots=tuple(sorted(declared)))
 
-    answer = _git(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{incoming.integration_branch}^{{commit}}")
-    integration = answer[1].decode().strip() if answer is not None and answer[0] == 0 else None
-    if integration is not None and not _HEX.fullmatch(integration):
-        integration = None
+    with timer.phase("lineage"):
+        if not accelerate:
+            integration = _integration_sha(repo, incoming.integration_branch)
+        # The pinned review source wins; otherwise the incoming branch ref, then HEAD.
+        refs = [incoming.tip_ref] if incoming.tip_ref != "HEAD" else (
+            ([f"refs/heads/{incoming.branch}"] if incoming.branch else []) + ["HEAD"])
+        incoming_tip = None
+        for ref in refs:
+            tip = _git(repo, "rev-parse", "--verify", "--quiet", ref + "^{commit}")
+            if tip is not None and tip[0] == 0 and _HEX.fullmatch(tip[1].decode().strip()):
+                incoming_tip = tip[1].decode().strip()
+                break
     incoming_paths: tuple[str, ...] = ()
     incoming_unreadable = False
     facts = {}
     released_sources: dict[str, str] = {}
-    # The pinned review source wins; otherwise the incoming branch ref, then HEAD.
-    refs = [incoming.tip_ref] if incoming.tip_ref != "HEAD" else (
-        ([f"refs/heads/{incoming.branch}"] if incoming.branch else []) + ["HEAD"])
-    incoming_tip = None
-    for ref in refs:
-        tip = _git(repo, "rev-parse", "--verify", "--quiet", ref + "^{commit}")
-        if tip is not None and tip[0] == 0 and _HEX.fullmatch(tip[1].decode().strip()):
-            incoming_tip = tip[1].decode().strip()
-            break
     if integration is not None:
-        changed = _changed(repo, integration, incoming_tip) if incoming_tip else None
+        view = None
+        if cache is not None:
+            if "complete" not in memo:
+                memo["complete"] = _storage_complete(repo)
+            common_dir = live_batch[1] if live_batch is not None else None
+            if memo["complete"] and common_dir is not None:
+                try:
+                    identity = str(Path(common_dir).resolve())
+                except OSError:
+                    identity = None
+                if identity:
+                    view = _FactCacheView(cache, identity, timer)
+        with timer.phase("git_diff"):
+            if not incoming_tip:
+                changed = None
+            elif view is not None:
+                changed = view.diff(repo, integration, incoming_tip)
+            else:
+                changed = _changed(repo, integration, incoming_tip)
         if changed is None:
             incoming_unreadable = True
         else:
             incoming_paths = changed
-        candidate_shas: set[str] = set()
-        for _, receipt in receipts:
-            head = receipt.get("source_head")
-            if isinstance(head, str) and _HEX.fullmatch(head):
-                candidate_shas.add(head)
-        live_batch = _batch_live_refs(repo)
-        holder_live: dict[tuple[str, str, str], str | None] = {}
-        for holder in holders:
-            _remaining(_HOLD_WALK_BUDGET_S)
-            if holder.unreadable or _is_self(incoming, holder):
-                continue
-            live = _lookup_live_ref(repo, holder.branch, live_batch)
-            holder_live[holder.key] = live
-            if live is not None and live != _UNREADABLE:
-                candidate_shas.add(live)
-            for tip_sha in holder.recorded_tips:
-                if _HEX.fullmatch(tip_sha):
-                    candidate_shas.add(tip_sha)
-        _batch_commit_states(repo, candidate_shas, memo)
-        ancestors = _batch_integration_ancestors(repo, integration, memo)
+        with timer.phase("holders"):
+            candidate_shas: set[str] = set()
+            for _, receipt in receipts:
+                head = receipt.get("source_head")
+                if isinstance(head, str) and _HEX.fullmatch(head):
+                    candidate_shas.add(head)
+            if not accelerate:
+                live_batch = _batch_live_refs(repo)
+            holder_live: dict[tuple[str, str, str], str | None] = {}
+            for holder in holders:
+                _remaining(_HOLD_WALK_BUDGET_S)
+                if holder.unreadable or _is_self(incoming, holder):
+                    continue
+                live = _lookup_live_ref(repo, holder.branch, live_batch)
+                holder_live[holder.key] = live
+                if live is not None and live != _UNREADABLE:
+                    candidate_shas.add(live)
+                for tip_sha in holder.recorded_tips:
+                    if _HEX.fullmatch(tip_sha):
+                        candidate_shas.add(tip_sha)
+        with timer.phase("lineage"):
+            if accelerate:
+                from .review_cycle_hold_cache import batch_receipt_commit_states
+
+                batch_receipt_commit_states(repo, ({"source_head": sha} for sha in sorted(candidate_shas)), memo)
+            else:
+                _batch_commit_states(repo, candidate_shas, memo)
+            found = _batch_integration_ancestors(repo, integration, memo, store_parents=True)
+            ancestors = found if isinstance(found, frozenset) else None
+            # Accelerated containment: one rev-list of the unlanded region above
+            # every unlanded observed tip that has other readable recorded tips.
+            # Landed recorded tips resolve through that region's boundary parents
+            # in the integration's own parent links, already read with
+            # ``ancestors`` (no per-tip ``merge-base --is-ancestor``).
+            graph: dict[str, tuple[str, ...]] | None = None
+            graph_roots: set[str] = set()
+            ancestry: _AncestryGraph | None = None
+            if accelerate and ancestors is not None:
+                states = memo.get("states", {})
+                for holder in holders:
+                    if holder.key not in holder_live:
+                        continue
+                    live = holder_live[holder.key]
+                    observed = holder.terminal_tip if live is None else live
+                    if (observed is None or states.get(observed) != "ok" or observed in ancestors
+                            or not any(tip != observed and states.get(tip) == "ok" for tip in holder.recorded_tips)):
+                        continue
+                    graph_roots.add(observed)
+                # Lineage distance asks about the incoming tip: seed its unlanded
+                # region in the same one probe (``retained_subject_for``, PERF-06).
+                seed_roots = set(graph_roots)
+                if (graph_roots and incoming_tip is not None and incoming_tip not in ancestors
+                        and states.get(incoming_tip) in (None, "ok")):
+                    seed_roots.add(incoming_tip)
+                if graph_roots:
+                    graph = _unlanded_graph(repo, seed_roots, integration)
+                    if graph is None and seed_roots != graph_roots:
+                        graph = _unlanded_graph(repo, graph_roots, integration)
+                parents = memo.get(("parents", integration))
+                if isinstance(parents, dict):
+                    ancestry = _AncestryGraph(parents, graph)
+                    memo[("ancestry_graph", integration)] = ancestry
+        reach: dict[str, set[str]] = {}
+
+        def contained(tip_sha: str, observed: str) -> bool:
+            """``tip_sha`` (readable) is an ancestor of ``observed``: earlier work adds no custody."""
+            if accelerate and ancestors is not None and tip_sha not in ancestors:
+                if observed in ancestors:
+                    return False  # an unlanded commit is never an ancestor of a landed one
+                if graph is not None and observed in graph_roots:
+                    return _graph_reaches(graph, observed, tip_sha, reach)
+            elif (accelerate and ancestors is not None and ancestry is not None and observed not in ancestors
+                    and observed in graph_roots):
+                # A landed tip under an unlanded observed tip: observed -> boundary -> tip in memory.
+                known = ancestry.is_ancestor(tip_sha, observed)
+                if known is not None:
+                    return known
+            return _is_ancestor(repo, tip_sha, observed)
+
         supersession_index: dict | None = None
+
+        def index() -> dict:
+            nonlocal supersession_index
+            if supersession_index is None:
+                with timer.phase("tombstone_index"):
+                    supersession_index = (view.tombstones(repo, integration, memo) if view is not None
+                                          else _batch_supersession_candidates(repo, integration, memo))
+            return supersession_index
+
         pending_holders: list[tuple[Holder, str | None, str | None, list[tuple[str, TipFacts | None]]]] = []
         tips_needing_diff: set[str] = set()
-        for holder in holders:
-            _remaining(_HOLD_WALK_BUDGET_S)
-            if holder.key not in holder_live:
-                continue
-            live = holder_live[holder.key]
-            if (incoming_tip is not None and _same_terminal_subject(incoming, holder)
-                    and _subject_tips_ancestral(repo, holder, live, incoming_tip)):
-                facts[holder.key] = HolderFacts(live=live, tips=(), subject_tips_ancestral=True)
-                continue
-            # After reaping, only an authenticated terminal row can supply the
-            # final tip. A dangling ref or a receipt head alone cannot.
-            observed = holder.terminal_tip if live is None else live
-            known = [observed] if observed is not None and observed != _UNREADABLE else []
-            for tip_sha in holder.recorded_tips:
-                if _HEX.fullmatch(tip_sha) and tip_sha not in known:
-                    known.append(tip_sha)
-            resolved_tips: list[tuple[str, TipFacts | None]] = []
-            for tip_sha in known:
-                state = _commit_state(repo, tip_sha, memo)
-                # Earlier receipts contained in the observed final tip add no custody.
-                if (observed is not None and observed != _UNREADABLE and tip_sha != observed
-                        and state == "ok"
-                        and not (isinstance(ancestors, frozenset) and tip_sha in ancestors and observed in ancestors)
-                        and _is_ancestor(repo, tip_sha, observed)):
+        short_circuited = 0
+        with timer.phase("holders"):
+            for holder in holders:
+                _remaining(_HOLD_WALK_BUDGET_S)
+                if holder.key not in holder_live:
                     continue
-                if state == _REPLACED:
-                    resolved_tips.append((tip_sha, TipFacts(tip_sha, "ok", landed=False, paths=())))
+                live = holder_live[holder.key]
+                if (incoming_tip is not None and _same_terminal_subject(incoming, holder)
+                        and _subject_tips_ancestral(repo, holder, live, incoming_tip)):
+                    facts[holder.key] = HolderFacts(live=live, tips=(), subject_tips_ancestral=True)
                     continue
-                if state != "ok":
-                    resolved_tips.append((tip_sha, TipFacts(tip_sha, state)))
-                    continue
-                if isinstance(ancestors, frozenset):
-                    if tip_sha in ancestors:
-                        fact = TipFacts(tip_sha, "ok", landed=True)
-                        if tip_sha == observed == holder.terminal_tip:
-                            released_sources[holder.branch] = tip_sha
-                        resolved_tips.append((tip_sha, fact))
+                # After reaping, only an authenticated terminal row can supply the
+                # final tip. A dangling ref or a receipt head alone cannot.
+                observed = holder.terminal_tip if live is None else live
+                known = [observed] if observed is not None and observed != _UNREADABLE else []
+                for tip_sha in holder.recorded_tips:
+                    if _HEX.fullmatch(tip_sha) and tip_sha not in known:
+                        known.append(tip_sha)
+                resolved_tips: list[tuple[str, TipFacts | None]] = []
+                for tip_sha in known:
+                    state = _commit_state(repo, tip_sha, memo)
+                    # Earlier receipts contained in the observed final tip add no custody.
+                    if (observed is not None and observed != _UNREADABLE and tip_sha != observed
+                            and state == "ok"
+                            and not (ancestors is not None and tip_sha in ancestors and observed in ancestors)
+                            and contained(tip_sha, observed)):
+                        short_circuited += 1
                         continue
-                    superseded = False
-                    if tip_sha == observed:
-                        if supersession_index is None:
-                            supersession_index = _batch_supersession_candidates(repo, integration, memo)
-                        superseded = _pinned_supersession(
-                            repo, holder.branch, tip_sha, integration,
-                            incoming.integration_branch, root,
-                            supersession_index=supersession_index,
-                        )
-                    if superseded:
-                        released_sources[holder.branch] = tip_sha
-                        resolved_tips.append((tip_sha, TipFacts(tip_sha, "ok", landed=False, paths=(), superseded=True)))
-                        continue
-                    if any(discard_decision_id(task, lane, tip_sha) in discarded
-                           for task, lane in holder.lane_identities):
+                    if state == _REPLACED:
                         resolved_tips.append((tip_sha, TipFacts(tip_sha, "ok", landed=False, paths=())))
                         continue
-                    tips_needing_diff.add(tip_sha)
-                    resolved_tips.append((tip_sha, None))
-                else:
-                    resolved_tips.append((tip_sha, None))
-            pending_holders.append((holder, live, observed, resolved_tips))
+                    if state != "ok":
+                        resolved_tips.append((tip_sha, TipFacts(tip_sha, state)))
+                        continue
+                    if ancestors is not None:
+                        if tip_sha in ancestors:
+                            fact = TipFacts(tip_sha, "ok", landed=True)
+                            if tip_sha == observed == holder.terminal_tip:
+                                released_sources[holder.branch] = tip_sha
+                            resolved_tips.append((tip_sha, fact))
+                            short_circuited += 1
+                            continue
+                        superseded = False
+                        if tip_sha == observed:
+                            superseded = _pinned_supersession(
+                                repo, holder.branch, tip_sha, integration,
+                                incoming.integration_branch, root,
+                                supersession_index=index(), view=view, memo=memo,
+                            )
+                        if superseded:
+                            released_sources[holder.branch] = tip_sha
+                            resolved_tips.append(
+                                (tip_sha, TipFacts(tip_sha, "ok", landed=False, paths=(), superseded=True)))
+                            short_circuited += 1
+                            continue
+                        if any(discard_decision_id(task, lane, tip_sha) in discarded
+                               for task, lane in holder.lane_identities):
+                            resolved_tips.append((tip_sha, TipFacts(tip_sha, "ok", landed=False, paths=())))
+                            short_circuited += 1
+                            continue
+                        tips_needing_diff.add(tip_sha)
+                        resolved_tips.append((tip_sha, None))
+                    else:
+                        resolved_tips.append((tip_sha, None))
+                pending_holders.append((holder, live, observed, resolved_tips))
+        timer.count("short_circuited_tips", short_circuited)
+        timer.count("unlanded_tips", len(tips_needing_diff))
         if tips_needing_diff:
-            _batch_changed(repo, integration, sorted(tips_needing_diff), memo)
-        for holder, live, observed, resolved_tips in pending_holders:
-            _remaining(_HOLD_WALK_BUDGET_S)
-            tips = []
-            for tip_sha, pre_fact in resolved_tips:
-                if pre_fact is not None:
-                    tips.append(pre_fact)
-                    continue
-                fact = _tip_facts(repo, integration, tip_sha, memo)
-                if (fact.state == "ok" and fact.landed is False and tip_sha == observed
-                        and not isinstance(ancestors, frozenset)):
-                    if supersession_index is None:
-                        supersession_index = _batch_supersession_candidates(repo, integration, memo)
-                    if _pinned_supersession(
-                        repo, holder.branch, tip_sha, integration,
-                        incoming.integration_branch, root,
-                        supersession_index=supersession_index,
-                    ):
+            with timer.phase("git_diff"):
+                pending = sorted(tips_needing_diff)
+                if view is not None:
+                    pending = [tip for tip in pending if not view.load_diff(integration, tip, memo)]
+                if pending:
+                    _batch_changed(repo, integration, pending, memo)
+                    if view is not None:
+                        for tip in pending:
+                            view.store_diff(integration, tip, memo)
+        with timer.phase("holders"):
+            for holder, live, observed, resolved_tips in pending_holders:
+                _remaining(_HOLD_WALK_BUDGET_S)
+                tips = []
+                for tip_sha, pre_fact in resolved_tips:
+                    if pre_fact is not None:
+                        tips.append(pre_fact)
+                        continue
+                    fact = _tip_facts(repo, integration, tip_sha, memo)
+                    if (fact.state == "ok" and fact.landed is False and tip_sha == observed
+                            and ancestors is None and _pinned_supersession(
+                                repo, holder.branch, tip_sha, integration,
+                                incoming.integration_branch, root,
+                                supersession_index=index(), view=view, memo=memo,
+                            )):
                         fact = replace(fact, superseded=True)
-                if fact.superseded or (fact.landed and tip_sha == observed == holder.terminal_tip):
-                    released_sources[holder.branch] = tip_sha
-                tips.append(fact)
-            facts[holder.key] = HolderFacts(live=live, tips=tuple(tips))
+                    if fact.superseded or (fact.landed and tip_sha == observed == holder.terminal_tip):
+                        released_sources[holder.branch] = tip_sha
+                    tips.append(fact)
+                facts[holder.key] = HolderFacts(live=live, tips=tuple(tips))
     own = []
     for name, receipt in receipts:
         identity = receipt.get("identity") if isinstance(receipt.get("identity"), dict) else {}
@@ -1421,13 +2467,26 @@ def take_snapshot(repo: Path, incoming: Incoming, *, orchestrator_root: Path | N
                             source_branch=receipt["source_branch"], source_head=receipt["source_head"],
                             has_source_task_subject=receipt.get("source_task_subject") is not None,
                             predicates_tried=["direct_match"]))
-    lineage = retained_subject_for(repo, incoming, incoming_tip, receipts,
-                                   None if incoming_unreadable or integration is None else incoming_paths,
-                                   integration=integration, incoming_tasks=incoming_tasks,
-                                   released_sources=released_sources, memo=memo)
+    with timer.phase("lineage"):
+        lineage = retained_subject_for(repo, incoming, incoming_tip, receipts,
+                                       None if incoming_unreadable or integration is None else incoming_paths,
+                                       integration=integration, incoming_tasks=incoming_tasks,
+                                       released_sources=released_sources, memo=memo)
+        # Only a receipt's source or charged subject branch is ever looked up
+        # (``_terminal_same_task_continuation``); both walks keep exactly those
+        # rows, while archived groups exist on the reference walk alone.
+        lineage_branches = {_short(incoming.branch), _short(incoming.subject_branch), _short(incoming.proof_subject)}
+        for _, receipt in receipts:
+            identity = receipt.get("identity") if isinstance(receipt.get("identity"), dict) else {}
+            lineage_branches.update((_short(receipt.get("source_branch")), _short(identity.get("subject_branch"))))
+        lineage_branches.discard(None)
+        settled = frozenset(item for item in _terminal_settled_sources(holders) if item[1] in lineage_branches)
+        lineage = replace(lineage, terminal_settled_sources=settled,
+                          incoming_lane_identities=incoming_lane_identities)
     return Snapshot(incoming=incoming, integration_sha=integration, incoming_paths=incoming_paths,
                     incoming_unreadable=incoming_unreadable, holders=tuple(sorted(holders, key=lambda h: h.key)),
-                    facts=facts, discarded=frozenset(discarded), own_receipts=tuple(own), lineage=lineage)
+                    facts=facts, discarded=frozenset(discarded), own_receipts=tuple(own), lineage=lineage,
+                    archived_lanes=archived)
 
 
 # ---------------------------------------------------------------- the decision (pure)
@@ -1519,13 +2578,17 @@ def holder_blocks(snapshot: Snapshot, incoming: Incoming, holder: Holder) -> Hol
 
 
 def evaluate_holds(repo: Path, incoming: Incoming, *, orchestrator_root: Path | None = None,
-                   own: list | None = None, lineage: list | None = None) -> list[HolderBlock]:
+                   own: list | None = None, lineage: list | None = None,
+                   metrics: dict | None = None) -> list[HolderBlock]:
     """Every holder's decision, sorted by (task, lane, branch).
 
-    ``own`` receives the own receipts and ``lineage`` the round-accounting
-    :class:`Lineage` (both from the same lock-free snapshot)."""
+    ``own`` receives the own receipts, ``lineage`` the round-accounting
+    :class:`Lineage` (both from the same lock-free snapshot) and ``metrics`` the
+    walk's ``HoldWalkPhaseTimer`` phase timings and counters."""
     with hold_walk_budget():
         snapshot = take_snapshot(repo, incoming, orchestrator_root=orchestrator_root)
+        if metrics is not None:
+            metrics.update(snapshot.metrics)
         if snapshot.contended:
             return [holder_blocks(snapshot, snapshot.incoming, Holder(
                 branch="", task_ref=None, lane_id=None, lane_status=None, owned_roots=(), lane_tips=(),

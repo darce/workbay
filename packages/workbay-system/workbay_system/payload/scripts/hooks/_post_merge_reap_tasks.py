@@ -682,6 +682,13 @@ def _reap_review_stage_safe(
         kwargs = {}
         if "deadline" in parameters:
             kwargs["deadline"] = deadline
+        if "max_batch" in parameters:
+            from workbay_orchestrator_mcp.orchestration.review_stage_reap import (  # noqa: PLC0415
+                REVIEW_STAGE_DEFAULT_MAX_BATCH,
+            )
+
+            # Bound actuations explicitly; the rest defers to the wake worker [RES-02].
+            kwargs["max_batch"] = REVIEW_STAGE_DEFAULT_MAX_BATCH
         if "schedule_candidates" in parameters:
             kwargs["schedule_candidates"] = schedule
         elif current_worktree != repo:
@@ -738,7 +745,14 @@ def _reap_review_stage_safe(
         reason = result.get("error") or first.get("reason") or "ok!=True"
         detail = result.get("detail") or first.get("detail") or ""
         _report_sweep_failure(phase, f"{reason} failures={len(failures)} branch={first.get('branch', '-')} {detail}")
-    if result.get("cleanup_pending"):
+    if (
+        result.get("ok") is True
+        and result.get("cleanup_pending") == "review_stage_backlog"
+        and not result.get("fence_release")
+    ):
+        # A bounded deferral is routine backlog, not a failure: console only [SECD-05].
+        print(f"post-merge-reap: {phase}: deferred {result.get('deferred')}", file=sys.stderr)
+    elif result.get("cleanup_pending"):
         _report_sweep_failure(
             phase, f"cleanup_pending={result['cleanup_pending']} fence_release={result.get('fence_release')}"
         )

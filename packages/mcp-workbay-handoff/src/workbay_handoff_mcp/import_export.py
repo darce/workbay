@@ -15,6 +15,7 @@ import re
 import shlex
 import sqlite3
 import subprocess
+import tempfile
 import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -66,6 +67,7 @@ from .git_merge import branch_is_merged
 from .lane_close_evidence import OPENINGS as _PRIVATE_CLOSE_OPENINGS_TABLE
 from .lane_close_evidence import TABLE as _PRIVATE_CLOSE_EVIDENCE_TABLE
 from .lane_landing_proof import (
+    DISCARD_DECISION_PREFIX,
     LANDING_PROBE_STALE,
     StaleLandingProbe,
     fenced_unlanded,
@@ -95,10 +97,13 @@ from .shared_primitives import (
 )
 from .shared_schema import (
     REVIEW_FINDINGS_MIRRORED_COLUMNS,
+    WORKTREE_LANES_ARCHIVE_OWN_COLUMNS,
+    WORKTREE_LANES_ARCHIVE_TABLE,
     _add_column_if_missing,
     _get_db_connection,
     _open_bounded_roster_read_connection,
     _retained_registration_store,
+    _sqlite_table_exists,
     archive_terminal_review_findings,
     connect_handoff_db,
     review_history_unavailable,
@@ -457,6 +462,17 @@ def registration_history(conn: sqlite3.Connection, task_ref: str | None = None) 
     where = " WHERE task_ref = ?" if task_ref is not None else ""
     args = (task_ref,) if task_ref is not None else ()
     rows = {row["id"]: dict(row) for row in conn.execute("SELECT * FROM worktree_lanes" + where, args)}
+    # Opt 1C archived rows are removed registrations by their preserved local
+    # row id; the archive's own bookkeeping columns are not lane fields.
+    archived_rows = []
+    if _sqlite_table_exists(conn, WORKTREE_LANES_ARCHIVE_TABLE):
+        for archived in conn.execute(f"SELECT * FROM {WORKTREE_LANES_ARCHIVE_TABLE}" + where, args):
+            item = dict(archived)
+            source_id = item.get("source_lane_row_id")
+            if type(source_id) is not int or source_id <= 0:
+                raise ValueError("invalid archived lane registration")
+            lane = {key: value for key, value in item.items() if key not in WORKTREE_LANES_ARCHIVE_OWN_COLUMNS}
+            archived_rows.append(dict(lane, id=source_id))
 
     def include(row: dict):
         existing = rows.get(row["id"])
@@ -466,6 +482,8 @@ def registration_history(conn: sqlite3.Connection, task_ref: str | None = None) 
             raise ValueError("conflicting retained lane registration")
 
     # The row at removal supersedes a snapshot taken while it was still live.
+    for row in archived_rows:
+        include(row)
     tables = ["task_archives"]
     if _retained_registration_store(conn):
         tables.insert(0, "retained_registration_snapshots")
@@ -930,6 +948,410 @@ def export_handoff_state(
             },
         },
         task_ref=resolved_task_ref,
+        artifacts=[{"type": "file", "path": str(destination)}],
+    )
+
+
+# GitHub #44: reader-scoped, PII-scrubbed SQLite replay fixture.
+#
+# A replay fixture is a standalone SQLite file a replay reader can query in
+# place of handoff.db. It is built from an allowlist, never by copying the
+# source schema: the source tables carry FTS-sync, embedding-dirty and
+# taxonomy triggers that fan free text out into other tables, so a schema or
+# page copy would leak exactly what the scrub removes. Only the allowlisted
+# columns of the allowlisted tables are read; everything else is never selected.
+#
+# The readers are the review-cycle hold walk (lane identity/tip columns,
+# notes.task_subject.owned_paths, and the discard decision set) and the
+# landing proof (lane identity/tip columns and exact discard decision ids).
+# Columns neither reader consumes are default-denied to a fixed value
+# [SECD-05]; the discard prefix is the one the readers own, never a copy [OBS-24].
+REPLAY_FIXTURE_READER_SCOPE_VERSION = 1
+REPLAY_FIXTURE_ALLOWED_TABLES: tuple[str, ...] = ("worktree_lanes", "decisions")
+REPLAY_FIXTURE_DISCARD_DECISION_PREFIX = DISCARD_DECISION_PREFIX
+REPLAY_FIXTURE_REDACTED = "[redacted]"
+# Lane notes keep only the producer's task_subject binding keys a reader may
+# consume, each type-checked; free text, other envelope keys and the binding's
+# changed_files list never reach the fixture.
+REPLAY_FIXTURE_TASK_SUBJECT_FIELD = "task_subject"
+_REPLAY_TASK_SUBJECT_TEXT_KEYS = ("task_ref", "lane_id", "subject_branch", "integration_branch")
+_REPLAY_TASK_SUBJECT_SHA_KEYS = ("base_sha", "tip_sha")
+_REPLAY_TASK_SUBJECT_PATH_LIST_KEYS = ("owned_paths",)
+_REPLAY_HEX40 = re.compile(r"[0-9a-f]{40}")
+
+_REPLAY_FIXTURE_TOOL = "export_reader_scoped_replay_fixture"
+_REPLAY_KEEP = "keep"
+_REPLAY_SCRUB = "scrub"  # always redacted
+_REPLAY_SCRUB_NOTES = "scrub_notes"  # task_subject-only unless scrub_lane_notes=False
+_REPLAY_BLANK = "blank"  # unconsumed text: always ''
+_REPLAY_EMPTY_JSON_LIST = "empty_json_list"  # unconsumed JSON list: always '[]'
+_REPLAY_DENY_VALUES: Mapping[str, str] = MappingProxyType({_REPLAY_BLANK: "", _REPLAY_EMPTY_JSON_LIST: "[]"})
+
+# Per table: (column, fixture declaration, handling). Order is the fixture column order.
+_REPLAY_FIXTURE_COLUMNS: Mapping[str, tuple[tuple[str, str, str], ...]] = MappingProxyType(
+    {
+        "worktree_lanes": (
+            ("id", "INTEGER PRIMARY KEY", _REPLAY_KEEP),
+            ("task_ref", "TEXT NOT NULL", _REPLAY_KEEP),
+            ("lane_id", "TEXT NOT NULL", _REPLAY_KEEP),
+            ("title", "TEXT", _REPLAY_BLANK),
+            ("objective", "TEXT", _REPLAY_BLANK),
+            ("worktree_path", "TEXT NOT NULL", _REPLAY_KEEP),
+            ("branch", "TEXT NOT NULL", _REPLAY_KEEP),
+            ("owner_agent", "TEXT", _REPLAY_KEEP),
+            ("model", "TEXT", _REPLAY_KEEP),
+            ("backend", "TEXT", _REPLAY_KEEP),
+            ("reasoning_effort", "TEXT", _REPLAY_KEEP),
+            ("speed", "TEXT", _REPLAY_KEEP),
+            ("tier", "TEXT", _REPLAY_KEEP),
+            ("status", "TEXT NOT NULL", _REPLAY_KEEP),
+            ("lane_kind", "TEXT NOT NULL", _REPLAY_KEEP),
+            ("branch_tip_sha", "TEXT", _REPLAY_KEEP),
+            ("branch_tip_observed_at", "TEXT", _REPLAY_KEEP),
+            ("branch_tip_source", "TEXT", _REPLAY_KEEP),
+            ("landing_commit_sha", "TEXT", _REPLAY_KEEP),
+            ("notes", "TEXT", _REPLAY_SCRUB_NOTES),
+            ("created_at", "TEXT NOT NULL", _REPLAY_KEEP),
+            ("updated_at", "TEXT NOT NULL", _REPLAY_KEEP),
+            ("test_cmd", "TEXT", _REPLAY_BLANK),
+            ("identity_seq", "INTEGER", _REPLAY_KEEP),
+            # Orchestrator custody holder record (host, pid, absolute lock path,
+            # lock dev/ino, live fence token); no reader consumes it, so only
+            # its nullness (fenced / unfenced) survives [SECD-05].
+            ("reclaim_fence", "TEXT", _REPLAY_SCRUB),
+            ("cycle_epoch", "INTEGER", _REPLAY_KEEP),
+        ),
+        "decisions": (
+            ("id", "INTEGER PRIMARY KEY", _REPLAY_KEEP),
+            ("task_ref", "TEXT NOT NULL", _REPLAY_KEEP),
+            ("lane_id", "TEXT", _REPLAY_KEEP),
+            ("session", "TEXT NOT NULL", _REPLAY_KEEP),
+            ("decision", "TEXT NOT NULL", _REPLAY_KEEP),
+            ("rationale", "TEXT", _REPLAY_SCRUB),
+            ("agent", "TEXT", _REPLAY_KEEP),
+            ("harness", "TEXT", _REPLAY_KEEP),
+            ("model", "TEXT", _REPLAY_KEEP),
+            ("model_label", "TEXT", _REPLAY_KEEP),
+            ("reasoning_level", "TEXT", _REPLAY_KEEP),
+            ("input_tokens", "INTEGER", _REPLAY_KEEP),
+            ("output_tokens", "INTEGER", _REPLAY_KEEP),
+            ("total_tokens", "INTEGER", _REPLAY_KEEP),
+            ("changed_files_json", "TEXT NOT NULL", _REPLAY_EMPTY_JSON_LIST),
+            ("slice_number", "INTEGER", _REPLAY_KEEP),
+            ("branch", "TEXT", _REPLAY_KEEP),
+            ("commit_sha", "TEXT", _REPLAY_KEEP),
+            ("decision_origin", "TEXT", _REPLAY_KEEP),
+            ("created_at", "TEXT NOT NULL", _REPLAY_KEEP),
+            ("supersedes_decision_id", "INTEGER", _REPLAY_KEEP),
+            # Free text like rationale; a canon id survives only as "redacted".
+            ("reversal_cause", "TEXT", _REPLAY_SCRUB),
+        ),
+    }
+)
+
+
+class _ReplayFixtureRefusal(ValueError):
+    def __init__(self, error_kind: str, message: str, **detail: object) -> None:
+        super().__init__(message)
+        self.error_kind = error_kind
+        self.detail = detail
+
+
+def _replay_task_subject(binding: object) -> dict[str, object] | None:
+    """The allowlisted, type-checked projection of a task_subject binding; ``None`` if nothing survives."""
+    if not isinstance(binding, dict):
+        return None
+    kept: dict[str, object] = {}
+    for key in _REPLAY_TASK_SUBJECT_TEXT_KEYS:
+        if isinstance(binding.get(key), str):
+            kept[key] = binding[key]
+    for key in _REPLAY_TASK_SUBJECT_SHA_KEYS:
+        value = binding.get(key)
+        if isinstance(value, str) and _REPLAY_HEX40.fullmatch(value):
+            kept[key] = value
+    for key in _REPLAY_TASK_SUBJECT_PATH_LIST_KEYS:
+        value = binding.get(key)
+        if isinstance(value, list) and all(isinstance(item, str) for item in value):
+            kept[key] = list(value)
+    return kept or None
+
+
+def _replay_scrub_notes(value: object) -> object:
+    # NULL and '' carry no content; keeping them preserves IS NULL / = '' query parity.
+    if value is None or value == "":
+        return value
+    envelope = None
+    if isinstance(value, str) and value.strip().startswith("{"):
+        try:
+            envelope = json.loads(value)
+        except ValueError:
+            envelope = None
+    binding = (
+        _replay_task_subject(envelope.get(REPLAY_FIXTURE_TASK_SUBJECT_FIELD)) if isinstance(envelope, dict) else None
+    )
+    if binding is None:
+        return REPLAY_FIXTURE_REDACTED
+    return json.dumps({REPLAY_FIXTURE_TASK_SUBJECT_FIELD: binding}, sort_keys=True)
+
+
+def _replay_scrub(value: object, handling: str, *, scrub_lane_notes: bool) -> object:
+    if handling == _REPLAY_KEEP or (handling == _REPLAY_SCRUB_NOTES and not scrub_lane_notes):
+        return value
+    if handling in _REPLAY_DENY_VALUES:
+        return _REPLAY_DENY_VALUES[handling]
+    if handling == _REPLAY_SCRUB_NOTES:
+        return _replay_scrub_notes(value)
+    # NULL and '' carry no content; keeping them preserves IS NULL / = '' query parity.
+    return value if value is None or value == "" else REPLAY_FIXTURE_REDACTED
+
+
+def _replay_fixture_scrubbed_columns(*, scrub_lane_notes: bool) -> dict[str, list[str]]:
+    return {
+        table: [
+            name
+            for name, _decl, handling in columns
+            if handling != _REPLAY_KEEP and (handling != _REPLAY_SCRUB_NOTES or scrub_lane_notes)
+        ]
+        for table, columns in _REPLAY_FIXTURE_COLUMNS.items()
+    }
+
+
+def _read_replay_fixture_rows(
+    conn: sqlite3.Connection, *, task_ref: str | None
+) -> tuple[dict[str, list[tuple]], dict[str, list[str]]]:
+    """Read allowlisted rows inside the caller's open read transaction."""
+    rows: dict[str, list[tuple]] = {}
+    dropped: dict[str, list[str]] = {}
+    for table, columns in _REPLAY_FIXTURE_COLUMNS.items():
+        present = [str(row[1]) for row in conn.execute(f'PRAGMA table_info("{table}")').fetchall()]
+        if not present:
+            raise _ReplayFixtureRefusal(
+                "source_schema_unsupported", f"source database has no {table} table", table=table, missing_columns=[]
+            )
+        wanted = [name for name, _decl, _handling in columns]
+        missing = [name for name in wanted if name not in present]
+        if missing:
+            raise _ReplayFixtureRefusal(
+                "source_schema_unsupported",
+                f"source {table} lacks reader-scope v{REPLAY_FIXTURE_READER_SCOPE_VERSION} columns: {missing}",
+                table=table,
+                missing_columns=missing,
+            )
+        dropped[table] = sorted(name for name in present if name not in wanted)
+        clauses: list[str] = []
+        params: list[object] = []
+        if table == "decisions":
+            # substr, not LIKE: LIKE is case-insensitive and treats '_' as a wildcard.
+            clauses.append("substr(decision, 1, ?) = ?")
+            params += [len(REPLAY_FIXTURE_DISCARD_DECISION_PREFIX), REPLAY_FIXTURE_DISCARD_DECISION_PREFIX]
+        if task_ref is not None:
+            clauses.append("task_ref = ?")
+            params.append(task_ref)
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        select = ", ".join(f'"{name}"' for name in wanted)
+        rows[table] = [tuple(row) for row in conn.execute(f'SELECT {select} FROM "{table}"{where} ORDER BY id', params)]
+    return rows, dropped
+
+
+def _write_replay_fixture_file(path: str, rows: Mapping[str, list[tuple]], *, scrub_lane_notes: bool) -> None:
+    out = sqlite3.connect(path, isolation_level=None)
+    with closing(out):
+        out.execute("PRAGMA journal_mode=DELETE")
+        out.execute("PRAGMA secure_delete=ON")
+        out.execute("BEGIN")
+        for table, columns in _REPLAY_FIXTURE_COLUMNS.items():
+            # INTEGER PRIMARY KEY without AUTOINCREMENT: no sqlite_sequence side table.
+            ddl = ", ".join(f'"{name}" {decl}' for name, decl, _handling in columns)
+            out.execute(f'CREATE TABLE "{table}" ({ddl})')
+            handlings = [handling for _name, _decl, handling in columns]
+            placeholders = ", ".join("?" for _ in columns)
+            out.executemany(
+                f'INSERT INTO "{table}" VALUES ({placeholders})',
+                (
+                    tuple(
+                        _replay_scrub(value, handling, scrub_lane_notes=scrub_lane_notes)
+                        for value, handling in zip(row, handlings, strict=True)
+                    )
+                    for row in rows[table]
+                ),
+            )
+        out.execute(f"PRAGMA user_version={REPLAY_FIXTURE_READER_SCOPE_VERSION}")
+        out.execute("COMMIT")
+
+
+def _fsync_path(path: Path | str, *, directory: bool = False) -> None:
+    fd = os.open(path, os.O_RDONLY | (getattr(os, "O_DIRECTORY", 0) if directory else 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _publish_replay_fixture(tmp_path: str, destination: Path, *, overwrite: bool) -> None:
+    """Atomically make the finished temp file visible at ``destination``; nothing after it can unpublish."""
+    os.chmod(tmp_path, 0o600)
+    _fsync_path(tmp_path)
+    if overwrite:
+        os.replace(tmp_path, destination)
+        return
+    # link() is the atomic no-clobber publish: it fails if the name exists.
+    try:
+        os.link(tmp_path, destination)
+    except FileExistsError:
+        raise _ReplayFixtureRefusal(
+            "output_exists", f"output already exists: {destination}", path=str(destination)
+        ) from None
+
+
+def _replay_post_publish_cleanup(tmp_path: str, destination: Path) -> list[str]:
+    """Drop the temp name and fsync the directory after publish.
+
+    The fixture is already complete and visible, so a failure here is reported
+    as a warning on a successful export, never as a failed one: callers rely on
+    ``ok=False`` meaning no fixture was published.
+    """
+    warnings: list[str] = []
+    for leftover in (tmp_path, f"{tmp_path}-journal"):
+        try:
+            os.unlink(leftover)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            warnings.append(f"temp_cleanup_failed: {leftover}: {exc}")
+    try:
+        _fsync_path(destination.parent, directory=True)
+    except OSError as exc:
+        warnings.append(f"directory_fsync_failed: {destination.parent}: {exc}")
+    return warnings
+
+
+def _resolve_replay_paths(source_db_path: str | Path | None, output_path: str | Path) -> tuple[Path, Path]:
+    cfg = get_runtime_config()
+    source = Path(source_db_path) if source_db_path is not None else cfg.db_path
+    destination = Path(output_path).expanduser()
+    if not destination.is_absolute():
+        destination = cfg.workspace_root / destination
+    return source.expanduser().resolve(), destination.parent.resolve() / destination.name
+
+
+def _check_replay_paths(source: Path, destination: Path, *, overwrite: bool) -> None:
+    if not source.is_file():
+        raise _ReplayFixtureRefusal("source_missing", f"source database not found: {source}", path=str(source))
+    source_family = {Path(f"{source}{suffix}") for suffix in ("", "-wal", "-shm", "-journal")}
+    resolved = destination.resolve()
+    if destination in source_family or resolved in source_family:
+        raise _ReplayFixtureRefusal(
+            "output_is_source", f"output {destination} would overwrite the source database", path=str(destination)
+        )
+    if not destination.parent.is_dir():
+        raise _ReplayFixtureRefusal(
+            "output_parent_missing", f"output directory does not exist: {destination.parent}", path=str(destination)
+        )
+    if destination.is_dir():
+        raise _ReplayFixtureRefusal(
+            "output_is_directory", f"output is a directory: {destination}", path=str(destination)
+        )
+    if not overwrite and (destination.exists() or destination.is_symlink()):
+        raise _ReplayFixtureRefusal("output_exists", f"output already exists: {destination}", path=str(destination))
+
+
+def export_reader_scoped_replay_fixture(
+    output_path: str | Path,
+    *,
+    source_db_path: str | Path | None = None,
+    task_ref: str | None = None,
+    scrub_lane_notes: bool = True,
+    overwrite: bool = False,
+) -> dict:
+    """Write a reader-scoped, PII-scrubbed SQLite replay fixture (GitHub #44).
+
+    The fixture holds exactly ``REPLAY_FIXTURE_ALLOWED_TABLES``: every
+    ``worktree_lanes`` row and the ``decisions`` rows whose ``decision`` column
+    starts (case-sensitively) with ``REPLAY_FIXTURE_DISCARD_DECISION_PREFIX``,
+    the readers' own ``lane_landing_proof.DISCARD_DECISION_PREFIX``.
+
+    Columns no reader consumes are default-denied: ``worktree_lanes.title``,
+    ``objective`` and ``test_cmd`` become ``''`` and
+    ``decisions.changed_files_json`` becomes ``'[]'``. ``rationale``,
+    ``reversal_cause`` and ``worktree_lanes.reclaim_fence`` (the orchestrator's
+    custody holder record: host, pid, lock path, lock dev/ino and fence token)
+    are always redacted to ``REPLAY_FIXTURE_REDACTED``. Unless ``scrub_lane_notes`` is
+    False, ``notes`` keeps only a type-checked ``task_subject`` binding
+    projection (identity, branch, SHA and ``owned_paths`` keys) so the hold
+    reader resolves the same owned roots; any other notes content is redacted.
+    Redaction keeps NULL and '' so nullness predicates (``reclaim_fence IS
+    NULL``, ``notes = ''``) answer the same on source and fixture. Only allowlisted columns are selected; source columns
+    outside the allowlist are reported in ``dropped_columns`` and never read.
+    No FTS, trigger, index, view, embedding, archive, finding or message state
+    is copied, and ``PRAGMA user_version`` records
+    ``REPLAY_FIXTURE_READER_SCOPE_VERSION``.
+
+    The source is opened ``mode=ro`` with ``query_only`` and read inside one
+    ``BEGIN`` snapshot, so both tables reflect the same commit. The fixture is
+    built in a mode-0o600 temp file beside the destination and published
+    atomically (``os.link`` no-clobber, or ``os.replace`` when ``overwrite``);
+    a failure before publish leaves no partial fixture and no temp file
+    behind. Cleanup after publish (temp-name unlink, directory fsync) cannot
+    unpublish the fixture, so its failures surface as
+    ``post_publish_warnings`` on an ``ok`` result.
+    """
+    tool = _REPLAY_FIXTURE_TOOL
+    tmp_path: str | None = None
+    published = False
+    post_publish_warnings: list[str] = []
+    try:
+        source, destination = _resolve_replay_paths(source_db_path, output_path)
+        _check_replay_paths(source, destination, overwrite=overwrite)
+        try:
+            with closing(connect_handoff_db(source, read_only=True)) as conn:
+                conn.execute("PRAGMA query_only=ON")
+                conn.execute("BEGIN")  # One read snapshot across both tables.
+                try:
+                    rows, dropped = _read_replay_fixture_rows(conn, task_ref=task_ref)
+                finally:
+                    conn.execute("ROLLBACK")
+        except sqlite3.Error as exc:
+            raise _ReplayFixtureRefusal("source_unreadable", f"source database read failed: {exc}") from exc
+        try:
+            fd, tmp_path = tempfile.mkstemp(prefix=f".{destination.name}.", suffix=".tmp", dir=destination.parent)
+            os.close(fd)
+            _write_replay_fixture_file(tmp_path, rows, scrub_lane_notes=scrub_lane_notes)
+            _publish_replay_fixture(tmp_path, destination, overwrite=overwrite)
+            published = True
+        except (OSError, sqlite3.Error) as exc:
+            raise _ReplayFixtureRefusal(
+                "output_write_failed", f"replay fixture write failed: {exc}", path=str(destination)
+            ) from exc
+    except _ReplayFixtureRefusal as exc:
+        return _envelope(
+            ok=False,
+            tool=tool,
+            task_ref=task_ref,
+            data={"error": str(exc), "error_kind": exc.error_kind, **exc.detail},
+        )
+    finally:
+        if tmp_path is not None and published:
+            post_publish_warnings = _replay_post_publish_cleanup(tmp_path, destination)
+        elif tmp_path is not None:
+            # Pre-publish failure: best-effort removal; the refusal above is the result.
+            for leftover in (tmp_path, f"{tmp_path}-journal"):
+                try:
+                    os.unlink(leftover)
+                except OSError:
+                    pass
+    return _envelope(
+        ok=True,
+        tool=tool,
+        task_ref=task_ref,
+        data={
+            "path": str(destination),
+            "reader_scope_version": REPLAY_FIXTURE_READER_SCOPE_VERSION,
+            "tables": list(REPLAY_FIXTURE_ALLOWED_TABLES),
+            "counts": {table: len(table_rows) for table, table_rows in rows.items()},
+            "scrubbed_columns": _replay_fixture_scrubbed_columns(scrub_lane_notes=scrub_lane_notes),
+            "dropped_columns": dropped,
+            "post_publish_warnings": post_publish_warnings,
+        },
         artifacts=[{"type": "file", "path": str(destination)}],
     )
 
@@ -1649,6 +2071,35 @@ def _check_terminal_lane_import(
             raise _TerminalLaneImportRefusal(
                 f"replace_task cannot replace or delete live terminal merged lane '{row['lane_id']}'."
             )
+    # An archived merged lane (Opt 1C lane archival) is the same terminal
+    # identity without a hot row. replace_task can neither keep it in place
+    # nor re-insert it (the archived-lane reinsert guard refuses), so it
+    # refuses outright; restore_archived_lanes first, then import.
+    if _sqlite_table_exists(conn, WORKTREE_LANES_ARCHIVE_TABLE):
+        archived = conn.execute(
+            f"SELECT lane_id FROM {WORKTREE_LANES_ARCHIVE_TABLE} WHERE task_ref = ? AND status = 'merged' "
+            "ORDER BY archive_id LIMIT 1",
+            (task_ref,),
+        ).fetchone()
+        if archived is not None:
+            raise _TerminalLaneImportRefusal(
+                f"replace_task cannot replace or delete archived terminal merged lane '{archived[0]}'."
+            )
+        # Every other archived identity is also refused re-creation by the
+        # archived-lane guard triggers; name it here instead of aborting the
+        # import mid-write with a bare IntegrityError.
+        incoming_ids = sorted({str(row.get("lane_id")) for row in incoming if isinstance(row.get("lane_id"), str)})
+        if incoming_ids:
+            reinserted = conn.execute(
+                f"SELECT lane_id, status FROM {WORKTREE_LANES_ARCHIVE_TABLE} WHERE task_ref = ? "
+                "AND lane_id IN (SELECT value FROM json_each(?)) ORDER BY archive_id LIMIT 1",
+                (task_ref, json.dumps(incoming_ids)),
+            ).fetchone()
+            if reinserted is not None:
+                raise _TerminalLaneImportRefusal(
+                    f"replace_task cannot re-create archived terminal {reinserted[1]} lane '{reinserted[0]}'; "
+                    "restore_archived_lanes first."
+                )
 
 
 def _terminal_lane_import_refusal(task_ref: str, exc: _TerminalLaneImportRefusal) -> dict:
@@ -3841,6 +4292,11 @@ def _onmain_lanes_landed(conn: sqlite3.Connection, task_ref: str, *, sql_only: b
     if sql_only:
         try:
             lane = conn.execute("SELECT 1 FROM worktree_lanes WHERE task_ref = ? LIMIT 1", (task_ref,)).fetchone()
+            if lane is None and _sqlite_table_exists(conn, WORKTREE_LANES_ARCHIVE_TABLE):
+                # An archived registration is still a lane SQL cannot prove landed [SECD-05].
+                lane = conn.execute(
+                    f"SELECT 1 FROM {WORKTREE_LANES_ARCHIVE_TABLE} WHERE task_ref = ? LIMIT 1", (task_ref,)
+                ).fetchone()
         except sqlite3.Error:
             return False
         return lane is None
@@ -4490,8 +4946,52 @@ def _lane_final_receipt(
     return True, f"lane {lane_id} final tip {tip} contained in integration"
 
 
+#: Status the reap readers see for an archived registration they cannot trust:
+#: it is not terminal, so ``_final_source_hold`` holds the task (``lane_live``),
+#: the locked fence reports a change, and no lane receipt is proven from it.
+_ARCHIVED_LANE_UNREADABLE = "archive_unreadable"
+
+
 def _task_lanes(conn: sqlite3.Connection, task_ref: str) -> list[dict[str, object]]:
-    return [dict(lane) for lane in conn.execute("SELECT * FROM worktree_lanes WHERE task_ref = ?", (task_ref,))]
+    """Every lane registration of *task_ref*: hot rows, then archived rows.
+
+    Opt 1C lane archival moves settled terminal rows into
+    ``worktree_lanes_archive``; they are still this task's registrations, so
+    every reap / custody reader (``_final_source_hold``,
+    ``_deleted_source_lane_receipt_hold``, ``_reap_source_names``, the
+    ``_QualifiedRefIdentities`` fence and the done-row sweep) sees them
+    exactly as before the move ([SECD-05]). An archived row reads back as its
+    hot row: archive-only columns stripped, ``source_lane_row_id`` as ``id``.
+    The hot row wins an ``id`` shared with an identical archive copy. An
+    archived row with no valid source id, or one whose ``id`` names a
+    different hot lane, fails closed as a non-terminal
+    ``archive_unreadable`` registration that holds the task.
+    """
+    lanes = [
+        dict(lane) for lane in conn.execute("SELECT * FROM worktree_lanes WHERE task_ref = ? ORDER BY id", (task_ref,))
+    ]
+    if not _sqlite_table_exists(conn, WORKTREE_LANES_ARCHIVE_TABLE):
+        return lanes
+    hot_by_id = {lane.get("id"): lane for lane in lanes}
+    for archived in conn.execute(
+        f"SELECT * FROM {WORKTREE_LANES_ARCHIVE_TABLE} WHERE task_ref = ? ORDER BY archive_id", (task_ref,)
+    ):
+        item = dict(archived)
+        source_id = item.get("source_lane_row_id")
+        lane: dict[str, object] = {
+            key: value for key, value in item.items() if key not in WORKTREE_LANES_ARCHIVE_OWN_COLUMNS
+        }
+        lane["id"] = source_id
+        if type(source_id) is not int or source_id <= 0:
+            lanes.append(dict(lane, id=None, status=_ARCHIVED_LANE_UNREADABLE))
+            continue
+        hot = hot_by_id.get(source_id)
+        if hot is None:
+            hot_by_id[source_id] = lane
+            lanes.append(lane)
+        elif (hot.get("task_ref"), hot.get("lane_id")) != (lane.get("task_ref"), lane.get("lane_id")):
+            lanes.append(dict(lane, status=_ARCHIVED_LANE_UNREADABLE))
+    return lanes
 
 
 def _resolve_integration_sha(root: Path, integration_ref: str) -> str | None:

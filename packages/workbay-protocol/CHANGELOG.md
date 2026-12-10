@@ -3,6 +3,12 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.42] — 2026-12-10
+
+### Changed
+- Hardened state-machine audit scanner atomic-writer detection and aligned canonical registry machine definitions.
+- Aligned elastic reasoning-effort routing contracts for remote control-plane backends.
+
 ## [0.3.41] — 2026-12-07
 
 ### Changed

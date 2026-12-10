@@ -74,6 +74,8 @@ _FALLBACK_WORKBAY_ACTION_VERBS: tuple[tuple[str, str], ...] = (
     ("fleet", "*"),
     ("handoff", "decision record"),
     ("lane", "close"),
+    ("lane", "collect"),
+    ("lane", "submit"),
     ("task", "next"),
     ("task", "set"),
 )
@@ -92,6 +94,7 @@ _FALLBACK_WORKBAY_QUERY_VERBS: frozenset[tuple[str, str]] = frozenset(
         ("lane", "inspect"),
         ("lane", "list"),
         ("lane", "plan-dag"),
+        ("lane", "preflight"),
         ("lane", "reclaim-scan"),
         ("lane", "status"),
         ("search", "prior-work"),

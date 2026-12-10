@@ -54,14 +54,31 @@ OUTCOME_CLASS: Mapping[str, PassOutcomeClass] = MappingProxyType({
     OffloadOutcome.GUIDANCE_CONTRACT_INVALID.value: PassOutcomeClass.VERDICT,
 })
 
-_REMOTE_PRE_MODEL_REFUSAL_REASONS = frozenset({
+# The single authoritative allow-list of typed remote_agent.sh pre-model
+# refusals (issue #65): every exit-78 producer cause plus the exit-7
+# (_RC_POLICY_REFUSED) boundary-runtime verdicts of _boundary_runtime_resolve.
+# The remote adapter reads this set lazily (never a local shadow) and stamps an
+# unlisted reason as the generic one, so a reason it emits can never fall
+# through to a charged VERDICT here [SECD-05].
+REMOTE_PRE_MODEL_REFUSAL_REASONS: frozenset[str] = frozenset({
+    # exit 78
     "remote_companion_config_missing",
     "remote_flock_unavailable",
     "remote_snapshot_refusal",
     "remote_host_unconfigured",
+    "remote_production_history_unavailable",
+    "remote_production_context_runtime_missing",
+    "remote_reservation_reader_unavailable",
+    "remote_vm_linger_disabled",
+    "remote_pre_model_refusal",
+    # exit 7: boundary runtime verdicts
+    "remote_boundary_runtime_version_mismatch",
+    "remote_boundary_protocol_incompatible",
+    "remote_boundary_runtime_missing",
+    "remote_boundary_pin_conflicts_lane_source",
 })
 
-INFRA_REFUSAL_REASONS: frozenset[str] = _REMOTE_PRE_MODEL_REFUSAL_REASONS | frozenset({
+INFRA_REFUSAL_REASONS: frozenset[str] = REMOTE_PRE_MODEL_REFUSAL_REASONS | frozenset({
     STALE_WORKER_CONFIGURATION_REASON,
     "catalogue_unavailable",
     "provider_model_refused",
@@ -69,7 +86,11 @@ INFRA_REFUSAL_REASONS: frozenset[str] = _REMOTE_PRE_MODEL_REFUSAL_REASONS | froz
 
 
 def remote_pre_model_refusal_reason(raw_payload: object) -> str | None:
-    """Read the adapter's typed transport refusal for review-cycle settlement."""
+    """Read the adapter's typed transport refusal for review-cycle settlement.
+
+    Fail-closed on shape: only an adapter-stamped pre-model transport stop
+    whose refusal and failure reasons agree on an allow-listed reason counts.
+    """
     if (
         not isinstance(raw_payload, dict)
         or raw_payload.get("pre_model_stop") is not True
@@ -79,7 +100,7 @@ def remote_pre_model_refusal_reason(raw_payload: object) -> str | None:
     reason = raw_payload.get("refusal_reason")
     if (
         isinstance(reason, str)
-        and reason in _REMOTE_PRE_MODEL_REFUSAL_REASONS
+        and reason in REMOTE_PRE_MODEL_REFUSAL_REASONS
         and reason == raw_payload.get("failure_reason")
     ):
         return reason

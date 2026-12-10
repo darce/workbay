@@ -3,6 +3,13 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.64] — 2026-12-10
+
+### Changed
+- Added O(1) `worktree_lanes` historical archival (`opt1c`) and continuation / artifact-index lookup improvements to keep snapshot and hold queries fast on large repositories.
+- Added Canon rule usage telemetry recording (`canon_telemetry`) and tightened review-findings / lane landing proof write contracts.
+- Updated `workbay-protocol` and `mcp-workbay-orchestrator` dependency floors for WorkBay v0.2.6.
+
 ## [0.3.63] — 2026-12-07
 
 ### Changed

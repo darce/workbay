@@ -88,6 +88,15 @@ def _codex_models() -> frozenset[str]:
     return frozenset(CODEX_MODEL_TIERS) | _model_ids("CODEX_")
 
 
+def _agy_models(agy_default: str) -> frozenset[str]:
+    # Derived from agy_lane_config (the single authored AGY slug source, REF-45):
+    # both quota pools, so explicit Claude/GPT 3P requests admit as "ssot"
+    # rather than raising the outside-SSOT audit. Imported lazily (no cycle).
+    from workbay_orchestrator_mcp.orchestration.agy_lane_config import AGY_REMOTE_ALLOWED_MODELS  # noqa: PLC0415
+
+    return AGY_REMOTE_ALLOWED_MODELS | {_model_id("AGY_DEFAULT", _LITERAL_DEFAULTS["agy"]), agy_default}
+
+
 def _openrouter_spec_parts() -> tuple[str, tuple[str, ...]]:
     from workbay_orchestrator_mcp.orchestration.openrouter_lane_config import (  # noqa: PLC0415
         DEFAULT_OPENROUTER_MODEL,
@@ -156,8 +165,7 @@ def _build_specs(defaults: Mapping[str, object] | None = None) -> dict[str, Prov
                      FULL_EFFORT_GRAMMAR, tuple(EFFORT_MODES), CODEX_TIMEOUT_CAP, BOUND_ADAPTER_TIMEOUT),
         ProviderSpec("cursor-remote", "cursor", cursor_default, _model_ids("CURSOR_") | {cursor_default},
                      tuple(AUTO_EFFORT_LADDER), tuple(EFFORT_MODES), CURSOR_TIMEOUT_CAP, BOUND_ADAPTER_TIMEOUT),
-        ProviderSpec("agy-remote", "agy", agy_default,
-                     frozenset({_model_id("AGY_DEFAULT", _LITERAL_DEFAULTS["agy"]), agy_default}),
+        ProviderSpec("agy-remote", "agy", agy_default, _agy_models(agy_default),
                      FULL_EFFORT_GRAMMAR, (), BACKEND_TIMEOUT_BOUNDS["agy-remote"][1], BOUND_ADAPTER_TIMEOUT),
         ProviderSpec("openrouter-remote", "openrouter", openrouter_default,
                      _model_ids("OPENROUTER_") | {openrouter_default},

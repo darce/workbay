@@ -9,6 +9,11 @@ import sqlite3
 import uuid
 from typing import TypedDict
 
+# Finding citations are derived from the finding text on read, so the
+# review_findings schema and its archive mirror stay unchanged ([API-09]) and
+# no second copy of the citation is written ([DATA-14]). The usage funnel in
+# canon_telemetry calls the same helper.
+from .canon_telemetry import review_finding_canon_citations as review_finding_canon_citations
 from .concept_embed_hook import embed_finding_from_envelope
 from .enums import FindingStatus
 from .projection_event_dedupe import (

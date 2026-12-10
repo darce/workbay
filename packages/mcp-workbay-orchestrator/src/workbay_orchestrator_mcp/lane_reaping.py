@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextvars
 import errno
 import fcntl
+import functools
 import hashlib
 import json
 import logging
@@ -5412,6 +5413,55 @@ def _remove_preserved_review_worktree(
 
 
 def _remove_lane_worktree(
+    repo_root: Path | str,
+    worktree_path: str,
+    **kwargs: Any,
+) -> tuple[bool, str]:
+    """Remove a linked worktree (:func:`_remove_lane_worktree_unreleased`), then release its Orca setup.
+
+    REQUEST-20261107: only a removal this call confirmed releases the path's Orca
+    registration, and the release is best effort. Its outcome is logged and never
+    changes the removal result; without a configured catalogue nothing is called.
+    """
+    removed, detail = _remove_lane_worktree_unreleased(repo_root, worktree_path, **kwargs)
+    if removed:
+        _release_orca_after_removal(str(worktree_path))
+    return removed, detail
+
+
+#: Smallest remaining reaper budget worth spending on a best-effort Orca release.
+_ORCA_RELEASE_MIN_BUDGET_S = 1.0
+
+
+def _release_orca_after_removal(worktree_path: str) -> None:
+    try:
+        from .orchestration import orca_resource_views  # noqa: PLC0415
+
+        # The sweep's absolute deadline bounds every Orca CLI call of this release [RES-02].
+        deadline = _REGISTRY_REAP_DEADLINE.get()
+        configured = orca_resource_views.configured_orca_release(deadline=deadline)
+        if configured is None:
+            return
+        catalogue, host = configured
+        try:
+            os.lstat(worktree_path)
+        except FileNotFoundError:
+            pass
+        else:
+            _logger.warning("orca release skipped: reclaimed path still exists path=%s", worktree_path)
+            return
+        if deadline is not None and deadline - time.monotonic() < _ORCA_RELEASE_MIN_BUDGET_S:
+            _logger.info("orca release skipped: reaper budget exhausted path=%s", worktree_path)
+            return
+        outcome = orca_resource_views.release_orca_path(catalogue, host, worktree_path)
+        _logger.info(
+            "orca release path=%s host=%s status=%s reason=%s", worktree_path, host, outcome.status, outcome.reason
+        )
+    except Exception as exc:  # noqa: BLE001 - the reclaim result never depends on Orca
+        _logger.warning("orca release failed path=%s: %s", worktree_path, type(exc).__name__)
+
+
+def _remove_lane_worktree_unreleased(
     repo_root: Path | str,
     worktree_path: str,
     *,
@@ -12221,8 +12271,13 @@ def _delete_merged_branch(
     task_ref: str | None = None,
     lane_id: str | None = None,
     protect_live_task_targets: bool = False,
+    integration_binding: tuple[str, str] | None = None,
 ) -> tuple[bool, str]:
     """Bundle, then safe-delete. ``-d`` refuses unmerged work as the final fail-safe.
+
+    ``integration_binding`` is ``(integration_ref, oid)`` from the caller's eligibility
+    proof: the prepared-phase guard then requires that exact direct ref at that exact OID
+    and the deleted tip to be its ancestor, so eligibility and deletion verify one commit.
 
     Ordering is the contract: the verified rollback bundle lands *before* the ref
     disappears, and a bundle that cannot be written or verified refuses the
@@ -12230,7 +12285,10 @@ def _delete_merged_branch(
     tip: a branch that has moved off it is refused before anything is bundled,
     and a bundle of any other commit is refused before the delete.
     """
-    if review_hold := _generic_review_deferral(root, branch):
+    # Pass the exact ref: the deferral strips ``refs/heads/`` once, so a short name
+    # that itself begins with ``refs/heads/`` is never double-stripped.
+    exact_ref = f"refs/heads/{branch}"
+    if review_hold := _generic_review_deferral(root, exact_ref):
         return (False, review_hold)
     if expected_tip is not None:
         current = _run_reclaim_command(
@@ -12274,7 +12332,7 @@ def _delete_merged_branch(
             bundle_record["reap_refusal"] = "tip_moved_after_bundle"
             bundle_record["reap_detail"] = f"bundled {bundled_sha} but ref now {current_sha}"
         return (False, "tip_moved_after_bundle")
-    if review_hold := _generic_review_deferral(root, branch, current_sha or None):
+    if review_hold := _generic_review_deferral(root, exact_ref, current_sha or None):
         return (False, review_hold)
     if protect_live_task_targets:
         custody_refusal, custody_detail = _live_task_target_refusal(root, branch)
@@ -12308,7 +12366,12 @@ def _delete_merged_branch(
                 lane_id=lane_id,
                 actuator=lambda: _run_reclaim_command(
                     merged_branch_delete_argv(root, branch, hooks_path=hook_dir),
-                    env={**os.environ, "WORKBAY_AUTH_REF": f"refs/heads/{branch}", "WORKBAY_AUTH_SHA": bundled_sha},
+                    env={
+                        **os.environ,
+                        "WORKBAY_AUTH_REF": exact_ref,
+                        "WORKBAY_AUTH_SHA": bundled_sha,
+                        **_integration_binding_env(integration_binding),
+                    },
                 ),
             )
     else:
@@ -12359,6 +12422,395 @@ def _delete_merged_branch(
     return (False, detail[:_RECLAIM_DETAIL_CAP])
 
 
+def _integration_binding_env(binding: tuple[str, str] | None) -> dict[str, str]:
+    """Guard-hook environment binding a delete to the eligibility proof's integration ref and OID."""
+    if binding is None:
+        return {}
+    ref, oid = binding
+    return {"WORKBAY_AUTH_MAIN_REF": ref, "WORKBAY_AUTH_MAIN_OID": oid, "WORKBAY_AUTH_BOUND_ANCESTRY": "1"}
+
+
+#: Context-local set of repository roots whose branch-open lock this context already holds.
+_BRANCH_OPEN_LOCK_HELD: contextvars.ContextVar[frozenset[str]] = contextvars.ContextVar(
+    "workbay_branch_open_lock_held", default=frozenset()
+)
+
+
+@contextmanager
+def _branch_open_lock(
+    root: Path | str, *, held: bool = False, operation: str | None = None, lane: str | None = None
+) -> Iterator[bool | None]:
+    """Serialize a branch deletion with branch opening, materialization and intent recovery.
+
+    This is the repository's landing mutation lock, which lane materialization and
+    registry removal-intent settlement take before they create or restore a branch.
+    Yields ``True`` when held, ``False`` when busy and ``None`` when unavailable. It is
+    re-entrant within one context: ``held=True`` records a lock the caller already holds,
+    and a nested acquisition for the same root reuses the outer hold [CON-11].
+    """
+    key = _resolved_path_text(root).rstrip("/")
+    holding = _BRANCH_OPEN_LOCK_HELD.get()
+    if held or key in holding:
+        token = _BRANCH_OPEN_LOCK_HELD.set(holding | {key})
+        try:
+            yield True
+        finally:
+            _BRANCH_OPEN_LOCK_HELD.reset(token)
+        return
+    from .orchestration.orchestrator_lanes import _landing_mutation_lock  # noqa: PLC0415
+
+    details: dict[str, str] = {}
+    if operation is not None:
+        details["operation"] = operation
+    if lane is not None:
+        details["lane"] = lane
+    with _landing_mutation_lock(Path(root), **details) as acquired:
+        if acquired is not True:
+            yield acquired
+            return
+        token = _BRANCH_OPEN_LOCK_HELD.set(holding | {key})
+        try:
+            yield True
+        finally:
+            _BRANCH_OPEN_LOCK_HELD.reset(token)
+
+
+#: Directory of task manifests whose ``integration_branch`` declarations are protected refs.
+_TASK_MANIFEST_DIR = ("config", "lane-orchestration")
+_TASK_MANIFEST_SCAN_CAP = 1024
+
+
+def _declared_integration_branches(root: Path | str) -> tuple[frozenset[str] | None, str]:
+    """Every manifest-declared integration branch, or ``(None, reason)`` when unknowable.
+
+    An absent manifest directory declares nothing. A symlinked, unreadable or
+    non-directory manifest path, an unreadable or invalid manifest, and an explicit
+    ``null``/empty/blank declaration are all unknown, never "no protection": only an
+    omitted field means the default integration branch [SECD-05].
+    """
+    from .orchestration.lane_postmerge import (  # noqa: PLC0415
+        _declared_integration_branches as validate_declaration,
+    )
+
+    manifest_dir = Path(root).joinpath(*_TASK_MANIFEST_DIR)
+    try:
+        mode = os.lstat(manifest_dir).st_mode
+    except FileNotFoundError:
+        return frozenset(), ""
+    except OSError as exc:
+        return None, f"manifest_dir_unreadable:{type(exc).__name__}"
+    if stat.S_ISLNK(mode):
+        return None, "manifest_dir_symlink"
+    if not stat.S_ISDIR(mode):
+        return None, "manifest_dir_not_directory"
+    names: set[str] = set()
+    try:
+        with os.scandir(manifest_dir) as entries:
+            manifests = [entry for entry in entries if entry.name.endswith(".json")]
+    except OSError as exc:
+        return None, f"manifest_dir_unreadable:{type(exc).__name__}"
+    if len(manifests) > _TASK_MANIFEST_SCAN_CAP:
+        return None, "manifest_scan_cap_exceeded"
+    for entry in manifests:
+        path = Path(entry.path)
+        try:
+            if not stat.S_ISREG(os.lstat(path).st_mode):
+                return None, f"manifest_not_regular:{entry.name}"
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            return None, f"manifest_unreadable:{entry.name}:{type(exc).__name__}"
+        if not isinstance(raw, dict):
+            return None, f"manifest_invalid:{entry.name}"
+        try:
+            names.update(validate_declaration(raw, path=path))
+        except Exception as exc:  # noqa: BLE001 - an invalid declaration protects nothing it can name
+            return None, f"manifest_integration_branch_invalid:{entry.name}:{type(exc).__name__}"
+    return frozenset(names), ""
+
+
+def _fresh_branch_rows(short_name: str, *, deadline: float | None = None) -> list[dict[str, object]]:
+    """Every lane row naming ``short_name`` under any writer spelling; a failed read raises.
+
+    The spellings are exactly the handoff writer's lookup set (``lanes_recording._lanes_naming_branch``).
+    """
+    spellings = (short_name, f"refs/heads/{short_name}", f"refs/remotes/{short_name}")
+    with _get_db_connection(deadline=deadline) as conn:
+        rows = conn.execute(
+            "SELECT task_ref, lane_id, status, notes FROM worktree_lanes WHERE branch IN (?, ?, ?) ORDER BY id DESC",
+            spellings,
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+_PAYLOAD_BRANCH_KEPT_NOTE = "branch kept: review_payload_only_over_preserved_base"
+
+
+def _removal_intent_branch_hold(root: Path, short_name: str) -> str:
+    """``""`` when no durable removal intent names this branch; else the hold reason.
+
+    Any intent whose branch identity is unreadable holds every branch, since it could be this one.
+    """
+    try:
+        intents = sorted(_registry_removal_intent_dir(root).glob("*.json"))
+    except OSError:
+        return "removal_intent_unreadable"
+    for path in intents:
+        try:
+            intent = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return "removal_intent_unreadable"
+        if not isinstance(intent, dict) or not isinstance(intent.get("branch", ""), (str, type(None))):
+            return "removal_intent_unreadable"
+        named = intent.get("branch")
+        if named is None:
+            continue
+        if _recorded_branch_short_name(named) == short_name:
+            return "removal_intent_pending"
+    return ""
+
+
+#: Remaining budget the rowless branch sweep keeps in reserve before each candidate.
+_BRANCH_SWEEP_RESERVE_S = 5.0
+#: Upper bound on the rowless branch sweep's own budget when the caller gives none.
+_BRANCH_SWEEP_BUDGET_S = 60.0
+#: Deletion actuations (would-delete, delete or failed delete) per rowless sweep; the
+#: remainder waits for the next merge. Unmerged or held refs never consume a slot, so a
+#: population of non-deletable refs cannot starve a merged one behind it [AGT-10].
+_BRANCH_SWEEP_MAX_CANDIDATES = 64
+#: Cursor phase of the rowless branch sweep, distinct from the worktree pass's cursor.
+_BRANCH_SWEEP_PHASE = "rowless_branch_sweep"
+
+
+def _rowless_branch_scheduler(
+    root: Path, deadline: float | None
+) -> Callable[[Iterable[str]], Iterable[str]]:
+    """A durable-cursor scheduler for the branch sweep, under its own phase key."""
+    from .orchestration.post_merge_reap import schedule_candidates  # noqa: PLC0415
+
+    bound = time.monotonic() + _BRANCH_SWEEP_BUDGET_S if deadline is None else deadline
+    return functools.partial(schedule_candidates, root=root, phase=_BRANCH_SWEEP_PHASE, deadline=bound)
+
+
+def _rowless_branch_sweep(
+    root: Path,
+    *,
+    apply: bool,
+    integration_ref: str,
+    root_branch: str | None,
+    deadline: float | None,
+    bundle_retention_count: int,
+    deleted_branches: list[dict[str, object]],
+    would_delete_branch: list[dict[str, object]],
+    skipped: list[dict[str, object]],
+    failed: list[dict[str, object]],
+    schedule_candidates: Callable[[Iterable[str]], Iterable[str]] | None = None,
+) -> str:
+    """Delete rowless local branches already contained in the integration ref; returns an incomplete reason.
+
+    ``_BRANCH_SWEEP_MAX_CANDIDATES`` bounds deletion actuations, never inspected refs: an
+    unmerged ref, a never-started ref or a held ref costs no slot. The optional scheduler
+    orders the full ref names from a durable cursor, so a sweep cut short by its deadline
+    resumes after the last ref it entered rather than at the same sorted prefix [AGT-10].
+
+    The sweep runs under a bounded sub-deadline that covers the integration probe, the ref
+    listing and every SQLite read. Each deletion re-proves, under the branch-open lock,
+    that no worktree has the branch, that no lane row (any writer spelling), live task,
+    manifest declaration or durable removal intent claims it, and binds the guarded ``-d``
+    to the integration ref and OID its eligibility used [CON-11][SECD-03].
+    """
+    started = time.monotonic()
+    if deadline is not None and deadline - started < _BRANCH_SWEEP_RESERVE_S:
+        return "deadline_reserve"
+    sub_deadline = started + _BRANCH_SWEEP_BUDGET_S if deadline is None else min(deadline, started + _BRANCH_SWEEP_BUDGET_S)
+    token = _REGISTRY_REAP_DEADLINE.set(sub_deadline)
+    try:
+        integration_full = (
+            integration_ref if integration_ref.startswith("refs/heads/") else f"refs/heads/{integration_ref}"
+        )
+        symbolic = _run_reclaim_command(["git", "-C", str(root), "symbolic-ref", "--quiet", integration_full])
+        if symbolic is None or getattr(symbolic, "returncode", None) != 1:
+            return "integration_ref_not_direct"
+        probe = _run_reclaim_command(["git", "-C", str(root), "rev-parse", "--verify", f"{integration_full}^{{commit}}"])
+        integration_oid = _probe_command_stdout(probe).strip().lower() if probe is not None else ""
+        if getattr(probe, "returncode", None) != 0 or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", integration_oid):
+            return "integration_ref_unresolved"
+        heads = _run_reclaim_command(
+            ["git", "-C", str(root), "for-each-ref", "--format=%(refname)%00%(objectname)", "refs/heads/"]
+        )
+        if heads is None or getattr(heads, "returncode", None) != 0:
+            return "branch_listing_unavailable"
+        candidates: list[tuple[str, str, str]] = []
+        for line in _probe_command_stdout(heads).splitlines():
+            full_ref, separator, tip = line.partition("\x00")
+            if not separator or not full_ref.startswith("refs/heads/"):
+                continue
+            # Strip exactly one prefix: ``refs/heads/refs/heads/x`` is the branch ``refs/heads/x``.
+            short = full_ref[len("refs/heads/") :]
+            if not short or full_ref == integration_full or short == root_branch:
+                continue
+            candidates.append((full_ref, short, tip.strip().lower()))
+        candidates.sort()
+        # Cheap containment pre-pass: only refs contained in the integration OID are
+        # scheduled, so unmerged or never-started refs neither spend a slot nor read as backlog.
+        contained: dict[str, tuple[str, str, str]] = {}
+        for full_ref, short, tip in candidates:
+            if sub_deadline - time.monotonic() < _BRANCH_SWEEP_RESERVE_S:
+                return "deadline_reserve"
+            record: dict[str, object] = {"worktree_path": None, "branch": short, "ref": full_ref, "tip_sha": tip}
+            if tip == integration_oid:
+                skipped.append({**record, "reason": "keep:rowless_never_started"})
+                continue
+            probe = _run_reclaim_command(["git", "-C", str(root), "merge-base", "--is-ancestor", tip, integration_oid])
+            rc = getattr(probe, "returncode", None)
+            if rc == 1:
+                skipped.append({**record, "reason": "keep:rowless_unmerged"})
+            elif rc != 0:
+                failed.append({**record, "stage": "rowless_branch_merge_probe", "detail": "merge_unknown"})
+            else:
+                contained[full_ref] = (full_ref, short, tip)
+        scheduled = iter(
+            schedule_candidates(list(contained)) if schedule_candidates is not None else list(contained)
+        )
+        entered: set[str] = set()
+        actuated = 0
+        while True:
+            if sub_deadline - time.monotonic() < _BRANCH_SWEEP_RESERVE_S:
+                return "deadline_reserve" if len(entered) < len(contained) else ""
+            if actuated >= _BRANCH_SWEEP_MAX_CANDIDATES and len(entered) < len(contained):
+                # Checked before the next claim, so a scheduler cursor resumes at the deferred ref.
+                return "candidate_cap"
+            try:
+                name = next(scheduled, None)
+            except TimeoutError:
+                raise
+            except Exception:  # noqa: BLE001 - an unreadable cursor leaves the rest for a later sweep
+                return "branch_scheduler_unavailable"
+            if name is None:
+                break
+            if name not in contained or name in entered:
+                continue
+            entered.add(name)
+            full_ref, short, tip = contained[name]
+            record = {"worktree_path": None, "branch": short, "ref": full_ref, "tip_sha": tip}
+            try:
+                before = len(deleted_branches) + len(would_delete_branch) + len(failed)
+                outcome = _rowless_branch_delete_one(
+                    root,
+                    record,
+                    apply=apply,
+                    full_ref=full_ref,
+                    short=short,
+                    tip=tip,
+                    integration=(integration_full, integration_oid),
+                    deadline=sub_deadline,
+                    bundle_retention_count=bundle_retention_count,
+                    deleted_branches=deleted_branches,
+                    would_delete_branch=would_delete_branch,
+                    skipped=skipped,
+                    failed=failed,
+                )
+                if len(deleted_branches) + len(would_delete_branch) + len(failed) > before:
+                    actuated += 1
+                if outcome:
+                    return outcome
+            except TimeoutError:
+                return "deadline_exceeded"
+            except Exception as exc:  # noqa: BLE001 - per-branch degrade
+                failed.append({**record, "stage": "rowless_branch", "detail": f"{type(exc).__name__}: {exc}"[:400]})
+        return ""
+    except TimeoutError:
+        return "deadline_exceeded"
+    finally:
+        _REGISTRY_REAP_DEADLINE.reset(token)
+
+
+def _rowless_branch_delete_one(
+    root: Path,
+    record: dict[str, object],
+    *,
+    apply: bool,
+    full_ref: str,
+    short: str,
+    tip: str,
+    integration: tuple[str, str],
+    deadline: float,
+    bundle_retention_count: int,
+    deleted_branches: list[dict[str, object]],
+    would_delete_branch: list[dict[str, object]],
+    skipped: list[dict[str, object]],
+    failed: list[dict[str, object]],
+) -> str:
+    """Re-prove one candidate under the branch-open lock and delete it; returns a sweep-wide hold or ``""``."""
+    from .orchestration.review_stage_reap import review_stage_deferral  # noqa: PLC0415
+    from .orchestration.supersession_retirement import supersession_deferral  # noqa: PLC0415
+
+    with _branch_open_lock(root, operation="rowless_branch_sweep", lane=short) as locked:
+        if locked is not True:
+            return "branch_open_lock_unavailable" if locked is None else "branch_open_lock_held"
+        # Durable removal intents are re-read here, at deletion, never from an earlier snapshot.
+        intent_hold = _removal_intent_branch_hold(root, short)
+        if intent_hold == "removal_intent_unreadable":
+            failed.append({**record, "stage": "rowless_branch_intent", "detail": intent_hold})
+            return intent_hold
+        if intent_hold:
+            skipped.append({**record, "reason": "keep:rowless_removal_intent", "detail": intent_hold})
+            return ""
+        listing = _run_reclaim_command(["git", "-C", str(root), "worktree", "list", "--porcelain"])
+        if listing is None or getattr(listing, "returncode", None) != 0:
+            failed.append({**record, "stage": "rowless_branch_worktrees", "detail": "worktree_registry_unavailable"})
+            return "worktree_registry_unavailable"
+        if any(
+            f"refs/heads/{entry.get('branch')}" == full_ref
+            for entry in _parse_worktree_registry(_probe_command_stdout(listing))
+            if entry.get("branch")
+        ):
+            skipped.append({**record, "reason": "skipped_checked_out"})
+            return ""
+        protected, manifest_detail = _declared_integration_branches(root)
+        if protected is None:
+            failed.append({**record, "stage": "rowless_branch_manifest", "detail": manifest_detail})
+            return manifest_detail
+        if short in protected:
+            skipped.append({**record, "reason": "keep:manifest_integration_branch"})
+            return ""
+        review_hold = supersession_deferral(root, branch=full_ref, tip=tip) or review_stage_deferral(
+            root, full_ref, tip
+        )
+        if review_hold:
+            skipped.append({**record, "reason": "keep:review_stage", "detail": review_hold})
+            return ""
+        rows = _fresh_branch_rows(short, deadline=deadline)
+        if any(_PAYLOAD_BRANCH_KEPT_NOTE in str(row.get("notes") or "") for row in rows):
+            skipped.append({**record, "reason": "keep:payload_branch_kept"})
+            return ""
+        if rows:
+            skipped.append({**record, "reason": "keep:rowless_has_row"})
+            return ""
+        custody, custody_detail = _live_task_target_refusal(root, short)
+        if custody:
+            skipped.append({**record, "reason": "keep:rowless_live_owner", "detail": custody_detail})
+            return ""
+        if not apply:
+            would_delete_branch.append(record)
+            return ""
+        bundle_record: dict[str, object] = {}
+        deleted, detail = _delete_merged_branch(
+            root,
+            short,
+            bundle_record=bundle_record,
+            retention_count=bundle_retention_count,
+            expected_tip=tip,
+            protect_live_task_targets=True,
+            integration_binding=integration,
+        )
+    rollback = {key: bundle_record[key] for key in _BUNDLE_RECORD_FIELDS if key in bundle_record}
+    if deleted:
+        deleted_branches.append({**record, **rollback, **_reap_fence_release(bundle_record)})
+    else:
+        failed.append({**record, **bundle_record, "stage": "rowless_branch_delete", "detail": detail})
+    return ""
+
+
 def reap_merged_registry_worktrees(
     *,
     apply: bool = False,
@@ -12371,8 +12823,13 @@ def reap_merged_registry_worktrees(
     current_worktree: Path | None = None,
     deadline: float | None = None,
     schedule_candidates: Callable[[Iterable[str]], Iterable[str]] | None = None,
+    sweep_merged_branches: bool = False,
 ) -> dict:
     """Reclaim merged worktrees and branches found in git itself, not rows.
+
+    ``sweep_merged_branches`` lets the rowless arm also delete rowless local refs already
+    contained in ``integration_ref`` (Decision #52476), under its own bounded sub-deadline;
+    a sweep cut short reports ``branch_sweep_incomplete`` with the reason.
 
     Candidates come from ``git worktree list --porcelain`` and ``refs/heads``
     at ``repo_root``; a worktree candidate qualifies only when its branch is an
@@ -12802,7 +13259,26 @@ def reap_merged_registry_worktrees(
             if rowless_index_token is not None:
                 _ROWLESS_LANE_ROW_INDEX.reset(rowless_index_token)
                 rowless_index_token = None
-            return result(skipped_counts=_registry_skip_counts(skipped))
+            sweep_extra: dict[str, object] = {}
+            if sweep_merged_branches:
+                incomplete = _rowless_branch_sweep(
+                    root,
+                    apply=apply,
+                    integration_ref=integration_ref,
+                    root_branch=root_branch,
+                    deadline=deadline,
+                    bundle_retention_count=bundle_retention_count,
+                    deleted_branches=deleted_branches,
+                    would_delete_branch=would_delete_branch,
+                    skipped=skipped,
+                    failed=failed,
+                    schedule_candidates=_rowless_branch_scheduler(root, deadline)
+                    if schedule_candidates is not None
+                    else None,
+                )
+                if incomplete:
+                    sweep_extra["branch_sweep_incomplete"] = incomplete
+            return result(skipped_counts=_registry_skip_counts(skipped), **sweep_extra)
 
         heads = _run_reclaim_command(
             ["git", "-C", str(root), "for-each-ref", "--format=%(refname:short)", "refs/heads"]

@@ -23,8 +23,9 @@ Every value is either recomputable from git objects or a read-only SQL selection
   counters for :func:`.review_cycle_holder_diagnostics.format_holder_diagnostics`
   [PERF-01] [PERF-06] [PERF-17].
 
-This module is not yet wired into :func:`.review_cycle_holds.take_snapshot`.
-It reuses that module's probe classification so both paths give identical answers.
+:func:`.review_cycle_holds.take_snapshot` wires all four in (implementation note opt1a).
+The ``accelerate=False`` reference walk bypasses them, and this module reuses
+that module's probe classification so both walks give identical answers.
 """
 from __future__ import annotations
 
@@ -37,7 +38,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -92,13 +93,23 @@ class BoundedShaFactCache:
     only put facts that were computed from complete, unshallow storage. A
     ``None`` (unreadable) diff is never cached, because an unknown is not an
     immutable fact (CAL-02).
+
+    Memory is bounded twice (PERF-04): by entry count per partition, and by
+    ``max_diff_paths``, the total number of paths held across all diff
+    entries. The least recently used diffs are evicted until both bounds hold;
+    a single tuple larger than the path budget is never cached.
     """
 
-    def __init__(self, *, max_tombstone_entries: int = 64, max_diff_entries: int = 4096) -> None:
-        for name, bound in (("max_tombstone_entries", max_tombstone_entries), ("max_diff_entries", max_diff_entries)):
+    def __init__(
+        self, *, max_tombstone_entries: int = 64, max_diff_entries: int = 4096, max_diff_paths: int = 262_144,
+    ) -> None:
+        for name, bound in (("max_tombstone_entries", max_tombstone_entries), ("max_diff_entries", max_diff_entries),
+                            ("max_diff_paths", max_diff_paths)):
             if type(bound) is not int or bound < 1:
                 raise ValueError(f"{name} must be a positive integer")
         self._bounds = {_TOMBSTONE_KIND: max_tombstone_entries, _DIFF_KIND: max_diff_entries}
+        self._max_diff_paths = max_diff_paths
+        self._diff_paths = 0
         self._lock = threading.Lock()
         self._entries: dict[str, OrderedDict[tuple[str, ...], Any]] = {
             _TOMBSTONE_KIND: OrderedDict(), _DIFF_KIND: OrderedDict(),
@@ -134,10 +145,15 @@ class BoundedShaFactCache:
     def _put(self, kind: str, key: tuple[str, ...], value: Any) -> None:
         with self._lock:
             entries = self._entries[kind]
+            if kind == _DIFF_KIND:
+                self._diff_paths += len(value) - len(entries.get(key, ()))
             entries[key] = value
             entries.move_to_end(key)
-            while len(entries) > self._bounds[kind]:
-                entries.popitem(last=False)
+            while len(entries) > self._bounds[kind] or (
+                    kind == _DIFF_KIND and self._diff_paths > self._max_diff_paths):
+                _, evicted = entries.popitem(last=False)
+                if kind == _DIFF_KIND:
+                    self._diff_paths -= len(evicted)
                 self._counters["evictions"] += 1
 
     # -- tombstone indexes
@@ -165,12 +181,17 @@ class BoundedShaFactCache:
     def put_diff_paths(
         self, repo_identity: str, integration_sha: str, tip_sha: str, paths: tuple[str, ...] | None,
     ) -> bool:
-        """Cache a readable path tuple; return ``False`` (not cached) for an unreadable ``None``."""
+        """Cache a readable path tuple; return ``False`` (not cached) for an unreadable ``None``.
+
+        A tuple larger than the whole ``max_diff_paths`` budget is also not cached.
+        """
         key = self._key(repo_identity, integration_sha, tip_sha)
         if paths is None:
             return False
         if not isinstance(paths, tuple) or not all(isinstance(path, str) for path in paths):
             raise TypeError("diff paths must be a tuple of strings")
+        if len(paths) > self._max_diff_paths:
+            return False
         self._put(_DIFF_KIND, key, paths)
         return True
 
@@ -185,8 +206,10 @@ class BoundedShaFactCache:
                 "misses": counters["tombstone_misses"] + counters["diff_misses"],
                 "tombstone_entries": len(self._entries[_TOMBSTONE_KIND]),
                 "diff_entries": len(self._entries[_DIFF_KIND]),
+                "diff_paths": self._diff_paths,
                 "max_tombstone_entries": self._bounds[_TOMBSTONE_KIND],
                 "max_diff_entries": self._bounds[_DIFF_KIND],
+                "max_diff_paths": self._max_diff_paths,
             }
 
     def clear(self) -> None:
@@ -194,6 +217,7 @@ class BoundedShaFactCache:
         with self._lock:
             for entries in self._entries.values():
                 entries.clear()
+            self._diff_paths = 0
             for name in self._counters:
                 self._counters[name] = 0
 
@@ -293,6 +317,43 @@ def _short_branch(branch: object) -> str:
     return holds._short(branch) or ""
 
 
+#: SQL twin of :func:`_canonical_ref_path` over ``short_branch``: no empty, ``.`` or ``..`` component.
+_NON_CANONICAL_SQL = ("instr('/' || {c} || '/', '//') > 0 OR instr('/' || {c} || '/', '/./') > 0 "
+                      "OR instr('/' || {c} || '/', '/../') > 0")
+
+
+def _canonical_ref_path(short: str) -> bool:
+    """Whether ``short`` has no empty, ``.`` or ``..`` path component.
+
+    Git rejects every other spelling (``a//b``, ``./a``, ``a/``, ``arch/../x``),
+    so ``_live_ref`` reads it as ``_UNREADABLE`` (``symbolic-ref`` exits 128),
+    while ``os.path`` may still resolve it to another branch's loose ref file.
+    """
+    return all(part not in ("", ".", "..") for part in short.split("/"))
+
+
+def _ref_walk_settles(branch: str, live_refs: tuple[Mapping[str, str], Path | None],
+                      settled: frozenset[str]) -> bool:
+    """Whether ``review_cycle_holds._lookup_live_ref`` proves ``branch`` absent or at a settled tip.
+
+    This mirrors that lookup without running git. A live ref answers with its
+    batched tip. Otherwise only the no-read shortcut (a canonical name with no
+    loose ref file at its path) proves absence. Every name the lookup would hand
+    to ``_live_ref`` returns ``False``, because that read can be ``_UNREADABLE``
+    and the holder then holds ``unknown`` (CAL-02, SECD-05).
+    """
+    live_map, common_dir = live_refs
+    ref = "refs/heads/" + branch
+    if ref in live_map:
+        return live_map[ref] in settled
+    if common_dir is None or not _canonical_ref_path(branch):
+        return False
+    try:
+        return not os.path.lexists(Path(common_dir) / "refs" / "heads" / branch)
+    except (OSError, ValueError):
+        return False
+
+
 @dataclass(frozen=True)
 class ActiveLaneQuery:
     """A parameterized active-set selection over ``worktree_lanes``.
@@ -300,6 +361,8 @@ class ActiveLaneQuery:
     ``sql`` takes the named ``params`` plus ``:after_id`` and ``:limit`` for
     keyset paging (see :meth:`page_params` and :func:`fetch_active_lanes`).
     :meth:`partition` applies the same predicate to rows already in memory.
+    ``candidates_sql`` lists the short branches ``sql`` would archive, so that
+    :func:`fetch_active_lanes` can check each against ``live_refs`` first.
     """
 
     sql: str
@@ -309,16 +372,30 @@ class ActiveLaneQuery:
     custody: frozenset[str] | None
     page_size: int
     max_rows: int
+    candidates_sql: str = ""
+    live_refs: tuple[Mapping[str, str], Path | None] | None = None
 
     def page_params(self, after_id: int) -> dict[str, Any]:
         return {**self.params, "after_id": after_id, "limit": self.page_size}
 
     def _pinned(self, row: Mapping[str, Any]) -> bool:
         status, tip = row.get("status"), row.get("branch_tip_sha")
-        return status is None or status not in self.terminal_statuses or tip is None or tip not in self.settled_tips
+        return (status is None or status not in self.terminal_statuses or tip is None
+                or tip not in self.settled_tips or not _canonical_ref_path(_short_branch(row.get("branch"))))
+
+    def _unproven(self, short: str) -> bool:
+        """The reference walk cannot prove ``short`` absent or settled without reading it."""
+        return self.live_refs is None or not _ref_walk_settles(short, self.live_refs, self.settled_tips)
+
+    def with_custody(self, extra: Iterable[str]) -> ActiveLaneQuery:
+        """The same selection with ``extra`` short branches added to custody."""
+        if self.custody is None:
+            return self
+        custody = self.custody | frozenset(extra)
+        return replace(self, custody=custody, params={**self.params, "custody": json.dumps(sorted(custody))})
 
     def partition(self, rows: Iterable[Mapping[str, Any]]) -> tuple[list[Mapping[str, Any]], list[Mapping[str, Any]]]:
-        """Split ``rows`` into ``(active, archived)``, applying the same predicate as :attr:`sql`."""
+        """Split ``rows`` into ``(active, archived)``, applying the same predicate as :func:`fetch_active_lanes`."""
         rows = list(rows)
         if self.custody is None:
             return rows, []
@@ -326,7 +403,8 @@ class ActiveLaneQuery:
         active, archived = [], []
         for row in rows:
             short = _short_branch(row.get("branch"))
-            keep = short == "" or short in pinned_branches or short in self.custody
+            keep = (short == "" or short in pinned_branches or short in self.custody
+                    or self._unproven(short))
             (active if keep else archived).append(row)
         return active, archived
 
@@ -388,6 +466,7 @@ def active_worktree_lanes_query(
     *,
     custody: Iterable[str] | None,
     settled_tips: Iterable[str] = (),
+    live_refs: tuple[Mapping[str, str], Path | None] | None = None,
     terminal_statuses: Iterable[str] = TERMINAL_LANE_STATUSES,
     columns: Iterable[str] = LANE_COLUMNS,
     page_size: int = _DEFAULT_PAGE_SIZE,
@@ -397,22 +476,33 @@ def active_worktree_lanes_query(
 
     A row is *pinned* when its status is live (or NULL), or it has no recorded
     tip, or its tip is not in ``settled_tips``, the integration's ancestor set
-    from :func:`resolve_batched_ancestry`. A row is selected when:
+    from :func:`resolve_batched_ancestry`, or its normalized branch is not a
+    canonical ref path (an empty, ``.`` or ``..`` component: ``a//b``,
+    ``./a``, ``a/``, ``arch/../x``). A row is selected when:
 
     * any row on the same normalized branch is pinned. This is branch-granular:
       ``_holders`` derives a branch's roots, tips and ``terminal_tip`` from all
       of its rows, so a partially archived branch could change custody;
-    * its branch is in ``custody`` (see :func:`custody_branches`); or
-    * its branch normalizes to ``''``, which is kept conservatively.
+    * its branch is in ``custody`` (see :func:`custody_branches`);
+    * its branch normalizes to ``''``, which is kept conservatively; or
+    * the reference walk's ``_lookup_live_ref`` cannot prove the branch absent
+      or at a settled tip without reading it (see :func:`_ref_walk_settles`).
+      :func:`fetch_active_lanes` checks each archive candidate against
+      ``live_refs`` inside its read transaction and adds the unproven ones to
+      custody.
 
-    Only a branch group with every row terminal, every tip landed, no receipt,
-    no unsettled live ref and no incoming match is archived. Those holders can
-    only ever evaluate to ``no_unlanded_commits``. Every unsettled terminal
-    row is kept, so custody is identical (RES-05).
+    A branch group is archived only when every row is terminal, every tip has
+    landed, it has no receipt and no incoming match, and its name is canonical
+    and resolves in the reference walk to an absent or settled ref. For those
+    holders the reference walk returns only ``no_unlanded_commits``. A name it
+    would read with ``_live_ref`` could come back ``_UNREADABLE`` and hold
+    ``unknown``, so such a name stays in the walk. Every unsettled terminal row
+    stays too, so custody is identical (RES-05, SECD-05, CAL-02).
 
-    ``custody=None`` (the ref universe or receipts are unknown) selects every
-    row. All values are bound parameters, and the sets travel as single JSON
-    arrays, so the statement never exceeds SQLite's host-parameter limit.
+    ``custody=None`` (the ref universe or receipts are unknown) or no
+    ``live_refs`` common dir selects every row. All values are bound
+    parameters, and the sets travel as single JSON arrays, so the statement
+    never exceeds SQLite's host-parameter limit.
     """
     for name, bound in (("page_size", page_size), ("max_rows", max_rows)):
         if type(bound) is not int or bound < 1:
@@ -422,25 +512,41 @@ def active_worktree_lanes_query(
         raise ValueError(f"columns must include 'id' and be drawn from {LANE_COLUMNS}")
     terminal = frozenset(terminal_statuses)
     settled = frozenset(tip for tip in settled_tips if _is_object_name(tip))
+    if live_refs is None or live_refs[1] is None:
+        custody = None  # no ref universe: no branch can be proven absent or settled (CAL-02)
     custody_set = None if custody is None else frozenset(holds._short(b) or "" for b in custody) - {""}
     selected = ", ".join(f"lane.{column}" for column in columns)
+    candidates_sql = ""
     if custody_set is None:
         sql = (f"SELECT {selected} FROM worktree_lanes AS lane "
                "WHERE lane.id > :after_id ORDER BY lane.id LIMIT :limit")
         params: dict[str, Any] = {}
     else:
         short = _SHORT_SQL.format(c="branch")
+        lane_set = (
+            "WITH named AS ("
+            f"SELECT *, {short} AS short_branch FROM worktree_lanes), "
+            "lane_set AS ("
+            "SELECT *, (status IS NULL OR status NOT IN (SELECT value FROM json_each(:terminal)) "
+            " OR branch_tip_sha IS NULL OR branch_tip_sha NOT IN (SELECT value FROM json_each(:settled)) "
+            f" OR {_NON_CANONICAL_SQL.format(c='short_branch')}) AS pinned "
+            "FROM named) "
+        )
         sql = (
-            "WITH lane_set AS ("
-            f"SELECT *, {short} AS short_branch, "
-            "(status IS NULL OR status NOT IN (SELECT value FROM json_each(:terminal)) "
-            " OR branch_tip_sha IS NULL OR branch_tip_sha NOT IN (SELECT value FROM json_each(:settled))) AS pinned "
-            "FROM worktree_lanes) "
-            f"SELECT {selected} FROM lane_set AS lane "
+            lane_set
+            + f"SELECT {selected} FROM lane_set AS lane "
             "WHERE lane.id > :after_id AND (lane.short_branch = '' "
             " OR lane.short_branch IN (SELECT short_branch FROM lane_set WHERE pinned) "
             " OR lane.short_branch IN (SELECT value FROM json_each(:custody))) "
             "ORDER BY lane.id LIMIT :limit"
+        )
+        candidates_sql = (
+            lane_set
+            + "SELECT DISTINCT short_branch FROM lane_set "
+            "WHERE short_branch <> '' "
+            " AND short_branch NOT IN (SELECT short_branch FROM lane_set WHERE pinned) "
+            " AND short_branch NOT IN (SELECT value FROM json_each(:custody)) "
+            "ORDER BY short_branch LIMIT :limit"
         )
         params = {
             "ws": _PY_WHITESPACE,
@@ -449,12 +555,33 @@ def active_worktree_lanes_query(
             "custody": json.dumps(sorted(custody_set)),
         }
     return ActiveLaneQuery(sql=sql, params=params, terminal_statuses=terminal, settled_tips=settled,
-                           custody=custody_set, page_size=page_size, max_rows=max_rows)
+                           custody=custody_set, page_size=page_size, max_rows=max_rows,
+                           candidates_sql=candidates_sql, live_refs=None if custody_set is None else live_refs)
+
+
+def _prove_archive_candidates(conn: sqlite3.Connection, query: ActiveLaneQuery) -> ActiveLaneQuery:
+    """Add to custody every archive candidate the reference walk cannot prove absent or settled.
+
+    Reads at most ``max_rows`` distinct candidate branches (raising
+    ``ValueError`` beyond that, or for a non-text branch) and runs no git.
+    """
+    if query.custody is None or not query.candidates_sql:
+        return query
+    cursor = conn.execute(query.candidates_sql, {**query.params, "limit": query.max_rows + 1})
+    candidates = [row[0] for row in cursor.fetchall()]
+    if len(candidates) > query.max_rows:
+        raise ValueError("archive candidate branches exceed max_rows")
+    if any(not isinstance(branch, str) for branch in candidates):
+        raise ValueError("archive candidate branch is not text")
+    unproven = [branch for branch in candidates if query._unproven(branch)]
+    return query.with_custody(unproven) if unproven else query
 
 
 def fetch_active_lanes(conn: sqlite3.Connection, query: ActiveLaneQuery) -> list[dict]:
     """Read every selected row in bounded keyset pages within one read transaction.
 
+    Archive candidates are first checked against ``query.live_refs`` in the
+    same transaction (see :func:`_prove_archive_candidates`).
     Raises ``ValueError`` once the selection exceeds ``query.max_rows`` and does
     not return a truncated registry. The connection is never written.
     """
@@ -462,6 +589,7 @@ def fetch_active_lanes(conn: sqlite3.Connection, query: ActiveLaneQuery) -> list
     if owns_transaction:
         conn.execute("BEGIN")
     try:
+        query = _prove_archive_candidates(conn, query)
         rows: list[dict] = []
         after_id = -1
         while True:
@@ -489,7 +617,10 @@ class HoldWalkPhaseTimer:
 
     Use it as a context manager. ``total_ms`` covers the ``with`` block, and
     each ``with timer.phase(name)`` adds to that phase's ``<name>_ms``, so a
-    phase entered repeatedly (or from worker threads) accumulates. Counters are
+    phase entered repeatedly (or from worker threads) accumulates. Phases are
+    exclusive: a phase entered inside another (on the same thread) pauses the
+    outer one, so the phase timings never count the same interval twice and
+    their sum never exceeds ``total_ms``. Counters are
     ``unlanded_tips``, ``short_circuited_tips``, ``cache_hits`` and
     ``cache_misses``. :meth:`metrics` returns exactly the
     ``PHASE_TIMING_FIELDS`` accepted by ``format_holder_diagnostics(metrics=...)``.
@@ -505,6 +636,7 @@ class HoldWalkPhaseTimer:
         self._counters = dict.fromkeys(self.COUNTERS, 0)
         self._started: float | None = None
         self._total: float | None = None
+        self._local = threading.local()  # per-thread stack of open phases' child time
 
     def __enter__(self) -> HoldWalkPhaseTimer:
         if self._started is not None:
@@ -519,13 +651,19 @@ class HoldWalkPhaseTimer:
     def phase(self, name: str) -> Iterator[None]:
         if name not in self._elapsed:
             raise ValueError(f"unknown hold-walk phase {name!r}")
+        stack = self._local.__dict__.setdefault("stack", [])
+        frame = [0.0]  # wall time spent in phases nested inside this one
+        stack.append(frame)
         start = self._clock()
         try:
             yield
         finally:
             elapsed = self._clock() - start
+            stack.pop()
+            if stack:
+                stack[-1][0] += elapsed
             with self._lock:
-                self._elapsed[name] += elapsed
+                self._elapsed[name] += max(0.0, elapsed - frame[0])
 
     def count(self, name: str, amount: int = 1) -> None:
         if name not in self._counters:

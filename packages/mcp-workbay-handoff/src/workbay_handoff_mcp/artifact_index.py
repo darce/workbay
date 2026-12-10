@@ -173,7 +173,78 @@ CREATE VIRTUAL TABLE IF NOT EXISTS artifact_chunks_fts USING fts5(
     content_type UNINDEXED,
     tokenize='porter unicode61'
 );
+
+-- source_id is UNINDEXED in the FTS5 table, so ``WHERE source_id = ?`` walks
+-- every chunk in the sidecar. Each source records the FTS rowid span its
+-- chunks were inserted into; FTS5 honours rowid range bounds, so chunk
+-- lookups/deletes stay proportional to the source, not the corpus.
+-- first_rowid/last_rowid are NULL when the source has no chunks. content_hash
+-- is the source hash the span was written for: writers that predate the span
+-- index rewrite chunks and content_hash without touching this table, so a
+-- span is trusted only while it matches artifact_sources.content_hash and its
+-- end rows still belong to the source. Otherwise the source is "legacy".
+CREATE TABLE IF NOT EXISTS artifact_chunk_spans (
+    source_id    INTEGER PRIMARY KEY,
+    first_rowid  INTEGER,
+    last_rowid   INTEGER,
+    content_hash TEXT
+);
+
+-- Sources whose superseded chunks could not be located without a corpus scan
+-- (legacy or stale span) inside a deadline-bound write. Their chunks outside
+-- the source's valid span (all of them once the source is deleted) are
+-- garbage, hidden from search and deleted by the unbounded reclaimer.
+CREATE TABLE IF NOT EXISTS artifact_chunk_reclaims (
+    source_id INTEGER PRIMARY KEY
+);
+
+-- Sources whose span may be missing or stale ([PERF-06] steady-state exit).
+-- Triggers run for every writer, including builds that predate spans, so a
+-- source row inserted or re-hashed without a matching span write stays
+-- listed here until a span is recorded for it or the unbounded reclaimer
+-- backfills it. An empty table plus an empty reclaim queue lets the
+-- reclaimer return after two EXISTS probes instead of scanning sources.
+CREATE TABLE IF NOT EXISTS artifact_chunk_span_dirty (
+    source_id INTEGER PRIMARY KEY
+);
+
+-- NOT EXISTS guards instead of OR IGNORE: a conflict clause on the statement
+-- that fires a trigger overrides the trigger's own clause.
+CREATE TRIGGER IF NOT EXISTS artifact_sources_span_dirty_insert
+AFTER INSERT ON artifact_sources
+BEGIN
+    INSERT INTO artifact_chunk_span_dirty (source_id)
+    SELECT NEW.id WHERE NOT EXISTS (SELECT 1 FROM artifact_chunk_span_dirty WHERE source_id = NEW.id);
+END;
+
+CREATE TRIGGER IF NOT EXISTS artifact_sources_span_dirty_rehash
+AFTER UPDATE OF content_hash ON artifact_sources
+BEGIN
+    INSERT INTO artifact_chunk_span_dirty (source_id)
+    SELECT NEW.id WHERE NOT EXISTS (SELECT 1 FROM artifact_chunk_span_dirty WHERE source_id = NEW.id);
+END;
+
+CREATE TRIGGER IF NOT EXISTS artifact_sources_span_dirty_delete
+AFTER DELETE ON artifact_sources
+BEGIN
+    DELETE FROM artifact_chunk_span_dirty WHERE source_id = OLD.id;
+    DELETE FROM artifact_chunk_spans WHERE source_id = OLD.id;
+END;
 """
+
+_ARTIFACT_SCHEMA_TABLES: tuple[str, ...] = (
+    "artifact_sources",
+    "artifact_chunks_fts",
+    "artifact_chunk_spans",
+    "artifact_chunk_reclaims",
+    "artifact_chunk_span_dirty",
+)
+
+_ARTIFACT_SCHEMA_TRIGGERS: tuple[str, ...] = (
+    "artifact_sources_span_dirty_insert",
+    "artifact_sources_span_dirty_rehash",
+    "artifact_sources_span_dirty_delete",
+)
 
 
 def check_fts5_available(conn: sqlite3.Connection) -> bool:
@@ -191,11 +262,55 @@ def check_fts5_available(conn: sqlite3.Connection) -> bool:
 
 
 def _artifact_schema_bootstrapped(conn: sqlite3.Connection) -> bool:
+    expected = (*_ARTIFACT_SCHEMA_TABLES, *_ARTIFACT_SCHEMA_TRIGGERS)
+    placeholders = ",".join("?" * len(expected))
     rows = conn.execute(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (?, ?)",
-        ("artifact_sources", "artifact_chunks_fts"),
+        f"SELECT name FROM sqlite_master WHERE type IN ('table', 'trigger') AND name IN ({placeholders})",
+        expected,
     ).fetchall()
-    return {str(row["name"]) for row in rows} == {"artifact_sources", "artifact_chunks_fts"}
+    if {str(row["name"]) for row in rows} != set(expected):
+        return False
+    return _span_hash_column_present(conn)
+
+
+def _span_hash_column_present(conn: sqlite3.Connection) -> bool:
+    return (
+        conn.execute("SELECT 1 FROM pragma_table_info('artifact_chunk_spans') WHERE name = 'content_hash'").fetchone()
+        is not None
+    )
+
+
+def _bootstrap_artifact_schema(conn: sqlite3.Connection, *, immediate: bool) -> None:
+    """Create missing tables and add span columns missing from an earlier span table.
+
+    ``executescript`` commits any open transaction first, so an ``immediate``
+    bootstrap opens its write transaction inside the script (the caller
+    commits it); otherwise the seeding statements are committed here.
+    """
+    conn.executescript(("BEGIN IMMEDIATE;\n" if immediate else "") + ARTIFACT_SCHEMA_SQL)
+    if not _span_hash_column_present(conn):
+        # Spans without a hash can never validate, so they read as legacy.
+        try:
+            conn.execute("ALTER TABLE artifact_chunk_spans ADD COLUMN content_hash TEXT")
+        except sqlite3.OperationalError as exc:
+            if "duplicate column" not in str(exc):  # a concurrent bootstrap added it
+                raise
+    # Seed the dirty set with sources whose span was already missing or stale
+    # before the triggers existed. The triggers are created first, so every
+    # later span-less write is caught by them and every earlier one by this
+    # snapshot. Idempotent; re-running only re-lists sources that need work.
+    conn.execute("DELETE FROM artifact_chunk_spans WHERE source_id NOT IN (SELECT id FROM artifact_sources)")
+    conn.execute(
+        """
+        INSERT INTO artifact_chunk_span_dirty (source_id)
+        SELECT s.id FROM artifact_sources s
+        LEFT JOIN artifact_chunk_spans p ON p.source_id = s.id
+        WHERE (p.source_id IS NULL OR p.content_hash IS NOT s.content_hash)
+          AND NOT EXISTS (SELECT 1 FROM artifact_chunk_span_dirty d WHERE d.source_id = s.id)
+        """
+    )
+    if not immediate:
+        conn.commit()
 
 
 class _DeadlineConnection(sqlite3.Connection):
@@ -269,10 +384,8 @@ def get_artifact_db_connection(
                 "that bundles FTS5 (e.g. system Python on macOS 10.15+ or major Linux distros)."
             )
         if not _artifact_schema_bootstrapped(conn):
-            if deadline is None:
-                conn.executescript(ARTIFACT_SCHEMA_SQL)
-            else:
-                conn.executescript("BEGIN IMMEDIATE;\n" + ARTIFACT_SCHEMA_SQL)
+            _bootstrap_artifact_schema(conn, immediate=deadline is not None)
+            if deadline is not None:
                 conn.commit()
     except Exception:
         conn.close()
@@ -292,6 +405,28 @@ def _immediate_write(artifact_db_path: Path, *, deadline: float | None = None) -
                 conn.commit()
     finally:
         conn.close()
+
+
+@contextmanager
+def _read_snapshot(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """Hold one read snapshot across a span check and the reads it licenses ([CON-11]).
+
+    A span is validated (span row, source hash, end-row owners) in one
+    statement and used to bound a chunk read in another. In autocommit each
+    statement sees its own snapshot, so a writer committing in between turns a
+    validated span into a stale one. A deferred ``BEGIN`` pins the WAL
+    snapshot at the first read for every statement until it ends. A caller
+    that already holds a transaction (read or write) supplies the snapshot.
+    """
+    if conn.in_transaction:
+        yield conn
+        return
+    conn.execute("BEGIN")
+    try:
+        yield conn
+    finally:
+        if conn.in_transaction:
+            conn.rollback()  # read-only: nothing to commit
 
 
 # ---------------------------------------------------------------------------
@@ -426,6 +561,284 @@ def _content_hash(content: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Chunk span index (bounded FTS lookups by source)
+# ---------------------------------------------------------------------------
+
+_LEGACY_SPAN: Literal["legacy"] = "legacy"
+
+
+def _chunk_span(conn: sqlite3.Connection, source_id: int) -> tuple[int, int] | None | Literal["legacy"]:
+    """Return the validated FTS rowid span of a source's chunks.
+
+    ``None`` means the source is known to have no chunks. ``"legacy"`` means
+    no trustworthy span exists and callers must not bound by one: the source
+    predates the span index, the sidecar has not been upgraded (read-only),
+    or a writer that does not maintain spans rewrote the source after the
+    span was recorded (its ``content_hash`` no longer matches, or the span's
+    end rows no longer belong to the source).
+    """
+    try:
+        row = conn.execute(
+            """
+            SELECT p.first_rowid, p.last_rowid, p.content_hash, s.content_hash
+            FROM artifact_chunk_spans p JOIN artifact_sources s ON s.id = p.source_id
+            WHERE p.source_id = ?
+            """,
+            [int(source_id)],
+        ).fetchone()
+    except sqlite3.OperationalError as exc:
+        if "no such table" not in str(exc) and "no such column" not in str(exc):
+            raise
+        return _LEGACY_SPAN
+    if row is None or row[2] is None or row[2] != row[3]:
+        return _LEGACY_SPAN
+    if row[0] is None or row[1] is None:
+        return None
+    first, last = int(row[0]), int(row[1])
+    # A span is written for one contiguous insert. If an old-version writer
+    # re-inserted identical content (same hash), its rows only satisfy both
+    # end checks when they landed on exactly this span. Two rowid lookups.
+    for rowid in dict.fromkeys((first, last)):
+        owner = conn.execute("SELECT source_id FROM artifact_chunks_fts WHERE rowid = ?", [rowid]).fetchone()
+        if owner is None or str(owner[0]) != str(source_id):
+            return _LEGACY_SPAN
+    return first, last
+
+
+def _chunk_scope(conn: sqlite3.Connection, source_id: int) -> tuple[str, list[object]] | None:
+    """Return a WHERE clause + params selecting exactly one source's FTS chunks.
+
+    Returns ``None`` when the source has no chunks. The ``source_id``
+    predicate is always kept so a span can never match another source's rows.
+    """
+    span = _chunk_span(conn, source_id)
+    if span is None:
+        return None
+    if isinstance(span, str):  # _LEGACY_SPAN
+        return "source_id = ?", [str(source_id)]
+    first, last = span
+    return "rowid BETWEEN ? AND ? AND source_id = ?", [first, last, str(source_id)]
+
+
+def _record_chunk_span(conn: sqlite3.Connection, source_id: int, rowids: list[int], content_hash: str) -> None:
+    conn.execute(
+        """
+        INSERT OR REPLACE INTO artifact_chunk_spans (source_id, first_rowid, last_rowid, content_hash)
+        VALUES (?, ?, ?, ?)
+        """,
+        [int(source_id), min(rowids) if rowids else None, max(rowids) if rowids else None, content_hash],
+    )
+    # The span now matches the source: undo the trigger's dirty mark.
+    conn.execute("DELETE FROM artifact_chunk_span_dirty WHERE source_id = ?", [int(source_id)])
+
+
+def _delete_chunks_for_sources(conn: sqlite3.Connection, source_ids: list[int]) -> None:
+    """Retire the FTS chunks and span rows of ``source_ids`` (caller owns the transaction).
+
+    Must run before the caller changes the sources' ``content_hash``. Chunks
+    inside a valid span are deleted by rowid range. A source without a valid
+    span is never scanned here: it is queued in ``artifact_chunk_reclaims`` so
+    a deadline-bound write stays proportional to the source, and the unbounded
+    reclaimer (``reclaim_artifact_chunks``) deletes its superseded chunks.
+    """
+    for source_id in source_ids:
+        span = _chunk_span(conn, source_id)
+        if span is None:
+            continue
+        if isinstance(span, str):  # _LEGACY_SPAN
+            conn.execute("INSERT OR IGNORE INTO artifact_chunk_reclaims (source_id) VALUES (?)", [int(source_id)])
+            continue
+        first, last = span
+        conn.execute(
+            "DELETE FROM artifact_chunks_fts WHERE rowid BETWEEN ? AND ? AND source_id = ?",
+            [first, last, str(source_id)],
+        )
+    if source_ids:
+        placeholders = ",".join("?" * len(source_ids))
+        conn.execute(
+            f"DELETE FROM artifact_chunk_spans WHERE source_id IN ({placeholders})",
+            [int(source_id) for source_id in source_ids],
+        )
+
+
+# Hides chunks queued for reclaim from search: a queued source's chunks are
+# live only inside its valid span (a deleted source has none).
+_RECLAIMED_CHUNK_FILTER = """NOT EXISTS (
+    SELECT 1 FROM artifact_chunk_reclaims r
+    WHERE r.source_id = CAST(artifact_chunks_fts.source_id AS INTEGER)
+      AND NOT EXISTS (
+        SELECT 1 FROM artifact_chunk_spans p JOIN artifact_sources s ON s.id = p.source_id
+        WHERE p.source_id = r.source_id AND p.content_hash = s.content_hash
+          AND artifact_chunks_fts.rowid BETWEEN p.first_rowid AND p.last_rowid
+      )
+)"""
+
+_RECLAIM_BATCH = 500
+
+
+class ArtifactReclaimResult(TypedDict):
+    """Work done by one unbounded reclaim pass."""
+
+    reclaimed_sources: int
+    deleted_chunks: int
+    backfilled_spans: int
+
+
+def _reclaim_pending(conn: sqlite3.Connection) -> bool:
+    """True when queued garbage or possibly missing/stale spans exist (two O(1) EXISTS probes)."""
+    row = conn.execute(
+        "SELECT EXISTS (SELECT 1 FROM artifact_chunk_reclaims) OR EXISTS (SELECT 1 FROM artifact_chunk_span_dirty)"
+    ).fetchone()
+    return bool(row[0])
+
+
+def _reclaim_in(conn: sqlite3.Connection) -> ArtifactReclaimResult:
+    """Backfill missing/stale spans and delete queued garbage chunks (caller owns the transaction).
+
+    Returns at once when nothing is queued and no source is marked dirty, so
+    the steady state of every unbounded write costs two EXISTS probes rather
+    than a scan of ``artifact_sources`` ([PERF-06]). Otherwise unbounded: it
+    may scan the FTS corpus, so a deadline-bound caller must own a separate
+    transaction it can lose (``reclaim_artifact_chunks_bounded``). Idempotent
+    and resumable: work is committed with the caller's transaction or rolled
+    back as a whole.
+    """
+    result: ArtifactReclaimResult = {"reclaimed_sources": 0, "deleted_chunks": 0, "backfilled_spans": 0}
+    if not _reclaim_pending(conn):
+        return result
+    conn.execute("DELETE FROM artifact_chunk_spans WHERE source_id NOT IN (SELECT id FROM artifact_sources)")
+    pending = [int(row[0]) for row in conn.execute("SELECT source_id FROM artifact_chunk_reclaims ORDER BY source_id")]
+    rebuild: dict[int, str] = {
+        int(row[0]): str(row[1])
+        for row in conn.execute(
+            """
+            SELECT s.id, s.content_hash FROM artifact_sources s
+            LEFT JOIN artifact_chunk_spans p ON p.source_id = s.id
+            WHERE p.source_id IS NULL OR p.content_hash IS NOT s.content_hash
+            """
+        )
+    }
+    if not pending and not rebuild:
+        # Dirty marks for sources whose spans already validate by hash.
+        conn.execute("DELETE FROM artifact_chunk_span_dirty")
+        return result
+
+    live_hashes: dict[int, str] = {}
+    for start in range(0, len(pending), _RECLAIM_BATCH):
+        batch = pending[start : start + _RECLAIM_BATCH]
+        placeholders = ",".join("?" * len(batch))
+        live_hashes.update(
+            (int(row[0]), str(row[1]))
+            for row in conn.execute(
+                f"SELECT id, content_hash FROM artifact_sources WHERE id IN ({placeholders})", batch
+            )
+        )
+    # Queued source -> span whose chunks stay live (None: none stay live).
+    keep: dict[int, tuple[int, int] | None] = {}
+    for source_id in pending:
+        if source_id not in live_hashes:
+            keep[source_id] = None  # deleted source: every chunk is garbage
+            continue
+        span = _chunk_span(conn, source_id)
+        if isinstance(span, str):  # rewritten by a span-less writer since queuing: all chunks current
+            rebuild[source_id] = live_hashes[source_id]
+        else:
+            keep[source_id] = span
+
+    if rebuild:
+        bounds = {
+            str(row[0]): (int(row[1]), int(row[2]))
+            for row in conn.execute(
+                "SELECT source_id, min(rowid), max(rowid) FROM artifact_chunks_fts GROUP BY source_id"
+            )
+        }
+        for source_id, content_hash in rebuild.items():
+            found = bounds.get(str(source_id))
+            _record_chunk_span(conn, source_id, list(found) if found else [], content_hash)
+        result["backfilled_spans"] = len(rebuild)
+
+    garbage: list[int] = []
+    queued = list(keep)
+    for start in range(0, len(queued), _RECLAIM_BATCH):
+        batch = [str(source_id) for source_id in queued[start : start + _RECLAIM_BATCH]]
+        placeholders = ",".join("?" * len(batch))
+        for row in conn.execute(
+            f"SELECT rowid, source_id FROM artifact_chunks_fts WHERE source_id IN ({placeholders})", batch
+        ):
+            live = keep[int(row[1])]
+            if live is None or not live[0] <= int(row[0]) <= live[1]:
+                garbage.append(int(row[0]))
+    conn.executemany("DELETE FROM artifact_chunks_fts WHERE rowid = ?", [(rowid,) for rowid in garbage])
+    for start in range(0, len(pending), _RECLAIM_BATCH):
+        batch = pending[start : start + _RECLAIM_BATCH]
+        placeholders = ",".join("?" * len(batch))
+        conn.execute(f"DELETE FROM artifact_chunk_reclaims WHERE source_id IN ({placeholders})", batch)
+    # Every source now has a span whose hash matches it (backfilled above or
+    # already valid), so the dirty set is settled within this transaction.
+    conn.execute("DELETE FROM artifact_chunk_span_dirty")
+    result["reclaimed_sources"] = len(pending)
+    result["deleted_chunks"] = len(garbage)
+    return result
+
+
+def reclaim_artifact_chunks(*, artifact_db_path: Path) -> ArtifactReclaimResult:
+    """Run the unbounded span backfill and garbage-chunk reclaim in one write transaction.
+
+    Unbounded artifact writers run this automatically; it is exposed for
+    maintenance of sidecars written only by deadline-bound continuation saves.
+    """
+    with _immediate_write(artifact_db_path) as conn:
+        return _reclaim_in(conn)
+
+
+ArtifactBoundedReclaimStatus = Literal["idle", "complete", "deferred"]
+
+
+class ArtifactBoundedReclaimResult(TypedDict):
+    """Outcome of one deadline-bound maintenance reclaim attempt."""
+
+    status: ArtifactBoundedReclaimStatus
+    reclaimed_sources: int
+    deleted_chunks: int
+    backfilled_spans: int
+
+
+def _is_deadline_abort(exc: BaseException) -> bool:
+    """True for the ways a deadline-bound connection gives up: budget spent, interrupted, or lock wait expired."""
+    if isinstance(exc, TimeoutError):
+        return True
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    return "interrupted" in str(exc).lower() or _is_artifact_journal_mode_lock_error(exc)
+
+
+def reclaim_artifact_chunks_bounded(*, artifact_db_path: Path, deadline: float) -> ArtifactBoundedReclaimResult:
+    """Attempt the full reclaim pass within ``deadline`` in its own write transaction ([RES-07]).
+
+    The steady-state reclaimer for sidecars that only deadline-bound writers
+    touch (continuation saves queue superseded legacy chunks but never scan).
+    The pass is atomic: it either commits completely or, when the deadline,
+    an interrupt or a lock wait stops it, rolls back and reports ``deferred``
+    so a later attempt (or ``reclaim_artifact_chunks``) resumes from the same
+    queue. ``idle`` means nothing was pending (two EXISTS probes). Errors
+    other than a deadline abort propagate ([AGT-10]).
+    """
+    status: ArtifactBoundedReclaimStatus = "idle"
+    work: ArtifactReclaimResult = {"reclaimed_sources": 0, "deleted_chunks": 0, "backfilled_spans": 0}
+    try:
+        with _immediate_write(artifact_db_path, deadline=deadline) as conn:
+            if _reclaim_pending(conn):
+                work = _reclaim_in(conn)
+                status = "complete"
+    except Exception as exc:
+        if not _is_deadline_abort(exc):
+            raise
+        status = "deferred"
+        work = {"reclaimed_sources": 0, "deleted_chunks": 0, "backfilled_spans": 0}
+    return {"status": status, **work}
+
+
+# ---------------------------------------------------------------------------
 # Term extraction
 # ---------------------------------------------------------------------------
 
@@ -555,10 +968,16 @@ def get_distinctive_terms(
     """
     conn = get_artifact_db_connection(artifact_db_path)
     try:
-        rows = conn.execute(
-            "SELECT title, body FROM artifact_chunks_fts WHERE source_id = ? ORDER BY rowid",
-            [str(source_id)],
-        ).fetchall()
+        # One snapshot for the span check and the range read it bounds ([CON-11]).
+        with _read_snapshot(conn):
+            scope = _chunk_scope(conn, source_id)
+            rows = (
+                []
+                if scope is None
+                else conn.execute(
+                    f"SELECT title, body FROM artifact_chunks_fts WHERE {scope[0]} ORDER BY rowid", scope[1]
+                ).fetchall()
+            )
     finally:
         conn.close()
 
@@ -604,10 +1023,12 @@ def _upsert_source_in(
     ).fetchone()
 
     if existing and existing["content_hash"] == new_hash:
-        chunk_count = conn.execute(
-            "SELECT COUNT(*) FROM artifact_chunks_fts WHERE source_id = ?",
-            [str(existing["id"])],
-        ).fetchone()[0]
+        scope = _chunk_scope(conn, int(existing["id"]))
+        chunk_count = (
+            0
+            if scope is None
+            else int(conn.execute(f"SELECT COUNT(*) FROM artifact_chunks_fts WHERE {scope[0]}", scope[1]).fetchone()[0])
+        )
         result: ArtifactUpsertResult = {
             "source_id": existing["id"],
             "source_label": source_label,
@@ -617,6 +1038,11 @@ def _upsert_source_in(
     else:
         metadata_json = _json.dumps(metadata) if metadata else None
         if existing:
+            # Retire the old chunks while the span still validates against
+            # the old content_hash. A valid span deletes by rowid range; a
+            # legacy or stale one is queued for the reclaimer, so this write
+            # never scans the corpus (deadline-bound continuation saves).
+            _delete_chunks_for_sources(conn, [int(existing["id"])])
             conn.execute(
                 """
                 UPDATE artifact_sources
@@ -657,21 +1083,19 @@ def _upsert_source_in(
                 ).lastrowid,
             )
 
-        # Delete stale FTS chunks and rebuild
-        conn.execute(
-            "DELETE FROM artifact_chunks_fts WHERE source_id = ?",
-            [str(source_id)],
-        )
+        # A freshly inserted row has a new AUTOINCREMENT id (never reused), so
+        # it cannot own chunks yet and needs no delete.
         chunks = chunk_content(content, content_type, source_label)
-        conn.executemany(
-            """
-            INSERT INTO artifact_chunks_fts
-                (title, body, source_id, task_ref, lane_id, app_root,
-                 source_kind, content_type)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            [
-                (
+        rowids: list[int] = []
+        for title, body in chunks:
+            cursor = conn.execute(
+                """
+                INSERT INTO artifact_chunks_fts
+                    (title, body, source_id, task_ref, lane_id, app_root,
+                     source_kind, content_type)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
                     title,
                     body,
                     str(source_id),
@@ -680,10 +1104,10 @@ def _upsert_source_in(
                     app_root or "",
                     source_kind,
                     content_type,
-                )
-                for title, body in chunks
-            ],
-        )
+                ],
+            )
+            rowids.append(int(cast(int, cursor.lastrowid)))
+        _record_chunk_span(conn, source_id, rowids, new_hash)
         result = {
             "source_id": source_id,
             "source_label": source_label,
@@ -712,24 +1136,21 @@ def upsert_source(
     are left unchanged (dedupe-on-reindex). Returns a result dict with
     ``source_id``, ``source_label``, ``was_updated``, and ``chunk_count``.
     """
-    conn = get_artifact_db_connection(artifact_db_path)
-    try:
-        with conn:
-            result = _upsert_source_in(
-                conn,
-                task_ref=task_ref,
-                lane_id=lane_id,
-                app_root=app_root,
-                source_kind=source_kind,
-                source_label=source_label,
-                content_type=content_type,
-                summary=summary,
-                content=content,
-                metadata=metadata,
-            )
-    finally:
-        conn.close()
-
+    with _immediate_write(artifact_db_path) as conn:
+        result = _upsert_source_in(
+            conn,
+            task_ref=task_ref,
+            lane_id=lane_id,
+            app_root=app_root,
+            source_kind=source_kind,
+            source_label=source_label,
+            content_type=content_type,
+            summary=summary,
+            content=content,
+            metadata=metadata,
+        )
+        # Unbounded writer: settle any deferred chunk work in the same commit.
+        _reclaim_in(conn)
     return result
 
 
@@ -759,130 +1180,142 @@ def search_artifacts_outcome(
     match_query = _build_fts5_match_query(queries)
     conn = get_artifact_db_connection(artifact_db_path)
     try:
-        extra_filters: list[str] = []
-        filter_params: list[object] = []
+        # Counts, hits and the relaxed probe share one snapshot, so empty_reason
+        # is derived from the same corpus the query ran against ([CON-11]).
+        with _read_snapshot(conn):
+            extra_filters: list[str] = []
+            filter_params: list[object] = []
 
-        if task_ref:
-            extra_filters.append("task_ref = ?")
-            filter_params.append(task_ref)
-        if lane_id:
-            extra_filters.append("lane_id = ?")
-            filter_params.append(lane_id)
-        if app_root:
-            extra_filters.append("app_root = ?")
-            filter_params.append(app_root)
-        if source_kind:
-            extra_filters.append("source_kind = ?")
-            filter_params.append(source_kind)
-        if content_type:
-            extra_filters.append("content_type = ?")
-            filter_params.append(content_type)
+            if task_ref:
+                extra_filters.append("task_ref = ?")
+                filter_params.append(task_ref)
+            if lane_id:
+                extra_filters.append("lane_id = ?")
+                filter_params.append(lane_id)
+            if app_root:
+                extra_filters.append("app_root = ?")
+                filter_params.append(app_root)
+            if source_kind:
+                extra_filters.append("source_kind = ?")
+                filter_params.append(source_kind)
+            if content_type:
+                extra_filters.append("content_type = ?")
+                filter_params.append(content_type)
 
-        corpus_chunks = int(conn.execute("SELECT COUNT(*) FROM artifact_chunks_fts").fetchone()[0])
-        scope_where = " AND ".join(extra_filters) or "1 = 1"
-        scoped_chunks = int(
-            conn.execute(
-                f"SELECT COUNT(*) FROM artifact_chunks_fts WHERE {scope_where}",
-                filter_params,
-            ).fetchone()[0]
-        )
-        if match_query is None:
-            # No usable search term survived sanitization (e.g. queries=[""] or
-            # queries=["!!!"]) -- nothing was ever searched, so this is
-            # distinct from a compiled query that ran and matched nothing.
-            empty_reason: ArtifactSearchEmptyReason = (
-                "corpus_empty" if corpus_chunks == 0 else "scope_excluded_all" if scoped_chunks == 0 else "no_query"
+            # Chunks queued for reclaim are invisible to the match query, so the
+            # diagnostic counts must not see them either: otherwise a corpus or
+            # scope holding only superseded chunks reports no_match instead of
+            # corpus_empty / scope_excluded_all ([AGT-10]).
+            corpus_chunks = int(
+                conn.execute(f"SELECT COUNT(*) FROM artifact_chunks_fts WHERE {_RECLAIMED_CHUNK_FILTER}").fetchone()[0]
             )
-            return {
-                "hits": [],
-                "match_query": None,
-                "empty_reason": empty_reason,
-                "corpus_chunks": corpus_chunks,
-                "scoped_chunks": scoped_chunks,
-            }
-
-        where_parts = ["artifact_chunks_fts MATCH ?"]
-        where_parts.extend(extra_filters)
-        where_clause = " AND ".join(where_parts)
-
-        # Fetch with a floor of 1 row so a non-positive caller-requested
-        # limit cannot masquerade as "nothing matched" (see docstring). The
-        # requested cardinality is applied afterwards, to `results`.
-        effective_limit = max(1, limit)
-        params: list[object] = [match_query, *filter_params]
-        params.append(effective_limit)
-        fts_sql = f"""
-            SELECT source_id, task_ref, lane_id, app_root, source_kind, content_type, title,
-                   snippet(artifact_chunks_fts, 1, '**', '**', '...', 20) AS snippet,
-                   rank
-            FROM artifact_chunks_fts
-            WHERE {where_clause}
-            ORDER BY rank
-            LIMIT ?
-        """
-        rows = conn.execute(fts_sql, params).fetchall()
-        if not rows:
-            if corpus_chunks == 0:
-                empty_reason = "corpus_empty"
-            elif scoped_chunks == 0:
-                empty_reason = "scope_excluded_all"
-            else:
-                relaxed_query = _build_relaxed_fts5_match_query(queries)
-                relaxed_match = False
-                if relaxed_query is not None:
-                    relaxed_where = " AND ".join(["artifact_chunks_fts MATCH ?", *extra_filters])
-                    relaxed_match = (
-                        conn.execute(
-                            f"SELECT 1 FROM artifact_chunks_fts WHERE {relaxed_where} LIMIT 1",
-                            [relaxed_query, *filter_params],
-                        ).fetchone()
-                        is not None
-                    )
-                empty_reason = "query_over_constrained" if relaxed_match else "no_match"
-            return {
-                "hits": [],
-                "match_query": match_query,
-                "empty_reason": empty_reason,
-                "corpus_chunks": corpus_chunks,
-                "scoped_chunks": scoped_chunks,
-            }
-
-        # Enrich with source_label and summary from the metadata table
-        source_ids = list({r["source_id"] for r in rows})
-        placeholders = ",".join("?" * len(source_ids))
-        source_map: dict[str, dict[str, str | None]] = {
-            str(r["id"]): {"source_label": r["source_label"], "summary": r["summary"]}
-            for r in conn.execute(
-                f"SELECT id, source_label, summary FROM artifact_sources WHERE id IN ({placeholders})",
-                [int(sid) for sid in source_ids],
-            ).fetchall()
-        }
-
-        results: list[ArtifactSearchResult] = []
-        for r in rows:
-            meta = source_map.get(r["source_id"], {})
-            results.append(
-                {
-                    "source_id": int(r["source_id"]),
-                    "source_label": meta.get("source_label") or "",
-                    "source_summary": meta.get("summary") or "",
-                    "task_ref": r["task_ref"],
-                    "lane_id": r["lane_id"] or None,
-                    "app_root": r["app_root"] or None,
-                    "source_kind": r["source_kind"],
-                    "content_type": r["content_type"],
-                    "title": r["title"],
-                    "snippet": r["snippet"],
-                    "rank": r["rank"],
+            scope_where = " AND ".join([*extra_filters, _RECLAIMED_CHUNK_FILTER])
+            scoped_chunks = int(
+                conn.execute(
+                    f"SELECT COUNT(*) FROM artifact_chunks_fts WHERE {scope_where}",
+                    filter_params,
+                ).fetchone()[0]
+            )
+            if match_query is None:
+                # No usable search term survived sanitization (e.g. queries=[""] or
+                # queries=["!!!"]) -- nothing was ever searched, so this is
+                # distinct from a compiled query that ran and matched nothing.
+                empty_reason: ArtifactSearchEmptyReason = (
+                    "corpus_empty" if corpus_chunks == 0 else "scope_excluded_all" if scoped_chunks == 0 else "no_query"
+                )
+                return {
+                    "hits": [],
+                    "match_query": None,
+                    "empty_reason": empty_reason,
+                    "corpus_chunks": corpus_chunks,
+                    "scoped_chunks": scoped_chunks,
                 }
-            )
-        return {
-            "hits": results[: max(0, limit)],
-            "match_query": match_query,
-            "empty_reason": None,
-            "corpus_chunks": corpus_chunks,
-            "scoped_chunks": scoped_chunks,
-        }
+
+            where_parts = ["artifact_chunks_fts MATCH ?"]
+            where_parts.extend(extra_filters)
+            where_parts.append(_RECLAIMED_CHUNK_FILTER)
+            where_clause = " AND ".join(where_parts)
+
+            # Fetch with a floor of 1 row so a non-positive caller-requested
+            # limit cannot masquerade as "nothing matched" (see docstring). The
+            # requested cardinality is applied afterwards, to `results`.
+            effective_limit = max(1, limit)
+            params: list[object] = [match_query, *filter_params]
+            params.append(effective_limit)
+            fts_sql = f"""
+                SELECT source_id, task_ref, lane_id, app_root, source_kind, content_type, title,
+                       snippet(artifact_chunks_fts, 1, '**', '**', '...', 20) AS snippet,
+                       rank
+                FROM artifact_chunks_fts
+                WHERE {where_clause}
+                ORDER BY rank
+                LIMIT ?
+            """
+            rows = conn.execute(fts_sql, params).fetchall()
+            if not rows:
+                if corpus_chunks == 0:
+                    empty_reason = "corpus_empty"
+                elif scoped_chunks == 0:
+                    empty_reason = "scope_excluded_all"
+                else:
+                    relaxed_query = _build_relaxed_fts5_match_query(queries)
+                    relaxed_match = False
+                    if relaxed_query is not None:
+                        relaxed_where = " AND ".join(
+                            ["artifact_chunks_fts MATCH ?", *extra_filters, _RECLAIMED_CHUNK_FILTER]
+                        )
+                        relaxed_match = (
+                            conn.execute(
+                                f"SELECT 1 FROM artifact_chunks_fts WHERE {relaxed_where} LIMIT 1",
+                                [relaxed_query, *filter_params],
+                            ).fetchone()
+                            is not None
+                        )
+                    empty_reason = "query_over_constrained" if relaxed_match else "no_match"
+                return {
+                    "hits": [],
+                    "match_query": match_query,
+                    "empty_reason": empty_reason,
+                    "corpus_chunks": corpus_chunks,
+                    "scoped_chunks": scoped_chunks,
+                }
+
+            # Enrich with source_label and summary from the metadata table
+            source_ids = list({r["source_id"] for r in rows})
+            placeholders = ",".join("?" * len(source_ids))
+            source_map: dict[str, dict[str, str | None]] = {
+                str(r["id"]): {"source_label": r["source_label"], "summary": r["summary"]}
+                for r in conn.execute(
+                    f"SELECT id, source_label, summary FROM artifact_sources WHERE id IN ({placeholders})",
+                    [int(sid) for sid in source_ids],
+                ).fetchall()
+            }
+
+            results: list[ArtifactSearchResult] = []
+            for r in rows:
+                meta = source_map.get(r["source_id"], {})
+                results.append(
+                    {
+                        "source_id": int(r["source_id"]),
+                        "source_label": meta.get("source_label") or "",
+                        "source_summary": meta.get("summary") or "",
+                        "task_ref": r["task_ref"],
+                        "lane_id": r["lane_id"] or None,
+                        "app_root": r["app_root"] or None,
+                        "source_kind": r["source_kind"],
+                        "content_type": r["content_type"],
+                        "title": r["title"],
+                        "snippet": r["snippet"],
+                        "rank": r["rank"],
+                    }
+                )
+            return {
+                "hits": results[: max(0, limit)],
+                "match_query": match_query,
+                "empty_reason": None,
+                "corpus_chunks": corpus_chunks,
+                "scoped_chunks": scoped_chunks,
+            }
     finally:
         conn.close()
 
@@ -922,25 +1355,27 @@ def get_artifact_source(
 
     Lookup priority: *source_id* > (*task_ref* + *source_label*).
     """
+    if source_id is None and not (task_ref and source_label):
+        return None
     conn = get_artifact_db_connection(artifact_db_path)
     try:
-        if source_id is not None:
-            row = conn.execute("SELECT * FROM artifact_sources WHERE id = ?", [source_id]).fetchone()
-        elif task_ref and source_label:
-            row = conn.execute(
-                """
-                SELECT * FROM artifact_sources
-                WHERE task_ref = ? AND source_label = ?
-                LIMIT 1
-                """,
-                [task_ref, source_label],
-            ).fetchone()
-        else:
-            return None
-
-        if row is None:
-            return None
-        return _source_with_chunks(conn, row)
+        # The source row, its span and its chunks come from one snapshot, so a
+        # concurrent rewrite cannot pair this row with another version's chunks ([CON-11]).
+        with _read_snapshot(conn):
+            if source_id is not None:
+                row = conn.execute("SELECT * FROM artifact_sources WHERE id = ?", [source_id]).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    SELECT * FROM artifact_sources
+                    WHERE task_ref = ? AND source_label = ?
+                    LIMIT 1
+                    """,
+                    [task_ref, source_label],
+                ).fetchone()
+            if row is None:
+                return None
+            return _source_with_chunks(conn, row)
     finally:
         conn.close()
 
@@ -956,10 +1391,17 @@ def _source_with_chunks(conn: sqlite3.Connection, row: sqlite3.Row) -> ArtifactS
     else:
         result["metadata"] = None
 
-    chunk_rows = conn.execute(
-        "SELECT rowid, title, body FROM artifact_chunks_fts WHERE source_id = ? ORDER BY rowid",
-        [str(result["id"])],
-    ).fetchall()
+    # No-op inside a caller's transaction; otherwise pins the span check and
+    # the range read to one snapshot ([CON-11]).
+    with _read_snapshot(conn):
+        scope = _chunk_scope(conn, int(result["id"]))
+        chunk_rows = (
+            []
+            if scope is None
+            else conn.execute(
+                f"SELECT rowid, title, body FROM artifact_chunks_fts WHERE {scope[0]} ORDER BY rowid", scope[1]
+            ).fetchall()
+        )
     result["chunk_count"] = len(chunk_rows)
     result["chunks"] = [
         {"chunk_order": i + 1, "title": row["title"], "body": row["body"]} for i, row in enumerate(chunk_rows)
@@ -1000,7 +1442,12 @@ def prune_artifact_sources(
     artifact_db_path: Path,
     deadline: float | None = None,
 ) -> int:
-    """Keep the newest sources for exactly one task, lane and kind; return deletions."""
+    """Keep the newest sources for exactly one task, lane and kind; return deletions.
+
+    With a ``deadline`` the prune stays proportional to the pruned sources:
+    chunks of sources without a valid span are queued for the reclaimer
+    instead of scanned. Without one, the reclaimer runs in the same commit.
+    """
     if keep < 0:
         raise ValueError("keep must be non-negative")
     with _immediate_write(artifact_db_path, deadline=deadline) as conn:
@@ -1018,11 +1465,10 @@ def prune_artifact_sources(
         if not ids:
             return 0
         placeholders = ",".join("?" * len(ids))
-        conn.execute(
-            f"DELETE FROM artifact_chunks_fts WHERE source_id IN ({placeholders})",
-            [str(source_id) for source_id in ids],
-        )
+        _delete_chunks_for_sources(conn, ids)
         conn.execute(f"DELETE FROM artifact_sources WHERE id IN ({placeholders})", ids)
+        if deadline is None:
+            _reclaim_in(conn)
         return len(ids)
 
 
@@ -1098,25 +1544,18 @@ def purge_artifacts(
     if not conditions:
         return {"purged_sources": 0, "ok": True}
 
-    conn = get_artifact_db_connection(artifact_db_path)
-    try:
-        with conn:
-            where = "WHERE " + " AND ".join(conditions)
-            ids = [str(r[0]) for r in conn.execute(f"SELECT id FROM artifact_sources {where}", params).fetchall()]
-            if not ids:
-                return {"purged_sources": 0, "ok": True}
+    # BEGIN IMMEDIATE before reading ids and spans, so a concurrent upsert
+    # cannot move a source's chunks between the span read and the delete.
+    with _immediate_write(artifact_db_path) as conn:
+        where = "WHERE " + " AND ".join(conditions)
+        ids = [int(r[0]) for r in conn.execute(f"SELECT id FROM artifact_sources {where}", params).fetchall()]
+        if not ids:
+            return {"purged_sources": 0, "ok": True}
 
-            id_placeholders = ",".join("?" * len(ids))
-            conn.execute(
-                f"DELETE FROM artifact_chunks_fts WHERE source_id IN ({id_placeholders})",
-                ids,
-            )
-            conn.execute(
-                f"DELETE FROM artifact_sources WHERE id IN ({id_placeholders})",
-                [int(i) for i in ids],
-            )
-    finally:
-        conn.close()
+        id_placeholders = ",".join("?" * len(ids))
+        _delete_chunks_for_sources(conn, ids)
+        conn.execute(f"DELETE FROM artifact_sources WHERE id IN ({id_placeholders})", ids)
+        _reclaim_in(conn)
 
     return {"purged_sources": len(ids), "ok": True}
 

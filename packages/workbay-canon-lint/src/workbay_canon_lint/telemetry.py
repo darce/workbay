@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sqlite3
+import sys
+import time
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
@@ -14,6 +17,10 @@ from typing import Any
 
 _MAX_SQLITE_INTEGER = 2**63 - 1
 _log = logging.getLogger(__name__)
+
+# Query exposure telemetry is best effort: it never blocks a read command or hook.
+QUERY_EXPOSURE_LOCK_TIMEOUT_S = 0.1
+QUERY_TELEMETRY_ENV = "WORKBAY_CANON_QUERY_TELEMETRY"
 
 
 def _is_handoff_db(conn: sqlite3.Connection) -> bool:
@@ -173,3 +180,119 @@ def read_lint_telemetry(conn: sqlite3.Connection | None) -> dict[str, Any]:
         "total_blocked": total_blocked,
         "rule_hit_counts": dict(sorted(rule_hit_counts.items())),
     }
+
+
+def resolve_workspace_handoff_db() -> Path:
+    """Return the workspace ``handoff.db`` that ``workbay canon-telemetry report`` reads."""
+    from workbay_handoff_mcp.config import _resolve_primary_worktree_root
+    from workbay_protocol import resolve_env_alias
+    from workbay_protocol.state_layout import resolve_state_layout
+
+    start = Path(resolve_env_alias("WORKBAY_HANDOFF_WORKSPACE_ROOT") or Path.cwd()).expanduser().resolve()
+    return resolve_state_layout(_resolve_primary_worktree_root(start) or start).state_dir / "handoff.db"
+
+
+def _query_telemetry_disabled() -> bool:
+    return os.environ.get(QUERY_TELEMETRY_ENV, "").strip().casefold() in ("0", "false", "no", "off")
+
+
+def _warn_degraded(exc: BaseException) -> None:
+    print(
+        f"workbay canon: canon_query_telemetry_degraded: {type(exc).__name__}: {exc}",
+        file=sys.stderr,
+    )
+
+
+def _classify_handoff_db(path: Path, deadline: float) -> bool:
+    """Return whether ``path`` is a handoff database, using a read-only handle.
+
+    The write-capable factory applies ``journal_mode=WAL`` on open, so a foreign
+    SQLite file must be rejected before that open, not after it ([RES-02]).
+    """
+    from workbay_handoff_mcp.shared_schema import connect_handoff_db
+
+    with closing(connect_handoff_db(path, read_only=True, deadline=deadline)) as conn:
+        return _is_handoff_db(conn)
+
+
+def record_canon_query_exposure(
+    *,
+    command: str,
+    rule_ids: Sequence[str],
+    canon_version: str,
+    manifest_sha256: str | None,
+    payload_bytes: int,
+    route_key: str | None = None,
+    db_path: Path | None = None,
+    lock_timeout_s: float = QUERY_EXPOSURE_LOCK_TIMEOUT_S,
+) -> str:
+    """Record one ``queried`` exposure in the workspace handoff.db.
+
+    Returns the per-call outcome ``"recorded"``, ``"skipped"``, or ``"degraded"``;
+    the outcome is not persisted.
+
+    Skips silently when telemetry is disabled, nothing was exposed, the handoff
+    package is not installed, or there is no existing handoff database. A
+    foreign SQLite file is classified through a read-only handle and left
+    untouched. SQLite lock waits are bounded by ``lock_timeout_s``; resolving the
+    default path may first run ``git rev-parse``, which has its own timeout.
+    Any other failure prints a degraded warning to stderr and returns
+    ``"degraded"`` so the read command still succeeds ([AGT-10]).
+
+    Raises ``ProductionHandoffDBWriteError`` when the target is a handoff DB the
+    session declared forbidden. That refusal is checked before any open and is
+    never converted into a warning ([SECD-05]).
+    """
+    if _query_telemetry_disabled() or not rule_ids:
+        return "skipped"
+    try:
+        from workbay_handoff_mcp.shared_schema import (
+            ProductionHandoffDBWriteError,
+            _refuse_forbidden_handoff_db_write,
+        )
+    except ImportError:
+        return "skipped"
+    try:
+        path = (db_path if db_path is not None else resolve_workspace_handoff_db()).expanduser()
+        if not path.is_file():
+            return "skipped"
+        _refuse_forbidden_handoff_db_write(path, via="record_canon_query_exposure")
+        from workbay_handoff_mcp.canon_telemetry import record_canon_rule_event
+        from workbay_handoff_mcp.shared_schema import _assert_schema_version_compatible, connect_handoff_db
+
+        deadline = time.monotonic() + min(lock_timeout_s, QUERY_EXPOSURE_LOCK_TIMEOUT_S)
+        if not _classify_handoff_db(path, deadline):
+            return "skipped"
+        with closing(connect_handoff_db(path, existing_only=True, deadline=deadline)) as conn:
+            remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
+            conn.execute(f"PRAGMA busy_timeout={remaining_ms}")
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                # Re-check under the write lock: the file may have changed since the probe.
+                if not _is_handoff_db(conn):
+                    conn.rollback()
+                    return "skipped"
+                _assert_schema_version_compatible(conn)
+                record_canon_rule_event(
+                    conn,
+                    stage="queried",
+                    surface=f"canon_{command}",
+                    canon_version=canon_version,
+                    manifest_sha256=manifest_sha256,
+                    rule_ids=list(rule_ids),
+                    route_key=route_key,
+                    payload_bytes=payload_bytes,
+                    lane_id=os.environ.get("WORKBAY_LANE_ID") or None,
+                )
+                conn.commit()
+            except BaseException:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
+    except ProductionHandoffDBWriteError:
+        # Deliberately not a sqlite3/OS error: a forbidden-DB refusal must surface ([AGT-10]).
+        raise
+    except Exception as exc:  # noqa: BLE001 - telemetry must never fail the read command
+        _warn_degraded(exc)
+        return "degraded"
+    return "recorded"

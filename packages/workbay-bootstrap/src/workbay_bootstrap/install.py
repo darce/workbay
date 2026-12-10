@@ -1588,7 +1588,32 @@ class ReceiptSourceWarning(UserWarning):
     """Receipt provenance may differ from the package overlay version."""
 
 
-from workbay_bootstrap.install_receipt import InstallPreflightError
+from workbay_bootstrap.install_receipt import FailureClass, InstallExecutionError, InstallPreflightError
+
+
+class InstallMcpVerificationError(InstallExecutionError):
+    """Opted-in, strict live MCP verification of an install failed (OBS-08).
+
+    Raised by :func:`install` *after* the install and its manifest write have
+    completed on disk — the tree is installed; only the post-install boot
+    check failed. ``mcp_health_report`` carries the
+    :class:`~workbay_bootstrap.mcp_health.McpLifecycleVerificationReport` and
+    ``manifest`` the returned-ledger view (with ``mcp_health`` attached), so a
+    library caller can inspect both without re-reading the tree. Still an
+    :class:`InstallExecutionError` with ``failure_class="system"`` (CLI exit 1).
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        failure_class: FailureClass = "system",
+        report: Any = None,
+        manifest: Mapping[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message, failure_class=failure_class)
+        self.mcp_health_report = report
+        self.manifest = manifest
 
 
 class PackageSelfHostError(InstallPreflightError):
@@ -3373,11 +3398,15 @@ def _enforce_monotonic_update(
     package_root: Path | None,
     mcp_servers: object,
     allow_downgrade: bool | None,
-) -> tuple[bool, dict[str, str] | None]:
+) -> tuple[bool, dict[str, str] | None, str | None]:
     """Run under ``_lock_install_writer`` against the locked ledger, pre-mutation.
 
-    Returns ``(resolved, member_specs)``: when ``resolved`` the git-only member
-    specs were resolved (and checked) here and must be used verbatim.
+    Returns ``(resolved, member_specs, advanced_ref)``: when ``resolved`` the
+    git-only member specs were resolved (and checked) here and must be used
+    verbatim. ``advanced_ref`` is set only on a package-mode forward upgrade
+    (see :func:`_forward_upgrade_closure_ref`) and replaces the carried-forward
+    ``gitonly_closure_ref`` so the ledger records the release actually
+    installed; otherwise it is ``None`` and the pin is carried forward as is.
     """
     from workbay_bootstrap.subcommands import _persisted_gitonly_closure_pin
 
@@ -3390,17 +3419,21 @@ def _enforce_monotonic_update(
     floor = None if allow else _release_floor(locked, locked_kind)
     if source == "git_overlay":
         _guard_release_ref(remote_ref, floor, ref_source="--remote-ref")
-        return False, None
+        return False, None, None
     if source != "package":
-        return False, None
+        return False, None, None
     locked_url, locked_ref = _persisted_gitonly_closure_pin(locked)
     if tuple(requested_pin) != (locked_url, locked_ref):
         raise UpdateDowngradeRefusedError(
             "ledger_changed", ref="<changed>", ref_source="ledger gitonly closure pin", floor=None
         )
-    _guard_release_ref(locked_ref, floor, ref_source="ledger gitonly_closure_ref")
-    ledger_ref = _source_release_tag(locked.get("stack_source"))
-    ledger_floor = None if allow else _higher_floor(None, ledger_ref, "ledger stack_source")
+    # The ledger floor for the installed payload is the highest release the
+    # ledger already records: the stack_source AND the git-only closure pin.
+    # An installed runtime below either is a real downgrade (SECD-05).
+    ledger_floor: ReleaseFloor | None = None
+    if not allow:
+        ledger_floor = _higher_floor(None, _source_release_tag(locked.get("stack_source")), "ledger stack_source")
+        ledger_floor = _higher_floor(ledger_floor, locked_ref, "ledger gitonly_closure_ref")
     payload_sources = [(STACK_DISTRIBUTION, "runtime direct_url.json")]
     if package_root is None:
         # An explicit package_root is a local directory override (no git tag);
@@ -3409,14 +3442,54 @@ def _enforce_monotonic_update(
     for dist_name, label in payload_sources:
         ref = _source_release_tag(_distribution_git_source(dist_name))
         _guard_release_ref(ref, ledger_floor, ref_source=label, reason="runtime_downgrade")
+    # Past the runtime guard: the installed release is not below the ledger.
+    # A forward upgrade advances the closure pin to the installed release;
+    # any other pin is carried forward and still checked against the floor.
+    advanced_ref = _forward_upgrade_closure_ref(locked, locked_ref)
+    closure_ref = advanced_ref if advanced_ref is not None else locked_ref
+    _guard_release_ref(closure_ref, floor, ref_source="ledger gitonly_closure_ref")
+    if advanced_ref is not None:
+        remote_ref = advanced_ref
+        # Member specs must resolve at (never below) the upgraded release,
+        # even when the floor itself was overridden.
+        floor = _higher_floor(floor, advanced_ref, "installed release (advanced gitonly_closure_ref)")
     if not (isinstance(mcp_servers, Mapping) and mcp_servers and _mcp_specs_use_launch_shim(mcp_servers)):
-        return False, None
+        return False, None, advanced_ref
     member_specs = _resolve_gitonly_member_specs(
         target, source_kind="package", remote_url=remote_url, remote_ref=remote_ref
     )
     if member_specs:
         _guard_member_specs(member_specs, floor)
-    return True, member_specs
+    return True, member_specs, advanced_ref
+
+
+def _forward_upgrade_closure_ref(locked: Mapping[str, object], locked_ref: object) -> str | None:
+    """The installed release tag a package ``gitonly_closure_ref`` advances to, else ``None``.
+
+    Advances only on an unambiguous forward upgrade (DATA-14 / SECD-05):
+
+    * the ledger pin is a strict ``vX.Y.Z`` release tag (a branch / SHA pin is
+      an operator choice and is never rewritten);
+    * the installed ``workbay`` and ``workbay-system`` ``direct_url.json``
+      both report the *same* strict release tag (one installed release, not a
+      mixed or untagged runtime);
+    * that tag is strictly above the ledger pin and not below the ledger
+      ``stack_source``.
+
+    Never returns a tag below the ledger pin, so ``allow_downgrade`` can never
+    rewrite the pin downward.
+    """
+    pin = _canonical_release_tag(locked_ref)
+    if pin is None:
+        return None
+    runtime = _canonical_release_tag(_source_release_tag(_distribution_git_source(STACK_DISTRIBUTION)))
+    system = _canonical_release_tag(_source_release_tag(_distribution_git_source("workbay-system")))
+    if runtime is None or system is None or runtime[0] != system[0] or runtime[0] <= pin[0]:
+        return None
+    stack = _canonical_release_tag(_source_release_tag(locked.get("stack_source")))
+    if stack is not None and runtime[0] < stack[0]:
+        return None
+    return runtime[1]
 
 
 def _stack_member_drift_findings(
@@ -4120,6 +4193,8 @@ def _consumer_gitignore_entries() -> list[str]:
             continue
         entries.append(f"/{surface}")
     entries += [f"/{surface}" for surface in _harness_materialized_surfaces()]
+    # Root-owned Antigravity MCP registration (machine-local launch wiring).
+    entries.append(f"/{_AGY_MCP_CONFIG_PATH}")
     return entries
 
 
@@ -4784,6 +4859,9 @@ def install(
     embeddings_mode: str = "unspecified",
     force_reuse_state: bool = False,
     harnesses: str | Sequence[str] | None = None,
+    verify_mcp: bool | None = None,
+    verify_mcp_timeout_s: float = 60.0,
+    verify_mcp_strict: bool = True,
 ) -> dict[str, object]:
     """Clone the shared workbay-system remote, materialize overlay surfaces,
     write consumer-tool configs, and write the overlay manifest.
@@ -4870,6 +4948,22 @@ def install(
             recorded mode or uses best-effort provisioning on first install.
         force_reuse_state: Pass ``--force-reuse-state`` to init-state only when
             the operator explicitly opts in to reusing an unmanifested state DB.
+        verify_mcp: Boot every managed MCP server after the manifest write and
+            embeddings completion (``mcp_health.verify_installed_mcp_servers``)
+            and attach the report as ``manifest["mcp_health"]``. ``None`` reads
+            ``WORKBAY_BOOTSTRAP_VERIFY_MCP=1``.
+        verify_mcp_timeout_s: Per-server boot budget (CAL-02; default 60s, the
+            cold native qualification budget).
+        verify_mcp_strict: When verification runs and fails, raise
+            :class:`InstallMcpVerificationError` (an
+            :class:`InstallExecutionError`, ``failure_class="system"``; the
+            CLI maps it to exit ``1``). That exit-1 failure happens *after* the
+            install and manifest write have completed on disk; the exception
+            carries ``mcp_health_report`` and ``manifest``. Default ``True`` — an opted-in check fails
+            closed (OBS-08 / SECD-05). Pass ``False`` to only record the
+            failure in ``manifest["mcp_health"]`` (diagnostics then go to
+            stderr; when raising they ride on the exception, which the CLI
+            prints to stderr — never twice).
 
     Returns:
         The full install ledger view, including host observations.
@@ -4959,7 +5053,7 @@ def install(
         if inherit_plugin_overrides:
             overrides["plugin_overrides"] = _discover_plugin_override_root(target, manifest=existing_manifest)
         if enforce_monotonic:
-            resolved, member_specs = _enforce_monotonic_update(
+            resolved, member_specs, advanced_ref = _enforce_monotonic_update(
                 target,
                 existing_manifest,
                 source=source,
@@ -4973,6 +5067,10 @@ def install(
             if resolved:
                 overrides["gitonly_member_specs_resolved"] = True
                 overrides["resolved_gitonly_member_specs"] = member_specs
+            if advanced_ref is not None:
+                # Package-mode forward upgrade: the manifest builder persists
+                # request.remote_ref as gitonly_closure_ref (URL unchanged).
+                overrides["remote_ref"] = advanced_ref
         graph_enabled = isinstance(mcp_servers, Mapping) and _CODEBASE_GRAPH_MCP in mcp_servers
         graph_token = _INSTALL_CODEBASE_GRAPH_TARGET.set(target if graph_enabled else None)
         try:
@@ -4993,7 +5091,49 @@ def install(
         )
     if preserved_mcp and on_mcp_preserved is not None and isinstance(mcp_servers, Mapping):
         on_mcp_preserved(tuple(sorted({_mcp_launch_form(name, spec) for name, spec in mcp_servers.items()})))
+    _verify_installed_mcp(
+        target, manifest, verify_mcp=verify_mcp, timeout_s=verify_mcp_timeout_s, strict=verify_mcp_strict
+    )
     return manifest
+
+
+def _verify_installed_mcp(
+    target: Path,
+    manifest: dict[str, object],
+    *,
+    verify_mcp: bool | None,
+    timeout_s: float,
+    strict: bool,
+) -> None:
+    """Attach live MCP boot verification to the install ledger view (OBS-08).
+
+    Runs after the install and its manifest write have completed on disk. A
+    failed report raises :class:`InstallMcpVerificationError` (an
+    :class:`InstallExecutionError`, ``failure_class="system"``) carrying
+    ``format_diagnostics()`` plus ``mcp_health_report`` / ``manifest`` under
+    ``strict`` (the CLI prints it to stderr and exits ``1``; the completed
+    install stays on disk); otherwise the diagnostics are written to stderr
+    directly so a recorded-only failure is never silent.
+    """
+    from workbay_bootstrap.mcp_sync import _verify_mcp_requested
+
+    if not _verify_mcp_requested(verify_mcp):
+        return
+    from workbay_bootstrap.mcp_health import verify_installed_mcp_servers
+
+    report = verify_installed_mcp_servers(target, timeout_s=timeout_s)
+    manifest["mcp_health"] = report.as_dict()
+    if report.ok:
+        return
+    if strict:
+        raise InstallMcpVerificationError(
+            "install applied on disk; post-install MCP server verification failed:\n"
+            f"{report.format_diagnostics()}",
+            failure_class="system",
+            report=report,
+            manifest=manifest,
+        )
+    print(report.format_diagnostics(), file=sys.stderr)
 
 
 # ---------------------------------------------------------------------------
@@ -5020,7 +5160,9 @@ _MCP_CONFIG_SURFACE_PATHS: dict[str, str] = {
     "config_vscode": ".vscode/mcp.json",
     "config_codex": ".codex/config.toml",
     "config_cursor": ".cursor/mcp.json",
+    "config_agy": ".agents/mcp_config.json",
 }
+_AGY_MCP_CONFIG_PATH = ".agents/mcp_config.json"
 _GROK_MCP_CONFIG_PATH = ".grok/config.toml"
 _GROK_COMPAT_SURFACES = frozenset({"claude", "cursor"})
 
@@ -5169,11 +5311,16 @@ class InvalidManagedMcpSpecError(InvalidCodexConfigError):
         super().__init__(f"{kind}: {self.reason}")
 
 
+# Root surfaces whose registration owner can be flipped to ``plugin`` in
+# mcp_servers.yaml. The historical four keep their unconditional selection.
+_PLUGIN_OWNABLE_MCP_SURFACES: frozenset[str] = frozenset({"agy"})
+
 _HARNESS_TO_MCP_SURFACE: tuple[tuple[str, str], ...] = (
     ("claude-code", "claude"),
     ("vscode", "vscode"),
     ("codex", "codex"),
     ("cursor", "cursor"),
+    ("agy-cli", "agy"),
 )
 
 
@@ -5227,10 +5374,17 @@ def _record_retained_unselected(
 
 
 def _selected_mcp_surfaces(harnesses: tuple[str, ...] | None) -> tuple[str, ...]:
+    # A ``plugin``-owned harness receives its servers from the emitted plugin
+    # tree only; a root surface on top would be a dual registration (DATA-14).
+    owned = tuple(
+        (key, surface)
+        for key, surface in _HARNESS_TO_MCP_SURFACE
+        if surface not in _PLUGIN_OWNABLE_MCP_SURFACES or MCP_REGISTRATION.get(surface) == "root"
+    )
     if harnesses is None:
-        return tuple(surface for _key, surface in _HARNESS_TO_MCP_SURFACE)
+        return tuple(surface for _key, surface in owned)
     selected = set(harnesses)
-    return tuple(surface for key, surface in _HARNESS_TO_MCP_SURFACE if key in selected)
+    return tuple(surface for key, surface in owned if key in selected)
 
 
 def _write_configs(
@@ -5327,23 +5481,25 @@ def _write_unscoped_mcp_configs(
     ownership: _McpOwnership,
     *,
     receipt: Any | None,
-    requested_surfaces: tuple[str, ...] = ("claude", "vscode", "codex", "cursor"),
+    requested_surfaces: tuple[str, ...] | None = None,
 ) -> list[dict[str, str]]:
     from workbay_bootstrap.mcp_sync import (
         _evaluate_surface,
         _preflight_ledger,
         _read_mcp_ownership,
+        _root_owned_surfaces,
         _SurfacePlan,
         _write_mcp_scope_state,
     )
 
     entries = []
-    requested_set = set(requested_surfaces)
+    requested_set = set(_root_owned_surfaces() if requested_surfaces is None else requested_surfaces)
     for name, writer in (
         ("claude", _write_mcp_json),
         ("vscode", _write_vscode_mcp_json),
         ("codex", _write_codex_config),
         ("cursor", _write_cursor_mcp_json),
+        ("agy", _write_agy_mcp_json),
     ):
         if name not in requested_set:
             continue
@@ -5380,7 +5536,7 @@ def _write_scoped_mcp_configs(
     ownership: _McpOwnership,
     *,
     receipt: Any | None,
-    requested_surfaces: tuple[str, ...] = ("claude", "vscode", "codex", "cursor"),
+    requested_surfaces: tuple[str, ...] | None = None,
     prune_names: tuple[str, ...] = (),
 ) -> list[dict[str, str]]:
     from workbay_bootstrap.install_receipt import InstallExecutionError
@@ -5390,6 +5546,10 @@ def _write_scoped_mcp_configs(
         _sync_mcp_configs_pinned,
     )
 
+    if requested_surfaces is None:
+        from workbay_bootstrap.mcp_sync import _root_owned_surfaces
+
+        requested_surfaces = _root_owned_surfaces()
     if not requested_surfaces:
         return []
     try:
@@ -5855,6 +6015,66 @@ def _write_cursor_mcp_json(
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(rendered)
     return {"path": ".cursor/mcp.json", "action": "merged" if existed else "created"}
+
+
+# Antigravity ``mcp_config.json`` entries carry no transport ``type`` key.
+_AGY_OMITTED_SERVER_KEYS: tuple[str, ...] = ("type",)
+
+
+def _render_agy_mcp_json(
+    target: Path,
+    mcp_servers: Mapping[str, Mapping[str, Any]],
+    *,
+    prune_names: Iterable[str] = (),
+    context: _McpRenderContext | None = None,
+) -> bytes:
+    """Pure render of ``<target>/.agents/mcp_config.json`` (Antigravity).
+
+    Mirrors :func:`_render_cursor_mcp_json` (``mcpServers`` top-level object,
+    third-party entries untouched) with ``WORKBAY_HARNESS=agy`` projected
+    through ``env_by_harness`` and the transport ``type`` key stripped from
+    every managed entry, because the Antigravity schema omits it.
+    """
+    path = target / ".agents" / "mcp_config.json"
+    doc: dict[str, Any] = _load_json_or_empty(path)
+    servers = doc.get("mcpServers")
+    if not isinstance(servers, dict):
+        servers = {}
+        doc["mcpServers"] = servers
+    _prune_managed_mcp_servers(servers, prune_names)
+    mcp_servers = _prepare_mcp_merge(target, servers, mcp_servers, harness="agy", context=context)
+    for name, spec in mcp_servers.items():
+        previous = servers.get(name, {})
+        if not isinstance(previous, Mapping):
+            previous = {}
+        composed = _compose_managed_server(previous, spec)
+        for key in _AGY_OMITTED_SERVER_KEYS:
+            composed.pop(key, None)
+        servers[name] = composed
+    return _mcp_json_bytes(path, doc)
+
+
+def _write_agy_mcp_json(
+    target: Path,
+    mcp_servers: Mapping[str, Mapping[str, Any]],
+    *,
+    prune_names: Iterable[str] = (),
+    context: _McpRenderContext | None = None,
+) -> dict[str, str]:
+    """Deep-merge managed servers into ``<target>/.agents/mcp_config.json``.
+
+    Production publication goes through ``mcp_sync._atomic_write_surface``,
+    which runs this writer in a private staging root and commits the bytes
+    with the pinned ``O_DIRECTORY|O_NOFOLLOW`` atomic replace (SEC-01).
+    """
+    path = target / ".agents" / "mcp_config.json"
+    existed = path.exists()
+    rendered = _render_agy_mcp_json(target, mcp_servers, prune_names=prune_names, context=context)
+    if _file_has_bytes(path, rendered):
+        return {"path": _AGY_MCP_CONFIG_PATH, "action": "unchanged"}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(rendered)
+    return {"path": _AGY_MCP_CONFIG_PATH, "action": "merged" if existed else "created"}
 
 
 def _render_vscode_mcp_json(

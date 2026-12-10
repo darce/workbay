@@ -27,7 +27,7 @@ Tag every finding summary with exactly one origin tag:
 Tag every finding summary with exactly one impact tag:
 
 - `[blocking]`: a realistic operator or production path (normal use, ordinary concurrency, an ordinary crash or restart, or input the system actually produces) loses or corrupts data, deletes unintegrated work, hangs, crashes, leaks a secret or privilege, or makes an existing test red. Name the realistic path in one sentence.
-- `[follow-up]`: everything else. Examples: adversarial setups no real workflow produces (a hand-crafted ref name such as a tag named `refs/heads/<b>`, a deliberately deleted integration branch, an injected seam, a race that needs a deliberately paused process); hardening and defense-in-depth; style and naming; missing extra tests; docs.
+- `[follow-up]`: everything else. Examples: contrived synthetic setups no real workflow produces (a hand-crafted ref name such as a tag named `refs/heads/<b>`, a deliberately deleted integration branch, an injected seam, a race that needs a deliberately paused process); hardening and defense-in-depth; style and naming; missing extra tests; docs.
 
 Do not upgrade an edge case to `[blocking]` by raising its severity. Severity says how bad the defect is if the path occurs. Impact decides whether that path is realistic.
 

@@ -13,6 +13,13 @@
 #   scripts/remote_gate.sh bootstrap            # one-time clone provisioning
 #   scripts/remote_gate.sh doctor               # read-only host readiness probe
 #   scripts/remote_gate.sh run [target ...]     # push HEAD + run gate targets
+#   scripts/remote_gate.sh run lean-check       # Lean 4 proof gate (see below)
+#
+# Targets are make targets, except `lean-check`, which this script runs itself:
+# a `lake build` of formal/lean/WorkBayHolds, a zero-sorry/admit scan of its
+# modules, then the Lean differential pytest. It needs elan's Lean/Lake on the
+# host under ~/.elan/bin (scripts/vm/provision_vm_lean4.sh); every remote target
+# gets that directory on PATH. A missing `lake` fails the stage (exit 2).
 #
 # Config — env > file (no baked-in host; unset host is a hard error):
 #   0. HOST is REQUIRED — set it (no default; see resolution below). Other
@@ -251,6 +258,37 @@ IFS= read -r -d '' REMOTE_VENV_SYNC <<'REMOTE_VENV_SYNC_END' || true
 REMOTE_VENV_SYNC_END
 [ -n "$REMOTE_VENV_SYNC" ] || die "internal: remote venv sync snippet failed to load"
 
+# `lean-check` stage, run on the REMOTE by `sh -c` from the workdir (the repo
+# root by default) under the same runner, caps and env as a make target.
+# Fails closed: a missing lake, a failed build, a sorry/admit or a failing
+# differential test all give a nonzero exit. The remote command embeds this
+# text in single quotes, so it must contain none (checked below).
+REMOTE_LEAN_CHECK=''
+IFS= read -r -d '' REMOTE_LEAN_CHECK <<'REMOTE_LEAN_CHECK_END' || true
+set -u
+lc_project=formal/lean/WorkBayHolds
+lc_test=packages/mcp-workbay-orchestrator/tests/test_lean4_differential_holds.py
+command -v lake >/dev/null 2>&1 || {
+    echo "lean-check: lake not on PATH ($HOME/.elan/bin) - provision with scripts/vm/provision_vm_lean4.sh" >&2
+    exit 2
+}
+[ -f "$lc_project/lakefile.toml" ] || { echo "lean-check: $lc_project/lakefile.toml missing (workdir $PWD)" >&2; exit 2; }
+[ -x .venv/bin/pytest ] || { echo "lean-check: .venv/bin/pytest missing (workdir $PWD)" >&2; exit 2; }
+echo "lean-check: $(lake --version)"
+(cd "$lc_project" && lake build) || { echo "lean-check: lake build failed" >&2; exit 1; }
+if grep -rnwE "sorry|admit" --include="*.lean" "$lc_project/WorkBayHolds"; then
+    echo "lean-check: sorry/admit found in $lc_project (must be 0)" >&2
+    exit 1
+else
+    lc_rc=$?
+    [ "$lc_rc" -eq 1 ] || { echo "lean-check: sorry scan failed (grep rc=$lc_rc)" >&2; exit 2; }
+fi
+echo "lean-check: 0 sorry/admit in $lc_project"
+.venv/bin/pytest -q "$lc_test"
+REMOTE_LEAN_CHECK_END
+[ -n "$REMOTE_LEAN_CHECK" ] || die "internal: remote lean-check snippet failed to load"
+case "$REMOTE_LEAN_CHECK" in *"'"*) die "internal: remote lean-check snippet must not contain single quotes" ;; esac
+
 # --- validation (everything below is interpolated into a remote shell) -------
 case "$REMOTE_DIR" in
     ""|.|/*|*..*) die "invalid REMOTE_DIR '${REMOTE_DIR}' (empty/./absolute/.. rejected)" ;;
@@ -488,17 +526,21 @@ ${REMOTE_VENV_SYNC}
         else
             echo 'remote-gate: systemd-run scope unavailable — falling back to nice/ionice only' >&2
         fi
+        rg_lean_check='${REMOTE_LEAN_CHECK}'
         overall=0
         for t in ${targets[*]}; do
             echo \"=== \$t ===\"
+            # lean-check is run by this script, not make; any other target is a make target.
+            set -- make \"\$t\"
+            [ \"\$t\" != lean-check ] || set -- sh -c \"\$rg_lean_check\"
             \$runner env \
                 ${extra_env[*]:-} \
                 TMPDIR=/tmp \
                 WORKBAY_DISABLE_INVOKING_HOOKS=1 \
                 WORKBAY_HANDOFF_DEFAULT_AGENT=\${WORKBAY_HANDOFF_DEFAULT_AGENT:-remote-gate} \
                 PYTEST_WORKERS=${WORKERS} \
-                PATH=\"\$PWD/.venv/bin:\$HOME/.local/bin:\$PATH\" \
-                make \"\$t\"
+                PATH=\"\$PWD/.venv/bin:\$HOME/.local/bin:\$HOME/.elan/bin:\$PATH\" \
+                \"\$@\"
             rc=\$?
             echo \"EXIT=\$rc (\$t)\"
             [ \"\$rc\" -eq 0 ] || overall=1

@@ -34,6 +34,15 @@ RetrievalStatus = Literal[
 ]
 QueryMode = Literal["text", "finding_id", "task_ref"]
 SemanticMode = Literal["warm_only", "allow_cold"]
+# Where a task_ref query anchor came from, or why it is absent (C3 / #64).
+# ``None`` for text and finding_id queries.
+AnchorStatus = Literal[
+    "persisted",
+    "lazily_embedded",
+    "embedding_pending",
+    "no_compaction_row",
+    "stale_or_corrupt",
+]
 VectorDecoder = Callable[[bytes, int | None], "np.ndarray"]
 
 # Cosine is a ranking score. A floor of 0.35 drops weak neighbors. A
@@ -172,6 +181,7 @@ class MemoryQuery:
     empty_status: RetrievalStatus = "no_results_above_threshold"
     note: str | None = None
     provider_unavailable_reason: SkipReason | None = None
+    anchor_status: AnchorStatus | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -192,6 +202,11 @@ class MemoryRanking:
     note: str | None = None
     scorable: bool = False
     fallback_scope: str | None = None
+
+    @property
+    def anchor_status(self) -> AnchorStatus | None:
+        """Anchor provenance of the query this ranking scored."""
+        return self.query.anchor_status
 
     def hits(self, conn: sqlite3.Connection, *, cancel: threading.Event | None = None) -> tuple[MemoryHit, ...]:
         """Project threshold-passing candidates in their cosine order."""
@@ -543,6 +558,234 @@ def _resolve_text_query(
     return replace(query, anchor=vectors[0], model_id=model_id)
 
 
+# Prose that the production ``StructuredSummary`` (workbay_protocol.compaction)
+# persists in structured_summary_json. Only ``prose_residual`` and each
+# ``DecisionRef.slug`` (documented as human-readable) are prose. The other
+# fields are bare identifiers, paths, or metadata: decision_id,
+# findings_fixed, findings_opened, tests_verified, files_touched,
+# compaction_id, session_id, harness, task_ref, turn_range, created_at.
+# Embedding them alone would give an anchor with no meaning, so a row with no
+# prose abstains as ``embedding_pending``.
+_SUMMARY_PROSE_FIELD = "prose_residual"
+_SUMMARY_DECISIONS_FIELD = "decisions"
+_DECISION_PROSE_FIELD = "slug"
+
+
+def _prose(value: object) -> str | None:
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def compaction_summary_text(prose_residual: object, structured_summary_json: object) -> str:
+    """Build the deterministic lazy-anchor query text for one compaction row.
+
+    ``prose_residual`` comes first (it is what the backfill embeds). The
+    summary's own ``prose_residual`` is used only when the column is blank.
+    Decision slugs follow in recorded order. Identifier-only fields are never
+    embedded. Malformed JSON contributes nothing rather than failing the read.
+    Returns ``""`` when the row carries no prose.
+    """
+    import json
+
+    summary: object = None
+    if isinstance(structured_summary_json, str) and structured_summary_json.strip():
+        try:
+            summary = json.loads(structured_summary_json)
+        except ValueError:
+            summary = None
+    if not isinstance(summary, dict):
+        summary = {}
+    parts: list[str] = []
+    residual = _prose(prose_residual) or _prose(summary.get(_SUMMARY_PROSE_FIELD))
+    if residual is not None:
+        parts.append(residual)
+    decisions = summary.get(_SUMMARY_DECISIONS_FIELD)
+    for decision in decisions if isinstance(decisions, list) else ():
+        slug = _prose(decision.get(_DECISION_PROSE_FIELD)) if isinstance(decision, dict) else None
+        if slug is not None:
+            parts.append(slug)
+    seen: set[str] = set()
+    unique = [part for part in parts if not (part in seen or seen.add(part))]
+    return "\n".join(unique)
+
+
+@dataclass(frozen=True)
+class _CompactionAnchorInspection:
+    # Never "lazily_embedded": that is decided later, by resolve_memory_query.
+    state: AnchorStatus
+    anchor: np.ndarray | None = None
+    summary_text: str = ""
+
+
+def _inspect_compaction_anchor_state(
+    conn: sqlite3.Connection,
+    *,
+    task_ref: str,
+    provider: SupportsEmbed,
+) -> _CompactionAnchorInspection:
+    """Classify the latest compaction anchor for ``task_ref`` without writing.
+
+    ``persisted`` is exactly :func:`load_compaction_anchor`. Otherwise a row
+    carrying any anchor vector, stamp, or source hash failed verification and
+    stays fail-closed (``stale_or_corrupt``); only a row with no anchor
+    material at all is ``embedding_pending``.
+
+    Both reads share one SQLite read snapshot ([CON-11]). A backfill that
+    publishes between them therefore cannot make a valid anchor look like
+    ``stale_or_corrupt``.
+    """
+    with _read_snapshot(conn):
+        return _classify_compaction_anchor(conn, task_ref=task_ref, provider=provider)
+
+
+@contextlib.contextmanager
+def _read_snapshot(conn: sqlite3.Connection) -> Iterator[None]:
+    """Hold one deferred read transaction across several SELECTs.
+
+    A transaction the caller already opened is reused, because it already
+    pins one snapshot. Otherwise a deferred ``BEGIN`` (which takes no write
+    lock) is opened and then ended, leaving the connection's transaction
+    state as it was.
+    """
+    if conn.in_transaction:
+        yield
+        return
+    conn.execute("BEGIN")
+    try:
+        yield
+    finally:
+        if conn.in_transaction:
+            conn.execute("COMMIT")
+
+
+def _classify_compaction_anchor(
+    conn: sqlite3.Connection,
+    *,
+    task_ref: str,
+    provider: SupportsEmbed,
+) -> _CompactionAnchorInspection:
+    anchor = load_compaction_anchor(conn, task_ref=task_ref, provider=provider)
+    if anchor is not None:
+        return _CompactionAnchorInspection("persisted", anchor=anchor)
+    columns = {column[1] for column in conn.execute("PRAGMA table_info(session_compactions)")}
+    if not columns:
+        return _CompactionAnchorInspection("no_compaction_row")
+    anchor_material = [
+        name
+        for name in ("anchor_vector", "versioned_anchor_vector", "anchor_model_id", "anchor_source_hash")
+        if name in columns
+    ]
+    text_columns = [name if name in columns else "NULL" for name in ("prose_residual", "structured_summary_json")]
+    material_sql = ", ".join(f"{name} IS NOT NULL" for name in anchor_material) or "0"
+    row = conn.execute(
+        f"""SELECT {", ".join(text_columns)}, {material_sql}
+            FROM session_compactions WHERE task_ref = ?
+            ORDER BY created_at DESC, compaction_id DESC LIMIT 1""",
+        (task_ref,),
+    ).fetchone()
+    if row is None:
+        return _CompactionAnchorInspection("no_compaction_row")
+    prose, summary_json, *material = tuple(row)
+    if any(material):
+        return _CompactionAnchorInspection("stale_or_corrupt")
+    return _CompactionAnchorInspection("embedding_pending", summary_text=compaction_summary_text(prose, summary_json))
+
+
+def _lazy_anchor_timeout_seconds(provider: SupportsEmbed) -> float:
+    """Embed bound for a lazy anchor: the on-write bound, plus load when cold."""
+    from .store import (
+        DEFAULT_EMBED_LOAD_TIMEOUT_SECONDS,
+        DEFAULT_ONWRITE_EMBED_TIMEOUT_SECONDS,
+        _provider_is_warm,
+        resolve_embed_load_timeout_seconds,
+        resolve_onwrite_embed_timeout_seconds,
+    )
+
+    log = logging.getLogger("workbay_handoff_mcp")
+    try:
+        timeout = resolve_onwrite_embed_timeout_seconds()
+    except ValueError as exc:
+        log.warning("lazy_compaction_anchor invalid embed timeout, using default: %s", exc)
+        timeout = DEFAULT_ONWRITE_EMBED_TIMEOUT_SECONDS
+    if not _provider_is_warm(provider):
+        try:
+            timeout += resolve_embed_load_timeout_seconds()
+        except ValueError as exc:
+            log.warning("lazy_compaction_anchor invalid load timeout, using default: %s", exc)
+            timeout += DEFAULT_EMBED_LOAD_TIMEOUT_SECONDS
+    return timeout
+
+
+def _lazy_embed_compaction_anchor(
+    text: str,
+    *,
+    task_ref: str,
+    min_score: float,
+    provider: SupportsEmbed,
+    model_id: str,
+    semantic_mode: SemanticMode,
+    cancel: threading.Event | None,
+) -> np.ndarray | None:
+    """Embed persisted compaction text as a read-only query anchor ([RES-02], [DATA-14]).
+
+    Never writes the vector back. ``warm_only`` never cold-starts a provider.
+    The wait is bounded by an abandonable daemon worker; a timeout, refusal,
+    or provider failure returns ``None`` so the caller reports
+    ``embedding_pending`` instead of stalling the hook or MCP call.
+    """
+    from ..bounded_call import run_with_daemon_timeout
+    from .provider import truncate_embed_text
+    from .scan import ScanCancelled, check_cancelled
+    from .store import _provider_is_warm
+
+    log = logging.getLogger("workbay_handoff_mcp")
+    if semantic_mode == "warm_only" and not _provider_is_warm(provider):
+        return None
+    check_cancelled(cancel)
+    timeout = _lazy_anchor_timeout_seconds(provider)
+    capped = truncate_embed_text(text)
+    context = contextvars.copy_context()
+    try:
+        resolved = run_with_daemon_timeout(
+            lambda: context.run(
+                _resolve_text_query,
+                capped,
+                min_score=min_score,
+                provider=provider,
+                model_id=model_id,
+                semantic_mode=semantic_mode,
+                cancel=cancel,
+            ),
+            timeout_seconds=timeout,
+            timeout_message=f"lazy compaction anchor embed timed out after {timeout}s (task_ref={task_ref})",
+        )
+    except ScanCancelled:
+        raise
+    except TimeoutError as exc:
+        log.warning("lazy_compaction_anchor_degraded task_ref=%s reason=timeout error=%s", task_ref, exc)
+        return None
+    except Exception as exc:  # provider failure degrades to embedding_pending ([AGT-10])
+        log.warning(
+            "lazy_compaction_anchor_degraded task_ref=%s reason=error error_type=%s", task_ref, type(exc).__name__
+        )
+        return None
+    check_cancelled(cancel)
+    if resolved.anchor is None:
+        log.info("lazy_compaction_anchor_degraded task_ref=%s reason=%s", task_ref, resolved.note)
+        return None
+    import numpy as np
+
+    vector = np.asarray(resolved.anchor, dtype="<f4").reshape(-1)
+    if vector.size != provider.dim:
+        log.warning(
+            "lazy_compaction_anchor_degraded task_ref=%s reason=dim_mismatch dim=%s expected=%s",
+            task_ref,
+            vector.size,
+            provider.dim,
+        )
+        return None
+    return vector
+
+
 def resolve_memory_query(
     conn: sqlite3.Connection,
     *,
@@ -596,12 +839,28 @@ def resolve_memory_query(
             cancel=cancel,
         )
 
-    anchor = load_compaction_anchor(conn, task_ref=value, provider=provider)
-    if anchor is None:
-        if not _store_has_rows(conn):
-            return replace(query, model_id=model_id, empty_status="store_empty", note="anchor_unavailable")
-        return replace(query, model_id=model_id, note="anchor_unavailable")
-    return replace(query, anchor=anchor, model_id=model_id)
+    inspection = _inspect_compaction_anchor_state(conn, task_ref=value, provider=provider)
+    if inspection.anchor is not None:
+        return replace(query, anchor=inspection.anchor, model_id=model_id, anchor_status="persisted")
+    store_has_rows = _store_has_rows(conn)
+    if inspection.state == "embedding_pending" and store_has_rows and inspection.summary_text:
+        # A freshly recorded compaction skips synchronous embedding; rank
+        # against its persisted summary text instead of reporting no anchor.
+        lazy = _lazy_embed_compaction_anchor(
+            inspection.summary_text,
+            task_ref=value,
+            min_score=min_score,
+            provider=provider,
+            model_id=model_id,
+            semantic_mode=semantic_mode,
+            cancel=cancel,
+        )
+        if lazy is not None:
+            return replace(query, anchor=lazy, model_id=model_id, anchor_status="lazily_embedded")
+    degraded = replace(query, model_id=model_id, note="anchor_unavailable", anchor_status=inspection.state)
+    if not store_has_rows:
+        return replace(degraded, empty_status="store_empty")
+    return degraded
 
 
 @dataclass
@@ -840,6 +1099,12 @@ def _validate_request(
     return name, value.strip()
 
 
+def _task_anchor_sources(query: MemoryQuery) -> list[str]:
+    if query.anchor is None:
+        return []
+    return ["compaction_summary_text"] if query.anchor_status == "lazily_embedded" else ["persisted_compaction"]
+
+
 def retrieve_memory(
     *,
     mode: RetrievalMode = "hits",
@@ -923,6 +1188,8 @@ def retrieve_memory(
                 note=ranking.note,
                 fallback_scope=ranking.fallback_scope,
             )
+            if query.anchor_status is not None:
+                data["anchor_status"] = query.anchor_status
             if mode == "packet":
                 from .reinjection import ReinjectionConfig, pack_ranked_memory, render_readable_relevant_lines
 
@@ -934,14 +1201,12 @@ def retrieve_memory(
                     ranking,
                     config=config,
                     budget=budget,
-                    anchor_sources=["persisted_compaction"]
-                    if query_mode == "task_ref" and query.anchor is not None
-                    else [],
+                    anchor_sources=_task_anchor_sources(query) if query_mode == "task_ref" else [],
                     provider_unavailable_reason=query.provider_unavailable_reason,
                     cancel=token,
                 )
                 data["semantic_reinjection"] = packet.to_dict()
                 data["relevant_lines"] = render_readable_relevant_lines(
-                    packet.selected, packet.skip_reason, budget_chars=budget
+                    packet.selected, packet.skip_reason, budget_chars=budget, anchor_status=packet.anchor_status
                 )
     return data

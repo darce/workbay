@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Iterator, Sequence
 from functools import cache
@@ -10,6 +11,7 @@ from typing import Annotated
 from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError
 from workbay_protocol.canon_pin import CanonPin
 
+from . import telemetry
 from .canon_loader import TRIGGER_INDEX_PATH, CanonLoadError, Tier, load_query_sources
 
 DEFAULT_LIMIT = 25
@@ -63,7 +65,15 @@ def _page(total: int, limit: int) -> dict:
 
 
 class CanonQuery:
-    def __init__(self, pin: CanonPin) -> None:
+    """Bounded Canon lookups that record which rules each query exposed.
+
+    ``record_exposure`` writes one best-effort ``queried`` event to the
+    workspace handoff.db per route, search, or retrieve that returns rules.
+    """
+
+    def __init__(self, pin: CanonPin, *, record_exposure: bool = True) -> None:
+        self._pin = pin
+        self._record_exposure = record_exposure
         self._sources = load_query_sources(pin)
         active_ids = self._sources.rule_ids()
         self._entries = _entries(self._sources.trigger_index(), active_ids)
@@ -84,13 +94,26 @@ class CanonQuery:
             page["unknown_route"] = True
         return page
 
+    def _exposed(self, command: str, result: dict, *, route_key: str | None) -> dict:
+        if self._record_exposure:
+            rule_ids = [entry["id"] for entry in result.get("results", ()) if entry.get("status", "active") == "active"]
+            telemetry.record_canon_query_exposure(
+                command=command,
+                rule_ids=rule_ids,
+                canon_version=self._pin.version,
+                manifest_sha256=self._pin.manifest_sha256,
+                payload_bytes=len(json.dumps(result).encode()),
+                route_key=route_key,
+            )
+        return result
+
     def list_routes(self, *, tier: Tier | None, limit: int) -> dict:
         routes = sorted({route for entry in self._matching(None, tier) for route in entry.routes})
         return {**_page(len(routes), limit), "routes": routes[:limit]}
 
     def route(self, name: str, *, tier: Tier | None, limit: int) -> dict:
         entries = sorted(self._matching(name, tier), key=lambda entry: (_TIER_ORDER[entry.tier], entry.id))
-        return self._entry_page(entries, limit, route=name)
+        return self._exposed("route", self._entry_page(entries, limit, route=name), route_key=name)
 
     def search(self, query: str, *, route: str | None, tier: Tier | None, limit: int) -> dict:
         normalized = query.strip().casefold()
@@ -102,7 +125,8 @@ class CanonQuery:
             if coverage:
                 hits.append((entry.id.casefold() != normalized, _TIER_ORDER[entry.tier], -coverage, entry.id))
         hits.sort()
-        return self._entry_page([self._entries[rule_id] for _, _, _, rule_id in hits], limit, route=route)
+        page = self._entry_page([self._entries[rule_id] for _, _, _, rule_id in hits], limit, route=route)
+        return self._exposed("search", page, route_key=route)
 
     def _verification(self, slug: str) -> dict:
         raw = self._sources.reasoning_card(slug)
@@ -140,4 +164,4 @@ class CanonQuery:
             if with_cards:
                 result["card_verifications"] = [verification(slug) for slug in sorted(entry.cards)]
             results.append(result)
-        return {"results": results}
+        return self._exposed("retrieve", {"results": results}, route_key=None)

@@ -579,8 +579,10 @@ REGISTRY: dict[str, WriteContract] = {
             "next_actions",
             "verified_anchors",
             "gotchas",
+            "pointers",
+            "prepared_id",
         ],
-        field_grammars={"operation": r"^(save|load)$"},
+        field_grammars={"operation": r"^(save|load|prepare)$"},
         selector_field="operation",
     ),
     "import_handoff_state": WriteContract(

@@ -942,32 +942,183 @@ def _first_parent_descendant(repo: Path, older: str, newer: str) -> bool:
     return bool(chain) and chain[-1].split()[1:2] == [older]
 
 
-def _binding_dispatched(repo: Path, binding: dict) -> bool:
-    """Any dispatch receipt for the binding or its subject branch; unreadable ones cannot prove absence."""
+REANCHOR_RECEIPT_MODEL_STARTED = "dispatch_receipt_model_started"
+REANCHOR_RECEIPT_UNVERIFIED = "dispatch_receipt_unverified"
+# The fields a still-prepared reservation may carry before any shell consumes
+# its transfer (mirrors lane_close_observation._prepared_engine_receipt). Any
+# other key is transport, completion, settlement or adapter evidence.
+_PREPARED_RECEIPT_KEYS = frozenset({
+    "state", "settlement_owner", "token", "identity", "decision", "managed_identity", "managed_source",
+    "source_issuer", "source_review_scope", "threat_model_pin", "recovered_missing_receipt",
+})
+# Positive execution facts: any truthy value means a model process ran.
+_MODEL_RAN_FACTS = ("process_ran", "served_model", "observed_model", "turns", "rounds", "observed_tokens", "tokens")
+
+
+def _receipt_names_binding(receipt: object, binding: dict) -> bool:
+    """The receipt was issued for ``binding`` or its subject branch; an unshaped receipt cannot prove otherwise."""
+    identity = receipt.get("identity") if isinstance(receipt, dict) else None
+    branch = binding.get("subject_branch")
+    return (
+        not isinstance(identity, dict)
+        or receipt.get("source_task_subject") == binding
+        or branch in (identity.get("subject_branch"), receipt.get("source_branch"))
+    )
+
+
+def _charged_row(row: object) -> bool:
+    """A settled ledger row the producer charged: its own evidence that a model turn ran.
+
+    Same rule as the ledger's ``_settled_decision``: every settled class other
+    than ``infra_stop`` charges the round (a provider refusal row also records it).
+    """
+    return (
+        isinstance(row, dict)
+        and row.get("completion") is not None
+        and (row.get("round_charged") is True or row.get("outcome_class") != "infra_stop")
+    )
+
+
+def _uncharged_refusal_row(row: object) -> bool:
+    """A ledger row settled as a free pre-model ``dispatch_refused`` (no provider-side model call)."""
+    completion = row.get("completion") if isinstance(row, dict) else None
+    return (
+        isinstance(completion, dict)
+        and completion.get("outcome") == "dispatch_refused"
+        and row.get("outcome_class") == "infra_stop"
+        and row.get("round_charged", False) is False
+        and row.get("provider_refusal") is None
+    )
+
+
+def _receipt_model_started(receipt: dict, row: dict | None) -> bool:
+    """Orchestrator-owned positive evidence that this dispatch reached a model."""
+    records = [receipt]
+    if isinstance(receipt.get("dispatch_receipt"), dict):
+        records.append(receipt["dispatch_receipt"])
+    for record in records:
+        if record.get("model_started") is True or record.get("model_process_started") is True:
+            return True
+        if any(record.get(key) for key in _MODEL_RAN_FACTS):
+            return True
+    settlement = receipt.get("settlement")
+    if isinstance(settlement, dict) and (settlement.get("round_charged") is True or _charged_row(settlement.get("row"))):
+        return True
+    return _charged_row(row)
+
+
+def _classify_dispatch_receipt(repo: Path, path: Path, receipt: object, pinned: dict) -> str | None:
+    """``None`` only when orchestrator evidence proves this receipt's dispatch never reached a model.
+
+    Proof is fail-closed (SECD-05) and never reads agent-claimed text: the
+    receipt sits at its own dispatch id's path, froze the pinned base as its
+    managed source, carries no model-start fact, and either holds a native
+    pre-model refusal that settlement's own predicate accepts (with an
+    uncharged or still-pending ledger row) or is a bare prepared reservation
+    the ledger settled as an uncharged ``dispatch_refused``. A prepared engine
+    receipt whose row is still pending is NOT proof: local backends run the
+    model without ever moving the receipt past ``prepared``.
+    """
+    from .review_cycle_dispatch import _native_pre_model_reason, reserved_row
+
+    if not isinstance(receipt, dict) or not isinstance(receipt.get("identity"), dict):
+        return REANCHOR_RECEIPT_UNVERIFIED
+    identity = receipt["identity"]
+    dispatch_id = identity.get("dispatch_id")
+    if not isinstance(dispatch_id, str) or path.name != hashlib.sha256(dispatch_id.encode()).hexdigest() + ".json":
+        return REANCHOR_RECEIPT_UNVERIFIED
+    try:
+        row = reserved_row(repo, identity)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
+        row = None
+    if _receipt_model_started(receipt, row):
+        return REANCHOR_RECEIPT_MODEL_STARTED
+    base = pinned.get("base_sha")
+    managed = receipt.get("managed_source")
+    decision = receipt.get("decision")
+    if (
+        row is None
+        or not isinstance(managed, dict)
+        or managed.get("head_sha") != base
+        or receipt.get("source_head", base) != base
+        or not isinstance(decision, dict)
+        or decision.get("status") != "reserved"
+    ):
+        return REANCHOR_RECEIPT_UNVERIFIED
+    native = receipt.get("native_pre_model_refusal")
+    if native is not None:
+        if _native_pre_model_reason(receipt, native) is None:
+            return REANCHOR_RECEIPT_UNVERIFIED
+        return None if row.get("completion") is None or _uncharged_refusal_row(row) else REANCHOR_RECEIPT_UNVERIFIED
+    if receipt.get("state") == "prepared" and set(receipt) <= _PREPARED_RECEIPT_KEYS and _uncharged_refusal_row(row):
+        return None
+    return REANCHOR_RECEIPT_UNVERIFIED
+
+
+@contextmanager
+def _dispatch_receipt_custody(repo: Path, binding: dict):
+    """Yield ``(blocker, superseded_dispatch_ids)`` while holding every matching receipt's lock.
+
+    CON-11: the classification and the re-anchor that relies on it happen
+    under the same per-receipt locks the dispatch producers take, so a
+    prepared reservation cannot be consumed or settled in between. Locks are
+    taken non-blocking; contention is live custody and fails closed. Any
+    unreadable directory or receipt cannot prove absence and is unverified.
+    """
+    from contextlib import ExitStack
+
     from .review_cycle_dispatch import authority
 
-    branch = binding.get("subject_branch")
-    try:
-        paths = list((authority(repo) / "review_cycle_dispatch").iterdir())
-    except FileNotFoundError:
-        return False
-    except OSError:
-        return True
-    for path in paths:
-        if path.suffix != ".json":
-            continue
+    root = authority(repo) / "review_cycle_dispatch"
+    with ExitStack() as stack:
         try:
-            receipt = json.loads(path.read_text())
-        except (OSError, ValueError):
-            return True
-        identity = receipt.get("identity") if isinstance(receipt, dict) else None
-        if (
-            not isinstance(identity, dict)
-            or receipt.get("source_task_subject") == binding
-            or branch in (identity.get("subject_branch"), receipt.get("source_branch"))
-        ):
-            return True
-    return False
+            paths = sorted(root.iterdir())
+        except FileNotFoundError:
+            yield None, []
+            return
+        except OSError:
+            yield REANCHOR_RECEIPT_UNVERIFIED, []
+            return
+        verdicts: list[str | None] = []
+        superseded: list[str] = []
+        for path in paths:
+            if path.suffix != ".json":
+                continue
+            try:
+                receipt = json.loads(path.read_bytes())
+            except (OSError, ValueError):
+                verdicts.append(REANCHOR_RECEIPT_UNVERIFIED)
+                continue
+            if not _receipt_names_binding(receipt, binding):
+                continue
+            try:
+                lock = stack.enter_context(path.with_suffix(".lock").open("a+b"))
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                receipt = json.loads(path.read_bytes())
+            except (OSError, ValueError):
+                verdicts.append(REANCHOR_RECEIPT_UNVERIFIED)
+                continue
+            verdict = _classify_dispatch_receipt(repo, path, receipt, binding)
+            verdicts.append(verdict)
+            if verdict is None:
+                superseded.append(receipt["identity"]["dispatch_id"])
+        if REANCHOR_RECEIPT_MODEL_STARTED in verdicts:
+            yield REANCHOR_RECEIPT_MODEL_STARTED, []
+        elif REANCHOR_RECEIPT_UNVERIFIED in verdicts:
+            yield REANCHOR_RECEIPT_UNVERIFIED, []
+        else:
+            yield None, sorted(superseded)
+
+
+def _binding_dispatch_reanchor_blocker(repo: Path, binding: dict) -> tuple[str | None, list[str]]:
+    """Why the binding's dispatch receipts forbid a re-anchor, and the proven no-model ones it would supersede.
+
+    ``dispatch_receipt_model_started`` when any matching receipt reached a
+    model, ``dispatch_receipt_unverified`` when any cannot be proven pre-model,
+    else ``None`` with the superseded dispatch ids (empty when receiptless).
+    """
+    with _dispatch_receipt_custody(repo, binding) as verdict:
+        return verdict
 
 
 def task_subject_reanchor_blocker(
@@ -981,7 +1132,8 @@ def task_subject_reanchor_blocker(
     branch's first parent, with the lane branch and manifest base at exactly
     that commit, the producer's fresh source otherwise identical (task, lane,
     branch, integration, authorized scope, worktree) and no dispatch receipt
-    for the old binding.
+    for the old binding unless every such receipt is proven never to have
+    reached a model (``_classify_dispatch_receipt``).
     """
     base = pinned.get("base_sha")
     if (
@@ -1013,7 +1165,9 @@ def task_subject_reanchor_blocker(
         return "identity_or_scope_changed"
     if record is not None and not _same_worktree(record["worktree_path"], worktree_path):
         return "worktree_changed"
-    if _binding_dispatched(repo, pinned):
+    # The returned code stays ``dispatch_receipt_exists`` for compatibility;
+    # _reanchor_diagnosis names the distinct receipt verdict.
+    if _binding_dispatch_reanchor_blocker(repo, pinned)[0] is not None:
         return "dispatch_receipt_exists"
     return None
 
@@ -1039,13 +1193,17 @@ def task_subject_correction(repo: Path, binding: dict) -> dict | None:
     return record if record.get("binding") == binding else None
 
 
-def _record_task_subject_correction(repo: Path, pinned: dict, binding: dict) -> None:
+def _record_task_subject_correction(
+    repo: Path, pinned: dict, binding: dict, superseded_no_model_receipts: list[str] | None = None
+) -> None:
     """Producer-private audit of a re-anchor, shaped like the registry's ``registry_correction``.
 
     Reuse rebind_lane's supersedes, reason, actor and corrected_at audit
     convention. Its writer requires different tasks, so this same-task
     correction uses the existing private atomic _save writer. Written before the
     new binding is published. Replaying the identical correction is a no-op.
+    Proven no-model dispatch receipts of the old binding are recorded in the
+    additive ``superseded_no_model_receipts`` field (absent when receiptless).
     """
     from datetime import UTC, datetime
 
@@ -1061,19 +1219,19 @@ def _record_task_subject_correction(repo: Path, pinned: dict, binding: dict) -> 
                 if existing is None or existing.get("supersedes") != pinned:
                     raise RatchetRefused("review_ratchet_task_subject_correction_conflict")
                 return
-            _save(
-                path,
-                {
-                    "schema": TASK_SUBJECT_CORRECTION_SCHEMA,
-                    "task_ref": binding["task_ref"],
-                    "lane_id": binding["lane_id"],
-                    "supersedes": pinned,
-                    "binding": binding,
-                    "reason": REANCHOR_REASON,
-                    "actor": "registry_producer",
-                    "corrected_at": datetime.now(UTC).isoformat(timespec="seconds"),
-                },
-            )
+            record = {
+                "schema": TASK_SUBJECT_CORRECTION_SCHEMA,
+                "task_ref": binding["task_ref"],
+                "lane_id": binding["lane_id"],
+                "supersedes": pinned,
+                "binding": binding,
+                "reason": REANCHOR_REASON,
+                "actor": "registry_producer",
+                "corrected_at": datetime.now(UTC).isoformat(timespec="seconds"),
+            }
+            if superseded_no_model_receipts:
+                record["superseded_no_model_receipts"] = sorted(superseded_no_model_receipts)
+            _save(path, record)
             path.chmod(0o600)
     except RatchetRefused:
         raise
@@ -1125,9 +1283,13 @@ def pin_task_subject(
         task_subject_reanchor_blocker(repo, orchestrator_root, pinned=pinned, fresh=fresh, worktree_path=worktree_path)
         is None
     ):
-        _record_task_subject_correction(repo, pinned, fresh)
-        _publish_scope(repo, fresh, worktree_path, fresh["owned_paths"])
-        return fresh
+        # Re-verify the old binding's receipts under their locks and act while
+        # still holding them, so no reservation advances in between (CON-11).
+        with _dispatch_receipt_custody(repo, pinned) as (receipt_blocker, superseded):
+            if receipt_blocker is None:
+                _record_task_subject_correction(repo, pinned, fresh, superseded)
+                _publish_scope(repo, fresh, worktree_path, fresh["owned_paths"])
+                return fresh
     return pinned
 
 
@@ -1139,6 +1301,126 @@ def task_subject_binding(row: dict) -> dict | None:
         return None
     binding = envelope.get(TASK_SUBJECT_FIELD) if isinstance(envelope, dict) else None
     return binding if isinstance(binding, dict) else None
+
+
+def _branch_key(value: object) -> str | None:
+    """Group rows by the same branch name ``resolve_lane_by_branch`` looks up.
+
+    Lane custody normalizes ``refs/heads/x`` and ``refs/remotes/origin/x``;
+    grouping must agree with it or one branch splits into several groups. A
+    name custody rejects keeps its short form, and custody then refuses it.
+    """
+    from workbay_handoff_mcp.lanes_recording import _normalize_branch_lookup_name
+
+    return _normalize_branch_lookup_name(value) or _short_branch(value)
+
+
+def _authenticated_supersession(branch: str) -> tuple[frozenset[int], frozenset[int]] | None:
+    """``(current row ids, consolidated-away row ids)`` for ``branch``; ``None`` when unproven.
+
+    ``lanes_custody.resolve_lane_by_branch`` is the one authority for which
+    registration of a branch is current ([DATA-14]): it re-validates every
+    append-only consolidation record against exact row identity and
+    incarnation. A lookup error, refusal, ambiguity or unexpected shape proves
+    nothing. Only consolidation links whose canonical endpoint is a current
+    row count; a registry-correction (rebind) link carries no canonical
+    endpoint and moves a row to another task, so it is never accepted here.
+    """
+    from workbay_handoff_mcp.lanes_custody import PROVENANCE_CONSOLIDATION, resolve_lane_by_branch
+
+    try:
+        result = resolve_lane_by_branch(branch)
+    except (sqlite3.Error, OSError, RuntimeError, ValueError, TypeError, KeyError):
+        return None
+    data = result.get("data") if isinstance(result, dict) else None
+    if not isinstance(data, dict) or result.get("ok") is not True or data.get("ambiguous") is not False:
+        return None
+    current_rows, superseded_rows = data.get("current"), data.get("superseded")
+    if not isinstance(current_rows, list) or not isinstance(superseded_rows, list):
+        return None
+    current = frozenset(r["id"] for r in current_rows if isinstance(r, dict) and type(r.get("id")) is int)
+    if not current or len(current) != len(current_rows):
+        return None
+    superseded: set[int] = set()
+    for entry in superseded_rows:
+        if not isinstance(entry, dict) or type(entry.get("row_id")) is not int:
+            return None
+        if (
+            entry.get("provenance") == PROVENANCE_CONSOLIDATION
+            and type(entry.get("superseded_by")) is int
+            # Exact int first: ``True``/``1.0`` must not match row 1, and an
+            # unhashable value must not raise out of the membership test.
+            and type(entry.get("canonical_row_id")) is int
+            and entry["canonical_row_id"] in current
+            and entry["row_id"] not in current
+        ):
+            superseded.add(entry["row_id"])
+    return current, frozenset(superseded)
+
+
+def _exclude_authenticated_superseded_bindings(bindings: list[tuple[dict, dict]]) -> list[tuple[dict, dict]]:
+    """Drop only rows lane custody authenticates as consolidated away ([GRPH-27]).
+
+    ``worktree_lanes`` keeps every historical row, so a task whose terminal
+    lane was superseded on its branch still lists that row's binding next to
+    the canonical one. A row is set aside only when custody resolves its
+    branch unambiguously, names it in a consolidation link whose canonical
+    endpoint is current, and the row is itself terminal (consolidation only
+    ever supersedes terminal rows). Status or notes alone set nothing aside.
+    The survivors on such a branch must all be current rows; otherwise the
+    original list is returned and the caller still refuses the conflict
+    ([SECD-05]).
+    """
+    from workbay_handoff_mcp.lanes_custody import TERMINAL_LANE_STATUSES
+
+    by_branch: dict[str, list[tuple[dict, dict]]] = {}
+    for row, binding in bindings:
+        name = _branch_key(row.get("branch"))
+        if name is None or type(row.get("id")) is not int:
+            return bindings
+        by_branch.setdefault(name, []).append((row, binding))
+    kept: list[tuple[dict, dict]] = []
+    for name, members in by_branch.items():
+        if len(members) < 2:
+            kept.extend(members)
+            continue
+        proof = _authenticated_supersession(name)
+        if proof is None:
+            return bindings
+        current, superseded = proof
+        survivors = [
+            (row, binding)
+            for row, binding in members
+            if not (
+                row["id"] in superseded and row["id"] not in current and row.get("status") in TERMINAL_LANE_STATUSES
+            )
+        ]
+        if len(survivors) < len(members) and any(row["id"] not in current for row, _ in survivors):
+            return bindings
+        kept.extend(survivors)
+    return kept
+
+
+def _custody_current_on_branch(row: dict, task_rows: list) -> bool:
+    """Whether ``row`` may stand for its branch among the task's other rows ([SECD-05]).
+
+    A row without a ``task_subject`` never reaches the binding conflict check,
+    so a bindingless canonical row would otherwise leave a superseded row's
+    binding as the sole candidate. Whenever any other same-task row (bound or
+    not) names the same branch, only lane custody may say which one is
+    current; an unproven or contrary answer proves nothing ([DATA-14]).
+    """
+    key = _branch_key(row.get("branch"))
+    row_id = row.get("id")
+    if key is None or type(row_id) is not int:
+        return False
+    if not any(
+        isinstance(other, dict) and other.get("id") != row_id and _branch_key(other.get("branch")) == key
+        for other in task_rows
+    ):
+        return True
+    proof = _authenticated_supersession(key)
+    return proof is not None and row_id in proof[0]
 
 
 def _proven_task_subject(
@@ -1156,7 +1438,8 @@ def _proven_task_subject(
     data = result.get("data") if isinstance(result, dict) else None
     if not isinstance(data, dict) or result.get("ok") is not True or data.get("has_more"):
         raise RatchetRefused("review_ratchet_subject_lookup_failed")
-    bindings = [(row, binding) for row in data.get("lanes") or [] if (binding := task_subject_binding(row))]
+    task_rows = data.get("lanes") or []
+    bindings = [(row, binding) for row in task_rows if (binding := task_subject_binding(row))]
     task = task_record(task_ref) or {}
     # A main-target task is a parent of work units, not itself one feature.
     # Leaf tasks still have one original subject shared by all their children.
@@ -1165,8 +1448,18 @@ def _proven_task_subject(
     if not bindings:
         return None
     if len({json.dumps(binding, sort_keys=True) for _, binding in bindings}) > 1:
-        raise RatchetRefused("review_ratchet_task_subject_conflict")
+        # Only lane custody may set a historical row aside; whatever it cannot
+        # authenticate stays in and still refuses as a conflict ([SECD-05]).
+        bindings = _exclude_authenticated_superseded_bindings(bindings)
+        if not bindings:
+            return None
+        if len({json.dumps(binding, sort_keys=True) for _, binding in bindings}) > 1:
+            raise RatchetRefused("review_ratchet_task_subject_conflict")
     row, binding = bindings[0]
+    if not _custody_current_on_branch(row, task_rows):
+        # Never fall back to a row custody does not prove current, even when
+        # the current row carries no binding of its own.
+        return None
     target = _subject_worktree(orchestrator_root, task, task_ref, str(row.get("lane_id") or ""))
     if (
         binding.get("task_ref") != task_ref

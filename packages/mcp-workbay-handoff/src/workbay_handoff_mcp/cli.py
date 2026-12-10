@@ -11,6 +11,8 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Literal, cast
 
+from pydantic import ValidationError
+
 from . import __version__
 from .api import (
     TOOL_DESCRIPTIONS,
@@ -881,15 +883,54 @@ def _dispatch_continuation(args: argparse.Namespace) -> Any:
         payload["task_ref"] = args.task_ref
     if args.lane_id is not None:
         payload["lane_id"] = args.lane_id
+    pointers_json = getattr(args, "pointers_json", None)
+    prepared_id = getattr(args, "prepared_id", None)
+    packet_id = getattr(args, "packet_id", None)
+    if prepared_id is not None and args.operation != "save":
+        raise SystemExit("--prepared-id is only valid with --operation=save")
     if args.operation == "save":
         for field in ("done_do_not_redo", "next_actions", "verified_anchors", "gotchas"):
             value = getattr(args, field, None)
             if value is not None:
                 payload[field] = value
+        if pointers_json is not None:
+            # Single registry path for the flat and noun CLIs: malformed JSON or
+            # pointer shapes are usage errors raised before any write ([API-04]).
+            try:
+                payload["pointers"] = json.loads(pointers_json)
+            except json.JSONDecodeError as exc:
+                raise SystemExit(f"--pointers-json must be a JSON object: {exc.msg}") from exc
+        if prepared_id is not None:
+            payload["prepared_id"] = prepared_id
     elif args.operation == "load":
-        if args.packet_id is not None:
-            payload["packet_id"] = args.packet_id
-    return continuation(payload=cast(ContinuationParam, payload))
+        if pointers_json is not None:
+            raise SystemExit("--pointers-json is only valid with --operation=save")
+        if packet_id is not None:
+            payload["packet_id"] = packet_id
+    elif args.operation == "prepare":
+        # prepare derives every section from local handoff rows; section,
+        # pointer and packet flags would be silently ignored, so refuse them.
+        supplied = [
+            flag
+            for flag, value in (
+                ("--done-do-not-redo", getattr(args, "done_do_not_redo", None)),
+                ("--next-actions", getattr(args, "next_actions", None)),
+                ("--verified-anchors", getattr(args, "verified_anchors", None)),
+                ("--gotchas", getattr(args, "gotchas", None)),
+                ("--pointers-json", pointers_json),
+                ("--packet-id", packet_id),
+            )
+            if value is not None
+        ]
+        if supplied:
+            raise SystemExit(f"{', '.join(supplied)} not valid with --operation=prepare")
+    try:
+        return continuation(payload=cast(ContinuationParam, payload))
+    except ValidationError as exc:
+        problems = "; ".join(
+            f"{'.'.join(str(part) for part in error['loc'])}: {error['msg']}" for error in exc.errors()
+        )
+        raise SystemExit(f"continuation payload is invalid: {problems}") from exc
 
 
 def _dispatch_integrity_check(args: argparse.Namespace) -> Any:

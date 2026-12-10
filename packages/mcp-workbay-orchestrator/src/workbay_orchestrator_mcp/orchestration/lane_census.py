@@ -373,21 +373,188 @@ def _ensure_handoff_runtime(root: Path | str) -> None:
         ) from exc
 
 
-def _authorized_reap_rows(root: Path | str, *, deadline: float | None = None) -> list[dict[str, Any]]:
-    """Read the custody columns in one snapshot under the sweep deadline."""
+_REAP_AUTHORITY_COLUMNS = ("task_ref", "lane_id", "branch", "status", "branch_tip_sha", "landing_commit_sha")
+_REAP_KEY_ASCII_ALNUM = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+# Bound one GLOB disjunction; a VM listing can name hundreds of sandboxes.
+_REAP_KEY_GLOB_CHUNK = 200
+
+
+def _lane_key_branch_clauses(key: str) -> list[tuple[str, tuple[str, ...]]]:
+    """SQL pre-filter clauses matching every branch whose derived lane key could be *key*.
+
+    ``_derive_lane_key`` maps each character outside ``[A-Za-z0-9-]`` to ``-``,
+    truncates to 40 characters, strips leading dashes and appends a sha256
+    digest. The visible prefix is therefore a contiguous run of the sanitized
+    branch: an ASCII alphanumeric stays literal, and ``-`` came from any
+    character that is not ASCII alphanumeric. ``*`` on both ends absorbs the
+    stripped lead, the truncated tail and surrounding whitespace. This is a
+    superset filter only; callers re-derive the key in Python before trusting
+    a row. A prefix ``_derive_lane_key`` cannot produce yields no clause.
+    """
+    prefix, sep, digest = key.rpartition("-")
+    if not sep or not prefix or len(digest) != 8 or len(prefix) > 40 or prefix.startswith("-"):
+        return []
+    if any(ch != "-" and ch not in _REAP_KEY_ASCII_ALNUM for ch in prefix):
+        return []
+    body = "".join(ch if ch in _REAP_KEY_ASCII_ALNUM else "[^A-Za-z0-9]" for ch in prefix)
+    clauses: list[tuple[str, tuple[str, ...]]] = [("branch GLOB ?", (f"*{body}*",))]
+    if prefix == "lane":
+        # The empty-sanitized fallback: ``_derive_lane_key`` truncates to 40
+        # characters before stripping dashes, so any branch whose first 40
+        # characters hold no ASCII alphanumeric (later ones may) keys here.
+        clauses.append(("substr(branch, 1, 40) NOT GLOB '*[A-Za-z0-9]*'", ()))
+    return clauses
+
+
+def _reverse_join_reap_rows(conn: Any, present_keys: Iterable[str]) -> list[dict[str, Any]]:
+    """Active rows plus terminal rows whose derived key is present on the VM.
+
+    Opt 1C reverse join: the VM inventory bounds the read instead of the
+    registry. Every non-terminal row is still loaded (through the
+    ``idx_worktree_lanes_active_status`` partial index) because it is a global
+    alias hold for its key. Terminal rows are matched in both the hot table
+    and the ``worktree_lanes_archive`` partition (when present), so settled
+    lanes that were archived out of the hot table keep authorizing the reap
+    of their VM sandbox. Unmatched candidates are discarded after re-deriving
+    the key, so the GLOB pre-filter can only narrow authority, never widen it.
+
+    OPT1C-REAP-02 (CON-11): every SELECT runs inside one deferred read
+    transaction, so the active set, the hot terminal chunks and the archive
+    chunks all observe the same WAL snapshot; a concurrent reopen or archival
+    move can never tear a row out of (or double it across) the join.
+
+    OPT1C-REAP-01: a source row contributes at most once. Prefix-overlapping
+    GLOB patterns can match one row from several chunks, and the hot row and
+    its archive copy share one identity (``worktree_lanes.id`` is
+    AUTOINCREMENT and survives as ``source_lane_row_id``), so rows are deduped
+    by that canonical lane row id rather than appended per matching chunk.
+    """
+    keys = frozenset(present_keys)
+    return _in_read_snapshot(conn, lambda snapshot: _reverse_join_reap_rows_in_snapshot(snapshot, keys))
+
+
+def _reverse_join_reap_rows_in_snapshot(conn: Any, keys: frozenset[str]) -> list[dict[str, Any]]:
+    from workbay_handoff_mcp.lane_archival import archive_table_exists, list_active_lanes_fast  # noqa: PLC0415
+
+    from workbay_orchestrator_mcp.orchestration.remote_sandbox_reap import (  # noqa: PLC0415
+        TERMINAL_ROW_STATUSES,
+        _derive_lane_key,
+    )
+
+    seen_row_keys: set[tuple[str, int]] = set()
+    rows: list[dict[str, Any]] = []
+    for active in list_active_lanes_fast(conn, columns=("id", *_REAP_AUTHORITY_COLUMNS)):
+        row_id = active.pop("id")
+        if row_id is not None:
+            identity = ("lane", int(row_id))
+            if identity in seen_row_keys:
+                continue
+            seen_row_keys.add(identity)
+        rows.append(active)
+    clauses = [clause for key in sorted(keys) for clause in _lane_key_branch_clauses(key)]
+    if not clauses:
+        return rows
+    terminal_sql = "(" + ", ".join(f"'{status}'" for status in sorted(TERMINAL_ROW_STATUSES)) + ")"
+    columns = ", ".join(_REAP_AUTHORITY_COLUMNS)
+    # (table, canonical lane row id, archive-local fallback id for a NULL source id)
+    tables = [("worktree_lanes", "id, NULL")]
+    if archive_table_exists(conn):
+        tables.append(("worktree_lanes_archive", "source_lane_row_id, archive_id"))
+    for table, identity_sql in tables:
+        for start in range(0, len(clauses), _REAP_KEY_GLOB_CHUNK):
+            chunk = clauses[start : start + _REAP_KEY_GLOB_CHUNK]
+            predicate = " OR ".join(sql for sql, _params in chunk)
+            params = tuple(param for _sql, chunk_params in chunk for param in chunk_params)
+            for raw in conn.execute(
+                f"SELECT {identity_sql}, {columns} FROM {table} WHERE status IN {terminal_sql} AND ({predicate})",
+                params,
+            ):
+                lane_row_id, fallback_id, *values = tuple(raw)
+                row = dict(zip(_REAP_AUTHORITY_COLUMNS, values, strict=True))
+                branch = str(row.get("branch") or "").strip()
+                if not branch or _derive_lane_key(branch) not in keys:
+                    continue
+                if lane_row_id is not None:
+                    identity = ("lane", int(lane_row_id))
+                elif fallback_id is not None:
+                    identity = ("archive", int(fallback_id))
+                else:
+                    rows.append(row)
+                    continue
+                if identity in seen_row_keys:
+                    continue
+                seen_row_keys.add(identity)
+                rows.append(row)
+    return rows
+
+
+def _registry_authority_rows_in_snapshot(conn: Any) -> list[dict[str, Any]]:
+    """Lean, key-only registry projection: ``DISTINCT (task_ref, branch, status)``.
+
+    Feeds ``_reap_authority`` exactly like the full custody read, so the
+    registry-wide authorized key set keeps the legacy classification, but no
+    custody column is hydrated. The hot table contributes every row (each
+    non-terminal row is a global alias hold); the ``worktree_lanes_archive``
+    partition, when present, contributes terminal rows only -- exactly the
+    rows the reverse join can authorize from it.
+    """
+    from workbay_handoff_mcp.lane_archival import archive_table_exists  # noqa: PLC0415
+
+    from workbay_orchestrator_mcp.orchestration.remote_sandbox_reap import (  # noqa: PLC0415
+        TERMINAL_ROW_STATUSES,
+    )
+
+    sql = "SELECT DISTINCT task_ref, branch, status FROM worktree_lanes"
+    if archive_table_exists(conn):
+        terminal_sql = "(" + ", ".join(f"'{status}'" for status in sorted(TERMINAL_ROW_STATUSES)) + ")"
+        sql += f" UNION SELECT DISTINCT task_ref, branch, status FROM worktree_lanes_archive WHERE status IN {terminal_sql}"
+    return [dict(zip(("task_ref", "branch", "status"), tuple(raw), strict=True)) for raw in conn.execute(sql)]
+
+
+def _in_read_snapshot(conn: Any, read: Callable[[Any], Any]) -> Any:
+    """Run *read* inside one deferred read transaction (a single WAL snapshot)."""
+    own_transaction = not conn.in_transaction
+    if own_transaction:
+        conn.execute("BEGIN")
+    try:
+        return read(conn)
+    finally:
+        if own_transaction and conn.in_transaction:
+            conn.rollback()
+
+
+def _authorized_reap_rows(
+    root: Path | str,
+    *,
+    deadline: float | None = None,
+    present_keys: Iterable[str] | None = None,
+    registry_keys_only: bool = False,
+) -> list[dict[str, Any]]:
+    """Read the custody columns in one snapshot under the sweep deadline.
+
+    ``present_keys=None`` is the legacy full-registry read. A key set selects
+    the Opt 1C reverse join (``_reverse_join_reap_rows``): only the active set
+    and the terminal hot/archive rows whose sandbox the VM actually holds.
+    ``registry_keys_only=True`` is the reverse join's registry-wide authority
+    read: ``(task_ref, branch, status)`` only, hot plus archive, one snapshot,
+    for ``_reap_authority`` to turn into the authorized key set.
+    """
     from workbay_handoff_mcp.runtime import get_runtime_config
     from workbay_handoff_mcp.shared_schema import bounded_handoff_read
 
     _ensure_handoff_runtime(root)
     expires = time.monotonic() + REMOTE_REAP_TIMEOUT_S if deadline is None else deadline
+    if registry_keys_only:
+        reader = partial(_in_read_snapshot, read=_registry_authority_rows_in_snapshot)
+    elif present_keys is None:
+        reader = lambda conn: [dict(row) for row in conn.execute(  # noqa: E731
+            "SELECT task_ref, lane_id, branch, status, branch_tip_sha, landing_commit_sha FROM worktree_lanes"
+        )]
+    else:
+        keys = frozenset(present_keys)
+        reader = partial(_reverse_join_reap_rows, present_keys=keys)
     try:
-        return bounded_handoff_read(
-            get_runtime_config().db_path,
-            lambda conn: [dict(row) for row in conn.execute(
-                "SELECT task_ref, lane_id, branch, status, branch_tip_sha, landing_commit_sha FROM worktree_lanes"
-            )],
-            deadline=expires,
-        )
+        return bounded_handoff_read(get_runtime_config().db_path, reader, deadline=expires)
     except TimeoutError as exc:
         raise _ReapDeadlineExhausted("remote sandbox reap registry deadline exhausted") from exc
 
@@ -608,7 +775,23 @@ def run_remote_sandbox_reap(
     owner_task_ref: str | None = None,
     deadline: float | None = None,
 ) -> dict[str, Any]:
-    """Sweep one page of terminal sandboxes, optionally scoped by ownership."""
+    """Sweep one page of terminal sandboxes, optionally scoped by ownership.
+
+    Receipt authority fields (API-09: additive; none is redefined by mode):
+
+    - ``authorized_key_count`` -- registry-wide count of authorized terminal
+      keys (alias holds removed, owner/eligible scoped). On the reverse join
+      the registry is hot ``worktree_lanes`` plus ``worktree_lanes_archive``.
+    - ``present_authorized_key_count`` -- of those, keys the VM listing holds
+      and the custody read authorized.
+    - ``authority_scope`` -- ``"registry"`` when custody rows came from a full
+      registry read (injected ``list_rows`` or no sandbox root), or
+      ``"present_inventory"`` for the Opt 1C reverse join, whose custody read
+      is bounded by the VM inventory.
+    - ``present_terminal_key_count`` -- terminal keys the page's custody read
+      authorized among present sandboxes (equal to
+      ``present_authorized_key_count``; named for the reverse-join scope).
+    """
     from . import remote_sandbox_reap as native
 
     if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
@@ -637,43 +820,98 @@ def run_remote_sandbox_reap(
         return _default_sandbox_ssh_runner(script, timeout=wait, workspace_root=root)
 
     terminal_keys: set[str] = set()
+    # One meaning on every path: the registry-wide count of authorized terminal
+    # keys. ``authority_scope`` names the custody read the page was built from:
+    # "registry" (injected rows, or no sandbox root to list) or
+    # "present_inventory" (Opt 1C reverse join, bounded by the VM listing).
+    authorized_key_count = 0
     present_authorized_key_count = 0
+    present_terminal_key_count = 0
+    authority_scope = "registry"
+    eligible = frozenset(eligible_keys) if eligible_keys is not None else None
     continuation: dict[str, Any] = {}
     probe_refusals: dict[str, tuple[str, tuple[str, ...]]] = {}
-    try:
+    def list_inventory(sandbox_root: str) -> tuple[set[str], Any]:
         try:
-            rows = list_rows() if list_rows is not None else _authorized_reap_rows(root, deadline=deadline)
-            terminal_keys, rows_by_key = _reap_authority(rows, task_ref=owner_task_ref)
-            if eligible_keys is not None:
-                terminal_keys.intersection_update(eligible_keys)
-        except _ReapDeadlineExhausted:
-            raise
-        except Exception as exc:  # noqa: BLE001 — missing authority must fail closed
-            unconfigured = _runtime_unconfigured(exc)
-            return {
-                "ok": False,
-                "applied": False,
-                "task_ref": task_ref,
-                "error": "reap_authorization_unconfigured" if unconfigured else "reap_authorization_failed",
-                "authorization_error_kind": "runtime_not_configured" if unconfigured else "authorization_failed",
-                "authorization_error": _cap_reap_error(exc),
-            }
+            inventory, error = native._list_remote_sandboxes(
+                run_reap_ssh, sandbox_root, inventory_only=True, timeout=_reap_remaining(deadline),
+            )
+        except RuntimeError as exc:
+            inventory, error = native._RemoteSandboxListing(), _cap_reap_error(exc)
+        if error is not None:
+            return set(), error
+        return {item.key for item in inventory if isinstance(item, native._ListedSandbox)}, None
 
+    def authorization_failed(exc: BaseException) -> dict[str, Any]:
+        unconfigured = _runtime_unconfigured(exc)
+        return {
+            "ok": False,
+            "applied": False,
+            "task_ref": task_ref,
+            "error": "reap_authorization_unconfigured" if unconfigured else "reap_authorization_failed",
+            "authorization_error_kind": "runtime_not_configured" if unconfigured else "authorization_failed",
+            "authorization_error": _cap_reap_error(exc),
+        }
+
+    try:
         after_cursor = cursor or ""
         present_keys: set[str] = set()
         inventory_error = None
         sandbox_root = native._resolve_sandbox_root(None)
-        if sandbox_root is not None and any(key > after_cursor for key in terminal_keys):
+        # Opt 1C reverse join: with no injected rows, the VM inventory bounds
+        # the custody read. Injected ``list_rows`` callers keep the exact
+        # legacy order (authority, then inventory).
+        reverse_join = list_rows is None and sandbox_root is not None
+        authority_scope = "present_inventory" if reverse_join else "registry"
+        registry_keys: set[str] = set()
+        try:
+            if list_rows is not None:
+                rows = list_rows()
+            else:
+                # Every default-path sweep configures the runtime it needs --
+                # including an empty VM, whose receipt is still recorded through
+                # the handoff runtime (OPT1C-R2-RUNTIME-UNWIRED-01).
+                _ensure_handoff_runtime(root)
+                if reverse_join:
+                    registry_rows = _authorized_reap_rows(root, deadline=deadline, registry_keys_only=True)
+                    registry_keys, _ = _reap_authority(registry_rows, task_ref=owner_task_ref)
+                    if eligible is not None:
+                        registry_keys &= eligible
+                    authorized_key_count = len(registry_keys)
+                    rows = []
+                else:
+                    rows = _authorized_reap_rows(root, deadline=deadline)
+            if not reverse_join:
+                terminal_keys, rows_by_key = _reap_authority(rows, task_ref=owner_task_ref)
+                if eligible is not None:
+                    terminal_keys &= eligible
+                authorized_key_count = len(terminal_keys)
+        except _ReapDeadlineExhausted:
+            raise
+        except Exception as exc:  # noqa: BLE001 — missing authority must fail closed
+            return authorization_failed(exc)
+
+        authority = registry_keys if reverse_join else terminal_keys
+        if sandbox_root is not None and any(key > after_cursor for key in authority):
+            present_keys, inventory_error = list_inventory(sandbox_root)
+        if reverse_join:
+            # A present key ships only when the registry read and the custody
+            # read (one snapshot, active set + hot/archive terminal rows) both
+            # authorize it. An inventory error leaves no present key, so the
+            # page fails closed as partial with nothing shipped; a VM holding
+            # no registry-authorized sandbox needs no custody read at all.
             try:
-                inventory, inventory_error = native._list_remote_sandboxes(
-                    run_reap_ssh, sandbox_root, inventory_only=True, timeout=_reap_remaining(deadline),
-                )
-            except RuntimeError as exc:
-                inventory, inventory_error = native._RemoteSandboxListing(), _cap_reap_error(exc)
-            if inventory_error is None:
-                present_keys = {item.key for item in inventory if isinstance(item, native._ListedSandbox)}
+                if present_keys & registry_keys:
+                    rows = _authorized_reap_rows(root, deadline=deadline, present_keys=present_keys)
+                terminal_keys, rows_by_key = _reap_authority(rows, task_ref=owner_task_ref)
+                terminal_keys &= registry_keys
+            except _ReapDeadlineExhausted:
+                raise
+            except Exception as exc:  # noqa: BLE001 — missing authority must fail closed
+                return authorization_failed(exc)
         present_authorized = present_keys & terminal_keys
         present_authorized_key_count = len(present_authorized)
+        present_terminal_key_count = present_authorized_key_count
         remaining_keys = sorted(key for key in present_authorized if key > after_cursor)
         page_keys = remaining_keys[:limit]
         if len(remaining_keys) > limit:
@@ -735,8 +973,10 @@ def run_remote_sandbox_reap(
             "partial": True,
             "next_cursor": cursor or "",
             "partial_reason": "deadline_exhausted",
-            "authorized_key_count": len(terminal_keys),
+            "authorized_key_count": authorized_key_count,
             "present_authorized_key_count": present_authorized_key_count,
+            "authority_scope": authority_scope,
+            "present_terminal_key_count": present_terminal_key_count,
         }
     except OSError as exc:
         return {"ok": False, "applied": False, "task_ref": task_ref, "error": f"{type(exc).__name__}: {exc}"}
@@ -951,8 +1191,10 @@ def run_remote_sandbox_reap(
         # An empty allowlist is a legitimate authorized sweep that reclaims
         # nothing; it is not the authority read failing. Report the count so the
         # two are distinguishable from the receipt alone.
-        "authorized_key_count": len(terminal_keys),
+        "authorized_key_count": authorized_key_count,
         "present_authorized_key_count": present_authorized_key_count,
+        "authority_scope": authority_scope,
+        "present_terminal_key_count": present_terminal_key_count,
         "evidence_error": evidence_error,
         **continuation,
     }

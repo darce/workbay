@@ -8,7 +8,10 @@ import logging
 import os
 import re
 import sys
+import time
+from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
+from contextlib import closing
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -854,6 +857,105 @@ def _engineering_guidance_lines(worktree_path: str, *, paths: Sequence[str] = ()
             path_rules = [f"UNAVAILABLE ({exc.code})"]
         lines.extend(_render_section("Relevant Canon Rules (Path-Matched)", path_rules))
     return lines
+
+
+# Stage-2 ("injected") Canon usage telemetry. Strict best effort: the write
+# runs after the prompt text is final, never edits it, and is bounded by a
+# short lock budget ([OBS-24]).
+CANON_INJECTION_LOCK_TIMEOUT_S = 0.1
+_INJECTED_CANON_CITATION = re.compile(r"\[([A-Z][A-Z0-9]*-[0-9]{2,})\]")
+
+
+def injected_canon_rule_ids(text: str, *, exclude: str = "") -> list[str]:
+    """Sorted, deduplicated ``[FAM-NN]`` rule IDs cited in ``text``.
+
+    A citation that occurs in ``exclude`` (for example a reviewed diff) as
+    often as in ``text`` did not come from the prompt builder and is dropped.
+    """
+    counts = Counter(_INJECTED_CANON_CITATION.findall(text))
+    if exclude:
+        counts.subtract(_INJECTED_CANON_CITATION.findall(exclude))
+    return sorted(rule_id for rule_id, count in counts.items() if count > 0)
+
+
+def _canon_injection_db_path(orchestrator_root: Path | None) -> Path | None:
+    from workbay_handoff_mcp.runtime import RuntimeNotConfiguredError, get_runtime_config
+
+    try:
+        return Path(get_runtime_config().db_path).expanduser()
+    except RuntimeNotConfiguredError:
+        if orchestrator_root is None:
+            return None
+    from workbay_handoff_mcp.config import RuntimeConfig
+
+    return Path(RuntimeConfig.for_repo(orchestrator_root).db_path).expanduser()
+
+
+def record_injected_canon_rules(
+    prompt: str,
+    *,
+    surface: str,
+    task_ref: str | None,
+    lane_id: str | None,
+    orchestrator_root: Path | None = None,
+    exclude_text: str = "",
+) -> str:
+    """Record one Stage-2 ``injected`` row for the Canon rules ``prompt`` carries.
+
+    Returns ``"recorded"``, ``"skipped"`` or ``"degraded"``. Skips when the
+    prompt cites no active-release rule, the handoff runtime is unresolved, or
+    no handoff database exists (it is never created here). Every other failure,
+    including a read-only or locked database and a forbidden-DB refusal raised
+    before any open, is logged and swallowed: telemetry never fails or alters
+    prompt construction ([OBS-24][SECD-05]).
+    """
+    try:
+        cited = injected_canon_rule_ids(prompt, exclude=exclude_text)
+        if not cited:
+            return "skipped"
+        db_path = _canon_injection_db_path(orchestrator_root)
+        if db_path is None or not db_path.is_file():
+            return "skipped"
+        from workbay_handoff_mcp.canon_telemetry import load_canon_rule_ids, record_canon_rule_event
+        from workbay_handoff_mcp.shared_schema import (
+            _assert_schema_version_compatible,
+            _refuse_forbidden_handoff_db_write,
+            connect_handoff_db,
+        )
+        from workbay_protocol.canon_pin import resolve_canon_pin
+
+        pin = resolve_canon_pin()
+        rule_ids = sorted(set(cited) & load_canon_rule_ids(pin))
+        if not rule_ids:
+            return "skipped"
+        _refuse_forbidden_handoff_db_write(db_path, via="record_injected_canon_rules")
+        deadline = time.monotonic() + CANON_INJECTION_LOCK_TIMEOUT_S
+        with closing(connect_handoff_db(db_path, existing_only=True, deadline=deadline)) as conn:
+            remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
+            conn.execute(f"PRAGMA busy_timeout={remaining_ms}")
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                _assert_schema_version_compatible(conn)
+                record_canon_rule_event(
+                    conn,
+                    stage="injected",
+                    surface=surface,
+                    canon_version=pin.version,
+                    manifest_sha256=pin.manifest_sha256,
+                    rule_ids=rule_ids,
+                    task_ref=task_ref or None,
+                    lane_id=lane_id or None,
+                    payload_bytes=len(prompt.encode("utf-8")),
+                )
+                conn.commit()
+            except BaseException:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
+    except Exception as exc:  # noqa: BLE001 - telemetry must never fail or alter the prompt
+        logger.warning("canon injected telemetry skipped (%s): %s", surface, exc)
+        return "degraded"
+    return "recorded"
 
 
 THREAT_MODEL_SECTION_HEADER = "--- THREAT MODEL ---"
@@ -1842,6 +1944,15 @@ def main() -> int:
             backend=preferred_backend,
         )
     print(prompt)
+    # Stage-2 Canon usage telemetry for the exact text just emitted; best effort,
+    # after the prompt is final so it can neither alter nor delay it ([OBS-24]).
+    record_injected_canon_rules(
+        prompt,
+        surface="lane_prompt",
+        task_ref=args.task_ref,
+        lane_id=args.lane_id,
+        orchestrator_root=orchestrator_root,
+    )
     return 0
 
 

@@ -64,6 +64,15 @@ class ModelId:
     CLAUDE_OPUS_4 = "claude-opus-4"
     MUSE = "muse-wonder-1.0"
     AGY_DEFAULT = "gemini-4-neon-high"
+    # AGY third-party ("Claude and GPT models") weekly allowance. Used only when
+    # explicitly requested; the AGY default above stays Gemini ([API-09]).
+    AGY_CLAUDE_OPUS_LOW = "claude-opus-5-5-low"
+    AGY_CLAUDE_OPUS_MEDIUM = "claude-opus-5-5-medium"
+    AGY_CLAUDE_OPUS_HIGH = "claude-opus-5-5-high"
+    AGY_CLAUDE_SONNET_LOW = "claude-sonnet-5-5-low"
+    AGY_CLAUDE_SONNET_MEDIUM = "claude-sonnet-5-5-medium"
+    AGY_CLAUDE_SONNET_HIGH = "claude-sonnet-5-5-high"
+    AGY_GPT_OSS_MEDIUM = "gpt-oss-120b-medium"
 
     OPENROUTER_MIMO = "xiaomi/mimo-v2.6-pro"
     OPENROUTER_GLM = "z-ai/glm-5.3-flash"
@@ -88,6 +97,9 @@ MODEL_ROUTING_DEFAULTS: dict[str, str] = {
     "claude": ModelId.CLAUDE_SONNET,
     "muse": ModelId.MUSE,
     "agy": ModelId.AGY_DEFAULT,
+    # Explicit opt-in key for the AGY 3P (Claude/GPT) allowance; never the
+    # implicit agy default.
+    "agy_3p": ModelId.AGY_CLAUDE_OPUS_HIGH,
     "openrouter": ModelId.OPENROUTER_MIMO,
     "plan_review": ModelId.CODEX_SENIOR,
     "preflight_probe": ModelId.CODEX_LEGACY_SENIOR,

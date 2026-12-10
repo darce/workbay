@@ -22,18 +22,31 @@ Two entry points by hook shape:
   re-execing. Use it for hooks that run the stack in a subprocess and fire on
   every event (e.g. record-file-touch on PostToolUse), where re-execing the
   whole hook per event would add latency.
+
+Both prefer the project ``.venv``. A consumer that installed workbay as a
+package has no such venv, so outside a workbay source checkout both fall back
+to the installed workbay tool interpreter, probed in ``_launch_python.sh``
+order. A candidate that is untrusted by path (owner, group- or world-writable,
+an untrusted symlink anywhere in its chain, symlink escape) is skipped. Each
+remaining candidate is probed in isolated mode: one that lacks the hook's
+packages is skipped, and one whose package resolves outside the trust roots
+refuses the hook. With no complete candidate the hook stays on the current
+interpreter, which the in-process origin guard still checks.
 """
 
 from __future__ import annotations
 
 import ast
+import contextlib
 import importlib.abc
 import importlib.util
 import json
 import math
 import os
 import shlex
+import shutil
 import site
+import stat
 import subprocess
 import sys
 import threading
@@ -212,12 +225,289 @@ def _venv_python(repo_root: str | None = None) -> str:
     return ""
 
 
+# Package-mode tool interpreters, probed in ``_launch_python.sh`` order.
+_TOOL_PYTHON_ENV = "WORKBAY_TOOL_PYTHON"
+_TOOL_NAME = "workbay"
+_SOURCE_TWIN = ("packages", "workbay-system", "workbay_system", "payload", "scripts", "hooks", "_interp.py")
+_SHEBANG_MAX_BYTES = 4096
+
+
+def _hooks_in_source_checkout() -> bool:
+    """True when this file lives in a workbay source checkout (either twin).
+
+    A source checkout runs its hooks on its own ``.venv``. A released tool
+    install would run them against another workbay version, so no fallback.
+    """
+    here = Path(__file__).resolve()
+    return any(
+        (root / "scripts" / "hooks" / "_interp.py").is_file() and root.joinpath(*_SOURCE_TWIN).is_file()
+        for root in here.parents
+    )
+
+
+def _entry_trusted(info: os.stat_result, uids: set[int], *, directory: bool) -> bool:
+    """Owned by a trusted uid; group- or world-writable only as a sticky directory.
+
+    A symlink's own mode bits are never used, so only its owner counts. In a
+    sticky directory only an entry's owner can replace it, and every entry the
+    chain walk accepts is itself owned by a trusted uid.
+    """
+    if info.st_uid not in uids:
+        return False
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    mode = stat.S_IMODE(info.st_mode)
+    if not mode & (stat.S_IWGRP | stat.S_IWOTH):
+        return True
+    return directory and stat.S_ISDIR(info.st_mode) and bool(mode & stat.S_ISVTX)
+
+
+_MAX_SYMLINKS = 40
+
+
+def _validate_path_chain(path: str, uids: set[int], max_links: int = _MAX_SYMLINKS) -> str | None:
+    """Resolve ``path`` one component at a time; the resolved path, or None.
+
+    Starts at ``/`` and ``lstat``s every component, so nothing is followed
+    before it is checked. Each directory crossed and the final entry must pass
+    ``_entry_trusted``. Each symlink met, intermediate or final, must itself be
+    owned by a trusted uid; its target is walked the same way, relative to the
+    directory that holds the link. More than ``max_links`` symlinks (a loop)
+    fails.
+    """
+    if not os.path.isabs(path):
+        return None
+    current = os.sep
+    if not _entry_trusted(os.lstat(current), uids, directory=True):
+        return None
+    pending = [part for part in reversed(path.split(os.sep)) if part]
+    links = 0
+    while pending:
+        part = pending.pop()
+        if part == ".":
+            continue
+        if part == "..":
+            # ``current`` never contains a symlink, so its lexical parent is real.
+            current = os.path.dirname(current)
+            continue
+        entry = os.path.join(current, part)
+        info = os.lstat(entry)
+        if stat.S_ISLNK(info.st_mode):
+            links += 1
+            if links > max_links or info.st_uid not in uids:
+                return None
+            target = os.readlink(entry)
+            if os.path.isabs(target):
+                current = os.sep
+            pending.extend(piece for piece in reversed(target.split(os.sep)) if piece)
+            continue
+        is_dir = stat.S_ISDIR(info.st_mode)
+        if pending and not is_dir:
+            return None
+        if not _entry_trusted(info, uids, directory=is_dir):
+            return None
+        current = entry
+    return current
+
+
+def _trusted_target(path: str) -> str:
+    """The resolved target of ``path`` when its whole chain is trusted, else "".
+
+    Without POSIX ownership (Windows) only existence is checked.
+    """
+    if not path:
+        return ""
+    absolute = path if os.path.isabs(path) else os.path.join(os.getcwd(), path)
+    geteuid = getattr(os, "geteuid", None)
+    try:
+        if geteuid is None:
+            real = os.path.realpath(absolute)
+            return real if os.path.exists(real) else ""
+        return _validate_path_chain(absolute, {geteuid(), 0}) or ""
+    except (OSError, ValueError):
+        return ""
+
+
+def _path_trusted(path: str) -> bool:
+    """Every link, directory and the leaf on the way to ``path`` passes ``_entry_trusted``."""
+    return bool(_trusted_target(path))
+
+
+def _interpreter_trusted(path: str) -> bool:
+    """An absolute path whose trusted chain ends at an executable regular file."""
+    if not path or not os.path.isabs(path):
+        return False
+    real = _trusted_target(path)
+    return bool(real) and os.path.isfile(real) and os.access(real, os.X_OK)
+
+
+def _dir_within(path: str, root: str) -> bool:
+    """``path`` still lies under ``root`` once both are resolved (no symlink escape)."""
+    try:
+        return Path(os.path.realpath(path)).is_relative_to(Path(os.path.realpath(root)))
+    except (OSError, ValueError):
+        return False
+
+
+def _console_shebang_python(console: str) -> str:
+    """The python named by a trusted ``workbay`` console's shebang, or "".
+
+    Like ``_launch_python.sh``, the first shebang word must be an absolute
+    path whose basename names python (``#!/usr/bin/env`` is not followed).
+    The interpreter must sit in the console's own resolved bin directory.
+    """
+    if not console or not os.path.isabs(console):
+        return ""
+    real_console = _trusted_target(console)
+    if not real_console or not os.path.isfile(real_console) or not os.access(real_console, os.X_OK):
+        return ""
+    try:
+        with open(real_console, "rb") as handle:
+            first = handle.readline(_SHEBANG_MAX_BYTES)
+    except OSError:
+        return ""
+    if not first.startswith(b"#!"):
+        return ""
+    words = os.fsdecode(first[2:]).split()
+    python = words[0] if words else ""
+    if not os.path.isabs(python) or "python" not in os.path.basename(python):
+        return ""
+    real_bin = os.path.dirname(real_console)
+    if os.path.realpath(os.path.dirname(python)) != real_bin:
+        return ""
+    return python if _interpreter_trusted(python) else ""
+
+
+# ``UV_TOOL_DIR`` discovery bounds. The exact ``workbay`` env needs no scan.
+_MAX_TOOL_DIR_ENTRIES = 64
+_TOOL_DISCOVERY_BUDGET_SECONDS = 0.25
+# Distinct package-mode interpreters probed for the hook's packages.
+_MAX_TOOL_CANDIDATE_PROBES = 4
+
+
+def _tool_dir_pythons(tool_dir: str):
+    """``<tool_dir>/workbay/bin/python``, then suffixed ``workbay*`` envs.
+
+    The exact path comes first, before ``tool_dir`` is listed at all. The scan
+    reads at most ``_MAX_TOOL_DIR_ENTRIES`` entries within
+    ``_TOOL_DISCOVERY_BUDGET_SECONDS``, then yields the matches it saw, sorted.
+    """
+    yield os.path.join(tool_dir, _TOOL_NAME, "bin", "python")
+    deadline = time.monotonic() + _TOOL_DISCOVERY_BUDGET_SECONDS
+    names: list[str] = []
+    try:
+        with os.scandir(tool_dir) as entries:
+            for count, entry in enumerate(entries, 1):
+                if entry.name != _TOOL_NAME and entry.name.startswith(_TOOL_NAME):
+                    names.append(entry.name)
+                if count >= _MAX_TOOL_DIR_ENTRIES or time.monotonic() >= deadline:
+                    break
+    except OSError:
+        return
+    for name in sorted(names):
+        yield os.path.join(tool_dir, name, "bin", "python")
+
+
+def _tool_python_candidates():
+    """Trusted package-mode interpreters, in ``_launch_python.sh`` order, each once."""
+    env = os.environ
+    seen: set[str] = set()
+
+    def fresh(path: str) -> bool:
+        key = os.path.abspath(path)
+        if key in seen:
+            return False
+        seen.add(key)
+        return True
+
+    override = env.get(_TOOL_PYTHON_ENV, "")
+    if override:
+        path = override if "/" in override else shutil.which(override) or ""
+        if _interpreter_trusted(path) and fresh(path):
+            yield path
+    home = env.get("HOME", "")
+    consoles = [shutil.which(_TOOL_NAME) or ""]
+    consoles += [
+        os.path.join(base, _TOOL_NAME) for base in (env.get("UV_TOOL_BIN_DIR"), env.get("XDG_BIN_HOME")) if base
+    ]
+    if home:
+        consoles.append(os.path.join(home, ".local", "bin", _TOOL_NAME))
+    for console in consoles:
+        python = _console_shebang_python(console)
+        if python and fresh(python):
+            yield python
+    tool_dirs = [env.get("UV_TOOL_DIR", "")]
+    if env.get("XDG_DATA_HOME"):
+        tool_dirs.append(os.path.join(env["XDG_DATA_HOME"], "uv", "tools"))
+    if home:
+        tool_dirs.append(os.path.join(home, ".local", "share", "uv", "tools"))
+    for tool_dir in tool_dirs:
+        if not tool_dir:
+            continue
+        for python in _tool_dir_pythons(tool_dir):
+            if _dir_within(os.path.dirname(python), tool_dir) and _interpreter_trusted(python) and fresh(python):
+                yield python
+
+
+def _package_tool_python() -> str:
+    """First package-mode tool interpreter that is trusted by path, or "" (no probe)."""
+    return next(_tool_python_candidates(), "")
+
+
+def _deps_python_candidate(
+    repo_root: str | None = None,
+    origin_probe_timeout_seconds: float | None = None,
+) -> str:
+    """The guarded hook interpreter; "" means the current one.
+
+    The project ``.venv`` wins, and in a source checkout nothing else is tried.
+    Otherwise each trusted workbay tool interpreter is probed in isolated mode:
+    one that lacks a hook package is skipped, and the first complete one wins.
+    With none, the current interpreter is checked in process. A package that
+    resolves outside the trust roots, a failed probe and a timed-out probe
+    raise ``ImportError`` and refuse the hook. A package that is missing from
+    the chosen venv or from the current interpreter is not trusted; nothing is
+    loaded from it, so the hook's own import of it fails.
+    """
+    venv = _venv_python() if repo_root is None else _venv_python(repo_root)
+    if venv or _hooks_in_source_checkout():
+        with contextlib.suppress(HookDepsMissing):
+            _guard_current_hook(
+                repo_root=repo_root,
+                interpreter=venv,
+                origin_probe_timeout_seconds=origin_probe_timeout_seconds,
+            )
+        return venv
+    for index, candidate in enumerate(_tool_python_candidates()):
+        if index >= _MAX_TOOL_CANDIDATE_PROBES:
+            break
+        try:
+            _guard_current_hook(
+                repo_root=repo_root,
+                interpreter=candidate,
+                origin_probe_timeout_seconds=origin_probe_timeout_seconds,
+                isolated=True,
+            )
+        except HookDepsMissing:
+            continue
+        return candidate
+    with contextlib.suppress(HookDepsMissing):
+        _guard_current_hook(repo_root=repo_root, origin_probe_timeout_seconds=origin_probe_timeout_seconds)
+    return ""
+
+
 _ORIGIN_CHECK_STATE = threading.local()
 _ORIGIN_PROBE_TIMEOUT_SECONDS = 5
 # No caller's probe cap may exceed the longest hook budget (SessionStart, 60s).
 _ORIGIN_PROBE_TIMEOUT_MAX_SECONDS = 60
 _HOOK_ANCHOR_CACHE: tuple[str, ...] | None = None
+_UNRESOLVED_ORIGIN = "<unresolved>"
+# The probe drops the working directory from ``sys.path`` before any import, so
+# a module in the consumer's cwd (``json.py``) never runs inside it.
 _ORIGIN_PROBE_CODE = """
+import sys
+if sys.path and sys.path[0] in ("", "."):
+    del sys.path[0]
 import importlib.metadata as metadata
 import importlib.util
 import json
@@ -534,7 +824,8 @@ def _direct_url_is_editable(text: str | None) -> bool:
 
 
 def _origin_is_trusted(origin: str, expected_root: str) -> bool:
-    if not origin or not expected_root or origin in {"built-in", "frozen"}:
+    # A relative origin (``<unresolved>``, ``built-in``) would resolve against cwd.
+    if not origin or not expected_root or not os.path.isabs(origin):
         return False
     try:
         Path(origin).resolve().relative_to(Path(expected_root).resolve())
@@ -556,6 +847,15 @@ def _origin_under_trust_roots(
     if editable:
         return False
     return any(_origin_is_trusted(origin, site_dir) for site_dir in site_packages)
+
+
+class HookDepsMissing(ModuleNotFoundError):
+    """A package the hook imports does not resolve in the probed runtime.
+
+    Distinct from an untrusted origin: nothing resolves, so nothing is trusted
+    and nothing can load from it. Raised only after every resolved package
+    passed the trust check.
+    """
 
 
 def _emit_origin_failure(reason: str, detail: str) -> None:
@@ -586,9 +886,13 @@ def _probe_runtime_origins(
     repo_root: str | None,
     *,
     origin_probe_timeout_seconds: float | None = None,
+    isolated: bool = False,
 ) -> tuple[str, dict[str, object]]:
     """Probe ``interpreter`` for package origins. Status is ok, timeout, or failed.
 
+    ``isolated`` runs the probe with ``-I`` (no cwd, ``PYTHONPATH`` or user
+    site), as a package-mode tool interpreter runs the hook. Without it the
+    probe still drops cwd from ``sys.path`` before importing anything.
     A timeout payload carries the ``deadline_seconds`` actually used, and
     ``budget_seconds`` when the hook's subprocess budget left nothing to start it.
     """
@@ -598,7 +902,7 @@ def _probe_runtime_origins(
         return "timeout", {"deadline_seconds": 0, "budget_seconds": budget.seconds if budget else 0}
     try:
         probe = subprocess.run(
-            [interpreter, "-c", _ORIGIN_PROBE_CODE],
+            [interpreter, *(("-I",) if isolated else ()), "-c", _ORIGIN_PROBE_CODE],
             input=json.dumps(sorted(names)),
             capture_output=True,
             text=True,
@@ -638,8 +942,8 @@ def _probe_runtime_origins(
 
 def _origin_from_runtime_spec(spec: object) -> tuple[str, str | None]:
     if not isinstance(spec, dict) or spec.get("error"):
-        return "<unresolved>", None
-    origin = "<unresolved>"
+        return _UNRESOLVED_ORIGIN, None
+    origin = _UNRESOLVED_ORIGIN
     if spec.get("origin"):
         origin = str(spec["origin"])
     elif spec.get("locations"):
@@ -654,12 +958,12 @@ def _inprocess_origin(name: str) -> str:
     try:
         spec = importlib.util.find_spec(name)
     except (ImportError, ValueError, AttributeError, OSError):
-        return "<unresolved>"
+        return _UNRESOLVED_ORIGIN
     if spec is not None and spec.origin:
         return spec.origin
     if spec is not None and spec.submodule_search_locations:
         return os.fspath(next(iter(spec.submodule_search_locations)))
-    return "<unresolved>"
+    return _UNRESOLVED_ORIGIN
 
 
 def assert_workbay_origins_trusted(
@@ -667,6 +971,7 @@ def assert_workbay_origins_trusted(
     repo_root: str | None = None,
     interpreter: str | None = None,
     origin_probe_timeout_seconds: float | None = None,
+    isolated: bool = False,
 ) -> None:
     """Require each ``workbay_*`` origin under this hook's checkout or a wheel install.
 
@@ -676,7 +981,10 @@ def assert_workbay_origins_trusted(
     checkout, or the interpreter's own prefix site-packages for a non-editable
     install. No resolved anchor fails closed with ``hook_origin_anchor_unavailable``.
     A probe timeout is ``probe_timeout`` and a non-zero probe is ``probe_failed``,
-    distinct from an origin that resolved outside the anchor.
+    distinct from an origin that resolved outside the anchor. A package that
+    does not resolve is never checked against a root: once every resolved
+    package is trusted, ``HookDepsMissing`` names the missing ones.
+    ``isolated`` probes an external runtime with ``-I``.
     """
     names = set(package_names) if package_names else _current_hook_import_names(repo_root)
     names = {name.split(".", 1)[0] for name in names if name.startswith("workbay_")}
@@ -692,6 +1000,7 @@ def assert_workbay_origins_trusted(
             names,
             repo_root,
             origin_probe_timeout_seconds=origin_probe_timeout_seconds,
+            isolated=isolated,
         )
         if status == "timeout":
             recovery_command = f"{shlex.quote(runtime)} -c 'import sys; print(sys.executable)'"
@@ -713,13 +1022,18 @@ def assert_workbay_origins_trusted(
             site_packages = _sites_under_prefix(prefix, payload.get("site_packages"))
     anchors = _hook_checkout_anchors()
     expected_root = os.pathsep.join(anchors)
+    missing: list[str] = []
     for name in sorted(names):
         if runtime_packages is not None:
             origin, direct_url = _origin_from_runtime_spec(runtime_packages.get(name))
-            editable = _direct_url_is_editable(direct_url)
         else:
-            origin = _inprocess_origin(name)
-            editable = _direct_url_is_editable(_read_direct_url(name))
+            origin, direct_url = _inprocess_origin(name), None
+        if origin == _UNRESOLVED_ORIGIN:
+            missing.append(name)
+            continue
+        if runtime_packages is None:
+            direct_url = _read_direct_url(name)
+        editable = _direct_url_is_editable(direct_url)
         if _origin_under_trust_roots(origin, anchors, site_packages, editable=editable):
             continue
         if not anchors:
@@ -730,6 +1044,12 @@ def assert_workbay_origins_trusted(
         )
         raise ImportError(
             f"hook_package_origin_untrusted: {name} origin {origin} is outside {expected_root or '<unavailable>'}"
+        )
+    if missing:
+        runtime_name = interpreter if external_runtime else sys.executable
+        raise HookDepsMissing(
+            f"hook_package_missing: packages={','.join(missing)} interpreter={runtime_name}",
+            name=missing[0],
         )
 
 
@@ -744,6 +1064,8 @@ class _WorkbayOriginFinder(importlib.abc.MetaPathFinder):
             _ORIGIN_CHECK_STATE.checking = True
             try:
                 assert_workbay_origins_trusted(top_name)
+            except HookDepsMissing:
+                pass  # Nothing resolves; the other finders report it missing.
             finally:
                 _ORIGIN_CHECK_STATE.checking = False
         return None
@@ -761,11 +1083,13 @@ def _guard_current_hook(
     repo_root: str | None = None,
     interpreter: str | None = None,
     origin_probe_timeout_seconds: float | None = None,
+    isolated: bool = False,
 ) -> None:
     assert_workbay_origins_trusted(
         repo_root=repo_root,
         interpreter=interpreter,
         origin_probe_timeout_seconds=origin_probe_timeout_seconds,
+        isolated=isolated,
     )
 
 
@@ -848,11 +1172,11 @@ def resolve_deps_python(repo_root: str | None = None) -> str:
     For hooks that run the stack in a *subprocess* (no re-exec -- safe for
     high-frequency / per-event hooks). Prefer the project ``.venv`` when it
     exists and differs from the current interpreter, even when the ambient
-    interpreter already imports the stack (implementation note D3). Fall back to the
-    current interpreter only when no distinct venv exists.
+    interpreter already imports the stack (implementation note D3). In package mode a
+    workbay tool interpreter that carries the hook's packages stands in for a
+    missing venv. Fall back to the current interpreter only when neither exists.
     """
-    candidate = _venv_python(repo_root)
-    _guard_current_hook(repo_root, candidate)
+    candidate = _deps_python_candidate(repo_root)
     if candidate and os.path.abspath(candidate) != os.path.abspath(sys.executable):
         return candidate
     if _deps_present():
@@ -887,7 +1211,9 @@ def ensure_deps_interpreter(
     """Re-exec the current hook under the venv when a distinct venv exists.
 
     Prefer the project ``.venv`` even when the ambient interpreter already
-    imports the full stack (implementation note D3). The ``WORKBAY_HOOK_REEXEC``
+    imports the full stack (implementation note D3). In package mode a trusted workbay
+    tool interpreter that carries the hook's packages stands in for a missing
+    venv. A parent run with ``-I`` re-execs with ``-I``. The ``WORKBAY_HOOK_REEXEC``
     sentinel bars a second re-exec so a broken venv cannot loop. Compares
     abspath, not realpath: a venv ``python`` usually symlinks to the same base
     binary as the system interpreter yet activates a different site-packages
@@ -903,11 +1229,7 @@ def ensure_deps_interpreter(
     global _SUBPROCESS_BUDGET
     budget = _start_subprocess_budget(subprocess_budget_seconds)
     _SUBPROCESS_BUDGET = budget
-    candidate = _venv_python()
-    _guard_current_hook(
-        interpreter=candidate,
-        origin_probe_timeout_seconds=origin_probe_timeout_seconds,
-    )
+    candidate = _deps_python_candidate(origin_probe_timeout_seconds=origin_probe_timeout_seconds)
     _install_workbay_origin_guard()
     _warn_interpreter_skew()
     if os.environ.get("WORKBAY_HOOK_REEXEC") == "1":
@@ -916,4 +1238,5 @@ def ensure_deps_interpreter(
         os.environ["WORKBAY_HOOK_REEXEC"] = "1"
         if budget is not None:
             os.environ[_HOOK_DEADLINE_ENV] = repr(budget.deadline)
-        os.execv(candidate, [candidate, *sys.argv])
+        isolated = ("-I",) if getattr(sys.flags, "isolated", 0) else ()
+        os.execv(candidate, [candidate, *isolated, *sys.argv])

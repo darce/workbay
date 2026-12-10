@@ -32,7 +32,7 @@ The ledger parent directory is fsynced after the ledger rename
 the pinned root before any surface publication
 (HARM3FIX06R2RV-004, DATA-14). The replace is relative to a parent
 directory descriptor opened ``O_DIRECTORY|O_NOFOLLOW`` so a
-symlinked or swapped ``.vscode`` / ``.codex`` / ``.cursor`` cannot
+symlinked or swapped ``.vscode`` / ``.codex`` / ``.cursor`` / ``.agents`` cannot
 carry bytes outside the consumer (HARM3FIX04RV-001). The staged
 inode is re-checked immediately before ``published=True`` and
 again before the ledger names it (HARM3FIX09R3RV-002). The ledger
@@ -58,6 +58,7 @@ import os
 import re
 import shutil
 import stat
+import sys
 import tempfile
 import tomllib
 import uuid
@@ -84,6 +85,7 @@ from workbay_system.overlay_tooling.mcp_manifest import MCP_HARNESSES
 from workbay_bootstrap._mcp_pins import DEFAULT_MCP_SERVERS, OPTIONAL_MCP_SERVERS
 from workbay_bootstrap.hook_helpers import _read_file, _Refused
 from workbay_bootstrap.install import (
+    _AGY_MCP_CONFIG_PATH,
     _CODEBASE_GRAPH_MCP,
     _ENV_REFERENCE,
     _GROK_COMPAT_SURFACES,
@@ -99,6 +101,7 @@ from workbay_bootstrap.install import (
     _is_workbay_graph_launcher,
     _McpRenderContext,
     _parse_mcp_surface_servers,
+    _render_agy_mcp_json,
     _render_codex_config,
     _render_cursor_mcp_json,
     _render_grok_config,
@@ -106,6 +109,7 @@ from workbay_bootstrap.install import (
     _render_vscode_mcp_json,
     _snapshot_mcp_launch_specs,
     _validate_managed_mcp_servers,
+    _write_agy_mcp_json,
     _write_codex_config,
     _write_cursor_mcp_json,
     _write_grok_config,
@@ -119,7 +123,7 @@ _MCP_CONFIG_LOCKS = local()
 _LEGACY_MCP_SCOPE_PATH = f"{RUNTIME_ROOT_DIRNAME}/mcp-scopes.json"
 _HOST_RECEIPT_MAX_BYTES = 16 * 1024 * 1024
 
-SurfaceName = Literal["claude", "vscode", "codex", "cursor", "grok"]
+SurfaceName = Literal["claude", "vscode", "codex", "cursor", "grok", "agy"]
 SurfaceAction = Literal[
     "created",
     "merged",
@@ -189,7 +193,7 @@ def _format_refusal_detail(surfaces: Sequence[SurfaceReport]) -> str:
     return ", ".join(f"{s.action}: {s.path}" for s in refused) or "mcp-sync refused"
 
 
-SUPPORTED_SURFACES: frozenset[str] = frozenset({"claude", "vscode", "codex", "cursor", "grok"})
+SUPPORTED_SURFACES: frozenset[str] = frozenset({"claude", "vscode", "codex", "cursor", "grok", "agy"})
 """Stable set of surface names this sync API knows how to render."""
 
 
@@ -205,7 +209,7 @@ def _root_owned_surfaces() -> tuple[str, ...]:
     """
     from workbay_bootstrap._mcp_pins import MCP_REGISTRATION
 
-    ordered = ("claude", "vscode", "codex", "cursor")
+    ordered = ("claude", "vscode", "codex", "cursor", "agy")
     return tuple(surface for surface in ordered if MCP_REGISTRATION.get(surface) == "root")
 
 
@@ -219,6 +223,7 @@ _SURFACE_PATHS: dict[str, str] = {
     "codex": ".codex/config.toml",
     "cursor": ".cursor/mcp.json",
     "grok": _GROK_MCP_CONFIG_PATH,
+    "agy": _AGY_MCP_CONFIG_PATH,
 }
 
 
@@ -228,6 +233,7 @@ _RENDERERS: dict[str, Any] = {
     "codex": _render_codex_config,
     "cursor": _render_cursor_mcp_json,
     "grok": _render_grok_config,
+    "agy": _render_agy_mcp_json,
 }
 
 
@@ -237,6 +243,7 @@ _WRITERS: dict[str, Any] = {
     "codex": _write_codex_config,
     "cursor": _write_cursor_mcp_json,
     "grok": _write_grok_config,
+    "agy": _write_agy_mcp_json,
 }
 
 
@@ -271,7 +278,9 @@ class SyncReport:
     resolution failures the CLI raises before reaching this code path).
     ``ledger_mcp_servers`` reflects the names persisted to the ledger
     after this pass — the empty list when the ledger was not rewritten
-    (e.g. ``check_only=True``).
+    (e.g. ``check_only=True``). ``mcp_health`` carries the live
+    ``verify_installed_mcp_servers`` report (``as_dict()``) when
+    verification ran after a clean apply, else ``None``.
     """
 
     surfaces: tuple[SurfaceReport, ...]
@@ -279,6 +288,7 @@ class SyncReport:
     pruned_managed: tuple[str, ...] = ()
     ledger_mcp_servers: tuple[str, ...] = ()
     exit_code: int = 0
+    mcp_health: dict[str, Any] | None = None
 
 
 class _ScopeEntry(TypedDict):
@@ -418,6 +428,8 @@ def sync_mcp_configs(
     check_only: bool = False,
     prune_removed_managed: bool = False,
     after_sync: Callable[[_PinnedRoot], None] | None = None,
+    verify_mcp: bool | None = None,
+    verify_mcp_timeout_s: float = 60.0,
 ) -> SyncReport:
     """Reconcile the client config surfaces against ``mcp_servers``.
 
@@ -460,6 +472,15 @@ def sync_mcp_configs(
     (HARM3FIX06R2RV-001). Failures in the hook are swallowed: an
     advisory must not rewrite a completed sync outcome.
 
+    ``verify_mcp`` (default: ``WORKBAY_BOOTSTRAP_VERIFY_MCP=1``) boots every
+    managed server after a clean apply through
+    :func:`workbay_bootstrap.mcp_health.verify_installed_mcp_servers` under
+    ``verify_mcp_timeout_s`` (CAL-02); the report rides on
+    ``SyncReport.mcp_health``; a failed required server turns the exit code
+    to ``1`` and writes ``format_diagnostics()`` to stderr so the CLI operator
+    sees the cause alongside the exit code (OBS-08 / AGT-15). Check mode never
+    launches anything.
+
     Raises:
         ValueError: ``surfaces`` contains a name not in
             :data:`SUPPORTED_SURFACES`.
@@ -497,7 +518,6 @@ def sync_mcp_configs(
                     after_sync(pinned)
                 except Exception:
                     pass
-            return report
     except SurfacePathRefusalError:
         return _sync_report(
             [
@@ -513,6 +533,25 @@ def sync_mcp_configs(
             ledger_names=(),
             exit_code=1,
         )
+    if _verify_mcp_requested(verify_mcp) and not check_only and report.exit_code == 0:
+        from workbay_bootstrap.mcp_health import verify_installed_mcp_servers
+
+        health = verify_installed_mcp_servers(target, timeout_s=verify_mcp_timeout_s)
+        if not health.ok:
+            print(health.format_diagnostics(), file=sys.stderr)
+        report = replace(report, mcp_health=health.as_dict(), exit_code=0 if health.ok else 1)
+    return report
+
+
+_VERIFY_MCP_ENV = "WORKBAY_BOOTSTRAP_VERIFY_MCP"
+_TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes"})
+
+
+def _verify_mcp_requested(verify_mcp: bool | None) -> bool:
+    """Explicit ``verify_mcp`` wins; ``None`` defers to ``WORKBAY_BOOTSTRAP_VERIFY_MCP``."""
+    if verify_mcp is not None:
+        return bool(verify_mcp)
+    return os.environ.get(_VERIFY_MCP_ENV, "").strip().lower() in _TRUTHY_ENV_VALUES
 
 
 def _sync_mcp_configs_pinned(
@@ -1446,7 +1485,7 @@ def _atomic_write_surface(
 
     HARM3FIX04RV-001: staging and replace are relative to a parent
     opened ``O_DIRECTORY|O_NOFOLLOW`` component-by-component so a
-    symlinked or swapped ``.vscode`` / ``.codex`` / ``.cursor`` cannot
+    symlinked or swapped ``.vscode`` / ``.codex`` / ``.cursor`` / ``.agents`` cannot
     carry bytes outside the consumer (WEB-13, CON-11).
 
     HARM3FIX05RV-002: publication is marked immediately after replace
@@ -1519,10 +1558,12 @@ def _preserved_third_party_names(
     if not on_disk:
         return ()
     managed = set(mcp_servers)
-    if name == "claude":
+    if name in ("claude", "agy"):
         try:
             doc = json.loads(on_disk.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
+            return ()
+        if not isinstance(doc, dict):
             return ()
         servers = doc.get("mcpServers", {})
     elif name == "vscode":

@@ -7,7 +7,7 @@ import logging
 import os
 import threading
 import time
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Hashable, Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -20,19 +20,49 @@ DEFAULT_PROBE_AGGREGATE_TIMEOUT_S = 45.0
 
 _logger = logging.getLogger(__name__)
 
-# up0824-ppd-r1-f04: at most one in-flight probe thread per (backend name,
-# probe callable). A caller that arrives while a probe for that pair is still
-# running joins the same thread instead of starting a duplicate, so a hung
-# backend accumulates one daemon thread total (not one per caller) and only
-# one thread is ever mutating shared backend_registry caches for that name at
-# a time. Keyed on the callable too (not name alone): production always
-# passes the same singleton `probe_availability` function for a given name,
-# so real calls still coalesce onto one thread, but two calls that
-# deliberately pass different probe callables for the same name (as tests
-# routinely do) never join each other's thread. Guarded by _inflight_lock;
-# entries are evicted by the probe thread itself once done.
+# up0824-ppd-r1-f04: at most one in-flight probe thread per single-flight key
+# ``(name, probe, probe_kwargs)``. A caller that arrives while a probe for that
+# key is still running joins the same thread instead of starting a duplicate,
+# so a hung backend accumulates one daemon thread PER DISTINCT KEY (not one per
+# caller): per ``(backend, transport, lane)`` for offload preflight, plus one
+# for the ``()``-context key the list sweep / admission gate use. Distinct keys
+# for the same backend DO run concurrently and can read/write the host-keyed
+# declared-probe caches in backend_registry at the same time; that is safe
+# because those caches are only mutated by ``pop(host, None)`` and single
+# atomic dict assignments, and a cold-cache declared SSH probe fan-out is
+# bounded by the number of distinct keys, not by the number of callers.
+#
+# Issue #66 ([CON-05]): the key is VALUE-based — ``(name, probe,
+# probe_kwargs)`` where ``probe_kwargs`` is the sorted tuple of the extra
+# keyword context the caller forwards (offload preflight's
+# ``transport_script`` / ``lane_root`` for a ``dispatchable_off_box`` row).
+# Callers pass that context through ``probe_kwargs`` and keep ``probe`` a
+# stable callable (production: the singleton ``probe_availability``). A
+# per-call wrapper such as a fresh ``functools.partial`` hashes by object
+# identity and would silently defeat coalescing. So concurrent preflights for
+# the same ``(name, transport_script, lane_root)`` share ONE probe thread, a
+# local row (no context) coalesces on ``(name, probe, ())``, and calls with
+# different context values — or deliberately different probe callables, as
+# tests routinely pass — never join each other's thread. Guarded by
+# _inflight_lock; entries are evicted by the probe thread itself once done.
+_ProbeKwargsKey = tuple[tuple[str, Hashable], ...]
+_InflightKey = tuple[str, Callable[..., dict[str, Any]], _ProbeKwargsKey]
 _inflight_lock = threading.Lock()
-_inflight: dict[tuple[str, Callable[..., dict[str, Any]]], tuple[threading.Event, dict[str, Any]]] = {}
+_inflight: dict[_InflightKey, tuple[threading.Event, dict[str, Any]]] = {}
+
+
+def _probe_kwargs_key(probe_kwargs: Mapping[str, Hashable] | None) -> _ProbeKwargsKey:
+    """Value-hashable, order-independent form of ``probe_kwargs`` for the single-flight key.
+
+    Raises ``TypeError`` before any probe starts when a value is unhashable:
+    such context cannot be value-keyed, and silently falling back to an
+    identity key would reintroduce the uncoalesced fan-out this guards.
+    """
+    if not probe_kwargs:
+        return ()
+    items = tuple(sorted(probe_kwargs.items()))
+    hash(items)
+    return items
 
 
 def probe_deadline_from_env(env_var: str, default: float) -> float:
@@ -75,10 +105,12 @@ def _invoke_probe(
     *,
     probe: Callable[..., dict[str, Any]],
     workspace_root: Path | None,
+    probe_kwargs: _ProbeKwargsKey = (),
 ) -> dict[str, Any]:
+    extra = dict(probe_kwargs)
     if workspace_root is None or not _accepts_workspace_root(probe):
-        return probe(name)
-    return probe(name, workspace_root=workspace_root)
+        return probe(name, **extra)
+    return probe(name, workspace_root=workspace_root, **extra)
 
 
 def _expired_result(
@@ -180,8 +212,9 @@ def _start_or_join_probe(
     *,
     probe: Callable[..., dict[str, Any]],
     workspace_root: Path | None,
+    probe_kwargs: Mapping[str, Hashable] | None = None,
 ) -> tuple[threading.Event, dict[str, Any]]:
-    """Start one probe thread for ``name``, or join an already-running one.
+    """Start one probe thread per ``(name, probe, probe_kwargs)``, or join a running one.
 
     up0824-ppd-r1-f04: without this fence, every caller against a hung
     backend started its own daemon thread; none of them were ever joined
@@ -189,15 +222,25 @@ def _start_or_join_probe(
     per caller, each of which could still mutate shared backend_registry
     caches whenever (if ever) it eventually resolved, long after its own
     caller had already timed out and moved on. Coalescing to one thread per
-    name bounds that to a single thread and a single late mutation, no matter
-    how many callers hit the same hung backend.
+    ``(name, probe, probe_kwargs)`` key bounds that to a single thread and a
+    single late mutation per key, no matter how many callers hit the same hung
+    backend with the same context. Distinct keys (e.g. different
+    ``(transport, lane)`` preflight context for one backend, alongside the
+    ``()`` list-sweep / admission-gate key) still run one thread each and may
+    concurrently touch the host-keyed declared-probe caches; see ``_inflight``
+    for why that is safe and how cold-cache SSH fan-out stays bounded.
+
+    The probe thread evicts its own entry once done, but only while that entry
+    is still its own ``slot`` (identity check): a newer replacement slot
+    installed for the same key is never evicted by a stale finisher.
 
     Only entries whose probe has not yet finished (``done`` unset) are
     joined; an entry whose probe already completed is treated as free and
     replaced, so a finished probe can never be handed to a caller expecting a
     fresh run of a possibly-different probe callable.
     """
-    key = (name, probe)
+    kwargs_key = _probe_kwargs_key(probe_kwargs)
+    key: _InflightKey = (name, probe, kwargs_key)
     with _inflight_lock:
         existing = _inflight.get(key)
         if existing is not None and not existing[0].is_set():
@@ -207,18 +250,23 @@ def _start_or_join_probe(
 
         def _run_probe() -> None:
             try:
-                outcome["result"] = _invoke_probe(name, probe=probe, workspace_root=workspace_root)
+                outcome["result"] = _invoke_probe(
+                    name, probe=probe, workspace_root=workspace_root, probe_kwargs=kwargs_key
+                )
             except BaseException as exc:  # deliver exceptions to waiting callers
                 outcome["error"] = exc
             finally:
                 done.set()
                 with _inflight_lock:
-                    if _inflight.get(key) is (done, outcome):
+                    if _inflight.get(key) is slot:
                         del _inflight[key]
 
-        _inflight[key] = (done, outcome)
+        # Bind the slot once: the eviction above is an identity check, and a
+        # freshly built ``(done, outcome)`` tuple would never be ``is``-equal.
+        slot = (done, outcome)
+        _inflight[key] = slot
         threading.Thread(target=_run_probe, name=f"backend-avail-probe-{name}", daemon=True).start()
-        return done, outcome
+        return slot
 
 
 def bounded_probe(
@@ -227,14 +275,20 @@ def bounded_probe(
     probe: Callable[..., dict[str, Any]],
     workspace_root: Path | None,
     deadline_s: float | None = None,
+    probe_kwargs: Mapping[str, Hashable] | None = None,
 ) -> dict[str, Any]:
-    """Run one availability probe without blocking beyond its deadline."""
+    """Run one availability probe without blocking beyond its deadline.
+
+    ``probe_kwargs`` are forwarded to ``probe`` as extra keyword arguments and
+    are part of the value-based single-flight key (see ``_inflight``): pass
+    per-call context here, never by wrapping ``probe`` in a fresh callable.
+    """
     resolved_deadline = (
         probe_deadline_from_env(PROBE_TIMEOUT_ENV, DEFAULT_PROBE_TIMEOUT_S) if deadline_s is None else deadline_s
     )
     resolved_deadline = validate_timeout_seconds(resolved_deadline, name="deadline_s")
     started = time.monotonic()
-    done, outcome = _start_or_join_probe(name, probe=probe, workspace_root=workspace_root)
+    done, outcome = _start_or_join_probe(name, probe=probe, workspace_root=workspace_root, probe_kwargs=probe_kwargs)
     if not done.wait(resolved_deadline):
         elapsed = time.monotonic() - started
         return _expired_result(

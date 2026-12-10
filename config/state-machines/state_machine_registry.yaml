@@ -86,6 +86,20 @@
       "verification_tier": "tla_check"
     },
     {
+      "id": "vm_disk_reclaim_liveness",
+      "kind": "crash_boundary",
+      "authority_paths": [
+        "scripts/vm/workbay_vm_reclaim.py",
+        "packages/workbay-system/workbay_system/payload/scripts/vm/workbay_vm_reclaim.py",
+        "scripts/remote_agent.sh",
+        "packages/workbay-system/workbay_system/payload/scripts/remote_agent.sh"
+      ],
+      "states": ["hold_unmarked", "hold_unit_active", "hold_locked", "hold_cwd", "hold_lender", "hold_not_released", "reclaimable", "skip_not_a_dir", "reclaimed", "reap_ineffective"],
+      "symbols": ["VERDICTS", "activity", "classify", "lenders", "DependencyCensus", "idle_retention", "idle_vm_retention", "lane_sandboxes", "apply", "recover", "recover_lane_sandboxes"],
+      "tla_spec": "docs/specs/tla/VmDiskReclaimLiveness.tla",
+      "verification_tier": "tla_check"
+    },
+    {
       "id": "review_cycle_ledger",
       "kind": "crash_boundary",
       "authority_paths": [
@@ -175,6 +189,14 @@
       "verification_tier": "tla_check"
     },
     {
+      "id": "offload_pass_admission",
+      "kind": "crash_boundary",
+      "authority_paths": ["packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/offload_pass_admission.py"],
+      "states": ["none", "reserved", "running", "sealed", "collected", "refused", "abandoned"],
+      "tla_spec": "docs/specs/tla/OffloadPassAdmission.tla",
+      "verification_tier": "tla_check"
+    },
+    {
       "id": "a2a_gate_seal",
       "kind": "crash_boundary",
       "authority_paths": ["packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/a2a_egress_gateway.py"],
@@ -261,6 +283,142 @@
       "states": ["within_budget", "over_budget", "unmeasured"],
       "verification_tier": "unit_only",
       "exempt_reason": "Stateless per-call census verdict computed from one bounded ps snapshot; never persisted, no transitions; fails closed to unmeasured (covered by test_host_footprint_control_plane.py)."
+    },
+    {
+      "id": "compaction_anchor_status",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-handoff/src/workbay_handoff_mcp/embeddings/retrieval.py"
+      ],
+      "states": ["persisted", "lazily_embedded", "embedding_pending", "no_compaction_row", "stale_or_corrupt"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "AnchorStatus is a read-only per-call classification of the latest session_compactions row for a task_ref, read within one SQLite snapshot. It is returned on the query result, never persisted, and has no transitions. Rows whose anchor stamp or hash fails verification fail closed to stale_or_corrupt and are never lazily re-embedded (covered by test_c3_compaction_anchor_fallback.py). The same file also holds the existing read-only result and query labels RetrievalStatus and QueryMode. These are per-call outputs or input selectors and are never stored or transitioned either."
+    },
+    {
+      "id": "artifact_bounded_reclaim_status",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-handoff/src/workbay_handoff_mcp/artifact_index.py"
+      ],
+      "states": ["idle", "complete", "deferred"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "ArtifactBoundedReclaimStatus is a per-call outcome label returned by reclaim_artifact_chunks_bounded for one deadline-bound maintenance reclaim attempt. It is never persisted and has no transitions: the reclaim pass runs in a single write transaction that either commits (complete), finds nothing pending (idle), or rolls back on a deadline, interrupt or lock-wait abort (deferred), leaving the reclaim queue unchanged for a later attempt. Non-deadline errors propagate (covered by test_continuation_c2_budget_and_archive.py)."
+    },
+    {
+      "id": "orca_release_result_status",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/orca_resource_views.py"
+      ],
+      "states": ["absent", "refused", "released", "unavailable"],
+      "symbols": ["status"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "OrcaReleaseResult.status is the per-call verdict of one best-effort release_path attempt for a worktree path WorkBay already removed. The result is a frozen dataclass returned to the caller. WorkBay never persists it and never moves from one value to another: each call builds a fresh verdict, and any failure falls closed to unavailable. WorkBay stays the lifecycle authority, so the release never changes the removal result. The exemption names only this symbol, so other smells in the module are still scanned."
+    },
+    {
+      "id": "review_legacy_snapshot_state",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/review_runner.py"
+      ],
+      "states": ["none", "ok", "unknown"],
+      "symbols": ["snapshot_state"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "snapshot_state is a local label for one paginated legacy-findings read inside a single findings-persist call: unknown if the read failed, ok if it returned rows, none if it returned no rows. It is assigned once, read once to decide whether committed legacy rows are reconciled, and then discarded. It is never persisted and has no transitions. An unavailable snapshot fails closed to unknown and is never treated as proof that no legacy rows exist."
+    },
+    {
+      "id": "review_stage_legacy_fields",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/review_stage_reap.py"
+      ],
+      "states": ["keys", "patch", "slug", "staged_commit", "subject", "subject_tip", "ts"],
+      "symbols": ["_LEGACY_STAGE_FIELDS"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "_LEGACY_STAGE_FIELDS is a frozen set of JSON key names. A stage sidecar record is recognised as the legacy schema only when its key set equals this set exactly. The values are field names, not states: nothing is assigned to them and nothing transitions between them."
+    },
+    {
+      "id": "review_stage_patch_refusal_reason",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/review_stage_reap.py"
+      ],
+      "states": ["stage_commit_binding_mismatch", "stage_commit_probe_failed", "stage_patch_digest_mismatch", "stage_patch_not_added", "stage_patch_probe_failed", "stage_subject_diff_probe_failed", "stage_subject_patch_mismatch"],
+      "symbols": ["_verify_stage_patch.return[0]"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "The first element returned by _verify_stage_patch is a per-call refusal reason code from read-only git probes of one review-stage commit. An empty string means verified. The first failing check returns, and its code flows straight into the subject-proof result. The code is never persisted as a lifecycle position and never moves from one value to another. Probe failures fail closed to a refusal, so the stage is kept."
+    },
+    {
+      "id": "review_custody_hold_reason",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/review_stage_reap.py"
+      ],
+      "states": ["live_task_custody", "live_task_custody_unknown", "manifest_integration_branch", "manifest_integration_branches_unknown"],
+      "symbols": ["_review_custody_hold.return[0]"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "The first element returned by _review_custody_hold is a per-call diagnostic reason for keeping a review branch or worktree. It comes from live task custody and declared integration-branch reads; an empty string means no hold. The reaper only records it as the kept reason for this run. It is never persisted as a lifecycle and has no transitions. Unknown custody or an unknown manifest fails closed to a hold."
+    },
+    {
+      "id": "wave_scheduler_conflict_holding_filter",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/wave_scheduler.py"
+      ],
+      "states": ["collected", "gated", "running"],
+      "symbols": ["_CONFLICT_HOLDING_STATES"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "_CONFLICT_HOLDING_STATES is a read-only frozenset used to filter lanes that already hold their declared paths while the scheduler computes conflicts. Its members are a subset of the states of the registered wave_supervisor_lifecycle machine, which has its own TLA spec. The scheduler reads lane states that the supervisor supplies. It never persists them; _effective_states only overlays an ephemeral per-call dict, so it defines no separate state machine."
+    },
+    {
+      "id": "lane_gate_known_statuses",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/worker_daemon.py"
+      ],
+      "states": ["failed", "passed", "skipped", "system_error", "timed_out"],
+      "symbols": ["_KNOWN_LANE_GATE_STATUSES"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "_KNOWN_LANE_GATE_STATUSES is a read-only allowlist of the LANE_GATE_STATUS tokens that interpret_lane_gate accepts from one make lane-check run. Any other token is coerced to system_error. It validates the vocabulary of a per-run verdict, not a lifecycle: each run is parsed into a fresh LaneGateResult, and no status moves from an earlier value."
+    },
+    {
+      "id": "lane_gate_interpreted_status",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/worker_daemon.py"
+      ],
+      "states": ["passed", "system_error", "timed_out"],
+      "symbols": ["interpret_lane_gate.status"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "interpret_lane_gate.status is a local verdict for one lane-check invocation. It is built from the subprocess's timeout flag, rail tokens and exit code, and returned in a fresh LaneGateResult. The function's branches are mutually exclusive classifications of a single run, not transitions. A pass that disagrees with the exit code, an unknown token, a forged terminal token and a missing rail all fail closed to system_error."
+    },
+    {
+      "id": "lane_gate_handoff_outcome_status",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/worker_daemon.py"
+      ],
+      "states": ["passed", "skipped", "system_error", "timed_out"],
+      "symbols": ["_handoff_outcome_for_gate.status"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "_handoff_outcome_for_gate.status is the lane-gate status string read back from one LaneGateResult. It is used to pick a single handoff outcome and its blockers for that run. It is a per-call input projection that is never stored under this name and has no transitions. A status it does not recognise fails closed to self_verify_failed."
+    },
+    {
+      "id": "checkpoint_preserved_handoff_latches",
+      "kind": "crash_boundary",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/worker_daemon.py"
+      ],
+      "states": [
+        "handoff_content_refused",
+        "handoff_failed",
+        "handoff_permanently_invalid",
+        "handoff_quarantine_failed",
+        "handoff_rejected",
+        "poll_error_ceiling"
+      ],
+      "symbols": ["_CHECKPOINT_PRESERVE_HANDOFF_STATES"],
+      "verification_tier": "unit_only"
     }
   ],
   "exempt_paths": ["docs/**", "packages/*/tests/**", "scripts/tests/**", "tests/**"]

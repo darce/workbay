@@ -54,6 +54,8 @@ FAILURES = {
     "review_subject_unavailable": 29,
     remote_job_ledger.UNIT_DEAD_NO_RECEIPT: 30,
 }
+# Operator remedy for a terminal non-zero native exit bound to a review_run_id.
+NEW_REVIEW_RUN_REQUIRED = "new_review_run_id_required"
 
 
 class ReviewFailure(RuntimeError):
@@ -134,6 +136,9 @@ def _validate_analysis_completion(proof: dict, stream: Path, route: dict) -> Non
     from .offload_pass_recovery import stream_turn_facts
     from .preflight_attestation import validate_execution_preflight
 
+    if route["backend"] != "codex-remote":
+        _validate_non_codex_completion(proof, route)
+        return
     try:
         preflight = proof["execution_preflight"]
         validation = validate_execution_preflight(
@@ -192,6 +197,39 @@ def _validate_analysis_completion(proof: dict, stream: Path, route: dict) -> Non
         ):
             raise ValueError("analysis model completion unobserved")
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise ReviewFailure("review_transport_failed", str(exc)[:800]) from exc
+
+
+def _validate_non_codex_completion(proof: dict, route: dict) -> None:
+    """Completion for admitted analysis backends without a native preflight.
+
+    The native host runs the execution preflight only for codex-remote; for
+    claude-remote it admits read-only analysis by argv (--tools Read/Grep/Glob,
+    strict MCP, user settings) before reservation and refuses mutated source
+    at collection. Accept only that contract: any preflight refusal or a
+    foreign preflight binding is a failed producer, never a success.
+    """
+    try:
+        if route["backend"] not in _ANALYSIS_MODEL_FAMILY:
+            raise ValueError("analysis backend not admitted: " + str(route["backend"]))
+        if proof.get("model_process_started") is not True or "execution_preflight_refusal" in proof:
+            raise ValueError("analysis model start unobserved or refused")
+        # Source identity (commit/tree/branch) is already enforced by
+        # _source_provenance_from_json before this check.
+        preflight = proof.get("execution_preflight")
+        if preflight is not None:
+            # [SECD-05]: a present preflight is only evidence when it PASSed; a
+            # FAIL/unknown observation with a matching binding is no success.
+            if preflight.get("status") != "PASS":
+                raise ValueError("analysis preflight: " + str(preflight.get("status")))
+            routing = preflight["binding"]
+            if any(
+                routing[name].get(key) != route[key]
+                for name in ("routing_requested", "routing_effective")
+                for key in ("backend", "model", "effort", "speed")
+            ):
+                raise ValueError("analysis execution binding mismatch")
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
         raise ReviewFailure("review_transport_failed", str(exc)[:800]) from exc
 
 
@@ -345,6 +383,113 @@ def _reclaim_review_source(directory: Path, lock_fd: int) -> None:
         _LOG.warning("Plan-review source cleanup deferred for %s after %s", directory.name, exc)
 
 
+DEFAULT_REVIEW_BACKEND = "codex-remote"
+# Hard driver ceiling [RES-02]: a backend policy override can lower, never
+# raise, how long one paid plan-review round may hold the remote gate.
+MAX_REVIEW_TIMEOUT_S = 3600
+# Off-box backends whose read-only analysis envelope the native host admits
+# (remote_agent.sh --review-kind analysis): Codex in its read-only permission
+# profile, Claude with read-only --tools only. Value = required model family,
+# mirrored so a mismatched route fails before any reservation or spend.
+_ANALYSIS_MODEL_FAMILY = {"codex-remote": "gpt-", "claude-remote": "claude-"}
+_CLAUDE_ANALYSIS_TOOLS = "Read,Grep,Glob"
+
+
+def _admitted_route(args: Any) -> dict:
+    """Resolve the explicit (backend, model, effort, speed) quad or fail closed.
+
+    [SECD-05]/[ARCH-13]: admission is the orchestrator registry (off-box,
+    launchable) intersected with the host's read-only analysis contracts;
+    unknown, local or unadmitted routes never reach the native job. Effort
+    and catalogue entitlement are checked by _route_spec (build_agent_spec)
+    before the immutable binding is recorded, and again before spend.
+    """
+    from .backend_registry import BACKENDS
+
+    # BackendSpec.review_eligible is deliberately NOT consulted here. It governs
+    # code-review verify-twin selection (work_graph_compiler.select_review_backends:
+    # which backend may take a model-family reviewer slot over an implement
+    # lane). Plan review is a separate, operator-selected read-only analysis
+    # admitted by _ANALYSIS_MODEL_FAMILY + the host analysis contract, so
+    # claude-remote (review_eligible=False) is still an admitted plan route.
+
+    backend = getattr(args, "review_route", None) or DEFAULT_REVIEW_BACKEND
+    model = getattr(args, "model", None)
+    if model is None and backend == DEFAULT_REVIEW_BACKEND:
+        model = model_routing.MODEL_ROUTING_DEFAULTS["plan_review"]  # [API-09] default route
+    effort = getattr(args, "effort", "high")
+    speed = getattr(args, "speed", None)
+    row = BACKENDS.get(backend) if isinstance(backend, str) else None
+    family = _ANALYSIS_MODEL_FAMILY.get(backend) if isinstance(backend, str) else None
+    recipe = getattr(row, "launch_recipe_hook", None)
+    if (
+        row is None
+        or family is None
+        or recipe is None
+        or getattr(row.capabilities, "dispatchable_off_box", False) is not True
+    ):
+        raise ReviewFailure("review_route_unavailable", f"backend {backend!r} is not an admitted remote analysis route")
+    if not isinstance(model, str) or not model.startswith(family) or model != model.strip():
+        raise ReviewFailure("review_route_unavailable", f"{backend} analysis requires an explicit {family}* model")
+    try:
+        model_routing.validate_reasoning_effort(effort, allow_modes=False)
+    except (TypeError, ValueError) as exc:
+        raise ReviewFailure("review_route_unavailable", str(exc)[:300]) from exc
+    if effort is None:
+        raise ReviewFailure("review_route_unavailable", "plan review requires an explicit effort")
+    # STANDARD is the only admitted tier. A backend without an orchestration
+    # speed runs at its sole (standard) tier, recorded truthfully as None.
+    supports_speed = getattr(recipe, "supports_speed", False) is True
+    if speed in (None, "", "standard"):
+        speed = "standard" if supports_speed else None
+    else:
+        raise ReviewFailure("review_route_unavailable", f"speed {speed!r} is not admitted for plan review")
+    return {"backend": backend, "model": model, "effort": effort, "speed": speed}
+
+
+def review_timeout(args: Any, backend: str) -> int:
+    """Strict positive wall bound under the backend and driver ceilings [RES-02]."""
+    from .backend_spec import remote_lane_timeout_ceiling_s
+
+    try:
+        ceiling = min(int(remote_lane_timeout_ceiling_s(backend)), MAX_REVIEW_TIMEOUT_S)
+    except (ValueError, TypeError) as exc:
+        raise ReviewFailure("review_route_unavailable", f"no timeout ceiling for {backend!r}") from exc
+    timeout = getattr(args, "timeout", 900)
+    if type(timeout) is not int or not 1 <= timeout <= ceiling:
+        raise ReviewFailure("review_parameters_invalid", f"timeout must be 1..{ceiling} seconds for {backend}")
+    return timeout
+
+
+def _analysis_argv(route: dict, spec: Any) -> list[str]:
+    """The host-admitted read-only argv for the selected backend; never another's."""
+    if route["backend"] == "codex-remote":
+        return analysis_argv(model=route["model"], effort=route["effort"], service_tier=spec.operator_values[2] or None)
+    if route["backend"] == "claude-remote":
+        argv = list(spec.argv)
+        if "--tools" in argv or "--json-schema" not in argv:
+            raise ValueError("unexpected claude-remote argv shape")
+        at = argv.index("--json-schema")
+        argv[at:at] = ["--tools", _CLAUDE_ANALYSIS_TOOLS]
+        return argv
+    raise ValueError(f"no read-only analysis argv for {route['backend']}")
+
+
+def _route_spec(route: dict) -> Any:
+    """Catalogue-entitled spec with the read-only analysis argv, or fail closed.
+
+    [ARCH-13]: build_agent_spec owns model catalogue entitlement. drive() calls
+    this before recording the immutable binding so a typo model refuses with
+    review_route_unavailable instead of stranding its review_run_id.
+    """
+    try:
+        spec = build_agent_spec(route["backend"], model=route["model"], effort=route["effort"], speed=route["speed"])
+        # Native analysis validates the complete allowlisted read-only envelope.
+        return replace(spec, argv=_analysis_argv(route, spec))
+    except Exception as exc:
+        raise ReviewFailure("review_route_unavailable", str(exc)[:600]) from exc
+
+
 def _parameters(args: Any, subject: dict) -> dict:
     round_n = getattr(args, "round", 1)
     prior_path = getattr(args, "prior_adjudication", None)
@@ -409,16 +554,8 @@ def _parameters(args: Any, subject: dict) -> dict:
         raise ReviewFailure(
             "review_parameters_invalid", "round 1 has no prior; later rounds require prior adjudication"
         )
-    route = {
-        "backend": getattr(args, "review_route", "codex-remote"),
-        "model": getattr(args, "model", model_routing.MODEL_ROUTING_DEFAULTS["plan_review"]),
-        "effort": getattr(args, "effort", "high"),
-        "speed": getattr(args, "speed", "standard"),
-    }
-    if route["backend"] != "codex-remote" or route["speed"] != "standard":
-        raise ReviewFailure(
-            "review_route_unavailable", "only explicit catalogue-supported codex-remote STANDARD routes"
-        )
+    route = _admitted_route(args)
+    review_timeout(args, route["backend"])
     if scope is not None and (not isinstance(scope, str) or not scope.strip() or len(scope) > 200):
         raise ReviewFailure("review_parameters_invalid", "invalid scope decision")
     return {
@@ -733,6 +870,11 @@ def _transport_failure_detail(
     detail.update(native_state="done", job_id=job_id, native_rc=done["rc"], done_sha256=_sha(raw))
     if isinstance(done.get("reason"), str):
         detail["reason"] = done["reason"]
+    if done["rc"] != 0:
+        # GitHub #39: a terminal native failure (cancelled, timeout, ...) is
+        # bound to this job_id forever; retrying the same review_run_id only
+        # replays it. Tell the operator the one way forward.
+        detail["next_action"] = NEW_REVIEW_RUN_REQUIRED
     return detail
 
 
@@ -743,15 +885,8 @@ def _execute(repo: Path, directory: Path, subject: dict, packet: dict, args: Any
     from .offload_pass import PassStateUnreadable, read_pass_state
 
     route = packet["binding"]["model_route"]
+    spec = _route_spec(route)
     try:
-        spec = build_agent_spec(route["backend"], model=route["model"], effort=route["effort"], speed=route["speed"])
-        # Native analysis validates the complete allowlisted read-only envelope.
-        spec = replace(
-            spec,
-            argv=analysis_argv(
-                model=route["model"], effort=route["effort"], service_tier=spec.operator_values[2] or None
-            ),
-        )
         transport = resolve_transport(repo, recipe_argv=spec.argv)
     except Exception as exc:
         raise ReviewFailure("review_route_unavailable", str(exc)[:600]) from exc
@@ -793,9 +928,7 @@ def _execute(repo: Path, directory: Path, subject: dict, packet: dict, args: Any
     payload = json.loads(spec_path.read_text())
     payload.update(branch=branch, head_sha=subject["source_commit"])
     spec_path.write_text(_json(payload))
-    timeout = getattr(args, "timeout", 900)
-    if not 1 <= timeout <= 1800:
-        raise ReviewFailure("review_parameters_invalid", "timeout must be 1..1800 seconds")
+    timeout = review_timeout(args, route["backend"])
     command = [
         str(transport.path),
         "build",
@@ -887,7 +1020,9 @@ def _execute(repo: Path, directory: Path, subject: dict, packet: dict, args: Any
         if old:
             read_pass_state(get_runtime_config().state_dir, identity.pass_id, strict=True)
             if (failure := plan_review_failure(old)) is not None:
-                raise ReviewFailure("review_transport_failed", failure)
+                # Replay holds without VM contact; ledger receipts that predate
+                # next_action still carry it on the way out.
+                raise ReviewFailure("review_transport_failed", {**failure, "next_action": NEW_REVIEW_RUN_REQUIRED})
         run = _review_operation(ledger, record, old, command, identity.job_id)
         selected = {"transport_path": str(transport.path), "transport_digest": transport.digest}
         with remote_job_runner._authenticated_transport(command, selected) as authenticated:
@@ -972,6 +1107,9 @@ def drive(repo: Path, subject: dict, lint: dict, args: Any) -> tuple[int, dict]:
         "finding_ids": [],
         "independent_qualification": "required",
     }
+    # Set once a durable binding from an earlier call is observed: that route
+    # was admitted then and its native job may already have run under it.
+    route_previously_bound = False
     try:
         configure(repo)
         from plan_anchor_lint import lint_review_subject
@@ -980,6 +1118,8 @@ def drive(repo: Path, subject: dict, lint: dict, args: Any) -> tuple[int, dict]:
         if lint["status"] != "valid" or fresh["status"] != "valid" or fresh != lint:
             raise ReviewFailure("review_subject_unavailable", fresh)
         params = _parameters(args, subject)
+        # Attribution comes from the admitted route, never a static vendor.
+        receipt["model_route"] = params["model_route"]
         content = Path(subject["snapshot_path"]).read_bytes()
         if _sha(content) != subject["subject_sha256"]:
             raise ReviewFailure("review_identity_conflict", "snapshot changed")
@@ -1023,6 +1163,7 @@ def drive(repo: Path, subject: dict, lint: dict, args: Any) -> tuple[int, dict]:
             prior_binding = _decision(subject["task_ref"], prefix + "_binding")
             if prior_binding is not None and prior_binding != binding:
                 raise ReviewFailure("review_identity_conflict", "immutable parameters changed")
+            route_previously_bound = prior_binding is not None
             row = next((r for r in _runs(subject["task_ref"]) if r["review_run_id"] == subject["review_run_id"]), None)
             if row is None:
                 raise ReviewFailure("review_subject_unavailable")
@@ -1045,6 +1186,8 @@ def drive(repo: Path, subject: dict, lint: dict, args: Any) -> tuple[int, dict]:
                 receipt["ok"] = True
                 return 0, receipt
             if prior_binding is None:
+                # Entitlement first: a refused route leaves no binding behind.
+                _route_spec(params["model_route"])
                 _record_decision(subject["task_ref"], session, prefix + "_binding", binding)
             result = _execute(repo, directory, subject, packet, args, recovering=prior_binding is not None)
             findings = _validate_result(result, binding)
@@ -1096,6 +1239,11 @@ def drive(repo: Path, subject: dict, lint: dict, args: Any) -> tuple[int, dict]:
             receipt["ok"] = True
             return 0, receipt
     except ReviewFailure as exc:
+        if exc.code == "review_route_unavailable" and not route_previously_bound:
+            # [PROV-01]: a route refused at entitlement/transport ran nowhere;
+            # do not let its syntactic quad read as an admitted model_route.
+            # A recovering call keeps the bound, previously admitted route.
+            receipt.pop("model_route", None)
         receipt.update(error=exc.code, detail=exc.detail)
         return FAILURES[exc.code], receipt
     except Exception as exc:

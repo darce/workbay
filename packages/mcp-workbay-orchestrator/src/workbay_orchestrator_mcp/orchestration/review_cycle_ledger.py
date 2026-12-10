@@ -362,10 +362,14 @@ def _canonical_effort(effort: object) -> bool:
 #: The approved merge-gate floor: model -> (minimum concrete effort, backends
 #: that execute it). A gate route meets the floor only on a listed backend at
 #: or above the minimum effort (Canon v0.31.1 ARCH-13: the gate role, not the
-#: file shape, decides admission).
+#: file shape, decides admission). ``claude-opus-5-5-high`` is admitted only on
+#: ``agy-remote`` and only when a gate turn explicitly requests it: floor
+#: policies bind ``allowed_routes[0]`` when unrequested, so the committed
+#: config lists it last (SECD-05 fail-safe default, API-09 add-don't-change).
 GATE_ROUTE_FLOOR: dict[str, tuple[str, frozenset[str]]] = {
     "claude-fable-5-2": ("high", frozenset({"claude-remote"})),
     "gpt-6.2-astra": ("xhigh", frozenset({"codex-remote"})),
+    "claude-opus-5-5-high": ("high", frozenset({"agy-remote"})),
 }
 
 

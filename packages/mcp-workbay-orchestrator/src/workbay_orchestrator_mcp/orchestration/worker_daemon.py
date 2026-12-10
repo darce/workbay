@@ -2020,7 +2020,11 @@ def _record_observability(
         backend=backend,
         model=model,
         entry=entry,
-        duration_seconds=(run_ctx.last_exec_duration_seconds if run_ctx is not None else None),
+        # The exec clock times the execute call only; a review turn's row gets no
+        # duration rather than the execute phase's (review_runner records its own).
+        duration_seconds=(
+            run_ctx.last_exec_duration_seconds if run_ctx is not None and phase != "review" else None
+        ),
     )
     _accumulate_run_ctx_tokens(run_ctx, entry)
     return entry
@@ -4535,11 +4539,88 @@ def _execute_phase(ctx: WorkerRunContext) -> bool:
                 _log_lock_deadline(exc, "dispatch_breaker.finish_trial")
 
 
+
+def _envelope_duration_seconds(token_usage: Any) -> float | None:
+    """``duration_ms`` from a CLI usage envelope as seconds, or None (never negative)."""
+    if not isinstance(token_usage, dict):
+        return None
+    millis = token_usage.get("duration_ms")
+    if isinstance(millis, bool) or not isinstance(millis, (int, float)) or not 0 <= millis < 7 * 24 * 3600 * 1000:
+        return None
+    return round(float(millis) / 1000.0, 3)
+
+
+def record_phase_token_usage(
+    *,
+    orchestrator_root: Path,
+    task_ref: str,
+    lane_id: str,
+    session: str,
+    cycle: int,
+    phase: str,
+    backend: str,
+    model: str | None,
+    token_usage: dict[str, Any],
+    duration_seconds: float | None = None,
+    requested_reasoning_effort: str | None = None,
+    effective_reasoning_effort: str | None = None,
+    response_model: str | None = None,
+) -> bool:
+    """Record one observed ``turn_metrics`` row for a turn outside the execute promoter.
+
+    The review pass (``phase='review'``, T2) and a detached job refused before
+    install (T4) have no ``WorkerRunContext`` exec to promote, so they reach the
+    same writer (``_record_token_usage_to_handoff``) through the same entry
+    shape. A ``remote_job_id`` on ``token_usage`` keeps the writer's per-job
+    dedupe. Returns whether an observed total was handed to the writer; the
+    writer itself never raises.
+    """
+    if not isinstance(token_usage, dict):
+        return False
+    total = token_usage.get("total") if isinstance(token_usage.get("total"), dict) else {}
+    last = token_usage.get("last") if isinstance(token_usage.get("last"), dict) else {}
+    if not (total.get("total_tokens") if total else last.get("total_tokens")):
+        return False
+    telemetry: dict[str, Any] = {"token_usage": token_usage}
+    if response_model:
+        telemetry["response_model"] = response_model
+    session_id = token_usage.get("session_id")
+    if isinstance(session_id, str) and session_id.strip():
+        telemetry["session_id"] = session_id.strip()
+    entry = _observability_entry(
+        task_ref=task_ref,
+        lane_id=lane_id,
+        cycle=cycle,
+        phase=phase,
+        backend=backend,
+        model=model,
+        requested_reasoning_effort=requested_reasoning_effort or "",
+        effective_reasoning_effort=effective_reasoning_effort or "",
+        telemetry=telemetry,
+    )
+    if duration_seconds is None:
+        duration_seconds = _envelope_duration_seconds(token_usage)
+    _record_token_usage_to_handoff(
+        orchestrator_root=orchestrator_root,
+        task_ref=task_ref,
+        lane_id=lane_id,
+        session=session,
+        cycle=cycle,
+        phase=phase,
+        backend=backend,
+        model=model,
+        entry=entry,
+        duration_seconds=duration_seconds,
+    )
+    return True
+
+
 def _maybe_record_result_token_telemetry(
     *,
     config: "WorkerConfig",
     ctx: "WorkerRunContext",
     result: dict[str, Any],
+    duration_seconds: float | None = None,
 ) -> None:
     """Promote backend result token telemetry into handoff when present.
 
@@ -4556,7 +4637,14 @@ def _maybe_record_result_token_telemetry(
     surface adapter token telemetry on its output, so there is no review-side
     result to promote here; grok review-pass tokens remain unrecorded until
     review_runner exposes them. The former dead ``phase='reviewing'`` branch
-    was removed.
+    was removed. Review turns now record ``phase='review'`` through
+    ``record_phase_token_usage`` (T2).
+
+    ``duration_seconds`` is the measured wall-clock of the exec this result
+    came from. The attached path sets ``ctx.last_exec_duration_seconds`` around
+    the adapter call; a detached collection never runs that call, so it passes
+    the VM-derived interval here (T3). With neither, the CLI usage envelope's
+    ``duration_ms`` is the last honest source; otherwise the row stays NULL.
     """
     raw = result.get("raw_payload") if isinstance(result.get("raw_payload"), dict) else {}
     session_tokens = raw.get("grok_session_tokens") if isinstance(raw, dict) else None
@@ -4582,6 +4670,10 @@ def _maybe_record_result_token_telemetry(
     )
     if not has_observed and not has_grok_delta:
         return
+    if duration_seconds is not None:
+        ctx.last_exec_duration_seconds = duration_seconds
+    elif ctx.last_exec_duration_seconds is None:
+        ctx.last_exec_duration_seconds = _envelope_duration_seconds(token_usage)
     telemetry: dict[str, Any] = {}
     if token_usage is not None and not event_already_recorded:
         telemetry["token_usage"] = token_usage

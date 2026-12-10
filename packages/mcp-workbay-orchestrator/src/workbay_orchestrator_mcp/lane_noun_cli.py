@@ -7,6 +7,12 @@ Verbs:
   close         -> ``manage_worktree_lane(operation="close", ...)``
   reclaim-scan  -> ``lane_reclaim_scan.run_lane_reclaim_scan(...)``
   plan-dag      -> ``wave_scheduler.plan_dag(...)``
+  preflight     -> ``offload_pass_admission.preflight`` (read-only admission probe)
+  submit        -> ``offload_pass_admission.submit`` (one CAS step on the receipt row)
+  collect       -> ``offload_pass_admission.collect`` (harvest; ``--ack-digest`` acks)
+
+The offload verbs realize ``docs/specs/tla/OffloadPassAdmission.tla`` and emit
+``workbay/lane-receipt@1`` receipts (Decision #50707).
 
 All verbs emit one compact JSON object on stdout and exit with
 :class:`workbay_protocol.cli_contract.ExitCode`.
@@ -57,6 +63,7 @@ _RUNTIME_IMPORTS = {
     "bounded_handoff_read": ("workbay_handoff_mcp.shared_schema", "bounded_handoff_read"),
     "run_lane_reclaim_scan": (".lane_reclaim_scan", "run_lane_reclaim_scan"),
     "manage_worktree_lane": (".lanes", "manage_worktree_lane"),
+    "offload_pass_admission": (".orchestration.offload_pass_admission", None),
 }
 
 
@@ -86,7 +93,9 @@ class LaneVerbSpec:
 
 # Exported table for the Wave 2 permission generator ([SECD-01], [ARCH-13]).
 # ``reclaim-scan`` is read-only (query) without ``--lane-id`` nudge; passing
-# ``--lane-id`` triggers a nudge (action). ``close`` is always an action.
+# ``--lane-id`` triggers a nudge (action). ``close``, ``submit`` and ``collect``
+# are always actions: ``collect --ack-digest`` performs the irreversible
+# sealed -> collected write, so no query wildcard may cover it ([SECD-05]).
 LANE_VERB_SPECS: Mapping[str, LaneVerbSpec] = MappingProxyType(
     {
         "status": LaneVerbSpec(
@@ -126,6 +135,24 @@ LANE_VERB_SPECS: Mapping[str, LaneVerbSpec] = MappingProxyType(
             surface_class="query",
             description="Validate a wave DAG and compute a conflict-free frontier from input files.",
         ),
+        "preflight": LaneVerbSpec(
+            noun="lane",
+            verb="preflight",
+            surface_class="query",
+            description="Read-only offload admission probe: would a submit reserve this pass now?",
+        ),
+        "submit": LaneVerbSpec(
+            noun="lane",
+            verb="submit",
+            surface_class="action",
+            description="Reserve an offload pass (idempotent per request digest); writes a lane-receipt@1 row.",
+        ),
+        "collect": LaneVerbSpec(
+            noun="lane",
+            verb="collect",
+            surface_class="action",
+            description="Harvest a sealed offload pass receipt; --ack-digest durably acks (sealed -> collected).",
+        ),
     }
 )
 
@@ -137,7 +164,7 @@ LANE_VERB_SURFACE_CLASS: Mapping[str, SurfaceClass] = MappingProxyType(
 def verb_surface_class(verb: str, *, nudge: bool = False) -> SurfaceClass:
     """Return the effective surface class for a ``workbay lane`` verb."""
     spec = LANE_VERB_SPECS[verb]
-    if verb == "reclaim-scan" and nudge:
+    if nudge and spec.action_flags:
         return "action"
     return spec.surface_class
 
@@ -352,6 +379,26 @@ def _build_parser() -> _SafeJsonArgumentParser:
     plan_p.add_argument("--active-lanes", default=(), type=_active_lane_csv, help="One CSV record of active lane IDs.")
     plan_p.add_argument("--width", type=int, help="Maximum number of lanes to admit.")
     plan_p.add_argument("--json", action="store_true", help="Emit compact JSON (always on for this verb).")
+
+    # --- preflight / submit / collect (OffloadPassAdmission) ---
+    for verb in ("preflight", "submit", "collect"):
+        offload_p = subparsers.add_parser(verb, help=LANE_VERB_SPECS[verb].description)
+        _add_common_flags(offload_p, suppress_defaults=True)
+        offload_p.add_argument("--lane-id", required=True, help="Lane identifier.")
+        offload_p.add_argument("--pass-id", required=True, help="Offload pass identifier within the lane.")
+        offload_p.add_argument("--task-ref", default=None, help="Disambiguate a lane ID reused across tasks.")
+        if verb != "collect":
+            offload_p.add_argument(
+                "--owner", default=None, help="Submitting owner; must match the lane owner_agent when one is set."
+            )
+        if verb == "submit":
+            offload_p.add_argument(
+                "--request-digest", required=True, help="sha256:<hex> of the request; binds the pass_id."
+            )
+        if verb == "collect":
+            offload_p.add_argument(
+                "--ack-digest", default=None, help="Durably ack the harvested sealed digest (sealed -> collected)."
+            )
 
     return parser
 
@@ -661,8 +708,36 @@ def _inspect_lane(args: argparse.Namespace) -> dict:
     return finish(reason)
 
 
+_OFFLOAD_ENVELOPES = {
+    "preflight": ("preflight_envelope", ("owner",)),
+    "submit": ("submit_envelope", ("owner", "request_digest")),
+    "collect": ("collect_envelope", ("ack_digest",)),
+}
+
+
+def _offload_verb(args: argparse.Namespace) -> Mapping[str, Any]:
+    source = f"workbay lane {args.verb}"
+    admission = _runtime_hook("offload_pass_admission")
+    envelope_name, extra = _OFFLOAD_ENVELOPES[args.verb]
+    kwargs = {"lane_id": args.lane_id, "pass_id": args.pass_id, "task_ref": args.task_ref}
+    kwargs.update({name: getattr(args, name) for name in extra})
+    try:
+        db_path = _runtime_config(args).db_path
+        return getattr(admission, envelope_name)(db_path, **kwargs)
+    except admission.AdmissionError as exc:
+        return {"ok": False, "source": source, "error": {"kind": "usage", "message": str(exc)}}
+    except (OSError, TimeoutError, sqlite3.OperationalError) as exc:
+        return {
+            "ok": False,
+            "source": source,
+            "error": {"kind": "unavailable", "reason": "handoff_db_unavailable", "exc_type": type(exc).__name__},
+        }
+
+
 def _dispatch_verb(args: argparse.Namespace) -> Mapping[str, Any]:
     verb = args.verb
+    if verb in _OFFLOAD_ENVELOPES:
+        return _offload_verb(args)
     if verb == "inspect":
         return _inspect_lane(args)
     if verb == "reclaim-scan":

@@ -12,6 +12,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, NotRequired, TypedDict, get_args
@@ -1313,7 +1314,7 @@ def _build_review_prompt(
         'hold the review. Set impact to "blocking" only when a realistic operator or production path (normal use, '
         "ordinary concurrency, an ordinary crash or restart, input the system actually produces) loses or corrupts "
         "data, deletes unintegrated work, hangs, crashes, leaks a secret or privilege, or makes an existing test red. "
-        'Name that path in the description. Use "follow_up" for everything else: adversarial setups no real '
+        'Name that path in the description. Use "follow_up" for everything else: contrived synthetic setups no real '
         "workflow produces, hardening, defense in depth, style, naming, missing extra tests, and docs. Do not raise "
         "a severity to make an edge case blocking. "
         'Set origin to "listed_open" for a listed prior finding that is still open, "pre_existing" for a defect '
@@ -2457,6 +2458,156 @@ def _detached_review_pass_id(
     return f"review-{pass_digest}"
 
 
+
+class _ReviewTurnProgress:
+    """Forward adapter progress to the caller, naming turn telemetry as the review phase.
+
+    Adapters emit ``SUBAGENT_TURN_COMPLETE`` with a hard-coded
+    ``phase='execution'``, so the worker daemon's consumer booked review spend as
+    execution spend. Every turn this runner drives is a review turn, so the event
+    is re-stamped ``phase='review'``; ``usage_seen`` tells ``run_review`` the
+    caller already received (and records) this turn's usage, so it is never
+    recorded twice.
+    """
+
+    def __init__(self, callback: Callable[..., None] | None) -> None:
+        self._callback = callback
+        self.usage_seen = False
+
+    def __call__(self, event: Any, **kwargs: Any) -> None:
+        from workbay_handoff_mcp.enums import WorkerEventName  # noqa: PLC0415
+
+        if event == WorkerEventName.SUBAGENT_TURN_COMPLETE:
+            kwargs["phase"] = "review"
+            if isinstance(kwargs.get("token_usage"), dict):
+                self.usage_seen = True
+        if self._callback is not None:
+            self._callback(event, **kwargs)
+
+
+def _worker_daemon_module() -> Any:
+    """Bare-name-first resolution, mirroring ``offload_pass._worker_daemon_module``."""
+    module = sys.modules.get("worker_daemon")
+    if module is not None:
+        return module
+    from workbay_orchestrator_mcp.orchestration import worker_daemon  # noqa: PLC0415
+
+    return worker_daemon
+
+
+def _record_injected_canon_rules(
+    prompt: str,
+    *,
+    surface: str,
+    task_ref: str | None,
+    lane_id: str | None,
+    orchestrator_root: Path | None,
+    exclude_text: str = "",
+) -> str:
+    """Best-effort Stage-2 Canon telemetry via the one lane_prompt producer ([ARCH-13]).
+
+    The import sits inside the guard so even a producer import failure can
+    never fail or alter the review dispatch ([OBS-24][SECD-05]).
+    """
+    try:
+        from workbay_orchestrator_mcp.orchestration.lane_prompt import (
+            record_injected_canon_rules,
+        )
+
+        return record_injected_canon_rules(
+            prompt,
+            surface=surface,
+            task_ref=task_ref,
+            lane_id=lane_id,
+            orchestrator_root=Path(orchestrator_root) if orchestrator_root is not None else None,
+            exclude_text=exclude_text,
+        )
+    except Exception as exc:  # noqa: BLE001 - telemetry must never fail the review dispatch
+        logger.warning("canon injected telemetry skipped (%s): %s", surface, exc)
+        return "degraded"
+
+
+def _record_review_token_telemetry(
+    *,
+    orchestrator_root: Path,
+    task_ref: str,
+    lane_id: str,
+    session: str,
+    backend: str,
+    model: str | None,
+    reasoning_effort: str | None,
+    token_usage: dict[str, Any],
+    duration_seconds: float | None,
+) -> bool:
+    """One ``turn_metrics(phase='review')`` row for a review turn's observed usage (T2).
+
+    Best effort: telemetry never costs the review [AGT-10]; a skipped write is
+    logged, never silent [OBS-08].
+    """
+    try:
+        return bool(
+            _worker_daemon_module().record_phase_token_usage(
+                orchestrator_root=orchestrator_root,
+                task_ref=task_ref,
+                lane_id=lane_id,
+                session=session,
+                cycle=0,
+                phase="review",
+                backend=backend,
+                model=model,
+                token_usage=token_usage,
+                duration_seconds=duration_seconds,
+                requested_reasoning_effort=reasoning_effort,
+                effective_reasoning_effort=reasoning_effort,
+            )
+        )
+    except Exception as exc:  # noqa: BLE001 - telemetry never costs the review
+        logger.warning("review token telemetry skipped for %s/%s: %s", task_ref, lane_id, type(exc).__name__)
+        return False
+
+
+def _usage_count(token_usage: Mapping[str, Any] | None, key: str) -> int | None:
+    if not isinstance(token_usage, Mapping):
+        return None
+    for part in ("total", "last"):
+        breakdown = token_usage.get(part)
+        value = breakdown.get(key) if isinstance(breakdown, Mapping) else None
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            return value
+    return None
+
+
+def _stamp_review_run_usage(
+    review_run_id: str, *, token_usage: Mapping[str, Any] | None, duration_seconds: float | None
+) -> str:
+    """Fill the recorded ``review_runs`` row's ``input_tokens``/``output_tokens``/``wall_ms`` (T2).
+
+    The run row is written by the branch-judgment projection, which does not
+    carry the turn's measurements. This fill is COALESCE-only: it completes the
+    NULL columns of that one row and can never overwrite a value its writer
+    stored. Returns ``recorded`` / ``no_measurement`` / ``unavailable``.
+    """
+    input_tokens = _usage_count(token_usage, "input_tokens")
+    output_tokens = _usage_count(token_usage, "output_tokens")
+    wall_ms = int(round(duration_seconds * 1000)) if duration_seconds is not None and duration_seconds >= 0 else None
+    if input_tokens is None and output_tokens is None and wall_ms is None:
+        return "no_measurement"
+    try:
+        from workbay_handoff_mcp.shared_schema import _get_db_connection  # noqa: PLC0415
+
+        with _get_db_connection(begin_immediate=True) as conn:
+            conn.execute(
+                "UPDATE review_runs SET input_tokens = COALESCE(input_tokens, ?),"
+                " output_tokens = COALESCE(output_tokens, ?), wall_ms = COALESCE(wall_ms, ?)"
+                " WHERE review_run_id = ?",
+                (input_tokens, output_tokens, wall_ms, review_run_id),
+            )
+    except (sqlite3.Error, OSError, RuntimeError, ValueError) as exc:
+        logger.warning("review_runs usage stamp skipped for %s: %s", review_run_id, exc)
+        return "unavailable"
+    return "recorded"
+
+
 def run_review(
     *,
     worktree_path: Path,
@@ -2927,7 +3078,21 @@ def run_review(
         }
         _offload_pass_mod.write_pass_state(review_state_dir, detached_identity["pass_id"], review_gate_pass_state)
 
+    if existing_review_job is None:
+        # Stage-2 Canon usage telemetry, once per fresh dispatch (a resumed job
+        # already recorded its prompt). Citations only in the reviewed diff are
+        # the subject, not injected guidance. Best effort ([OBS-24][SECD-05]).
+        _record_injected_canon_rules(
+            prompt,
+            surface="review_prompt",
+            task_ref=task_ref,
+            lane_id=lane_id,
+            orchestrator_root=orchestrator_root,
+            exclude_text=unified_diff,
+        )
     adapter = get_adapter(backend_name, **adapter_kwargs)
+    review_progress = _ReviewTurnProgress(progress_callback)
+    review_exec_start = time.monotonic()
     result = adapter.execute(
         prompt=prompt,
         schema=REVIEW_OUTPUT_SCHEMA,
@@ -2936,12 +3101,30 @@ def run_review(
         reasoning_effort=reasoning_effort,
         speed=speed,
         env=env,
-        progress_callback=progress_callback,
+        progress_callback=review_progress if progress_callback is not None else None,
         orchestrator_root=mode_repo_root,
         remote_exec_selection=mode_selection,
         **({"detached_pass_begin": True} if nonblocking_detached else {}),
         **detached_identity,
     )
+    review_wall_seconds = round(time.monotonic() - review_exec_start, 3)
+    review_token_usage = getattr(result, "token_usage", None)
+    review_token_usage = review_token_usage if isinstance(review_token_usage, dict) else None
+    # T2 [OBS-24]: record the review turn's spend as soon as the adapter returns,
+    # before any refusal/transport early exit -- a refused review still spent it.
+    # A caller whose event consumer already recorded it owns that observation.
+    if review_token_usage is not None and not review_progress.usage_seen and orchestrator_root and task_ref:
+        _record_review_token_telemetry(
+            orchestrator_root=Path(orchestrator_root),
+            task_ref=task_ref,
+            lane_id=lane_id or "review",
+            session=session or f"{task_ref}-{lane_id or 'review'}",
+            backend=backend_name,
+            model=model_name,
+            reasoning_effort=reasoning_effort,
+            token_usage=review_token_usage,
+            duration_seconds=review_wall_seconds,
+        )
     raw_result = result.raw_payload
     if isinstance(raw_result, dict) and raw_result.get("outcome") == "remote_job_pending":
         pending_job_id = str(raw_result.get("job_id") or review_job_id or "")
@@ -3298,6 +3481,9 @@ def run_review(
             output["review_run_receipt"] = run
             if run["status"] == "recorded":
                 output["review_run_id"] = run["review_run_id"]
+                output["review_run_usage"] = _stamp_review_run_usage(
+                    run["review_run_id"], token_usage=review_token_usage, duration_seconds=review_wall_seconds
+                )
         if review_subject.get("kind") == "bounded" and final_result_path is not None and lane_id and branch:
             from workbay_orchestrator_mcp.orchestration.review_receipt_producer import publish_internal_receipt
 
@@ -3336,8 +3522,13 @@ def finalize_detached_review_gate(
     debug_file: Path | None = None,
     stream_file: Path | None = None,
     threat_model_pin: Mapping[str, Any] | None = None,
+    phases_file: Path | None = None,
 ) -> dict[str, Any]:
     """Validate and materialize a collected detached review/gate result under its original identity.
+
+    The review turn's observed spend is recorded as ``turn_metrics(phase='review')``
+    from the fetched artifacts -- also when the result itself is unreadable (T2/T4)
+    -- and carried on the output as ``token_usage`` / ``wall_ms``.
 
     The threat-model scope uses ``threat_model_pin`` when given, else the exact
     pin ``run_review`` persisted in ``review_gate_context`` at dispatch (never a
@@ -3377,9 +3568,50 @@ def finalize_detached_review_gate(
         else str(selection_mapping.get("mode") or "detached")
     )
 
+    def _record_detached_review_spend(token_usage: Any, *, result_outcome: str | None) -> dict[str, Any]:
+        if not isinstance(token_usage, dict):
+            return {}
+        usage = {**token_usage, "remote_job_id": job_id, "remote_job_attempt": attempt}
+        if result_outcome is not None:
+            usage["result_outcome"] = result_outcome
+        # Best effort [AGT-10][B2]: VM-authored numbers must never cost the
+        # collection; an unreadable interval is an unknown duration.
+        try:
+            seconds = _remote_exec_mod.remote_turn_duration_seconds(phases_file=phases_file, token_usage=usage)
+        except Exception as exc:  # noqa: BLE001 - telemetry never costs the collection
+            logger.warning("detached review duration skipped for %s: %s", job_id, type(exc).__name__)
+            seconds = None
+        if task_ref:
+            _record_review_token_telemetry(
+                orchestrator_root=Path(orchestrator_root),
+                task_ref=task_ref,
+                lane_id=lane_id or "review",
+                session=str(pass_state.get("session") or f"{task_ref}-{lane_id or 'review'}"),
+                backend=backend_name,
+                model=pass_state.get("model") if isinstance(pass_state.get("model"), str) else None,
+                reasoning_effort=(
+                    pass_state.get("reasoning_effort") if isinstance(pass_state.get("reasoning_effort"), str) else None
+                ),
+                token_usage=usage,
+                duration_seconds=seconds,
+            )
+        spend: dict[str, Any] = {"token_usage": usage}
+        if seconds is not None:
+            spend["wall_ms"] = int(round(seconds * 1000))
+        return spend
+
     backend_result = _remote_exec_mod._result_from_json(result_file) if result_file is not None else None
     if backend_result is None:
+        try:
+            salvaged = _remote_exec_mod.harvest_remote_token_usage(
+                debug_file=debug_file, stream_file=stream_file, backend_id=backend_name
+            )
+        except Exception as exc:  # noqa: BLE001 - telemetry never costs the collection
+            logger.warning("detached review spend harvest failed for %s: %s", job_id, type(exc).__name__)
+            salvaged = None
+        unavailable_spend = _record_detached_review_spend(salvaged, result_outcome="persisted_result_unavailable")
         return {
+            **unavailable_spend,
             "ok": False,
             "terminal": True,
             "kind": "review_gate",
@@ -3413,6 +3645,7 @@ def finalize_detached_review_gate(
         stream_file=stream_file,
         backend_id=backend_name,
     )
+    review_spend = _record_detached_review_spend(backend_result.token_usage, result_outcome=None)
     raw_result = dict(backend_result.raw_payload) if isinstance(backend_result.raw_payload, Mapping) else {}
     raw_result.update(
         {
@@ -3485,6 +3718,7 @@ def finalize_detached_review_gate(
         "remote_exec_mode": persisted_mode,
         "remote_exec_selection": selection_mapping,
         "final_result_path": final_result_path_str,
+        **review_spend,
     }
     if review_status == REVIEW_SKIPPED_UNPARSEABLE:
         output["review"] = REVIEW_SKIPPED_UNPARSEABLE

@@ -11,11 +11,11 @@ The canon lives in the [public repository](https://github.com/darce/heuristics-c
 ```json heuristics-canon-pin
 {
   "repository": "https://github.com/darce/heuristics-canon",
-  "release_tag": "v0.28.0",
+  "release_tag": "v0.31.1",
   "manifest": "meta/release-manifest.json",
   "manifest_schema": "heuristics-canon/release@5",
-  "release_commit": "ebf4b9d8b5e47b5aa1d3261643f88b305b7eb679",
-  "manifest_sha256": "6db0ea4cccad40fe8e2868c9f14a756a2f9f8bcf679effa40b331893f9a7eeea"
+  "release_commit": "9f4846db5c470765ee0342ced59b540a72a8363d",
+  "manifest_sha256": "c125b4a037b60105a4a2a1ad94f5eadcdcbc377227cbcf89948dab68ba96c559"
 }
 ```
 
@@ -65,7 +65,7 @@ or before deciding on or approving a change that touches any of these surfaces.
 
 Apply the gate based on the surface affected, regardless of the size of the change.
 Use the Quick check when the affected surface is uncertain.
-[v0.28.0 standalone gate](https://github.com/darce/heuristics-canon/blob/v0.28.0/GATE.md).
+[v0.31.1 standalone gate](https://github.com/darce/heuristics-canon/blob/v0.31.1/GATE.md).
 
 ## How to apply
 

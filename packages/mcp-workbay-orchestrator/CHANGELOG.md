@@ -3,6 +3,14 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.68] — 2026-12-10
+
+### Changed
+- Flipped all 5 remote OCI VM control-plane backends (including `claude-remote`) to detached execution by default (`VRE-06`), authenticated reserved detached completion receipts without self-hold, and settled non-zero detached exits cleanly (`ff-7`).
+- Fixed O(N) serial `git merge-base` hold-walk fallback in `review_cycle_holds.py` (`#68`), same-task replacement-branch lineage deadlocks, and Issue #65 exit-78 / detached `rc=75` refusal attribution.
+- Added VM CLI token telemetry sidecar parsing (`w1-d`), Stage-2 injected Canon rule usage telemetry hooks (`w2-c`), O(1) wave-scheduler conflict indexing, branch-reclaim deletion fixes (`w1-c`), and provider-safe review prompt wording (`#78`).
+- Hardened remote boundary preflight probes (`#66`), staging reaper liveness, AGY remote backend discovery, and repaired stale detached two-phase test harness fixtures.
+
 ## [0.3.67] — 2026-12-07
 
 ### Changed

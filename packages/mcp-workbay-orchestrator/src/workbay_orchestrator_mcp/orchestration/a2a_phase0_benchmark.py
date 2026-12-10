@@ -7,6 +7,14 @@ also replay the collected evidence without contacting either execution plane.
 Canon v0.27.1 [ARCH-07] Why beats how (write the ADR), Software Architecture:
 The Hard Parts, ch. 1. [PERF-06] Measure, don't guess (perf), A Philosophy
 of Software Design, ch. 20.
+
+ADR-010 Decision D3 (2026-12-08) lets a frozen plan waive Variant A and
+qualify Variant B alone against every frozen gate. Canon v0.31.1 [ARCH-08]
+Keep the existing stack until scale forces change (Observability Engineering,
+ch. 3). [API-09] Don't change it, add it (RESTful Web API Patterns and
+Practices Cookbook, ch. 2): the waiver fields are optional and default to the
+original A-versus-B comparison. [SECD-05] Fail-safe defaults (Security
+Engineering): a waived run that misses any gate retains the existing transport.
 """
 
 from __future__ import annotations
@@ -19,7 +27,7 @@ from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Protocol, TypeGuard
+from typing import Any, Protocol, TypeGuard, TypeVar
 
 _WIDTHS = (1, 2)
 _SCENARIOS = frozenset(range(1, 14))
@@ -27,6 +35,9 @@ _GATE_ROLES = frozenset({"astra-reviewer", "lint"})
 _PRESERVATION = frozenset({"holds", "review_proofs", "staged", "unstaged", "refs"})
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _VARIANTS = {"A": "docker-agent", "B": "direct CLI + A2A"}
+# Only ADR-010 (Decision D3) authorizes waiving the Variant A comparison.
+_WAIVER_REF = re.compile(r"ADR-010(?:#[a-z0-9]+(?:-[a-z0-9]+)*)?")
+_Subject = TypeVar("_Subject")
 
 
 def _count(value: int) -> bool:
@@ -67,15 +78,21 @@ class BenchmarkBudgets:
 
 @dataclass(frozen=True, slots=True)
 class BenchmarkPlan:
-    """The workload digest covers the repo, profiles, prompts, hosts and responder."""
+    """The workload digest covers the repo, profiles, prompts, hosts and responder.
+
+    A plan waives Variant A only with an ADR-010 reference and no Variant A
+    tuple. Otherwise both distinct tuples are frozen as before.
+    """
 
     release_owner: str
     workload_sha256: str
     a2a_protocol_version: str
     budgets: BenchmarkBudgets
-    variant_a_sha256: str
+    variant_a_sha256: str | None
     variant_b_sha256: str
     runs: int = 30
+    variant_a_waived: bool = False
+    variant_a_waiver_ref: str | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -86,6 +103,16 @@ class BenchmarkPlan:
             or self.runs < 30
         ):
             raise ValueError("benchmark needs a frozen workload, release owner, protocol pin and at least 30 runs")
+        if type(self.variant_a_waived) is not bool:
+            raise ValueError("benchmark variant A waiver must be a boolean")
+        if self.variant_a_waived:
+            if not isinstance(self.variant_a_waiver_ref, str) or not _WAIVER_REF.fullmatch(self.variant_a_waiver_ref):
+                raise ValueError("a variant A waiver needs an ADR-010 waiver reference")
+            if self.variant_a_sha256 is not None or not _digest(self.variant_b_sha256):
+                raise ValueError("a variant A waiver freezes only the variant B version tuple")
+            return
+        if self.variant_a_waiver_ref is not None:
+            raise ValueError("a variant A waiver reference needs variant_a_waived")
         if (
             not _digest(self.variant_a_sha256)
             or not _digest(self.variant_b_sha256)
@@ -281,9 +308,24 @@ def _cold_start_probe(driver: BenchmarkDriver, plan: BenchmarkPlan, width: int, 
         return ColdStartSample(None, None)
 
 
-def run_benchmark(plan: BenchmarkPlan, *, variant_a: VariantDriver, variant_b: VariantDriver) -> dict[str, Any]:
-    """Run both variants at both widths and retain every fixed-responder observation."""
-    drivers = (("A", variant_a, plan.variant_a_sha256), ("B", variant_b, plan.variant_b_sha256))
+def _scored_variants(
+    plan: BenchmarkPlan, variant_a: _Subject | None, variant_b: _Subject
+) -> tuple[tuple[str, _Subject, str], ...]:
+    """Pair each variant the plan scores with its frozen tuple, refusing contradictory input."""
+    if plan.variant_a_waived:
+        if variant_a is not None:
+            raise ValueError("the plan waives variant A; refusing variant A input")
+        return (("B", variant_b, plan.variant_b_sha256),)
+    if variant_a is None or plan.variant_a_sha256 is None:
+        raise ValueError("variant A input is required unless the plan waives variant A")
+    return (("A", variant_a, plan.variant_a_sha256), ("B", variant_b, plan.variant_b_sha256))
+
+
+def run_benchmark(
+    plan: BenchmarkPlan, *, variant_a: VariantDriver | None = None, variant_b: VariantDriver
+) -> dict[str, Any]:
+    """Run each scored variant at both widths and retain every fixed-responder observation."""
+    drivers = _scored_variants(plan, variant_a, variant_b)
     for name, driver, expected in drivers:
         if (driver.version_tuple_sha256, driver.a2a_protocol_version) != (expected, plan.a2a_protocol_version):
             raise ValueError(f"variant {name} driver differs from the frozen version tuple")
@@ -308,7 +350,7 @@ def run_benchmark(plan: BenchmarkPlan, *, variant_a: VariantDriver, variant_b: V
             scenario_receipts=probe.scenario_receipts(plan),
             live_gate_receipts=probe.live_gate_receipts(plan),
         )
-    return evaluate_benchmark(plan, variants["A"], variants["B"])
+    return evaluate_benchmark(plan, variants.get("A"), variants["B"])
 
 
 def _percentiles(values: Sequence[int | None]) -> dict[str, int | None]:
@@ -488,9 +530,13 @@ def _a_regressions(plan: BenchmarkPlan, a: VariantEvidence, b: VariantEvidence, 
     return regressions
 
 
-def evaluate_benchmark(plan: BenchmarkPlan, variant_a: VariantEvidence, variant_b: VariantEvidence) -> dict[str, Any]:
-    """Apply §6 to both tuples and emit the evidence and decision rationale."""
-    variants = (("A", variant_a, plan.variant_a_sha256), ("B", variant_b, plan.variant_b_sha256))
+def evaluate_benchmark(
+    plan: BenchmarkPlan, variant_a: VariantEvidence | None, variant_b: VariantEvidence
+) -> dict[str, Any]:
+    """Apply §6 to each scored tuple and emit the evidence and decision rationale."""
+    variants = _scored_variants(plan, variant_a, variant_b)
+    if variant_a is None:
+        return _evaluate_waived(plan, variant_b, variants)
     receipt_failures = _receipt_failures(variants)
     scores = {
         name: _variant_report(plan, variant, expected_tuple, receipt_failures[name])
@@ -523,6 +569,27 @@ def evaluate_benchmark(plan: BenchmarkPlan, variant_a: VariantEvidence, variant_
     }
 
 
+def _evaluate_waived(
+    plan: BenchmarkPlan, variant_b: VariantEvidence, variants: Sequence[tuple[str, VariantEvidence, str]]
+) -> dict[str, Any]:
+    """Qualify B alone under ADR-010 Decision D3; any failed gate retains the existing transport."""
+    score = _variant_report(plan, variant_b, plan.variant_b_sha256, _receipt_failures(variants)["B"])
+    qualified = score["eligible"] is True
+    return {
+        "schema_version": 1,
+        "plan": asdict(plan),
+        "variant_names": {"B": _VARIANTS["B"]},
+        "variant_a_waived": True,
+        "variant_a_waiver_ref": plan.variant_a_waiver_ref,
+        "eligibility": {"B": qualified},
+        "recommendation": "B" if qualified else "retain_existing",
+        "reason": "b_qualified_variant_a_waived" if qualified else "no_eligible_variant",
+        "comparison": None,
+        "scores": {"B": score},
+        "evidence": {"B": asdict(variant_b)},
+    }
+
+
 def _read_variant(payload: Mapping[str, Any]) -> VariantEvidence:
     values = dict(payload)
     values["widths"] = {
@@ -549,7 +616,11 @@ def _read_variant(payload: Mapping[str, Any]) -> VariantEvidence:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("input", type=Path, help="JSON containing the frozen plan and evidence for A and B")
+    parser.add_argument(
+        "input",
+        type=Path,
+        help="JSON containing the frozen plan and evidence for A and B, or B alone under an ADR-010 waiver",
+    )
     args = parser.parse_args(argv)
     try:
         payload = json.loads(args.input.read_bytes())
@@ -557,7 +628,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         raw_plan["budgets"] = BenchmarkBudgets(**raw_plan["budgets"])
         plan = BenchmarkPlan(**raw_plan)
         evidence = payload["evidence"]
-        report = evaluate_benchmark(plan, _read_variant(evidence["A"]), _read_variant(evidence["B"]))
+        # Missing A fails closed in evaluate_benchmark unless the plan waives it.
+        variant_a = _read_variant(evidence["A"]) if "A" in evidence else None
+        report = evaluate_benchmark(plan, variant_a, _read_variant(evidence["B"]))
     except (OSError, AttributeError, KeyError, TypeError, ValueError) as exc:
         parser.error(f"invalid Phase 0 benchmark input ({type(exc).__name__})")
     json.dump(report, sys.stdout, sort_keys=True, allow_nan=False)

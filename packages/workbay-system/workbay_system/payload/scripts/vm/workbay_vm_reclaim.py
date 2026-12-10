@@ -66,6 +66,28 @@ VENV_PREFIX = ".venv-lane-"
 SANDBOX_BASE_PREFIX = ".workbay-sandbox-base-"
 SANDBOX_BASE_SIDECAR = re.compile(r"\.workbay-sandbox-base-([A-Za-z0-9-]+-[0-9a-f]{8})(?:\.tmp\..*)?\Z")
 ANALYSIS_TOMBSTONE = re.compile(r"\.reclaiming-[A-Za-z0-9-]+-[0-9a-f]{8}-[0-9]+-[0-9a-f]{16}\Z")
+# remote_agent.sh renames a lane cache .venv-lane-<key> to this rollback-only
+# staging name before its post-rename reference recheck. It is never a deletion
+# tombstone: recover() never deletes it, the census still reads it as a venv, and
+# crash recovery only renames it back (recover_cache_recheck_orphans). The key
+# is the producer's lane key, exactly as SANDBOX_BASE_SIDECAR and
+# ANALYSIS_TOMBSTONE require; any other shape fails closed (never renamed).
+CACHE_RECHECK_PREFIX = ".cache-recheck-"
+CACHE_RECHECK_TOMBSTONE = re.compile(r"\.cache-recheck-(?P<key>[A-Za-z0-9-]+-[0-9a-f]{8})-(?P<nonce>[0-9a-f]{16,64})\Z")
+# remote_agent.sh promotes a .cache-recheck-<key>-<nonce> staging dir to this
+# delete tombstone only after its post-rename recheck passed, then rmtree()s it
+# without a pending intent. recover_venv_reclaiming_tombstones finishes one a
+# crash left behind; it is never rolled back to the live name.
+VENV_RECLAIMING_TOMBSTONE = re.compile(
+    r"\.reclaiming-venv-lane-(?P<key>[A-Za-z0-9-]+-[0-9a-f]{8})-(?P<nonce>[0-9a-f]{16,64})\Z")
+CACHE_KEY_LOCKS = (".reap.lock", ".reap-sweep.lock", ".lane-lock-{key}", ".queue-publication.lock",
+                   ".lane-lease-{key}.lock")
+# last-run.json keeps a bounded sample of cache recovery rollbacks and holds.
+CACHE_RECHECK_REPORT_CAP = 32
+# *_held rows alarm in status; *_busy rows are routine lock contention with a
+# live owner and are reported without an alarm.
+CACHE_RECHECK_REPORT_KEYS = ("cache_recheck_rolled_back", "cache_recheck_held", "venv_tombstones_held",
+                             "cache_recheck_busy", "venv_tombstones_busy")
 IDLE_HOST_CATEGORIES = {"wbfix-": "host_wbfix", "wbscratch-": "host_wbscratch"}
 EXCLUDED = {"workbay-sandbox", "workbay-control-reviews"}
 FILE_CAP = 2 * 1024 * 1024
@@ -377,6 +399,11 @@ def inside(path, directory):
     return path == directory or directory in path.parents
 
 
+def lock_contended(exc):
+    """A busy lock means a live owner holds it: routine, never an alarm."""
+    return isinstance(exc, Refusal) and not isinstance(exc, ForeignOwner) and str(exc) == "lock_busy"
+
+
 def observed_lock_busy(info):
     """Observe flock holders through procfs without acquiring a job lock."""
     for line in Path("/proc/locks").read_text(encoding="utf-8").splitlines():
@@ -508,6 +535,7 @@ class DependencyCensus:
         self.walks = {}
         self.enumerations = {}
         self.excluded_opaque = []
+        self.resolved_absent = False
 
     def start(self):
         self.started = time.monotonic()
@@ -556,7 +584,10 @@ class DependencyCensus:
         With absent, a missing component is observed absence, not UNKNOWN: site
         skips such an entry. The lexical rest still names where the reference
         points, so an absent path inside a released tree still holds it.
+        resolved_absent records whether this call observed that absence (True)
+        or returned a target every component of which existed (False).
         """
+        self.resolved_absent = False
         pending = deque(path.absolute().parts[1:])
         # This Linux reclaimer has one filesystem namespace: // and / agree.
         current = Path("/")
@@ -577,6 +608,7 @@ class DependencyCensus:
             except (FileNotFoundError, NotADirectoryError):
                 if not absent:
                     raise
+                self.resolved_absent = True
                 return Path(os.path.normpath(candidate.joinpath(*pending))), traversed
             if stat.S_ISLNK(info.st_mode):
                 traversed.add(candidate)
@@ -972,6 +1004,62 @@ class DependencyCensus:
                     if runtime_path is not None and self.sandbox_root is not None:
                         self.installed_sources(runtime_path, targets)
 
+    def link_identity(self, entry, disappeared):
+        """Observe one symlink entry (inode revision and link text); a vanished or retyped entry is a race."""
+        try:
+            return entry.lstat(), os.readlink(entry)
+        except FileNotFoundError:
+            raise ValueError(disappeared) from None
+        except OSError as exc:
+            if exc.errno == errno.EINVAL:
+                raise ValueError(disappeared) from None
+            raise
+
+    def consumer(self, entry, targets, mode, disappeared):
+        """Resolve one enumerated top-level consumer entry first observed with mode.
+
+        A real directory that later disappears stays UNKNOWN. A symlink entry
+        resolves with absent=True, recording every link edge and the lexical
+        target exactly as an inner runtime slot does. Its destination being
+        observed absent by resolve itself proves only this entry borrows nothing
+        beyond those recorded targets (None), and only while the same link
+        (inode revision and text) still exists afterwards: a consumer renamed,
+        removed or replaced mid-observation is a race, never absence. So is a
+        destination resolve observed existing that then vanishes before it is
+        opened. Denied, looping, non-directory or wrong-type resolution still
+        raises: UNKNOWN.
+        """
+        if not stat.S_ISLNK(mode):
+            local = self.directory(entry, targets)
+            if local is None:
+                raise ValueError(disappeared)
+            return local
+        self.locate(entry, "directory_slot")
+        self.check()
+        before = self.link_identity(entry, disappeared)
+        if not stat.S_ISLNK(before[0].st_mode):
+            raise ValueError(disappeared)
+        target, traversed = self.resolve(entry, absent=True)
+        absent = self.resolved_absent
+        targets.update(traversed)
+        targets.add(target)
+        local = self.directory(target, targets, absent_link=absent)
+        if local is not None:
+            return local
+        if not absent:
+            # resolve saw this destination exist: its later absence is a
+            # removal or rename mid-observation, exactly as for a real directory.
+            raise ValueError(disappeared)
+        # Absence counts only for the very link observed above: a removed,
+        # renamed or replaced entry (inode reuse included) is a race.
+        self.locate(entry, "directory_slot")
+        self.check()
+        after = self.link_identity(entry, disappeared)
+        if (not stat.S_ISLNK(after[0].st_mode) or not same_file_revision(before[0], after[0])
+                or before[1] != after[1]):
+            raise ValueError(disappeared)
+        return None
+
     def collect(self, root):
         # One bounded observation generation per scan. Rechecks call lenders
         # without this object, creating a fresh generation under apply.lock.
@@ -997,9 +1085,12 @@ class DependencyCensus:
                         mode = child.lstat().st_mode
                         if not (stat.S_ISDIR(mode) or stat.S_ISLNK(mode)):
                             continue
-                        local = self.directory(child, targets)
+                        local = self.consumer(child, targets, mode, "consumer disappeared")
                         if local is None:
-                            raise ValueError("consumer disappeared")
+                            # Provably dangling top-level link: its link edges and
+                            # lexical target stay recorded; there is no tree to walk.
+                            self.observations.append((child, targets, None))
+                            continue
                         self.workspace(local, targets)
                         for name in SOURCE_PATHS:
                             source = self.directory(local / name, targets)
@@ -1014,11 +1105,12 @@ class DependencyCensus:
                                 # Namespace metadata is not a source slot. Only
                                 # an observed regular file is safely excluded;
                                 # symlinks and other types still need validation.
-                                if stat.S_ISREG(member.lstat().st_mode):
+                                member_mode = member.lstat().st_mode
+                                if stat.S_ISREG(member_mode):
                                     continue
-                                source = self.directory(member, targets)
+                                source = self.consumer(member, targets, member_mode, "source member disappeared")
                                 if source is None:
-                                    raise ValueError("source member disappeared")
+                                    continue
                                 self.workspace(source, targets)
                     except CensusLimit:
                         raise
@@ -1035,15 +1127,18 @@ class DependencyCensus:
                         mode = child.lstat().st_mode
                         if child.name == ".workbay-release" or stat.S_ISREG(mode):
                             continue
-                        local = self.directory(child, targets)
+                        local = self.consumer(child, targets, mode, "sandbox consumer disappeared")
                         if local is None:
-                            raise ValueError("sandbox consumer disappeared")
+                            self.observations.append((child, targets, None))
+                            continue
                         self.workspace(local, targets)
                         for name in SOURCE_PATHS:
                             source = self.directory(local / name, targets)
                             if source is not None:
                                 self.workspace(source, targets)
-                        if child.name.startswith(".venv-lane-"):
+                        # A cache staged for remote_agent.sh's post-rename recheck,
+                        # or orphaned there by a crash, is still a live venv.
+                        if child.name.startswith((VENV_PREFIX, CACHE_RECHECK_PREFIX)):
                             self.installed_sources(local, targets)
                     except CensusLimit:
                         raise
@@ -2349,7 +2444,7 @@ def extra_scratch_ancestors(directory, protected_roots, deadline, delete_stack=N
             break
         name = ancestor.name
         if (JOB_NAME.fullmatch(name) or IDLE_VM_NAME.fullmatch(name) or name == "workbay-sandbox"
-                or name.startswith((".reclaiming-", VENV_PREFIX))):
+                or name.startswith((".reclaiming-", VENV_PREFIX, CACHE_RECHECK_PREFIX))):
             raise Refusal("hold", "extra_scratch_managed_root")
         if terminal_unit_state(ancestor, deadline) is None:
             raise Refusal("hold", "enclosing_unit_active_or_unknown")
@@ -2537,6 +2632,10 @@ def idle_vm_retention(root, sandbox_root, *, unmarked_stale_hours=DEFAULT_UNMARK
     def category_for(directory):
         parent, name = directory.parent, directory.name
         if any(inside(path, directory) for path in protected) or inside(directory, state) or inside(directory, archive):
+            return None
+        if name.startswith(CACHE_RECHECK_PREFIX):
+            # Rollback-only cache staging (e.g. a lane key matching IDLE_GATE_NAME)
+            # is never idle scratch; only recover_cache_recheck_orphans touches it.
             return None
         if parent in (root, sandbox):
             category = job_category(name)
@@ -2941,13 +3040,201 @@ def lane_cleanup_record(receipt, completing_intent):
         fsync_dir(record.parent)
 
 
+def recover_cache_recheck_orphans(sandbox_root, summary=None):
+    """Roll an orphaned rollback-only cache staging dir back to its live name.
+
+    remote_agent.sh stages .venv-lane-<key> as .cache-recheck-<key>-<nonce>
+    before its post-rename reference recheck and always renames it back unless
+    that recheck passes. A crash between leaves the staging name behind. Under
+    the canonical sandbox locks, taken non-blocking (a busy lock means a live
+    cache pass or lane owns it), the only action is the rollback rename, and
+    only when the live name is absent. Nothing here ever deletes either name.
+    """
+    sandbox_root = Path(sandbox_root)
+    rolled_back, held, busy = [], [], []
+    try:
+        entries = sorted(sandbox_root.iterdir())
+    except FileNotFoundError:
+        entries = []
+    except OSError as exc:
+        # Unreadable root: nothing is touched; the hold is reported, not raised.
+        entries = []
+        held.append({"tombstone": None, "key": None, "reason": str(exc) or type(exc).__name__})
+    for staging in entries:
+        match = CACHE_RECHECK_TOMBSTONE.fullmatch(staging.name)
+        if not match:
+            continue
+        key = match["key"]
+        if "/" in key or key in {".", ".."} or staging.parent != sandbox_root:
+            continue
+        try:
+            info = staging.lstat()
+            if not stat.S_ISDIR(info.st_mode):
+                continue  # Never follow a symlink or touch a non-directory.
+            if info.st_uid != os.geteuid():
+                # The same owner fence as every other cache path: a foreign
+                # staging dir is never renamed into this user's live name.
+                held.append({"tombstone": staging.name, "key": key, "reason": "staging_owner_unknown"})
+                continue
+            with ExitStack() as stack:
+                for name in CACHE_KEY_LOCKS:
+                    idle_lock(sandbox_root / name.format(key=key), stack, True, create=True)
+                current = staging.lstat()
+                if not stat.S_ISDIR(current.st_mode):
+                    held.append({"tombstone": staging.name, "key": key, "reason": "staging_not_directory"})
+                    continue
+                if current.st_uid != os.geteuid():
+                    held.append({"tombstone": staging.name, "key": key, "reason": "staging_owner_unknown"})
+                    continue
+                live = sandbox_root / f"{VENV_PREFIX}{key}"
+                if os.path.lexists(live):
+                    # Two candidate caches: only an owner can decide; delete neither.
+                    held.append({"tombstone": staging.name, "key": key,
+                                 "reason": "ambiguous_cache_recheck_orphan"})
+                    if summary is not None:
+                        lane_hold(summary, key, "hold_recovery", "ambiguous_cache_recheck_orphan",
+                                  tombstone=staging.name)
+                    continue
+                # Producers create .venv-lane-<key> only under .lane-lock-<key>,
+                # held here, so the live name cannot appear before this rename.
+                os.rename(staging, live)
+                fsync_dir(sandbox_root)
+                rolled_back.append(staging.name)
+        except FileNotFoundError:
+            continue  # A concurrent owner already restored or consumed it.
+        except Refusal as exc:
+            # A busy lock is a live cache pass or lane: retry next pass, no
+            # alarm. An irregular lock path is an anomaly and is held.
+            row = {"tombstone": staging.name, "key": key, "reason": str(exc) or exc.kind}
+            (busy if lock_contended(exc) else held).append(row)
+        except (OSError, ValueError) as exc:
+            # ValueError: an unparseable /proc/locks line in observed_lock_busy.
+            held.append({"tombstone": staging.name, "key": key, "reason": str(exc) or type(exc).__name__})
+    if summary is not None:
+        if rolled_back:
+            summary.setdefault("cache_recheck_rolled_back", []).extend(rolled_back)
+        if held:
+            summary.setdefault("cache_recheck_held", []).extend(held)
+        if busy:
+            summary.setdefault("cache_recheck_busy", []).extend(busy)
+    return rolled_back
+
+
+def recover_venv_reclaiming_tombstones(sandbox_root, state, summary, limit, budget, retry_failed=False):
+    """Finish remote_agent.sh cache delete tombstones under the sandbox root.
+
+    remote_agent.sh renames .cache-recheck-<key>-<nonce> to
+    .reclaiming-venv-lane-<key>-<nonce> only after its post-rename reference
+    recheck passed, then deletes it without writing a pending-*.json intent. A
+    crash inside that rmtree leaves the tombstone, which recover() never visits
+    under the sandbox root. Under the canonical key locks, taken non-blocking (a
+    busy lock means a live reaper or lane owns it), finish the delete. Only an
+    owned real directory is removed; .cache-recheck-* is never touched here.
+    There is no intent-backed retry backoff, so retry_failed changes nothing.
+    """
+    del retry_failed  # every pass retries; nothing is deferred
+    sandbox_root = Path(sandbox_root)
+    held, busy, remaining = [], [], []
+    try:
+        entries = sorted(sandbox_root.iterdir())
+    except FileNotFoundError:
+        entries = []
+    except OSError as exc:
+        entries = []
+        held.append({"tombstone": None, "key": None, "reason": str(exc) or type(exc).__name__})
+    for tomb in entries:
+        match = VENV_RECLAIMING_TOMBSTONE.fullmatch(tomb.name)
+        if not match:
+            continue
+        key = match["key"]
+        if summary["recovered"] >= limit:
+            remaining.append(tomb.name)
+            continue
+        deleting = False
+        try:
+            info = tomb.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+                continue  # Never follow a symlink or touch a foreign or non-directory entry.
+            with ExitStack() as stack:
+                for name in CACHE_KEY_LOCKS:
+                    idle_lock(sandbox_root / name.format(key=key), stack, True, create=True)
+                current = tomb.lstat()
+                if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino) or not stat.S_ISDIR(current.st_mode):
+                    held.append({"tombstone": tomb.name, "key": key, "reason": "tombstone_changed"})
+                    continue
+                allocated, measurement_error = budget.size(tomb)
+                receipt = {
+                    "root": str(sandbox_root),
+                    "tombstone": tomb.name,
+                    "basename": f"{VENV_PREFIX}{key}",
+                    "owner": None,
+                    "released_at": None,
+                    "bytes_freed": allocated,
+                    "archive": None,
+                    "sha256": None,
+                    "skipped_evidence": [],
+                    "reclaim_id": f"{sandbox_root}/{tomb.name}",
+                    **({"measurement_error": measurement_error} if measurement_error else {}),
+                }
+                deleting = True
+                delete_tree(tomb)
+                fsync_dir(sandbox_root)
+                append_receipt(state, receipt)
+        except FileNotFoundError:
+            continue  # A concurrent reaper already finished it.
+        except ForeignOwner as exc:
+            summary.setdefault("recover_failed", []).append(tomb.name)
+            summary.setdefault("recover_blocked_foreign_owner", []).append(exc.diagnostic)
+            lane_hold(summary, key, "hold_recovery", "delete_failed", tombstone=tomb.name)
+            continue
+        except Refusal as exc:
+            # A busy lock: a live owner decides; retry next pass without an
+            # alarm. An irregular lock path is an anomaly and is held.
+            row = {"tombstone": tomb.name, "key": key, "reason": str(exc) or exc.kind}
+            (busy if lock_contended(exc) else held).append(row)
+            continue
+        except (OSError, ValueError) as exc:
+            # Only a failure inside the delete itself is a recover_failed
+            # tombstone; a lock or /proc/locks probe failure is a hold.
+            if deleting and os.path.lexists(tomb):
+                summary.setdefault("recover_failed", []).append(tomb.name)
+                lane_hold(summary, key, "hold_recovery", "delete_failed", tombstone=tomb.name)
+            held.append({"tombstone": tomb.name, "key": key, "reason": str(exc) or type(exc).__name__})
+            continue
+        summary["recovered"] += 1
+        summary.setdefault("venv_tombstones_recovered", []).append(tomb.name)
+        count_freed(summary, receipt)
+    if held:
+        summary.setdefault("venv_tombstones_held", []).extend(held)
+    if busy:
+        summary.setdefault("venv_tombstones_busy", []).extend(busy)
+    return remaining
+
+
+def cache_recovery_census(sandbox_root):
+    """Read-only count of rollback-only staging dirs and unfinished cache tombstones."""
+    counts = {"cache_recheck_orphans": 0, "venv_reclaiming_tombstones": 0}
+    try:
+        with os.scandir(sandbox_root) as stream:
+            for entry in stream:
+                if CACHE_RECHECK_TOMBSTONE.fullmatch(entry.name):
+                    counts["cache_recheck_orphans"] += 1
+                elif VENV_RECLAIMING_TOMBSTONE.fullmatch(entry.name):
+                    counts["venv_reclaiming_tombstones"] += 1
+    except OSError:
+        pass  # An absent or unreadable root reports nothing here; status never raises.
+    return counts
+
+
 def recover_lane_sandboxes(root, state, summary, limit, budget, retry_failed):
+    recover_cache_recheck_orphans(root, summary)
+    # After the rollback pass, which never deletes: then finish verified tombstones.
+    remaining = recover_venv_reclaiming_tombstones(root, state, summary, limit, budget, retry_failed)
     groups = {}
     for intent in state.glob("pending-*.json"):
         receipt = json.loads(read_regular(intent))
         if receipt.get("root") == str(root) and receipt.get("lane_sandbox_key"):
             groups.setdefault(receipt["lane_sandbox_key"], []).append((intent, receipt))
-    remaining = []
     for key, group in sorted(groups.items()):
         try:
             with ExitStack() as stack:
@@ -3377,8 +3664,17 @@ def status(
     if scanned["counts"].get("unclassified"):
         alarms.append("scan_incomplete")
     lanes = {}
-    lane_sandboxes(Path(sandbox_root or Path.home() / "workbay-sandbox").expanduser().absolute(),
-                   root, lanes, read_only=True, deadline=deadline)
+    sandbox_path = Path(sandbox_root or Path.home() / "workbay-sandbox").expanduser().absolute()
+    lane_sandboxes(sandbox_path, root, lanes, read_only=True, deadline=deadline)
+    # Rollback-only staging and unfinished cache tombstones are never silent:
+    # a failed or ambiguous rollback, or a delete that keeps failing, alarms.
+    cache_recovery = cache_recovery_census(sandbox_path)
+    if cache_recovery["cache_recheck_orphans"]:
+        alarms.append("cache_recheck_orphans")
+    if cache_recovery["venv_reclaiming_tombstones"]:
+        alarms.append("venv_tombstones_pending")
+    if any((last_run or {}).get(key) for key in ("cache_recheck_held", "venv_tombstones_held")):
+        alarms.append("cache_recovery_held")
     idle = idle_vm_retention(root, sandbox_root, deadline=deadline, unmarked_stale_hours=unmarked_stale_hours,
                              extra_scratch_globs=extra_scratch_globs)
     report_idle_candidates(scanned, idle)
@@ -3411,6 +3707,7 @@ def status(
         alarms.append("reclaim_starved")
     return {
         **lanes,
+        **cache_recovery,
         "idle_retention": idle,
         "schema": 1,
         "root": str(root),
@@ -3666,6 +3963,15 @@ def recover(root, state, summary, limit, budget, retry_failed=False, intents_onl
         # These tombstones are retried by the dispatch reaper under a lane lock.
         if ANALYSIS_TOMBSTONE.fullmatch(target.name):
             continue
+        # Rollback-only cache staging has passed no recheck; never delete it or
+        # anything below it, even when a malformed intent names it or a path
+        # inside it (recover_cache_recheck_orphans).
+        try:
+            parts = target.relative_to(root).parts
+        except ValueError:
+            parts = target.parts
+        if any(part.startswith(CACHE_RECHECK_PREFIX) for part in parts):
+            continue
         if summary["recovered"] >= limit:
             remaining.append(target.name)
             continue
@@ -3776,6 +4082,11 @@ def write_last_run(state, summary, trigger, started_at, error=None):
             **({"recover_blocked_foreign_owner": summary["recover_blocked_foreign_owner"]}
                if summary.get("recover_blocked_foreign_owner") else {}),
             **({"dependency_census": summary["dependency_census"]} if summary.get("dependency_census") else {}),
+            **{key: summary[key][:CACHE_RECHECK_REPORT_CAP]
+               for key in (*CACHE_RECHECK_REPORT_KEYS, "venv_tombstones_recovered") if summary.get(key)},
+            **({"cache_recheck_truncated": True}
+               if any(len(summary.get(key) or ()) > CACHE_RECHECK_REPORT_CAP
+                      for key in (*CACHE_RECHECK_REPORT_KEYS, "venv_tombstones_recovered")) else {}),
         },
     )
 

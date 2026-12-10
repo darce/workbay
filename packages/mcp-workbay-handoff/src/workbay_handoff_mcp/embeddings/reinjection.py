@@ -16,6 +16,7 @@ import numpy as np
 from .ranking import ScoredConceptVector, compose_anchor
 from .retrieval import (
     DEFAULT_RELATED_PRIOR_WORK_MIN_SCORE,
+    AnchorStatus,
     MemoryQuery,
     MemoryRanking,
     rank_memory,
@@ -192,9 +193,14 @@ class SemanticReinjectionResult:
     # Set when the packet was built from a linked/related task after the target
     # task had zero ranked candidates (cold-start fallback; PR-0105-03).
     fallback_scope: str | None = None
+    # Provenance of a task_ref anchor (C3 / #64). Additive: omitted from
+    # to_dict() while None so existing payloads keep their exact shape.
+    anchor_status: AnchorStatus | None = None
 
     def to_dict(self) -> dict[str, object]:
         payload = asdict(self)
+        if payload.get("anchor_status") is None:
+            payload.pop("anchor_status", None)
         return cast(
             "dict[str, object]",
             json.loads(json.dumps(payload, sort_keys=True, separators=(",", ":"))),
@@ -397,22 +403,37 @@ _DEGRADE_SKIP_REASONS: frozenset[str] = frozenset(
 )
 
 
+# Anchor states that explain an ``anchor_unavailable`` skip. Rendered next to
+# the reason so a pending embed is distinguishable from a missing or rejected
+# compaction anchor ([AGT-10]).
+_ANCHOR_UNAVAILABLE_DETAILS: frozenset[str] = frozenset({"embedding_pending", "no_compaction_row", "stale_or_corrupt"})
+
+
 def render_readable_relevant_lines(
     selected: Sequence[SelectedConcept],
     skip_reason: SkipReason | None = None,
     *,
     budget_chars: int | None = None,
+    anchor_status: AnchorStatus | None = None,
 ) -> list[str]:
-    """Render packed concepts, or a degradation line if it fits the budget."""
+    """Render packed concepts, or a degradation line if it fits the budget.
+
+    With ``anchor_status`` set on an ``anchor_unavailable`` skip, the line
+    names the anchor state; it falls back to the bare reason when the detailed
+    line does not fit the budget.
+    """
     if selected:
         lines = [RELEVANT_HEADER_LINE]
         for item in selected:
             lines.append(f"- {render_concept_label(item.label)}: {item.snippet}")
         return lines
     if skip_reason in _DEGRADE_SKIP_REASONS:
-        line = f"{RELEVANT_HEADER_LINE} skipped ({skip_reason})"
-        if budget_chars is None or len(line) <= budget_chars:
-            return [line]
+        candidates = [f"{RELEVANT_HEADER_LINE} skipped ({skip_reason})"]
+        if skip_reason == "anchor_unavailable" and anchor_status in _ANCHOR_UNAVAILABLE_DETAILS:
+            candidates.insert(0, f"{RELEVANT_HEADER_LINE} skipped ({skip_reason}: {anchor_status})")
+        for line in candidates:
+            if budget_chars is None or len(line) <= budget_chars:
+                return [line]
     return []
 
 
@@ -485,6 +506,7 @@ def pack_ranked_memory(
         chars_budget=budget,
         fallback_scope=ranking.fallback_scope,
         anchor_sources=anchor_sources,
+        anchor_status=ranking.anchor_status,
         effective_config=asdict(config),
     )
     if ranking.status == "provider_unavailable":

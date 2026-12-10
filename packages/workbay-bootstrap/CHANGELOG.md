@@ -3,6 +3,13 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.4.60] — 2026-12-10
+
+### Changed
+- Automatically advance strict `gitonly_closure_ref` pins on unambiguous package-mode forward upgrades while preserving fail-closed downgrade refusals.
+- Hardened MCP health lifecycle checks, `configured_hooks` AST pins for package-mode hook fallback and remote-CLI guard, and `adopt` worktree handling.
+- Updated `workbay-protocol` and `workbay-system` dependency floors for WorkBay v0.2.6.
+
 ## [0.4.59] — 2026-12-07
 
 ### Changed

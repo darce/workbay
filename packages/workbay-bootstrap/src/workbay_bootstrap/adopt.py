@@ -28,8 +28,10 @@ import json
 import os
 import shutil
 import subprocess
-from collections.abc import Callable
+import sys
+from collections.abc import Callable, Mapping
 from pathlib import Path
+from typing import Any
 
 # ``workbay_bootstrap.__init__`` re-exports the install *function*, which
 # shadows the submodule only under *attribute* access (``import ... as`` and
@@ -96,6 +98,31 @@ class OverlayNotMaterializedError(WorktreeError):
 
 class PackageSourceError(WorktreeError):
     """The installed workbay-system package cannot safely supply the overlay."""
+
+
+class AgyMcpConfigRefusedError(WorktreeError):
+    """The worktree's ``.agents/mcp_config.json`` carrier was refused (SECD-05).
+
+    Raised after the rest of the overlay is materialized, so a symlinked
+    ``.agents`` / destination never yields an "adopted" success (CLI exit 1).
+    """
+
+
+class McpVerificationFailedError(WorktreeError):
+    """Opted-in live MCP verification of the adopted worktree failed (OBS-08).
+
+    Raised *after* worktree adoption has completed on disk — the overlay is
+    adopted; only the post-adoption boot check failed. ``mcp_health_report``
+    carries the :class:`~workbay_bootstrap.mcp_health.McpLifecycleVerificationReport`
+    and ``receipt`` the adoption receipt (``ok=False``,
+    ``reason="mcp_health_failed"``, ``mcp_health`` attached). Both default to
+    ``None`` so ``McpVerificationFailedError(message)`` keeps working.
+    """
+
+    def __init__(self, message: str, *, report: Any = None, receipt: Mapping[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.mcp_health_report = report
+        self.receipt = receipt
 
 
 def _materialize_workbay_child(target: Path, primary: Path, child: str) -> bool:
@@ -378,6 +405,166 @@ def _adopt_cursor_mcp_ownership(target: Path, primary: Path) -> bool:
     return True
 
 
+_AGY_MCP_CONFIG_KIND = "agy_mcp_config"
+
+
+def _primary_agy_managed_entries(primary: Path) -> dict[str, object] | None:
+    """The primary's *managed* AGY MCP entries, or ``None`` to skip (API-09).
+
+    Gated on AGY ownership: only servers the primary's ledger records as
+    managed on the ``agy`` surface (``mcp_ownership.surfaces.agy``) — plus the
+    ledger's ``mcp_servers`` when the primary carries an effective AGY plugin
+    tree — are carried. A purely user-authored primary file, a missing or
+    unreadable ledger / file, or valid JSON without an ``mcpServers`` object
+    (e.g. ``{}``) is a clean skip, never a mid-adoption abort. Everything is
+    read through the pinned no-follow root descriptor (SEC-01).
+    """
+    from workbay_bootstrap.mcp_sync import (
+        _SURFACE_PATHS,
+        SurfacePathRefusalError,
+        _lock_mcp_configs,
+        _open_relative_regular_file,
+        _pin_consumer_root,
+        _preflight_ledger,
+        _read_mcp_ownership,
+    )
+
+    path = _SURFACE_PATHS["agy"]
+    try:
+        with _pin_consumer_root(primary) as source, _lock_mcp_configs(source, shared=True):
+            ledger = _preflight_ledger(source, tracked_only=True) or {}
+            owned = set(_read_mcp_ownership(source, ledger).surfaces.get("agy", {}))
+            declared = ledger.get("mcp_servers")
+            if _primary_has_effective_agy(primary) and isinstance(declared, list):
+                owned.update(name for name in declared if isinstance(name, str))
+            if not owned:
+                return None
+            with os.fdopen(_open_relative_regular_file(source.fd, path), "rb") as stream:
+                rendered = stream.read()
+    except (OSError, ValueError, SurfacePathRefusalError):
+        # Missing / unreadable / refused primary carrier or ledger: nothing
+        # managed to carry (SurfacePathRefusalError is a ValueError).
+        return None
+    try:
+        servers = json.loads(rendered).get("mcpServers")
+    except (ValueError, AttributeError):
+        return None
+    if not isinstance(servers, dict):
+        return None
+    managed = {name: entry for name, entry in servers.items() if name in owned}
+    return managed or None
+
+
+def _agy_doc_servers(raw: bytes | None) -> tuple[dict[str, object], dict[str, object]]:
+    """``(document, mcpServers)`` of a worktree carrier; malformed reads as empty.
+
+    Mirrors the agy renderer's ``_load_json_or_empty`` contract.
+    """
+    doc: object = {}
+    if raw:
+        try:
+            doc = json.loads(raw)
+        except (ValueError, UnicodeDecodeError):
+            doc = {}
+    if not isinstance(doc, dict):
+        doc = {}
+    servers = doc.get("mcpServers")
+    if not isinstance(servers, dict):
+        servers = {}
+    return doc, servers
+
+
+def _managed_entries_match(servers: Mapping[str, object], managed: Mapping[str, object]) -> bool:
+    return all(servers.get(name) == entry for name, entry in managed.items())
+
+
+def _materialize_agy_mcp_config(target: Path, primary: Path) -> dict[str, str] | None:
+    """Merge the primary's managed Antigravity MCP entries into ``target``.
+
+    ``registration.agy: root`` makes ``<workspace>/.agents/mcp_config.json`` the
+    sole AGY MCP carrier (DATA-14), and a linked worktree does not share that
+    gitignored file. Only the primary's *managed* entries
+    (:func:`_primary_agy_managed_entries`) are merged; worktree-local
+    third-party servers and other top-level keys survive untouched (DATA-14).
+    The result is published through the same pinned
+    ``O_DIRECTORY|O_NOFOLLOW`` atomic replace every MCP surface uses, so a
+    symlinked ``.agents`` / destination in the worktree is refused rather than
+    followed (SEC-01 / SECD-05). Ownership stays with the primary's ledger.
+    """
+    from workbay_bootstrap.mcp_sync import (
+        _SURFACE_PATHS,
+        SurfacePathRefusalError,
+        _lock_mcp_configs,
+        _McpOwnership,
+        _pin_consumer_root,
+        _pin_contained_parent,
+        _publish_mcp_surface,
+    )
+
+    path = _SURFACE_PATHS["agy"]
+    managed = _primary_agy_managed_entries(primary)
+    if managed is None:
+        return None
+    try:
+        with (
+            _pin_consumer_root(target) as pinned,
+            _lock_mcp_configs(pinned),
+            _pin_contained_parent(pinned, path, create=True) as contained,
+        ):
+            parent_fd, dest_name, _dest, _validate = contained
+            try:
+                with os.fdopen(_open_dest_no_follow(parent_fd, dest_name), "rb") as stream:
+                    current: bytes | None = stream.read()
+            except FileNotFoundError:
+                current = None
+            doc, servers = _agy_doc_servers(current)
+            if current is not None and _managed_entries_match(servers, managed):
+                return {"path": path, "action": "unchanged", "kind": _AGY_MCP_CONFIG_KIND}
+            servers.update(managed)
+            doc["mcpServers"] = servers
+            rendered = (json.dumps(doc, indent=2) + "\n").encode("utf-8")
+            _publish_mcp_surface(pinned, "agy", contained, rendered, _McpOwnership(), None)
+    except SurfacePathRefusalError as exc:
+        return {"path": path, "action": "invalid_surface_path", "kind": _AGY_MCP_CONFIG_KIND, "message": str(exc)}
+    return {
+        "path": path,
+        "action": "created" if current is None else "updated",
+        "kind": _AGY_MCP_CONFIG_KIND,
+    }
+
+
+def _open_dest_no_follow(parent_fd: int, name: str) -> int:
+    from workbay_bootstrap.mcp_sync import SurfacePathRefusalError
+
+    try:
+        return os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise SurfacePathRefusalError(f"refusing non-regular or symlink destination: {name}") from exc
+
+
+def _agy_mcp_config_drifts(target: Path, primary: Path) -> bool:
+    """True when a managed primary AGY entry is missing or different in ``target``.
+
+    Only the primary's *managed* entries are compared: worktree-local
+    third-party servers are never drift. A missing or symlinked worktree
+    carrier is drift; a primary with nothing managed (unowned, missing,
+    unreadable or ``mcpServers``-less file) never reports drift here.
+    """
+    managed = _primary_agy_managed_entries(primary)
+    if managed is None:
+        return False
+    dest = target / ".agents" / "mcp_config.json"
+    if dest.is_symlink() or (target / ".agents").is_symlink() or not dest.is_file():
+        return True
+    try:
+        raw = dest.read_bytes()
+    except OSError:
+        return True
+    return not _managed_entries_match(_agy_doc_servers(raw)[1], managed)
+
+
 def _link_drifts(
     target_path: Path,
     expected_src: Path,
@@ -490,6 +677,9 @@ def _compute_drift(target: Path, primary: Path, clone: Path) -> list[str]:
     ):
         drift.append(AGY_PLUGINS_POINTER_PATH.as_posix())
 
+    if _agy_mcp_config_drifts(target, primary):
+        drift.append(".agents/mcp_config.json")
+
     return drift
 
 
@@ -499,6 +689,9 @@ def adopt_worktree(
     primary: Path | None = None,
     check: bool = False,
     agy_activation: Callable[[Path, Path], dict[str, str]] | None = None,
+    verify_mcp: bool | None = None,
+    verify_mcp_timeout_s: float = 60.0,
+    verify_mcp_strict: bool = True,
 ) -> dict[str, object]:
     """Adopt (or check) the bootstrap overlay into a linked worktree.
 
@@ -509,6 +702,17 @@ def adopt_worktree(
             omitted (:func:`primary_overlay_root`).
         check: When True, report drift (``ok``/``drift``) without writing.
         agy_activation: Optional repair callback that also reconciles the local ledger.
+        verify_mcp: After a successful apply, boot every managed MCP server
+            (``mcp_health.verify_installed_mcp_servers``) and attach the report
+            as ``mcp_health``; a failure turns the receipt ``ok=False`` with
+            ``reason="mcp_health_failed"``. ``None`` reads
+            ``WORKBAY_BOOTSTRAP_VERIFY_MCP=1``. Never runs under ``check``.
+        verify_mcp_timeout_s: Per-server boot budget (CAL-02; default 60s).
+        verify_mcp_strict: When verification runs and fails, raise
+            :class:`McpVerificationFailedError` (a ``WorktreeError``; the CLI
+            prints it to stderr and exits ``1``). Default ``True`` — fail
+            closed (OBS-08 / SECD-05). Pass ``False`` to only record the
+            failure on the receipt (diagnostics then go to stderr).
 
     Returns:
         A receipt dict with ``adopted``, ``check``, ``ok``, ``drift``, ``reason``,
@@ -518,6 +722,10 @@ def adopt_worktree(
         OverlayNotMaterializedError: the resolved primary has no overlay to adopt.
         PackageSourceError: the primary uses an unavailable or unsafe package source.
         OverlayMarkerNotFoundError / NotAGitRepositoryError: from resolution.
+        AgyMcpConfigRefusedError: the worktree's ``.agents/mcp_config.json``
+            carrier was refused (symlink / containment escape), raised after
+            the rest of the overlay is materialized.
+        McpVerificationFailedError: opted-in, strict MCP verification failed.
     """
     target = Path(target).resolve()
 
@@ -616,6 +824,9 @@ def adopt_worktree(
         if cursor_mcp is not None:
             configs.append(cursor_mcp)
         configs.append(write_plugin_activation("cursor", target, clone=clone))
+    agy_mcp = _materialize_agy_mcp_config(target, primary)
+    if agy_mcp is not None:
+        configs.append(agy_mcp)
     makefile_include = _ensure_consumer_makefile_include(target)
     # _set_git_hooks_path is worktree-aware: for a linked worktree (.git is a
     # file) it writes core.hooksPath with --worktree, never touching the primary.
@@ -625,7 +836,7 @@ def adopt_worktree(
     # .gitignore predates the managed block (idempotent / already_present).
     gitignore = _ensure_consumer_gitignore_block(target)
 
-    return {
+    receipt: dict[str, object] = {
         "adopted": True,
         "check": False,
         "ok": True,
@@ -640,3 +851,50 @@ def adopt_worktree(
         "hooks": hooks,
         "gitignore": gitignore,
     }
+    if agy_mcp is not None and agy_mcp["action"] == "invalid_surface_path":
+        # Fail safe (SECD-05): a refused carrier is never reported as adopted —
+        # the CLI would otherwise print "adopted overlay" and exit 0.
+        raise AgyMcpConfigRefusedError(
+            f"refused {agy_mcp['path']} in {target}: {agy_mcp.get('message', 'invalid surface path')}"
+        )
+    _verify_adopted_mcp(
+        target, receipt, verify_mcp=verify_mcp, timeout_s=verify_mcp_timeout_s, strict=verify_mcp_strict
+    )
+    return receipt
+
+
+def _verify_adopted_mcp(
+    target: Path,
+    receipt: dict[str, object],
+    *,
+    verify_mcp: bool | None,
+    timeout_s: float,
+    strict: bool = True,
+) -> None:
+    """Live MCP boot verification of a freshly adopted worktree (OBS-08).
+
+    Runs after worktree adoption has completed on disk. A failure flips the receipt (``ok=False``, ``reason="mcp_health_failed"``)
+    and, under ``strict``, raises :class:`McpVerificationFailedError` carrying
+    ``format_diagnostics()`` plus ``mcp_health_report`` / ``receipt`` (the
+    adopted overlay stays on disk); otherwise the diagnostics go to stderr.
+    """
+    from workbay_bootstrap.mcp_sync import _verify_mcp_requested
+
+    if not (_verify_mcp_requested(verify_mcp) and receipt.get("adopted") and receipt.get("ok")):
+        return
+    from workbay_bootstrap.mcp_health import verify_installed_mcp_servers
+
+    report = verify_installed_mcp_servers(target, timeout_s=timeout_s)
+    receipt["mcp_health"] = report.as_dict()
+    if report.ok:
+        return
+    receipt["ok"] = False
+    receipt["reason"] = "mcp_health_failed"
+    if strict:
+        raise McpVerificationFailedError(
+            "worktree adopted on disk; post-adoption MCP server verification failed:\n"
+            f"{report.format_diagnostics()}",
+            report=report,
+            receipt=receipt,
+        )
+    print(report.format_diagnostics(), file=sys.stderr)

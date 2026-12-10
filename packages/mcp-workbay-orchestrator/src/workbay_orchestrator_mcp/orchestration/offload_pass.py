@@ -47,7 +47,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
 from dataclasses import field as dataclass_field
@@ -1585,6 +1585,70 @@ def _zero_execution_tokens() -> dict[str, Any]:
     }
 
 
+_DETACHED_PRE_MODEL_DEFER_REASONS = frozenset({"vm_admission_refused", "rescue_pending"})
+
+
+def _detached_pre_model_deferral_accounting(
+    job: Mapping[str, Any], pass_state: Mapping[str, Any], *, backend_id: str
+) -> dict[str, Any] | None:
+    """Zero-execution history for a detached job the VM deferred before its model.
+
+    Issue #65 deadlock: a detached exit-75 terminal published ``status=done``
+    without ``dispatch_receipt``/``tokens``, so every later history fold read
+    the lane as doubtful forever.
+
+    What certifies zero execution: the zero-turn certification rests on one
+    script invariant, ``rc == 75 => pre-model``. scripts/remote_agent.sh exits
+    75 only before the model runner is bound (``_lane_scope_bind_runner``) and
+    never between that bind and ``model_process_started``. A static scan in
+    test_issue65_remote_exec_exit78_and_detached_rc75.py pins that invariant
+    for the post-bind region only as far as it reaches: literal and quoted
+    75/78 exits (shell and Python forms), non-literal shell exits other than
+    the allow-listed, source-bounded dynamic statuses, and calls to pre-bind
+    helpers whose bodies (transitively) contain a literal or quoted 75/78
+    form. It does NOT pin a pre-bind helper that forwards a dynamic status
+    (``return "$rc"``) nor a ``set -e`` (errexit) child whose 75/78 status
+    propagates as the script's exit; those stay review-enforced. This
+    function is only as sound as that pin plus review. Nothing here observes
+    the VM directly.
+
+    The remaining checks are fail-closed defense-in-depth guards, not the
+    proof: an exact integer rc 75 receipt, no supervisor failure, no loss, an
+    explicitly recorded pre-model ``defer_reason`` (as ``mark_native_done``
+    always stamps; a missing or empty one returns ``None``), and a pass record
+    whose ``progress`` shows no in-flight model call or observed usage. Any
+    guard tripping returns ``None`` and keeps the fail-closed doubtful
+    accounting [SECD-05].
+    """
+    rc = job.get("rc")
+    if type(rc) is not int or rc != 75:
+        return None
+    if (
+        job.get("stage") not in {"done", "completed"}
+        or job.get("supervisor_failure") is True
+        or job.get("loss_cause") is not None
+        or job.get("remote_state") == "lost"
+        or job.get("defer_reason") not in _DETACHED_PRE_MODEL_DEFER_REASONS
+    ):
+        return None
+    progress = pass_state.get("progress")
+    if progress is not None:
+        if not isinstance(progress, dict):
+            return None
+        if (
+            progress.get("model_call_in_flight") is not None
+            or progress.get("tokens_observed") is True
+            or progress.get("observed_tokens") not in (None, 0)
+        ):
+            return None
+    receipt = {**_zero_execution_receipt(), "backend_id": backend_id or None, "routing_effective": None}
+    return {
+        "dispatch_receipt": receipt,
+        "tokens": {**_zero_execution_tokens(), "cumulative_total": 0},
+        "model_dispatched": False,
+    }
+
+
 def _preflight_terminal_with_history(
     published: dict[str, Any], previous_record: dict[str, Any] | None
 ) -> dict[str, Any]:
@@ -2780,6 +2844,83 @@ def _refuse_detached_result(result_payload: dict[str, Any], raw_payload: dict[st
     result_payload["blockers"] = blockers
 
 
+
+def _salvaged_detached_token_usage(
+    paths: Mapping[str, Path], *, backend_id: Any, result_outcome: str
+) -> dict[str, Any] | None:
+    """Observed usage from a detached job's fetched artifacts when its result is unusable (T4).
+
+    Never raises: a telemetry harvest must not cost the collection [AGT-10].
+    """
+    from workbay_orchestrator_mcp.orchestration.adapters import remote_exec  # noqa: PLC0415
+
+    try:
+        usage = remote_exec.harvest_remote_token_usage(
+            debug_file=paths.get("debug"),
+            stream_file=paths.get("stream"),
+            backend_id=backend_id if isinstance(backend_id, str) else None,
+        )
+    except Exception as exc:  # noqa: BLE001 - telemetry never costs the collection
+        logger.warning("salvaged token usage harvest failed (%s): %s", result_outcome, type(exc).__name__)
+        return None
+    if usage is None:
+        return None
+    return {**usage, "result_outcome": result_outcome}
+
+
+
+def _record_refused_detached_spend(
+    job_record: Mapping[str, Any],
+    *,
+    orchestrator_root: Path,
+    worktree_path: Path,
+    task_ref: str,
+    lane_id: str,
+    session: str,
+    backend: str,
+    model: str | None,
+    job_id: str,
+    attempt: Any,
+    result_outcome: str,
+) -> bool:
+    """Record a refused detached job's observed spend without installing its result (T4).
+
+    The refusal returns before ``_install_detached_result`` runs, which is the
+    only other place a detached job's usage is promoted. The writer dedupes on
+    ``remote_job_id``/``remote_job_attempt``, so a replayed refusal records once.
+    Best effort: returns whether a row was handed to the writer, never raises.
+    """
+    from workbay_orchestrator_mcp.orchestration.adapters import remote_exec  # noqa: PLC0415
+
+    try:
+        spec = job_record.get("spec")
+        spec = spec if isinstance(spec, Mapping) else {}
+        job_backend = str(spec.get("backend") or backend)
+        paths = _detached_artifact_paths(spec.get("argv"), worktree_path)
+        usage = _salvaged_detached_token_usage(paths, backend_id=job_backend, result_outcome=result_outcome)
+        if usage is None:
+            return False
+        usage = {**usage, "remote_job_id": job_id, "remote_job_attempt": attempt}
+        duration = remote_exec.remote_turn_duration_seconds(phases_file=paths.get("phases"), token_usage=usage)
+        return bool(
+            _worker_daemon_module().record_phase_token_usage(
+                orchestrator_root=orchestrator_root,
+                task_ref=task_ref,
+                lane_id=lane_id,
+                session=session,
+                cycle=0,
+                phase="execution",
+                backend=job_backend,
+                model=model,
+                token_usage=usage,
+                duration_seconds=duration,
+            )
+        )
+    except Exception as exc:  # noqa: BLE001 - telemetry never costs the refusal
+        logger.warning("refused detached job %s spend not recorded: %s", job_id, type(exc).__name__)
+        return False
+
+
 def _install_detached_result(
     *,
     run_ctx: Any,
@@ -2813,6 +2954,14 @@ def _install_detached_result(
             "merge_ready": False,
             "raw_payload": {"outcome": "transport_failure", "failure_reason": "detached_result_unavailable"},
         }
+        # T4 [OBS-24][OBS-08]: no readable result is not no spend. The stream and
+        # debug artifacts were fetched either way; record what they observed,
+        # labelled with the failure so the row never implies a completed turn.
+        salvaged_usage = _salvaged_detached_token_usage(
+            paths, backend_id=spec.get("backend"), result_outcome="detached_result_unavailable"
+        )
+        if salvaged_usage is not None:
+            result_payload["token_usage"] = salvaged_usage
     else:
         backend_result = remote_exec._stamp_backend_result_token_usage(
             backend_result,
@@ -2933,9 +3082,31 @@ def _install_detached_result(
     # Harvesting a transport result is not evidence of paid model entry.
     run_ctx.current_process_ran = (raw_payload.get("source_provenance") or {}).get("model_process_started") is True
     run_ctx.event_turn_usage_seen = False
-    config = getattr(run_ctx, "config", None)
-    if config is not None:
-        _worker_daemon_module()._maybe_record_result_token_telemetry(config=config, ctx=run_ctx, result=result_payload)
+    # T3: the attached path times the adapter call; this path never makes it, so
+    # the interval comes from VM evidence (the phases record, then the CLI
+    # envelope's duration_ms). A stale value from another exec must not be
+    # attributed to this job, hence the unconditional reset first.
+    run_ctx.last_exec_duration_seconds = None
+    # The result is already durably installed above. Telemetry over
+    # VM-authored numbers is best effort and must never turn that installed
+    # result into a failed collection [AGT-10][B2].
+    try:
+        run_ctx.last_exec_duration_seconds = remote_exec.remote_turn_duration_seconds(
+            phases_file=paths.get("phases"),
+            token_usage=(
+                result_payload.get("token_usage") if isinstance(result_payload.get("token_usage"), dict) else None
+            ),
+        )
+        config = getattr(run_ctx, "config", None)
+        if config is not None:
+            _worker_daemon_module()._maybe_record_result_token_telemetry(
+                config=config,
+                ctx=run_ctx,
+                result=result_payload,
+                duration_seconds=run_ctx.last_exec_duration_seconds,
+            )
+    except Exception as exc:  # noqa: BLE001 - telemetry never costs an installed result
+        logger.warning("detached job %s token telemetry skipped: %s", job_id, type(exc).__name__)
     # The result artifact carries observed usage even if metrics recording was skipped.
     token_usage = result_payload.get("token_usage")
     if not getattr(run_ctx, "cumulative_tokens", 0) and isinstance(token_usage, dict):
@@ -12163,6 +12334,109 @@ def _concrete_turn_effort(
     return default_effort_for_model(backend, model or "")
 
 
+def _short_branch_name(value: Any) -> str | None:
+    if not isinstance(value, str) or not value:
+        return None
+    return value[len("refs/heads/") :] if value.startswith("refs/heads/") else value
+
+
+def _authenticate_detached_completion_receipt(
+    worktree_path: Path,
+    cycle_id: str,
+    *,
+    cycle_branch: str,
+    kind: str,
+    task_ref: str,
+    lane_id: str,
+    pass_id: str,
+    accepted: Mapping[str, Any],
+    job_record: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Authenticate the reservation a detached completion settles, without re-admitting it.
+
+    Completion consumes the begin phase's already-reserved receipt. Re-running
+    new-dispatch holder admission (``canonical_subject``) would find this very
+    receipt as an overlapping holder on any branch with unlanded commits and
+    refuse against itself, stranding the paid result and the reservation
+    (decision 53775). Instead every binding the receipt froze at reservation is
+    re-checked against the live worktree and the pass/job records; any missing,
+    corrupt or disagreeing field fails closed. Canon v0.31.1 [SECD-05] Fail-safe
+    defaults (Security Engineering); [DATA-14].
+    """
+    from .review_cycle_dispatch import _receipt_path  # noqa: PLC0415
+
+    path = _receipt_path(Path(worktree_path), cycle_id)
+    if not path.is_file():
+        raise ValueError("review_cycle_completion_receipt_missing")
+    receipt = json.loads(path.read_text())
+    if not isinstance(receipt, dict):
+        raise ValueError("review_cycle_completion_receipt_invalid")
+    identity = receipt.get("identity")
+    decision = receipt.get("decision")
+    if (
+        not isinstance(identity, dict)
+        or identity.get("dispatch_id") != cycle_id
+        or not isinstance(identity.get("subject_branch"), str)
+        or not identity["subject_branch"]
+        or identity.get("kind") != kind
+    ):
+        raise ValueError("review_cycle_completion_receipt_invalid")
+    if (
+        receipt.get("settlement_owner") != "engine"
+        or not isinstance(decision, dict)
+        or decision.get("status") != "reserved"
+    ):
+        raise ValueError("review_cycle_completion_receipt_unowned")
+    subject = identity["subject_branch"]
+
+    # Branch binding: the live checkout must still be the branch the receipt
+    # reserved from. Every recorded source spelling must agree; with no source
+    # recorded (a bare legacy reservation) the subject itself is the branch.
+    branch = _short_branch_name(cycle_branch)
+    managed_source = receipt.get("managed_source")
+    if managed_source is not None and not isinstance(managed_source, dict):
+        raise ValueError("review_cycle_completion_receipt_invalid")
+    recorded_branches = [
+        value
+        for value in (
+            receipt.get("source_branch"),
+            managed_source.get("branch") if isinstance(managed_source, dict) else None,
+        )
+        if value is not None
+    ]
+    spec = job_record.get("spec") if isinstance(job_record, Mapping) else None
+    if isinstance(spec, Mapping) and spec.get("branch") is not None:
+        recorded_branches.append(spec.get("branch"))
+    if not recorded_branches:
+        recorded_branches = [subject]
+    if branch is None or any(_short_branch_name(value) != branch for value in recorded_branches):
+        raise ValueError("review_cycle_completion_subject_mismatch")
+    # A subject already published for this pass must be the receipt's subject.
+    recorded_subject = accepted.get("review_cycle_subject_branch")
+    if isinstance(recorded_subject, str) and recorded_subject and recorded_subject != subject:
+        raise ValueError("review_cycle_completion_subject_mismatch")
+
+    # Identity binding: host-frozen managed identity, when present, must name
+    # exactly this task, lane, pass and worktree.
+    managed = receipt.get("managed_identity")
+    if managed is not None:
+        if not isinstance(managed, dict):
+            raise ValueError("review_cycle_completion_identity_mismatch")
+        expected = {"task_ref": task_ref, "lane_id": lane_id, "pass_id": pass_id}
+        if any(key in managed and managed[key] != value for key, value in expected.items()):
+            raise ValueError("review_cycle_completion_identity_mismatch")
+        if "worktree_path" in managed:
+            recorded_worktree = managed["worktree_path"]
+            if not isinstance(recorded_worktree, str) or not recorded_worktree:
+                raise ValueError("review_cycle_completion_identity_mismatch")
+            if str(Path(recorded_worktree).resolve()) != str(Path(worktree_path).resolve()):
+                raise ValueError("review_cycle_completion_identity_mismatch")
+    recorded_dispatch = accepted.get("review_cycle_dispatch_id")
+    if isinstance(recorded_dispatch, str) and recorded_dispatch and recorded_dispatch != cycle_id:
+        raise ValueError("review_cycle_completion_identity_mismatch")
+    return receipt
+
+
 def run_offload_pass_engine(
     *,
     orchestrator_root: Path,
@@ -12353,7 +12627,6 @@ def run_offload_pass_engine(
         SubjectResolutionHeld,
         SubjectScopeUnauthenticated,
         _validation_gate_refusal,
-        canonical_subject,
         prepare,
         settle_actual,
         settle_review_with_validation_gate,
@@ -13590,20 +13863,20 @@ def run_offload_pass_engine(
             try:
                 cycle_id = detached_completion_job_id or detached_job_id or dispatch_id or resolved_pass_id
                 if detached_completion_job_id or detached_completion_record is not None:
-                    from .review_cycle_dispatch import _receipt_path
-
+                    # Completion settles the begin's reservation; it never re-runs
+                    # new-dispatch admission, which would hold against itself.
                     cycle_branch = _git_stdout(Path(worktree_path), "rev-parse", "--abbrev-ref", "HEAD")
-                    cycle_subject = canonical_subject(
+                    review_cycle_receipt = _authenticate_detached_completion_receipt(
                         Path(worktree_path),
-                        resolved_state_dir,
+                        cycle_id,
+                        cycle_branch=cycle_branch,
+                        kind="gate" if review_lane else "implement",
                         task_ref=task_ref,
-                        branch=cycle_branch,
+                        lane_id=lane_id,
                         pass_id=resolved_pass_id,
-                        orchestrator_root=Path(orchestrator_root),
+                        accepted=accepted,
+                        job_record=detached_completion_record,
                     )
-                    review_cycle_receipt = json.loads(_receipt_path(Path(worktree_path), cycle_id).read_text())
-                    if review_cycle_receipt["identity"]["subject_branch"] != cycle_subject:
-                        raise ValueError("review_cycle_completion_subject_mismatch")
                 else:
                     # R2-10 (API-09): a managed reservation names one complete
                     # route. With no model on the caller, lane row or manifest,
@@ -16399,6 +16672,21 @@ def run_offload_pass_engine(
                             detached_job_id = previous_job_id
                             detached_job_attempt = previous_attempt
                         elif is_requested_completion and stage in {"done", "completed"} and job_rc == 4:
+                            # T4: the refused rc=4 turn still spent tokens; record them
+                            # (labelled with the refusal) before the typed failure.
+                            _record_refused_detached_spend(
+                                existing_job,
+                                orchestrator_root=Path(orchestrator_root),
+                                worktree_path=Path(worktree_path),
+                                task_ref=task_ref,
+                                lane_id=lane_id,
+                                session=session,
+                                backend=backend,
+                                model=model,
+                                job_id=previous_job_id,
+                                attempt=previous_attempt,
+                                result_outcome="detached_rc4_untyped_handoff",
+                            )
                             return _finish(
                                 _payload(
                                     "transport_failure",
@@ -17023,6 +17311,105 @@ def _collect_stderr_tail(stderr: object) -> str:
         return text
     tail = encoded[-_COLLECT_STDERR_TAIL_BYTES:].decode("utf-8", errors="replace")
     return f"{_COLLECT_STDERR_TRUNCATION_MARKER}{tail}"
+
+
+_DETACHED_EXIT_PAID_ARTIFACTS = ("patch", "result", "stream", "debug", "selfverify", "uncommitted")
+# Ledger refusals a retry of the same settlement request cannot change. Anything
+# else (contention, unreadable storage) keeps custody so the retry can settle.
+_DETACHED_EXIT_DETERMINISTIC_HOLDS = frozenset(
+    {
+        "gate_harvest_required",
+        "dispatch_outcome_mismatch",
+        "dispatch_identity_mismatch",
+        "dispatch_was_not_reserved",
+        "invalid_completion",
+    }
+)
+
+
+def _detached_exit_model_started(
+    collection: Mapping[str, Any], remainder: Mapping[str, Any], paths: Mapping[str, Path]
+) -> bool:
+    """Whether a failed detached run may have entered the paid model, failing closed to True.
+
+    Only the gate-authored source provenance can say the model never started,
+    and only when no retained artifact contradicts it. A missing or unreadable
+    observation is never read as "no model" (Canon v0.31.1 [SECD-05]).
+    """
+    provenance = collection.get("source_provenance") if isinstance(collection, Mapping) else None
+    if not isinstance(provenance, Mapping) or provenance.get("model_process_started") is not False:
+        return True
+    if remainder.get("uncommitted_remainder_present") or remainder.get("uncommitted_remainder_read_error"):
+        return True
+    for name in _DETACHED_EXIT_PAID_ARTIFACTS:
+        artifact = paths.get(name)
+        if artifact is None:
+            continue
+        try:
+            if artifact.stat().st_size > 0:
+                return True
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
+    return False
+
+
+def _settle_detached_exit_reservation(
+    worktree_path: Path,
+    job_id: str,
+    *,
+    vm_rc: int,
+    collection: Mapping[str, Any],
+    remainder: Mapping[str, Any],
+    paths: Mapping[str, Path],
+) -> dict[str, Any] | None:
+    """Settle the begin phase's engine-owned reservation for a non-zero detached exit.
+
+    Returns the ``review_cycle`` terminal annotation, or None when this job has
+    no engine-owned reservation to settle (a bare or shell-owned dispatch).
+    Raises ``ValueError`` when a real reservation cannot be settled, so the
+    caller holds custody instead of publishing a terminal result over a pending
+    ledger row. A replay of an already-settled exit is answered by the ledger's
+    own idempotent ``replay`` (Canon v0.31.1 [RES-19], [DATA-14]).
+    """
+    from .review_cycle_dispatch import _receipt_path, settle_actual  # noqa: PLC0415
+
+    path = _receipt_path(Path(worktree_path), job_id)
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return None
+    receipt = json.loads(raw)
+    if not isinstance(receipt, dict):
+        raise ValueError("review_cycle_receipt_invalid")
+    identity = receipt.get("identity")
+    decision = receipt.get("decision")
+    if (
+        receipt.get("settlement_owner") != "engine"
+        or not isinstance(identity, dict)
+        or identity.get("dispatch_id") != job_id
+        or not isinstance(decision, dict)
+        or decision.get("status") != "reserved"
+    ):
+        # Not this engine's reservation: its own owner settles it.
+        return None
+    settled = settle_actual(
+        Path(worktree_path),
+        identity,
+        outcome="transport_failure",
+        model_started=_detached_exit_model_started(collection, remainder, paths),
+        judgment=False,
+        commit_landed=False,
+        refusal_reason=f"detached_exit_{vm_rc}",
+    )
+    if settled.status != "settled" and not (
+        settled.status == "ledger_hold" and settled.reason in _DETACHED_EXIT_DETERMINISTIC_HOLDS
+    ):
+        raise ValueError(f"detached_exit_settlement_{settled.status}:{settled.reason}")
+    # A deterministic refusal cannot change on retry: publish it on the terminal
+    # result (as the attached engine does) instead of retaining custody for it.
+    return {"reservation": decision, "settlement": asdict(settled)}
 
 
 def _first_publication_terminal_history(
@@ -17726,6 +18113,14 @@ def _complete_remote_pass_owned(
         if job.get("supervisor_failure") is True:
             return settle_dead_job(job)
 
+    # A proven pre-model exit 75 settles with zero-execution history, so its
+    # terminal never wedges the lane's pass-history fold (issue #65). Every
+    # other early terminal keeps its fail-closed thin receipt.
+    pre_model_accounting = (
+        _detached_pre_model_deferral_accounting(job, pass_state, backend_id=str(spec.get("backend") or ""))
+        if vm_rc == 75 and not reharvest_open and not resume_custody
+        else None
+    ) or {}
     if (
         not isinstance(worktree_text, str)
         or not worktree_text
@@ -17746,6 +18141,7 @@ def _complete_remote_pass_owned(
             "work_status": "not_landed",
             "ceremony_status": "not_attempted",
             "findings": [],
+            **pre_model_accounting,
         }
         return persist_terminal(failure)
     if worktree_missing:
@@ -17764,6 +18160,7 @@ def _complete_remote_pass_owned(
             "work_status": "not_landed",
             "ceremony_status": "not_attempted",
             "findings": [],
+            **pre_model_accounting,
         }
         return persist_terminal(failure)
 
@@ -17783,6 +18180,7 @@ def _complete_remote_pass_owned(
                 "work_status": "not_landed",
                 "ceremony_status": "not_attempted",
                 "findings": [],
+                **pre_model_accounting,
             }
         )
 
@@ -18100,6 +18498,14 @@ def _complete_remote_pass_owned(
         and _detached_rc4_has_typed_needs_guidance(paths.get("result"))
     )
     if vm_rc != 0 and not review_gate_success_rc and not implement_rc4_typed_handoff:
+        # The begin phase's engine-owned reservation must be settled before the
+        # terminal publication, or it stays pending forever (decision 53775).
+        try:
+            exit_settlement = _settle_detached_exit_reservation(
+                worktree_path, job_id, vm_rc=vm_rc, collection=collection, remainder=remainder, paths=paths
+            )
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+            return custody_hold("detached_exit_settlement_hold", error=f"{type(exc).__name__}: {exc}")
         # The exit code alone certifies nothing: keep every AVAILABLE authentic
         # fact of a paid attempt at first publication (same derivation as repair).
         return persist_terminal(
@@ -18116,6 +18522,7 @@ def _complete_remote_pass_owned(
                     "findings": [],
                     "source_provenance": collection.get("source_provenance"),
                     **remainder,
+                    **({"review_cycle": exit_settlement} if exit_settlement is not None else {}),
                 },
                 job_id=job_id,
                 rc=vm_rc,
@@ -18165,6 +18572,7 @@ def _complete_remote_pass_owned(
             result_file=paths.get("result"),
             debug_file=paths.get("debug"),
             stream_file=paths.get("stream"),
+            phases_file=paths.get("phases"),
         )
         return persist_terminal(gate_result)
 

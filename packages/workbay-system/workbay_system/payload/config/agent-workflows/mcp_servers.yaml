@@ -35,7 +35,7 @@ registration:
   cursor: root
   vscode: root
   grok: root
-  agy: plugin
+  agy: root
 mcp_servers:
   - name: workbay-handoff-mcp
     loading_tier: always

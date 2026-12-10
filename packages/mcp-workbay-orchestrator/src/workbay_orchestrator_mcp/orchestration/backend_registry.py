@@ -1,10 +1,15 @@
 import importlib
+import io
 import logging
 import math
 import os
 import re
 import shlex
+import shutil
+import stat
 import subprocess
+import sys
+import threading
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -20,9 +25,11 @@ from workbay_orchestrator_mcp.orchestration.agy_lane_config import (
     AGY_LIST_MODELS_ARGV,
     AGY_REMOTE_ALLOWED_MODELS,
     AGY_REMOTE_BIN,
+    AGY_USAGE_PROBE_TIMEOUT_S,
     DEFAULT_AGY_MODEL,
     TRACKED_AGY_MODEL,
     WORKBAY_AGY_MODEL_ENV,
+    probe_remote_agy_usage,
 )
 from workbay_orchestrator_mcp.orchestration.backend_adapter import BackendAdapter
 from workbay_orchestrator_mcp.orchestration.codex_lane_config import (
@@ -67,6 +74,11 @@ from workbay_orchestrator_mcp.orchestration.openrouter_lane_config import (
     TRACKED_OPENROUTER_MODEL,
     WORKBAY_OPENROUTER_API_KEY_ENV,
     WORKBAY_OPENROUTER_MODEL_ENV,
+)
+from workbay_orchestrator_mcp.orchestration.probe_deadline import (
+    DEFAULT_PROBE_TIMEOUT_S,
+    PROBE_TIMEOUT_ENV,
+    probe_deadline_from_env,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -1383,27 +1395,7 @@ def _resolve_remote_probe_repo_root(workspace_root: Path | str | None = None) ->
     identify a repository, use the explicit/configured workspace itself. Never
     use the daemon's cwd as a substitute for a missing workspace.
     """
-    candidate = workspace_root
-    if candidate is None:
-        try:
-            from workbay_handoff_mcp.runtime import (  # noqa: PLC0415
-                RuntimeNotConfiguredError,
-                get_runtime_config,
-            )
-        except ImportError as exc:
-            raise ProbeRootUnresolvedError() from exc
-        try:
-            candidate = get_runtime_config().workspace_root
-        except RuntimeNotConfiguredError:
-            candidate = None
-    if candidate is None:
-        raise ProbeRootUnresolvedError()
-    try:
-        start = Path(candidate).expanduser().resolve(strict=True)
-    except (TypeError, ValueError, OSError) as exc:
-        raise ProbeRootUnresolvedError((str(candidate),)) from exc
-    if not start.is_dir():
-        raise ProbeRootUnresolvedError((start,))
+    start = _resolve_probe_start_dir(workspace_root)
     try:
         completed = _probe_subprocess_run(
             ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -1427,6 +1419,35 @@ def _resolve_remote_probe_repo_root(workspace_root: Path | str | None = None) ->
                 pass
     except (subprocess.SubprocessError, OSError, ValueError, TypeError):
         pass
+    return start
+
+
+def _resolve_probe_start_dir(workspace_root: Path | str | None = None) -> Path:
+    """The caller-supplied (else configured) workspace dir, NOT collapsed to the primary checkout.
+
+    Raises :class:`ProbeRootUnresolvedError` when neither resolves to a directory.
+    """
+    candidate = workspace_root
+    if candidate is None:
+        try:
+            from workbay_handoff_mcp.runtime import (  # noqa: PLC0415
+                RuntimeNotConfiguredError,
+                get_runtime_config,
+            )
+        except ImportError as exc:
+            raise ProbeRootUnresolvedError() from exc
+        try:
+            candidate = get_runtime_config().workspace_root
+        except RuntimeNotConfiguredError:
+            candidate = None
+    if candidate is None:
+        raise ProbeRootUnresolvedError()
+    try:
+        start = Path(candidate).expanduser().resolve(strict=True)
+    except (TypeError, ValueError, OSError) as exc:
+        raise ProbeRootUnresolvedError((str(candidate),)) from exc
+    if not start.is_dir():
+        raise ProbeRootUnresolvedError((start,))
     return start
 
 
@@ -1507,15 +1528,34 @@ def _run_declared_availability_probe(
     return probe_fn(workspace_root=workspace_root)
 
 
-def probe_capabilities(name: str, *, workspace_root: Path | str | None = None) -> BackendCapabilities:
-    """Probe the environment to see if a backend is available and what it supports."""
+def probe_capabilities(
+    name: str,
+    *,
+    workspace_root: Path | str | None = None,
+    transport_script: Path | str | None = None,
+    lane_root: Path | str | None = None,
+) -> BackendCapabilities:
+    """Probe the environment to see if a backend is available and what it supports.
+
+    Declared (remote) probes pass through the same boundary-runtime gate as
+    :func:`probe_availability`, so the two can never disagree on ``is_available``.
+    """
     spec = get_backend_spec(name)
     base = spec.capabilities
 
     # Declared probe strategy (S6-H05) — never a backend-name branch.
+    started = time.monotonic()
     declared = _run_declared_availability_probe(spec, workspace_root=workspace_root)
     if declared is not None:
-        return declared["capabilities"]
+        gated = _apply_remote_boundary_gate(
+            spec,
+            declared,
+            workspace_root=workspace_root,
+            started=started,
+            transport_script=transport_script,
+            lane_root=lane_root,
+        )
+        return gated["capabilities"]
 
     if name == "codex-cli":
         from workbay_orchestrator_mcp.orchestration.adapters.codex_cli import find_codex  # noqa: PLC0415
@@ -1894,7 +1934,7 @@ def _probe_grok_remote(*, workspace_root: Path | str | None = None) -> dict[str,
         if now < expires_at:
             return payload
         # Expired entry — drop so the dict cannot grow unbounded [RES-08].
-        del _probe_grok_remote_cache[host]
+        _probe_grok_remote_cache.pop(host, None)
     probe = probe_remote_gate(host)
     payload = {
         "capabilities": _availability_caps(base, is_available=probe.ok),
@@ -1955,6 +1995,1321 @@ def _remote_host_is_malformed(host: str) -> bool:
     whitespace can smuggle extra tokens; refuse before any subprocess.
     """
     return host.startswith("-") or any(ch.isspace() for ch in host)
+
+
+# ---------------------------------------------------------------------------
+# Boundary runtime parity preflight (GitHub issue #66).
+#
+# A RemoteExecAdapter row dispatches through a ``scripts/remote_agent.sh``
+# transport that pins ``_BOUNDARY_RUNTIME_VERSION`` / ``_BOUNDARY_PROTOCOL_MAJOR``
+# and resolves a WorkBay boundary runtime against that pin with TWO ladders:
+#
+# * host ladder (``_host_workbay_resolve_python``): for every RemoteExecAdapter
+#   backend the review-cycle bridge resolves a host interpreter; when it reaches
+#   the declared rung (consumer repos: no ``WORKBAY_PYTHON``, no checkout rung)
+#   it runs the boundary resolver on the HOST and a refusal exits 76 at the
+#   review-cycle reserve and 78 at prepare-submit.
+# * VM ladder (``_boundary_runtime_resolve``): on the VM, ``codex-remote`` and
+#   ``analysis`` turns refuse with exit 7; the remote playbook requires VM
+#   parity for every remote offload, so preflight enforces it for all rows.
+#
+# Both are execute-time refusals the CLI/auth probes never saw, so a skewed host
+# or VM reported ``available`` and preflight admitted a doomed dispatch. The
+# helpers below read the pin from the transport dispatch will actually run (as
+# data, never executed), check the host side locally (zero SSH), and run one
+# bounded, cached, single-flight SSH probe mirroring the VM ladder. A lane that
+# carries the orchestrator source selects the VM ``lane_source`` rung (ADR-006),
+# which ignores the overlay pin, so it is exempt and only annotated.
+# ---------------------------------------------------------------------------
+
+#: Adapter that dispatches through ``scripts/remote_agent.sh``; a row field, not a name.
+_REMOTE_EXEC_ADAPTER_PATH = "workbay_orchestrator_mcp.orchestration.adapters.remote_exec.RemoteExecAdapter"
+
+BOUNDARY_OK = "ok"
+BOUNDARY_VERSION_MISMATCH = "version_mismatch"
+BOUNDARY_PROTOCOL_INCOMPATIBLE = "protocol_incompatible"
+BOUNDARY_MISSING = "missing"
+BOUNDARY_UNVERIFIED = "unverified"
+#: Workspace carries the orchestrator source: the VM selects ``lane_source`` and the pin is advisory.
+BOUNDARY_LANE_SOURCE_EXEMPT = "lane_source_exempt"
+#: Explicit host/VM refusals; availability fails closed on these only ([SECD-05]).
+BOUNDARY_REFUSAL_STATUSES = frozenset({BOUNDARY_VERSION_MISMATCH, BOUNDARY_PROTOCOL_INCOMPATIBLE, BOUNDARY_MISSING})
+#: ``boundary_runtime["scope"]``: which side drifted from the transport's pin.
+BOUNDARY_SCOPE_HOST = "host"
+BOUNDARY_SCOPE_VM = "vm"
+#: Typed refusal codes, identical to the refusal tokens ``remote_agent.sh`` prints
+#: before exiting (host ladder: exit 76 reserve / 78 prepare-submit for every
+#: RemoteExecAdapter backend; VM ladder: exit 7 for codex/analysis turns).
+BOUNDARY_REFUSAL_CODES: Mapping[str, str] = {
+    BOUNDARY_VERSION_MISMATCH: "boundary_runtime_version_mismatch",
+    BOUNDARY_PROTOCOL_INCOMPATIBLE: "boundary_protocol_incompatible",
+    BOUNDARY_MISSING: "boundary_runtime_missing",
+}
+
+_BOUNDARY_SCRIPT_RELPATH = ("scripts", "remote_agent.sh")
+#: remote_agent.sh's lane_source predicate: the sandbox carries this regular file.
+_LANE_SOURCE_MARKER_RELPATH = ("packages", "mcp-workbay-orchestrator", "src", "workbay_orchestrator_mcp", "__init__.py")
+_LANE_SOURCE_EXEMPT_DETAIL = (
+    "Workspace carries orchestrator source (lane_source rung per ADR-006); overlay pin is advisory."
+)
+#: Total bytes scanned for the pin; remote_agent.sh is ~1 MiB with the pin near the top.
+_BOUNDARY_SPEC_MAX_BYTES = 4 * 1024 * 1024
+#: A pin assignment line longer than this is malformed.
+_BOUNDARY_SPEC_MAX_LINE = 4096
+#: Any physical line longer than this stops the scan (lexer state would be unknowable).
+_BOUNDARY_SCAN_MAX_LINE = 1024 * 1024
+_BOUNDARY_VERSION_LINE_RE = re.compile(rb"_BOUNDARY_RUNTIME_VERSION=(.*)")
+_BOUNDARY_MAJOR_LINE_RE = re.compile(rb"_BOUNDARY_PROTOCOL_MAJOR=(.*)")
+_BOUNDARY_VERSION_VALUE_RE = re.compile(r"[0-9][0-9A-Za-z.+_-]{0,63}")
+_BOUNDARY_MAJOR_VALUE_RE = re.compile(r"[0-9]{1,4}")
+#: VM path settings are single-quoted into the remote shell; same charset as
+#: remote_agent.sh's ``_boundary_invalid_setting``.
+_BOUNDARY_VM_PATH_RE = re.compile(r"/[A-Za-z0-9._/+-]{1,511}")
+#: remote_agent.sh's AGENT_ROOT charset (no ``+``); ``..`` segments are refused separately.
+_BOUNDARY_AGENT_ROOT_RE = re.compile(r"[A-Za-z0-9._/-]{1,512}")
+_BOUNDARY_DEFAULT_AGENT_ROOT = "workbay-sandbox"
+
+#: Pin-resolution outcomes when a transport script was selected but yields no usable pin.
+BOUNDARY_PIN_UNPARSEABLE = "unparseable_boundary_pin"
+BOUNDARY_PIN_ABSENT = "no_boundary_pin"
+BOUNDARY_PIN_UNREADABLE = "transport_script_unreadable"
+#: A symlinked transport that dispatch would NOT authenticate as the canonical installed payload.
+BOUNDARY_PIN_SYMLINK = "transport_script_symlink"
+
+_PROBE_REMOTE_BOUNDARY_TTL_S = 60.0
+#: Transport-unverified results are coalesced briefly, never held for the full TTL.
+_PROBE_REMOTE_BOUNDARY_UNVERIFIED_TTL_S = 10.0
+#: Default SSH bound for the boundary hop, before the outer-budget cap.
+_BOUNDARY_PROBE_TIMEOUT_S = 15.0
+#: Below this the boundary hop is skipped as ``budget_exhausted`` ([RES-02]).
+_BOUNDARY_PROBE_MIN_TIMEOUT_S = 2.0
+#: Headroom inside ``bounded_probe``'s per-probe deadline for payload assembly.
+_BOUNDARY_PROBE_BUDGET_MARGIN_S = 1.5
+#: Per-candidate interpreter bound on the VM (system ``timeout``, else a POSIX watchdog).
+_BOUNDARY_REMOTE_CANDIDATE_TIMEOUT_S = 12
+
+_BoundaryCacheKey = tuple[str, str, int, str, str, str]
+_probe_remote_boundary_cache: dict[_BoundaryCacheKey, tuple[float, dict[str, Any]]] = {}
+_probe_remote_boundary_inflight: dict[_BoundaryCacheKey, threading.Event] = {}
+_probe_remote_boundary_lock = threading.Lock()
+
+
+def clear_remote_boundary_probe_cache() -> None:
+    """Drop cached boundary verdicts (tests / operator refresh). In-flight probes are untouched."""
+    with _probe_remote_boundary_lock:
+        _probe_remote_boundary_cache.clear()
+
+
+def _parse_boundary_assignment(raw: bytes, value_re: re.Pattern[str]) -> str | None:
+    """Literal shell assignment value (optionally quoted, optional trailing ``# comment``), or None.
+
+    Mirrors how bash reads ``NAME=value # note``: the word ends at unquoted
+    whitespace and a ``#`` only starts a comment after whitespace, so
+    ``0.3.67#x`` stays one (malformed) word. Anything else after the word
+    (``;``, a second word, an unbalanced quote) is malformed.
+    """
+    try:
+        text = raw.decode("ascii")
+    except UnicodeDecodeError:
+        return None
+    if text[:1] in ("'", '"'):
+        close = text.find(text[0], 1)
+        if close < 0:
+            return None
+        value, rest = text[1:close], text[close + 1 :]
+    else:
+        word = re.match(r"[^ \t]*", text)
+        value = word.group(0) if word else ""
+        rest = text[len(value) :]
+    if rest and not (rest[0] in " \t" and (rest.strip(" \t") == "" or rest.lstrip(" \t").startswith("#"))):
+        return None
+    if value_re.fullmatch(value) is None:
+        return None
+    return value
+
+
+_SHELL_HEREDOC_RE = re.compile(
+    rb"<<(-?)[ \t]*(?:'([A-Za-z_][A-Za-z0-9_]*)'|\"([A-Za-z_][A-Za-z0-9_]*)\"|\\?([A-Za-z_][A-Za-z0-9_]*))"
+)
+_SHELL_UNQUOTED_SPECIAL_RE = re.compile(rb"[\\'\"#$<]")
+_SHELL_DQ_SPECIAL_RE = re.compile(rb'[\\"]')
+_SHELL_ANSI_SPECIAL_RE = re.compile(rb"[\\']")
+_SHELL_COMMENT_PRECEDERS = frozenset(b" \t;&|()")
+
+
+class _ShellTopLevelTracker:
+    """Line-granular shell lexer state: is the NEXT line a top-level command line?
+
+    Tracks just enough of bash's lexing to tell a top-level ``NAME=value``
+    assignment from the same text inside a heredoc body (``<<WORD`` /
+    ``<<-WORD``, quoted or not), a multi-line ``'...'`` / ``"..."`` / ``$'...'``
+    string (remote_agent.sh's ``bash -c '...'`` host resolver sets
+    ``_BOUNDARY_PROTOCOL_MAJOR=$6`` at column 0 inside one) or after a comment.
+    Pure data scan; nothing is evaluated.
+    """
+
+    def __init__(self) -> None:
+        self.quote: bytes | None = None
+        self.heredoc: tuple[bytes, bool] | None = None
+        self.pending: list[tuple[bytes, bool]] = []
+
+    def at_top_level(self) -> bool:
+        return self.quote is None and self.heredoc is None
+
+    def advance(self, line: bytes) -> None:
+        body = line.rstrip(b"\r\n")
+        if self.heredoc is not None:
+            delimiter, strip_tabs = self.heredoc
+            if (body.lstrip(b"\t") if strip_tabs else body) == delimiter:
+                self.heredoc = self.pending.pop(0) if self.pending else None
+            return
+        index, length = 0, len(body)
+        while index < length:
+            if self.quote == b"'":
+                close = body.find(b"'", index)
+                if close < 0:
+                    return
+                self.quote, index = None, close + 1
+                continue
+            if self.quote is not None:
+                special = (_SHELL_DQ_SPECIAL_RE if self.quote == b'"' else _SHELL_ANSI_SPECIAL_RE).search(body, index)
+                if special is None:
+                    return
+                if special.group() == b"\\":
+                    index = special.start() + 2
+                    continue
+                self.quote, index = None, special.end()
+                continue
+            special = _SHELL_UNQUOTED_SPECIAL_RE.search(body, index)
+            if special is None:
+                break
+            index, char = special.start(), special.group()
+            if char == b"\\":
+                index += 2
+            elif char == b"#":
+                if index == 0 or body[index - 1] in _SHELL_COMMENT_PRECEDERS:
+                    break
+                index += 1
+            elif char in (b"'", b'"'):
+                self.quote, index = char, index + 1
+            elif char == b"$":
+                if body[index + 1 : index + 2] == b"'":
+                    self.quote, index = b"$'", index + 2
+                else:
+                    index += 1
+            elif body.startswith(b"<<<", index):
+                index += 3
+            elif body.startswith(b"<<", index):
+                heredoc = _SHELL_HEREDOC_RE.match(body, index)
+                if heredoc is None:
+                    index += 2
+                    continue
+                word = heredoc.group(2) or heredoc.group(3) or heredoc.group(4)
+                self.pending.append((word, heredoc.group(1) == b"-"))
+                index = heredoc.end()
+            else:
+                index += 1
+        if self.pending and self.quote is None:
+            # A heredoc body starts on the line after its command line.
+            self.heredoc = self.pending.pop(0)
+
+
+def _scan_boundary_pin(stream: Any) -> tuple[tuple[str, int] | None, str | None]:
+    """``((version, major), None)`` or ``(None, reason)`` from a transport byte stream.
+
+    Only top-level column-0 literal assignments count; the first of each wins.
+    The protocol major defaults to 1 when no top-level assignment exists, like
+    the script's ``${_BOUNDARY_PROTOCOL_MAJOR:-1}``.
+    """
+    tracker = _ShellTopLevelTracker()
+    version: str | None = None
+    major: int | None = None
+    scanned = 0
+    while scanned < _BOUNDARY_SPEC_MAX_BYTES:
+        line = stream.readline(_BOUNDARY_SCAN_MAX_LINE + 1)
+        if not line:
+            break
+        scanned += len(line)
+        if len(line) > _BOUNDARY_SCAN_MAX_LINE:
+            return None, BOUNDARY_PIN_UNPARSEABLE
+        if line.startswith(b"_BOUNDARY_") and tracker.at_top_level():
+            body = line.rstrip(b"\r\n")
+            if version is None and (match := _BOUNDARY_VERSION_LINE_RE.fullmatch(body)):
+                if len(line) > _BOUNDARY_SPEC_MAX_LINE:
+                    return None, BOUNDARY_PIN_UNPARSEABLE
+                version = _parse_boundary_assignment(match.group(1), _BOUNDARY_VERSION_VALUE_RE)
+                if version is None:
+                    return None, BOUNDARY_PIN_UNPARSEABLE
+            elif major is None and (match := _BOUNDARY_MAJOR_LINE_RE.fullmatch(body)):
+                if len(line) > _BOUNDARY_SPEC_MAX_LINE:
+                    return None, BOUNDARY_PIN_UNPARSEABLE
+                parsed = _parse_boundary_assignment(match.group(1), _BOUNDARY_MAJOR_VALUE_RE)
+                if parsed is None:
+                    return None, BOUNDARY_PIN_UNPARSEABLE
+                major = int(parsed)
+            if version is not None and major is not None:
+                break
+        tracker.advance(line)
+    if version is None:
+        return None, BOUNDARY_PIN_ABSENT
+    return (version, 1 if major is None else major), None
+
+
+def _read_canonical_transport_link_pin(path: Path) -> tuple[tuple[str, int] | None, str | None]:
+    """Pin of a symlinked transport, read only through dispatch's own authentication. Never raises.
+
+    Managed dispatch (``remote_exec._read_transport_source``) admits a
+    symlinked ``scripts/remote_agent.sh`` only when it names the canonical
+    installed ``workbay_system/payload/scripts/remote_agent.sh`` exactly, every
+    parent is pinned symlink-free (no ``..`` escape) and the bytes match the
+    wheel's RECORD proof. The pin is scanned from that authenticated buffer,
+    so the gate reads exactly what dispatch would run. Any other link is
+    ``transport_script_symlink`` — distinct from an unreadable file.
+    """
+    try:
+        from workbay_orchestrator_mcp.orchestration.adapters import remote_exec  # noqa: PLC0415
+
+        source, _opened = remote_exec._read_transport_source(path)
+        data = source.data
+        if not isinstance(data, bytes):
+            return None, BOUNDARY_PIN_SYMLINK
+    except Exception:  # noqa: BLE001 - an unauthenticated link is a typed reason, never a raise
+        return None, BOUNDARY_PIN_SYMLINK
+    return _scan_boundary_pin(io.BytesIO(data))
+
+
+def _read_boundary_pin_file(path: Path) -> tuple[tuple[str, int] | None, str | None]:
+    """Read one transport script's pin without following an unauthenticated symlink. Never raises.
+
+    A symlink is only read through dispatch's canonical-installed-payload
+    authentication (:func:`_read_canonical_transport_link_pin`); any other
+    link yields ``transport_script_symlink``.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        mode = os.lstat(path).st_mode
+        if stat.S_ISLNK(mode):
+            return _read_canonical_transport_link_pin(Path(path))
+        if not stat.S_ISREG(mode):
+            return None, BOUNDARY_PIN_UNREADABLE
+        fd = os.open(path, flags)
+    except OSError:
+        return None, BOUNDARY_PIN_UNREADABLE
+    try:
+        with os.fdopen(fd, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                return None, BOUNDARY_PIN_UNREADABLE
+            return _scan_boundary_pin(stream)
+    except OSError:
+        return None, BOUNDARY_PIN_UNREADABLE
+
+
+@dataclass(frozen=True)
+class _BoundaryPin:
+    """The transport script the boundary gate reads and what its pin parsed to."""
+
+    path: Path | None
+    spec: tuple[str, int] | None = None
+    reason: str | None = None
+
+
+def _dispatchable_transport(path: Path) -> bool:
+    """``resolve_transport``'s admittance (regular file, executable), via lstat so a link is not followed."""
+    try:
+        return stat.S_ISREG(os.lstat(path).st_mode) and os.access(path, os.X_OK)
+    except OSError:
+        return False
+
+
+def _boundary_transport_candidates(workspace_root: Path | str | None, *, allow_packaged_fallback: bool) -> list[Path]:
+    """Transport scripts in managed-dispatch order (worktree, primary, packaged)."""
+    candidates: list[Path] = []
+    try:
+        target = _resolve_probe_start_dir(workspace_root)
+    except ProbeRootUnresolvedError:
+        return candidates
+    candidates.append(target.joinpath(*_BOUNDARY_SCRIPT_RELPATH))
+    primary = _resolve_remote_probe_repo_root(target)
+    if os.path.realpath(primary) != os.path.realpath(target):
+        candidates.append(primary.joinpath(*_BOUNDARY_SCRIPT_RELPATH))
+    if allow_packaged_fallback:
+        from workbay_orchestrator_mcp.orchestration.adapters.remote_exec import (  # noqa: PLC0415
+            _packaged_transport_script,
+        )
+
+        packaged, _outcome = _packaged_transport_script()
+        if packaged is not None:
+            candidates.append(Path(packaged))
+    return candidates
+
+
+def _executable_symlink(candidate: Path) -> bool:
+    """True only for a symlink whose target is an executable regular file.
+
+    Mirrors dispatch's ``_inspect_transport_candidate`` (``is_file()`` and
+    ``os.X_OK`` through the link); any ``OSError`` (dangling link, loop,
+    permission) is treated as not selectable so discovery falls through.
+    """
+    try:
+        return os.path.islink(candidate) and candidate.is_file() and os.access(candidate, os.X_OK)
+    except OSError:
+        return False
+
+
+def _resolve_boundary_pin(
+    workspace_root: Path | str | None = None,
+    *,
+    transport_script: Path | str | None = None,
+    allow_packaged_fallback: bool = False,
+) -> _BoundaryPin:
+    """Select the transport dispatch runs and read its pin. Never raises.
+
+    Order mirrors managed dispatch (``resolve_transport(prefer_primary=False)``):
+    an explicit ``transport_script`` (offload preflight's resolution) wins;
+    else the target directory's own ``scripts/remote_agent.sh`` (a linked
+    worktree is NOT collapsed first), then the primary checkout's, then the
+    packaged payload copy only when ``allow_packaged_fallback``. A discovered
+    candidate must be an executable regular file, as dispatch requires; a
+    symlink is selected only when its target is an executable regular file
+    (dispatch would follow it; a dangling, looping or non-executable link
+    falls through to the next candidate, as dispatch does) and is then only
+    read through dispatch's canonical-installed-payload authentication.
+    ``path is None`` means no transport was found and the gate stays silent.
+    """
+    try:
+        if transport_script is not None:
+            path = Path(transport_script).expanduser()
+        else:
+            path = None
+            for candidate in _boundary_transport_candidates(
+                workspace_root, allow_packaged_fallback=allow_packaged_fallback
+            ):
+                if _dispatchable_transport(candidate) or _executable_symlink(candidate):
+                    path = candidate
+                    break
+            if path is None:
+                return _BoundaryPin(None)
+        spec, reason = _read_boundary_pin_file(path)
+    except Exception:  # noqa: BLE001 - a spec read must never break availability
+        return _BoundaryPin(None)
+    return _BoundaryPin(path, spec, reason)
+
+
+def read_workspace_boundary_spec(
+    workspace_root: Path | str | None = None,
+    *,
+    transport_script: Path | str | None = None,
+    allow_packaged_fallback: bool = False,
+) -> tuple[str, int] | None:
+    """Return the transport's ``(boundary version, protocol major)`` pin, or None.
+
+    Pure local data read of the ``scripts/remote_agent.sh`` dispatch would run
+    (see :func:`_resolve_boundary_pin` for the selection order) — the script is
+    never executed or sourced. Only top-level column-0 literal
+    ``_BOUNDARY_RUNTIME_VERSION=`` / ``_BOUNDARY_PROTOCOL_MAJOR=`` assignments
+    count: lines inside heredocs, multi-line quoted strings or comments are
+    skipped, and a trailing ``# comment`` is ignored. The protocol major
+    defaults to 1 when absent, like the script. Returns None when no transport
+    resolves, it is a symlink dispatch would not authenticate as the canonical
+    installed payload or not a regular file, the read exceeds its
+    bound, or a pin line is malformed, oversized or carries control
+    characters. Never raises.
+    """
+    return _resolve_boundary_pin(
+        workspace_root,
+        transport_script=transport_script,
+        allow_packaged_fallback=allow_packaged_fallback,
+    ).spec
+
+
+def workspace_carries_orchestrator_source(root: Path | str | None) -> bool:
+    """True when ``root`` holds the orchestrator source tree (remote_agent.sh's ``lane_source`` predicate).
+
+    No-follow walk: every component under ``root`` must be a real directory and
+    the marker a regular file, so a symlink cannot claim the exemption. Never raises.
+    """
+    if root is None:
+        return False
+    try:
+        current = Path(root).expanduser().resolve(strict=True)
+        *dirs, leaf = _LANE_SOURCE_MARKER_RELPATH
+        for part in dirs:
+            current = current / part
+            if not stat.S_ISDIR(os.lstat(current).st_mode):
+                return False
+        return stat.S_ISREG(os.lstat(current / leaf).st_mode)
+    except (OSError, TypeError, ValueError, RuntimeError):
+        return False
+
+
+def _remote_boundary_settings() -> tuple[str, str, str] | None:
+    """Validated ``(override python, venv root, agent root)`` VM settings, or None when invalid.
+
+    The agent root follows remote_agent.sh's ``AGENT_ROOT=${WORKBAY_REMOTE_AGENT_ROOT-workbay-sandbox}``
+    validation: a set-but-empty value, characters outside ``[A-Za-z0-9/_.-]``
+    and ``..`` path segments are refused.
+    """
+    override = os.environ.get("WORKBAY_REMOTE_BOUNDARY_PYTHON", "")
+    venv_root = os.environ.get("WORKBAY_REMOTE_BOUNDARY_VENV_ROOT", "")
+    agent_root = os.environ.get("WORKBAY_REMOTE_AGENT_ROOT", _BOUNDARY_DEFAULT_AGENT_ROOT)
+    for value in (override, venv_root):
+        if value and _BOUNDARY_VM_PATH_RE.fullmatch(value) is None:
+            return None
+    if (
+        _BOUNDARY_AGENT_ROOT_RE.fullmatch(agent_root) is None
+        or agent_root.startswith("-")
+        or "/../" in f"/{agent_root}/"
+    ):
+        return None
+    return override, venv_root, agent_root
+
+
+# ---------------------------------------------------------------------------
+# Host-side parity (zero SSH)
+# ---------------------------------------------------------------------------
+
+
+def _host_boundary_runtime_identity() -> tuple[str | None, Any]:
+    """``(mcp-workbay-orchestrator version, BOUNDARY_PROTOCOL_MAJOR)`` of this process.
+
+    Same semantics as the remote checker: a missing ``workbay_protocol`` module
+    means major 1; an unknown version is None. Never raises.
+    """
+    try:
+        import importlib.metadata as importlib_metadata  # noqa: PLC0415
+
+        version: str | None = importlib_metadata.version("mcp-workbay-orchestrator")
+    except Exception:  # noqa: BLE001 - an unknown host version is unverified, not a refusal
+        version = None
+    try:
+        major: Any = getattr(importlib.import_module("workbay_protocol"), "BOUNDARY_PROTOCOL_MAJOR", 1)
+    except ModuleNotFoundError as exc:
+        major = 1 if exc.name == "workbay_protocol" else None
+    except Exception:  # noqa: BLE001
+        major = None
+    return version, major
+
+
+def _host_data_dir() -> str:
+    return os.environ.get("XDG_DATA_HOME") or f"{os.environ.get('HOME', '')}/.local/share"
+
+
+def _host_env_dist_version(env_dir: Path | str, dist: str) -> str | None:
+    """Version of ``dist`` (normalized dist-info prefix) installed in a host venv, from directory names only."""
+    prefix = f"{dist}-"
+    try:
+        for entry in sorted(Path(env_dir, "lib").glob(f"python*/site-packages/{prefix}*.dist-info")):
+            return entry.name[len(prefix) : -len(".dist-info")]
+    except OSError:
+        return None
+    return None
+
+
+def _host_uv_tool_versions() -> list[tuple[str, str | None]]:
+    """``(interpreter, version)`` for the host uv-tool rungs, read from dist-info directory names.
+
+    Mirrors the uv-tool rungs of the resolver the host ladder runs locally.
+    Reads directory names only — no interpreter is started.
+    """
+    tools = os.environ.get("UV_TOOL_DIR") or f"{_host_data_dir()}/uv/tools"
+    rungs: list[tuple[str, str | None]] = []
+    for tool in ("workbay", "mcp-workbay-orchestrator"):
+        interpreter = f"{tools}/{tool}/bin/python"
+        if not os.access(interpreter, os.X_OK):
+            continue
+        rungs.append((interpreter, _host_env_dist_version(f"{tools}/{tool}", "mcp_workbay_orchestrator")))
+    return rungs
+
+
+def _host_protocol_dist_version() -> str | None:
+    """This process's ``workbay-protocol`` distribution version, or None when unknown."""
+    try:
+        import importlib.metadata as importlib_metadata  # noqa: PLC0415
+
+        return importlib_metadata.version("workbay-protocol")
+    except Exception:  # noqa: BLE001 - unknown is "cannot cross-check", never a raise
+        return None
+
+
+def _host_ladder_rung_carrying(expected_version: str) -> tuple[str, str] | None:
+    """``(source, interpreter)`` of the first host ladder rung carrying ``expected_version``, else None.
+
+    remote_agent.sh's host ``declared`` rung runs ``_boundary_runtime_resolve``
+    with ``WORKBAY_REMOTE_BOUNDARY_VENV_ROOT`` unset, so it only consults the
+    version-keyed venv (``${XDG_DATA_HOME:-$HOME/.local/share}/workbay-boundary-<expected>``)
+    and the ``workbay`` / ``mcp-workbay-orchestrator`` uv tools — never an
+    arbitrary uvx / pipx / project venv the MCP server happens to run from.
+    A rung counts only when its interpreter is executable and its
+    ``mcp-workbay-orchestrator`` dist-info carries ``expected_version``. The
+    protocol major is attested by the caller (the active process reports it
+    at the same release); a rung whose ``workbay-protocol`` dist-info differs
+    from this process's does not count. Directory names only — no
+    interpreter is started. Never raises.
+    """
+    try:
+        data = _host_data_dir()
+        tools = os.environ.get("UV_TOOL_DIR") or f"{data}/uv/tools"
+        protocol = _host_protocol_dist_version()
+        rungs = (
+            ("version_keyed", f"{data}/workbay-boundary-{expected_version}"),
+            ("uv_tool", f"{tools}/workbay"),
+            ("uv_tool", f"{tools}/mcp-workbay-orchestrator"),
+        )
+        for source, env_dir in rungs:
+            interpreter = f"{env_dir}/bin/python"
+            if not os.access(interpreter, os.X_OK):
+                continue
+            if _host_env_dist_version(env_dir, "mcp_workbay_orchestrator") != expected_version:
+                continue
+            rung_protocol = _host_env_dist_version(env_dir, "workbay_protocol")
+            if protocol is not None and rung_protocol is not None and rung_protocol != protocol:
+                continue
+            return source, interpreter
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def check_host_boundary_runtime(
+    expected_version: str,
+    expected_protocol_major: int = 1,
+    *,
+    transport_script: Path | str | None = None,
+) -> dict[str, Any]:
+    """Zero-SSH host-side parity check against the transport pin (``scope="host"``).
+
+    remote_agent.sh's host ladder (``_host_workbay_resolve_python``) runs for
+    every RemoteExecAdapter backend and, on a consumer repo, reaches its
+    declared rung: the boundary resolver run on the HOST, refusing with exit 76
+    (review-cycle reserve) / 78 (prepare-submit) when the host WorkBay runtime
+    differs from the transport's pin. This compares the active process's
+    ``mcp-workbay-orchestrator`` version and ``BOUNDARY_PROTOCOL_MAJOR`` with
+    the pin in well under a millisecond.
+
+    Fails closed (``version_mismatch`` / ``protocol_incompatible``) only when
+    the ladder deterministically reaches the declared rung and no other host
+    declared-rung candidate could satisfy the pin; otherwise ``unverified``
+    with a fixed ``reason``: ``host_workbay_python_rung`` (``WORKBAY_PYTHON``
+    wins first), ``host_boundary_override`` (``WORKBAY_BOUNDARY_PYTHON`` names
+    another interpreter), ``host_checkout_rung`` (the transport's root is a
+    WorkBay checkout), ``host_alternate_rung`` (a keyed venv / uv tool on the
+    host carries the pinned version) or ``host_version_unknown``.
+
+    ``ok`` is reported only when a real host ladder rung — the version-keyed
+    venv or a ``workbay`` / ``mcp-workbay-orchestrator`` uv tool, the only
+    rungs the declared resolver consults — carries the pin; ``source`` /
+    ``interpreter`` name that rung ([DIAG-02]). When only the active process
+    matches (e.g. the MCP server runs from uvx, pipx or a project venv) the
+    verdict is ``unverified`` / ``host_rung_unverified``. Never raises.
+    """
+    base: dict[str, Any] = {
+        "scope": BOUNDARY_SCOPE_HOST,
+        "expected_version": expected_version,
+        "expected_protocol_major": expected_protocol_major,
+        "source": "active_process",
+        "interpreter": sys.executable or "-",
+    }
+
+    def _unverified(reason: str) -> dict[str, Any]:
+        return {**base, "status": BOUNDARY_UNVERIFIED, "reason": reason}
+
+    if (
+        not isinstance(expected_version, str)
+        or _BOUNDARY_VERSION_VALUE_RE.fullmatch(expected_version) is None
+        or type(expected_protocol_major) is not int
+        or expected_protocol_major < 0
+    ):
+        return _unverified("invalid_expected_spec")
+    if os.environ.get("WORKBAY_PYTHON"):
+        return _unverified("host_workbay_python_rung")
+    if os.environ.get("WORKBAY_BOUNDARY_PYTHON"):
+        return _unverified("host_boundary_override")
+    if transport_script is not None:
+        try:
+            root = Path(transport_script).expanduser().absolute().parent.parent
+            if ((root / "packages").is_dir() and os.access(root / ".venv" / "bin" / "python", os.X_OK)) or (
+                (root / "packages" / "mcp-workbay-orchestrator").is_dir() and shutil.which("uv")
+            ):
+                return _unverified("host_checkout_rung")
+        except (OSError, ValueError, RuntimeError):
+            return _unverified("host_checkout_rung")
+    version, major = _host_boundary_runtime_identity()
+    if version is None:
+        return _unverified("host_version_unknown")
+    verdict: dict[str, Any] | None = None
+    if version != expected_version:
+        verdict = {**base, "status": BOUNDARY_VERSION_MISMATCH, "found_version": version}
+    elif type(major) is not int:
+        verdict = {
+            **base,
+            "status": BOUNDARY_PROTOCOL_INCOMPATIBLE,
+            "found_version": version,
+            "found_protocol_major": type(major).__name__,
+        }
+    elif major != expected_protocol_major:
+        verdict = {
+            **base,
+            "status": BOUNDARY_PROTOCOL_INCOMPATIBLE,
+            "found_version": version,
+            "found_protocol_major": str(major),
+        }
+    if verdict is None:
+        found = {"found_version": version, "found_protocol_major": str(major)}
+        rung = _host_ladder_rung_carrying(expected_version)
+        if rung is None:
+            return {**_unverified("host_rung_unverified"), **found}
+        source, interpreter = rung
+        return {**base, "status": BOUNDARY_OK, **found, "source": source, "interpreter": interpreter}
+    try:
+        data = _host_data_dir()
+        if os.access(f"{data}/workbay-boundary-{expected_version}/bin/python", os.X_OK) or any(
+            found == expected_version for _interpreter, found in _host_uv_tool_versions()
+        ):
+            return {**_unverified("host_alternate_rung"), "found_version": version}
+    except (OSError, ValueError):
+        pass
+    return verdict
+
+
+# ---------------------------------------------------------------------------
+# VM-side parity (one bounded SSH hop)
+# ---------------------------------------------------------------------------
+
+# Per-candidate check run with ``python -I`` on the VM. Mirrors the inline
+# checker in remote_agent.sh's _boundary_runtime_resolve (``import tomllib`` so
+# a Python < 3.11 candidate fails the same way, exact-int major, same
+# control-plane imports) but prints a fixed WORKBAY_BOUNDARY_* marker whose
+# values are restricted to printable non-space ASCII.
+_BOUNDARY_REMOTE_CHECKER = """\
+import importlib
+import importlib.metadata
+import re
+import sys
+import tomllib
+
+expected, major = sys.argv[1:3]
+
+
+def clean(value):
+    return re.sub(r"[^\\x21-\\x7e]", "_", str(value))[:256] or "-"
+
+
+def refuse(kind, **fields):
+    print("WORKBAY_BOUNDARY_" + kind, *(key + "=" + clean(value) for key, value in fields.items()))
+    sys.exit(3)
+
+
+try:
+    found = importlib.metadata.version("mcp-workbay-orchestrator")
+except importlib.metadata.PackageNotFoundError as exc:
+    refuse("MISSING", error_type=type(exc).__name__, module="mcp-workbay-orchestrator")
+if found != expected:
+    refuse("VERSION_MISMATCH", expected=expected, found=found)
+try:
+    found_major = getattr(importlib.import_module("workbay_protocol"), "BOUNDARY_PROTOCOL_MAJOR", 1)
+except ModuleNotFoundError as exc:
+    if exc.name != "workbay_protocol":
+        refuse("MISSING", error_type=type(exc).__name__, module=exc.name)
+    found_major = 1
+except Exception as exc:
+    refuse("MISSING", error_type=type(exc).__name__, module="workbay_protocol")
+if type(found_major) is not int:
+    refuse("PROTOCOL_INCOMPATIBLE", expected_major=major, found_major=type(found_major).__name__)
+if str(found_major) != major:
+    refuse("PROTOCOL_INCOMPATIBLE", expected_major=major, found_major=found_major)
+for name in (
+    "workbay_orchestrator_mcp.orchestration.execution_preflight",
+    "workbay_orchestrator_mcp.orchestration.preflight_attestation",
+    "workbay_orchestrator_mcp.orchestration.plan_review_driver",
+    "workbay_orchestrator_mcp.orchestration.adapters.remote_exec",
+):
+    try:
+        importlib.import_module(name)
+    except Exception as exc:
+        refuse("MISSING", error_type=type(exc).__name__, module=getattr(exc, "name", None) or name)
+print("WORKBAY_BOUNDARY_OK version=" + clean(found) + " major=" + str(found_major))
+"""
+
+# POSIX sh ladder mirroring _boundary_runtime_resolve with no lane source: an
+# explicit override is authoritative; otherwise version-keyed venv, uv tools,
+# then the agent-root venv (only when executable). First OK wins; otherwise the
+# first existing candidate's refusal is reported (else the last rung's). Rungs
+# are fixed words and each path is computed in a ``case`` arm, so a path with
+# spaces (XDG_DATA_HOME, UV_TOOL_DIR, HOME) is never word-split. Every
+# candidate runs under the system ``timeout`` or, on a host without one, the
+# same pure-shell watchdog remote_agent.sh's _boundary_runtime_probe uses
+# ([RES-02]): exit 124 on expiry, TERM then KILL after a 2s grace.
+_BOUNDARY_REMOTE_LADDER = """\
+expected=$1 major=$2 override=$3 venv_root=$4 agent_root=$5 checker=$6 tsecs=$7
+nl='
+'
+data=${XDG_DATA_HOME:-$HOME/.local/share}
+tools=${UV_TOOL_DIR:-$data/uv/tools}
+keyed=${venv_root:-$data}/workbay-boundary-$expected
+case $agent_root in /*) ;; *) agent_root=$HOME/$agent_root ;; esac
+tmo=
+for d in /usr/bin /bin /usr/sbin /sbin; do
+    if [ -x "$d/timeout" ]; then tmo=$d/timeout; break; fi
+done
+bounded() {
+    if [ -n "$tmo" ]; then
+        "$tmo" -k 2 "$tsecs" "$@"
+        return $?
+    fi
+    "$@" &
+    probe_pid=$!
+    PATH=/usr/bin:/bin:/usr/sbin:/sbin /bin/sh -c '
+        expired=0
+        trap '"'"'kill "$s" 2>/dev/null; wait "$s" 2>/dev/null; exit "$expired"'"'"' TERM
+        sleep "$2" & s=$!
+        wait "$s"
+        expired=124
+        kill -TERM "$1" 2>/dev/null
+        sleep 2 & s=$!
+        wait "$s"
+        kill -KILL "$1" 2>/dev/null
+        exit 124
+    ' workbay-boundary-watchdog "$probe_pid" "$tsecs" >/dev/null 2>&1 &
+    watchdog_pid=$!
+    probe_rc=0 watchdog_rc=0
+    wait "$probe_pid" || probe_rc=$?
+    kill -TERM "$watchdog_pid" 2>/dev/null
+    wait "$watchdog_pid" || watchdog_rc=$?
+    if [ "$watchdog_rc" -eq 124 ]; then return 124; fi
+    return "$probe_rc"
+}
+if [ -n "$override" ]; then
+    rungs=operator_override
+else
+    rungs='version_keyed uv_tool:workbay uv_tool:mcp-workbay-orchestrator repo_venv'
+fi
+primary= last= timed_out=
+for rung in $rungs; do
+    case $rung in
+        operator_override) cand=$override ;;
+        version_keyed) cand=$keyed/bin/python ;;
+        uv_tool:*) cand=$tools/${rung#uv_tool:}/bin/python ;;
+        repo_venv) cand=$agent_root/.venv/bin/python ;;
+    esac
+    src=${rung%%:*}
+    if [ "$src" = repo_venv ] && [ ! -x "$cand" ]; then continue; fi
+    case $cand in
+        /*)
+            if [ ! -x "$cand" ]; then
+                out="WORKBAY_BOUNDARY_MISSING error_type=FileNotFoundError module=python"
+            else
+                rc=0
+                out=$(bounded "$cand" -I -c "$checker" "$expected" "$major" </dev/null 2>/dev/null) || rc=$?
+                out=${out##*"$nl"}
+                case "$rc:$out" in
+                    "0:WORKBAY_BOUNDARY_OK "*)
+                        printf '%s source=%s interpreter=%s\\n' "$out" "$src" "$cand"
+                        exit 0 ;;
+                    "3:WORKBAY_BOUNDARY_MISSING "*|"3:WORKBAY_BOUNDARY_VERSION_MISMATCH "*) ;;
+                    "3:WORKBAY_BOUNDARY_PROTOCOL_INCOMPATIBLE "*) ;;
+                    *) out="WORKBAY_BOUNDARY_MISSING error_type=probe_exit_$rc module=-" ;;
+                esac
+            fi ;;
+        *) cand=- out="WORKBAY_BOUNDARY_MISSING error_type=ValueError module=python" ;;
+    esac
+    last="$out source=$src interpreter=$cand"
+    case $out in
+        *" error_type=probe_exit_124 "*|*" error_type=probe_exit_137 "*|*" error_type=probe_exit_143 "*)
+            if [ -z "$timed_out" ]; then timed_out=$last; fi ;;
+    esac
+    if [ -z "$primary" ]; then
+        case $out in *"FileNotFoundError module=python") ;; *) primary=$last ;; esac
+    fi
+done
+printf '%s\\n' "${timed_out:-${primary:-$last}}"
+exit 3
+"""
+
+#: Candidate exits meaning "killed by the bound", not "runtime absent": 124 (``timeout`` /
+#: the POSIX watchdog), 137 (SIGKILL after the grace) and 143 (SIGTERM). Dispatch gives a
+#: candidate 60s + 5s grace, so a 12s preflight expiry is unverified, never a refusal.
+_BOUNDARY_CANDIDATE_TIMEOUT_ERRORS = frozenset({"probe_exit_124", "probe_exit_137", "probe_exit_143"})
+BOUNDARY_CANDIDATE_TIMEOUT = "candidate_timeout"
+
+_BOUNDARY_MARKER_RE = re.compile(
+    r"WORKBAY_BOUNDARY_(OK|VERSION_MISMATCH|PROTOCOL_INCOMPATIBLE|MISSING)((?: [a-z_]{1,32}=[\x21-\x7e]{1,1024}){1,8})"
+)
+_BOUNDARY_MARKER_MAX_INTERPRETER = 1024
+_BOUNDARY_MARKER_INTERPRETER_RE = re.compile(r"[\x20-\x7e]+")
+_BOUNDARY_MARKER_FIELDS: Mapping[str, tuple[str, frozenset[str]]] = {
+    "OK": (BOUNDARY_OK, frozenset({"version", "major", "source", "interpreter"})),
+    "VERSION_MISMATCH": (BOUNDARY_VERSION_MISMATCH, frozenset({"expected", "found", "source", "interpreter"})),
+    "PROTOCOL_INCOMPATIBLE": (
+        BOUNDARY_PROTOCOL_INCOMPATIBLE,
+        frozenset({"expected_major", "found_major", "source", "interpreter"}),
+    ),
+    "MISSING": (BOUNDARY_MISSING, frozenset({"error_type", "module", "source", "interpreter"})),
+}
+
+
+def _render_remote_boundary_command(
+    *, expected_version: str, expected_protocol_major: int, override: str, venv_root: str, agent_root: str
+) -> str:
+    """One compact ``sh -c`` command; every operand is shlex-quoted data."""
+    operands = (
+        _BOUNDARY_REMOTE_LADDER,
+        "workbay-boundary-probe",
+        expected_version,
+        str(expected_protocol_major),
+        override,
+        venv_root,
+        agent_root,
+        _BOUNDARY_REMOTE_CHECKER,
+        str(_BOUNDARY_REMOTE_CANDIDATE_TIMEOUT_S),
+    )
+    return "sh -c " + " ".join(shlex.quote(operand) for operand in operands)
+
+
+def _parse_remote_boundary_output(
+    stdout: str, *, rc: int, expected_version: str, expected_protocol_major: int
+) -> dict[str, Any] | None:
+    """Validated verdict fields from the single marker line, or None when garbled.
+
+    The ladder appends `` source=<rung> interpreter=<path>`` last; checker
+    values never contain spaces, so the first `` interpreter=`` starts the
+    VM path, which may itself contain spaces (``XDG_DATA_HOME`` / ``HOME``)
+    but must be printable ASCII.
+    """
+    lines = [line.strip() for line in stdout.splitlines() if line.strip().startswith("WORKBAY_BOUNDARY_")]
+    if len(lines) != 1:
+        return None
+    head, separator, interpreter = lines[0].partition(" interpreter=")
+    if (
+        not separator
+        or not interpreter
+        or len(interpreter) > _BOUNDARY_MARKER_MAX_INTERPRETER
+        or _BOUNDARY_MARKER_INTERPRETER_RE.fullmatch(interpreter) is None
+        or separator in interpreter
+    ):
+        return None
+    match = _BOUNDARY_MARKER_RE.fullmatch(head)
+    if match is None:
+        return None
+    status, required = _BOUNDARY_MARKER_FIELDS[match.group(1)]
+    fields: dict[str, str] = {}
+    for token in match.group(2).split():
+        key, _, value = token.partition("=")
+        if key in fields:
+            return None
+        fields[key] = value
+    if "interpreter" in fields:
+        return None
+    fields["interpreter"] = interpreter
+    if set(fields) != required:
+        return None
+    if rc != (0 if status == BOUNDARY_OK else 3):
+        return None
+    verdict: dict[str, Any] = {
+        "status": status,
+        "source": fields["source"],
+        "interpreter": fields["interpreter"],
+        "marker": lines[0],
+    }
+    if status == BOUNDARY_OK:
+        if fields["version"] != expected_version or fields["major"] != str(expected_protocol_major):
+            return None
+        verdict["found_version"] = fields["version"]
+        verdict["found_protocol_major"] = fields["major"]
+    elif status == BOUNDARY_VERSION_MISMATCH:
+        if fields["expected"] != expected_version or fields["found"] == expected_version:
+            return None
+        verdict["found_version"] = fields["found"]
+    elif status == BOUNDARY_PROTOCOL_INCOMPATIBLE:
+        if fields["expected_major"] != str(expected_protocol_major):
+            return None
+        verdict["found_protocol_major"] = fields["found_major"]
+    else:
+        verdict["error_type"] = fields["error_type"]
+        verdict["module"] = fields["module"]
+        if fields["error_type"] in _BOUNDARY_CANDIDATE_TIMEOUT_ERRORS:
+            # The candidate was killed by the preflight bound: unverified (short
+            # TTL), never a fail-closed "provision the runtime" refusal.
+            verdict["status"] = BOUNDARY_UNVERIFIED
+            verdict["reason"] = BOUNDARY_CANDIDATE_TIMEOUT
+    return verdict
+
+
+def _run_remote_boundary_probe(
+    host: str,
+    *,
+    expected_version: str,
+    expected_protocol_major: int,
+    settings: tuple[str, str, str],
+    timeout: float,
+    runner: Callable[..., Any],
+) -> dict[str, Any]:
+    """One SSH round-trip; returns verdict fields (``status`` + details). Never raises."""
+    override, venv_root, agent_root = settings
+    command = _render_remote_boundary_command(
+        expected_version=expected_version,
+        expected_protocol_major=expected_protocol_major,
+        override=override,
+        venv_root=venv_root,
+        agent_root=agent_root,
+    )
+    connect_timeout = max(1, min(5, int(timeout)))
+    try:
+        result = runner(
+            _ssh_probe_argv(host, command, connect_timeout=connect_timeout),
+            capture_output=True,
+            text=True,
+            errors="replace",
+            check=False,
+            timeout=timeout,
+            stdin=subprocess.DEVNULL,
+        )
+    except subprocess.TimeoutExpired:
+        return {"status": BOUNDARY_UNVERIFIED, "reason": "timeout"}
+    except Exception as exc:  # noqa: BLE001 - transport faults degrade to unverified, never raise
+        return {"status": BOUNDARY_UNVERIFIED, "reason": f"ssh_error:{type(exc).__name__}"}
+    try:
+        rc = int(result.returncode)
+    except (TypeError, ValueError):
+        return {"status": BOUNDARY_UNVERIFIED, "reason": "bad_returncode"}
+    if rc == 255:
+        # Fixed reason: SSH/proxy diagnostics are never echoed.
+        return {"status": BOUNDARY_UNVERIFIED, "reason": "ssh_exit_255"}
+    stdout = result.stdout if isinstance(result.stdout, str) else ""
+    verdict = _parse_remote_boundary_output(
+        stdout,
+        rc=rc,
+        expected_version=expected_version,
+        expected_protocol_major=expected_protocol_major,
+    )
+    if verdict is None:
+        return {"status": BOUNDARY_UNVERIFIED, "reason": "garbled_output", "exit_code": rc}
+    return verdict
+
+
+def probe_remote_boundary_runtime(
+    host: str,
+    *,
+    expected_version: str,
+    expected_protocol_major: int = 1,
+    timeout: float = _BOUNDARY_PROBE_TIMEOUT_S,
+    runner: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Verify the VM boundary runtime matches the overlay pin over one bounded SSH hop.
+
+    Returns a fresh dict with ``status`` in ``ok`` / ``version_mismatch`` /
+    ``protocol_incompatible`` / ``missing`` / ``unverified`` plus
+    ``scope="vm"``, ``host``, ``expected_version``, ``expected_protocol_major`` and the parsed marker
+    fields (``found_version``, ``found_protocol_major``, ``source``,
+    ``interpreter``, ``error_type``, ``module``) or an ``unverified`` ``reason``.
+
+    Shares the registry's SSH seam (:func:`_ssh_probe_argv`,
+    :func:`_probe_subprocess_run` with ``stdin=DEVNULL``) and refuses a
+    malformed host before any subprocess ([SECD-05]). ``timeout`` bounds the
+    SSH call ([RES-02]); under :data:`_BOUNDARY_PROBE_MIN_TIMEOUT_S` the hop is
+    skipped as ``unverified``/``budget_exhausted``. SSH-backed verdicts are
+    cached per ``(host, pin, VM settings)`` with the TTL anchored after the hop
+    completes, and concurrent callers for the same key join one in-flight probe,
+    so a parallel ``list_available_backends(probe=True)`` sweep pays one SSH
+    round-trip. Never raises ([RES-13]).
+    """
+    host = (host or "").strip()
+    major = expected_protocol_major
+    base: dict[str, Any] = {
+        "scope": BOUNDARY_SCOPE_VM,
+        "host": host,
+        "expected_version": expected_version,
+        "expected_protocol_major": major,
+    }
+
+    def _unverified(reason: str) -> dict[str, Any]:
+        return {**base, "status": BOUNDARY_UNVERIFIED, "reason": reason}
+
+    if not host or _remote_host_is_malformed(host):
+        return _unverified("host_refused")
+    if (
+        not isinstance(expected_version, str)
+        or _BOUNDARY_VERSION_VALUE_RE.fullmatch(expected_version) is None
+        or type(major) is not int
+        or major < 0
+    ):
+        return _unverified("invalid_expected_spec")
+    settings = _remote_boundary_settings()
+    if settings is None:
+        return _unverified("invalid_remote_boundary_setting")
+    try:
+        bound = float(timeout)
+    except (TypeError, ValueError):
+        bound = float("nan")
+    key: _BoundaryCacheKey = (host, expected_version, major, *settings)
+    waited = False
+    while True:
+        with _probe_remote_boundary_lock:
+            cached = _probe_remote_boundary_cache.get(key)
+            if cached is not None:
+                expires_at, payload = cached
+                if time.monotonic() < expires_at:
+                    return dict(payload)
+                del _probe_remote_boundary_cache[key]
+            if not math.isfinite(bound) or bound < _BOUNDARY_PROBE_MIN_TIMEOUT_S:
+                return _unverified("budget_exhausted")
+            event = _probe_remote_boundary_inflight.get(key)
+            if event is None:
+                event = threading.Event()
+                _probe_remote_boundary_inflight[key] = event
+                break
+        if waited:
+            # The owner finished without a cacheable verdict; do not chain waits.
+            return _unverified("inflight_probe_uncached")
+        # Wait outside the lock ([CON-18]) and never past this caller's bound.
+        if not event.wait(bound):
+            return _unverified("inflight_probe_timeout")
+        waited = True
+    try:
+        verdict = _run_remote_boundary_probe(
+            host,
+            expected_version=expected_version,
+            expected_protocol_major=major,
+            settings=settings,
+            timeout=bound,
+            runner=runner if runner is not None else _probe_subprocess_run,
+        )
+        payload = {**base, **verdict}
+        ttl = (
+            _PROBE_REMOTE_BOUNDARY_UNVERIFIED_TTL_S
+            if payload["status"] == BOUNDARY_UNVERIFIED
+            else _PROBE_REMOTE_BOUNDARY_TTL_S
+        )
+        with _probe_remote_boundary_lock:
+            # TTL anchored at completion, not start, so a slow hop never shortens it.
+            _probe_remote_boundary_cache[key] = (time.monotonic() + ttl, payload)
+        return dict(payload)
+    finally:
+        with _probe_remote_boundary_lock:
+            _probe_remote_boundary_inflight.pop(key, None)
+        event.set()
+
+
+def _boundary_version_key(value: str) -> Any:
+    """Comparable version key: PEP 440 when ``packaging`` imports, else a numeric tuple."""
+    try:
+        from packaging.version import InvalidVersion, Version  # noqa: PLC0415
+    except ImportError:
+        Version = None  # type: ignore[assignment]  # noqa: N806
+        InvalidVersion = ValueError  # type: ignore[assignment]  # noqa: N806
+    if Version is not None:
+        try:
+            return Version(value)
+        except InvalidVersion:
+            return None
+    parts = value.split(".")
+    if not parts or not all(part.isdigit() for part in parts):
+        return None
+    return tuple(int(part) for part in parts)
+
+
+def _host_boundary_refusal_detail(boundary: Mapping[str, Any], code: str) -> str:
+    """Detail for a ``scope="host"`` refusal (remote_agent.sh host ladder: exit 76 reserve / 78 prepare-submit)."""
+    status = boundary.get("status")
+    expected = boundary.get("expected_version") or "?"
+    found = boundary.get("found_version") or "?"
+    where = f"source={boundary.get('source') or '-'} interpreter={boundary.get('interpreter') or '-'}"
+    ladder = (
+        "remote_agent.sh's host ladder would refuse every remote backend (exit 76 at the review-cycle "
+        "reserve, 78 at prepare-submit)"
+    )
+    if status == BOUNDARY_PROTOCOL_INCOMPATIBLE:
+        return (
+            f"{code} scope=host expected={expected} expected_major={boundary.get('expected_protocol_major')} "
+            f"found_major={boundary.get('found_protocol_major') or '?'} ({where}). {ladder}. Install a host "
+            f"WorkBay runtime speaking this protocol major (mcp-workbay-orchestrator=={expected}) or refresh "
+            "the repo overlay (`workbay update --target .`)."
+        )
+    head = f"{code} scope=host expected={expected} found={found} ({where}). {ladder}."
+    expected_key = _boundary_version_key(str(expected))
+    found_key = _boundary_version_key(str(found))
+    try:
+        host_ahead = None if expected_key is None or found_key is None else found_key > expected_key
+    except TypeError:
+        host_ahead = None
+    if host_ahead is True:
+        return (
+            f"{head} The repo's scripts/remote_agent.sh overlay is behind the host WorkBay CLI: run "
+            "`workbay update --target .` to refresh the repo overlay (do not run `make workbay-update`, "
+            "which can downgrade the workbay CLI)."
+        )
+    return (
+        f"{head} Align the host WorkBay runtime (uv tool mcp-workbay-orchestrator=={expected}, or "
+        "WORKBAY_BOUNDARY_PYTHON naming a host interpreter that carries it) with the repo overlay."
+    )
+
+
+def boundary_refusal_detail(boundary: Mapping[str, Any]) -> str:
+    """Actionable one-paragraph detail for a boundary refusal verdict (host or VM scope)."""
+    status = boundary.get("status")
+    code = BOUNDARY_REFUSAL_CODES.get(str(status), "boundary_runtime_unverified")
+    if boundary.get("scope") == BOUNDARY_SCOPE_HOST and status in BOUNDARY_REFUSAL_STATUSES:
+        return _host_boundary_refusal_detail(boundary, code)
+    host = boundary.get("host") or "?"
+    expected = boundary.get("expected_version") or "?"
+    where = f"source={boundary.get('source') or '-'} interpreter={boundary.get('interpreter') or '-'}"
+    if status == BOUNDARY_VERSION_MISMATCH:
+        found = boundary.get("found_version") or "?"
+        head = f"{code} expected={expected} found={found} host={host} ({where})."
+        expected_key = _boundary_version_key(str(expected))
+        found_key = _boundary_version_key(str(found))
+        try:
+            vm_ahead = None if expected_key is None or found_key is None else found_key > expected_key
+        except TypeError:
+            vm_ahead = None
+        if vm_ahead is True:
+            return (
+                f"{head} The repo's scripts/remote_agent.sh overlay is behind the VM boundary runtime: "
+                "run `workbay update --target .` to refresh the repo overlay (do not run "
+                "`make workbay-update`, which can downgrade the workbay CLI)."
+            )
+        if vm_ahead is False:
+            return (
+                f"{head} The VM boundary runtime is behind the repo overlay: upgrade the remote VM "
+                f"boundary runtime to mcp-workbay-orchestrator=={expected} (see "
+                "docs/runbooks/remote-gate-provisioning.md)."
+            )
+        return (
+            f"{head} Align the repo overlay (`workbay update --target .`) and the VM boundary "
+            f"runtime (mcp-workbay-orchestrator=={expected})."
+        )
+    if status == BOUNDARY_PROTOCOL_INCOMPATIBLE:
+        return (
+            f"{code} expected={expected} expected_major={boundary.get('expected_protocol_major')} "
+            f"found_major={boundary.get('found_protocol_major') or '?'} host={host} ({where}). "
+            f"Provision a boundary runtime speaking this protocol major "
+            f"(mcp-workbay-orchestrator=={expected}) on the VM or refresh the repo overlay."
+        )
+    if status == BOUNDARY_MISSING:
+        return (
+            f"{code} expected={expected} found=none error_type={boundary.get('error_type') or '-'} "
+            f"module={boundary.get('module') or '-'} host={host} ({where}). Provision "
+            f"mcp-workbay-orchestrator=={expected} on the VM (version-keyed boundary venv or uv tool) "
+            "or set WORKBAY_REMOTE_BOUNDARY_PYTHON to an absolute VM interpreter that carries it."
+        )
+    return f"{code} host={host} reason={boundary.get('reason') or '-'}."
+
+
+def _remote_boundary_budget_s(started: float) -> float:
+    """Seconds left for the boundary hop under ``bounded_probe``'s per-probe deadline."""
+    try:
+        probe_budget_s = probe_deadline_from_env(PROBE_TIMEOUT_ENV, DEFAULT_PROBE_TIMEOUT_S)
+    except Exception:  # noqa: BLE001 - invalid env config must not make the probe raise
+        probe_budget_s = DEFAULT_PROBE_TIMEOUT_S
+    remaining = started + probe_budget_s - _BOUNDARY_PROBE_BUDGET_MARGIN_S - time.monotonic()
+    return min(_BOUNDARY_PROBE_TIMEOUT_S, remaining)
+
+
+def _boundary_lane_root(lane_root: Path | str | None, workspace_root: Path | str | None) -> Path | str | None:
+    """The checkout whose sandbox the VM builds: ``lane_root``, else the (configured) workspace, uncollapsed."""
+    if lane_root is not None:
+        return lane_root
+    try:
+        return _resolve_probe_start_dir(workspace_root)
+    except ProbeRootUnresolvedError:
+        return None
+
+
+def _refuse_on_boundary(declared: dict[str, Any], probed: dict[str, Any], detail: str) -> dict[str, Any]:
+    capabilities = declared.get("capabilities")
+    if isinstance(capabilities, BackendCapabilities):
+        probed["capabilities"] = _availability_caps(capabilities, is_available=False)
+    probed["is_available"] = False
+    probed["state"] = AVAIL_UNAVAILABLE
+    probed["detail"] = detail
+    return probed
+
+
+def _apply_remote_boundary_gate(
+    spec: BackendSpec,
+    declared: dict[str, Any],
+    *,
+    workspace_root: Path | str | None,
+    started: float,
+    transport_script: Path | str | None = None,
+    lane_root: Path | str | None = None,
+) -> dict[str, Any]:
+    """Attach the boundary verdict to an available RemoteExecAdapter probe; fail closed on refusal.
+
+    Policy (consumer repos, [SECD-05]): availability fails closed on an explicit
+    ``version_mismatch`` / ``protocol_incompatible`` / ``missing`` from either
+    side — ``scope="host"`` first (zero SSH; remote_agent.sh's host ladder
+    exits 76/78 for every RemoteExecAdapter backend), then ``scope="vm"`` (one
+    cached SSH hop; the VM ladder exits 7 for codex/analysis turns and the
+    remote playbook requires VM parity for every remote offload). ``unverified``
+    never refuses.
+
+    The pin comes from ``transport_script`` when given (offload preflight's
+    resolution of the lane's transport), else the workspace's own transport
+    (see :func:`_resolve_boundary_pin`). When the lane (``lane_root``, else
+    ``workspace_root``) carries the orchestrator source, the VM selects the
+    ``lane_source`` rung (ADR-006) and ignores the pin: the row stays available
+    with a ``lane_source_exempt`` annotation and no SSH. A selected transport
+    whose pin is unreadable or unparseable is annotated ``unverified``.
+
+    Returns ``declared`` unchanged when the row does not dispatch through
+    ``remote_agent.sh``, the declared probe is not available, or no transport
+    resolves. Otherwise returns a shallow copy so the declared probe's own cache
+    entry is never mutated.
+    """
+    if spec.adapter_path != _REMOTE_EXEC_ADAPTER_PATH or declared.get("is_available") is not True:
+        return declared
+    try:
+        pin = _resolve_boundary_pin(workspace_root, transport_script=transport_script)
+        if pin.path is None:
+            return declared
+        transport = str(pin.path)
+        if pin.spec is None:
+            probed = dict(declared)
+            probed["boundary_runtime"] = {
+                "status": BOUNDARY_UNVERIFIED,
+                "reason": pin.reason or BOUNDARY_PIN_UNPARSEABLE,
+                "transport_script": transport,
+            }
+            return probed
+        expected_version, expected_major = pin.spec
+        if workspace_carries_orchestrator_source(_boundary_lane_root(lane_root, workspace_root)):
+            probed = dict(declared)
+            probed["boundary_runtime"] = {
+                "status": BOUNDARY_LANE_SOURCE_EXEMPT,
+                "expected_version": expected_version,
+                "expected_protocol_major": expected_major,
+                "detail": _LANE_SOURCE_EXEMPT_DETAIL,
+                "transport_script": transport,
+            }
+            return probed
+        host_verdict = check_host_boundary_runtime(expected_version, expected_major, transport_script=pin.path)
+        if host_verdict.get("status") in BOUNDARY_REFUSAL_STATUSES:
+            probed = dict(declared)
+            probed["boundary_runtime"] = {**host_verdict, "transport_script": transport}
+            return _refuse_on_boundary(
+                declared, probed, f"Host boundary runtime refused: {boundary_refusal_detail(host_verdict)}"
+            )
+        host = _resolve_remote_gate_host_for_probe(workspace_root=workspace_root)
+    except Exception:  # noqa: BLE001 - the boundary gate must not make the probe raise
+        return declared
+    if not host:
+        return declared
+    boundary = probe_remote_boundary_runtime(
+        host,
+        expected_version=expected_version,
+        expected_protocol_major=expected_major,
+        timeout=_remote_boundary_budget_s(started),
+    )
+    probed = dict(declared)
+    probed["boundary_runtime"] = {**boundary, "transport_script": transport}
+    probed["boundary_runtime_host"] = host_verdict
+    if boundary.get("status") in BOUNDARY_REFUSAL_STATUSES:
+        return _refuse_on_boundary(
+            declared,
+            probed,
+            f"Remote gate '{host}' boundary runtime refused: {boundary_refusal_detail(boundary)}",
+        )
+    return probed
 
 
 _REMOTE_AUTH_TRANSPORT_EXIT = -1
@@ -2316,7 +3671,7 @@ def _probe_muse_remote(*, workspace_root: Path | str | None = None) -> dict[str,
         expires_at, payload = cached
         if now < expires_at:
             return payload
-        del _probe_muse_remote_cache[host]
+        _probe_muse_remote_cache.pop(host, None)
     auth = probe_remote_auth("muse-remote", host=host, timeout=20)
     rc = auth["exit_code"]
     auth_state = auth["auth_state"]
@@ -2378,6 +3733,29 @@ def _probe_muse_remote(*, workspace_root: Path | str | None = None) -> dict[str,
     return payload
 
 
+#: Headroom kept inside ``bounded_probe``'s per-probe deadline for payload
+#: assembly, caching and the probe thread's hand-back ([RES-02]).
+_AGY_PROBE_BUDGET_MARGIN_S = 1.5
+#: Below this much remaining budget the advisory usage hop is skipped outright.
+_AGY_USAGE_MIN_BUDGET_S = 1.0
+
+
+def _probe_agy_usage(host: str, *, timeout_s: float = AGY_USAGE_PROBE_TIMEOUT_S) -> dict[str, Any]:
+    """Bounded ``agy usage --json`` quota probe for ``host``. Never raises.
+
+    Delegates to :func:`agy_lane_config.probe_remote_agy_usage` (strict
+    subprocess timeout, host refusal) with the registry's shared
+    :func:`_ssh_probe_argv` and :func:`_probe_subprocess_run` ([REF-45]); a
+    seam so tests can stub the ssh hop.
+    """
+    return probe_remote_agy_usage(
+        host,
+        timeout_s=timeout_s,
+        runner=_probe_subprocess_run,
+        argv_builder=_ssh_probe_argv,
+    )
+
+
 def _probe_agy_remote(*, workspace_root: Path | str | None = None) -> dict[str, Any]:
     """Availability probe for agy-remote. Never raises.
 
@@ -2385,6 +3763,13 @@ def _probe_agy_remote(*, workspace_root: Path | str | None = None) -> dict[str, 
     binary must be installed, the session artifact (~/.gemini/antigravity-cli)
     must exist, and `agy models` must exit 0. Availability flips only on
     REMOTE_AUTH_AUTHENTICATED ([SECD-05], [CAL-02]).
+
+    The advisory ``agy usage`` hop shares ``bounded_probe``'s per-probe
+    deadline with the auth hop ([RES-02], [RES-13]): it gets at most the
+    remaining budget (less a safety margin) and is skipped outright with
+    ``quota_pools_status="usage_skipped_budget_exhausted"`` when under
+    :data:`_AGY_USAGE_MIN_BUDGET_S` remains, so a slow quota probe can never
+    expire the composite probe and flip an authenticated backend unavailable.
     """
     base = BACKENDS["agy-remote"].capabilities
     host = _resolve_remote_gate_host_for_probe(workspace_root=workspace_root)
@@ -2414,7 +3799,13 @@ def _probe_agy_remote(*, workspace_root: Path | str | None = None) -> dict[str, 
         expires_at, payload = cached
         if now < expires_at:
             return payload
-        del _probe_agy_remote_cache[host]
+        _probe_agy_remote_cache.pop(host, None)
+    # Same deadline bounded_probe enforces on this whole function ([RES-02]).
+    try:
+        probe_budget_s = probe_deadline_from_env(PROBE_TIMEOUT_ENV, DEFAULT_PROBE_TIMEOUT_S)
+    except Exception:  # noqa: BLE001 - invalid env config must not make the probe raise
+        probe_budget_s = DEFAULT_PROBE_TIMEOUT_S
+    deadline = now + probe_budget_s - _AGY_PROBE_BUDGET_MARGIN_S
     auth = probe_remote_auth("agy-remote", host=host, timeout=20)
     rc = auth["exit_code"]
     auth_state = auth["auth_state"]
@@ -2439,6 +3830,22 @@ def _probe_agy_remote(*, workspace_root: Path | str | None = None) -> dict[str, 
             "install_state": "installed",
             "auth_state": REMOTE_AUTH_AUTHENTICATED,
         }
+        # Quota pools are advisory: a failed/timed-out/skipped usage probe
+        # degrades loudly via quota_pools_status and never flips availability
+        # ([RES-13]); its ssh hop is capped to the remaining probe budget.
+        remaining = deadline - time.monotonic()
+        if not math.isfinite(remaining) or remaining < _AGY_USAGE_MIN_BUDGET_S:
+            usage = {"ok": False, "reason": "usage_skipped_budget_exhausted"}
+        else:
+            try:
+                usage = _probe_agy_usage(host, timeout_s=min(AGY_USAGE_PROBE_TIMEOUT_S, remaining))
+            except Exception as exc:  # noqa: BLE001 - availability must survive the quota probe
+                usage = {"ok": False, "reason": f"usage_probe_error:{type(exc).__name__}"}
+        if isinstance(usage, dict) and usage.get("ok") is True and isinstance(usage.get("pools"), dict):
+            payload["quota_pools"] = usage["pools"]
+        else:
+            reason = usage.get("reason") if isinstance(usage, dict) else None
+            payload["quota_pools_status"] = reason if isinstance(reason, str) and reason else "usage_unavailable"
     elif auth_state == REMOTE_AUTH_MISSING:
         payload = {
             "capabilities": _availability_caps(base, is_available=False),
@@ -2469,7 +3876,8 @@ def _probe_agy_remote(*, workspace_root: Path | str | None = None) -> dict[str, 
             "install_state": "installed",
             "auth_state": REMOTE_AUTH_UNVERIFIED,
         }
-    _probe_agy_remote_cache[host] = (now + _PROBE_AGY_REMOTE_TTL_S, payload)
+    # TTL anchored at completion, not start, so slow hops never shorten it.
+    _probe_agy_remote_cache[host] = (time.monotonic() + _PROBE_AGY_REMOTE_TTL_S, payload)
     return payload
 
 
@@ -2528,7 +3936,7 @@ def _probe_claude_backend(
         expires_at, payload = cached
         if now < expires_at:
             return payload
-        del cache[host]
+        cache.pop(host, None)
 
     auth = probe_remote_auth(backend_id, host=host, timeout=20)
     rc = auth["exit_code"]
@@ -2736,7 +4144,7 @@ def _probe_codex_remote(
             imported_pin,
         ):
             return payload
-        del _probe_codex_remote_cache[host]
+        _probe_codex_remote_cache.pop(host, None)
 
     runner = probe_runner if probe_runner is not None else _probe_subprocess_run
 
@@ -2965,7 +4373,7 @@ def _probe_openrouter_remote(*, workspace_root: Path | str | None = None) -> dic
         expires_at, payload = cached
         if now < expires_at:
             return payload
-        del _probe_openrouter_remote_cache[host]
+        _probe_openrouter_remote_cache.pop(host, None)
 
     auth = probe_remote_auth("openrouter-remote", host=host, timeout=30)
     auth_state = auth["auth_state"]
@@ -3035,7 +4443,13 @@ def _probe_a2a_remote(*, workspace_root: Path | str | None = None) -> dict[str, 
     }
 
 
-def probe_availability(name: str, *, workspace_root: Path | str | None = None) -> dict[str, Any]:
+def probe_availability(
+    name: str,
+    *,
+    workspace_root: Path | str | None = None,
+    transport_script: Path | str | None = None,
+    lane_root: Path | str | None = None,
+) -> dict[str, Any]:
     """Probe a backend and classify its availability for callers that surface it.
 
     Returns a dict with the probed :class:`BackendCapabilities` under
@@ -3055,13 +4469,29 @@ def probe_availability(name: str, *, workspace_root: Path | str | None = None) -
     config-file host fallback resolves against the consumer repo. Remote probe
     selection is driven by :attr:`BackendSpec.availability_probe_path` (S6-H05),
     never by a backend-name branch.
+
+    Issue #66: ``transport_script`` (the transport dispatch will run, e.g. offload
+    preflight's lane resolution) and ``lane_root`` (the lane checkout that
+    decides the ``lane_source`` exemption) feed the boundary-runtime gate; both
+    default to the workspace's own transport / ``workspace_root``.
     """
     spec = get_backend_spec(name)
+    started = time.monotonic()
 
     # Declared probe strategy (S6-H05) — never a backend-name branch.
     declared = _run_declared_availability_probe(spec, workspace_root=workspace_root)
     if declared is not None:
-        return declared
+        # Issue #66: a remote_agent.sh row is only available when the host and
+        # VM boundary runtimes match the transport's pin (zero-SSH host check,
+        # then one shared, cached SSH hop); lane_source workspaces are exempt.
+        return _apply_remote_boundary_gate(
+            spec,
+            declared,
+            workspace_root=workspace_root,
+            started=started,
+            transport_script=transport_script,
+            lane_root=lane_root,
+        )
 
     if spec.kind == "in-process":
         caps = _availability_caps(spec.capabilities, is_available=True)
