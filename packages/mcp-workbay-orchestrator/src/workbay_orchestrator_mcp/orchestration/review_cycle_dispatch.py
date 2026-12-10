@@ -3864,6 +3864,57 @@ def _borrowed_proof(repo: Path, branch: str, proof: dict, orchestrator_root: Pat
                               for row in rows)
 
 
+def _incoming_integration_branch(repo: Path, branch: str, hold_proof: dict | None,
+                                 orchestrator_root: Path | None) -> str:
+    """The integration branch the incoming source lands on (#1462).
+
+    The incoming source's own authenticated proof wins. Without one (absent,
+    or borrowed from a predecessor lane, #57) the incoming branch's own
+    registered manifest lanes decide ([REF-09]). Registered lanes that are not
+    terminal decide over terminal history. ``main`` remains the answer only
+    when nothing declares otherwise, or when the registry is unreadable or its
+    rows disagree: integrating against ``main`` evaluates every unlanded
+    feature-parent commit too, so holds are never weakened ([SECD-05]).
+
+    A branch never integrates into itself: a proof or manifest naming the
+    incoming branch as its own integration branch, or a manifest lane whose
+    declared ``branch`` is not the registered branch (as ``_task_source``
+    requires), fails closed to ``main`` ([SECD-05], [ARCH-13]).
+    """
+    from workbay_handoff_mcp.config import RuntimeConfig
+    from workbay_handoff_mcp.enums import TERMINAL_LANE_STATUSES
+
+    from .review_cycle_holds import SnapshotContended, _registry
+    from .review_ratchet import _manifest_integration, _manifest_lane, _short_branch
+
+    # The incoming identity is resolved exactly as ``hold_incoming`` does: an
+    # empty ``branch`` (``bootstrap_holder_report``) falls back to the proof's
+    # subject, so an authenticated proof still decides (R2-B1, [REF-19]).
+    subject = hold_proof.get("subject_branch") if isinstance(hold_proof, dict) else None
+    name = _short_branch(branch) or _short_branch(subject)
+    if isinstance(hold_proof, dict) and (declared := _short_branch(hold_proof.get("integration_branch"))):
+        return "main" if declared == name else declared
+    if not name:
+        return "main"
+    root = orchestrator_root or authority(repo).parent.parent
+    try:
+        lanes, _ = _registry(RuntimeConfig.for_repo(root).db_path)
+    except (SnapshotContended, OSError, sqlite3.Error):
+        return "main"
+    rows = [row for row in lanes if _short_branch(row.get("branch")) == name and row.get("lane_kind") != "review"]
+    live = [row for row in rows if row.get("status") not in TERMINAL_LANE_STATUSES]
+    declared_by = set()
+    for row in live or rows:
+        # A malformed row contributes ``main``; it is never silently ignored.
+        task_ref, lane_id = row.get("task_ref"), row.get("lane_id")
+        located = (_manifest_lane(root, task_ref, lane_id)
+                   if isinstance(task_ref, str) and isinstance(lane_id, str) else None)
+        candidate = _manifest_integration(located[0]) if located is not None else name
+        matches = located is not None and _short_branch(located[1].get("branch")) == name
+        declared_by.add(candidate if matches and candidate != name else "main")
+    return declared_by.pop() if len(declared_by) == 1 else "main"
+
+
 def hold_incoming(repo: Path, branch: str, proof: dict | None, *, orchestrator_root: Path | None = None):
     """The incoming side of ``holder_blocks``: identity, integration ref, tip and declared roots.
 
@@ -3871,7 +3922,8 @@ def hold_incoming(repo: Path, branch: str, proof: dict | None, *, orchestrator_r
     authorized scope growth (``_authorized_roots``): growth onto a holder's
     unlanded work holds (SECD-05). A proof that names another registered
     lane's subject is not this incoming source's identity (#57): the incoming
-    is then evaluated as its own registered lane (declared roots).
+    is then evaluated as its own registered lane (declared roots) and its own
+    integration branch (``_incoming_integration_branch``, #1462).
     """
     from .review_cycle_holds import Incoming
     from .review_ratchet import _short_branch
@@ -3880,7 +3932,7 @@ def hold_incoming(repo: Path, branch: str, proof: dict | None, *, orchestrator_r
     hold_proof = None if borrowed else proof
     subject = hold_proof.get("subject_branch") if isinstance(hold_proof, dict) else None
     name = _short_branch(branch) or _short_branch(subject) or ""
-    integration = (_short_branch(proof.get("integration_branch")) if isinstance(proof, dict) else None) or "main"
+    integration = _incoming_integration_branch(repo, name, hold_proof, orchestrator_root)
     roots = None
     if isinstance(hold_proof, dict) and isinstance(hold_proof.get("owned_paths"), list) and hold_proof["owned_paths"]:
         roots = tuple(sorted({str(item).strip("/") for item in hold_proof["owned_paths"] if isinstance(item, str)}))

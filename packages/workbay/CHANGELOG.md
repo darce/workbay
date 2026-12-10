@@ -3,6 +3,11 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.122] — 2026-12-10
+
+### Changed
+- Synchronized exact stack pins for WorkBay v0.2.7 (`workbay-protocol==0.3.43`, `mcp-workbay-handoff==0.3.65`, `mcp-workbay-orchestrator==0.3.69`, `workbay-bootstrap==0.4.61`, `workbay-system==0.4.67`) and raised the `canon` extra floor to `workbay-canon-lint>=0.1.15`.
+
 ## [0.3.121] — 2026-12-10
 
 ### Changed

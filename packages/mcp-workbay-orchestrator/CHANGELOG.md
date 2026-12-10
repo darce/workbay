@@ -3,6 +3,14 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.69] — 2026-12-10
+
+### Changed
+- Fixed feature-branch parent task integration authority (`#1462`): generalized parent-task binding (`_manifest_integration`, `_targets_integration`, `_integration_parent`) and `_proven_task_subject` so multi-lane waves targeting a feature parent branch resolve sibling bindings and evaluate holds against the declared `integration_branch` instead of deadlocking on `main..feature` ancestor files.
+- Fixed `hold_incoming` / `_incoming_integration_branch` to consult the incoming branch's registered manifest `integration_branch` when no own proof exists (failing closed to `main` on self-integrating, mismatched, conflicting, malformed, or unreadable registrations) and to align empty-branch identity with `hold_incoming` for `bootstrap_holder_report`.
+- Harmonized main-parent detection so manifests omitting `integration_branch` default to `main` consistently across provisioning and ratchet binding.
+- Fixed `wave_spec._collect_open_briefs` hitting the 8,192-byte `projection_budget_exceeded` cap with >=3 open briefs by requesting minimal summary fields, backing off page size adaptively, guarding omitted payloads, and failing loudly with `brief_lookup_failed` instead of coercing error envelopes to `no_brief`.
+
 ## [0.3.68] — 2026-12-10
 
 ### Changed

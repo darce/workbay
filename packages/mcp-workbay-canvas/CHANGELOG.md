@@ -3,6 +3,11 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.1.51] — 2026-12-10
+
+### Changed
+- Raised internal dependency floors (`mcp-workbay-handoff>=0.3.65`, `mcp-workbay-orchestrator>=0.3.69`) for WorkBay v0.2.7.
+
 ## [0.1.50] — 2026-12-10
 
 ### Changed

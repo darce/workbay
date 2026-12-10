@@ -425,7 +425,7 @@ PROBE_TRUST_SH
 
 # The mcp-workbay-orchestrator release this transport renders against. It must
 # equal packages/mcp-workbay-orchestrator/pyproject.toml at the same tag.
-_BOUNDARY_RUNTIME_VERSION=0.3.68
+_BOUNDARY_RUNTIME_VERSION=0.3.69
 # Wire-protocol major this transport speaks. A boundary runtime declares its own
 # as workbay_protocol.BOUNDARY_PROTOCOL_MAJOR (absent on older releases: 1).
 _BOUNDARY_PROTOCOL_MAJOR=1

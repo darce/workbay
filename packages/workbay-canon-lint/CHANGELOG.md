@@ -3,6 +3,11 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.1.15] — 2026-12-10
+
+### Changed
+- Raised internal dependency floor (`workbay-protocol>=0.3.43`) for WorkBay v0.2.7.
+
 ## [0.1.14] — 2026-12-10
 
 ### Changed

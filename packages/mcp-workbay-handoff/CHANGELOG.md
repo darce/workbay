@@ -3,6 +3,11 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.65] — 2026-12-10
+
+### Changed
+- Raised internal dependency floors (`workbay-protocol>=0.3.43`, optional `mcp-workbay-orchestrator>=0.3.69`) for WorkBay v0.2.7.
+
 ## [0.3.64] — 2026-12-10
 
 ### Changed

@@ -619,16 +619,22 @@ def archived_lane_row(task_ref: str, lane_id: str) -> dict | None:
     return matches[0] if len(matches) == 1 else None
 
 
-def _manifest_lane(orchestrator_root: Path, task_ref: str, lane_id: str) -> tuple[dict, dict] | None:
+def _task_manifest(orchestrator_root: Path, task_ref: str) -> dict | None:
+    """The task's own lane-orchestration manifest; ``None`` when absent or naming another task."""
     if "/" in task_ref or task_ref.startswith("."):
         return None
     try:
         manifest = json.loads((orchestrator_root / "config/lane-orchestration" / f"{task_ref}.json").read_text())
     except (OSError, ValueError):
         return None
-    lanes = manifest.get("lanes") if isinstance(manifest, dict) else None
+    return manifest if isinstance(manifest, dict) and manifest.get("task_ref") == task_ref else None
+
+
+def _manifest_lane(orchestrator_root: Path, task_ref: str, lane_id: str) -> tuple[dict, dict] | None:
+    manifest = _task_manifest(orchestrator_root, task_ref)
+    lanes = manifest.get("lanes") if manifest is not None else None
     lane = lanes.get(lane_id) if isinstance(lanes, dict) else None
-    return (manifest, lane) if isinstance(lane, dict) and manifest.get("task_ref") == task_ref else None
+    return (manifest, lane) if isinstance(lane, dict) else None
 
 
 def _owned_roots(entries: object) -> list[str] | None:
@@ -665,15 +671,16 @@ def _task_source(
     if task is None or task.get("source") == "archive" or task["status"] == "done" or located is None:
         return None
     manifest, lane = located
-    parent = _main_parent(task, manifest)
+    parent = _integration_parent(task, manifest)
     if _short_branch(task["target_branch"]) != branch and not parent:
         return None
     roots = _owned_roots(lane.get("owned_paths"))
     base = lane.get("base_sha")
-    integration = _short_branch(manifest.get("integration_branch")) or "main"
+    integration = _manifest_integration(manifest)
     if (
         _short_branch(lane.get("branch")) != branch
-        or (parent and branch == "main")
+        # The integration parent's own branch is never one of its work units.
+        or (parent and branch == integration)
         or roots is None
         or not isinstance(base, str)
         or not re.fullmatch("[0-9a-f]{40}", base)
@@ -685,7 +692,7 @@ def _task_source(
     if landed is None or not _subject_is_ancestor(repo, base, landed) or not _subject_is_ancestor(repo, base, tip):
         return None
     # The first implementation source starts before it has a code commit.
-    # A main-parent work unit can start on a landed ancestor baseline: its
+    # An integration-parent work unit can start on a landed ancestor baseline: its
     # manifest authenticates the unit's own branch, worktree and owned scope.
     # Keep the existing exact-tip rule for a leaf task's older zero-ahead source.
     if tip == base and landed != base and not historical_baseline and not parent:
@@ -711,17 +718,34 @@ def _task_source(
     }
 
 
-def _main_parent(task: dict, manifest: dict) -> bool:
-    return (
-        task.get("status") == "in_progress"
-        and _short_branch(task.get("target_branch")) == "main"
-        and _short_branch(manifest.get("integration_branch")) == "main"
-    )
+def _manifest_integration(manifest: dict) -> str:
+    """The manifest's declared integration branch; ``main`` only when it declares none."""
+    return _short_branch(manifest.get("integration_branch")) or "main"
+
+
+def _targets_integration(task: dict, manifest: dict) -> bool:
+    """The task lands on its manifest's integration branch: it parents work units (#1462).
+
+    The single structural parent rule ([ARCH-13], [REF-19]), whether the
+    integration branch is ``main`` or a feature parent branch. A leaf task's
+    target differs from the integration branch and is never a parent ([SECD-05]).
+    """
+    target = _short_branch(task.get("target_branch"))
+    return target is not None and target == _manifest_integration(manifest)
+
+
+def _integration_parent(task: dict, manifest: dict) -> bool:
+    """An unfinished task whose work units are its manifest lanes, not its own branch."""
+    return task.get("status") == "in_progress" and _targets_integration(task, manifest)
+
+
+# Historical name: the parent rule once covered only ``main``.
+_main_parent = _integration_parent
 
 
 def _subject_worktree(orchestrator_root: Path, task: dict, task_ref: str, lane_id: str) -> object:
     located = _manifest_lane(orchestrator_root, task_ref, lane_id)
-    if located and _main_parent(task, located[0]):
+    if located and _integration_parent(task, located[0]):
         value = located[1].get("worktree_path")
         return (
             worktree_root.expand_lane_path(value, orchestrator_root=orchestrator_root)
@@ -1441,9 +1465,14 @@ def _proven_task_subject(
     task_rows = data.get("lanes") or []
     bindings = [(row, binding) for row in task_rows if (binding := task_subject_binding(row))]
     task = task_record(task_ref) or {}
-    # A main-target task is a parent of work units, not itself one feature.
-    # Leaf tasks still have one original subject shared by all their children.
-    if _short_branch(task.get("target_branch")) == "main" and branch is not None:
+    # A task targeting its integration branch (``main`` or a feature parent,
+    # #1462) is a parent of work units, not itself one feature. Leaf tasks
+    # still have one original subject shared by all their children.
+    manifest = _task_manifest(orchestrator_root, task_ref)
+    parent = _short_branch(task.get("target_branch")) == "main" or (
+        manifest is not None and _targets_integration(task, manifest)
+    )
+    if parent and branch is not None:
         bindings = [(row, binding) for row, binding in bindings if binding.get("subject_branch") == branch]
     if not bindings:
         return None

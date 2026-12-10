@@ -39,6 +39,14 @@ _FULL_COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _GIT_TIMEOUT_SECONDS = 30
 # list_lane_briefs default page. A single unpaged call is a false absence.
 _BRIEF_PAGE_SIZE = 20
+# Minimal brief projection: wave_spec reads only id, lane_id, status and
+# payload["token_budget"]. Summary detail truncates long strings but keeps
+# scalar token_budget values exact, so multi-lane waves stay under the 8 KB
+# MCP envelope cap instead of tripping projection_budget_exceeded.
+_BRIEF_PAGE_DETAIL = "summary"
+_BRIEF_PAGE_FIELDS = "id,lane_id,status,payload"
+_PROJECTION_BUDGET_EXCEEDED = "projection_budget_exceeded"
+BRIEF_LOOKUP_FAILED = "brief_lookup_failed"
 
 LoadManifest = Callable[..., Mapping[str, Any]]
 ListRows = Callable[..., object]
@@ -70,6 +78,15 @@ class WaveSpecRefusal:
     lane_id: str
     kind: str
     detail: str
+
+
+class _BriefLookupError(Exception):
+    """Brief lookup returned an error envelope; never coerce it into absence."""
+
+    def __init__(self, error_kind: str, detail: str) -> None:
+        super().__init__(detail)
+        self.error_kind = error_kind
+        self.detail = detail
 
 
 @dataclass(frozen=True, slots=True)
@@ -202,6 +219,19 @@ def _call_brief_page(
     limit: int,
     offset: int,
 ) -> object:
+    # Request the minimal projection first; fall back for fakes and legacy
+    # callables that do not accept detail/fields.
+    try:
+        return fetch_page(
+            task_ref=task_ref,
+            status="open",
+            limit=limit,
+            offset=offset,
+            detail=_BRIEF_PAGE_DETAIL,
+            fields=_BRIEF_PAGE_FIELDS,
+        )
+    except TypeError:
+        pass
     try:
         return fetch_page(task_ref=task_ref, status="open", limit=limit, offset=offset)
     except TypeError:
@@ -214,6 +244,23 @@ def _call_brief_page(
                 return fetch_page()
 
 
+def _lookup_failure(payload: object) -> tuple[str, str] | None:
+    """Return ``(error_kind, detail)`` when a brief payload is an error envelope."""
+    if not isinstance(payload, Mapping):
+        return None
+    for candidate in (payload, _payload_mapping(payload)):
+        if candidate.get("ok") is False:
+            error_kind = _text(candidate.get("error_kind"))
+            error_msg = _text(candidate.get("error")) or error_kind or BRIEF_LOOKUP_FAILED
+            return error_kind or BRIEF_LOOKUP_FAILED, error_msg
+    omitted = _payload_mapping(payload).get("omitted_fields") or payload.get("omitted_fields")
+    if isinstance(omitted, (list, tuple)) and "payload" in omitted:
+        # A dropped payload could hide an explicit token_budget; refuse rather
+        # than silently falling back to the default budget.
+        return "payload_omitted", "brief page omitted the payload field required for token_budget"
+    return None
+
+
 def _collect_open_briefs(
     fetch_page: Callable[..., object],
     task_ref: str,
@@ -222,11 +269,23 @@ def _collect_open_briefs(
 ) -> list[dict[str, Any]]:
     collected: list[dict[str, Any]] = []
     offset = 0
+    current_page_size = max(1, int(page_size))
     while True:
-        payload = _call_brief_page(fetch_page, task_ref, limit=page_size, offset=offset)
+        payload = _call_brief_page(fetch_page, task_ref, limit=current_page_size, offset=offset)
+        failure = _lookup_failure(payload)
+        if failure is not None:
+            error_kind, error_msg = failure
+            if error_kind == _PROJECTION_BUDGET_EXCEEDED and current_page_size > 1:
+                # Adaptive backoff: retry the same offset with a smaller page.
+                current_page_size = max(1, current_page_size // 2)
+                continue
+            raise _BriefLookupError(
+                error_kind,
+                f"list_lane_briefs failed ({error_kind}) at limit={current_page_size} offset={offset}: {error_msg}",
+            )
         page = _coerce_dict_list(payload, "briefs")
         collected.extend(page)
-        if not _page_has_more(payload, page_len=len(page), page_size=page_size):
+        if not _page_has_more(payload, page_len=len(page), page_size=current_page_size):
             break
         if not page:
             break
@@ -597,7 +656,20 @@ def build_wave_specs(
     lanes_raw = manifest.get("lanes") if isinstance(manifest, Mapping) else None
     entries = lanes_raw if isinstance(lanes_raw, Mapping) else {}
     rows = _rows_by_lane(_invoke_list(rows_fn, ref))
-    briefs = _invoke_list(briefs_fn, ref)
+    try:
+        briefs = _invoke_list(briefs_fn, ref)
+        failure = _lookup_failure(briefs)
+        if failure is not None:
+            error_kind, error_msg = failure
+            raise _BriefLookupError(error_kind, f"list_briefs failed ({error_kind}): {error_msg}")
+    except _BriefLookupError as exc:
+        # Degrade loudly: a failed lookup is not evidence that no brief exists.
+        return WaveSpecResult(
+            specs=[],
+            refusals=[WaveSpecRefusal(lane_id, BRIEF_LOOKUP_FAILED, exc.detail) for lane_id in ordered],
+            task_ref=ref,
+            manifest_path=manifest_path,
+        )
 
     specs: list[WaveLaneSpec] = []
     refusals: list[WaveSpecRefusal] = []

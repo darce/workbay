@@ -3,6 +3,11 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.4.67] — 2026-12-10
+
+### Changed
+- Synchronized bundled `remote_agent.sh` `_BOUNDARY_RUNTIME_VERSION=0.3.69` and raised `workbay-protocol>=0.3.43` for WorkBay v0.2.7.
+
 ## [0.4.66] — 2026-12-10
 
 ### Changed

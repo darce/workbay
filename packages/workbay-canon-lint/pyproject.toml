@@ -4,14 +4,14 @@ build-backend = "hatchling.build"
 
 [project]
 name = "workbay-canon-lint"
-version = "0.1.14"
+version = "0.1.15"
 description = "Deterministic WorkBay checks against a pinned heuristics canon"
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
 dependencies = [
     "pydantic>=2.10,<3",
-    "workbay-protocol>=0.3.42,<1",
+    "workbay-protocol>=0.3.43,<1",
 ]
 
 [project.entry-points."workbay.commands"]
