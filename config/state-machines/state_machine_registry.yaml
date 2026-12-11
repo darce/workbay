@@ -248,9 +248,10 @@
       "authority_paths": [
         "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/detached_auto_reap.py",
         "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/remote_job_reconcile.py",
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/remote_job_ledger.py",
         "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/lane_reaping.py"
       ],
-      "states": ["none", "route_verified", "lock_published", "sent", "engine_done_unstamped", "terminal_unclaimed", "terminal_claimed", "cleanup_complete"],
+      "states": ["none", "route_verified", "lock_published", "failed_before_send", "sent", "engine_done_unstamped", "terminal_unclaimed", "terminal_claimed", "cleanup_complete"],
       "tla_spec": "docs/specs/tla/DetachedCollectionCleanup.tla",
       "verification_tier": "tla_check"
     },
@@ -419,6 +420,17 @@
       ],
       "symbols": ["_CHECKPOINT_PRESERVE_HANDOFF_STATES"],
       "verification_tier": "unit_only"
+    },
+    {
+      "id": "portable_command_modes",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/workbay-system/workbay_system/payload/scripts/generate_agent_workflows.py"
+      ],
+      "states": ["guide", "verify", "write"],
+      "symbols": ["_VALID_COMMAND_MODES"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "_VALID_COMMAND_MODES is the static three-value enum (guide, verify, write) that generate_agent_workflows.py checks each portable command's mode field against before it renders the command. It is schema vocabulary, not a lifecycle: no command's mode is stored or persisted, and nothing moves from one mode value to another during a run. An unknown value stops the generator with a SystemExit that lists the set."
     }
   ],
   "exempt_paths": ["docs/**", "packages/*/tests/**", "scripts/tests/**", "tests/**"]

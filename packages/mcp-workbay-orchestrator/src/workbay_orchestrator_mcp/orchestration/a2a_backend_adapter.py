@@ -4,6 +4,12 @@ The launcher supplies the attempt, listener identity, durable task operations,
 and admission pins. Attempt state and Git custody live with the launcher and
 the coordinator. The HTTP service holds no task database.
 
+Phase 1 (Decision #54685) adds a typed task envelope, the AGY ToS guard and a
+bounded canary cohort. Every refusal or degradation keeps the detached SSH
+transport. Canary admission reserves its slot atomically through a
+CanarySlotLedger, never on a caller-supplied in-flight count (w1-a2a Gate R2
+NB5). a2a_p1_canary_deploy.CanaryAdmissionLedger implements that port.
+
 Canon v0.27.1 [REF-15] Ports & adapters (Modern Software Engineering, ch. 12).
 """
 
@@ -27,7 +33,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, BinaryIO, Protocol, cast
 from urllib.parse import quote, unquote, urlsplit
 from uuid import uuid4
@@ -50,6 +56,7 @@ from .a2a_egress_gateway import (
 from .a2a_phase0_launcher import (
     GATEWAY_UID,
     LAUNCHER_UID,
+    SLOT_COUNT,
     CgroupFenceReceipt,
     CgroupObservation,
     MountObservation,
@@ -82,6 +89,20 @@ _GATE_ROLES = frozenset({"astra-reviewer", "lint"})
 _RESULT_FIELDS = frozenset(
     {"handoff_action", "summary", "details", "tests_run", "blockers", "changed_files", "merge_ready"}
 )
+# A conservative subset of git check-ref-format for bare branch names.
+_BRANCH_COMPONENT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*")
+_BACKEND_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+_MAX_BRIEF_CHARS = 32_000
+_MAX_OWNED_PATHS = 128
+_MAX_PATH_CHARS = 1024
+
+AGY_REMOTE_BACKEND = "agy-remote"
+A2A_REMOTE_ROUTE = "a2a-remote"
+DETACHED_SSH_ROUTE = "detached-ssh"
+A2A_EGRESS_GATEWAY_TRANSPORT = "a2a_egress_gateway"
+OFFICIAL_BINARY_TRANSPORT = "official_binary"
+API_KEY_CREDENTIAL = "api_key"
+OAUTH_SUBSCRIPTION_CREDENTIAL = "oauth_subscription"
 
 
 class A2ATransportError(RuntimeError):
@@ -96,6 +117,14 @@ class A2ARPCError(A2ATransportError):
 
 class A2AAuthorizationExpired(GatewayRefusal):
     """The attempt deadline elapsed before the authorized operation began."""
+
+
+class A2ARouteRefusal(Phase0Refusal):
+    """A fail-closed routing refusal whose reason names the violated rule."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
 
 
 def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -241,6 +270,307 @@ class A2ATask:
         return cls(scope, task_id, task["status"]["state"], artifacts.get("workbay.handoff"), gate)
 
 
+def _branch_name(value: object, field: str) -> str:
+    if not isinstance(value, str) or not value:
+        # Never substitute "main" for a missing branch.
+        raise ValueError(f"A2A task envelope requires an explicit {field}")
+    components = value.split("/")
+    if (
+        len(value) > 255
+        or value.startswith("refs/")
+        or value == "HEAD"
+        or any(not _BRANCH_COMPONENT.fullmatch(part) or part.endswith((".", ".lock")) for part in components)
+        or ".." in value
+    ):
+        raise ValueError(f"invalid A2A task envelope {field}: expected a bare branch name")
+    return value
+
+
+def _owned_paths(values: object) -> tuple[str, ...]:
+    if isinstance(values, str) or not isinstance(values, (tuple, list)) or not 0 < len(values) <= _MAX_OWNED_PATHS:
+        raise ValueError(f"A2A task envelope requires 1 to {_MAX_OWNED_PATHS} owned paths")
+    paths = set()
+    for value in values:
+        if (
+            not isinstance(value, str)
+            or not value
+            or len(value) > _MAX_PATH_CHARS
+            or any(ord(character) < 0x20 or character in "\\\x7f" for character in value)
+        ):
+            raise ValueError("invalid A2A task envelope owned path")
+        path = PurePosixPath(value)
+        if (
+            path.is_absolute()
+            or path.as_posix() != value
+            or any(part in (".", "..") or part.casefold() == ".git" for part in path.parts)
+            or value in paths
+        ):
+            raise ValueError(f"A2A task envelope owned path must be a unique repo-relative path: {value!r}")
+        paths.add(value)
+    return tuple(sorted(paths))
+
+
+def _json_container(text: str) -> bool:
+    # json.loads refuses the leading BOM that utf-8-sig readers strip, so look past it.
+    text = text.lstrip().removeprefix("\ufeff").lstrip()
+    if not text.startswith(("{", "[")):
+        return False
+    try:
+        return isinstance(json.loads(text), (dict, list))
+    except (ValueError, RecursionError):
+        return False
+
+
+@dataclass(frozen=True, slots=True)
+class A2ABriefArtifact:
+    """One lane brief, delivered whole so the peer never pages an MCP list envelope."""
+
+    brief_id: str
+    body: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.brief_id, str) or not _ID.fullmatch(self.brief_id):
+            raise ValueError("invalid A2A brief artifact id")
+        if not isinstance(self.body, str) or not self.body.strip() or len(self.body) > _MAX_BRIEF_CHARS:
+            raise ValueError(f"A2A brief artifact body must be nonempty and at most {_MAX_BRIEF_CHARS} characters")
+        try:
+            self.body.encode("utf-8")
+        except UnicodeError as exc:
+            raise ValueError("A2A brief artifact body must be valid UTF-8 text") from exc
+        if "\x00" in self.body or _json_container(self.body):
+            raise ValueError("A2A brief artifact must be one brief body, not an MCP list envelope")
+
+    @property
+    def sha256(self) -> str:
+        return hashlib.sha256(self.body.encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class A2ATaskEnvelope:
+    """Typed Phase 1 dispatch input for one lane (Decision #54685).
+
+    integration_branch is explicit. It may be main or a parent feature branch,
+    and the envelope never defaults it. A lane cannot integrate into its own
+    subject branch. Owned paths are unique repo-relative paths, stored sorted
+    so the digest is canonical.
+    """
+
+    task_ref: str
+    lane_id: str
+    subject_branch: str
+    integration_branch: str
+    owned_paths: tuple[str, ...]
+    brief_artifact: A2ABriefArtifact
+
+    def __post_init__(self) -> None:
+        for field_name in ("task_ref", "lane_id"):
+            value = getattr(self, field_name)
+            if not isinstance(value, str) or not _ID.fullmatch(value):
+                raise ValueError(f"invalid A2A task envelope {field_name}")
+        subject = _branch_name(self.subject_branch, "subject_branch")
+        if _branch_name(self.integration_branch, "integration_branch") == subject:
+            raise ValueError("A2A task envelope refuses a self-integrating lane (integration_branch == subject_branch)")
+        object.__setattr__(self, "owned_paths", _owned_paths(self.owned_paths))
+        if not isinstance(self.brief_artifact, A2ABriefArtifact):
+            raise ValueError("A2A task envelope requires a typed brief artifact")
+
+    @property
+    def sha256(self) -> str:
+        return hashlib.sha256(_encode(self.to_wire())).hexdigest()
+
+    def to_wire(self) -> dict[str, Any]:
+        return {
+            "task_ref": self.task_ref,
+            "lane_id": self.lane_id,
+            "subject_branch": self.subject_branch,
+            "integration_branch": self.integration_branch,
+            "owned_paths": list(self.owned_paths),
+            "brief_artifact": {
+                "brief_id": self.brief_artifact.brief_id,
+                "body": self.brief_artifact.body,
+                "sha256": self.brief_artifact.sha256,
+            },
+        }
+
+    @classmethod
+    def from_wire(cls, data: object) -> A2ATaskEnvelope:
+        envelope = _object(data)
+        if set(envelope) != {
+            "task_ref",
+            "lane_id",
+            "subject_branch",
+            "integration_branch",
+            "owned_paths",
+            "brief_artifact",
+        }:
+            raise ValueError("unexpected A2A task envelope fields")
+        brief = _object(envelope["brief_artifact"])
+        if set(brief) != {"brief_id", "body", "sha256"}:
+            raise ValueError("unexpected A2A brief artifact fields")
+        artifact = A2ABriefArtifact(brief["brief_id"], brief["body"])
+        if brief["sha256"] != artifact.sha256:
+            raise ValueError("A2A brief artifact digest mismatch")
+        if not isinstance(envelope["owned_paths"], list):
+            raise ValueError("A2A task envelope owned paths must be a list")
+        return cls(
+            envelope["task_ref"],
+            envelope["lane_id"],
+            envelope["subject_branch"],
+            envelope["integration_branch"],
+            tuple(envelope["owned_paths"]),
+            artifact,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class EgressCredentialRoute:
+    """How a backend's provider credential would leave the execution host."""
+
+    backend: str
+    credential: str
+    transport: str
+    binary_sha256: str | None = None
+    pinned_binary_sha256: str | None = None
+
+
+def check_egress_credential_route(route: EgressCredentialRoute) -> EgressCredentialRoute:
+    """Enforce ADR-010 Decision D3's AGY ToS red line before any routing.
+
+    a2a_egress_gateway serves only API-key-backed provider endpoints, such as
+    claude-api-remote or codex-remote on an OpenAI API key. Antigravity (agy)
+    OAuth subscription traffic never passes through the gateway. agy runs only
+    as the official binary, which must match its pinned digest. Canon v0.31.1
+    [SECD-01] State the protection model first (Security Engineering, ch. 1).
+    """
+    if (
+        not isinstance(route.backend, str)
+        or not _BACKEND_NAME.fullmatch(route.backend)
+        or not isinstance(route.credential, str)
+        or route.credential not in {API_KEY_CREDENTIAL, OAUTH_SUBSCRIPTION_CREDENTIAL}
+        or not isinstance(route.transport, str)
+        or route.transport not in {A2A_EGRESS_GATEWAY_TRANSPORT, OFFICIAL_BINARY_TRANSPORT}
+    ):
+        raise A2ARouteRefusal("egress_route_invalid")
+    if route.transport == A2A_EGRESS_GATEWAY_TRANSPORT:
+        if route.backend == AGY_REMOTE_BACKEND:
+            raise A2ARouteRefusal("agy_oauth_egress_gateway_forbidden")
+        if route.credential != API_KEY_CREDENTIAL:
+            raise A2ARouteRefusal("oauth_egress_gateway_forbidden")
+    elif route.backend == AGY_REMOTE_BACKEND and (
+        not isinstance(route.binary_sha256, str)
+        or not _SHA256.fullmatch(route.binary_sha256)
+        or route.binary_sha256 != route.pinned_binary_sha256
+    ):
+        raise A2ARouteRefusal("agy_binary_not_official")
+    return route
+
+
+@dataclass(frozen=True, slots=True)
+class A2ACanaryPolicy:
+    """The bounded Phase 1 cohort. Every other dispatch keeps detached SSH."""
+
+    canary_allowed_backends: frozenset[str]
+    canary_max_concurrency: int
+
+    def __post_init__(self) -> None:
+        backends = self.canary_allowed_backends
+        if isinstance(backends, str) or not isinstance(backends, (frozenset, set, tuple, list)) or not backends:
+            raise ValueError("A2A canary requires a nonempty backend cohort")
+        cohort = frozenset(backends)
+        if any(not isinstance(backend, str) or not _BACKEND_NAME.fullmatch(backend) for backend in cohort):
+            raise ValueError("invalid A2A canary backend")
+        if AGY_REMOTE_BACKEND in cohort:
+            raise A2ARouteRefusal("agy_oauth_egress_gateway_forbidden")
+        if type(self.canary_max_concurrency) is not int or not 0 < self.canary_max_concurrency <= SLOT_COUNT:
+            raise ValueError(f"A2A canary concurrency must be between 1 and {SLOT_COUNT} slots")
+        object.__setattr__(self, "canary_allowed_backends", cohort)
+
+
+@dataclass(frozen=True, slots=True)
+class CanarySlotLease:
+    """One reserved in-flight canary slot. Release it when the dispatch reaches a terminal result."""
+
+    lease_id: str
+    backend: str
+    pid: int
+    expires_at: float
+
+
+class CanarySlotLedger(Protocol):
+    """Atomic check-and-reserve over the canary's in-flight slots (w1-a2a Gate R2 NB5).
+
+    reserve counts the live leases and records a new one inside one critical
+    section, so racing callers can never exceed max_in_flight. It raises
+    A2ARouteRefusal naming the reason when it admits nothing. Canon v0.31.1
+    [CON-11] Atomicity violation (check-then-act).
+    """
+
+    def reserve(self, backend: str, *, max_in_flight: int) -> CanarySlotLease: ...
+
+    def release(self, lease: CanarySlotLease) -> bool: ...
+
+
+@dataclass(frozen=True, slots=True)
+class A2ACanaryDecision:
+    backend: str
+    route: str
+    reason: str
+    lease: CanarySlotLease | None = None
+
+    def __post_init__(self) -> None:
+        if (self.route == A2A_REMOTE_ROUTE) != (self.lease is not None):
+            raise ValueError("an a2a-remote canary decision holds exactly one reserved slot")
+
+    @property
+    def uses_a2a(self) -> bool:
+        return self.route == A2A_REMOTE_ROUTE
+
+
+def canary_policy_refusal(policy: A2ACanaryPolicy, *, backend: str, credential: str, degraded: bool) -> str | None:
+    """Name the first static cohort rule a dispatch breaks, or None. Reserves nothing."""
+    if degraded is not False:
+        return "a2a_degraded"
+    try:
+        check_egress_credential_route(EgressCredentialRoute(backend, credential, A2A_EGRESS_GATEWAY_TRANSPORT))
+    except A2ARouteRefusal as refusal:
+        return refusal.reason
+    if backend not in policy.canary_allowed_backends:
+        return "backend_outside_canary_cohort"
+    return None
+
+
+def select_canary_route(
+    policy: A2ACanaryPolicy, *, backend: str, credential: str, slots: CanarySlotLedger, degraded: bool = False
+) -> A2ACanaryDecision:
+    """Admit a dispatch to a2a-remote only inside the bounded, healthy canary.
+
+    Admission reserves its slot atomically through slots. A caller-supplied
+    in-flight count cannot admit, since another caller can act on the same
+    count (NB5). An admitted decision carries the lease to release on terminal
+    completion. Refusal, degradation, an exhausted cohort or an unavailable
+    ledger falls back to detached SSH with a named reason. There, agy runs as
+    its official binary. Canon v0.31.1 [SECD-05] Fail-safe defaults; [AGT-10]
+    Degrade loudly; [CON-11] Atomicity violation (check-then-act).
+    """
+
+    def fallback(reason: str) -> A2ACanaryDecision:
+        return A2ACanaryDecision(backend, DETACHED_SSH_ROUTE, reason)
+
+    refusal = canary_policy_refusal(policy, backend=backend, credential=credential, degraded=degraded)
+    if refusal is not None:
+        return fallback(refusal)
+    try:
+        lease = slots.reserve(backend, max_in_flight=policy.canary_max_concurrency)
+    except A2ARouteRefusal as refused:
+        return fallback(refused.reason)
+    # Includes Phase0Refusal. An unavailable or corrupt ledger, or a PID os.kill cannot take, admits nothing.
+    except (OSError, ValueError, OverflowError, RecursionError):
+        return fallback("canary_ledger_unavailable")
+    if type(lease) is not CanarySlotLease or lease.backend != backend:
+        return fallback("canary_load_unverified")
+    return A2ACanaryDecision(backend, A2A_REMOTE_ROUTE, "canary_admitted", lease)
+
+
 class TaskLauncher(Protocol):
     """Operations over the launcher's authorized attempt and durable task binding."""
 
@@ -327,6 +657,9 @@ class Phase0TaskLauncher:
             or not _SHA256.fullmatch(launch_input_sha256)
         ):
             raise Phase0Refusal("A2A launch must match its admitted Variant B lease and pins")
+        if plan.executable == "agy":
+            # The sandbox's only egress is the gateway socket. agy would need its OAuth there.
+            raise A2ARouteRefusal("agy_oauth_egress_gateway_forbidden")
         self._scope = scope
         self._launch_input_sha256 = launch_input_sha256
         self._plan = plan
@@ -1026,9 +1359,12 @@ class A2ARemoteBackendAdapter(BackendAdapter):
         gate: GateVerification | None = None,
         timeout: float | None = None,
         poll_interval: float = 0.2,
+        envelope: A2ATaskEnvelope | None = None,
     ) -> None:
         if not math.isfinite(poll_interval) or poll_interval <= 0:
             raise ValueError("A2A polling requires a positive interval")
+        if envelope is not None and (not isinstance(envelope, A2ATaskEnvelope) or envelope.lane_id != scope.lane_id):
+            raise ValueError("A2A task envelope differs from the admitted lane")
         if timeout is not None and (not math.isfinite(timeout) or timeout <= 0):
             raise ValueError("A2A execution requires a positive timeout")
         if scope.role in _GATE_ROLES and (
@@ -1042,6 +1378,7 @@ class A2ARemoteBackendAdapter(BackendAdapter):
         self._gate = gate
         self._timeout = timeout
         self._poll_interval = poll_interval
+        self._envelope = envelope
 
     def resolve_reasoning_effort(
         self,
@@ -1056,6 +1393,8 @@ class A2ARemoteBackendAdapter(BackendAdapter):
     ) -> tuple[str | None, list[str]]:
         if lane_id != self._scope.lane_id or requested not in ("", "auto", "inherit", self._profile.effort):
             raise A2ATransportError("A2A lane or reasoning effort differs from the admitted route")
+        if self._envelope is not None and task_ref != self._envelope.task_ref:
+            raise A2ATransportError("A2A task differs from the admitted envelope")
         return self._profile.effort, ["Pinned A2A route profile"]
 
     def execute(
@@ -1099,6 +1438,8 @@ class A2ARemoteBackendAdapter(BackendAdapter):
             "a2a_task_id": task.id,
             "version_tuple_sha256": self._client.pin.version_tuple_sha256,
         }
+        if self._envelope is not None:
+            evidence["a2a_task_envelope_sha256"] = self._envelope.sha256
         if task.result is not None:
             evidence["a2a_handoff"] = task.result
         if self._scope.role in _GATE_ROLES:

@@ -15,6 +15,11 @@ ch. 3). [API-09] Don't change it, add it (RESTful Web API Patterns and
 Practices Cookbook, ch. 2): the waiver fields are optional and default to the
 original A-versus-B comparison. [SECD-05] Fail-safe defaults (Security
 Engineering): a waived run that misses any gate retains the existing transport.
+A waived report records the frozen tuple digest and a pass or failure for each
+gate. The gates are the 13/13 matrix, peak memory within the 8 GiB
+workbay.slice bulkhead, p95 cold start, and the practiced rollback drain to
+detached SSH. [RLSE-08] Rollback written before ship (Continuous Delivery,
+chs. 10 and 12).
 """
 
 from __future__ import annotations
@@ -37,6 +42,10 @@ _SHA256 = re.compile(r"[0-9a-f]{64}")
 _VARIANTS = {"A": "docker-agent", "B": "direct CLI + A2A"}
 # Only ADR-010 (Decision D3) authorizes waiving the Variant A comparison.
 _WAIVER_REF = re.compile(r"ADR-010(?:#[a-z0-9]+(?:-[a-z0-9]+)*)?")
+# The provisioned workbay.slice bulkhead (MemoryMax=8G) bounds a waived Variant B run.
+WORKBAY_SLICE_MEMORY_MAX_BYTES = 8 * 1024**3
+# The rollback rehearsal closes admission with two jobs in flight.
+REHEARSAL_IN_FLIGHT_JOBS = 2
 _Subject = TypeVar("_Subject")
 
 
@@ -110,6 +119,10 @@ class BenchmarkPlan:
                 raise ValueError("a variant A waiver needs an ADR-010 waiver reference")
             if self.variant_a_sha256 is not None or not _digest(self.variant_b_sha256):
                 raise ValueError("a variant A waiver freezes only the variant B version tuple")
+            if self.budgets.vm_cgroup_limit_bytes > WORKBAY_SLICE_MEMORY_MAX_BYTES:
+                raise ValueError(
+                    "a variant A waiver keeps the VM cgroup budget within the 8 GiB workbay.slice bulkhead"
+                )
             return
         if self.variant_a_waiver_ref is not None:
             raise ValueError("a variant A waiver reference needs variant_a_waived")
@@ -209,7 +222,12 @@ class MaintenanceEvidence:
 
 @dataclass(frozen=True, slots=True)
 class RollbackEvidence:
-    """Milestones measured from closing admission with the required two jobs present."""
+    """Milestones measured from closing admission with the required two jobs present.
+
+    The practiced drain receipt records whether admission returned to detached
+    SSH and how many in-flight jobs drained first. Legacy evidence omits both,
+    and a waived plan scores that omission as a failed rollback gate.
+    """
 
     drained_or_fenced_ms: int | None
     reconciled_ms: int | None
@@ -220,6 +238,8 @@ class RollbackEvidence:
     preserved: tuple[str, ...]
     retained_obligations: tuple[str, ...]
     receipt_sha256: str | None
+    rollback_to_detached_ssh_ok: bool | None = None
+    drained_in_flight_jobs: int | None = None
 
     def __post_init__(self) -> None:
         previous: int | None = 0
@@ -231,6 +251,10 @@ class RollbackEvidence:
             raise ValueError("invalid rollback counters")
         if not _text_items(self.preserved) or not _text_items(self.retained_obligations):
             raise ValueError("invalid rollback obligations or preservation claims")
+        if (self.rollback_to_detached_ssh_ok is not None and type(self.rollback_to_detached_ssh_ok) is not bool) or (
+            self.drained_in_flight_jobs is not None and not _count(self.drained_in_flight_jobs)
+        ):
+            raise ValueError("invalid rollback drain receipt")
 
 
 @dataclass(frozen=True, slots=True)
@@ -374,6 +398,8 @@ def _width_report(plan: BenchmarkPlan, evidence: WidthEvidence) -> tuple[dict[st
         ram_failures.append("vm_headroom")
     if ram.vm_peak_cgroup_bytes > budgets.vm_cgroup_limit_bytes:
         ram_failures.append("vm_cgroup_peak")
+    if plan.variant_a_waived and ram.vm_peak_cgroup_bytes > WORKBAY_SLICE_MEMORY_MAX_BYTES:
+        ram_failures.append("workbay_slice_bulkhead")
     if ram.local_swap_growth_bytes or ram.vm_swap_growth_bytes:
         ram_failures.append("swap_growth")
     if ram.local_oom_delta or ram.vm_oom_delta:
@@ -490,6 +516,12 @@ def _variant_report(
         axes["rollback"]["failures"].append("zero_loss_reconciliation")
     if set(rollback.preserved) != _PRESERVATION or not _digest(rollback.receipt_sha256):
         axes["rollback"]["failures"].append("preservation_proof")
+    if plan.variant_a_waived:
+        # [RLSE-08] Rollback written before ship (Continuous Delivery, chs. 10 and 12).
+        if rollback.rollback_to_detached_ssh_ok is not True:
+            axes["rollback"]["failures"].append("rollback_to_detached_ssh")
+        if rollback.drained_in_flight_jobs is None or rollback.drained_in_flight_jobs < REHEARSAL_IN_FLIGHT_JOBS:
+            axes["rollback"]["failures"].append("drained_in_flight_jobs")
     for axis in axes.values():
         axis["passed"] = not axis["failures"]
 
@@ -569,18 +601,77 @@ def evaluate_benchmark(
     }
 
 
+def _waived_gates(plan: BenchmarkPlan, variant: VariantEvidence, score: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    """Group the scored failures under each mandatory Variant B gate of ADR-010 Decision D3.
+
+    Peak RSS is read from the aggregate cgroup's memory.peak, which bounds
+    the RSS of every process in the cgroup.
+    """
+    invariants = score["invariant_failures"]
+    axes = score["axes"]
+    matrix = [
+        failure
+        for failure in invariants
+        if failure.startswith("scenario") or (failure.startswith("receipt_reuse:") and ".scenario_" in failure)
+    ]
+    rollback = variant.rollback
+    peaks = [evidence.ram.vm_peak_cgroup_bytes for evidence in variant.widths.values()]
+    gates: dict[str, dict[str, Any]] = {
+        "matrix": {
+            "rows_passed": sum(f"scenario_{number}" not in invariants for number in sorted(_SCENARIOS)),
+            "rows_required": len(_SCENARIOS),
+            "failures": matrix,
+        },
+        "frozen_version_tuple": {
+            "frozen_sha256": plan.variant_b_sha256,
+            "observed_sha256": variant.version_tuple_sha256,
+            "failures": [failure for failure in invariants if failure not in matrix],
+        },
+        "peak_rss": {
+            "peak_bytes": max(peaks) if peaks else None,
+            "cgroup_budget_bytes": plan.budgets.vm_cgroup_limit_bytes,
+            "bulkhead_bytes": WORKBAY_SLICE_MEMORY_MAX_BYTES,
+            "failures": axes["ram"]["failures"],
+        },
+        "cold_start_p95": {
+            "budget_ms": plan.budgets.p95_launch_ms,
+            "widths": axes["cold_start"]["widths"],
+            "failures": axes["cold_start"]["failures"],
+        },
+        "rollback": {
+            "rollback_to_detached_ssh_ok": rollback.rollback_to_detached_ssh_ok,
+            "drained_in_flight_jobs": rollback.drained_in_flight_jobs,
+            "required_in_flight_jobs": REHEARSAL_IN_FLIGHT_JOBS,
+            "drained_or_fenced_ms": rollback.drained_or_fenced_ms,
+            "safe_admission_ms": rollback.safe_admission_ms,
+            "receipt_sha256": rollback.receipt_sha256,
+            "failures": axes["rollback"]["failures"],
+        },
+        "maintenance": {"failures": axes["maintenance"]["failures"]},
+    }
+    for gate in gates.values():
+        gate["passed"] = not gate["failures"]
+    return gates
+
+
 def _evaluate_waived(
     plan: BenchmarkPlan, variant_b: VariantEvidence, variants: Sequence[tuple[str, VariantEvidence, str]]
 ) -> dict[str, Any]:
     """Qualify B alone under ADR-010 Decision D3; any failed gate retains the existing transport."""
     score = _variant_report(plan, variant_b, plan.variant_b_sha256, _receipt_failures(variants)["B"])
-    qualified = score["eligible"] is True
+    gates = _waived_gates(plan, variant_b, score)
+    failed = sorted(name for name, gate in gates.items() if not gate["passed"])
+    qualified = score["eligible"] is True and not failed
     return {
         "schema_version": 1,
         "plan": asdict(plan),
         "variant_names": {"B": _VARIANTS["B"]},
         "variant_a_waived": True,
         "variant_a_waiver_ref": plan.variant_a_waiver_ref,
+        # [TEST-22] Test the assembled version tuple (Continuous Delivery, ch. 13).
+        "version_tuple_sha256": plan.variant_b_sha256,
+        "gates": gates,
+        "failed_gates": failed,
         "eligibility": {"B": qualified},
         "recommendation": "B" if qualified else "retain_existing",
         "reason": "b_qualified_variant_a_waived" if qualified else "no_eligible_variant",

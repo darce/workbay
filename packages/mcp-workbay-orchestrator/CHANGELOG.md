@@ -3,6 +3,21 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.72] — 2026-12-11
+
+### Changed
+- Synchronized `workbay-system>=0.4.69` / `mcp-workbay-handoff>=0.3.68` floors and `remote_agent.sh` boundary runtime `0.3.72` for WorkBay `v0.2.8`.
+
+## [0.3.71] — 2026-12-11
+
+### Changed
+- Synchronized `workbay-codex-bridge>=0.3.37` optional floor and `remote_agent.sh` boundary runtime `0.3.71` for WorkBay `v0.2.8`.
+
+## [0.3.70] — 2026-12-11
+
+### Changed
+- Shipped `WorkBay v0.2.8` wave: `[ARCH-13]` single canonical `integration_branch` resolver + AST guard, Bounded Convergence Protocol (`ConvergencePolicy`), VM reclaim liveness + `state_reclaimer_n3` steady-state reclaimer, A2A Phase 0/1 bounded canary + killswitch, Error 288 `subject_resolution_hold` & consumer `.venv` `resolve_lane_python` unblock, and `CON-11` successor + owner `.ledger.lock` fence on `failed_before_send` (TLC 214/214).
+
 ## [0.3.69] — 2026-12-10
 
 ### Changed

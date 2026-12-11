@@ -29,14 +29,16 @@ dispatch, exact-tip review, integration, and cleanup.
    Require an active task and verify the target branch, worktree, and lane
    ownership before writing. Report an unavailable registry or ambiguous identity.
 2. Derive disjoint owned paths, required contracts, verification, and integration
-   dependencies from the task plan or lane manifest. Stop and split again if
-   ownership overlaps or is unclear.
+   dependencies from the task plan or lane manifest. Split again when ownership
+   overlaps or is unclear, and record the overlap before fanout.
 3. Before fanout, check the `make doctor LIFECYCLE_ARGS=--json` `host_memory`
-   facet or the offload admission probe. Reduce local width or wait under pressure.
-   Retry `admission_deferred` after pressure drops and hold on `admission_refused`
-   until recovery. Keep `admission_override=true` out of pressure recovery.
-   Off-box width follows measured VM admission. Wait on `vm_measured_saturation`
-   and check the VM probe on `vm_admission_unmeasured`.
+   facet or the offload admission probe. Reduce local width under pressure, then re-probe.
+   Retry `admission_deferred` once pressure drops. On `admission_refused`, lower
+   the lane count and re-probe once; if it is still refused, record a typed
+   blocker. Keep `admission_override=true` out of pressure recovery.
+   Off-box width follows measured VM admission. On `vm_measured_saturation`, lower
+   off-box width and re-probe once; never raise a count to get past saturation.
+   On `vm_admission_unmeasured`, run the VM probe before dispatch.
 
 ## Core Process
 

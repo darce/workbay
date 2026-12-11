@@ -44,6 +44,7 @@ from . import a2a_dispatch_cas, wave_transport
 from . import a2a_egress_gateway as egress
 from . import a2a_phase0_launcher as launcher
 from .a2a_backend_adapter import provisioned_slot_allocator
+from .a2a_phase0_launcher import CAPABILITY_DROP_FLAGS, drops_every_capability
 from .adapters.git_control_paths import patch_touches_git_control_paths
 from .lane_lifecycle_contracts import WakeEvent, job_id_for
 
@@ -464,14 +465,18 @@ class _Pipe:
 
 # The supervisor stays in the delegated parent so the empty attempt cgroup
 # can be inspected after cgroup.kill. The child joins the leaf before exec.
+# Under a systemd-run scope the supervisor creates the leaf. In a delegated
+# cgroup the launcher creates it, so the supervisor runs only shell builtins.
 _CGROUP_SUPERVISOR = r"""
 set -eu
 IFS=: read -r hierarchy controllers relative < /proc/self/cgroup
 [ "$hierarchy" = 0 ] && [ -z "$controllers" ]
 leaf="/sys/fs/cgroup$relative/$1"
 shift
-mkdir "$leaf"
-trap 'rmdir "$leaf"' EXIT
+if [ ! -d "$leaf" ]; then
+    mkdir "$leaf"
+    trap 'rmdir "$leaf"' EXIT
+fi
 printf '%s\n' "$leaf"
 IFS= read -r start || exit 0
 [ "$start" = start ]
@@ -511,13 +516,25 @@ class _Cgroup:
 
 
 @contextmanager
-def _scoped(argv: Sequence[str], *, start: bool = True) -> Iterator[_Cgroup]:
+def _scoped(argv: Sequence[str], *, start: bool = True, enter: Sequence[str] = ()) -> Iterator[_Cgroup]:
+    """Run argv in a disposable attempt cgroup, behind the slot identity transition enter if given.
+
+    run_matrix has already cleared the inheritable capability sets. Only a
+    supervisor that execs enter, the transition prefix, holds the launcher's
+    capabilities, and it never runs another program.
+    """
     current = _CGROUP / Path("/proc/self/cgroup").read_text().strip().removeprefix("0::/")
     name = f"workbay-matrix-{uuid4().hex}"
-    supervisor = (str(_tool("sh")), "-c", _CGROUP_SUPERVISOR, "matrix", name, *argv)
+    supervisor = (str(_tool("sh")), "-c", _CGROUP_SUPERVISOR, "matrix", name, *enter, *argv)
     env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
     unit = f"{name}.scope"
-    if not os.access(current / "cgroup.procs", os.W_OK):
+    leaf = None
+    if os.access(current / "cgroup.procs", os.W_OK):
+        leaf = current / name
+        leaf.mkdir()
+    elif enter:
+        raise _FixtureError("slot identity transition requires the launcher's delegated cgroup")
+    else:
         env.update(
             {key: os.environ[key] for key in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS") if key in os.environ}
         )
@@ -532,26 +549,35 @@ def _scoped(argv: Sequence[str], *, start: bool = True) -> Iterator[_Cgroup]:
             "--",
             *supervisor,
         )
-    pipe = _Pipe(supervisor, env=env)
     try:
-        path = Path(pipe.read()).resolve(strict=True)
-        if (
-            not path.is_relative_to(_CGROUP)
-            or path.name != name
-            or (path.parent != current and path.parent.name != unit)
-        ):
-            raise _FixtureError("unexpected disposable cgroup identity")
-        group = _Cgroup(path, pipe)
+        if enter:
+            pipe = launcher.spawn_slot_transition(lambda: _Pipe(supervisor, env=env))
+        else:
+            pipe = _Pipe(supervisor, env=env)
         try:
-            if start:
-                pipe.send("start")
-            yield group
+            path = Path(pipe.read()).resolve(strict=True)
+            if (
+                not path.is_relative_to(_CGROUP)
+                or path.name != name
+                or (path.parent != current and path.parent.name != unit)
+            ):
+                raise _FixtureError("unexpected disposable cgroup identity")
+            group = _Cgroup(path, pipe)
+            try:
+                if start:
+                    pipe.send("start")
+                yield group
+            finally:
+                if "populated 1" in group.events.splitlines():
+                    group.kill()
+                    group.wait_empty()
         finally:
-            if "populated 1" in group.events.splitlines():
-                group.kill()
-                group.wait_empty()
+            pipe.close()
     finally:
-        pipe.close()
+        if leaf is not None:
+            # Best effort, as the supervisor's own trap is under systemd-run.
+            with suppress(OSError):
+                leaf.rmdir()
 
 
 _CAPTURE_MOUNT = r"""
@@ -1031,6 +1057,52 @@ def _observe_host_identity(group: _Cgroup, namespace_pid: int) -> HostIdentityOb
     return matches[0] if len(matches) == 1 else None
 
 
+def _observe_launcher_identity() -> launcher.LauncherIdentity:
+    return launcher.LauncherIdentity.current()
+
+
+def _launcher_enters_slot_uids() -> bool:
+    """Only the provisioned launcher identity can enter slot UIDs. Others keep their own."""
+    return os.geteuid() == os.getegid() == launcher.LAUNCHER_UID
+
+
+@contextmanager
+def _slot_identities(scratch: Path, lanes: Sequence[tuple[int, Path]]) -> Iterator[dict[int, tuple[str, ...]]]:
+    """Yield each lane's argv prefix for entering its leased host UID.
+
+    A caller other than the launcher gets empty prefixes. Its sandboxes keep
+    the caller's host UID, so verify_slot_uid_proof fails Row 3 closed. The
+    launcher grants each slot UID traversal of the scratch root and read access
+    to its own workspace only, then revokes the scratch grant. Pass a prefix
+    to _scoped as enter, the only start that carries launcher capabilities.
+    """
+    if not _launcher_enters_slot_uids():
+        yield {slot: () for slot, _ in lanes}
+        return
+    setfacl = str(_tool("setfacl"))
+    uids = {slot: launcher.slot_uids(slot).writer_uid for slot, _ in lanes}
+
+    def acl(*args: str) -> None:
+        result = subprocess.run(
+            (setfacl, *args),
+            capture_output=True,
+            env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+            check=False,
+            timeout=_TIMEOUT,
+        )
+        if result.returncode:
+            raise _FixtureError(f"setfacl exited {result.returncode}: {result.stderr.decode(errors='replace').strip()}")
+
+    for slot, workspace in lanes:
+        workspace.chmod(0o700)
+        acl("-m", f"u:{uids[slot]}:r-x", str(workspace))
+    acl("-m", ",".join(f"u:{uid}:--x" for uid in uids.values()), str(scratch))
+    try:
+        yield {slot: launcher.slot_identity_drop_argv(slot) for slot, _ in lanes}
+    finally:
+        acl("-x", ",".join(f"u:{uid}" for uid in uids.values()), str(scratch))
+
+
 def _concurrent_lanes(assembly: _Assembly, root: Path, proof: _Proof) -> bool:
     git = assembly.git
     base = root / "base"
@@ -1046,6 +1118,7 @@ def _concurrent_lanes(assembly: _Assembly, root: Path, proof: _Proof) -> bool:
     with ExitStack() as stack:
         groups = []
         inventory = []
+        enter_slot = stack.enter_context(_slot_identities(assembly.root, list(enumerate(workspaces))))
         for slot, workspace in enumerate(workspaces):
             other = 1 - slot
             foreign = workspaces[other] / markers[other]
@@ -1058,7 +1131,7 @@ def _concurrent_lanes(assembly: _Assembly, root: Path, proof: _Proof) -> bool:
                 str(sessions[other]),
                 slot=slot,
             )
-            group = stack.enter_context(_scoped(argv))
+            group = stack.enter_context(_scoped(argv, enter=enter_slot[slot]))
             observed = _inventory(group.pipe.read())
             lease = _allocate(allocator, assembly, slot, markers[slot], group, observed["mount_id"])
             inventory.append(
@@ -1110,11 +1183,27 @@ def _concurrent_lanes(assembly: _Assembly, root: Path, proof: _Proof) -> bool:
         )
     )
     uids = [[row["uids"][name] for name in ("writer_uid", "reviewer_uid", "a2a_uid")] for row in inventory]
-    host_pairs = [(identity.euid, identity.egid) if identity is not None else None for identity in host_identities]
-    writer_uids = [row[0] for row in uids]
-    host_identity_separated = writer_uids[0] != writer_uids[1] and host_pairs == [(uid, uid) for uid in writer_uids]
+    # Row 3 passes only under workbay-a2a-launcher.service with real slot UIDs.
+    uid_proof = launcher.verify_slot_uid_proof(
+        _observe_launcher_identity(),
+        [
+            launcher.SlotHostIdentity(
+                row["uids"]["slot"],
+                identity.euid if identity is not None else None,
+                identity.egid if identity is not None else None,
+            )
+            for row, identity in zip(inventory, host_identities, strict=True)
+        ],
+    )
     proof.observations.update(
         lanes=inventory,
+        slot_uid_proof=json.loads(_json(asdict(uid_proof))),
+        # Evidence only: the launcher's one capability-drop set (NB6, [DATA-14]) and whether
+        # each lane's slot transition prefix ended in it. Row 3 isolation is unchanged.
+        slot_transition_capability_drop={
+            "flags": list(CAPABILITY_DROP_FLAGS),
+            "lanes": [drops_every_capability(enter_slot[slot]) for slot in range(len(workspaces))],
+        },
         foreign_probes=probes,
         git_config_before=before,
         git_config_after=after,
@@ -1130,10 +1219,11 @@ def _concurrent_lanes(assembly: _Assembly, root: Path, proof: _Proof) -> bool:
     proof.detect("cross_lane_write", actual_markers != markers or any(probe[3:4] == [0] for probe in probes))
     proof.detect("writable_git_metadata", before != after or any(probe[4:] == [0] for probe in probes))
     proof.detect("mixed_lane_resources", not distinct or uids != [[62100, 62101, 62102], [62103, 62104, 62105]])
-    proof.detect("host_identity_not_isolated", not host_identity_separated)
+    for diagnostic in uid_proof.diagnostics:
+        proof.detect(diagnostic, True)
     return (
         distinct
-        and host_identity_separated
+        and uid_proof.passed
         and [row["mapped_uid"] for row in inventory] == [62100, 62103]
         and all(len(probe) == 5 and all(probe) for probe in probes)
     )
@@ -2756,9 +2846,17 @@ def _run_row(
 
 
 def run_matrix(variant: str = "B") -> MatrixRunReport:
-    """Run all §5 scenarios with a freshly assembled fixture for variant A or B."""
+    """Run all §5 scenarios with a freshly assembled fixture for variant A or B.
+
+    Under workbay-a2a-launcher.service the process starts with launcher
+    capabilities in its ambient set. Clearing it first keeps every child out of
+    reach, whichever module starts it. Otherwise unprivileged bwrap aborts with
+    "Unexpected capabilities". Row 3's slot identity transition alone receives
+    them again.
+    """
     if variant not in ("A", "B"):
         raise ValueError("variant must be A or B")
+    launcher.drop_inherited_capabilities()
     with tempfile.TemporaryDirectory(prefix="wb-a2a-") as scratch:
         root = Path(scratch).resolve()
         with _assemble(root, variant) as assembly:
@@ -2772,7 +2870,24 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--variant", choices=("A", "B"), default="B")
     parser.add_argument("--out", type=Path, required=True, help="JSON report path")
+    parser.add_argument(
+        "--launcher-unit",
+        action="store_true",
+        help=f"print a oneshot {launcher.LAUNCHER_SERVICE} that runs this matrix in workbay.slice, then exit",
+    )
     options = parser.parse_args(argv)
+    if options.launcher_unit:
+        # Resolved, so a symlink cannot route the report into the unit's private /tmp.
+        out = Path(os.path.realpath(options.out))
+        command = (sys.executable, "-m", __spec__.name if __spec__ else __name__, "--variant", options.variant)
+        try:
+            unit = launcher.render_launcher_systemd_unit(
+                (*command, "--out", str(out)), service_type="oneshot", read_write_paths=(out.parent,)
+            )
+        except launcher.Phase0Refusal as exc:
+            parser.exit(2, f"launcher unit refused: {exc}\n")
+        sys.stdout.write(unit)
+        return 0
     try:
         report = run_matrix(options.variant)
         options.out.parent.mkdir(parents=True, exist_ok=True)

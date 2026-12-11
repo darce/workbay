@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import signal
 import subprocess
 import sys
 from collections.abc import Mapping
@@ -26,12 +27,106 @@ from workbay_protocol.reasoning_effort import (
 PYENV_VERSION_PATTERN = re.compile(r"\bPYENV_VERSION=([A-Za-z0-9._-]+)")
 logger = logging.getLogger(__name__)
 
+WORKBAY_RUNTIME_MODULES = ("workbay_protocol", "workbay_handoff_mcp", "workbay_orchestrator_mcp")
+VENV_PROBE_TIMEOUT_SECONDS = 5.0
+_WORKBAY_RUNTIME_PROBE = (
+    "import importlib.util, sys; "
+    f"sys.exit(0 if all(importlib.util.find_spec(m) for m in {WORKBAY_RUNTIME_MODULES!r}) else 1)"
+)
+_MISSING_WORKBAY_RUNTIME = f"cannot import the WorkBay runtime ({', '.join(WORKBAY_RUNTIME_MODULES)})"
+# Definitive probe answers per venv identity: (venv root, interpreter name,
+# mtime_ns of pyvenv.cfg and every site-packages dir). Installing into the venv
+# changes site-packages, so a cached answer never outlives the venv it describes.
+_WORKBAY_RUNTIME_CACHE: dict[tuple[object, ...], bool] = {}
+
+
+def _venv_identity(venv: Path, candidate: Path) -> tuple[object, ...]:
+    stamped = [venv / "pyvenv.cfg", *sorted(venv.glob("lib*/python*/site-packages")), venv / "Lib" / "site-packages"]
+    stamps = tuple((str(path), path.stat().st_mtime_ns) for path in stamped if path.exists())
+    # Never resolve the interpreter: venv interpreters symlink to one base
+    # Python, so its resolved path cannot tell two environments apart.
+    return (str(venv.resolve()), candidate.name, stamps)
+
+
+def _stop_probe(process: subprocess.Popen) -> None:
+    try:
+        if os.name == "posix":
+            os.killpg(process.pid, signal.SIGKILL)
+        else:
+            process.kill()
+    except OSError:
+        pass
+    try:
+        process.wait(timeout=1.0)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _workbay_runtime_gap(candidate: Path, *, probe_timeout: float = VENV_PROBE_TIMEOUT_SECONDS) -> str | None:
+    """Why ``candidate`` cannot serve WorkBay lanes, or ``None`` when it can.
+
+    Only a real virtual environment (``pyvenv.cfg`` beside ``bin``/``Scripts``)
+    is probed; a bare interpreter shim keeps the existence-only contract. The
+    probe asks the venv's own interpreter whether it can locate every WorkBay
+    runtime package, which covers ``.pth`` and editable installs and
+    ``include-system-site-packages``. It ignores ambient ``PYTHON*`` variables
+    and the caller's cwd, is bounded by ``probe_timeout`` (RES-02), and kills
+    its whole process group on expiry. Only definitive answers are cached, so a
+    transient stall is probed again rather than pinning lanes elsewhere.
+    """
+    venv = candidate.parent.parent
+    if not (venv / "pyvenv.cfg").is_file():
+        return None
+    try:
+        identity = _venv_identity(venv, candidate)
+    except OSError as exc:
+        return f"venv metadata unreadable ({exc})"
+    cached = _WORKBAY_RUNTIME_CACHE.get(identity)
+    if cached is not None:
+        return None if cached else _MISSING_WORKBAY_RUNTIME
+    env = {key: value for key, value in os.environ.items() if not key.startswith("PYTHON")}
+    try:
+        process = subprocess.Popen(
+            [str(candidate), "-E", "-c", _WORKBAY_RUNTIME_PROBE],
+            cwd=str(venv),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=os.name == "posix",
+        )
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        return f"WorkBay runtime probe could not start ({exc})"
+    try:
+        returncode = process.wait(timeout=probe_timeout)
+    except subprocess.TimeoutExpired:
+        _stop_probe(process)
+        return f"WorkBay runtime probe timed out after {probe_timeout:g}s"
+    if returncode not in (0, 1):
+        return f"WorkBay runtime probe exited {returncode}"
+    _WORKBAY_RUNTIME_CACHE[identity] = returncode == 0
+    return None if returncode == 0 else _MISSING_WORKBAY_RUNTIME
+
+
+def _venv_has_workbay_runtime(candidate: Path, *, probe_timeout: float = VENV_PROBE_TIMEOUT_SECONDS) -> bool:
+    """Whether ``candidate`` may run lane subprocesses (see ``_workbay_runtime_gap``)."""
+    return _workbay_runtime_gap(candidate, probe_timeout=probe_timeout) is None
+
+
+def _skipped_venvs(skipped: Mapping[str, str]) -> str:
+    return "; ".join(f"{path}: {reason}" for path, reason in skipped.items())
+
+
+def _skipped_suffix(skipped: Mapping[str, str]) -> str:
+    return f"; skipped .venv interpreter(s) without the WorkBay runtime ({_skipped_venvs(skipped)})" if skipped else ""
+
 
 def resolve_lane_python(
     orchestrator_root: Path | str | None = None,
     *,
     git_timeout: float | None = None,
     git_env: Mapping[str, str] | None = None,
+    venv_probe_timeout: float | None = None,
 ) -> str:
     """Return the interpreter lane subprocesses must run under.
 
@@ -64,17 +159,47 @@ def resolve_lane_python(
        fallback names the cause: exception text, or returncode plus a capped
        stderr tail, or the terminal "no in-tree .venv" path when collapse
        succeeded but found nothing. Success stays quiet.
+
+    A candidate inside a real virtual environment (``pyvenv.cfg`` present)
+    must also be able to import the WorkBay runtime. A consumer repository's
+    own application ``.venv`` usually cannot when WorkBay runs from a
+    standalone ``uv tool`` install, so it is skipped and named in the single
+    warning, and resolution continues toward ``sys.executable`` (ACX decision
+    55523). ``venv_probe_timeout`` bounds each venv probe (default
+    ``VENV_PROBE_TIMEOUT_SECONDS``).
     """
     if orchestrator_root is None:
         return sys.executable
 
     root = Path(orchestrator_root)
-    for candidate in (
-        root / ".venv" / "bin" / "python",
-        root / ".venv" / "Scripts" / "python.exe",
-    ):
-        if candidate.exists():
-            return str(candidate)
+    probe_timeout = VENV_PROBE_TIMEOUT_SECONDS if venv_probe_timeout is None else venv_probe_timeout
+    skipped: dict[str, str] = {}
+
+    def select(base: Path) -> str | None:
+        for candidate in (
+            base / ".venv" / "bin" / "python",
+            base / ".venv" / "Scripts" / "python.exe",
+        ):
+            if str(candidate) in skipped or not candidate.exists():
+                continue
+            try:
+                gap = _workbay_runtime_gap(candidate, probe_timeout=probe_timeout)
+            except Exception as exc:  # the probe must never raise into lane spawn
+                gap = f"WorkBay runtime probe failed ({exc})"
+            if gap is None:
+                if skipped:
+                    logger.warning(
+                        "resolve_lane_python: skipped .venv interpreter(s) without the WorkBay runtime (%s); using %s",
+                        _skipped_venvs(skipped),
+                        candidate,
+                    )
+                return str(candidate)
+            skipped[str(candidate)] = gap
+        return None
+
+    selected = select(root)
+    if selected is not None:
+        return selected
 
     # Step 1 missed: collapse linked worktree to primary checkout via git.
     try:
@@ -102,11 +227,12 @@ def resolve_lane_python(
                 stderr_tail = stderr_tail[:200]
             logger.warning(
                 "resolve_lane_python: git collapse failed for %s "
-                "(returncode=%s, stderr=%s); falling back to ambient interpreter %s",
+                "(returncode=%s, stderr=%s); falling back to ambient interpreter %s%s",
                 root,
                 result.returncode,
                 stderr_tail,
                 sys.executable,
+                _skipped_suffix(skipped),
             )
             return sys.executable
 
@@ -119,20 +245,27 @@ def resolve_lane_python(
                 common_path = common_path.resolve()
             # Mirror RuntimeConfig.for_repo: walk up only for a .git common dir.
             primary = common_path.parent if common_path.name == ".git" else common_path
-            for candidate in (
-                primary / ".venv" / "bin" / "python",
-                primary / ".venv" / "Scripts" / "python.exe",
-            ):
-                if candidate.exists():
-                    return str(candidate)
+            selected = select(primary)
+            if selected is not None:
+                return selected
     except Exception as exc:
         logger.warning(
-            "resolve_lane_python: git collapse failed for %s (%s); falling back toward ambient interpreter",
+            "resolve_lane_python: git collapse failed for %s (%s); falling back toward ambient interpreter%s",
             root,
             exc,
+            _skipped_suffix(skipped),
         )
         return sys.executable
 
+    if skipped:
+        logger.warning(
+            "resolve_lane_python: skipped .venv interpreter(s) under %s without the WorkBay runtime (%s); "
+            "using ambient interpreter %s",
+            root,
+            _skipped_venvs(skipped),
+            sys.executable,
+        )
+        return sys.executable
     logger.warning(
         "resolve_lane_python: no in-tree .venv discoverable under %s; using ambient interpreter %s",
         root,

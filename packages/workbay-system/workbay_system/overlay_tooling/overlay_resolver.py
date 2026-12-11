@@ -24,6 +24,15 @@ DEFAULT_SURFACE_ROOTS: dict[SurfaceKind, Path] = {
 # package — the same way the validator scripts probe filenames directly today.
 BOOTSTRAP_MANIFEST_NAME = ".workbay-bootstrap.json"
 LEGACY_OVERLAY_MANIFEST_NAME = ".workbay-overlay.json"
+# Mirror of ``workbay_protocol.paths.MANIFEST_NAME_PRECEDENCE``, pinned by a
+# parity test: the canonical ledger wins and the legacy overlay is the fallback.
+# It is not imported, because importing workbay-protocol costs about 7x this
+# module's own import time.
+MANIFEST_NAME_PRECEDENCE: tuple[str, ...] = (BOOTSTRAP_MANIFEST_NAME, LEGACY_OVERLAY_MANIFEST_NAME)
+_MANIFEST_OVERLAY_MODE: dict[str, OverlayMode] = {
+    BOOTSTRAP_MANIFEST_NAME: "canonical",
+    LEGACY_OVERLAY_MANIFEST_NAME: "legacy",
+}
 # Host receipt the shared bootstrap-ledger view overlays, duplicated for the
 # same reason: workbay-protocol is a development dependency, not a runtime one.
 HOST_RECEIPT_REL = Path(".workbay/host-receipt.json")
@@ -115,7 +124,12 @@ def _read_ledger(project_root: Path, manifest_name: str, label: str) -> dict:
 
 
 def _load_overlay_manifest(project_root: Path) -> dict | None:
-    manifest_path = project_root / ".workbay-overlay.json"
+    """Read the legacy mapping-shaped overlay (``surfaces.<kind>.shared_root``).
+
+    Reached only in ``legacy`` mode, i.e. after :func:`detect_overlay_mode`
+    found no higher-precedence manifest.
+    """
+    manifest_path = project_root / LEGACY_OVERLAY_MANIFEST_NAME
     if not manifest_path.is_file():
         return None
 
@@ -235,29 +249,28 @@ def _legacy_is_bootstrap_owned(project_root: Path) -> bool:
 def detect_overlay_mode(project_root: Path) -> OverlayMode:
     """Classify the consumer overlay state.
 
+    The first name in ``MANIFEST_NAME_PRECEDENCE`` that exists picks the mode:
+    ``.workbay-bootstrap.json`` gives ``canonical`` and ``.workbay-overlay.json``
+    gives ``legacy``. With neither, the mode is ``source_tree``.
+
     Raises ``OverlayResolverError`` for an ambiguous dual-manifest state where a
     *user-owned* legacy mapping overlay coexists with the canonical bootstrap
     ledger — the resolver must not silently pick one authority.
     """
     project_root = Path(project_root).expanduser().resolve()
-    has_canonical = (project_root / BOOTSTRAP_MANIFEST_NAME).is_file()
-    has_legacy = (project_root / LEGACY_OVERLAY_MANIFEST_NAME).is_file()
+    present = [name for name in MANIFEST_NAME_PRECEDENCE if (project_root / name).is_file()]
 
-    if has_canonical and has_legacy:
-        if _legacy_is_bootstrap_owned(project_root):
-            # Stale bootstrap-owned file: canonical wins; operator should let
-            # `workbay-bootstrap` migrate/remove the legacy copy.
-            return "canonical"
+    # A stale bootstrap-owned legacy copy is not ambiguous: the canonical name
+    # wins by precedence and `workbay-bootstrap` migrates/removes the legacy copy.
+    if len(present) > 1 and not _legacy_is_bootstrap_owned(project_root):
         raise OverlayResolverError(
             f"both {BOOTSTRAP_MANIFEST_NAME} and a user-owned {LEGACY_OVERLAY_MANIFEST_NAME} "
             "exist; refusing to choose a manifest authority. Migrate or remove the legacy "
             f"overlay, or run `workbay-bootstrap doctor --target {project_root}` followed by "
             f"`workbay-bootstrap repair --target {project_root}`."
         )
-    if has_canonical:
-        return "canonical"
-    if has_legacy:
-        return "legacy"
+    if present:
+        return _MANIFEST_OVERLAY_MODE[present[0]]
     return "source_tree"
 
 

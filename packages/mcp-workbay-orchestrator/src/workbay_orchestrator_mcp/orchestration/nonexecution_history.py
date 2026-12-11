@@ -1573,6 +1573,27 @@ def _authenticate_constructor_source(repo, state_dir, db_path, original, source_
     _require(not present, mismatch)
 
 
+def _is_pre_admission_refusal(actual) -> bool:
+    """The engine's typed ``dispatch_refused`` shapes that precede any reservation.
+
+    Each shape is published by ``run_offload_pass`` before a review cycle is
+    reserved or a model is dispatched: a tier/model route disagreement, a
+    subject-resolution hold (which carries no ``failure_class``), and a
+    review-cycle ``ledger_hold`` decision. The label alone never proves
+    non-execution; callers still require the sealed v2 receipt and clear host
+    execution artifacts (SECD-05).
+    """
+    reason = actual.get("reason")
+    if reason == "tier_model_disagreement":
+        return actual.get("failure_class") == "routing"
+    if reason == "subject_resolution_hold":
+        return isinstance(actual.get("subject_resolution"), dict)
+    if reason == "ledger_hold":
+        refusal = actual.get("review_cycle_refusal")
+        return isinstance(refusal, dict) and refusal.get("status") == "ledger_hold"
+    return False
+
+
 def _authenticated_constructor(repo, state_dir, pass_id, state, raw, *, scan_auth: _ScanAuthority | None = None):
     """Positive host producer receipt for one invocation before admission.
 
@@ -1683,19 +1704,19 @@ def _authenticated_constructor(repo, state_dir, pass_id, state, raw, *, scan_aut
     )
     _authenticate_constructor_source(repo, state_dir, config.db_path, original, source_head, v2=v2)
     base = original["source_base_sha"] if v2 else frozen.get("source_base_sha")
-    # A route disagreement stops before reserving or executing. A v2 receipt
-    # can prove that fact even when the fresh lane had no pinned base, provided
-    # the absent base and source head are sealed and independent host records agree.
-    routing_without_base = (
+    # A pre-admission dispatch refusal stops before reserving or executing. A
+    # v2 receipt can prove that fact even when the fresh lane had no pinned
+    # base, provided the absent base and source head are sealed and
+    # independent host records agree (checked below for every such case).
+    pre_admission_refusal_without_base = (
         v2
         and base is None
         and "source_base_sha" in frozen
         and actual.get("outcome") == "dispatch_refused"
-        and actual.get("reason") == "tier_model_disagreement"
-        and actual.get("failure_class") == "routing"
+        and _is_pre_admission_refusal(actual)
     )
     _require(
-        routing_without_base or isinstance(base, str) and re.fullmatch("[0-9a-f]{40}", base),
+        pre_admission_refusal_without_base or isinstance(base, str) and re.fullmatch("[0-9a-f]{40}", base),
         "nonexecution_constructor_source_unavailable",
     )
     # Validate immutable Git objects from the original invocation. Today's
@@ -1708,7 +1729,7 @@ def _authenticated_constructor(repo, state_dir, pass_id, state, raw, *, scan_aut
         "nonexecution_constructor_source_mismatch",
     )
     _require_clear_disposition(state_dir, pass_id, state, raw)
-    if routing_without_base:
+    if pre_admission_refusal_without_base:
         _require_no_host_execution_artifacts(
             repo, state_dir, pass_id, _ENGINE_REFUSAL_UNPROVEN, subject_branch=identity["branch"]
         )

@@ -16,9 +16,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from workbay_protocol import resolve_env_alias
+from workbay_protocol.canon_path_scope import is_security_or_hook_canon_path
 
 from workbay_orchestrator_mcp._assets import bundled_rules_dir
 from workbay_orchestrator_mcp.lanes import _lane_prep_as_turn_metric, get_lane_activity, record_lane_prep_metric
+from workbay_orchestrator_mcp.orchestration.adapters.git_control_paths import _is_git_control_path
 from workbay_orchestrator_mcp.orchestration.proc_footprint import (
     current_phys_footprint_mb,
     phys_footprint_source,
@@ -755,6 +757,56 @@ def _declared_canon_paths(*sources: dict[str, Any]) -> list[str]:
     return paths
 
 
+# Decision #51072: path-matched Canon rules ride only on high-stakes passes.
+# Routine implementation briefs carry ROUTINE_CANON_POINTER instead of the ambient
+# block; review-class lanes, and lanes whose declared paths touch a security,
+# hook, git-control, or custody path, keep the exact rules.
+# ``include_canon_rules=True`` opts any pass in.
+#
+# Lane kinds whose briefs always carry the exact rules. Persisted lane rows are
+# limited to ``implement``/``review`` by the handoff schema CHECK, but
+# ``_build_prompt`` is also called directly with caller-supplied kinds and lane
+# config, so the other review-class spellings are accepted defensively.
+HIGH_STAKES_LANE_KINDS = frozenset({"review", "gate", "audit", "plan", "planning_review", "security"})
+# Custody and control-path module stems (TLA-backed state machines). Security
+# and hook words are not listed here: they come from
+# ``workbay_protocol.canon_path_scope``, the vocabulary the Canon rule selector
+# uses, and git control paths come from ``_is_git_control_path`` [ARCH-13].
+CANON_CONTROL_PATH_MARKERS = (
+    "custody",
+    "review_cycle_",
+    "control_path",
+    "a2a_egress",
+    "state_layout",
+    "offload_pass",
+    "offload_receipt",
+    "remote_job",
+    "warm_sandbox",
+    "workbay_vm_reclaim",
+)
+ROUTINE_CANON_POINTER = "Run workbay canon lint on changed files"
+
+
+def _canon_rules_in_scope(*, lane_kind: str, declared_paths: Sequence[str]) -> bool:
+    """Return True when a pass is high-stakes enough to carry path-matched Canon rules.
+
+    A declared path is high-stakes when it carries a whole-word term that the
+    Canon selector maps to a security or hook rule, when it is a git control
+    path the remote-exec quarantine guards, or when it names a custody or
+    control-path module.
+    """
+    if str(lane_kind).strip().lower() in HIGH_STAKES_LANE_KINDS:
+        return True
+    for path in declared_paths:
+        normalized = path.replace("\\", "/")
+        if is_security_or_hook_canon_path(normalized) or _is_git_control_path(normalized):
+            return True
+        folded = normalized.lower()
+        if any(marker in folded for marker in CANON_CONTROL_PATH_MARKERS):
+            return True
+    return False
+
+
 def _path_matched_canon_lines(paths: Sequence[str], pin: CanonPin) -> list[str]:
     if _loaded_handoff_mcp() is None:
         return ["UNAVAILABLE (handoff_package_not_loaded)"]
@@ -775,8 +827,15 @@ def _path_matched_canon_lines(paths: Sequence[str], pin: CanonPin) -> list[str]:
     ]
 
 
-def _engineering_guidance_lines(worktree_path: str, *, paths: Sequence[str] = ()) -> list[str]:
-    """Render the active release or verification instructions for the shipped pin."""
+def _engineering_guidance_lines(
+    worktree_path: str, *, paths: Sequence[str] = (), include_canon_rules: bool = True
+) -> list[str]:
+    """Render the active release or verification instructions for the shipped pin.
+
+    ``include_canon_rules=False`` renders only ``ROUTINE_CANON_POINTER`` and resolves no pin.
+    """
+    if not include_canon_rules:
+        return [ROUTINE_CANON_POINTER]
     try:
         from workbay_protocol.canon_pin import (
             CANON_MANIFEST_FILENAME,
@@ -1683,8 +1742,15 @@ def _build_prompt(
     backend: str | None = None,
     model: str | None = None,
     threat_model_pin: Mapping[str, Any] | None = None,
+    include_canon_rules: bool = False,
 ) -> tuple[str, dict[str, Any]]:
-    """Return ``(rendered_prompt, context_utilization_metrics)``."""
+    """Return ``(rendered_prompt, context_utilization_metrics)``.
+
+    Path-matched Canon rules render only for high-stakes passes (see
+    ``_canon_rules_in_scope``); other briefs get ``ROUTINE_CANON_POINTER``.
+    ``include_canon_rules=True`` opts any pass in and never opts a high-stakes
+    pass out.
+    """
     state = _actionable_state(activity)
     if state["awaiting_orchestrator"]:
         return WAITING_MESSAGE, {}
@@ -1714,7 +1780,11 @@ def _build_prompt(
         objective=objective,
     )
     canon_paths = _declared_canon_paths(lane_config, lane_row, activity)
-    engineering_guidance = _engineering_guidance_lines(worktree_path, paths=canon_paths)
+    lane_kind = str(lane_row.get("lane_kind") or lane_config.get("lane_kind") or "implement")
+    canon_in_scope = include_canon_rules or _canon_rules_in_scope(lane_kind=lane_kind, declared_paths=canon_paths)
+    engineering_guidance = _engineering_guidance_lines(
+        worktree_path, paths=canon_paths, include_canon_rules=canon_in_scope
+    )
     lines: list[str] = list(sections["header"])
     lines.extend(_render_section("Context Budget", list(sections["context_budget"])))
     lines.extend(_render_section("Prompt Budget", list(sections["prompt_budget"])))

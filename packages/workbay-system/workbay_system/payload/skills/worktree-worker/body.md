@@ -28,9 +28,10 @@ for scope and verification.
    In a remote sandbox use the supplied immutable lane brief and context packet.
    Focus on findings, blockers, and next actions routed to this lane. If ownership
    is missing, ambiguous, or inconsistent, send the orchestrator a lane-local
-   blocker before editing.
+   blocker before editing; read-only inspection of the owned paths may continue.
 2. **Implement inside ownership.** Read the contracts touching the owned paths at
-   the start. Stop with a named blocker if a required contract is missing.
+   the start. If a required contract is missing, record a named blocker, finish
+   the parts that do not depend on it, and hand the blocker back.
    Match the changed-file budget. Shared plans, checklists, and sibling files
    require explicit delegation. Route cross-lane dependencies to the orchestrator.
    Record contract, breaking, or cross-lane changes using the appropriate
@@ -77,10 +78,11 @@ surface. Keep the orchestrator's shared state under its ownership.
 
 ## Recovery
 
-- On `checkpoint`, preserve `continuation_dispatch_id` and stop for orchestrator
-  redispatch. On `admission_deferred`, `admission_refused`,
+- On `checkpoint`, preserve `continuation_dispatch_id` and end the turn for
+  orchestrator redispatch. On `admission_deferred`, `admission_refused`,
   `vm_measured_saturation`, or `vm_admission_unmeasured`, report the typed outcome
-  and wait for recovery or direction. Avoid retry loops and unbounded sessions.
+  once and end the turn; the orchestrator decides the retry. Avoid retry loops and
+  unbounded sessions.
 - On unexpected test failure report the concrete command and result. For corrupt
-  history or a cherry-pick that cannot be safely unwound, stop and escalate to
-  [rescue-lane](../rescue-lane/body.md). Preserve the lane branch.
+  history or a cherry-pick that cannot be safely unwound, escalate to
+  [rescue-lane](../rescue-lane/body.md) and preserve the lane branch.

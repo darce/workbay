@@ -25,22 +25,22 @@ planning approval, or ownership is unresolved.
    `make slice-commit TASK=<task-ref> MSG="..."`. For merge review or repair,
    the independent owner supplies original evaluation evidence at that exact candidate.
 
-**Refactoring cadence & scale cues** ([heuristics canon pointer](../../../docs/workbay/rules/heuristics-canon.md)):
+**Refactoring cadence & scale cues**:
 
-- **Preparatory refactoring first** — a kludge or special case is a cue to simplify before adding behavior. [REF-23] **Stay strategic** (A Philosophy of Software Design, ch. 16).
-- **Branch by abstraction** — introduce an abstraction before replacing a dependency. workbay practice (no canon row).
-- **Parallel change (expand/contract)** — keep rollback possible with a no-downtime schema or API migration. [DATA-04] **Expand→migrate→contract** (Release It!, ch. 18).
-- **Smaller batches are reversible** — bound each slice to one behavior. workbay practice (no canon row).
-- **Test at production scale** — check unbounded queries or collection API results (no limit, fetch-all, master/detail): [RES-05] **Unbounded result set** (Release It!, ch. 4). Check remote per-item calls: [RES-12] **Chatty remote interface (N+1)** (Release It!, ch. 9). Check index behavior at volume: workbay practice (no canon row).
-- **Out-of-spec failure harness** — exercise provider failures beyond ordinary mock responses. workbay practice (no canon row).
-- **Longevity / leak testing** — exercise long-lived state and pools under sustained load. workbay practice (no canon row).
+- **Preparatory refactoring first** — a kludge or special case is a cue to simplify before adding behavior.
+- **Branch by abstraction** — introduce an abstraction before replacing a dependency.
+- **Parallel change (expand/contract)** — keep rollback possible with a no-downtime schema or API migration.
+- **Smaller batches are reversible** — bound each slice to one behavior.
+- **Test at production scale** — check unbounded queries or collection API results (no limit, fetch-all, master/detail). Check remote per-item calls (N+1). Check index behavior at volume.
+- **Out-of-spec failure harness** — exercise provider failures beyond ordinary mock responses.
+- **Longevity / leak testing** — exercise long-lived state and pools under sustained load.
 
-**Produce-first shape gate** ([heuristics canon pointer](../../../docs/workbay/rules/heuristics-canon.md)):
+**Produce-first shape gate**:
 
-- **Cohesion / "and"-test** — split objectives with independent outcomes. workbay practice (no canon row).
-- **Size / nesting budget** — extract when size or nesting hides responsibilities. workbay practice (no canon row).
-- **Extract on second responsibility** — split the diff before extending it. workbay practice (no canon row).
-- **Strategy-map / outcome enum** — prefer handler maps and explicit outcomes. [REF-02] **Strategy-map over switch** (Refactoring TypeScript, ch. 5). [REF-01] **Deceptive booleans** (Refactoring TypeScript, ch. 5).
+- **Cohesion / "and"-test** — split objectives with independent outcomes.
+- **Size / nesting budget** — extract when size or nesting hides responsibilities.
+- **Extract on second responsibility** — split the diff before extending it.
+- **Strategy-map / outcome enum** — prefer handler maps and explicit outcomes.
 
 ## Codebase-graph capability (optional)
 

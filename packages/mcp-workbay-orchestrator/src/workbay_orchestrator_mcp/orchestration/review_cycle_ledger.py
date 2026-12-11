@@ -60,6 +60,25 @@ existed, and imported legacy rows, stay unproven; no value is fabricated for
 them. Decode accepts such ledgers unchanged and fails closed on a malformed,
 duplicated or out-of-range issuance value (SECD-05; GRPH-14 lineage).
 
+Bounded convergence (Decision #54217) is an opt-in breaker on
+``TrustedPolicy.convergence``; ``None`` keeps every decision and row byte-equal
+(API-09) and the breaker never enters ``binding()``. It may stand in for the
+exact-round operator grant of ONE kind only: an ``implement`` continuation
+above its approval threshold. Gate rounds never admit themselves (a judge
+cannot vouch for its own continuation) and analysis keeps the standard policy,
+so neither consumes gate evidence. The breaker admits only strict progress
+between the subject's two latest judged gates, ``P_r`` a proper subset of
+``P_r-1`` (every remaining blocker was already open and at least one closed),
+under the trusted round ceiling and spend cap. New fingerprints are bloat, or
+oscillation when an earlier judged gate already held them; both are terminal
+trips that set the subject's ``terminal`` flag, which only an exact-round
+operator grant clears. An equal set stalls. Evidence is fresh only when the
+latest charged source round settled strictly between the two gates and the
+newer gate was reserved after that settlement; one gate pair admits at most one
+charged round (OPS-70). A terminal subject, a pending gate, an incomparable
+fingerprint format and any invalid spend observation all fail closed to the
+ordinary grant (SECD-05).
+
 D1 and release0173 remain integration prerequisites. No handoff DB/history reads,
 model spawning, severity classification, or live infinite-loop enforcement here.
 """
@@ -70,6 +89,7 @@ import copy
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
@@ -77,7 +97,7 @@ import tempfile
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterable
 
 from workbay_orchestrator_mcp.orchestration.pass_outcome_class import PassOutcomeClass, classify_pass_outcome
 
@@ -417,6 +437,104 @@ def _validated_thresholds(thresholds: object) -> dict[str, int]:
     return dict(thresholds)
 
 
+CONVERGENCE_SCHEMA = "workbay/review-cycle-convergence@1"
+CONVERGENCE_ADMIT = "admit_auto"
+CONVERGENCE_TRIP = "trip"
+#: Trips that set the subject's ``terminal`` flag (Decision #54217).
+CONVERGENCE_TERMINAL_REASONS = frozenset({"non_shrinking_bloat", "oscillating"})
+
+
+def _finite_number(value: object) -> bool:
+    return type(value) in (int, float) and math.isfinite(value)
+
+
+@dataclass(frozen=True)
+class ConvergencePolicy:
+    """Trusted bounds for the convergence breaker, never read from a request.
+
+    ``round_ceiling`` is the highest ``implement`` round number the breaker may
+    admit; ``spend_cap_usd`` (optional) is the subject's cumulative spend at or
+    beyond which no further round is auto-admitted.
+    """
+
+    round_ceiling: int
+    spend_cap_usd: float | None = None
+
+    def __post_init__(self):
+        if type(self.round_ceiling) is not int or self.round_ceiling < 1:
+            raise ValueError("review_cycle_convergence_round_ceiling_invalid")
+        if self.spend_cap_usd is not None and not (_finite_number(self.spend_cap_usd) and self.spend_cap_usd > 0):
+            raise ValueError("review_cycle_convergence_spend_cap_invalid")
+
+
+def _fingerprint_set(values: object) -> frozenset[str] | None:
+    if isinstance(values, (str, bytes)) or not isinstance(values, Iterable):
+        return None
+    items = list(values)
+    if not all(isinstance(item, str) and item for item in items):
+        return None
+    return frozenset(items)
+
+
+def evaluate_convergence_progress(
+    previous: Iterable[str],
+    current: Iterable[str],
+    *,
+    round_number: int,
+    policy: ConvergencePolicy,
+    spend_usd: object = None,
+    comparable: bool = True,
+    earlier: Iterable[str] = (),
+    prior_spend_usd: float | None = None,
+) -> dict:
+    """Classify one judged-gate transition ``previous -> current``; pure, no I/O.
+
+    Only a proper subset (``current < previous``, nonempty) may return
+    ``admit_auto``, and only under the ceiling and spend cap. Any fingerprint
+    absent from ``previous`` trips terminally: ``oscillating`` when an
+    ``earlier`` judged gate held it, else ``non_shrinking_bloat``. An equal set
+    or an incomparable format is ``stalled``; an empty ``current`` leaves
+    nothing to fix. Spend must be a finite non-negative number that never
+    falls below the subject's recorded observation, and is required whenever
+    a cap is configured.
+    """
+    prev, curr = _fingerprint_set(previous), _fingerprint_set(current)
+    older = _fingerprint_set(earlier) or frozenset()
+    valid_spend = _finite_number(spend_usd) and spend_usd >= 0
+    record = {
+        "schema": CONVERGENCE_SCHEMA,
+        "round": round_number,
+        "round_ceiling": policy.round_ceiling,
+        "spend_usd": spend_usd if valid_spend else None,
+        "spend_cap_usd": policy.spend_cap_usd,
+    }
+
+    def decide(verdict: str, reason: str) -> dict:
+        return {**record, "verdict": verdict, "reason": reason,
+                "terminal_trip": reason in CONVERGENCE_TERMINAL_REASONS}
+
+    if not comparable or prev is None or curr is None:
+        return decide(CONVERGENCE_TRIP, "stalled")
+    record.update(previous_count=len(prev), current_count=len(curr),
+                  resolved=sorted(prev - curr), introduced=sorted(curr - prev))
+    if curr - prev:
+        return decide(CONVERGENCE_TRIP, "oscillating" if (curr - prev) & older else "non_shrinking_bloat")
+    if not curr:
+        return decide(CONVERGENCE_TRIP, "no_open_blockers")
+    if curr == prev:
+        return decide(CONVERGENCE_TRIP, "stalled")
+    # Here curr < prev: strict progress. Bounds decide whether it is automatic.
+    if type(round_number) is not int or round_number > policy.round_ceiling:
+        return decide(CONVERGENCE_TRIP, "ceiling_reached")
+    if not valid_spend and (spend_usd is not None or policy.spend_cap_usd is not None):
+        return decide(CONVERGENCE_TRIP, "invalid_spend_usd")
+    if valid_spend and prior_spend_usd is not None and spend_usd < prior_spend_usd:
+        return decide(CONVERGENCE_TRIP, "spend_usd_regressed")
+    if policy.spend_cap_usd is not None and spend_usd >= policy.spend_cap_usd:
+        return decide(CONVERGENCE_TRIP, "spend_cap_exceeded")
+    return decide(CONVERGENCE_ADMIT, "strict_progress")
+
+
 @dataclass(frozen=True)
 class TrustedPolicy:
     """Construction-only trusted context, never populated from dispatch arguments."""
@@ -435,6 +553,9 @@ class TrustedPolicy:
     #: execution mode could not be read safely. It refuses only new
     #: elastic/floor bindings; replay, recovery and settlement are unaffected.
     execution_mode_hold: str | None = None
+    #: Opt-in bounded convergence breaker (Decision #54217). Like routes it is
+    #: prospective deployment state: it never enters ``binding()``.
+    convergence: ConvergencePolicy | None = None
 
     def __post_init__(self):
         object.__setattr__(self, "rule_ids", frozenset(self.rule_ids))
@@ -448,6 +569,8 @@ class TrustedPolicy:
         object.__setattr__(self, "approval_thresholds", _validated_thresholds(self.approval_thresholds))
         if self.remote_backends is not None:
             object.__setattr__(self, "remote_backends", frozenset(self.remote_backends))
+        if self.convergence is not None and not isinstance(self.convergence, ConvergencePolicy):
+            raise ValueError("review_cycle_convergence_policy_invalid")
 
     def threshold(self, kind: str) -> int:
         return self.approval_thresholds.get(kind, self.dispatch_stop_at if kind == "implement" else 3)
@@ -463,6 +586,8 @@ class TrustedPolicy:
         # Execution mode is deployment state, like routes: prospective only.
         value.pop("remote_backends")
         value.pop("execution_mode_hold")
+        # The breaker bounds future admissions only; stored pins stay byte-equal.
+        value.pop("convergence")
         return value
 
     def accepts_binding(self, stored: object) -> bool:
@@ -904,6 +1029,82 @@ def _gate_overlap(previous: dict, latest: dict) -> tuple[int, int, bool]:
     return common, union, False
 
 
+def _judged_gate(data: dict, row: dict) -> bool:
+    """A charged gate VERDICT that actually judged blockers (the reserve() filter)."""
+    completion = row.get("completion")
+    return (
+        row["kind"] == "gate"
+        and row["decision"] == "reserved"
+        and isinstance(completion, dict)
+        and completion.get("judgment") != "incomplete"
+        and not row.get("provider_refusal")
+        and type(row.get("settled_sequence")) is int
+        and effective_outcome_class(data, row) == PassOutcomeClass.VERDICT.value
+    )
+
+
+def _charged(data: dict, row: dict) -> bool:
+    return row["decision"] == "reserved" and effective_outcome_class(data, row) != PassOutcomeClass.INFRA_STOP.value
+
+
+def _convergence_decision(data: dict, subject: str, number: int, policy: ConvergencePolicy, spend_usd: object) -> dict:
+    """Bind the breaker to fresh, unconsumed judged-gate evidence (OPS-70), then classify it.
+
+    The latest charged source round must have settled strictly between the
+    two latest judged gates, and the newer gate must have been reserved after
+    that settlement (``settlement_watermark``), so a stale or concurrent
+    verdict never counts. A pair already used by a charged automatic
+    admission is spent; an effective infrastructure stop releases it for the
+    same round's retry, exactly as it releases an operator grant.
+    """
+    rows = [row for row in data["rows"].values() if row["subject_branch"] == subject]
+    base = {"schema": CONVERGENCE_SCHEMA, "round": number, "round_ceiling": policy.round_ceiling,
+            "spend_usd": None, "spend_cap_usd": policy.spend_cap_usd,
+            "gate_dispatch_ids": [], "fix_dispatch_id": None}
+
+    def no_evidence(detail: str) -> dict:
+        return {**base, "verdict": CONVERGENCE_TRIP, "reason": "no_new_evidence",
+                "evidence_detail": detail, "terminal_trip": False}
+
+    if any(row["kind"] == "gate" and row["decision"] == "reserved"
+           and row["outcome_class"] == PassOutcomeClass.PENDING.value for row in rows):
+        return no_evidence("gate_judgment_pending")
+    gates = sorted((row for row in rows if _judged_gate(data, row)), key=lambda row: row["settled_sequence"])
+    if len(gates) < 2:
+        return no_evidence("insufficient_judged_gates")
+    previous, latest = gates[-2], gates[-1]
+    base["gate_dispatch_ids"] = [previous["dispatch_id"], latest["dispatch_id"]]
+    sources = [row for row in rows if row["kind"] == "implement" and _charged(data, row)]
+    if not sources:
+        return no_evidence("no_charged_source_round")
+    if any(row["completion"] is None or type(row.get("settled_sequence")) is not int for row in sources):
+        return no_evidence("source_round_unsettled")
+    fix = max(sources, key=lambda row: row["settled_sequence"])
+    base["fix_dispatch_id"] = fix["dispatch_id"]
+    if not previous["settled_sequence"] < fix["settled_sequence"] < latest["settled_sequence"]:
+        return no_evidence("latest_source_round_not_judged")
+    watermark = latest.get("settlement_watermark")
+    if type(watermark) is not int or watermark < fix["settled_sequence"]:
+        return no_evidence("gate_reserved_before_source_settled")
+    recorded = [row for row in rows if isinstance(row.get("convergence"), dict)]
+    if any(row["convergence"].get("verdict") == CONVERGENCE_ADMIT
+           and row["convergence"].get("gate_dispatch_ids") == base["gate_dispatch_ids"]
+           and _charged(data, row) for row in recorded):
+        return no_evidence("gate_pair_consumed")
+    legacy = "legacy_blocking_fingerprints" in latest["completion"]
+    earlier = [value for row in gates[:-2] if ("legacy_blocking_fingerprints" in row["completion"]) == legacy
+               for value in row["completion"]["blocking_fingerprints"]]
+    # Every recorded observation counts, even a trip's: cumulative spend never falls.
+    observed = [row["convergence"]["spend_usd"] for row in recorded if _finite_number(row["convergence"].get("spend_usd"))]
+    decision = evaluate_convergence_progress(
+        previous["completion"]["blocking_fingerprints"], latest["completion"]["blocking_fingerprints"],
+        round_number=number, policy=policy, spend_usd=spend_usd,
+        comparable=("legacy_blocking_fingerprints" in previous["completion"]) == legacy,
+        earlier=earlier, prior_spend_usd=max(observed, default=None),
+    )
+    return {**decision, "gate_dispatch_ids": base["gate_dispatch_ids"], "fix_dispatch_id": fix["dispatch_id"]}
+
+
 def _legacy_state_dir(repo: Path) -> Path:
     """The authoritative handoff ``state_dir`` for ``repo``'s legacy history.
 
@@ -979,7 +1180,8 @@ class ReviewCycleLedger:
                              and effective_outcome_class(data, row) == PassOutcomeClass.INFRA_STOP.value
                              for row in uses.get(record["approval_id"], []))), None)
 
-    def _announcement(self, data: dict, subject: str, kind: str, number: int, *, extra_legacy: int = 0) -> dict:
+    def _announcement(self, data: dict, subject: str, kind: str, number: int, *, extra_legacy: int = 0,
+                      convergence: dict | None = None) -> dict:
         account = subject_accounting(data, subject, self.policy)
         charged_rows = dict(account["charged_rows"])
         # Authenticated legacy predecessors are charged rounds too: the operator
@@ -991,10 +1193,15 @@ class ReviewCycleLedger:
         command = shlex.join(["python", "-m", "workbay_orchestrator_mcp.orchestration.review_cycle_approval",
                               "grant", "--repo", repo, "--subject", subject, "--kind", kind,
                               "--round", str(number), "--reason", "Operator authorizes this additional round"])
-        return dict(subject_branch=subject, kind=kind, round=number, threshold=self.policy.threshold(kind),
-                    charged_rows=charged_rows,
-                    last_gate_blocking_ids=(data["subjects"][subject]["last_gate"] or {}).get("blocking_ids", []),
-                    operator_command=command)
+        announcement = dict(subject_branch=subject, kind=kind, round=number, threshold=self.policy.threshold(kind),
+                            charged_rows=charged_rows,
+                            last_gate_blocking_ids=(data["subjects"][subject]["last_gate"] or {}).get(
+                                "blocking_ids", []),
+                            operator_command=command)
+        if convergence is not None:
+            # The operator sees why the breaker refused (or stopped) this round.
+            announcement["convergence"] = copy.deepcopy(convergence)
+        return announcement
 
     def _read(self, *, project_corrections: bool = True) -> dict:
         try:
@@ -1166,6 +1373,7 @@ class ReviewCycleLedger:
         self, dispatch_id: str, subject_branch: str, kind: str, *, canon_proposal_path: Path | None = None,
         requested_route: dict | None = None,
         extra_charged_rounds: int | None = None,
+        spend_usd: float | None = None,
         _verify_close: Callable[[dict], None] | None = None,
     ) -> LedgerDecision:
         """Reserve before spawn, checking the allowance and repeated gate state.
@@ -1178,6 +1386,10 @@ class ReviewCycleLedger:
         ``extra_charged_rounds`` overrides the authenticated legacy predecessor
         count that source/gate rounds otherwise read, under this lock, from the
         repo's review ratchet. Analysis never counts source predecessors.
+
+        ``spend_usd`` is the trusted runtime's observed cumulative spend for the
+        subject. Only the convergence breaker reads it, and only for an
+        ``implement`` round that would otherwise need an operator grant.
         """
         if not dispatch_id or not subject_branch or kind not in KINDS:
             return LedgerDecision("ledger_hold", "invalid_identity")
@@ -1240,10 +1452,23 @@ class ReviewCycleLedger:
                 repeated_gate = bool(union) and 2 * overlap >= union
             needs_approval = state["terminal"] or number > threshold or repeated_gate or incomparable
             approval = self._approval(data, subject_branch, kind, number) if needs_approval else None
-            if needs_approval and approval is None:
+            convergence = None
+            if (needs_approval and approval is None and self.policy.convergence is not None
+                    and kind == "implement" and number > threshold
+                    and not (state["terminal"] or repeated_gate or incomparable)):
+                # The breaker may stand in for the threshold grant only; a
+                # terminal subject or a repeated/incomparable gate never reaches it.
+                convergence = _convergence_decision(data, subject_branch, number, self.policy.convergence, spend_usd)
+            admitted = convergence is not None and convergence["verdict"] == CONVERGENCE_ADMIT
+            if needs_approval and approval is None and not admitted:
                 status, reason = "approval_required", (
                     "gate_fingerprint_comparison_unavailable" if incomparable else "operator_approval_required"
                 )
+                if convergence is not None and convergence["terminal_trip"]:
+                    # Bloat/oscillation: no automatic round until an operator
+                    # grants an exact round, which alone clears the flag.
+                    reason = "convergence_stall"
+                    state["terminal"] = True
             elif kind == "gate" and any(
                 row["kind"] == "gate"
                 and row["decision"] == "reserved"
@@ -1289,9 +1514,16 @@ class ReviewCycleLedger:
                 # v2 rows only; v1 rows stay byte-identical to their history.
                 row["route_mode"] = route_mode
                 row["route_requested"] = requested_route is not None
+            if self.policy.convergence is not None and kind == "gate":
+                # Settlement counter at reservation: proves this judge was
+                # issued after the source round it may later vouch for.
+                row["settlement_watermark"] = data.get("sequence", 0)
+            if convergence is not None:
+                row["convergence"] = convergence
+                row["loud_decision"] = True
             if status == "approval_required":
                 row["announcement"] = self._announcement(data, subject_branch, kind, number,
-                                                         extra_legacy=extra_legacy)
+                                                         extra_legacy=extra_legacy, convergence=convergence)
                 row["loud_decision"] = True
             if completed_gates:
                 row["previous_gate_dispatch_id"] = completed_gates[-1]["dispatch_id"]

@@ -3,6 +3,11 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.1.16] — 2026-12-11
+
+### Changed
+- Aligned `workbay-protocol>=0.3.44` dependency floor and canonical path-scope vocabulary for WorkBay v0.2.8.
+
 ## [0.1.15] — 2026-12-10
 
 ### Changed

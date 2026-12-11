@@ -902,6 +902,89 @@ def _pass_publication_lock(path: Path, *, deadline: float | None = None):
         raise LanePassPublicationRefused("lane_pass_publication_busy") from exc
 
 
+_PUBLICATION_BUSY_REASON = "lane_pass_publication_busy"
+_SUPERSEDED_PUBLICATION_REFUSAL_KEY = "superseded_publication_refusal"
+
+
+def _publication_busy(exc: BaseException) -> bool:
+    """True for the retryable lane/pass publication timeout only."""
+    return isinstance(exc, LanePassPublicationRefused) and exc.reason == _PUBLICATION_BUSY_REASON
+
+
+def _log_detached_publication_deferred(pass_id: str, job_id: Any, stage: str) -> None:
+    logger.warning(
+        "detached_submit_publication_deferred pass_id=%s job_id=%s stage=%s reason=%s",
+        pass_id,
+        job_id,
+        stage,
+        _PUBLICATION_BUSY_REASON,
+    )
+
+
+def _publication_busy_laundered_terminal(
+    pass_state: dict[str, Any], recorded_result: dict[str, Any], job_id: str
+) -> bool:
+    """Recognize the receipt a busy publication laundered into ``done/error``.
+
+    Before the submit-path guard, ``lane_pass_publication_busy`` raised after a
+    successful detached submit reached the engine's generic crash handler and
+    published ``outcome=error`` for a job the ledger still held open. Only that
+    exact signature, fenced to this job, is recognized; any other terminal
+    receipt keeps its meaning.
+    """
+    if recorded_result.get("outcome") != OffloadOutcome.ERROR.value:
+        return False
+    if pass_state.get("job_id") not in (None, job_id) or recorded_result.get("job_id") not in (None, job_id):
+        return False
+    error = recorded_result.get("error")
+    return (
+        isinstance(error, str)
+        and error.startswith("offload pass crashed: LanePassPublicationRefused")
+        and error.endswith(_PUBLICATION_BUSY_REASON)
+    )
+
+
+def _reopen_publication_busy_terminal(
+    state_dir: Path,
+    pass_id: str,
+    pass_state: dict[str, Any],
+    *,
+    job_id: str,
+    attempt: int,
+    task_ref: str,
+    lane_id: str,
+) -> dict[str, Any] | None:
+    """Restore a laundered receipt to the pending receipt its live job requires.
+
+    The superseded receipt is retained for audit. The write is a CAS against
+    the record the caller authenticated; ``None`` means it did not commit and
+    nothing (including the ledger) may advance.
+    """
+    recorded = pass_state.get("result")
+    reopened = {
+        **pass_state,
+        "status": "done",
+        "job_id": job_id,
+        "attempt": attempt,
+        "result": {
+            "outcome": OffloadOutcome.REMOTE_JOB_PENDING.value,
+            "job_id": job_id,
+            "attempt": attempt,
+            "pass_id": pass_id,
+            "task_ref": task_ref,
+            "lane_id": lane_id,
+            "summary": "Detached job is live; a busy lane publication had recorded a terminal error.",
+        },
+        _SUPERSEDED_PUBLICATION_REFUSAL_KEY: {"job_id": job_id, "result": recorded},
+    }
+    try:
+        if not write_pass_state(state_dir, pass_id, reopened, expected_record=pass_state):
+            return None
+    except LanePassPublicationRefused:
+        return None
+    return read_pass_state(state_dir, pass_id, strict=True)
+
+
 def _first_pass_lane_cycle_binding(task_ref: str, lane_id: str) -> dict[str, Any]:
     """One RO snapshot; close it before resolving the authoritative source base."""
     binding = {
@@ -1132,6 +1215,8 @@ def _merge_pass_state(
         "orchestrator_root",
         # Audit of a reopened terminal receipt; must survive the engine's own rewrites.
         _REHARVEST_KEY,
+        # Audit of a receipt a busy lane publication laundered (and its reopen).
+        _SUPERSEDED_PUBLICATION_REFUSAL_KEY,
         # The begin's guidance inputs and their one settled receipt: a detached
         # completion or its replay consumes exactly what the begin saw.
         "guidance_snapshot",
@@ -12656,6 +12741,9 @@ def run_offload_pass_engine(
     detached_job_attempt: int | None = None
     detached_completion_record: dict[str, Any] | None = None
     detached_review_gate = False
+    # Non-empty once a busy lane fence deferred a submitted job's running
+    # publication; its pending receipt is then built without re-publishing.
+    detached_publication_deferred: list[str] = []
     # Capture once, before execute can consume the brief or a newer dispatch arrives.
     try:
         original_dispatch_id = _open_dispatch_id(task_ref, lane_id)
@@ -13039,7 +13127,17 @@ def run_offload_pass_engine(
     ) -> dict[str, Any]:
         failed_stage = _payload_failed_stage(failed_stage)
         _capture_agent_stream()
-        pass_progress = _persist_inflight_progress_observation()
+        if outcome == OffloadOutcome.REMOTE_JOB_PENDING.value and detached_publication_deferred:
+            # The submit returned, so no model call is in flight; the busy fence
+            # only kept that from being published. Read, never re-publish here.
+            durable_progress = (read_pass_state(resolved_state_dir, resolved_pass_id) or {}).get("progress")
+            pass_progress = (
+                {key: value for key, value in durable_progress.items() if key != "model_call_in_flight"}
+                if isinstance(durable_progress, dict)
+                else {}
+            )
+        else:
+            pass_progress = _persist_inflight_progress_observation()
         model_call_marker = pass_progress.get("model_call_in_flight")
         model_call_incomplete_reason = None
         if isinstance(model_call_marker, dict):
@@ -14666,7 +14764,13 @@ def run_offload_pass_engine(
                     OffloadOutcome.REMOTE_JOB_PENDING.value,
                     OffloadOutcome.ADMISSION_DEFERRED.value,
                 ) or raw_exec_result.get("remote_job_submit_error"):
-                    _persist_running_progress(model_call_in_flight=None)
+                    try:
+                        _persist_running_progress(model_call_in_flight=None)
+                    except LanePassPublicationRefused as exc:
+                        if remote_outcome != OffloadOutcome.REMOTE_JOB_PENDING.value or not _publication_busy(exc):
+                            raise
+                        detached_publication_deferred.append("progress")
+                        _log_detached_publication_deferred(resolved_pass_id, observed_job_id, "progress")
                 if remote_outcome == OffloadOutcome.REMOTE_JOB_PENDING.value:
                     if (
                         not isinstance(observed_job_id, str)
@@ -14690,18 +14794,30 @@ def run_offload_pass_engine(
                     detached_job_id = observed_job_id
                     detached_job_attempt = observed_attempt
                     state_before_submit = read_pass_state(resolved_state_dir, resolved_pass_id) or {}
-                    _publish_running_state(
-                        {
-                            **state_before_submit,
-                            **rescue_identity,
-                            "status": "running",
-                            "task_ref": task_ref,
-                            "lane_id": lane_id,
-                            "session": session,
-                            "job_id": detached_job_id,
-                            "attempt": detached_job_attempt,
-                        },
-                    )
+                    try:
+                        _publish_running_state(
+                            {
+                                **state_before_submit,
+                                **rescue_identity,
+                                "status": "running",
+                                "task_ref": task_ref,
+                                "lane_id": lane_id,
+                                "session": session,
+                                "job_id": detached_job_id,
+                                "attempt": detached_job_attempt,
+                            },
+                        )
+                    except LanePassPublicationRefused as exc:
+                        # The job is submitted and live. A busy lane fence must not
+                        # launder it into done/error: the generic crash handler would
+                        # publish a terminal receipt for a job the ledger still holds
+                        # as ``submitted``, and complete_remote_pass would then fail
+                        # with invalid_transition. The running record already carries
+                        # this job fence, so the pending receipt stays collectable.
+                        if not _publication_busy(exc):
+                            raise
+                        detached_publication_deferred.append("running")
+                        _log_detached_publication_deferred(resolved_pass_id, detached_job_id, "running")
                     return _payload(
                         OffloadOutcome.REMOTE_JOB_PENDING.value,
                         run_ctx=run_ctx,
@@ -17696,7 +17812,16 @@ def _complete_remote_pass_owned(
                 outcome=str(terminal.get("outcome") or "error"),
             )
         latest = ledger.read_job(job_id)
-        if latest.get("stage") != "completed":
+        latest_stage = latest.get("stage")
+        if latest_stage in {"intent", "submitted"}:
+            # mark_completed admits only done -> completed. A terminal receipt
+            # for a job the VM has not reported done cannot close the ledger;
+            # it stays open for status observation instead of failing with
+            # invalid_transition after the receipt was already published.
+            logger.warning(
+                "detached_terminal_ledger_open job_id=%s pass_id=%s stage=%s", job_id, pass_id, latest_stage
+            )
+        elif latest_stage != "completed":
             _completion_remaining()
             ledger.mark_completed(job_id)
         return terminal
@@ -17814,6 +17939,42 @@ def _complete_remote_pass_owned(
             and hold.get("exhausted") is True
         )
     )
+    if (
+        pass_state.get("status") == "done"
+        and isinstance(recorded_result, dict)
+        and not resume_custody
+        and not retry_terminal_rescue
+        and stage != "completed"
+        and _publication_busy_laundered_terminal(pass_state, recorded_result, job_id)
+    ):
+        # A busy lane publication laundered this live job's pending receipt into
+        # done/error. Restore the pending receipt (CAS) and collect the job
+        # normally; never close a submitted job from the laundered receipt.
+        reopened = _reopen_publication_busy_terminal(
+            resolved_state_dir,
+            pass_id,
+            pass_state,
+            job_id=job_id,
+            attempt=attempt,
+            task_ref=task_ref,
+            lane_id=lane_id,
+        )
+        if reopened is None:
+            return {
+                "ok": True,
+                "terminal": False,
+                "status": "running",
+                "outcome": OffloadOutcome.REMOTE_JOB_PENDING.value,
+                "reason": "pass_disposition_not_durable",
+                "job_id": job_id,
+                "attempt": attempt,
+                "pass_id": pass_id,
+                "task_ref": task_ref,
+                "lane_id": lane_id,
+                "summary": "Detached pass reopen was refused; retry the same job.",
+            }
+        pass_state = reopened
+        recorded_result = pass_state.get("result")
     if (
         pass_state.get("status") == "done"
         and isinstance(recorded_result, dict)

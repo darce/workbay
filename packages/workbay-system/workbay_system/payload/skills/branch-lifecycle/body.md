@@ -6,7 +6,13 @@ running the RED → GREEN loop within a slice.
 
 Follow the [development workflow](../../../docs/workbay/rules/development-workflow.md)
 and the [CLI-first contract](../../../docs/workbay/instructions.md#cli-first-universal-contract).
-Route the diff by what it changes through the [heuristics canon pointer](../../../docs/workbay/rules/heuristics-canon.md#how-to-apply).
+
+Main-branch protection is enforced at tool time. The
+[`.github/hooks/guard-main-branch.py`](../../.github/hooks/guard-main-branch.py)
+PreToolUse guard (the VS Code and Codex harness command) blocks protected edits on
+`main` and `master`; the Claude, Cursor, and Grok harnesses run the shell variant
+`scripts/hooks/guard-main-branch.sh`. Make edits on the task branch that
+`make task-start` creates, not on root `main`.
 
 ## Core Process
 
@@ -58,7 +64,7 @@ Route the diff by what it changes through the [heuristics canon pointer](../../.
 
 Admit independent lanes from their input, write ownership, verification, and
 output contracts. Order shared refs, index writes, root-main switches, and
-plan ID allocation by dependency. [GRPH-01] **Model the work as a DAG, then topological-sort** (The Algorithm Design Manual, ch. 7).
+plan ID allocation by dependency.
 
 ## Remote execution
 

@@ -18,7 +18,6 @@ import time
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
-from itertools import chain
 from pathlib import Path
 
 from . import fleet_cli, fleet_launchd
@@ -31,6 +30,7 @@ from .fleet_cli import (
 )
 
 _APP_NAME = "WorkBayFleetApp"
+_APP_BIN_NAME = "workbay-fleet-app"
 _PACKAGE_PATH = Path("apps/WorkBayFleet")
 _BUILD_TIMEOUT = 300
 _APP_PROBE_TIMEOUT = 2.0
@@ -125,6 +125,38 @@ def _path_executables(name: str):
         directory = Path(entry)
         if directory.is_absolute() and (binary := _executable(directory / name)) is not None:
             yield binary
+
+
+def _inspect_candidate(value: Path) -> tuple[Path | None, str | None]:
+    """Return a usable candidate, or why an existing or unreadable one was refused."""
+    try:
+        os.lstat(value)
+    except (FileNotFoundError, NotADirectoryError):
+        return None, None  # Nothing installed here.
+    except OSError as exc:
+        # PATH entries are unvalidated input; repr() keeps control characters out of the terminal.
+        return None, f"inaccessible WorkBayFleetApp candidate {str(value)!r}: {exc.strerror or type(exc).__name__}"
+    try:
+        return _require_executable(value, "WorkBayFleetApp candidate"), None
+    except (OSError, ValueError) as exc:
+        return None, str(exc)
+
+
+def _iter_discovered_candidates() -> Iterator[tuple[Path | None, str | None]]:
+    seen: set[Path] = set()
+    local = (Path.home() / ".local/bin" / _APP_BIN_NAME).absolute()
+    seen.add(local)
+    yield _inspect_candidate(local)
+    for entry in os.get_exec_path():
+        directory = Path(entry)
+        if not directory.is_absolute():
+            continue
+        for name in (_APP_NAME, _APP_BIN_NAME):
+            candidate = (directory / name).absolute()
+            if candidate in seen:
+                continue
+            seen.add(candidate)
+            yield _inspect_candidate(candidate)
 
 
 _QUARANTINE_XATTR = b"com.apple.quarantine"
@@ -558,21 +590,32 @@ def _resolve_app(cleanup: ExitStack) -> _StagedApp:
             raise RuntimeError(f"WorkBayFleetApp needs a rebuild. Install Swift 5.9 or newer to rebuild it in {package}.")
 
     incompatible = None
-    local = _executable(Path.home() / ".local/bin/workbay-fleet-app")
-    for binary in chain((local,), _path_executables(_APP_NAME)):
+    refused: list[str] = []
+    for binary, reason in _iter_discovered_candidates():
         if binary is None:
+            if reason is not None:
+                refused.append(reason)
             continue
         if app := _stage_scoped_app(binary, cleanup):
             return app
         if incompatible is None:
             incompatible = binary
 
+    # Every refusal stays in the final error, whichever failure is reported first.
+    also_refused = f" Also refused: {'; '.join(refused)}." if refused else ""
     if package is not None and manifest.is_file():
         if compiler := next(_path_executables("swift"), None):
             return _require_scoped_app(_build_app(package, compiler), cleanup)
-        raise RuntimeError(f"Install Swift 5.9 or newer to build WorkBayFleetApp in {package}.")
+        raise RuntimeError(f"Install Swift 5.9 or newer to build WorkBayFleetApp in {package}.{also_refused}")
     if incompatible is not None:
-        raise _app_upgrade_error(incompatible)
+        raise RuntimeError(f"{_app_upgrade_error(incompatible)}{also_refused}")
+    if refused:
+        raise RuntimeError(
+            f"Refused WorkBayFleetApp candidates: {'; '.join(refused)}. "
+            "Install a regular executable without symlinks (from a WorkBay checkout run: "
+            "`bash scripts/install-workbay-studio.sh <checkout>`), "
+            "or set WORKBAY_FLEET_APP_BIN to a regular executable."
+        )
 
     raise RuntimeError(
         f"Could not find WorkBayFleetApp or its Swift manifest. Searched {_PACKAGE_PATH} in the WorkBay "

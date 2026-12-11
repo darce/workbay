@@ -16,8 +16,7 @@ Use this skill when a lane has one of these failure modes:
 Do **not** use this skill when a plain re-dispatch would resume correctly (see Decision rule below).
 
 Follow [handoff lifecycle](../handoff-lifecycle/body.md) for records and
-the [heuristics canon pointer](../../../docs/workbay/rules/heuristics-canon.md)
-for recovery decisions.
+recovery decisions.
 
 ## Decision rule: rescue vs re-dispatch
 
@@ -26,8 +25,8 @@ Prefer the lighter path first. Cross-check [../offload/SKILL.md](../offload/SKIL
 | Situation | Action |
 |---|---|
 | Pass outcome is `checkpoint` with a `continuation_dispatch_id` | Re-dispatch with that same `dispatch_id` (idempotent resume). Do not rescue. |
-| Outcome is `admission_deferred` / `admission_refused` | Wait for host pressure to drop (or operator `admission_override` for false positives only), then re-dispatch. Do not rescue. |
-| Outcome is `vm_measured_saturation` | Wait for `binding_gauge` headroom; never raise a count to get past it. Then re-dispatch. Do not rescue. |
+| Outcome is `admission_deferred` / `admission_refused` | Re-dispatch once host pressure drops, using operator `admission_override` only for false positives. If still refused, record a typed blocker. Do not rescue. |
+| Outcome is `vm_measured_saturation` | Re-probe `binding_gauge` headroom once and re-dispatch when it clears. If it is still saturated, re-probe at most 2 more times, re-dispatching when it clears; if it stays saturated after those, stop and hand back `needs_guidance` with the `binding_gauge` snapshot. Never raise a count to get past it. Do not rescue. |
 | Outcome is `vm_admission_unmeasured` | Probe fault: inspect the VM slice files; redispatch after. Do not rescue. |
 | Outcome is `self_verify_failed` once, tree still coherent | Fix the failing TEST_CMD evidence and re-dispatch; rescue only after repeated self-verify failures leave the branch unusable. |
 | Bad cherry-pick / merge conflict / corrupt worktree / history rewrite risk | **Rescue**: new branch from last known-good commit, cherry-pick only clean fix commits. |
@@ -39,7 +38,8 @@ Prefer the lighter path first. Cross-check [../offload/SKILL.md](../offload/SKIL
    - `get_lane_activity(lane_id=..., task_ref=..., format="full")` for decisions, tests, blockers, findings, reports, and messages
    - `worker_reports(operation="list", lane_id=..., task_ref=...)` for recent handbacks
    - `lane_communication(kind="message", operation="list", lane_id=..., task_ref=...)` for open orchestrator/worker messages
-2. Apply the **Decision rule** above. If re-dispatch applies, stop and hand back to offload/orchestrator with the typed outcome — do not open a rescue branch.
+   - if those tools are unavailable, read the same state with `workbay lane status --task-ref "<task-ref>" --json` and `workbay finding list --task-ref "<task-ref>" --status open --json`, and record the degraded read in the handoff
+2. Apply the **Decision rule** above. If re-dispatch applies, hand back to offload/orchestrator with the typed outcome, end the rescue, and do not open a rescue branch.
 3. Identify the last known-good commit on the lane branch.
 4. Create a rescue branch from that known-good point:
    - `codex/rescue-<lane>-<timestamp>` (or the host's equivalent naming convention)
@@ -66,10 +66,10 @@ Prefer the lighter path first. Cross-check [../offload/SKILL.md](../offload/SKIL
 
 ## Recovery
 
-- If cherry-pick conflicts cannot be resolved cleanly, stop and record a blocker instead of guessing; do not invent a recovery path. Name what was left unrecovered ([AGT-06] **Name the skip** (practice label (bootstrap))) and write the blocker as observable symptoms and conditions, not a theory of the cause ([DBG-12] **Hand off symptoms and conditions, not theories** (Debugging: The 9 Indispensable Rules)).
+- If cherry-pick conflicts cannot be resolved cleanly, record a blocker instead of guessing; do not invent a recovery path. Name what was left unrecovered, and write the blocker as observable symptoms and conditions, not a theory of the cause.
 - If the rescue branch exposes a cross-lane dependency, record that explicitly in the MCP decision or blocker flow before asking for intake.
 - If the rescue verification fails, keep the rescue branch as evidence and report the failing test/contract path instead of deleting it.
-- If three recovery attempts fail in sequence, stop, record the blocker with the attempts tried, and return control to the orchestrator rather than widening the rescue scope.
+- If three recovery attempts fail in sequence, record the blocker with the attempts tried and return control to the orchestrator rather than widening the rescue scope.
 
 ## Convergence Criteria
 

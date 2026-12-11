@@ -47,6 +47,7 @@ _BRIEF_PAGE_DETAIL = "summary"
 _BRIEF_PAGE_FIELDS = "id,lane_id,status,payload"
 _PROJECTION_BUDGET_EXCEEDED = "projection_budget_exceeded"
 BRIEF_LOOKUP_FAILED = "brief_lookup_failed"
+ROW_LOOKUP_FAILED = "row_lookup_failed"
 
 LoadManifest = Callable[..., Mapping[str, Any]]
 ListRows = Callable[..., object]
@@ -304,6 +305,31 @@ def _default_list_briefs(
 
         fetch = list_lane_briefs
     return _collect_open_briefs(fetch, task_ref)
+
+
+def _row_lookup_failure(payload: object) -> str | None:
+    """Why a worktree_lanes listing cannot prove a row absent; ``None`` when it can.
+
+    A bare list is the legacy row shape. An envelope must succeed, carry a
+    ``lanes`` list and be complete: an error envelope, a malformed envelope or
+    a truncated page coerced into ``{}`` would misreport every lane as
+    ``no_row`` (NB-4, [AGT-10] degrade loudly).
+    """
+    if isinstance(payload, list):
+        return None
+    if not isinstance(payload, Mapping):
+        return f"list_rows returned {type(payload).__name__}, not a lanes envelope"
+    for candidate in (payload, _payload_mapping(payload)):
+        if candidate.get("ok") is False:
+            error_kind = _text(candidate.get("error_kind")) or ROW_LOOKUP_FAILED
+            error_msg = _text(candidate.get("error")) or error_kind
+            return f"list_rows failed ({error_kind}): {error_msg}"
+    data = _payload_mapping(payload)
+    if not isinstance(data.get("lanes"), list):
+        return "list_rows envelope carries no lanes list"
+    if data.get("has_more") is True:
+        return "list_rows page is truncated (has_more=true); a missing row is not proven absent"
+    return None
 
 
 def _rows_by_lane(payload: object) -> dict[str, dict[str, Any]]:
@@ -655,7 +681,17 @@ def build_wave_specs(
 
     lanes_raw = manifest.get("lanes") if isinstance(manifest, Mapping) else None
     entries = lanes_raw if isinstance(lanes_raw, Mapping) else {}
-    rows = _rows_by_lane(_invoke_list(rows_fn, ref))
+    rows_payload = _invoke_list(rows_fn, ref)
+    row_failure = _row_lookup_failure(rows_payload)
+    if row_failure is not None:
+        # Degrade loudly: a failed row lookup is not evidence that no row exists.
+        return WaveSpecResult(
+            specs=[],
+            refusals=[WaveSpecRefusal(lane_id, ROW_LOOKUP_FAILED, row_failure) for lane_id in ordered],
+            task_ref=ref,
+            manifest_path=manifest_path,
+        )
+    rows = _rows_by_lane(rows_payload)
     try:
         briefs = _invoke_list(briefs_fn, ref)
         failure = _lookup_failure(briefs)

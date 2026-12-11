@@ -718,9 +718,57 @@ def _task_source(
     }
 
 
+def _declared_integration(record: dict) -> str | None:
+    """The record's declared ``integration_branch`` when it is one valid Git branch name.
+
+    ``record`` is a manifest, a pinned binding or a proof. Names are checked with
+    the manifest writer's own ``check-ref-format --branch`` rules
+    (``lane_postmerge._is_valid_integration_branch_name``): revision syntax such as
+    ``<branch>~0``, ``^``, ``:``, ``..`` or ``@{`` names a commit, not a branch, and
+    would slip past every ``integration == branch`` guard while Git still resolves it
+    to the branch itself ([SECD-05], A3). Absent, blank, non-string or invalid
+    declarations are ``None``.
+    """
+    from .lane_postmerge import _is_valid_integration_branch_name
+
+    name = _short_branch(record.get("integration_branch"))
+    return name if name is not None and _is_valid_integration_branch_name(name) else None
+
+
 def _manifest_integration(manifest: dict) -> str:
-    """The manifest's declared integration branch; ``main`` only when it declares none."""
-    return _short_branch(manifest.get("integration_branch")) or "main"
+    """The record's declared integration branch; ``main`` when it declares none or no valid branch.
+
+    The one fallback every integration resolver shares ([ARCH-13], [REF-19]): an
+    invalid ref name fails closed to ``main``, which evaluates every unlanded
+    feature-parent commit too, so holds are never weakened ([SECD-05]).
+    """
+    return _declared_integration(manifest) or "main"
+
+
+def resolve_manifest_integration(
+    orchestrator_root: Path, task_ref: str | None, lane_id: str | None, *, incoming_branch: str | None = None
+) -> str:
+    """The integration branch a registered manifest lane lands on; the single fail-closed authority.
+
+    ``main`` when the task has no manifest lane ``lane_id`` (including an
+    absent or non-string identity, such as a malformed registry row). With
+    ``incoming_branch`` (the branch whose integration is being resolved), also
+    ``main`` when the manifest lane's declared ``branch`` is not that branch (as
+    ``_task_source`` requires) or when the declared integration branch is that
+    branch: a branch never integrates into itself ([SECD-05], [ARCH-13]). Invalid
+    ref syntax already resolved to ``main`` in ``_manifest_integration``.
+    """
+    if not isinstance(task_ref, str) or not task_ref or not isinstance(lane_id, str) or not lane_id:
+        return "main"
+    located = _manifest_lane(orchestrator_root, task_ref, lane_id)
+    if located is None:
+        return "main"
+    manifest, lane = located
+    incoming = _short_branch(incoming_branch)
+    if incoming_branch is not None and (incoming is None or _short_branch(lane.get("branch")) != incoming):
+        return "main"
+    candidate = _manifest_integration(manifest)
+    return "main" if incoming_branch is not None and candidate == incoming else candidate
 
 
 def _targets_integration(task: dict, manifest: dict) -> bool:
@@ -1167,7 +1215,7 @@ def task_subject_reanchor_blocker(
         or pinned.get("changed_files") != []
     ):
         return "pinned_delta_not_empty"
-    landed = _commit(repo, f"refs/heads/{_short_branch(pinned.get('integration_branch')) or 'main'}")
+    landed = _commit(repo, f"refs/heads/{_manifest_integration(pinned)}")
     if landed is None:
         return "integration_branch_unresolved"
     if landed == base:
@@ -1467,11 +1515,9 @@ def _proven_task_subject(
     task = task_record(task_ref) or {}
     # A task targeting its integration branch (``main`` or a feature parent,
     # #1462) is a parent of work units, not itself one feature. Leaf tasks
-    # still have one original subject shared by all their children.
-    manifest = _task_manifest(orchestrator_root, task_ref)
-    parent = _short_branch(task.get("target_branch")) == "main" or (
-        manifest is not None and _targets_integration(task, manifest)
-    )
+    # still have one original subject shared by all their children. One
+    # structural rule (N2): without a manifest the integration branch is ``main``.
+    parent = _targets_integration(task, _task_manifest(orchestrator_root, task_ref) or {})
     if parent and branch is not None:
         bindings = [(row, binding) for row, binding in bindings if binding.get("subject_branch") == branch]
     if not bindings:

@@ -5579,9 +5579,40 @@ def rescue_offload_pass(pass_id: str, apply: bool = False) -> dict:
     paths = _worker_paths()
 
     class _RuntimeRows:
+        # [PERF-05] Probing every historical row made one rescue O(N_historical)
+        # daemon probes (>20 minutes on ~2,000 rows). Historical terminal rows
+        # are never live, so only these rows are listed and probed: every
+        # non-terminal row, the rescued pass's own (task_ref, lane_id) target
+        # row(s) (any task_ref when the pass names none, so lane-row ambiguity
+        # still refuses), and every row sharing the target's worktree path (so
+        # shared-path owner ambiguity still refuses). Consumers see exactly the
+        # rows that can change their verdict.
+        _target: tuple[str | None, str | None, tuple[str, ...]] | None = None
+
+        def _target_identity(self) -> tuple[str | None, str | None, tuple[str, ...]]:
+            if self._target is None:
+                self._target = _rescue_target_identity(paths["state_dir"], pass_id)
+            return self._target
+
         def __call__(self) -> list[dict[str, Any]]:
+            task, lane, worktree_paths = self._target_identity()
+            terminal = sorted(TERMINAL_LANE_STATUSES)
+            placeholders = ", ".join("?" for _ in terminal)
+            path_placeholders = ", ".join("?" for _ in worktree_paths) or "NULL"
+            target_match = "(? IS NOT NULL AND TRIM(lane_id) = ? AND (? IS NULL OR TRIM(task_ref) = ?))"
+            sql = (
+                "SELECT * FROM worktree_lanes WHERE "
+                f"LOWER(TRIM(COALESCE(status, ''))) NOT IN ({placeholders}) "
+                f"OR {target_match} "
+                f"OR worktree_path IN ({path_placeholders}) "
+                "OR (worktree_path IS NOT NULL AND worktree_path <> '' AND worktree_path IN ("
+                f"SELECT worktree_path FROM worktree_lanes WHERE {target_match})) "
+                "ORDER BY id DESC"
+            )
+            target_params = (lane, lane, task, task)
+            params = (*terminal, *target_params, *worktree_paths, *target_params)
             with core._get_db_connection() as conn:
-                raw_rows = conn.execute("SELECT * FROM worktree_lanes ORDER BY id DESC").fetchall()
+                raw_rows = conn.execute(sql, params).fetchall()
                 rows = [row for raw in raw_rows if isinstance((row := _lanes._row_to_dict(raw)), dict)]
             for row in rows:
                 lane = str(row.get("lane_id") or "").strip()
@@ -5699,6 +5730,43 @@ def rescue_offload_pass(pass_id: str, apply: bool = False) -> dict:
         apply=apply,
     )
     return core._json_response({"ok": report.refused_reason is None, **report.to_dict()})
+
+
+def _rescue_target_identity(state_dir: Path, pass_id: str) -> tuple[str | None, str | None, tuple[str, ...]]:
+    """Return the rescued pass's ``(task_ref, lane_id, worktree paths)``.
+
+    Fields are read with ``pass_rescue._load_pass_record`` precedence (result
+    first, then the raw record) and ``_text`` normalization. Unknown identity
+    yields ``(None, None, ())``, so the row listing keeps every non-terminal
+    row; the rescue engine refuses an absent pass before it reads rows.
+    """
+    normalized = str(pass_id or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", normalized):
+        return None, None, ()
+    try:
+        from workbay_orchestrator_mcp.orchestration.offload_pass import read_pass_state  # noqa: PLC0415
+
+        raw = read_pass_state(Path(state_dir), normalized)
+    except Exception:  # noqa: BLE001 - unknown identity only narrows nothing
+        return None, None, ()
+    if not isinstance(raw, dict):
+        return None, None, ()
+    result = raw.get("result")
+    record = result if isinstance(result, dict) else raw
+
+    def text(key: str) -> str | None:
+        value = record.get(key) or raw.get(key)
+        return (value.strip() or None) if isinstance(value, str) else None
+
+    worktree = text("worktree_path")
+    paths: tuple[str, ...] = ()
+    if worktree is not None:
+        try:
+            resolved = str(Path(worktree).expanduser().resolve(strict=False))
+        except (OSError, RuntimeError, ValueError):
+            resolved = worktree
+        paths = tuple(dict.fromkeys((worktree, resolved)))
+    return text("task_ref"), text("lane_id"), paths
 
 
 def _finish_rescue_owner_close(task_ref: str, lane_id: str) -> bool:

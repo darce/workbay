@@ -15,7 +15,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, NotRequired, TypedDict, get_args
+from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, NamedTuple, NotRequired, TypedDict, get_args
 
 PACKAGE_SRC = Path(__file__).resolve().parents[2]
 if str(PACKAGE_SRC) not in sys.path:
@@ -29,6 +29,7 @@ from workbay_protocol.review_impact import (
     effective_origin,
     escalation_to_finding,
     is_blocking,
+    is_threat_model_reason,
     sanitize_model_impact_reason,
 )
 from workbay_protocol.threat_model import ThreatClass
@@ -631,6 +632,248 @@ def findings_repeated_state(prev_finding_ids: set[str], findings: list[dict[str,
     """
     current_ids = {finding_stable_id(f) for f in findings}
     return current_ids == set(prev_finding_ids)
+
+
+# ---------------------------------------------------------------------------
+# Bounded convergence review protocol (Decision #54217, review side)
+# ---------------------------------------------------------------------------
+
+REVIEW_PROTOCOL_FULL_AUDIT = "full_audit"
+REVIEW_PROTOCOL_VERIFY_CLOSURE = "verify_closure"
+CONVERGENCE_DOWNGRADE_PREFIX = "convergence_downgrade:"
+_FULL_COMMIT_SHA = re.compile(r"^[0-9a-f]{40}$")
+# Engine-minted facts outrank any scope rule; the protocol never downgrades them.
+_ENGINE_FACT_REASONS = frozenset({"executed_lane_damage", "fix_delta", "baseline_damage"})
+# Canon [SECD-05] fail-safe allowlist, as for threat-model scoping: high,
+# critical, unknown or missing severities keep their blocking impact.
+_PROTOCOL_DOWNGRADABLE_SEVERITIES = frozenset({"medium", "low"})
+# [N7] Prompt bounds: entries per list and characters per entry keep both
+# lists (about 4 KB each) inside the whole-section backstop.
+_PROTOCOL_LIST_LIMIT = 25
+_PROTOCOL_ENTRY_MAX_CHARS = 160
+_PROTOCOL_PROMPT_MAX_CHARS = 12_000
+_CATEGORY_TAG = re.compile(r"^\s*\[([A-Za-z_]+)\]")
+
+
+def _normalized_repo_path(value: Any) -> str | None:
+    """Repo-relative POSIX path, or None for absolute, escaping or empty input."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip().replace("\\", "/")
+    if not text or text.startswith("/") or re.match(r"^[A-Za-z]:", text):
+        return None
+    path = PurePosixPath(text)
+    if ".." in path.parts:
+        return None
+    normalized = path.as_posix()
+    return normalized if normalized not in {"", "."} else None
+
+
+def _blocker_key(item: Mapping[str, Any]) -> tuple[str | None, str | None]:
+    """Drift-tolerant identity: (file_path, category); never line numbers or wording.
+
+    A stored coordinator row carries its category as the ``[CAT] `` description
+    tag; a missing category matches every category in the file (fail-safe).
+    """
+    category = item.get("category")
+    if not isinstance(category, str) or not category.strip():
+        tag = _CATEGORY_TAG.match(str(item.get("description") or ""))
+        category = tag[1] if tag else None
+    return _normalized_repo_path(item.get("file_path")), category.strip().upper() if category else None
+
+
+class BlockingLedger(NamedTuple):
+    """Blockers frozen by the preceding review, pinned to the tip that named them."""
+
+    reviewed_tip: str
+    frozen: tuple[Mapping[str, Any], ...] = ()
+
+    @classmethod
+    def from_ratchet(cls, ratchet_context: Any) -> BlockingLedger | None:
+        """The engine-authenticated D1 named list; a first review has none."""
+        if ratchet_context is None or not getattr(ratchet_context, "preceding_pass_id", ""):
+            return None
+        return cls(str(ratchet_context.prior_reviewed_tip or ""),
+                   tuple(dict(item) for item in ratchet_context.listed_findings))
+
+    @property
+    def frozen_ids(self) -> list[str]:
+        return [str(item["finding_id"]) for item in self.frozen if item.get("finding_id")]
+
+    def matching_ids(self, finding: Mapping[str, Any]) -> list[str]:
+        """Frozen ids sharing the finding's file and category (an unknown category matches any)."""
+        path, category = _blocker_key(finding)
+        if path is None:
+            return []
+        matched = []
+        for item in self.frozen:
+            frozen_path, frozen_category = _blocker_key(item)
+            if (item.get("finding_id") and frozen_path == path
+                    and (category is None or frozen_category is None or category == frozen_category)):
+                matched.append(str(item["finding_id"]))
+        return matched
+
+
+class ReviewProtocol(NamedTuple):
+    """``full_audit`` judges the whole diff; ``verify_closure`` re-judges frozen blockers."""
+
+    mode: str
+    ledger: BlockingLedger | None = None
+    #: ``None`` means the delta is unknown: nothing may be downgraded.
+    closure_delta_files: frozenset[str] | None = None
+
+
+def closure_delta_files(worktree_path: Path, ledger: BlockingLedger) -> frozenset[str] | None:
+    """Files changed since the frozen tip, or None when that cannot be measured.
+
+    [N1] Only a full 40-hex commit id reaches ``git diff``: anything else (an
+    option-like string, a ref name, an abbreviated id) is refused unread.
+    """
+    tip = ledger.reviewed_tip
+    if not isinstance(tip, str) or not _FULL_COMMIT_SHA.fullmatch(tip):
+        return None
+    try:
+        stdout = _git_stdout(worktree_path, "diff", "--name-only", "--no-renames", "-z", tip, "HEAD", "--")
+    except ReviewScopeDiscoveryError:
+        return None
+    if stdout is None:
+        return None
+    return frozenset(path for raw in stdout.split("\0") if (path := _normalized_repo_path(raw)))
+
+
+def resolve_review_protocol(worktree_path: Path, ratchet_context: Any) -> ReviewProtocol:
+    """``verify_closure`` exactly when the engine names frozen blockers, else ``full_audit``."""
+    ledger = BlockingLedger.from_ratchet(ratchet_context)
+    if ledger is None or not ledger.frozen_ids:
+        return ReviewProtocol(REVIEW_PROTOCOL_FULL_AUDIT)
+    return ReviewProtocol(REVIEW_PROTOCOL_VERIFY_CLOSURE, ledger, closure_delta_files(worktree_path, ledger))
+
+
+def _protocol_downgrade_reason(finding: Mapping[str, Any], protocol: ReviewProtocol) -> str | None:
+    """Why ``verify_closure`` may record this blocker as a follow-up, else None.
+
+    Never: a non-blocking finding, any ``listed_open`` finding (B3), a finding
+    matching a frozen blocker by drift-tolerant identity, an engine-executed
+    fact, a high or unknown severity, or any finding when the closure delta is
+    unknown. Only a medium/low claim outside the delta files is downgraded.
+    """
+    if protocol.mode != REVIEW_PROTOCOL_VERIFY_CLOSURE or protocol.ledger is None or not is_blocking(finding):
+        return None
+    if effective_origin(finding) == "listed_open" or protocol.ledger.matching_ids(finding):
+        return None
+    reason = str(finding.get("impact_reason") or "").strip()
+    if reason in _ENGINE_FACT_REASONS or is_threat_model_reason(reason):
+        return None
+    if str(finding.get("severity") or "").strip().casefold() not in _PROTOCOL_DOWNGRADABLE_SEVERITIES:
+        return None
+    path = _normalized_repo_path(finding.get("file_path"))
+    if protocol.closure_delta_files is None or path is None or path in protocol.closure_delta_files:
+        return None
+    return "outside_closure_delta"
+
+
+def apply_review_protocol(
+    findings: list[dict[str, Any]], protocol: ReviewProtocol
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Return processed findings and the protocol report (mode, closure, downgrades).
+
+    ``full_audit`` returns the findings unchanged. ``verify_closure`` keeps
+    every frozen blocker the reviewer still reports open, by drift-tolerant
+    identity or ``listed_open`` origin, in ``closure["open_ids"]``. When a
+    ``listed_open`` finding cannot be attributed to one frozen id, no frozen
+    blocker is reported closed. ``closed_ids`` is advisory: the coordinator's
+    ``unresolved_listed`` check remains the authority (``run_review`` merges it).
+    """
+    report: dict[str, Any] = {"mode": protocol.mode, "downgraded_count": 0}
+    if protocol.mode != REVIEW_PROTOCOL_VERIFY_CLOSURE or protocol.ledger is None:
+        return [dict(item) for item in findings], report
+    ledger = protocol.ledger
+    frozen = ledger.frozen_ids
+    open_ids: set[str] = set()
+    unattributed_listed = False
+    processed = []
+    for finding in findings:
+        item = dict(finding)
+        matched = ledger.matching_ids(item)
+        open_ids.update(matched)
+        unattributed_listed |= effective_origin(item) == "listed_open" and not matched
+        reason = _protocol_downgrade_reason(item, protocol)
+        if reason is not None:
+            item.update(impact="follow_up", impact_reason=CONVERGENCE_DOWNGRADE_PREFIX + reason)
+            report["downgraded_count"] += 1
+        processed.append(item)
+    if unattributed_listed:
+        open_ids = set(frozen)
+    report.update(
+        reviewed_tip=ledger.reviewed_tip,
+        closure_delta_files=(
+            sorted(protocol.closure_delta_files) if protocol.closure_delta_files is not None else None
+        ),
+        closure=_closure(frozen, open_ids),
+    )
+    return processed, report
+
+
+def _closure(frozen: list[str], open_ids: set[str]) -> dict[str, list[str]]:
+    return {
+        "frozen_ids": list(frozen),
+        "open_ids": [fid for fid in frozen if fid in open_ids],
+        "closed_ids": [fid for fid in frozen if fid not in open_ids],
+    }
+
+
+def _protocol_entry(value: Any) -> str:
+    text = " ".join(str(value).split())
+    return text if len(text) <= _PROTOCOL_ENTRY_MAX_CHARS else text[: _PROTOCOL_ENTRY_MAX_CHARS - 3] + "..."
+
+
+def _bounded_entries(values: list[str], noun: str) -> list[str]:
+    lines = [f"- {_protocol_entry(value)}" for value in values[:_PROTOCOL_LIST_LIMIT]]
+    if len(values) > _PROTOCOL_LIST_LIMIT:
+        lines.append(f"- ... {len(values) - _PROTOCOL_LIST_LIMIT} more {noun} omitted")
+    return lines or ["- (none)"]
+
+
+def _review_protocol_lines(protocol: ReviewProtocol) -> list[str]:
+    """The ``verify_closure`` prompt section; ``full_audit`` adds zero bytes.
+
+    [N7] Bounded: each list keeps at most ``_PROTOCOL_LIST_LIMIT`` one-line
+    entries of ``_PROTOCOL_ENTRY_MAX_CHARS``, and the whole section at most
+    ``_PROTOCOL_PROMPT_MAX_CHARS``. Frozen rows contribute id, path and
+    category only, never stored description text.
+    """
+    if protocol.mode != REVIEW_PROTOCOL_VERIFY_CLOSURE or protocol.ledger is None:
+        return []
+    ledger = protocol.ledger
+    frozen = [
+        f"{item['finding_id']} | {_blocker_key(item)[0] or item.get('file_path')} | {_blocker_key(item)[1] or 'ANY'}"
+        for item in ledger.frozen
+        if item.get("finding_id")
+    ]
+    lines = [
+        f"\n--- REVIEW PROTOCOL: {REVIEW_PROTOCOL_VERIFY_CLOSURE} ---",
+        f"Bounded convergence re-review. These blockers were frozen at reviewed tip {_protocol_entry(ledger.reviewed_tip)}.",
+        '1. Report every frozen blocker that is still open again, with origin "listed_open" and the same file_path '
+        "and category; it keeps blocking. Never treat a frozen blocker as closed without executed evidence.",
+        "2. A new medium or low blocking claim is in scope only inside the closure delta files; anywhere else "
+        'report it as "follow_up". High-severity damage and executed evidence keep their impact everywhere.',
+        "Frozen blockers (finding_id | file_path | category):",
+        *_bounded_entries(frozen, "frozen blockers"),
+    ]
+    if protocol.closure_delta_files is None:
+        lines.append("Closure delta files: unknown; every finding keeps its own impact.")
+    else:
+        lines.append("Closure delta files (frozen tip..HEAD):")
+        lines.extend(_bounded_entries(sorted(protocol.closure_delta_files), "delta files"))
+    bounded: list[str] = []
+    used = 0
+    for line in lines:
+        if used + len(line) + 1 > _PROTOCOL_PROMPT_MAX_CHARS:
+            bounded.append("- ... protocol section truncated")
+            break
+        bounded.append(line)
+        used += len(line) + 1
+    return bounded
 
 
 # ---------------------------------------------------------------------------
@@ -1692,6 +1935,8 @@ class FindingsPersistResult(TypedDict):
     unrecorded_ids: list[str]
     unrecorded_findings: list[dict[str, Any]]
     causes: dict[str, str]
+    #: B3 annotations: protocol downgrades that were NOT written over an open blocker.
+    protocol_advisories: NotRequired[list[dict[str, Any]]]
 
 
 _TERMINAL_ID_COLLISION_NEEDLE = "is terminal (status="
@@ -1740,8 +1985,9 @@ def _persist_result(
     unrecorded_findings: list[dict[str, Any]] | None = None,
     causes: dict[str, str] | None = None,
     legacy_reconciliation: Literal["reconciled", "none", "unknown"] = "none",
+    protocol_advisories: list[dict[str, Any]] | None = None,
 ) -> FindingsPersistResult:
-    return {
+    result: FindingsPersistResult = {
         "legacy_reconciliation": legacy_reconciliation,
         "legacy_cause": (causes or {}).get("legacy_reconciliation"),
         "recorded_ids": list(recorded_ids),
@@ -1749,6 +1995,18 @@ def _persist_result(
         "unrecorded_findings": list(unrecorded_findings or []),
         "causes": dict(causes or {}),
     }
+    if protocol_advisories:
+        result["protocol_advisories"] = [dict(item) for item in protocol_advisories]
+    return result
+
+
+def _is_convergence_downgrade(item: Mapping[str, Any]) -> bool:
+    return str(item.get("impact_reason") or "").startswith(CONVERGENCE_DOWNGRADE_PREFIX)
+
+
+def _preserves_open_blocker(item: Mapping[str, Any], row: Mapping[str, Any] | None) -> bool:
+    """B3: a protocol downgrade never overwrites an open blocking coordinator row."""
+    return _is_convergence_downgrade(item) and row is not None and row.get("status") == "open" and is_blocking(row)
 
 
 def _persist_shortfall_block(source: Any) -> dict[str, Any]:
@@ -1849,6 +2107,7 @@ def _record_findings(
             legacy_cause,
         )
     legacy_ids: set[str] = set()
+    advisories: dict[str, dict[str, Any]] = {}
 
     def persist_result(
         recorded_ids: list[str],
@@ -1863,7 +2122,17 @@ def _record_findings(
             unrecorded_findings=unrecorded_findings,
             causes={**(causes or {}), **({"legacy_reconciliation": legacy_cause} if legacy_cause else {})},
             legacy_reconciliation=("unknown" if legacy_cause else "reconciled" if legacy_ids else "none"),
+            protocol_advisories=list(advisories.values()),
         )
+
+    def advise(item: Mapping[str, Any], action: str, row: Mapping[str, Any] | None = None) -> None:
+        advisories[str(item["finding_id"])] = {
+            "finding_id": item["finding_id"],
+            "action": action,
+            "impact_reason": item.get("impact_reason"),
+            **({"stored_impact": row.get("impact"), "stored_impact_reason": row.get("impact_reason")}
+               if row is not None else {}),
+        }
 
     actor: WriteActor = {}
     if lane_id:
@@ -1976,6 +2245,9 @@ def _record_findings(
             fields = _review_protocol_fields(item)
             if row.get("status") != "open" or not any(row.get(key) != value for key, value in fields.items()):
                 return None
+            if _preserves_open_blocker(item, row):
+                advise(item, "preserved_open_blocker", row)
+                return None
             from workbay_handoff_mcp import review_findings
 
             response = _load_mcp_payload(
@@ -1998,6 +2270,24 @@ def _record_findings(
             return None
 
         acknowledged = []
+        guarded: list[BatchFindingItem] = []
+        for item in items:
+            row = next((row for row in legacy_rows if row.get("finding_id") == item["finding_id"]), None)
+            if _preserves_open_blocker(item, row):
+                # The existing open blocker keeps its row byte-for-byte, so
+                # ``unresolved_listed`` stays authoritative; only annotate.
+                advise(item, "preserved_open_blocker", row)
+                acknowledged.append({"finding_id": item["finding_id"]})
+                continue
+            if legacy_cause and _is_convergence_downgrade(item):
+                # The legacy read failed, so no snapshot proves the row is not an
+                # open blocker: withhold the downgrade so the upsert's COALESCE
+                # keeps any stored classification.
+                advise(item, "classification_withheld_snapshot_unknown")
+                item = {key: value for key, value in item.items()  # type: ignore[assignment]
+                        if key not in ("impact", "origin", "impact_reason")}
+            guarded.append(item)
+        items = guarded
         for item in items:
             if item["finding_id"] in legacy_ids:
                 row = next(row for row in legacy_rows if row.get("finding_id") == item["finding_id"])
@@ -2811,6 +3101,13 @@ def run_review(
         prompt += render_brief(ratchet_context, questions=False)
         review_subject = {**review_subject, "listed_finding_ids": ratchet_context.listed_finding_ids,
                           "prior_reviewed_tip": ratchet_context.prior_reviewed_tip}
+    # Bounded convergence (Decision #54217): engine-named blockers freeze the
+    # round into verify_closure; every other review is a full_audit whose
+    # prompt stays byte-identical.
+    review_protocol = resolve_review_protocol(worktree_path, ratchet_context)
+    protocol_lines = _review_protocol_lines(review_protocol)
+    if protocol_lines:
+        prompt += "\n".join(protocol_lines) + "\n"
     if dry_run:
         return {
             "dry_run": True,
@@ -2827,6 +3124,7 @@ def run_review(
             "review_kind": scope["review_kind"],
             "scope_source": scope["scope_source"],
             "scope_reason": scope["scope_reason"],
+            "review_protocol": {"mode": review_protocol.mode},
         }
 
     # Get adapter and execute. Per-backend ctor kwargs (a non-codex CLI adapter
@@ -3276,6 +3574,9 @@ def run_review(
     findings = apply(worktree_path, findings, ratchet_context, evidence_log=attribution_evidence)
     if ratchet_context is not None and record_findings:
         reopen_new_damage(Path(orchestrator_root), findings, ratchet_context, task_ref=task_ref)
+    # After engine attribution, so executed facts and listed_open blockers are
+    # final and exempt; convergence below is computed on these processed rows.
+    findings, protocol_report = apply_review_protocol(findings, review_protocol)
     summary = str(validated.get("summary") or "")
 
     # implementation note D9: absent result_parse means ok (backward-compatible clean reviews).
@@ -3308,6 +3609,7 @@ def run_review(
         "scope_source": scope["scope_source"],
         "scope_reason": scope["scope_reason"],
         "result_parse": result_parse,
+        "review_protocol": protocol_report,
     }
     if isinstance(raw_result, dict):
         if raw_result.get("remote_exec_mode") in ("attached", "detached"):
@@ -3335,6 +3637,13 @@ def run_review(
         )
         if output["unresolved_listed_finding_ids"]:
             output["converged"] = False
+        closure = protocol_report.get("closure")
+        if closure is not None:
+            # The coordinator store stays authoritative: an unresolved listed
+            # blocker is open whatever the reviewer did or did not repeat.
+            protocol_report["closure"] = _closure(
+                closure["frozen_ids"], {*closure["open_ids"], *output["unresolved_listed_finding_ids"]}
+            )
     if validated.pop("_missing_findings_key", False):
         output["review"] = REVIEW_SKIPPED_UNPARSEABLE
         output["result_parse"] = "degraded"
@@ -3440,6 +3749,8 @@ def run_review(
                 carrier.update(output)
                 _atomic_write(final_result_path, json.dumps(carrier))
             raise
+        if persist.get("protocol_advisories"):
+            output["protocol_advisories"] = [dict(item) for item in persist["protocol_advisories"]]
         shortfall = _persist_shortfall_block(persist)
         recorded_ids = shortfall["recorded_ids"]
         unrecorded_ids = shortfall["unrecorded_ids"]

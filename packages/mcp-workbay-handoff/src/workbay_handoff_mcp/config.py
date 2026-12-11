@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import errno
 import json
 import logging
 import os
@@ -9,12 +8,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from workbay_protocol import resolve_env_alias
-from workbay_protocol.state_layout import (
-    CONSOLIDATED_STATE_RELPATH,
-    LEGACY_STATE_RELPATH,
-    STATE_ADMITTED_SUBDIRS,
-    resolve_state_layout,
-)
+from workbay_protocol.paths import InstallerOwnedStateError, WorkspaceStatePaths, assert_not_installer_owned
+from workbay_protocol.state_layout import resolve_state_layout
 
 _DEFAULT_CLOSE_CHECK_COMMAND_TIMEOUT_SECONDS = 600
 
@@ -39,75 +34,6 @@ def _resolve_runtime_path(path_value: str | Path, *, workspace_root: Path) -> Pa
     if not candidate.is_absolute():
         candidate = workspace_root / candidate
     return candidate.resolve()
-
-
-def _relative_to_physical_root(path: Path, root: Path, *, casefold_missing_root: bool = False) -> Path | None:
-    """Return the suffix below a resolved root, including existing case aliases."""
-    if path.is_relative_to(root):
-        return path.relative_to(root)
-    try:
-        root_stat = root.stat()
-    except (FileNotFoundError, NotADirectoryError):
-        if casefold_missing_root:
-            # Guard a possible case alias while both spellings are absent.
-            depth = len(root.parts)
-            prefix = path.parts[:depth]
-            if (
-                len(prefix) == depth
-                and tuple(part.casefold() for part in prefix) == tuple(part.casefold() for part in root.parts)
-                and not os.path.lexists(Path(*prefix))
-            ):
-                return Path(*path.parts[depth:])
-        return None
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            # Non-strict resolve() can leave a loop without a physical target.
-            return None
-        raise
-
-    # The leaf may still be absent. An existing ancestor can identify the root.
-    for ancestor in (path, *path.parents):
-        try:
-            ancestor_stat = ancestor.stat()
-        except (FileNotFoundError, NotADirectoryError):
-            continue
-        if os.path.samestat(ancestor_stat, root_stat):
-            return path.relative_to(ancestor)
-    return None
-
-
-def _state_conflicts_with_install_root(state_dir: Path, install_root: Path) -> bool:
-    admitted = frozenset(name.casefold() for name in STATE_ADMITTED_SUBDIRS)
-    relative = _relative_to_physical_root(state_dir, install_root, casefold_missing_root=True)
-    if relative is not None:
-        first_part = relative.parts[0] if relative.parts else ""
-        name = first_part.casefold()
-        if name not in admitted:
-            return True
-        # Use the canonical child entry itself to validate alternate spellings.
-        admitted_root = install_root / name
-        if admitted_root.is_symlink() or _relative_to_physical_root(install_root / first_part, admitted_root) is None:
-            return True
-
-    # Any symlink child can extend installer ownership beyond .workbay.
-    try:
-        entries = list(install_root.iterdir())
-    except (FileNotFoundError, NotADirectoryError):
-        return False
-    except PermissionError:
-        # An unreadable root can hide symlink targets.
-        return True
-
-    for entry in entries:
-        if not entry.is_symlink():
-            continue
-        try:
-            target = entry.resolve()
-        except (OSError, RuntimeError):
-            continue
-        if _relative_to_physical_root(state_dir, target, casefold_missing_root=True) is not None:
-            return True
-    return False
 
 
 def _resolve_primary_worktree_root(start_dir: Path) -> Path | None:
@@ -286,34 +212,32 @@ class RuntimeConfig:
             if git_workspace_root is not None
             else resolved_workspace_root
         )
-        # The shared resolver is lexical. Enforce installer containment on
-        # the actual handoff and install paths.
-        layout = resolve_state_layout(resolved_workspace_root, state_dir=state_dir)
-        resolved_state_dir = layout.state_dir.resolve()
-        install_root = layout.install_root.resolve()
-        if _state_conflicts_with_install_root(resolved_state_dir, install_root):
-            logical_default = resolved_workspace_root / LEGACY_STATE_RELPATH
-            consolidated_default = resolved_workspace_root / CONSOLIDATED_STATE_RELPATH
-            raise ConsumerRootResolutionError(
-                f"state_dir {resolved_state_dir} must not sit at or inside an installer-owned directory. "
-                f"Within {install_root}, handoff state is allowed only under {', '.join(STATE_ADMITTED_SUBDIRS)}. "
-                f"Use a dedicated runtime state directory such as {logical_default} or {consolidated_default}. "
-                "Check the destination if a symlink is involved."
-            )
+        # N1: every default slot comes from the canonical resolver
+        # (``resolve_workspace_state_paths`` is this same pair of calls).
+        # ``resolve_state_layout`` stays a module-level seam so the layout
+        # source can be substituted in one place. The lexical slots are made
+        # physical, then pass the single ARCH-13 installer-tree guard.
+        state_paths = WorkspaceStatePaths.from_state_layout(
+            resolve_state_layout(resolved_workspace_root, state_dir=state_dir)
+        ).resolved()
+        try:
+            assert_not_installer_owned(state_paths)
+        except InstallerOwnedStateError as exc:
+            raise ConsumerRootResolutionError(str(exc)) from exc
         resolved_current_task_path = (
             _resolve_runtime_path(current_task_path, workspace_root=resolved_workspace_root)
             if current_task_path is not None
-            else resolved_workspace_root / "CURRENT_TASK.json"
+            else state_paths.current_task_path
         )
         resolved_dashboard_path = (
             _resolve_runtime_path(dashboard_path, workspace_root=resolved_workspace_root)
             if dashboard_path is not None
-            else resolved_workspace_root / "DASHBOARD.txt"
+            else state_paths.dashboard_path
         )
         resolved_exports_dir = (
             _resolve_runtime_path(exports_dir, workspace_root=resolved_workspace_root)
             if exports_dir is not None
-            else resolved_state_dir / "exports"
+            else state_paths.exports_dir
         )
         if tool_roster_policy is None:
             resolved_roster_policy = resolve_env_alias("WORKBAY_TOOL_ROSTER_POLICY") or "all"
@@ -414,12 +338,12 @@ class RuntimeConfig:
 
         return cls(
             workspace_root=resolved_workspace_root,
-            state_dir=resolved_state_dir,
-            db_path=resolved_state_dir / "handoff.db",
+            state_dir=state_paths.state_dir,
+            db_path=state_paths.handoff_db_path,
             current_task_path=resolved_current_task_path,
             dashboard_path=resolved_dashboard_path,
             exports_dir=resolved_exports_dir,
-            artifact_db_path=resolved_state_dir / "mcp-artifacts.db",
+            artifact_db_path=state_paths.artifacts_db_path,
             tool_profile=tool_profile or _DEFAULT_TOOL_PROFILE,
             tool_roster_policy=resolved_roster_policy,
             current_task_auto_regen=resolved_auto_regen,

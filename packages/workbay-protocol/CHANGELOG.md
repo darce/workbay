@@ -3,6 +3,11 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.44] — 2026-12-11
+
+### Changed
+- Hoisted canonical `canon_path_scope` security/hook path vocabulary SSOT and added `WorkspaceStatePaths` N1 state-path resolver.
+
 ## [0.3.43] — 2026-12-10
 
 ### Changed

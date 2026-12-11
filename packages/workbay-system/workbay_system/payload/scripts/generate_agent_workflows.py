@@ -2495,17 +2495,46 @@ def _load_agy_hook_adapter_source() -> str:
     return adapter_path.read_text(encoding="utf-8")
 
 
+# ``generator.claude_overrides`` keys that ride the shared plugin-tree
+# frontmatter. ADR-001 keeps SKILL.md byte-identical across harnesses, so
+# Claude-only frontmatter cannot be emitted per harness; a listed key is written
+# into the one shared body and harnesses that do not read it ignore it, the same
+# tolerance that already covers ``mode`` and ``scope``.
+_SHARED_CLAUDE_OVERRIDE_KEYS = frozenset({"disable-model-invocation"})
+
+
+def _shared_claude_overrides(generator: dict) -> dict:
+    """Return the shared ``claude_overrides`` keys that are switched on.
+
+    Only ``true`` values are emitted. Claude's default is model-invocable, so
+    an omitted key leaves Claude's behavior unchanged and keeps the frontmatter
+    of every model-invocable skill byte-stable.
+    """
+    overrides = generator.get("claude_overrides") or {}
+    if not isinstance(overrides, dict):
+        return {}
+    return {
+        key: True
+        for key in sorted(_SHARED_CLAUDE_OVERRIDE_KEYS)
+        if overrides.get(key) is True
+    }
+
+
 def _render_plugin_skill(
     structured: dict, body: str, manifest: dict, harness_protocol: dict | None = None
 ) -> str:
     """Render a SKILL.md body for the plugin tree.
 
-    ADR-001 mandates byte-identical SKILL.md across harnesses, so this
-    intentionally drops the ``generator.claude_overrides`` block.
+    ADR-001 mandates byte-identical SKILL.md across harnesses, so only the
+    keys in ``_SHARED_CLAUDE_OVERRIDE_KEYS`` (currently
+    ``disable-model-invocation: true``) are re-attached from
+    ``generator.claude_overrides``; the rest of that block stays out of the
+    shared bytes.
     """
-    canonical, _ = _strip_generator_metadata(structured)
+    canonical, generator = _strip_generator_metadata(structured)
+    frontmatter = {**canonical, **_shared_claude_overrides(generator)}
     fm_text = yaml.safe_dump(
-        canonical, sort_keys=False, default_flow_style=False
+        frontmatter, sort_keys=False, default_flow_style=False
     ).rstrip()
     bullets = _global_instruction_bullets(manifest)
     if bullets:

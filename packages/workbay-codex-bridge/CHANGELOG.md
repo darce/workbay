@@ -3,6 +3,11 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.37] — 2026-12-11
+
+### Changed
+- Synchronized WorkBay v0.2.8 monorepo mirror release tag (`0.3.37`).
+
 ## [0.3.36] — 2026-12-10
 
 ### Changed

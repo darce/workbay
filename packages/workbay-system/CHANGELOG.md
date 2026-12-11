@@ -3,6 +3,16 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.4.69] — 2026-12-11
+
+### Changed
+- Synchronized `remote_agent.sh` boundary runtime (`0.3.72`) with `mcp-workbay-orchestrator` for WorkBay `v0.2.8`.
+
+## [0.4.68] — 2026-12-11
+
+### Changed
+- Pruned ambient skills with `disable-model-invocation` metadata and T4 ablation evals, synced `remote_agent.sh` boundary runtime to `0.3.70` with VM reclaim liveness/N3 hooks, and aligned canon scope routing.
+
 ## [0.4.67] — 2026-12-10
 
 ### Changed

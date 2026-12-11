@@ -1048,15 +1048,14 @@ _COMMIT_SHA_RE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 
 def _threat_model_integration_branch(integration_branch: str | None, task_ref: str | None, lane_id: str | None,
                                      orchestrator_root: Path | None, repo: Path) -> str:
-    from .review_ratchet import _manifest_lane, _short_branch
+    """The integration branch whose tip carries the registry: the shared resolver ([ARCH-13], [REF-19])."""
+    from .review_ratchet import _manifest_integration, resolve_manifest_integration
 
     if integration_branch:
-        return _short_branch(integration_branch) or "main"
-    if task_ref and lane_id:
-        located = _manifest_lane(orchestrator_root or repo, task_ref, lane_id)
-        if located is not None:
-            return _short_branch(located[0].get("integration_branch")) or "main"
-    return "main"
+        # An explicit branch passes the same ref-name validation as a manifest's.
+        return _manifest_integration({"integration_branch": integration_branch})
+    # No task lane identity resolves to the shared default as well.
+    return resolve_manifest_integration(orchestrator_root or repo, task_ref, lane_id)
 
 
 def _integration_tip(repo: Path, branch: str, *, exact_sha: str | None = None) -> str:
@@ -3595,6 +3594,7 @@ def _feature_members_landed(repo: Path, orchestrator_root: Path, task: dict, row
 
     from .review_ratchet import (
         _commit,
+        _declared_integration,
         _manifest_lane,
         _owned_roots,
         _same_worktree,
@@ -3622,7 +3622,8 @@ def _feature_members_landed(repo: Path, orchestrator_root: Path, task: dict, row
         if (member.get("task_ref") != row["task_ref"] or member.get("status") != "merged"
                 or member.get("branch_tip_source") not in {"branch", "backfill"}
                 or branch is None or branch in names or _short_branch(owned.get("branch")) != branch or roots is None
-                or _short_branch(manifest.get("integration_branch")) != integration
+                # Explicit, valid declaration only: an absent or invalid one never matches.
+                or _declared_integration(manifest) != integration
                 or set(manifest.get("lanes") or {}) != {m["lane_id"] for m in members}
                 or not _same_worktree(owned.get("worktree_path"), member.get("worktree_path"))
                 or (branch == subject and not _same_worktree(member.get("worktree_path"), task.get("target_worktree_path")))
@@ -3879,20 +3880,24 @@ def _incoming_integration_branch(repo: Path, branch: str, hold_proof: dict | Non
     A branch never integrates into itself: a proof or manifest naming the
     incoming branch as its own integration branch, or a manifest lane whose
     declared ``branch`` is not the registered branch (as ``_task_source``
-    requires), fails closed to ``main`` ([SECD-05], [ARCH-13]).
+    requires), fails closed to ``main`` ([SECD-05], [ARCH-13]). A declared
+    integration branch that is not a valid Git branch name (``<branch>~0``,
+    ``a..b``) also fails closed to ``main`` (A3): it would otherwise name the
+    incoming branch's own tip while passing the self-integration guard.
     """
     from workbay_handoff_mcp.config import RuntimeConfig
     from workbay_handoff_mcp.enums import TERMINAL_LANE_STATUSES
 
     from .review_cycle_holds import SnapshotContended, _registry
-    from .review_ratchet import _manifest_integration, _manifest_lane, _short_branch
+    from .review_ratchet import _manifest_integration, _short_branch, resolve_manifest_integration
 
     # The incoming identity is resolved exactly as ``hold_incoming`` does: an
     # empty ``branch`` (``bootstrap_holder_report``) falls back to the proof's
     # subject, so an authenticated proof still decides (R2-B1, [REF-19]).
     subject = hold_proof.get("subject_branch") if isinstance(hold_proof, dict) else None
     name = _short_branch(branch) or _short_branch(subject)
-    if isinstance(hold_proof, dict) and (declared := _short_branch(hold_proof.get("integration_branch"))):
+    if isinstance(hold_proof, dict) and _short_branch(hold_proof.get("integration_branch")):
+        declared = _manifest_integration(hold_proof)
         return "main" if declared == name else declared
     if not name:
         return "main"
@@ -3903,15 +3908,10 @@ def _incoming_integration_branch(repo: Path, branch: str, hold_proof: dict | Non
         return "main"
     rows = [row for row in lanes if _short_branch(row.get("branch")) == name and row.get("lane_kind") != "review"]
     live = [row for row in rows if row.get("status") not in TERMINAL_LANE_STATUSES]
-    declared_by = set()
-    for row in live or rows:
-        # A malformed row contributes ``main``; it is never silently ignored.
-        task_ref, lane_id = row.get("task_ref"), row.get("lane_id")
-        located = (_manifest_lane(root, task_ref, lane_id)
-                   if isinstance(task_ref, str) and isinstance(lane_id, str) else None)
-        candidate = _manifest_integration(located[0]) if located is not None else name
-        matches = located is not None and _short_branch(located[1].get("branch")) == name
-        declared_by.add(candidate if matches and candidate != name else "main")
+    # A malformed row (non-string identity, no manifest lane, another branch)
+    # contributes ``main``; it is never silently ignored.
+    declared_by = {resolve_manifest_integration(root, row.get("task_ref"), row.get("lane_id"), incoming_branch=name)
+                   for row in live or rows}
     return declared_by.pop() if len(declared_by) == 1 else "main"
 
 
@@ -4276,10 +4276,15 @@ _REGISTRY_NOT_READ = object()
 
 
 def _registered_integration(config, lane: dict) -> str:
-    from .review_ratchet import _manifest_lane, _short_branch
+    """The registered lane's integration branch through the shared fail-closed resolver.
 
-    located = _manifest_lane(config.workspace_root, lane["task_ref"], lane["lane_id"])
-    return (_short_branch(located[0].get("integration_branch")) if located else None) or "main"
+    The manifest lane must declare the registered row's own branch and never
+    integrate into it; a row without a branch cannot pass that guard ([SECD-05]).
+    """
+    from .review_ratchet import resolve_manifest_integration
+
+    return resolve_manifest_integration(config.workspace_root, lane["task_ref"], lane["lane_id"],
+                                        incoming_branch=lane.get("branch") or "")
 
 
 def _source_task_subject_unproven(repo: Path, spec: dict, subject: str, *, registered=_REGISTRY_NOT_READ,
@@ -4461,7 +4466,7 @@ def source_review_scope(repo: Path, spec: dict, subject: str, *, registered=_REG
     Spec/model scope declarations are ignored. Both shell paths call this before
     transport; collection consumes the frozen receipt even after main advances.
     """
-    from .review_ratchet import _commit, _manifest_lane, _short_branch, _subject_is_ancestor
+    from .review_ratchet import _commit, _manifest_lane, _subject_is_ancestor
 
     branch, tip = spec.get("branch"), spec.get("head_sha")
     if registered is _REGISTRY_NOT_READ:
@@ -4469,10 +4474,10 @@ def source_review_scope(repo: Path, spec: dict, subject: str, *, registered=_REG
     if registered is None:
         raise ValueError("review_cycle_review_scope_unavailable")
     config, lane = registered
-    located = _manifest_lane(config.workspace_root, lane["task_ref"], lane["lane_id"])
-    if located is None:
+    if _manifest_lane(config.workspace_root, lane["task_ref"], lane["lane_id"]) is None:
         raise ValueError("review_cycle_review_scope_unavailable")
-    integration = _short_branch(located[0].get("integration_branch")) or "main"
+    # The same fail-closed authority as the receipt's source integration ([ARCH-13]).
+    integration = _registered_integration(config, lane)
     base = _commit(repo, f"refs/heads/{integration}")
     if (not isinstance(tip, str) or not re.fullmatch("[0-9a-f]{40}", tip)
             or base is None or _commit(repo, tip) != tip

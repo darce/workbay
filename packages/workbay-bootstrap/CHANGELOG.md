@@ -3,6 +3,16 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.4.63] — 2026-12-11
+
+### Changed
+- Synchronized `workbay-system>=0.4.69` floor for WorkBay `v0.2.8`.
+
+## [0.4.62] — 2026-12-11
+
+### Changed
+- Made `workbay adopt-worktree` `env_specs` ordering deterministic and aligned runtime floors with `workbay-protocol>=0.3.44` and `workbay-system>=0.4.68`.
+
 ## [0.4.61] — 2026-12-10
 
 ### Changed

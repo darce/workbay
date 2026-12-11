@@ -14,7 +14,6 @@ and prose covered by contract checks.
 2. Pick the cheapest check of real behavior and its failure or degradation path.
    Reuse a reproducible failing check. Predict and reproduce the failure before
    edits. Rule out syntax, import, and environment noise.
-   [DBG-01] **Reproduce before changing** (Debugging: The 9 Indispensable Rules).
 3. Record command, baseline commit, and observed RED. Run
    `make slice-start TASK=<task-ref> TEST_CMD="<command>"` where required.
    Each group can proceed after its own RED evidence is accepted. For
@@ -29,14 +28,14 @@ and prose covered by contract checks.
    exit zero. Rerun and record fresh evidence after any amend, squash, rebase,
    or other HEAD change before slice closure.
 
-**TDD discipline cues** (follow the [heuristics canon pointer](../../../docs/workbay/rules/heuristics-canon.md); cite a row only when its trigger fires in the slice at hand):
+**TDD discipline cues** (apply each cue whose trigger fires in the slice at hand):
 
 - **Test-first = experiment** — predict the exact failure, run red to confirm the test exercises something, then green. Trigger: starting new behavior.
-  - When the slice starts from a debugging exchange that has listed the facts and proposes a fix without a prediction and an experiment to test it, write the prediction (the exact failure the red run must show) before the first run: [DIAG-03] **Falsifiable hypothesis** (Why Programs Fail, ch. 6).
-  - When evaluating a passing test's ability to catch its claimed regression, introduce that bug as a temporary, uncommitted mutation in the working tree, confirm the test fails, and revert the mutation afterwards: [TEST-15] **Prove the green can go red** (The Pragmatic Programmer, ch. 9).
-- **Test-after ≠ TDD** — tests written post-code breed implementation coupling (red-flag). workbay practice (no canon row).
-- **Hard-to-write test = redesign signal** — change the design, don't fight the test. Fires when a test is hard to write, needs threads, or needs a real DB/file/network: [TEST-09] **Hard test = design defect** (Modern Software Engineering, ch. 14).
-- **Only enough code to pass** — over-writing past the spec reduces cohesion. workbay practice (no canon row).
+  - When the slice starts from a debugging exchange that has listed the facts and proposes a fix without a prediction and an experiment to test it, write the prediction (the exact failure the red run must show) before the first run.
+  - When evaluating a passing test's ability to catch its claimed regression, introduce that bug as a temporary, uncommitted mutation in the working tree, confirm the test fails, and revert the mutation afterwards.
+- **Test-after ≠ TDD** — tests written post-code breed implementation coupling (red-flag).
+- **Hard-to-write test = redesign signal** — change the design, don't fight the test. Fires when a test is hard to write, needs threads, or needs a real DB/file/network.
+- **Only enough code to pass** — over-writing past the spec reduces cohesion.
 
 ## Recovery and closure
 

@@ -425,7 +425,7 @@ PROBE_TRUST_SH
 
 # The mcp-workbay-orchestrator release this transport renders against. It must
 # equal packages/mcp-workbay-orchestrator/pyproject.toml at the same tag.
-_BOUNDARY_RUNTIME_VERSION=0.3.69
+_BOUNDARY_RUNTIME_VERSION=0.3.72
 # Wire-protocol major this transport speaks. A boundary runtime declares its own
 # as workbay_protocol.BOUNDARY_PROTOCOL_MAJOR (absent on older releases: 1).
 _BOUNDARY_PROTOCOL_MAJOR=1
@@ -842,6 +842,41 @@ _remove_sandbox_base_sidecars() {
     done
 }
 
+# Decision #55445: a reclaimed read-only analysis gate also leaked its
+# ephemeral lane venv. The caller holds the lane lock with no live lease.
+# Only an owned real directory of a validated analysis key moves to the cache
+# tombstone name the cache reapers already finish, then is deleted on one
+# filesystem. A symlink, foreign owner or non-directory is never touched.
+_reclaim_analysis_lane_venv() {
+    local root="$1" key="$2" nonce="$3" kind="$4" venv stamp tombstone
+    [ "$kind" = analysis ] || return 0
+    [[ "$key" =~ ^[A-Za-z0-9-]+-[0-9a-f]{8}$ && "$nonce" =~ ^[0-9]+-[0-9a-f]{16}$ ]] || return 0
+    venv="$root/.venv-lane-$key"
+    stamp="$root/.venv-sync-stamp-$key"
+    if [ -L "$venv" ] || { [ -e "$venv" ] && { [ ! -d "$venv" ] || [ ! -O "$venv" ]; }; }; then
+        echo "remote_agent: analysis_venv_retained reason=unsafe_entry key=$key" >&2
+        return 0
+    fi
+    if [ -d "$venv" ]; then
+        tombstone="$root/.reclaiming-venv-lane-$key-${nonce##*-}"
+        if [ -e "$tombstone" ] || [ -L "$tombstone" ] || ! python3 -I -S -c '
+import os, stat, sys
+info = os.lstat(sys.argv[1])
+if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+    sys.exit(1)
+os.rename(sys.argv[1], sys.argv[2])' "$venv" "$tombstone"; then
+            echo "remote_agent: analysis_venv_retained reason=rename_failed key=$key" >&2
+            return 0
+        fi
+        rm -rf --one-file-system -- "$tombstone" || return 1
+        [ ! -e "$tombstone" ] && [ ! -L "$tombstone" ] || return 1
+        echo "remote_agent: analysis_venv_reclaimed key=$key" >&2
+    fi
+    if [ -f "$stamp" ] && [ ! -L "$stamp" ] && [ -O "$stamp" ]; then
+        rm -f -- "$stamp" || return 1
+    fi
+}
+
 # Analysis tombstones were authorized by the pristine-base proof at rename.
 # Follow-up dispatches inherit their own fence and probe other lanes without waiting.
 _reap_analysis_tombstones() {
@@ -966,7 +1001,7 @@ _reclaim_analysis_sandbox() {
     if response=$(
         {
             declare -f _sandbox_git_probe _sandbox_vet_git_config _sandbox_is_pristine_base \
-                _remove_sandbox_base_sidecars _reap_analysis_tombstones
+                _remove_sandbox_base_sidecars _reap_analysis_tombstones _reclaim_analysis_lane_venv
             cat <<'ANALYSIS_RECLAIM'
 # BEGIN ANALYSIS_SANDBOX_RECLAIM
 set -euo pipefail
@@ -1113,6 +1148,9 @@ _remove_sandbox_base_sidecars "$root" "$2"
 # The cache reaper owns the reference census for the external venv target.
 rm -rf --one-file-system -- "$tombstone"
 [ ! -e "$tombstone" ] && [ ! -L "$tombstone" ] || exit 1
+# Same lane lock, same validated analysis key: its ephemeral venv goes too.
+_reclaim_analysis_lane_venv "$root" "$2" "$3" "$4" ||
+    echo "remote_agent: analysis venv reclaim incomplete for lane $2" >&2
 printf '%s\n' RECLAIMED
 ANALYSIS_RECLAIM
         } | _bounded_postrun_ssh 25 "timeout -k 1 20 bash -s -- $args"
@@ -2622,6 +2660,98 @@ RETENTION_PY
                 fi
             fi
         fi
+        # BEGIN SWEEP_PERMISSION_REPAIR
+        # Decision #55445: chmod 555 readonly-review-inputs-* and
+        # native-quarantined-* trees must not wedge the sweep. Restore owner
+        # u+rwx on real directories and u+w on real files strictly inside this
+        # job dir, through O_NOFOLLOW descriptors on one device. A symlink is
+        # never followed or chmodded; rm -rf then unlinks it as a plain entry.
+        _perms_repaired=1
+        timeout -k 1 30 python3 -I -S - "$_jd" <<'PY_SWEEP_PERMS' || _perms_repaired=0
+import os
+import stat
+import sys
+
+top = sys.argv[1]
+uid = os.geteuid()
+budget = [200000]
+DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+O_PATH = getattr(os, "O_PATH", None)
+
+
+def same(fd, info):
+    now = os.fstat(fd)
+    return (now.st_dev, now.st_ino, stat.S_IFMT(now.st_mode)) == (
+        info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode))
+
+
+def owner_chmod(parent, name, info, bits):
+    mode = stat.S_IMODE(info.st_mode)
+    if info.st_uid != uid or mode & bits == bits:
+        return
+    try:
+        fd, by_path = os.open(name, DIR if stat.S_ISDIR(info.st_mode) else FILE, dir_fd=parent), False
+    except PermissionError:
+        if O_PATH is None:
+            raise
+        # An unreadable entry: pin the exact inode without following it.
+        fd, by_path = os.open(name, O_PATH | os.O_NOFOLLOW, dir_fd=parent), True
+    try:
+        if not same(fd, info):
+            raise OSError("entry changed during permission repair")
+        if by_path:
+            os.chmod("/proc/self/fd/%d" % fd, mode | bits)
+        else:
+            os.fchmod(fd, mode | bits)
+    finally:
+        os.close(fd)
+
+
+def walk(fd, device, depth):
+    if depth > 256:
+        raise OSError("tree too deep")
+    for entry in list(os.scandir(fd)):
+        budget[0] -= 1
+        if budget[0] < 0:
+            raise OSError("entry budget exhausted")
+        info = entry.stat(follow_symlinks=False)
+        if info.st_dev != device:
+            continue
+        if stat.S_ISDIR(info.st_mode):
+            owner_chmod(fd, entry.name, info, stat.S_IRWXU)
+            child = os.open(entry.name, DIR, dir_fd=fd)
+            try:
+                if not same(child, info):
+                    raise OSError("directory changed during permission repair")
+                walk(child, device, depth + 1)
+            finally:
+                os.close(child)
+        elif stat.S_ISREG(info.st_mode):
+            owner_chmod(fd, entry.name, info, stat.S_IWUSR)
+
+
+parent = os.open(os.path.dirname(top), DIR)
+try:
+    name = os.path.basename(top)
+    info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    if not stat.S_ISDIR(info.st_mode):
+        sys.exit(1)
+    owner_chmod(parent, name, info, stat.S_IRWXU)
+    root = os.open(name, DIR, dir_fd=parent)
+    try:
+        if not same(root, info):
+            sys.exit(1)
+        walk(root, info.st_dev, 0)
+    finally:
+        os.close(root)
+finally:
+    os.close(parent)
+PY_SWEEP_PERMS
+        if [ "$_perms_repaired" = 0 ]; then
+            echo "remote_agent: sweep_permission_repair_incomplete job_id=${_jid}" >&2
+        fi
+        # END SWEEP_PERMISSION_REPAIR
         if ! rm -rf -- "$_jd"; then
             echo "remote_agent: sweep_delete_failed job_id=${_jid}" >&2
             return 1

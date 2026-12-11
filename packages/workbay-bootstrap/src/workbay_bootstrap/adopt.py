@@ -392,10 +392,12 @@ def _adopt_cursor_mcp_ownership(target: Path, primary: Path) -> bool:
         state = _read_mcp_ownership(pinned, ledger)
         copied_names = set(primary_ledger.get("mcp_servers") or []).intersection(cursor_servers) | native_specs.keys()
         adopted_env = dict(state.env_specs or {})
-        for name in copied_names:
+        # Set iteration order follows PYTHONHASHSEED; tracked ledger bytes must not (DATA-14).
+        for name in sorted(copied_names):
             adopted_env.pop(name, None)
             if name in env_specs:
                 adopted_env[name] = env_specs[name]
+        adopted_env = {name: adopted_env[name] for name in sorted(adopted_env)}
         if native_specs:
             _evaluate_surface(pinned, _SurfacePlan("grok", native_specs), state, adopted_env, check_only=False)
         with _pin_contained_parent(pinned, path, create=True) as contained:

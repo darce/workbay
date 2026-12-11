@@ -11,4 +11,4 @@ mcp_tools: []
 tdd_gate: false
 generator:
   claude_overrides:
-    disable-model-invocation: false
+    disable-model-invocation: true

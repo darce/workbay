@@ -13,22 +13,23 @@ an active feature task. Do not use when planning, reviewing, working on
 
 ## Goal
 
-Stop on the first passing result tied to HEAD. Then record slice closure and
+End the loop at the first passing result tied to HEAD. Then record slice closure and
 run the post-loop gate once. Exhaustion leaves a blocker and the commits.
 
 ## Canonical Policy
 
 - [Development workflow](../../../docs/workbay/rules/development-workflow.md) governs verification and commit evidence.
-- Heuristics: route **failing test or incident investigation** via the [heuristics canon pointer](../../../docs/workbay/rules/heuristics-canon.md#how-to-apply).
 - Under `remote_only`, use `/wb-offload` with an explicit preflight-admitted remote
   backend for eligible work. Record `remote_required` or a failed probe as a
   blocker. Follow the [offload playbook](../../docs/workbay/rules/offload-remote-playbook.md).
 
 ## Precondition
 
-Read `get_handoff_state(sections="identity")`. With no active task or
-`target_branch` unset, `main`, or `master`, stop with zero MCP writes and
-point to `make task-start TASK=<task-ref>`. Once valid, record the opening
+Read `get_handoff_state(sections="identity")`. If that tool is unavailable,
+read identity with `workbay task state "<task-ref>" --read-profile identity --json`.
+With no active task or `target_branch` unset, `main`, or `master`, make zero MCP
+writes, reproduce the failure read-only, and report
+`make task-start TASK=<task-ref>` as the next step. Once valid, record the opening
 with `record_event(event={"event_kind":"decision","decision":"<tag>_auto_fix_open_<task>_<slug>", ...})`
 and state which test and `scope_hint` bound the work.
 

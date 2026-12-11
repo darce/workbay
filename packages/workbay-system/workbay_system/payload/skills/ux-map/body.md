@@ -1,10 +1,8 @@
 # UX Map
 
-Use `/wb-ux-map` to map screens, states and flows before planning UI work.
+Use `/wb-ux-map` to map screens, states and flows before [planning](../plan-draft/body.md) UI work.
 Do not use when editing production UI, drawing freeform layouts, or diagramming
 service calls.
-
-- Heuristics: route as **ui or frontend change** and critique as **usability evaluation or metric** via the [heuristics canon pointer](../../../docs/workbay/rules/heuristics-canon.md#how-to-apply).
 
 ## Core Process
 

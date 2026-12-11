@@ -42,6 +42,7 @@ _PROJECTION_TABLES: tuple[store.ProjectionTable, ...] = ("concept_embeddings", "
 _COLD_PROVIDER_REASONS = frozenset({"cold", "sidecar_cold", "loading", "starting", "handoff_busy"})
 _PROVIDER_RETRY_REASONS = _COLD_PROVIDER_REASONS | {
     "load_deadline", "unavailable", "sidecar_unavailable", "not_running", "socket_missing", "connection_refused", "api_busy",
+    "unresponsive",
 }
 _TRANSIENT_PROVIDER_REASONS = _PROVIDER_RETRY_REASONS | {"deadline", "embedding_deferred", "api_timeout"}
 
@@ -242,6 +243,33 @@ def _record_marks(cursor: ReconciliationCursor, sources: list[_Source], model_id
             cursor.marks[(src.kind, model_id)] = mark
 
 
+def _isolate_dirty_failure(
+    conn: sqlite3.Connection,
+    exc: Exception,
+    kind: str,
+    entity_id: str,
+    stopped: Callable[[], bool],
+    activity: Counter[str],
+    errors: list[str],
+) -> bool:
+    """Charge one marker's unexpected failure to that marker, not to the pass.
+
+    An exception that escapes the dirty phase aborts every visit at the same
+    page, before the provider is attempted, and leaves the outbox stalled
+    behind it. Cancellation, deadlines and write locks stay pass-wide: they
+    are transient and apply to every marker alike.
+    """
+    if stopped() or isinstance(exc, TimeoutError) or store._is_sqlite_lock_error(exc):
+        return False
+    if conn.in_transaction:
+        conn.rollback()
+    activity["dirty_failed"] += 1
+    if not errors:
+        errors.append(type(exc).__name__)
+        _log.warning("embedding reconciliation deferred dirty marker %s/%s", kind, entity_id, exc_info=exc)
+    return True
+
+
 def _prepare_dirty(
     conn: sqlite3.Connection,
     cursor: ReconciliationCursor,
@@ -252,8 +280,14 @@ def _prepare_dirty(
     activity: Counter[str],
     *,
     include_recent: bool,
+    errors: list[str] | None = None,
 ) -> tuple[dict[str, list[tuple[int, _Candidate]]], bool]:
-    """Do model-free work and collect inference candidates which sweeps can miss."""
+    """Do model-free work and collect inference candidates which sweeps can miss.
+
+    A marker that raises is counted as ``dirty_failed`` and skipped, so the
+    rest of the page still reaches publication and inference.
+    """
+    errors = [] if errors is None else errors
     markers = store.pending_dirty_markers(conn, limit=limit, after=cursor.dirty_after)
     if cursor.dirty_after is not None and not markers:
         cursor.dirty_after = None
@@ -277,26 +311,31 @@ def _prepare_dirty(
             return candidates, False
         if from_head:
             cursor.dirty_after = marker.order_key
-        source = store.read_concept_source(conn, marker.kind, marker.entity_id)
-        source_hash = store._concept_hash_or_none(source[1]) if source is not None else None
-        current = (
-            target is not None
-            and source is not None
-            and source_hash is not None
-            and store.dirty_vector_is_current(conn, marker, source[0], source_hash, target)
-        )
-        current_count += int(from_head and current)
-        if from_head and (marker.lexical_epoch < marker.epoch or source_hash is None or current):
-            _, progressed = store.publish_dirty_concept(
-                conn,
-                marker,
-                source,
-                target=target,
-                lexical_indexes=lexical_indexes,
-                source_hash=source_hash,
-                should_stop=stopped,
+        try:
+            source = store.read_concept_source(conn, marker.kind, marker.entity_id)
+            source_hash = store._concept_hash_or_none(source[1]) if source is not None else None
+            current = (
+                target is not None
+                and source is not None
+                and source_hash is not None
+                and store.dirty_vector_is_current(conn, marker, source[0], source_hash, target)
             )
-            activity["dirty_progress"] += int(progressed)
+            if from_head and (marker.lexical_epoch < marker.epoch or source_hash is None or current):
+                _, progressed = store.publish_dirty_concept(
+                    conn,
+                    marker,
+                    source,
+                    target=target,
+                    lexical_indexes=lexical_indexes,
+                    source_hash=source_hash,
+                    should_stop=stopped,
+                )
+                activity["dirty_progress"] += int(progressed)
+        except Exception as exc:
+            if not _isolate_dirty_failure(conn, exc, marker.kind, marker.entity_id, stopped, activity, errors):
+                raise
+            continue
+        current_count += int(from_head and current)
         if not current and source is not None and source_hash is not None:
             # Keep INTEGER source keys comparable to the ordinary scan lanes.
             _table, key, _column = store.CONCEPT_SOURCES[marker.kind]
@@ -418,6 +457,8 @@ def reconcile_concept_embeddings(
     checkpoint_read = False
     lexical_indexes: frozenset[str] = frozenset()
     transient_reason: str | None = None
+    dirty_errors: list[str] = []  # type of the first isolated dirty-marker failure
+    unexpected_error: str | None = None  # type of an exception that ended the pass
 
     def pulse(*, final: bool = False) -> None:
         nonlocal latest_heartbeat, sweep_at
@@ -457,11 +498,16 @@ def reconcile_concept_embeddings(
                     error = error or "coverage_unknown"
                 if result["status"] == "reconciliation_unavailable":
                     error = error or "reconciliation_unavailable"
+                if outcomes["dirty_failed"]:
+                    error = error or "dirty_marker_failed"
                 if (
                     final and pending and _visit_dirty and progress_at is None
                     and not policy_disabled and result["status"] != "cancelled"
                 ):
                     error = error or "dirty_reconciliation_stalled"
+                    # Pending work with no provider attempt is not an unobserved runtime:
+                    # this worker holds no warmed provider for it.
+                    observed_runtime = "cold" if observed_runtime == "unknown" else observed_runtime
                 counters: dict[str, object] = {
                     **result, **outcomes, "failed": outcomes["failed"], "model_id": model_id, "dim": dim,
                     "pending_dirty": pending,
@@ -470,6 +516,10 @@ def reconcile_concept_embeddings(
                     counters["sweep_coverage"] = sweep_counts
                 if lexical_error is not None:
                     counters["lexical_error"] = lexical_error
+                if dirty_errors:
+                    counters["dirty_error_type"] = dirty_errors[0]
+                if unexpected_error is not None:
+                    counters["error_type"] = unexpected_error
                 if checkpoint_read:
                     if cursor.coverage_checkpoint is not None:
                         counters["coverage_cursor"] = asdict(cursor.coverage_checkpoint)
@@ -588,6 +638,7 @@ def reconcile_concept_embeddings(
             _prepare_dirty(
                 conn, cursor, target, lexical_indexes, max(64, max_rows * 4), stopped, outcomes,
                 include_recent=not disabled and (_warm_provider is not None or (provider is not None and not _idle)),
+                errors=dirty_errors,
             )
             if outbox and _visit_dirty else ({}, False)
         )
@@ -606,6 +657,9 @@ def reconcile_concept_embeddings(
             warm = provider is not None and provider_error is None
         else:
             warm = not disabled and provider is not None and store._provider_is_warm(provider)
+            # An idle caller already holding a warm provider drains ready dirty text
+            # instead of only reporting it pending.
+            drain = drain or (warm and bool(dirty))
         if warm:
             target = store.semantic_target(provider)
             if target is not None:
@@ -701,42 +755,51 @@ def reconcile_concept_embeddings(
             kind, entity_id = src.kind, str(key)
             pulse()
             conn.execute(f"PRAGMA busy_timeout={max(1, min(100, int((deadline - time.monotonic()) * 1000)))}")
-            marker = store.read_dirty_marker(conn, kind, entity_id) if outbox else None
+            marker = None
             captured_source = None
             failure_key = None
             current_vector = False
-            if marker is not None:
-                failure_key = (kind, entity_id, marker.epoch, marker.changed_at_ms, model_id)
-                if failure_key in cursor.dirty_failures:
-                    outcomes["retry_pending"] += 1
-                    src.done.add(key)
-                    continue
-                captured_source = store.read_concept_source(conn, kind, entity_id)
-                if captured_source is not None:
-                    task_ref, text = captured_source
-                source_hash = store._concept_hash_or_none(captured_source[1]) if captured_source else None
-                if source_hash is None or store.dirty_vector_is_current(
-                    conn, marker, str(task_ref), source_hash, target
-                ):
-                    _, progressed = store.publish_dirty_concept(
-                        conn,
-                        marker,
-                        captured_source,
-                        target=target,
-                        lexical_indexes=lexical_indexes,
-                        source_hash=source_hash,
-                        should_stop=stopped,
+            try:
+                marker = store.read_dirty_marker(conn, kind, entity_id) if outbox else None
+                if marker is not None:
+                    failure_key = (kind, entity_id, marker.epoch, marker.changed_at_ms, model_id)
+                    if failure_key in cursor.dirty_failures:
+                        outcomes["retry_pending"] += 1
+                        src.done.add(key)
+                        continue
+                    captured_source = store.read_concept_source(conn, kind, entity_id)
+                    if captured_source is not None:
+                        task_ref, text = captured_source
+                    source_hash = store._concept_hash_or_none(captured_source[1]) if captured_source else None
+                    if source_hash is None or store.dirty_vector_is_current(
+                        conn, marker, str(task_ref), source_hash, target
+                    ):
+                        _, progressed = store.publish_dirty_concept(
+                            conn,
+                            marker,
+                            captured_source,
+                            target=target,
+                            lexical_indexes=lexical_indexes,
+                            source_hash=source_hash,
+                            should_stop=stopped,
+                        )
+                        outcomes["dirty_progress"] += int(progressed)
+                        if progressed:
+                            progress_at = health.utc_now_ms()
+                        src.done.add(key)
+                        continue
+                else:
+                    source_hash = store._concept_hash_or_none(text)
+                    current_vector = source_hash is not None and store._concept_vector_is_current(
+                        conn, kind, entity_id, str(task_ref), source_hash, model_id, dim,
                     )
-                    outcomes["dirty_progress"] += int(progressed)
-                    if progressed:
-                        progress_at = health.utc_now_ms()
-                    src.done.add(key)
-                    continue
-            else:
-                source_hash = store._concept_hash_or_none(text)
-                current_vector = source_hash is not None and store._concept_vector_is_current(
-                    conn, kind, entity_id, str(task_ref), source_hash, model_id, dim,
-                )
+            except Exception as exc:
+                if not _isolate_dirty_failure(conn, exc, kind, entity_id, stopped, outcomes, dirty_errors):
+                    raise
+                src.done.add(key)
+                if failure_key is not None:
+                    cursor.dirty_failures.add(failure_key)
+                continue
             result["scanned"] += 1
             store._end_deferred_read_txn(conn)
             if current_vector or source_hash is None:
@@ -831,16 +894,26 @@ def reconcile_concept_embeddings(
                     raise ValueError("reconciliation received an invalid embedding vector")
                 conn.execute(f"PRAGMA busy_timeout={max(1, min(100, int((deadline - time.monotonic()) * 1000)))}")
                 if marker is not None:
-                    stored, progressed = store.publish_dirty_concept(
-                        conn,
-                        marker,
-                        captured_source,
-                        target=target,
-                        lexical_indexes=lexical_indexes,
-                        source_hash=source_hash,
-                        vector=vector,
-                        should_stop=stopped,
-                    )
+                    try:
+                        stored, progressed = store.publish_dirty_concept(
+                            conn,
+                            marker,
+                            captured_source,
+                            target=target,
+                            lexical_indexes=lexical_indexes,
+                            source_hash=source_hash,
+                            vector=vector,
+                            should_stop=stopped,
+                        )
+                    except Exception as exc:
+                        # The provider answered; a publication failure belongs to this marker.
+                        if not _isolate_dirty_failure(conn, exc, kind, entity_id, stopped, outcomes, dirty_errors):
+                            raise
+                        result["failed"] += 1
+                        src.done.add(key)
+                        if failure_key is not None:
+                            cursor.dirty_failures.add(failure_key)
+                        continue
                     outcomes["dirty_progress"] += int(progressed)
                     if progressed:
                         progress_at = health.utc_now_ms()
@@ -887,6 +960,12 @@ def reconcile_concept_embeddings(
             # vector pages counted at committed checkpoint boundaries.
             measure_coverage()
     except (sqlite3.Error, TimeoutError):
+        if not stopped():
+            result["status"] = "reconciliation_unavailable"
+        raise
+    except Exception as exc:
+        # Never record an aborted pass as an untouched ``bounded`` one.
+        unexpected_error = type(exc).__name__
         if not stopped():
             result["status"] = "reconciliation_unavailable"
         raise
@@ -979,10 +1058,30 @@ def _resolve_drain_provider(max_seconds: float) -> tuple[store.SupportsEmbed | N
         if not store._provider_is_warm(provider):
             return None, "cold"
     except TimeoutError:
-        return None, "embedding_deferred"
+        return None, _warmup_timeout_reason(provider)
     except Exception as exc:
         return None, getattr(exc, "reason", None) or getattr(exc, "kind", None) or "provider_failed"
     return provider, None
+
+
+def _warmup_timeout_reason(provider: object) -> str:
+    """Tell a cold start that is still loading from an owner that stopped answering.
+
+    The in-process shared loader keeps loading after this bounded wait, so it
+    is ``loading``. A sidecar client classifies its permit owner from the
+    receipt and lock without contacting or signaling it.
+    """
+    client = getattr(provider, "_client", None)
+    classify = getattr(client, "classify_startup_timeout", None)
+    if not callable(classify):
+        return "loading"
+    try:
+        observed = classify()
+    except Exception:
+        _log.debug("embedding sidecar warm-up timeout could not be classified", exc_info=True)
+        return "embedding_deferred"
+    reason = getattr(observed, "reason", None)
+    return reason if isinstance(reason, str) and reason else "embedding_deferred"
 
 
 def embedding_reconciliation_lifespan(

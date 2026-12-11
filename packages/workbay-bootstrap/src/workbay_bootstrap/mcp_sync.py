@@ -354,7 +354,31 @@ def _snapshot_mcp_env(mcp_servers: Mapping[str, Mapping[str, Any]]) -> _EnvSnaps
             env_spec["env_by_harness"] = scopes
         if env_spec:
             snapshot[name] = env_spec
-    return snapshot
+    return _canonical_env_snapshot(snapshot)
+
+
+def _canonical_env_snapshot(snapshot: _EnvSnapshot) -> _EnvSnapshot:
+    """Sorted server order, so tracked ledger bytes never follow set or merge order (DATA-14).
+
+    Each server's own env mapping keeps its declared order: it is copied from
+    the operator's spec, never assembled from a set.
+    """
+    if not isinstance(snapshot, dict):
+        return snapshot
+    return {name: snapshot[name] for name in sorted(snapshot)}
+
+
+def _canonical_mcp_ownership(ownership: Any) -> Any:
+    """Canonical ``env_specs`` in the tracked ownership block and its pending journal."""
+    if not isinstance(ownership, dict):
+        return ownership
+    canonical = dict(ownership)
+    if "env_specs" in canonical:
+        canonical["env_specs"] = _canonical_env_snapshot(canonical["env_specs"])
+    pending = canonical.get("pending")
+    if isinstance(pending, dict) and "env_specs" in pending:
+        canonical["pending"] = {**pending, "env_specs": _canonical_env_snapshot(pending["env_specs"])}
+    return canonical
 
 
 @dataclass(frozen=True)
@@ -1681,6 +1705,10 @@ def _rewrite_ledger_mcp_servers(
             for surface in synced_surfaces:
                 surfaces.setdefault(surface, {})
             updated[_MCP_OWNERSHIP_KEY] = {**scopes, "surfaces": surfaces, "graph_scopes_tracked": True}
+        if _MCP_OWNERSHIP_KEY in updated:
+            # Every writer (sync, scope state, pending journal, adopt) persists
+            # one server order. Mapping equality keeps the no-op check below.
+            updated[_MCP_OWNERSHIP_KEY] = _canonical_mcp_ownership(updated[_MCP_OWNERSHIP_KEY])
 
         with _open_pinned_host_receipt(pinned) as receipt:
             tracked, host = split_ledger(updated)

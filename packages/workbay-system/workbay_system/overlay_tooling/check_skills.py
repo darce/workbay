@@ -59,6 +59,11 @@ REQUIRED_FIELDS = (
 VALID_SCOPES = {"harness", "project"}
 REQUIRED_SECTIONS = ("## Core Process", "## Recovery")
 VALID_MODES = {"advisory", "execution"}
+# Keys recognized under ``generator.claude_overrides``. Each must be a boolean:
+# the generator emits only ``true`` values into the shared plugin SKILL.md
+# (``_SHARED_CLAUDE_OVERRIDE_KEYS`` in generate_agent_workflows.py), so an
+# unknown key or a quoted ``"true"`` would otherwise be dropped silently.
+CLAUDE_OVERRIDE_KEYS = frozenset({"disable-model-invocation"})
 
 
 # MCP server API files. Two layouts supported:
@@ -294,6 +299,33 @@ def _validate_frontmatter(
         if not isinstance(value, str) or not value.strip():
             errors.append(f"`{text_field}` must be a non-empty string")
 
+    errors.extend(_validate_claude_overrides(frontmatter))
+    return errors
+
+
+def _validate_claude_overrides(frontmatter: dict) -> list[str]:
+    """Check the Claude-only knobs under ``generator.claude_overrides``."""
+    generator = frontmatter.get("generator")
+    if generator is None:
+        return []
+    if not isinstance(generator, dict):
+        return ["`generator` must be a mapping when present"]
+    overrides = generator.get("claude_overrides")
+    if overrides is None:
+        return []
+    if not isinstance(overrides, dict):
+        return ["`generator.claude_overrides` must be a mapping when present"]
+    errors: list[str] = []
+    for key, value in overrides.items():
+        if key not in CLAUDE_OVERRIDE_KEYS:
+            errors.append(
+                f"`generator.claude_overrides` has unknown key `{key}`; "
+                f"expected one of {sorted(CLAUDE_OVERRIDE_KEYS)}"
+            )
+        elif not isinstance(value, bool):
+            errors.append(
+                f"`generator.claude_overrides.{key}` must be a boolean, got {value!r}"
+            )
     return errors
 
 

@@ -54,7 +54,7 @@ Record a `routing_downgrade` decision with the failed backend or unreachable ser
 
 Before fan-out, an independent owner measures the exact assembled candidate against original cases and shares the [minimum packet](../../docs/workbay/rules/frozen-acceptance-qualification.md#minimum-independent-packet) with every reviewer. Follow [qualification order](../../docs/workbay/rules/frozen-acceptance-qualification.md#required-order) before repair or re-review. Distinguish original failures, introduced regressions, new scope, and UNKNOWN. Preserve history and custody. A third review requires new evidence.
 
-0. Confirm the coordinator's active task via `get_handoff_state(sections="identity")`. On ambiguity, dry-run `make task-reap`, apply only to closeable rows, then rerun `make context`. For ad-hoc work on main, establish a `MAINT-<slug>-<YYYYMMDD>` task with `set_handoff_state(status="in_progress", target_branch="main", ...)`. Otherwise stop when no active task exists.
+0. Confirm the coordinator's active task via `get_handoff_state(sections="identity")`. On ambiguity, dry-run `make task-reap`, apply only to closeable rows, then rerun `make context`. For ad-hoc work on main, establish a `MAINT-<slug>-<YYYYMMDD>` task with `set_handoff_state(status="in_progress", target_branch="main", ...)`. With no active task, make zero MCP writes, report the missing task, and continue read-only scope analysis only.
 1. Query `search_handoff(queries=["slice_complete"], record_types=["decision"], decision_fields=["decision","slice_number","created_at"], task_ref=<implementing-task-ref>, limit=50)`. Use the feature task ref for a post-merge MAINT round. Sort by `created_at` descending, retain one row per `slice_number` or label, and call `get_latest_slice_review_packet(task_ref=<implementing-task-ref>, slice_decision_id=<decision string>)` with the projected `decision` value. Zero completed slices means **whole-branch fallback** to the full `branch_diff` with `reviewers_count` (default 2).
 2. Choose the round token and record it with scope, slice labels, and reviewer mappings via `record_event(event={"event_kind":"decision","decision":"<tag>_review_parallel_open_<coordinator>", ...})`. Use one reviewer per slice by default, or `reviewers_per_slice` (note deprecation when using legacy `reviewers_count` in slice mode). Assign `<coordinator-task-ref>-REV-<round>-S<n>-<letter>`, with 1-based slice index and A/B/… for reviewers. In whole-branch mode use `<coordinator-task-ref>-REV-<round>-<letter>`.
 3. Preflight scratch refs with `review_findings(review={"operation":"list","task_ref":<scratch-ref>,"limit":1})` and require `total_matching == 0`. Probe only the first ref for a round token containing both date and commit prefix, otherwise probe every ref. Record the choice. On collision choose, record, and preflight a fresh token. Every reviewer still checks its own ref before its first write. Refresh a connected codemap for large or post-merge diffs (`index_status`, `index_repository`), or record the freshness limitation and use source.
@@ -83,8 +83,8 @@ A single whole-branch reviewer can use branch-review.
 
 ## Red Flags
 
-A non-empty scratch ref before the first write indicates interleaving. Stop
-and assign a fresh round. Reviewer writes belong only to their scoped task refs.
+A non-empty scratch ref before the first write indicates interleaving. End this
+round and assign a fresh round. Reviewer writes belong only to their scoped task refs.
 
 ## Recovery
 

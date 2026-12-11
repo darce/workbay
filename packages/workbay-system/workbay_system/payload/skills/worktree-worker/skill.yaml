@@ -15,4 +15,4 @@ tdd_gate: true
 scope: harness
 generator:
   claude_overrides:
-    disable-model-invocation: false
+    disable-model-invocation: true

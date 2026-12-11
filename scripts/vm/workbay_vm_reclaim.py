@@ -534,6 +534,11 @@ class DependencyCensus:
         self.cap_hit = None
         self.walks = {}
         self.enumerations = {}
+        # Per-generation facts, like walks and enumerations: the lstat mode and
+        # link text of each resolved component, and each enumerated entry's
+        # d_type. Absence and errors are never remembered.
+        self.components = {}
+        self.entry_types = {}
         self.excluded_opaque = []
         self.resolved_absent = False
 
@@ -586,9 +591,18 @@ class DependencyCensus:
         points, so an absent path inside a released tree still holds it.
         resolved_absent records whether this call observed that absence (True)
         or returned a target every component of which existed (False).
+
+        Shared parents (the sandbox root, HOME, /usr) are observed once per
+        generation: a remembered existing component replays its mode and link
+        text, still records its edge and still counts toward the link cap, but
+        costs no new probe. The requested path itself is always observed
+        afresh, and absence or an error is never remembered: either is
+        re-observed, so a missing or opaque component can never turn into a
+        remembered directory.
         """
         self.resolved_absent = False
-        pending = deque(path.absolute().parts[1:])
+        requested = path.absolute()
+        pending = deque(requested.parts[1:])
         # This Linux reclaimer has one filesystem namespace: // and / agree.
         current = Path("/")
         traversed = set()
@@ -596,34 +610,41 @@ class DependencyCensus:
         while pending:
             part = pending.popleft()
             self.locate(current / part, "resolve_component")
-            self.check()
-            if part == "..":
-                current = current.parent
-                continue
-            if part == ".":
+            if part in ("..", "."):
+                self.check()
+                if part == "..":
+                    current = current.parent
                 continue
             candidate = current / part
-            try:
-                info = candidate.lstat()
-            except (FileNotFoundError, NotADirectoryError):
-                if not absent:
-                    raise
-                self.resolved_absent = True
-                return Path(os.path.normpath(candidate.joinpath(*pending))), traversed
-            if stat.S_ISLNK(info.st_mode):
+            component = None if candidate == requested else self.components.get(candidate)
+            if component is None:
+                self.check()
+                try:
+                    info = candidate.lstat()
+                except (FileNotFoundError, NotADirectoryError):
+                    if not absent:
+                        raise
+                    self.resolved_absent = True
+                    return Path(os.path.normpath(candidate.joinpath(*pending))), traversed
+                component = self.components[candidate] = info.st_mode, None
+            mode, link = component
+            if stat.S_ISLNK(mode):
                 traversed.add(candidate)
                 links += 1
                 if links > CENSUS_MAX_LINKS:
                     raise ValueError("dependency symlink cycle or excessive chain")
-                self.check()
-                target = Path(os.readlink(candidate))
+                if link is None:
+                    self.check()
+                    link = os.readlink(candidate)
+                    self.components[candidate] = mode, link
+                target = Path(link)
                 if target.is_absolute():
                     current = Path("/")
                     pending.extendleft(reversed(target.parts[1:]))
                 else:
                     pending.extendleft(reversed(target.parts))
             else:
-                if pending and not stat.S_ISDIR(info.st_mode):
+                if pending and not stat.S_ISDIR(mode):
                     raise ValueError("dependency path crosses a non-directory")
                 traversed.add(candidate)
                 current = candidate
@@ -854,9 +875,74 @@ class DependencyCensus:
                 if entry is None:
                     break
                 child = parent / entry.name
+                self.entry_types[child] = self.readdir_type(entry)
                 children.append(child)
                 yield child
         self.enumerations[parent] = tuple(children)
+
+    @staticmethod
+    def readdir_type(entry):
+        """The type readdir reported for one entry, never following it; 0 when unknown."""
+        try:
+            if entry.is_symlink():
+                return stat.S_IFLNK
+            if entry.is_dir(follow_symlinks=False):
+                return stat.S_IFDIR
+            if entry.is_file(follow_symlinks=False):
+                return stat.S_IFREG
+        except OSError:
+            pass
+        return 0
+
+    def entry_mode(self, child):
+        """File type of one enumerated entry: its d_type, else one lstat.
+
+        As Path.is_symlink() did, an entry that vanished or cannot be observed
+        has no type (0): classification then takes the strict path, so a
+        reference or metadata slot is still read, and still fails closed.
+        """
+        mode = self.entry_types.get(child)
+        if mode:
+            return mode
+        try:
+            return child.lstat().st_mode
+        except OSError:
+            return 0
+
+    def distribution(self, metadata, mode, targets):
+        """Observe one .dist-info's optional direct_url.json slot.
+
+        A real directory (per d_type) is opened O_NOFOLLOW|O_DIRECTORY and only
+        its one named slot is checked relative to that descriptor: one probe,
+        not a component resolution. A directory renamed or retyped since readdir
+        fails that open and stays UNKNOWN. A link or untyped entry keeps strict
+        directory() resolution, recording every edge.
+        """
+        if stat.S_ISDIR(mode):
+            self.locate(metadata, "open_distribution")
+            self.check()
+            try:
+                fd = os.open(metadata, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            except FileNotFoundError:
+                raise ValueError("metadata disappeared") from None
+            try:
+                os.stat("direct_url.json", dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                return
+            finally:
+                os.close(fd)
+            self.reference(metadata / "direct_url.json", targets)
+            return
+        directory = self.directory(metadata, targets)
+        if directory is None:
+            raise ValueError("metadata disappeared")
+        reference = directory / "direct_url.json"
+        self.check()
+        try:
+            reference.lstat()
+        except FileNotFoundError:
+            return
+        self.reference(reference, targets)
 
     def reference(self, path, targets):
         try:
@@ -933,20 +1019,26 @@ class DependencyCensus:
         self.walk("installed_sources", venv, targets)
 
     def _installed_sources(self, venv, targets):
-        """Only named venv slots and one site-packages level, under shared caps."""
+        """Only named venv slots and one site-packages level, under shared caps.
+
+        Every enumerated entry is still charged one classification probe, taken
+        from its d_type instead of a second lstat.
+        """
         binary = self.directory(venv / "bin", targets)
         if binary is not None:
             for child in self.children(binary):
                 self.check()
-                if child.is_symlink():
+                if stat.S_ISLNK(self.entry_mode(child)):
                     resolved, traversed = self.resolve(child)
                     targets.update(traversed)
                     targets.add(resolved)
-        sites = set()
+        sites, libraries = set(), set()
         for name in ("lib", "lib64"):
+            # lib64 -> lib records its link edges, then is not walked twice.
             library = self.directory(venv / name, targets)
-            if library is None:
+            if library is None or library in libraries:
                 continue
+            libraries.add(library)
             for child in self.children(library):
                 if not re.fullmatch(r"python[0-9]+\.[0-9]+[a-z]*", child.name):
                     continue
@@ -959,23 +1051,15 @@ class DependencyCensus:
         for packages in sorted(sites):
             for child in self.children(packages):
                 self.check()
-                if child.is_symlink():
+                mode = self.entry_mode(child)
+                if stat.S_ISLNK(mode):
                     resolved, traversed = self.resolve(child)
                     targets.update(traversed)
                     targets.add(resolved)
                 if child.suffix in {".pth", ".egg-link"} or EDITABLE_FINDER.fullmatch(child.name):
                     self.reference(child, targets)
                 elif child.name.endswith(".dist-info"):
-                    metadata = self.directory(child, targets)
-                    if metadata is None:
-                        raise ValueError("metadata disappeared")
-                    reference = metadata / "direct_url.json"
-                    self.check()
-                    try:
-                        reference.lstat()
-                    except FileNotFoundError:
-                        continue
-                    self.reference(reference, targets)
+                    self.distribution(child, mode, targets)
 
     def workspace(self, source, targets):
         self.walk("workspace", source, targets)

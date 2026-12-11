@@ -22,10 +22,17 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import BinaryIO, Callable, Iterator
+from typing import BinaryIO, Callable, Iterator, Mapping
 
 from .lane_lifecycle_contracts import JOB_ID_RE, ContractError, RemoteJobSpec, WakeEvent
 
+LEGACY_ATTACHED_KINDS = frozenset({"attached", "attached_sandbox", "legacy_attached"})
+# Terminal submit states of an intent closed under .ledger.lock before its
+# delivery sent: by a successor that reclaims the checkout, or by the owner's
+# own terminal cleanup. claim_submit refuses both and _can_reopen admits neither.
+BEFORE_SEND_RECLAIMED = "before_send_reclaimed"
+BEFORE_SEND_OWNER_CLOSED = "before_send_owner_closed"
+_RECLAIM_LOCK_WAIT_SECONDS = 5.0
 UNIT_DEAD_NO_RECEIPT = "unit_dead_no_receipt"
 _LOSS_CAUSE_BY_STATE = {"lost": "vm_reported_lost", UNIT_DEAD_NO_RECEIPT: UNIT_DEAD_NO_RECEIPT}
 REMOTE_JOB_LOSS_STATES = frozenset(_LOSS_CAUSE_BY_STATE)
@@ -58,6 +65,16 @@ def detached_pass_outcome(payload: dict) -> str | None:
     ):
         return "remote_job_pending"
     return payload.get("outcome")
+
+
+def legacy_attached_record(record: Mapping[str, object]) -> bool:
+    """True for a legacy attached sandbox record or report, which only the rescue probe handles."""
+    if record.get("legacy_attached") is True:
+        return True
+    kind = record.get("sandbox_kind")
+    if kind is None:
+        kind = record.get("kind")
+    return isinstance(kind, str) and kind in LEGACY_ATTACHED_KINDS
 
 
 def _decode_wake_line(line: bytes) -> WakeEvent | None:
@@ -472,6 +489,130 @@ class RemoteJobLedger:
                 # other senders. A new budget may safely retry this intent.
                 self._write_json_atomic(path, before_send)
                 raise
+
+    @staticmethod
+    def before_send_reclaimed(record: Mapping[str, object]) -> bool:
+        """True when a successor closed this intent before its delivery could send."""
+        return record.get("stage") == "completed" and record.get("submit_state") == BEFORE_SEND_RECLAIMED
+
+    def reclaim_failed_before_send_intent(
+        self,
+        job_id: str,
+        *,
+        pass_id: str,
+        attempt: int,
+        reclaimed_by: Mapping[str, object],
+        deadline: float | None = None,
+    ) -> dict:
+        """Close an unclaimed intent under ``.ledger.lock`` so its delivery can never send.
+
+        [CON-11] Atomicity violation (check-then-act) (Operating Systems: Three
+        Easy Pieces, ch. 32). claim_submit is the only route to a native send,
+        and it leaves ``before_send`` under this same lock. Verifying
+        ``before_send`` and writing the terminal record in one critical section
+        leaves two orders. If the claim wins, this raises ``submit_claim_taken``
+        and the caller keeps the owner's collection lock. If the reclaim wins, a
+        late claim_submit raises ``submit_claim_taken``. The record is terminal
+        and never reopenable, so retry admission cannot revive this delivery.
+        After a crash, a repeat for the same owner returns the durable record.
+        The lock wait is bounded (RES-02).
+        """
+        reclaimer = self._copy_record(dict(reclaimed_by))
+        return self._close_before_send_intent(
+            job_id,
+            pass_id=pass_id,
+            attempt=attempt,
+            submit_state=BEFORE_SEND_RECLAIMED,
+            closure=lambda now: {"before_send_reclaim": {"reclaimed_by": reclaimer, "reclaimed_at": now}},
+            deadline=deadline,
+        )
+
+    @staticmethod
+    def before_send_owner_closed(record: Mapping[str, object]) -> bool:
+        """True when the owner's own terminal cleanup closed this intent before its delivery could send."""
+        return record.get("stage") == "completed" and record.get("submit_state") == BEFORE_SEND_OWNER_CLOSED
+
+    def close_failed_before_send_intent(
+        self, job_id: str, *, pass_id: str, attempt: int, deadline: float | None = None
+    ) -> dict:
+        """Close the owner's own unclaimed intent under ``.ledger.lock`` before its cleanup releases its lock.
+
+        [CON-11] Atomicity violation (check-then-act) (Operating Systems: Three
+        Easy Pieces, ch. 32). The owner's terminal cleanup releases its
+        collection lock under the Git admin flock, which its delivery never
+        takes. A delivery paused before claim_submit would otherwise claim the
+        still-open intent after that release and send without its lock. The
+        orders are the same as for a successor's reclaim. If the claim wins,
+        this raises ``submit_claim_taken`` and the cleanup keeps the lock. If
+        the close wins, a late claim_submit raises ``submit_claim_taken``. The
+        record is terminal and never reopenable. Unlike a successor's reclaim,
+        the owner's cleanup still releases its own lock after this close.
+        After a crash, a repeat returns the durable record. The lock wait is
+        bounded (RES-02).
+        """
+        owner = {"pass_id": pass_id, "job_id": job_id, "attempt": attempt}
+        return self._close_before_send_intent(
+            job_id,
+            pass_id=pass_id,
+            attempt=attempt,
+            submit_state=BEFORE_SEND_OWNER_CLOSED,
+            closure=lambda now: {"before_send_owner_close": {"closed_by": owner, "closed_at": now}},
+            deadline=deadline,
+        )
+
+    def _close_before_send_intent(
+        self,
+        job_id: str,
+        *,
+        pass_id: str,
+        attempt: int,
+        submit_state: str,
+        closure: Callable[[str], dict],
+        deadline: float | None,
+    ) -> dict:
+        """Check ``before_send`` and write one terminal closed record in a single ``.ledger.lock`` section."""
+        self._validate_job_id(job_id)
+        path = self._job_path(job_id)
+        if deadline is None:
+            deadline = self._intent_lock_deadline.get()
+        if deadline is None:
+            deadline = time.monotonic() + _RECLAIM_LOCK_WAIT_SECONDS
+        with self._locked(self.ledger_dir / ".ledger.lock", deadline=deadline):
+            try:
+                record = self._read_json(path)
+            except FileNotFoundError as exc:
+                raise RemoteJobLedgerError("job_not_found") from exc
+            spec = record.get("spec")
+            if (
+                not isinstance(spec, dict)
+                or spec.get("job_id") != job_id
+                or spec.get("pass_id") != pass_id
+                or type(spec.get("attempt")) is not int
+                or spec["attempt"] != attempt
+                or legacy_attached_record(record)
+            ):
+                raise RemoteJobLedgerError("job_id_conflict")
+            if record.get("stage") == "completed" and record.get("submit_state") == submit_state:
+                return self._copy_record(record)
+            # A claimed delivery, and an intent the other closer already
+            # closed, both leave before_send. Neither may be closed again.
+            if (
+                record.get("stage") != "intent"
+                or record.get("submit_state") != "before_send"
+                or record.get("unit") is not None
+            ):
+                raise RemoteJobLedgerError("submit_claim_taken")
+            now = _utc_now()
+            record.update(
+                stage="completed",
+                submit_state=submit_state,
+                done_at=now,
+                completed_at=now,
+                updated_at=now,
+                **closure(now),
+            )
+            self._write_json_atomic(path, record)
+            return self._copy_record(record)
 
     def mark_submit_refused(self, job_id: str, rc: int) -> dict:
         """Close the first delivery only while its intent is still unacknowledged."""

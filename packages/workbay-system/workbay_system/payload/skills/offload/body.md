@@ -11,8 +11,6 @@ local, or non-admitted backend gets `remote_required`. An unavailable admitted
 remote gives `ok:false` with `remote_probe_state`. Record either blocker.
 Follow the [offload playbook](../../docs/workbay/rules/offload-remote-playbook.md).
 
-Use the [heuristics canon pointer](../../../docs/workbay/rules/heuristics-canon.md#how-to-apply) for the route of what that lane changes.
-
 ## Recovery
 
 ### Operator-authorised fallback (capacity only)
@@ -64,9 +62,6 @@ enforces this policy outside the engine.
 
 - State the end-state, owned paths, known-red evidence, and scoped `TEST_CMD`.
   Require an exact-commit worker report or a typed blocker.
-- **Heuristics link (T17)** Include `docs/workbay/rules/heuristics-canon.md`,
-  route, and `[ID] **Rule name** (Source as printed)`. Follow **Pin and verify**.
-  For network-less lanes, inline the fired rows and their cards with the version.
 - Require real-shape tests, degrade-path coverage, grounded branch conditions,
   valid handoff JSON, and a recorded anchor override when source disagrees.
 - **Judgment work:** Require a human-verified expected value as an explicit

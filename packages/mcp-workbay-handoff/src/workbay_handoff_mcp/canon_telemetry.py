@@ -20,6 +20,11 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal, overload
 
+from workbay_protocol.canon_path_scope import (
+    CANON_HOOK_PATH_TERMS,
+    CANON_SECURITY_PATH_TERMS,
+    extract_canon_path_terms,
+)
 from workbay_protocol.canon_pin import (
     CANON_MANIFEST_FILENAME,
     CanonPin,
@@ -67,6 +72,8 @@ _STOP_WORDS = frozenset(
 )
 
 # Canon v0.28.0 path cues use stable IDs from the release's lexicon index.
+# Security and hook terms come from workbay_protocol.canon_path_scope so the
+# lane-prompt scope gate keeps every brief these rules would match [ARCH-13].
 _MAX_PATH_RULES = 8
 _PATH_RULES = (
     (
@@ -77,26 +84,10 @@ _PATH_RULES = (
         frozenset({"async", "asyncio", "concurrency", "lock", "locking", "locks", "process", "subprocess"}),
         ("CON-11", "CON-22"),
     ),
-    (
-        frozenset(
-            {
-                "auth",
-                "authentication",
-                "authorization",
-                "git",
-                "gitattributes",
-                "github",
-                "gitignore",
-                "gitmodules",
-                "sandbox",
-                "security",
-            }
-        ),
-        ("SEC-01", "SECD-05"),
-    ),
+    (CANON_SECURITY_PATH_TERMS, ("SEC-01", "SECD-05")),
     (frozenset({"benchmark", "benchmarks", "onnx", "onnxruntime", "perf", "performance", "runtime"}), ("PERF-06",)),
     (frozenset({"conftest", "pytest", "test", "testing", "tests", "unittest"}), ("TEST-07", "TEST-15")),
-    (frozenset({"hook", "hooks"}), ("AGT-15",)),
+    (CANON_HOOK_PATH_TERMS, ("AGT-15",)),
     (frozenset({"css", "frontend", "jsx", "svelte", "tsx", "ui", "vue"}), ("A11Y-01", "UI-01")),
 )
 _CANON_ROW_ID = re.compile(rf'^\|[ \t]*({_RULE_ID})(?:<a name="[a-z0-9-]+"></a>)?[ \t]*\|')
@@ -975,7 +966,7 @@ def select_relevant_canon_rules_for_paths(
     A resolved pin adds titles and locators from its verified lexicons. Release
     read or verification failures raise CanonPinError for callers to degrade.
     """
-    terms = {term for path in changed_paths for term in re.findall(r"[a-z0-9]+", path.lower())}
+    terms = extract_canon_path_terms(changed_paths)
     rules = {rule_id for markers, rule_ids in _PATH_RULES if terms & markers for rule_id in rule_ids}
     counts = prior_catch_counts or {}
     ranked_ids = sorted(rules, key=lambda rule_id: (-counts.get(rule_id, 0), rule_id))[:_MAX_PATH_RULES]

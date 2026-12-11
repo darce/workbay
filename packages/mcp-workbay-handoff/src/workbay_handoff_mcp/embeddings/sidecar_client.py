@@ -403,6 +403,36 @@ class EmbeddingClient:
             time.sleep(min(_STARTUP_POLL_SECONDS, max(0.0, deadline - time.monotonic())))
         return SidecarUnavailable(timeout_reason)
 
+    def classify_startup_timeout(self) -> SidecarUnavailable | None:
+        """Classify a warm-up that ran out of budget from the permit and receipt alone.
+
+        Never contacts or signals the owner. A failed receipt for this client's
+        own launch returns that typed failure. Only a ready receipt ends a
+        startup: a live owner that reported ready yet did not answer within the
+        caller's budget is ``unresponsive`` (its supervisor bounds each request
+        and a successor can start once it exits). A held permit with any other
+        receipt, including a predecessor's not yet overwritten, is a cold start
+        inside its watchdog-bounded startup: ``loading``. ``None`` means no live
+        owner was observed.
+        """
+        try:
+            with _control_directory(self.control_dir) as dir_fd:
+                receipt = read_health(dir_fd) or {}
+                live = not lock_available(LOCK_FILENAME, dir_fd=dir_fd)
+        except SidecarStartupError as exc:
+            # No control directory yet means no owner ever held the permit.
+            return None if isinstance(exc.__cause__, FileNotFoundError) else SidecarUnavailable(exc.reason)
+        except OSError:
+            return None
+        if receipt.get("boot_id") != boot_id():
+            receipt = {}  # Another boot's receipt says nothing about the current owner.
+        state, reason = receipt.get("state"), receipt.get("reason")
+        if state == "failed" and receipt.get("startup_nonce") == self._startup_nonce and isinstance(reason, str):
+            return _startup_failure(reason)
+        if not live:
+            return None
+        return SidecarUnavailable("unresponsive" if state == "ready" else "loading")
+
     def _observed_error(self, error: SidecarUnavailable | None) -> SidecarUnavailable | None:
         if error is not None and error.reason in _TRANSPORT_ABSENCE:
             try:

@@ -3,6 +3,21 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.68] — 2026-12-11
+
+### Changed
+- Synchronized `mcp-workbay-orchestrator>=0.3.72` floor for WorkBay `v0.2.8`.
+
+## [0.3.67] — 2026-12-11
+
+### Changed
+- Synchronized `mcp-workbay-orchestrator>=0.3.71` floor for WorkBay `v0.2.8`.
+
+## [0.3.66] — 2026-12-11
+
+### Changed
+- Fixed semantic embedding dirty-stall recovery and aligned state-path resolution with `workbay-protocol>=0.3.44`.
+
 ## [0.3.65] — 2026-12-10
 
 ### Changed

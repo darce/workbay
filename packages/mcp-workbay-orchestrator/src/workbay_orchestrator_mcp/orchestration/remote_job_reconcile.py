@@ -104,7 +104,6 @@ ORPHAN_KIND = "vm_job_missing_from_ledger"
 SWEEP_UNREADABLE = "sweep_unreadable"
 # Inventory rows can contain unhashable JSON values in the state field.
 _TERMINAL_STATES = tuple(remote_job_ledger.REMOTE_JOB_TERMINAL_STATES)
-_LEGACY_ATTACHED_KINDS = frozenset({"attached", "attached_sandbox", "legacy_attached"})
 _LOCK_WAIT_SECONDS = 5.0
 _LOCK_POLL_SECONDS = 0.01
 _CLAIM_LEASE_SECONDS = 120.0
@@ -129,6 +128,10 @@ _thread_locks_guard = threading.Lock()
 # Held by tests while the adoption lock is already held, so a second caller
 # can prove it cannot enter the claim write.
 _claim_critical_hook: Callable[[], None] | None = None
+# Held by tests between the lock-free failed-before-send reads and the ledger
+# fence (a successor's reclaim or the owner's own cleanup), so a concurrent
+# claim_submit can win that window.
+_before_send_fence_hook: Callable[[CollectionLockOwner], None] | None = None
 
 
 class RemoteJobReconcileError(Exception):
@@ -460,6 +463,164 @@ def _recorded_worktree_admin(record: Mapping[str, Any]) -> Path | None:
     return Path(common) / "worktrees" / name
 
 
+def _foreign_collection_owner(directory: int, name: str) -> CollectionLockOwner | None:
+    """Return the owner published at ``name``, or None unless that file verifies as exactly that owner."""
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    except OSError:
+        return None
+    try:
+        before, owner = _read_collection_owner(fd)
+        try:
+            current = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        except FileNotFoundError:
+            return None
+        if owner is None or owner.filename() != name or _identity(before) != _identity(current):
+            return None
+        return owner
+    finally:
+        os.close(fd)
+
+
+def _verified_failed_before_send(state_dir: Path, owner: CollectionLockOwner) -> bool:
+    """True only when the owner's job never left its local intent and its pass has ended.
+
+    Such a job has no remote unit to collect, so its lock guards nothing. Any
+    doubt (unreadable state, a claim, custody, a pass still running) keeps the lock.
+    These reads take no ledger lock, so they only select a candidate. The ledger
+    fence in ``_reclaim_failed_before_send`` decides. An intent already fenced
+    for this owner still verifies, so a reclaim interrupted after its fence can
+    finish the release.
+    """
+    from .offload_pass import read_pass_state  # noqa: PLC0415
+
+    try:
+        job = RemoteJobLedger(state_dir / "remote-jobs").read_job(owner.job_id)
+        pass_state = read_pass_state(state_dir, owner.pass_id, strict=True) or {}
+        record = _read_adoption_strict(
+            _adoption_path(state_dir, owner.job_id), owner.job_id, owner.pass_id, owner.attempt
+        )
+    except (
+        OSError,
+        RecursionError,
+        RemoteCompletionDeferred,
+        RemoteJobLedgerError,
+        RemoteJobReconcileError,
+        ValueError,
+    ):
+        return False
+    return (
+        _terminal_disposition(owner, pass_state, allow_unstamped=True)
+        is not DetachedCollectionDisposition.HELD_RETRYABLE
+        and (
+            (job.get("stage") == "intent" and job.get("submit_state") == "before_send")
+            or RemoteJobLedger.before_send_reclaimed(job)
+        )
+        and _spec_identity(job) == (owner.job_id, owner.pass_id, owner.attempt)
+        and not _legacy_attached(job)
+        and not _custody_is_held(pass_state, job, record)
+        and record.get("applied") is False
+        and record.get("collection_bound") is True
+        and "pending_cleanup" not in record
+        and not _claim_is_live(record.get("claim"))
+    )
+
+
+def _fence_before_send_intent(owner: CollectionLockOwner, close: Callable[..., object], **closer: object) -> str | None:
+    """Run one bounded ``.ledger.lock`` close of the owner's unclaimed intent.
+
+    None means the intent is durably closed. Otherwise the refusal reason is
+    returned and the caller keeps the collection lock. That covers a claim
+    that won (``submit_claim_taken``) and every ledger or lock fault (OSError,
+    LedgerLockTimeout, an unreadable record). Each refusal is logged at
+    WARNING. A fault needs an operator, and a won claim means a delivery is
+    sending for a pass that has already ended.
+    """
+    try:
+        close(
+            owner.job_id,
+            pass_id=owner.pass_id,
+            attempt=owner.attempt,
+            deadline=time.monotonic() + _LOCK_WAIT_SECONDS,
+            **closer,
+        )
+    except (OSError, RecursionError, RemoteJobLedgerError, ValueError) as exc:
+        reason = str(getattr(exc, "reason", type(exc).__name__))
+        _logger.warning(
+            "kept collection lock job_id=%s reason=%s error_type=%s", owner.job_id, reason, type(exc).__name__
+        )
+        return reason
+    return None
+
+
+def _fence_failed_before_send(state_dir: Path, owner: CollectionLockOwner, successor: CollectionLockOwner) -> bool:
+    """Durably close the owner's unclaimed intent for a successor under ``.ledger.lock``. False keeps its lock."""
+    ledger = RemoteJobLedger(state_dir / "remote-jobs")
+    return (
+        _fence_before_send_intent(owner, ledger.reclaim_failed_before_send_intent, reclaimed_by=asdict(successor))
+        is None
+    )
+
+
+def _close_own_failed_before_send(state_dir: Path, owner: CollectionLockOwner) -> str | None:
+    """Durably close the owner's own unclaimed intent under ``.ledger.lock``. A reason keeps its lock."""
+    if _before_send_fence_hook is not None:
+        _before_send_fence_hook(owner)
+    ledger = RemoteJobLedger(state_dir / "remote-jobs")
+    return _fence_before_send_intent(owner, ledger.close_failed_before_send_intent)
+
+
+def _unbind_reclaimed_adoption(state_dir: Path, owner: CollectionLockOwner) -> None:
+    """Clear the reclaimed owner's collection binding, because its lock is gone.
+
+    Startup replay then has no lock of this owner to look for, so it does not
+    report the successor's lock as a foreign owner. Callers hold the adoption
+    lock. The fenced ledger record already keeps cleanup away from this job, so
+    a failed write here is only logged.
+    """
+    path = _adoption_path(state_dir, owner.job_id)
+    try:
+        record = _read_adoption_strict(path, owner.job_id, owner.pass_id, owner.attempt)
+        if record.pop("collection_bound", None) is not None:
+            _write_json(path, record)
+    except (OSError, RemoteJobReconcileError) as exc:
+        _logger.warning(
+            "reclaimed collection binding kept job_id=%s error_type=%s", owner.job_id, type(exc).__name__
+        )
+
+
+def _reclaim_failed_before_send(state_dir: Path, parent: int, successor: CollectionLockOwner) -> bool:
+    """Release the one published lock when its job verifiably failed before send. True means it is gone.
+
+    Callers hold the admin guard and the adoption lock. The guard serializes
+    every publication and release in this checkout, so the lock verified here
+    is the lock released here. The owner's delivery does not take that guard.
+    It takes ``.ledger.lock`` in claim_submit, so the ledger fence closes the
+    intent before the unlink. Either the owner claimed first and keeps its lock,
+    or its delivery can never send.
+    """
+    with _collection_lock_directory(parent) as directory:
+        if directory is None:
+            return False
+        names = [entry for entry in os.listdir(directory) if entry.endswith(".lock")]
+        if len(names) != 1:
+            return False
+        owner = _foreign_collection_owner(directory, names[0])
+        if owner is None or not _verified_failed_before_send(state_dir, owner):
+            return False
+        if _before_send_fence_hook is not None:
+            _before_send_fence_hook(owner)
+        if not _fence_failed_before_send(state_dir, owner, successor):
+            return False
+        status, _ = _inspect_collection_lock(directory, owner, release=True)
+        if status is not LockReleaseStatus.RELEASED:
+            return False
+        os.fsync(directory)
+    _unbind_reclaimed_adoption(state_dir, owner)
+    _logger.info("released collection lock job_id=%s after failure before send", owner.job_id)
+    return True
+
+
 def protect_detached_collection(state_dir: Path, worktree: Path, owner: CollectionLockOwner) -> None:
     """Register the native owner before a managed detached submission can send."""
     from .offload_pass import read_pass_state  # noqa: PLC0415
@@ -490,7 +651,13 @@ def protect_detached_collection(state_dir: Path, worktree: Path, owner: Collecti
                 _write_adoption_unlocked(
                     state_dir, **asdict(owner), now=_clock_now(None), applied=False, collection_admin=git_dir
                 )
-                _publish_collection_lock(parent, owner)
+                try:
+                    _publish_collection_lock(parent, owner)
+                except RemoteJobReconcileError as exc:
+                    foreign = exc.reason == LockReleaseStatus.FOREIGN_LOCK_OWNER
+                    if not foreign or not _reclaim_failed_before_send(state_dir, parent, owner):
+                        raise
+                    _publish_collection_lock(parent, owner)
 
 
 def reconcile_remote_jobs_at_startup(
@@ -1216,7 +1383,9 @@ def _detached_terminal_spec(
     owner: CollectionLockOwner, state: Mapping[str, Any], job: Mapping[str, Any]
 ) -> Mapping[str, Any] | None:
     """Verify the detached identity and custody of an observed terminal result."""
-    if _custody_is_held(state, state["result"], job):
+    if _custody_is_held(state, state["result"], job) or RemoteJobLedger.before_send_reclaimed(job):
+        # A reclaimed intent never sent, so it has no remote result or cleanup target.
+        # An intent its owner closed keeps its spec: that owner still releases its own lock.
         return None
     if _spec_identity(job) != (owner.job_id, owner.pass_id, owner.attempt) or _legacy_attached(job):
         return None
@@ -1282,10 +1451,28 @@ def _cleanup_record(
     }
 
 
+def _ledger_before_send(job: Mapping[str, Any]) -> bool:
+    """An unclaimed intent. Its delivery can still claim it, so cleanup must close it before any release."""
+    return job.get("stage") == "intent" and job.get("submit_state") == "before_send"
+
+
 def _ledger_ready_for_cleanup(job: Mapping[str, Any]) -> bool:
-    return job.get("stage") == "completed" or (
-        job.get("stage") == "intent" and job.get("submit_state") in ("before_send", "refused")
-    )
+    """True when no delivery can still send this job, so its own lock guards nothing live.
+
+    An open ``before_send`` intent is never ready. Its delivery claims under
+    ``.ledger.lock``, so only the closed record that
+    close_failed_before_send_intent writes under that lock (completed,
+    before_send_owner_closed) makes the owner's lock releasable.
+    """
+    if RemoteJobLedger.before_send_reclaimed(job):
+        # This job never sent, and its successor already released its lock under the fence.
+        return False
+    return job.get("stage") == "completed" or (job.get("stage") == "intent" and job.get("submit_state") == "refused")
+
+
+def _ledger_cleanup_candidate(job: Mapping[str, Any]) -> bool:
+    """Replay visits jobs that are ready, and unclaimed intents that its cleanup closes first."""
+    return _ledger_ready_for_cleanup(job) or _ledger_before_send(job)
 
 
 def _replay_pending_cleanups(state_dir: Path, result: dict[str, Any], held_jobs: set[str]) -> None:
@@ -1314,7 +1501,7 @@ def _replay_pending_cleanups(state_dir: Path, result: dict[str, Any], held_jobs:
                 continue
             owner = CollectionLockOwner(hint.get("pass_id"), job_id, hint.get("attempt"))
             if "pending_cleanup" not in hint and (
-                _claim_is_live(hint.get("claim")) or not _ledger_ready_for_cleanup(ledger.read_job(job_id))
+                _claim_is_live(hint.get("claim")) or not _ledger_cleanup_candidate(ledger.read_job(job_id))
             ):
                 continue
         except (ValueError, RecursionError) as exc:
@@ -1421,6 +1608,21 @@ def _reap_adopted_job(
         state, job, disposition, expected = evidence()
         if disposition.terminal and _custody_is_held(state, state["result"], job):
             raise RemoteJobReconcileError("custody_hold_active")
+        if expected is not None and _ledger_before_send(job):
+            # [CON-11] Atomicity violation (check-then-act) (Operating Systems:
+            # Three Easy Pieces, ch. 32). The pass ended before send, but its
+            # delivery may be paused before claim_submit. That claim takes
+            # .ledger.lock, never the Git admin flock the release holds, so
+            # the lock-free reads above cannot keep it out. Close the intent
+            # under .ledger.lock before any checkpoint or unlink. If a claim
+            # won, or a successor reclaimed first, write nothing and leave the
+            # lock alone. A sent job reaches cleanup through completion.
+            refused = _close_own_failed_before_send(state_dir, owner)
+            if refused == "submit_claim_taken":
+                return
+            if refused is not None:
+                raise RemoteJobReconcileError("before_send_fence_unavailable")
+            state, job, disposition, expected = evidence()
         recorded_admin = _recorded_worktree_admin(record)
         if pending is None:
             # Native wake completion (or a dead completion claimant) may have
@@ -1941,12 +2143,8 @@ def _fence_reason(presented: Mapping[str, Any], *, job_id: str, attempt: int) ->
 
 
 def _legacy_attached(report: Mapping[str, Any]) -> bool:
-    if report.get("legacy_attached") is True:
-        return True
-    kind = report.get("sandbox_kind")
-    if kind is None:
-        kind = report.get("kind")
-    return isinstance(kind, str) and kind in _LEGACY_ATTACHED_KINDS
+    # The ledger's reclaim fence applies the same predicate under its lock.
+    return remote_job_ledger.legacy_attached_record(report)
 
 
 def _presented_attempt(presented: Mapping[str, Any], fallback: int) -> int:

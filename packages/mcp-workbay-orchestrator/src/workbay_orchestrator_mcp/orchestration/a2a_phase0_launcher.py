@@ -9,6 +9,7 @@ alone would set identity inside the user namespace.
 
 from __future__ import annotations
 
+import ctypes
 import fcntl
 import grp
 import hashlib
@@ -21,11 +22,12 @@ import secrets
 import sqlite3
 import stat
 import subprocess
+import sys
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import InitVar, asdict, dataclass, field, replace
 from pathlib import Path
-from threading import Lock, RLock
+from threading import Lock, RLock, Thread
 from typing import TypeVar
 from urllib.parse import urlsplit
 
@@ -35,6 +37,11 @@ LAUNCHER_UID = 62000
 GATEWAY_UID = 62001
 SLOT_COUNT = 32
 SANDBOX_GATEWAY_SOCKET = "/run/workbay/gateway.sock"
+LAUNCHER_SERVICE = "workbay-a2a-launcher.service"
+LAUNCHER_ACCOUNT = f"workbay-a2a-{LAUNCHER_UID}"
+WORKBAY_SLICE = "workbay.slice"
+# Typed Row 3 diagnostics, in reporting order.
+SLOT_UID_DIAGNOSTICS = ("launcher_uid_mismatch", "launcher_outside_workbay_slice", "slot_uid_not_isolated")
 
 _REQUIRED_TOOLS = frozenset({"bwrap", "git", "codex", "claude", "agy"})
 _OPTIONAL_TOOLS = frozenset({"docker", "docker-agent"})
@@ -42,6 +49,25 @@ _VERSION_TUPLE_SCHEMA = 2
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 _MOUNTINFO = Path("/proc/self/mountinfo")
+_PROC_CGROUP = Path("/proc/self/cgroup")
+_THREAD_STATUS = Path("/proc/thread-self/status")
+_SETPRIV = "/usr/bin/setpriv"
+# After these setpriv flags, exec leaves a child no capability, and no later exec can grant one.
+# The one capability-drop set (w1-a2a Gate R2 NB6). Every setpriv prefix comes from
+# setpriv_drop_argv, and the adversarial matrix imports this constant rather than
+# copying it. Canon v0.31.1 [DATA-14] No dual writes.
+CAPABILITY_DROP_FLAGS = ("--no-new-privs", "--bounding-set=-all", "--inh-caps=-all", "--ambient-caps=-all")
+# CAP_SETGID, CAP_SETUID and CAP_SETPCAP, the only capabilities the launcher unit grants.
+_TRANSITION_CAPABILITIES = (6, 7, 8)
+_LAUNCHER_CAPABILITIES = "CAP_SETGID CAP_SETPCAP CAP_SETUID"
+_PRIVATE_TMP = (Path("/tmp"), Path("/var/tmp"))
+_LINUX_CAPABILITY_VERSION_3 = 0x20080522
+_PR_CAP_AMBIENT = 47
+_PR_CAP_AMBIENT_RAISE = 2
+_PR_CAP_AMBIENT_CLEAR_ALL = 4
+_UNIT_PATH = re.compile(r"/(?:[A-Za-z0-9._+-]+/)*[A-Za-z0-9._+-]+|/")
+_UNIT_TEXT = re.compile(r"[^\x00-\x1f\x7f]+")
+_UNIT_TYPES = frozenset({"exec", "oneshot"})
 _STATE_CREATE_LOCK = Lock()
 _PROBE_ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "HOME": "/nonexistent"}
 _GIT_ENV = {
@@ -381,7 +407,7 @@ def _readable_file(path: str | Path, *, executable: bool = False, allow_alias: b
 def _run_probe(argv: Sequence[str], env: Mapping[str, str]) -> bytes:
     try:
         result = subprocess.run(
-            argv,
+            (*capability_drop_argv(), *argv),
             cwd="/",
             env=env,
             stdin=subprocess.DEVNULL,
@@ -735,6 +761,325 @@ def slot_uids(slot: int) -> SlotUIDs:
         raise Phase0Refusal("slot outside Phase 0 UID range")
     writer = 62100 + 3 * slot
     return SlotUIDs(slot, writer, writer + 1, writer + 2)
+
+
+@dataclass(frozen=True, slots=True)
+class LauncherIdentity:
+    """Host credentials and cgroup v2 path of the process acting as the launcher."""
+
+    euid: int
+    egid: int
+    cgroup: str
+
+    @classmethod
+    def current(cls) -> LauncherIdentity:
+        try:
+            lines = _PROC_CGROUP.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            lines = []
+        unified = [line[3:] for line in lines if line.startswith("0::")]
+        return cls(os.geteuid(), os.getegid(), unified[0] if len(unified) == 1 else "")
+
+
+@dataclass(frozen=True, slots=True)
+class SlotHostIdentity:
+    """Host credentials observed for one live sandbox process in a leased slot."""
+
+    slot: int
+    euid: int | None
+    egid: int | None
+    role: str = "writer"
+
+
+class SlotUIDProofRefusal(Phase0Refusal):
+    """Row 3 could not prove launcher and slot identity separation."""
+
+    def __init__(self, diagnostics: tuple[str, ...]) -> None:
+        super().__init__(", ".join(diagnostics))
+        self.diagnostics = diagnostics
+        self.kind = diagnostics[0]
+
+
+@dataclass(frozen=True, slots=True)
+class SlotUIDProof:
+    launcher: LauncherIdentity
+    lanes: tuple[SlotHostIdentity, ...]
+    diagnostics: tuple[str, ...]
+
+    @property
+    def passed(self) -> bool:
+        return not self.diagnostics
+
+    def require(self) -> SlotUIDProof:
+        if self.diagnostics:
+            raise SlotUIDProofRefusal(self.diagnostics)
+        return self
+
+
+def _slot_host_uid(slot: object, role: object) -> int | None:
+    if type(slot) is not int or not 0 <= slot < SLOT_COUNT:
+        return None
+    uids = slot_uids(slot)
+    return {"writer": uids.writer_uid, "reviewer": uids.reviewer_uid, "a2a": uids.a2a_uid}.get(
+        role if isinstance(role, str) else ""
+    )
+
+
+def _in_workbay_slice(cgroup: object) -> bool:
+    if not isinstance(cgroup, str):
+        return False
+    parts = cgroup.split("/")
+    units = parts[2:]
+    # A service or scope below the slice, never the slice itself or a relative path.
+    return parts[:2] == ["", WORKBAY_SLICE] and bool(units) and not {"", ".", ".."} & set(units)
+
+
+def verify_slot_uid_proof(launcher: LauncherIdentity, lanes: Sequence[SlotHostIdentity]) -> SlotUIDProof:
+    """Check Row 3's observed host credentials against the provisioned identities.
+
+    The launcher must run as UID and GID 62000 in a unit under workbay.slice,
+    and each lane as its slot lease's UID and private GID (62100+3*s for a
+    writer). An operator shell such as UID 1002 yields typed diagnostics, never
+    a pass. Canon v0.31.1 [SECD-05] Fail-safe defaults (Security Engineering);
+    [AGT-10] Degrade loudly (The Art of UNIX Programming, ch. 1).
+    """
+    lanes = tuple(lanes)
+    diagnostics = []
+    if not (type(launcher.euid) is type(launcher.egid) is int and launcher.euid == launcher.egid == LAUNCHER_UID):
+        diagnostics.append("launcher_uid_mismatch")
+    if not _in_workbay_slice(launcher.cgroup):
+        diagnostics.append("launcher_outside_workbay_slice")
+    expected = [_slot_host_uid(lane.slot, lane.role) for lane in lanes]
+    observed = [(lane.euid, lane.egid) for lane in lanes]
+    if (
+        len(lanes) < 2
+        or None in expected
+        or len(set(expected)) != len(expected)
+        or any(type(euid) is not int or type(egid) is not int for euid, egid in observed)
+        or observed != [(uid, uid) for uid in expected]
+    ):
+        diagnostics.append("slot_uid_not_isolated")
+    return SlotUIDProof(launcher, lanes, tuple(diagnostics))
+
+
+def slot_identity_drop_argv(slot: int, role: str = "writer") -> tuple[str, ...]:
+    """Prefix a launcher-started command so it executes as the slot's host UID.
+
+    Start the prefixed command through spawn_slot_transition, the only child
+    that receives the launcher's CAP_SETUID, CAP_SETGID and CAP_SETPCAP.
+    setpriv uses the private GID, clears supplementary groups and drops every
+    inheritable, ambient and bounding capability before exec, as the
+    production runner does.
+    """
+    uid = _slot_host_uid(slot, role)
+    if uid is None:
+        raise Phase0Refusal("slot or role outside Phase 0 UID range")
+    return setpriv_drop_argv(uid)
+
+
+def setpriv_drop_argv(uid: int | None = None) -> tuple[str, ...]:
+    """Build the setpriv prefix that drops CAPABILITY_DROP_FLAGS before exec.
+
+    With uid, the child also enters that host UID as its private primary GID
+    and clears supplementary groups, as the production runner does. This is
+    the only builder of a capability-drop prefix.
+    """
+    if uid is None:
+        return (_SETPRIV, *CAPABILITY_DROP_FLAGS, "--")
+    if type(uid) is not int or uid < 0:
+        raise Phase0Refusal("setpriv identity must be a host UID")
+    return (_SETPRIV, "--reuid", str(uid), "--regid", str(uid), "--clear-groups", *CAPABILITY_DROP_FLAGS, "--")
+
+
+def drops_every_capability(argv: Sequence[str]) -> bool:
+    """Report whether argv is a setpriv prefix that ends in the canonical capability drop."""
+    prefix = tuple(argv)
+    tail = (*CAPABILITY_DROP_FLAGS, "--")
+    return len(prefix) > len(tail) and prefix[0] == _SETPRIV and prefix[-len(tail) :] == tail
+
+
+class _CapabilityHeader(ctypes.Structure):
+    _fields_ = (("version", ctypes.c_uint32), ("pid", ctypes.c_int))
+
+
+class _CapabilityData(ctypes.Structure):
+    _fields_ = (("effective", ctypes.c_uint32), ("permitted", ctypes.c_uint32), ("inheritable", ctypes.c_uint32))
+
+
+def _inherited_capabilities() -> tuple[int, int]:
+    """Return the calling thread's inheritable and ambient sets, which exec can pass to a child."""
+    try:
+        status = _THREAD_STATUS.read_text(encoding="ascii")
+    except OSError as exc:
+        if sys.platform != "linux":
+            return 0, 0
+        raise Phase0Refusal("thread capability state is unavailable") from exc
+    fields = dict(line.split(":", 1) for line in status.splitlines() if ":" in line)
+    try:
+        return int(fields["CapInh"], 16), int(fields["CapAmb"], 16)
+    except (KeyError, ValueError) as exc:
+        raise Phase0Refusal("thread capability state is unavailable") from exc
+
+
+def _set_thread_capabilities(*, carry: bool) -> None:
+    """Make the calling thread's inheritable and ambient sets the held transition capabilities, or empty."""
+    if sys.platform != "linux":
+        return
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.prctl.argtypes = (ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong)
+    header = _CapabilityHeader(_LINUX_CAPABILITY_VERSION_3, 0)
+    data = (_CapabilityData * 2)()
+    if libc.capget(ctypes.byref(header), data) != 0:
+        raise Phase0Refusal(f"thread capabilities are unavailable: {os.strerror(ctypes.get_errno())}")
+    held = [cap for cap in _TRANSITION_CAPABILITIES if carry and data[0].permitted >> cap & 1]
+    data[0].inheritable = sum(1 << cap for cap in held)
+    data[1].inheritable = 0
+    if (
+        libc.prctl(_PR_CAP_AMBIENT, _PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) != 0
+        or libc.capset(ctypes.byref(header), data) != 0
+        or any(libc.prctl(_PR_CAP_AMBIENT, _PR_CAP_AMBIENT_RAISE, cap, 0, 0) != 0 for cap in held)
+    ):
+        raise Phase0Refusal(f"thread capabilities could not be set: {os.strerror(ctypes.get_errno())}")
+
+
+def drop_inherited_capabilities() -> None:
+    """Stop exec from passing the launcher's capabilities to any child.
+
+    workbay-a2a-launcher.service raises CAP_SETUID, CAP_SETGID and CAP_SETPCAP
+    into the ambient set, which exec hands to every child. This clears the
+    calling thread's inheritable and ambient sets and keeps its permitted set
+    for spawn_slot_transition. Capability sets belong to each thread, and a new
+    thread copies its creator's, so call this before starting any thread or child.
+    """
+    _set_thread_capabilities(carry=False)
+    if any(_inherited_capabilities()):
+        raise Phase0Refusal("launcher capabilities remain inheritable")
+
+
+def spawn_slot_transition(spawn: Callable[[], _T]) -> _T:
+    """Call spawn on a short-lived thread whose children inherit the transition capabilities.
+
+    spawn must start one program: slot_identity_drop_argv's setpriv, or a
+    supervisor that runs no other program before exec'ing it. The calling
+    thread keeps its cleared sets. A capability the launcher does not hold is
+    not raised, so outside the launcher service setpriv fails closed.
+    """
+    started: list[_T] = []
+    failed: list[BaseException] = []
+
+    def carry() -> None:
+        try:
+            _set_thread_capabilities(carry=True)
+            started.append(spawn())
+        except BaseException as exc:
+            failed.append(exc)
+
+    thread = Thread(target=carry, name="workbay-slot-transition")
+    thread.start()
+    thread.join()
+    if failed:
+        raise failed[0]
+    return started[0]
+
+
+def capability_drop_argv() -> tuple[str, ...]:
+    """Prefix a command so it starts without the calling thread's inheritable capabilities.
+
+    Empty outside the launcher service or after drop_inherited_capabilities,
+    when exec has nothing to pass on. Otherwise setpriv drops them using the
+    launcher unit's CAP_SETPCAP.
+    """
+    return setpriv_drop_argv() if any(_inherited_capabilities()) else ()
+
+
+def _unit_path(value: object) -> str:
+    text = os.fspath(value) if isinstance(value, (str, Path)) else None
+    if text is None or not _UNIT_PATH.fullmatch(text) or os.path.normpath(text) != text:
+        raise Phase0Refusal("systemd unit paths must be absolute, canonical and unquoted-safe")
+    return text
+
+
+def _unit_argument(value: object) -> str:
+    if not isinstance(value, str) or not _UNIT_TEXT.fullmatch(value) or value == ";":
+        raise Phase0Refusal("systemd unit arguments must be printable text")
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%").replace("$", "$$")
+    return f'"{escaped}"'
+
+
+def render_launcher_systemd_unit(
+    exec_start: Sequence[str],
+    *,
+    service_type: str = "exec",
+    read_write_paths: Sequence[str | Path] = (),
+) -> str:
+    """Render workbay-a2a-launcher.service deterministically for the given command.
+
+    Install the result as /etc/systemd/system/workbay-a2a-launcher.service,
+    owned by root with mode 0644. The service runs as the reserved launcher
+    account in workbay.slice, the 8 GiB bulkhead from
+    scripts/provision_a2a_phase0_host.sh. Delegate=yes gives it the attempt
+    cgroup subtree. ProtectSystem=strict leaves host files read-only except
+    read_write_paths, which must already exist outside the private /tmp and
+    /var/tmp.
+
+    CapabilityBoundingSet= limits the unit to CAP_SETUID, CAP_SETGID and
+    CAP_SETPCAP, which slot_identity_drop_argv needs to enter slot UIDs
+    62100+3*s. A non-root service holds capabilities only through
+    AmbientCapabilities=, and exec passes the ambient set to every child. The
+    launcher process must therefore confine them. drop_inherited_capabilities
+    clears them before the launcher starts any child, and spawn_slot_transition
+    carries them only into the setpriv transition. _run_probe prefixes
+    capability_drop_argv while they remain inheritable. NoNewPrivileges=yes
+    stops every descendant from gaining privilege through setuid or file
+    capability binaries. SecureBits=noroot noroot-locked stops UID 0 from
+    regaining capabilities on exec. The transition needs neither. setpriv
+    calls setresuid with the capabilities it inherits.
+
+    The unit omits ProtectKernelTunables=yes. Its read-only and inaccessible
+    mounts over /proc are locked inside each sandbox's user namespace, and the
+    kernel then refuses the fresh procfs that build_bwrap_argv mounts. If the
+    launcher process itself calls setuid(0), it can write root-owned tunables.
+    """
+    if service_type not in _UNIT_TYPES:
+        raise Phase0Refusal("launcher unit type must be exec or oneshot")
+    if isinstance(exec_start, str) or not exec_start:
+        raise Phase0Refusal("launcher unit requires an argv")
+    executable, *arguments = exec_start
+    command = " ".join((_unit_path(executable), *map(_unit_argument, arguments)))
+    writable = sorted({_unit_path(path) for path in read_write_paths})
+    if any(Path(path).is_relative_to(private) for path in writable for private in _PRIVATE_TMP):
+        raise Phase0Refusal("PrivateTmp=yes hides writable paths under /tmp and /var/tmp")
+    lines = [
+        "# Rendered by a2a_phase0_launcher.render_launcher_systemd_unit. Do not edit.",
+        f"# Install as /etc/systemd/system/{LAUNCHER_SERVICE} (root:root, mode 0644).",
+        "[Unit]",
+        "Description=WorkBay A2A Phase 0 launcher",
+        "",
+        "[Service]",
+        f"Type={service_type}",
+        f"Slice={WORKBAY_SLICE}",
+        f"User={LAUNCHER_ACCOUNT}",
+        f"Group={LAUNCHER_ACCOUNT}",
+        "Delegate=yes",
+        "UMask=0022",
+        f"AmbientCapabilities={_LAUNCHER_CAPABILITIES}",
+        f"CapabilityBoundingSet={_LAUNCHER_CAPABILITIES}",
+        "NoNewPrivileges=yes",
+        "SecureBits=noroot noroot-locked",
+        "ProtectSystem=strict",
+        "ProtectHome=read-only",
+        "ProtectKernelModules=yes",
+        "PrivateDevices=yes",
+        "PrivateTmp=yes",
+        "RestrictSUIDSGID=yes",
+        *(f"ReadWritePaths={path}" for path in writable),
+        "WorkingDirectory=/",
+        'Environment="LC_ALL=C" "PATH=/usr/bin:/bin"',
+        f"ExecStart={command}",
+    ]
+    if service_type == "exec":
+        lines += ["", "[Install]", "WantedBy=multi-user.target"]
+    return "\n".join(lines) + "\n"
 
 
 def _occupied_on_host(identity: int) -> bool:
