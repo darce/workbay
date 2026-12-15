@@ -3,6 +3,19 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.74] — 2026-12-15
+
+### Changed
+- Synchronized `workbay-codex-bridge>=0.3.38`, `workbay-system>=0.4.71`, and `mcp-workbay-handoff>=0.3.70` floors and `remote_agent.sh` boundary runtime `0.3.74` for WorkBay `v0.2.9`.
+
+## [0.3.73] — 2026-12-15
+
+### Changed
+- Completed Closed-Laptop Phases 1-2 and Variant B A2A execution, gateway, and launcher services, canary dispatch routing, graduation probes, and bwrap sandbox gateway shim.
+- Shipped bounded review-cycle convergence ledger, paired verification gate, v2 review-cycle routes, explicit review routing sandbox trust derivation, refund grant conservation, and JIT worktree materialization.
+- Completed 3-layer automatic worktree reaping (row-backed merged lanes, superseded review rounds, external worktree roots, and non-deadlocking `custody_disposition` incomplete-terminal recovery) plus collector budget and loopback timeout improvements.
+- Synchronized `workbay-protocol>=0.3.45`, `mcp-workbay-handoff>=0.3.69`, and `workbay-system>=0.4.70` floors and `remote_agent.sh` boundary runtime `0.3.73` for WorkBay `v0.2.9`.
+
 ## [0.3.72] — 2026-12-11
 
 ### Changed

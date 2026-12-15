@@ -35,7 +35,6 @@ def workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     runtime = RuntimeConfig.for_workspace(
         tmp_path,
         state_dir=state_dir,
-        current_task_path=tmp_path / "CURRENT_TASK.json",
     )
     configure_runtime(runtime)
     set_handoff_state(

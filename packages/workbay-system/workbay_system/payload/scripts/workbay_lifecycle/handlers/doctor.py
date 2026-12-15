@@ -1,10 +1,10 @@
 """Read-only ``doctor`` subcommand.
 
 Single-call cold-start aggregator. Composes the env / mcp / branch /
-lifecycle / dashboard / hooks facets into a ``DoctorReceipt`` so a
-fresh agent's first turn has one structured payload to read instead
-of three sequential surfaces (``make context`` + ``DASHBOARD.txt`` +
-raw MCP). The facets deliberately reuse existing infrastructure:
+lifecycle / hooks facets into a ``DoctorReceipt`` so a fresh agent's
+first turn has one structured payload to read instead of sequential
+surfaces (``make context`` + raw MCP). The facets deliberately reuse
+existing infrastructure:
 
 - env: in-process call to ``workbay_bootstrap.subcommands.doctor``
   (skipped with a warning when the bootstrap package is unavailable).
@@ -12,8 +12,8 @@ raw MCP). The facets deliberately reuse existing infrastructure:
   ``_common.run_handoff_json``; never calls the deeper
   ``run_doctor`` MCP tools (their FTS5/stdio handshake exceeds the
   per-attempt probe budget; see ``_probe_timeout_seconds``).
-- branch / lifecycle / dashboard / hooks: direct git, importlib, and
-  filesystem reads.
+- branch / lifecycle / hooks: direct git, importlib, and filesystem
+  reads.
 """
 
 from __future__ import annotations
@@ -39,7 +39,6 @@ import codemap_freshness_probe
 from receipts import (
     DoctorBranch,
     DoctorCodemap,
-    DoctorDashboard,
     DoctorDirtyMain,
     DoctorEnv,
     DoctorGrokRemote,
@@ -102,9 +101,6 @@ def _probe_timeout_seconds() -> float:
     return _common._parse_positive_finite_timeout(
         os.environ.get(_PROBE_TIMEOUT_ENV), _PROBE_TIMEOUT_DEFAULT_SECONDS
     )
-
-
-_DASHBOARD_FRESH_SECONDS = 24 * 60 * 60
 
 
 @dataclass(frozen=True)
@@ -402,27 +398,6 @@ def _probe_lifecycle() -> DoctorLifecycle:
         status_handler_ok=status_ok,
         tasks_handler_ok=tasks_ok,
         expected_stubs=[],
-    )
-
-
-def _probe_dashboard(repo: Path) -> DoctorDashboard:
-    dashboard = repo / "DASHBOARD.txt"
-    fragments_dir = repo / "DASHBOARD.d"
-    last_regen_at: str | None = None
-    fresh = False
-    exists = dashboard.is_file()
-    if exists:
-        try:
-            mtime = dashboard.stat().st_mtime
-            last_regen_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(mtime))
-            fresh = (time.time() - mtime) < _DASHBOARD_FRESH_SECONDS
-        except OSError:
-            pass
-    return DoctorDashboard(
-        exists=exists,
-        fresh=fresh,
-        fragments_present=fragments_dir.is_dir(),
-        last_regen_at=last_regen_at,
     )
 
 
@@ -1638,7 +1613,6 @@ def run(argv: list[str]) -> int:
     warnings.extend(mcp_warnings)
     branch = _probe_branch(repo)
     lifecycle = _probe_lifecycle()
-    dashboard = _probe_dashboard(repo)
     hooks = _probe_hooks(repo, env_findings=env.findings)
     dirty_main, dirty_main_warnings = _probe_dirty_main(repo, branch.name)
     warnings.extend(dirty_main_warnings)
@@ -1701,7 +1675,6 @@ def run(argv: list[str]) -> int:
         mcp=mcp,
         branch=branch,
         lifecycle=lifecycle,
-        dashboard=dashboard,
         hooks=hooks,
         next_command=next_command,
         warnings=warnings,
@@ -1826,7 +1799,7 @@ def run(argv: list[str]) -> int:
                 f"({detail})"
             )
         task_resolution_summary = (
-            "task_resolution=ambiguous "
+            " task_resolution=ambiguous"
             if isinstance(mcp, DoctorMcpProbe) and mcp.task_resolution is not None
             else ""
         )
@@ -1841,8 +1814,8 @@ def run(argv: list[str]) -> int:
             f"doctor: branch={branch.name or '-'} head={(branch.head or '')[:12]} "
             f"dirty={branch.dirty} mcp={mcp.mcp_status} "
             f"orchestrator={mcp.orchestrator_status} "
-            f"mcp.handoff={mcp.handoff_reachable} "
-            f"{task_resolution_summary}dashboard.exists={dashboard.exists}\n"
+            f"mcp.handoff={mcp.handoff_reachable}"
+            f"{task_resolution_summary}\n"
             f"{baseline_line}\n"
             f"{maint_worktree_collision_line}\n"
             f"{venv_line}\n"

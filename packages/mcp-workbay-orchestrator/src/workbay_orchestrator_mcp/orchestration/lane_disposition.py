@@ -12,6 +12,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from workbay_protocol.review_paths import REVIEW_SCRATCH_GLOBS, is_review_scratch_path
+
 from . import lane_reclaim
 from .harness_protocol import LandingPolicy, load_landing_policy
 from .landing_log import (
@@ -972,7 +974,9 @@ def _review_harvest_snapshot_fact(
         row.get("lane_kind") != "review" or row.get("status") not in _TERMINAL_STATUSES for row in lane_rows
     ):
         return False, {}
-    product_paths = tuple(path for path in changed_paths if not _is_scratch(path, (*scratch_globs, ".review/**")))
+    product_paths = tuple(
+        path for path in changed_paths if not _is_scratch(path, (*scratch_globs, *REVIEW_SCRATCH_GLOBS))
+    )
     if not product_paths:
         return False, {"reason": "review_report_missing"}
     if any(not _is_review_doc_path(path) for path in product_paths):
@@ -1427,6 +1431,9 @@ def _pass_outcome_detail(outcome: object) -> str:
 
 def _is_scratch(path: str, globs: tuple[str, ...]) -> bool:
     normalized = path.removeprefix("./")
+    # A configured review scratch glob covers both producer layouts.
+    if is_review_scratch_path(normalized) and any(pattern in REVIEW_SCRATCH_GLOBS for pattern in globs):
+        return True
     return any(fnmatch.fnmatchcase(normalized, pattern) for pattern in globs)
 
 

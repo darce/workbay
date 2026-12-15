@@ -48,6 +48,7 @@ from workbay_handoff_mcp.lanes_api import get_lane as _handoff_get_lane
 from workbay_handoff_mcp.runtime import RuntimeNotConfiguredError
 from workbay_handoff_mcp.shared_primitives import LIVE_ACTIVE_STATUSES
 from workbay_handoff_mcp.shared_write_context import WorktreeNotFoundError
+from workbay_protocol.review_paths import REVIEW_SCRATCH_PREFIXES, is_review_scratch_path
 
 from workbay_orchestrator_mcp.lanes_support import TERMINAL_LANE_STATUSES
 from workbay_orchestrator_mcp.orchestration.git_lock import classify_git_failure
@@ -111,11 +112,9 @@ def _scan_read_pass():
 # blob-preservation. Authored documents under docs/reviews/ and
 # docs/assessments/ are production content; C6 requires those blobs to
 # survive on another ref before the branch is reclaimable.
-_ARTIFACT_DIR_PREFIXES = (
-    ".lane-brief/",
-    ".review/",
-)
-_AUTHORED_DOCUMENT_PREFIXES = (
+_ARTIFACT_DIR_PREFIXES = (".lane-brief/", *REVIEW_SCRATCH_PREFIXES)
+_PRODUCT_DIR_PREFIXES = (
+    ".workbay/",
     "docs/reviews/",
     "docs/assessments/",
 )
@@ -1408,17 +1407,17 @@ def _short_branch_name(branch: str) -> str:
 
 def _is_lane_artifact_path(path: str) -> bool:
     """True when *path* is review/lane transport, not production content."""
-    # removeprefix only, never lstrip('./'): lstrip takes a character *set*, so
-    # ".review/x.md" becomes "review/x.md" and never matches the ".review/" prefix.
     norm = path.replace("\\", "/").removeprefix("./")
     if norm in _ARTIFACT_PATHS:
         return True
     for prefix in _ARTIFACT_DIR_PREFIXES:
         if norm == prefix.rstrip("/") or norm.startswith(prefix):
-            return True
-    # Authored documents must pass blob-preservation even when their names
-    # collide with transport basenames, which may otherwise be nested.
-    if norm.startswith(_AUTHORED_DOCUMENT_PREFIXES):
+            # Git uses slash separators. A literal backslash cannot introduce a review root.
+            return prefix not in REVIEW_SCRATCH_PREFIXES or is_review_scratch_path(
+                path.removeprefix("./"), include_root=True
+            )
+    # Other WorkBay content and authored documents still require blob preservation.
+    if norm.startswith(_PRODUCT_DIR_PREFIXES):
         return False
     return norm.rsplit("/", 1)[-1] in _ARTIFACT_BASENAMES
 

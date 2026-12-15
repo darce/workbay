@@ -10,6 +10,8 @@ Dispatch (``prepare``/``shell_reserve``), the hold preview
 (``subject_hold_diagnostics``/``retained_subject_resolution``) and the holder
 diagnostics formatter all loop over :func:`holder_blocks`. Stored release,
 stranded and close-release records are audit only; nothing here reads them.
+For the registered review of a proven integration parent's exact tip, a
+closed implementation child still at its issued base contributes no child work.
 
 The evaluation has two phases. :func:`take_snapshot` reads the lane registry
 (read-only SQLite URI), the receipts and the ledger without taking any lock,
@@ -49,14 +51,15 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
-from workbay_handoff_mcp.enums import TERMINAL_LANE_STATUSES
+from workbay_handoff_mcp.enums import LIVE_LANE_STATUSES, TERMINAL_LANE_STATUSES
+from workbay_handoff_mcp.host_resources import has_at_most_8_gib
 
 if TYPE_CHECKING:
     from .review_cycle_hold_cache import ActiveLaneQuery, BoundedShaFactCache, HoldWalkPhaseTimer
 
 BLOCKS = Literal[True, False, "unknown", "retry"]
 REASONS = (
-    "self", "no_unlanded_commits", "holder_tip_absent", "discarded", "paths_disjoint", "paths_overlap",
+    "self", "no_unlanded_commits", "no_child_work", "holder_tip_absent", "discarded", "paths_disjoint", "paths_overlap",
     "holder_tip_unreadable", "integration_unreadable", "snapshot_contended", "incoming_scope_unknown",
 )
 INCOMING_SCOPE_UNKNOWN = "incoming_scope_unknown"
@@ -79,7 +82,6 @@ _UNREADABLE = "unreadable"
 _ABSENT = "absent"
 _REPLACED = "replaced"
 _EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
-_LIVE_LANE_STATUSES = frozenset({"planned", "active", "blocked", "review", "validated", "gated"})
 _CHANGED_WORKERS = 8
 _MISSING = object()
 
@@ -235,6 +237,7 @@ class HolderFacts:
     live: str | None  # sha, None (ref absent) or _UNREADABLE
     tips: tuple[TipFacts, ...]
     subject_tips_ancestral: bool = False
+    unchanged_child_tip: str | None = None
 
 
 @dataclass(frozen=True)
@@ -865,7 +868,8 @@ def _batch_changed(repo: Path, integration: str, tips: list[str], memo: dict) ->
         tip = pending[0]
         memo[("changed", integration, tip)] = _changed(repo, integration, tip)
         return
-    workers = min(_CHANGED_WORKERS, len(pending))
+    # Each concurrent admission has its own pool of Git subprocesses.
+    workers = min(2 if has_at_most_8_gib() else _CHANGED_WORKERS, len(pending))
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = {
             pool.submit(copy_context().run, _changed, repo, integration, tip): tip
@@ -1104,19 +1108,22 @@ def _retrying(read):
 
 
 def _registry(db_path: Path, query: ActiveLaneQuery | None = None,
-              counts: dict | None = None) -> tuple[list[dict], frozenset[str]]:
+              counts: dict | None = None, *,
+              integration_candidate: str | None = None) -> tuple[list[dict], frozenset[str]]:
     """Lane rows and discard decisions: every row, or only ``query``'s active set.
 
     ``counts["archived"]`` (when given) receives the rows the active set left out.
+    The integration lookup needs only possible registrations, without discard
+    decisions. Never use those candidates as the holder snapshot.
     """
-    lanes, discarded, archived = _registry_read(db_path, query)
+    lanes, discarded, archived = _registry_read(db_path, query, integration_candidate=integration_candidate)
     if counts is not None:
         counts["archived"] = archived
     return lanes, discarded
 
 
 def _registry_read(
-    db_path: Path, query: ActiveLaneQuery | None,
+    db_path: Path, query: ActiveLaneQuery | None, *, integration_candidate: str | None = None,
 ) -> tuple[list[dict], frozenset[str], int]:
     """``(lanes, discarded, archived)`` from one read-only registry snapshot.
 
@@ -1159,6 +1166,15 @@ def _registry_read(
             if query is not None:
                 conn.execute("BEGIN")  # one snapshot for the selection, its row count and the decisions
             tables = {row[0] for row in rows("SELECT name FROM sqlite_master WHERE type='table'")}
+            if integration_candidate is not None and "worktree_lanes" in tables:
+                # _short_branch strips whitespace and an optional refs/heads/
+                # prefix. Every match contains the literal name. Keep the
+                # exact Python comparison at the caller, including aliases.
+                candidates = [dict(row) for row in rows(
+                    "SELECT task_ref, lane_id, branch, status, lane_kind "
+                    "FROM worktree_lanes WHERE instr(branch, ?) > 0", (integration_candidate,))]
+                _remaining(_HOLD_WALK_BUDGET_S)
+                return candidates, frozenset(), 0
             lanes: list[dict] | None = None
             archived = 0
             if query is not None and "worktree_lanes" in tables:
@@ -2112,6 +2128,254 @@ def _integration_sha(repo: Path, branch: str) -> str | None:
     return integration if integration is not None and _HEX.fullmatch(integration) else None
 
 
+def _review_lane(repo: Path, lanes: list[dict], incoming: Incoming, tip: str, integration: str) -> dict | None:
+    rows = [row for row in lanes if _short(row.get("branch")) == incoming.branch]
+    if len(rows) != 1:
+        return None
+    row = rows[0]
+    if (row.get("lane_kind") != "review" or row.get("status") not in LIVE_LANE_STATUSES
+            or not row.get("task_ref") or (incoming.task_ref is not None and incoming.task_ref != row["task_ref"])
+            or (incoming.lane_id is not None and incoming.lane_id != row.get("lane_id"))
+            or (incoming.row_id is not None and incoming.row_id != row.get("id"))):
+        return None
+    try:
+        notes = json.loads(row.get("notes") or "")
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(notes, dict):
+        return None
+    # A payload pin can narrow a registration. Only the host record
+    # authorizes the task, lane and worktree, including payload-free reviews.
+    if "review_subject" in notes:
+        subject = notes["review_subject"]
+        if (not isinstance(subject, dict) or subject.get("tip_ref") != tip
+                or subject.get("base_ref") != integration):
+            return None
+
+    from .review_ratchet import _same_worktree, _scope_record
+
+    binding = notes.get("task_subject")
+    if (not isinstance(binding, dict) or not row.get("lane_id")
+            or binding.get("task_ref") != row["task_ref"] or binding.get("lane_id") != row["lane_id"]
+            or binding.get("subject_branch") != incoming.branch or binding.get("tip_sha") != tip
+            or binding.get("integration_branch") != incoming.integration_branch
+            or binding.get("base_sha") != integration):
+        return None
+    scope = _scope_record(repo, binding)
+    return row if scope and _same_worktree(scope.get("worktree_path"), row.get("worktree_path")) else None
+
+
+def _settled_child_reservation(name: str, receipt: dict, ledger_rows: dict) -> bool:
+    """Bind the source receipt to the immutable fields of its original reservation."""
+    from .review_cycle_ledger import _encoded
+
+    identity = receipt.get("identity")
+    dispatch_id = identity.get("dispatch_id") if isinstance(identity, dict) else None
+    if not isinstance(dispatch_id, str) or not dispatch_id or name != receipt_name(dispatch_id):
+        return False
+    row = ledger_rows.get(dispatch_id)
+    decision = receipt.get("decision")
+    original = decision.get("row") if isinstance(decision, dict) else None
+    if (not isinstance(row, dict) or not isinstance(original, dict) or decision.get("status") != "reserved"
+            or row.get("decision") != "reserved" or row.get("kind") != "implement"
+            or identity != {key: row.get(key) for key in ("dispatch_id", "subject_branch", "kind")}
+            or not isinstance(row.get("subject_branch"), str) or not row["subject_branch"]
+            or type(row.get("issued_sequence")) is not int or row["issued_sequence"] < 1
+            or type(row.get("settled_sequence")) is not int or row["settled_sequence"] < 1
+            or row.get("settlement_status") != "settled" or row.get("outcome_class") not in ("verdict", "infra_stop")
+            or not isinstance(row.get("completion"), dict) or not row["completion"].get("outcome")):
+        return False
+    # Settlement fields mirror review_cycle_reconciliation._receipt_reservation.
+    mutable = {"completion", "outcome_class", "settled_sequence", "settlement_status",
+               "provider_refusal", "round_charged"}
+    return _encoded({k: v for k, v in row.items() if k not in mutable}) == _encoded(
+        {k: v for k, v in original.items() if k not in mutable})
+
+
+def _issued_child_binding(receipt: dict, lane: dict, branch: str, tip: str) -> dict | None:
+    """Read the issuing lane's empty source binding, even for a retained account."""
+    owner = dict(task_ref=lane["task_ref"], lane_id=lane["lane_id"], row_id=lane["id"])
+    issuer = receipt.get("source_issuer")
+    managed = receipt.get("managed_identity")
+    managed_source = receipt.get("managed_source")
+    tree = receipt.get("source_tree")
+    if (receipt.get("state") != "transport_started" or _short(receipt.get("source_branch")) != branch
+            or receipt.get("source_head") != tip or not isinstance(tree, str) or not _HEX.fullmatch(tree)
+            or not isinstance(issuer, dict) or type(issuer.get("row_id")) is not int or issuer != owner
+            or (managed is not None and (not isinstance(managed, dict) or any(
+                managed.get(key) != owner[key] for key in ("task_ref", "lane_id"))))
+            or (managed_source is not None and managed_source != dict(branch=branch, head_sha=tip, head_tree=tree))):
+        return None
+    subject = receipt["identity"]["subject_branch"]
+    scope = receipt.get("source_issuer_scope")
+    charged = receipt.get("source_task_subject")
+    if not isinstance(charged, dict) or charged.get("subject_branch") != subject:
+        return None
+    if subject == branch and "source_issuer_scope" not in receipt:
+        binding = charged
+    elif subject != branch and isinstance(scope, dict) and (scope.get("head"), scope.get("tree")) == (tip, tree):
+        binding = scope.get("binding")
+    else:
+        return None
+    if (not isinstance(binding, dict) or any(binding.get(key) != owner[key] for key in ("task_ref", "lane_id"))
+            or binding.get("subject_branch") != branch or binding.get("base_sha") != tip
+            or binding.get("tip_sha") != tip or binding.get("changed_files") != []
+            or receipt.get("source_integration_branch", binding.get("integration_branch"))
+            != binding.get("integration_branch")):
+        return None
+    return binding
+
+
+def _closed_children_without_work(
+    repo: Path, private: Path, incoming: Incoming, candidate: str, integration: str,
+    lanes: list[dict], holders: list[Holder], facts: dict, receipts: list[tuple[str, dict]], ledger_rows: dict,
+    live_batch: tuple[dict[str, str], Path | None] | None, memo: dict, incoming_paths: set[str],
+) -> dict[tuple[str, str, str], str]:
+    """Prove an unchanged child only for the review of its recorded parent's exact candidate.
+
+    All custody reads are outside write locks. The final ref read checks the
+    same immutable SHAs used for ancestry, rather than resolving names in it.
+    """
+    review = _review_lane(repo, lanes, incoming, candidate, integration)
+    if review is None or live_batch is None:
+        return {}
+    by_branch: dict[str | None, list[dict]] = {}
+    for lane in lanes:
+        by_branch.setdefault(_short(lane.get("branch")), []).append(lane)
+    eligible = {}
+    for holder in holders:
+        observed = facts.get(holder.key)
+        tip = holder.terminal_tip
+        rows = by_branch.get(holder.branch, [])
+        if (holder.in_flight or holder.lane_status != "closed" or tip is None or tip == candidate
+                or set(holder.recorded_tips) != {tip} or observed is None or observed.live != tip
+                or len(observed.tips) != 1 or observed.tips[0].state != "ok" or observed.tips[0].landed is not False
+                or observed.tips[0].superseded or len(rows) != 1
+                or not _overlap(set(observed.tips[0].paths), incoming_paths)):
+            continue
+        lane = rows[0]
+        if (lane.get("lane_kind") == "implement" and lane.get("branch_tip_source") == "branch"
+                and lane.get("task_ref") and lane.get("lane_id") and lane["task_ref"] != review["task_ref"]
+                and type(lane.get("id")) is int and lane["id"] > 0):
+            eligible[holder.branch] = holder, lane, tip
+    if not eligible:
+        return {}
+
+    from .review_cycle_ledger import _Hold, _validate_issuance
+    from .review_cycle_reconciliation import _read
+    from .review_ratchet import _same_worktree, _scope_record, task_subject_binding
+
+    if "complete" not in memo:
+        memo["complete"] = _storage_complete(repo)
+    if not memo["complete"]:
+        return {}
+
+    by_issuer = {(lane["task_ref"], lane["lane_id"]): branch for branch, (_, lane, _) in eligible.items()}
+    by_source: dict[str, list[tuple[str, dict]]] = {}
+    for name, receipt in receipts:
+        identity = receipt.get("identity")
+        if isinstance(identity, dict) and identity.get("kind") == "analysis":
+            continue
+        managed = receipt.get("managed_source")
+        branches = {_short(receipt.get("source_branch"))}
+        # A prepared direct dispatch may have only its charged identity.
+        if isinstance(identity, dict):
+            branches.add(_short(identity.get("subject_branch")))
+        if isinstance(managed, dict):
+            branches.add(_short(managed.get("branch")))
+        for key in ("source_issuer", "managed_identity"):
+            stamp = receipt.get(key)
+            if isinstance(stamp, dict) and all(isinstance(stamp.get(k), str) for k in ("task_ref", "lane_id")):
+                branches.add(by_issuer.get((stamp["task_ref"], stamp["lane_id"])))
+        for branch in branches:
+            if branch is not None and branch in eligible:
+                by_source.setdefault(branch, []).append((name, receipt))
+
+    proved = {}
+    for branch, (holder, lane, tip) in eligible.items():
+        _remaining(_HOLD_WALK_BUDGET_S)
+        issued = by_source.get(branch, [])
+        if not issued or not all(_settled_child_reservation(name, receipt, ledger_rows) for name, receipt in issued):
+            continue
+        bindings = [_issued_child_binding(receipt, lane, branch, tip) for _, receipt in issued]
+        binding = bindings[0]
+        if binding is None or any(item != binding for item in bindings):
+            continue
+        parent = _short(binding.get("integration_branch"))
+        if (parent is None or parent in (branch, incoming.branch, incoming.integration_branch)
+                or live_batch[0].get(f"refs/heads/{parent}") != candidate):
+            continue
+        tree = _child_source_tree(repo, tip, memo)
+        if tree is None or any(receipt["source_tree"] != tree for _, receipt in issued):
+            continue
+        pinned = task_subject_binding(lane)
+        scope = _scope_record(repo, binding)
+        if ((pinned is not None and pinned != binding) or scope is None
+                or not _same_worktree(scope.get("worktree_path"), lane.get("worktree_path"))):
+            continue
+        if any(receipt["source_issuer_scope"].get("owned_paths") not in scope["authorized_scopes"]
+               for _, receipt in issued if "source_issuer_scope" in receipt):
+            continue
+        if not _child_receipts_unchanged(private, issued):
+            continue
+        ancestry_key = ("closed_child_ancestor", tip, candidate)
+        if ancestry_key not in memo:
+            memo[ancestry_key] = _is_ancestor(repo, tip, candidate)
+        if memo[ancestry_key]:
+            proved[branch] = holder.key, tip, parent
+
+    if proved:
+        try:
+            envelope, _ = _read(private / "review_cycle_ledger.json", private)
+            if "data" not in envelope or _ledger_rows(envelope) != ledger_rows:
+                return {}
+            _validate_issuance(envelope["data"])
+        except (_Hold, OSError, ValueError, RuntimeError):
+            return {}
+    return _recheck_child_refs(repo, incoming, candidate, integration, proved)
+
+
+def _child_source_tree(repo: Path, tip: str, memo: dict) -> str | None:
+    key = ("closed_child_tree", tip)
+    if key not in memo:
+        answer = _git(repo, "rev-parse", "--verify", f"{tip}^{{tree}}")
+        tree = answer[1].decode("ascii", errors="replace").strip() if answer is not None and answer[0] == 0 else ""
+        memo[key] = tree if _HEX.fullmatch(tree) and _git(repo, "cat-file", "-t", tree) == (0, b"tree\n") else None
+    return memo[key]
+
+
+def _child_receipts_unchanged(private: Path, issued: list[tuple[str, dict]]) -> bool:
+    from .review_cycle_reconciliation import EvidenceHold, _read
+
+    try:
+        return all(_read(private / "review_cycle_dispatch" / name, private)[0] == receipt for name, receipt in issued)
+    except (EvidenceHold, OSError, ValueError, RuntimeError):
+        return False
+
+
+def _recheck_child_refs(
+    repo: Path, incoming: Incoming, candidate: str, integration: str, proved: dict,
+) -> dict[tuple[str, str, str], str]:
+    if not proved:
+        return {}
+    names = {incoming.branch, incoming.integration_branch, *proved}
+    names.update(parent for _, _, parent in proved.values())
+    answer = _git(repo, "for-each-ref", "--format=%(objectname)%00%(symref)%00%(refname)",
+                  *(f"refs/heads/{name}" for name in sorted(names)))
+    if answer is None or answer[0] != 0:
+        return {}
+    refs = {}
+    for line in answer[1].decode(errors="replace").splitlines():
+        sha, _, rest = line.partition("\0")
+        symbolic, _, ref = rest.partition("\0")
+        if not symbolic and _HEX.fullmatch(sha) and ref.startswith("refs/heads/"):
+            refs[ref.removeprefix("refs/heads/")] = sha
+    if refs.get(incoming.branch) != candidate or refs.get(incoming.integration_branch) != integration:
+        return {}
+    return {key: tip for branch, (key, tip, parent) in proved.items()
+            if refs.get(branch) == tip and refs.get(parent) == candidate}
+
+
 @hold_walk_budget()
 def take_snapshot(repo: Path, incoming: Incoming, *, orchestrator_root: Path | None = None,
                   accelerate: bool = True, fact_cache: BoundedShaFactCache | None = None) -> Snapshot:
@@ -2211,6 +2475,8 @@ def _walk(repo: Path, incoming: Incoming, orchestrator_root: Path | None, *, acc
         registered = [row for row in lanes
                       if _short(row.get("branch")) == incoming.branch and row.get("lane_kind") != "review"]
         incoming = replace(incoming, supersedes=_declared_replacements(root, incoming.branch, registered))
+        reviewing = any(_short(row.get("branch")) == incoming.branch and row.get("lane_kind") == "review"
+                        for row in lanes)
         incoming_tasks = tuple(sorted({row["task_ref"] for row in registered if isinstance(row.get("task_ref"), str)}))
         incoming_lane_identities = tuple(sorted(
             {(row["task_ref"], row["lane_id"], row.get("id") if type(row.get("id")) is int else None,
@@ -2416,8 +2682,13 @@ def _walk(repo: Path, incoming: Incoming, orchestrator_root: Path | None, *, acc
                                 (tip_sha, TipFacts(tip_sha, "ok", landed=False, paths=(), superseded=True)))
                             short_circuited += 1
                             continue
-                        if any(discard_decision_id(task, lane, tip_sha) in discarded
-                               for task, lane in holder.lane_identities):
+                        # An operator discard resolves Git custody only. The
+                        # independent child lineage proof still needs the
+                        # actual diff, just as in the reference walk.
+                        needs_child_diff = (reviewing and holder.lane_status == "closed"
+                                            and tip_sha == observed == holder.terminal_tip)
+                        if not needs_child_diff and any(discard_decision_id(task, lane, tip_sha) in discarded
+                                                        for task, lane in holder.lane_identities):
                             resolved_tips.append((tip_sha, TipFacts(tip_sha, "ok", landed=False, paths=())))
                             short_circuited += 1
                             continue
@@ -2458,6 +2729,17 @@ def _walk(repo: Path, incoming: Incoming, orchestrator_root: Path | None, *, acc
                         released_sources[holder.branch] = tip_sha
                     tips.append(fact)
                 facts[holder.key] = HolderFacts(live=live, tips=tuple(tips))
+            if (incoming_tip is not None and incoming_tip != integration and not incoming_unreadable
+                    and incoming.owned_roots is not None and not unreadable and ledger_rows):
+                child_tips = _closed_children_without_work(
+                    repo, private, incoming, incoming_tip, integration, lanes, holders, facts, receipts,
+                    ledger_rows, live_batch, memo, set(incoming_paths) | set(incoming.owned_roots),
+                )
+                for key, tip in child_tips.items():
+                    facts[key] = replace(facts[key], unchanged_child_tip=tip)
+                    # The same proven child receipt cannot make this exact parent
+                    # review inherit the child's historical round account.
+                    released_sources[key[2]] = tip
     own = []
     for name, receipt in receipts:
         identity = receipt.get("identity") if isinstance(receipt.get("identity"), dict) else {}
@@ -2558,7 +2840,7 @@ def holder_blocks(snapshot: Snapshot, incoming: Incoming, holder: Holder) -> Hol
         paths = set(tip.paths)
         # A live lane may still write within its declared scope. Transport
         # settlement and issuer identity remain independent of lane status.
-        if holder.in_flight and holder.lane_status in _LIVE_LANE_STATUSES:
+        if holder.in_flight and holder.lane_status in LIVE_LANE_STATUSES:
             paths |= set(holder.owned_roots)
         if incoming_set is None:
             # No proof, no declared roots (or an unreadable incoming diff): the
@@ -2566,12 +2848,15 @@ def holder_blocks(snapshot: Snapshot, incoming: Incoming, holder: Holder) -> Hol
             return result("unknown", INCOMING_SCOPE_UNKNOWN, tip=tip.tip, overlap=tuple(sorted(paths)))
         overlap = _overlap(paths, incoming_set)
         if overlap:
-            return result(True, "paths_overlap", tip=tip.tip, overlap=overlap)
+            if facts.unchanged_child_tip != tip.tip:
+                return result(True, "paths_overlap", tip=tip.tip, overlap=overlap)
+            outcomes.append(("no_child_work", tip.tip, ()))
+            continue
         outcomes.append(("paths_disjoint", tip.tip, ()))
     if not outcomes:
         return result(False, "holder_tip_absent", tip=None)
     # Name the live tip's outcome first, then the strongest last-known one.
-    order = ("paths_disjoint", "discarded", "no_unlanded_commits", "holder_tip_absent")
+    order = ("paths_disjoint", "discarded", "no_unlanded_commits", "no_child_work", "holder_tip_absent")
     live = next((item for item in outcomes if item[1] == facts.live), None)
     reason, tip, _ = live or min(outcomes, key=lambda item: order.index(item[0]))
     return result(False, reason, tip=tip)

@@ -132,6 +132,8 @@ _TOMBSTONE_PREFIX = ".n3-reclaim-"
 # Exactly the names ``_unlink_verified`` mints: ``.n3-reclaim-<pid>-<uuid4 hex>``.
 _TOMBSTONE = re.compile(r"\.n3-reclaim-(?P<owner_pid>[0-9]{1,10})-[0-9a-f]{32}")
 _JOB_ID = re.compile(r"j[0-9a-f]{20}")
+# Envelope keys of ``wake.deferrals.json`` that are not job ids.
+_DEFERRAL_METADATA_KEYS = frozenset({"schema", "schema_version", "jobs"})
 _CLOSED_JOB_STAGES = frozenset({"completed", "dead_letter"})
 # Pass-record fields that persist a carrier/result location (top level or in ``result``).
 _CARRIER_KEYS = ("review_carrier_path", "final_result_path", "result_path")
@@ -419,6 +421,36 @@ def _carrier_referenced(record: Mapping[str, Any], name: str) -> bool:
     return False
 
 
+def _deferred_job_ids(raw: Mapping[str, Any]) -> tuple[set[str], bool]:
+    """Job ids ``wake.deferrals.json`` still holds, and whether it is malformed.
+
+    ``RemoteJobLedger._write_deferrals`` publishes ``{"schema_version": 1,
+    "jobs": {<job_id>: {...}}}``; an older writer keyed job ids at the top
+    level. Both shapes hold their jobs. Reading only the top-level keys saw
+    ``schema_version`` and ``jobs`` and never a deferred job [SECD-05]. Any
+    content neither shape explains (a non-object ``jobs``, a key that is not a
+    job id, an unknown schema version) is malformed: the caller fails the
+    whole index closed rather than guess which jobs it meant to defer.
+    """
+    held: set[str] = set()
+    malformed = "schema_version" in raw and raw["schema_version"] != 1
+    if "jobs" in raw:
+        nested = raw["jobs"]
+        if not isinstance(nested, dict):
+            return held, True
+        for key in nested:
+            if _JOB_ID.fullmatch(key) is None:
+                malformed = True
+            else:
+                held.add(key)
+    for key in raw:
+        if _JOB_ID.fullmatch(key) is not None:
+            held.add(key)  # Legacy flat layout.
+        elif key not in _DEFERRAL_METADATA_KEYS:
+            malformed = True
+    return held, malformed
+
+
 class _JobIndex:
     """Read-only view of ``remote-jobs`` that never creates its layout."""
 
@@ -452,7 +484,10 @@ class _JobIndex:
             except (OSError, _Protected):
                 self._degraded = True
                 raw = {}
-            self._deferred = {key for key in raw if isinstance(key, str)}
+            deferred, malformed = _deferred_job_ids(raw)
+            if malformed:
+                self._degraded = True
+            self._deferred = deferred
         return self._deferred
 
     def job(self, job_id: str) -> dict[str, Any] | None:

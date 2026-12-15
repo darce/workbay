@@ -26,7 +26,7 @@ you what commits exist. So:
 - **`make task-finish` is the teardown path.** After merge (and after the
   branch-lifecycle close sequence has set status done, closed lanes when they
   exist, and archived the task), `make task-finish TASK=<task-ref>` removes the
-  worktree, regenerates the dashboard, and deletes the feature branch with
+  worktree and deletes the feature branch with
   `git branch -d` in the repo's canonical order. Do not invent a competing
   retirement event: close records "done"; `task-finish` performs teardown.
   Sweeping weeks later has to re-derive intent that was obvious at finish time.

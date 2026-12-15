@@ -12,6 +12,10 @@ from .agent_errors import record_agent_error_direct
 
 def _resolve_installed_package_version(package_name: str) -> str | None:
     try:
+        # Editable installs can omit the top-level module mapping. The
+        # provider's own distribution is known without scanning every RECORD.
+        if package_name == "workbay_handoff_mcp":
+            return importlib_metadata.version("mcp-workbay-handoff")
         try:
             return importlib_metadata.version(package_name)
         except importlib_metadata.PackageNotFoundError:

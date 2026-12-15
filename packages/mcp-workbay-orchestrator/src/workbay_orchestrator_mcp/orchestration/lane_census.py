@@ -75,7 +75,9 @@ from workbay_orchestrator_mcp.orchestration.offload_timeout_ssot import (
 from workbay_orchestrator_mcp.orchestration.openrouter_lane_config import OPENROUTER_TIMEOUT_CAP
 from workbay_orchestrator_mcp.orchestration.remote_exec_staging_reaper import STAGING_DIR_PREFIX
 from workbay_orchestrator_mcp.orchestration.remote_sandbox_reap import (
-    _REAP_PROBE_BATCH_HEADER,
+    _REAP_PROBE_BATCH_HEADER as _REAP_PROBE_BATCH_HEADER,
+)
+from workbay_orchestrator_mcp.orchestration.remote_sandbox_reap import (
     LANE_OCCUPANT_LIVE_FUNCTION,
     SSH_TIMEOUT_S,
     _reap_remaining,
@@ -161,10 +163,6 @@ REPAIR_FOR_KIND: dict[str, str | None] = {
     VERDICT_SUPERSEDED: REPAIR_CLOSE_SUPERSEDED,
     VERDICT_PROBE_FAILED: None,
 }
-
-# update_lane returns ok:false after the SQL row write when CURRENT_TASK.md
-# regeneration fails. The mutation is committed; do not treat it as a no-op.
-COMMITTED_SIDE_EFFECT_ERROR_TYPE = "current_task_side_effect_failed"
 
 ProbeFn = Callable[[Mapping[str, Any]], Any]
 ListRowsFn = Callable[[str], Sequence[Mapping[str, Any]]]
@@ -2449,13 +2447,14 @@ def _default_sandbox_ssh_runner(
     workspace_root: Path | str | None = None,
     runner: CommandRunner | None = None,
 ) -> subprocess.CompletedProcess[str]:
+    """Stream the sandbox script to Bash without putting its body in SSH argv."""
     host = str(_resolve_remote_gate_host_for_probe(workspace_root=workspace_root) or "").strip()
     if not host:
         raise RuntimeError("remote_sandbox_reap_unconfigured: remote gate host is unset")
     if _remote_host_is_malformed(host):
         raise RuntimeError(f"remote_sandbox_reap_host_refused: malformed host {host!r}")
-    # A batch can exceed the system's per-argument size limit.
-    batch = script.startswith(_REAP_PROBE_BATCH_HEADER)
+    if not isinstance(script, str) or not script or "\x00" in script:
+        raise ValueError("remote_sandbox_reap_invalid_script: expected a non-empty string without NUL bytes")
     return (runner or subprocess.run)(
         [
             "ssh",
@@ -2465,13 +2464,13 @@ def _default_sandbox_ssh_runner(
             "ConnectTimeout=5",
             "--",
             host,
-            "bash -s" if batch else script,
+            "bash -s",
         ],
         capture_output=True,
         text=True,
         timeout=timeout,
         check=False,
-        **({"input": script} if batch else {}),
+        input=script,
     )
 
 
@@ -2975,12 +2974,9 @@ def _apply_repair(
         if isinstance(data, dict) and data.get("reason") in {"already_terminal", "illegal_transition"}:
             evidence.update({key: data[key] for key in ("reason", "from", "to") if key in data})
             return False
-    if _envelope_failed(updated) and not _row_write_committed(updated):
+    if _envelope_failed(updated):
         evidence["update_error"] = _envelope_error(updated)
         return False
-    if _envelope_failed(updated):
-        evidence["error_type"] = _envelope_error_type(updated)
-        evidence["side_effect_error"] = _envelope_error(updated)
     try:
         recorded = record_decision(
             decision=decision,
@@ -3064,27 +3060,6 @@ def _envelope_error(result: Any) -> str:
     if result.get("error"):
         return str(result["error"])
     return "envelope ok=false"
-
-
-def _envelope_error_type(result: Any) -> str | None:
-    if not isinstance(result, dict):
-        return None
-    data = result.get("data")
-    if isinstance(data, dict) and data.get("error_type"):
-        return str(data["error_type"])
-    raw = result.get("error_type")
-    if raw:
-        return str(raw)
-    return None
-
-
-def _row_write_committed(result: Any) -> bool:
-    """True when the lane-row mutation landed, including typed side-effect failure."""
-    if not isinstance(result, dict):
-        return not _envelope_failed(result)
-    if result.get("ok") is not False:
-        return True
-    return _envelope_error_type(result) == COMMITTED_SIDE_EFFECT_ERROR_TYPE
 
 
 def _invoke_probe(probe: ProbeFn, lane: Mapping[str, Any]) -> _ProbeOk | _ProbeFailed:
@@ -3517,6 +3492,8 @@ def _default_probe(lane: Mapping[str, Any]) -> tuple[float | None, bool, int, bo
     host = str(os.environ.get("WORKBAY_REMOTE_GATE_HOST") or "").strip()
     if not host:
         raise RuntimeError("remote_probe_unconfigured: WORKBAY_REMOTE_GATE_HOST is unset")
+    if _remote_host_is_malformed(host):
+        raise RuntimeError(f"remote_probe_host_refused: malformed host {host!r}")
     branch = str(lane.get("branch") or lane.get("lane_id") or "")
     slug = sandbox_slug(branch)
     agent_root = _resolve_sandbox_root(None)
@@ -3561,13 +3538,15 @@ printf 'dirty=%s\\n' "$dirty"
             "BatchMode=yes",
             "-o",
             "ConnectTimeout=5",
+            "--",
             host,
-            remote,
+            "bash -s",
         ],
         capture_output=True,
         text=True,
         timeout=PROBE_TIMEOUT_S,
         check=False,
+        input=remote,
     )
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip() or f"ssh exit {proc.returncode}"

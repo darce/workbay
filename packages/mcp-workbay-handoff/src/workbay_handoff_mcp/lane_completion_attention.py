@@ -25,7 +25,9 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Literal, TypedDict
 
+from . import lanes_custody
 from .lane_completion_recording import ContractRefusal, _decode, _latest, canonical_hash, canonical_json
+from .runtime import RuntimeNotConfiguredError
 from .shared_schema import _get_db_connection
 
 
@@ -118,6 +120,18 @@ def _transaction() -> Iterator[sqlite3.Connection]:
         raise CompletionRefusal(
             CompletionRefusalCode.RECEIPT_FAILED, "warning journal transaction failed; hold"
         ) from exc
+
+
+@contextmanager
+def _custody_transaction() -> Iterator[sqlite3.Connection]:
+    # A warning can reactivate a task, so it shares custody with the reaper.
+    try:
+        with lanes_custody._branch_open_lock(lanes_custody.LANE_CUSTODY_LOCK_TIMEOUT_S), _transaction() as conn:
+            yield conn
+    except lanes_custody._LockBusy as exc:
+        raise CompletionRefusal(CompletionRefusalCode.RECEIPT_FAILED, lanes_custody.LOCK_BUSY_KIND) from exc
+    except (OSError, RuntimeNotConfiguredError) as exc:
+        raise CompletionRefusal(CompletionRefusalCode.RECEIPT_FAILED, "lane_custody_lock_unavailable") from exc
 
 
 def _contract(conn: sqlite3.Connection, task_ref: str, lane_id: str):
@@ -232,7 +246,7 @@ def prepare_completion_warning(
         all(_text(v) for v in (operation_intent, obligation_fingerprint, next_action, observer)),
         "operation, fingerprint, next action and observer required",
     )
-    with _transaction() as conn:
+    with _custody_transaction() as conn:
         existing = conn.execute(
             "SELECT * FROM lane_completion_events WHERE assessment_id=? AND operation_intent=?",
             (receipt["assessment_id"], operation_intent),

@@ -37,6 +37,10 @@
 #   scripts/remote_agent.sh collect --job-id <j+20hex>
 #   scripts/remote_agent.sh collect --job-id <j+20hex> --stage-dir <existing private dir>
 #   scripts/remote_agent.sh cancel --job-id <j+20hex>
+#   scripts/remote_agent.sh cancel --job-id <j+20hex> --client-timeout [--cancel-on-timeout]
+#                      a client timeout keeps a job still waiting in the VM queue:
+#                      exit 75 with stdout outcome=queued_wait_timeout, preserved=true,
+#                      cancel_issued=false. --cancel-on-timeout cancels it anyway.
 #
 #   --out FILE         write grok's committed changes as a git patch to FILE.
 #   --result-out FILE  write grok's structured stdout JSON (the BackendResult
@@ -425,7 +429,7 @@ PROBE_TRUST_SH
 
 # The mcp-workbay-orchestrator release this transport renders against. It must
 # equal packages/mcp-workbay-orchestrator/pyproject.toml at the same tag.
-_BOUNDARY_RUNTIME_VERSION=0.3.72
+_BOUNDARY_RUNTIME_VERSION=0.3.74
 # Wire-protocol major this transport speaks. A boundary runtime declares its own
 # as workbay_protocol.BOUNDARY_PROTOCOL_MAJOR (absent on older releases: 1).
 _BOUNDARY_PROTOCOL_MAJOR=1
@@ -795,11 +799,14 @@ _sandbox_git_probe() {
 # Vet the sandbox config before pristine-base probes or a warm history comparison.
 _sandbox_vet_git_config() {
     local git_dir="$1/.git" config
+    # Bash 3.2 needs grouped regular expressions in variables for =~.
+    local newline=$'\n' blocked_section_re blocked_key_re
+    blocked_section_re="(^|${newline})(alias|credential|diff|extensions|fetch|filter|format|gpg|http|include|includeif|protocol|remote|uploadpack|url)\."
+    blocked_key_re="(^|${newline})(core\.(alternaterefscommand|askpass|checkstat|editor|fsmonitor|gitproxy|hookspath|ignorestat|pager|sshcommand|worktree)|log\.showsignature)(${newline}|$)"
     [ -d "$git_dir" ] && [ ! -L "$git_dir" ] && [ -f "$git_dir/config" ] && [ ! -L "$git_dir/config" ] || return 2
     config=$(_sandbox_git_probe --git-dir="$git_dir" --work-tree="$1" \
         config --file "$git_dir/config" --no-includes --name-only --list) || return 2
-    if [[ "$config" =~ (^|$'\n')(alias|credential|diff|extensions|fetch|filter|format|gpg|http|include|includeif|protocol|remote|uploadpack|url)\. ||
-          "$config" =~ (^|$'\n')(core\.(alternaterefscommand|askpass|checkstat|editor|fsmonitor|gitproxy|hookspath|ignorestat|pager|sshcommand|worktree)|log\.showsignature)($'\n'|$) ]]; then
+    if [[ "$config" =~ $blocked_section_re || "$config" =~ $blocked_key_re ]]; then
         return 2
     fi
 }
@@ -808,11 +815,12 @@ _sandbox_vet_git_config() {
 _sandbox_is_pristine_base() {
     local identity expected_commit expected_tree commits head tracked untracked
     local git_dir="$1/.git" record="$2"
+    local identity_re='^([0-9a-f]{40}) ([0-9a-f]{40})$'
     local -a probe=(_sandbox_git_probe --git-dir="$git_dir" --work-tree="$1")
     _sandbox_vet_git_config "$1" || return 2
     [ -f "$record" ] && [ ! -L "$record" ] && [ -O "$record" ] || return 1
     identity=$(cat -- "$record") || return 1
-    [[ "$identity" =~ ^([0-9a-f]{40})\ ([0-9a-f]{40})$ ]] || return 1
+    [[ "$identity" =~ $identity_re ]] || return 1
     expected_commit=${BASH_REMATCH[1]}
     expected_tree=${BASH_REMATCH[2]}
     # A detached HEAD can contain work outside --all, so check it separately.
@@ -997,6 +1005,7 @@ for path, flags in ((sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW),
 
 _reclaim_analysis_sandbox() {
     local args response reason
+    local retain_re='^RETAIN:([a-z_]+)$'
     args=$(printf '%q ' "$AGENT_ROOT" "$LANE_KEY" "$DISPATCH_NONCE" "$REVIEW_KIND")
     if response=$(
         {
@@ -1162,7 +1171,7 @@ ANALYSIS_RECLAIM
             DELETING) reason=delete_incomplete ;;
             *) reason=cleanup_response_unknown ;;
         esac
-        if [[ "$response" =~ ^RETAIN:([a-z_]+)$ ]]; then
+        if [[ "$response" =~ $retain_re ]]; then
             echo "remote_agent: analysis_sandbox_retained reason=${BASH_REMATCH[1]} key=$LANE_KEY" >&2
             return 0
         fi
@@ -1243,8 +1252,9 @@ _preflight_refuse() {
 # so it gives a lower bound on the time left while we sample the exact offset.
 _preflight_apply_caller_deadline() {
     local caller=$1 sample_s=0.25 clock_rc=0 whole fraction safe_ms
+    local caller_re='^([0-9]{1,10})([.]([0-9]+))?$'
     _preflight_clock_ms
-    if [ "$_probe_clock" = boottime ] && [[ "$caller" =~ ^([0-9]{1,10})([.]([0-9]+))?$ ]]; then
+    if [ "$_probe_clock" = boottime ] && [[ "$caller" =~ $caller_re ]]; then
         whole=${BASH_REMATCH[1]}
         fraction=${BASH_REMATCH[3]:-}000
         safe_ms=$((10#$whole * 1000 + 10#${fraction:0:3}))
@@ -1570,9 +1580,10 @@ REAP_LEGACY_REFS="${_env_reap_legacy:-0}"
 # validation (interpolated into the remote shell)
 _validate_attribution_options() {
     local _vao_whole _vao_fraction _vao_ms
+    local _vao_deadline_re='^([0-9]{1,3})([.]([0-9]{1,3}))?$'
     ATTRIBUTION_DEADLINE_SEC="${REMOTE_AGENT_ATTRIBUTION_DEADLINE_SEC-30}"
     ATTRIBUTION_CANDIDATE_CAP="${REMOTE_AGENT_ATTRIBUTION_CANDIDATE_CAP-128}"
-    if [[ ! "$ATTRIBUTION_DEADLINE_SEC" =~ ^([0-9]{1,3})([.]([0-9]{1,3}))?$ ]]; then
+    if [[ ! "$ATTRIBUTION_DEADLINE_SEC" =~ $_vao_deadline_re ]]; then
         printf 'remote_agent: attribution_option_invalid name=REMOTE_AGENT_ATTRIBUTION_DEADLINE_SEC value=%s\n' "$ATTRIBUTION_DEADLINE_SEC" >&2
         exit 2
     fi
@@ -1658,6 +1669,7 @@ die() { echo "remote_agent: $*" >&2; exit 2; }
 # BEGIN REMOTE_SUBMIT_JOB
 _remote_submit_job() {
     set -euo pipefail
+    local attempt_re='^(0|[1-9][0-9]*)$'
     : "${JOB_ID:?}" "${LANE_KEY:?}" "${AGENT_ROOT:?}"
     : "${MEM_MAX:?}" "${CPU_QUOTA:?}" "${JOB_RUNTIME_SEC:?}"
     : "${UV_CACHE_CAP_MB:?}" "${DISPATCH_NONCE:?}" "${BODY_B64:?}"
@@ -1665,7 +1677,7 @@ _remote_submit_job() {
     JOB_DIR="$ROOT/.jobs/${JOB_ID}"
     case "${JOB_ATTEMPT:-null}" in
         null) ;;
-        *) [[ "$JOB_ATTEMPT" =~ ^(0|[1-9][0-9]*)$ ]] || { echo "remote_agent: invalid job attempt" >&2; exit 2; } ;;
+        *) [[ "$JOB_ATTEMPT" =~ $attempt_re ]] || { echo "remote_agent: invalid job attempt" >&2; exit 2; } ;;
     esac
     UNIT="workbay-lane-${LANE_KEY}-job-${JOB_ID}.service"
 
@@ -2631,7 +2643,8 @@ PY_SWEEP
             _remote_job_sweep_defer identity_unknown
             return 0
         fi
-        if [[ "$_unit" =~ ^(workbay|grok)-lane-([A-Za-z0-9._-]+)-job-${_jid}\.service$ ]]; then
+        local _retired_unit_re="^(workbay|grok)-lane-([A-Za-z0-9._-]+)-job-${_jid}\.service$"
+        if [[ "$_unit" =~ $_retired_unit_re ]]; then
             _key=${BASH_REMATCH[2]}
             if [ -e "$ROOT/$_key" ] || [ -L "$ROOT/$_key" ]; then
                 if ! exec 6>>"$ROOT/.lane-lock-$_key" || ! flock -n 6; then
@@ -4162,6 +4175,36 @@ DRAINPY
         _drained_json=",\"drained_scopes\":[$drained]"
     }
 
+    _remote_job_preserve_queued_wait() {
+        # Issue #26: a client that stopped waiting is not asking to retire the
+        # job. The caller holds .queue-publication.lock (fd 7) and the job
+        # .lock (fd 9), which the queue consumer also takes before it claims,
+        # so this check and the untouched exit cannot race a launch. Only a
+        # validated queued record with no started marker, fence, receipt or
+        # owned scopes is kept; anything else, unreadable included, returns 1
+        # and the ordinary cancel runs [SECD-05][CON-11]. A kept job stays
+        # bounded by the VM queue wait TTL (vm_queue_wait_expired) [RES-06].
+        local _pq_snapshot _pq_state _pq_unit _pq_attempt _pq_rest _pq_stale _pq_name
+        for _pq_name in cancel.fence started done.json owned-scopes; do
+            if [ -e "$JOB_DIR/$_pq_name" ] || [ -L "$JOB_DIR/$_pq_name" ]; then
+                return 1
+            fi
+        done
+        _pq_snapshot="$(_remote_job_read_record "$JOB_DIR")" || return 1
+        IFS='|' read -r _pq_state _pq_unit _pq_attempt _pq_rest <<< "$_pq_snapshot"
+        [ "$_pq_state" = queued ] || return 1
+        case "$_pq_attempt" in
+            null) ;;
+            ''|*[!0-9]*) return 1 ;;
+        esac
+        _pq_stale=false
+        if [ "$(_remote_queue_stale)" = 1 ]; then _pq_stale=true; fi
+        printf '{"attempt":%s,"cancel_issued":false,"job_id":"%s","outcome":"queued_wait_timeout","preserved":true,"queue_stale":%s}\n' \
+            "$_pq_attempt" "$JOB_ID" "$_pq_stale"
+        echo "remote_agent: queued_wait_timeout preserved job_id=${JOB_ID} queue_stale=${_pq_stale}" >&2
+        return 0
+    }
+
     _remote_job_cancel() {
         : "${JOB_ID:?}"
         JOB_DIR="$ROOT/.jobs/${JOB_ID}"
@@ -4177,6 +4220,13 @@ DRAINPY
         flock -w 30 9 || { echo "remote_agent: cancel_lock_timeout" >&2; exit 75; }
         # Completed ownership is inert, even if a scope name has been reused.
         [ ! -f "$JOB_DIR/done.json" ] || return 0
+        # A client timeout keeps a job that is still only waiting in the queue:
+        # nothing is fenced, stopped or receipted, and exit 75 tells the host
+        # to hold the job id and resume waiting. --cancel-on-timeout sends
+        # CANCEL_ORIGIN=client_timeout_cancel and takes the ordinary cancel.
+        if [ "${CANCEL_ORIGIN:-explicit}" = client_timeout ] && _remote_job_preserve_queued_wait; then
+            exit 75
+        fi
         if [ -f "$JOB_DIR/owned-scopes" ]; then
             printf '{"job_id":"%s","fenced_at":"%s"}\n' \
                 "$JOB_ID" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$JOB_DIR/cancel.fence.tmp"
@@ -4350,6 +4400,13 @@ root = Path(os.path.abspath(root))
 proc = Path(os.environ.get("WORKBAY_REMOTE_AGENT_PROC_ROOT", "/proc"))
 unknowns = set()
 truncation_reason = None
+METADATA_LIMIT = 64 * 1024
+ACX_PROBE_MAX_AGE_SECONDS = 120
+CUSTODY_ITEM_LIMIT = 100
+ACX_RESERVED_FIELDS = ("cpu_cores", "ram_mib", "disk_gib", "pg_max_connections")
+ACX_OBSERVED_FIELDS = ("pg_active_connections", "pg_lock_waits", "pg_slow_queries",
+                       "pg_wal_disk_gib", "acx_service_rss_mib", "acx_service_cpu_pct")
+ACX_COUNT_FIELDS = {"pg_max_connections", "pg_active_connections", "pg_lock_waits", "pg_slow_queries"}
 
 
 def remaining():
@@ -4369,6 +4426,29 @@ def read(path):
         if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
             raise OSError("metadata is not a regular file")
         return stream.read(65536)
+
+
+def read_metadata(path, *, tail=False):
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, "rb", buffering=0) as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("metadata is not a regular file")
+        offset = max(0, info.st_size - METADATA_LIMIT)
+        if offset:
+            if not tail:
+                raise ValueError("metadata exceeds 64 KiB")
+            stream.seek(offset)
+        size = info.st_size - offset
+        data = stream.read(size)
+        if len(data) != size:
+            raise ValueError("incomplete metadata read")
+        if not tail:
+            after = os.fstat(stream.fileno())
+            if after.st_size != info.st_size or after.st_mtime_ns != info.st_mtime_ns:
+                raise ValueError("metadata changed during read")
+    # With a nonzero offset the first line may begin before the read window.
+    return data.partition(b"\n")[2] if offset else data
 
 
 def probe(args, *, git=False):
@@ -4398,7 +4478,8 @@ def pressure(axis):
             kind, *fields = line.split()
             result[kind] = {key: int(value) if key == "total" else float(value)
                             for key, value in (field.split("=", 1) for field in fields)}
-        if "some" not in result or not {"avg10", "avg60", "avg300", "total"} <= result["some"].keys():
+        if ("some" not in result or not {"avg10", "avg60", "avg300", "total"} <= result["some"].keys()
+                or not all(nonnegative_number(v) for fields in result.values() for v in fields.values())):
             raise ValueError("invalid pressure")
         return result
     except (OSError, ValueError):
@@ -4458,6 +4539,15 @@ def receipt_integer(value):
     return type(value) is int and value >= 0
 
 
+def nonnegative_number(value):
+    if type(value) not in (int, float) or value < 0:
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
 def receipt_finite(value):
     if isinstance(value, float):
         return math.isfinite(value)
@@ -4471,19 +4561,7 @@ def receipt_finite(value):
 def reclaim_receipt():
     source = "~/.local/state/workbay/vm-reclaim/last-run.json"
     try:
-        descriptor = os.open(Path.home() / ".local/state/workbay/vm-reclaim/last-run.json",
-                             os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except FileNotFoundError:
-        return {"state": "unknown", "reason": "last_run_missing"}
-    except OSError:
-        return {"state": "unknown", "reason": "invalid_receipt"}
-    try:
-        with os.fdopen(descriptor, "rb") as stream:
-            info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_size > 65536:
-                raise ValueError("receipt must be a regular file of at most 64 KiB")
-            data = stream.read(65536)
-        value = json.loads(data)
+        value = json.loads(read_metadata(Path.home() / ".local/state/workbay/vm-reclaim/last-run.json"))
         if (
             not isinstance(value, dict)
             or type(value.get("schema")) is not int or value["schema"] != 1
@@ -4526,8 +4604,215 @@ def reclaim_receipt():
                 **{key: value[key] for key in ("outcome", "trigger", "started_at", "finished_at",
                     "reclaimed", "recovered", "bytes_freed", "df_free_before", "df_free_after", "counts")},
                 "age_seconds": age, "starved": starved, "alarms": alarms, "alarms_scope": "last_run_receipt"}
-    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+    except FileNotFoundError:
+        return {"state": "unknown", "reason": "last_run_missing"}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError):
         return {"state": "unknown", "reason": "invalid_receipt"}
+
+
+def reclaim_starved(reclaim):
+    return "reclaim_starved" in reclaim["alarms"] if reclaim["state"] == "known" else None
+
+
+def acx_fields(source, section, keys):
+    fields = source.get(section, {})
+    if not isinstance(fields, dict):
+        raise ValueError("invalid ACX section")
+    result = {}
+    for key in keys:
+        value = fields.get(key)
+        if value is None:
+            continue
+        if key in ACX_COUNT_FIELDS:
+            valid = receipt_integer(value) and value <= (1 << 63) - 1
+        else:
+            valid = nonnegative_number(value)
+        if not valid:
+            raise ValueError("invalid ACX metric")
+        result[key] = value
+    return result
+
+
+def read_acx(path, *, observed_at=None):
+    if remaining() <= 0.25:
+        return {}, {}
+    try:
+        source = json.loads(read_metadata(path))
+        if not isinstance(source, dict) or not receipt_finite(source):
+            return {}, {}
+        observed = {}
+        if observed_at is not None:
+            stamp = source.get("observed_at")
+            if not isinstance(stamp, str) or not 0 <= observed_at - receipt_time(stamp) <= ACX_PROBE_MAX_AGE_SECONDS:
+                return {}, {}
+            observed = acx_fields(source, "observed", ACX_OBSERVED_FIELDS)
+        return acx_fields(source, "reserved", ACX_RESERVED_FIELDS), observed
+    except (OSError, ValueError, OverflowError, RecursionError):
+        return {}, {}
+
+
+def available_capacity(value, reserve, unit, digits):
+    if value is None:
+        return None
+    try:
+        return max(0.0, round(value / unit - (reserve or 0.0), digits))
+    except OverflowError:
+        return None
+
+
+def acx_bulkhead(doc):
+    config_path = Path(os.environ.get("WORKBAY_ACX_BULKHEAD_CONFIG",
+                                      str(Path.home() / ".config/workbay/acx-bulkhead.json")))
+    probe_path = Path(os.environ.get("WORKBAY_ACX_BULKHEAD_PROBE", "/run/acx/bulkhead.json"))
+    configured, _ = read_acx(config_path)
+    reported, metrics = read_acx(probe_path, observed_at=receipt_time(doc["observed_at"]))
+    reserved = {**dict.fromkeys(ACX_RESERVED_FIELDS), **reported, **configured}
+    observed = {**dict.fromkeys(ACX_OBSERVED_FIELDS), **metrics}
+
+    cpu_count = os.cpu_count()
+    cpu_deduction = reserved["cpu_cores"]
+    if cpu_deduction is None and doc["load"] is not None:
+        cpu_deduction = doc["load"][0]
+    cpu_available = None
+    if receipt_integer(cpu_count) and cpu_count > 0 and cpu_deduction is not None:
+        cpu_available = available_capacity(cpu_count, cpu_deduction, 1, 2)
+    ram_available = available_capacity(doc["mem_available_bytes"], reserved["ram_mib"], 2**20, 1)
+    root_free = next((row["available_bytes"] for row in doc["df"] or [] if row["mount"] == "/"), None)
+    disk_free = available_capacity(root_free, reserved["disk_gib"], 2**30, 2)
+    starved = reclaim_starved(doc["reclaim"])
+    if starved or (disk_free is not None and disk_free < 10.0):
+        verdict, limiting = "defer", "disk"
+    elif ram_available is not None and ram_available < 2048.0:
+        verdict, limiting = "defer", "memory"
+    elif disk_free is not None and ram_available is not None:
+        verdict, limiting = "allow", None
+    else:
+        verdict, limiting = "unknown", None
+    remainder = dict(cpu_available_cores=cpu_available, ram_available_mib=ram_available, disk_free_gib=disk_free,
+                     reclaim_starved=starved, admission_verdict=verdict, limiting_resource=limiting)
+    for field, axis in (("cpu", "cpu"), ("mem", "memory"), ("io", "io")):
+        psi = doc["psi"][axis]
+        remainder[field + "_psi_some"] = psi["some"]["avg10"] if psi is not None else None
+    complete = (all(value is not None for value in (*reserved.values(), *observed.values()))
+                and all(value is not None for key, value in remainder.items() if key != "limiting_resource")
+                and verdict != "unknown")
+    return dict(observed_at=doc["observed_at"], reserved=reserved, observed=observed, vm_remainder=remainder,
+                state="fresh" if complete else "unknown", reason=None if complete else "incomplete_probe")
+
+
+def reclaim_rates(observed_at):
+    if remaining() <= 0.25:
+        return None, None
+    try:
+        data = read_metadata(Path.home() / ".local/state/workbay/vm-reclaim/receipts.jsonl", tail=True)
+    except (OSError, ValueError):
+        return None, None
+
+    samples = []
+    for line in data.split(b"\n"):
+        try:
+            row = json.loads(line)
+            if (not isinstance(row, dict) or not isinstance(row.get("finished_at"), str)
+                    or not all(receipt_integer(row.get(key)) for key in
+                               ("df_free_before", "df_free_after", "bytes_freed"))
+                    or not receipt_finite(row)):
+                continue
+            finished = receipt_time(row["finished_at"])
+            if 0 <= observed_at - finished <= 24 * 3600:
+                samples.append((finished, row["df_free_after"], row["bytes_freed"]))
+        except (OSError, ValueError, OverflowError, RecursionError):
+            continue
+    if len(samples) < 2:
+        return None, None
+    samples.sort(key=lambda sample: sample[0])
+    first, last = samples[0], samples[-1]
+    span = last[0] - first[0]
+    if span < 180:
+        return None, None
+    hours = span / 3600
+    freed_after_first = sum(sample[2] for sample in samples[1:])
+    try:
+        growth = (first[1] - last[1] + freed_after_first) / hours
+        reap_rate = (first[2] + freed_after_first) / hours
+    except OverflowError:
+        return None, None
+    if not math.isfinite(growth) or not math.isfinite(reap_rate):
+        return None, None
+    return growth, reap_rate
+
+
+def reclaim_custody(doc):
+    jobs_known = doc["held_job_dirs_state"] == "known"
+    sandboxes_known = doc["sandboxes_state"] == "known"
+    processes_known = doc.get("processes_state") == "known"
+    complete = (jobs_known and sandboxes_known and processes_known
+                and not (doc["truncated"] or doc["held_job_dirs_truncated"]))
+    # Process membership carries paths under the inventory root. Custody keys use basenames.
+    live_sandboxes = {
+        Path(path).name
+        for process in doc.get("processes") or ()
+        for path in process.get("sandboxes") or ()
+    }
+    items = {}
+    for prefix, rows, age_field in (
+        ("job", doc["held_job_dirs"] or (), "age_seconds"),
+        ("sandbox", doc["sandboxes"] or (), "marker_age_seconds"),
+    ):
+        for row in rows:
+            age = row.get(age_field)
+            if not nonnegative_number(age):
+                complete = False
+                continue
+            task_ref = row.get("task_ref")
+            if prefix == "job":
+                key = "job:" + row["basename"]
+                size = row.get("bytes")
+                custody = "custody_held"
+                reason = row.get("reason") or row.get("verdict") or "held"
+                if not isinstance(task_ref, str) or not task_ref.strip():
+                    task_ref = None
+            else:
+                sandbox_name = Path(row["path"]).name
+                key = "sandbox:" + sandbox_name
+                size = row["bytes"] if row["bytes_state"] == "known" else None
+                holder, dirty = row["lock_holder_alive"], row["git_dirty"]
+                custody = "custody_held"
+                if holder == "yes":
+                    reason = "lock_holder_alive"
+                elif sandbox_name in live_sandboxes:
+                    reason = "live_process"
+                elif dirty == "yes":
+                    reason = "git_dirty"
+                elif holder != "no":
+                    reason = "lock_holder_unknown"
+                elif dirty != "no":
+                    reason = "git_dirty_unknown"
+                elif not processes_known:
+                    reason = "process_census_unknown"
+                else:
+                    custody, reason = "auto_reclaimable", None
+            if key in items:
+                continue
+            if len(items) == CUSTODY_ITEM_LIMIT:
+                complete = False
+                break
+            items[key] = dict(key=key, location="vm_sandbox", bytes=size if receipt_integer(size) else None,
+                              age_seconds=float(age), custody_state=custody, hold_reason=reason, task_ref=task_ref)
+
+    totals = dict.fromkeys(("auto_reclaimable", "custody_held"))
+    if complete:
+        for custody in totals:
+            sizes = [item["bytes"] for item in items.values() if item["custody_state"] == custody]
+            if None not in sizes:
+                totals[custody] = sum(sizes)
+    growth, reap_rate = reclaim_rates(receipt_time(doc["observed_at"]))
+    measurements = dict(auto_reclaimable_bytes=totals["auto_reclaimable"], custody_held_bytes=totals["custody_held"],
+                        reclaim_starved=reclaim_starved(doc["reclaim"]), disk_growth_bytes_per_hr=growth,
+                        reap_rate_bytes_per_hr=reap_rate)
+    fresh = all(value is not None for value in measurements.values())
+    return dict(observed_at=doc["observed_at"],
+                items=list(items.values()) if items or jobs_known or sandboxes_known else None,
+                state="fresh" if fresh else "unknown", **measurements)
 
 
 def holder_alive(pid):
@@ -4688,7 +4973,7 @@ except (OSError, ValueError):
     unknowns.add("mem_available_bytes")
 try:
     doc["load"] = [float(value) for value in read(proc / "loadavg").split()[:3]]
-    if len(doc["load"]) != 3:
+    if len(doc["load"]) != 3 or not all(nonnegative_number(value) for value in doc["load"]):
         raise ValueError("invalid load")
 except (OSError, ValueError):
     doc["load"] = None
@@ -4708,6 +4993,7 @@ try:
     doc["df"] = mounts
 except ValueError:
     unknowns.add("df")
+doc["acx_bulkhead"] = acx_bulkhead(doc)
 
 # Stream directory discovery; do not sort/materialize an unbounded root, follow
 # directory symlinks, or count missing/unreadable roots as healthy empty roots.
@@ -4953,8 +5239,9 @@ doc["job_processes_state"] = "unknown" if doc["jobs_truncated"] or doc["jobs_sta
 if doc["processes_state"] == "unknown":
     unknowns.add("processes")
 doc.update(truncated=truncation_reason is not None, truncation_reason=truncation_reason,
-           rows_emitted=len(doc["sandboxes"]), unknowns=sorted(unknowns),
-           elapsed_seconds=time.monotonic() - started)
+           rows_emitted=len(doc["sandboxes"]), unknowns=sorted(unknowns))
+doc["reclaim_custody"] = reclaim_custody(doc)
+doc["elapsed_seconds"] = time.monotonic() - started
 print(json.dumps(doc, allow_nan=False))
 raise SystemExit(3 if doc["truncated"] else 0)
 INVENTORY_PY
@@ -5419,11 +5706,19 @@ inventory)
     [ "$_inventory_json" = 1 ] || die "inventory requires --json"
     # Quote exports on stdin: SSH joins argv for a remote shell, so paths and
     # bounds must not become command text there. One SSH, including all probes.
-    _inventory_exports="$(printf 'export %q\n' \
-        "AGENT_ROOT=$AGENT_ROOT" \
-        "INVENTORY_DEADLINE_SECONDS=$_inventory_deadline" \
-        "INVENTORY_LIMIT=$_inventory_limit" \
-        "WORKBAY_REMOTE_AGENT_PROC_ROOT=${WORKBAY_REMOTE_AGENT_PROC_ROOT:-/proc}")"
+    _inventory_values=(
+        "AGENT_ROOT=$AGENT_ROOT"
+        "INVENTORY_DEADLINE_SECONDS=$_inventory_deadline"
+        "INVENTORY_LIMIT=$_inventory_limit"
+        "WORKBAY_REMOTE_AGENT_PROC_ROOT=${WORKBAY_REMOTE_AGENT_PROC_ROOT:-/proc}"
+    )
+    if [ -n "${WORKBAY_ACX_BULKHEAD_CONFIG+x}" ]; then
+        _inventory_values+=("WORKBAY_ACX_BULKHEAD_CONFIG=$WORKBAY_ACX_BULKHEAD_CONFIG")
+    fi
+    if [ -n "${WORKBAY_ACX_BULKHEAD_PROBE+x}" ]; then
+        _inventory_values+=("WORKBAY_ACX_BULKHEAD_PROBE=$WORKBAY_ACX_BULKHEAD_PROBE")
+    fi
+    _inventory_exports="$(printf 'export %q\n' "${_inventory_values[@]}")"
     _inventory_src="$(declare -f _remote_inventory)"
     _inventory_rc=0
     "${SSH[@]}" bash -s <<INVENTORY_EOF || _inventory_rc=$?
@@ -9258,7 +9553,8 @@ rescue|rescue-confirm)
     done
     [ "$#" = 9 ] && [ "$1" = --job-id ] && [ "$3" = --attempt ] &&
         [ "$5" = --lane-key ] && [ "$7" = --base ] || die "invalid rescue arguments"
-    [[ "$2" =~ ^j[0-9a-f]{20}$ && "$4" =~ ^(0|[1-9][0-9]*)$ &&
+    _job_attempt_re='^(0|[1-9][0-9]*)$'
+    [[ "$2" =~ ^j[0-9a-f]{20}$ && "$4" =~ $_job_attempt_re &&
        "$6" =~ ^[A-Za-z0-9][A-Za-z0-9-]*-[0-9a-f]{8}$ &&
        ( -z "$8" || "$8" =~ ^[0-9a-f]{40}$ ) ]] || die "invalid rescue identity"
     _rescue_confirm=
@@ -9613,11 +9909,26 @@ COLLECT_STAMP_EOF
 cancel)
     exec </dev/null
     JOB_ID=""
+    # Issue #26: --client-timeout marks a cancel sent because the client
+    # stopped waiting. A job still queued, unstarted and unfenced on the VM
+    # is then kept: stdout carries outcome=queued_wait_timeout and the exit
+    # is 75. --cancel-on-timeout asks for the ordinary cancel anyway. A plain
+    # cancel is unchanged (CANCEL_ORIGIN=explicit).
+    _cancel_client_timeout=0
+    _cancel_on_timeout=0
     while [ "$#" -gt 0 ]; do
         case "$1" in
             --job-id)
                 JOB_ID="${2:-}"
                 shift 2
+                ;;
+            --client-timeout)
+                _cancel_client_timeout=1
+                shift
+                ;;
+            --cancel-on-timeout)
+                _cancel_on_timeout=1
+                shift
                 ;;
             *) die "unknown arg: $1" ;;
         esac
@@ -9626,12 +9937,21 @@ cancel)
     if ! [[ "$JOB_ID" =~ ^j[0-9a-f]{20}$ ]]; then
         die "invalid --job-id (need j + 20 lowercase hex)"
     fi
+    if [ "$_cancel_on_timeout" = 1 ] && [ "$_cancel_client_timeout" != 1 ]; then
+        die "cancel_on_timeout_requires_client_timeout: --cancel-on-timeout is valid only with --client-timeout"
+    fi
+    CANCEL_ORIGIN=explicit
+    if [ "$_cancel_client_timeout" = 1 ]; then
+        CANCEL_ORIGIN=client_timeout
+        [ "$_cancel_on_timeout" != 1 ] || CANCEL_ORIGIN=client_timeout_cancel
+    fi
     _JOB_OPS_SRC="$(declare -f _lane_scope_cgroup_members _remote_job_ops)"
     _cancel_rc=0
     # shellcheck disable=SC2029
     "${SSH[@]}" env \
         "AGENT_ROOT=${AGENT_ROOT}" \
         "JOB_ID=${JOB_ID}" \
+        "CANCEL_ORIGIN=${CANCEL_ORIGIN}" \
         "REMOTE_JOB_OP=cancel" \
         bash -s <<CANCEL_EOF || _cancel_rc=$?
 set -euo pipefail
@@ -9639,7 +9959,12 @@ ${_JOB_OPS_SRC}
 _remote_job_ops
 CANCEL_EOF
     if [ "$_cancel_rc" -ne 0 ]; then
-        echo "remote_agent: cancel_failed rc=${_cancel_rc}" >&2
+        if [ "$_cancel_rc" -eq 75 ] && [ "$CANCEL_ORIGIN" = client_timeout ]; then
+            # Kept queued, or a VM lock was busy: either way nothing was cancelled.
+            echo "remote_agent: cancel_deferred rc=75 origin=client_timeout" >&2
+        else
+            echo "remote_agent: cancel_failed rc=${_cancel_rc}" >&2
+        fi
         exit "$_cancel_rc"
     fi
     ;;
@@ -9658,6 +9983,7 @@ submit|build)
     REVIEW_KIND="implement" REVIEW_SUBJECT_BRANCH="" CANON_PROPOSAL_PATH=""
     JOB_ID=""
     JOB_ATTEMPT=null
+    _job_attempt_re='^(0|[1-9][0-9]*)$'
     AGENT_SPEC_ENABLED=0
     AGENT_SPEC_BIN="" AGENT_SPEC_STDIN="/dev/null" AGENT_SPEC_STDOUT="{result_file}"
     AGENT_SPEC_STDERR="{run_log}" AGENT_SPEC_PATH_PREPEND="" AGENT_SPEC_CLOSE_FDS="9"
@@ -9685,7 +10011,7 @@ submit|build)
             --agent-spec) AGENT_SPEC="${2:-}"; shift 2 ;;
             --job-id) JOB_ID="${2:-}"; shift 2 ;;
             --job-attempt)
-                [[ "${2:-}" =~ ^(0|[1-9][0-9]*)$ ]] || die "invalid --job-attempt"
+                [[ "${2:-}" =~ $_job_attempt_re ]] || die "invalid --job-attempt"
                 JOB_ATTEMPT="$2"; shift 2 ;;
             --model|--max-turns|--effort)
                 die "--agent-spec required; legacy $1 is removed (implementation note S4)"
@@ -16170,7 +16496,7 @@ git config user.email sandbox@grok.invalid
 git config user.name grok-sandbox
 # Keep sandbox-runtime files out of git so grok's own 'git add -A' cannot
 # sweep the brief/schema/logs/marker into its commit and pollute the returned patch.
-printf '%s\n' .brief.md .schema.json .agent-result.json .grok-result.json .agent-phases.json .grok-phases.json .grok-run.log .grok-debug.log .grok-selfverify.json .grok-selfverify.log .venv .workbay-lane-sandbox .workbay-source-provenance .agent-stream.jsonl .review/ > .git/info/exclude
+printf '%s\n' .brief.md .schema.json .agent-result.json .grok-result.json .agent-phases.json .grok-phases.json .grok-run.log .grok-debug.log .grok-selfverify.json .grok-selfverify.log .venv .workbay-lane-sandbox .workbay-source-provenance .agent-stream.jsonl .review/ .workbay/review/ > .git/info/exclude
 git add -A
 # Re-stage the verified source manifest with force so a source-tracked path
 # remains tracked even when the archived .gitignore now matches it. Gate-owned
@@ -17996,8 +18322,10 @@ if [ -n '${SELFVERIFY_CMD_B64}' ] && command -v base64 >/dev/null 2>&1 && comman
         # Open capture files within the timeout, without following links or blocking
         # on command-controlled FIFOs. Validate descriptors before truncating.
         _sv_scope_started="\$SBX/.grok-selfverify.scope-started"
+        # TEST_CMD temp files land in this run's RUN_TMPDIR when it is still a
+        # real directory, so TEARDOWN_RUN_TMPDIR removes them with the run.
         _sv_run_capture() {
-            ( cd "\$SBX" && PATH="\$HOME/.local/bin:\$SBX/.venv/bin:\$PATH" VIRTUAL_ENV="\$SBX/.venv" WORKBAY_ORIGIN_GUARD_NONCE="\$_sv_guard_nonce" "\$@" </dev/null 9>&- )
+            ( cd "\$SBX" && { [ -z "\${_ra_run_tmp:-}" ] || [ -L "\$_ra_run_tmp" ] || [ ! -d "\$_ra_run_tmp" ] || export TMPDIR="\$_ra_run_tmp" TMP="\$_ra_run_tmp" TEMP="\$_ra_run_tmp"; } && PATH="\$HOME/.local/bin:\$SBX/.venv/bin:\$PATH" VIRTUAL_ENV="\$SBX/.venv" WORKBAY_ORIGIN_GUARD_NONCE="\$_sv_guard_nonce" "\$@" </dev/null 9>&- )
         }
         _sv_capture_python_code='
 import os, stat, sys
@@ -18263,9 +18591,12 @@ HARVEST_GITDIR_UNSAFE=0
 # Owned by this script, never the login environment: the EXIT hook removes
 # these format-patch tmp files, and a non-empty _RA_SIG (set only by the
 # TERM/HUP/INT traps) tells it the run was signal-killed, so it skips TEST_CMD.
+# _ra_run_tmp is set only by RUN_TMPDIR below, so an inherited value can never
+# name a directory for TEARDOWN_RUN_TMPDIR to remove.
 _ok_patch_tmp=''
 _salv_tmp=''
 _RA_SIG=''
+_ra_run_tmp=''
 # The .git writable_roots grant is the FULL gitdir. Neutralize hook/config
 # injection and fail-closed on object-lookup redirects before any harvest git
 # (rev-parse / diff / format-patch) runs as the gate user outside seatbelt.
@@ -18694,6 +19025,41 @@ _remote_agent_exit_hook() {
     _emit_phases_record || true
     _retain_attempt_evidence || true
     _lane_clear_live_lease
+    # BEGIN TEARDOWN_RUN_TMPDIR
+    # Last step, POSIX sh. Removes only the per-run dir RUN_TMPDIR made in this
+    # body (the state block resets _ra_run_tmp, so an inherited value never
+    # reaches rm), and only while it and its parent are real directories: a
+    # link swapped in is never followed, rm gets the name without a trailing
+    # slash and so unlinks a link rather than traversing it.
+    # A signal-killed run never calls rm. The stop that sent the signal waits
+    # only 10 s (timeout 10 systemctl --user stop) and the clamp above already
+    # spends up to 8 s of it, while the agent may still be writing here from
+    # its own scope. A removal that overran would turn cancel into
+    # cancel_timeout after cancel.fence, with no receipt and no scope drain.
+    # The signal path therefore names the leftover and leaves the stamped
+    # directory to the /tmp reaper, the same fallback a SIGKILL leaves
+    # [RES-02][RES-07]. Only an unsignalled exit removes it, under
+    # timeout -k 1 20 and without crossing file systems.
+    if [ -n "\${_ra_run_tmp:-}" ]; then
+        _ra_run_tmp_parent="\${_ra_run_tmp%/*}"
+        if [ ! -e "\$_ra_run_tmp" ] && [ ! -L "\$_ra_run_tmp" ]; then
+            :
+        elif [ -L "\$_ra_run_tmp" ] || [ ! -d "\$_ra_run_tmp" ] || [ -L "\$_ra_run_tmp_parent" ] || [ ! -d "\$_ra_run_tmp_parent" ]; then
+            echo "remote_agent: run_tmpdir_cleanup_skipped reason=not_a_directory path=\$_ra_run_tmp" >&2 || :
+        elif [ -n "\${_RA_SIG:-}" ] || [ -n "\${_ra_settle_deadline:-}" ]; then
+            echo "remote_agent: run_tmpdir_cleanup_incomplete reason=signal_deferred rc=\$_ra_rc path=\$_ra_run_tmp" >&2 || :
+        else
+            # rm only ever runs under timeout: without timeout the call fails
+            # (rc 127) and the directory is named and left, never removed unbounded.
+            _ra_rm_rc=0
+            timeout -k 1 20 rm -rf --one-file-system -- "\$_ra_run_tmp" 2>/dev/null || _ra_rm_rc=\$?
+            if [ "\$_ra_rm_rc" -ne 0 ] || [ -e "\$_ra_run_tmp" ] || [ -L "\$_ra_run_tmp" ]; then
+                echo "remote_agent: run_tmpdir_cleanup_incomplete reason=rm_failed rc=\$_ra_rm_rc path=\$_ra_run_tmp" >&2 || :
+            fi
+        fi
+        _ra_run_tmp=''
+    fi
+    # END TEARDOWN_RUN_TMPDIR
 }
 # Replace the post-outbox EXIT trap so salvage/diagnostics run on the way out.
 # Bash EXIT traps replace (do not stack); phases emit remains first-class.
@@ -18898,6 +19264,31 @@ if [ '${AGENT_SPEC_ENABLED}' = 1 ]; then
         unset _lane_scratch_root
     fi
     # END LANE_SCRATCH_ROOT
+    # BEGIN RUN_TMPDIR
+    # A fresh directory per run inside the locked lane scratch root; mktemp -d
+    # creates it 0700. It is the agent TMPDIR/TMP/TEMP and the off-box
+    # self-verify TEST_CMD TMPDIR, and TEARDOWN_RUN_TMPDIR removes it at the
+    # end of the EXIT hook on an unsignalled exit. Its stamp carries pid= (the
+    # key the /tmp reaper parses) and owner_pid=, unit= and dispatch_nonce= so
+    # a leftover is attributable.
+    # A leftover stays inside the stamped lane root, which that reaper reclaims
+    # once its owner is dead and the tree is idle [RES-07]. Without a lane
+    # scratch root nothing is made here; a mktemp failure is named and the
+    # agent keeps the lane root as before [AGT-10].
+    if [ -n "\${_lane_scratch_root:-}" ]; then
+        _ra_run_tmp_new=''
+        if _ra_run_tmp_new="\$(mktemp -d "\$_lane_scratch_root/run.XXXXXX" 2>/dev/null)" \
+                && [ -n "\$_ra_run_tmp_new" ] && [ -d "\$_ra_run_tmp_new" ] && [ ! -L "\$_ra_run_tmp_new" ]; then
+            _ra_run_tmp="\$_ra_run_tmp_new"
+            _ra_run_tmp_pid=\$\$
+            if ! ( set -C; printf 'lane_key=${LANE_KEY}\npid=%s\nowner_pid=%s\nunit=${LANE_UNIT}\ndispatch_nonce=${DISPATCH_NONCE}\n' "\$_ra_run_tmp_pid" "\$_ra_run_tmp_pid" >"\$_ra_run_tmp/.workbay-scratch" ) 2>/dev/null; then
+                echo "remote_agent: run_tmpdir_stamp_failed path=\$_ra_run_tmp" >&2
+            fi
+        else
+            echo "remote_agent: run_tmpdir_unavailable reason=mktemp_failed path=\$_lane_scratch_root" >&2
+        fi
+    fi
+    # END RUN_TMPDIR
     # BEGIN BOUNDARY_RUNTIME_SELECT
     # The codex handshake and the analysis classifier/harvest import WorkBay.
     # They all run in the one interpreter the shared resolver verifies, never
@@ -19128,12 +19519,15 @@ ${AGENT_SPEC_ENV_FILE}
         export UV_CACHE_DIR="\$SBX_UV_CACHE"
         export PATH="\$SBX/.venv/bin:\$PATH"
         export VIRTUAL_ENV="\$SBX/.venv"
-        # Agent-only temp dir: the lane's own scratch root, never the shared VM
-        # /tmp. Unset when the root was refused, so nothing is exported.
+        # Agent-only temp dir: this run's RUN_TMPDIR inside the lane's own
+        # scratch root (the root itself when that dir could not be made), never
+        # the shared VM /tmp. Unset when the root was refused, so nothing is
+        # exported.
         if [ -n "\${_lane_scratch_root:-}" ]; then
-            export TMPDIR="\$_lane_scratch_root"
-            export TMP="\$_lane_scratch_root"
-            export TEMP="\$_lane_scratch_root"
+            _ra_agent_tmp="\${_ra_run_tmp:-\$_lane_scratch_root}"
+            export TMPDIR="\$_ra_agent_tmp"
+            export TMP="\$_ra_agent_tmp"
+            export TEMP="\$_ra_agent_tmp"
         fi
         # END AGENT_SPEC_ENV_LAUNCH
         export WORKBAY_NATIVE_REVIEW_KIND='${REVIEW_KIND}'

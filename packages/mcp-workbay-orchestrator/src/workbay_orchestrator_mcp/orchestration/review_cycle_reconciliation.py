@@ -41,7 +41,7 @@ from dataclasses import asdict, replace
 from pathlib import Path
 from urllib.parse import quote
 
-from workbay_handoff_mcp.enums import LIVE_LANE_STATUSES, TERMINAL_LANE_STATUSES
+from workbay_handoff_mcp.enums import LIVE_LANE_STATUSES
 
 from . import review_cycle_dispatch as cycle
 from .invocation_disposition import DispositionHold
@@ -58,7 +58,6 @@ from .review_cycle_ledger import (
 )
 
 _SHA = re.compile(r"[0-9a-f]{64}")
-_TERMINAL = TERMINAL_LANE_STATUSES | {"landed"}
 
 
 class EvidenceHold(_Hold):

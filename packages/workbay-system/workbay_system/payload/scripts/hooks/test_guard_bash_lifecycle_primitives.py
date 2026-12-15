@@ -626,3 +626,21 @@ def test_merge_bypass_prefix_still_works(merge_repo: Path) -> None:
         env={"CLAUDE_PROJECT_DIR": str(merge_repo)},
     )
     assert result.returncode == 0
+
+@pytest.mark.parametrize("error", [None, "handoff_active_missing"])
+def test_raw_commit_advice_clean_negative(monkeypatch: pytest.MonkeyPatch, error: str | None) -> None:
+    import runpy
+
+    hook = runpy.run_path(str(HOOK_SCRIPT))
+    remedy = hook["_contextual_commit_remedy"]
+    scope = remedy.__globals__
+    monkeypatch.setitem(scope, "_commit_uses_payload_checkout", lambda _segments: True)
+    responses = iter([
+        subprocess.CompletedProcess([], 0, "main\n", ""),
+        subprocess.CompletedProcess([], 0, "/checkout\n", ""),
+        subprocess.CompletedProcess([], 0, json.dumps(["none", error]), ""),
+    ])
+    monkeypatch.setitem(scope, "_bounded_probe", lambda _argv, _timeout: next(responses))
+    advice = remedy([["git", "commit"]])
+    assert "maint-start" in advice
+    assert "Active task lookup unavailable" not in advice

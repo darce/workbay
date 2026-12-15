@@ -11,7 +11,6 @@ mcp_tools:
 - retrieve_memory
 - get_handoff_state
 - set_handoff_state
-- render_handoff
 tdd_gate: true
 scope: harness
 generator:

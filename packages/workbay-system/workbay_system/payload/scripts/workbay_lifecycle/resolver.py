@@ -73,9 +73,10 @@ def canonical_workspace_root(repo: Path | None = None) -> Path | None:
     """Return the primary worktree path even from a linked worktree.
 
     Resolves ``git rev-parse --git-common-dir`` and returns its parent
-    directory. The primary worktree owns ``CURRENT_TASK.json`` and the
-    handoff DB; linked worktrees must thread this path back to the
-    canonical state instead of writing to their own ``.task-state``.
+    directory. The primary worktree owns the handoff DB
+    (``.task-state/handoff.db``); linked worktrees must thread this path
+    back to the canonical state instead of writing to their own
+    ``.task-state``.
     """
     start = Path(repo) if repo is not None else Path.cwd()
     proc = _run_git(start, "rev-parse", "--git-common-dir")

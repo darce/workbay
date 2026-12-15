@@ -7,10 +7,11 @@ import hashlib
 import json
 import os
 import sys
+from collections import Counter
 from collections.abc import Iterable
 from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import TYPE_CHECKING, Any, Callable, Mapping
 
 from workbay_protocol import REPO_URL
 from workbay_protocol.release_store import InvalidHarnessError
@@ -51,6 +52,9 @@ from workbay_bootstrap.subcommands import (
     update,
     validate_overrides,
 )
+
+if TYPE_CHECKING:
+    from workbay_bootstrap.operator_permissions import _PackagedSync, _Snapshot
 
 # implementation note: CLI default flips to ``minimal``. The library
 # ``install()`` API keeps ``profile="all"`` for back-compat with
@@ -246,9 +250,7 @@ def _advise_optional_mcp_availability(
                     prior_pythonpath = os.environ.get("PYTHONPATH", "")
                     spawn_env = {
                         **os.environ,
-                        "PYTHONPATH": (
-                            f"{shim_dir}{os.pathsep}{prior_pythonpath}" if prior_pythonpath else shim_dir
-                        ),
+                        "PYTHONPATH": (f"{shim_dir}{os.pathsep}{prior_pythonpath}" if prior_pythonpath else shim_dir),
                     }
                     orig_popen = subprocess.Popen
                     subprocess.Popen = _popen_with_dir_fd(orig_popen, extra_fds, child_dir_fd)
@@ -502,7 +504,10 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     remote_opt.add_argument(
-        "--no-remote", dest="execution_mode", action="store_const", const="local_ok",
+        "--no-remote",
+        dest="execution_mode",
+        action="store_const",
+        const="local_ok",
         help="Record local execution permission in the bootstrap ledger.",
     )
     emb_opt = p_install.add_mutually_exclusive_group()
@@ -751,6 +756,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_permissions = sub.add_parser(
         "permissions-audit",
+        allow_abbrev=False,
         help=(
             "Lint .claude/settings.local.json against the managed Claude "
             "permission policy. Prints findings. --propose writes a pruned "
@@ -779,6 +785,139 @@ def _build_parser() -> argparse.ArgumentParser:
             "settings.local.json."
         ),
     )
+    p_permissions.add_argument(
+        "--harness",
+        choices=("claude", "agy", "all"),
+        default="claude",
+        help=(
+            "Which permission file to lint. 'claude' (default) lints .claude/settings.local.json; "
+            "'agy' lints ~/.gemini/antigravity-cli/settings.json read-only (broad mcp(<server>/*) "
+            "allows and missing deny/ask guards); 'all' does both."
+        ),
+    )
+    p_permissions.add_argument(
+        "--agy-settings-path",
+        type=Path,
+        default=None,
+        help=(
+            "Antigravity settings file to lint with --harness agy or all (defaults to "
+            "~/.gemini/antigravity-cli/settings.json); refused with --harness claude."
+        ),
+    )
+
+    # allow_abbrev=False: an abbreviation such as ``--a`` must never reach ``--apply``.
+    p_perm_root = sub.add_parser(
+        "permissions",
+        allow_abbrev=False,
+        help="Project the semantic permission policy into harness permission files.",
+    )
+    perm_sub = p_perm_root.add_subparsers(dest="permissions_command", required=True)
+    p_perm_sync = perm_sub.add_parser(
+        "sync",
+        allow_abbrev=False,
+        help=(
+            "Preview (default) or --apply a harness permission projection. Never writes without --apply; "
+            "--harness agy defaults to --scope mcp because its target is machine-global."
+        ),
+        description=(
+            "Preview (default) or apply the semantic permission policy for one harness. "
+            "agy writes ~/.gemini/antigravity-cli/settings.json (monotonic merge, user rules kept); "
+            "cursor writes <target>/.cursor/cli.json; claude previews the repo-managed "
+            ".claude/settings.json (workbay repair writes it); all reports every harness's projection, "
+            "including typed unsupported_by_harness and error receipts. agy (and the machine-global "
+            "receipts of all) always use the installed WorkBay policy, never the target repository's own "
+            "config/permissions/policy.json; every result reports its policy source."
+        ),
+    )
+    p_perm_sync.add_argument(
+        "--harness",
+        required=True,
+        choices=("agy", "agy-cli", "claude", "claude-code", "cursor", "all"),
+        help="Harness to project: agy, claude, cursor, or all.",
+    )
+    p_perm_sync.add_argument(
+        "--scope",
+        choices=("mcp", "global-safe", "all"),
+        default=None,
+        help=(
+            "Rule scope. Defaults to the harness default: 'mcp' for agy and cursor, 'all' for claude. "
+            "agy 'all' projects repo-local shell/file rules into a machine-global file."
+        ),
+    )
+    p_perm_sync.add_argument(
+        "--servers",
+        default=None,
+        help=(
+            "Comma-separated MCP server ids (^[a-z0-9][a-z0-9-]{0,63}$), each governed by the policy or an "
+            "installed package fragment; anything else exits 2 for every harness. claude and cursor "
+            "(repo-scoped) always keep the core WorkBay servers and add the requested governed servers, "
+            "defaulting to the target's registered servers. agy (machine-global) projects exactly the "
+            "requested servers, defaulting to every governed server (installed fragments included)."
+        ),
+    )
+    p_perm_sync.add_argument(
+        "--apply",
+        action="store_true",
+        help="Write the change (agy and cursor only). Without it nothing is written.",
+    )
+    p_perm_sync.add_argument(
+        "--settings-path",
+        type=Path,
+        default=None,
+        help="agy only: settings file to sync (defaults to ~/.gemini/antigravity-cli/settings.json).",
+    )
+    p_perm_sync.add_argument(
+        "--target",
+        type=Path,
+        default=None,
+        help="Repository whose policy and repo-scoped files are used (defaults to cwd).",
+    )
+    p_perm_sync.add_argument(
+        "--json",
+        action="store_true",
+        dest="emit_json",
+        help="Print the sync report as JSON.",
+    )
+    p_perm_sync.add_argument(
+        "--include-operator-policy",
+        action="store_true",
+        help="Project the machine-local operator template after the packaged sync succeeds.",
+    )
+    p_perm_sync.add_argument(
+        "--operator-template",
+        type=Path,
+        help="Override the template path for --include-operator-policy.",
+    )
+
+    p_perm_operator = perm_sub.add_parser(
+        "sync-operator",
+        allow_abbrev=False,
+        help="Project a machine-local operator template into native harness settings.",
+    )
+    p_perm_operator.add_argument(
+        "--harness", default="all", choices=("agy", "agy-cli", "claude", "claude-code", "cursor", "all")
+    )
+    p_perm_operator.add_argument(
+        "--template",
+        type=Path,
+        help="Defaults to WORKBAY_OPERATOR_PERMISSIONS_TEMPLATE or ~/.config/workbay/operator-permissions.template.json.",
+    )
+    p_perm_operator.add_argument(
+        "--target", type=Path, help="Consumer root for repo-scoped Cursor and optional Claude Code settings."
+    )
+    p_perm_operator.add_argument(
+        "--settings-path", type=Path, help="agy only: settings file to sync instead of the default."
+    )
+    p_perm_operator.add_argument(
+        "--include-repo-claude-local", action="store_true", help="Also project into the target's Claude local settings."
+    )
+    operator_mode = p_perm_operator.add_mutually_exclusive_group()
+    operator_mode.add_argument(
+        "--init-template", action="store_true", help="Create a private starter template if absent."
+    )
+    operator_mode.add_argument("--apply", action="store_true", help="Apply the operator projection.")
+    operator_mode.add_argument("--dry-run", action="store_true", help="Preview the projection (the default).")
+    p_perm_operator.add_argument("--json", action="store_true", dest="emit_json", help="Print the report as JSON.")
 
     p_update = sub.add_parser(
         "update",
@@ -1475,6 +1614,422 @@ def _report_preserved_mcp(forms: tuple[str, ...]) -> None:
     print(f"mcp: preserved managed MCP registrations ({', '.join(forms)}). Pass --mcp-servers default to reset.")
 
 
+def _parse_server_csv(raw: str | None) -> list[str] | None:
+    """Split ``--servers``; ``None`` keeps the harness default, an empty list is refused by the caller."""
+    if raw is None:
+        return None
+    return [name.strip() for name in raw.split(",") if name.strip()]
+
+
+def _run_permissions_sync(args: argparse.Namespace) -> int:
+    """``permissions sync``: exit 0 on a preview or apply, 1 on a refused file/policy, 2 on a refused request.
+
+    Under ``--harness all`` the full report is still printed when a harness
+    yields an ``error`` receipt, and the exit code is then 1.
+    """
+    from workbay_bootstrap.agy_permissions import AgyPermissionSyncError, PermissionLockBusyError
+    from workbay_bootstrap.harness_permissions import (
+        CURSOR_CLI_PERMISSIONS_PATH,
+        CURSOR_PERMISSIONS_SIDECAR_PATH,
+        PermissionProjectionError,
+    )
+    from workbay_bootstrap.operator_permissions import OperatorPermissionsSyncError, _require_boolean_flags
+    from workbay_bootstrap.permission_audit import agy_settings_display_paths, redact_untrusted_text
+    from workbay_bootstrap.subcommands import PermissionsSyncError, permissions_sync
+
+    servers = _parse_server_csv(args.servers)
+    if servers == []:
+        print("permissions sync: --servers needs at least one MCP server name", file=sys.stderr)
+        return 2
+    target: Path | None = None
+    try:
+        _require_boolean_flags(apply=args.apply, include_operator_policy=args.include_operator_policy)
+        target = _resolve_target(args.target)
+        if args.include_operator_policy:
+            packaged, operator_report, rc = _combined_permissions_sync(args, target, servers)
+            report = _combined_permissions_receipt(packaged, operator_report, alternate=args.settings_path is not None)
+            if args.emit_json:
+                print(json.dumps(report, indent=2), file=sys.stdout)
+            else:
+                for result in report["results"]:
+                    for line in _private_permissions_lines(result):
+                        print(line, file=sys.stdout)
+                for line in _operator_permissions_lines(operator_report):
+                    print(line, file=sys.stdout)
+            return rc
+        report = permissions_sync(
+            harness=args.harness, target=target, scope=args.scope, servers=servers,
+            apply=args.apply, settings_path=args.settings_path,
+        )
+    except PermissionLockBusyError as exc:
+        print(f"permissions sync: {exc}", file=sys.stderr)
+        if args.emit_json:
+            print(json.dumps({"error": {"kind": "permission_lock_busy", "reason": str(exc)}}), file=sys.stdout)
+        return 1
+    except OperatorPermissionsSyncError as exc:
+        print(f"permissions sync: {redact_untrusted_text(str(exc))}", file=sys.stderr)
+        return exc.exit_code
+    except PermissionsSyncError as exc:
+        print(f"permissions sync: {exc}", file=sys.stderr)
+        return exc.exit_code
+    except AgyPermissionSyncError as exc:
+        # A refused settings file may quote its own content (a duplicate key): never echo it.
+        detail = (
+            "Antigravity packaged permission sync refused"
+            if args.include_operator_policy
+            else redact_untrusted_text(str(exc), keep=agy_settings_display_paths(args.settings_path))
+        )
+        print(f"permissions sync: {detail}", file=sys.stderr)
+        return 1
+    except PermissionProjectionError as exc:
+        # A refused `.cursor/cli.json` may quote its own content (a duplicate key): never echo it.
+        if args.include_operator_policy:
+            detail = "packaged permission projection refused"
+        else:
+            keep = [CURSOR_CLI_PERMISSIONS_PATH.as_posix(), CURSOR_PERMISSIONS_SIDECAR_PATH.as_posix()]
+            keep += [str(target)] if target is not None else []
+            detail = redact_untrusted_text(str(exc), keep=keep)
+        print(f"permissions sync: {detail}", file=sys.stderr)
+        return 1
+    except (OSError, ValueError) as exc:
+        detail = "packaged permission sync refused" if args.include_operator_policy else str(exc)
+        print(f"permissions sync: {detail}", file=sys.stderr)
+        return 1
+    rc = 1 if any(result.get("action") == "error" for result in report["results"]) else 0
+    if args.emit_json:
+        print(json.dumps(report, indent=2), file=sys.stdout)
+        return rc
+    for result in report["results"]:
+        for line in _permissions_sync_lines(result, apply=bool(report["apply"])):
+            print(line, file=sys.stdout)
+    return rc
+
+
+def _combined_permissions_sync(
+    args: argparse.Namespace, target: Path, servers: list[str] | None
+) -> tuple[dict[str, Any], dict[str, Any], int]:
+    from workbay_bootstrap.agy_permissions import _compose_packaged_plan, _PackagedPlanContext, _resolve_location
+    from workbay_bootstrap.harness_permissions import (
+        CURSOR_CLI_PERMISSIONS_PATH,
+        PermissionProjectionError,
+        PermissionProjectionResult,
+        RestrictedSpelling,
+        apply_cursor_permissions_sync,
+    )
+    from workbay_bootstrap.operator_permissions import (
+        OperatorPermissionsSyncError,
+        _absolute,
+        _combined_permissions_lock,
+        _PackagedSync,
+        _plan_operator_handoff,
+        _snapshot,
+    )
+    from workbay_bootstrap.subcommands import PermissionsSyncError, _sanitize_cursor_sync_receipt, permissions_sync
+
+    settings_path = args.settings_path
+    agy = args.harness in {"agy", "agy-cli"}
+    if settings_path is not None:
+        if not agy:
+            problem = "--settings-path applies to --harness agy only"
+            raise PermissionsSyncError(problem)
+        settings_path = _absolute(settings_path)
+
+    def packaged_sync(*, apply: bool) -> dict[str, Any]:
+        return permissions_sync(
+            harness=args.harness, target=target, scope=args.scope, servers=servers,
+            apply=apply, settings_path=settings_path,
+        )
+
+    def operator_sync(packaged: _PackagedSync | None, *, apply: bool) -> tuple[dict[str, Any], int]:
+        return _operator_permissions_report(
+            harness=args.harness,
+            template_path=args.operator_template,
+            target=args.target if args.target is not None else target,
+            agy_settings_path=settings_path,
+            packaged=packaged,
+            apply=apply,
+        )
+
+    aggregate = None
+    if not agy and args.harness != "cursor":
+        report = packaged_sync(apply=args.apply)
+        if any(result["action"] == "error" for result in report["results"]):
+            return report, {
+                "results": [],
+                "error": {"kind": "packaged_sync_failed", "reason": "The packaged permission projection failed."},
+            }, 1
+        if args.harness != "all":
+            operator_report, rc = operator_sync(None, apply=False)
+            return report, operator_report, rc
+        aggregate = report
+
+    path = _resolve_location(settings_path).settings_path if agy else target / CURSOR_CLI_PERMISSIONS_PATH
+
+    def compose(before: _Snapshot | None, *, apply: bool) -> tuple[dict[str, Any], dict[str, Any], int]:
+        recovery = _plan_operator_handoff(path, before, "agy-cli" if agy else "cursor", args.operator_template)
+        composed = _PackagedPlanContext(path, recovery.managed, recovery.desired, recovery.restrictions)
+        # Preflight the packaged payload before any operator recovery writes.
+        with _compose_packaged_plan(composed):
+            if aggregate is None:
+                report = packaged_sync(apply=False)
+            else:
+                report = aggregate
+                cursor = next(result for result in report["results"] if result["harness"] == "cursor")
+                fields = cursor["projection"]
+                projection = PermissionProjectionResult(**{
+                    **fields,
+                    "restricted_spellings": tuple(RestrictedSpelling(**entry) for entry in fields["restricted_spellings"]),
+                })
+                sync = apply_cursor_permissions_sync(target, projection)
+                cursor.update(action=sync["action"], sync=_sanitize_cursor_sync_receipt(sync, projection.rules))
+        if composed.publish is None:
+            problem = "missing composed packaged permission plan"
+            raise OperatorPermissionsSyncError(problem)
+        after = composed.settings_bytes
+        if after is None and before is not None:
+            after = before.data
+        packaged = _PackagedSync(
+            path, composed.managed, recovery.managed, before, after, composed.restricted_spellings, recovery.template_before,
+        )
+        operator_report, rc = operator_sync(packaged, apply=False)
+        if apply and rc == 0:
+            reconciled = recovery.reconcile()
+            report["results"][0]["action"] = composed.publish()
+            report["apply"] = True
+            operator_report, rc = operator_sync(packaged, apply=True)
+            if reconciled and rc == 0:
+                operator_report["sidecar_changed"] = True
+        return report, operator_report, rc
+
+    try:
+        preview = compose(_snapshot(path), apply=False)
+    except (OperatorPermissionsSyncError, PermissionProjectionError) as exc:
+        if aggregate is None:
+            raise
+        # The packaged aggregate already compiled. Retain those receipts when
+        # reading or rendering native settings or planning the operator projection fails.
+        if isinstance(exc, OperatorPermissionsSyncError):
+            operator_report, rc = _operator_permissions_refusal(str(exc), exc.exit_code)
+        else:
+            operator_report, rc = _operator_permissions_refusal(
+                "Cursor settings or packaged provenance could not be projected.", 1,
+            )
+        return aggregate, operator_report, rc
+    if args.apply and preview[2] == 0:
+        packaged_report, operator_report, _ = preview
+        if (
+            packaged_report["results"][0]["action"] in {"unchanged", "conflict"}
+            and not operator_report["sidecar_changed"]
+            and all(result["action"] != "preview" for result in operator_report["results"])
+        ):
+            packaged_report["apply"] = operator_report["apply"] = True
+            return preview
+        with _combined_permissions_lock(path) as before:
+            return compose(before, apply=True)
+    return preview
+
+
+def _operator_permissions_refusal(reason: str, exit_code: int) -> tuple[dict[str, Any], int]:
+    from workbay_bootstrap.operator_permissions import OPERATOR_POLICY_SCHEMA
+    from workbay_bootstrap.permission_audit import redact_untrusted_text
+
+    reason = redact_untrusted_text(reason)
+    print(f"permissions sync-operator: {reason}", file=sys.stderr)
+    return {
+        "schema": OPERATOR_POLICY_SCHEMA,
+        "results": [],
+        "error": {"kind": "usage" if exit_code == 2 else "refused", "reason": reason},
+    }, exit_code
+
+
+def _operator_permissions_report(
+    *,
+    harness: str,
+    template_path: Path | None,
+    target: Path | None,
+    apply: bool,
+    agy_settings_path: Path | None = None,
+    packaged: _PackagedSync | None = None,
+    include_repo_claude_local: bool = False,
+    init_template: bool = False,
+) -> tuple[dict[str, Any], int]:
+    from workbay_bootstrap.agy_permissions import PermissionLockBusyError
+    from workbay_bootstrap.operator_permissions import (
+        OPERATOR_POLICY_SCHEMA,
+        OperatorPermissionsSyncError,
+        _require_boolean_flags,
+        apply_operator_permissions_sync,
+        init_operator_permissions_template,
+    )
+    try:
+        _require_boolean_flags(apply=apply, include_repo_claude_local=include_repo_claude_local, init_template=init_template)
+        if init_template and agy_settings_path is not None:
+            reason = "--settings-path requires a sync preview or apply"
+            print(f"permissions sync-operator: {reason}", file=sys.stderr)
+            return {"schema": OPERATOR_POLICY_SCHEMA, "results": [], "error": {"kind": "usage", "reason": reason}}, 2
+        if init_template:
+            return init_operator_permissions_template(template_path=template_path), 0
+        return apply_operator_permissions_sync(
+            harness=harness,
+            template_path=template_path,
+            target=target,
+            apply=apply,
+            agy_settings_path=agy_settings_path,
+            packaged=packaged,
+            include_repo_claude_local=include_repo_claude_local,
+        ), 0
+    except PermissionLockBusyError as exc:
+        print(f"permissions sync-operator: {exc}", file=sys.stderr)
+        return {
+            "schema": OPERATOR_POLICY_SCHEMA,
+            "results": [],
+            "error": {"kind": "permission_lock_busy", "reason": str(exc)},
+        }, 1
+    except OperatorPermissionsSyncError as exc:
+        return _operator_permissions_refusal(str(exc), exc.exit_code)
+
+
+def _combined_permissions_receipt(
+    packaged: Mapping[str, Any], operator: Mapping[str, Any], *, alternate: bool
+) -> dict[str, Any]:
+    """Summarize both phases without exposing native rule text or absolute paths."""
+    from workbay_bootstrap.agy_permissions import DEFAULT_AGY_SETTINGS_PATH
+    from workbay_bootstrap.harness_permissions import CURSOR_CLI_PERMISSIONS_PATH
+
+    display_paths = {
+        "agy-cli": "<settings-path>" if alternate else DEFAULT_AGY_SETTINGS_PATH.as_posix(),
+        "cursor": f"<target>/{CURSOR_CLI_PERMISSIONS_PATH.as_posix()}",
+        "claude-code": "<target>/.claude/settings.json",
+    }
+    results = []
+    for result in packaged["results"]:
+        harness, action = result["harness"], result["action"]
+        projection = result.get("projection") or {}
+        sync = result.get("sync") or {}
+        receipt = {
+            "harness": harness,
+            "action": action,
+            "path": display_paths.get(harness),
+            "projection_status": result.get("projection_status"),
+            "projected_counts": {tier: len(entries) for tier, entries in projection.get("rules", {}).items()},
+            "warning_count": len(sync.get("warnings", projection.get("warnings", ()))),
+        }
+        if harness == "agy-cli":
+            for verb in ("added", "removed"):
+                receipt[f"{verb}_counts"] = dict(Counter(entry["effect"] for entry in sync.get(verb, ())))
+            receipt["skipped_counts"] = dict(Counter(entry["workbay_effect"] for entry in sync.get("preserved_stricter", ())))
+            receipt["blast_radius_warning"] = bool(sync.get("blast_radius_warning"))
+        elif harness == "cursor":
+            for verb in ("added", "removed"):
+                receipt[f"{verb}_counts"] = {tier: len(entries) for tier, entries in sync.get(verb, {}).items()}
+            receipt["conflicts"] = [
+                {
+                    "kind": "cursor_allow_conflicts_with_packaged_restriction",
+                    "rule_id": hashlib.sha256(entry["rule_id"].encode("utf-8")).hexdigest(),
+                    "effect": entry["effect"],
+                    "owner": entry.get("owner", "packaged" if entry["managed"] else "user"),
+                }
+                for entry in sync.get("conflicts", ())
+            ]
+        if action == "compiled" and receipt["projection_status"] == "unsupported_by_harness":
+            receipt["action"] = "unsupported_by_harness"
+        results.append(receipt)
+    return {
+        "harness": packaged["harness"],
+        "apply": packaged["apply"],
+        "scope": packaged["scope"],
+        "target": "<target>",
+        "results": results,
+        "operator_permissions": operator,
+    }
+
+
+def _private_permissions_lines(result: Mapping[str, Any], *, prefix: str = "") -> list[str]:
+    path = f" — {result['path']}" if result.get("path") else ""
+    lines = [f"{prefix}{result['harness']}: {result['action']}{path}"]
+    for verb in ("projected", "added", "removed", "skipped"):
+        for tier, count in result.get(f"{verb}_counts", {}).items():
+            lines.append(f"  {verb} {tier} {count}")
+    for code in dict.fromkeys(note["code"] for note in result.get("notes", ())):
+        lines.append(f"  {code}")
+    if omitted := result.get("omitted_ask_rules"):
+        lines.append(f"  ask rules omitted: {len(omitted)}")
+    for conflict in result.get("conflicts", ()):
+        lines.append(f"  {conflict['kind']} ({conflict['owner']} allow, {conflict['effect']} rule {conflict['rule_id']})")
+    if count := result.get("warning_count"):
+        lines.append(f"  packaged projection warnings: {count}")
+    if result.get("blast_radius_warning"):
+        lines.append("  scope 'all' projects repo-local shell and file rules into machine-global Antigravity settings.")
+    return lines
+
+
+def _operator_permissions_lines(report: Mapping[str, Any]) -> list[str]:
+    if "template_path" in report and "action" in report:
+        return [f"operator template: {report['action']} — {report['template_path']}"]
+    if report.get("error", {}).get("kind") == "packaged_sync_failed":
+        return ["operator permissions: skipped because the packaged permission projection failed."]
+    return [line for result in report["results"] for line in _private_permissions_lines(result, prefix="operator ")]
+
+
+def _run_operator_permissions_sync(args: argparse.Namespace) -> int:
+    report, rc = _operator_permissions_report(
+        harness=args.harness,
+        template_path=args.template,
+        target=args.target,
+        apply=args.apply,
+        agy_settings_path=args.settings_path,
+        include_repo_claude_local=args.include_repo_claude_local,
+        init_template=args.init_template,
+    )
+    if args.emit_json:
+        print(json.dumps(report, indent=2), file=sys.stdout)
+    else:
+        for line in _operator_permissions_lines(report):
+            print(line, file=sys.stdout)
+    return rc
+
+
+def _permissions_sync_lines(result: Mapping[str, Any], *, apply: bool) -> list[str]:
+    """Human-readable lines for one ``permissions sync`` result; projected lines name the policy source."""
+    harness = result["harness"]
+    action = result["action"]
+    source = result.get("policy_source") or "-"
+    if action == "error":
+        return [f"{harness}: error — {result['reason']} (policy {source})"]
+    if action == "compiled":
+        projection = result["projection"]
+        if result["projection_status"] != "projected":
+            gaps = ", ".join(projection.get("capability_gaps") or ())
+            return [f"{harness}: unsupported_by_harness ({result['reason']}; gaps: {gaps or 'none'})"]
+        counts = " ".join(f"{tier}={len(rules)}" for tier, rules in projection["rules"].items())
+        target = projection.get("target_path") or "-"
+        return [f"{harness}: projected to {target} (scope {projection['scope']}; {counts}; policy {source})"]
+    if harness == "claude-code":
+        lines = [
+            f"claude-code: {result['status']} — {result['target_path']} "
+            f"(preview only; `workbay repair` writes it; policy {source})"
+        ]
+        for tier, rules in (result.get("missing") or {}).items():
+            lines.extend(f"  missing {tier} {rule}" for rule in rules)
+        if result.get("detail"):
+            lines.append(f"  {result['detail']}")
+        return lines
+    sync = result["sync"]
+    if harness == "agy-cli":
+        lines = [f"agy-cli: {action} — {sync['settings_path']} (scope {sync['scope']}; policy {source})"]
+        lines.extend(f"  + {entry['effect']} {entry['rule']}" for entry in sync["added"])
+        lines.extend(f"  - {entry['effect']} {entry['rule']} ({entry['reason']})" for entry in sync["removed"])
+        lines.extend(f"  warning: {warning['message']}" for warning in sync["warnings"])
+    else:
+        lines = [f"{harness}: {action} — {sync['path']} (policy {source})"]
+        for verb, entries in (("+", sync["added"]), ("-", sync["removed"])):
+            lines.extend(f"  {verb} {tier} {rule}" for tier, rules in entries.items() for rule in rules)
+        lines.extend(f"  warning: {warning}" for warning in sync["warnings"])
+    if action == "preview" and not apply:
+        lines.append("  preview only: re-run with --apply to write.")
+    return lines
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -1484,6 +2039,7 @@ def main(argv: list[str] | None = None) -> int:
             InstallExecutionError,
             InstallPreflightError,
         )
+
         target = args.target.resolve()
         hook_kwargs = merge_hook_opt_ins(
             profile=args.hooks,
@@ -1672,7 +2228,14 @@ def main(argv: list[str] | None = None) -> int:
             _resolve_target(args.target),
             emit_json=bool(args.emit_json),
             propose_path=args.propose,
+            harness=args.harness,
+            agy_settings_path=args.agy_settings_path,
         )
+
+    if args.command == "permissions":
+        if args.permissions_command == "sync-operator":
+            return _run_operator_permissions_sync(args)
+        return _run_permissions_sync(args)
 
     if args.command == "update":
         try:
@@ -2104,9 +2667,9 @@ def main(argv: list[str] | None = None) -> int:
                 surfaces=tuple(args.surfaces),
                 check_only=args.check,
                 prune_removed_managed=args.prune_removed_managed,
-                after_sync=(
-                    lambda pinned: _advise_optional_mcp_availability(pinned.path, servers, dir_fd=pinned.fd)
-                ) if servers is not None else None,
+                after_sync=(lambda pinned: _advise_optional_mcp_availability(pinned.path, servers, dir_fd=pinned.fd))
+                if servers is not None
+                else None,
             )
         except (FileNotFoundError, _ManagedMcpSpecUnavailable) as exc:
             print(f"mcp-sync: {exc}", file=sys.stderr)

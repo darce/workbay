@@ -20,10 +20,6 @@ from pathlib import Path
 from .runtime import get_runtime_config
 from .shared_primitives import _envelope
 
-# `.task-state/dirty-allowlist` is gitignored, so fresh worktrees need these
-# DB-derived operator views tolerated by default.
-_IMPLICIT_DIRTY_ALLOWLIST: frozenset[str] = frozenset({"DASHBOARD.txt", "CURRENT_TASK.json"})
-
 
 def _resolve_workspace_root(workspace_root: str | Path | None) -> Path:
     if workspace_root is not None:
@@ -66,10 +62,6 @@ def _load_dirty_allowlist(state_dir: Path) -> set[str]:
     return allowed
 
 
-def _effective_dirty_allowlist(state_dir: Path) -> set[str]:
-    return _load_dirty_allowlist(state_dir) | set(_IMPLICIT_DIRTY_ALLOWLIST)
-
-
 def _check_working_tree_integrity(
     workspace_root: str | Path | None = None,
     expected_dirty: list[str] | None = None,
@@ -96,7 +88,7 @@ def _check_working_tree_integrity(
         allowlist_source = "param:expected_dirty"
     else:
         state_dir = get_runtime_config().state_dir
-        allowlist = _effective_dirty_allowlist(state_dir)
+        allowlist = _load_dirty_allowlist(state_dir)
         allowlist_source = str(state_dir / "dirty-allowlist")
     unexpected = sorted(p for p in dirty if p not in allowlist)
     return {

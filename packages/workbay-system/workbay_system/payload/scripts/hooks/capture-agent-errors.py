@@ -205,6 +205,19 @@ def _resolve_agent_handoff_src(repo_root: str) -> str:
 
 
 def process_event(data: dict) -> int:
+    if not isinstance(data, dict):
+        return 0
+    tool_response = data.get("tool_response") or data.get("toolResponse") or {}
+    if not isinstance(tool_response, dict):
+        return 0
+    exit_code_raw = tool_response.get("exitCode", tool_response.get("exit_code", 0))
+    try:
+        exit_code = int(exit_code_raw)
+    except (TypeError, ValueError):
+        exit_code = 0
+    if exit_code == 0:
+        return 0
+
     # A shell result with no usable command is still classified on its output,
     # as before the adapter, so the command is coerced rather than required.
     call = _shell_tool_payload().extract_shell_call(data, coerce_command=True)
@@ -213,16 +226,8 @@ def process_event(data: dict) -> int:
     command = call.command
     workdir = str(call.workdir) if call.workdir is not None else None
 
-    tool_response = data.get("tool_response") or data.get("toolResponse") or {}
-    if not isinstance(tool_response, dict):
-        return 0
     stdout = str(tool_response.get("stdout") or "")
     stderr = str(tool_response.get("stderr") or "")
-    exit_code_raw = tool_response.get("exitCode", tool_response.get("exit_code", 0))
-    try:
-        exit_code = int(exit_code_raw)
-    except (TypeError, ValueError):
-        exit_code = 0
     output = (stdout + "\n" + stderr).strip()
 
     event = classify(command=command, output=output, exit_code=exit_code)

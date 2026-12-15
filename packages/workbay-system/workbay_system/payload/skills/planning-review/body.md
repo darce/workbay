@@ -37,12 +37,12 @@ as **architecture proposal or adr**, plus **estimate or forecast in a plan** as 
 5. Inspect canonical effects. Every confirmed defect belongs in `findings[]`
    with provenance, including out-of-scope follow-ups. Notes carry non-defect
    observations. Expect linked `review_findings` batches, verdict `record_event`,
-   completion CAS on the same pending row, and `render_handoff` refresh.
+   completion CAS on the same pending row.
    Reconcile partial receipts before retrying and preserve the stable run ID.
    Check identity, source/tree, subject/packet digests, round, prior digest,
    scope, route, findings, verdict, and CAS. Hold acceptance if NWI02 cannot
    recheck the reviewed bytes at effect.
-6. Exit zero means recording and refresh completed. Check the separate verdict
+6. Exit zero confirms that the review was recorded. Check the separate verdict
    and report stable finding IDs. Require `pass` and zero open planning
    findings for the same subject before `make plan-accept TASK=<ref>` from root
    main. For a new untracked plan use the receipt's
@@ -54,7 +54,7 @@ as **architecture proposal or adr**, plus **estimate or forecast in a plan** as 
 ## Recovery
 
 Resume through the gateway with immutable parameters. Treat native return
-codes and partial progress as evidence and reconcile unknown dashboard refreshes.
+codes and partial progress as evidence.
 Keep independent qualification as production proof. Record missing dependencies
 as findings and surface a blocker when recording cannot complete. If a
 codebase-graph MCP is connected, apply the [graph evidence checks](../investigate/body.md#codebase-graph-capability-optional)

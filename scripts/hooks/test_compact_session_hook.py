@@ -266,7 +266,6 @@ def workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]
         runtime = RuntimeConfig.for_workspace(
             tmp_path,
             state_dir=state_dir,
-            current_task_path=tmp_path / "CURRENT_TASK.json",
         )
         configure_runtime(runtime)
         set_handoff_state(
@@ -515,18 +514,7 @@ def test_compact_session_hook_budget_exhaustion_is_non_fatal(
 def test_compact_session_hook_round_trips_into_cold_start_render(
     workspace: Path,
 ) -> None:
-    """End-to-end synthetic-transcript fixture from the internal plan
-    Verification section: harness fires the Stop event -> hook writes a
-    session_compactions row -> next process rendering the same task
-    sees the structured cold-start block, dereferenced through
-    compaction_id (never rowid).
-
-    This locks in the cross-package contract that the hook (in
-    packages/workbay-system) and the renderer (in
-    packages/mcp-workbay-handoff) actually compose without an integration
-    gap. Component tests cover each layer in isolation; this guards
-    against the wiring drifting silently between releases.
-    """
+    """The cold-start renderer reads the compaction ID recorded by the Stop hook."""
     transcript = _write_transcript(
         workspace,
         "turn 1 user: design the renderer\nturn 2 assistant: shipped renderer\nturn 3 user: end-to-end probe\n",
@@ -551,19 +539,6 @@ def test_compact_session_hook_round_trips_into_cold_start_render(
 
     from workbay_handoff_mcp import api as mcp_server
 
-    rendered = mcp_server.render_handoff(
-        kind="current_task",
-        task_ref="internal",
-        write_file=True,
-    )
-    assert rendered["ok"] is True, rendered
-
-    # internal: the v2 slim CURRENT_TASK.json projection does not
-    # carry `cold_start_compaction` at the top level — that block is served
-    # on demand by `render_cold_start_compaction(task_ref=...)`. Cold-start
-    # consumers dereference compaction_id via that renderer (or via
-    # `compaction(operation="get", compaction_id=...)`), not via a slim
-    # projection field. Assert against the renderer instead.
     block = mcp_server.render_cold_start_compaction(
         task_ref="internal",
     )
@@ -1107,7 +1082,6 @@ def _seed_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     runtime = RuntimeConfig.for_workspace(
         tmp_path,
         state_dir=state_dir,
-        current_task_path=tmp_path / "CURRENT_TASK.json",
     )
     configure_runtime(runtime)
     return tmp_path

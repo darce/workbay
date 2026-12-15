@@ -13,7 +13,7 @@ Isolation is safe-by-construction rather than via a runtime allow-list (decision
 
 * The materializer only ever touches the recorded shared/generated/lifecycle
   surfaces + the clone — the per-worktree mutable set (``.task-state``,
-  ``DASHBOARD.txt``, ``CURRENT_TASK.json``, ``state-backups`` …) is never a
+  ``state-backups`` …) is never a
   surface, so it is never adopted.
 * ``.workbay/`` is kept a real *local* directory; only its ``remote`` and
   ``generated`` children are symlinked to the primary, so sibling per-worktree

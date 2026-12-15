@@ -56,24 +56,15 @@ import resolver
 
 from . import _common
 
-# On-demand handoff renders (same set as handoff ``_IMPLICIT_DIRTY_ALLOWLIST``).
-# Identity-field set_handoff_state flushes CURRENT_TASK.json so the hook fast
-# path stays fresh; that write must not trip the untracked-files guard when the
-# operator is committing real work [REVHOO-RED-03]. DASHBOARD.txt is the same
-# class of DB-derived operator view. Filtering here is the production fix —
-# gitignoring CURRENT_TASK.json only in a test fixture is not sufficient.
-_ON_DEMAND_RENDER_UNTRACKED: frozenset[str] = frozenset({"CURRENT_TASK.json", "DASHBOARD.txt"})
-
 _GIT_STDERR_LIMIT = 1000
 
-# The checkout guard runs a CLI identity read and then scans the paginated lane
-# registry. Six seconds does not leave enough room for both under cold-start
-# load (the observed identity read alone took about 16s); this local default
-# leaves room for the follow-up reads without changing other handoff callers.
+# The checkout guard reads CLI identity and lane ownership. Six seconds does
+# not leave enough room for both under cold-start load (identity alone took
+# about 16s). The local default applies only to the checkout guard.
 _DEFAULT_TASK_CHECKOUT_READ_TIMEOUT_S = 30.0
 
 # Lane statuses, partitioned as workbay_handoff_mcp.enums.LaneStatus (the
-# worktree_lanes CHECK admits exactly these seven). The checkout guard skips a
+# worktree_lanes CHECK admits exactly these values). The checkout guard skips a
 # terminal lane, trusts a live one, and refuses any other status as malformed.
 # Handlers run on the consumer's interpreter, so these are literals; the repo
 # test packages/workbay-system/tests/test_lane_terminal_status_pins.py fails
@@ -268,7 +259,7 @@ def _exchange_plan(parent: int, source: str, destination: str) -> None:
 def _apply_validated_checklist_sync(
     repo: Path, task_ref: str, plan: Path, *, commit_resources: ExitStack | None = None
 ) -> dict[str, Any]:
-    """Publish direct-sync outcomes using the canonical dashboard sidecar contract."""
+    """Publish direct-sync outcomes to the checklist sync sidecar."""
     from . import sync_task_plan_checklist as sync
 
     receipt = _apply_bound_checklist_sync(repo, task_ref, plan, commit_resources=commit_resources)
@@ -487,10 +478,7 @@ def _untracked_paths(repo: Path) -> list[str]:
     for line in proc.stdout.splitlines():
         if not line.startswith("?? "):
             continue
-        path = line[3:]
-        if path in _ON_DEMAND_RENDER_UNTRACKED:
-            continue
-        paths.append(path)
+        paths.append(line[3:])
     return paths
 
 
@@ -659,13 +647,7 @@ def _derive_and_backfill_changed_files(
         return {"ok": False, "warning": f"handoff_import_failed:{exc}"}
 
     state_dir = workspace / ".task-state"
-    runtime = RuntimeConfig.for_workspace(
-        workspace,
-        state_dir=state_dir,
-        current_task_path=workspace / "CURRENT_TASK.json",
-        dashboard_path=workspace / "DASHBOARD.txt",
-        current_task_auto_regen=False,
-    )
+    runtime = RuntimeConfig.for_workspace(workspace, state_dir=state_dir)
     configure_runtime(runtime)
     result = derive_changed_files_from_commit(repo, commit_sha)
     paths = list(result.paths)
@@ -778,6 +760,8 @@ def _bounded_checkout_read(deadline: float, read: Callable[[], Any]) -> Any:
                 raise TimeoutError("ownership read budget exhausted")
             chunk = os.read(reader, 65536)
             if not chunk:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("ownership read budget exhausted")
                 return json.loads(b"".join(chunks))
             chunks.append(chunk)
     finally:
@@ -804,10 +788,15 @@ def _bounded_checkout_read(deadline: float, read: Callable[[], Any]) -> Any:
                 os.waitpid(pid, 0)
 
 
-def _bounded_lane_page(deadline: float, **kwargs: Any) -> dict[str, Any]:
-    from workbay_handoff_mcp import lanes_api
+def _bounded_lane_ownership(deadline: float, workspace: Path, task_ref: str) -> dict[str, Any]:
+    def read() -> dict[str, Any]:
+        from workbay_handoff_mcp import configure_runtime, lanes_api
+        from workbay_handoff_mcp.config import RuntimeConfig
 
-    return _bounded_checkout_read(deadline, lambda: lanes_api.list_lanes(**kwargs))
+        configure_runtime(RuntimeConfig.for_repo(workspace))
+        return lanes_api.read_checkout_ownership(task_ref=task_ref, deadline=deadline)
+
+    return _bounded_checkout_read(deadline, read)
 
 
 class _CheckoutLookupMalformed(Exception):
@@ -820,6 +809,18 @@ class _CheckoutLookupUnavailable(Exception):
 
 class _CheckoutIdentityMissing(_CheckoutLookupUnavailable):
     """A valid identity response confirms that no handoff row exists."""
+
+
+def _ownership_rows(rows: object) -> dict[int, dict[str, Any]]:
+    if not isinstance(rows, list):
+        raise _CheckoutLookupMalformed("lane ownership rows are missing")
+    by_id = {}
+    for row in rows:
+        row_id = row.get("id") if isinstance(row, dict) else None
+        if type(row_id) is not int or row_id <= 0 or row_id in by_id:
+            raise _CheckoutLookupMalformed("duplicate or malformed lane id")
+        by_id[row_id] = row
+    return by_id
 
 
 def _task_checkout_read_timeout() -> float:
@@ -1026,69 +1027,25 @@ def _task_checkout_guard(
                     raise _CheckoutLookupMalformed("identity target worktree is invalid") from exc
 
         stage = "workspace_resolve"
-        from workbay_handoff_mcp import configure_runtime
-        from workbay_handoff_mcp.config import RuntimeConfig
-
         workspace = _bounded_checkout_read(deadline, lambda: str(resolver.canonical_workspace_root(repo) or ""))
         if not workspace:
             raise _CheckoutLookupUnavailable("canonical workspace unavailable")
-        configure_runtime(RuntimeConfig.for_repo(Path(workspace)))
 
+        # Keep the existing receipt stage for lane registry reads.
         stage = "lane_pages"
-
-        def pages(**kwargs: Any) -> list[dict[str, Any]]:
-            rows: list[dict[str, Any]] = []
-            total = None
-            seen: set[int] = set()
-            cursor = None
-            for _ in range(100):
-                result = _bounded_lane_page(deadline, **kwargs, status="all", limit=100, after_id=cursor)
-                if not isinstance(result, dict):
-                    raise _CheckoutLookupMalformed("lane response is not a mapping")
-                if result.get("ok") is not True:
-                    raise _CheckoutLookupUnavailable("lane lookup failed")
-                data = result.get("data")
-                if not isinstance(data, dict):
-                    raise _CheckoutLookupMalformed("lane response data is not a mapping")
-                if not {"lanes", "total_matching", "has_more", "returned"}.issubset(data):
-                    raise _CheckoutLookupMalformed("lane response is incomplete")
-                page = data["lanes"]
-                count = data["total_matching"]
-                more = data["has_more"]
-                if (
-                    not isinstance(page, list)
-                    or type(count) is not int
-                    or type(more) is not bool
-                    or data.get("returned") != len(page)
-                    or (total is not None and total != count)
-                ):
-                    raise _CheckoutLookupMalformed("incomplete lane lookup")
-                for row in page:
-                    row_id = row.get("id") if isinstance(row, dict) else None
-                    if (
-                        type(row_id) is not int
-                        or row_id <= 0
-                        or row_id in seen
-                        or (cursor is not None and row_id >= cursor)
-                    ):
-                        raise _CheckoutLookupMalformed("duplicate or malformed lane id")
-                    seen.add(row_id)
-                    cursor = row_id
-                total = count
-                rows.extend(page)
-                if not more:
-                    if len(rows) != total:
-                        raise _CheckoutLookupMalformed("partial lane lookup")
-                    return rows
-                if not page or len(rows) >= total:
-                    raise _CheckoutLookupMalformed("invalid lane pagination")
-            raise _CheckoutLookupMalformed("lane lookup exceeded page budget")
-
-        requested = pages(task_ref=task_ref)
-        all_rows = pages(all_tasks=True)
-        # Count equality alone is not a snapshot: require the task-specific
-        # observation to agree with the complete registry observation as well.
-        if {r["id"]: r for r in requested} != {r["id"]: r for r in all_rows if r.get("task_ref") == task_ref}:
+        result = _bounded_lane_ownership(deadline, Path(workspace), task_ref)
+        if not isinstance(result, dict):
+            raise _CheckoutLookupMalformed("lane response is not a mapping")
+        data = result.get("data")
+        if result.get("ok") is not True:
+            if isinstance(data, dict) and data.get("error_kind") == "malformed_ownership":
+                raise _CheckoutLookupMalformed("invalid lane registry")
+            raise _CheckoutLookupUnavailable("lane lookup failed")
+        if not isinstance(data, dict):
+            raise _CheckoutLookupMalformed("lane response data is not a mapping")
+        requested = _ownership_rows(data.get("requested"))
+        registry = _ownership_rows(data.get("registry"))
+        if requested != {row_id: row for row_id, row in registry.items() if row.get("task_ref") == task_ref}:
             raise _CheckoutLookupUnavailable("inconsistent ownership observations")
         if time.monotonic() >= deadline:
             raise TimeoutError("ownership read budget exhausted")
@@ -1100,10 +1057,13 @@ def _task_checkout_guard(
         if not checkout or str(Path(checkout).resolve()) not in registered:
             raise _CheckoutLookupUnavailable("checkout registry unavailable")
         cwd = str(Path(checkout).resolve())
-        for row in requested + all_rows:
-            if not isinstance(row, dict) or row.get("status") not in _LIVE_LANE_STATUSES | _TERMINAL_LANE_STATUSES:
+        for row in registry.values():
+            if time.monotonic() >= deadline:
+                raise TimeoutError("ownership read budget exhausted")
+            status = row.get("status")
+            if not isinstance(status, str) or status not in _LIVE_LANE_STATUSES | _TERMINAL_LANE_STATUSES:
                 raise _CheckoutLookupMalformed("unknown lane status")
-            if row["status"] in _TERMINAL_LANE_STATUSES:
+            if status in _TERMINAL_LANE_STATUSES:
                 continue
             raw_path = row.get("worktree_path")
             owner = row.get("task_ref")
@@ -1117,6 +1077,8 @@ def _task_checkout_guard(
                 candidates.add(path)
             if path == cwd:
                 owners.add(owner)
+        if time.monotonic() >= deadline:
+            raise TimeoutError("ownership read budget exhausted")
         if cwd in candidates:
             owners.add(task_ref)
         if len(owners) > 1:

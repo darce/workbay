@@ -11,6 +11,8 @@ it is never collected and this plugin would be silently absent. Each package
 ``pytest_plugins``; pytest imports it once (deduped by name) and its hooks run
 for every session.
 
+The shared boot hook also sets the default Hypothesis storage directory.
+
 Contract:
 
 - ``WORKBAY_TEST_TIER`` unset or ``full``: no selection change (existing callers
@@ -305,7 +307,13 @@ def _format_summary(
     return line
 
 
+@pytest.hookimpl(tryfirst=True)
 def pytest_configure(config: pytest.Config) -> None:
+    # Hypothesis resolves storage lazily. Set the default before collection,
+    # including when the tier selector is disabled.
+    if not os.environ.get("HYPOTHESIS_STORAGE_DIRECTORY"):
+        os.environ["HYPOTHESIS_STORAGE_DIRECTORY"] = str(Path(__file__).resolve().parent / ".workbay/cache/hypothesis")
+
     config.addinivalue_line(
         "markers",
         "e2e: module classified as e2e by wb_test_tier (subprocess call or make argv)",

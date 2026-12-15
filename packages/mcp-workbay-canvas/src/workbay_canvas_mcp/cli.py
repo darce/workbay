@@ -27,6 +27,7 @@ import tempfile
 from collections.abc import Sequence
 from dataclasses import asdict
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from workbay_canvas_mcp.design_inventory.collect_runner import (
     NODE_MISSING_MESSAGE,
@@ -42,12 +43,8 @@ from workbay_canvas_mcp.design_inventory.config import (
 from workbay_canvas_mcp.design_inventory.errors import InventoryConfigError
 from workbay_canvas_mcp.design_inventory.normalize import normalize_inventory
 from workbay_canvas_mcp.design_inventory.refresh import check_generated, refresh_generated
-from workbay_canvas_mcp.handoff_reader import default_handoff_reader
-from workbay_canvas_mcp.lane_reader import default_lane_reader
-from workbay_canvas_mcp.reconcile_reader import default_reconcile_readers
 from workbay_canvas_mcp.review_errors import ReviewServiceError
 from workbay_canvas_mcp.review_service import ReviewService
-from workbay_canvas_mcp.server import build_server, resolve_db_path
 from workbay_canvas_mcp.store import CanvasStore
 from workbay_canvas_mcp.ux_map.critique import critique_map
 from workbay_canvas_mcp.ux_map.fs_store import load_map, write_renders
@@ -60,6 +57,9 @@ from workbay_canvas_mcp.ux_map.render_ascii import render_ascii_layout, render_f
 from workbay_canvas_mcp.ux_map.render_markdown import render_markdown_bundle
 from workbay_canvas_mcp.ux_map.render_mermaid import render_flow_mermaid
 from workbay_canvas_mcp.ux_map.source_check import source_report_to_dict, verify_code_refs
+
+if TYPE_CHECKING:
+    from fastmcp import FastMCP
 
 # Collapse C0, DEL, C1, and Unicode line/paragraph separators so map-controlled
 # source-check fields cannot forge extra report lines (WBC02-S9-04).
@@ -394,6 +394,13 @@ def _run_local(args: argparse.Namespace) -> int:
     )
 
 
+def build_server(**kwargs: Any) -> FastMCP:
+    """Keep the CLI factory patchable while deferring its MCP imports."""
+    from workbay_canvas_mcp.server import build_server as create_server
+
+    return create_server(**kwargs)
+
+
 def _run_serve(args: argparse.Namespace) -> int:
     if args.transport == "http":
         from workbay_canvas_mcp import local_web
@@ -403,6 +410,11 @@ def _run_serve(args: argparse.Namespace) -> int:
             web_dist=None,
             pin_workspace_db=False,
         )
+
+    from workbay_canvas_mcp.handoff_reader import default_handoff_reader
+    from workbay_canvas_mcp.lane_reader import default_lane_reader
+    from workbay_canvas_mcp.reconcile_reader import default_reconcile_readers
+
     server = build_server(
         db_path=args.db_path,
         workspace_root=args.workspace_root,
@@ -728,6 +740,8 @@ def _run_ux_map_inventory(args: argparse.Namespace) -> int:
 
 
 def _run_ux_map_project(args: argparse.Namespace) -> int:
+    from workbay_canvas_mcp.server import resolve_db_path
+
     map_, _path = _load_map_from_ns(args)
     canvas = project_flow_to_canvas(map_, flow_id=args.flow_id)
     db = resolve_db_path(db_path=args.db_path, workspace_root=args.workspace_root)

@@ -166,15 +166,9 @@ def _positive_review_max_batch(raw: str) -> int:
 def _build_config(
     workspace_root: Path,
     state_dir: Path | None = None,
-    current_task_path: Path | None = None,
     exports_dir: Path | None = None,
 ) -> RuntimeConfig:
-    return RuntimeConfig.for_repo(
-        workspace_root,
-        state_dir=state_dir,
-        current_task_path=current_task_path,
-        exports_dir=exports_dir,
-    )
+    return RuntimeConfig.for_repo(workspace_root, state_dir=state_dir, exports_dir=exports_dir)
 
 
 def _print_json(payload: Any) -> None:
@@ -1039,12 +1033,6 @@ def _build_parser() -> argparse.ArgumentParser:
         "--state-dir", type=Path, default=None, help="State directory (default: <workspace-root>/.task-state)."
     )
     parser.add_argument(
-        "--current-task-path",
-        type=Path,
-        default=None,
-        help="CURRENT_TASK.json path (default: <workspace-root>/CURRENT_TASK.json).",
-    )
-    parser.add_argument(
         "--exports-dir", type=Path, default=None, help="Exports directory (default: <state-dir>/exports)."
     )
     subparsers = parser.add_subparsers(dest="command")
@@ -1787,12 +1775,7 @@ def _run_mcp_on_protocol_fd(mcp: Any, protocol_fd: int) -> None:
 def _serve_stdio(args: argparse.Namespace) -> None:
     """``serve`` / ``serve-stdio``: stdout carries JSON-RPC and nothing else."""
     with _isolated_protocol_stdout(restore_fd1=False) as protocol_fd:
-        config = _build_config(
-            args.workspace_root,
-            state_dir=args.state_dir,
-            current_task_path=args.current_task_path,
-            exports_dir=args.exports_dir,
-        )
+        config = _build_config(args.workspace_root, state_dir=args.state_dir, exports_dir=args.exports_dir)
         configure_runtime(config)
         from workbay_orchestrator_mcp.orchestration.offload_queue_worker import wake
 
@@ -1850,12 +1833,7 @@ def main() -> None:
         _serve_stdio(args)
         return
 
-    config = _build_config(
-        args.workspace_root,
-        state_dir=args.state_dir,
-        current_task_path=args.current_task_path,
-        exports_dir=args.exports_dir,
-    )
+    config = _build_config(args.workspace_root, state_dir=args.state_dir, exports_dir=args.exports_dir)
     configure_runtime(config)
 
     cmd = args.command

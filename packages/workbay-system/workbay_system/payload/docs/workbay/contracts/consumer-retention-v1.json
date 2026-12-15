@@ -1,0 +1,1439 @@
+{
+  "accepted_consumer_obligations": [
+    "Orca:cc301fb8c954",
+    "Orca:576d865c315a"
+  ],
+  "accepted_source700_sha256": "a3a886fd40dd9fac780d498043c8948bcdbe463848dfd7f1ea7eedd629cb3346",
+  "artifacts": {
+    "packages/workbay-protocol/schemas/resource-lifecycle-v1.json": {
+      "bytes": 45274,
+      "sha256": "f429173bfac9d598de724499e224b7b0b8a41fc8d28f46fb5bbaf476ebd168ea"
+    },
+    "packages/workbay-protocol/src/workbay_protocol/resource_lifecycle.py": {
+      "bytes": 24103,
+      "sha256": "e97b6707a468ad39b233aac556baa9c5c5ca49610d328a94c97b1d07a75d6f97"
+    }
+  },
+  "base_commit": "0b63057245638337a90c4341fc34496688dda607",
+  "canon": {
+    "citations": "consumer-retention-v1.md",
+    "digests_verified": 53,
+    "manifest_sha256": "46636aa71f2e2e0c413b6ccff1cae4959543026c6ee7e4abde2bc7f30645a260",
+    "original_distilled_corpus_available": false,
+    "release": "0.26.2",
+    "rule_ids": [
+      "SECD-05",
+      "DATA-14",
+      "DOM-06",
+      "OBS-02",
+      "OBS-08",
+      "GRPH-02",
+      "GRPH-03",
+      "GRPH-14",
+      "TEAM-08"
+    ]
+  },
+  "consumer_fixture_types": {
+    "R1": {
+      "fixture": "referenced_provider_held.request.plan.dependencies",
+      "type": "DependencySnapshot"
+    },
+    "R2": {
+      "fixture": "docker_stopped_and_db_volume_held.request.probe.docker",
+      "type": "DockerFacts"
+    },
+    "R3": {
+      "fixture": "durable_event_packet.event",
+      "type": "LifecycleEvent"
+    },
+    "R4": {
+      "fixture": "external_nonlane_retention.request",
+      "type": "ApplyRequest"
+    }
+  },
+  "consumer_frozen_read_set": [
+    "packages/workbay-protocol/src/workbay_protocol/resource_lifecycle.py",
+    "packages/workbay-protocol/schemas/resource-lifecycle-v1.json",
+    "docs/workbay/contracts/consumer-retention-v1.json"
+  ],
+  "consumers": {
+    "R1": {
+      "may_edit_r0": false,
+      "read_set": [
+        "packages/workbay-protocol/src/workbay_protocol/resource_lifecycle.py",
+        "packages/workbay-protocol/schemas/resource-lifecycle-v1.json",
+        "docs/workbay/contracts/consumer-retention-v1.json"
+      ],
+      "write_set": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/resource_dependencies.py",
+        "packages/mcp-workbay-orchestrator/tests/test_resource_dependencies.py"
+      ]
+    },
+    "R2": {
+      "may_edit_r0": false,
+      "read_set": [
+        "packages/workbay-protocol/src/workbay_protocol/resource_lifecycle.py",
+        "packages/workbay-protocol/schemas/resource-lifecycle-v1.json",
+        "docs/workbay/contracts/consumer-retention-v1.json"
+      ],
+      "write_set": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/resource_docker.py",
+        "packages/mcp-workbay-orchestrator/tests/test_resource_docker.py"
+      ]
+    },
+    "R3": {
+      "may_edit_r0": false,
+      "read_set": [
+        "packages/workbay-protocol/src/workbay_protocol/resource_lifecycle.py",
+        "packages/workbay-protocol/schemas/resource-lifecycle-v1.json",
+        "docs/workbay/contracts/consumer-retention-v1.json"
+      ],
+      "write_set": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/resource_events.py",
+        "packages/mcp-workbay-orchestrator/tests/test_resource_events.py"
+      ]
+    },
+    "R4": {
+      "may_edit_r0": false,
+      "read_set": [
+        "packages/workbay-protocol/src/workbay_protocol/resource_lifecycle.py",
+        "packages/workbay-protocol/schemas/resource-lifecycle-v1.json",
+        "docs/workbay/contracts/consumer-retention-v1.json"
+      ],
+      "write_set": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/resource_retention_cli.py",
+        "packages/mcp-workbay-orchestrator/tests/test_resource_retention_cli.py"
+      ]
+    }
+  },
+  "contract_version": "consumer-retention-v1",
+  "dependency_semantics": {
+    "cycles": "whole SCC held; single-resource plans cannot partially reclaim multi-member SCCs",
+    "direction": "consumer -> required provider",
+    "discovery_owner": "R1",
+    "privileged_docker_owner": "R2",
+    "provider_retention": "any required or unknown consumer holds provider"
+  },
+  "event_semantics": {
+    "authority": "single atomic authoritative lifecycle + durable event transaction/outbox",
+    "freshness_owner": "R3",
+    "replay": "stable event_identity; preserve first original payload on duplicate key",
+    "runtime_owners": [
+      "R3",
+      "R5"
+    ],
+    "storage": "outside retired checkout; recover full history"
+  },
+  "execution_boundary": {
+    "accounts_profiles": "opaque: nonsecret references only",
+    "catalogue_vs_served_execution_separate": true,
+    "missing_dispatch": "null; never synthesize running/worker_done/exit",
+    "orca_replaceable": true,
+    "requested_vs_observed_separate": true,
+    "runtime_and_public_handoff_proofs_required": true,
+    "unknown": "named hold"
+  },
+  "fixture_clock": "2026-11-01T20:00:00+00:00",
+  "fixture_examples": {
+    "docker_stopped_and_db_volume_held": {
+      "expected_holds": [
+        {
+          "code": "proof_denied",
+          "subject": "docker.no_stopped_containers"
+        },
+        {
+          "code": "db_volume_permission_missing",
+          "subject": "docker.db_volume_permission"
+        }
+      ],
+      "request": {
+        "dry_run": true,
+        "expected_plan_digest": "sha256:95f144fe80dc06f8460b449ba46ef680ecd636ed0d975844061bd150d124b0de",
+        "kind": "apply",
+        "plan": {
+          "created_at": "2026-11-01T19:59:00Z",
+          "custody": {
+            "acknowledgement": {
+              "evidence": [
+                {
+                  "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "ref": "fixture:synthetic-r0-proof"
+                }
+              ],
+              "observed_at": "2026-11-01T19:59:00Z",
+              "state": "verified",
+              "valid_until": "2026-11-01T20:01:00Z"
+            },
+            "archive": {
+              "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "ref": "fixture:synthetic-r0-proof"
+            },
+            "fidelity": {
+              "evidence": [
+                {
+                  "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "ref": "fixture:synthetic-r0-proof"
+                }
+              ],
+              "observed_at": "2026-11-01T19:59:00Z",
+              "state": "verified",
+              "valid_until": "2026-11-01T20:01:00Z"
+            },
+            "resource": {
+              "identity": "synthetic-db-volume",
+              "owner": {
+                "repository": "repo:github.com/darce/workbay"
+              },
+              "resource_kind": "docker_volume"
+            },
+            "restored_fsck": {
+              "evidence": [
+                {
+                  "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "ref": "fixture:synthetic-r0-proof"
+                }
+              ],
+              "observed_at": "2026-11-01T19:59:00Z",
+              "state": "verified",
+              "valid_until": "2026-11-01T20:01:00Z"
+            },
+            "scope": [
+              "full_bytes",
+              "types",
+              "links",
+              "refs",
+              "reflogs",
+              "ignored"
+            ],
+            "source": {
+              "digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+              "kind": "docker"
+            }
+          },
+          "dependencies": {
+            "component_members": [],
+            "edges": [],
+            "inventory_complete": {
+              "evidence": [
+                {
+                  "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "ref": "fixture:synthetic-r0-proof"
+                }
+              ],
+              "observed_at": "2026-11-01T19:59:00Z",
+              "state": "verified",
+              "valid_until": "2026-11-01T20:01:00Z"
+            },
+            "no_live_consumers": {
+              "evidence": [
+                {
+                  "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "ref": "fixture:synthetic-r0-proof"
+                }
+              ],
+              "observed_at": "2026-11-01T19:59:00Z",
+              "state": "verified",
+              "valid_until": "2026-11-01T20:01:00Z"
+            },
+            "scc_clear": {
+              "evidence": [
+                {
+                  "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "ref": "fixture:synthetic-r0-proof"
+                }
+              ],
+              "observed_at": "2026-11-01T19:59:00Z",
+              "state": "verified",
+              "valid_until": "2026-11-01T20:01:00Z"
+            }
+          },
+          "kind": "plan",
+          "operation_id": "synthetic-operation-1",
+          "plan_id": "synthetic-plan-1",
+          "registration": {
+            "correlation": {
+              "orca": null,
+              "verified_join": null,
+              "workbay": null
+            },
+            "evidence": [
+              {
+                "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "ref": "fixture:synthetic-r0-proof"
+              }
+            ],
+            "kind": "registration",
+            "operation": "retire",
+            "policy_version": "consumer-retention-v1",
+            "resource": {
+              "identity": "synthetic-db-volume",
+              "owner": {
+                "repository": "repo:github.com/darce/workbay"
+              },
+              "resource_kind": "docker_volume"
+            },
+            "source": {
+              "digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+              "kind": "docker"
+            },
+            "stream": {
+              "cadence_seconds": 60,
+              "connected_visibility_target_seconds": 30,
+              "deadline": null,
+              "grace_seconds": 5,
+              "stale_after_missed_expectation_target_seconds": 30,
+              "state": "active"
+            }
+          }
+        },
+        "probe": {
+          "completion": {
+            "evidence": [
+              {
+                "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "ref": "fixture:synthetic-r0-proof"
+              }
+            ],
+            "observed_at": "2026-11-01T19:59:00Z",
+            "state": "verified",
+            "valid_until": "2026-11-01T20:01:00Z"
+          },
+          "custody_digest": "sha256:93a7304eb53cd9f3f81f4d7474061b0925d7c224733dca888f638d0bf7259272",
+          "custody_valid": {
+            "evidence": [
+              {
+                "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "ref": "fixture:synthetic-r0-proof"
+              }
+            ],
+            "observed_at": "2026-11-01T19:59:00Z",
+            "state": "verified",
+            "valid_until": "2026-11-01T20:01:00Z"
+          },
+          "dependencies_clear": {
+            "evidence": [
+              {
+                "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "ref": "fixture:synthetic-r0-proof"
+              }
+            ],
+            "observed_at": "2026-11-01T19:59:00Z",
+            "state": "verified",
+            "valid_until": "2026-11-01T20:01:00Z"
+          },
+          "dependencies_digest": "sha256:eca3589e6b3d15f2af04037e8cc623bbe8cee8b709f12b1a59f84bfd0b19f740",
+          "docker": {
+            "db_volume_permission": null,
+            "db_volume_released": {
+              "evidence": [
+                {
+                  "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "ref": "fixture:synthetic-r0-proof"
+                }
+              ],
+              "observed_at": "2026-11-01T19:59:00Z",
+              "state": "verified",
+              "valid_until": "2026-11-01T20:01:00Z"
+            },
+            "inventory_complete": {
+              "evidence": [
+                {
+                  "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "ref": "fixture:synthetic-r0-proof"
+                }
+              ],
+              "observed_at": "2026-11-01T19:59:00Z",
+              "state": "verified",
+              "valid_until": "2026-11-01T20:01:00Z"
+            },
+            "no_child_images": {
+              "evidence": [
+                {
+                  "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "ref": "fixture:synthetic-r0-proof"
+                }
+              ],
+              "observed_at": "2026-11-01T19:59:00Z",
+              "state": "verified",
+              "valid_until": "2026-11-01T20:01:00Z"
+            },
+            "no_running_containers": {
+              "evidence": [
+                {
+                  "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "ref": "fixture:synthetic-r0-proof"
+                }
+              ],
+              "observed_at": "2026-11-01T19:59:00Z",
+              "state": "verified",
+              "valid_until": "2026-11-01T20:01:00Z"
+            },
+            "no_stopped_containers": {
+              "evidence": [],
+              "observed_at": null,
+              "state": "denied",
+              "valid_until": null
+            },
+            "rollback_released": {
+              "evidence": [
+                {
+                  "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "ref": "fixture:synthetic-r0-proof"
+                }
+              ],
+              "observed_at": "2026-11-01T19:59:00Z",
+              "state": "verified",
+              "valid_until": "2026-11-01T20:01:00Z"
+            }
+          },
+          "kind": "probe",
+          "no_live_use": {
+            "evidence": [
+              {
+                "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "ref": "fixture:synthetic-r0-proof"
+              }
+            ],
+            "observed_at": "2026-11-01T19:59:00Z",
+            "state": "verified",
+            "valid_until": "2026-11-01T20:01:00Z"
+          },
+          "owner_verified": {
+            "evidence": [
+              {
+                "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "ref": "fixture:synthetic-r0-proof"
+              }
+            ],
+            "observed_at": "2026-11-01T19:59:00Z",
+            "state": "verified",
+            "valid_until": "2026-11-01T20:01:00Z"
+          },
+          "plan_digest": "sha256:95f144fe80dc06f8460b449ba46ef680ecd636ed0d975844061bd150d124b0de",
+          "policy_allowed": {
+            "evidence": [
+              {
+                "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "ref": "fixture:synthetic-r0-proof"
+              }
+            ],
+            "observed_at": "2026-11-01T19:59:00Z",
+            "state": "verified",
+            "valid_until": "2026-11-01T20:01:00Z"
+          },
+          "registration": {
+            "correlation": {
+              "orca": null,
+              "verified_join": null,
+              "workbay": null
+            },
+            "evidence": [
+              {
+                "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "ref": "fixture:synthetic-r0-proof"
+              }
+            ],
+            "kind": "registration",
+            "operation": "retire",
+            "policy_version": "consumer-retention-v1",
+            "resource": {
+              "identity": "synthetic-db-volume",
+              "owner": {
+                "repository": "repo:github.com/darce/workbay"
+              },
+              "resource_kind": "docker_volume"
+            },
+            "source": {
+              "digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+              "kind": "docker"
+            },
+            "stream": {
+              "cadence_seconds": 60,
+              "connected_visibility_target_seconds": 30,
+              "deadline": null,
+              "grace_seconds": 5,
+              "stale_after_missed_expectation_target_seconds": 30,
+              "state": "active"
+            }
+          },
+          "source_verified": {
+            "evidence": [
+              {
+                "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "ref": "fixture:synthetic-r0-proof"
+              }
+            ],
+            "observed_at": "2026-11-01T19:59:00Z",
+            "state": "verified",
+            "valid_until": "2026-11-01T20:01:00Z"
+          }
+        }
+      }
+    },
+    "durable_event_packet": {
+      "event": {
+        "accounting": {
+          "estimated_bytes": null,
+          "evidence": [],
+          "measured_bytes": null
+        },
+        "correlation": {
+          "orca": null,
+          "verified_join": null,
+          "workbay": null
+        },
+        "durable_committed_at": "2026-11-01T20:00:00Z",
+        "event_id": "sha256:fc7c21e77eae97480e9ade658e0e277915e88db945d3fa7182ea81ab7400b3c1",
+        "evidence": [
+          {
+            "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "ref": "fixture:synthetic-r0-proof"
+          }
+        ],
+        "facts": {
+          "activated": {
+            "evidence": [],
+            "observed_at": null,
+            "state": "unknown",
+            "valid_until": null
+          },
+          "custody_acknowledged": {
+            "evidence": [],
+            "observed_at": null,
+            "state": "unknown",
+            "valid_until": null
+          },
+          "execution_terminal": {
+            "evidence": [],
+            "observed_at": null,
+            "state": "unknown",
+            "valid_until": null
+          },
+          "harvested": {
+            "evidence": [],
+            "observed_at": null,
+            "state": "unknown",
+            "valid_until": null
+          },
+          "merged": {
+            "evidence": [],
+            "observed_at": null,
+            "state": "unknown",
+            "valid_until": null
+          },
+          "published": {
+            "evidence": [],
+            "observed_at": null,
+            "state": "unknown",
+            "valid_until": null
+          },
+          "retired": {
+            "evidence": [],
+            "observed_at": null,
+            "state": "unknown",
+            "valid_until": null
+          },
+          "reviewed": {
+            "evidence": [],
+            "observed_at": null,
+            "state": "unknown",
+            "valid_until": null
+          },
+          "verified": {
+            "evidence": [],
+            "observed_at": null,
+            "state": "unknown",
+            "valid_until": null
+          }
+        },
+        "kind": "event",
+        "observations": [
+          {
+            "evidence": [
+              {
+                "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "ref": "fixture:synthetic-r0-proof"
+              }
+            ],
+            "observed_at": "2026-11-01T19:59:00Z",
+            "state": "verified",
+            "valid_until": "2026-11-01T20:01:00Z"
+          }
+        ],
+        "operation_id": "synthetic-operation-1",
+        "outcome": {
+          "effects_authorized": false,
+          "kind": "allow",
+          "scope": "retention"
+        },
+        "phase": "planned",
+        "policy_version": "consumer-retention-v1",
+        "resource": {
+          "identity": "/synthetic/external/nonlane",
+          "owner": {
+            "repository": "repo:github.com/darce/workbay"
+          },
+          "resource_kind": "directory"
+        },
+        "source": {
+          "kind": "git",
+          "revision": "0b63057245638337a90c4341fc34496688dda607",
+          "tree": "3e6b7036d57b3fed4e08fe89234801dbcdeafa64"
+        },
+        "synthetic_tag": "synthetic-r0-visibility-1",
+        "transaction_ref": "fixture:synthetic-transaction-1"
+      },
+      "runtime_persistence_exercised": false
+    },
+    "execution_gate_sol_high_standard": {
+      "expected": "allow",
+      "observed": {
+        "account_ref": "opaque:synthetic-account",
+        "agent_binary": "/home/gate/.local/bin/codex",
+        "authenticated": {
+          "evidence": [
+            {
+              "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "ref": "fixture:synthetic-r0-proof"
+            }
+          ],
+          "observed_at": "2026-11-01T19:59:00Z",
+          "state": "verified",
+          "valid_until": "2026-11-01T20:01:00Z"
+        },
+        "backend": "codex-remote",
+        "binary_executable": {
+          "evidence": [
+            {
+              "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "ref": "fixture:synthetic-r0-proof"
+            }
+          ],
+          "observed_at": "2026-11-01T19:59:00Z",
+          "state": "verified",
+          "valid_until": "2026-11-01T20:01:00Z"
+        },
+        "catalogue_verified": {
+          "evidence": [
+            {
+              "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "ref": "fixture:synthetic-r0-proof"
+            }
+          ],
+          "observed_at": "2026-11-01T19:59:00Z",
+          "state": "verified",
+          "valid_until": "2026-11-01T20:01:00Z"
+        },
+        "cost_allowed": {
+          "evidence": [
+            {
+              "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "ref": "fixture:synthetic-r0-proof"
+            }
+          ],
+          "observed_at": "2026-11-01T19:59:00Z",
+          "state": "verified",
+          "valid_until": "2026-11-01T20:01:00Z"
+        },
+        "effort": "high",
+        "execution_user": "gate",
+        "handoff_available": {
+          "evidence": [
+            {
+              "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "ref": "fixture:synthetic-r0-proof"
+            }
+          ],
+          "observed_at": "2026-11-01T19:59:00Z",
+          "state": "verified",
+          "valid_until": "2026-11-01T20:01:00Z"
+        },
+        "identity_verified": {
+          "evidence": [
+            {
+              "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "ref": "fixture:synthetic-r0-proof"
+            }
+          ],
+          "observed_at": "2026-11-01T19:59:00Z",
+          "state": "verified",
+          "valid_until": "2026-11-01T20:01:00Z"
+        },
+        "kind": "execution_observation",
+        "profile_ref": "opaque:synthetic-profile",
+        "provider": "openai",
+        "remote_available": {
+          "evidence": [
+            {
+              "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "ref": "fixture:synthetic-r0-proof"
+            }
+          ],
+          "observed_at": "2026-11-01T19:59:00Z",
+          "state": "verified",
+          "valid_until": "2026-11-01T20:01:00Z"
+        },
+        "resource": {
+          "identity": "/synthetic/external/nonlane",
+          "owner": {
+            "repository": "repo:github.com/darce/workbay"
+          },
+          "resource_kind": "directory"
+        },
+        "runtime_verified": {
+          "evidence": [
+            {
+              "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "ref": "fixture:synthetic-r0-proof"
+            }
+          ],
+          "observed_at": "2026-11-01T19:59:00Z",
+          "state": "verified",
+          "valid_until": "2026-11-01T20:01:00Z"
+        },
+        "served_execution_verified": {
+          "evidence": [
+            {
+              "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "ref": "fixture:synthetic-r0-proof"
+            }
+          ],
+          "observed_at": "2026-11-01T19:59:00Z",
+          "state": "verified",
+          "valid_until": "2026-11-01T20:01:00Z"
+        },
+        "served_model": "gpt-6.1-sol",
+        "service_tier": "standard",
+        "source": {
+          "kind": "git",
+          "revision": "0b63057245638337a90c4341fc34496688dda607",
+          "tree": "3e6b7036d57b3fed4e08fe89234801dbcdeafa64"
+        },
+        "source_verified": {
+          "evidence": [
+            {
+              "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "ref": "fixture:synthetic-r0-proof"
+            }
+          ],
+          "observed_at": "2026-11-01T19:59:00Z",
+          "state": "verified",
+          "valid_until": "2026-11-01T20:01:00Z"
+        },
+        "supported_models": [
+          "gpt-6.1-sol"
+        ],
+        "workspace": "/synthetic/external/nonlane",
+        "workspace_accessible": true,
+        "workspace_verified": {
+          "evidence": [
+            {
+              "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "ref": "fixture:synthetic-r0-proof"
+            }
+          ],
+          "observed_at": "2026-11-01T19:59:00Z",
+          "state": "verified",
+          "valid_until": "2026-11-01T20:01:00Z"
+        }
+      },
+      "requested": {
+        "account_ref": "opaque:synthetic-account",
+        "agent_binary": "/home/gate/.local/bin/codex",
+        "backend": "codex-remote",
+        "correlation": {
+          "orca": {
+            "dispatch": null,
+            "run": "synthetic-run",
+            "task": "synthetic-task"
+          },
+          "verified_join": null,
+          "workbay": {
+            "job": "synthetic-job",
+            "lane": "retention-r0-fixture",
+            "pass_id": "synthetic-pass",
+            "task": "internal"
+          }
+        },
+        "effort": "high",
+        "execution_user": "gate",
+        "kind": "execution_request",
+        "model": "gpt-6.1-sol",
+        "profile_ref": "opaque:synthetic-profile",
+        "provider": "openai",
+        "resource": {
+          "identity": "/synthetic/external/nonlane",
+          "owner": {
+            "repository": "repo:github.com/darce/workbay"
+          },
+          "resource_kind": "directory"
+        },
+        "service_tier": "standard",
+        "source": {
+          "kind": "git",
+          "revision": "0b63057245638337a90c4341fc34496688dda607",
+          "tree": "3e6b7036d57b3fed4e08fe89234801dbcdeafa64"
+        },
+        "workspace": "/synthetic/external/nonlane"
+      }
+    },
+    "external_nonlane_retention": {
+      "expected": "allow",
+      "request": {
+        "dry_run": true,
+        "expected_plan_digest": "sha256:ae2855e1bb6d596dfeaf199a7252132d6c1a06383fef3c05ca5f926e3cad6f05",
+        "kind": "apply",
+        "plan": {
+          "created_at": "2026-11-01T19:59:00Z",
+          "custody": {
+            "acknowledgement": {
+              "evidence": [
+                {
+                  "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "ref": "fixture:synthetic-r0-proof"
+                }
+              ],
+              "observed_at": "2026-11-01T19:59:00Z",
+              "state": "verified",
+              "valid_until": "2026-11-01T20:01:00Z"
+            },
+            "archive": {
+              "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "ref": "fixture:synthetic-r0-proof"
+            },
+            "fidelity": {
+              "evidence": [
+                {
+                  "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "ref": "fixture:synthetic-r0-proof"
+                }
+              ],
+              "observed_at": "2026-11-01T19:59:00Z",
+              "state": "verified",
+              "valid_until": "2026-11-01T20:01:00Z"
+            },
+            "resource": {
+              "identity": "/synthetic/external/nonlane",
+              "owner": {
+                "repository": "repo:github.com/darce/workbay"
+              },
+              "resource_kind": "directory"
+            },
+            "restored_fsck": {
+              "evidence": [
+                {
+                  "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "ref": "fixture:synthetic-r0-proof"
+                }
+              ],
+              "observed_at": "2026-11-01T19:59:00Z",
+              "state": "verified",
+              "valid_until": "2026-11-01T20:01:00Z"
+            },
+            "scope": [
+              "full_bytes",
+              "types",
+              "links",
+              "refs",
+              "reflogs",
+              "ignored"
+            ],
+            "source": {
+              "kind": "git",
+              "revision": "0b63057245638337a90c4341fc34496688dda607",
+              "tree": "3e6b7036d57b3fed4e08fe89234801dbcdeafa64"
+            }
+          },
+          "dependencies": {
+            "component_members": [],
+            "edges": [],
+            "inventory_complete": {
+              "evidence": [
+                {
+                  "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "ref": "fixture:synthetic-r0-proof"
+                }
+              ],
+              "observed_at": "2026-11-01T19:59:00Z",
+              "state": "verified",
+              "valid_until": "2026-11-01T20:01:00Z"
+            },
+            "no_live_consumers": {
+              "evidence": [
+                {
+                  "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "ref": "fixture:synthetic-r0-proof"
+                }
+              ],
+              "observed_at": "2026-11-01T19:59:00Z",
+              "state": "verified",
+              "valid_until": "2026-11-01T20:01:00Z"
+            },
+            "scc_clear": {
+              "evidence": [
+                {
+                  "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "ref": "fixture:synthetic-r0-proof"
+                }
+              ],
+              "observed_at": "2026-11-01T19:59:00Z",
+              "state": "verified",
+              "valid_until": "2026-11-01T20:01:00Z"
+            }
+          },
+          "kind": "plan",
+          "operation_id": "synthetic-operation-1",
+          "plan_id": "synthetic-plan-1",
+          "registration": {
+            "correlation": {
+              "orca": null,
+              "verified_join": null,
+              "workbay": null
+            },
+            "evidence": [
+              {
+                "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "ref": "fixture:synthetic-r0-proof"
+              }
+            ],
+            "kind": "registration",
+            "operation": "retire",
+            "policy_version": "consumer-retention-v1",
+            "resource": {
+              "identity": "/synthetic/external/nonlane",
+              "owner": {
+                "repository": "repo:github.com/darce/workbay"
+              },
+              "resource_kind": "directory"
+            },
+            "source": {
+              "kind": "git",
+              "revision": "0b63057245638337a90c4341fc34496688dda607",
+              "tree": "3e6b7036d57b3fed4e08fe89234801dbcdeafa64"
+            },
+            "stream": {
+              "cadence_seconds": 60,
+              "connected_visibility_target_seconds": 30,
+              "deadline": null,
+              "grace_seconds": 5,
+              "stale_after_missed_expectation_target_seconds": 30,
+              "state": "active"
+            }
+          }
+        },
+        "probe": {
+          "completion": {
+            "evidence": [
+              {
+                "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "ref": "fixture:synthetic-r0-proof"
+              }
+            ],
+            "observed_at": "2026-11-01T19:59:00Z",
+            "state": "verified",
+            "valid_until": "2026-11-01T20:01:00Z"
+          },
+          "custody_digest": "sha256:e1abf051c6692d7a866c575a3f3d04d011176156adbb0576b850802dedf26630",
+          "custody_valid": {
+            "evidence": [
+              {
+                "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "ref": "fixture:synthetic-r0-proof"
+              }
+            ],
+            "observed_at": "2026-11-01T19:59:00Z",
+            "state": "verified",
+            "valid_until": "2026-11-01T20:01:00Z"
+          },
+          "dependencies_clear": {
+            "evidence": [
+              {
+                "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "ref": "fixture:synthetic-r0-proof"
+              }
+            ],
+            "observed_at": "2026-11-01T19:59:00Z",
+            "state": "verified",
+            "valid_until": "2026-11-01T20:01:00Z"
+          },
+          "dependencies_digest": "sha256:eca3589e6b3d15f2af04037e8cc623bbe8cee8b709f12b1a59f84bfd0b19f740",
+          "docker": null,
+          "kind": "probe",
+          "no_live_use": {
+            "evidence": [
+              {
+                "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "ref": "fixture:synthetic-r0-proof"
+              }
+            ],
+            "observed_at": "2026-11-01T19:59:00Z",
+            "state": "verified",
+            "valid_until": "2026-11-01T20:01:00Z"
+          },
+          "owner_verified": {
+            "evidence": [
+              {
+                "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "ref": "fixture:synthetic-r0-proof"
+              }
+            ],
+            "observed_at": "2026-11-01T19:59:00Z",
+            "state": "verified",
+            "valid_until": "2026-11-01T20:01:00Z"
+          },
+          "plan_digest": "sha256:ae2855e1bb6d596dfeaf199a7252132d6c1a06383fef3c05ca5f926e3cad6f05",
+          "policy_allowed": {
+            "evidence": [
+              {
+                "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "ref": "fixture:synthetic-r0-proof"
+              }
+            ],
+            "observed_at": "2026-11-01T19:59:00Z",
+            "state": "verified",
+            "valid_until": "2026-11-01T20:01:00Z"
+          },
+          "registration": {
+            "correlation": {
+              "orca": null,
+              "verified_join": null,
+              "workbay": null
+            },
+            "evidence": [
+              {
+                "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "ref": "fixture:synthetic-r0-proof"
+              }
+            ],
+            "kind": "registration",
+            "operation": "retire",
+            "policy_version": "consumer-retention-v1",
+            "resource": {
+              "identity": "/synthetic/external/nonlane",
+              "owner": {
+                "repository": "repo:github.com/darce/workbay"
+              },
+              "resource_kind": "directory"
+            },
+            "source": {
+              "kind": "git",
+              "revision": "0b63057245638337a90c4341fc34496688dda607",
+              "tree": "3e6b7036d57b3fed4e08fe89234801dbcdeafa64"
+            },
+            "stream": {
+              "cadence_seconds": 60,
+              "connected_visibility_target_seconds": 30,
+              "deadline": null,
+              "grace_seconds": 5,
+              "stale_after_missed_expectation_target_seconds": 30,
+              "state": "active"
+            }
+          },
+          "source_verified": {
+            "evidence": [
+              {
+                "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "ref": "fixture:synthetic-r0-proof"
+              }
+            ],
+            "observed_at": "2026-11-01T19:59:00Z",
+            "state": "verified",
+            "valid_until": "2026-11-01T20:01:00Z"
+          }
+        }
+      }
+    },
+    "referenced_provider_held": {
+      "expected_hold": "dependency_required",
+      "request": {
+        "dry_run": true,
+        "expected_plan_digest": "sha256:e9448b4a6af2bc077384cd4308a17bf55fc811fd999a3339b666c012e3f3e31c",
+        "kind": "apply",
+        "plan": {
+          "created_at": "2026-11-01T19:59:00Z",
+          "custody": {
+            "acknowledgement": {
+              "evidence": [
+                {
+                  "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "ref": "fixture:synthetic-r0-proof"
+                }
+              ],
+              "observed_at": "2026-11-01T19:59:00Z",
+              "state": "verified",
+              "valid_until": "2026-11-01T20:01:00Z"
+            },
+            "archive": {
+              "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "ref": "fixture:synthetic-r0-proof"
+            },
+            "fidelity": {
+              "evidence": [
+                {
+                  "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "ref": "fixture:synthetic-r0-proof"
+                }
+              ],
+              "observed_at": "2026-11-01T19:59:00Z",
+              "state": "verified",
+              "valid_until": "2026-11-01T20:01:00Z"
+            },
+            "resource": {
+              "identity": "/synthetic/external/nonlane",
+              "owner": {
+                "repository": "repo:github.com/darce/workbay"
+              },
+              "resource_kind": "directory"
+            },
+            "restored_fsck": {
+              "evidence": [
+                {
+                  "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "ref": "fixture:synthetic-r0-proof"
+                }
+              ],
+              "observed_at": "2026-11-01T19:59:00Z",
+              "state": "verified",
+              "valid_until": "2026-11-01T20:01:00Z"
+            },
+            "scope": [
+              "full_bytes",
+              "types",
+              "links",
+              "refs",
+              "reflogs",
+              "ignored"
+            ],
+            "source": {
+              "kind": "git",
+              "revision": "0b63057245638337a90c4341fc34496688dda607",
+              "tree": "3e6b7036d57b3fed4e08fe89234801dbcdeafa64"
+            }
+          },
+          "dependencies": {
+            "component_members": [],
+            "edges": [
+              {
+                "consumer": {
+                  "identity": "/synthetic/referencing-consumer",
+                  "owner": {
+                    "repository": "repo:github.com/darce/workbay"
+                  },
+                  "resource_kind": "directory"
+                },
+                "proof": {
+                  "evidence": [
+                    {
+                      "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                      "ref": "fixture:synthetic-r0-proof"
+                    }
+                  ],
+                  "observed_at": "2026-11-01T19:59:00Z",
+                  "state": "verified",
+                  "valid_until": "2026-11-01T20:01:00Z"
+                },
+                "provider": {
+                  "identity": "/synthetic/external/nonlane",
+                  "owner": {
+                    "repository": "repo:github.com/darce/workbay"
+                  },
+                  "resource_kind": "directory"
+                },
+                "relation": "editable",
+                "state": "required"
+              }
+            ],
+            "inventory_complete": {
+              "evidence": [
+                {
+                  "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "ref": "fixture:synthetic-r0-proof"
+                }
+              ],
+              "observed_at": "2026-11-01T19:59:00Z",
+              "state": "verified",
+              "valid_until": "2026-11-01T20:01:00Z"
+            },
+            "no_live_consumers": {
+              "evidence": [
+                {
+                  "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "ref": "fixture:synthetic-r0-proof"
+                }
+              ],
+              "observed_at": "2026-11-01T19:59:00Z",
+              "state": "verified",
+              "valid_until": "2026-11-01T20:01:00Z"
+            },
+            "scc_clear": {
+              "evidence": [
+                {
+                  "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "ref": "fixture:synthetic-r0-proof"
+                }
+              ],
+              "observed_at": "2026-11-01T19:59:00Z",
+              "state": "verified",
+              "valid_until": "2026-11-01T20:01:00Z"
+            }
+          },
+          "kind": "plan",
+          "operation_id": "synthetic-operation-1",
+          "plan_id": "synthetic-plan-1",
+          "registration": {
+            "correlation": {
+              "orca": null,
+              "verified_join": null,
+              "workbay": null
+            },
+            "evidence": [
+              {
+                "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "ref": "fixture:synthetic-r0-proof"
+              }
+            ],
+            "kind": "registration",
+            "operation": "retire",
+            "policy_version": "consumer-retention-v1",
+            "resource": {
+              "identity": "/synthetic/external/nonlane",
+              "owner": {
+                "repository": "repo:github.com/darce/workbay"
+              },
+              "resource_kind": "directory"
+            },
+            "source": {
+              "kind": "git",
+              "revision": "0b63057245638337a90c4341fc34496688dda607",
+              "tree": "3e6b7036d57b3fed4e08fe89234801dbcdeafa64"
+            },
+            "stream": {
+              "cadence_seconds": 60,
+              "connected_visibility_target_seconds": 30,
+              "deadline": null,
+              "grace_seconds": 5,
+              "stale_after_missed_expectation_target_seconds": 30,
+              "state": "active"
+            }
+          }
+        },
+        "probe": {
+          "completion": {
+            "evidence": [
+              {
+                "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "ref": "fixture:synthetic-r0-proof"
+              }
+            ],
+            "observed_at": "2026-11-01T19:59:00Z",
+            "state": "verified",
+            "valid_until": "2026-11-01T20:01:00Z"
+          },
+          "custody_digest": "sha256:e1abf051c6692d7a866c575a3f3d04d011176156adbb0576b850802dedf26630",
+          "custody_valid": {
+            "evidence": [
+              {
+                "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "ref": "fixture:synthetic-r0-proof"
+              }
+            ],
+            "observed_at": "2026-11-01T19:59:00Z",
+            "state": "verified",
+            "valid_until": "2026-11-01T20:01:00Z"
+          },
+          "dependencies_clear": {
+            "evidence": [
+              {
+                "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "ref": "fixture:synthetic-r0-proof"
+              }
+            ],
+            "observed_at": "2026-11-01T19:59:00Z",
+            "state": "verified",
+            "valid_until": "2026-11-01T20:01:00Z"
+          },
+          "dependencies_digest": "sha256:87589751d1e196b61fea675c56971bc51f0fe017eb5413af17bea261314c6ca9",
+          "docker": null,
+          "kind": "probe",
+          "no_live_use": {
+            "evidence": [
+              {
+                "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "ref": "fixture:synthetic-r0-proof"
+              }
+            ],
+            "observed_at": "2026-11-01T19:59:00Z",
+            "state": "verified",
+            "valid_until": "2026-11-01T20:01:00Z"
+          },
+          "owner_verified": {
+            "evidence": [
+              {
+                "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "ref": "fixture:synthetic-r0-proof"
+              }
+            ],
+            "observed_at": "2026-11-01T19:59:00Z",
+            "state": "verified",
+            "valid_until": "2026-11-01T20:01:00Z"
+          },
+          "plan_digest": "sha256:e9448b4a6af2bc077384cd4308a17bf55fc811fd999a3339b666c012e3f3e31c",
+          "policy_allowed": {
+            "evidence": [
+              {
+                "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "ref": "fixture:synthetic-r0-proof"
+              }
+            ],
+            "observed_at": "2026-11-01T19:59:00Z",
+            "state": "verified",
+            "valid_until": "2026-11-01T20:01:00Z"
+          },
+          "registration": {
+            "correlation": {
+              "orca": null,
+              "verified_join": null,
+              "workbay": null
+            },
+            "evidence": [
+              {
+                "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "ref": "fixture:synthetic-r0-proof"
+              }
+            ],
+            "kind": "registration",
+            "operation": "retire",
+            "policy_version": "consumer-retention-v1",
+            "resource": {
+              "identity": "/synthetic/external/nonlane",
+              "owner": {
+                "repository": "repo:github.com/darce/workbay"
+              },
+              "resource_kind": "directory"
+            },
+            "source": {
+              "kind": "git",
+              "revision": "0b63057245638337a90c4341fc34496688dda607",
+              "tree": "3e6b7036d57b3fed4e08fe89234801dbcdeafa64"
+            },
+            "stream": {
+              "cadence_seconds": 60,
+              "connected_visibility_target_seconds": 30,
+              "deadline": null,
+              "grace_seconds": 5,
+              "stale_after_missed_expectation_target_seconds": 30,
+              "state": "active"
+            }
+          },
+          "source_verified": {
+            "evidence": [
+              {
+                "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "ref": "fixture:synthetic-r0-proof"
+              }
+            ],
+            "observed_at": "2026-11-01T19:59:00Z",
+            "state": "verified",
+            "valid_until": "2026-11-01T20:01:00Z"
+          }
+        }
+      }
+    }
+  },
+  "fixture_notice": "All resources, evidence, accounts and correlation IDs below are synthetic. No provider calls/effects; these are not live runtime observations.",
+  "freeze_rule": "R1-R4 consume immutable R0 inputs; coordinator computes canonical freeze hash after candidate commit. No self-referential candidate hash.",
+  "freshness_targets": {
+    "active_stream_stale_within_seconds_after_cadence_or_deadline_plus_registered_grace": 30,
+    "collector_restart_or_deadline_change_authorized": false,
+    "connected_synthetic_visibility_seconds": 30,
+    "historical_idle_dormant_completed_age_is_failure": false,
+    "original_collector_cadence_seconds": 60
+  },
+  "interfaces": {
+    "functions": {
+      "admit_execution": "(requested: 'ExecutionRequest', observed: 'ExecutionObservation', *, now: 'datetime') -> 'Admission'",
+      "admit_retention": "(request: 'ApplyRequest', *, owner: 'Owner', now: 'datetime') -> 'Admission'",
+      "canonical_digest": "(value: 'ContractModel') -> 'str'",
+      "event_identity": "(resource: 'ResourceIdentity', operation_id: 'str', phase: 'str') -> 'str'"
+    },
+    "models": [
+      "Owner",
+      "ResourceIdentity",
+      "GitSource",
+      "DockerSource",
+      "EvidenceRef",
+      "Proof",
+      "WorkBayIdentity",
+      "OrcaIdentity",
+      "Correlation",
+      "StreamExpectation",
+      "Registration",
+      "LifecycleFacts",
+      "DependencyEdge",
+      "DependencySnapshot",
+      "CustodyAcknowledgement",
+      "RetentionPlan",
+      "DockerFacts",
+      "RetentionProbe",
+      "ApplyRequest",
+      "ExecutionRequest",
+      "ExecutionObservation",
+      "Hold",
+      "Allow",
+      "Held",
+      "ByteAccounting",
+      "LifecycleEvent",
+      "ResourceLifecycleContract"
+    ],
+    "type_aliases": [
+      "SourceIdentity",
+      "Admission",
+      "ProofState",
+      "Operation",
+      "CustodyScope"
+    ]
+  },
+  "proof_boundary": "Pure shape/binding/freshness validation trusts qualified producer evidence; no probe, launch, deletion, persistence, replay, or actual viewer implementation.",
+  "python_module": "workbay_protocol.resource_lifecycle",
+  "r0_repository_reference_read_set": [
+    "AGENTS.md",
+    "docs/workbay/instructions.md",
+    "packages/workbay-protocol/README.md",
+    "packages/workbay-protocol/pyproject.toml",
+    "pyproject.toml",
+    "packages/workbay-protocol/src/workbay_protocol/convergence.py",
+    "packages/workbay-protocol/tests/test_convergence_schema_artifacts.py",
+    "packages/workbay-protocol/scripts/generate_schemas.py",
+    "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/lane_event_log.py",
+    "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/remote_sandbox_reap.py",
+    "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/lane_census.py"
+  ],
+  "r0_write_set": [
+    "packages/workbay-protocol/src/workbay_protocol/resource_lifecycle.py",
+    "packages/workbay-protocol/schemas/resource-lifecycle-v1.json",
+    "packages/workbay-protocol/scripts/generate_schemas.py",
+    "packages/workbay-protocol/tests/test_resource_lifecycle.py",
+    "docs/workbay/contracts/consumer-retention-v1.json",
+    "docs/workbay/contracts/consumer-retention-v1.md"
+  ],
+  "r5_boundary": {
+    "owns": "shared entrypoints/API/transactional writer hooks and actual Orca/WorkBay producer-consumer integration",
+    "r0_grants_runtime_authority": false,
+    "requires": [
+      "R3 stable transaction integration functions",
+      "R4 callable public integration seam",
+      "both actual status/history and consumer visibility validation"
+    ]
+  },
+  "remaining_runtime_gaps": [
+    "R1 actual dependency/SCC/custody inventory",
+    "R2 actual constrained privileged/Docker inventory",
+    "R3 atomic writer/replay, actual task/lane status/history and freshness/viewer repairs",
+    "R4 CLI locking/fresh re-probe/effect integration",
+    "R5 shared entrypoints/transaction hooks and both Orca/WorkBay surfaces",
+    "independent coordinator merge gate",
+    "native admission/observed served-model evidence"
+  ],
+  "schema": "workbay/consumer-retention-freeze@1",
+  "status": "implementation-tested-runtime-unactivated"
+}

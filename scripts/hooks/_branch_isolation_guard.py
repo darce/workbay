@@ -1266,7 +1266,7 @@ def _surface_filesystem_matches(repo: Path, pattern: str):
 
     Supports the subset used by ``state_dirty_surfaces``:
 
-    - literal paths (``CURRENT_TASK.json``)
+    - literal paths (``CLAUDE.md``)
     - shallow globs handled by ``Path.glob`` (``foo/*.json``)
     - trailing ``**`` recursion (``.task-state/**``,
       ``docs/tasks/archive/**``)

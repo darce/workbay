@@ -14,7 +14,6 @@ from typing import Any, Literal
 from workbay_protocol.review_impact import is_blocking
 
 from . import review_subject
-from .current_task_rendering import _write_current_task_md_from_state
 from .enums import FindingSeverity, FindingStatus, HandoffStatus
 from .review_findings_recording import _retire_merged_source_rows
 from .review_findings_support import (
@@ -24,7 +23,6 @@ from .review_findings_support import (
     _canonicalize_finding_path,
     _current_task_revision,
     _validate_review_mode_or_envelope,
-    _write_current_task_md_for_active_context,
     finding_file_modified_after,
 )
 from .review_source_scope import SourceProbe, foreign_source_snapshots
@@ -982,12 +980,6 @@ def reconcile_review_findings(task_ref: str | None = None, apply: bool = False) 
     with _get_db_connection() as conn:
         resolved_task_ref = _canonical_task_ref(conn, task_ref)
         report = _collect_review_findings_integrity(conn, resolved_task_ref, apply=apply)
-        if apply and report["checks"]["done_with_open_findings"]["active_status"] is not None:
-            if (
-                int(report["checks"]["duplicates"]["deduped_rows_removed"]) > 0
-                or int(report["checks"]["reviewer_scratch_drift"]["retired"]) > 0
-            ):
-                _write_current_task_md_for_active_context(conn, resolved_task_ref)
     return _json_response(
         {"ok": True, "task_ref": resolved_task_ref, "healthy": report["healthy"], "checks": report["checks"]}
     )
@@ -1070,29 +1062,14 @@ def reconcile_reviewer_scratch_findings_gc(*, apply: bool = False) -> dict:
 
 def apply_reviewer_scratch_findings_gc() -> dict:
     """Apply the whole scratch GC report in one retryable transaction."""
-    projection_task_ref: str | None = None
     with _get_db_connection(begin_immediate=True) as conn:
 
         def collect_drift(coordinator: str) -> dict:
-            nonlocal projection_task_ref
             task_ref = _canonical_task_ref(conn, coordinator)
-            deduped = _dedupe_review_findings(conn, task_ref)
-            drift = _collect_reviewer_scratch_drift(conn, task_ref, apply=True)
-            if projection_task_ref is None and (deduped or drift["retired"]):
-                live_row = conn.execute("SELECT 1 FROM handoff_state WHERE task_ref = ?", (task_ref,)).fetchone()
-                if live_row is not None:
-                    projection_task_ref = task_ref
-            return drift
+            _dedupe_review_findings(conn, task_ref)
+            return _collect_reviewer_scratch_drift(conn, task_ref, apply=True)
 
         report = _scratch_gc_report(_open_scratch_refs(conn), apply=True, collect_drift=collect_drift)
-
-    # The projection is advisory and runs after commit. A projection failure
-    # must not trigger another GC pass or discard the committed counts.
-    if projection_task_ref is not None:
-        try:
-            _write_current_task_md_from_state(projection_task_ref)
-        except (OSError, sqlite3.Error):
-            report["warnings"] = ["projection_stale"]
     return report
 
 

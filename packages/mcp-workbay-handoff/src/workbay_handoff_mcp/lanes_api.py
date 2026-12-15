@@ -30,6 +30,7 @@ from .lanes_recording import latest_lane_landing as _latest_lane_landing
 from .lanes_recording import latest_reclaim_candidate as _latest_reclaim_candidate
 from .lanes_recording import list_lanes as _list_lanes
 from .lanes_recording import list_lanes_by_branch as _list_lanes_by_branch
+from .lanes_recording import read_checkout_ownership as _read_checkout_ownership
 from .lanes_recording import rebind_lane as _rebind_lane
 from .lanes_recording import reclaim_candidate_decision_id as _reclaim_candidate_decision_id
 from .shared_schema import _get_db_connection
@@ -226,6 +227,7 @@ close_lane = _close_lane
 get_lane = _get_lane
 list_lanes = _list_lanes
 list_lanes_by_branch = _list_lanes_by_branch
+read_checkout_ownership = _read_checkout_ownership
 resolve_lane_by_branch = _resolve_lane_by_branch
 rebind_lane = _rebind_lane
 consolidate_branch_lanes = _consolidate_branch_lanes

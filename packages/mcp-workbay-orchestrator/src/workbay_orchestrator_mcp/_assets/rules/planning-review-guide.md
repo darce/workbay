@@ -13,11 +13,11 @@
 
 Review the planning document against: (1) the current codebase, (2) adjacent planning docs and contracts, (3) already-completed prerequisite phases, (4) stated success criteria.
 
-**Greenfield constraints** (apply unless task documents an exception):
+**Data-preservation and migration-safety defaults** (apply unless the task documents an explicit exception):
 
-- Prefer clean rewrites over backward-compatibility shims.
-- Schema changes go in the baseline migration, not follow-on migrations.
-- Storage migration/preservation work is suspect -- no production data to preserve.
+- Prefer expand-contract changes that keep backward compatibility over breaking rewrites.
+- Schema changes ship as ordered, reversible migrations that preserve existing rows; editing an applied baseline needs an explicit exception.
+- Assume production data exists: a storage migration without a data-preservation and rollback plan is suspect.
 
 ### Agent Procedure
 
@@ -95,7 +95,7 @@ State explicitly that this is fallback scope. Prefer `get_latest_slice_review_pa
 - [ ] The plan does not re-implement behavior that already exists in another service or adapter.
 - [ ] Compound operations have an explicit contract for atomicity, idempotency, and conflict ownership.
 - [ ] Boundary-touching slices identify the owning contract and the canonical boundary owner explicitly.
-- [ ] Plans state whether compatibility is required; greenfield default is no shim unless an exception is documented.
+- [ ] Plans state whether compatibility is required; the default is backward compatibility with expand-contract unless an exception is documented.
 - [ ] **Coupling-type triage (Nygard)** — classify each cross-module link (Operational / Developmental / Semantic / Functional / Incidental); harmful coupling flagged.
 - [ ] **Independent-deployability test** — services claimed independent must ship without being tested alongside collaborators.
 - [ ] **Ports & adapters at external seams** — out-of-scope dependencies wrapped behind minimal adapter.
@@ -118,7 +118,7 @@ State explicitly that this is fallback scope. Prefer `get_latest_slice_review_pa
 - [ ] Proposed conflict/version semantics match the current storage model.
 - [ ] Multi-entity operations define which entity/version drives conflict detection.
 - [ ] Schema changes are sufficient for the reporting/metrics the plan promises.
-- [ ] Migration strategy matches greenfield policy: baseline schema edits, no preservation-only migrations, no backward-compatibility shims unless explicitly justified.
+- [ ] Migration strategy preserves existing data and stays backward-compatible (expand-contract); any breaking or destructive step is explicitly justified.
 - [ ] If a slice changes a boundary field or payload shape, the plan updates the shared schema/fixture and owning contract in the same slice.
 - [ ] If a remediation plan cites a `finding_id`, that id resolves to a real MCP finding or a concrete code site before implementation begins.
 
@@ -255,13 +255,12 @@ After the review:
 2. Record a verdict decision citing the decision number of the artifact under review (e.g., "review of decision #966") for bidirectional linking.
 3. Record the planning-mode review run with `review_runs(review={"operation":"record", "review_mode":"planning", ...})`. If `review_runs` is unavailable in the current harness, use the repo-local fallback: `make handoff-review-run TASK_REF=<task-ref> MODE=planning SUBJECT=<doc-path> SUBJECT_KIND=<task_plan|epic|adr|roadmap|other> VERDICT=<verdict> DECISION=<decision-id> SESSION=<session> RUN_ID=<run-id>`.
 4. If requested, patch the plan to resolve findings.
-5. Regenerate `DASHBOARD.txt` for the operator view. Use `render_handoff(kind='current_task', task_ref=<active-task-ref>)` only when a legacy consumer explicitly needs the task-scoped export, and always use the **active** task's ref.
-6. End the final response with the MCP write receipt (row ids from the tool responses).
+5. End the final response with the MCP write receipt (row ids from the tool responses).
 
 ---
 
 ## Output Expectations
 
-Finding priority order: (1) obsolete assumptions, (2) architecture/ownership mistakes, (3) greenfield-policy violations, (4) contradictory scope/checklist logic, (5) contract gaps, (6) unnecessary complexity.
+Finding priority order: (1) obsolete assumptions, (2) architecture/ownership mistakes, (3) data-preservation and migration-safety violations, (4) contradictory scope/checklist logic, (5) contract gaps, (6) unnecessary complexity.
 
 Do not spend review time on prose polish unless it affects implementation correctness.

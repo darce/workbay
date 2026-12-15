@@ -19,7 +19,7 @@
 >
 > **Task plan status note:** missing `Task Plan Status` is acceptable only for grandfathered historical closed plans. New plans and any active/proposed plan should declare it explicitly so docs-hygiene checks can distinguish live drift from archival debt.
 >
-> **No revision-history blocks.** Task plans under `docs/tasks/**` (and `packages/*/docs/tasks/**`) must not carry a `Revision history:` section, an `## Revision history` heading, or any equivalent execution diary. Mutable execution history — status changes, slice-close rationale, review-pass results, run history, and similar prose — lives in the handoff DB. Record it through `set_handoff_state`, `record_event`, `close_slice`, `review_findings`, and `render_handoff`. Stable planning prose (objective, constraints, current-state analysis, slices, verification intent) stays in the markdown plan; mutable history does not. Legacy numbered plans under `docs/plans/**` are historical artifacts and may still contain revision-history sections; that does not make the pattern acceptable for new task plans.
+> **No revision-history blocks.** Task plans under `docs/tasks/**` (and `packages/*/docs/tasks/**`) must not carry a `Revision history:` section, an `## Revision history` heading, or any equivalent execution diary. Mutable execution history — status changes, slice-close rationale, review-pass results, run history, and similar prose — lives in the handoff DB. Record it through `set_handoff_state`, `record_event`, `close_slice`, `review_findings`. Stable planning prose (objective, constraints, current-state analysis, slices, verification intent) stays in the markdown plan; mutable history does not. Legacy numbered plans under `docs/plans/**` are historical artifacts and may still contain revision-history sections; that does not make the pattern acceptable for new task plans.
 >
 > Use this template for all implementation plans under `docs/tasks/`.
 > Task plans describe executable work for one bounded objective.
@@ -287,7 +287,7 @@ make lane-manifest-init TASK=<task-ref> LANE_IDS='<lane-a lane-b>' TASK_PLAN=doc
 
 ## Consolidated Checklist
 
-> **Checklist scope rule:** Describe work being delivered, not finding status. Do not add rows like `(BR-04 closed)`, `(fixed in MCP)`, or "resolve DEMO-7-BR-02"; finding status is queried from the handoff DB via `review_findings(review={"operation":"list","status":"open","task_ref":"<task>"})` or read from `DASHBOARD.txt`. See [`branch-review-guide.md` § Review Findings Placement](../rules/branch-review-guide.md#review-findings-placement-mandatory).
+> **Checklist scope rule:** Describe work being delivered, not finding status. Do not add rows like `(BR-04 closed)`, `(fixed in MCP)`, or "resolve DEMO-7-BR-02"; finding status is queried from the handoff DB via `review_findings(review={"operation":"list","status":"open","task_ref":"<task>"})`. See [`branch-review-guide.md` § Review Findings Placement](../rules/branch-review-guide.md#review-findings-placement-mandatory).
 
 ## Context and Ownership
 

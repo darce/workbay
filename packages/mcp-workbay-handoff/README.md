@@ -10,7 +10,7 @@ This package owns handoff state and related workflow primitives:
 
 - task state, decisions, blockers, and next actions
 - review findings and review runs
-- generated `CURRENT_TASK.json` snapshots
+- portable task exports and archives
 - lane registration, lane activity, worker reports, and lane messages
 - artifact indexing and derived metrics snapshots
 
@@ -22,7 +22,6 @@ By default, runtime state lives under the workspace you point the CLI at:
 
 - SQLite DB: `.task-state/handoff.db`
 - exports: `.task-state/exports/`
-- generated markdown: `CURRENT_TASK.json`
 
 Override these with CLI flags or `WORKBAY_HANDOFF_*` environment variables. Legacy pre-rebrand names are still read for one release.
 
@@ -128,11 +127,9 @@ Each call returns a `CompactionStatusReceipt`:
             "enabled": false, "updated_at": "...", "updated_by": "..."}}
 ```
 
-When `disabled=true`, the advisory envelope carries
-`disabled=true, disabled_source=<env|db>` (threshold/floor logic skipped), the
-Stop hook logs `compaction skipped: disabled (source=<env|db>)`, and the
-dashboard's **Needs Attention** rail prints
-`compaction: disabled via <source>`.
+When compaction is disabled, the advisory skips threshold checks and reports
+`disabled=true` and `disabled_source` (`env` or `db`). The Stop hook logs
+`compaction skipped: disabled (source=<env|db>)`.
 
 ### Doctor probe timeout budgets
 
@@ -159,11 +156,11 @@ never disable a bound.
 
 Git-only delivery: WorkBay is installed from the public git mirror
 [`darce/workbay`](https://github.com/darce/workbay). Pin a released
-monorepo tag for reproducibility. (You normally install the
+tag for reproducibility. (You normally install the
 [`workbay`](../workbay) front door, which pins this server for you.)
 
 ```bash
-REF=v0.1.55  # a released tag from https://github.com/darce/workbay/tags
+REF=v0.2.8  # a released tag from https://github.com/darce/workbay/tags
 # --no-sources is required (the pyproject carries a workspace source); the sole
 # workbay dependency (workbay-protocol) is git-sourced via --with at the same release tag.
 uv tool install --no-sources \
@@ -172,7 +169,7 @@ uv tool install --no-sources \
   mcp-workbay-handoff
 ```
 
-### From the monorepo source tree (development)
+### From a source checkout (development)
 
 Use Python 3.12 or later and a validated full checkout with its `uv.lock`.
 Run from the workspace root:
@@ -263,7 +260,7 @@ preflight = validate_decision_id(
 findings = list_review_findings(status="open")
 ```
 
-Without installation (monorepo source tree):
+Run directly from a source checkout with `PYTHONPATH` set.
 
 ```bash
 PYTHONPATH=packages/mcp-workbay-handoff/src python3 -c "
@@ -281,10 +278,7 @@ print(state['data']['active']['task_ref'])
 advisory at `data.compaction_advisory`, with a
 mirrored boolean at `data.compaction_recommended` (key configurable via
 `compaction.advisory_field` in `docs/workbay/contracts/harness-protocol.yaml`).
-The same envelope is mirrored by `load_session`, and the workspace-summary
-`CURRENT_TASK.json` carries it at `active.compaction_advisory` (no `data`
-wrapper — `CURRENT_TASK.json` is the projection file itself, not an MCP
-tool envelope).
+`load_session` also exposes the advisory.
 
 ```python
 state = get_handoff_state(sections="identity")
@@ -442,7 +436,7 @@ Installed console-script adapter (resolves whatever version is currently install
 }
 ```
 
-Pinned via git-sourced uvx (reproducible across machines without a global install — resolves the server from a pinned monorepo tag on the git mirror):
+This uvx adapter uses a pinned release tag from the git mirror.
 
 ```json
 {
@@ -451,9 +445,9 @@ Pinned via git-sourced uvx (reproducible across machines without a global instal
   "args": [
     "--no-sources",
     "--with",
-    "git+https://github.com/darce/workbay.git@v0.1.55#subdirectory=packages/workbay-protocol",
+    "git+https://github.com/darce/workbay.git@v0.2.8#subdirectory=packages/workbay-protocol",
     "--from",
-    "git+https://github.com/darce/workbay.git@v0.1.55#subdirectory=packages/mcp-workbay-handoff",
+    "git+https://github.com/darce/workbay.git@v0.2.8#subdirectory=packages/mcp-workbay-handoff",
     "mcp-workbay-handoff",
     "--workspace-root",
     "/path/to/workspace",
@@ -531,7 +525,7 @@ mcp-workbay-handoff --workspace-root /path/to/workspace --tool-profile all serve
 | `review-findings` | `review_findings` |
 | `review-runs` | `review_runs` |
 | `integrity-check` | `integrity_check` (`--kind working_tree\|post_merge\|close`; replaces the legacy `working-tree-integrity-check`, `post-merge-integrity-check`, and `handoff-close-check` subcommands) |
-| `render-handoff` | `render_handoff` (kind=current_task/dashboard) |
+| `render-handoff` | `render_handoff` (`--kind plan_checklist\|resource_history\|resource_status\|task_history\|task_status`) |
 | *(no CLI)* | `load_session` |
 | *(no CLI)* | `close_slice` |
 | `audit-decisions` | `audit_decision_ids` |
@@ -549,6 +543,9 @@ mcp-workbay-handoff --workspace-root /path/to/workspace --tool-profile all serve
 `next_actions` uses `operation="list" | "add" | "update" | "complete" | "skip"`.
 `review_findings` uses `operation="record" | "batch_record" | "update" | "list"`.
 `review_runs` uses `operation="record" | "list" | "coverage"`.
+
+`plan_checklist` renders a task plan's checklist. `resource_history`,
+`resource_status`, `task_history`, and `task_status` query lifecycle records.
 
 Branch/worktree drift is surfaced through `warnings` on write responses. If you
 set `WORKBAY_HANDOFF_ENFORCE_BRANCH=1`, branch mismatches against the active

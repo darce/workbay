@@ -69,7 +69,6 @@ class ReviewReadyResult:
     base_sha: str
     open_findings: int
     open_blockers: int
-    current_task_in_sync: bool
     current_commit_summary_present: bool
     tests_recent_count: int
     has_test_evidence: bool
@@ -173,17 +172,6 @@ def evaluate_review_ready(
     # Support both flat dict (test mocks) and nested envelope (production API)
     close_checks = close.get("checks") or close.get("data", {}).get("checks", {})
     open_blockers = int(close_checks.get("open_blockers", {}).get("count", 0))
-    current_task_sync = close_checks.get("current_task_sync", {})
-    current_task_in_sync = bool(current_task_sync.get("is_in_sync"))
-    # Trust the close-check's explicit is_violation. The prior
-    # `not current_task_in_sync` fallback silently re-introduced
-    # "CURRENT_TASK.json is out of sync with handoff state" as a hard
-    # blocking reason whenever close_check responses pre-dated the
-    # is_violation key (older installed mcp-workbay-handoff, cached
-    # envelopes). The materialized-on-demand contract in
-    # handoff_close_check makes sync a guaranteed post-condition, so
-    # there is no informational signal left to surface as a failure.
-    current_task_is_violation = bool(current_task_sync.get("is_violation", False))
     current_commit_summary_present = _has_valid_current_commit_handoff(close_checks.get("current_commit_handoff"))
     # Support both flat dict (test mocks) and nested envelope (production API)
     tests_recent = state.get("tests_recent") or state.get("data", {}).get("tests_recent", []) or []
@@ -252,8 +240,6 @@ def evaluate_review_ready(
         reasons.append(f"{open_findings} open review finding(s)")
     if open_blockers:
         reasons.append(f"{open_blockers} open blocker(s)")
-    if current_task_is_violation:
-        reasons.append("CURRENT_TASK.json is out of sync with handoff state")
     if not current_commit_summary_present:
         reasons.append("no structured slice-completion summary recorded for the current commit")
     if failed_current_test:
@@ -295,7 +281,6 @@ def evaluate_review_ready(
         base_sha=base_sha,
         open_findings=open_findings,
         open_blockers=open_blockers,
-        current_task_in_sync=current_task_in_sync,
         current_commit_summary_present=current_commit_summary_present,
         tests_recent_count=len(tests_recent),
         has_test_evidence=has_test_evidence,
@@ -322,7 +307,6 @@ def render_review_ready(result: ReviewReadyResult) -> str:
         f"Base ref: {result.base_ref} ({result.base_sha[:12]})",
         f"Open findings: {result.open_findings}",
         f"Open blockers: {result.open_blockers}",
-        f"CURRENT_TASK export: {'current' if result.current_task_in_sync else 'not current (informational)'}",
         f"Current commit summary: {'present' if result.current_commit_summary_present else 'missing'}",
         f"Review kind: {result.review_kind}",
         f"Scope source: {result.scope_source}",

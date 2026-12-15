@@ -752,12 +752,9 @@ def _resolve_state_dir(repo: Path) -> Path:
 def _write_sync_sidecar(state_dir: Path, task_ref: str, entry: dict[str, Any]) -> None:
     """Merge ``entry`` into ``state_dir/checklist_sync.json`` under ``task_ref``.
 
-    internal: the sidecar is the cross-package contract between
-    the sync handler (in ``workbay-system``) and the dashboard renderer
-    (in ``mcp-workbay-handoff``). Both sides agree on the file location
-    and the per-task shape ``{ok, ticked, warning, plan_path,
-    recorded_at}``. Best-effort write — never raises, never blocks the
-    sync's primary receipt emission.
+    Each per-task entry records ``{ok, ticked, warning, plan_path,
+    recorded_at}``. The best-effort write leaves the sync receipt available
+    if the sidecar cannot be updated.
     """
     try:
         state_dir.mkdir(parents=True, exist_ok=True)

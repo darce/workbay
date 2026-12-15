@@ -34,7 +34,7 @@ _NATIVE_STUDIO_INSTALL_REMEDY = (
 )
 _LAUNCHCTL = "/bin/launchctl"
 _LAUNCHCTL_TIMEOUT = 8
-_STUDIO_PROBE_TIMEOUT = 5
+_STUDIO_PROBE_TIMEOUT = 30
 _STUDIO_PROBE_FLAG = "--launchd-preflight"
 _STUDIO_READY = "FLEET_STUDIO_READY"
 _STUDIO_SCOPED_BRIEFS_READY = "FLEET_SCOPED_BRIEFS_READY"
@@ -73,7 +73,9 @@ def _studio_startup_probe() -> int:
         index = files("workbay_canvas_mcp").joinpath("web_dist", "index.html")
         if not sys.flags.safe_path or not callable(serve_fleet) or not index.is_file():
             return 1
-    except (ImportError, OSError):
+        # Verify the same server imports that serve_fleet loads at startup.
+        import_module("workbay_canvas_mcp.local_web")
+    except (ImportError, OSError, ValueError):
         return 1
     try:
         from workbay_canvas_mcp import fleet_http
@@ -242,6 +244,19 @@ def _lifecycle_lock(home: Path):
         os.close(fd)
 
 
+def _is_missing_service(argv: list[str], returncode: int, detail: str) -> bool:
+    if argv[1] != "print":
+        return False
+    lines = [line.strip() for line in detail.splitlines() if line.strip()]
+    if len(lines) == 1:
+        return lines[0].startswith("Could not find service")
+    # Sequoia adds a generic banner before the missing-service diagnostic.
+    return returncode == 113 and (
+        not lines
+        or (len(lines) == 2 and lines[0] == "Bad request." and lines[1].startswith("Could not find service"))
+    )
+
+
 def _launchctl(argv: list[str], *, allow_missing: bool = False, timeout: float = _LAUNCHCTL_TIMEOUT) -> str | None:
     try:
         result = subprocess.run(
@@ -255,7 +270,7 @@ def _launchctl(argv: list[str], *, allow_missing: bool = False, timeout: float =
     if result.returncode == 0:
         return result.stdout or ""
     detail = (result.stderr or "").strip()
-    if allow_missing and (detail.startswith("Could not find service") or (result.returncode == 113 and not detail)):
+    if allow_missing and _is_missing_service(argv, result.returncode, detail):
         return None
     raise _LaunchdError("launchctl_failed", f"launchctl {argv[1]} exited {result.returncode}. {detail[:512]}".rstrip())
 

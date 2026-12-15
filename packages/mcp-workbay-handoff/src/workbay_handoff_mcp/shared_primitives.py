@@ -7,7 +7,7 @@ circular imports:
   - Typed containers: TokenUsage, PromptMetrics, ReviewFindingDetails,
     LaneMessagePayload
   - Domain constants: frozensets from enums, integer validation limits
-  - Workspace path helpers: _workspace_root, _current_task_path, _exports_dir
+  - Workspace path helpers: _workspace_root, _exports_dir
   - Text utilities: _normalize_optional_text, _first_present, _utcnow_iso,
     _json_response, _excerpt_text
   - DB row utilities: _row_to_dict, _coerce_string_list, _resolve_task_ref,
@@ -21,7 +21,7 @@ circular imports:
     _resolve_import_lane_id
 
 No imports from .shared_write_context, .shared_schema, .shared_db_utils,
-.current_task_rendering, or .shared_tool_adapters (avoids circular
+.task_snapshot, or .shared_tool_adapters (avoids circular
 dependencies).  _shared.py re-exports from here for backward compat.
 """
 
@@ -206,10 +206,6 @@ class LaneMessagePayload(TypedDict, total=False):
 
 def _workspace_root() -> Path:
     return get_runtime_config().workspace_root
-
-
-def _current_task_path() -> Path:
-    return get_runtime_config().current_task_path
 
 
 def _exports_dir() -> Path:

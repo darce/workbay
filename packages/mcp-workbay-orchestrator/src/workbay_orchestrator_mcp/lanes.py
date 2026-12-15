@@ -162,13 +162,6 @@ REVIEW_KINDS = frozenset({"branch", "planning"})
 # INSTALLED-UV-TOOL-01 / CARD-07). Must not surface as generic handoff_subprocess_failed.
 INSTALLED_ORCHESTRATOR_VERSION_SKEW = "installed_orchestrator_version_skew"
 
-# OBS-08 / D1: pre-try fallback for the CURRENT_TASK side-effect guard when the
-# handoff writer module itself cannot be imported. Distinct from handoff's
-# infrastructure / programming error types so a consumer that only checks for a
-# non-null error_type never confuses import failure with success or with a
-# classified writer failure.
-CURRENT_TASK_SIDE_EFFECT_WRITER_UNAVAILABLE_TYPE = "current_task_side_effect_writer_unavailable"
-
 HANDOFF_LANE_MESSAGE_DELIVERY_ID_ENV = "WORKBAY_LANE_MESSAGE_DELIVERY_ID"
 HANDOFF_LANE_MESSAGE_DELIVERY_EFFECT_ENV = "WORKBAY_LANE_MESSAGE_DELIVERY_EFFECT"
 
@@ -604,7 +597,7 @@ def _adapt_lane_envelope(envelope: dict[str, object]) -> dict[str, object]:
     """Map handoff v2 lane envelopes to orchestrator JSON responses.
 
     Failure branch must preserve machine-readable discriminators from nested
-    ``data`` (``error_type``, ``current_task_md_written``, ``lane``, …) so a
+    ``data`` (``error_type``, ``lane``, …) so a
     committed dual-write partial failure is distinguishable from a genuine
     no-write refusal (DATA-01 / OBS-04). Root-level ``warnings`` must also
     reach the client on both success and failure (OBS-04) — they live on the
@@ -863,7 +856,6 @@ _LANE_MESSAGE_ROW_FIELDS = frozenset(
         "message_id",
         "ok",
         "duplicate_dispatch",
-        "current_task_md_written",
         "error_type",
         "error",
         "error_kind",
@@ -1472,7 +1464,6 @@ def _carry_write_extra(shaped: Mapping[str, object]) -> dict[str, object]:
         "error_kind",
         "error",
         "error_type",
-        "current_task_md_written",
         "truncated",
         "projection",
         "committed_revision",
@@ -1526,7 +1517,6 @@ def _strip_write_receipt_to_budget(receipt: dict[str, object]) -> dict[str, obje
         "bytes_stored",
         "created_at",
         "omitted_fields",
-        "current_task_md_written",
         "error_type",
         "padding",
         "error",
@@ -2236,7 +2226,10 @@ def _review_context_pin_exception(
     repo: Path, previous_base: str, previous_tip: str, new_base: str, new_tip: str
 ) -> tuple[bool, str]:
     """Allow exactly one context-only, single-parent commit above the pin."""
-    from workbay_orchestrator_mcp.orchestration.secure_sandbox import REVIEW_CONTEXT_DIRNAME
+    from workbay_orchestrator_mcp.orchestration.secure_sandbox import (
+        ReviewContextPayloadRefusal,
+        review_context_delta_refusal,
+    )
 
     if new_base != previous_base:
         return False, "review_base_changed"
@@ -2245,14 +2238,12 @@ def _review_context_pin_exception(
         return False, "context_parent_unavailable"
     if parents.split() != [new_tip, previous_tip]:
         return False, "context_requires_single_parent_at_pinned_tip"
-    code, names = _git_run(repo, "diff", "--name-only", "--no-renames", "-z", previous_tip, new_tip)
-    if code != 0:
+    try:
+        refusal = review_context_delta_refusal(repo, previous_tip, new_tip, timeout=30)
+        if refusal is not None:
+            return False, refusal
+    except (OSError, ReviewContextPayloadRefusal):
         return False, "context_paths_unavailable"
-    paths = [path for path in names.split("\0") if path]
-    if not paths:
-        return False, "context_commit_empty"
-    if any(not path.startswith(f"{REVIEW_CONTEXT_DIRNAME}/") for path in paths):
-        return False, "context_commit_changes_other_paths"
     return True, "single_context_commit"
 
 
@@ -7510,75 +7501,10 @@ def record_worker_report(
                     "ok": True,
                     "report": row,
                     "idempotent_replay": True,
-                    "current_task_md_written": None,
                 }
             )
         row = _row_to_dict(conn.execute("SELECT * FROM worker_reports WHERE id = ?", (inserted["id"],)).fetchone())
-        # HOLDERCLASS-R1-F3 / CON-18: capture primary-write result, exit the
-        # with-block so RESERVED is released, then run CURRENT_TASK render.
-        # Two-region guard lives below so a raise or non-tuple return cannot
-        # roll back the primary INSERT (DATA-01 / CLM-04 / OBS-04) — and so
-        # the nested open + full render + file write does not hold RESERVED.
-
-    # After commit: CURRENT_TASK side-effect (handoff-owned, FW2-WV04-N4).
-    # Uniform guard shape (D3): pre-try fallback = writer-unavailable; after
-    # import succeeds, fallback becomes handoff infrastructure type; writer
-    # classification passthrough with fallback only when writer supplied
-    # nothing (D1 / D2). Region 1 (import + writer call): ANY exception →
-    # infrastructure classification (provenance-based; OBS-08 / CLM-04 — a
-    # writer-raised TypeError must not be labelled orchestrator programming
-    # error). Region 2 (unpack/validate returned value): TypeError →
-    # programming error. Programming-error type is bound only after import
-    # succeeds (no dead pre-try literal).
-    md_written = False
-    side_effect_error_type: str | None = None
-    _side_effect_fallback: str = CURRENT_TASK_SIDE_EFFECT_WRITER_UNAVAILABLE_TYPE
-    try:
-        from workbay_handoff_mcp.lanes_recording import (  # noqa: PLC0415
-            CURRENT_TASK_SIDE_EFFECT_ERROR_TYPE,
-            CURRENT_TASK_SIDE_EFFECT_PROGRAMMING_ERROR_TYPE,
-            _write_current_task_md_for_task,
-        )
-
-        _side_effect_fallback = CURRENT_TASK_SIDE_EFFECT_ERROR_TYPE
-        _programming_error_type = CURRENT_TASK_SIDE_EFFECT_PROGRAMMING_ERROR_TYPE
-        # conn discarded by writer (opens its own connection).
-        _writer_result = _write_current_task_md_for_task(object(), resolved_task_ref)
-    except Exception as exc:
-        _logger.warning(
-            "CURRENT_TASK side-effect failed for task_ref=%s: %s: %s",
-            resolved_task_ref,
-            type(exc).__name__,
-            exc,
-        )
-        md_written = False
-        side_effect_error_type = _side_effect_fallback
-    else:
-        try:
-            md_written, side_effect_error_type = _writer_result
-        except Exception as exc:
-            _logger.warning(
-                "CURRENT_TASK side-effect failed for task_ref=%s: %s: %s",
-                resolved_task_ref,
-                type(exc).__name__,
-                exc,
-            )
-            md_written = False
-            # TypeError at orchestrator unpack/validate is a programming error
-            # (OBS-08); keep every other exception on the infrastructure fallback.
-            if isinstance(exc, TypeError):
-                side_effect_error_type = _programming_error_type
-            else:
-                side_effect_error_type = _side_effect_fallback
-    data: dict[str, object] = {
-        "ok": True,
-        "report": row,
-        # OBS-08 three-state: True = attempted ok; False = attempted failed.
-        "current_task_md_written": md_written,
-    }
-    if md_written is False:
-        data["error_type"] = side_effect_error_type or _side_effect_fallback
-    return _json_response(data)
+    return _json_response({"ok": True, "report": row})
 
 
 def acknowledge_worker_report(
@@ -7637,65 +7563,15 @@ def acknowledge_worker_report(
                 (normalized_report_id,),
             ).fetchone()
         )
-        # HOLDERCLASS-R1-F3 / CON-18: defer CURRENT_TASK render past commit.
-        # OBS-08 / FW2-WV04-N6: None = write not attempted; bool = attempted.
-
-    # After commit: run side-effect only when the CAS UPDATE landed.
-    # Uniform guard shape (D3) with D1 pre-try fallback and D2 passthrough.
-    # Two-region guard (OBS-08 / CLM-04): region 1 import+call → infrastructure
-    # on any exception; region 2 unpack/validate → TypeError is programming
-    # error. Programming-error type bound only after import succeeds.
-    md_written: bool | None = None
-    side_effect_error_type: str | None = None
-    _side_effect_fallback: str = CURRENT_TASK_SIDE_EFFECT_WRITER_UNAVAILABLE_TYPE
-    if updated:
-        # Region 1 + 2 so a raise or non-tuple return cannot roll back
-        # the primary UPDATE (DATA-01 / CLM-04 / OBS-04) — already committed.
-        try:
-            from workbay_handoff_mcp.lanes_recording import (  # noqa: PLC0415
-                CURRENT_TASK_SIDE_EFFECT_ERROR_TYPE,
-                CURRENT_TASK_SIDE_EFFECT_PROGRAMMING_ERROR_TYPE,
-                _write_current_task_md_for_task,
-            )
-
-            _side_effect_fallback = CURRENT_TASK_SIDE_EFFECT_ERROR_TYPE
-            _programming_error_type = CURRENT_TASK_SIDE_EFFECT_PROGRAMMING_ERROR_TYPE
-            _writer_result = _write_current_task_md_for_task(object(), resolved_task_ref)
-        except Exception as exc:
-            _logger.warning(
-                "CURRENT_TASK side-effect failed for task_ref=%s: %s: %s",
-                resolved_task_ref,
-                type(exc).__name__,
-                exc,
-            )
-            md_written = False
-            side_effect_error_type = _side_effect_fallback
-        else:
-            try:
-                md_written, side_effect_error_type = _writer_result
-            except Exception as exc:
-                _logger.warning(
-                    "CURRENT_TASK side-effect failed for task_ref=%s: %s: %s",
-                    resolved_task_ref,
-                    type(exc).__name__,
-                    exc,
-                )
-                md_written = False
-                if isinstance(exc, TypeError):
-                    side_effect_error_type = _programming_error_type
-                else:
-                    side_effect_error_type = _side_effect_fallback
-    data: dict[str, object] = {
-        "ok": True,
-        "updated": updated,
-        "report": row,
-        "task_ref": resolved_task_ref,
-        "lane_id": normalized_lane_id,
-        "current_task_md_written": md_written,
-    }
-    if md_written is False:
-        data["error_type"] = side_effect_error_type or _side_effect_fallback
-    return _json_response(data)
+    return _json_response(
+        {
+            "ok": True,
+            "updated": updated,
+            "report": row,
+            "task_ref": resolved_task_ref,
+            "lane_id": normalized_lane_id,
+        }
+    )
 
 
 def consume_lane_worker_reports(
@@ -8197,79 +8073,9 @@ def record_lane_message(
         row = _row_to_dict(conn.execute("SELECT * FROM lane_messages WHERE id = ?", (message_id,)).fetchone())
         if row is not None:
             row = _decode_lane_message_row_dict(row)
-        # HOLDERCLASS-R1-F3 / CON-18: defer CURRENT_TASK render past commit.
 
-    if duplicate_dispatch:
-        data = {
-            "ok": True,
-            "message": row,
-            "duplicate_dispatch": True,
-            "current_task_md_written": None,
-        }
-        return _finalize_lane_message_write(
-            data,
-            row=row or {},
-            kind=kind,
-            sections=sections,
-            detail=detail,
-            fields=fields,
-            operation="record",
-        )
-
-    # After commit: CURRENT_TASK side-effect. Two-region guard so a raise or
-    # non-tuple return cannot roll back the primary INSERT (DATA-01 / CLM-04 /
-    # OBS-04) — already committed. Uniform guard shape (D3) with D1 pre-try
-    # fallback and D2 writer classification passthrough. Region 1 import+call
-    # → infrastructure on any exception; region 2 unpack/validate → TypeError
-    # is programming error (OBS-08 / CLM-04). Programming-error type bound
-    # only after import succeeds.
-    md_written = False
-    side_effect_error_type: str | None = None
-    _side_effect_fallback: str = CURRENT_TASK_SIDE_EFFECT_WRITER_UNAVAILABLE_TYPE
-    try:
-        from workbay_handoff_mcp.lanes_recording import (  # noqa: PLC0415
-            CURRENT_TASK_SIDE_EFFECT_ERROR_TYPE,
-            CURRENT_TASK_SIDE_EFFECT_PROGRAMMING_ERROR_TYPE,
-            _write_current_task_md_for_task,
-        )
-
-        _side_effect_fallback = CURRENT_TASK_SIDE_EFFECT_ERROR_TYPE
-        _programming_error_type = CURRENT_TASK_SIDE_EFFECT_PROGRAMMING_ERROR_TYPE
-        _writer_result = _write_current_task_md_for_task(object(), resolved_task_ref)
-    except Exception as exc:
-        _logger.warning(
-            "CURRENT_TASK side-effect failed for task_ref=%s: %s: %s",
-            resolved_task_ref,
-            type(exc).__name__,
-            exc,
-        )
-        md_written = False
-        side_effect_error_type = _side_effect_fallback
-    else:
-        try:
-            md_written, side_effect_error_type = _writer_result
-        except Exception as exc:
-            _logger.warning(
-                "CURRENT_TASK side-effect failed for task_ref=%s: %s: %s",
-                resolved_task_ref,
-                type(exc).__name__,
-                exc,
-            )
-            md_written = False
-            if isinstance(exc, TypeError):
-                side_effect_error_type = _programming_error_type
-            else:
-                side_effect_error_type = _side_effect_fallback
-    data: dict[str, object] = {
-        "ok": True,
-        "message": row,
-        "duplicate_dispatch": duplicate_dispatch,
-        "current_task_md_written": md_written,
-    }
-    if md_written is False:
-        data["error_type"] = side_effect_error_type or _side_effect_fallback
     return _finalize_lane_message_write(
-        data,
+        {"ok": True, "message": row, "duplicate_dispatch": duplicate_dispatch},
         row=row or {},
         kind=kind,
         sections=sections,
@@ -8573,61 +8379,9 @@ def update_lane_message(
         updated = _row_to_dict(conn.execute("SELECT * FROM lane_messages WHERE id = ?", (message_id,)).fetchone())
         if updated is not None:
             updated = _decode_lane_message_row_dict(updated)
-        # HOLDERCLASS-R1-F3 / CON-18: defer CURRENT_TASK render past commit.
 
-    # After commit: CURRENT_TASK side-effect. Two-region guard so a raise or
-    # non-tuple return cannot roll back the primary UPDATE (DATA-01 / CLM-04 /
-    # OBS-04) — already committed. Uniform guard shape (D3) with D1 pre-try
-    # fallback and D2 writer classification passthrough. Region 1 import+call
-    # → infrastructure on any exception; region 2 unpack/validate → TypeError
-    # is programming error (OBS-08 / CLM-04). Programming-error type bound
-    # only after import succeeds.
-    md_written = False
-    side_effect_error_type: str | None = None
-    _side_effect_fallback: str = CURRENT_TASK_SIDE_EFFECT_WRITER_UNAVAILABLE_TYPE
-    try:
-        from workbay_handoff_mcp.lanes_recording import (  # noqa: PLC0415
-            CURRENT_TASK_SIDE_EFFECT_ERROR_TYPE,
-            CURRENT_TASK_SIDE_EFFECT_PROGRAMMING_ERROR_TYPE,
-            _write_current_task_md_for_task,
-        )
-
-        _side_effect_fallback = CURRENT_TASK_SIDE_EFFECT_ERROR_TYPE
-        _programming_error_type = CURRENT_TASK_SIDE_EFFECT_PROGRAMMING_ERROR_TYPE
-        _writer_result = _write_current_task_md_for_task(object(), resolved_task_ref)
-    except Exception as exc:
-        _logger.warning(
-            "CURRENT_TASK side-effect failed for task_ref=%s: %s: %s",
-            resolved_task_ref,
-            type(exc).__name__,
-            exc,
-        )
-        md_written = False
-        side_effect_error_type = _side_effect_fallback
-    else:
-        try:
-            md_written, side_effect_error_type = _writer_result
-        except Exception as exc:
-            _logger.warning(
-                "CURRENT_TASK side-effect failed for task_ref=%s: %s: %s",
-                resolved_task_ref,
-                type(exc).__name__,
-                exc,
-            )
-            md_written = False
-            if isinstance(exc, TypeError):
-                side_effect_error_type = _programming_error_type
-            else:
-                side_effect_error_type = _side_effect_fallback
-    data: dict[str, object] = {
-        "ok": True,
-        "message": updated,
-        "current_task_md_written": md_written,
-    }
-    if md_written is False:
-        data["error_type"] = side_effect_error_type or _side_effect_fallback
     return _finalize_lane_message_write(
-        data,
+        {"ok": True, "message": updated},
         row=updated or {},
         kind=kind,
         sections=sections,

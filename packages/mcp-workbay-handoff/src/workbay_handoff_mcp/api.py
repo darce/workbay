@@ -24,20 +24,15 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from subprocess import TimeoutExpired as SubprocessTimeoutExpired
-from typing import Annotated, Any, Callable, Literal, cast
+from typing import TYPE_CHECKING, Annotated, Any, Callable, Literal, cast, get_args
 
 import anyio
 import anyio.to_thread
-from fastmcp import FastMCP
-from fastmcp.client import Client, PythonStdioTransport
-from fastmcp.tools import FunctionTool, ToolResult
-from mcp.types import TextContent
 from pydantic import (
     BaseModel,
     BeforeValidator,
     ConfigDict,
     Field,
-    PrivateAttr,
     StrictStr,
     TypeAdapter,
     model_validator,
@@ -45,6 +40,10 @@ from pydantic import (
 from workbay_protocol import BRAND_NAME, StructuredSummary, resolve_env_alias
 from workbay_protocol.reasoning_effort import WORKER_REASONING_EFFORT_CHOICES as WORKER_REASONING_EFFORT_CHOICES
 from workbay_protocol.tool_serving_index import HANDOFF_TOOL_NAMES
+
+if TYPE_CHECKING:
+    from fastmcp import FastMCP
+    from fastmcp.tools import FunctionTool, ToolResult
 
 from . import compaction as _compaction_module
 from . import continuation as _continuation_module
@@ -302,15 +301,12 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
     "audit_decision_ids": "Audit the task's decision IDs (newest first, limit up to 500) for grammar conformance. Each row is classified canonical (<author_tag>_<decision_kind>_<work_ref>_<slug>), legacy_slice (grandfathered slice_complete_*), malformed_slice, or freeform. include_categories selects which categories appear in the per-row violations list (default malformed_slice and freeform).",
     "validate": "Side-effect-free preflight router for the handoff write surfaces. Set payload.kind='decision_id' to preflight a decision identifier (returns category plus error/suggested fields using the same slice-complete validator as mutation writes); set payload.kind='write' to preflight an MCP write payload against the registry's required fields and field grammars (returns ok, errors[], variant_selected). No DB writes occur.",
     "render_handoff": (
-        "Render the handoff surface files through one compound tool. "
-        "Set kind='current_task' to produce the machine-readable CURRENT_TASK.json "
-        "snapshot for the active task; set kind='dashboard' to produce DASHBOARD.txt — "
-        "the human-scoped observatory view with Needs Attention summary, All Tasks table, "
-        "cross-task open findings, and optional extension sections (e.g. Lane Health from "
-        "workbay-orchestrator-mcp). Set kind='resource_history', 'resource_status', "
+        "Render bounded, read-only handoff views through one compound tool. "
+        "Set kind='plan_checklist' with task_ref to render the task plan's checklist status. "
+        "Set kind='resource_history', 'resource_status', "
         "'task_history', or 'task_status' with owner_repository for bounded lifecycle reads. "
         "History uses after_id/limit; resource queries accept resource_kind/identity. "
-        "Task queries require task_ref and optionally lane_id. Lifecycle query kinds do not write view files."
+        "Task queries require task_ref and optionally lane_id. No kind writes view files."
     ),
     "export_handoff_state": "Export the task handoff state to a portable JSON snapshot.",
     "import_handoff_state": "Import a previously exported handoff state snapshot into the local database.",
@@ -367,7 +363,7 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
         'Use review_findings(review={"operation": "gc_stale"}).'
     ),
     "load_session": "Load session context: get_handoff_state + review_findings(list open) + touched_files in one call. Pass sections to shape the nested state payload, detail to shape both state and findings, and top_n_touched_files (default 20, max 200) to bound the additive touched_files list. The compaction advisory mirrored from get_handoff_state is exposed at data.compaction_advisory and data.compaction_recommended for cold-start consumers. Pass include_context_refresh=True to attach an opt-in same-session refresh packet for the latest compaction; pass last_injected_compaction_id to dedupe a packet the caller already injected. Auto-attaches the newest continuation packet at data.continuation when present (compact: packet_id, saved_at, lane_id, sections); pass last_injected_continuation_id to dedupe (matching id -> {packet_id, deduped:true} only). Continuation is a session add-on: budget/zero-omit records it under data.read_shape.session.omitted_sections. Pass read_profile to apply a named shape across the compound payload (open_findings, touched_files, state); pass open_findings_limit=0 or top_n_touched_files=0 to omit the additive section entirely (the response records the omission under data.read_shape.session.omitted_sections). Pass response_budget_bytes plus budget_policy='warn'|'auto_summary'|'fail' to opt into compound-payload budget planning: 'auto_summary' (default when a budget is supplied) reduces the nested state shape first and then trims add-ons; 'fail' rejects with a structured retry_with hint before fetching; 'warn' preserves the shape and only attaches budget metadata. Compound budget metadata is returned at data.read_budget. Pass include_write_schemas=True to opt into the nested state's limits.write.tools registry (~13KB); default False omits the tools map on the compound payload ([T23]). Bare calls with neither read_profile nor response_budget_bytes nor an explicit sections= selection apply the server default budget (DEFAULT_BARE_CALL_RESPONSE_BUDGET_BYTES, currently 16000, aligned with the client hook hard-truncate via CANONICAL_RESPONSE_BUDGET_BYTES) with budget_policy=auto_summary ([DATA-14]); explicit caller args (including sections=) always win.",
-    "close_slice": "Record a slice-complete decision and always regenerate DASHBOARD.txt; CURRENT_TASK.json is regenerated only when current_task_auto_regen is enabled (otherwise refresh it on demand with render_handoff(kind='current_task')). Non-done tasks stay in_progress; an existing done status is preserved (status_preserved: done). Idempotent revision conflicts auto-retry up to 3 times (revision_retries). Requires expected_revision when the target task is currently active. Pass changed_files to persist structured review scope on the nested decision write. Pass slice_number to bind the completion to a plan checklist slice structurally (independent of the decision slug).",
+    "close_slice": "Record a slice-complete decision. Non-done tasks stay in_progress; an existing done status is preserved (status_preserved: done). Idempotent revision conflicts auto-retry up to 3 times (revision_retries). Requires expected_revision when the target task is currently active. Pass changed_files to persist structured review scope on the nested decision write. Pass slice_number to bind the completion to a plan checklist slice structurally (independent of the decision slug).",
     "artifacts": "Record, search, get, or purge artifact sources through one typed domain surface. Set artifact.operation to 'record', 'search', 'get', or 'purge'.",
     "continuation": (
         "Save or load a typed cross-session continuation packet for a task (and optional lane). "
@@ -1332,7 +1328,7 @@ class ArchiveOpArchive(BaseModel):
     ] = None
     clear_active_if_matches: Annotated[
         bool,
-        Field(description="Clear the active CURRENT_TASK pointer when it matches the archived task."),
+        Field(description="Clear the archived task's live handoff_state row when present."),
     ] = True
     prune_working_rows: Annotated[
         bool,
@@ -2603,25 +2599,32 @@ def find_related_prior_work(
                 )
             else:
                 try:
-                    from .embeddings.related_prior_work import (
-                        find_related_prior_work_public,
-                    )
+                    from .embeddings.related_prior_work import find_related_prior_work_public
                 except ImportError as exc:
+                    if not _retrieval_module.is_optional_embeddings_entry_import_error(exc, "related_prior_work"):
+                        raise
                     result = core._related_prior_work_without_embeddings(
-                        exc, text=text, finding_id=finding_id, min_score=min_score,
+                        exc, text=text, finding_id=finding_id, min_score=min_score
                     )
                 else:
-                    result = find_related_prior_work_public(
-                        text=text,
-                        finding_id=finding_id,
-                        task_ref=task_ref,
-                        include_task_refs=include_task_refs,
-                        include_plan_paths=include_plan_paths,
-                        include_statuses=include_statuses,
-                        limit=limit,
-                        min_score=core.DEFAULT_RELATED_PRIOR_WORK_MIN_SCORE if min_score is None else min_score,
-                        semantic_mode=semantic_mode,
-                    )
+                    try:
+                        result = find_related_prior_work_public(
+                            text=text,
+                            finding_id=finding_id,
+                            task_ref=task_ref,
+                            include_task_refs=include_task_refs,
+                            include_plan_paths=include_plan_paths,
+                            include_statuses=include_statuses,
+                            limit=limit,
+                            min_score=core.DEFAULT_RELATED_PRIOR_WORK_MIN_SCORE if min_score is None else min_score,
+                            semantic_mode=semantic_mode,
+                        )
+                    except ImportError as exc:
+                        if not _retrieval_module.is_optional_embeddings_import_error(exc):
+                            raise
+                        result = core._related_prior_work_without_embeddings(
+                            exc, text=text, finding_id=finding_id, min_score=min_score
+                        )
     except ValueError as exc:
         if "exactly one of" not in str(exc):
             raise
@@ -3447,7 +3450,6 @@ def close_slice(
                 "state_error": decision_error,
                 "decision_recorded": False,
                 "state_updated": False,
-                "current_task_md_written": False,
             },
             task_ref=task_ref,
         )
@@ -3941,9 +3943,17 @@ def _lifecycle_tool_entries() -> list[ToolEntry]:
             TOOL_DESCRIPTIONS["render_handoff"],
             cli_name="render-handoff",
             cli_args=[
-                ArgSpec("--kind", required=True, choices=["current_task", "dashboard"]),
-                ArgSpec("--task-ref", help="Task ref (only used when --kind=current_task)."),
-                ArgSpec("--no-write", action="store_true"),
+                ArgSpec("--kind", required=True, choices=list(RENDER_HANDOFF_KINDS)),
+                ArgSpec(
+                    "--task-ref",
+                    help="Task ref (required for plan_checklist, task_history, and task_status).",
+                ),
+                ArgSpec("--owner-repository", help="Registered owner namespace for lifecycle kinds."),
+                ArgSpec("--resource-kind", help="Resource kind for resource_history/resource_status."),
+                ArgSpec("--identity", help="Exact registered resource identity for resource queries."),
+                ArgSpec("--lane-id", help="Optional lane scope for task_history/task_status."),
+                ArgSpec("--after-id", type=int, default=0, help="Exclusive history sequence cursor."),
+                ArgSpec("--limit", type=int, default=25, help="History page size, 1..100."),
             ],
             surface_class="generator",
             entity_family="lifecycle",
@@ -3958,7 +3968,6 @@ def _lifecycle_tool_entries() -> list[ToolEntry]:
             cli_args=[
                 ArgSpec("--task-ref"),
                 ArgSpec("--output-path"),
-                ArgSpec("--no-markdown", action="store_true"),
             ],
             surface_class="generator",
             entity_family="lifecycle",
@@ -4790,89 +4799,6 @@ def _build_tool_registry() -> list[ToolEntry]:
     )
 
 
-def _render_current_task_result(
-    task_ref: str | None = None,
-    write_file: bool = True,
-) -> dict:
-    """Render the v2 workspace-summary CURRENT_TASK.json (internal).
-
-    The on-disk file is the workspace summary derived from per-task
-    projection files; ``task_ref`` is used only to refresh that task's
-    per-task projection alongside the workspace write so the summary
-    reflects the caller-requested task. An explicitly supplied task_ref may
-    legitimately have no handoff_state row yet; that projection is skipped.
-    A configured active-task pin remains fail-closed and reports the pin
-    diagnostic if its row cannot be resolved.
-    """
-    from .current_task_rendering import (  # noqa: PLC0415
-        _render_current_task_json,
-        _write_per_task_projection,
-        _write_workspace_summary_current_task_json,
-    )
-
-    explicit_task_ref = task_ref is not None
-    configured_pin = os.environ.get("WORKBAY_HANDOFF_ACTIVE_TASK", "").strip()
-    resolved_task_ref = task_ref
-    tiebreak_note: str | None = None
-    tiebreak_candidates: tuple[str, ...] | None = None
-    if resolved_task_ref is None:
-        with core._get_db_connection() as conn:
-            from .shared_primitives import resolve_active_task_ref_ex  # noqa: PLC0415
-
-            try:
-                resolution = resolve_active_task_ref_ex(conn)
-            except ValueError:
-                if configured_pin:
-                    raise
-                resolution = None
-            if resolution is not None:
-                resolved_task_ref = resolution.task_ref
-                tiebreak_note = resolution.tiebreak_note
-                tiebreak_candidates = resolution.tiebreak_candidates
-
-    runtime = get_runtime_config()
-    current_task_path = runtime.current_task_path
-
-    if write_file:
-        # Refresh the requested task's per-task projection first so the
-        # workspace summary derive picks it up. Archived tasks (no live
-        # handoff_state row) are skipped — the workspace summary will
-        # filter them out anyway.
-        if resolved_task_ref is not None:
-            try:
-                _write_per_task_projection(resolved_task_ref)
-            except KeyError as exc:
-                if configured_pin and not explicit_task_ref:
-                    raise ValueError(
-                        f"WORKBAY_HANDOFF_ACTIVE_TASK={configured_pin!r} does not match any handoff_state row"
-                    ) from exc
-                pass
-        _write_workspace_summary_current_task_json(unconditional=True)
-        current_task_json: str | None = None
-    else:
-        current_task_json = _render_current_task_json()
-
-    artifacts = []
-    if write_file:
-        artifacts = [
-            {"type": "current_task_md", "path": str(current_task_path), "written": True},
-        ]
-    return core._envelope(
-        ok=True,
-        tool="render_handoff",
-        data={
-            "task_ref": resolved_task_ref,
-            "path": str(current_task_path),
-            "written": write_file,
-            "current_task_json": current_task_json,
-            "tiebreak_note": tiebreak_note,
-            "tiebreak_candidates": tiebreak_candidates,
-        },
-        task_ref=resolved_task_ref,
-        artifacts=artifacts,
-    )
-
-
 def list_active_tasks() -> list[dict[str, Any]]:
     """Return every row currently in the live ``handoff_state`` table.
 
@@ -5370,54 +5296,35 @@ def _list_handoff_rows_tool(
     )
 
 
-def _render_dashboard_result(write_file: bool = True, *, full: bool = False) -> dict:
-    from .dashboard_rendering import generate_dashboard_md as _generate  # noqa: PLC0415
-
-    result = _generate(write_file=write_file, full=full)
-    result["tool"] = "render_handoff"
-    return result
+RenderHandoffKind = Literal[
+    "plan_checklist",
+    "resource_history",
+    "resource_status",
+    "task_history",
+    "task_status",
+]
+RENDER_HANDOFF_KINDS: tuple[str, ...] = get_args(RenderHandoffKind)
+_LIFECYCLE_RENDER_KINDS = frozenset({"resource_history", "resource_status", "task_history", "task_status"})
 
 
 def render_handoff(
     kind: Annotated[
-        Literal[
-            "current_task",
-            "dashboard",
-            "plan_checklist",
-            "resource_history",
-            "resource_status",
-            "task_history",
-            "task_status",
-        ],
+        RenderHandoffKind,
         Field(
             description=(
-                "Which handoff surface to render. 'current_task' writes CURRENT_TASK.json "
-                "for the requested (or active) task; 'dashboard' writes DASHBOARD.txt — "
-                "the cross-task observatory view. Resource/task history/status kinds are bounded reads."
+                "Which handoff view to render. 'plan_checklist' renders the task plan's checklist "
+                "status; resource/task history/status kinds are bounded lifecycle reads."
             )
         ),
     ],
     task_ref: Annotated[
         str | None,
-        Field(
-            description=(
-                "Task reference for current_task and task history/status queries. "
-                "Defaults to the active task when omitted."
-            )
-        ),
+        Field(description="Task reference for plan_checklist and task history/status queries."),
     ] = None,
-    write_file: Annotated[
-        bool,
-        Field(description="Write the rendered artifact to disk. Defaults to True."),
-    ] = True,
     source: Annotated[str | None, Field(description="Optional caller source for orientation-read telemetry.")] = None,
     session: Annotated[
         str | None, Field(description="Optional caller session id for orientation-read telemetry.")
     ] = None,
-    full: Annotated[
-        bool,
-        Field(description="Only used when kind='dashboard'. Include done and archived task history."),
-    ] = False,
     owner_repository: Annotated[
         str | None, Field(description="Registered owner namespace; required for resource/task queries.")
     ] = None,
@@ -5431,8 +5338,8 @@ def render_handoff(
     after_id: Annotated[int, Field(strict=True, ge=0, description="Exclusive history sequence cursor.")] = 0,
     limit: Annotated[int, Field(strict=True, ge=1, le=100, description="History page size, 1..100.")] = 25,
 ) -> dict:
-    """Render native handoff surfaces or query bounded lifecycle history/status."""
-    if kind in {"resource_history", "resource_status", "task_history", "task_status"}:
+    """Render the plan checklist or query bounded lifecycle history/status."""
+    if kind in _LIFECYCLE_RENDER_KINDS:
         if owner_repository is None or (kind.startswith("task_") and task_ref is None):
             return core._envelope(
                 ok=False,
@@ -5449,22 +5356,7 @@ def render_handoff(
             identity=identity,
             **({"after_id": after_id, "limit": limit} if kind.endswith("history") else {}),
         )
-    if kind == "current_task":
-        try:
-            result = _render_current_task_result(
-                task_ref=task_ref,
-                write_file=write_file,
-            )
-        except ValueError as exc:
-            return core._envelope(
-                ok=False,
-                tool="render_handoff",
-                task_ref=task_ref,
-                data={"error": str(exc)},
-            )
-    elif kind == "dashboard":
-        result = _render_dashboard_result(write_file=write_file, full=full)
-    elif kind == "plan_checklist":
+    if kind == "plan_checklist":
         from .plan_checklist_rendering import render_plan_checklist  # noqa: PLC0415
 
         if not task_ref:
@@ -5477,7 +5369,7 @@ def render_handoff(
     record_orientation_read_once(
         tool="render_handoff",
         task_ref=str(result.get("task_ref") or task_ref or ""),
-        resolution_outcome="explicit" if task_ref is not None else "resolved",
+        resolution_outcome="explicit",
         source=source,
         session=session,
         read_profile=kind,
@@ -5612,8 +5504,8 @@ def _wrapped_handler_in_orientation_boundary(
     """Invoke ``handler`` inside the orientation-read boundary for read tools.
 
     Only the registered read tools mark the boundary; every other tool
-    (and the internal reads those tools trigger, e.g. ``close_slice`` ->
-    ``render_handoff``) runs with the boundary OFF so no telemetry is recorded.
+    (and the internal reads those tools trigger) runs with the boundary OFF
+    so no telemetry is recorded.
     """
     if entry_name in _ORIENTATION_READ_TOOL_NAMES:
         with orientation_read_boundary():
@@ -5663,6 +5555,9 @@ def _resolve_mcp_content_carrier(content_carrier: str | None = None) -> MCPConte
 
 
 def _structured_only_result(result: object) -> object:
+    from fastmcp.tools import ToolResult
+    from mcp.types import TextContent
+
     if isinstance(result, ToolResult):
         if result.structured_content is None:
             return result
@@ -5721,6 +5616,7 @@ def _bind_registered_content_carrier(
     is repaired by the same bounded fixed-point helper used by load_session,
     then checked against the actual CallToolResult and the conservative cap.
     """
+    from fastmcp.tools import ToolResult
     from mcp.types import CallToolResult
 
     signature = inspect.signature(handler)
@@ -5881,11 +5777,8 @@ def _instructions_for_roster(roster: BootRoster) -> str:
         "and callers that omit task_ref are resolved from the current workspace path; when several "
         "tasks share a workspace that resolution fails with 'Ambiguous active task', so pass task_ref. "
         "Completed tasks are archived into task_archives with a status snapshot. "
-        "DASHBOARD.txt renders the human-readable active-task view plus the cross-task dashboard, "
-        "while CURRENT_TASK.json stores the machine-readable active-task snapshot. "
-        "The dashboard renders both the active task's live status and each archived task's snapshot status. "
-        "Non-archived, non-active tasks default to 'active' in the dashboard — "
-        "this is a rendering fallback, not a real stored status.\n\n"
+        "Live task state is always read from the handoff database; the server renders no "
+        "projection files.\n\n"
         "## Task Lifecycle\n\n"
         "1. **Start**: `set_handoff_state(task_ref=..., objective=..., status='in_progress')` "
         "or `switch_task(task_ref=...)` (on workbay-orchestrator-mcp).\n"
@@ -5893,15 +5786,12 @@ def _instructions_for_roster(roster: BootRoster) -> str:
         "record test results with `record_event(event={event_kind:'test_result', ...})`, "
         "and record blockers with `record_event(event={event_kind:'blocker', ...})`.\n"
         "3. **Complete slices**: use `close_slice(...)` to record a slice-complete decision. "
-        "This keeps the task status as in_progress and always regenerates DASHBOARD.txt; "
-        "CURRENT_TASK.json is regenerated only when current_task_auto_regen is enabled "
-        "(otherwise refresh it on demand with `render_handoff(kind='current_task')`). "
-        "The result reports dashboard_written and current_task_md_written.\n"
+        "This keeps the task status as in_progress.\n"
         "4. **Finish task**: when all slices are done, update status to done: "
         "`set_handoff_state(task_ref=..., status='done', status_only=True)`. "
         "Then archive: `archive(payload={'operation': 'archive', 'task_ref': ...})`.\n"
         "5. **Archive without finishing**: if you archive a task while it is still in_progress, "
-        "its dashboard status will remain in_progress permanently. "
+        "its archived snapshot status will remain in_progress permanently. "
         "Always set status to done before or after archiving.\n\n"
         "## Key Tool Guidance\n\n"
         "- `load_session`: use at session start to get state + open findings + "
@@ -5915,9 +5805,8 @@ def _instructions_for_roster(roster: BootRoster) -> str:
         "sweeps (gc, reap, reap_scratch, reap_done, retention), and archived-task fetch (get). "
         "The archive operation does not change task status — the archived snapshot preserves "
         "whatever status the task had at archive time.\n"
-        "- `render_handoff`: kind='current_task' refreshes the machine-readable CURRENT_TASK.json "
-        "snapshot and kind='dashboard' refreshes the human-readable DASHBOARD.txt observatory "
-        "view."
+        "- `render_handoff`: kind='plan_checklist' renders a task plan's checklist status; "
+        "resource/task history and status kinds are bounded lifecycle reads."
     )
     if roster.effective_policy == "all":
         return instructions
@@ -5942,30 +5831,6 @@ def _instructions_for_roster(roster: BootRoster) -> str:
     return filtered
 
 
-class _UnknownArgumentFunctionTool(FunctionTool):
-    """Return a typed hint when an MCP call includes an unknown argument."""
-
-    _content_carrier: MCPContentCarrier = PrivateAttr(default=_MCP_CONTENT_CARRIER_BOTH)
-
-    async def run(self, arguments: dict[str, Any]) -> ToolResult:
-        properties = self.parameters.get("properties", {})
-        unknown = sorted(set(arguments) - set(properties))
-        if unknown:
-            payload = _unknown_argument_envelope(
-                tool=self.name,
-                argument=unknown[0],
-                allowed_arguments=properties,
-                aliases={"include_archived": "exclude_archived"},
-            )
-            result = (
-                _structured_only_result(payload)
-                if self._content_carrier == _MCP_CONTENT_CARRIER_STRUCTURED
-                else payload
-            )
-            return self.convert_result(result)
-        return await super().run(arguments)
-
-
 # Sync read tools whose scan honours a cancel token. FastMCP runs a sync tool
 # with anyio.to_thread.run_sync(abandon_on_cancel=False), so a client's
 # notifications/cancelled left the worker scanning to completion and then
@@ -5976,17 +5841,6 @@ _CANCELLABLE_SYNC_TOOL_NAMES = frozenset({"find_related_prior_work", "retrieve_m
 # True only while _CancellableFunctionTool.run dispatches the call. Direct
 # calls of the published ``fn`` (tests, in-process callers) stay synchronous.
 _MCP_CANCEL_BRIDGE_ACTIVE: ContextVar[bool] = ContextVar("handoff_mcp_cancel_bridge_active", default=False)
-
-
-class _CancellableFunctionTool(FunctionTool):
-    """FunctionTool whose MCP dispatch lets a cancelled request abandon the worker."""
-
-    async def run(self, arguments: dict[str, Any]) -> ToolResult:
-        token = _MCP_CANCEL_BRIDGE_ACTIVE.set(True)
-        try:
-            return await super().run(arguments)
-        finally:
-            _MCP_CANCEL_BRIDGE_ACTIVE.reset(token)
 
 
 async def _run_sync_tool_cancellable(handler: Callable[..., Any], args: tuple, kwargs: dict) -> object:
@@ -6037,6 +5891,10 @@ def _publishable_tool(
     content_carrier: MCPContentCarrier = _MCP_CONTENT_CARRIER_BOTH,
 ) -> FunctionTool:
     """Build the sole per-entry object passed to ``mcp.add_tool``."""
+    from fastmcp.tools import FunctionTool
+
+    from ._mcp_tools import _CancellableFunctionTool, _UnknownArgumentFunctionTool
+
     handler_override: Callable[..., Any] | None = None
     if entry.name == "load_session":
         if inspect.iscoroutinefunction(entry.handler):
@@ -6128,6 +5986,8 @@ def _publishable_tool(
 def build_handoff_mcp(
     config: RuntimeConfig, *, content_carrier: str | None = None, startup_probe: bool = False
 ) -> FastMCP:
+    from fastmcp import FastMCP
+
     resolved_content_carrier = _resolve_mcp_content_carrier(content_carrier)
     # Fail-closed BOOT gate ([OBS-08], [DBG-05]): refuse to build the serving MCP
     # when the on-disk DB is AHEAD of this package (stale copy-editable schema
@@ -6255,6 +6115,8 @@ async def _check_stdio_startup(
     """
     if timeout_s is None:
         timeout_s = _resolve_doctor_stdio_timeout()
+
+    from fastmcp.client import Client, PythonStdioTransport
 
     async def _probe() -> dict[str, Any]:
         harness = os.environ.get("WORKBAY_HARNESS")
@@ -6989,25 +6851,11 @@ def run_doctor(config: RuntimeConfig) -> dict[str, Any]:
             "evidence_found": ace_reflect_log.exists(),
         },
         {
-            "name": "before_close_check",
-            "trigger": "integrity_check(kind='close') is invoked",
-            "durable_output": "CURRENT_TASK.json rewritten from the live workspace summary",
-            "evidence_path": str(config.current_task_path),
-            "evidence_found": config.current_task_path.exists(),
-        },
-        {
             "name": "after_worker_turn",
             "trigger": "worker execution turn completes",
             "durable_output": "any worker-*.jsonl under the primary worktree logs/worker-daemon directory",
             "evidence_path": str(worker_log_dir),
             "evidence_found": worker_logs_found,
-        },
-        {
-            "name": "after_task_switch",
-            "trigger": "CURRENT_TASK.json is present at the configured path",
-            "durable_output": "CURRENT_TASK.json exists at the configured path",
-            "evidence_path": str(config.current_task_path),
-            "evidence_found": config.current_task_path.exists(),
         },
         {
             "name": "before_review_prompt_build",
@@ -7075,7 +6923,6 @@ def run_doctor(config: RuntimeConfig) -> dict[str, Any]:
         "state_dir": str(config.state_dir),
         "db_path": str(config.db_path),
         "artifact_db_path": str(config.artifact_db_path),
-        "current_task_path": str(config.current_task_path),
         "exports_dir": str(config.exports_dir),
         "checks": {
             "sqlite": True,

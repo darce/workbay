@@ -12,7 +12,6 @@ mcp_tools:
 - record_event
 - set_handoff_state
 - search_handoff
-- render_handoff
 tdd_gate: false
 generator:
   claude_overrides:

@@ -33,7 +33,7 @@ from typing import Callable, Literal, NoReturn
 REACH_PROBE_TIMEOUT_SECONDS = 8
 _PAYLOAD_HOOK_ROOT = "packages/workbay-system/workbay_system/payload/scripts/hooks"
 _REMOTE_CLI_GUARD = "scripts/hooks/guard-bash-remote-agent-cli.py"
-_REMOTE_CLI_GUARD_SHA256 = "f8d3f82984eec9b3524ef5128c200d0877a72976e93fb4ca654a119fd6855cea"
+_REMOTE_CLI_GUARD_SHA256 = "65cecb198470ddd38a25598b287dc5771b2bb6b868c85fd92247b8fb0a5e7378"
 _REMOTE_CLI_GUARD_SIBLINGS = ("_shell_tool_payload.py", "_agy_hook_adapter.py")
 _PYTHON_LAUNCHER = "scripts/hooks/_launch_python.sh"
 _LAUNCHER_PROBE = '"$_interp" -I "$@" </dev/null >"$_probe_stdout" 2>/dev/null &'

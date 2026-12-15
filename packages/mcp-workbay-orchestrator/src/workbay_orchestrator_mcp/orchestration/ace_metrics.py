@@ -22,6 +22,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from statistics import median
@@ -62,21 +63,36 @@ def _collect_worker_events(logs_dir: Path) -> list[dict]:
 
 
 def _load_turn_metrics(state_dir: Path, task_ref: str) -> list[dict]:
-    from workbay_handoff_mcp import RuntimeConfig, configure_runtime, generate_current_task_md  # noqa: PLC0415
+    """Agent-turn ``turn_metrics`` rows for ``task_ref``, newest first, read from handoff.db.
 
-    configure_runtime(RuntimeConfig.for_repo(state_dir.parent, state_dir=state_dir))
-    payload = generate_current_task_md(task_ref=task_ref, write_file=False)
-    if payload.get("ok") is not True:
-        error = payload.get("error") or payload.get("data", {}).get("error")
-        raise RuntimeError(f"generate_current_task_md failed for {task_ref}: {error}")
-    current_task_json = payload.get("data", {}).get("current_task_json")
-    if not isinstance(current_task_json, str):
-        raise RuntimeError(f"generate_current_task_md returned no current_task_json for {task_ref}")
-    state = json.loads(current_task_json)
-    rows = state.get("turn_metrics", [])
-    if not isinstance(rows, list):
-        raise RuntimeError(f"CURRENT_TASK.json returned non-list turn_metrics for {task_ref}")
-    return [row for row in rows if isinstance(row, dict)]
+    Opens the DB read-only (``mode=ro``) so a metrics snapshot never creates or
+    migrates state. A missing DB, or one without a ``turn_metrics`` table, is
+    zero-data rather than an error; any other SQLite failure raises. Excludes
+    ``phase='lane_prep'`` footprint rows with the same predicate as
+    ``get_turn_metrics_summary`` and decodes the ``*_json`` columns exactly as
+    the handoff read projections do.
+    """
+    handoff_db = state_dir / "handoff.db"
+    if not handoff_db.exists():
+        return []
+    from workbay_handoff_mcp.shared_primitives import _decode_turn_metric_row_dict  # noqa: PLC0415
+
+    try:
+        with closing(sqlite3.connect(f"{handoff_db.resolve().as_uri()}?mode=ro", uri=True)) as conn:
+            conn.row_factory = sqlite3.Row
+            has_table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'turn_metrics'"
+            ).fetchone()
+            if has_table is None:
+                return []
+            rows = conn.execute(
+                "SELECT * FROM turn_metrics WHERE task_ref = ? AND COALESCE(phase, '') != 'lane_prep' "
+                "ORDER BY created_at DESC, id DESC",
+                (task_ref,),
+            ).fetchall()
+    except sqlite3.Error as exc:
+        raise RuntimeError(f"turn_metrics read failed for {task_ref}: {exc}") from exc
+    return [_decode_turn_metric_row_dict(dict(row)) for row in rows]
 
 
 # ---------------------------------------------------------------------------

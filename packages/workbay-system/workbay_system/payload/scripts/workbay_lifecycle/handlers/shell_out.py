@@ -17,13 +17,12 @@ import json
 import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from . import _common
-
-_LIVE_ACTIVE_STATUSES: tuple[str, ...] = ("in_progress", "review", "blocked")
 
 # Hook-layer probe_error vocabulary (finding 9928). Reused here so cwd
 # lookup empty-states do not mint a parallel token set [DATA-14].
@@ -118,10 +117,13 @@ def _resolve_active_task_ref_via_cwd(workspace_root: Path) -> CwdTaskResolution:
     Walking the parent chain (rather than only matching cwd exactly)
     keeps the wrapper deterministic when the operator runs from a
     subdirectory of the worktree (e.g. ``cd packages/foo && make
-    handoff-close-check``); the previous exact-match form silently fell
-    back to the workspace-singular ``CURRENT_TASK.json`` in that case,
-    which can be stale relative to the worktree the subdir actually
-    belongs to.
+    handoff-close-check``); an exact-match form would fall through to the
+    workspace-wide summary, which cannot say which worktree the subdir
+    actually belongs to.
+
+    The DB is opened read-only (``?mode=ro`` + ``query_only``) at
+    :func:`_common.handoff_db_path`, and each tier uses the literal
+    live-status predicate so the lookup stays on the active-set index.
 
     This lookup is cwd-path keyed, not the workspace-singular Resolution
     Rule. ``resolve_active_task_ref`` is not called: lifecycle handlers
@@ -133,7 +135,7 @@ def _resolve_active_task_ref_via_cwd(workspace_root: Path) -> CwdTaskResolution:
     Ambiguity is reported rather than tie-broken by ``updated_at``
     [DATA-14].
     """
-    db_path = workspace_root / ".task-state" / "handoff.db"
+    db_path = _common.handoff_db_path(workspace_root)
     if not db_path.is_file():
         return CwdTaskResolution(probe_error=_CWD_TOKEN_UNAVAILABLE)
     try:
@@ -142,14 +144,13 @@ def _resolve_active_task_ref_via_cwd(workspace_root: Path) -> CwdTaskResolution:
         return CwdTaskResolution(probe_error=_CWD_TOKEN_UNREADABLE)
     path_candidates: list[Path] = [cwd_resolved, *cwd_resolved.parents]
     try:
-        with sqlite3.connect(str(db_path)) as conn:
-            placeholders = ",".join(["?"] * len(_LIVE_ACTIVE_STATUSES))
+        with closing(_common.connect_handoff_db_readonly(db_path)) as conn:
             for candidate in path_candidates:
                 rows = conn.execute(
-                    f"SELECT task_ref FROM handoff_state "
-                    f"WHERE status IN ({placeholders}) "
-                    f"AND target_worktree_path = ?",
-                    (*_LIVE_ACTIVE_STATUSES, str(candidate)),
+                    "SELECT task_ref FROM handoff_state "
+                    f"WHERE {_common.live_handoff_state_predicate()} "
+                    "AND target_worktree_path = ?",
+                    (str(candidate),),
                 ).fetchall()
                 if len(rows) == 1:
                     task_ref = rows[0][0]
@@ -179,10 +180,11 @@ def _resolve_active_task_ref_via_cwd(workspace_root: Path) -> CwdTaskResolution:
 def _read_active_task_ref(workspace_root: Path | None) -> str | None:
     """Resolve the active task_ref the wrapper should bind to.
 
-    Consults the canonical ``render-handoff --no-write`` resolver first so
-    lane binding and ``WORKBAY_HANDOFF_ACTIVE_TASK`` validation precede
-    ambient cwd inference. A cwd-keyed sqlite lookup remains the fallback
-    for an unresolved derived view. Returns ``None`` when neither source
+    Consults the workspace-summary Resolution Rule
+    (:func:`_common.derive_workspace_summary_view`) first so lane binding
+    and ``WORKBAY_HANDOFF_ACTIVE_TASK`` validation precede ambient cwd
+    inference. The cwd-keyed sqlite lookup remains the fallback for an
+    unresolved derived view. Returns ``None`` when neither source
     resolves a task — the wrapper then leans on the operator-supplied
     ``--task-ref`` (or the underlying CLI's own ambiguity guard).
 
@@ -196,10 +198,12 @@ def _read_active_task_ref(workspace_root: Path | None) -> str | None:
     """
     if workspace_root is None:
         return None
+    view = _common.derive_workspace_summary_view(workspace_root)
+    if view.shape == "unreadable":
+        raise _common.WorkspaceSummaryUnreadableError(view.probe_error)
     cwd_result = _resolve_active_task_ref_via_cwd(workspace_root)
     if cwd_result.probe_error in _CWD_SURFACE_TOKENS:
         raise CwdTaskLookupError(cwd_result)
-    view = _common.derive_workspace_summary_view(workspace_root)
     resolved_task_ref = getattr(view, "resolved_task_ref", None)
     if resolved_task_ref:
         return resolved_task_ref
@@ -550,7 +554,7 @@ def run(command: str, argv: list[str]) -> int:
         }
         _common.emit(receipt)
         return 0 if proc.returncode == 0 else proc.returncode
-    except CwdTaskLookupError as exc:
+    except (CwdTaskLookupError, _common.WorkspaceSummaryRenderError) as exc:
         receipt = {
             "ok": False,
             "command": command,
@@ -558,11 +562,16 @@ def run(command: str, argv: list[str]) -> int:
             "delegated_to": DELEGATED_TO_TEMPLATES[command],
             "delegated_exit_code": None,
             "events": [],
-            "error": exc.probe_error,
             "message": str(exc),
         }
-        if exc.candidates:
-            receipt["known_task_refs"] = list(exc.candidates)
+        if isinstance(exc, CwdTaskLookupError):
+            receipt["error"] = exc.probe_error
+            if exc.candidates:
+                receipt["known_task_refs"] = list(exc.candidates)
+        else:
+            receipt["error"] = exc.code
+            if exc.probe_error is not None:
+                receipt["probe_error"] = exc.probe_error
         sys.stderr.write(f"{command}: {exc}\n")
         _common.emit(receipt)
         return 2

@@ -134,7 +134,6 @@
         "pre-triage existing findings",
         "run the branch-review checklist",
         "record findings, verdict decision, and branch review run",
-        "refresh DASHBOARD.txt after state-changing handoff writes",
         "confirm whether the branch is actually merge-ready"
       ]
     },
@@ -160,7 +159,6 @@
         "confirm branch/worktree context",
         "load the current task state with bounded reads",
         "externalize decisions, blockers, findings, and evidence at discovery through MCP; if unavailable, emit a structured worker report for coordinator durable recording without claiming successful writes",
-        "regenerate DASHBOARD.txt after non-atomic writes; use CURRENT_TASK.json only on demand",
         "switch tasks safely and archive only after done"
       ]
     },
@@ -266,7 +264,6 @@
         "record findings and verdict in MCP",
         "print stable handoff gap ids (`finding_id`) when reporting findings",
         "record the planning review run",
-        "refresh DASHBOARD.txt after state-changing handoff writes",
         "block approval until open planning findings are resolved",
         "after pass with zero open findings, direct the operator to make plan-accept before task-start"
       ]

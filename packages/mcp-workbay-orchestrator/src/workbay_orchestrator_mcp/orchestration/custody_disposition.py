@@ -39,8 +39,8 @@ The four actions:
 
 Canon v0.31.1: [ARCH-13] Architecture hoisting (Just Enough Software
 Architecture, ch. 2); [SECD-04] / [SECD-05] Complete mediation and fail-safe
-defaults (Security Engineering, ch. 6); [RES-19] Recover from absorbing states
-(Release It!, ch. 5); [CON-05] Idempotent effects / [CON-11] Atomicity
+defaults (Security Engineering, ch. 6); [RES-19] Idempotent recovery redo
+(Operating Systems: Three Easy Pieces, ch. 42); [CON-05] Idempotent effects / [CON-11] Atomicity
 violation (Operating Systems: Three Easy Pieces, ch. 32); [SERVE-03] One typed
 operator seam (Building Microservices, ch. 4).
 """
@@ -714,40 +714,68 @@ def _question_count_unknown(state: dict) -> bool:
     if not isinstance(result, dict):
         return False
     count = result.get("producer_question_count")
-    return (isinstance(count, bool) or not isinstance(count, int) or count < 0) and result.get(
-        "question_count_escalation_emitted"
-    ) is not True
+    return isinstance(count, bool) or not isinstance(count, int) or count < 0
 
 
-def _incomplete_terminal(state: dict) -> bool:
-    """A ``done`` error/refusal record the history fold cannot read (T2-13).
-
-    A preflight exception or refusal published before ``completion_config``
-    without ``dispatch_receipt``/``tokens`` (or, with no execution inputs, a
-    known question count) makes every later dispatch read the lane history as
-    incomplete, while non-execution reconcile and invocation disposition both
-    refuse it. It is charged conservatively, never refunded.
-    """
+def _terminal_error_or_refusal(state: dict) -> bool:
     result = state.get("result")
-    if state.get("status") != "done" or not isinstance(result, dict):
-        return False
-    if result.get("outcome") not in _INCOMPLETE_TERMINAL_OUTCOMES:
-        return False
+    outcome = result.get("outcome") if isinstance(result, dict) else None
+    return state.get("status") == "done" and isinstance(outcome, str) and outcome in _INCOMPLETE_TERMINAL_OUTCOMES
+
+
+def _terminal_question_count_unknown(state: dict) -> bool:
+    """Question doubt that the terminal custody or legacy guidance path can settle."""
+    if _terminal_error_or_refusal(state):
+        return _question_count_unknown(state)
     return (
-        not isinstance(result.get("dispatch_receipt"), dict)
-        or not isinstance(result.get("tokens"), dict)
-        or (state.get("completion_config") is None and _question_count_unknown(state))
+        state.get("status") == "abandoned"
+        and _question_count_unknown(state)
+        and state["result"].get("question_count_escalation_emitted") is not True
     )
 
 
-def _crashed_candidate(state: dict) -> bool:
-    if not all(isinstance(state.get(key), str) and state[key] for key in ("task_ref", "lane_id")):
+def _incomplete_terminal(repo: Path, state_dir: Path, pass_id: str, state: dict, *, replay: bool) -> bool:
+    """A terminal error/refusal with history that needs a conservative charge."""
+    from .offload_pass import (
+        _RECEIPT_COUNT_KEYS,
+        _legacy_terminal_receipt_incomplete,
+        _pass_history_facts,
+        _receipt_count_known,
+    )
+
+    if not _terminal_error_or_refusal(state):
+        return False
+    result = state["result"]
+    receipt = result.get("dispatch_receipt")
+    if (
+        not isinstance(receipt, dict)
+        or not isinstance(result.get("tokens"), dict)
+        or result.get("history_complete") is False
+        or _question_count_unknown(state)
+    ):
+        return True
+    if "pass_history" in receipt:
+        facts = _pass_history_facts(receipt["pass_history"])
+        return facts is None or not facts[2]
+    if _legacy_cumulative(receipt):
+        # A retained, attested disposition remains binding if fresh evidence
+        # later resolves the original attribution gap.
+        return replay or _legacy_terminal_receipt_incomplete(repo, state_dir, pass_id, state)
+    return any(key in receipt and not _receipt_count_known(receipt[key]) for key in _RECEIPT_COUNT_KEYS)
+
+
+def _crashed_candidate(repo: Path, state_dir: Path, pass_id: str, state: dict, *, replay: bool = False) -> bool:
+    from .offload_pass import _has_custody_disposition_marker
+
+    if _has_custody_disposition_marker(state) or not all(
+        isinstance(state.get(key), str) and state[key] for key in ("task_ref", "lane_id")
+    ):
         return False
     status = state.get("status")
     return (
         status in _CRASHED_STATUSES
-        or (status == "abandoned" and _question_count_unknown(state))
-        or _incomplete_terminal(state)
+        or (status == "abandoned" and _terminal_question_count_unknown(state))
+        or _incomplete_terminal(repo, state_dir, pass_id, state, replay=replay)
     )
 
 
@@ -818,15 +846,19 @@ def _producer_fences(state_dir: Path, state: dict):
         yield
 
 
-def _crashed_observation(repo: Path, state_dir: Path, pass_id: str) -> tuple[bytes, dict, HoldToken]:
+def _require_no_pending_harvest(state_dir: Path, pass_id: str, state: dict) -> None:
     from .offload_queue_intent import claimable
 
-    raw, state = _read_pass(state_dir, pass_id)
-    _require(_crashed_candidate(state), "custody_disposition_not_applicable")
     # A durable queue intent is still claimable by a worker: not crashed.
     _require(not claimable(state), "custody_disposition_queue_claimable")
     review = Path(state_dir) / f"review-receipt-{pass_id}.json"
     _require(not os.path.lexists(review), "custody_disposition_harvest_available")
+
+
+def _crashed_observation(repo: Path, state_dir: Path, pass_id: str) -> tuple[bytes, dict, HoldToken]:
+    raw, state = _read_pass(state_dir, pass_id)
+    _require(_crashed_candidate(repo, state_dir, pass_id, state), "custody_disposition_not_applicable")
+    _require_no_pending_harvest(state_dir, pass_id, state)
     _require_job_settled(state_dir, state)
     return raw, state, crashed_pass_token(pass_id, state, raw)
 
@@ -912,6 +944,7 @@ def _prior_folded_counts(repo: Path, state_dir: Path, pass_id: str, state: dict)
         earlier = _MatchingTerminalPasses(
             [record for record in records if record[1] != pass_id and record[0] < started],
             complete=records.complete,
+            orchestrator_root=records.orchestrator_root,
         )
         folded = _fold_terminal_receipt_records(
             earlier, task_ref=task_ref, lane_id=lane_id, session=session, excluded_pass_ids=set(), state_dir=state_dir
@@ -971,13 +1004,13 @@ def _charge_matches(repo: Path, state_dir: Path, pass_id: str, state: dict, reco
     """
     fresh = _conservative_charge(repo, state_dir, pass_id, state)
     if "prior_folded" not in fresh:
-        return recorded == fresh
+        return _encoded(recorded) == _encoded(fresh)
     prior = recorded.get("prior_folded") if isinstance(recorded, dict) else None
     return (
         isinstance(prior, dict)
         and set(prior) == set(fresh["prior_folded"])
         and all(type(value) is int and 0 <= value <= fresh["prior_folded"][key] for key, value in prior.items())
-        and recorded == _charge_from(state, prior)
+        and _encoded(recorded) == _encoded(_charge_from(state, prior))
     )
 
 
@@ -992,14 +1025,66 @@ def _disposition_marker(state: dict, *, raw: bytes, token: HoldToken, attestatio
     )
 
 
-def _conservative_abandoned_record(
-    state: dict, *, raw: bytes, token: HoldToken, attestation_sha256: str, charge: dict
-) -> dict:
-    terminal_at, result = _abandoned_result(state)
-    receipt_value = result.get("dispatch_receipt")
+def _crashed_marker_fields_valid(marker: dict) -> bool:
+    """Check the fields a newly published marker must carry for receipt authentication."""
+    digests = ("hold_token_sha256", "operator_attestation_sha256", "record_sha256")
+    if set(marker) != {"action", "prior_status", "charge", *digests} or not all(
+        isinstance(marker[key], str) and _SHA.fullmatch(marker[key]) for key in digests
+    ):
+        return False
+    prior_status = marker["prior_status"]
+    if not isinstance(prior_status, str) or prior_status not in _CRASHED_STATUSES | {"abandoned", "done"}:
+        return False
+
+    # The publication fence has already checked the charge's question and round floors.
+    charge = marker["charge"]
+    cumulative_rounds = charge.get("cumulative_receipt_rounds")
+    if (
+        set(charge) - {"prior_folded"}
+        != {"policy", "execution", "producer_question_count", "rounds", "cumulative_receipt_rounds"}
+        or charge["policy"] != "conservative"
+        or charge["execution"] != "UNKNOWN"
+        or type(cumulative_rounds) is not int
+        or cumulative_rounds < 0
+    ):
+        return False
+    prior = charge.get("prior_folded")
+    return "prior_folded" not in charge or (
+        isinstance(prior, dict)
+        and set(prior) == {key for key, _ in _PRIOR_FOLD_KEYS}
+        and all(type(value) is int and value >= 0 for value in prior.values())
+    )
+
+
+def _conservative_pass_history(value: object, rounds: int) -> dict:
+    """Retain known local counts and reconcile them with usable route segments."""
+    from .offload_pass import _RECEIPT_COUNT_KEYS, _route_turn_count
+
+    local = value if isinstance(value, dict) else {}
+    routes = local.get("routing_history")
+    routing_history = []
+    if isinstance(routes, list):
+        routing_history = [
+            route for route in routes if isinstance(route, dict) and _route_turn_count([route]) is not None
+        ]
+    route_turns = _route_turn_count(routing_history) or 0
+    counts = {key: _count(local.get(key)) for key in _RECEIPT_COUNT_KEYS}
+    counts["turns"] = max(counts["turns"], route_turns)
+    counts["rounds"] = max(counts["rounds"], rounds)
+    if routing_history and counts["turns"] > route_turns:
+        # Keep both observations. The excess turns have no route attribution.
+        routing_history.append({"turns": counts["turns"] - route_turns})
+    return {**local, **counts, "routing_history": routing_history, "counts_complete": True}
+
+
+def _conservative_dispatch_receipt(receipt_value: object, charge: dict) -> dict:
+    """Normalize the receipt for both an abandoned record and an immutable recovery."""
+    from .offload_pass import _RECEIPT_COUNT_KEYS
+
     # Without a receipt the history fold cannot count the pass; give it one
     # that charges the round and keeps its token accounting unknown.
-    receipt = dict(receipt_value) if isinstance(receipt_value, dict) else {"tokens_complete": False}
+    receipt = dict(receipt_value) if isinstance(receipt_value, dict) else {}
+    receipt["tokens_complete"] = False
     # The history fold reads the pass-local round in ``pass_history``
     # (cumulative receipts) or in ``rounds`` (sparse receipts). The charge is
     # pass-local, so the cumulative ``rounds`` of a cumulative receipt only
@@ -1016,9 +1101,26 @@ def _conservative_abandoned_record(
             routing_history=[],
         )
     receipt["rounds"] = max(_count(receipt.get("rounds")), charge["rounds"])
-    if isinstance(receipt.get("pass_history"), dict):
-        local = receipt["pass_history"]
-        receipt["pass_history"] = {**local, "rounds": max(_count(local.get("rounds")), charge["rounds"])}
+    if "pass_history" in receipt:
+        receipt["pass_history"] = _conservative_pass_history(receipt["pass_history"], charge["rounds"])
+    elif "routing_history" not in receipt:
+        for key in _RECEIPT_COUNT_KEYS:
+            if key in receipt:
+                receipt[key] = _count(receipt[key])
+    return receipt
+
+
+def _conservative_abandoned_record(
+    state: dict, *, raw: bytes, token: HoldToken, attestation_sha256: str, charge: dict
+) -> dict:
+    terminal_at, result = _abandoned_result(state)
+    receipt = _conservative_dispatch_receipt(result.get("dispatch_receipt"), charge)
+    if not isinstance(result.get("tokens"), dict):
+        result["tokens"] = {}
+    if result.get("history_complete") is False:
+        # This flag described the unresolved history. The receipt retains the
+        # original bytes, and the next history fold checks the whole lineage.
+        result.pop("history_complete")
     result.update(
         outcome="abandoned",
         producer_question_count=max(_count(result.get("producer_question_count")), charge["producer_question_count"]),
@@ -1086,13 +1188,25 @@ def _legacy_committed(legacy: dict) -> bool:
     )
 
 
-def _current_invocation_candidate(state: dict) -> bool:
-    return state.get("status") == "done" and _crashed_candidate(state)
+def _has_retained_current_invocation_receipt(repo: Path, pass_id: str, state: dict, raw: bytes) -> bool:
+    token = crashed_pass_token(pass_id, state, raw)
+    try:
+        receipt_path(repo, token, ABANDON_CONSERVATIVE_CHARGE).lstat()
+    except FileNotFoundError:
+        return False
+    return True
 
 
-def _current_invocation_observation(state_dir: Path, pass_id: str) -> tuple[bytes, dict, HoldToken]:
+def _current_invocation_candidate(repo: Path, state_dir: Path, pass_id: str, state: dict, raw: bytes) -> bool:
+    if not _terminal_error_or_refusal(state):
+        return False
+    replay = _has_retained_current_invocation_receipt(repo, pass_id, state, raw)
+    return _crashed_candidate(repo, state_dir, pass_id, state, replay=replay)
+
+
+def _current_invocation_observation(repo: Path, state_dir: Path, pass_id: str) -> tuple[bytes, dict, HoldToken]:
     raw, state = _read_pass(state_dir, pass_id)
-    _require(_current_invocation_candidate(state), "custody_disposition_not_applicable")
+    _require(_current_invocation_candidate(repo, state_dir, pass_id, state, raw), "custody_disposition_not_applicable")
     review = Path(state_dir) / f"review-receipt-{pass_id}.json"
     _require(not os.path.lexists(review), "custody_disposition_harvest_available")
     _require_job_settled(state_dir, state)
@@ -1111,7 +1225,9 @@ def authenticated_current_invocation_charge(repo: Path, state_dir: Path, pass_id
     action = ABANDON_CONSERVATIVE_CHARGE
     try:
         state = _json(raw)
-        if not isinstance(state, dict) or not _current_invocation_candidate(state):
+        if not isinstance(state, dict) or not _terminal_error_or_refusal(state):
+            return None
+        if not _crashed_candidate(repo, state_dir, pass_id, state, replay=True):
             return None
         token = crashed_pass_token(pass_id, state, raw)
         path = receipt_path(repo, token, action)
@@ -1148,13 +1264,13 @@ def _current_invocation_preview(repo: Path, state_dir: Path, pass_id: str, legac
     action = ABANDON_CONSERVATIVE_CHARGE
     try:
         raw, state = _read_pass(state_dir, pass_id)
-        if not _current_invocation_candidate(state):
+        if not _current_invocation_candidate(repo, state_dir, pass_id, state, raw):
             return {**legacy, "action": action, "hold_kind": HOLD_LEGACY_SUPERSEDED}
         if authenticated_current_invocation_charge(repo, state_dir, pass_id, raw) is not None:
             return {**legacy, "action": action, "hold_kind": HOLD_LEGACY_SUPERSEDED, "current_invocation": "disposed"}
-        raw, state, token = _current_invocation_observation(state_dir, pass_id)
+        raw, state, token = _current_invocation_observation(repo, state_dir, pass_id)
         charge = _conservative_charge(repo, state_dir, pass_id, state)
-    except DispositionRefused as exc:
+    except (DispositionRefused, OSError) as exc:
         return _refusal(action, str(exc), pass_id=pass_id)
     return dict(
         ok=True,
@@ -1185,7 +1301,7 @@ def _apply_current_invocation(
     try:
         with pass_invocation_lease(state_dir, pass_id, timeout=0.0) as lease:
             _require(not lease.borrowed, "custody_disposition_invocation_active")
-            raw, state, token = _current_invocation_observation(state_dir, pass_id)
+            raw, state, token = _current_invocation_observation(repo, state_dir, pass_id)
             _require(_sha(raw) == expected_record_sha256, "custody_disposition_stale_record")
             verify_operator_attestation(repo, token, action, attestation_sha256)
             committed = authenticated_current_invocation_charge(repo, state_dir, pass_id, raw)
@@ -1293,27 +1409,21 @@ _CRASHED_RECEIPT_FIELDS = frozenset(
 )
 
 
-def _applied_crashed(
-    repo: Path, pass_id: str, state: dict, expected_record_sha256: str, attestation_sha256: str
-) -> dict | None:
-    """Replay: authenticate the disposition this record carries before acknowledging it.
-
-    The receipt, the original bytes it retains, the pass identity, the action
-    and the retained operator attestation are all reopened, and the record's
-    effective charge must still cover the charge derived from the original
-    ([SECD-03]). Anything less refuses; it never answers ``already_disposed``.
-    """
+def _authenticate_crashed_receipt(
+    repo: Path,
+    state_dir: Path,
+    pass_id: str,
+    receipt: Path,
+    expected_record_sha256: str,
+    attestation_sha256: str,
+    *,
+    expected_original: bytes | None = None,
+) -> tuple[bytes, dict, HoldToken, dict]:
+    """Authenticate the durable intent shared by interrupted and completed publications."""
     from .invocation_disposition import DispositionHold, _json
 
-    result = state.get("result")
-    marker = result.get("custody_disposition") if isinstance(result, dict) else None
-    if not isinstance(marker, dict) or marker.get("record_sha256") != expected_record_sha256:
-        return None
     action = ABANDON_CONSERVATIVE_CHARGE
     try:
-        token_sha = marker.get("hold_token_sha256")
-        _require(isinstance(token_sha, str) and _SHA.fullmatch(token_sha), "custody_disposition_conflict")
-        receipt = _custody_root(repo) / "receipts" / f"{action}-{token_sha}.json"
         _require(os.path.lexists(receipt), "custody_disposition_receipt_missing")
         record = _json(_private_bytes(receipt))
         _require(set(record) == _CRASHED_RECEIPT_FIELDS, "custody_disposition_receipt_mismatch")
@@ -1326,10 +1436,11 @@ def _applied_crashed(
             and record["pass_id"] == pass_id
             and record["merge_approval"] is False
             and record["record_sha256"] == expected_record_sha256 == _sha(original)
+            and (expected_original is None or original == expected_original)
             and record["operator_attestation_sha256"] == attestation_sha256
-            and record["hold_token_sha256"] == token.sha256 == token_sha
+            and record["hold_token_sha256"] == token.sha256
             and receipt_path(repo, token, action) == receipt
-            and _crashed_candidate(original_state)
+            and _crashed_candidate(repo, state_dir, pass_id, original_state, replay=True)
             and token == crashed_pass_token(pass_id, original_state, original),
             "custody_disposition_receipt_mismatch",
         )
@@ -1337,17 +1448,50 @@ def _applied_crashed(
         verify_operator_attestation(repo, token, action, attestation_sha256)
         charge = record["charge"]
         _require(
-            _charge_matches(repo, _state_dir(repo), pass_id, original_state, charge),
+            _charge_matches(repo, state_dir, pass_id, original_state, charge),
             "custody_disposition_charge_mismatch",
         )
-        expected_marker = _disposition_marker(
-            original_state, raw=original, token=token, attestation_sha256=attestation_sha256, charge=charge
-        )
-        _require(state.get("status") == "abandoned" and marker == expected_marker, "custody_disposition_conflict")
-        _require(_effective_charge_holds(result, charge), "custody_disposition_charge_mismatch")
     except DispositionRefused:
         raise
     except (DispositionHold, KeyError, TypeError, ValueError) as exc:
+        raise DispositionRefused("custody_disposition_receipt_mismatch") from exc
+    return original, original_state, token, charge
+
+
+def _applied_crashed(
+    repo: Path,
+    pass_id: str,
+    state: dict,
+    expected_record_sha256: str,
+    attestation_sha256: str,
+    *,
+    state_dir: Path | None = None,
+) -> dict | None:
+    """Authenticate the disposition and its effective charge before acknowledging replay."""
+    result = state.get("result")
+    marker = result.get("custody_disposition") if isinstance(result, dict) else None
+    if not isinstance(marker, dict) or marker.get("record_sha256") != expected_record_sha256:
+        return None
+    token_sha = marker.get("hold_token_sha256")
+    _require(isinstance(token_sha, str) and _SHA.fullmatch(token_sha), "custody_disposition_conflict")
+    action = ABANDON_CONSERVATIVE_CHARGE
+    receipt = _custody_root(repo) / "receipts" / f"{action}-{token_sha}.json"
+    state_dir = _state_dir(repo) if state_dir is None else state_dir
+    original, original_state, token, charge = _authenticate_crashed_receipt(
+        repo, state_dir, pass_id, receipt, expected_record_sha256, attestation_sha256
+    )
+    try:
+        expected_marker = _disposition_marker(
+            original_state, raw=original, token=token, attestation_sha256=attestation_sha256, charge=charge
+        )
+        _require(
+            state.get("status") == "abandoned" and _encoded(marker) == _encoded(expected_marker),
+            "custody_disposition_conflict",
+        )
+        _require(_effective_charge_holds(result, charge), "custody_disposition_charge_mismatch")
+    except DispositionRefused:
+        raise
+    except (KeyError, TypeError, ValueError) as exc:
         raise DispositionRefused("custody_disposition_receipt_mismatch") from exc
     return dict(ok=True, status="already_disposed", receipt_path=str(receipt))
 
@@ -1367,8 +1511,10 @@ def abandon_conservative_charge(
     trigger and at least one review round, after an append-only receipt
     retains the original bytes. The API invocation lease and the detached
     collector's per-job completion lock are held through publication, and the
-    exact-bytes CAS is re-checked under the pass publication lock. Neither
-    path claims non-execution, refunds a round or releases a source scope.
+    exact-bytes CAS is re-checked under the pass publication lock. When a
+    predecessor disposition already fences those bytes, the current invocation
+    gets its own attested charge in an append-only receipt bound to them.
+    These charges preserve execution uncertainty, round accounting and source custody.
     """
     from . import nonexecution_history as nonexec
 
@@ -1386,13 +1532,13 @@ def abandon_conservative_charge(
             # R2-14: predecessors are committed; this attestation names the
             # current invocation's own hold (any other digest is refused there).
             try:
-                _raw, current = _read_pass(state_dir, pass_id)
-            except DispositionRefused as exc:
+                raw, current = _read_pass(state_dir, pass_id)
+                if _current_invocation_candidate(repo, state_dir, pass_id, current, raw):
+                    return _apply_current_invocation(
+                        repo, state_dir, pass_id, expected_record_sha256, operator_attestation_sha256
+                    )
+            except (DispositionRefused, OSError) as exc:
                 return _refusal(action, str(exc), pass_id=pass_id)
-            if _current_invocation_candidate(current):
-                return _apply_current_invocation(
-                    repo, state_dir, pass_id, expected_record_sha256, operator_attestation_sha256
-                )
         applied = nonexec.reconcile(
             repo,
             state_dir,
@@ -1413,18 +1559,39 @@ def abandon_conservative_charge(
         # A live invocation still owns the pass: never abandon under it.
         with pass_invocation_lease(state_dir, pass_id, timeout=0.0) as lease:
             _require(not lease.borrowed, "custody_disposition_invocation_active")
-            _current_raw, current = _read_pass(state_dir, pass_id)
-            replay = _applied_crashed(repo, pass_id, current, expected_record_sha256, operator_attestation_sha256)
+            raw, current = _read_pass(state_dir, pass_id)
+            replay = _applied_crashed(
+                repo, pass_id, current, expected_record_sha256, operator_attestation_sha256, state_dir=state_dir
+            )
             if replay is not None:
                 return {**replay, "action": action, "pass_id": pass_id}
-            raw, state, token = _crashed_observation(repo, state_dir, pass_id)
             _require(_sha(raw) == expected_record_sha256, "custody_disposition_stale_record")
-            verify_operator_attestation(repo, token, action, operator_attestation_sha256)
+            token = crashed_pass_token(pass_id, current, raw)
+            path = receipt_path(repo, token, action)
+            retained = os.path.lexists(path)
+            if retained:
+                _require_no_pending_harvest(state_dir, pass_id, current)
+            else:
+                raw, current, token = _crashed_observation(repo, state_dir, pass_id)
+                _require(_sha(raw) == expected_record_sha256, "custody_disposition_stale_record")
+                verify_operator_attestation(repo, token, action, operator_attestation_sha256)
             # A detached collector owns its job under the per-job lock.
-            with _producer_fences(state_dir, state):
-                charge = _conservative_charge(repo, state_dir, pass_id, state)
+            with _producer_fences(state_dir, current):
+                if retained:
+                    # The receipt is the durable intent. History may have advanced since it was written.
+                    _, _, _, charge = _authenticate_crashed_receipt(
+                        repo,
+                        state_dir,
+                        pass_id,
+                        path,
+                        expected_record_sha256,
+                        operator_attestation_sha256,
+                        expected_original=raw,
+                    )
+                else:
+                    charge = _conservative_charge(repo, state_dir, pass_id, current)
                 record = _conservative_abandoned_record(
-                    state, raw=raw, token=token, attestation_sha256=operator_attestation_sha256, charge=charge
+                    current, raw=raw, token=token, attestation_sha256=operator_attestation_sha256, charge=charge
                 )
                 # Both representations must stay readable at their strict
                 # bounds; refuse before any mutation, never after.
@@ -1432,22 +1599,23 @@ def abandon_conservative_charge(
                     len(json.dumps(record, allow_nan=False).encode()) <= _pass_record_limit(),
                     "custody_disposition_record_too_large",
                 )
-                path = _write_receipt(
-                    repo,
-                    token,
-                    action,
-                    operator_attestation_sha256,
-                    pass_id=pass_id,
-                    record_sha256=_sha(raw),
-                    original_base64=base64.b64encode(raw).decode(),
-                    charge=charge,
-                )
+                if not retained:
+                    path = _write_receipt(
+                        repo,
+                        token,
+                        action,
+                        operator_attestation_sha256,
+                        pass_id=pass_id,
+                        record_sha256=expected_record_sha256,
+                        original_base64=base64.b64encode(raw).decode(),
+                        charge=charge,
+                    )
                 _require(
                     write_pass_state(
                         state_dir,
                         pass_id,
                         record,
-                        expected_record=state,
+                        expected_record=current,
                         expected_record_sha256=expected_record_sha256,
                     ),
                     "custody_disposition_stale_record",

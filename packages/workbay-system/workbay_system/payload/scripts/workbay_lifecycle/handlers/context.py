@@ -2,8 +2,8 @@
 
 Reports the lifecycle facts an operator or agent needs to decide what
 to do next: current worktree path, branch, HEAD, the resolved active
-task ref, dirty summary, plan path (derived on read from MCP via
-``render-handoff --kind=current_task --no-write``), and a
+task ref, dirty summary, plan path (derived on read from the live
+``handoff_state`` rows in ``handoff.db``, opened read-only), and a
 next-recommended-command hint.
 
 The resolved live-state ref outranks the branch-grammar guess; the
@@ -11,8 +11,8 @@ grammar value is the fallback when nothing is live. Receipt and stderr
 emit that one fact [DATA-14]. When the workspace summary reports
 ``workspace_ambiguous`` and no explicit pin uniquely selects a live
 row for this worktree, the command exits 2 with an ``Ambiguous active
-task`` hint naming every competing ref [OBS-08]. Read failures
-fail-open to ``shape="none"`` and keep the exit-0 path.
+task`` hint naming every competing ref [OBS-08]. Read failures keep the
+exit-0 path and attach a warning and probe diagnostic to the receipt.
 
 Receipt schema follows the documented §JSON Receipt Schema for the
 git-first lifecycle primitives.
@@ -21,7 +21,6 @@ git-first lifecycle primitives.
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import sys
 from pathlib import Path
@@ -41,30 +40,6 @@ def _target_worktree_matches_repo(active: dict[str, Any], repo: Path) -> bool:
         return Path(target).expanduser().resolve() == repo.resolve()
     except (OSError, RuntimeError, ValueError):
         return False
-
-
-def _read_preferred_task_projection(repo: Path, task_ref: str | None) -> dict[str, Any]:
-    if (
-        not task_ref
-        or task_ref.startswith(".")
-        or any(sep in task_ref for sep in ("/", "\\", "\x00"))
-    ):
-        return {}
-    workspace = resolver.canonical_workspace_root(repo) or repo
-    target = workspace / ".task-state" / "current" / f"{task_ref}.json"
-    try:
-        payload = json.loads(target.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-    if not isinstance(payload, dict):
-        return {}
-    if payload.get("task_ref") != task_ref:
-        return {}
-    if not _common.snapshot_is_live(payload):
-        return {}
-    if not _target_worktree_matches_repo(payload, repo):
-        return {}
-    return payload
 
 
 def _preferred_task_ref(derived_task_ref: str | None) -> str | None:
@@ -147,12 +122,10 @@ def _resolve_active_state(
 ) -> tuple[_common.WorkspaceSummaryView, dict[str, Any]]:
     """Derive live state and preserve the workspace-summary shape [OBS-08].
 
-    ``shape="none"`` (including CLI unavailable / timeout / malformed /
-    non-success) stays fail-open: return an empty mapping so the caller
-    keeps the exit-0 path. ``workspace_ambiguous`` without a unique
-    preferred match also returns empty, but the shape travels with it so
-    the caller can refuse loudly instead of flattening contention into
-    silence.
+    Task details come straight from the live ``handoff_state`` rows the
+    view reads from ``handoff.db``. An empty mapping leaves the caller to
+    handle the view's shape, including reporting an unreadable database or
+    ambiguity without a unique preferred match.
     """
     view = _common.derive_workspace_summary_view(repo)
     if view.shape == "single" and isinstance(view.active, dict):
@@ -161,9 +134,6 @@ def _resolve_active_state(
         return view, _select_preferred_ambiguous_task(
             view, repo, preferred_task_ref
         )
-    fallback = _read_preferred_task_projection(repo, preferred_task_ref)
-    if fallback:
-        return view, fallback
     return view, {}
 
 
@@ -173,11 +143,10 @@ def _read_active_state(
     preferred_task_ref: str | None = None,
     view: _common.WorkspaceSummaryView | None = None,
 ) -> dict[str, Any]:
-    """Derive the live ``active`` block via ``render-handoff --no-write``.
+    """Derive the live ``active`` block from ``handoff.db``.
 
-    internal: the on-disk ``CURRENT_TASK.json`` is no longer
-    consulted; the workspace summary is derived from MCP's live state
-    on each call. Under ``workspace_ambiguous``, prefer only the explicit
+    The workspace summary is derived from the live ``handoff_state``
+    rows on each call. Under ``workspace_ambiguous``, prefer only the explicit
     pin or branch-derived task for the current worktree; otherwise return
     empty and leave the caller to surface the shape. Do not pick a
     global winner.
@@ -215,6 +184,8 @@ def _emit_ambiguous_active_task(
     sys.stderr.write(f"{hint}\n")
     _common.emit(receipt)
     return 2
+
+
 def _flatten_handoff_payload(payload: dict[str, Any]) -> dict[str, Any]:
     if payload.get("schema_version") == 2:
         data = payload.get("data")
@@ -464,7 +435,8 @@ def run(argv: list[str]) -> int:
         plan_path = None
 
     events = ["context_loaded"]
-    handoff_projection = "synced"
+    unreadable = workspace_view.shape == "unreadable"
+    handoff_projection = "error" if unreadable else "synced"
     live_task_ref = active_state.get("task_ref") if isinstance(active_state, dict) else None
     if not isinstance(live_task_ref, str) or not live_task_ref:
         live_task_ref = None
@@ -486,6 +458,8 @@ def run(argv: list[str]) -> int:
     # Shared warnings sink for envelope failures and best-effort reclaimers so
     # an empty receipt list means clean [OBS-08][AGT-10][REF-20].
     warnings: list[str] = []
+    if unreadable:
+        warnings.append(_common.WORKSPACE_SUMMARY_UNREADABLE)
     if workspace_view.tiebreak_note:
         warnings.append(workspace_view.tiebreak_note)
 
@@ -572,6 +546,8 @@ def run(argv: list[str]) -> int:
         "continuation": continuation_packet,
         "warnings": warnings,
     }
+    if unreadable:
+        receipt["probe_error"] = workspace_view.probe_error
 
     if not args.emit_json:
         if plan_path:

@@ -341,8 +341,6 @@ check-hooks: check-disk-space check-hook-twin-parity ## Run all eligible root ho
 		scripts/hooks/test_active_task_context_fast_path.py \
 		scripts/hooks/test_active_task_context_identity_import.py \
 		scripts/hooks/test_active_task_context_probe_error.py \
-		scripts/hooks/test_active_task_context_revision_freshness.py \
-		scripts/hooks/test_active_task_context_revision_scope.py \
 		scripts/hooks/test_advise_worktree_cd.py \
 		scripts/hooks/test_bash_isolation_guard_cwd.py \
 		scripts/hooks/test_bash_isolation_guard_formatter_scope.py \
@@ -961,7 +959,7 @@ test-rehearsal: ## Run the bootstrap install rehearsal test
 # install path that the worktree-source dogfood never hits. Unlike check-system /
 # test-contract (PYTHONPATH against src/), they need a provisioned interpreter for
 # bootstrap's transitive third-party deps, so they install into
-# $(OVERLAY_EVAL_VENV) (.venv-overlay-eval) and must never touch the shared
+# $(OVERLAY_EVAL_VENV) and must never touch the shared
 # root .venv. The reinstall runs on EVERY invocation on purpose: hatchling
 # editable installs are copies (no PEP 660), so skipping the reinstall would run
 # the gate against a stale copy and mask source regressions. The recipe is shared
@@ -983,16 +981,19 @@ LEGACY_OVERLAY_GUARD_TESTS := \
 # copying into .venv would revert the dev-install src redirects that back the
 # live MCP server, so `make check-all` would end by regressing the very
 # editables check-dev-editables verifies at its top (internal).
-OVERLAY_EVAL_VENV := .venv-overlay-eval
+OVERLAY_EVAL_CACHE := .workbay/cache/overlay-eval
+OVERLAY_EVAL_VENV := $(OVERLAY_EVAL_CACHE)/venv
+OVERLAY_EVAL_CONSTRAINTS := $(OVERLAY_EVAL_CACHE)/constraints.txt
 
 overlay-install-venv:
+	mkdir -p $(OVERLAY_EVAL_CACHE)
 	uv venv --clear $(OVERLAY_EVAL_VENV)  # fresh each run: a scratch-install eval must certify from a clean base
 	# Pin transitive deps (e.g. pytest) to the workspace lock so the eval venv
 	# does not float with the index. Constraints file is gitignored.
 	# --no-emit-workspace: workspace members export as unnamed file:// entries,
 	# which uv pip rejects as constraints; only third-party pins are wanted here.
-	uv export --frozen --no-hashes --no-emit-workspace --output-file $(OVERLAY_EVAL_VENV)-constraints.txt
-	uv pip install -q -c $(OVERLAY_EVAL_VENV)-constraints.txt -e 'packages/workbay-bootstrap[dev]' -e packages/workbay-system --python $(OVERLAY_EVAL_VENV)/bin/python
+	uv export --frozen --no-hashes --no-emit-workspace --output-file $(OVERLAY_EVAL_CONSTRAINTS)
+	uv pip install -q -c $(OVERLAY_EVAL_CONSTRAINTS) -e 'packages/workbay-bootstrap[dev]' -e packages/workbay-system --python $(OVERLAY_EVAL_VENV)/bin/python
 
 # Aggregate used by check-all: provision the throwaway overlay-eval venv once,
 # then run both gate pytest sets. Standalone targets below keep their own

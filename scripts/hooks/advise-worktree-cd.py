@@ -16,16 +16,16 @@ silent (no stdout payload).
 
 Resolution is event-scoped. ``SessionStart`` (once per session) runs the
 authoritative ``_load_active_task`` probe. ``UserPromptSubmit`` (every
-prompt) answers from the CURRENT_TASK.json snapshot only and stays
-silent when the snapshot cannot answer confidently: the authoritative
-fallback imports the handoff package — seconds of wall time under load,
-against the harness hook timeout — and a workspace with several live
-rows targeting the primary checkout makes the snapshot fall through on
-every prompt, so the per-prompt surface would pay that cost each time to
-mostly conclude "stay silent". Unconfident-silence is already this
-hook's contract, and the PreToolUse drift guard still enforces.
-``WORKBAY_ADVISE_CD_PROMPT_FULL_PROBE`` restores the authoritative probe
-on prompts.
+prompt) answers from the read-only ``handoff.db`` query
+(``_try_load_active_task_from_db``) only and stays silent when that query
+cannot answer confidently: the authoritative fallback imports the handoff
+package — seconds of wall time under load, against the harness hook
+timeout — and a workspace with several live rows none of which targets the
+current worktree makes the query fall through on every prompt, so the
+per-prompt surface would pay that cost each time to mostly conclude "stay
+silent". Unconfident-silence is already this hook's contract, and the
+PreToolUse drift guard still enforces. ``WORKBAY_ADVISE_CD_PROMPT_FULL_PROBE``
+restores the authoritative probe on prompts.
 """
 
 from __future__ import annotations
@@ -42,16 +42,16 @@ from _active_task_context import (
     ActiveTaskContext,
     _canonical_target_worktree,
     _load_active_task,
-    _try_load_active_task_from_snapshot,
+    _try_load_active_task_from_db,
     _workspace_root,
 )
 
 
 _VALID_EVENT_NAMES = ("SessionStart", "UserPromptSubmit")
 
-# Opt-out valve for the per-prompt snapshot-only policy: any of these tokens
+# Opt-out valve for the per-prompt DB-only policy: any of these tokens
 # restores the authoritative handoff probe on UserPromptSubmit. Empty/unset
-# keeps the snapshot-only fast path.
+# keeps the read-only handoff.db fast path.
 _PROMPT_FULL_PROBE_ENV = "WORKBAY_ADVISE_CD_PROMPT_FULL_PROBE"
 _PROMPT_FULL_PROBE_ON_TOKENS = frozenset({"1", "true", "on", "yes"})
 
@@ -92,10 +92,7 @@ def _cwd_worktree(cwd: str | None) -> str | None:
 
 
 def _cd_nudge_message(task_ref: str, target: str, cwd: str) -> str:
-    return (
-        f"Active task {task_ref} targets {target}; current cwd is {cwd}. "
-        f"cd {target} before any further tool calls."
-    )
+    return f"Active task {task_ref} targets {target}; current cwd is {cwd}. cd {target} before any further tool calls."
 
 
 def _plan_suffix_drift(context: ActiveTaskContext) -> str | None:
@@ -140,13 +137,13 @@ def _resolve_context(event_name: str, workspace: Path) -> ActiveTaskContext | No
 
     ``SessionStart`` pays the authoritative probe once per session.
     ``UserPromptSubmit`` fires per prompt against the harness hook timeout,
-    so it consults only the CURRENT_TASK.json snapshot; ``None`` (snapshot
-    absent, stale, or not confident) means "stay silent", never "fall back"
-    — the fallback is a multi-second package import and this surface is
+    so it consults only the read-only handoff.db query; ``None`` (database
+    absent, unreadable, or not confident) means "stay silent", never "fall
+    back" — the fallback is a multi-second package import and this surface is
     advisory. Enforcement stays with the PreToolUse drift guard.
     """
     if event_name == "UserPromptSubmit" and not _prompt_full_probe_enabled():
-        return _try_load_active_task_from_snapshot(workspace)
+        return _try_load_active_task_from_db(workspace)
     return _load_active_task(workspace)
 
 
@@ -192,7 +189,7 @@ def main() -> int:
         # UnresolvedTaskContextError, MCP read errors, etc. → stay silent.
         return 0
     if context is None:
-        # Snapshot-only path could not answer confidently → stay silent.
+        # DB-only prompt path could not answer confidently → stay silent.
         return 0
 
     if context.task_ref and context.task_ref.startswith("MAINT-"):

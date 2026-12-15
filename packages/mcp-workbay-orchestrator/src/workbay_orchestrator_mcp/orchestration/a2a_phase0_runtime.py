@@ -19,7 +19,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, replace
 from http import HTTPStatus
@@ -674,12 +674,14 @@ class _EgressRequestHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
         pass
 
-    def _reply(self, status: HTTPStatus, body: bytes) -> None:
+    def _reply(self, status: HTTPStatus, body: bytes, *, extra_headers: Sequence[tuple[str, str]] = ()) -> None:
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("Connection", "close")
+        for name, value in extra_headers:
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
 
@@ -709,8 +711,28 @@ class _EgressRequestHandler(BaseHTTPRequestHandler):
             body = self.rfile.read(size)
             if len(body) != size:
                 raise GatewayRefusal("incomplete HTTP body")
-            response = gateway.model_call(scope, peer=peer, method="POST", path=self.path, headers=headers, body=body)
+            extra_headers: Sequence[tuple[str, str]] = ()
+            if hasattr(gateway, "model_call_reply"):
+                reply = gateway.model_call_reply(
+                    scope, peer=peer, method="POST", path=self.path, headers=headers, body=body
+                )
+                request_id = reply.provider_request_id
+                # Header parsing must preserve the exact ID used to sign the verdict.
+                if (
+                    not isinstance(request_id, str)
+                    or not request_id
+                    or not request_id.isascii()
+                    or not request_id.isprintable()
+                    or request_id != request_id.strip()
+                ):
+                    raise GatewayRefusal("invalid provider request ID for HTTP response")
+                response = reply.body
+                extra_headers = (("X-WorkBay-Request-Id", request_id),)
+            else:
+                response = gateway.model_call(
+                    scope, peer=peer, method="POST", path=self.path, headers=headers, body=body
+                )
         except (GatewayRefusal, TimeoutError):
             self._reply(HTTPStatus.UNAUTHORIZED, b'{"error":"gateway refused request"}')
         else:
-            self._reply(HTTPStatus.OK, response)
+            self._reply(HTTPStatus.OK, response, extra_headers=extra_headers)

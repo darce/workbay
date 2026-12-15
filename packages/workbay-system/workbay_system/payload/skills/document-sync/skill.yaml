@@ -8,7 +8,6 @@ makefile_target: null
 mcp_tools:
 - record_event
 - review_findings
-- render_handoff
 tdd_gate: false
 scope: harness
 generator:

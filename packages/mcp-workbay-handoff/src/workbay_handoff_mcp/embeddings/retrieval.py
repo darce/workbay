@@ -44,6 +44,11 @@ AnchorStatus = Literal[
     "stale_or_corrupt",
 ]
 VectorDecoder = Callable[[bytes, int | None], "np.ndarray"]
+# Post-compaction fallback ([RES-02], [DATA-14]): when the latest compaction row has
+# no anchor of its own, its stored prose-residual vector stands in. It is reported
+# as this anchor_sources value; anchor_status stays "persisted" (no sixth state).
+PROSE_RESIDUAL_ANCHOR_SOURCE = "compaction_prose_residual"
+_PROSE_RESIDUAL_ENTITY_KIND = "compaction.prose_residual"
 
 # Cosine is a ranking score. A floor of 0.35 drops weak neighbors. A
 # ranking-only score can skip probability calibration ([CAL-03]).
@@ -182,6 +187,9 @@ class MemoryQuery:
     note: str | None = None
     provider_unavailable_reason: SkipReason | None = None
     anchor_status: AnchorStatus | None = None
+    # Provenance of an anchor served outside the persisted/lazy paths. It is
+    # reported on ``anchor_sources``; ``anchor_status`` keeps its declared states.
+    anchor_source: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -614,6 +622,10 @@ class _CompactionAnchorInspection:
     state: AnchorStatus
     anchor: np.ndarray | None = None
     summary_text: str = ""
+    # Identity and raw prose of the latest row, set for embedding_pending only.
+    # A NULL compaction_id stays None (never "None") so the fallback refuses it.
+    compaction_id: str | None = None
+    prose_residual: str | None = None
 
 
 def _inspect_compaction_anchor_state(
@@ -677,17 +689,80 @@ def _classify_compaction_anchor(
     text_columns = [name if name in columns else "NULL" for name in ("prose_residual", "structured_summary_json")]
     material_sql = ", ".join(f"{name} IS NOT NULL" for name in anchor_material) or "0"
     row = conn.execute(
-        f"""SELECT {", ".join(text_columns)}, {material_sql}
+        f"""SELECT compaction_id, {", ".join(text_columns)}, {material_sql}
             FROM session_compactions WHERE task_ref = ?
             ORDER BY created_at DESC, compaction_id DESC LIMIT 1""",
         (task_ref,),
     ).fetchone()
     if row is None:
         return _CompactionAnchorInspection("no_compaction_row")
-    prose, summary_json, *material = tuple(row)
+    compaction_id, prose, summary_json, *material = tuple(row)
     if any(material):
         return _CompactionAnchorInspection("stale_or_corrupt")
-    return _CompactionAnchorInspection("embedding_pending", summary_text=compaction_summary_text(prose, summary_json))
+    return _CompactionAnchorInspection(
+        "embedding_pending",
+        summary_text=compaction_summary_text(prose, summary_json),
+        compaction_id=compaction_id,
+        prose_residual=prose,
+    )
+
+
+def _stored_prose_residual_anchor(
+    conn: sqlite3.Connection,
+    *,
+    inspection: _CompactionAnchorInspection,
+    task_ref: str,
+    provider: SupportsEmbed,
+    model_id: str,
+) -> np.ndarray | None:
+    """Return the stored prose-residual vector of the latest compaction, or ``None`` (fail-closed).
+
+    Only an ``embedding_pending`` row is eligible (``stale_or_corrupt`` never
+    reaches here). The ``concept_embeddings`` row for that exact compaction_id
+    is reused only when task_ref, model_id, dimension and the text hash of the
+    current prose all match, and the vector is finite and non-zero. It is read
+    through the caller's connection: no write and no provider call.
+    """
+    from .store import deserialize_vector, prefetch_owned_vector_blobs, resolve_vector_blob
+    from .vector_codec import text_hash
+
+    compaction_id = inspection.compaction_id
+    prose = inspection.prose_residual
+    if compaction_id is None or not isinstance(prose, str) or not prose.strip():
+        return None
+    row = conn.execute(
+        """SELECT text_hash, dim, vector, model_id, task_ref FROM concept_embeddings
+           WHERE entity_kind = ? AND entity_id = ?""",
+        (_PROSE_RESIDUAL_ENTITY_KIND, compaction_id),
+    ).fetchone()
+    if row is None:
+        return None
+    stored_hash, stored_dim, blob, stored_model, stored_task = tuple(row)
+    if (
+        stored_model != model_id
+        or stored_task != task_ref
+        or stored_dim != provider.dim
+        or stored_hash != text_hash(prose)
+    ):
+        return None
+    payload = bytes(blob or b"")
+    if not payload:
+        owned_cache = prefetch_owned_vector_blobs(conn, [(stored_hash, stored_model)], expected_dim=stored_dim)
+        payload = bytes(
+            resolve_vector_blob(conn, blob, stored_hash, stored_model, owned_cache=owned_cache, expected_dim=stored_dim)
+            or b""
+        )
+    if not payload:
+        return None
+    try:
+        vector = deserialize_vector(payload, stored_dim)
+    except ValueError:
+        return None
+    import numpy as np
+
+    if vector.shape != (provider.dim,) or not np.isfinite(vector).all() or not np.any(vector):
+        return None
+    return vector
 
 
 def _lazy_anchor_timeout_seconds(provider: SupportsEmbed) -> float:
@@ -842,6 +917,19 @@ def resolve_memory_query(
     inspection = _inspect_compaction_anchor_state(conn, task_ref=value, provider=provider)
     if inspection.anchor is not None:
         return replace(query, anchor=inspection.anchor, model_id=model_id, anchor_status="persisted")
+    if inspection.state == "embedding_pending":
+        # Stored residual vector first: it costs no provider call, so it wins over lazy embed.
+        stored = _stored_prose_residual_anchor(
+            conn, inspection=inspection, task_ref=value, provider=provider, model_id=model_id
+        )
+        if stored is not None:
+            return replace(
+                query,
+                anchor=stored,
+                model_id=model_id,
+                anchor_status="persisted",
+                anchor_source=PROSE_RESIDUAL_ANCHOR_SOURCE,
+            )
     store_has_rows = _store_has_rows(conn)
     if inspection.state == "embedding_pending" and store_has_rows and inspection.summary_text:
         # A freshly recorded compaction skips synchronous embedding; rank
@@ -1102,7 +1190,46 @@ def _validate_request(
 def _task_anchor_sources(query: MemoryQuery) -> list[str]:
     if query.anchor is None:
         return []
+    if query.anchor_source is not None:
+        return [query.anchor_source]
     return ["compaction_summary_text"] if query.anchor_status == "lazily_embedded" else ["persisted_compaction"]
+
+
+def is_optional_embeddings_import_error(exc: ImportError) -> bool:
+    """Identify import failures from the optional embedding runtime."""
+    return (exc.name or "").split(".", 1)[0] in {"numpy", "onnxruntime", "tokenizers"}
+
+
+def is_optional_embeddings_entry_import_error(exc: ImportError, entry_module: str) -> bool:
+    """Also allow the explicitly imported embeddings module to be absent."""
+    return is_optional_embeddings_import_error(exc) or (
+        isinstance(exc, ModuleNotFoundError) and exc.name in {__package__, f"{__package__}.{entry_module}"}
+    )
+
+
+def _memory_without_embeddings(
+    exc: ImportError, *, request_data: dict[str, Any], task_ref: str | None
+) -> dict[str, Any]:
+    data = {
+        **request_data,
+        "task_ref": task_ref,
+        "status": "provider_unavailable",
+        "results": [],
+        "query_model_id": None,
+        "note": f"embeddings_extra_not_installed:{exc.name}",
+        "fallback_scope": None,
+    }
+    if request_data["mode"] == "packet":
+        from ..compaction import EMBEDDINGS_INSTALL_HINT
+
+        data["semantic_reinjection"] = {
+            "status": "degraded",
+            "skip_reason": "deps_or_model_missing",
+            "detail": str(exc),
+            "remedy": EMBEDDINGS_INSTALL_HINT,
+        }
+        data["relevant_lines"] = []
+    return data
 
 
 def retrieve_memory(
@@ -1126,7 +1253,7 @@ def retrieve_memory(
     from ..shared_schema import _get_db_connection
 
     context_ref = value if query_mode == "task_ref" else None
-    data: dict[str, Any] = {
+    request_data = {
         "mode": mode,
         "scope": scope,
         "task_ref": context_ref,
@@ -1136,77 +1263,68 @@ def retrieve_memory(
     try:
         from .scan import check_cancelled
     except ImportError as exc:
-        data.update(
-            status="provider_unavailable",
-            results=[],
-            query_model_id=None,
-            note=f"embeddings_extra_not_installed:{exc.name}" if exc.name else "embeddings_extra_not_installed",
-            fallback_scope=None,
-        )
-        if mode == "packet":
-            from ..compaction import EMBEDDINGS_INSTALL_HINT
+        if not is_optional_embeddings_entry_import_error(exc, "scan"):
+            raise
+        return _memory_without_embeddings(exc, request_data=request_data, task_ref=context_ref)
 
-            data["semantic_reinjection"] = {
-                "status": "degraded",
-                "skip_reason": "deps_or_model_missing",
-                "detail": str(exc),
-                "remedy": EMBEDDINGS_INSTALL_HINT,
-            }
-            data["relevant_lines"] = []
-        return data
-
-    with retrieval_slot(cancel) as (acquired, token):
-        if not acquired:
-            raise RetrievalBusyError(RELATED_PRIOR_WORK_BUSY_NOTE)
-        with _get_db_connection() as conn:
-            if context_ref is None and scope != "prior":
-                try:
-                    context_ref = _resolve_task_ref(conn, None)
-                except ValueError as exc:
-                    raise RetrievalValidationError(
-                        "scope",
-                        "Task and related scopes require an active task or a task_ref query.",
-                    ) from exc
-            query = resolve_memory_query(conn, query_mode=query_mode, value=value, min_score=min_score, cancel=token)
-            ranking = rank_memory(
-                conn,
-                query,
-                scope=scope,
-                task_ref=context_ref,
-                include_task_refs=include_task_refs,
-                include_plan_paths=include_plan_paths,
-                include_statuses=include_statuses,
-                limit=limit,
-                include_vectors=mode == "packet",
-                cancel=token,
-            )
-            data.update(
-                task_ref=context_ref,
-                status=ranking.status,
-                results=[asdict(hit) for hit in ranking.hits(conn, cancel=token)],
-                query_model_id=query.model_id,
-                note=ranking.note,
-                fallback_scope=ranking.fallback_scope,
-            )
-            if query.anchor_status is not None:
-                data["anchor_status"] = query.anchor_status
-            if mode == "packet":
-                from .reinjection import ReinjectionConfig, pack_ranked_memory, render_readable_relevant_lines
-
-                check_cancelled(token)
-                config = replace(ReinjectionConfig.from_env(), min_score=min_score)
-                budget = config.refresh_budget_chars if budget_chars is None else budget_chars
-                packet = pack_ranked_memory(
+    try:
+        with retrieval_slot(cancel) as (acquired, token):
+            if not acquired:
+                raise RetrievalBusyError(RELATED_PRIOR_WORK_BUSY_NOTE)
+            with _get_db_connection() as conn:
+                if context_ref is None and scope != "prior":
+                    try:
+                        context_ref = _resolve_task_ref(conn, None)
+                    except ValueError as exc:
+                        raise RetrievalValidationError(
+                            "scope",
+                            "Task and related scopes require an active task or a task_ref query.",
+                        ) from exc
+                query = resolve_memory_query(conn, query_mode=query_mode, value=value, min_score=min_score, cancel=token)
+                ranking = rank_memory(
                     conn,
-                    ranking,
-                    config=config,
-                    budget=budget,
-                    anchor_sources=_task_anchor_sources(query) if query_mode == "task_ref" else [],
-                    provider_unavailable_reason=query.provider_unavailable_reason,
+                    query,
+                    scope=scope,
+                    task_ref=context_ref,
+                    include_task_refs=include_task_refs,
+                    include_plan_paths=include_plan_paths,
+                    include_statuses=include_statuses,
+                    limit=limit,
+                    include_vectors=mode == "packet",
                     cancel=token,
                 )
-                data["semantic_reinjection"] = packet.to_dict()
-                data["relevant_lines"] = render_readable_relevant_lines(
-                    packet.selected, packet.skip_reason, budget_chars=budget, anchor_status=packet.anchor_status
-                )
+                data: dict[str, Any] = {
+                    **request_data,
+                    "task_ref": context_ref,
+                    "status": ranking.status,
+                    "results": [asdict(hit) for hit in ranking.hits(conn, cancel=token)],
+                    "query_model_id": query.model_id,
+                    "note": ranking.note,
+                    "fallback_scope": ranking.fallback_scope,
+                }
+                if query.anchor_status is not None:
+                    data["anchor_status"] = query.anchor_status
+                if mode == "packet":
+                    from .reinjection import ReinjectionConfig, pack_ranked_memory, render_readable_relevant_lines
+
+                    check_cancelled(token)
+                    config = replace(ReinjectionConfig.from_env(), min_score=min_score)
+                    budget = config.refresh_budget_chars if budget_chars is None else budget_chars
+                    packet = pack_ranked_memory(
+                        conn,
+                        ranking,
+                        config=config,
+                        budget=budget,
+                        anchor_sources=_task_anchor_sources(query) if query_mode == "task_ref" else [],
+                        provider_unavailable_reason=query.provider_unavailable_reason,
+                        cancel=token,
+                    )
+                    data["semantic_reinjection"] = packet.to_dict()
+                    data["relevant_lines"] = render_readable_relevant_lines(
+                        packet.selected, packet.skip_reason, budget_chars=budget, anchor_status=packet.anchor_status
+                    )
+    except ImportError as exc:
+        if not is_optional_embeddings_import_error(exc):
+            raise
+        return _memory_without_embeddings(exc, request_data=request_data, task_ref=context_ref)
     return data

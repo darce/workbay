@@ -29,8 +29,7 @@ did. Defaulted, so the existing 4-positional constructions keep working.
 
 from __future__ import annotations
 
-import json
-import os
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -43,28 +42,54 @@ if str(HOOKS_DIR) not in sys.path:
 import _active_task_context as atc  # noqa: E402
 
 
-def _snapshot_dict(root: Path, *, shape: str = "none", **fields) -> dict:
-    """Build CURRENT_TASK.json payload with production authority fields.
+def _seed_handoff_db(root: Path, rows: list[tuple[str, str, str | None]]) -> Path:
+    """Create ``root/.task-state/handoff.db`` with (task_ref, status, worktree) rows.
 
-    Defaults point at conventional ``.task-state`` paths under ``root``;
-    callers override for relocated-authority or absent-path carve-outs.
+    Production-shaped ``handoff_state`` subset plus the partial active-status
+    index the read-only fast path is planned on.
     """
-    return {
-        "schema_version": 2,
-        "shape": shape,
-        "authority_db_path": str(root / ".task-state" / "handoff.db"),
-        "authority_projection_dir": str(root / ".task-state" / "current"),
-        **fields,
-    }
+    state = root / ".task-state"
+    state.mkdir(parents=True, exist_ok=True)
+    db_path = state / "handoff.db"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE handoff_state (
+                task_ref TEXT PRIMARY KEY,
+                objective TEXT NOT NULL DEFAULT 'objective',
+                status TEXT NOT NULL CHECK (status IN ('in_progress', 'blocked', 'review', 'done')),
+                target_branch TEXT,
+                target_worktree_path TEXT,
+                task_plan_path TEXT,
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            CREATE INDEX idx_handoff_state_active_status
+            ON handoff_state(status, updated_at DESC) WHERE status != 'done';
+            CREATE TABLE worktree_lanes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_ref TEXT NOT NULL,
+                lane_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            """
+        )
+        conn.executemany(
+            "INSERT INTO handoff_state (task_ref, status, target_branch, target_worktree_path) VALUES (?, ?, ?, ?)",
+            [(ref, status, f"feature/{ref.lower()}", worktree) for ref, status, worktree in rows],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return db_path
 
 
 def test_import_failure_is_reported_as_a_probe_error(tmp_path, monkeypatch):
     """No handoff package -> could-not-determine, not "no active task"."""
     monkeypatch.setattr(atc, "_load_handoff_exports", lambda: None)
-    monkeypatch.setattr(
-        atc, "_primary_workspace_root", lambda root, *, timeout=5.0: str(root)
-    )
-    monkeypatch.setattr(atc, "_try_load_active_task_from_snapshot", lambda _root: None)
+    monkeypatch.setattr(atc, "_primary_workspace_root", lambda root, *, timeout=5.0: str(root))
+    monkeypatch.setattr(atc, "_try_load_active_task_from_db", lambda _root: None)
 
     ctx = atc._load_active_task(tmp_path)
 
@@ -98,10 +123,8 @@ def test_raising_probe_is_reported_as_a_probe_error(tmp_path, monkeypatch):
         "_load_handoff_exports",
         lambda: (_Runtime, lambda runtime: None, _boom, ValueError),
     )
-    monkeypatch.setattr(
-        atc, "_primary_workspace_root", lambda root, *, timeout=5.0: str(root)
-    )
-    monkeypatch.setattr(atc, "_try_load_active_task_from_snapshot", lambda _root: None)
+    monkeypatch.setattr(atc, "_primary_workspace_root", lambda root, *, timeout=5.0: str(root))
+    monkeypatch.setattr(atc, "_try_load_active_task_from_db", lambda _root: None)
 
     ctx = atc._load_active_task(tmp_path)
 
@@ -137,10 +160,8 @@ def test_a_clean_negative_answer_carries_no_probe_error(tmp_path, monkeypatch):
             ValueError,
         ),
     )
-    monkeypatch.setattr(
-        atc, "_primary_workspace_root", lambda root, *, timeout=5.0: str(root)
-    )
-    monkeypatch.setattr(atc, "_try_load_active_task_from_snapshot", lambda _root: None)
+    monkeypatch.setattr(atc, "_primary_workspace_root", lambda root, *, timeout=5.0: str(root))
+    monkeypatch.setattr(atc, "_try_load_active_task_from_db", lambda _root: None)
 
     ctx = atc._load_active_task(tmp_path)
 
@@ -174,10 +195,8 @@ def test_a_resolved_task_carries_no_probe_error(tmp_path, monkeypatch):
         "_load_handoff_exports",
         lambda: (_Runtime, lambda runtime: None, lambda **kwargs: payload, ValueError),
     )
-    monkeypatch.setattr(
-        atc, "_primary_workspace_root", lambda root, *, timeout=5.0: str(root)
-    )
-    monkeypatch.setattr(atc, "_try_load_active_task_from_snapshot", lambda _root: None)
+    monkeypatch.setattr(atc, "_primary_workspace_root", lambda root, *, timeout=5.0: str(root))
+    monkeypatch.setattr(atc, "_try_load_active_task_from_db", lambda _root: None)
 
     ctx = atc._load_active_task(tmp_path)
 
@@ -212,10 +231,8 @@ def test_invalid_json_from_package_is_probe_error(tmp_path, monkeypatch):
         "_load_handoff_exports",
         lambda: (_Runtime, lambda runtime: None, lambda **kwargs: "not-json", ValueError),
     )
-    monkeypatch.setattr(
-        atc, "_primary_workspace_root", lambda root, *, timeout=5.0: str(root)
-    )
-    monkeypatch.setattr(atc, "_try_load_active_task_from_snapshot", lambda _root: None)
+    monkeypatch.setattr(atc, "_primary_workspace_root", lambda root, *, timeout=5.0: str(root))
+    monkeypatch.setattr(atc, "_try_load_active_task_from_db", lambda _root: None)
 
     ctx = atc._load_active_task(tmp_path)
 
@@ -243,10 +260,8 @@ def test_missing_active_object_is_probe_error(tmp_path, monkeypatch):
             ValueError,
         ),
     )
-    monkeypatch.setattr(
-        atc, "_primary_workspace_root", lambda root, *, timeout=5.0: str(root)
-    )
-    monkeypatch.setattr(atc, "_try_load_active_task_from_snapshot", lambda _root: None)
+    monkeypatch.setattr(atc, "_primary_workspace_root", lambda root, *, timeout=5.0: str(root))
+    monkeypatch.setattr(atc, "_try_load_active_task_from_db", lambda _root: None)
 
     ctx = atc._load_active_task(tmp_path)
 
@@ -254,128 +269,75 @@ def test_missing_active_object_is_probe_error(tmp_path, monkeypatch):
     assert ctx.probe_error == "handoff_active_missing"
 
 
-def test_ambiguous_paused_status_falls_through_not_clean_negative(tmp_path, monkeypatch):
-    """workspace_ambiguous entry with status=paused must not clean-negative.
+def test_non_live_status_entry_is_not_a_clean_negative() -> None:
+    """A status outside the live set must not build a context at all.
 
-    An unrecognised status is not a confident snapshot answer: the loader must
-    return None so the authoritative probe runs rather than affirming absence.
+    ``_context_from_task_entry`` is the single row-to-context builder. Returning
+    a populated or empty context for an unrecognised status would be an
+    affirmative answer the resolver never established; ``None`` keeps it a
+    fall-through so the authoritative probe answers.
     """
-    monkeypatch.setattr(
-        atc, "_primary_workspace_root", lambda root, *, timeout=5.0: str(root)
-    )
-    wt = str(tmp_path.resolve(strict=False))
-    # Self-describing authority present but absent on disk → fresh carve-out,
-    # so the scan (not freshness) is what decides fallthrough.
-    auth_db = tmp_path / "authority" / "handoff.db"
-    auth_proj = tmp_path / "authority" / "projections"
-    (tmp_path / "CURRENT_TASK.json").write_text(
-        json.dumps(
-            _snapshot_dict(
-                tmp_path,
-                shape="workspace_ambiguous",
-                authority_db_path=str(auth_db),
-                authority_projection_dir=str(auth_proj),
-                tasks=[
-                    {
-                        "task_ref": "internal",
-                        "status": "paused",
-                        "target_worktree_path": wt,
-                        "target_branch": "feature/paused",
-                    }
-                ],
-            )
-        ),
-        encoding="utf-8",
-    )
-
-    result = atc._try_load_active_task_from_snapshot(tmp_path)
-
-    assert result is None, (
-        "status=paused is neither live nor terminal-done; snapshot loader must "
-        f"return None (fall through), not a clean negative; got {result!r} "
-        f"probe_error={getattr(result, 'probe_error', None)!r}"
-    )
-
-
-def test_snapshot_authority_paths_drive_freshness(tmp_path, monkeypatch):
-    """Freshness must use embedded authority paths, never a hardcoded guess.
-
-    A snapshot missing authority_db_path is not fresh. A snapshot whose
-    authority_db_path names a relocated dir with a newer db is not fresh.
-    """
-    monkeypatch.setattr(
-        atc, "_primary_workspace_root", lambda root, *, timeout=5.0: str(root)
-    )
-
-    # Older snapshot without authority fields → not fresh → fall through.
-    snap_path = tmp_path / "CURRENT_TASK.json"
-    snap_path.write_text(
-        json.dumps({"schema_version": 2, "shape": "none"}),
-        encoding="utf-8",
-    )
-    missing = atc._try_load_active_task_from_snapshot(tmp_path)
-    assert missing is None, (
-        "snapshot missing authority_db_path must be judged not-fresh and fall "
-        f"through (None); got {missing!r}"
-    )
-    assert (
-        atc._snapshot_fresh_enough(
-            snap_path, {"schema_version": 2, "shape": "none"}
+    for status in ("paused", "done", "", None):
+        result = atc._context_from_task_entry(
+            {"task_ref": "internal", "status": status, "target_worktree_path": "/wt"},
+            "/primary",
         )
-        is False
-    ), "missing authority_db_path field must make _snapshot_fresh_enough False"
+        assert result is None, f"status={status!r} is not live; the builder must return None, got {result!r}"
 
-    # Relocated authority with a newer db → not fresh.
+
+def test_db_location_override_without_db_is_could_not_determine(tmp_path, monkeypatch):
+    """The DB location comes from WORKBAY_HANDOFF_STATE_DIR, never a guess.
+
+    A verified-empty database sits at the conventional ``.task-state`` path, but
+    the state-dir override names a directory with no database. Reading the
+    conventional one would turn "could not determine" into a clean negative;
+    the probe must instead fall through and report handoff_unavailable.
+    """
+    monkeypatch.setattr(atc, "_primary_workspace_root", lambda root, *, timeout=5.0: str(root))
+    monkeypatch.setattr(atc, "_load_handoff_exports", lambda: None)
+    monkeypatch.delenv("WORKBAY_LANE_ID", raising=False)
+    monkeypatch.delenv("WORKBAY_HANDOFF_ACTIVE_TASK", raising=False)
+    _seed_handoff_db(tmp_path, [])
     relocated = tmp_path / "relocated-state"
     relocated.mkdir()
-    db_path = relocated / "handoff.db"
-    proj_dir = tmp_path / "projections"
-    proj_dir.mkdir()
-    snap_mtime = 1_700_000_000.0
-    newer = snap_mtime + 120.0
-    payload = _snapshot_dict(
-        tmp_path,
-        shape="none",
-        authority_db_path=str(db_path),
-        authority_projection_dir=str(proj_dir),
-    )
-    snap_path.write_text(json.dumps(payload), encoding="utf-8")
-    os.utime(snap_path, (snap_mtime, snap_mtime))
-    db_path.write_bytes(b"")
-    os.utime(db_path, (newer, newer))
+    monkeypatch.setenv("WORKBAY_HANDOFF_STATE_DIR", str(relocated))
 
-    relocated_result = atc._try_load_active_task_from_snapshot(tmp_path)
-    assert relocated_result is None, (
-        "authority_db_path pointing at a newer relocated db must be not-fresh; "
-        f"got {relocated_result!r}"
+    assert atc._try_load_active_task_from_db(tmp_path) is None
+    ctx = atc._load_active_task(tmp_path)
+
+    assert ctx.task_ref is None
+    assert ctx.probe_error == "handoff_unavailable", (
+        f"the overridden DB is absent, so this is could-not-determine; got {ctx.probe_error!r}"
     )
-    assert atc._snapshot_fresh_enough(snap_path, payload) is False, (
-        "relocated authority_db_path with newer mtime must make "
-        "_snapshot_fresh_enough return False"
-    )
+    assert ctx.identity_state == "unknown"
+
+    monkeypatch.delenv("WORKBAY_HANDOFF_STATE_DIR")
+    control = atc._load_active_task(tmp_path)
+    assert control.probe_error is None, "control: the conventional DB is a verified clean negative"
+    assert control.identity_state == "none"
 
 
-def test_unresolvable_workspace_root_returns_none_not_probe_error(
-    tmp_path, monkeypatch
-):
-    """Unusable ambiguous-scan outcomes must not emit terminal probe_error.
+def test_unresolvable_workspace_root_returns_none_not_probe_error(tmp_path, monkeypatch):
+    """An uncanonicalizable workspace root must fall through, not terminalise.
 
     Returning a probe_error context short-circuits the authoritative probe and
     wedges the drift guard; fall through with None instead [OBS-08].
     """
+    monkeypatch.setattr(atc, "_primary_workspace_root", lambda root, *, timeout=5.0: str(root))
+    monkeypatch.delenv("WORKBAY_HANDOFF_STATE_DIR", raising=False)
+    monkeypatch.delenv("WORKBAY_LANE_ID", raising=False)
+    monkeypatch.delenv("WORKBAY_HANDOFF_ACTIVE_TASK", raising=False)
+    _seed_handoff_db(
+        tmp_path,
+        [("internal", "in_progress", str(tmp_path)), ("internal", "in_progress", "/elsewhere/b")],
+    )
+
     def _boom_expand(self):  # noqa: ANN001
         raise RuntimeError("cannot expanduser")
 
     monkeypatch.setattr(Path, "expanduser", _boom_expand)
-    tasks = [
-        {
-            "task_ref": "internal",
-            "status": "done",
-            "target_worktree_path": str(tmp_path),
-        }
-    ]
 
-    result = atc._scan_workspace_ambiguous_tasks(tasks, tmp_path, str(tmp_path))
+    result = atc._try_load_active_task_from_db(tmp_path)
 
     assert result is None, (
         "unresolvable workspace_root must return None, not a context carrying "
@@ -408,10 +370,8 @@ def test_handoff_fallback_over_budget_sets_probe_error(tmp_path, monkeypatch):
 
     monkeypatch.setattr(atc, "_HANDOFF_FALLBACK_BUDGET_S", 0.01)
     monkeypatch.delenv(atc._HANDOFF_FALLBACK_BUDGET_ENV, raising=False)
-    monkeypatch.setattr(atc, "_try_load_active_task_from_snapshot", lambda _root: None)
-    monkeypatch.setattr(
-        atc, "_primary_workspace_root", lambda root, *, timeout=5.0: str(root)
-    )
+    monkeypatch.setattr(atc, "_try_load_active_task_from_db", lambda _root: None)
+    monkeypatch.setattr(atc, "_primary_workspace_root", lambda root, *, timeout=5.0: str(root))
 
     payload = {
         "ok": True,
@@ -427,19 +387,15 @@ def test_handoff_fallback_over_budget_sets_probe_error(tmp_path, monkeypatch):
         time.sleep(0.05)
         return payload
 
-    monkeypatch.setattr(
-        atc, "_load_handoff_exports", lambda: _resolved_handoff_exports(tmp_path, _slow_get_state)
-    )
+    monkeypatch.setattr(atc, "_load_handoff_exports", lambda: _resolved_handoff_exports(tmp_path, _slow_get_state))
 
     ctx = atc._load_active_task(tmp_path)
 
     assert ctx.task_ref == "internal", (
-        "over-budget must still return the probe answer; "
-        f"got task_ref={ctx.task_ref!r}"
+        f"over-budget must still return the probe answer; got task_ref={ctx.task_ref!r}"
     )
     assert ctx.probe_error == "handoff_probe_over_budget", (
-        "elapsed over budget on the handoff fallback must set "
-        f"handoff_probe_over_budget, got {ctx.probe_error!r}"
+        f"elapsed over budget on the handoff fallback must set handoff_probe_over_budget, got {ctx.probe_error!r}"
     )
 
 
@@ -452,10 +408,8 @@ def test_handoff_fallback_within_budget_leaves_probe_error_none(tmp_path, monkey
 
     monkeypatch.setattr(atc, "_HANDOFF_FALLBACK_BUDGET_S", 5.0)
     monkeypatch.delenv(atc._HANDOFF_FALLBACK_BUDGET_ENV, raising=False)
-    monkeypatch.setattr(atc, "_try_load_active_task_from_snapshot", lambda _root: None)
-    monkeypatch.setattr(
-        atc, "_primary_workspace_root", lambda root, *, timeout=5.0: str(root)
-    )
+    monkeypatch.setattr(atc, "_try_load_active_task_from_db", lambda _root: None)
+    monkeypatch.setattr(atc, "_primary_workspace_root", lambda root, *, timeout=5.0: str(root))
 
     payload = {
         "ok": True,
@@ -480,9 +434,7 @@ def test_handoff_fallback_within_budget_leaves_probe_error_none(tmp_path, monkey
     ctx = atc._load_active_task(tmp_path)
 
     assert ctx.task_ref == "internal"
-    assert ctx.probe_error is None, (
-        f"sleep within budget must not set a timing token; got {ctx.probe_error!r}"
-    )
+    assert ctx.probe_error is None, f"sleep within budget must not set a timing token; got {ctx.probe_error!r}"
 
 
 def test_over_budget_relabel_preserves_every_other_field():
@@ -544,58 +496,31 @@ def test_over_budget_relabel_keeps_a_more_specific_probe_error():
     assert atc._with_over_budget_probe_error(original) is original
 
 
-def test_live_snapshot_skips_fallback_and_timing_token(tmp_path, monkeypatch):
-    """Fast-path control: a live snapshot must not run the handoff fallback.
+def test_live_db_answer_skips_fallback_and_timing_token(tmp_path, monkeypatch):
+    """Fast-path control: a live DB answer must not run the handoff fallback.
 
-    Regression arm for the whole point of CURRENT_TASK.json — the cold path
-    is not taken, so no over-budget token can appear.
+    Regression arm for the whole point of the read-only DB query — the cold
+    path is not taken, so no over-budget token can appear.
     """
-    monkeypatch.setattr(
-        atc, "_primary_workspace_root", lambda root, *, timeout=5.0: str(root)
-    )
-
-    # Defined older authority so freshness is true under fail-closed rules
-    # (finding 9943: absent authority is no longer a freshness carve-out).
-    import os
-
-    auth_db = tmp_path / "authority" / "handoff.db"
-    auth_proj = tmp_path / "authority" / "projections"
-    auth_db.parent.mkdir(parents=True, exist_ok=True)
-    auth_proj.mkdir(parents=True, exist_ok=True)
-    auth_db.write_bytes(b"")
+    monkeypatch.setattr(atc, "_primary_workspace_root", lambda root, *, timeout=5.0: str(root))
+    monkeypatch.setattr(atc, "_HANDOFF_FALLBACK_BUDGET_S", 0.0001)
+    monkeypatch.delenv(atc._HANDOFF_FALLBACK_BUDGET_ENV, raising=False)
+    monkeypatch.delenv("WORKBAY_HANDOFF_STATE_DIR", raising=False)
+    monkeypatch.delenv("WORKBAY_LANE_ID", raising=False)
+    monkeypatch.delenv("WORKBAY_HANDOFF_ACTIVE_TASK", raising=False)
     target = tmp_path / "wt-feature"
-    snap_path = tmp_path / "CURRENT_TASK.json"
-    snap_path.write_text(
-        json.dumps(
-            _snapshot_dict(
-                tmp_path,
-                shape="single",
-                authority_db_path=str(auth_db),
-                authority_projection_dir=str(auth_proj),
-                active={
-                    "task_ref": "internal",
-                    "status": "in_progress",
-                    "target_worktree_path": str(target),
-                    "target_branch": "feature/snap",
-                },
-            )
-        ),
-        encoding="utf-8",
-    )
-    older = snap_path.stat().st_mtime - 120.0
-    os.utime(auth_db, (older, older))
+    _seed_handoff_db(tmp_path, [("internal", "in_progress", str(target))])
 
     def _must_not_run() -> None:
-        raise AssertionError("handoff fallback must not run when snapshot answered")
+        raise AssertionError("handoff fallback must not run when the DB answered")
 
     monkeypatch.setattr(atc, "_load_handoff_exports", _must_not_run)
 
     ctx = atc._load_active_task(tmp_path)
 
     assert ctx.task_ref == "internal"
-    assert ctx.probe_error is None, (
-        f"live snapshot answer must not carry a timing token; got {ctx.probe_error!r}"
-    )
+    assert ctx.target_worktree == str(target)
+    assert ctx.probe_error is None, f"live DB answer must not carry a timing token; got {ctx.probe_error!r}"
 
 
 def test_git_primary_timeout_absent_from_source() -> None:

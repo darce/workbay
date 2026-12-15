@@ -11,7 +11,6 @@ from typing import cast
 
 from workbay_protocol.review_impact import IMPACT_VALUES, ORIGIN_VALUES
 
-from .current_task_rendering import _write_workspace_current_task_json
 from .shared_primitives import (
     ReviewFindingDetails,
     _envelope,
@@ -44,22 +43,6 @@ _KNOWN_AUTHOR_TAGS: tuple[tuple[tuple[str, ...], str], ...] = (
 )
 _AUTHOR_TAG_RE = re.compile(r"^[a-z]{2,4}$")
 _SLUG_NORMALIZE_RE = re.compile(r"[^a-z0-9_]+")
-
-
-def _write_current_task_md_for_active_context(conn: sqlite3.Connection, fallback_task_ref: str) -> None:
-    """Regenerate CURRENT_TASK.json after a review-findings write.
-
-    The workspace-summary CURRENT_TASK writer treats ``task_ref`` as advisory
-    only (see ``_write_workspace_current_task_json``). Do **not** call
-    ``_resolve_workspace_handoff_row`` here while a write transaction may be
-    open: that path reaches ``_raise_ambiguous`` → ``_classify_live_row`` →
-    ``branch_is_merged`` / ``is_ancestor_of_ref`` and forks ``git`` under
-    SQLite RESERVED (AUDITHOOK-TP01). On ambiguity the previous code caught
-    ``ValueError`` and fell back to ``fallback_task_ref`` anyway, so the
-    classification work was discarded — now we use the fallback directly and
-    never fork git on this hottest write path.
-    """
-    _write_workspace_current_task_json(conn, fallback_task_ref)
 
 
 def _current_task_revision(conn: sqlite3.Connection, task_ref: str) -> int | None:

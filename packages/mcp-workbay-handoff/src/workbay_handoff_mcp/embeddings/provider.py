@@ -48,7 +48,6 @@ from workbay_handoff_mcp.embedding_env import (
     ENV_API_TIMEOUT,
     ENV_API_URL,
     embedding_env_path,
-    embedding_workspace_root,
     merge_embedding_env,
 )
 from workbay_handoff_mcp.embeddings.model_pin import (
@@ -126,7 +125,12 @@ def resolve_embedding_env(
         # Only probe Git when the caller or an ancestor could supply a pin.
         # Git decides which worktree owns the pin when there is a candidate.
         if any(embedding_env_path(path).is_file() for path in (caller, *caller.parents)):
-            environment.update(merge_embedding_env(embedding_workspace_root(caller), environment))
+            try:
+                root = config.embedding_config_root
+            except OSError:
+                # Preserve the one-call fallback and retry discovery next time.
+                root = caller
+            environment.update(merge_embedding_env(root, environment))
     except (OSError, UnicodeError) as exc:
         _log.warning("could not load .workbay/embedding.env: %s", exc)
     return environment

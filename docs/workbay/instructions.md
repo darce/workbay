@@ -55,6 +55,21 @@ Retired ids are fail-closed discovery metadata, never resolvable commands. Do no
 
 <!-- END GENERATED: codex-command-router -->
 
+## Install-Marker Gate for Startup and Handoff Stop Rules
+
+The stop-on-unavailable-handoff rule applies only where a WorkBay install is
+present. A checkout carries an install marker when any of these holds:
+
+- `Makefile.d/lifecycle.mk` exists in the checkout (the lifecycle runtime is hoisted).
+- `.workbay-bootstrap.json` exists at the repository root (the bootstrap ledger).
+- `WORKBAY_SESSION_ID` is set in the environment (an active WorkBay session).
+
+With a marker, an unavailable handoff MCP or CLI is a stop: record the blocker
+through the handoff surface and do not continue implementation. Without any
+marker (isolated CI, eval sandboxes, fresh clones before bootstrap) there is no
+WorkBay runtime to stop for: proceed with the task and note the missing runtime
+in the final report.
+
 ## CLI-First Universal Contract
 
 `workbay <noun> <verb> --json` is the **primary universal contract** for

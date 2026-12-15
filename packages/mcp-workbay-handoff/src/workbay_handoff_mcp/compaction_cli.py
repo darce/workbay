@@ -38,8 +38,6 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--workspace-root")
     parser.add_argument("--state-dir")
-    parser.add_argument("--current-task-path")
-    parser.add_argument("--dashboard-path")
     parser.add_argument(
         "--task-ref",
         required=True,

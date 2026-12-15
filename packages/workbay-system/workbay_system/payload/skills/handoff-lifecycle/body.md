@@ -1,49 +1,48 @@
 # Handoff Lifecycle
 
-Use when starting, resuming, switching, or closing a task session. Do not use
-when executing branch review or a slice's TDD loop.
+Use when starting, resuming, switching, or closing a task session. Not for branch
+review or a slice's TDD loop.
 
 ## Core Process
 
 1. Follow the [CLI-first contract](../../../docs/workbay/instructions.md#cli-first-universal-contract).
    Orient with `workbay handoff load-session --json` (`load_session(read_profile="hot_summary", ...)`
    interactively) or `make context`. Before writes, confirm task, branch, worktree,
-   and revision with `workbay task state --json`. Read `workbay finding list --json`
-   for open work. Resume with `workbay continuation load --json`.
+   and revision: `workbay task state --json`. Read `workbay finding list --json` for open work. Resume with `workbay continuation load --json`.
    Discover tasks with `list_handoff_rows`.
 2. Select bounded [read profiles](../../../docs/workbay/contracts/workbay-handoff-mcp.md).
    Use `identity` for revision and limits, `hot_summary` for orientation,
    `open_items` for blockers, and `review_packet` for review. Check read-budget
-   omissions before relying on completeness.
-3. Search keywords with `workbay handoff search --query "<token-or-id>" --json`.
-   For paraphrases or zero hits, use the original phrase. Do not invent synonyms.
+   omissions first.
+3. Search keywords with `workbay handoff search --query "<id>" --json`.
+   Use the original phrase; invent no synonyms.
    Run `workbay search prior-work --json --text "<query>" --semantic warm-only`
-   or call `find_related_prior_work(text=...)`. Use `retrieve_memory(mode="hits", scope="prior", text=...)`
-   for bounded recall or `retrieve_memory(mode="packet", scope="related", task_ref=...)`
-   with one anchor for reinjection. Check `ok`, status, degradation, and `skip_reason`.
-   Report `provider_unavailable` or `sidecar_cold` and verify matches in source.
-   Empty degraded results give no evidence of absence.
+   or `find_related_prior_work(text=...)`. Use `retrieve_memory(mode="hits", scope="prior", text=...)`
+   for bounded recall. Check `ok`, status, degradation, `skip_reason`.
+   Report `provider_unavailable` or `sidecar_cold`; empty degraded results prove nothing.
 4. Record evidence with `workbay handoff decision record --json` and `workbay finding record --json`
-   (`record_event` and `review_findings` in MCP). Use the
+   (MCP: `record_event`, `review_findings`). Use the
    [slice-complete template](../../../docs/workbay/templates/slice-complete-template.md)
-   for branch, lane, paths, test outcome, and exact verified SHA. Before
-   `close_slice` or `set_handoff_state`, call `get_handoff_state(sections="identity", ...)`
-   and pass the current `expected_revision`. Call `validate` for decision IDs.
-   Refresh via `render_handoff(kind="dashboard")` as needed. Verify receipt IDs.
+   for branch, lane, paths, tests, and exact SHA. Before `close_slice` or
+   `set_handoff_state`, call `get_handoff_state(sections="identity", ...)` and pass
+   `expected_revision`. Call `validate` for decision IDs. Verify receipt IDs; refresh with `render_handoff`.
 5. On `compaction_recommended: true`, find the transcript via
    `docs/workbay/contracts/harness-protocol.yaml`.
-   Check `env_var` first and then `fallback_glob` when unset. Honor
+   Check `env_var`, then `fallback_glob` when unset. Honor
    `unknown_harness: warn_and_skip`. Call `compaction(payload={"operation": "record", ...})`
-   with the transcript path, task, harness, and session. Verify `compaction_id`
-   and `db_row_id`.
-6. Use `switch_task` to change focus. Mark `done` only after the owning join,
-   test, and review gates pass, then archive. Use `export_handoff_state` and
-   `import_handoff_state` to move state across checkouts.
-7. Use `next_actions` for pending work. Save the handoff with
-   `workbay continuation save --json` or `continuation(payload={"operation":"save", ...})`.
-   Include completed work, next actions, verified anchors, gotchas, and any lane ID.
+   with transcript path, task, harness, session; verify `compaction_id`, `db_row_id`.
+6. `switch_task` changes focus. Mark `done` after join, test, and
+   review gates pass, then archive. Move state across checkouts:
+   `export_handoff_state`, `import_handoff_state`.
+7. Use `next_actions` for pending work. Save in two steps: prepare, then save with
+   `prepared_id`. CLI: `workbay continuation prepare --task-ref <TASK> --json`,
+   then `workbay continuation save --task-ref <TASK> --prepared-id <prepared_id> --pointers-json '{...}' --json`.
+   MCP: `continuation(payload={"operation":"prepare", "task_ref":"<TASK>"})`, then
+   `continuation(payload={"operation":"save", "task_ref":"<TASK>", "prepared_id":"<prepared_id>", ...})`.
+   Caller fields win; `workbay continuation save --json` works without a draft.
+   Include completed work, next actions, verified anchors, gotchas, and lane ID.
    Verify `packet_id` and `source_id`. Remote workers return decisions, constraints,
-   continuation, and exact-commit test evidence. Host ingest uses
+   continuation, exact-commit evidence. Host ingest uses
    `workbay handoff ingest --from OUTPUT/handoff.json --json`.
 
 ## Recovery

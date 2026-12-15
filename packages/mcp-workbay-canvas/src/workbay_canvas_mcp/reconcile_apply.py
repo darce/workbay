@@ -12,10 +12,19 @@ node and any edges that reference it (so the resulting Canvas still
 satisfies the ``edges → existing-node-ids`` invariant on
 :class:`workbay_canvas_mcp.models.Canvas`). Keep is a no-op recorded so
 the plan stays a complete record of operator intent.
+
+A plan is rejected up front (``ApplyReconciliationError`` with reason
+``conflicting_actions``) when its actions contradict each other: ``remove``
+and ``rename`` on the same node (in either order), a node removed twice, or
+more than one ``rename`` for the same ``(node_id, ref_kind)``. Without this
+guard the outcome would depend on action order — ``[remove, rename]`` failed
+with ``node_not_found`` while ``[rename, remove]`` silently dropped the
+rename.
 """
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
@@ -30,7 +39,8 @@ class ApplyReconciliationError(Exception):
     """Structured error raised when an action cannot be applied.
 
     ``reason`` is a stable token (one of ``rename_missing_new_value``,
-    ``new_value_not_allowed``, ``node_not_found``, ``canvas_ref_mismatch``)
+    ``new_value_not_allowed``, ``node_not_found``, ``canvas_ref_mismatch``,
+    ``conflicting_actions``)
     so callers can branch on the failure class without parsing free-form
     text. ``ApplyReconciliationError`` is intentionally an ``Exception``
     (not ``ValueError``), so pydantic ``model_validator`` raises propagate
@@ -71,11 +81,61 @@ class ReconciliationAction(BaseModel):
         return self
 
 
+def _reject_conflicting_actions(actions: Iterable[ReconciliationAction]) -> None:
+    """Raise ``conflicting_actions`` when two actions contradict each other.
+
+    ``keep`` is a no-op and never conflicts. Renames of *different* ref
+    kinds on one node are independent and allowed.
+    """
+
+    removed: set[str] = set()
+    renamed_nodes: set[str] = set()
+    renamed_refs: set[tuple[str, RefKind]] = set()
+    for action in actions:
+        node_id = action.node_id
+        if action.action == "remove":
+            if node_id in removed:
+                raise ApplyReconciliationError(
+                    "conflicting_actions",
+                    f"node {node_id!r} has more than one remove action",
+                )
+            if node_id in renamed_nodes:
+                raise ApplyReconciliationError(
+                    "conflicting_actions",
+                    f"node {node_id!r} has both rename and remove actions",
+                )
+            removed.add(node_id)
+        elif action.action == "rename":
+            if node_id in removed:
+                raise ApplyReconciliationError(
+                    "conflicting_actions",
+                    f"node {node_id!r} has both remove and rename actions",
+                )
+            key = (node_id, action.ref_kind)
+            if key in renamed_refs:
+                raise ApplyReconciliationError(
+                    "conflicting_actions",
+                    f"node {node_id!r} has more than one rename action for {action.ref_kind}",
+                )
+            renamed_refs.add(key)
+            renamed_nodes.add(node_id)
+
+
 class ReconciliationPlan(BaseModel):
-    """An operator-confirmed batch of actions for one Canvas."""
+    """An operator-confirmed batch of actions for one Canvas.
+
+    Validation rejects self-contradictory plans (see
+    :func:`_reject_conflicting_actions`) so the applied result never depends
+    on the order in which actions are listed.
+    """
 
     canvas_ref: str
     actions: list[ReconciliationAction] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _actions_must_not_conflict(self) -> ReconciliationPlan:
+        _reject_conflicting_actions(self.actions)
+        return self
 
 
 _REF_FIELD: dict[RefKind, str] = {
@@ -89,11 +149,16 @@ _REF_FIELD: dict[RefKind, str] = {
 def apply_reconciliation_pure(canvas: Canvas, plan: ReconciliationPlan) -> Canvas:
     """Apply ``plan`` to ``canvas`` and return the resulting Canvas.
 
-    Pure: the input Canvas is not mutated. Removed nodes have their
-    incident edges dropped so the returned Canvas still satisfies
-    Canvas's edge-references-existing-node invariant.
+    Pure: the input Canvas is not mutated and shares no mutable model
+    instances with the result. Removed nodes have their incident edges
+    dropped so the returned Canvas still satisfies Canvas's
+    edge-references-existing-node invariant.
     """
 
+    # Re-check here as well as in ReconciliationPlan's validator: a plan
+    # built with ``model_construct`` or mutated after validation must still
+    # fail closed rather than produce an order-dependent result.
+    _reject_conflicting_actions(plan.actions)
     if plan.canvas_ref != canvas.canvas_ref:
         raise ApplyReconciliationError(
             "canvas_ref_mismatch",
@@ -120,7 +185,9 @@ def apply_reconciliation_pure(canvas: Canvas, plan: ReconciliationPlan) -> Canva
         setattr(nodes_by_id[action.node_id], field, action.new_value)
 
     surviving_nodes = [nodes_by_id[n.id] for n in canvas.nodes if n.id in nodes_by_id]
-    surviving_edges = [e for e in canvas.edges if e.source not in removed_ids and e.target not in removed_ids]
+    surviving_edges = [
+        e.model_copy() for e in canvas.edges if e.source not in removed_ids and e.target not in removed_ids
+    ]
 
     return Canvas(
         canvas_ref=canvas.canvas_ref,

@@ -40,6 +40,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, TextIO
 from unittest.mock import patch
 
+from workbay_protocol.review_paths import REVIEW_SCRATCH_GLOBS, is_review_scratch_path
+
 if TYPE_CHECKING:
     from workbay_orchestrator_mcp.orchestration.lane_disposition import SharedReads
 
@@ -193,7 +195,6 @@ _DEFAULT_WORK_COMPLETE_GRACE_S = 30 * 60.0
 # A review pass that ended without leaving a report keeps its lane this long
 # (harvest or commit lag) before the sweep closes it as review_failed_no_report.
 _REVIEW_NO_REPORT_GRACE_S = 30 * 60.0
-_REVIEW_SCRATCH_GLOBS = (".review/**",)
 # Review-retirement reason codes; additive to the classifier's own reasons.
 REVIEW_NO_PASS_RECORD = "no_pass_record"
 REVIEW_REPORT_MISSING = "review_report_missing"
@@ -499,9 +500,9 @@ def _list_linked_worktrees(
 def _git_status(worktree_path: str, *, timeout_s: float = _GIT_STATUS_TIMEOUT_S) -> str | None:
     try:
         proc = subprocess.run(
-            ["git", "-C", worktree_path, "status", "--porcelain"],
+            ["git", "-C", worktree_path, "status", "--porcelain", "-z", "--untracked-files=all"],
             capture_output=True,
-            text=True,
+            errors="surrogateescape",
             check=False,
             timeout=max(0.01, min(_GIT_STATUS_TIMEOUT_S, timeout_s)),
         )
@@ -513,8 +514,10 @@ def _git_status(worktree_path: str, *, timeout_s: float = _GIT_STATUS_TIMEOUT_S)
 
 
 def _only_deleted_tracked(status_output: str) -> bool:
-    lines = status_output.splitlines()
-    return bool(lines) and all(line.startswith(" D ") for line in lines)
+    if not status_output or not status_output.endswith("\0"):
+        return False
+    entries = status_output[:-1].split("\0")
+    return bool(entries) and all(entry.startswith(" D ") for entry in entries)
 
 
 def _worktree_branch_matches(worktree_path: str, recorded_branch: str, *, timeout_s: float) -> bool:
@@ -1493,7 +1496,7 @@ def retire_preserved_review_lane(
                 return keep("deadline_exceeded")
             if paths is None:
                 return keep(error or "review_product_paths_unknown")
-            product = tuple(path for path in paths if not lane_disposition._is_scratch(path, _REVIEW_SCRATCH_GLOBS))
+            product = tuple(path for path in paths if not is_review_scratch_path(path))
             if pass_record is None:
                 if product:
                     return keep(
@@ -1509,7 +1512,7 @@ def retire_preserved_review_lane(
                     branch=branch,
                     lane_rows=({**row, "status": "closed"},),
                     changed_paths=paths,
-                    scratch_globs=_REVIEW_SCRATCH_GLOBS,
+                    scratch_globs=REVIEW_SCRATCH_GLOBS,
                     pass_record=pass_record,
                     deadline=deadline,
                 )
@@ -1565,7 +1568,11 @@ def retire_preserved_review_lane(
                 if dirty is None:
                     return keep("review_worktree_status_unknown")
                 # Only untracked scratch is disposable. Tracked edits always stay.
-                if any(not line.startswith("?? .review/") for line in dirty.splitlines()):
+                if any(
+                    not entry.startswith("?? ") or not is_review_scratch_path(entry[3:])
+                    for entry in dirty.split("\0")
+                    if entry
+                ):
                     return keep("review_worktree_dirty")
             subject_event = None
             if reason_code == REVIEW_FAILED_NO_REPORT:
@@ -1689,7 +1696,7 @@ def _work_complete_snapshot(
         survivors=(),
         changed_paths=changed_paths,
         changed_off_main=changed_paths,
-        scratch_globs=(".review/**",),
+        scratch_globs=REVIEW_SCRATCH_GLOBS,
         probes={},
         work_complete_empty=work_complete_empty,
         review_harvested=review_harvested,

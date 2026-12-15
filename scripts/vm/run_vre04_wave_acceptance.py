@@ -208,7 +208,6 @@ def _supervisor(root: Path, vm: Path, log: Path) -> Iterator[subprocess.Popen]:
     env = _checkout_git_env()
     env.pop("WORKBAY_WAVE_SUPERVISOR_ADAPTER", None)
     env["WORKBAY_HANDOFF_STATE_DIR"] = str(root / "vm-state")
-    env["WORKBAY_HANDOFF_CURRENT_TASK_PATH"] = str(root / "vm-state" / "CURRENT_TASK.json")
     with log.open("w", encoding="utf-8") as output:
         process = subprocess.Popen(  # noqa: S603
             [
@@ -325,7 +324,6 @@ def _operator(host: Path, state_dir: Path, verb: str, *args: str) -> dict[str, A
     env = {
         **_checkout_git_env(),
         "WORKBAY_HANDOFF_STATE_DIR": str(state_dir),
-        "WORKBAY_HANDOFF_CURRENT_TASK_PATH": str(state_dir / "CURRENT_TASK.json"),
     }
     result = subprocess.run(  # noqa: S603
         [sys.executable, "-m", OPERATOR, verb, "--repo", str(host), "--wave", WAVE, "--json", *args],

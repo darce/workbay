@@ -48,13 +48,11 @@ Prefer the lighter path first. Cross-check [../offload/SKILL.md](../offload/SKIL
    - contract docs
    - schema/type surfaces
    - lane-owned code paths
-7. Run the lane-local verification pack plus any targeted regression test needed for the rescue.
+7. Run the lane verification pack and targeted regression tests.
 8. Record the rescue outcome in MCP:
-   - `record_event(event={"event_kind": "decision", ...})` with the rescue branch name, known-good base, verification command, and remaining follow-up
+   - `record_event(event={"event_kind": "decision", ...})` with the rescue branch, known-good base, verification command, and follow-up
    - open a blocker via `record_event(event={"event_kind": "blocker", ...})` when rescue cannot complete cleanly
    - notify the orchestrator with `lane_communication(kind="message", operation="record", direction="worker_to_orchestrator", ...)` when intake should resume on the rescue branch
-9. After state-changing writes, refresh the dashboard per step 4 of
-   [Handoff Lifecycle](../handoff-lifecycle/body.md#core-process).
 
 ## Safety Constraints
 

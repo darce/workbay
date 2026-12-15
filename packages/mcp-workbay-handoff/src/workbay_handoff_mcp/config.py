@@ -5,6 +5,7 @@ import logging
 import os
 import subprocess
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 
 from workbay_protocol import resolve_env_alias
@@ -22,12 +23,15 @@ class ConsumerRootResolutionError(RuntimeError):
     """Raised when packaged consumer startup cannot infer a git-backed root."""
 
 
+class EmbeddingConfigRootDeferred(RuntimeError):
+    """Worktree discovery must wait until the current write transaction ends."""
+
+
 def _resolve_runtime_path(path_value: str | Path, *, workspace_root: Path) -> Path:
     """Resolve config paths relative to the runtime workspace root.
 
     Explicit relative paths from harness config should anchor at the
-    declared workspace root, not the process cwd. This keeps consumer
-    configs like ".", ".task-state", and "CURRENT_TASK.json" stable even
+    declared workspace root so relative exports directories resolve consistently
     when the server is launched from a different directory.
     """
     candidate = Path(path_value).expanduser()
@@ -102,27 +106,12 @@ class RuntimeConfig:
     workspace_root: Path
     state_dir: Path
     db_path: Path
-    current_task_path: Path
-    dashboard_path: Path
     exports_dir: Path
     artifact_db_path: Path
     artifact_index_min_bytes: int = 4096
     artifact_index_min_lines: int = 80
     tool_profile: str = _DEFAULT_TOOL_PROFILE
     tool_roster_policy: str = "all"
-    # When False (the default), routine MCP write paths skip
-    # auto-regenerating CURRENT_TASK.json. Explicit
-    # render_handoff(kind="current_task") calls and the import_export
-    # round-trips are unaffected — they always render. The
-    # always-current operator surface is DASHBOARD.txt;
-    # CURRENT_TASK.json is only an on-demand task-scoped export.
-    #
-    # Consumers that still rely on the file being kept current by every MCP
-    # write can opt back in by passing
-    # ``current_task_auto_regen=True`` to ``RuntimeConfig.for_workspace``
-    # or by setting ``WORKBAY_HANDOFF_CURRENT_TASK_AUTO_REGEN=1`` in the
-    # environment.
-    current_task_auto_regen: bool = False
     # internal/5c: feature flag for the two-state finding lifecycle
     # (``open -> resolved_on_branch -> integrated``). Defaulted to True in
     # implementation note now that the backfill script has landed and consumers have
@@ -136,12 +125,6 @@ class RuntimeConfig:
     # ``task_finish`` reads ``WORKBAY_HANDOFF_TASK_FINISH_AUTO_REAP`` directly;
     # this field mirrors that env for MCP doctor/runtime surfaces.
     task_finish_auto_reap_enabled: bool = True
-    # implementation note D5: dashboard policy knobs (override via env or for_workspace kwargs).
-    dashboard_stale_threshold_hours: int = 24
-    dashboard_needs_attention_cap: int = 25
-    dashboard_attention_severities: tuple[str, ...] = ("high", "medium")
-    dashboard_integrity_budget_ms: float = 3000.0
-    dashboard_representative_render_budget_ms: float = 10_000.0
     # E7 close-check verification gate. ``close_check_required_commands`` are shell
     # commands run fail-closed during ``handoff_close_check(enforce=True)``; any
     # non-zero / un-launchable / timed-out command blocks the close. Override via
@@ -164,13 +147,34 @@ class RuntimeConfig:
         if self.git_workspace_root is None:
             object.__setattr__(self, "git_workspace_root", self.workspace_root)
 
-    @property
-    def per_task_projection_dir(self) -> Path:
-        """Directory holding per-task projection files written by
-        ``_write_per_task_projection``. Used by internal's derive-on-read
-        workspace summary as the source of truth for active tasks.
+    @cached_property
+    def embedding_config_root(self) -> Path:
+        """Retain the pin directory for this runtime, never the pin values.
+
+        Resolve the worktree before inference when a pin already exists.
+        If publication finds a pin before discovery has succeeded, defer the
+        check until Git can run. A failed probe never caches a nested fallback.
         """
-        return self.state_dir / "current"
+        from .embedding_env import probe_embedding_workspace_root
+
+        caller = self.git_workspace_root or self.workspace_root
+        # A non-repository may contain an empty .git directory (for
+        # example during initialization). Only a gitfile or an admin
+        # directory with HEAD can identify an enclosing checkout.
+        if not any(
+            (path / ".git").is_file() or (path / ".git" / "HEAD").is_file()
+            for path in (caller, *caller.parents)
+        ):
+            return caller
+
+        from .shared_schema import process_holds_write_lock
+
+        if process_holds_write_lock():
+            raise EmbeddingConfigRootDeferred("embedding worktree discovery requires Git outside the write lock")
+        root = probe_embedding_workspace_root(caller)
+        if root is None:
+            raise OSError("could not locate the embedding worktree")
+        return root
 
     @property
     def compaction_config_root(self) -> Path:
@@ -189,23 +193,16 @@ class RuntimeConfig:
         workspace_root: str | Path,
         *,
         state_dir: str | Path | None = None,
-        current_task_path: str | Path | None = None,
-        dashboard_path: str | Path | None = None,
         exports_dir: str | Path | None = None,
         tool_profile: str | None = None,
         tool_roster_policy: str | None = None,
-        current_task_auto_regen: bool | None = None,
         finding_lifecycle_states_enabled: bool | None = None,
         task_finish_auto_reap_enabled: bool | None = None,
-        dashboard_stale_threshold_hours: int | None = None,
-        dashboard_needs_attention_cap: int | None = None,
-        dashboard_attention_severities: tuple[str, ...] | None = None,
-        dashboard_integrity_budget_ms: float | None = None,
-        dashboard_representative_render_budget_ms: float | None = None,
         close_check_required_commands: tuple[str, ...] | None = None,
         close_check_command_timeout_seconds: int | None = None,
         git_workspace_root: str | Path | None = None,
     ) -> RuntimeConfig:
+        """Build a RuntimeConfig anchored at ``workspace_root``."""
         resolved_workspace_root = Path(workspace_root).expanduser().resolve()
         resolved_git_workspace_root = (
             Path(git_workspace_root).expanduser().resolve()
@@ -224,16 +221,6 @@ class RuntimeConfig:
             assert_not_installer_owned(state_paths)
         except InstallerOwnedStateError as exc:
             raise ConsumerRootResolutionError(str(exc)) from exc
-        resolved_current_task_path = (
-            _resolve_runtime_path(current_task_path, workspace_root=resolved_workspace_root)
-            if current_task_path is not None
-            else state_paths.current_task_path
-        )
-        resolved_dashboard_path = (
-            _resolve_runtime_path(dashboard_path, workspace_root=resolved_workspace_root)
-            if dashboard_path is not None
-            else state_paths.dashboard_path
-        )
         resolved_exports_dir = (
             _resolve_runtime_path(exports_dir, workspace_root=resolved_workspace_root)
             if exports_dir is not None
@@ -248,14 +235,6 @@ class RuntimeConfig:
                 "policy_coerced", extra={"value": resolved_roster_policy}
             )
             resolved_roster_policy = "all"
-        if current_task_auto_regen is None:
-            env_value = resolve_env_alias("WORKBAY_HANDOFF_CURRENT_TASK_AUTO_REGEN")
-            if env_value is not None:
-                resolved_auto_regen = env_value.strip().lower() not in {"0", "false", "off", "no"}
-            else:
-                resolved_auto_regen = False
-        else:
-            resolved_auto_regen = current_task_auto_regen
         if finding_lifecycle_states_enabled is None:
             flag_env = resolve_env_alias("WORKBAY_HANDOFF_FINDING_LIFECYCLE_STATES")
             if flag_env is not None:
@@ -284,48 +263,6 @@ class RuntimeConfig:
             except ValueError:
                 return default
 
-        def _parse_positive_float(env_name: str, default: float, override: float | None) -> float:
-            if override is not None:
-                return override
-            raw = resolve_env_alias(env_name)
-            if raw is None:
-                return default
-            try:
-                return max(1.0, float(raw.strip()))
-            except ValueError:
-                return default
-
-        resolved_stale_hours = _parse_positive_int(
-            "WORKBAY_HANDOFF_DASHBOARD_STALE_THRESHOLD_HOURS",
-            24,
-            dashboard_stale_threshold_hours,
-        )
-        resolved_attention_cap = _parse_positive_int(
-            "WORKBAY_HANDOFF_DASHBOARD_NEEDS_ATTENTION_CAP",
-            25,
-            dashboard_needs_attention_cap,
-        )
-        resolved_integrity_budget = _parse_positive_float(
-            "WORKBAY_HANDOFF_DASHBOARD_INTEGRITY_BUDGET_MS",
-            3000.0,
-            dashboard_integrity_budget_ms,
-        )
-        resolved_render_budget = _parse_positive_float(
-            "WORKBAY_HANDOFF_DASHBOARD_REPRESENTATIVE_RENDER_BUDGET_MS",
-            10_000.0,
-            dashboard_representative_render_budget_ms,
-        )
-        if dashboard_attention_severities is not None:
-            resolved_attention_severities = dashboard_attention_severities
-        else:
-            raw_sev = resolve_env_alias("WORKBAY_HANDOFF_DASHBOARD_ATTENTION_SEVERITIES")
-            if raw_sev:
-                resolved_attention_severities = tuple(
-                    part.strip().lower() for part in raw_sev.split(",") if part.strip()
-                ) or ("high", "medium")
-            else:
-                resolved_attention_severities = ("high", "medium")
-
         resolved_required_commands = _parse_close_check_required_commands(
             close_check_required_commands,
             env_name="WORKBAY_HANDOFF_CLOSE_CHECK_REQUIRED_COMMANDS",
@@ -340,20 +277,12 @@ class RuntimeConfig:
             workspace_root=resolved_workspace_root,
             state_dir=state_paths.state_dir,
             db_path=state_paths.handoff_db_path,
-            current_task_path=resolved_current_task_path,
-            dashboard_path=resolved_dashboard_path,
             exports_dir=resolved_exports_dir,
             artifact_db_path=state_paths.artifacts_db_path,
             tool_profile=tool_profile or _DEFAULT_TOOL_PROFILE,
             tool_roster_policy=resolved_roster_policy,
-            current_task_auto_regen=resolved_auto_regen,
             finding_lifecycle_states_enabled=resolved_lifecycle_flag,
             task_finish_auto_reap_enabled=resolved_auto_reap,
-            dashboard_stale_threshold_hours=resolved_stale_hours,
-            dashboard_needs_attention_cap=resolved_attention_cap,
-            dashboard_attention_severities=resolved_attention_severities,
-            dashboard_integrity_budget_ms=resolved_integrity_budget,
-            dashboard_representative_render_budget_ms=resolved_render_budget,
             close_check_required_commands=resolved_required_commands,
             close_check_command_timeout_seconds=resolved_command_timeout,
             state_workspace_root=resolved_workspace_root,
@@ -366,12 +295,9 @@ class RuntimeConfig:
         start_dir: str | Path | None = None,
         *,
         state_dir: str | Path | None = None,
-        current_task_path: str | Path | None = None,
-        dashboard_path: str | Path | None = None,
         exports_dir: str | Path | None = None,
         tool_profile: str | None = None,
         tool_roster_policy: str | None = None,
-        current_task_auto_regen: bool | None = None,
         finding_lifecycle_states_enabled: bool | None = None,
     ) -> RuntimeConfig:
         """Build a RuntimeConfig anchored at the primary git worktree.
@@ -390,12 +316,9 @@ class RuntimeConfig:
         keeps non-git contexts (tests, ad-hoc tmpdir setups) working
         unchanged.
 
-        Explicit ``state_dir`` / ``current_task_path`` / ``exports_dir``
-        arguments are passed through and override the resolved defaults
-        unchanged. This means a caller can still anchor the DB at an
-        arbitrary path if it has a reason to bypass the primary-worktree
-        resolution (e.g. running against a snapshotted state directory in
-        a fixture).
+        Explicit ``state_dir`` and ``exports_dir`` arguments override their
+        defaults. A fixture can use ``state_dir`` to select a snapshot of the
+        state directory while keeping the primary worktree as the workspace root.
         """
         start = Path(start_dir).expanduser().resolve() if start_dir is not None else Path.cwd().resolve()
         primary_root = _resolve_primary_worktree_root(start)
@@ -422,12 +345,9 @@ class RuntimeConfig:
         return cls.for_workspace(
             workspace_root,
             state_dir=state_dir,
-            current_task_path=current_task_path,
-            dashboard_path=dashboard_path,
             exports_dir=exports_dir,
             tool_profile=tool_profile,
             tool_roster_policy=tool_roster_policy,
-            current_task_auto_regen=current_task_auto_regen,
             finding_lifecycle_states_enabled=finding_lifecycle_states_enabled,
             git_workspace_root=start,
         )
@@ -436,22 +356,10 @@ class RuntimeConfig:
     def from_args(cls, args: object) -> RuntimeConfig:
         """Build a RuntimeConfig from CLI args / env vars.
 
-        internal: ``from_args`` routes the resolved ``workspace_root``
-        through ``for_repo`` so an MCP server (or any other CLI entry point)
-        launched with ``--workspace-root`` pointing at a *linked* git
-        worktree silently collapses to the primary worktree's
-        ``.task-state/handoff.db``. Without this redirection the MCP server
-        and the lifecycle scripts (which already use ``for_repo`` after the
-        internal base slice) end up writing to two different per-worktree
-        DBs, defeating the divergence-loop closure the slice claims.
-
-        Explicit ``--state-dir`` / ``--current-task-path`` / ``--exports-dir``
-        overrides remain authoritative and are passed through unchanged.
-        Callers that genuinely need a per-worktree state directory (e.g.
-        a snapshot fixture or a per-worker isolation test) keep that
-        escape hatch. The fix only affects the default-resolution path
-        where the harness invokes the server with just
-        ``--workspace-root``.
+        ``for_repo`` resolves a linked worktree to the primary worktree so
+        the CLI, MCP server, and lifecycle scripts share the handoff database.
+        Explicit ``--state-dir`` and ``--exports-dir`` overrides take precedence
+        over the defaults.
         """
         workspace_root = getattr(args, "workspace_root", None) or resolve_env_alias("WORKBAY_HANDOFF_WORKSPACE_ROOT")
         if not workspace_root:
@@ -462,34 +370,21 @@ class RuntimeConfig:
                 raise RuntimeError("WORKBAY_HANDOFF_WORKSPACE_ROOT must be set or passed via --workspace-root")
 
         state_dir = getattr(args, "state_dir", None) or resolve_env_alias("WORKBAY_HANDOFF_STATE_DIR")
-        current_task_path = getattr(args, "current_task_path", None) or resolve_env_alias(
-            "WORKBAY_HANDOFF_CURRENT_TASK_PATH"
-        )
-        dashboard_path = getattr(args, "dashboard_path", None) or resolve_env_alias("WORKBAY_HANDOFF_DASHBOARD_PATH")
         exports_dir = getattr(args, "exports_dir", None) or resolve_env_alias("WORKBAY_HANDOFF_EXPORTS_DIR")
         start = Path(workspace_root).expanduser().resolve()
 
-        if (
-            _resolve_primary_worktree_root(start) is None
-            and state_dir is None
-            and current_task_path is None
-            and dashboard_path is None
-            and exports_dir is None
-        ):
+        if _resolve_primary_worktree_root(start) is None and state_dir is None and exports_dir is None:
             raise ConsumerRootResolutionError(
                 "mcp-workbay-handoff could not resolve <consumer-root> "
-                f"- caller cwd {start} is not inside a git repository. "
-                "Set WORKBAY_HANDOFF_WORKSPACE_ROOT and, if needed, "
-                "WORKBAY_HANDOFF_STATE_DIR / WORKBAY_HANDOFF_DASHBOARD_PATH / "
-                "WORKBAY_HANDOFF_CURRENT_TASK_PATH explicitly, or call "
-                "RuntimeConfig.for_workspace(...) for a non-git fixture."
+                f"- {start} is outside a git repository. "
+                "Set WORKBAY_HANDOFF_WORKSPACE_ROOT to a git checkout or provide an explicit "
+                "WORKBAY_HANDOFF_STATE_DIR or WORKBAY_HANDOFF_EXPORTS_DIR. "
+                "For a non-git fixture, use RuntimeConfig.for_workspace(...)."
             )
 
         return cls.for_repo(
             workspace_root,
             state_dir=state_dir,
-            current_task_path=current_task_path,
-            dashboard_path=dashboard_path,
             exports_dir=exports_dir,
             tool_profile=getattr(args, "tool_profile", None) or resolve_env_alias("WORKBAY_HANDOFF_TOOL_PROFILE"),
             tool_roster_policy=getattr(args, "tool_roster_policy", None),

@@ -1,6 +1,7 @@
 """Bounded, derived host and VM fleet observations. See fleet-vm-inventory-v1.md.
 
-No dispatch/reclaim APIs belong here. The cache functions are the only writers.
+No dispatch/reclaim APIs belong here. Snapshot caches are the only published
+files written by the collector.
 """
 
 from __future__ import annotations
@@ -23,9 +24,10 @@ import time
 from collections import Counter, defaultdict
 from collections.abc import Mapping
 from contextlib import ExitStack, contextmanager, suppress
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from graphlib import CycleError, TopologicalSorter
+from importlib import util
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
@@ -35,23 +37,37 @@ from workbay_handoff_mcp.shared_schema import bounded_handoff_read
 from workbay_protocol import reasoning_effort as model_routing
 from workbay_protocol.state_layout import resolve_state_layout
 
+from ..lanes_support import TERMINAL_LANE_STATUSES
 from . import host_resources as host
 from .fleet_launchd import _checked_path
 from .fleet_lineage import _id as _node_id
 from .fleet_lineage import build_lineage_tree as build_lineage_tree
+from .fleet_repos import REPO_SECONDS, collect_repo_groups, primary_group, read_display_lanes
 
 MAX_RECORD_BYTES = 128 * 1024**2
 MAX_TOTAL_BYTES = 512 * 1024**2
 MAX_FILES = 200_000
 REFRESH_SECONDS = 30.0
+PASS_SECONDS = 6.0
+SPOOL_SECONDS = 8.0
+_POST_VM_RESERVE_SECONDS = 10.0
+_DAG_RESERVE_SECONDS = 2.0
 CACHE_FRESH_SECONDS = 60.0
 VM_FRESH_SECONDS = 120.0
-_TERMINAL_LANES = frozenset({"merged", "closed", "closed_stale"})
 _OBSERVED_PASS_OWNERSHIP = {"running": "nonterminal", "pending": "nonterminal", "dispatching": "nonterminal"}
 _LANE_NODE_FIELDS = dict(
-    node_kind="lane", parent_id=None, level=None, in_critical_path=False, remote_exec_mode="unknown", orca_session_id=None,
+    node_kind="lane",
+    parent_id=None,
+    level=None,
+    in_critical_path=False,
+    remote_exec_mode="unknown",
+    orca_session_id=None,
 )
 _OBSERVER_SLOT = threading.Lock()
+# These phases yield to later reads even while their own observers retire.
+_PASS_OBSERVER_SLOT = threading.Lock()
+_PLAN_OBSERVER_SLOT = threading.Lock()
+_DAG_OBSERVER_SLOT = threading.Lock()
 _VM_OBSERVER_SLOT = threading.Lock()
 _NATIVE_VM_RUNNER = subprocess.run
 # Process groups _run_vm_command started and has not yet retired; see
@@ -68,7 +84,11 @@ def _iso(epoch: float | None = None) -> str:
 
 def _timestamp(value) -> float | None:
     if isinstance(value, (float, int)) and not isinstance(value, bool):
-        return float(value) if math.isfinite(value) else None
+        try:
+            stamp = float(value)
+        except OverflowError:  # An integer beyond float range is not a time.
+            return None
+        return stamp if math.isfinite(stamp) else None
     if isinstance(value, str):
         try:
             parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
@@ -79,10 +99,19 @@ def _timestamp(value) -> float | None:
 
 
 def _state(observed_at, *, now=None, age=CACHE_FRESH_SECONDS):
+    """Classify an observation's age as fresh, stale or unknown.
+
+    Missing, invalid and future timestamps yield ``unknown``, matching the
+    rule used by ``_summary_quality`` and the Fleet desktop client for those cases.
+    ``_timestamp`` treats naive ISO timestamps such as SQLite ``updated_at`` values as UTC.
+    """
     stamp = _timestamp(observed_at)
     if stamp is None:
         return "unknown"
-    return "fresh" if 0 <= (time.time() if now is None else now) - stamp <= age else "stale"
+    delta = (time.time() if now is None else now) - stamp
+    if not math.isfinite(delta) or delta < 0:
+        return "unknown"
+    return "fresh" if delta <= age else "stale"
 
 
 def _unknown(reason="not_observed"):
@@ -108,8 +137,12 @@ def _dispatch_defaults(root, budget):
             selection = resolve_remote_exec_mode(backend, repo_root=root, effective_env={})
         except RemoteExecModeError as exc:
             defaults[backend] = dict(
-                state="unknown", mode=None, backend_id=backend, source=None,
-                repo_root=str(Path(root).resolve()), config_identity=None,
+                state="unknown",
+                mode=None,
+                backend_id=backend,
+                source=None,
+                repo_root=str(Path(root).resolve()),
+                config_identity=None,
                 observed_at=observed_at,
                 error=dict(type=type(exc).__name__, code=exc.code, message=str(exc)),
             )
@@ -119,11 +152,23 @@ def _dispatch_defaults(root, budget):
     return defaults
 
 
-@dataclass
 class _Budget:
-    deadline: float
-    bytes_read: int = 0
-    issues: set[str] = field(default_factory=set)
+    def __init__(self, deadline: float, *, bytes_read: int = 0):
+        self.deadline = deadline
+        self.issues: set[str] = set()
+        self._bytes_read = bytes_read
+        self._bytes_lock = threading.Lock()
+
+    @property
+    def bytes_read(self) -> int:
+        # The worker updates the count, and its watchdog may sample it at any time.
+        with self._bytes_lock:
+            return self._bytes_read
+
+    @bytes_read.setter
+    def bytes_read(self, count: int) -> None:
+        with self._bytes_lock:
+            self._bytes_read = count
 
     def check(self):
         if time.monotonic() >= self.deadline:
@@ -417,26 +462,64 @@ def _admission(root: Path, budget: _Budget, ledger=None) -> dict:
         return answer
 
 
-def _bounded(seed, collect, seconds):
-    """One daemon observer limits caller latency even for a stalled filesystem/probe.
+class _RecordBytes:
+    """Keep a phase's byte counter available after its watchdog detaches."""
 
-    No unbounded thread accumulation: a still-retiring worker holds the slot.
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._worker: tuple[_Budget, int, threading.Event] | None = None
+
+    def track(self, budget: _Budget, bytes_before: int, done: threading.Event) -> None:
+        with self._lock:
+            self._worker = (budget, bytes_before, done)
+
+    def sample(self) -> tuple[int, bool]:
+        """Return bytes consumed and whether the record reader is still active."""
+        with self._lock:
+            worker = self._worker
+        if worker is None:
+            return 0, False
+        budget, bytes_before, done = worker
+        # Observe retirement first so a retired sample includes every increment.
+        active = not done.is_set()
+        return budget.bytes_read - bytes_before, active
+
+
+def _bounded(seed, collect, seconds, *, slot=_OBSERVER_SLOT, bytes_before=0, record_bytes: _RecordBytes | None = None):
+    """Bound caller latency even for a stalled filesystem or probe.
+
+    A still-retiring worker holds its slot until it exits.
     Published sections are detached and never mutated after publication.
+    A worker must publish with reads_records before claiming the shared byte
+    allowance. bytes_parsed counts bytes consumed at handoff. A record_bytes
+    tracker lets the snapshot sample again at publication.
     """
     started = time.monotonic()
-    budget = _Budget(started + seconds)
+    deadline = started + seconds
+    budget = _Budget(deadline, bytes_read=bytes_before)
     guard = threading.Lock()
     done = threading.Event()
     result = dict(seed)
-    if not _OBSERVER_SLOT.acquire(blocking=False):
+    if not slot.acquire(blocking=False):
         result.update(partial=True, limits_hit=["observer_busy"], state="unknown")
         if "passes" in result:
             result["passes_quantity"] = "lower_bound"
         return result
 
-    def publish(**parts):
+    attached = True
+    reading_records = False
+
+    def publish(*, reads_records=False, **parts):
+        nonlocal reading_records
         with guard:
+            if not attached:
+                return False
+            if reads_records and not reading_records:
+                if record_bytes is not None:
+                    record_bytes.track(budget, bytes_before, done)
+                reading_records = True
             result.update(parts)
+            return True
 
     def run():
         try:
@@ -444,15 +527,24 @@ def _bounded(seed, collect, seconds):
         except Exception as exc:
             budget.issues.add(f"{type(exc).__name__}: {exc}")
         finally:
-            publish(partial=bool(budget.issues), limits_hit=sorted(budget.issues), bytes_parsed=budget.bytes_read)
-            _OBSERVER_SLOT.release()
-            done.set()
+            with guard:
+                result.update(partial=bool(budget.issues), limits_hit=sorted(budget.issues))
+                slot.release()
+                done.set()
 
-    threading.Thread(target=run, name="workbay-fleet-observer", daemon=True).start()
-    done.wait(max(0, budget.deadline - time.monotonic()))
+    try:
+        threading.Thread(target=run, name="workbay-fleet-observer", daemon=True).start()
+    except BaseException:
+        slot.release()
+        raise
+    done.wait(max(0, deadline - time.monotonic()))
     with guard:
-        detached = dict(result)
-    if not done.is_set() or time.monotonic() >= budget.deadline:
+        retired = done.is_set()
+        attached = False
+        detached = dict(result, bytes_parsed=budget.bytes_read - bytes_before)
+        if reading_records and not retired:
+            detached["_byte_budget_held"] = True
+    if not retired or time.monotonic() >= budget.deadline:
         detached.update(partial=True, limits_hit=sorted(set(detached.get("limits_hit", [])) | {"deadline"}))
     if detached.get("partial"):
         detached["state"] = "unknown"
@@ -469,6 +561,8 @@ def probe_admission(root) -> dict:
 
 
 def _entries(state: Path, budget: _Budget, ledger=None):
+    """List the state directory once and stat only pass discovery candidates."""
+    state = Path(state)
     entries = []
     inspected = 0
     try:
@@ -480,7 +574,11 @@ def _entries(state: Path, budget: _Budget, ledger=None):
                     break
                 inspected += 1
                 try:
-                    entries.append((Path(state) / entry.name, entry.stat(follow_symlinks=False)))
+                    name = entry.name
+                    is_pass = name.startswith("offload-pass-") and name.endswith(".json")
+                    is_spool = name.startswith("remote-exec-") and entry.is_dir(follow_symlinks=False)
+                    info = entry.stat(follow_symlinks=False) if is_pass or is_spool else None
+                    entries.append((state / name, info))
                 except OSError as exc:
                     budget.issues.add(type(exc).__name__)
     except OSError as exc:
@@ -499,6 +597,8 @@ def _census(state: Path, entries, budget: _Budget, days: float, owners=None, led
     families = {}
     scanned = 0
     partial = bool(budget.issues)
+    owners = owners or {}
+    cutoff = time.time() - days * 86400
     for path, info in entries:
         try:
             budget.check()
@@ -506,14 +606,17 @@ def _census(state: Path, entries, budget: _Budget, days: float, owners=None, led
                 budget.issues.add("files")
                 partial = True
                 break
+            if info is None:
+                name, dir_fd = _at(path, ledger)
+                info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
             family = families.setdefault(
                 _family(path.name),
                 dict(entries=0, bytes=0, aged_entries=0, no_nonterminal_owner=0, ownership_unknown=0, quantity="exact"),
             )
             family["entries"] += 1
-            aged = time.time() - info.st_mtime > days * 86400
+            aged = info.st_mtime < cutoff
             family["aged_entries"] += int(aged)
-            ownership = (owners or {}).get(str(path), "unknown")
+            ownership = owners.get(str(path), "unknown")
             family["ownership_unknown"] += int(aged and ownership == "unknown")
             family["no_nonterminal_owner"] += int(aged and ownership == "terminal")
             stack = [(path, info)]
@@ -537,14 +640,13 @@ def _census(state: Path, entries, budget: _Budget, days: float, owners=None, led
                             stack.append((current / child.name, child.stat(follow_symlinks=False)))
                 else:
                     family["bytes"] += item.st_size
-            if partial:
-                family["quantity"] = "lower_bound"
-        except (OSError, TimeoutError) as exc:
-            partial = True
+        except TimeoutError as exc:
+            if "deadline" not in budget.issues:
+                budget.issues.add(type(exc).__name__)
+            break
+        except OSError as exc:
             budget.issues.add(type(exc).__name__)
-            if families:
-                family["quantity"] = "lower_bound"
-        if "deadline" in budget.issues or "files" in budget.issues:
+        if scanned >= MAX_FILES and "files" in budget.issues:
             break
     partial = partial or bool(budget.issues)
     # Any incomplete listing can omit additional entries in any family.
@@ -581,6 +683,32 @@ def census_spool(root, *, census_days=7, deadline_s=30) -> dict:
         publish(**_census(runtime.state_dir, _entries(runtime.state_dir, budget), budget, census_days))
 
     return _bounded(seed, collect, min(deadline_s, REFRESH_SECONDS))
+
+
+def _snapshot_spool(state, entries, owners, issues, days, deadline, ledger=None):
+    remaining = min(SPOOL_SECONDS, deadline - time.monotonic())
+    if remaining <= 0:
+        return dict(_unknown("spool_deadline"), partial=True, quantity="lower_bound",
+                    families={}, limits_hit=["spool_deadline"])
+
+    pinned = () if ledger is None else (ledger,)
+
+    def collect(budget, publish):
+        # Leave time to publish lower bounds after the cooperative scan stops.
+        budget.deadline = min(budget.deadline - min(0.05, remaining / 10), deadline)
+        budget.issues.update(issues)
+        publish(spool=_census(state, entries, budget, days, owners, *pinned))
+
+    result = _bounded({}, collect, remaining)
+    spool = result.get("spool")
+    limits = {"spool_deadline" if issue == "deadline" else issue for issue in result["limits_hit"]}
+    if spool is None:
+        return dict(_unknown(min(limits, default="not_observed")), partial=True, quantity="lower_bound",
+                    families={}, limits_hit=sorted(limits))
+    if "spool_deadline" in limits and not spool["partial"]:
+        families = {key: dict(value, quantity="lower_bound") for key, value in spool["families"].items()}
+        spool = dict(spool, partial=True, state="unknown", quantity="lower_bound", families=families)
+    return dict(spool, limits_hit=sorted(limits))
 
 
 def _phases(directories, budget, ledger=None):
@@ -651,8 +779,13 @@ def _passes(state, entries, budget, hours, ledger=None):
     cutoff = time.time() - hours * 3600
     markers = {}
     ownership = {}
+    pass_files = []
     for path, info in entries:
         budget.check()
+        if info is None:
+            continue
+        if path.name.startswith("offload-pass-") and path.suffix == ".json" and info.st_mtime >= cutoff:
+            pass_files.append(path)
         if not path.name.startswith("remote-exec-") or not stat.S_ISDIR(info.st_mode):
             continue
         marker = path / "pass-identity.json"
@@ -671,10 +804,8 @@ def _passes(state, entries, budget, hours, ledger=None):
     markers_complete = not budget.issues
     passes = []
     lane_modes = defaultdict(set)
-    for path, info in entries:
+    for path in pass_files:
         budget.check()
-        if not (path.name.startswith("offload-pass-") and path.suffix == ".json") or info.st_mtime < cutoff:
-            continue
         payload, source = _read(path, budget, ledger)
         if payload is None:
             passes.append(
@@ -723,9 +854,11 @@ def _passes(state, entries, budget, hours, ledger=None):
             dispatch_id=payload.get("dispatch_id") or config.get("dispatch_id"),
         )
         mode = payload.get("remote_exec_mode")
-        row.update(remote_exec_mode=mode if mode in ("attached", "detached") else None,
-                   remote_exec_mode_quality="known" if mode in ("attached", "detached") else "unknown",
-                   remote_exec_mode_source="pass_state.remote_exec_mode" if mode in ("attached", "detached") else None)
+        row.update(
+            remote_exec_mode=mode if mode in ("attached", "detached") else None,
+            remote_exec_mode_quality="known" if mode in ("attached", "detached") else "unknown",
+            remote_exec_mode_source="pass_state.remote_exec_mode" if mode in ("attached", "detached") else None,
+        )
         selection_mode = _summary_mapping(payload.get("remote_exec_selection")).get("mode")
         if _summary_text(row["task_ref"]) and _summary_text(row["lane_id"]):
             for stamp in (mode, selection_mode):
@@ -807,14 +940,7 @@ def _ledger(runtime, budget, hours, ledger=None):
     def read(conn):
         # Columns and terminal states verified in shared_schema.HANDOFF_SCHEMA_SQL.
         # No bootstrap/migration or process-global configure_runtime call.
-        lanes = [
-            dict(row)
-            for row in conn.execute(
-                "SELECT * FROM worktree_lanes WHERE status NOT IN ('merged','closed','closed_stale') "
-                "OR julianday(updated_at) >= julianday(?) ORDER BY id LIMIT ?",
-                (cutoff, MAX_FILES + 1),
-            )
-        ]
+        lanes = read_display_lanes(conn, cutoff, MAX_FILES + 1)
         # Attribution is independent of the display window. An old terminal
         # lane can still identify an observed VM directory's repository.
         roots = [
@@ -896,8 +1022,13 @@ def _orca_nodes(state_dir, budget, ledger=None):
         dependencies = sorted(set(deps)) if isinstance(deps, list) and all(_summary_text(d) for d in deps) else None
         mode = row.get("remote_exec_mode")
         nodes[node_id] = dict(
-            _LANE_NODE_FIELDS, id=node_id, task_ref=task_ref, lane_id=None, node_kind=kind,
-            parent_id=_summary_text(row.get("parent_id")), depends_on=dependencies,
+            _LANE_NODE_FIELDS,
+            id=node_id,
+            task_ref=task_ref,
+            lane_id=None,
+            node_kind=kind,
+            parent_id=_summary_text(row.get("parent_id")),
+            depends_on=dependencies,
             remote_exec_mode=mode if mode in ("attached", "detached") else "unknown",
             orca_session_id=_summary_text(row.get("orca_session_id")),
         )
@@ -949,6 +1080,7 @@ def _dag_lane_mode(pass_modes, plan_node):
 
 
 def _project_dag(snapshot, session_nodes, lane_modes, budget):
+    project_id = snapshot["repos"][0]["project_id"]
     lanes = {(row["task_ref"], row["lane_id"]): row for row in snapshot["lanes"]}
     tasks = defaultdict(dict)
 
@@ -956,7 +1088,12 @@ def _project_dag(snapshot, session_nodes, lane_modes, budget):
         budget.check()
         key = (task_ref, lane_id)
         tasks[task_ref][node_id] = dict(
-            _LANE_NODE_FIELDS, id=node_id, task_ref=task_ref, lane_id=lane_id, depends_on=None,
+            _LANE_NODE_FIELDS,
+            id=node_id,
+            project_id=project_id,
+            task_ref=task_ref,
+            lane_id=lane_id,
+            depends_on=None,
             remote_exec_mode=_dag_lane_mode(lane_modes.get(key, ()), plan_node),
         )
 
@@ -984,7 +1121,7 @@ def _project_dag(snapshot, session_nodes, lane_modes, budget):
         if node_id not in tasks[task_ref]:
             add_lane(task_ref, lane_id, node_id, {})
     for node in session_nodes:
-        tasks[node["task_ref"]][node["id"]] = node
+        tasks[node["task_ref"]][node["id"]] = dict(node, project_id=project_id)
     for nodes in tasks.values():
         _rank_dag(nodes, budget)
 
@@ -1396,8 +1533,14 @@ def build_acx_bulkhead_summary(observation: Mapping | None = None, *, now: float
         and remainder["admission_verdict"] != "unknown"
     )
     observed_at, state, reason = _summary_quality(source, complete, now=now)
-    return dict(state=state, observed_at=observed_at, reserved=reserved, observed=observed,
-                vm_remainder=remainder, reason=_summary_text(source.get("reason")) or reason)
+    return dict(
+        state=state,
+        observed_at=observed_at,
+        reserved=reserved,
+        observed=observed,
+        vm_remainder=remainder,
+        reason=_summary_text(source.get("reason")) or reason,
+    )
 
 
 def _reclaim_item(value):
@@ -1407,11 +1550,24 @@ def _reclaim_item(value):
     size = _summary_count(item.get("bytes"))
     age = _summary_number(item.get("age_seconds"))
     custody = item.get("custody_state")
-    if (key is None or location not in ("vm_sandbox", "local_worktree", "expired_lease")
-            or size is None or age is None or custody not in ("auto_reclaimable", "custody_held")):
+    size_unknown = "bytes" in item and item["bytes"] is None
+    if (
+        key is None
+        or location not in ("vm_sandbox", "local_worktree", "expired_lease")
+        or (size is None and not size_unknown)
+        or age is None
+        or custody not in ("auto_reclaimable", "custody_held")
+    ):
         return None
-    return dict(key=key, location=location, bytes=size, age_seconds=age, custody_state=custody,
-                hold_reason=_summary_text(item.get("hold_reason")), task_ref=_summary_text(item.get("task_ref")))
+    return dict(
+        key=key,
+        location=location,
+        bytes=size,
+        age_seconds=age,
+        custody_state=custody,
+        hold_reason=_summary_text(item.get("hold_reason")),
+        task_ref=_summary_text(item.get("task_ref")),
+    )
 
 
 def build_reclaim_custody_summary(observation: Mapping | None = None, *, now: float | None = None) -> dict:
@@ -1420,15 +1576,20 @@ def build_reclaim_custody_summary(observation: Mapping | None = None, *, now: fl
     Totals and rates require producer observations. An unavailable item list
     is null, and a confirmed empty list is []. Valid rows survive a bad peer
     with unknown overall coverage. Ambiguous duplicate identities are omitted.
+    Rows with unmeasured sizes use an additive field for v1 decoder compatibility.
     """
     now = time.time() if now is None else now
     source = _summary_mapping(observation)
     raw_items = source.get("items")
-    items = None
-    if isinstance(raw_items, list):
-        rows = [row for row in map(_reclaim_item, raw_items) if row is not None]
-        key_counts = Counter(row["key"] for row in rows)
-        items = [row for row in rows if key_counts[row["key"]] == 1]
+    raw_unmeasured = source.get("unmeasured_items")
+    items_observed = isinstance(raw_items, list)
+    rows = [row for row in map(_reclaim_item, raw_items if items_observed else ()) if row is not None]
+    if isinstance(raw_unmeasured, list):
+        rows.extend(row for row in map(_reclaim_item, raw_unmeasured) if row is not None and row["bytes"] is None)
+    key_counts = Counter(row["key"] for row in rows)
+    unique_rows = [row for row in rows if key_counts[row["key"]] == 1]
+    items = [row for row in unique_rows if row["bytes"] is not None] if items_observed else None
+    unmeasured_items = [row for row in unique_rows if row["bytes"] is None]
     measurements = dict(
         auto_reclaimable_bytes=_summary_count(source.get("auto_reclaimable_bytes")),
         custody_held_bytes=_summary_count(source.get("custody_held_bytes")),
@@ -1436,18 +1597,149 @@ def build_reclaim_custody_summary(observation: Mapping | None = None, *, now: fl
         disk_growth_bytes_per_hr=_summary_number(source.get("disk_growth_bytes_per_hr"), signed=True),
         reap_rate_bytes_per_hr=_summary_number(source.get("reap_rate_bytes_per_hr")),
     )
+    if any(row["bytes"] is None for row in rows):
+        measurements.update(auto_reclaimable_bytes=None, custody_held_bytes=None)
     complete = (
-        items is not None and len(items) == len(raw_items)
+        items is not None
+        and len(items) == len(raw_items)
+        and (raw_unmeasured is None or raw_unmeasured == [])
         and all(value is not None for value in measurements.values())
     )
     observed_at, state, _ = _summary_quality(source, complete, now=now)
-    return dict(state=state, observed_at=observed_at, items=items, **measurements)
+    summary = dict(state=state, observed_at=observed_at, items=items, **measurements)
+    if unmeasured_items:
+        summary["unmeasured_items"] = unmeasured_items
+    return summary
 
 
 _VM_SUMMARIES = {
     "acx_bulkhead": build_acx_bulkhead_summary,
     "reclaim_custody": build_reclaim_custody_summary,
 }
+
+
+def _inventory_reclaim_starved(reclaim):
+    alarms = reclaim.get("alarms")
+    if reclaim.get("state") == "known" and isinstance(alarms, list):
+        return "reclaim_starved" in alarms
+    return None
+
+
+def _inventory_bulkhead(vm):
+    psi = _summary_mapping(vm.get("psi"))
+
+    def pressure(axis):
+        return _summary_mapping(_summary_mapping(psi.get(axis)).get("some")).get("avg10")
+
+    ram = _summary_number(vm.get("mem_available_bytes"))
+    root_mounts = [row for row in vm.get("df") or () if _summary_mapping(row).get("mount") == "/"]
+    disk = _summary_number(root_mounts[0].get("available_bytes")) if len(root_mounts) == 1 else None
+    return dict(
+        observed_at=vm.get("observed_at"),
+        vm_remainder=dict(
+            cpu_available_cores=vm.get("cpu_cores"),
+            ram_available_mib=ram / 1024**2 if ram is not None else None,
+            disk_free_gib=disk / 1024**3 if disk is not None else None,
+            cpu_psi_some=pressure("cpu"),
+            mem_psi_some=pressure("memory"),
+            io_psi_some=pressure("io"),
+            reclaim_starved=_inventory_reclaim_starved(_summary_mapping(vm.get("reclaim"))),
+        ),
+    )
+
+
+def _inventory_custody(vm):
+    """Collect raw custody evidence for the shared summary normalizer."""
+    reclaim = _summary_mapping(vm.get("reclaim"))
+    sandboxes = vm.get("sandboxes") or ()
+    held = vm.get("held_job_dirs") or ()
+    processes = vm.get("processes")
+    if not isinstance(processes, list):
+        processes = None
+    processes_known = vm.get("processes_state") == "known" and processes is not None
+    live_sandboxes, live_cwds = set(), set()
+    for process in processes or ():
+        if not isinstance(process, dict):
+            processes_known = False
+            continue
+        paths = process.get("sandboxes")
+        if not isinstance(paths, list):
+            processes_known = False
+            # A scalar path still supplies positive evidence of a live process.
+            paths = (paths,)
+        for path in paths:
+            if _summary_text(path) is None:
+                processes_known = False
+                continue
+            live_sandboxes.update((path, Path(path).name))
+        if cwd := _summary_text(process.get("cwd")):
+            live_cwds.add(cwd)
+    sizes = defaultdict(set)
+    for sandbox in sandboxes:
+        path = _summary_text(sandbox.get("path"))
+        size = _summary_count(sandbox.get("bytes"))
+        if path is not None and size is not None and sandbox.get("bytes_state") == "known":
+            sizes[path].add(size)
+
+    def item(row, custody, *, age, reason):
+        key = _summary_text(row.get("path"))
+        size = _summary_count(row.get("bytes")) if row.get("bytes_state") == "known" else None
+        if size is None and len(sizes.get(key, ())) == 1:
+            size = next(iter(sizes[key]))
+        return dict(
+            key=key,
+            location="vm_sandbox",
+            bytes=size,
+            age_seconds=age,
+            custody_state=custody,
+            hold_reason=reason,
+            task_ref=_summary_text(row.get("task_ref")),
+        )
+
+    items = [
+        item(row, "custody_held", age=row.get("age_seconds"), reason=row.get("reason"))
+        for row in held
+        if (_summary_text(row.get("verdict")) or "").startswith("hold_")
+    ]
+    held_paths = {row["key"] for row in items}
+    for row in sandboxes:
+        path = row["path"]
+        if path in held_paths:
+            continue
+        holder = row.get("lock_holder_alive")
+        dirty = row.get("git_dirty")
+        sandbox_prefix = path.rstrip("/") + "/"
+        live_process = (
+            path in live_sandboxes
+            or Path(path).name in live_sandboxes
+            or path in live_cwds
+            or any(cwd.startswith(sandbox_prefix) for cwd in live_cwds)
+        )
+        reasons = (
+            (holder == "yes", "lock_holder_alive"),
+            (live_process, "live_process"),
+            (dirty == "yes", "git_dirty"),
+            (holder != "no", "lock_holder_unknown"),
+            (dirty != "no", "git_dirty_unknown"),
+            (not processes_known, "process_census_unknown"),
+        )
+        reason = next((code for condition, code in reasons if condition), None)
+        explicitly_held = row.get("custody_state") == "custody_held"
+        if explicitly_held:
+            reason = _summary_text(row.get("hold_reason")) or reason
+        custody = "custody_held" if explicitly_held or reason else "auto_reclaimable"
+        items.append(item(row, custody, age=row.get("marker_age_seconds"), reason=reason))
+    return dict(
+        state="partial",
+        observed_at=vm.get("observed_at"),
+        items=items if items or vm.get("held_job_dirs_state") == "known" else None,
+        reclaim_starved=_inventory_reclaim_starved(reclaim),
+        **{
+            key: reclaim.get(key)
+            for key in ("auto_reclaimable_bytes", "custody_held_bytes", "disk_growth_bytes_per_hr", "reap_rate_bytes_per_hr")
+            if reclaim.get("state") == "known"
+        },
+    )
 
 
 def _vm_document(doc, rc, *, cached=False):
@@ -1511,16 +1803,35 @@ def _vm_document(doc, rc, *, cached=False):
         root = value.get("sandbox_root")
         excluded = value.get("excluded")
         return (
-            value.get("scope") == "own_uid" and value.get("foreign_uid_domain") == "not_observed"
-            and all(integer(value.get(key)) for key in (
-                "uid", "own_uid_tasks", "cwd_known", "unclassified_opaque", "exited_during_scan", "foreign_uid_tasks"))
+            value.get("scope") == "own_uid"
+            and value.get("foreign_uid_domain") == "not_observed"
+            and all(
+                integer(value.get(key))
+                for key in (
+                    "uid",
+                    "own_uid_tasks",
+                    "cwd_known",
+                    "unclassified_opaque",
+                    "exited_during_scan",
+                    "foreign_uid_tasks",
+                )
+            )
             and isinstance(excluded, dict)
-            and all(key in ("user_manager", "ssh_session_daemon", "gpg_agent") and integer(count)
-                    for key, count in excluded.items())
+            and all(
+                key in ("user_manager", "ssh_session_daemon", "gpg_agent") and integer(count)
+                for key, count in excluded.items()
+            )
             and "sandbox_root" in value
-            and (root is None or (isinstance(root, dict) and integer(root.get("owner_uid"))
-                 and isinstance(root.get("mode"), str) and len(root["mode"]) == 4
-                 and all(c in "01234567" for c in root["mode"])))
+            and (
+                root is None
+                or (
+                    isinstance(root, dict)
+                    and integer(root.get("owner_uid"))
+                    and isinstance(root.get("mode"), str)
+                    and len(root["mode"]) == 4
+                    and all(c in "01234567" for c in root["mode"])
+                )
+            )
         )
 
     def receipt_timestamp(value):
@@ -1539,7 +1850,9 @@ def _vm_document(doc, rc, *, cached=False):
             return isinstance(value.get("reason"), str) and bool(value["reason"])
         counts, alarms = value.get("counts"), value.get("alarms")
         return (
-            value.get("state") == "known" and "reason" in value and value["reason"] is None
+            value.get("state") == "known"
+            and "reason" in value
+            and value["reason"] is None
             and value.get("source") == "~/.local/state/workbay/vm-reclaim/last-run.json"
             and value.get("outcome") in ("ok", "degraded", "error")
             and value.get("trigger") in ("timer", "headroom", "manual")
@@ -1547,13 +1860,20 @@ def _vm_document(doc, rc, *, cached=False):
             and receipt_timestamp(value["finished_at"]) <= time.time()
             and _number(value.get("age_seconds"))
             and all(integer(value.get(key)) for key in ("reclaimed", "recovered", "bytes_freed"))
-            and all(key in value and (value[key] is None or integer(value[key]))
-                    for key in ("df_free_before", "df_free_after"))
-            and isinstance(counts, dict) and all(isinstance(k, str) and integer(v) for k, v in counts.items())
-            and "starved" in value and (value["starved"] is None or isinstance(value["starved"], dict))
-            and isinstance(alarms, list) and all(isinstance(alarm, str) and alarm in (
-                "reaper_stale", "last_run_error", "recover_failed", "reclaim_starved", "census_exhausted")
-                for alarm in alarms)
+            and all(
+                key in value and (value[key] is None or integer(value[key]))
+                for key in ("df_free_before", "df_free_after")
+            )
+            and isinstance(counts, dict)
+            and all(isinstance(k, str) and integer(v) for k, v in counts.items())
+            and "starved" in value
+            and (value["starved"] is None or isinstance(value["starved"], dict))
+            and isinstance(alarms, list)
+            and all(
+                isinstance(alarm, str)
+                and alarm in ("reaper_stale", "last_run_error", "recover_failed", "reclaim_starved", "census_exhausted")
+                for alarm in alarms
+            )
             and value.get("alarms_scope") == "last_run_receipt"
         )
 
@@ -1681,11 +2001,18 @@ def _vm_freshness(vm):
 def _installed_remote_agent() -> Path | None:
     try:
         source = Path(__file__).resolve().parent.parent.parent
-        if source.parts[-3:] != ("packages", "mcp-workbay-orchestrator", "src"):
-            return None
-        script = _checked_path(source.parents[2] / "scripts/remote_agent.sh", "remote agent", directory=False)
+        if source.parts[-3:] == ("packages", "mcp-workbay-orchestrator", "src"):
+            candidate = source.parents[2] / "scripts/remote_agent.sh"
+        else:
+            package = util.find_spec("workbay_system")
+            package_dir = source / "workbay_system"
+            # The tool installs both wheels together. Verify the import is from that installation.
+            if package is None or package.origin is None or Path(package.origin).resolve().parent != package_dir:
+                return None
+            candidate = package_dir / "payload/scripts/remote_agent.sh"
+        script = _checked_path(candidate, "remote agent", directory=False)
         return script if script.is_file() else None
-    except (OSError, RuntimeError, ValueError):
+    except (ImportError, OSError, RuntimeError, ValueError):
         return None
 
 
@@ -1699,7 +2026,13 @@ def collect_vm_inventory(root, *, runner=subprocess.run, timeout_s=30) -> dict:
     try:
         if runner is _NATIVE_VM_RUNNER:
             # The transport finds its Git and VM configuration from cwd.
-            result = _run_vm_command(argv, timeout=timeout_s, cwd=script.parent.parent)
+            cwd = script.parent.parent
+            if cwd.parent == Path(__file__).resolve().parents[2] / "workbay_system":
+                with suppress(OSError, RuntimeError, TypeError, ValueError):
+                    workspace = _checked_path(Path(root).resolve(), "workspace root", directory=True)
+                    if workspace.is_dir():
+                        cwd = workspace
+            result = _run_vm_command(argv, timeout=timeout_s, cwd=cwd)
         else:
             result = runner(argv, capture_output=True, text=True, check=False, timeout=timeout_s)
         if result.returncode not in (0, 3):
@@ -1732,16 +2065,29 @@ def _start_vm_observer(root, runner, deadline):
                 else _vm_unknown("timeout")
             )
             now = time.time()
-            result.update(vm=observation, **{
-                key: normalize(observation.get(key), now=now) for key, normalize in _VM_SUMMARIES.items()
-            })
+            bulkhead = observation.get("acx_bulkhead")
+            custody = observation.get("reclaim_custody")
+            if observation.get("state") in ("fresh", "partial"):
+                if "acx_bulkhead" not in observation:
+                    bulkhead = _inventory_bulkhead(observation)
+                if "reclaim_custody" not in observation:
+                    custody = _inventory_custody(observation)
+            result.update(
+                vm=observation,
+                acx_bulkhead=build_acx_bulkhead_summary(bulkhead, now=now),
+                reclaim_custody=build_reclaim_custody_summary(custody, now=now),
+            )
         except Exception as exc:
             result["vm"] = _vm_unknown(type(exc).__name__)
         finally:
             _VM_OBSERVER_SLOT.release()
             done.set()
 
-    threading.Thread(target=run, name="workbay-fleet-vm-observer", daemon=True).start()
+    try:
+        threading.Thread(target=run, name="workbay-fleet-vm-observer", daemon=True).start()
+    except BaseException:
+        _VM_OBSERVER_SLOT.release()
+        raise
     return done, result
 
 
@@ -1762,7 +2108,7 @@ def _apply_vm_headline(snapshot):
         # Named facet gaps do not erase the VM's measured fresh evidence.
         # An unavailable/aged VM or failed host collection still stays UNKNOWN.
         state = "partial" if vm_state in ("fresh", "partial") else "unknown"
-        snapshot.update(partial=True, state=state if snapshot["state"] == "fresh" else snapshot["state"])
+        snapshot.update(partial=True, state=state if snapshot["state"] in ("fresh", "partial") else snapshot["state"])
         snapshot["limits_hit"] = sorted(set(snapshot.get("limits_hit", [])) | reasons)
     return snapshot
 
@@ -1779,11 +2125,12 @@ def _snapshot_seed(root, *, hours, census_days, vm):
         partial=False,
         limits_hit=[],
         lanes=[],
+        repos=[primary_group(root)],
         passes=[],
         passes_quantity="exact",
         admission=dict(_unknown(), decision="unknown", held_slots=None, stock="not_evaluated"),
         host=dict(_unknown(), identity=None, disk=[], policy=_unknown()),
-        spool=dict(_unknown(), families={}, quantity="lower_bound"),
+        spool=dict(_unknown(), partial=True, families={}, quantity="lower_bound"),
         ledger=_unknown(),
         turn_metrics=[],
         **{key: normalize() for key, normalize in _VM_SUMMARIES.items()},
@@ -1807,11 +2154,18 @@ def build_snapshot(root, *, hours=24, census_days=7, vm=True, runner=subprocess.
     started = time.monotonic()
     budget_s = REFRESH_SECONDS if ledger is None or ledger.budget_s is None else min(REFRESH_SECONDS, ledger.budget_s)
     deadline = started + budget_s
-    vm_observer = _start_vm_observer(root, runner, deadline) if vm else None
+    vm_deadline = plan_deadline = dag_deadline = deadline
+    reserve_later_phases = budget_s >= 15.0
+    if reserve_later_phases:
+        vm_deadline -= _POST_VM_RESERVE_SECONDS
+        dag_deadline -= min(REPO_SECONDS, _POST_VM_RESERVE_SECONDS / 2)
+        plan_deadline = dag_deadline - _DAG_RESERVE_SECONDS
+    vm_observer = _start_vm_observer(root, runner, vm_deadline) if vm else None
     seed = _snapshot_seed(root, hours=hours, census_days=census_days, vm=vm)
 
     # Unpinned collection keeps the helpers' original call signatures.
     pinned = () if ledger is None else (ledger,)
+    pass_records, plan_records, dag_records = _RecordBytes(), _RecordBytes(), _RecordBytes()
 
     def collect(budget, publish):
         # A pinned collection never re-resolves the ledger by pathname.
@@ -1821,28 +2175,34 @@ def build_snapshot(root, *, hours=24, census_days=7, vm=True, runner=subprocess.
         publish(dispatch_defaults=_dispatch_defaults(root, budget))
         admission = _admission(root, budget, *pinned)
         publish(admission=admission, host=admission.get("host", seed["host"]))
-        entries = _entries(state_dir, budget, *pinned)
-        passes, owners, lane_modes = _passes(state_dir, entries, budget, hours, *pinned)
-        publish(passes=passes, _lane_modes=lane_modes)
         lanes, metrics, source = _ledger(runtime, budget, hours, *pinned)
-        by_lane = {}
-        for row in passes:
-            by_lane.setdefault((row.get("task_ref"), row.get("lane_id")), []).append(row["pass_id"])
         metrics_by_lane = {}
         for metric in metrics:
             metrics_by_lane.setdefault((metric.get("task_ref"), metric.get("lane_id")), []).append(metric)
         for lane in lanes:
             budget.check()
             key = (lane["task_ref"], lane["lane_id"])
+            now = time.time()
+            updated_at = lane.get("updated_at")
+            updated = _timestamp(updated_at)
+            updated_age = now - updated if updated is not None else None
+            valid_updated_age = updated_age is not None and math.isfinite(updated_age) and updated_age >= 0
             lane.update(
                 _LANE_NODE_FIELDS,
-                pass_ids=by_lane.get(key, []), observed_at=lane.get("updated_at"), state=_state(lane.get("updated_at"))
+                pass_ids=None,
+                observed_at=updated_at,
+                state=_state(updated_at, now=now),
             )
-            updated = _timestamp(lane.get("updated_at"))
-            lane.update(last_updated_at=lane.get("updated_at"), time_basis="updated_at",
-                        last_updated_at_quality="known" if updated is not None else "unknown",
-                        last_updated_age_seconds=max(0, time.time() - updated) if updated is not None else None,
-                        waiting_since=None, waiting_since_quality="unknown", merged_at=None, merged_at_quality="unknown")
+            lane.update(
+                last_updated_at=updated_at,
+                time_basis="updated_at",
+                last_updated_at_quality="known" if valid_updated_age else "unknown",
+                last_updated_age_seconds=updated_age if valid_updated_age else None,
+                waiting_since=None,
+                waiting_since_quality="unknown",
+                merged_at=None,
+                merged_at_quality="unknown",
+            )
             lane_metrics = metrics_by_lane.get(key, [])
             values = [m.get("total_tokens") for m in lane_metrics]
             known = [v for v in values if isinstance(v, int) and v >= 0]
@@ -1853,29 +2213,100 @@ def build_snapshot(root, *, hours=24, census_days=7, vm=True, runner=subprocess.
                 quantity="exact" if values and len(known) == len(values) else "lower_bound",
                 observed_at=source["observed_at"],
             )
-        source = dict(source, complete=source["state"] == "fresh" and _state(source.get("observed_at")) == "fresh"
-                      and "db_rows" not in budget.issues and source.get("complete", True))
-        publish(lanes=lanes, ledger=source, turn_metrics=metrics)
-        active_lane_keys = {(row["task_ref"], row["lane_id"]) for row in lanes if row["status"] not in _TERMINAL_LANES}
-        for row in passes:
-            key = (row.get("task_ref"), row.get("lane_id"))
-            for directory in row["remote_exec_dirs"]:
-                if key in active_lane_keys:
-                    owners[directory] = "nonterminal"
-                elif (
-                    row.get("terminality") == "terminal"
-                    and source["state"] == "fresh"
-                    and source["complete"]
-                    and row.get("link_complete")
-                ):
-                    owners[directory] = "terminal"
-        publish(spool=_census(state_dir, entries, budget, census_days, owners, *pinned))
+        source = dict(
+            source,
+            complete=source["state"] == "fresh"
+            and _state(source.get("observed_at")) == "fresh"
+            and "db_rows" not in budget.issues
+            and source.get("complete", True),
+        )
+        repo = primary_group(root, lanes=lanes, passes=[], complete=source["complete"])
+        publish(lanes=lanes, ledger=source, turn_metrics=metrics, repos=[repo])
+
+        # Pass discovery shares the VM cutoff so the spool cannot take the time
+        # reserved for plan, DAG and repository reads. Scale down for short refreshes.
+        remaining = vm_deadline - time.monotonic()
+        remaining = min(PASS_SECONDS, remaining if reserve_later_phases else remaining * 0.9)
+        if remaining > 0:
+
+            def collect_passes(pass_budget, publish_passes):
+                # Let cooperative expiry publish any available listing before the watchdog returns.
+                pass_budget.deadline = min(pass_budget.deadline, vm_deadline) - min(0.05, remaining / 10)
+                try:
+                    entries = _entries(state_dir, pass_budget, *pinned)
+                    # A listing that finishes after detachment cannot start reading records.
+                    if not publish_passes(entries=entries, entry_issues=set(pass_budget.issues), reads_records=True):
+                        return
+                    passes, owners, lane_modes = _passes(state_dir, entries, pass_budget, hours, *pinned)
+                    publish_passes(passes=passes, owners=owners, lane_modes=lane_modes)
+                except TimeoutError:
+                    pass_budget.issues.add("deadline")
+
+            history = _bounded(
+                {}, collect_passes, remaining, slot=_PASS_OBSERVER_SLOT,
+                bytes_before=budget.bytes_read, record_bytes=pass_records,
+            )
+        else:
+            history = {"limits_hit": ["deadline"]}
+
+        pass_limits = set(history["limits_hit"])
+        timeout_issues = {"deadline", "TimeoutError"}
+        if pass_limits & timeout_issues:
+            pass_limits.difference_update(timeout_issues)
+            pass_limits.add("passes_deadline")
+        truncated = pass_limits & {"passes_deadline", "files"}
+        entry_issues = (history.get("entry_issues", pass_limits) - timeout_issues) | truncated
+        owners: dict[str, str] = history.get("owners", {}).copy()
+        pass_parts = {}
+        if "passes" in history:
+            passes = history["passes"]
+            active_lane_keys = {
+                (row["task_ref"], row["lane_id"]) for row in lanes if row["status"] not in TERMINAL_LANE_STATUSES
+            }
+            by_lane: defaultdict[tuple[str | None, str | None], list[str]] = defaultdict(list)
+            for row in passes:
+                budget.check()
+                key = (row.get("task_ref"), row.get("lane_id"))
+                by_lane[key].append(row["pass_id"])
+                for directory in row["remote_exec_dirs"]:
+                    if key in active_lane_keys:
+                        owners[directory] = "nonterminal"
+                    elif (
+                        not truncated
+                        and row.get("terminality") == "terminal"
+                        and source["state"] == "fresh"
+                        and source["complete"]
+                        and row.get("link_complete")
+                    ):
+                        owners[directory] = "terminal"
+            lanes = [
+                dict(lane, pass_ids=by_lane.get((lane["task_ref"], lane["lane_id"]), None if truncated else []))
+                for lane in lanes
+            ]
+            repo = primary_group(root, lanes=lanes, passes=passes, complete=source["complete"])
+            pass_parts = dict(passes=passes, _lane_modes=history["lane_modes"], lanes=lanes, repos=[repo])
+        publish(
+            **pass_parts,
+            _byte_budget_held=history.get("_byte_budget_held", False),
+            _pass_limits=pass_limits,
+            _spool_inputs=(state_dir, history.get("entries", []), owners, entry_issues),
+        )
 
     snapshot = _bounded(seed, collect, max(0, deadline - time.monotonic()))
+    collect_nonpass_bytes = snapshot.get("bytes_parsed", 0)
+    pass_bytes, pass_active = pass_records.sample()
+    byte_budget_held = snapshot.pop("_byte_budget_held", False) or pass_active
     lane_modes = snapshot.pop("_lane_modes", {})
+    spool_inputs = snapshot.pop("_spool_inputs", None)
+    if pass_limits := snapshot.pop("_pass_limits", None):
+        snapshot.update(
+            partial=True, passes_quantity="lower_bound", limits_hit=sorted(set(snapshot["limits_hit"]) | pass_limits)
+        )
+        if snapshot["state"] == "fresh":
+            snapshot["state"] = "partial" if "passes_deadline" in pass_limits else "unknown"
     if vm_observer:
         done, result = vm_observer
-        done.wait(max(0, deadline - time.monotonic()))
+        done.wait(max(0, vm_deadline - time.monotonic()))
         if done.is_set():
             snapshot.update(result)
         else:
@@ -1886,22 +2317,35 @@ def build_snapshot(root, *, hours=24, census_days=7, vm=True, runner=subprocess.
         snapshot["vm"] = _vm_unknown()
     # OBS-07 S2: a derived plan projection rebuilt from its sources after the
     # VM observation it joins, inside the same absolute deadline. Never cached.
+    bytes_before_plan = collect_nonpass_bytes + pass_bytes
     snapshot["plan"] = dict(
-        version=1, state="unknown", partial=True, limits_hit=["deadline"], sources=[],
-        observed_at=None, bytes_parsed=0, tasks=[],
+        version=1,
+        state="unknown",
+        partial=True,
+        limits_hit=["deadline"],
+        sources=[],
+        observed_at=None,
+        bytes_parsed=0,
+        tasks=[],
     )
-    if time.monotonic() < deadline:
+    remaining = plan_deadline - time.monotonic()
+    if remaining > 0:
         completed = {}
 
         def collect_plan(budget, publish):
             # Module initialization is observation work too. Keep it inside
             # the watchdog and never give a late phase a new absolute bound.
-            budget.deadline = min(budget.deadline, deadline)
+            budget.deadline = min(budget.deadline, plan_deadline)
             budget.check()
             from .fleet_plan import collect_plan_projection
 
+            if not publish(reads_records=True):
+                return
             plan = collect_plan_projection(
-                root, vm=snapshot["vm"], budget=budget, publish=lambda value: publish(**value),
+                root,
+                vm=snapshot["vm"],
+                budget=budget,
+                publish=lambda value: publish(**value),
                 **({} if ledger is None else {"runtime": _PINNED_PLAN_RUNTIME}),
             )
             if plan["partial"]:
@@ -1909,37 +2353,102 @@ def build_snapshot(root, *, hours=24, census_days=7, vm=True, runner=subprocess.
             publish(**plan)
             completed["state"] = plan["state"]
 
-        plan = _bounded(snapshot["plan"], collect_plan, max(0, deadline - time.monotonic()))
+        plan = _bounded(
+            snapshot["plan"],
+            collect_plan,
+            remaining,
+            slot=_PLAN_OBSERVER_SLOT,
+            bytes_before=MAX_TOTAL_BYTES if byte_budget_held else bytes_before_plan,
+            record_bytes=plan_records,
+        )
+        byte_budget_held = plan.pop("_byte_budget_held", False) or byte_budget_held
         if ledger is not None:
             plan = _report_pinned_plan_paths(plan, ledger)
         # Collection duration is not part of the projected picture.
         plan.pop("elapsed_s", None)
-        if completed and "deadline" not in plan["limits_hit"]:
+        if "deadline" not in plan["limits_hit"] and completed:
             plan["state"] = completed["state"]
         snapshot["plan"] = plan
 
     snapshot.update(nodes=[], orca_sessions=_unknown("deadline"))
-    bytes_before_dag = snapshot.get("bytes_parsed", 0) + snapshot["plan"].get("bytes_parsed", 0)
-    dag = dict(partial=True, limits_hit=["deadline"], bytes_parsed=bytes_before_dag)
-    remaining = deadline - time.monotonic()
+    bytes_before_dag = bytes_before_plan + snapshot["plan"]["bytes_parsed"]
+    dag = dict(partial=True, limits_hit=["deadline"], bytes_parsed=0)
+    remaining = dag_deadline - time.monotonic()
     if remaining > 0:
+        dag_snapshot = snapshot.copy()
+
         def collect_dag(budget, publish):
-            budget.deadline = min(budget.deadline, deadline)
-            budget.bytes_read = bytes_before_dag
-            session_nodes, source = _orca_nodes(snapshot.get("state_dir"), budget, *pinned)
-            publish(bytes_parsed=budget.bytes_read, limits_hit=sorted(budget.issues))
-            nodes, lanes = _project_dag(snapshot, session_nodes, lane_modes, budget)
+            budget.deadline = min(budget.deadline, dag_deadline)
+            if not publish(reads_records=True):
+                return
+            session_nodes, source = _orca_nodes(dag_snapshot.get("state_dir"), budget, *pinned)
+            publish(limits_hit=sorted(budget.issues))
+            nodes, lanes = _project_dag(dag_snapshot, session_nodes, lane_modes, budget)
             publish(nodes=nodes, lanes=lanes, orca_sessions=source)
 
-        dag = _bounded(dag, collect_dag, remaining)
+        dag = _bounded(
+            dag,
+            collect_dag,
+            remaining,
+            slot=_DAG_OBSERVER_SLOT,
+            bytes_before=MAX_TOTAL_BYTES if byte_budget_held else bytes_before_dag,
+            record_bytes=dag_records,
+        )
     if "orca_sessions" in dag:
         snapshot.update(nodes=dag["nodes"], lanes=dag["lanes"], orca_sessions=dag["orca_sessions"])
     elif dag["limits_hit"]:
         snapshot["orca_sessions"] = _unknown(dag["limits_hit"][0])
-    snapshot["bytes_parsed"] = dag["bytes_parsed"]
     if dag["partial"]:
         snapshot["partial"] = True
         snapshot["limits_hit"] = sorted(set(snapshot["limits_hit"]).union(dag["limits_hit"]))
+        if snapshot["state"] == "fresh":
+            snapshot["state"] = "partial"
+
+    remaining = min(REPO_SECONDS, deadline - time.monotonic())
+    if remaining > 0:
+        def collect_repos(budget, publish):
+            collect_repo_groups(
+                root, snapshot, cutoff=_iso(time.time() - hours * 3600), max_rows=MAX_FILES,
+                deadline=min(budget.deadline, deadline), publish=publish,
+            )
+
+        groups = _bounded(dict(repos=snapshot["repos"]), collect_repos, remaining)
+        snapshot["repos"] = groups["repos"]
+        if siblings := groups.get("sibling_repos"):
+            snapshot["sibling_repos"] = siblings
+        if groups["partial"]:
+            limits = {"repos_deadline" if "deadline" in issue else issue for issue in groups["limits_hit"]}
+            snapshot.update(partial=True, limits_hit=sorted(set(snapshot["limits_hit"]) | limits))
+            if snapshot["state"] == "fresh":
+                snapshot["state"] = "partial"
+
+    if spool_inputs is not None:
+        state_dir, entries, owners, entry_issues = spool_inputs
+        spool = _snapshot_spool(state_dir, entries, owners, entry_issues, census_days, deadline, *pinned)
+        snapshot["spool"] = spool
+        if spool["partial"]:
+            snapshot.update(
+                partial=True,
+                limits_hit=sorted(set(snapshot["limits_hit"]).union(spool["limits_hit"])),
+            )
+            if snapshot["state"] == "fresh":
+                snapshot["state"] = "partial"
+
+    # A detached read can finish while later phases run. Sample without waiting
+    # and keep the deadline visible for any counter that can still increase.
+    pass_bytes, pass_active = pass_records.sample()
+    plan_bytes, plan_active = plan_records.sample()
+    dag_bytes, dag_active = dag_records.sample()
+    snapshot["plan"] = dict(snapshot["plan"], bytes_parsed=plan_bytes)
+    snapshot["bytes_parsed"] = collect_nonpass_bytes + pass_bytes + plan_bytes + dag_bytes
+    active_limits = set()
+    if pass_active:
+        active_limits.add("passes_deadline")
+        snapshot["passes_quantity"] = "lower_bound"
+    if plan_active or dag_active:
+        active_limits.add("deadline")
+    if active_limits:
+        snapshot.update(partial=True, limits_hit=sorted(set(snapshot["limits_hit"]) | active_limits))
         if snapshot["state"] == "fresh":
             snapshot["state"] = "partial"
     snapshot["elapsed_s"] = time.monotonic() - started
@@ -2127,8 +2636,10 @@ def _report_pinned_plan_paths(plan, ledger):
     sources = []
     for row in plan.get("sources", []):
         path = row.get("path") if isinstance(row, dict) else None
-        if path == str(_PINNED_PLAN_RUNTIME.db_path) or path == jobs or (
-            isinstance(path, str) and path.startswith(jobs + "/")
+        if (
+            path == str(_PINNED_PLAN_RUNTIME.db_path)
+            or path == jobs
+            or (isinstance(path, str) and path.startswith(jobs + "/"))
         ):
             row = dict(row, path=str(ledger.directory / path))
         sources.append(row)
@@ -2172,13 +2683,28 @@ def _pinned_child_unknown(root, ledger, reason, *, started, hours, census_days, 
     unknown.update(
         # The parent verified the pinned ledger; only its observation is unknown.
         ledger=dict(unknown["ledger"], path=str(ledger.directory / "handoff.db")),
-        state="unknown", partial=True, passes_quantity="lower_bound", limits_hit=["collector_failed"],
-        reason=reason, state_dir=str(ledger.directory), vm=_vm_unknown("collector_failed" if vm else "not_observed"),
-        plan=dict(version=1, state="unknown", partial=True, limits_hit=["collector_failed"], sources=[],
-                  observed_at=None, bytes_parsed=0, tasks=[]),
-        nodes=[], orca_sessions=_unknown("collector_failed"),
+        state="unknown",
+        partial=True,
+        passes_quantity="lower_bound",
+        limits_hit=["collector_failed"],
+        reason=reason,
+        state_dir=str(ledger.directory),
+        vm=_vm_unknown("collector_failed" if vm else "not_observed"),
+        plan=dict(
+            version=1,
+            state="unknown",
+            partial=True,
+            limits_hit=["collector_failed"],
+            sources=[],
+            observed_at=None,
+            bytes_parsed=0,
+            tasks=[],
+        ),
+        nodes=[],
+        orca_sessions=_unknown("collector_failed"),
         # This process consumed no observation bytes; the child's are unknown.
-        bytes_parsed=0, elapsed_s=round(max(0.0, time.monotonic() - started), 3),
+        bytes_parsed=0,
+        elapsed_s=round(max(0.0, time.monotonic() - started), 3),
     )
     return unknown
 
@@ -2203,23 +2729,42 @@ def _collect_in_pinned_child(root, ledger, *, hours, census_days, vm, timeout_s=
     flags, env, paths = _isolated_collector_python()
     value = str(ledger.directory)
     env.pop("WORKBAY_FLEET_REFRESH_COLLECTION", None)
-    env.update({
-        "WORKBAY_HANDOFF_STATE_DIR": value if value == value.rstrip() else f"{value}{os.sep}.",
-        LEDGER_FD_ENV: str(ledger.fd),
-        LEDGER_DEV_INO_ENV: "{}:{}".format(*_identity(info)),
-        LEDGER_DISPLAY_DIR_ENV: value,
-        COLLECTION_BUDGET_ENV: repr(max(0.1, collect_until - min(_PINNED_CHILD_STARTUP_S, timeout_s / 8) - started)),
-    })
+    env.update(
+        {
+            "WORKBAY_HANDOFF_STATE_DIR": value if value == value.rstrip() else f"{value}{os.sep}.",
+            LEDGER_FD_ENV: str(ledger.fd),
+            LEDGER_DEV_INO_ENV: "{}:{}".format(*_identity(info)),
+            LEDGER_DISPLAY_DIR_ENV: value,
+            COLLECTION_BUDGET_ENV: repr(
+                max(0.1, collect_until - min(_PINNED_CHILD_STARTUP_S, timeout_s / 8) - started)
+            ),
+        }
+    )
     argv = [
-        sys.executable, *flags, "-c", _PINNED_COLLECTOR_MAIN, json.dumps(paths),
-        "--vm" if vm else "--no-vm", f"--hours={hours}", f"--census-days={census_days}",
-        "--json", "--no-cache", "--root", str(root),
+        sys.executable,
+        *flags,
+        "-c",
+        _PINNED_COLLECTOR_MAIN,
+        json.dumps(paths),
+        "--vm" if vm else "--no-vm",
+        f"--hours={hours}",
+        f"--census-days={census_days}",
+        "--json",
+        "--no-cache",
+        "--root",
+        str(root),
     ]
     reason = None
     try:
         child = subprocess.Popen(
-            argv, cwd="/", env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            pass_fds=(ledger.fd,), start_new_session=True,
+            argv,
+            cwd="/",
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            pass_fds=(ledger.fd,),
+            start_new_session=True,
         )
     except (OSError, ValueError) as exc:
         reason = f"collector_failed: {exc}"
@@ -2230,8 +2775,11 @@ def _collect_in_pinned_child(root, ledger, *, hours, census_days, vm, timeout_s=
                 stdout, stderr = child.communicate(timeout=max(0.1, collect_until - time.monotonic()))
             except (subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
                 interrupted = isinstance(exc, KeyboardInterrupt)
-                reason = "collector_failed: interrupted" if interrupted else \
-                    f"collector_failed: timeout: collector exceeded {timeout_s:g}s"
+                reason = (
+                    "collector_failed: interrupted"
+                    if interrupted
+                    else f"collector_failed: timeout: collector exceeded {timeout_s:g}s"
+                )
                 # SIGTERM first: the collector retires its own VM inventory groups.
                 _signal_pinned_child(child, signal.SIGTERM)
                 with suppress(subprocess.TimeoutExpired):
@@ -2270,8 +2818,11 @@ def _decode_pinned_document(stdout, deadline):
     def decode():
         try:
             snapshot = json.loads(stdout, parse_constant=_reject_constant)
-            if isinstance(snapshot, dict) and type(snapshot.get("schema_version")) is int \
-                    and snapshot["schema_version"] == 1:
+            if (
+                isinstance(snapshot, dict)
+                and type(snapshot.get("schema_version")) is int
+                and snapshot["schema_version"] == 1
+            ):
                 outcome["result"] = snapshot
             else:
                 outcome["result"] = "invalid_document: expected a schema_version 1 JSON object"
@@ -2430,7 +2981,10 @@ def _directory_key(fd):
 @contextmanager
 def _snapshot_writer_locks(fleet_fd, directory):
     lock_fd = os.open(
-        "snapshot.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=fleet_fd,
+        "snapshot.lock",
+        os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK,
+        0o600,
+        dir_fd=fleet_fd,
     )
     try:
         if not stat.S_ISREG(os.fstat(lock_fd).st_mode):
@@ -2537,7 +3091,9 @@ def pinned_snapshot_ledger(root):
 MAX_BRIEF_BYTES = 64 * 1024
 MAX_SUMMARIES = 50
 MAX_SUMMARY_CHARS = 600
-SUMMARY_MODEL = model_routing.MODEL_ROUTING_DEFAULTS["fleet_summary"]  # Declared coordinator route; import is not provider telemetry.
+SUMMARY_MODEL = model_routing.MODEL_ROUTING_DEFAULTS[
+    "fleet_summary"
+]  # Declared coordinator route; import is not provider telemetry.
 
 
 def _read_ledger_file(parent_fd, path, *, limit):

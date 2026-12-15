@@ -42,9 +42,9 @@ class EmbeddingsRuntimeCapability(NamedTuple):
 
 
 # Mirror the verified-embeddings launcher contract in scripts/hooks/_native_runtime.py
-# (and its workbay-system payload twin): every MCP console needs onnxruntime.
+# (and its workbay-system payload twin) for every MCP console.
 GITONLY_EMBEDDINGS_CAPABILITY = EmbeddingsRuntimeCapability(
-    package="mcp-workbay-handoff", extras=("embeddings",), modules=("onnxruntime",)
+    package="mcp-workbay-handoff", extras=("embeddings",), modules=("numpy", "onnxruntime", "tokenizers")
 )
 
 # Front-door tool whose uv-receipt.toml pins the whole git-sourced closure when
@@ -756,12 +756,13 @@ def git_pin_from_member_specs(member_specs: Mapping[str, str]) -> tuple[str, str
 
 
 def member_specs_from_uv_receipt(
-    receipt_path: Path | None = None,
+    receipt_path: Path | Mapping[str, object] | None = None,
     *,
     tools_root: Path | None = None,
 ) -> dict[str, str] | None:
     """Build member specs from the front-door tool's grounded ``uv-receipt.toml``.
 
+    Accepts a path or a parsed TOML snapshot when the caller already read it.
     The receipt records the exact git URL+rev (or local directory) used to install
     each ``--with`` member of ``workbay``. That is the only package-mode pin that
     is *not* a reconstructed guess: hardcoding the public repo URL or deriving a
@@ -775,17 +776,16 @@ def member_specs_from_uv_receipt(
     synthesized from the single shared git base when absent (orchestrator
     ``[bridge]`` extra) — never by majority vote.
     """
-    path = (
-        Path(receipt_path)
-        if receipt_path is not None
-        else front_door_uv_receipt_path(tools_root=tools_root)
-    )
-    if not path.is_file():
-        return None
-    try:
-        data = tomllib.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
-        return None
+    if isinstance(receipt_path, Mapping):
+        data = receipt_path
+    else:
+        path = Path(receipt_path) if receipt_path is not None else front_door_uv_receipt_path(tools_root=tools_root)
+        if not path.is_file():
+            return None
+        try:
+            data = tomllib.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+            return None
     tool = data.get("tool")
     if not isinstance(tool, dict):
         return None
@@ -971,6 +971,15 @@ def _require_declared_fastmcp_requirement(
     )
 
 
+def _requirement_with_extras(package: str, spec: str, extras: tuple[str, ...]) -> str:
+    if not extras:
+        return spec
+    source = spec.removeprefix(f"{package} @ ")
+    if Path(source).is_absolute():
+        source = Path(source).as_uri()
+    return f"{package}[{','.join(extras)}] @ {source}"
+
+
 def build_uv_tool_install_argv(
     *,
     package: str,
@@ -980,6 +989,7 @@ def build_uv_tool_install_argv(
     force: bool = True,
     package_extras: tuple[str, ...] = (),
     member_extras: Mapping[str, tuple[str, ...]] | None = None,
+    fastmcp_requirement: str | None = None,
 ) -> list[str]:
     # Trust boundary: argv is the *trusted* side. Credentials in from_spec /
     # member_specs are REQUIRED here so ``uv tool install`` can clone a private
@@ -1010,26 +1020,19 @@ def build_uv_tool_install_argv(
     # Carry the declared FastMCP specifier on the install command itself.
     # ``--with`` (not ``--constraint``) is the existing extra-requirement
     # mechanism on this argv; a constraint file would hide the pin off-argv.
-    argv.extend(["--with", _require_declared_fastmcp_requirement(member_specs)])
+    argv.extend(["--with", fastmcp_requirement or _require_declared_fastmcp_requirement(member_specs)])
     with_members: list[str] = [m for m in GITONLY_RUNTIME_MEMBERS if m != package]
     for member in GITONLY_PACKAGE_EXTRA_MEMBERS.get(package, ()):
         if member != package and member not in with_members:
             with_members.append(member)
     for member in with_members:
         extras = (member_extras or {}).get(member, ())
-        spec = member_specs[member]
-        if extras:
-            spec = f"{member}[{','.join(extras)}] @ {spec}"
-        argv.extend(["--with", spec])
+        argv.extend(["--with", _requirement_with_extras(member, member_specs[member], extras)])
     # Same-package extras (e.g. handoff ``[embeddings]``) use PEP 508 name-with-
     # extras on ``--from``: ``name[extra] @ <git/path-spec>``. Appending the
     # extra to the URL tail is rejected by uv (F6). Empty extras keep the bare
     # from_spec so default installs stay byte-identical.
-    if package_extras:
-        extras = ",".join(package_extras)
-        from_value = f"{package}[{extras}] @ {from_spec}"
-    else:
-        from_value = from_spec
+    from_value = _requirement_with_extras(package, from_spec, package_extras)
     argv.extend(["--from", from_value, package])
     return argv
 

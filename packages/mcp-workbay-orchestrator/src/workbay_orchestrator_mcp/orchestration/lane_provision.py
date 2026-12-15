@@ -1,9 +1,8 @@
 """Provision a dispatchable lane from one manifest lane specification.
 
-The manifest remains the source of truth. Provisioning records the new lane
-atomically, materializes its branch and worktree, opens its row, pins routing,
-and finally publishes a receipt. Repeating a completed call returns that
-receipt while its branch and worktree still exist.
+The manifest remains the source of truth. Provisioning registers the new lane,
+materializes or defers its checkout, opens its row, pins routing, and publishes
+a receipt. Deferred receipts are revalidated against manifest and row state.
 """
 
 from __future__ import annotations
@@ -24,7 +23,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 from workbay_handoff_mcp.shared_write_context import assert_no_write_lock_held
 
@@ -231,7 +230,22 @@ def _registered_worktree_branch(root: Path, path: str) -> str | None:
     return None
 
 
-def _existing_receipt(path: Path, *, root: Path) -> ProvisionReceipt | None:
+def _deferred_checkout_is_compatible(root: Path, worktree_path: str, branch: str) -> bool:
+    from workbay_orchestrator_mcp.orchestration.lane_worktree import _is_empty_directory
+
+    target = Path(worktree_path).expanduser()
+    try:
+        target.lstat()
+        return _is_empty_directory(target) or (
+            _worktree_exists(worktree_path) and _registered_worktree_branch(root, worktree_path) == branch
+        )
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+
+
+def _read_provisioned_receipt(path: Path) -> ProvisionReceipt | None:
     try:
         receipt = ProvisionReceipt.from_json(path.read_text(encoding="utf-8"))
     except (ContractError, json.JSONDecodeError, UnicodeDecodeError, TypeError, ValueError) as exc:
@@ -239,8 +253,14 @@ def _existing_receipt(path: Path, *, root: Path) -> ProvisionReceipt | None:
         return None
     except (OSError, KeyError, RuntimeError):
         return None
+    return receipt if receipt.stage == "provisioned" else None
+
+
+def _existing_receipt(path: Path, *, root: Path) -> ProvisionReceipt | None:
+    receipt = _read_provisioned_receipt(path)
     if (
-        receipt.stage == "provisioned"
+        receipt is not None
+        and receipt.extras.get("deferred_worktree") is not True
         and _worktree_exists(receipt.worktree_path)
         and _branch_exists_on_disk(root, receipt.branch)
         and _registered_worktree_branch(root, receipt.worktree_path) == receipt.branch
@@ -253,12 +273,9 @@ def _existing_receipt(path: Path, *, root: Path) -> ProvisionReceipt | None:
 def _reserve_task_manifest(root: Path, manifest_file: Path, *, timeout: float | None = None):
     """Serialize applying provisions on one task manifest, registration through compensation.
 
-    Lock order: this reservation, then ``_reserve_worktree_path``, then the
-    transient ``manifest_write_lock`` each ``atomic_update_manifest`` takes. A
-    provision takes exactly one reservation and takes it first, so no wait
-    cycle can form. ``manifest_write_lock`` is not reused: every manifest
-    writer takes it per read-modify-write under a bounded timeout, so holding
-    it across git materialization and row writes would stall those writers.
+    Acquire this reservation before ``_reserve_worktree_path`` and any transient
+    ``manifest_write_lock``. The manifest lock covers each publication and the
+    snapshots needed to compensate a failed publication.
     """
     from workbay_orchestrator_mcp.orchestration.lane_manifest import _manifest_lock_depths
 
@@ -820,6 +837,8 @@ def _collision_reason(exc: BaseException) -> str:
 
 def _materialization_actions(actions: list[str], materialized: Any) -> list[str]:
     result = list(actions)
+    if "defer_branch_and_worktree" in result:
+        return result
     branch_outcome = str(getattr(materialized, "branch_outcome", "planned"))
     worktree_outcome = str(getattr(materialized, "worktree_outcome", "planned"))
     if branch_outcome not in {"planned", "created"}:
@@ -846,6 +865,7 @@ class _ProvisionPlan:
     manifest_before: dict[str, Any]
     actions: list[str]
     now: Callable[[], datetime] | None
+    defer_worktree: bool = False
     simulated_manifest: dict[str, Any] | None = None
     rollback_snapshot: dict[str, Any] | None = None
     rollback_before_bytes: bytes = b""
@@ -855,6 +875,8 @@ class _ProvisionPlan:
     registered: bool = False
     resuming: bool = False
     row_exists: bool = False
+    row_inserted_by_attempt: bool = False
+    inserted_row_snapshot: Mapping[str, Any] | None = None
 
     @property
     def branch(self) -> str:
@@ -961,6 +983,7 @@ def _build_plan(
     review_of: str | None,
     deps: ProvisionDeps,
     apply: bool,
+    defer_worktree: bool = False,
 ) -> _ProvisionPlan:
     _validate_test_command(lane_spec)
     _check_provision_hold(task_ref, root, deps, apply=apply)
@@ -980,10 +1003,10 @@ def _build_plan(
         review_subject=review_subject,
         manifest=manifest_before,
     )
+    worktree_actions = ["defer_branch_and_worktree"] if defer_worktree else ["materialize_branch", "ensure_worktree"]
     actions = [
         "register_manifest_lane",
-        "materialize_branch",
-        "ensure_worktree",
+        *worktree_actions,
         "upsert_worktree_lane",
         "pin_routing",
         "write_receipt",
@@ -1006,6 +1029,7 @@ def _build_plan(
         manifest_before=manifest_before,
         actions=actions,
         now=deps.now,
+        defer_worktree=defer_worktree,
     )
 
 
@@ -1256,17 +1280,30 @@ def _is_terminal_owner(row: Mapping[str, Any]) -> bool:
     return str(row.get("status") or "").strip().lower() in _TERMINAL_LANE_STATUSES
 
 
-def _matches_requested_lane(persisted: Mapping[str, Any], requested: Mapping[str, Any], *, root: Path) -> bool:
+def _matches_requested_lane(
+    persisted: Mapping[str, Any], requested: Mapping[str, Any], *, root: Path, lane_id: str
+) -> bool:
     if persisted.get("branch") != requested.get("branch"):
         return False
     if not _path_equal(str(persisted.get("worktree_path") or ""), str(requested.get("worktree_path") or ""), root=root):
         return False
-    for key in ("owned_paths", "test_commands", "lane_kind", "review_subject"):
-        if persisted.get(key, [] if key in {"owned_paths", "test_commands"} else None) != requested.get(
-            key, [] if key in {"owned_paths", "test_commands"} else None
-        ):
-            return False
-    return True
+    if (
+        persisted.get("test_commands", []) != requested.get("test_commands", [])
+        or persisted.get("lane_kind") != requested.get("lane_kind")
+        or persisted.get("review_subject") != requested.get("review_subject")
+    ):
+        return False
+    persisted_paths = persisted.get("owned_paths", [])
+    if persisted_paths == requested.get("owned_paths", []):
+        return True
+
+    # Routing pinning can persist canonical paths such as "src" for "src/**".
+    # A retry must prove that the stored scope matches the requested declaration.
+    from workbay_orchestrator_mcp.orchestration import lane_manifest
+    from workbay_orchestrator_mcp.orchestration.offload_preflight import _derive_explicit_owned_paths
+
+    paths, note = _derive_explicit_owned_paths(lane_id, dict(requested), lane_manifest=lane_manifest)
+    return note is None and paths == persisted_paths
 
 
 def _restore_resumable_lane(plan: _ProvisionPlan, manifest: Mapping[str, Any], rows: list[Mapping[str, Any]]) -> bool:
@@ -1279,18 +1316,27 @@ def _restore_resumable_lane(plan: _ProvisionPlan, manifest: Mapping[str, Any], r
                 reason="lane_id_reused", detail=f"worktree_lanes row already uses {plan.task_ref}/{plan.lane_id}"
             )
         return False
-    if not _matches_requested_lane(persisted, plan.requested_entry, root=plan.root):
+    if not _matches_requested_lane(persisted, plan.requested_entry, root=plan.root, lane_id=plan.lane_id):
         raise ProvisionRefused(reason="lane_id_reused", detail=f"lane id {plan.lane_id!r} already exists")
+    if plan.defer_worktree:
+        if persisted.get("base_sha") != plan.base_sha:
+            raise ProvisionRefused(reason="lane_id_reused", detail=f"creation base for lane {plan.lane_id!r} changed")
+        normalized_fields = {"worktree_path", "owned_paths", "lineage"}
+        for key, requested in plan.requested_entry.items():
+            if key not in normalized_fields and persisted.get(key) != requested:
+                raise ProvisionRefused(reason="lane_id_reused", detail=f"lane {plan.lane_id!r} changed {key}")
+        if any(edge not in persisted.get("lineage", []) for edge in plan.requested_entry["lineage"]):
+            raise ProvisionRefused(reason="lane_id_reused", detail=f"lane {plan.lane_id!r} changed lineage")
     if row is not None:
-        if _is_terminal_owner(row):
+        if _is_terminal_owner(row) or (plan.defer_worktree and row.get("status") != "planned"):
             raise ProvisionRefused(
-                reason="lane_id_reused", detail=f"worktree_lanes row for {plan.lane_id!r} is terminal"
+                reason="lane_id_reused", detail=f"worktree_lanes row for {plan.lane_id!r} is {row.get('status')!r}"
             )
         if not _path_equal(
             str(row.get("worktree_path") or ""), str(persisted.get("worktree_path") or ""), root=plan.root
         ):
             raise ProvisionRefused(reason="lane_id_reused", detail=f"worktree row for {plan.lane_id!r} changed path")
-        if row.get("branch") not in (None, persisted.get("branch")):
+        if row.get("branch") != persisted.get("branch") and (plan.defer_worktree or row.get("branch") is not None):
             raise ProvisionRefused(reason="lane_id_reused", detail=f"worktree row for {plan.lane_id!r} changed branch")
     plan.entry = copy.deepcopy(dict(persisted))
     plan.base_sha = str(plan.entry.get("base_sha") or plan.base_sha)
@@ -1302,6 +1348,49 @@ def _restore_resumable_lane(plan: _ProvisionPlan, manifest: Mapping[str, Any], r
     return True
 
 
+def _revalidated_deferred_receipt(
+    plan: _ProvisionPlan, deps: ProvisionDeps, observed_row: Mapping[str, Any] | None
+) -> ProvisionReceipt | None:
+    if not plan.resuming:
+        return None
+    # The probes can outlast a hold or ownership change even if the receipt
+    # needs replacing. Revalidate before using the receipt or proceeding.
+    _check_provision_hold(plan.task_ref, plan.root, deps, apply=True)
+    rows = _read_owner_rows(deps, plan)
+    _check_worktree_owner(plan, deps, rows)
+    row = _row_for_plan(rows, plan)
+    if observed_row is None and row is None:
+        return None
+    if (
+        observed_row is None
+        or row is None
+        or row.get("status") != "planned"
+        or any(
+            row.get(key) != observed_row.get(key)
+            for key in ("id", "identity_seq", "cycle_epoch", "branch", "worktree_path")
+        )
+    ):
+        raise ProvisionRefused(reason="lane_id_reused", detail=f"worktree row for lane {plan.lane_id!r} changed")
+
+    receipt = _read_provisioned_receipt(plan.receipt_file)
+    if (
+        receipt is not None
+        and receipt.extras.get("deferred_worktree") is True
+        and receipt.lane_id == plan.lane_id
+        and receipt.task_ref == plan.task_ref
+        and receipt.branch == plan.branch
+        and _path_equal(receipt.worktree_path, plan.worktree_path, root=plan.root)
+        and receipt.base_sha == plan.base_sha
+        and receipt.base_ref == plan.base_ref
+        and receipt.lane_kind == plan.lane_kind
+        and receipt.review_subject == plan.review_subject
+        and receipt.supersedes == plan.supersedes
+        and receipt.manifest_sha256_after == _manifest_digest(plan.manifest_file)
+    ):
+        return receipt
+    return None
+
+
 def _owner_for_path(rows: Iterable[Mapping[str, Any]], plan: _ProvisionPlan) -> Mapping[str, Any] | None:
     for row in rows:
         if _is_terminal_owner(row) or (plan.resuming and _same_row_identity(row, plan)):
@@ -1310,6 +1399,13 @@ def _owner_for_path(rows: Iterable[Mapping[str, Any]], plan: _ProvisionPlan) -> 
         if isinstance(path, str) and _path_equal(path, plan.worktree_path, root=plan.root):
             return row
     return None
+
+
+def _check_worktree_owner(plan: _ProvisionPlan, deps: ProvisionDeps, rows: list[Mapping[str, Any]]) -> None:
+    owner = _owner_for_path(rows, plan)
+    if owner is not None:
+        detail = {"row_id": _row_id(owner), "lane_id": owner.get("lane_id"), "task_ref": owner.get("task_ref")}
+        _refuse_after_insert(plan, deps, "worktree_owned", detail, rollback=False, extras={"worktree_owner": detail})
 
 
 def _update_manifest(
@@ -1402,13 +1498,16 @@ def _refuse_after_insert(
     *,
     rollback: bool,
     extras: Mapping[str, Any] | None = None,
-) -> None:
+) -> NoReturn:
     rollback_error: str | None = None
     if rollback:
         try:
-            _rollback_manifest_lane(plan, deps)
+            if plan.defer_worktree and plan.row_inserted_by_attempt:
+                _delete_inserted_planned_row(plan)
+            if plan.registered:
+                _rollback_manifest_lane(plan, deps)
         except Exception as exc:  # noqa: BLE001 — preserve the original cause
-            rollback_error = str(exc)
+            rollback_error = str(exc) or type(exc).__name__
     actual_reason = "rollback_failed" if rollback_error else reason
     all_extras = dict(extras or {})
     all_extras["cause"] = {"reason": reason, "detail": detail}
@@ -1434,12 +1533,14 @@ def _refuse_after_insert(
     )
     try:
         _write_receipt(plan.receipt_file, refused)
-    except OSError as exc:
+    except Exception as exc:  # noqa: BLE001 — a failed refusal receipt cannot hide the original error
         all_extras["refused_receipt_write_error"] = str(exc)
     raise ProvisionRefused(reason=actual_reason, detail=detail, receipt=refused)
 
 
 def _materialize_plan(plan: _ProvisionPlan, deps: ProvisionDeps, *, apply: bool) -> Any:
+    if plan.defer_worktree and not _deferred_checkout_is_compatible(plan.root, plan.worktree_path, plan.branch):
+        raise ProvisionRefused(reason="worktree_occupied", detail=plan.worktree_path)
     materialize = deps.materialize
     if materialize is None:
 
@@ -1493,52 +1594,96 @@ def _upsert_lane_row(plan: _ProvisionPlan, deps: ProvisionDeps) -> None:
             plan, deps, reason, result.get("detail", result.get("error", reason)), rollback=plan.registered
         )
     plan.row_exists = True
+    plan.row_inserted_by_attempt = True
+    inserted = result.get("lane") if isinstance(result, Mapping) else None
+    if isinstance(inserted, Mapping):
+        plan.inserted_row_snapshot = dict(inserted)
 
 
-def _apply_locked_phases(plan: _ProvisionPlan, deps: ProvisionDeps) -> Any:
-    with _reserve_worktree_path(plan.root, plan.worktree_path):
-        manifest = _load_manifest(plan.manifest_file, validate=plan.supersedes is None)
-        rows = _read_owner_rows(deps, plan)
-        _reconcile_manifest_lifecycle(plan, rows, deps, manifest_path=plan.manifest_file)
-        manifest = _load_manifest(plan.manifest_file, validate=plan.supersedes is None)
-        resumed = _restore_resumable_lane(plan, manifest, rows)
-        plan.simulated_manifest = dict(manifest)
-        if not resumed:
-            _register_manifest_lane(plan, deps)
-        owner = _owner_for_path(rows, plan)
-        if owner is not None:
-            detail = {"row_id": _row_id(owner), "lane_id": owner.get("lane_id"), "task_ref": owner.get("task_ref")}
-            _refuse_after_insert(
-                plan,
-                deps,
-                "worktree_owned",
-                detail,
-                rollback=plan.registered,
-                extras={"worktree_owner": detail},
-            )
+def _delete_inserted_planned_row(plan: _ProvisionPlan) -> None:
+    from workbay_handoff_mcp.shared_schema import _get_db_connection
+
+    row = plan.inserted_row_snapshot
+    columns = ("id", "identity_seq", "cycle_epoch", "branch", "worktree_path", "branch_tip_sha")
+    if row is None or not set(columns) <= row.keys() or row["identity_seq"] is None:
+        raise RuntimeError("inserted planned lane identity was not returned")
+    with _get_db_connection(begin_immediate=True) as conn:
+        cursor = conn.execute(
+            "DELETE FROM worktree_lanes WHERE task_ref=? AND lane_id=? AND status='planned' "
+            "AND id IS ? AND identity_seq IS ? AND cycle_epoch IS ? "
+            "AND branch IS ? AND worktree_path IS ? AND branch_tip_sha IS ?",
+            (plan.task_ref, plan.lane_id, *(row[column] for column in columns)),
+        )
+        if cursor.rowcount != 1:
+            raise RuntimeError("inserted planned lane identity changed before compensation")
+    plan.row_exists = False
+    plan.row_inserted_by_attempt = False
+    plan.inserted_row_snapshot = None
+
+
+def _apply_locked_phases(plan: _ProvisionPlan, deps: ProvisionDeps) -> ProvisionReceipt:
+    _load_manifest(plan.manifest_file, validate=plan.supersedes is None)
+    rows = _read_owner_rows(deps, plan)
+    _reconcile_manifest_lifecycle(plan, rows, deps, manifest_path=plan.manifest_file)
+    manifest = _load_manifest(plan.manifest_file, validate=plan.supersedes is None)
+    resumed = _restore_resumable_lane(plan, manifest, rows)
+    plan.simulated_manifest = dict(manifest)
+    _check_worktree_owner(plan, deps, rows)
+    if not resumed:
+        _register_manifest_lane(plan, deps)
+    if plan.defer_worktree:
+        row = _row_for_plan(rows, plan) if resumed else None
+        observed_row = dict(row) if row is not None else None
+        try:
+            materialized = _materialize_plan(plan, deps, apply=False)
+        except ProvisionRefused as exc:
+            _refuse_after_insert(plan, deps, exc.reason, exc.detail, rollback=plan.registered)
+        existing = _revalidated_deferred_receipt(plan, deps, observed_row)
+        if existing is not None:
+            return existing
+    else:
         materialized = _materialize_plan(plan, deps, apply=True)
-        _upsert_lane_row(plan, deps)
-    return materialized
+    _upsert_lane_row(plan, deps)
+
+    compensate = plan.defer_worktree and (plan.row_inserted_by_attempt or plan.registered)
+    try:
+        routing = _pin_plan_routing(plan, deps)
+    except Exception as exc:  # noqa: BLE001 — deferred registration needs compensation on pin failure
+        _refuse_after_insert(plan, deps, "routing_pin_failed", str(exc), rollback=compensate)
+    try:
+        return _publish_provisioned_receipt(plan, deps, materialized, routing)
+    except Exception as exc:  # noqa: BLE001 — deferred registration needs compensation on publication failure
+        if compensate:
+            detail = exc.detail if isinstance(exc, ProvisionRefused) else str(exc)
+            _refuse_after_insert(plan, deps, "receipt_write_failed", detail, rollback=True)
+        raise
 
 
 def _pin_plan_routing(plan: _ProvisionPlan, deps: ProvisionDeps) -> Mapping[str, Any]:
-    pin = deps.pin_routing
-    if pin is None:
-        try:
-            result = _default_pin_routing(
-                root=plan.root, task_ref=plan.task_ref, lane_id=plan.lane_id, entry=plan.entry
-            )
-        except Exception as exc:  # noqa: BLE001 — routing failure keeps committed manifest and row resumable
-            _refuse_after_insert(plan, deps, "routing_pin_failed", str(exc), rollback=False)
+    from workbay_orchestrator_mcp.orchestration.lane_manifest import manifest_write_lock
+
+    pin = deps.pin_routing or _default_pin_routing
+    options = dict(root=plan.root, task_ref=plan.task_ref, lane_id=plan.lane_id, entry=plan.entry)
+    if plan.defer_worktree and plan.registered and plan.rollback_published_bytes:
+        # Track updates the pin makes even if it fails after publication.
+        # The manifest lock excludes other publishers from this snapshot.
+        with manifest_write_lock(plan.manifest_file):
+            before = plan.manifest_file.read_bytes()
+            if json.loads(before)["lanes"].get(plan.lane_id) != plan.rollback_inserted_entry:
+                raise RuntimeError(f"inserted lane {plan.lane_id!r} changed before routing pin")
+            try:
+                result = pin(**options)
+            finally:
+                after = plan.manifest_file.read_bytes()
+                plan.rollback_inserted_entry = json.loads(after)["lanes"][plan.lane_id]
+                if before == plan.rollback_published_bytes:
+                    plan.rollback_published_bytes = after
     else:
-        try:
-            result = pin(root=plan.root, task_ref=plan.task_ref, lane_id=plan.lane_id, entry=plan.entry)
-        except Exception as exc:  # noqa: BLE001 — routing failure keeps committed manifest and row resumable
-            _refuse_after_insert(plan, deps, "routing_pin_failed", str(exc), rollback=False)
+        result = pin(**options)
     if not isinstance(result, Mapping):
-        _refuse_after_insert(
-            plan, deps, "routing_pin_failed", "routing pin returned a non-mapping result", rollback=False
-        )
+        raise RuntimeError("routing pin returned a non-mapping result")
+    if result.get("ok") is False:
+        raise RuntimeError(result.get("error") or result.get("reason") or "routing pin refused")
     return result
 
 
@@ -1550,26 +1695,28 @@ def _publish_provisioned_receipt(
         "model": routing.get("model", routing.get("preferred_model")),
         "reasoning_effort": routing.get("reasoning_effort", routing.get("preferred_reasoning_effort")),
     }
-    receipt = _receipt(
-        task_ref=plan.task_ref,
-        lane_id=plan.lane_id,
-        branch=plan.branch,
-        worktree_path=str(getattr(materialized, "worktree_path", plan.worktree_path)),
-        base_ref=plan.base_ref,
-        base_sha=plan.base_sha,
-        lane_kind=plan.lane_kind,
-        review_subject=plan.review_subject,
-        supersedes=plan.supersedes,
-        routing=resolved_routing,
-        manifest_sha=_manifest_digest(plan.manifest_file),
-        stage="provisioned",
-        refusal_reason=None,
-        actions=_materialization_actions(plan.actions, materialized),
-        now=deps.now,
-    )
+    receipt = None
     try:
+        receipt = _receipt(
+            task_ref=plan.task_ref,
+            lane_id=plan.lane_id,
+            branch=plan.branch,
+            worktree_path=str(getattr(materialized, "worktree_path", plan.worktree_path)),
+            base_ref=plan.base_ref,
+            base_sha=plan.base_sha,
+            lane_kind=plan.lane_kind,
+            review_subject=plan.review_subject,
+            supersedes=plan.supersedes,
+            routing=resolved_routing,
+            manifest_sha=_manifest_digest(plan.manifest_file),
+            stage="provisioned",
+            refusal_reason=None,
+            actions=_materialization_actions(plan.actions, materialized),
+            now=deps.now,
+            extras={"deferred_worktree": True} if plan.defer_worktree else None,
+        )
         _write_receipt(plan.receipt_file, receipt)
-    except OSError as exc:
+    except Exception as exc:  # noqa: BLE001 — publication failure triggers deferred compensation
         raise ProvisionRefused(reason="receipt_write_failed", detail=str(exc), receipt=receipt) from exc
     return receipt
 
@@ -1581,11 +1728,10 @@ def _apply_plan(plan: _ProvisionPlan, deps: ProvisionDeps) -> ProvisionReceipt:
     # runs under the reservation, so no other provision on this manifest can
     # write between a registration and its rollback.
     with _reserve_task_manifest(plan.root, plan.manifest_file, timeout=deps.reservation_timeout):
-        # A hold placed while this call waited for the reservation still applies.
-        _check_provision_hold(plan.task_ref, plan.root, deps, apply=True)
-        materialized = _apply_locked_phases(plan, deps)
-        routing = _pin_plan_routing(plan, deps)
-    return _publish_provisioned_receipt(plan, deps, materialized, routing)
+        with _reserve_worktree_path(plan.root, plan.worktree_path):
+            # Holds placed while waiting on either reservation still apply.
+            _check_provision_hold(plan.task_ref, plan.root, deps, apply=True)
+            return _apply_locked_phases(plan, deps)
 
 
 def _plan_without_writes(plan: _ProvisionPlan, deps: ProvisionDeps) -> ProvisionReceipt:
@@ -1647,6 +1793,7 @@ def _plan_without_writes(plan: _ProvisionPlan, deps: ProvisionDeps) -> Provision
         refusal_reason=None,
         actions=_materialization_actions(plan.actions, materialized),
         now=deps.now,
+        extras={"deferred_worktree": True} if plan.defer_worktree else None,
     )
 
 
@@ -1658,16 +1805,20 @@ def provision_lane(
     base_ref: str,
     root: Path,
     apply: bool = False,
+    defer_worktree: bool = False,
     supersedes: str | None = None,
     lane_kind: str = "implement",
     review_of: str | None = None,
     deps: ProvisionDeps | None = None,
 ) -> ProvisionReceipt:
-    """Register one lane and resume incomplete apply phases from persisted state."""
+    """Register one lane and resume incomplete apply phases from persisted state.
+
+    With defer_worktree, validate the Git inputs and leave checkout creation to dispatch.
+    """
     _validate_request(lane_spec, lane_kind)
     primary = Path(root).expanduser().resolve()
     receipt_file = _receipt_path(primary, task_ref, lane_id)
-    existing = _existing_receipt(receipt_file, root=primary)
+    existing = _existing_receipt(receipt_file, root=primary) if not defer_worktree else None
     if existing is not None:
         return existing
     dependencies = deps or ProvisionDeps()
@@ -1683,5 +1834,6 @@ def provision_lane(
         review_of=review_of,
         deps=dependencies,
         apply=apply,
+        defer_worktree=defer_worktree,
     )
     return _apply_plan(plan, dependencies) if apply else _plan_without_writes(plan, dependencies)

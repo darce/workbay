@@ -3,7 +3,7 @@
 Wraps the canonical end-of-task close sequence documented at
 ``packages/workbay-system/skills/branch-lifecycle/body.md`` step 9 in a
 single Make-callable target so the order is mechanical and a stalled
-operator never leaves an inconsistent dashboard / unarchived task row /
+operator never leaves an inconsistent / unarchived task row /
 orphaned linked worktree behind.
 
 Attached supersession requires Handoff's atomic archive and the native reaper's
@@ -38,9 +38,7 @@ incarnation-bound journal. The sequence below applies to ordinary landed tasks.
    the selected live Done row) with the same target identity; the port
    re-qualifies the target, so a writer or target dirt after Done is refused.
    The live Done row is retained, as in the legacy task-finish close sequence.
-5. ``mcp-workbay-handoff render-handoff --kind dashboard`` — regenerate
-   ``DASHBOARD.txt`` from the updated state.
-5a. Record the branch identity (``branch_tip_sha`` / ``branch_tip_observed_at``
+5. Record the branch identity (``branch_tip_sha`` / ``branch_tip_observed_at``
    / ``branch_tip_source``) on the task's ``worktree_lanes`` rows. This runs
    BEFORE steps 6 and 7 and runs unconditionally, because the failure it
    closes is ordered: lane branch tip -> branch ref -> row-side decision.
@@ -163,14 +161,11 @@ def _apply_wal_with_deadline(conn: sqlite3.Connection, *, deadline: float) -> No
         time.sleep(min(0.05, remaining))
 
 
-def _connect(path: str | Path, *, read_only: bool = False) -> sqlite3.Connection:
-    """Open handoff SQLite with one bounded contention contract.
+def _connect(path: Path) -> sqlite3.Connection:
+    """Open a handoff writer in WAL mode. The caller owns ``close()``.
 
-    Readers use the canonical read-only path so merely observing a legacy
-    DELETE-journal database never attempts a mode conversion. Writers retain
-    the canonical WAL contract, but retry its exclusive journal transition up
-    to the same deadline because SQLite can bypass ``busy_timeout`` for that
-    statement.
+    Retry the exclusive journal transition up to the contention deadline
+    because SQLite can bypass ``busy_timeout`` for that statement.
     """
     global _canonical_connect_handoff_db
     if _canonical_connect_handoff_db is _CANONICAL_CONNECT_UNRESOLVED:
@@ -188,17 +183,14 @@ def _connect(path: str | Path, *, read_only: bool = False) -> sqlite3.Connection
     if _canonical_connect_handoff_db is not None:
         while True:
             try:
-                if read_only:
-                    conn = _canonical_connect_handoff_db(path, read_only=True)
-                else:
-                    conn = _canonical_connect_handoff_db(path)
+                conn = _canonical_connect_handoff_db(path)
             except sqlite3.OperationalError as exc:
-                retryable = not read_only and _is_lock_contention(exc)
+                retryable = _is_lock_contention(exc)
                 final_error: BaseException = exc
             except RuntimeError as exc:
                 # Canonical WAL readback reports a silent conversion no-op as
                 # RuntimeError rather than sqlite3.OperationalError.
-                retryable = not read_only and "journal_mode" in str(exc).lower()
+                retryable = "journal_mode" in str(exc).lower()
                 final_error = sqlite3.OperationalError("canonical handoff SQLite connection failed")
                 final_error.__cause__ = exc
             else:
@@ -213,16 +205,10 @@ def _connect(path: str | Path, *, read_only: bool = False) -> sqlite3.Connection
                 raise final_error
             time.sleep(min(0.05, remaining))
 
-    connect_target = str(path)
-    connect_kwargs: dict[str, Any] = {"timeout": timeout_ms / 1000.0}
-    if read_only:
-        connect_target = f"{Path(path).resolve().as_uri()}?mode=ro"
-        connect_kwargs["uri"] = True
-    conn = sqlite3.connect(connect_target, **connect_kwargs)
+    conn = sqlite3.connect(path, timeout=timeout_ms / 1000.0)
     try:
         conn.execute(f"PRAGMA busy_timeout={timeout_ms}")
-        if not read_only:
-            _apply_wal_with_deadline(conn, deadline=deadline)
+        _apply_wal_with_deadline(conn, deadline=deadline)
     except Exception:
         conn.close()
         raise
@@ -238,15 +224,15 @@ def _log_sqlite_error(exc: sqlite3.Error, *, site: str) -> None:
 
 
 def _read_active_task_ref(repo: Path) -> str | None:
-    """Derive the active task_ref via ``render-handoff --no-write``.
+    """Derive the active task_ref from the live ``handoff_state`` rows.
 
-    internal: the on-disk ``CURRENT_TASK.json`` is no longer
-    consulted; the singular ``task_ref`` is derived from MCP's live
-    state on each call. ``workspace_ambiguous`` and ``none`` both yield
+    The singular ``task_ref`` is read from ``handoff.db`` (read-only) on
+    each call. ``workspace_ambiguous`` and ``none`` both yield
     ``None`` — task-finish must not pick a winner; the operator-supplied
     ``--task`` flag is the disambiguation surface.
     """
     view = _common.derive_workspace_summary_view(repo)
+    view.require_readable()
     if view.shape != "single":
         return None
     return view.task_ref if view.task_ref else None
@@ -275,12 +261,11 @@ def _read_handoff_identity(repo: Path, task_ref: str) -> dict[str, Any]:
     at the time. Recovering identity from the archive lets a re-run AFTER
     a manual merge still reap that orphan worktree.
     """
-    canonical = resolver.canonical_workspace_root(repo) or repo
-    lookup_path = canonical / ".task-state" / "handoff.db"
+    lookup_path = _common.handoff_db_path(repo)
     try:
         db_path = lookup_path.resolve(strict=True)
         before = db_path.stat()
-        with _connect(db_path, read_only=True) as conn:
+        with closing(_common.connect_handoff_db_readonly(db_path, timeout=_busy_timeout_ms() / 1000.0)) as conn:
             # The live row and the archive marker are one SQLite snapshot.
             conn.execute("BEGIN")
             cursor = conn.execute("SELECT * FROM handoff_state WHERE task_ref = ?", (task_ref,))
@@ -598,12 +583,11 @@ def _open_lanes_for_task(repo: Path, task_ref: str) -> list[str]:
     error path returns empty so the close sequence is not blocked by
     transient detection failures.
     """
-    canonical = resolver.canonical_workspace_root(repo) or repo
-    db_path = canonical / ".task-state" / "handoff.db"
+    db_path = _common.handoff_db_path(repo)
     if not db_path.is_file():
         return []
     try:
-        with _connect(db_path, read_only=True) as conn:
+        with closing(_common.connect_handoff_db_readonly(db_path, timeout=_busy_timeout_ms() / 1000.0)) as conn:
             cursor = conn.execute(
                 "SELECT lane_id FROM worktree_lanes "
                 f"WHERE task_ref = ? AND COALESCE(status, '') NOT IN {_TERMINAL_LANE_STATUSES_SQL}",
@@ -687,8 +671,7 @@ def _close_lane_via_sql(
     """Close the exact nonterminal row using the chart, including on old schemas."""
     if status != "closed":
         return {"ok": False, "reason": "unsupported_close_status", "to": status}
-    canonical = resolver.canonical_workspace_root(repo) or repo
-    db_path = canonical / ".task-state" / "handoff.db"
+    db_path = _common.handoff_db_path(repo)
     if not db_path.is_file():
         return {"ok": False, "reason": "database_missing"}
     try:
@@ -733,28 +716,27 @@ def _close_lane_via_sql(
 
 def _review_lane_ids(repo: Path, task_ref: str) -> set[str]:
     """Return open review lanes the task-finish merge binder must leave alone."""
-    canonical = resolver.canonical_workspace_root(repo) or repo
-    db_path = canonical / ".task-state" / "handoff.db"
+    db_path = _common.handoff_db_path(repo)
     if not db_path.is_file():
         return set()
     try:
-        with _connect(db_path, read_only=True) as conn:
-            rows = conn.execute(
-                "SELECT lane_id, branch, lane_kind FROM worktree_lanes "
-                f"WHERE task_ref = ? AND COALESCE(status, '') NOT IN {_TERMINAL_LANE_STATUSES_SQL}",
-                (task_ref,),
-            ).fetchall()
-    except sqlite3.Error:
-        try:
-            with _connect(db_path, read_only=True) as conn:
+        with closing(_common.connect_handoff_db_readonly(db_path, timeout=_busy_timeout_ms() / 1000.0)) as conn:
+            try:
+                rows = conn.execute(
+                    "SELECT lane_id, branch, lane_kind FROM worktree_lanes "
+                    f"WHERE task_ref = ? AND COALESCE(status, '') NOT IN {_TERMINAL_LANE_STATUSES_SQL}",
+                    (task_ref,),
+                ).fetchall()
+            except sqlite3.OperationalError:
+                # Legacy schemas infer review lanes from their branch names.
                 rows = conn.execute(
                     "SELECT lane_id, branch FROM worktree_lanes "
                     f"WHERE task_ref = ? AND COALESCE(status, '') NOT IN {_TERMINAL_LANE_STATUSES_SQL}",
                     (task_ref,),
                 ).fetchall()
-        except sqlite3.Error as exc:
-            _log_sqlite_error(exc, site="_review_lane_ids")
-            return set()
+    except sqlite3.Error as exc:
+        _log_sqlite_error(exc, site="_review_lane_ids")
+        return set()
     review_ids: set[str] = set()
     review_branch = re.compile(r"^feature/rev\d+(?:-|$)", re.IGNORECASE)
     for row in rows:
@@ -950,19 +932,6 @@ def _set_status_done(repo: Path, task_ref: str) -> tuple[bool, str | None]:
 def _archive(repo: Path, task_ref: str) -> tuple[bool, str | None]:
     ok, err, _data = _complete_task(repo, task_ref, "archive", expected_status="done")
     return ok, err
-
-
-def _render_dashboard(repo: Path) -> tuple[bool, str | None]:
-    argv = _common.handoff_command_argv(
-        repo,
-        "render-handoff",
-        "--kind",
-        "dashboard",
-    )
-    proc = _common.run_handoff_subprocess(repo, argv)
-    if proc.returncode == 0:
-        return True, None
-    return False, (proc.stderr or proc.stdout or "").strip()[:300]
 
 
 def _task_finish_auto_reap_enabled() -> bool:
@@ -1402,12 +1371,9 @@ def _ensure_handoff_runtime(workspace: Path) -> str:
     # Resolve expected DB path without opening (opening of an *absent* path
     # would mkdir+create; see no_db arm) [G6].
     try:
-        runtime = RuntimeConfig.for_repo(workspace)
+        db_path = _common.handoff_db_path(workspace)
+        runtime = RuntimeConfig.for_repo(workspace, state_dir=db_path.parent)
     except Exception:  # noqa: BLE001 — package present; config construction failed
-        return _HANDOFF_RUNTIME_FAILED
-    try:
-        db_path = Path(runtime.db_path)
-    except Exception:  # noqa: BLE001
         return _HANDOFF_RUNTIME_FAILED
 
     def _db_paths_match(bound_raw: object, expected: Path) -> bool:
@@ -1423,6 +1389,9 @@ def _ensure_handoff_runtime(workspace: Path) -> str:
             # string form so a present-file path still matches when resolve
             # cannot complete on one side only.
             return str(bound.expanduser()) == str(expected.expanduser())
+
+    if not _db_paths_match(getattr(runtime, "db_path", None), db_path):
+        return _HANDOFF_RUNTIME_FAILED
 
     # Absence is checked before probing a matching runtime binding: an old
     # ContextVar must not make a missing local DB look configured, and no
@@ -1464,9 +1433,11 @@ def _ensure_handoff_runtime(workspace: Path) -> str:
 
     try:
         configure_runtime(runtime)
+        if _db_paths_match(getattr(get_runtime_config(), "db_path", None), db_path):
+            return _HANDOFF_RUNTIME_CONFIGURED
     except Exception:  # noqa: BLE001 — package present; configure failed [G4]
         return _HANDOFF_RUNTIME_FAILED
-    return _HANDOFF_RUNTIME_CONFIGURED
+    return _HANDOFF_RUNTIME_FAILED
 
 
 def _list_nonterminal_lanes_with_worktree_path() -> dict[str, Any]:
@@ -1553,13 +1524,13 @@ def _shared_path_active_block_reason(
     comparison so stored symlink aliases still mediate against resolved
     queries [G1 / SECD-03].
     """
-    if handoff_runtime_status == _HANDOFF_RUNTIME_FAILED:
-        return "cross_task_path_lookup_failed"
     if handoff_runtime_status in (
         _HANDOFF_RUNTIME_ABSENT,
         _HANDOFF_RUNTIME_NO_DB,
     ):
         return None
+    if handoff_runtime_status != _HANDOFF_RUNTIME_CONFIGURED:
+        return "cross_task_path_lookup_failed"
     raw = (target_worktree_path or "").strip()
     if not raw:
         # Empty / whitespace-only path: no shared-path evidence to consult.
@@ -2224,13 +2195,12 @@ def _record_branch_tip_identity(
     }
     if not target_branch or tip_sha is None:
         return note
-    canonical = resolver.canonical_workspace_root(primary) or primary
-    db_path = canonical / ".task-state" / "handoff.db"
+    db_path = _common.handoff_db_path(primary)
     if not db_path.is_file():
         note["disposition"] = "no_db"
         return note
     try:
-        with _connect(db_path) as conn:
+        with closing(_connect(db_path)) as conn, conn:
             # Not filtered by status: the auto-reap has already moved these rows
             # terminal by this point, and a terminal row is exactly the one that
             # most needs its identity bound.
@@ -2243,7 +2213,6 @@ def _record_branch_tip_identity(
                 (tip_sha, source, task_ref, target_branch),
             )
             rows = cursor.rowcount
-            conn.commit()
     except sqlite3.Error as exc:
         _log_sqlite_error(exc, site="_record_branch_tip_identity")
         note["disposition"] = "failed"
@@ -2272,7 +2241,7 @@ def _record_branch_tip_identity(
         note["disposition"] = "no_rows"
         return note
     try:
-        with _connect(db_path) as conn:
+        with closing(_connect(db_path)) as conn, conn:
             archive = conn.execute(
                 "SELECT snapshot_json FROM task_archives WHERE task_ref = ?",
                 (task_ref,),
@@ -2289,7 +2258,6 @@ def _record_branch_tip_identity(
                 "UPDATE task_archives SET snapshot_json = ? WHERE task_ref = ?",
                 (json.dumps(snapshot, sort_keys=True), task_ref),
             )
-            conn.commit()
     except (sqlite3.Error, ValueError, TypeError) as exc:
         if isinstance(exc, sqlite3.Error):
             _log_sqlite_error(exc, site="_record_branch_tip_identity")
@@ -2423,7 +2391,7 @@ def _verify_cleanup_completion(
     }
 
 
-# Bound .task-state/codemap-reindex.log growth ([RES-07] / RB-05).
+# Bound codemap-reindex.log growth in the state directory ([RES-07] / RB-05).
 CODEMAP_REINDEX_LOG_MAX_BYTES = 256 * 1024
 
 
@@ -2510,10 +2478,10 @@ def _request_codemap_reindex(repo: Path, sha: str) -> dict[str, Any] | None:
 
     try:
         workspace = resolver.canonical_workspace_root(repo) or repo
-        state_dir = workspace / ".task-state"
-        db_path = state_dir / "handoff.db"
+        db_path = _common.handoff_db_path(workspace)
         if not db_path.is_file():
             return {"ok": False, "note": "handoff_db_missing"}
+        state_dir = db_path.parent
 
         repo_instance_id = resolve_repo_instance_id(db_path, repo_path=workspace)
 
@@ -2550,7 +2518,7 @@ def _request_codemap_reindex(repo: Path, sha: str) -> dict[str, Any] | None:
                 "sha": sha,
             }
 
-        # Child stdout/stderr go to .task-state/codemap-reindex.log so typed
+        # Child stdout/stderr go to the state directory's codemap-reindex.log so typed
         # runner statuses (cli_missing/timeout/failed/fenced/pending_remaining)
         # are not lost. Log is rotated when oversized ([RES-07]).
         # Prefer __file__ when still on disk (happy path). When task-finish
@@ -2736,6 +2704,27 @@ def _emit_supersession_hold(
     return 2
 
 
+def _canonical_supersession_db(primary: Path, db_identity: tuple[str, int, int]) -> Path | None:
+    """Return the primary database only when configuration and selection agree."""
+    selected_path, device, inode = db_identity
+    try:
+        # Resolve the primary only so a redirected state path fails comparison.
+        canonical_db = primary.resolve() / ".task-state" / _common.HANDOFF_DB_FILENAME
+        configured_db = _common.handoff_db_path(primary)
+        if (
+            configured_db.parent.resolve() != canonical_db.parent
+            or configured_db.resolve() != canonical_db
+            or Path(selected_path).resolve() != canonical_db
+        ):
+            return None
+        current = canonical_db.stat()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if (current.st_dev, current.st_ino) != (device, inode):
+        return None
+    return canonical_db
+
+
 def _supersession_handoff(
     repo: Path,
     selection: dict[str, Any],
@@ -2744,14 +2733,16 @@ def _supersession_handoff(
     *,
     generation: str | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
-    db_path, device, inode = db_identity
-    if Path(db_path).name != "handoff.db":
+    primary = resolver.canonical_workspace_root(repo) or repo
+    canonical_db = _canonical_supersession_db(primary, db_identity)
+    if canonical_db is None:
         return None, "supersession_handoff_db_mismatch"
+    _, device, inode = db_identity
     try:
         argv = _common.handoff_command_argv(
             repo,
             "--state-dir",
-            str(Path(db_path).parent),
+            str(canonical_db.parent),
             "complete-task",
             "--operation",
             operation,
@@ -2772,7 +2763,7 @@ def _supersession_handoff(
             "--supersession-tip",
             selection["tip"],
             "--expected-handoff-db-path",
-            db_path,
+            str(canonical_db),
             "--expected-handoff-db-identity",
             json.dumps({"st_dev": device, "st_ino": inode}),
             *(["--expected-task-generation", generation] if generation else []),
@@ -2802,11 +2793,14 @@ def _finish_attached_supersession(
     def hold(detail: str) -> int:
         return _emit_supersession_hold(task_ref, identity, detail, warnings)
 
+    db_identity = identity.get("db_identity")
+    if db_identity and _canonical_supersession_db(primary, db_identity) is None:
+        return hold("supersession_handoff_db_mismatch")
     if args.operator_force:
         return hold("supersession_requires_exact_linked_target_without_force")
     if "task_supersession" in identity and identity.get("source") == "live":
         return hold("supersession_task_generation_changed")
-    if identity.get("source") not in {"live", "archived"} or not identity.get("db_identity"):
+    if identity.get("source") not in {"live", "archived"} or not db_identity:
         return hold("supersession_selection_unverified")
 
     try:
@@ -2843,9 +2837,7 @@ def _finish_attached_supersession(
             )
         ):
             return hold("supersession_archive_selection_mismatch")
-        proof, detail = _supersession_handoff(
-            repo, selection, identity["db_identity"], "resume", generation=proof["task_generation"]
-        )
+        proof, detail = _supersession_handoff(repo, selection, db_identity, "resume", generation=proof["task_generation"])
     else:
         branch, path = identity["target_branch"], identity["target_worktree_path"]
         release = _release_target_branches(primary)
@@ -2867,15 +2859,13 @@ def _finish_attached_supersession(
             "receipt": args.supersession_receipt,
             "tip": tip,
         }
-        proof, detail = _supersession_handoff(repo, selection, identity["db_identity"], "select")
+        proof, detail = _supersession_handoff(repo, selection, db_identity, "select")
         if proof is None:
             return hold(detail or "supersession_selection_unverified")
         state, detail = retire_superseded_checkout(primary, proof=proof)
         if state != "prepared":
             return hold(detail)
-        proof, detail = _supersession_handoff(
-            repo, selection, identity["db_identity"], "archive", generation=proof["task_generation"]
-        )
+        proof, detail = _supersession_handoff(repo, selection, db_identity, "archive", generation=proof["task_generation"])
         if proof is not None:
             identity = {**identity, "source": "archived", "task_supersession": proof}
 
@@ -2952,16 +2942,17 @@ def _run(argv: list[str]) -> int:
     try:
         task_ref = (args.task or "").strip() or _read_active_task_ref(repo)
     except _common.WorkspaceSummaryRenderError as exc:
-        _common.emit(
-            {
-                "ok": False,
-                "command": "task-finish",
-                "task_ref": None,
-                "events": [],
-                "error": str(exc),
-                "warnings": warnings,
-            }
-        )
+        receipt = {
+            "ok": False,
+            "command": "task-finish",
+            "task_ref": None,
+            "events": [],
+            "error": str(exc),
+            "warnings": warnings,
+        }
+        if exc.probe_error is not None:
+            receipt["probe_error"] = exc.probe_error
+        _common.emit(receipt)
         return 2
     if not task_ref:
         _common.emit(
@@ -2978,9 +2969,14 @@ def _run(argv: list[str]) -> int:
 
     # Use the same exact-spelling/unique-fallback authority as plan-done.
     # Unconditional uppercasing can select a different live task row.
-    from .plan_done import _resolve_task_ref
+    from .plan_done import _refuse_unreadable_handoff_identity, _resolve_task_ref, _TaskRefUnreadableError
 
-    task_ref, candidates = _resolve_task_ref(repo, task_ref)
+    try:
+        task_ref, candidates = _resolve_task_ref(repo, task_ref)
+    except _TaskRefUnreadableError as exc:
+        return _refuse_unreadable_handoff_identity(
+            task_ref, [], exc.probe_error, command="task-finish", warnings=warnings,
+        )
     if len(candidates) > 1:
         _common.emit(
             {
@@ -3180,9 +3176,8 @@ def _run(argv: list[str]) -> int:
     if handoff_runtime_status != _HANDOFF_RUNTIME_CONFIGURED:
         warnings.append(f"lane_close_deferred: runtime={handoff_runtime_status}")
 
-    # T11: close only lanes with a per-lane landing proof. Invalid task identity
-    # or an unavailable runtime leaves every lane for the archived-orphan
-    # backstop, which closes leftovers as closed_stale after archive.
+    # T11: close only lanes with a per-lane landing proof. With the runtime
+    # verified, the archived-orphan backstop can close leftovers after archive.
     lane_close_report: dict[str, Any] = {"closed": [], "skipped": [], "failed": []}
     if not task_identity_valid:
         reaped_lanes = []
@@ -3269,7 +3264,9 @@ def _run(argv: list[str]) -> int:
     # crashed) run (already_terminal on entry). Gating this on `not already_terminal`
     # (the prior bug) made it unreachable on exactly the re-invocation crash-recovery
     # path it exists for. Scoped to THIS finishing task; best-effort; never breaks.
-    if archived_now or already_terminal:
+    if handoff_runtime_status != _HANDOFF_RUNTIME_CONFIGURED:
+        warnings.append(f"archived_orphan_reap_degraded: runtime={handoff_runtime_status}")
+    elif archived_now or already_terminal:
         try:
             from workbay_orchestrator_mcp.lanes import (  # noqa: PLC0415
                 reap_task_archived_orphan_lanes,
@@ -3305,28 +3302,11 @@ def _run(argv: list[str]) -> int:
                                 f"({', '.join(sorted(open_lanes))}); close via MCP "
                                 "manage_worktree_lane(operation='close') before rerunning"
                             )
-                # OBS-08: preserve degraded-reap signals. If runtime setup is
-                # unavailable, report that actionable disposition instead of
-                # the low-level reader exception.
-                orphan_reap_warnings = _archived_orphan_reap_degradation_warnings(orphan_reap)
-                if handoff_runtime_status != _HANDOFF_RUNTIME_CONFIGURED:
-                    if orphan_reap_warnings:
-                        warnings.append(f"archived_orphan_reap_degraded: runtime={handoff_runtime_status}")
-                else:
-                    warnings.extend(orphan_reap_warnings)
+                warnings.extend(_archived_orphan_reap_degradation_warnings(orphan_reap))
             else:
                 warnings.append(f"archived_orphan_reap_degraded: result_type={type(orphan_reap).__name__}")
         except Exception as exc:  # noqa: BLE001 — backstop must never break the finish
-            if handoff_runtime_status != _HANDOFF_RUNTIME_CONFIGURED:
-                warnings.append(f"archived_orphan_reap_degraded: runtime={handoff_runtime_status}")
-            else:
-                warnings.append(f"archived_orphan_reap_failed: {exc}")
-
-    dashboard_ok, dashboard_err = _render_dashboard(repo)
-    if dashboard_ok:
-        events.append("dashboard_rendered")
-    else:
-        warnings.append(f"render_dashboard_failed: {dashboard_err}")
+            warnings.append(f"archived_orphan_reap_failed: {exc}")
 
     operator_force = bool(args.operator_force)
     self_pid = os.getpid()
@@ -3339,12 +3319,15 @@ def _run(argv: list[str]) -> int:
 
     # F3: exclude this finish's own lane_id so empty/mismatched target_branch
     # cannot self-wedge against the finishing task's still-open row.
-    exclude_lane_id = _resolve_finishing_lane_id(
-        task_ref=task_ref,
-        target_worktree_path=target_worktree_path,
-        open_lanes=open_lanes,
-        reaped_lanes=reaped_lanes,
-    )
+    # The branch-reclaim queue also requires this verified runtime and lane ID.
+    exclude_lane_id = ""
+    if handoff_runtime_status == _HANDOFF_RUNTIME_CONFIGURED:
+        exclude_lane_id = _resolve_finishing_lane_id(
+            task_ref=task_ref,
+            target_worktree_path=target_worktree_path,
+            open_lanes=open_lanes,
+            reaped_lanes=reaped_lanes,
+        )
 
     # C1 — copy the branch identity onto the lane row while the ref still
     # resolves. This MUST precede both the worktree removal and the branch
@@ -3547,7 +3530,7 @@ def _run(argv: list[str]) -> int:
     if not args.emit_json:
         sync_summary = f"sync={'ok' if checklist_sync.get('ok') else 'warn'} ticked={checklist_sync.get('ticked', 0)}"
         sys.stderr.write(
-            f"task-finish: task_ref={task_ref} archived dashboard={'ok' if dashboard_ok else 'warn'} "
+            f"task-finish: task_ref={task_ref} archived "
             f"worktree={worktree_status} branch={branch_status} "
             f"finish={cleanup['finish_status']} "
             f"{sync_summary}"

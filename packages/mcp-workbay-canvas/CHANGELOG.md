@@ -3,6 +3,17 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.1.56] — 2026-12-15
+
+### Changed
+- Synchronized `mcp-workbay-handoff>=0.3.70` and `mcp-workbay-orchestrator>=0.3.74` floors for WorkBay `v0.2.9`.
+
+## [0.1.55] — 2026-12-15
+
+### Changed
+- Added `O(E)` swimlane canvas virtualization, `ETag`/304 and `?view=desktop` snapshot projection, live macOS `workbay fleet` launcher and `launchd` preflight hardening, and Fleet/Canvas invariant enforcement.
+- Synchronized `mcp-workbay-handoff>=0.3.69` and `mcp-workbay-orchestrator>=0.3.73` floors for WorkBay `v0.2.9`.
+
 ## [0.1.54] — 2026-12-11
 
 ### Changed

@@ -219,12 +219,6 @@ def _add_common_flags(parser: argparse.ArgumentParser, *, suppress_defaults: boo
         help="State directory (default: <workspace-root>/.task-state).",
     )
     parser.add_argument(
-        "--current-task-path",
-        type=Path,
-        default=default_none,
-        help="CURRENT_TASK.json path (default: <workspace-root>/CURRENT_TASK.json).",
-    )
-    parser.add_argument(
         "--exports-dir",
         type=Path,
         default=default_none,
@@ -407,7 +401,6 @@ def _runtime_config(args: argparse.Namespace) -> RuntimeConfig:
     return _runtime_hook("RuntimeConfig").for_repo(
         args.workspace_root,
         state_dir=args.state_dir,
-        current_task_path=args.current_task_path,
         exports_dir=args.exports_dir,
     )
 

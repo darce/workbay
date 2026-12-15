@@ -16,7 +16,7 @@ commits are replayed onto the real lane branch (``format-patch`` -> ``am``) so t
 rest of the offload pass (commit-landed detection, ``close_slice``) is unchanged.
 
 History-stripped review sandboxes receive one narrowly governed widening: an
-orchestrator-built ``.review/`` payload containing exactly one declared
+orchestrator-built ``.workbay/review/`` payload containing exactly one declared
 merge-base diff.  Construction is trust-gated, size-bounded, redacted, and the
 payload itself is secret-scanned.  It never accepts caller-selected paths.
 
@@ -33,13 +33,22 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import tempfile
 import time
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Iterator, Mapping
+
+from workbay_protocol.review_paths import REVIEW_SCRATCH_ROOT, REVIEW_SCRATCH_ROOTS
+
+from .explicit_review_routing import (
+    project_review_context_payload_backends,
+    project_review_context_trust_map,
+)
 
 _ENV_FLAG = "WORKBAY_GROK_SECURE_SANDBOX"
 
@@ -77,29 +86,23 @@ _SCAN_MAX_BYTES = 1_000_000  # skip files larger than 1 MB in the fallback scan
 # per-file ceiling.  Consequently every possible artifact is actually scanned;
 # an over-cap payload is refused rather than silently truncated.
 REVIEW_CONTEXT_MAX_BYTES = 512 * 1024
-REVIEW_CONTEXT_DIRNAME = ".review"
+REVIEW_CONTEXT_DIRNAME = REVIEW_SCRATCH_ROOT
+# Legacy paths are recognized only when reading history.
+REVIEW_CONTEXT_ARTIFACTS = ("CHANGE.diff", "COMMITS.txt", "DIFFSTAT.txt", "CONTEXT.md")
 REVIEW_CONTEXT_COMMIT_SUBJECT = "chore(review): procure governed context payload"
 REVIEW_CONTEXT_PAYLOAD_WALK_LIMIT = 8
 REVIEW_CONTEXT_REDACTION_POLICY = "sha-subject-only+strip-index-blob-oids-v1"
 _REVIEW_PREPARATION_SECONDS = 60.0
 _REVIEW_PREPARATION_DEADLINE: ContextVar[float | None] = ContextVar("review_payload_deadline", default=None)
-_REVIEW_SUBJECT_PATHSPEC = ("--", ".", f":(exclude){REVIEW_CONTEXT_DIRNAME}")
+_REVIEW_SUBJECT_PATHSPEC = (
+    "--",
+    ".",
+    *(f":(exclude){root}/{name}" for root in REVIEW_SCRATCH_ROOTS for name in REVIEW_CONTEXT_ARTIFACTS),
+)
 
-# Explicit allowlist: never derive trust from a backend's name, cost class, or
-# current availability.  The grok vendor backends are intentionally absent.
-# Local trusted backends do not need a payload because they retain the lane's
-# ordinary git view; the two trusted remote transports require one.
-REVIEW_CONTEXT_BACKEND_TRUST: dict[str, str] = {
-    "codex-cli": "trusted_local",
-    "codex-subagent": "trusted_local",
-    "copilot-host": "trusted_local",
-    "claude-code": "trusted_local",
-    "cursor-cli": "trusted_local",
-    "codex-remote": "trusted_remote",
-    "cursor-remote": "trusted_remote",
-    "claude-remote": "trusted_remote",
-}
-REVIEW_CONTEXT_PAYLOAD_BACKENDS = frozenset({"codex-remote", "cursor-remote"})
+# The backend registry's explicit context modes govern both projections.
+REVIEW_CONTEXT_BACKEND_TRUST: dict[str, str] = project_review_context_trust_map()
+REVIEW_CONTEXT_PAYLOAD_BACKENDS: frozenset[str] = project_review_context_payload_backends()
 
 
 # Sanctioned skip when the sandbox clone has no root Python project (implementation note).
@@ -144,7 +147,7 @@ class ReviewContextPayloadRefusal(SecureSandboxError):
 
 @dataclass(frozen=True)
 class ReviewContextPayload:
-    """Audit record for an orchestrator-procured ``.review`` payload."""
+    """Audit record for an orchestrator-procured ``.workbay/review`` payload."""
 
     path: Path
     payload_bytes: int
@@ -387,7 +390,12 @@ def review_subject_tip_pin(lane_row: Mapping[str, Any]) -> str | None:
 
 
 def _git_bytes(
-    args: list[str], *, cwd: Path, env: Mapping[str, str] | None = None, input: bytes | None = None
+    args: list[str],
+    *,
+    cwd: Path,
+    env: Mapping[str, str] | None = None,
+    input: bytes | None = None,
+    timeout: float = 300.0,
 ) -> bytes:
     try:
         completed = subprocess.run(  # noqa: S603
@@ -397,7 +405,7 @@ def _git_bytes(
             input=input,
             capture_output=True,
             check=True,
-            timeout=_review_time_left(),
+            timeout=min(timeout, _review_time_left()),
         )
     except subprocess.TimeoutExpired as exc:
         raise ReviewContextPayloadRefusal(
@@ -427,9 +435,8 @@ def _resolve_review_commit(repo: Path, ref: str, label: str) -> str:
 def _payload_commit_parent(repository: Path, sha: str) -> str | None:
     """Return the first parent when ``sha`` is an orchestrator payload commit.
 
-    Both the exact payload subject and a tree that touches only
-    ``REVIEW_CONTEXT_DIRNAME`` are required, so an unrelated commit that
-    reuses the message cannot be unwound.
+    Require the exact payload subject and a single-parent delta confined to
+    known regular artifacts in either the current or historical layout.
     """
 
     subject = (
@@ -454,32 +461,44 @@ def _payload_commit_parent(repository: Path, sha: str) -> str | None:
     )
     if subject != REVIEW_CONTEXT_COMMIT_SUBJECT:
         return None
-    names_raw = _git_bytes(
+    parents = _git_bytes(["rev-list", "--parents", "-n", "1", sha], cwd=repository).decode("ascii").split()
+    if len(parents) != 2 or review_context_delta_refusal(repository, parents[1], sha) is not None:
+        return None
+    return parents[1]
+
+
+def review_context_delta_refusal(repository: Path, parent: str, tip: str, *, timeout: float = 300.0) -> str | None:
+    """Prove a delta touches only regular artifacts in one recognized layout."""
+    raw = _git_bytes(
         [
             "diff-tree",
             "--no-commit-id",
-            "--name-only",
+            "--raw",
+            "-r",
+            "-z",
             "--no-relative",
             "--no-renames",
             "--no-ext-diff",
-            "--no-textconv",
             "--ignore-submodules=none",
-            "-r",
-            "-z",
-            sha,
+            parent,
+            tip,
+            "--",
         ],
         cwd=repository,
+        timeout=timeout,
     )
-    names = [item.decode("utf-8", errors="surrogateescape") for item in names_raw.split(b"\0") if item]
-    if not names:
+    fields = raw.split(b"\0")[:-1]
+    if not fields:
+        return "context_commit_empty"
+    paths = set()
+    for metadata, path in zip(fields[::2], fields[1::2], strict=True):
+        old_mode, new_mode = metadata.removeprefix(b":").split()[:2]
+        if {old_mode, new_mode} - {b"000000", b"100644"}:
+            return "context_commit_changes_other_paths"
+        paths.add(os.fsdecode(path))
+    if any(paths <= {f"{root}/{name}" for name in REVIEW_CONTEXT_ARTIFACTS} for root in REVIEW_SCRATCH_ROOTS):
         return None
-    prefix = f"{REVIEW_CONTEXT_DIRNAME}/"
-    if any(name != REVIEW_CONTEXT_DIRNAME and not name.startswith(prefix) for name in names):
-        return None
-    parents = _git_bytes(["rev-list", "--parents", "-n", "1", sha], cwd=repository).decode("ascii").split()
-    if len(parents) < 2:
-        return None
-    return parents[1]
+    return "context_commit_changes_other_paths"
 
 
 def _unwind_payload_tip(repository: Path, tip_sha: str) -> tuple[str, int]:
@@ -516,10 +535,6 @@ def _is_ancestor_or_equal(repository: Path, ancestor: str, descendant: str) -> b
     )
 
 
-def _payload_file_bytes(root: Path) -> int:
-    return sum(path.stat().st_size for path in root.iterdir() if path.is_file())
-
-
 def build_review_context_payload(
     repo: Path | str,
     *,
@@ -544,44 +559,90 @@ def build_review_context_payload(
     token = _REVIEW_PREPARATION_DEADLINE.set(min(bounds))
     try:
         _review_time_left()
-        return _build_review_context_payload(
-            repo, base_ref=base_ref, tip_ref=tip_ref, backend=backend, max_bytes=max_bytes, tip_sha_pin=tip_sha_pin
-        )
+        with ExitStack() as directories:
+            return _build_review_context_payload(
+                repo,
+                directories,
+                base_ref=base_ref,
+                tip_ref=tip_ref,
+                backend=backend,
+                max_bytes=max_bytes,
+                tip_sha_pin=tip_sha_pin,
+            )
     finally:
         _REVIEW_PREPARATION_DEADLINE.reset(token)
 
 
-def _review_artifacts_match(target: Path, artifacts: Mapping[str, bytes]) -> bool:
+@contextmanager
+def _review_directory(path: Path, *, parent_fd: int | None = None, create: bool = False) -> Iterator[int]:
+    if create:
+        try:
+            os.mkdir(path, mode=0o700, dir_fd=parent_fd)
+        except FileExistsError:
+            pass  # The no-follow open below verifies the existing entry.
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+    except OSError as exc:
+        raise ReviewContextPayloadRefusal(
+            "review_metadata_conflict", f"cannot open review directory {path}: {exc}"
+        ) from exc
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _review_file_matches(directory: int, name: str, content: bytes) -> bool:
     _review_time_left()
-    if target.is_symlink() or not target.is_dir():
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        try:
+            info = os.fstat(fd)
+            return (
+                stat.S_ISREG(info.st_mode)
+                and not info.st_mode & 0o111
+                and info.st_size == len(content)
+                and os.read(fd, len(content) + 1) == content
+            )
+        finally:
+            os.close(fd)
+    except OSError:
         return False
-    if {path.name for path in target.iterdir()} != set(artifacts):
-        return False
-    for name, content in artifacts.items():
-        _review_time_left()
-        path = target / name
-        if (
-            path.is_symlink()
-            or not path.is_file()
-            or path.stat().st_size != len(content)
-            or path.read_bytes() != content
-        ):
-            return False
-    return True
+
+
+def _review_artifacts_match(directory: int, artifacts: Mapping[str, bytes]) -> bool:
+    return set(os.listdir(directory)) == set(artifacts) and all(
+        _review_file_matches(directory, name, content) for name, content in artifacts.items()
+    )
+
+
+def _check_review_location(target: Path, repo_fd: int, parent_fd: int, target_fd: int | None = None) -> None:
+    entries: list[tuple[Path | str, int | None, int]] = [
+        (target.parent.parent, None, repo_fd),
+        (target.parent.name, repo_fd, parent_fd),
+    ]
+    if target_fd is not None:
+        entries.append((target.name, parent_fd, target_fd))
+    try:
+        for name, directory, pin in entries:
+            entry = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            if not os.path.samestat(entry, os.fstat(pin)):
+                raise ReviewContextPayloadRefusal("review_metadata_conflict", "review directory was replaced")
+    except FileNotFoundError as exc:
+        raise ReviewContextPayloadRefusal("review_metadata_conflict", "review directory disappeared") from exc
 
 
 def _review_tree_matches(repository: Path, revision: str, artifacts: Mapping[str, bytes]) -> bool:
-    entries = _git_bytes(["ls-tree", "-z", f"{revision}:{REVIEW_CONTEXT_DIRNAME}"], cwd=repository).split(b"\0")
+    entries = _git_bytes(["ls-tree", "-r", "-z", revision, "--", REVIEW_CONTEXT_DIRNAME], cwd=repository).split(b"\0")
     object_ids: dict[str, bytes] = {}
     for entry in filter(None, entries):
         metadata, name = entry.split(b"\t", 1)
         if not metadata.startswith(b"100644 blob "):
             return False
-        object_ids[name.decode("utf-8", errors="surrogateescape")] = metadata.split(b" ", 2)[2]
+        object_ids[os.fsdecode(name).removeprefix(f"{REVIEW_CONTEXT_DIRNAME}/")] = metadata.split(b" ", 2)[2]
     if set(object_ids) != set(artifacts):
         return False
-    # Match Git's clean/EOL conversion, but hash the captured bytes: staged
-    # and worktree files share an inode and may have been changed in place.
+    # Hash the captured bytes with Git's path-specific clean/EOL conversion.
     return all(
         object_ids[name]
         == _git_bytes(
@@ -591,58 +652,101 @@ def _review_tree_matches(repository: Path, revision: str, artifacts: Mapping[str
     )
 
 
-def _capture_review_custody(target: Path, gitdir: Path, artifacts: Mapping[str, bytes]) -> list[str]:
-    """Capture first, then compare. Never delete or overwrite a foreign file."""
+def _capture_review_custody(
+    target: Path, repo_fd: int, parent_fd: int, target_fd: int, gitdir: Path, artifacts: Mapping[str, bytes]
+) -> list[str]:
+    """Capture governed names through the pinned directory. Leave unknown entries in place."""
     _review_time_left()
-    custody = Path(tempfile.mkdtemp(prefix="review-payload-custody-", dir=gitdir))
-    captured = custody / REVIEW_CONTEXT_DIRNAME
-    target.rename(captured)
-    evidence = [f"review_rollback_incomplete: payload retained in {captured}"]
-    if captured.is_symlink() or not captured.is_dir():
-        _review_time_left()
-        try:
-            os.link(captured, target, follow_symlinks=False)
-        except FileExistsError:
-            evidence.append(f"review_rollback_incomplete: foreign replacement and custody both retained at {target}")
-        return evidence
-
-    # Keep the custody copy even for our own artifacts. Foreign additions,
-    # symlinks, and replacement bytes are linked back without overwriting a
-    # concurrent writer. os.walk never follows captured symlink directories.
-    for root, directories, files in os.walk(captured, followlinks=False):
-        _review_time_left()
-        relative = Path(root).relative_to(captured)
-        foreign_files = [*files, *(name for name in directories if (Path(root) / name).is_symlink())]
-        for name in foreign_files:
+    _check_review_location(target, repo_fd, parent_fd, target_fd)
+    custody = Path(tempfile.mkdtemp(prefix="review-payload-custody-", dir=gitdir)) / REVIEW_CONTEXT_DIRNAME
+    custody.mkdir(parents=True)
+    evidence = [f"review_rollback_incomplete: payload retained in {custody}"]
+    with _review_directory(custody) as captured_fd:
+        for name, content in artifacts.items():
             _review_time_left()
-            source = Path(root) / name
-            rel = relative / name
-            expected = artifacts.get(str(rel))
-            if (
-                expected is not None
-                and not source.is_symlink()
-                and source.is_file()
-                and source.stat().st_size == len(expected)
-                and source.read_bytes() == expected
-            ):
-                continue
-            destination = target / rel
-            destination.parent.mkdir(parents=True, exist_ok=True)
             try:
-                os.link(source, destination, follow_symlinks=False)
-            except FileExistsError:
-                evidence.append(f"review_rollback_incomplete: both foreign versions retained for {rel}")
-        # Preserve empty foreign directories too; the original artifacts are
-        # flat files, so every nested directory is foreign.
-        for name in directories:
-            if not (Path(root) / name).is_symlink():
-                _review_time_left()
-                (target / relative / name).mkdir(parents=True, exist_ok=True)
+                info = os.stat(name, dir_fd=target_fd, follow_symlinks=False)
+                if stat.S_ISDIR(info.st_mode):
+                    continue
+                os.rename(name, custody / name, src_dir_fd=target_fd)
+            except FileNotFoundError:
+                continue
+            if not _review_file_matches(captured_fd, name, content):
+                try:
+                    os.link(custody / name, name, dst_dir_fd=target_fd, follow_symlinks=False)
+                except FileExistsError:
+                    evidence.append(f"review_rollback_incomplete: both foreign versions retained for {name}")
+    if not os.listdir(target_fd):
+        _check_review_location(target, repo_fd, parent_fd, target_fd)
+        os.rmdir(target.name, dir_fd=parent_fd)
     return evidence
+
+
+@contextmanager
+def _locked_review_index(gitdir: Path) -> Iterator[Path]:
+    """Hold Git's normal writer lock while checking and updating the real index."""
+    index = gitdir / "index"
+    lock = gitdir / "index.lock"
+    try:
+        stream = lock.open("xb")
+    except FileExistsError as exc:
+        raise ReviewContextPayloadRefusal("review_metadata_conflict", "git index is locked by another writer") from exc
+    try:
+        with stream, index.open("rb") as source:
+            shutil.copyfileobj(source, stream)
+        shutil.copymode(index, lock)
+        yield lock
+        lock.replace(index)
+    except BaseException:
+        lock.unlink(missing_ok=True)
+        raise
+
+
+def _review_metadata_path(path: bytes) -> bool:
+    root = REVIEW_CONTEXT_DIRNAME.encode()
+    return path == root or path.startswith(root + b"/") or root.startswith(path + b"/")
+
+
+def _prepare_review_commit(
+    repository: Path, expected_head: str, artifacts: Mapping[str, bytes], index: Path, real_env: dict[str, str]
+) -> str:
+    """Seed the private index from HEAD and insert only the scanned artifact bytes."""
+    private_env = {**real_env, "GIT_INDEX_FILE": str(index)}
+    _git_bytes(["read-tree", expected_head], cwd=repository, env=private_env)
+    entries = bytearray()
+    for name, content in artifacts.items():
+        path = f"{REVIEW_CONTEXT_DIRNAME}/{name}"
+        oid = _git_bytes(["hash-object", "-w", "--stdin", f"--path={path}"], cwd=repository, input=content)
+        entries.extend(b"100644 " + oid.strip() + b"\t" + path.encode() + b"\0")
+    _git_bytes(["update-index", "-z", "--index-info"], cwd=repository, env=private_env, input=bytes(entries))
+    tree = _git_bytes(["write-tree"], cwd=repository, env=private_env).decode("ascii").strip()
+    return (
+        _git_bytes(
+            [
+                "-c",
+                "user.name=workbay-orchestrator",
+                "-c",
+                "user.email=orchestrator@workbay.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit-tree",
+                tree,
+                "-p",
+                expected_head,
+                "-m",
+                REVIEW_CONTEXT_COMMIT_SUBJECT,
+            ],
+            cwd=repository,
+            env=private_env,
+        )
+        .decode("ascii")
+        .strip()
+    )
 
 
 def _build_review_context_payload(
     repo: Path | str,
+    directories: ExitStack,
     *,
     base_ref: str,
     tip_ref: str,
@@ -654,7 +758,7 @@ def _build_review_context_payload(
 
     There is intentionally no path/filter parameter.  Changed paths are
     derived from ``merge-base(base_ref, tip_ref)..tip_ref`` and then verified
-    against the same complete range.  Any refusal happens before ``.review`` is
+    against the same complete range.  Any refusal happens before ``.workbay/review`` is
     published. Payload content is never truncated; failed publication retains
     its artifacts in custody or reports why capture could not finish.
     """
@@ -673,8 +777,18 @@ def _build_review_context_payload(
         )
 
     repository = Path(repo).expanduser().resolve()
+    target = repository / REVIEW_CONTEXT_DIRNAME
     if not repository.is_dir():
         raise ReviewContextPayloadRefusal("repository_unavailable", f"review repository is unavailable: {repository}")
+    repo_fd = directories.enter_context(_review_directory(repository))
+    try:
+        parent_fd = os.open(target.parent.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=repo_fd)
+    except FileNotFoundError:
+        parent_fd = None  # Only create the namespace after checking the parent tree.
+    except OSError as exc:
+        raise ReviewContextPayloadRefusal("review_metadata_conflict", f"unsafe review parent: {target.parent}") from exc
+    else:
+        directories.callback(os.close, parent_fd)
     base = str(base_ref or "").strip()
     tip = str(tip_ref or "").strip()
     if not base or not tip:
@@ -719,9 +833,8 @@ def _build_review_context_payload(
         if not entry:
             continue
         state, name = entry[:2], entry[3:]
-        if b"R" in state or b"C" in state:
-            next(records, None)  # porcelain -z rename/copy source record
-        if name == b".review" or name.startswith(b".review/"):
+        source = next(records, b"") if b"R" in state or b"C" in state else b""
+        if _review_metadata_path(name) or _review_metadata_path(source):
             if state[:1] not in {b" ", b"?", b"!"}:
                 raise ReviewContextPayloadRefusal(
                     "review_metadata_conflict", "review metadata has foreign staged changes"
@@ -770,9 +883,9 @@ def _build_review_context_payload(
     commits = _git_bytes(["log", "--abbrev=12", "--format=%h %s", revision_range], cwd=repository).decode(
         "utf-8", errors="replace"
     )
-    diffstat = _git_bytes(["diff", "--stat", "--no-renames", revision_range], cwd=repository).decode(
-        "utf-8", errors="replace"
-    )
+    diffstat = _git_bytes(
+        ["diff", "--stat", "--no-renames", revision_range, *_REVIEW_SUBJECT_PATHSPEC], cwd=repository
+    ).decode("utf-8", errors="replace")
     context = (
         "# Orchestrator review context\n\n"
         f"- Base ref: `{base}` (`{base_sha}`)\n"
@@ -783,19 +896,24 @@ def _build_review_context_payload(
         f"- Resolved backend trust tier: `{trust_tier}`\n"
     )
 
-    target = repository / REVIEW_CONTEXT_DIRNAME
-    with tempfile.TemporaryDirectory(prefix=".review-context-", dir=str(repository)) as tmp:
-        staged = Path(tmp)
-        (staged / "CHANGE.diff").write_text(diff_text, encoding="utf-8")
-        (staged / "COMMITS.txt").write_text(commits, encoding="utf-8")
-        (staged / "DIFFSTAT.txt").write_text(diffstat, encoding="utf-8")
-        (staged / "CONTEXT.md").write_text(context, encoding="utf-8")
-        payload_bytes = _payload_file_bytes(staged)
+    gitdir = Path(_git_bytes(["rev-parse", "--absolute-git-dir"], cwd=repository).decode().strip())
+    with tempfile.TemporaryDirectory(prefix="review-context-", dir=gitdir) as tmp:
+        staged = Path(tmp) / REVIEW_CONTEXT_DIRNAME
+        staged.mkdir(parents=True)
+        artifacts = {
+            "CHANGE.diff": diff_text.encode(),
+            "COMMITS.txt": commits.encode(),
+            "DIFFSTAT.txt": diffstat.encode(),
+            "CONTEXT.md": context.encode(),
+        }
+        payload_bytes = sum(len(content) for content in artifacts.values())
         if payload_bytes > max_bytes:
             raise ReviewContextPayloadRefusal(
                 "payload_too_large",
                 f"review context is {payload_bytes} bytes, above the {max_bytes}-byte cap; refusing without truncation",
             )
+        for name, content in artifacts.items():
+            (staged / name).write_bytes(content)
         hard, advisory = _scan_secrets(staged)
         findings = [*hard, *advisory]
         if findings:
@@ -805,72 +923,89 @@ def _build_review_context_payload(
                 findings=findings,
             )
 
-        artifacts = {path.name: path.read_bytes() for path in staged.iterdir()}
         _review_time_left()
-        if target.exists() or target.is_symlink():
+        # Consult the immutable parent tree before creating anything. A locally
+        # deleted tracked directory (or file/directory collision) is a conflict.
+        namespace = str(target.parent.relative_to(repository))
+        existing = _git_bytes(["ls-tree", "-r", "-z", "--name-only", expected_head, "--", namespace], cwd=repository)
+        tracked = any(_review_metadata_path(path) for path in existing.split(b"\0") if path)
+        if parent_fd is None:
+            parent_fd = directories.enter_context(
+                _review_directory(Path(namespace), parent_fd=repo_fd, create=not tracked)
+            )
+        _check_review_location(target, repo_fd, parent_fd)
+        if not tracked:
+            try:
+                os.mkdir(target.name, mode=0o700, dir_fd=parent_fd)
+            except FileExistsError as exc:
+                raise ReviewContextPayloadRefusal(
+                    "review_metadata_conflict", f"review path already occupied: {target}"
+                ) from exc
+        target_fd = directories.enter_context(_review_directory(Path(target.name), parent_fd=parent_fd))
+        _check_review_location(target, repo_fd, parent_fd, target_fd)
+        if tracked:
             if (
-                not _review_artifacts_match(target, artifacts)
+                not _review_artifacts_match(target_fd, artifacts)
                 or _payload_commit_parent(repository, expected_head) is None
                 or not _review_tree_matches(repository, expected_head, artifacts)
             ):
                 raise ReviewContextPayloadRefusal(
-                    "review_metadata_conflict", "existing .review differs from the governed payload; bytes preserved"
+                    "review_metadata_conflict", f"existing {target} differs from the governed payload"
                 )
+            _check_review_location(target, repo_fd, parent_fd, target_fd)
+            if _resolve_review_commit(repository, "HEAD", "publication HEAD") != expected_head:
+                raise ReviewContextPayloadRefusal("review_subject_changed", "publication HEAD changed during reuse")
             payload_commit = expected_head
         else:
-            gitdir = Path(_git_bytes(["rev-parse", "--absolute-git-dir"], cwd=repository).decode().strip())
-            owned = published = publication_attempted = False
+            published = publication_attempted = False
             real_env = dict(os.environ)
             real_env.pop("GIT_INDEX_FILE", None)
+            installed: dict[str, bytes] = {}
             try:
-                _review_time_left()
-                try:
-                    target.mkdir()
-                except FileExistsError as exc:
-                    raise ReviewContextPayloadRefusal(
-                        "review_metadata_conflict", ".review appeared during preparation; bytes preserved"
-                    ) from exc
-                owned = True
-                for name in artifacts:
+                for name, content in artifacts.items():
                     _review_time_left()
-                    os.link(staged / name, target / name)
-                with tempfile.TemporaryDirectory(prefix="review-payload-index-", dir=gitdir) as private:
-                    private_env = {**real_env, "GIT_INDEX_FILE": str(Path(private) / "index")}
-                    _git_bytes(["read-tree", expected_head], cwd=repository, env=private_env)
-                    _git_bytes(["add", "-f", "--", REVIEW_CONTEXT_DIRNAME], cwd=repository, env=private_env)
-                    tree = _git_bytes(["write-tree"], cwd=repository, env=private_env).decode("ascii").strip()
-                    if not _review_tree_matches(repository, tree, artifacts):
+                    try:
+                        fd = os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=target_fd)
+                    except FileExistsError as exc:
                         raise ReviewContextPayloadRefusal(
-                            "review_metadata_conflict", ".review changed before publication"
-                        )
-                    payload_commit = (
-                        _git_bytes(
-                            [
-                                "-c",
-                                "user.name=workbay-orchestrator",
-                                "-c",
-                                "user.email=orchestrator@workbay.invalid",
-                                "-c",
-                                "commit.gpgsign=false",
-                                "commit-tree",
-                                tree,
-                                "-p",
-                                expected_head,
-                                "-m",
-                                REVIEW_CONTEXT_COMMIT_SUBJECT,
-                            ],
-                            cwd=repository,
-                            env=private_env,
-                        )
-                        .decode("ascii")
-                        .strip()
+                            "review_metadata_conflict", f"review artifact appeared: {name}"
+                        ) from exc
+                    with os.fdopen(fd, "wb") as stream:
+                        installed[name] = content
+                        stream.write(content)
+                payload_commit = _prepare_review_commit(
+                    repository, expected_head, artifacts, Path(tmp) / "index", real_env
+                )
+                with _locked_review_index(gitdir) as locked_index:
+                    locked_env = {**real_env, "GIT_INDEX_FILE": str(locked_index)}
+                    staged_changes = _git_bytes(
+                        [
+                            "diff",
+                            "--cached",
+                            "--name-only",
+                            "--no-renames",
+                            "-z",
+                            expected_head,
+                            "--",
+                            namespace,
+                        ],
+                        cwd=repository,
+                        env=locked_env,
                     )
+                    if any(_review_metadata_path(path) for path in staged_changes.split(b"\0") if path):
+                        raise ReviewContextPayloadRefusal("review_metadata_conflict", "foreign review staging")
+                    _check_review_location(target, repo_fd, parent_fd, target_fd)
+                    if not _review_artifacts_match(target_fd, artifacts):
+                        raise ReviewContextPayloadRefusal("review_metadata_conflict", "review files changed")
+                    if _git_bytes(["symbolic-ref", "--quiet", "HEAD"], cwd=repository).decode().strip() != branch:
+                        raise ReviewContextPayloadRefusal("review_subject_changed", "publication branch changed")
                     publication_attempted = True
                     _git_bytes(["update-ref", branch, payload_commit, expected_head], cwd=repository, env=real_env)
                     published = True
-                    # Only payload entries in the real index follow the new
-                    # HEAD. Product staging and worktree bytes remain intact.
-                    _git_bytes(["reset", payload_commit, "--", REVIEW_CONTEXT_DIRNAME], cwd=repository, env=real_env)
+                    _git_bytes(["reset", payload_commit, "--", REVIEW_CONTEXT_DIRNAME], cwd=repository, env=locked_env)
+                _check_review_location(target, repo_fd, parent_fd, target_fd)
+                if not _review_artifacts_match(target_fd, artifacts):
+                    raise ReviewContextPayloadRefusal("review_metadata_conflict", "published review files changed")
             except Exception as exc:
                 refusal = (
                     exc
@@ -879,34 +1014,31 @@ def _build_review_context_payload(
                         "review_publication_failed", f"review payload publication failed: {exc}"
                     )
                 )
-                if owned:
-                    try:
-                        _review_time_left()
-                        if publication_attempted and not published:
-                            current = _resolve_review_commit(repository, "HEAD", "recovery HEAD")
-                            if current == payload_commit:
-                                published = True
-                            elif current != expected_head and refusal.code == "review_subject_unresolvable":
-                                refusal = ReviewContextPayloadRefusal(
-                                    "review_subject_changed",
-                                    "publication CAS refused a foreign HEAD",
-                                    findings=refusal.findings,
-                                )
-                        if published or _git_bytes(["ls-tree", "HEAD", "--", REVIEW_CONTEXT_DIRNAME], cwd=repository):
-                            refusal.findings.append(
-                                "review_rollback_incomplete: published/tracked payload retained; index may need reconciliation"
+                try:
+                    _review_time_left()
+                    if publication_attempted and not published:
+                        current = _resolve_review_commit(repository, "HEAD", "recovery HEAD")
+                        if current == payload_commit:
+                            published = True
+                        elif current != expected_head and refusal.code == "review_subject_unresolvable":
+                            refusal = ReviewContextPayloadRefusal(
+                                "review_subject_changed",
+                                "publication CAS refused a foreign HEAD",
+                                findings=refusal.findings,
                             )
-                        else:
-                            refusal.findings.extend(_capture_review_custody(target, gitdir, artifacts))
-                    except Exception as recovery:
-                        code = (
-                            recovery.code
-                            if isinstance(recovery, ReviewContextPayloadRefusal)
-                            else type(recovery).__name__
-                        )
+                    if published or _git_bytes(["ls-tree", "HEAD", "--", REVIEW_CONTEXT_DIRNAME], cwd=repository):
                         refusal.findings.append(
-                            f"review_rollback_incomplete: {code}: {recovery}; payload/custody retained"
+                            "review_rollback_incomplete: published/tracked payload retained; index may need reconciliation"
                         )
+                    else:
+                        refusal.findings.extend(
+                            _capture_review_custody(target, repo_fd, parent_fd, target_fd, gitdir, installed)
+                        )
+                except Exception as recovery:
+                    code = (
+                        recovery.code if isinstance(recovery, ReviewContextPayloadRefusal) else type(recovery).__name__
+                    )
+                    refusal.findings.append(f"review_rollback_incomplete: {code}: {recovery}; payload/custody retained")
                 if refusal is exc:
                     raise
                 raise refusal from exc

@@ -38,16 +38,9 @@ from types import ModuleType
 
 import pytest
 
+
 def _payload_hooks(root: Path) -> Path:
-    return (
-        root
-        / "packages"
-        / "workbay-system"
-        / "workbay_system"
-        / "payload"
-        / "scripts"
-        / "hooks"
-    )
+    return root / "packages" / "workbay-system" / "workbay_system" / "payload" / "scripts" / "hooks"
 
 
 def _find_monorepo_root(start: Path) -> Path:
@@ -63,9 +56,9 @@ def _find_monorepo_root(start: Path) -> Path:
     twin markers keeps one shared source correct from either depth [TEST-15].
     """
     for candidate in (start, *start.parents):
-        if (
-            candidate / "scripts" / "hooks" / "_active_task_context.py"
-        ).is_file() and (_payload_hooks(candidate) / "_active_task_context.py").is_file():
+        if (candidate / "scripts" / "hooks" / "_active_task_context.py").is_file() and (
+            _payload_hooks(candidate) / "_active_task_context.py"
+        ).is_file():
             return candidate
     raise AssertionError(f"could not locate monorepo root from {start}")
 
@@ -117,9 +110,7 @@ def _make_repo_with_linked_worktree(tmp_path: Path) -> tuple[Path, Path]:
     }
 
     def _git(*args: str) -> None:
-        subprocess.run(
-            ["git", *args], cwd=primary, env=env, check=True, capture_output=True
-        )
+        subprocess.run(["git", *args], cwd=primary, env=env, check=True, capture_output=True)
 
     _git("init", "-q", "-b", "main")
     (primary / "seed.txt").write_text("seed\n", encoding="utf-8")
@@ -138,10 +129,10 @@ def _dir_outside_any_repo() -> Path:
         cursor = base.resolve(strict=False)
         blocked = False
         for _ in range(128):
-        # Over-approximation is deliberate: bare .git existence is the SAFE
-        # direction for this OPPOSITE contract (find a temp base with no repo
-        # above it). Rejecting doubtful .git entries is more conservative about
-        # isolation; do not harden this probe to the production ascent predicate.
+            # Over-approximation is deliberate: bare .git existence is the SAFE
+            # direction for this OPPOSITE contract (find a temp base with no repo
+            # above it). Rejecting doubtful .git entries is more conservative about
+            # isolation; do not harden this probe to the production ascent predicate.
             if (cursor / ".git").exists():
                 blocked = True
                 break
@@ -177,15 +168,12 @@ def test_unimportable_identity_helper_resolves_to_none(
             f"kill the hook process: {type(exc).__name__}: {exc}"
         )
     assert result is None, (
-        "an unimportable identity helper must read as could-not-determine, "
-        f"not as the fabricated answer {result!r}"
+        f"an unimportable identity helper must read as could-not-determine, not as the fabricated answer {result!r}"
     )
 
 
 @pytest.mark.parametrize("hooks_dir", TWINS)
-@pytest.mark.parametrize(
-    "call_site", ["_try_load_active_task_from_snapshot", "_load_active_task"]
-)
+@pytest.mark.parametrize("call_site", ["_try_load_active_task_from_db", "_load_active_task"])
 def test_neither_guarded_call_site_lets_the_import_escape(
     hooks_dir: Path,
     call_site: str,
@@ -202,8 +190,7 @@ def test_neither_guarded_call_site_lets_the_import_escape(
         resolver(tmp_path)
     except ImportError as exc:
         pytest.fail(
-            f"{hooks_dir.name} twin: {call_site} let {type(exc).__name__} escape; "
-            "the hook dies instead of degrading"
+            f"{hooks_dir.name} twin: {call_site} let {type(exc).__name__} escape; the hook dies instead of degrading"
         )
 
 
@@ -213,17 +200,14 @@ def test_neither_guarded_call_site_lets_the_import_escape(
 
 
 @pytest.mark.parametrize("hooks_dir", TWINS)
-def test_control_importable_helper_still_resolves_the_true_primary(
-    hooks_dir: Path, tmp_path: Path
-) -> None:
+def test_control_importable_helper_still_resolves_the_true_primary(hooks_dir: Path, tmp_path: Path) -> None:
     """Red if the fix returns ``None`` unconditionally to dodge the import."""
     module = _load_twin(hooks_dir)
     primary, linked = _make_repo_with_linked_worktree(tmp_path)
     expected = str(primary.resolve(strict=False))
 
     assert module._primary_workspace_root(linked) == expected, (
-        "resolution from a linked worktree regressed; the fix must keep "
-        "answering, not stop answering"
+        "resolution from a linked worktree regressed; the fix must keep answering, not stop answering"
     )
     assert module._primary_workspace_root(primary) == expected
 
@@ -237,8 +221,7 @@ def test_control_outside_any_repo_is_still_none(hooks_dir: Path) -> None:
         outside = isolated / "not-a-repo"
         outside.mkdir()
         assert module._primary_workspace_root(outside) is None, (
-            "outside a repository the resolver must return None, never the "
-            "caller's own path"
+            "outside a repository the resolver must return None, never the caller's own path"
         )
     finally:
         shutil.rmtree(isolated, ignore_errors=True)

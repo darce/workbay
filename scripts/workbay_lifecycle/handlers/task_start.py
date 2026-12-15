@@ -330,9 +330,7 @@ def _procurement_runtime(repo: Path):
     """One handoff runtime for journaling and recovery, honouring the state-dir override."""
     from workbay_handoff_mcp import RuntimeConfig
 
-    return RuntimeConfig.for_repo(
-        repo, state_dir=os.environ.get("WORKBAY_HANDOFF_STATE_DIR"), current_task_auto_regen=False
-    )
+    return RuntimeConfig.for_repo(repo, state_dir=os.environ.get("WORKBAY_HANDOFF_STATE_DIR"))
 
 
 def _procurement_locators(repo: Path, task_ref: str, branch: str) -> Path:
@@ -774,25 +772,21 @@ def _utc_stamp() -> str:
 
 
 def _read_workspace_summary_view(repo: Path) -> _common.WorkspaceSummaryView:
-    """Derive the workspace summary view via ``render-handoff --no-write``.
+    """Derive the workspace summary view from ``handoff.db``.
 
-    internal: the on-disk ``CURRENT_TASK.json`` is no longer
-    the source of truth for the ambiguity guard. Each call derives the
-    view from MCP's live state through the pure-read
-    ``render_handoff(kind='current_task', write_file=False)`` path,
-    eliminating the stale-projection failure mode that motivated the
-    internal split.
+    The ambiguity guard reads the live ``handoff_state`` rows directly
+    (read-only) on each call, so no rendered projection can go stale
+    underneath it.
 
-    CLI unavailability without a typed result, malformed render output, and a
-    zero-exit envelope without ``ok is True`` degrade to ``shape="none"``. A
-    non-zero render exit carrying a typed error fails closed with
+    A missing database yields ``shape="none"``. A failed probe yields
+    ``shape="unreadable"``. An operator pin naming no live row raises
     :class:`_common.WorkspaceSummaryRenderError`.
     """
     return _common.derive_workspace_summary_view(repo)
 
 
 def _read_active_state(repo: Path) -> dict[str, Any]:
-    """Best-effort read of the live ``active`` block.
+    """Read the live ``active`` block for plan lookup.
 
     Returns the per-task payload only when the workspace summary
     resolves to ``shape="single"``; ``workspace_ambiguous`` and
@@ -800,6 +794,7 @@ def _read_active_state(repo: Path) -> dict[str, Any]:
     "no active plan" rather than picking an arbitrary listed task.
     """
     view = _read_workspace_summary_view(repo)
+    view.require_readable()
     if view.shape == "single" and isinstance(view.active, dict):
         return view.active
     return {}
@@ -821,6 +816,7 @@ def _emit_error(
     worktree_path: str = "",
     head: str = "",
     claimed_plan_id: str | None = None,
+    probe_error: str | None = None,
 ) -> int:
     receipt: dict[str, Any] = {
         "ok": False,
@@ -844,6 +840,8 @@ def _emit_error(
     }
     if safe_next_commands is not None:
         receipt["safe_next_commands"] = safe_next_commands
+    if probe_error is not None:
+        receipt["probe_error"] = probe_error
     _common.emit(receipt)
     return 2
 
@@ -1793,7 +1791,7 @@ def run(argv: list[str]) -> int:
     try:
         active_state = _read_active_state(repo)
     except _common.WorkspaceSummaryRenderError as exc:
-        return _emit_error(str(exc), task_ref=task_ref, branch=branch)
+        return _emit_error(str(exc), task_ref=task_ref, branch=branch, probe_error=exc.probe_error)
     plan_path_for_gate = plan_glob_path
     if (
         plan_path_for_gate is None
@@ -1863,6 +1861,7 @@ def run(argv: list[str]) -> int:
 
     # Track draft-baseline side-effect for the success receipt (T21).
     draft_baseline_recorded = False
+    pending_draft_baseline: tuple[str, dict[str, Any]] | None = None
     plan_baseline_receipt: dict[str, Any] | None = None
     events_prefix: list[str] = []
 
@@ -1945,49 +1944,12 @@ def run(argv: list[str]) -> int:
                 plan_baseline=baseline_receipt,
             )
         if baseline.baseline_status != "accepted":
-            # T21: net-new untracked draft — commit as draft baseline at
-            # start instead of plan_baseline_missing deadlock.
+            # T21: commit a new draft once the singleton guard permits Git writes.
             if (
                 baseline.plan_untracked_on_main
                 and baseline.detail_reason == "untracked_draft_on_main"
             ):
-                try:
-                    draft_ok, draft_err = _record_draft_plan_baseline(
-                        repo,
-                        task_ref=task_ref,
-                        plan_path=plan_path_for_gate,
-                    )
-                except _ProductionHistoryUnavailable:
-                    return _emit_error("production_history_unavailable", task_ref=task_ref, branch=branch)
-                if draft_ok:
-                    draft_baseline_recorded = True
-                    events_prefix.append("draft_baseline_recorded")
-                    events_prefix.append("plan_baseline_checked")
-                    baseline_receipt["baseline_status"] = "accepted"
-                    baseline_receipt["reason"] = "draft_baseline_recorded"
-                    baseline_receipt["baseline_exists_on_main"] = True
-                    baseline_receipt["plan_untracked_on_main"] = False
-                    baseline_receipt["detail_reason"] = "draft_baseline_recorded"
-                    plan_baseline_receipt = baseline_receipt
-                else:
-                    baseline_receipt["reason"] = "plan_baseline_missing"
-                    baseline_receipt["draft_baseline_error"] = draft_err
-                    safe_next_commands = (
-                        baseline_receipt.get("safe_next_commands") or []
-                    )
-                    if safe_next_commands:
-                        baseline_receipt["next_command"] = safe_next_commands[0][
-                            "command"
-                        ]
-                    return _emit_error(
-                        "plan_baseline_missing",
-                        task_ref=task_ref,
-                        branch=branch,
-                        events=list(events_prefix)
-                        + ["plan_baseline_checked", "draft_baseline_failed"],
-                        plan_path=plan_path_for_gate,
-                        plan_baseline=baseline_receipt,
-                    )
+                pending_draft_baseline = (plan_path_for_gate, baseline_receipt)
             elif baseline.acceptance_ready or baseline.plan_untracked_on_main:
                 baseline_receipt["reason"] = "plan_baseline_missing"
                 safe_next_commands = baseline_receipt.get("safe_next_commands") or []
@@ -2043,8 +2005,9 @@ def run(argv: list[str]) -> int:
     # so the *incoming* request is uniformly an implementation task.
     try:
         pre_view = _read_workspace_summary_view(repo)
+        pre_view.require_readable()
     except _common.WorkspaceSummaryRenderError as exc:
-        return _emit_error(str(exc), task_ref=task_ref, branch=branch)
+        return _emit_error(str(exc), task_ref=task_ref, branch=branch, probe_error=exc.probe_error)
     refusal_reason: str | None = None
     conflict: _RealConflict | None = None
     if pre_view.shape == "single" and isinstance(pre_view.active, dict):
@@ -2161,6 +2124,39 @@ def run(argv: list[str]) -> int:
                 }
             ],
         )
+
+    if pending_draft_baseline is not None:
+        draft_path, baseline_receipt = pending_draft_baseline
+        try:
+            draft_ok, draft_err = _record_draft_plan_baseline(
+                repo, task_ref=task_ref, plan_path=draft_path
+            )
+        except _ProductionHistoryUnavailable:
+            return _emit_error("production_history_unavailable", task_ref=task_ref, branch=branch)
+        if not draft_ok:
+            baseline_receipt["reason"] = "plan_baseline_missing"
+            baseline_receipt["draft_baseline_error"] = draft_err
+            safe_next_commands = baseline_receipt.get("safe_next_commands") or []
+            if safe_next_commands:
+                baseline_receipt["next_command"] = safe_next_commands[0]["command"]
+            return _emit_error(
+                "plan_baseline_missing",
+                task_ref=task_ref,
+                branch=branch,
+                events=events_prefix + ["plan_baseline_checked", "draft_baseline_failed"],
+                plan_path=draft_path,
+                plan_baseline=baseline_receipt,
+            )
+        draft_baseline_recorded = True
+        events_prefix.extend(["draft_baseline_recorded", "plan_baseline_checked"])
+        baseline_receipt.update(
+            baseline_status="accepted",
+            reason="draft_baseline_recorded",
+            baseline_exists_on_main=True,
+            plan_untracked_on_main=False,
+            detail_reason="draft_baseline_recorded",
+        )
+        plan_baseline_receipt = baseline_receipt
 
     created_branch = True
     reused_worktree = False

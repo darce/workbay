@@ -22,7 +22,7 @@ Install the `workbay` CLI from a consumer tag using the helper script
 `#subdirectory=` members by hand), then hoist the overlay:
 
 ```bash
-REF=v0.1.55   # tag must include scripts/install-workbay-cli.sh (shipped from this change forward)
+REF=v0.2.8   # tag must include scripts/install-workbay-cli.sh (shipped from this change forward)
 curl -fsSL "https://raw.githubusercontent.com/darce/workbay/${REF}/scripts/install-workbay-cli.sh" \
   | bash -s -- "$REF"
 workbay install --target /path/to/your/repo --remote-ref "$REF"
@@ -34,8 +34,8 @@ High-assurance hosts: download the script, read it, then run
 From a checkout of the same tag (monorepo or public mirror):
 
 ```bash
-./scripts/install-workbay-cli.sh v0.1.55
-workbay install --target /path/to/your/repo --remote-ref v0.1.55
+./scripts/install-workbay-cli.sh v0.2.8
+workbay install --target /path/to/your/repo --remote-ref v0.2.8
 ```
 
 (`--remote-url` defaults to `git@github.com:darce/workbay.git`; HTTPS
@@ -72,7 +72,7 @@ workspace sources for monorepo development; a consumer install needs
 in sync with `packages/workbay-bootstrap/.../gitonly_closure.py`):
 
 ```bash
-REF=v0.1.55
+REF=v0.2.8
 R="git+https://github.com/darce/workbay.git@$REF"
 uv tool install --no-sources --force --link-mode copy \
   --with "$R#subdirectory=packages/workbay-protocol" \
@@ -89,7 +89,7 @@ Bootstrap-only CLI (narrower tool). `workbay-bootstrap install` still
 defaults `--source git_overlay` unless you pass `--source package`:
 
 ```bash
-REF=v0.1.55
+REF=v0.2.8
 R="git+https://github.com/darce/workbay.git@$REF"
 uv tool install --no-sources --force --link-mode copy \
   --with "$R#subdirectory=packages/workbay-protocol" \
@@ -384,7 +384,7 @@ Prerequisites and discipline:
 Bump the consumer tag and re-run `update`:
 
 ```bash
-workbay-bootstrap update --target . --remote-ref v0.1.55
+workbay-bootstrap update --target . --remote-ref v0.2.8
 ```
 
 (Repos that consume the overlay through the generated Make surface can
@@ -421,7 +421,7 @@ optional clone-backed (`--source git_overlay`) escape hatch — one-shot CLI
 without persisting the tool, or scripting from a fork:
 
 ```bash
-REF=v0.1.55
+REF=v0.2.8
 R="git+https://github.com/darce/workbay.git@$REF"
 uvx --no-sources \
     --with "$R#subdirectory=packages/workbay-protocol" \

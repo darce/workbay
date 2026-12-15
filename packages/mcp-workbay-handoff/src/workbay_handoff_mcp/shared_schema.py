@@ -4242,6 +4242,7 @@ def _migrate_add_review_findings_archive(conn: sqlite3.Connection) -> None:
 WORKTREE_LANES_TERMINAL_STATUS_SQL = "('closed', 'closed_stale', 'merged')"
 WORKTREE_LANES_ACTIVE_STATUS_INDEX = "idx_worktree_lanes_active_status"
 HANDOFF_STATE_ACTIVE_STATUS_INDEX = "idx_handoff_state_active_status"
+HANDOFF_STATE_ACTIVE_WORKTREE_INDEX = "idx_handoff_state_active_worktree"
 WORKTREE_LANES_ARCHIVE_TABLE = "worktree_lanes_archive"
 
 _WORKTREE_LANES_ACTIVE_STATUS_INDEX_SQL = f"""
@@ -4252,6 +4253,11 @@ WHERE status NOT IN {WORKTREE_LANES_TERMINAL_STATUS_SQL}
 _HANDOFF_STATE_ACTIVE_STATUS_INDEX_SQL = f"""
 CREATE INDEX IF NOT EXISTS {HANDOFF_STATE_ACTIVE_STATUS_INDEX}
 ON handoff_state(status, updated_at DESC)
+WHERE status != 'done'
+"""
+_HANDOFF_STATE_ACTIVE_WORKTREE_INDEX_SQL = f"""
+CREATE INDEX IF NOT EXISTS {HANDOFF_STATE_ACTIVE_WORKTREE_INDEX}
+ON handoff_state(status, target_worktree_path)
 WHERE status != 'done'
 """
 # Cold twin of ``worktree_lanes``. ``archive_id`` is the archive's own key;
@@ -4434,15 +4440,16 @@ def _mirror_worktree_lanes_archive_columns(conn: sqlite3.Connection) -> list[str
 
 
 def worktree_lanes_active_set_schema_present(conn: sqlite3.Connection) -> bool:
-    """True when both partial indexes, the indexed archive partition and its current archived-lane guards exist."""
+    """True when partial indexes, the indexed archive partition and its current archived-lane guards exist."""
     names = {
         str(row[0])
         for row in conn.execute(
-            "SELECT name FROM sqlite_master WHERE (type = 'index' AND name IN (?, ?, ?, ?)) "
+            "SELECT name FROM sqlite_master WHERE (type = 'index' AND name IN (?, ?, ?, ?, ?)) "
             "OR (type = 'table' AND name = ?)",
             (
                 WORKTREE_LANES_ACTIVE_STATUS_INDEX,
                 HANDOFF_STATE_ACTIVE_STATUS_INDEX,
+                HANDOFF_STATE_ACTIVE_WORKTREE_INDEX,
                 *sorted(_WORKTREE_LANES_ARCHIVE_INDEXES),
                 WORKTREE_LANES_ARCHIVE_TABLE,
             ),
@@ -4451,6 +4458,7 @@ def worktree_lanes_active_set_schema_present(conn: sqlite3.Connection) -> bool:
     required = {
         WORKTREE_LANES_ACTIVE_STATUS_INDEX,
         HANDOFF_STATE_ACTIVE_STATUS_INDEX,
+        HANDOFF_STATE_ACTIVE_WORKTREE_INDEX,
         WORKTREE_LANES_ARCHIVE_TABLE,
         *_WORKTREE_LANES_ARCHIVE_INDEXES,
     }
@@ -4484,6 +4492,8 @@ def _migrate_add_worktree_lanes_active_set_and_archive(conn: sqlite3.Connection)
         _install_worktree_lanes_archived_guards(conn)
     if _sqlite_table_exists(conn, "handoff_state") and _has_column(conn, "handoff_state", "updated_at"):
         conn.execute(_HANDOFF_STATE_ACTIVE_STATUS_INDEX_SQL)
+    if _sqlite_table_exists(conn, "handoff_state") and _has_column(conn, "handoff_state", "target_worktree_path"):
+        conn.execute(_HANDOFF_STATE_ACTIVE_WORKTREE_INDEX_SQL)
 
 
 def _ensure_worktree_lanes_active_set_schema(conn: sqlite3.Connection) -> None:
@@ -6036,7 +6046,7 @@ def _apply_readonly_cache_size(
     Setting ``PRAGMA cache_size`` (and ``synchronous``) takes a pager lock.
     Under DELETE journal + ``BEGIN EXCLUSIVE`` that wait uses whatever
     busy_timeout is already installed — the factory's 30s — before a caller
-    such as CURRENT_TASK fingerprinting can narrow it to 1s (measured
+    such as a bounded fingerprint read can narrow it to 1s (measured
     20.060s for cache_size, 30.018s for synchronous). WAL readers do not
     contend, so production handoff.db applies cache_size instantly.
 

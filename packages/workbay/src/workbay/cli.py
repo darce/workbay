@@ -14,6 +14,10 @@ from collections.abc import Mapping
 from importlib.metadata import EntryPoint, entry_points
 from pathlib import Path
 from types import MappingProxyType, ModuleType
+from typing import TYPE_CHECKING, cast
+
+if TYPE_CHECKING:
+    from workbay_protocol.state_machine_audit import StateMachineAuditReport
 
 # Static mirror of ``workbay_bootstrap.cli._build_parser()`` subcommand choices so
 # the plugin dispatch path never pays the ``workbay_bootstrap.cli`` import cost.
@@ -30,6 +34,7 @@ BOOTSTRAP_SUBCOMMANDS: frozenset[str] = frozenset(
         "install",
         "mcp-sync",
         "overrides",
+        "permissions",
         "permissions-audit",
         "provision-configured-hooks",
         "provision-embeddings",
@@ -507,8 +512,34 @@ def _state_machine_git_paths(repo: Path, base: str | None) -> set[str]:
     return {os.fsdecode(path) for path in entries.split(b"\0") if path}
 
 
+def _legacy_state_machine_audit_json(report: StateMachineAuditReport) -> str:
+    serialize_legacy = getattr(report, "to_legacy_v1_json", None)
+    if serialize_legacy is not None:
+        return cast(str, serialize_legacy())
+    if (
+        report.status not in {"pass", "fail"}
+        or not report.coverage_complete
+        or report.unsupported_paths
+        or report.failed_paths
+    ):
+        message = "The audit has incomplete coverage."
+        raise ValueError(message)
+    return report.model_dump_json(
+        include={
+            "status",
+            "findings",
+            "triggered_verifications",
+            "covered_machines",
+            "undeclared_findings",
+            "escalation_findings",
+            "scanned_files",
+        },
+    )
+
+
 def _run_state_machine_audit(argv: list[str]) -> int:
     import json
+    import os
     import subprocess
 
     from workbay_protocol.cli_contract import ExitCode, JsonArgumentParser
@@ -532,7 +563,7 @@ def _run_state_machine_audit(argv: list[str]) -> int:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--changed", action="store_true", help="Audit Git changes against --base and local changes.")
     mode.add_argument("--paths", nargs="+", help="Audit the supplied repository paths.")
-    mode.add_argument("--all", action="store_true", help="Sweep tracked Python files in the release scope.")
+    mode.add_argument("--all", action="store_true", help="Sweep tracked source files in the release scope.")
     parser.add_argument("--base", help="Git base ref for --changed (default: main).")
     parser.add_argument(
         "--roots", nargs="+", help="Scope --all to repository paths (defaults to registry authority directories)."
@@ -544,12 +575,20 @@ def _run_state_machine_audit(argv: list[str]) -> int:
     )
     parser.add_argument("--json", action="store_true", help="Emit the audit report as JSON.")
     parser.add_argument(
+        "--report-schema",
+        choices=("1", "2"),
+        default=os.environ.get("WORKBAY_STATE_MACHINE_REPORT_SCHEMA", "2"),
+        help="JSON report version (defaults to WORKBAY_STATE_MACHINE_REPORT_SCHEMA or 2).",
+    )
+    parser.add_argument(
         "--strict",
         action=argparse.BooleanOptionalAction,
-        help="Exit 1 for findings (enabled by default for --changed and --paths).",
+        help="Exit 1 for findings or incomplete coverage (default for --changed and --paths, opt-in for --all).",
     )
     try:
         args = parser.parse_args(argv)
+        if args.report_schema not in ("1", "2"):
+            parser.error("WORKBAY_STATE_MACHINE_REPORT_SCHEMA must be 1 or 2")
         if args.roots and not args.all:
             parser.error("--roots requires --all")
         if args.base is not None and not args.changed:
@@ -579,9 +618,27 @@ def _run_state_machine_audit(argv: list[str]) -> int:
         return exc.code if isinstance(exc.code, int) else int(ExitCode.USAGE)
 
     if args.json:
-        print(report.model_dump_json())
+        if args.report_schema == "1":
+            try:
+                payload = _legacy_state_machine_audit_json(report)
+            except ValueError as exc:
+                print(f"State-machine audit refused legacy v1 JSON. {exc}", file=sys.stderr)
+                return int(ExitCode.REFUSED)
+        else:
+            payload = report.model_dump_json()
+        print(payload)
     else:
-        print(f"State-machine audit {report.status}. Scanned {len(report.scanned_files)} Python files.")
+        print(
+            f"State-machine audit {report.status}. Analyzed {len(report.analyzed_paths)} source files "
+            f"(unsupported: {len(report.unsupported_paths)}, failed: {len(report.failed_paths)}, "
+            f"exempt: {len(report.exempt_paths)}, declared: {len(report.declaration_only_paths)}, "
+            f"deleted: {len(report.deleted_paths)})."
+        )
+        for label, entries in (("unsupported", report.unsupported_paths), ("failed", report.failed_paths)):
+            for item in entries:
+                adapter = f", adapter={item.adapter_id}" if item.adapter_id else ""
+                detail = f" {item.detail}" if item.detail else ""
+                print(f"  {label} {item.path} ({item.reason}{adapter}).{detail}")
         for item in report.triggered_verifications:
             spec = f" ({item.tla_spec})" if item.tla_spec else ""
             print(f"  {item.machine_id} requires {item.verification_tier}{spec}")
@@ -594,7 +651,8 @@ def _run_state_machine_audit(argv: list[str]) -> int:
                 subject = f"{finding.path or finding.machine_id} ({finding.defect_count} defects)"
             print(f"  {finding.kind} {subject}. {finding.remediation}")
     strict = args.strict if args.strict is not None else not args.all
-    return int(ExitCode.REFUSED if strict and report.status == "fail" else ExitCode.OK)
+    incomplete_coverage = not report.coverage_complete or bool(report.unsupported_paths or report.failed_paths)
+    return int(ExitCode.REFUSED if strict and (report.status != "pass" or incomplete_coverage) else ExitCode.OK)
 
 
 _TM_AUDIT_VERBS = ("scan", "land-branch", "land-main")

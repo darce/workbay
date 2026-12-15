@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from typing import Literal
+from typing import Literal, get_args
 
 from workbay_protocol.validation_contract import ValidationPolicy, ValidationStatus
 
@@ -21,8 +21,9 @@ ReviewLoopEventKind = Literal[
     "operator_pause",
     "operator_resume",
     "operator_override",
+    "operator_abort",
 ]
-EscalationReason = Literal["review_gate_limit", "retry_limit", "repeated_findings", "oracle_tampered"]
+EscalationReason = Literal["review_gate_limit", "retry_limit", "repeated_findings", "oracle_tampered", "operator_abort"]
 ReviewLoopDispatchKind = Literal["execute", "validate", "review"]
 
 
@@ -44,6 +45,7 @@ _DISPATCH_PHASES: dict[ReviewLoopDispatchKind, ReviewLoopPhase] = {
     "review": "reviewing",
 }
 _OPERATION_EVENTS = ("execution_completed", "validation_completed", "review_completed", "timeout")
+_PAUSABLE_PHASES = ("executing", "reviewing", "verifier_blocked")
 
 
 @dataclass(frozen=True)
@@ -89,8 +91,23 @@ class ReviewLoopState:
             raise ValueError("operation_sequence must be a nonnegative integer")
         if (self.phase == "paused_by_operator") != (self.paused_from is not None):
             raise ValueError("a paused loop needs its prior phase")
-        if self.paused_from == "paused_by_operator":
-            raise ValueError("a loop cannot be paused from an already paused state")
+        if self.phase == "paused_by_operator" and self.paused_from not in _PAUSABLE_PHASES:
+            raise ValueError("invalid prior phase for a paused loop")
+        effective = self.paused_from if self.phase == "paused_by_operator" else self.phase
+        if effective not in get_args(ReviewLoopPhase):
+            raise ValueError("invalid review phase")
+        if effective in _DISPATCH_PHASES.values():
+            if self.operation_sequence == 0 or self.active_operation_id != str(self.operation_sequence):
+                raise ValueError("an active phase requires its latest operation ID")
+        elif self.active_operation_id is not None:
+            raise ValueError("an inactive phase cannot own an operation")
+        if effective == "reviewing" and not self.review_gates:
+            raise ValueError("a review must consume a gate")
+        # Legacy operator aborts were stored as escalated with no reason.
+        if self.escalation_reason is not None and (
+            effective != "escalated" or self.escalation_reason not in get_args(EscalationReason)
+        ):
+            raise ValueError("invalid escalation reason for review phase")
 
 
 @dataclass(frozen=True)
@@ -120,7 +137,8 @@ def _dispatch(state: ReviewLoopState, kind: ReviewLoopDispatchKind) -> ReviewLoo
 
 def _escalate(state: ReviewLoopState, reason: EscalationReason) -> ReviewLoopTransition:
     return ReviewLoopTransition(
-        replace(state, phase="escalated", escalation_reason=reason, active_operation_id=None), ("escalated",)
+        replace(state, phase="escalated", paused_from=None, escalation_reason=reason, active_operation_id=None),
+        ("escalated",),
     )
 
 
@@ -180,11 +198,13 @@ def transition_review_loop(state: ReviewLoopState, event: ReviewLoopEvent) -> Re
         and event.operation_id != state.active_operation_id
     ):
         return ReviewLoopTransition(state, ("ignored_stale_event",))
+    if event.kind == "operator_abort" and state.phase in ("paused_by_operator", "verifier_blocked"):
+        return _escalate(replace(state, phase=state.paused_from or state.phase, paused_from=None), "operator_abort")
     if state.phase == "paused_by_operator":
         if event.kind == "operator_resume" and state.paused_from is not None:
             return ReviewLoopTransition(replace(state, phase=state.paused_from, paused_from=None), ("resume",))
         return ReviewLoopTransition(state)
-    if event.kind == "operator_pause":
+    if event.kind == "operator_pause" and state.phase in _PAUSABLE_PHASES:
         return ReviewLoopTransition(replace(state, phase="paused_by_operator", paused_from=state.phase), ("pause",))
     if event.kind == "timeout" and state.phase in ("executing", "validating", "reviewing"):
         return _block_verifier(state)

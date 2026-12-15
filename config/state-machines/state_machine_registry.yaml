@@ -2,6 +2,70 @@
   "schema": "workbay/state-machine-registry@1",
   "machines": [
     {
+      "id": "lane_close_evidence_cutover",
+      "kind": "crash_boundary",
+      "authority_paths": [
+        "packages/mcp-workbay-handoff/src/workbay_handoff_mcp/lane_close_evidence.py",
+        "packages/mcp-workbay-handoff/src/workbay_handoff_mcp/shared_schema.py"
+      ],
+      "symbols": [
+        "migrate",
+        "_bootstrap_handoff_schema"
+      ],
+      "tla_spec": "docs/specs/tla/LaneCloseEvidenceCutover.tla",
+      "verification_tier": "tla_check"
+    },
+    {
+      "id": "mcp_sync_rebind",
+      "kind": "crash_boundary",
+      "authority_paths": [
+        "packages/workbay-bootstrap/src/workbay_bootstrap/mcp_sync.py"
+      ],
+      "symbols": [
+        "_rebind_host_receipt"
+      ],
+      "tla_spec": "docs/specs/tla/McpSyncTwoFileRebind.tla",
+      "verification_tier": "tla_check"
+    },
+    {
+      "id": "pass_rescue",
+      "kind": "crash_boundary",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/pass_rescue.py"
+      ],
+      "symbols": [
+        "_rescue_pass",
+        "SandboxState",
+        "_probe_sandbox"
+      ],
+      "tla_spec": "docs/specs/tla/PassRescueRecovery.tla",
+      "verification_tier": "tla_check"
+    },
+    {
+      "id": "a2a_canary_rollout",
+      "kind": "crash_boundary",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/a2a_p1_canary_deploy.py"
+      ],
+      "symbols": [
+        "CanaryAdmissionLedger"
+      ],
+      "tla_spec": "docs/specs/tla/A2ACanaryRollout.tla",
+      "verification_tier": "tla_check"
+    },
+    {
+      "id": "a2a_runtime_intent",
+      "kind": "crash_boundary",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/a2a_phase0_runtime.py"
+      ],
+      "symbols": [
+        "VariantBLauncherRuntime"
+      ],
+      "tla_spec": "docs/specs/tla/A2ARuntimeIntent.tla",
+      "verification_tier": "tla_check"
+    },
+    {
       "id": "task_machine",
       "kind": "explicit_table",
       "authority_paths": [
@@ -19,7 +83,12 @@
         "packages/mcp-workbay-handoff/src/workbay_handoff_mcp/validation_lane.py",
         "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/lanes.py",
         "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/lifecycle_statechart.json",
-        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/statechart_conformance.py"
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/statechart_conformance.py",
+        "packages/mcp-workbay-handoff/src/workbay_handoff_mcp/lanes_recording.py",
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/lane_provision.py",
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/lane_worktree.py",
+        "packages/mcp-workbay-handoff/src/workbay_handoff_mcp/enums.py",
+        "packages/workbay-protocol/src/workbay_protocol/lane_terminal.py"
       ],
       "states": ["planned", "active", "blocked", "review", "validated", "gated", "merged", "closed", "closed_stale"],
       "tla_spec": "docs/specs/tla/LaneMachine.tla",
@@ -72,6 +141,11 @@
         "packages/workbay-system/workbay_system/payload/scripts/remote_agent.sh"
       ],
       "states": ["preflight_companions", "host_config", "vm_probe", "model_dispatched", "harvest", "infra_stop", "verdict", "pending"],
+      "symbols": [
+        "_HOST_OWNED_PHASE_NAMES", "_REMOTE_SUBMIT_PENDING_STATES", "_classify_exit_78_refusal",
+        "_remote_pre_model_refusal_reason", "REMOTE_PRE_MODEL_REFUSAL_REASONS", "PassOutcomeClass",
+        "classify_pass_outcome"
+      ],
       "tla_spec": "docs/specs/tla/RemoteTransportOutcome.tla",
       "verification_tier": "tla_check"
     },
@@ -98,6 +172,34 @@
       "symbols": ["VERDICTS", "activity", "classify", "lenders", "DependencyCensus", "idle_retention", "idle_vm_retention", "lane_sandboxes", "apply", "recover", "recover_lane_sandboxes"],
       "tla_spec": "docs/specs/tla/VmDiskReclaimLiveness.tla",
       "verification_tier": "tla_check"
+    },
+    {
+      "id": "ephemeral_tmp_scratch",
+      "kind": "crash_boundary",
+      "authority_paths": [
+        "scripts/vm/workbay_vm_reclaim.py",
+        "packages/workbay-system/workbay_system/payload/scripts/vm/workbay_vm_reclaim.py"
+      ],
+      "states": ["absent", "active_unit", "exited_eligible", "foreign_or_held", "reclaiming", "reclaimed"],
+      "symbols": ["TMP_SCRATCH_HOLDS", "TmpScratchPass", "reclaim_ephemeral_tmp_scratch", "tmp_scratch_holders", "tmp_scratch_lock", "check_queue_path_health"],
+      "tla_spec": "docs/specs/tla/EphemeralTmpScratchReclaim.tla",
+      "verification_tier": "tla_check"
+    },
+    {
+      "id": "review_cycle_grant_state",
+      "kind": "explicit_table",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/review_cycle_grant_policy.py"
+      ],
+      "states": [
+        "pending_in_use",
+        "refunded_reusable",
+        "spent",
+        "tampered_mismatch",
+        "unused"
+      ],
+      "symbols": ["GrantState", "classify_grant.state"],
+      "verification_tier": "unit_only"
     },
     {
       "id": "review_cycle_ledger",
@@ -133,38 +235,96 @@
         "packages/mcp-workbay-handoff/src/workbay_handoff_mcp/codemap_lease.py",
         "packages/mcp-workbay-handoff/src/workbay_handoff_mcp/codemap_runner.py",
         "scripts/workbay_lifecycle/handlers/task_finish.py",
-        "packages/workbay-system/workbay_system/payload/scripts/workbay_lifecycle/handlers/task_finish.py"
+        "packages/workbay-system/workbay_system/payload/scripts/workbay_lifecycle/handlers/task_finish.py",
+        "packages/workbay-system/workbay_system/payload/scripts/workbay_lifecycle/cli.py",
+        "scripts/workbay_lifecycle/cli.py"
       ],
-      "states": ["idle", "held"],
-      "verification_tier": "unit_only"
+      "states": [
+        "idle",
+        "held"
+      ],
+      "verification_tier": "tla_check",
+      "tla_spec": "docs/specs/tla/CodemapReindexLease.tla",
+      "symbols": [
+        "acquire_reindex_lease",
+        "release_reindex_lease",
+        "request_reindex",
+        "_run_reindex_attempt",
+        "run_reindex_once",
+        "_request_codemap_reindex",
+        "_CODEMAP_FOLLOWUP_STATUSES"
+      ]
     },
     {
       "id": "embedding_reconciliation",
       "kind": "crash_boundary",
-      "authority_paths": ["packages/mcp-workbay-handoff/src/workbay_handoff_mcp/embeddings/reconciliation.py"],
-      "states": [
-        "bounded", "cancelled", "complete", "coverage_unknown", "disabled", "inference_pending", "pending",
-        "provider_cold", "provider_unavailable", "reconciliation_unavailable", "time_budget", "timeout"
+      "authority_paths": [
+        "packages/mcp-workbay-handoff/src/workbay_handoff_mcp/embeddings/reconciliation.py"
       ],
-      "verification_tier": "unit_only"
+      "states": [
+        "bounded",
+        "cancelled",
+        "complete",
+        "coverage_unknown",
+        "disabled",
+        "inference_pending",
+        "pending",
+        "provider_cold",
+        "provider_unavailable",
+        "reconciliation_unavailable",
+        "time_budget",
+        "timeout"
+      ],
+      "verification_tier": "tla_check",
+      "tla_spec": "docs/specs/tla/EmbeddingReconciliation.tla",
+      "symbols": [
+        "reconcile_concept_embeddings",
+        "_isolate_dirty_failure",
+        "_prepare_dirty",
+        "pulse",
+        "run"
+      ]
     },
     {
       "id": "lane_completion_events",
       "kind": "crash_boundary",
       "authority_paths": [
         "packages/mcp-workbay-handoff/src/workbay_handoff_mcp/lane_completion_attention.py",
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/lane_completion_gate.py",
         "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/lane_completion_receipt.py",
         "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/lane_stale_close.py"
       ],
-      "states": ["prepared", "storage_removed", "held", "discharged", "reassigned"],
-      "verification_tier": "unit_only"
+      "states": [
+        "prepared",
+        "storage_removed",
+        "held",
+        "discharged",
+        "reassigned"
+      ],
+      "verification_tier": "tla_check",
+      "tla_spec": "docs/specs/tla/LaneCompletionAttention.tla",
+      "symbols": [
+        "prepare_completion_warning",
+        "record_completion_outcome",
+        "discharge_completion_event",
+        "reassign",
+        "validate_completion_authority",
+        "verdict",
+        "handoff_state.status"
+      ]
     },
     {
       "id": "vm_ci_attempt_outbox",
       "kind": "crash_boundary",
-      "authority_paths": ["scripts/ci/vm-ci-poll.py", "scripts/ci/run-vm-check.sh"],
+      "authority_paths": [
+        "scripts/ci/vm-ci-poll.py",
+        "scripts/ci/run-vm-check.sh",
+        "scripts/ci/vm-check-launcher.sh",
+        "scripts/ci/vm-check-sandbox-verifier.sh"
+      ],
       "states": ["pending", "passed", "failed"],
-      "verification_tier": "unit_only"
+      "tla_spec": "docs/specs/tla/VmCiAttemptOutbox.tla",
+      "verification_tier": "tla_check"
     },
     {
       "id": "wave_supervisor_lifecycle",
@@ -174,7 +334,8 @@
         "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/wave_executor.py",
         "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/wave_compiler.py",
         "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/wave_handoff_projection.py",
-        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/wave_cli.py"
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/wave_cli.py",
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/wave_transport.py"
       ],
       "states": ["pending", "queued", "running", "done", "lost", "collected", "gated", "integrated", "failed", "parked"],
       "tla_spec": "docs/specs/tla/WaveSupervisorLifecycle.tla",
@@ -207,7 +368,9 @@
     {
       "id": "a2a_landing_cas",
       "kind": "crash_boundary",
-      "authority_paths": ["packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/a2a_phase0_runtime.py"],
+      "authority_paths": ["packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/a2a_phase0_runtime.py",
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/a2a_dispatch_cas.py"
+      ],
       "states": ["none", "pinned", "prepared", "ref_cas", "retry", "pending", "settled", "held"],
       "tla_spec": "docs/specs/tla/A2ALandingCas.tla",
       "verification_tier": "tla_check"
@@ -215,7 +378,9 @@
     {
       "id": "a2a_session_reap",
       "kind": "crash_boundary",
-      "authority_paths": ["packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/a2a_backend_adapter.py"],
+      "authority_paths": ["packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/a2a_backend_adapter.py",
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/a2a_dispatch_cas.py"
+      ],
       "states": ["active", "reconciling", "terminal", "intent_durable", "preserved_verified", "reaped", "proof_expired"],
       "tla_spec": "docs/specs/tla/A2ASessionReap.tla",
       "verification_tier": "tla_check"
@@ -249,9 +414,19 @@
         "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/detached_auto_reap.py",
         "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/remote_job_reconcile.py",
         "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/remote_job_ledger.py",
-        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/lane_reaping.py"
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/lane_reaping.py",
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/adapters/remote_job_runner.py"
       ],
       "states": ["none", "route_verified", "lock_published", "failed_before_send", "sent", "engine_done_unstamped", "terminal_unclaimed", "terminal_claimed", "cleanup_complete"],
+      "symbols": [
+        "execute_receipt_keyed_reap", "cleanup_native_vm_job", "DetachedCollectionDisposition", "LockReleaseStatus",
+        "_inspect_collection_lock", "protect_detached_collection", "_reclaim_failed_before_send",
+        "_close_own_failed_before_send", "_acquire_completion_claim", "_resume_pending_cleanup",
+        "release_local", "release_collection_lock_on_terminal", "_worktree_retirement_guard",
+        "RemoteJobLedger.reclaim_failed_before_send_intent", "RemoteJobLedger.close_failed_before_send_intent",
+        "RemoteJobLedger.mark_done", "RemoteJobLedger.mark_completed", "submit_only", "_poll_job",
+        "_renew_completion_claim.return[0]"
+      ],
       "tla_spec": "docs/specs/tla/DetachedCollectionCleanup.tla",
       "verification_tier": "tla_check"
     },
@@ -419,7 +594,8 @@
         "poll_error_ceiling"
       ],
       "symbols": ["_CHECKPOINT_PRESERVE_HANDOFF_STATES"],
-      "verification_tier": "unit_only"
+      "verification_tier": "tla_check",
+      "tla_spec": "docs/specs/tla/WorkerHandoffLatch.tla"
     },
     {
       "id": "portable_command_modes",
@@ -431,6 +607,2055 @@
       "symbols": ["_VALID_COMMAND_MODES"],
       "verification_tier": "unit_only",
       "exempt_reason": "_VALID_COMMAND_MODES is the static three-value enum (guide, verify, write) that generate_agent_workflows.py checks each portable command's mode field against before it renders the command. It is schema vocabulary, not a lifecycle: no command's mode is stored or persisted, and nothing moves from one mode value to another during a run. An unknown value stops the generator with a SystemExit that lists the set."
+    },
+    {
+      "id": "active_task_resolution",
+      "kind": "crash_boundary",
+      "authority_paths": ["packages/mcp-workbay-handoff/src/workbay_handoff_mcp/shared_primitives.py"],
+      "states": ["unresolved", "resolved_explicit", "resolved_lane", "resolved_pin", "resolved_unique", "resolved_demoted", "tiebroken_with_note", "tiebroken_silent", "ambiguous", "no_task", "repo_scope"],
+      "symbols": [
+        "LIVE_ACTIVE_STATUSES", "ActiveTaskResolution", "resolve_active_task_ref_ex", "resolve_active_task_ref",
+        "resolve_active_task_ref_for_hook", "_resolve_workspace_handoff_row", "_resolve_lane_bound_task_ref",
+        "_resolve_pinned_active_task", "_is_onmain_maint_row", "_resolve_demoted_contention", "_format_tiebreak_note"
+      ],
+      "tla_spec": "docs/specs/tla/ActiveTaskResolution.tla",
+      "verification_tier": "tla_check"
+    },
+    {
+      "id": "control_path_release",
+      "kind": "crash_boundary",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/adapters/control_path_oneshot.py",
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/adapters/control_path_release.py",
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/adapters/remote_exec.py"
+      ],
+      "states": ["none", "quarantined", "released_trusted", "released_clean", "refused"],
+      "symbols": [
+        "_apply_and_commit", "_store_control_path_quarantine", "OneShotResult", "load_quarantine",
+        "release_quarantined", "_VERDICT_KEYS", "evaluate_verdict", "ReleaseResult", "release", "release_if_clean",
+        "_classify_clean_release", "_policy_recheck", "_BranchCasResult", "_branch_cas", "_apply_release",
+        "reconcile_trusted_release", "status"
+      ],
+      "tla_spec": "docs/specs/tla/ControlPathRelease.tla",
+      "verification_tier": "tla_check"
+    },
+    {
+      "id": "handoff_task_lifecycle",
+      "kind": "crash_boundary",
+      "authority_paths": [
+        "packages/mcp-workbay-handoff/src/workbay_handoff_mcp/handoff_state.py",
+        "packages/mcp-workbay-handoff/src/workbay_handoff_mcp/import_export.py",
+        "packages/workbay-protocol/src/workbay_protocol/handoff.py"
+      ],
+      "states": ["in_progress", "review", "blocked", "done", "archived"],
+      "symbols": [
+        "HandoffStatus", "set_handoff_state", "_set_handoff_state_with_conn", "_mutate_handoff_state_with_conn",
+        "update_task_status", "task_completion_hold_reason", "_classify_live_row", "reap_tasks", "archive_task_state",
+        "handoff_state.status"
+      ],
+      "tla_spec": "docs/specs/tla/HandoffTaskLifecycle.tla",
+      "verification_tier": "tla_check"
+    },
+    {
+      "id": "landing_drain",
+      "kind": "crash_boundary",
+      "authority_paths": ["packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/lane_landing_drain.py"],
+      "states": ["active", "draining", "merged", "closed"],
+      "symbols": ["drain_completed_lanes", "_prepare_contained_landing", "_cas_close_contained_predecessor", "_checked_predecessor_identity"],
+      "tla_spec": "docs/specs/tla/LandingDrain.tla",
+      "verification_tier": "tla_check"
+    },
+    {
+      "id": "lane_land_reap",
+      "kind": "crash_boundary",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/lane_land.py",
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/lane_reaping.py",
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/lane_retire_sweep.py",
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/lane_retire_sweep_steps.py"
+      ],
+      "states": ["planned", "active", "blocked", "review", "validated", "gated", "merged", "closed", "closed_stale"],
+      "symbols": [
+        "land", "_land_once", "_find_natural_landing", "_project", "_retire", "_close_lane_cas", "_retire_lane",
+        "_landed_reclaim_verdict", "_branch_ledger_owner_blocks_reclaim", "_remove_lane_worktree",
+        "_reclaim_lane_worktree", "_reopen_moved_closed_row", "_reopen_tip_moved_at_removal", "_delete_merged_branch",
+        "_claim_reclaim_fence.return[0]",
+        "_extra_ref_preservation_verdict.return[0]",
+        "_extra_ref_reclaim_verdict.state",
+        "_fenced_mutation_custody.return[0]",
+        "_filter_priority.status",
+        "_no_work_incarnation_fence.return[0]",
+        "_preserving_integration_ref.state",
+        "_select_no_work.status",
+        "_under_claim_worktree_reclaim_guards.return[0]",
+        "candidate_priority.status",
+        "release_no_work_lane_worktree.return[0]",
+        "worktree_lanes.status"
+      ],
+      "tla_spec": "docs/specs/tla/LaneLandReap.tla",
+      "verification_tier": "tla_check"
+    },
+    {
+      "id": "patch_quarantine_parser",
+      "kind": "crash_boundary",
+      "authority_paths": ["packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/adapters/git_control_paths.py"],
+      "states": ["Initial", "MboxHeaders", "MboxBody", "MboxDiffstat", "DiffGitHeader", "TraditionalUnified", "InHunk", "EofTrailer"],
+      "symbols": ["_PatchState", "_PatchEvent", "_patch_event", "_patch_paths"],
+      "tla_spec": "docs/specs/tla/PatchQuarantineParser.tla",
+      "verification_tier": "tla_check"
+    },
+    {
+      "id": "threat_model_approval",
+      "kind": "crash_boundary",
+      "authority_paths": ["packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/threat_model_approval.py"],
+      "states": ["absent", "intent_locked", "audit_recorded", "granted", "consumed", "expired", "pruned", "audit_orphan", "orphan_reconciled"],
+      "symbols": [
+        "approval_lock", "grant_threat_model_approval", "_require_capacity", "_handoff_record_decision",
+        "consume_threat_model_approval", "consume_threat_model_approval_locked", "_live_consumed",
+        "prune_threat_model_approvals", "_prune_locked"
+      ],
+      "tla_spec": "docs/specs/tla/ThreatModelApproval.tla",
+      "verification_tier": "tla_check"
+    },
+    {
+      "id": "ace_health_report",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/ace_metrics.py"
+      ],
+      "states": ["applied", "defined", "detecting"],
+      "symbols": ["_ace_process_health.result['status']"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Summarizes logged and processed instruction evidence for the health report."
+    },
+    {
+      "id": "active_task_identity_observation",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/workbay-system/workbay_system/payload/scripts/hooks/_active_task_context.py",
+        "scripts/hooks/_active_task_context.py"
+      ],
+      "states": ["none", "registered", "unknown"],
+      "symbols": ["identity_state"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Reports whether the hook observed a registered task identity."
+    },
+    {
+      "id": "agy_permissions_drift_observation",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/workbay-bootstrap/src/workbay_bootstrap/agy_permissions.py"
+      ],
+      "states": ["absent", "clean", "drift", "unsafe"],
+      "symbols": ["inspect_agy_permissions_drift.status"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Reports the condition and drift of an observed permissions file."
+    },
+    {
+      "id": "autofix_step",
+      "kind": "explicit_table",
+      "authority_paths": [
+        "packages/mcp-workbay-handoff/src/workbay_handoff_mcp/autofix_step.py"
+      ],
+      "states": [
+        "budget_exhausted",
+        "failed",
+        "ledger_error",
+        "passed",
+        "precondition_refused",
+        "timeout",
+        "worktree_changed"
+      ],
+      "symbols": ["AutofixStepStatus"],
+      "verification_tier": "unit_only"
+    },
+    {
+      "id": "base_freshness_observation",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/conflict_gate.py"
+      ],
+      "states": ["behind", "current", "unknown"],
+      "symbols": ["status"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Reports a Git ancestry observation for a candidate relative to its base."
+    },
+    {
+      "id": "blocked_lane_liveness_probe",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/lane_reaping.py"
+      ],
+      "states": ["alive", "ambiguous", "dead"],
+      "symbols": ["_classify_blocked_lane_liveness.return[0]"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Combines worktree and branch probes into a report-only liveness classification."
+    },
+    {
+      "id": "blocker_similarity_filter",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-handoff/src/workbay_handoff_mcp/sim_curator.py"
+      ],
+      "states": ["blocked", "open", "unresolved"],
+      "symbols": ["_blocker_key.status"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Selects unresolved blocker snapshots for similarity clustering."
+    },
+    {
+      "id": "branch_naming_hook_modes",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/workbay-protocol/src/workbay_protocol/branch_naming.py"
+      ],
+      "states": ["post_checkout_warn", "pre_commit", "pre_push", "pretooluse"],
+      "symbols": ["_ALL_MODES"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Names the hook contexts in which branch grammar entries are evaluated."
+    },
+    {
+      "id": "capability_attestation_verdict",
+      "kind": "explicit_table",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/preflight_attestation.py"
+      ],
+      "states": ["negative", "positive", "unknown"],
+      "symbols": ["_VERDICTS"],
+      "verification_tier": "unit_only"
+    },
+    {
+      "id": "codemap_command_guard_verdict",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/workbay-system/workbay_system/payload/scripts/hooks/guard-codemap-first.py",
+        "scripts/hooks/guard-codemap-first.py"
+      ],
+      "states": [
+        "advise",
+        "allow",
+        "broken_enforcement",
+        "cli_missing",
+        "failed",
+        "fenced",
+        "invalid_value",
+        "malformed",
+        "oversized",
+        "pending_remaining",
+        "policy_missing",
+        "refuse_source_query",
+        "timeout",
+        "unreadable",
+        "unsupported_schema",
+        "unverified"
+      ],
+      "symbols": [
+        "DecisionStatus",
+        "_BROKEN_MODE",
+        "_RECEIPT_FAILURE_STATUSES",
+        "emit_decision.decision.status"
+      ],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Interprets policy and index-receipt evidence to emit a verdict for the current command."
+    },
+    {
+      "id": "codemap_freshness_changes_probe",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/workbay-system/workbay_system/payload/scripts/workbay_lifecycle/codemap_freshness_probe.py",
+        "scripts/workbay_lifecycle/codemap_freshness_probe.py"
+      ],
+      "states": ["clean", "stale", "unconfirmed"],
+      "symbols": ["_consult_detect_changes.return[0]"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Reports the freshness inferred from a read-only index change query."
+    },
+    {
+      "id": "codemap_manifest_modes",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/workbay-protocol/src/workbay_protocol/bootstrap.py",
+        "packages/workbay-protocol/src/workbay_protocol/capability_mode.py"
+      ],
+      "states": ["available", "enforced", "off"],
+      "symbols": ["CODEMAP_MODE_VALUES", "CodemapModeValue", "codemap_mode"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Enumerates operator-selected codemap configuration modes in the manifest and its reader."
+    },
+    {
+      "id": "codemap_mode_read_result",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/workbay-protocol/src/workbay_protocol/capability_mode.py"
+      ],
+      "states": [
+        "explicit",
+        "field_missing",
+        "invalid_value",
+        "legacy_derived",
+        "malformed",
+        "manifest_missing",
+        "missing",
+        "ok",
+        "oversized",
+        "policy_missing",
+        "unreadable",
+        "unsupported_schema"
+      ],
+      "symbols": ["ModeOrigin", "ModeReadStatus"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Reports whether and where a codemap mode was obtained during one policy read."
+    },
+    {
+      "id": "codemap_reindex_cli_exit_mapping",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/workbay-system/workbay_system/payload/scripts/workbay_lifecycle/cli.py",
+        "scripts/workbay_lifecycle/cli.py"
+      ],
+      "states": ["busy", "empty", "held", "ok", "pending_remaining", "retry_suppressed"],
+      "symbols": ["_codemap_exit_for_status.status"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Converts a runner response into a lifecycle CLI exit code."
+    },
+    {
+      "id": "codemap_search_observations",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/codemap_adapter.py"
+      ],
+      "states": [
+        "fresh",
+        "index_missing",
+        "index_rooted_elsewhere",
+        "instrument_failure",
+        "ok",
+        "project_unverified",
+        "stale",
+        "unknown"
+      ],
+      "symbols": [
+        "FindSymbolOrTextStatus",
+        "IndexState",
+        "_resolve_search_project.return[0]",
+        "resolve_index_state.return[0]"
+      ],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Reports search availability and freshness from index identity and Git observations."
+    },
+    {
+      "id": "codemap_trace_mode_aliases",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/codemap_adapter.py"
+      ],
+      "states": ["data-flow", "data_flow", "dataflow"],
+      "symbols": ["_UNBACKED_TRACE_MODES"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Names request aliases for data-flow graph edges that may be unavailable."
+    },
+    {
+      "id": "cursor_reference_reconciliation",
+      "kind": "explicit_table",
+      "authority_paths": [
+        "packages/workbay-bootstrap/src/workbay_bootstrap/harnesses.py"
+      ],
+      "states": ["CLEAN", "DIVERGENT", "FOREIGN_MOUNT", "MISSING", "OCCUPIED", "UNREADABLE"],
+      "symbols": [
+        "CursorReferenceState",
+        "_classify_cursor_reference.return[0]",
+        "_reconcile_cursor_references_surface.state",
+        "cursor_native_surface_problems.state"
+      ],
+      "verification_tier": "unit_only"
+    },
+    {
+      "id": "cursor_skill_slot_reconciliation",
+      "kind": "explicit_table",
+      "authority_paths": [
+        "packages/workbay-bootstrap/src/workbay_bootstrap/harnesses.py"
+      ],
+      "states": [
+        "CLEAN",
+        "DIVERGENT_DIR",
+        "FOREIGN_MOUNT",
+        "FOREIGN_NAME",
+        "MISSING",
+        "NON_DIR_OCCUPANT"
+      ],
+      "symbols": [
+        "CursorSkillSlotState",
+        "_cursor_skill_slot_guard_problem.state",
+        "_reconcile_cursor_skills_surface.state"
+      ],
+      "verification_tier": "unit_only"
+    },
+    {
+      "id": "daemon_lane_health_observation",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/orchestrator_daemon.py"
+      ],
+      "states": ["degraded", "healthy", "unhealthy"],
+      "symbols": ["_check_lane_health.return[0]"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Derives health and an operator hint from one worker-status observation."
+    },
+    {
+      "id": "daemon_startup_reconciliation",
+      "kind": "explicit_table",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/orchestrator_daemon.py"
+      ],
+      "states": ["completed", "failed", "incomplete"],
+      "symbols": ["status"],
+      "verification_tier": "unit_only"
+    },
+    {
+      "id": "detached_acceptance_series_validation",
+      "kind": "exempt",
+      "authority_paths": [
+        "scripts/verify_detached_acceptance.py"
+      ],
+      "states": [
+        "attached_raw_series_unmatched",
+        "gate_resident_process_detected",
+        "invalid_clock",
+        "invalid_raw_series",
+        "missing_raw_series",
+        "raw_series_count_mismatch"
+      ],
+      "symbols": ["_validate_series.return[0]"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Reports invalid or missing measurements in a recorded host series."
+    },
+    {
+      "id": "dispatch_circuit_breaker",
+      "kind": "explicit_table",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/dispatch_breaker.py"
+      ],
+      "states": ["closed", "half_open", "open"],
+      "symbols": ["_coerce_state.state"],
+      "verification_tier": "unit_only"
+    },
+    {
+      "id": "dispatch_message_lifecycle",
+      "kind": "explicit_table",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/api.py"
+      ],
+      "states": ["open", "closed"],
+      "symbols": ["lane_messages.status"],
+      "verification_tier": "unit_only"
+    },
+    {
+      "id": "docker_read_results",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/resource_docker.py"
+      ],
+      "states": [
+        "command_failed",
+        "io_error",
+        "missing_docker",
+        "ok",
+        "output_limit",
+        "permission_denied",
+        "timeout"
+      ],
+      "symbols": ["status"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Reports the result of one bounded Docker read."
+    },
+    {
+      "id": "doctor_codemap_freshness_rendering",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/workbay-system/workbay_system/payload/scripts/workbay_lifecycle/handlers/doctor.py",
+        "scripts/workbay_lifecycle/handlers/doctor.py"
+      ],
+      "states": ["unavailable", "unconfigured", "unconfirmed"],
+      "symbols": ["run.codemap_freshness.status"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Renders observations from the codemap freshness probe in the doctor report."
+    },
+    {
+      "id": "documentation_diff_status_filter",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/merge_classification_doc_only.py"
+      ],
+      "states": ["A", "D", "M"],
+      "symbols": ["_entry_rejection.entry.status"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Interprets Git name-status codes for documentation-only path checks."
+    },
+    {
+      "id": "embedding_availability_observation",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/workbay-protocol/src/workbay_protocol/embedding_policy.py"
+      ],
+      "states": ["failed", "missing", "ready", "unavailable", "unknown"],
+      "symbols": ["AvailabilityStatus"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Labels the capability availability observed by the embedding policy reader."
+    },
+    {
+      "id": "embedding_backfill_gap_observation",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/workbay-bootstrap/src/workbay_bootstrap/embedding_backfill_doctor.py"
+      ],
+      "states": ["measured_clean", "measured_gap", "skipped", "unmeasurable"],
+      "symbols": ["BackfillGapStatus"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Reports one measurement of embedding coverage or why it could not be measured."
+    },
+    {
+      "id": "embedding_coverage_row_classification",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-handoff/src/workbay_handoff_mcp/embeddings/vector_codec.py"
+      ],
+      "states": ["empty", "pending", "skipped"],
+      "symbols": ["classify_coverage_row.return[0]"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Classifies one source row for embedding based on its text, digest and model identity."
+    },
+    {
+      "id": "embedding_failure_signal",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-handoff/src/workbay_handoff_mcp/api.py"
+      ],
+      "states": ["no_data", "unavailable", "warn"],
+      "symbols": ["_decide_embedding_failed_signal.block['status']"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Classifies the embedding failure signal returned by one health query."
+    },
+    {
+      "id": "embedding_health_records",
+      "kind": "explicit_table",
+      "authority_paths": [
+        "packages/mcp-workbay-handoff/src/workbay_handoff_mcp/embeddings/health.py"
+      ],
+      "states": [
+        "cold",
+        "complete",
+        "degraded",
+        "disabled",
+        "empty",
+        "failed",
+        "invalid",
+        "missing",
+        "ok",
+        "partial",
+        "ready",
+        "stale",
+        "unavailable",
+        "unknown",
+        "verified"
+      ],
+      "symbols": ["ArtifactState", "CoverageState", "HealthState", "RuntimeState"],
+      "verification_tier": "unit_only"
+    },
+    {
+      "id": "embedding_manifest_modes",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/workbay-protocol/src/workbay_protocol/bootstrap.py",
+        "packages/workbay-protocol/src/workbay_protocol/embedding_policy.py"
+      ],
+      "states": ["disabled", "unspecified", "verified"],
+      "symbols": ["EmbeddingsModeValue", "embeddings_mode"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Enumerates installation options for the embeddings capability manifest and its reader."
+    },
+    {
+      "id": "embedding_policy_read_result",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/workbay-protocol/src/workbay_protocol/embedding_policy.py"
+      ],
+      "states": [
+        "field_missing",
+        "invalid_value",
+        "malformed",
+        "manifest_missing",
+        "ok",
+        "oversized",
+        "unreadable",
+        "unsupported_schema"
+      ],
+      "symbols": ["PolicyReadStatus", "require_readable_policy.read.status"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Reports and validates a single embedding policy read."
+    },
+    {
+      "id": "explicit_review_context_modes",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/explicit_review_routing.py"
+      ],
+      "states": [
+        "local_git",
+        "none",
+        "remote_git",
+        "remote_payload"
+      ],
+      "symbols": ["ReviewContextMode"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Enumerates static backend branch-review context delivery modes declared on BackendSpec; not a stateful lifecycle."
+    },
+    {
+      "id": "finalize_plan_commit_result",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/workbay-system/workbay_system/payload/scripts/workbay_lifecycle/handlers/finalize_plan.py",
+        "scripts/workbay_lifecycle/handlers/finalize_plan.py"
+      ],
+      "states": ["committed", "failed", "nothing_staged"],
+      "symbols": ["_commit_plan.return[0]"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Reports whether one plan-commit invocation created a commit, found no changes or failed."
+    },
+    {
+      "id": "fleet_lineage_source_quality",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/fleet_lineage.py"
+      ],
+      "states": ["fresh", "partial", "stale", "unknown"],
+      "symbols": ["_quality_state.state", "_source_issues.state"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Derives lineage quality labels from the freshness and completeness of source snapshots."
+    },
+    {
+      "id": "fleet_plan_cursor_binding",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/fleet_plan.py"
+      ],
+      "states": ["ambiguous", "item_id", "lane_id", "missing"],
+      "symbols": ["_bind.return[0]"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Reports which existing cursor observation binds to a plan item or whether the join is ambiguous."
+    },
+    {
+      "id": "fleet_watch_activity_filters",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/fleet_watch.py"
+      ],
+      "states": [
+        "active",
+        "blocked",
+        "dispatching",
+        "in_progress",
+        "pending",
+        "planned",
+        "running"
+      ],
+      "symbols": ["_ACTIVE_LANE_STATUSES", "_ACTIVE_PASS_STATUSES"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Selects observed pass and lane rows relevant to the activity report."
+    },
+    {
+      "id": "flock_receipt_lane_results",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/backend_spec.py"
+      ],
+      "states": ["degraded", "failed", "not_dispatched", "ok", "refused_bound", "refused_budget"],
+      "symbols": ["lane_states"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Enumerates per-lane terminal outcomes accepted by the receipt schema."
+    },
+    {
+      "id": "front_door_install_receipt_probe",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/workbay-bootstrap/src/workbay_bootstrap/install.py"
+      ],
+      "states": ["absent", "present", "stale", "unknown"],
+      "symbols": ["FrontDoorReceiptState"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Reports whether the front-door receipt exists and binds the current tools root."
+    },
+    {
+      "id": "git_v2_ref_trace_parser",
+      "kind": "explicit_table",
+      "authority_paths": [
+        "scripts/release_publication.py"
+      ],
+      "states": ["arguments", "capabilities", "command", "done", "refs", "request", "version"],
+      "symbols": ["v2_refs.state"],
+      "verification_tier": "unit_only"
+    },
+    {
+      "id": "handoff_actions_and_blockers",
+      "kind": "explicit_table",
+      "authority_paths": [
+        "packages/mcp-workbay-handoff/src/workbay_handoff_mcp/decisions.py",
+        "packages/mcp-workbay-handoff/src/workbay_handoff_mcp/review_findings_queries.py",
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/lane_reaping.py",
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/terminal_lane_blocker_reap.py"
+      ],
+      "states": ["pending", "done", "skipped", "open", "resolved"],
+      "symbols": ["blockers.status", "next_actions.status"],
+      "verification_tier": "unit_only"
+    },
+    {
+      "id": "handoff_event_projection",
+      "kind": "explicit_table",
+      "authority_paths": [
+        "packages/workbay-system/workbay_system/payload/scripts/workbay_lifecycle/handlers/project_events_replay.py",
+        "packages/workbay-system/workbay_system/payload/scripts/workbay_lifecycle/projection.py",
+        "scripts/workbay_lifecycle/handlers/project_events_replay.py",
+        "scripts/workbay_lifecycle/projection.py"
+      ],
+      "states": [
+        "dropped",
+        "error",
+        "pending",
+        "spooled",
+        "synced",
+        "tombstoned_archived",
+        "unsupported"
+      ],
+      "symbols": [
+        "_drain.status",
+        "_drain_dead_letter.status",
+        "_read_state_sync_revision.return[0]",
+        "project_decision.return[0]",
+        "project_decision.status",
+        "project_test_result.status"
+      ],
+      "verification_tier": "unit_only"
+    },
+    {
+      "id": "handoff_read_budget_drop_order",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-handoff/src/workbay_handoff_mcp/read_budget.py"
+      ],
+      "states": [
+        "actions_pending",
+        "blockers_open",
+        "compaction_advisory",
+        "current_lane",
+        "decisions_recent",
+        "findings_all",
+        "findings_open",
+        "lane_messages_open",
+        "read_budget",
+        "read_shape",
+        "slices_completed",
+        "tests_recent",
+        "worker_reports_recent",
+        "worktree_lanes"
+      ],
+      "symbols": ["_NESTED_STATE_DROP_ORDER"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Lists response fields in their trimming order when the read budget is exceeded."
+    },
+    {
+      "id": "harness_checklist_observation",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/harness_checklist.py"
+      ],
+      "states": [
+        "current",
+        "no_observer",
+        "not_observed",
+        "observed_fail",
+        "observed_pass",
+        "stale",
+        "unknown"
+      ],
+      "symbols": ["_STATES", "_freshness.return[0]"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Labels checklist evidence by observation outcome and freshness."
+    },
+    {
+      "id": "host_reservation_lifecycle",
+      "kind": "explicit_table",
+      "authority_paths": [
+        "packages/workbay-system/workbay_system/payload/scripts/vm/host_reservation.py",
+        "scripts/vm/host_reservation.py"
+      ],
+      "states": ["pending", "granted", "released", "reservation_expired", "drain_timeout"],
+      "symbols": ["_operation.r['state']"],
+      "verification_tier": "unit_only"
+    },
+    {
+      "id": "host_resource_admission_verdict",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/host_resources.py"
+      ],
+      "states": ["allow", "defer", "refuse"],
+      "symbols": ["_classify_admission.return[0]"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Evaluates one request using current resource measurements, held slots and the admission policy."
+    },
+    {
+      "id": "install_embedding_policy_read_status",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/workbay-bootstrap/src/workbay_bootstrap/install.py"
+      ],
+      "states": ["invalid_value", "malformed", "oversized", "unreadable", "unsupported_schema"],
+      "symbols": ["_persisted_embeddings_opted_out.policy.status"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Checks whether a policy read can establish the operator's persisted embedding opt-out."
+    },
+    {
+      "id": "install_receipt_step",
+      "kind": "explicit_table",
+      "authority_paths": [
+        "packages/workbay-bootstrap/src/workbay_bootstrap/install_receipt.py"
+      ],
+      "states": ["deferred", "failed", "ok", "skipped"],
+      "symbols": ["StepStatus"],
+      "verification_tier": "unit_only"
+    },
+    {
+      "id": "interpreter_origin_probe_result",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/workbay-system/workbay_system/payload/scripts/hooks/_interp.py",
+        "scripts/hooks/_interp.py"
+      ],
+      "states": ["failed", "ok", "timeout"],
+      "symbols": ["_probe_runtime_origins.return[0]"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Reports whether the candidate interpreter returned import origins."
+    },
+    {
+      "id": "landing_census_pair_verdict",
+      "kind": "exempt",
+      "authority_paths": [
+        "scripts/landing_census.py"
+      ],
+      "states": ["clean", "conflict", "synthetic_failed"],
+      "symbols": ["PairStatus"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Reports the result of a synthetic mergeability check for one pair."
+    },
+    {
+      "id": "landing_cleanup_intent",
+      "kind": "explicit_table",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/landing_cleanup.py"
+      ],
+      "states": ["pending", "complete", "skipped", "not_required", "failed", "refused"],
+      "symbols": ["_TERMINAL_CLEANUP_STATES"],
+      "verification_tier": "unit_only"
+    },
+    {
+      "id": "landing_log_identity_probes",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/landing_log.py"
+      ],
+      "states": [
+        "absent",
+        "contradict",
+        "defer_to_pin",
+        "match",
+        "operator_provenance_invalid",
+        "operator_provenance_mismatch",
+        "probe_failed"
+      ],
+      "symbols": ["_lane_identity_matches.return[0]", "_reviewed_operator_plan.return[0]"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Checks lane identity and reviewed operator-plan provenance against existing Git evidence."
+    },
+    {
+      "id": "landing_measurement_receipt_issuance",
+      "kind": "explicit_table",
+      "authority_paths": [
+        "scripts/landing_measurement.py"
+      ],
+      "states": ["complete", "incomplete", "timeout", "signaled", "unavailable"],
+      "symbols": ["_write_receipt_cli.status"],
+      "verification_tier": "unit_only"
+    },
+    {
+      "id": "landing_proof_branch_tip",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-handoff/src/workbay_handoff_mcp/lane_landing_proof.py"
+      ],
+      "states": ["missing", "present", "unreadable"],
+      "symbols": ["read_branch_tip.return[0]"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Reports whether Git can read the tip of the requested branch."
+    },
+    {
+      "id": "landing_receipt_tip_repair",
+      "kind": "explicit_table",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/landing_log.py"
+      ],
+      "states": ["already_repaired", "refused", "repaired", "would_repair"],
+      "symbols": ["status"],
+      "verification_tier": "unit_only"
+    },
+    {
+      "id": "lane_completion_finding_status_filter",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/lane_completion_snapshot.py"
+      ],
+      "states": [
+        "deferred",
+        "fixed",
+        "integrated",
+        "open",
+        "resolved_on_branch",
+        "superseded",
+        "wontfix"
+      ],
+      "symbols": ["_findings.status"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Reads existing finding statuses to establish completion obligations."
+    },
+    {
+      "id": "lane_completion_observation",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/lane_completion.py"
+      ],
+      "states": [
+        "completed",
+        "observed_absent",
+        "present",
+        "superseded",
+        "unavailable",
+        "unfinished_never_produced",
+        "unfinished_partial",
+        "unknown"
+      ],
+      "symbols": ["CompletionVerdict", "EvidenceState"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Reports completion and predicate evidence computed from a lane snapshot."
+    },
+    {
+      "id": "lane_context_semantic_lookup_result",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/lane_context_packet.py"
+      ],
+      "states": [
+        "empty",
+        "no_candidates_after_exclusions",
+        "no_results_above_threshold",
+        "ok",
+        "ok_with_results",
+        "store_empty"
+      ],
+      "symbols": ["attempt.status"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Interprets one semantic lookup response for the context packet."
+    },
+    {
+      "id": "lane_production_coverage",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/lane_production_coverage.py"
+      ],
+      "states": ["covered", "metadata_only", "unavailable"],
+      "symbols": ["status"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Reports how much production evidence a route or work stage can supply."
+    },
+    {
+      "id": "lane_queue_resource_profile_phases",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/workbay-system/workbay_system/payload/scripts/vm/lane_queue.py",
+        "scripts/vm/lane_queue.py"
+      ],
+      "states": ["harvest", "model", "self_verify", "setup", "test"],
+      "symbols": ["PHASES"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Keys read-only per-phase resource profile lookups for admission."
+    },
+    {
+      "id": "lane_ready_content_gate_result",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/lane_ready_set.py"
+      ],
+      "states": ["green", "inconclusive", "missing", "red"],
+      "symbols": ["_content_gate_refusal.status", "status"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Interprets the recorded content-test verdict for one candidate and base."
+    },
+    {
+      "id": "lane_retire_child_observations",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/lane_retire_sweep.py"
+      ],
+      "states": [
+        "absent",
+        "available",
+        "expired",
+        "missing",
+        "present",
+        "running",
+        "stale",
+        "unknown"
+      ],
+      "symbols": [
+        "_load_child_marker.return[0]",
+        "_read_process_identity.return[0]",
+        "_sweep_child_state.return[0]",
+        "read_group_session.return[0]"
+      ],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Reports marker presence and OS process identity and classifies the observed sweep child."
+    },
+    {
+      "id": "lane_retire_scan_measurement_fields",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/lane_retire_sweep.py"
+      ],
+      "states": [
+        "branch_inventory_s",
+        "identity_and_linkage_filter_s",
+        "lane_rows_s",
+        "tombstone_drain_s",
+        "worktree_inventory_s"
+      ],
+      "symbols": ["_SCAN_COST_PHASES"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Names timing fields collected during the retire sweep."
+    },
+    {
+      "id": "lane_row_status_operations",
+      "kind": "explicit_table",
+      "authority_paths": [
+        "packages/mcp-workbay-handoff/src/workbay_handoff_mcp/lanes_api.py",
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/lane_census.py",
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/resource_events.py",
+        "scripts/restore_lane_status_snapshot.py"
+      ],
+      "states": [
+        "planned",
+        "active",
+        "blocked",
+        "review",
+        "validated",
+        "gated",
+        "merged",
+        "closed",
+        "closed_stale"
+      ],
+      "symbols": ["LaneStatus", "OpenUpdateLaneStatus", "_repair_target.return[0]", "worktree_lanes.status"],
+      "verification_tier": "unit_only"
+    },
+    {
+      "id": "lane_status_filters_in_commit_guards",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/workbay-system/workbay_system/payload/scripts/hooks/check_branch_naming.py",
+        "packages/workbay-system/workbay_system/payload/scripts/workbay_lifecycle/handlers/slice_commit.py",
+        "scripts/hooks/check_branch_naming.py",
+        "scripts/workbay_lifecycle/handlers/slice_commit.py"
+      ],
+      "states": [
+        "active",
+        "blocked",
+        "closed",
+        "closed_stale",
+        "gated",
+        "merged",
+        "planned",
+        "review",
+        "validated"
+      ],
+      "symbols": ["_LIVE_LANE_STATUSES", "_TERMINAL_LANE_STATUSES"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Partitions observed lane statuses for branch naming and slice-commit guards."
+    },
+    {
+      "id": "live_handoff_row_filters",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/workbay-system/workbay_system/payload/scripts/hooks/_active_task_context.py",
+        "packages/workbay-system/workbay_system/payload/scripts/workbay_lifecycle/handlers/_common.py",
+        "packages/workbay-system/workbay_system/payload/scripts/workbay_lifecycle/handlers/backfill_plan_acceptance.py",
+        "packages/workbay-system/workbay_system/payload/scripts/workbay_lifecycle/handlers/doctor.py",
+        "scripts/hooks/_active_task_context.py",
+        "scripts/workbay_lifecycle/handlers/_common.py",
+        "scripts/workbay_lifecycle/handlers/backfill_plan_acceptance.py",
+        "scripts/workbay_lifecycle/handlers/doctor.py"
+      ],
+      "states": ["blocked", "in_progress", "review"],
+      "symbols": [
+        "FALLBACK_ACTIVE_STATUSES",
+        "_LIVE_ACTIVE_STATUSES",
+        "_LIVE_HANDOFF_STATUSES",
+        "_LIVE_STATUSES"
+      ],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Filters existing handoff rows when resolving or reporting live tasks."
+    },
+    {
+      "id": "local_coordination",
+      "kind": "explicit_table",
+      "authority_paths": [
+        "packages/mcp-workbay-handoff/src/workbay_handoff_mcp/coordination_declaration.py"
+      ],
+      "states": ["failure", "held", "queued", "terminal", "unknown"],
+      "symbols": ["CoordinationState"],
+      "verification_tier": "unit_only"
+    },
+    {
+      "id": "local_surface_compatibility_probe",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/workbay-bootstrap/src/workbay_bootstrap/subcommands.py"
+      ],
+      "states": ["compatible", "incompatible", "unprobed"],
+      "symbols": ["status"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Reports the compatibility observation for one local install surface."
+    },
+    {
+      "id": "mcp_health_probe_outcomes",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/workbay-bootstrap/src/workbay_bootstrap/mcp_health.py"
+      ],
+      "states": [
+        "absent",
+        "invalid",
+        "invalid_spec",
+        "ok",
+        "spawn_error",
+        "unreadable",
+        "unsupported_launch_form"
+      ],
+      "symbols": ["MANIFEST_STATUSES", "_non_shim_launch_problem.return[0]"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Reports manifest readability and problems encountered in a server-launch probe."
+    },
+    {
+      "id": "mcp_launch_verification_result",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/workbay-system/workbay_system/payload/scripts/hooks/mcp_launch.py",
+        "scripts/hooks/mcp_launch.py"
+      ],
+      "states": ["resolve_error", "spawn_error", "unknown_server"],
+      "symbols": ["_verify_server.return[0]"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Reports why a server verification invocation could not complete."
+    },
+    {
+      "id": "merge_gate_selection_modes",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/merge_gate_test_selection.py"
+      ],
+      "states": ["delta", "full", "none"],
+      "symbols": ["MergeGateMode"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Selects which test plan to build for a merge-gate invocation."
+    },
+    {
+      "id": "native_launcher_refresh_exit_status",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/workbay-bootstrap/src/workbay_bootstrap/cli.py"
+      ],
+      "states": ["interrupted", "missing", "stale"],
+      "symbols": ["main.receipt['status']"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Maps a launcher-refresh receipt to the command exit code."
+    },
+    {
+      "id": "native_runtime_embedding_policy_filter",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/workbay-system/workbay_system/payload/scripts/hooks/_native_runtime.py",
+        "scripts/hooks/_native_runtime.py"
+      ],
+      "states": ["field_missing", "manifest_missing", "ok"],
+      "symbols": ["_probe.policy.status"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Checks whether the candidate interpreter can read the workspace embedding policy."
+    },
+    {
+      "id": "offload_model_entitlement_probe",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/offload_model_discovery.py"
+      ],
+      "states": [
+        "entitled",
+        "not_entitled",
+        "probe_failed",
+        "probe_unsupported",
+        "quota_exhausted",
+        "unknown_slug"
+      ],
+      "symbols": ["ModelEntitlementStatus"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Reports entitlement, quota and probe availability for a requested model."
+    },
+    {
+      "id": "orphan_reclaim_evidence_probes",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/orphan_reclaim.py"
+      ],
+      "states": [
+        "dirty_worktree",
+        "has_lane_row",
+        "has_task_row",
+        "unknown_lock",
+        "unknown_registry",
+        "unknown_worktree_identity",
+        "unknown_worktree_list"
+      ],
+      "symbols": ["_registry_classification.return[0]", "_worktree_classification.return[0]"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Classifies current registry and worktree evidence for the orphan precheck."
+    },
+    {
+      "id": "plan_acceptance_finding_status_filter",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-handoff/src/workbay_handoff_mcp/plan_acceptance_scope.py"
+      ],
+      "states": ["fixed", "integrated", "resolved_on_branch"],
+      "symbols": ["_verify.row['status']"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Checks existing finding and commit evidence for plan acceptance."
+    },
+    {
+      "id": "plan_anchor_check_result",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/workbay-system/workbay_system/payload/scripts/workbay_lifecycle/plan_anchor_lint.py",
+        "scripts/workbay_lifecycle/plan_anchor_lint.py"
+      ],
+      "states": ["invalid", "unknown", "valid"],
+      "symbols": ["_check.return[0]"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Reports whether Git contains the cited path or anchor."
+    },
+    {
+      "id": "plan_cursor_liveness_probe",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-handoff/src/workbay_handoff_mcp/import_export.py"
+      ],
+      "states": ["alive", "ambiguous", "dead"],
+      "symbols": ["_probe_plan_cursor_liveness.return[0]"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Reads lane, worker and pass evidence to report whether a stale plan cursor is still live."
+    },
+    {
+      "id": "plan_done_handoff_identity_read",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/workbay-system/workbay_system/payload/scripts/workbay_lifecycle/handlers/plan_done.py",
+        "scripts/workbay_lifecycle/handlers/plan_done.py"
+      ],
+      "states": ["absent", "found", "missing_db", "unreadable"],
+      "symbols": ["run.lookup.status", "run.verification.status", "status"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Stateless read-only handoff.db lookup probe result used by plan-done verification."
+    },
+    {
+      "id": "plugin_override_hook_stages",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/workbay-system/workbay_system/payload/scripts/plugin_override_compose.py"
+      ],
+      "states": [
+        "Notification",
+        "PostToolUse",
+        "PreCompact",
+        "PreToolUse",
+        "SessionEnd",
+        "SessionStart",
+        "Stop",
+        "SubagentStop",
+        "UserPromptSubmit"
+      ],
+      "symbols": ["CLAUDE_HOOK_STAGES"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Enumerates hook event names accepted by plugin override manifests."
+    },
+    {
+      "id": "plugin_override_modes",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/workbay-protocol/src/workbay_protocol/bootstrap.py"
+      ],
+      "states": ["add", "disable", "override", "passthrough", "patch", "replace"],
+      "symbols": ["mode"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Enumerates override operations and provenance modes in plugin manifests and receipts."
+    },
+    {
+      "id": "postmerge_custody_probes",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/lane_postmerge.py"
+      ],
+      "states": [
+        "free",
+        "merged_ancestry",
+        "merged_content",
+        "owned",
+        "review_output_preserved",
+        "superseded_tombstone",
+        "unintegrated",
+        "unknown",
+        "unowned"
+      ],
+      "symbols": ["_probe_ownership.state", "_probe_preservation.return[0]"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Reports process ownership and branch preservation from live evidence for post-merge cleanup."
+    },
+    {
+      "id": "python_permission_audit_entry_mode",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/workbay-bootstrap/src/workbay_bootstrap/permission_audit.py"
+      ],
+      "states": ["code", "module", "script", "stdin"],
+      "symbols": ["_python_entry.return[0]"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Classifies how a Python invocation supplies its entry point."
+    },
+    {
+      "id": "reaper_git_presence_probes",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/lane_reaping.py"
+      ],
+      "states": ["absent", "present", "unknown"],
+      "symbols": ["_branch_ref_state.return[0]", "_reference_transaction_hook_state.return[0]"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Reports whether a branch ref or executable reference-transaction hook is present and readable."
+    },
+    {
+      "id": "reaper_ref_lock_holder_probe",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/lane_reaping.py"
+      ],
+      "states": ["error", "free", "held", "unavailable"],
+      "symbols": ["_probe_ref_lock_holders.return[0]"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Reports what lsof can establish about the current holder of a Git ref lock."
+    },
+    {
+      "id": "reaper_regenerable_path_inventory",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/lane_reaping.py"
+      ],
+      "states": [
+        ".task-state/.remote-sandbox-reap.lock",
+        ".task-state/projection-breaker.json",
+        ".task-state/projection-replay.lock",
+        ".task-state/remote-sandbox-reap-state.lock",
+        ".task-state/remote-sandbox-reap.json",
+        ".task-state/tmp",
+        ".task-state/worker-test-lane.status.json",
+        ".workbay-cache/checkall-stamps",
+        ".workbay/cache/checkall-stamps",
+        "logs/daemon",
+        "logs/worker-daemon"
+      ],
+      "symbols": ["_RUNTIME_STATE_REGENERABLE_ROOTS"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Lists generated paths the reaper may treat as regenerable runtime data."
+    },
+    {
+      "id": "reaper_worktree_process_owner_probe",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/lane_reaping.py"
+      ],
+      "states": ["free", "owned", "unknown"],
+      "symbols": ["_probe_worktree_process_owner.return[0]"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Reports whether process and open-file observations show a worktree owner."
+    },
+    {
+      "id": "regression_selection_lookup_status",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/regression_selection.py"
+      ],
+      "states": [
+        "disabled",
+        "model_mismatch",
+        "no_results_above_threshold",
+        "ok_with_results",
+        "provider_unavailable",
+        "skipped",
+        "store_empty",
+        "unavailable"
+      ],
+      "symbols": ["select_regressions.status"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Interprets semantic packet lookup results and reports limitations of a selection."
+    },
+    {
+      "id": "remote_capability_probe_verdict",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/adapters/remote_exec.py"
+      ],
+      "states": ["negative", "positive", "unknown"],
+      "symbols": ["ProbeVerdict"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Labels a capability observation as positive, negative or unknown."
+    },
+    {
+      "id": "remote_gate_policy_read_result",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/workbay-system/workbay_system/payload/scripts/hooks/guard-bash-remote-gate-routing.py",
+        "scripts/hooks/guard-bash-remote-gate-routing.py"
+      ],
+      "states": ["ledger_unreadable", "local_ok", "remote_only"],
+      "symbols": ["_execution_policy.return[0]"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Classifies the execution policy decoded from the workspace ledger."
+    },
+    {
+      "id": "remote_host_probe_results",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/workbay-protocol/src/workbay_protocol/remote_probe.py"
+      ],
+      "states": [
+        "available",
+        "cli_absent",
+        "malformed_host",
+        "not_configured",
+        "ok",
+        "parse_error",
+        "unconfigured",
+        "unreachable"
+      ],
+      "symbols": ["CapacityProbeState", "ProbeState"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Reports one remote availability or capacity measurement, including probe failures."
+    },
+    {
+      "id": "remote_job_lifecycle",
+      "kind": "explicit_table",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/fleet_plan.py",
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/orchestrator_daemon.py",
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/remote_job_ledger.py"
+      ],
+      "states": ["intent", "submitted", "done", "completed", "dead_letter"],
+      "symbols": ["_CLOSED_STAGES", "_complete_remote_wake.stage", "update.stage"],
+      "verification_tier": "unit_only"
+    },
+    {
+      "id": "remote_lane_stage_contract",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/lane_lifecycle_contracts.py"
+      ],
+      "states": [
+        "gated",
+        "harvest_ready",
+        "harvested",
+        "landed",
+        "lost",
+        "provisioned",
+        "reaped",
+        "refused",
+        "running",
+        "submitted"
+      ],
+      "symbols": ["LaneStage"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Declares the remote lane stage wire vocabulary in the data contracts module."
+    },
+    {
+      "id": "remote_sandbox_custody_response",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/remote_sandbox_custody.py"
+      ],
+      "states": ["CLEAR", "HELD", "UNKNOWN"],
+      "symbols": ["parse_custody_output.state", "state"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Validates the wire results of a read-only remote custody check."
+    },
+    {
+      "id": "remote_sandbox_reap_outcomes",
+      "kind": "explicit_table",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/remote_sandbox_reap.py"
+      ],
+      "states": [
+        "REAPED",
+        "RELEASE_READY",
+        "SKIPPED_CHANGED",
+        "SKIPPED_GONE_FAILED",
+        "SKIPPED_LIVE",
+        "SKIPPED_UNMARKED",
+        "reaped",
+        "retained_post_merge_attempt",
+        "retained_unmarked",
+        "skipped_live",
+        "skipped_unsafe"
+      ],
+      "symbols": ["_purge_evidence.status", "_reap_remote_sandbox_pass.status"],
+      "verification_tier": "unit_only"
+    },
+    {
+      "id": "remote_scope_reap_response",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/remote_scope_reap.py"
+      ],
+      "states": [
+        "dry_run",
+        "inactive",
+        "skipped_live",
+        "skipped_unsafe",
+        "skipped_young",
+        "stop_failed",
+        "stopped"
+      ],
+      "symbols": ["_STATUS_VALUES", "_parse_scope_output.verdict.status"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Decodes and checks the remote command's per-unit response, including dry-run consistency."
+    },
+    {
+      "id": "resource_proof_verdict",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/workbay-protocol/src/workbay_protocol/resource_lifecycle.py"
+      ],
+      "states": ["contradictory", "denied", "unknown", "verified"],
+      "symbols": ["ProofState"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Labels the evidence supplied for a resource-lifecycle proof."
+    },
+    {
+      "id": "resource_retention_command_result",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/resource_retention_cli.py"
+      ],
+      "states": ["applied", "dry_run", "held", "page", "pending", "planned", "probed", "replayed"],
+      "symbols": ["status"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Labels one command response, including dry-run results and record pages."
+    },
+    {
+      "id": "resource_retention_operation",
+      "kind": "explicit_table",
+      "authority_paths": [
+        "packages/workbay-protocol/src/workbay_protocol/resource_lifecycle.py"
+      ],
+      "states": ["registered", "planned", "probed", "applied", "failed", "held"],
+      "symbols": ["phase"],
+      "verification_tier": "unit_only"
+    },
+    {
+      "id": "resource_retention_record_state",
+      "kind": "explicit_table",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/resource_retention_cli.py"
+      ],
+      "states": ["pending", "planned", "probed", "applied", "failed", "held"],
+      "symbols": ["state"],
+      "verification_tier": "unit_only"
+    },
+    {
+      "id": "resource_stream_and_dependency_states",
+      "kind": "explicit_table",
+      "authority_paths": [
+        "packages/workbay-protocol/src/workbay_protocol/resource_lifecycle.py"
+      ],
+      "states": ["active", "completed", "dormant", "idle", "released", "required", "unknown"],
+      "symbols": ["state"],
+      "verification_tier": "unit_only"
+    },
+    {
+      "id": "response_envelope_status",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/workbay-protocol/src/workbay_protocol/envelope.py"
+      ],
+      "states": ["invalid", "refused", "success"],
+      "symbols": ["ResponseStatus"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Classifies an incoming response envelope for decoding."
+    },
+    {
+      "id": "retained_attempt_snapshot",
+      "kind": "explicit_table",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/adapters/remote_exec.py"
+      ],
+      "states": ["complete_unfetched", "nothing", "partial", "salvage_unknown"],
+      "symbols": ["_SNAPSHOT_RECORD_STATES", "_snapshot_retained_attempt.state"],
+      "verification_tier": "unit_only"
+    },
+    {
+      "id": "review_finding_hook_status_filters",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/workbay-system/workbay_system/payload/scripts/hooks/guard-review-finding-resolve.py",
+        "scripts/hooks/guard-review-finding-resolve.py"
+      ],
+      "states": [
+        "abandoned",
+        "archived",
+        "cancelled",
+        "deferred",
+        "done",
+        "fixed",
+        "integrated",
+        "resolved_on_branch",
+        "superseded",
+        "wontfix"
+      ],
+      "symbols": ["_CLOSED_STATUSES", "_ORPHAN_TASK_STATUSES"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Filters existing closed findings and task rows that lack a live worktree write path."
+    },
+    {
+      "id": "review_finding_lifecycle",
+      "kind": "explicit_table",
+      "authority_paths": [
+        "packages/mcp-workbay-handoff/src/workbay_handoff_mcp/review_findings_recording.py",
+        "packages/mcp-workbay-handoff/src/workbay_handoff_mcp/review_findings_updates.py",
+        "packages/mcp-workbay-handoff/src/workbay_handoff_mcp/shared_schema.py",
+        "packages/mcp-workbay-handoff/src/workbay_handoff_mcp/write_contracts.py"
+      ],
+      "states": [
+        "open",
+        "fixed",
+        "wontfix",
+        "deferred",
+        "resolved_on_branch",
+        "integrated",
+        "superseded"
+      ],
+      "symbols": [
+        "_write_integrate_promotions.status",
+        "finding_closure_requirements.status",
+        "findings_fts.status",
+        "review_findings.status"
+      ],
+      "verification_tier": "unit_only"
+    },
+    {
+      "id": "review_holder_timing_fields",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/review_cycle_holder_diagnostics.py"
+      ],
+      "states": [
+        "cache_hits",
+        "cache_misses",
+        "git_diff",
+        "holders",
+        "lineage",
+        "registry",
+        "short_circuited_tips",
+        "tombstone_index",
+        "unlanded_tips"
+      ],
+      "symbols": ["PHASE_TIMING_COUNTERS", "PHASE_TIMING_PHASES"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Names timing and counter fields in the holder diagnostics payload."
+    },
+    {
+      "id": "review_ingest_modes",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-handoff/src/workbay_handoff_mcp/ingest_cli.py",
+        "packages/workbay-system/workbay_system/payload/scripts/workbay_lifecycle/handlers/shell_out.py",
+        "scripts/workbay_lifecycle/handlers/shell_out.py"
+      ],
+      "states": ["branch", "planning", "release_audit"],
+      "symbols": ["REVIEW_MODES", "_VALID_REVIEW_MODES"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Allowlisted input modes for parsing and routing a review report."
+    },
+    {
+      "id": "review_rejection_metric_freshness",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-handoff/src/workbay_handoff_mcp/rejection_rate_metric.py"
+      ],
+      "states": ["empty", "fresh", "stale"],
+      "symbols": ["FreshnessStatus"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Labels a rejection-rate aggregate by the recency or absence of its sample."
+    },
+    {
+      "id": "review_run_verdict_labels",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-handoff/src/workbay_handoff_mcp/api.py",
+        "packages/mcp-workbay-handoff/src/workbay_handoff_mcp/review_findings_queries.py",
+        "scripts/check_review_findings.py"
+      ],
+      "states": ["conditional_pass", "fail", "pass", "pass_with_findings"],
+      "symbols": ["VERDICTS", "_REVIEW_RUN_VERDICTS", "_SUCCESS_VERDICTS", "verdict"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Validates or filters individual review verdicts at API, query and report boundaries."
+    },
+    {
+      "id": "salvage_patch_read_result",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/adapters/remote_exec.py"
+      ],
+      "states": ["patch_absent", "patch_empty", "salvage_read_error"],
+      "symbols": ["_read_salvage_patch.return[0]"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Reports why a fetched salvage patch has no usable bytes after a read."
+    },
+    {
+      "id": "semantic_packet_selection_result",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-handoff/src/workbay_handoff_mcp/embeddings/reinjection.py",
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/lane_semantic_context.py"
+      ],
+      "states": ["degraded", "selected", "skipped"],
+      "symbols": ["ResultStatus", "_packet_lines.status"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Reports the result of one semantic selection and controls how the response is rendered."
+    },
+    {
+      "id": "sqlite_opener_probe",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-handoff/src/workbay_handoff_mcp/write_retry.py"
+      ],
+      "states": ["named", "none_found", "openers"],
+      "symbols": ["_classify_os_pids.return[0]"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Reports whether the OS process probe named openers of the database."
+    },
+    {
+      "id": "state_machine_audit_non_state_suffixes",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/workbay-protocol/src/workbay_protocol/state_machine_audit.py"
+      ],
+      "states": [
+        "argv",
+        "categories",
+        "cmd",
+        "fields",
+        "files",
+        "flags",
+        "keys",
+        "kinds",
+        "opts",
+        "patterns",
+        "separators",
+        "slug",
+        "words"
+      ],
+      "symbols": ["_NON_STATE_SUFFIXES"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Lists identifier suffixes used to filter scanner vocabulary candidates."
+    },
+    {
+      "id": "style_debt_resolved_finding_filter",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/style_debt.py"
+      ],
+      "states": ["fixed", "integrated", "resolved_on_branch", "superseded", "wontfix"],
+      "symbols": ["_RESOLVED_FINDING_STATUSES"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Filters finding records that already account for style-debt evidence."
+    },
+    {
+      "id": "swift_toolchain_probe_result",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/workbay-protocol/src/workbay_protocol/swift_routing.py"
+      ],
+      "states": ["available", "insufficient_disk", "not_installed", "unreachable"],
+      "symbols": ["status"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Reports current toolchain availability and usable capacity on a host."
+    },
+    {
+      "id": "task_finish_terminal_lane_filter",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/workbay-system/workbay_system/payload/scripts/workbay_lifecycle/handlers/task_finish.py",
+        "scripts/workbay_lifecycle/handlers/task_finish.py"
+      ],
+      "states": ["closed", "closed_stale", "merged"],
+      "symbols": ["_TERMINAL_LANE_STATUSES"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Selects existing non-terminal lane rows before considering task cleanup."
+    },
+    {
+      "id": "task_finish_worktree_cleanup",
+      "kind": "explicit_table",
+      "authority_paths": [
+        "packages/workbay-system/workbay_system/payload/scripts/workbay_lifecycle/handlers/task_finish.py",
+        "scripts/workbay_lifecycle/handlers/task_finish.py"
+      ],
+      "states": [
+        "deleted",
+        "failed",
+        "removed",
+        "removed_force",
+        "skipped_active",
+        "skipped_checked_out",
+        "skipped_missing",
+        "skipped_primary",
+        "skipped_unmerged",
+        "skipped_unset"
+      ],
+      "symbols": ["_delete_merged_branch_status.return[0]", "_remove_worktree.return[0]"],
+      "verification_tier": "unit_only"
+    },
+    {
+      "id": "task_start_cli_modes",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/workbay-system/workbay_system/payload/scripts/workbay_lifecycle/handlers/task_start.py",
+        "scripts/workbay_lifecycle/handlers/task_start.py"
+      ],
+      "states": ["auto", "claim", "here", "worktree"],
+      "symbols": ["_VALID_MODES"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Enumerates the task-start routing modes a caller can select."
+    },
+    {
+      "id": "taxonomy_records",
+      "kind": "explicit_table",
+      "authority_paths": [
+        "packages/mcp-workbay-handoff/src/workbay_handoff_mcp/embeddings/taxonomy.py"
+      ],
+      "states": [
+        "open",
+        "mapped",
+        "ignored",
+        "deleted",
+        "proposed",
+        "approved",
+        "deprecated",
+        "rejected"
+      ],
+      "symbols": ["approve_taxonomy_subject.status", "taxonomy_observations.status"],
+      "verification_tier": "unit_only"
+    },
+    {
+      "id": "terminal_branch_disposition",
+      "kind": "explicit_table",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/lane_terminal_dispose.py"
+      ],
+      "states": [
+        "content_landed",
+        "held_unique_work",
+        "landed_receipt",
+        "live",
+        "merged_ancestry",
+        "moved_after_landing",
+        "never_started",
+        "probe_failed",
+        "review_persisted",
+        "review_unproduced",
+        "superseded_by_sibling",
+        "superseded_tombstone",
+        "undecidable"
+      ],
+      "symbols": ["BranchDisposition"],
+      "verification_tier": "unit_only"
+    },
+    {
+      "id": "tla_report_success_filter",
+      "kind": "exempt",
+      "authority_paths": [
+        "scripts/check_tla.py"
+      ],
+      "states": ["pass", "subset_no_affected_specs", "subset_pass"],
+      "symbols": ["_SUCCESS_STATUSES"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Recognizes successful result codes in previously recorded TLA check reports."
+    },
+    {
+      "id": "uv_tool_receipt_source",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/workbay-bootstrap/src/workbay_bootstrap/subcommands.py"
+      ],
+      "states": ["directory", "git", "unpinned"],
+      "symbols": ["_uv_receipt_source.return[0]"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Identifies the install source from an existing uv tool receipt."
+    },
+    {
+      "id": "uv_tool_schema_floor_comparison",
+      "kind": "exempt",
+      "authority_paths": [
+        "scripts/uv_tool_schema_drift.py"
+      ],
+      "states": ["absent", "differ", "match"],
+      "symbols": ["FloorStatus"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Reports whether the requested and observed schema floors match."
+    },
+    {
+      "id": "validation_receipt_verdicts",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/workbay-protocol/src/workbay_protocol/validation_contract.py"
+      ],
+      "states": [
+        "fail",
+        "missing",
+        "ok",
+        "oracle_tampered",
+        "pass",
+        "tampered",
+        "verifier_blocked"
+      ],
+      "symbols": ["OracleIntegrityStatus", "ValidationStatus"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Labels verifier output and oracle-integrity observations in validation receipts."
+    },
+    {
+      "id": "validation_regression_selection_input",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/validation_battery.py"
+      ],
+      "states": ["no_matches", "selected", "unavailable"],
+      "symbols": ["_preflight_selection.selection['status']"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Validates the recorded result of test selection before using its membership."
+    },
+    {
+      "id": "validation_review_loop",
+      "kind": "explicit_table",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/review_loop_fsm.py"
+      ],
+      "states": [
+        "idle",
+        "executing",
+        "validating",
+        "reviewing",
+        "paused_by_operator",
+        "converged",
+        "escalated",
+        "verifier_blocked"
+      ],
+      "symbols": [
+        "ReviewLoopPhase",
+        "_PAUSABLE_PHASES",
+        "_after_validation.status",
+        "transition_review_loop.state.phase"
+      ],
+      "verification_tier": "unit_only"
+    },
+    {
+      "id": "vm_resource_accounting_phases",
+      "kind": "explicit_table",
+      "authority_paths": [
+        "packages/workbay-system/workbay_system/payload/scripts/vm/resource_accounting.py",
+        "scripts/vm/resource_accounting.py"
+      ],
+      "states": ["harvest", "model", "provider_wait", "queue_wait", "self_verify", "setup", "test"],
+      "symbols": ["PHASES"],
+      "verification_tier": "unit_only"
+    },
+    {
+      "id": "vm_work_complete_reclamation",
+      "kind": "explicit_table",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/vm_work_complete_reaper.py"
+      ],
+      "states": [
+        "complete",
+        "custody_mismatch",
+        "error",
+        "in_use",
+        "lock_held",
+        "pinned",
+        "reclaimed",
+        "unknown",
+        "unmarked",
+        "unverified_in_use",
+        "would_reclaim"
+      ],
+      "symbols": ["VERDICTS", "_completion_gate.return[0]"],
+      "verification_tier": "unit_only"
+    },
+    {
+      "id": "wave_dispatch_admission",
+      "kind": "explicit_table",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/wave_dispatch.py"
+      ],
+      "states": ["dispatched", "submitted", "deferred", "refused"],
+      "symbols": ["coordinate_wave.status"],
+      "verification_tier": "unit_only"
+    },
+    {
+      "id": "worker_handoff_retry",
+      "kind": "explicit_table",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/worker_daemon_ctl.py"
+      ],
+      "states": ["handoff", "submitting", "handoff_failed", "waiting_for_orchestrator"],
+      "symbols": ["_daemon_retry_handoff_claimed.state"],
+      "verification_tier": "unit_only"
+    },
+    {
+      "id": "worker_process_status_view",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/worker_daemon_ctl.py"
+      ],
+      "states": ["paused", "running", "stopped"],
+      "symbols": ["_derive_worker_state.return[0]"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Derives the reported worker mode from process, lock and persisted status observations."
+    },
+    {
+      "id": "worktree_tombstone_drain",
+      "kind": "explicit_table",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/worktree_tombstone.py"
+      ],
+      "states": ["drained", "foreign", "pending"],
+      "symbols": ["_drain_one_locked.return[0]"],
+      "verification_tier": "unit_only"
     }
   ],
   "exempt_paths": ["docs/**", "packages/*/tests/**", "scripts/tests/**", "tests/**"]

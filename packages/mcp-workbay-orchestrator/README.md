@@ -14,7 +14,7 @@ monorepo tag for reproducibility. (You normally install the
 [`workbay`](../workbay) front door, which pins this server for you.)
 
 ```bash
-REF=v0.1.55  # a released tag from https://github.com/darce/workbay/tags
+REF=v0.2.8  # a released tag from https://github.com/darce/workbay/tags
 R="git+https://github.com/darce/workbay.git@$REF"
 # --no-sources is required (the pyproject carries workspace sources). Runtime
 # deps and the codex-subagent bridge are git-sourced via --with at the same release tag.
@@ -144,7 +144,7 @@ Install the bridge on demand to move `codex-subagent` from
 `declared_not_installed` to `reachable`:
 
 ```bash
-REF=v0.1.55
+REF=v0.2.8
 R="git+https://github.com/darce/workbay.git@$REF"
 uv tool install --no-sources \
   --with "$R#subdirectory=packages/workbay-protocol" \

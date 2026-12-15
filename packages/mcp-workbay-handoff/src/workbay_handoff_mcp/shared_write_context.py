@@ -1095,6 +1095,7 @@ def collect_target_context_warnings(
     target_worktree_path: str | None = None,
     task_ref: str | None = None,
     enforce_branch: bool = True,
+    allow_unresolved_workspace: bool = False,
 ) -> list[str]:
     """Return human-readable warnings when the resolved write context drifts from the active task target.
 
@@ -1113,7 +1114,8 @@ def collect_target_context_warnings(
     Task resolution itself is fail-closed. When no explicit ``task_ref`` is
     provided, the guard delegates to ``_resolve_workspace_handoff_row`` and
     raises UnresolvedTaskContextError if the workspace cannot be resolved to a
-    single active row.
+    single active row. A new-task switch may set ``allow_unresolved_workspace``
+    to tolerate absent or ambiguous workspace rows. Invalid pins still raise.
     """
     normalized_task_ref = _normalize_optional_text(task_ref)
     try:
@@ -1137,20 +1139,17 @@ def collect_target_context_warnings(
             try:
                 active = _resolve_workspace_handoff_row(conn)
             except ValueError as exc:
+                if allow_unresolved_workspace and isinstance(exc, AmbiguousWorkspaceContextError):
+                    return []
                 raise UnresolvedTaskContextError(str(exc)) from exc
     except sqlite3.OperationalError:
         # Schema is older than this build (missing column). Skip the check.
         return []
-    if active is None and normalized_task_ref is None:
-        raise UnresolvedTaskContextError(
-            "No active task in handoff_state. Call set_handoff_state first or pass task_ref explicitly."
-        )
     if active is None:
-        # No matching row to compare against: either an explicit task_ref
-        # pointed at a row that does not exist, or the handoff_state table
-        # is empty (bootstrap / test-isolation). Nothing to check.
-        # Ambiguous multi-row cases are handled above by the resolver
-        # raising UnresolvedTaskContextError.
+        if normalized_task_ref is None and not allow_unresolved_workspace:
+            raise UnresolvedTaskContextError(
+                "No active task in handoff_state. Call set_handoff_state first or pass task_ref explicitly."
+            )
         return []
     warnings: list[str] = []
     resolved_task_ref = normalized_task_ref

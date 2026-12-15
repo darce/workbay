@@ -889,7 +889,7 @@ def classify_open_findings(
     probes_used = len(probe_memo)
     probe_cap_exhausted = probes_used >= probe_cap and probe_cap >= 0
 
-    # internal [OBS-08]: stamp debt digest so DASHBOARD can tell
+    # internal [OBS-08]: stamp debt digest so readers can tell
     # healthy-zero dead-path from "classifier has not run". Best-effort —
     # classify remains pure for callers that only consume the return value;
     # stamp failure never fails the classify result.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import logging
 import math
 import os
@@ -11,16 +12,22 @@ import threading
 import time
 from collections import Counter, deque
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager, contextmanager
 from contextvars import copy_context
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict
 from uuid import uuid4
 
 from workbay_handoff_mcp.bounded_call import _mark_abandoned
 from workbay_handoff_mcp.config import RuntimeConfig
 from workbay_handoff_mcp.runtime import configure_runtime
-from workbay_handoff_mcp.shared_schema import _EMBED_DIRTY_PENDING_SQL, _get_db_connection
+from workbay_handoff_mcp.shared_schema import (
+    _EMBED_DIRTY_PENDING_SQL,
+    _get_db_connection,
+    _refuse_forbidden_handoff_db_write,
+)
+from workbay_handoff_mcp.shared_write_context import acquire_flock
 
 from . import health, store
 from .provider import OpenAIEmbeddingProvider
@@ -1084,6 +1091,34 @@ def _warmup_timeout_reason(provider: object) -> str:
     return reason if isinstance(reason, str) and reason else "embedding_deferred"
 
 
+@contextmanager
+def _claim_automatic_visit(db_path: Path) -> Iterator[bool]:
+    """Skip overlapping serving visits before opening SQLite [CON-11, RES-02]."""
+    _refuse_forbidden_handoff_db_write(db_path, via="_claim_automatic_visit")
+    with ExitStack() as cleanup:
+        try:
+            db_path = db_path.resolve()
+            lock_path = db_path.with_name(f"{db_path.name}.embedding-reconcile.lock")
+            flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW
+            try:
+                fd = os.open(lock_path, flags, 0o600)
+            except FileNotFoundError:
+                lock_path.parent.mkdir(parents=True, exist_ok=True)
+                fd = os.open(lock_path, flags, 0o600)
+            # Leave the empty inode in place so all owners arbitrate on the
+            # same file. Close (including process exit) releases the claim.
+            cleanup.callback(os.close, fd)
+            acquire_flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        except OSError:
+            # Coordination is advisory. Preserve recovery and health if the
+            # filesystem cannot provide a claim.
+            _log.debug("embedding reconciliation claim unavailable", exc_info=True)
+        yield True
+
+
 def embedding_reconciliation_lifespan(
     config: RuntimeConfig, *, interval_seconds: float = 20.0, max_rows: int = 32, max_seconds: float = 120.0
 ):
@@ -1107,6 +1142,7 @@ def embedding_reconciliation_lifespan(
             configure_runtime(config)  # ContextVars do not propagate to threads.
             provider: store.SupportsEmbed | None = None
             sweep_pending = False
+            visit_rows = max_rows
 
             def warm_provider(remaining: float) -> tuple[store.SupportsEmbed | None, str | None]:
                 nonlocal provider
@@ -1115,33 +1151,49 @@ def embedding_reconciliation_lifespan(
 
             while not cancel.is_set():
                 try:
-                    disabled = health.embedding_policy_disabled(os.environ)
-                    deadline = time.monotonic() + max_seconds
-                    with _get_db_connection(deadline=deadline) as conn:
-                        visit_dirty = True
-                        if not disabled:
-                            try:
-                                visit_dirty = has_pending_concept_embeddings(
-                                    conn,
-                                    deadline=min(deadline, time.monotonic() + PENDING_PROBE_TIMEOUT_SECONDS),
-                                    cancel=cancel,
-                                )
-                            except (sqlite3.Error, TimeoutError):
-                                # Use the same identity and try the bounded page directly.
-                                pass
-                        if disabled or (provider is not None and store.semantic_target(provider) is None):
-                            provider = None
+                    with _claim_automatic_visit(config.db_path) as acquired:
+                        if acquired and not cancel.is_set():
+                            disabled = health.embedding_policy_disabled(os.environ)
+                            deadline = time.monotonic() + max_seconds
+                            with _get_db_connection(deadline=deadline) as conn:
+                                visit_dirty = True
+                                if not disabled:
+                                    try:
+                                        visit_dirty = has_pending_concept_embeddings(
+                                            conn,
+                                            deadline=min(deadline, time.monotonic() + PENDING_PROBE_TIMEOUT_SECONDS),
+                                            cancel=cancel,
+                                        )
+                                    except (sqlite3.Error, TimeoutError):
+                                        # Use the same identity and try the bounded page directly.
+                                        pass
+                                if disabled or (provider is not None and store.semantic_target(provider) is None):
+                                    provider = None
 
-                        counts = reconcile_concept_embeddings(
-                            conn, provider, cursor=cursor, cancel=cancel, max_rows=max_rows,
-                            max_seconds=max(0.0, deadline - time.monotonic()), row_timeout_seconds=60.0,
-                            _idle=disabled or not sweep_pending, _visit_dirty=visit_dirty, _warm_provider=warm_provider,
-                        )
-                        if counts["status"] in {"complete", "disabled"}:
-                            sweep_pending = False
-                        elif counts["status"] == "pending":
-                            sweep_pending = True
-                        _log.info("embedding reconciliation %s", counts)
+                                counts = reconcile_concept_embeddings(
+                                    conn,
+                                    provider,
+                                    cursor=cursor,
+                                    cancel=cancel,
+                                    max_rows=visit_rows,
+                                    max_seconds=max(0.0, deadline - time.monotonic()),
+                                    row_timeout_seconds=60.0,
+                                    _idle=disabled or not sweep_pending,
+                                    _visit_dirty=visit_dirty,
+                                    _warm_provider=warm_provider,
+                                )
+                                if counts["status"] in {"complete", "disabled"}:
+                                    sweep_pending = False
+                                elif counts["status"] == "pending":
+                                    sweep_pending = True
+                                # A failed page with no writes should not buy a full
+                                # batch of inference on every timer tick. Keep polling
+                                # and advancing the cursor until a write succeeds.
+                                if counts["stored"] or counts["status"] in {"complete", "disabled"}:
+                                    visit_rows = max_rows
+                                elif counts["failed"]:
+                                    visit_rows = min(1, max_rows)
+                                _log.info("embedding reconciliation %s", counts)
                 except Exception:
                     _log.warning("embedding reconciliation unavailable; source coverage remains pending", exc_info=True)
                 cancel.wait(interval_seconds)

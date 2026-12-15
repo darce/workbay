@@ -5,10 +5,12 @@ packages/*/uv.lock
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+# Legacy Hypothesis storage from older checkout and package test runs.
+.hypothesis/
 logs/
 .venv/
 .venv-*/
-# overlay-install-venv lock constraints (plain file; not covered by .venv-*/)
+# Legacy overlay-install-venv constraints from older checkout runs.
 .venv-overlay-eval-constraints.txt
 venv/
 dist/
@@ -43,7 +45,7 @@ node_modules/
 # The same rule applies to dogfood installs (this monorepo consuming
 # itself) and external client installs.
 
-# disposable remote-clone cache (the whole dir, not just remote/)
+# WorkBay state including remote clones and disposable test caches.
 .workbay/
 
 # check-all last-green stamps (packages/workbay-system/workbay_system/payload/scripts/workbay/check_all_cache.py)
@@ -104,7 +106,7 @@ node_modules/
 # local handoff state (per-checkout SQLite)
 .task-state/
 
-# on-demand local handoff snapshots; rendered from the handoff DB on demand
+# Legacy retired WorkBay projections (kept ignored so pre-cull checkouts stay clean)
 /CURRENT_TASK.json
 /DASHBOARD.txt
 
@@ -140,3 +142,8 @@ config/lane-orchestration/*.json.bak*
 
 # Per-lane scratch reports; preserved outside git in the release run dir.
 LANE-REPORT.md
+
+# Root worker drafts belong in lane output.
+/.lane-brief/
+/.lane-fix/
+/WORKBAY_GENERALIZATION_NOTE.md

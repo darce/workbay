@@ -8,10 +8,13 @@ silent; the matcher errs toward silence on ambiguity.
 
 from __future__ import annotations
 
+import io
 import json
 import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 HOOK_SCRIPT = Path(__file__).parent / "capture-agent-errors.py"
 PACKAGE_ROOT = Path(__file__).resolve().parents[2]
@@ -214,6 +217,19 @@ def test_hook_silent_for_non_workbay_failure(monkeypatch) -> None:
     assert captured == []
 
 
+def test_successful_command_skips_adapter_and_classification(monkeypatch) -> None:
+    mod = _load_hook_module()
+    monkeypatch.setattr(mod, "_shell_tool_payload", lambda: pytest.fail("adapter loaded"))
+    payload = {
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Bash",
+        "tool_input": {"command": "git status --short"},
+        "tool_response": {"stdout": " M file.py", "stderr": "", "exitCode": 0},
+    }
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+    assert mod.main() == 0
+
+
 # ---------------------------------------------------------------------------
 # Harness registration
 # ---------------------------------------------------------------------------
@@ -265,7 +281,6 @@ def test_import_error_fixture_lands_install_drift_row_with_provenance(
     runtime = RuntimeConfig.for_workspace(
         tmp_path,
         state_dir=tmp_path / ".task-state",
-        current_task_path=tmp_path / "CURRENT_TASK.json",
     )
     mcp_server.configure_runtime(runtime)
     with _get_db_connection():

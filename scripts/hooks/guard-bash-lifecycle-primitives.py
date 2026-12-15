@@ -1822,7 +1822,7 @@ def _print_commit_identity(checkout: Path) -> None:
 
     context = _load_active_task(checkout)
     if context.identity_state == "unknown" and context.probe_error is None and not context.task_ref:
-        # A clean negative snapshot lacks the explicit identity response.
+        # Resolve an indeterminate active-task lookup through the authoritative handoff probe.
         context = _load_active_task_via_handoff(checkout)
     print(json.dumps([context.identity_state, context.probe_error]))
 
@@ -1884,7 +1884,7 @@ def _contextual_commit_remedy(segments: list[list[str]]) -> str:
         state, error = json.loads(reply.stdout)
         if state == "registered" and error is None:
             return _COMMIT_REMEDY
-        if state == "none" and error == "handoff_active_missing":
+        if state == "none" and error in (None, "handoff_active_missing"):
             return _UNREGISTERED_COMMIT_REMEDY
         if isinstance(error, str) and re.fullmatch(r"[a-z0-9_]+", error):
             return _commit_lookup_unavailable(error)

@@ -1,14 +1,15 @@
 {
   "collector_sha256": "2a31898b0a03e634a71010af03dda438549ef515e4e38524c857055f0b8c24d5",
   "files": {
-    "assets/App-DN1adtZN.js": "sha256:f55bfa400a59037faa436f82a19ae90947df923486a742ff9015bb987e709af4",
+    "assets/App-uFH-sFLY.js": "sha256:3ecdf13518e3f780ec1af6db776dcf16e9c127a1b42c0aaca4ff67f2a2e408c3",
     "assets/FleetShell-B-rFPtrO.css": "sha256:cc46261cfb6e116cde387bd50b4ce01aa9fcee6dbd58e596a74ce12fe06e5107",
-    "assets/FleetShell-BrnXNN_8.js": "sha256:37564b440acdcd2c4dd4aea2f0f8e183be5bc92b9c0b47272f4f06ccf16545e6",
+    "assets/FleetShell-Ck8C0Qsf.js": "sha256:eb2e602ee1ae6aedcd9a2c170fccc086f161b2b33b2c71b7a53de2d9a90607b2",
+    "assets/api-7zoxkXQR.js": "sha256:08cfbd997088408a29d57f31cf7a1e1ae8039515126fced51d5f5e78bb0bd9b2",
+    "assets/index-CcXKyyrg.js": "sha256:4e153d46f13e6fc5c38b3606a428c95fcbb424a8b10e0d27b65a7cd82aa317dc",
     "assets/index-DBxGQVr8.css": "sha256:0723f016bed26ac6f1157ec8769898748888718bb41b8ce34a3eab54d4d604a5",
-    "assets/index-c2JDVScS.js": "sha256:8a5d44b07fb685aae8390da2349e75b234e9d26748b72009f0d050730fa20c8a",
-    "assets/local-review-source-C8tJyW30.js": "sha256:975c9688f23bd65909acbc09bf26ade1e6166704825082a1b96ac7157595fc95",
-    "index.html": "sha256:262aa29bff8d6b2fe9c28e43ba6f2b5edb49d0cf5b1f21f062fd8df97835ad69"
+    "assets/local-review-source-BTje5OoX.js": "sha256:1219c6d0e3fe3475f7747d7a76d46a91a6c96dec5b105bd8d40727386ec05908",
+    "index.html": "sha256:1b939c5dc8b55a8f9757e580bd801794c7d7a20b01808952e081b7505da94e10"
   },
   "manifest_version": 1,
-  "source_digest": "sha256:29c15ba8c6f4c6a571208274f5d215916e92c5fab0ca2cdd14215a435c6d06f5"
+  "source_digest": "sha256:3672aab803ef0b4d5f3d956a02986dc3a90fd6d53590a7a8fd271a08669f9f1a"
 }

@@ -18,8 +18,11 @@ import argparse
 import json
 import sqlite3
 import sys
+from contextlib import closing
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from stat import S_ISREG
+from typing import Any, Literal
 
 import resolver
 
@@ -57,60 +60,81 @@ def _is_integration_target_branch(target_branch: str | None, repo: Path) -> bool
     return is_onmain_row(target_branch, integration_ref=integration)
 
 
+class _TaskRefUnreadableError(RuntimeError):
+    def __init__(self, probe_error: str) -> None:
+        super().__init__(probe_error)
+        self.probe_error = probe_error
+
+
 def _resolve_task_ref(repo: Path, raw: str) -> tuple[str, list[str]]:
-    """Prefer exact stored spelling, refusing ambiguous case-insensitive refs."""
-    canonical = resolver.canonical_workspace_root(repo) or repo
-    db_path = canonical / ".task-state" / "handoff.db"
-    if not db_path.is_file():
-        return raw.upper(), []
+    """Prefer exact spelling and fall back to uppercase for missing state or no match."""
     try:
-        with sqlite3.connect(str(db_path)) as conn:
-            tables = ("handoff_state", "task_archives")
+        db_path = _common.handoff_db_path(repo)
+        if not S_ISREG(db_path.stat().st_mode):
+            return raw.upper(), []
+        with closing(_common.connect_handoff_db_readonly(db_path)) as conn:
+            conn.execute("BEGIN")
+            # Older schemas can lack a table. Check the schema in this
+            # snapshot so a failed task-ref query cannot look like a miss.
+            present = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT lower(name) FROM sqlite_master WHERE type IN ('table', 'view') "
+                    "AND lower(name) IN ('handoff_state', 'task_archives')"
+                )
+            }
+            tables = [table for table in ("handoff_state", "task_archives") if table in present]
             for table in tables:
-                try:
-                    row = conn.execute(
-                        f"SELECT task_ref FROM {table} WHERE task_ref = ? LIMIT 1",
-                        (raw,),
-                    ).fetchone()
-                except sqlite3.Error:
-                    continue
+                row = conn.execute(
+                    f"SELECT task_ref FROM {table} WHERE task_ref = ? LIMIT 1",
+                    (raw,),
+                ).fetchone()
                 if row is not None:
                     return str(row[0]), []
 
             matches: set[str] = set()
             for table in tables:
-                try:
-                    rows = conn.execute(
-                        f"SELECT task_ref FROM {table} WHERE lower(task_ref) = lower(?)",
-                        (raw,),
-                    ).fetchall()
-                except sqlite3.Error:
-                    # Older databases may contain only one of these tables.
-                    continue
+                rows = conn.execute(
+                    f"SELECT task_ref FROM {table} WHERE lower(task_ref) = lower(?)",
+                    (raw,),
+                ).fetchall()
                 matches.update(str(row[0]) for row in rows)
             candidates = sorted(matches)
             if len(candidates) == 1:
                 return candidates[0], candidates
             if candidates:
                 return raw, candidates
-    except sqlite3.Error:
-        pass
+    except FileNotFoundError:
+        return raw.upper(), []
+    except (OSError, sqlite3.Error) as exc:
+        raise _TaskRefUnreadableError(type(exc).__name__) from exc
     return raw.upper(), []
 
 
-def _read_handoff_identity(repo: Path, task_ref: str) -> dict[str, Any]:
-    canonical = resolver.canonical_workspace_root(repo) or repo
-    db_path = canonical / ".task-state" / "handoff.db"
-    if not db_path.is_file():
-        return {}
+@dataclass(frozen=True)
+class _HandoffIdentityRead:
+    status: Literal["found", "absent", "missing_db", "unreadable"]
+    identity: dict[str, Any] = field(default_factory=dict)
+    archived: bool = False
+    probe_error: str | None = None
+
+
+def _read_handoff_identity(repo: Path, task_ref: str) -> _HandoffIdentityRead:
+    """Confirm live-row absence and any archive snapshot in one read transaction."""
+    db_path = _common.handoff_db_path(repo)
     try:
-        with sqlite3.connect(str(db_path)) as conn:
+        try:
+            db_path.stat()
+        except FileNotFoundError:
+            return _HandoffIdentityRead("missing_db")
+        with closing(_common.connect_handoff_db_readonly(db_path)) as conn:
+            conn.execute("BEGIN")
             row = conn.execute(
                 "SELECT task_ref, target_branch, status, target_worktree_path FROM handoff_state WHERE task_ref = ?",
                 (task_ref,),
             ).fetchone()
             if row is None:
-                return {}
+                return _HandoffIdentityRead("absent", archived=_archived_snapshot_exists(conn, task_ref))
             identity: dict[str, Any] = {
                 "task_ref": str(row[0] or ""),
                 "target_branch": str(row[1] or ""),
@@ -129,34 +153,45 @@ def _read_handoff_identity(repo: Path, task_ref: str) -> dict[str, Any]:
                 revision = None
             if revision is not None and isinstance(revision[0], int):
                 identity["revision"] = revision[0]
-            return identity
-    except sqlite3.Error:
-        return {}
+            return _HandoffIdentityRead("found", identity=identity)
+    except (OSError, sqlite3.Error) as exc:
+        return _HandoffIdentityRead("unreadable", probe_error=type(exc).__name__)
 
 
-def _archived_snapshot_exists(repo: Path, task_ref: str) -> bool:
-    """Return True if ``task_ref`` has a ``task_archives`` snapshot.
-
-    Lets the caller distinguish a legitimate idempotent re-run (the task was
-    real and already torn down → an archive row exists) from a typo'd or
-    never-existed ref (no live row AND no archive snapshot). A missing DB or
-    missing ``task_archives`` table (older schema) collapses to False, so the
-    safe default is to treat the ref as never-existed rather than silently
-    succeed.
-    """
-    canonical = resolver.canonical_workspace_root(repo) or repo
-    db_path = canonical / ".task-state" / "handoff.db"
-    if not db_path.is_file():
-        return False
+def _archived_snapshot_exists(conn: sqlite3.Connection, task_ref: str) -> bool:
+    """Look for an archive in the snapshot that confirmed the live row absent."""
     try:
-        with sqlite3.connect(str(db_path)) as conn:
-            row = conn.execute(
-                "SELECT 1 FROM task_archives WHERE task_ref = ? LIMIT 1",
-                (task_ref,),
-            ).fetchone()
-            return row is not None
+        row = conn.execute(
+            "SELECT 1 FROM task_archives WHERE task_ref = ? LIMIT 1",
+            (task_ref,),
+        ).fetchone()
     except sqlite3.Error:
+        # Older schemas may not have the archive table.
         return False
+    return row is not None
+
+
+def _refuse_unreadable_handoff_identity(
+    task_ref: str,
+    events: list[str],
+    probe_error: str | None,
+    *,
+    command: str = "plan-done",
+    warnings: list[str] | None = None,
+) -> int:
+    sys.stderr.write(f"{command}: handoff_identity_unreadable ({probe_error})\n")
+    receipt = {
+        "ok": False,
+        "command": command,
+        "task_ref": task_ref,
+        "events": events,
+        "error": "handoff_identity_unreadable",
+        "probe_error": probe_error,
+    }
+    if warnings is not None:
+        receipt["warnings"] = warnings
+    _common.emit(receipt)
+    return 2
 
 
 def _is_onmain_maint_identity(identity: dict[str, Any], repo: Path) -> bool:
@@ -268,14 +303,6 @@ def _run_tasks_gc(repo: Path, *, apply: bool) -> tuple[bool, dict[str, list[str]
     return True, lists, None
 
 
-def _render_dashboard(repo: Path) -> tuple[bool, str | None]:
-    argv = _common.handoff_command_argv(repo, "render-handoff", "--kind", "dashboard")
-    proc = _common.run_handoff_subprocess(repo, argv)
-    if proc.returncode == 0:
-        return True, None
-    return False, (proc.stderr or proc.stdout or "").strip()[:300]
-
-
 def run(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="lifecycle plan-done", add_help=True)
     parser.add_argument("--task", dest="task", default="")
@@ -308,7 +335,10 @@ def run(argv: list[str]) -> int:
         )
         return 2
 
-    task_ref, candidates = _resolve_task_ref(repo, task_ref)
+    try:
+        task_ref, candidates = _resolve_task_ref(repo, task_ref)
+    except _TaskRefUnreadableError as exc:
+        return _refuse_unreadable_handoff_identity(task_ref, [], exc.probe_error)
     if len(candidates) > 1:
         _common.emit(
             {
@@ -322,13 +352,11 @@ def run(argv: list[str]) -> int:
         )
         return 2
 
-    identity = _read_handoff_identity(repo, task_ref)
-    if not identity:
-        # Live row gone. Distinguish an idempotent re-run of a real task
-        # (already archived → ok) from a typo'd / never-existed ref (no live
-        # row AND no archive snapshot → keep the hard error so the operator
-        # learns the task name was wrong rather than seeing a false success).
-        if _archived_snapshot_exists(repo, task_ref):
+    lookup = _read_handoff_identity(repo, task_ref)
+    if lookup.status == "unreadable":
+        return _refuse_unreadable_handoff_identity(task_ref, [], lookup.probe_error)
+    if lookup.status != "found":
+        if lookup.status == "absent" and lookup.archived:
             _common.emit(
                 {
                     "ok": True,
@@ -350,6 +378,7 @@ def run(argv: list[str]) -> int:
             }
         )
         return 2
+    identity = lookup.identity
     if not _is_onmain_maint_identity(identity, repo):
         _common.emit(
             {
@@ -499,7 +528,10 @@ def run(argv: list[str]) -> int:
     events.append("conditional_archive_applied")
     archived = [task_ref]
 
-    if _read_handoff_identity(repo, task_ref):
+    verification = _read_handoff_identity(repo, task_ref)
+    if verification.status == "unreadable":
+        return _refuse_unreadable_handoff_identity(task_ref, events, verification.probe_error)
+    if verification.status != "absent":
         _common.emit(
             {
                 "ok": False,
@@ -508,7 +540,11 @@ def run(argv: list[str]) -> int:
                 "events": events,
                 "error": "archive_not_applied",
                 "archived": [],
-                "detail_reason": "conditional_archive_left_row_live",
+                "detail_reason": (
+                    "conditional_archive_left_row_live"
+                    if verification.status == "found"
+                    else "conditional_archive_db_missing"
+                ),
             }
         )
         return 2
@@ -523,12 +559,6 @@ def run(argv: list[str]) -> int:
         for ref in (sweep or {}).get("archived", []):
             if ref not in archived:
                 archived.append(ref)
-
-    render_ok, render_err = _render_dashboard(repo)
-    if not render_ok:
-        warnings.append(f"dashboard_render_skipped: {render_err}")
-    else:
-        events.append("dashboard_rendered")
 
     _common.emit(
         {

@@ -8,7 +8,9 @@ from typing import Any
 
 REGISTRY_CORRECTION_KEY = "registry_correction"
 # The registry and review engine own these fields (review_ratchet.py).
-_RESERVED_FIELDS = ("task_subject", REGISTRY_CORRECTION_KEY, "listed_finding_ids", "prior_reviewed_tip")
+_RESERVED_FIELDS = (
+    "task_subject", "review_subject", REGISTRY_CORRECTION_KEY, "listed_finding_ids", "prior_reviewed_tip",
+)
 _CLOSE_NOTES_KEY = "close_notes"
 _MEMBER_SEPARATOR = re.compile(r"[ \t\r\n]*[{:,][ \t\r\n]*")
 

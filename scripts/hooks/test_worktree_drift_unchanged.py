@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -48,10 +49,10 @@ def _dir_with_no_git_ancestor() -> Path:
         cursor = base.resolve(strict=False)
         blocked = False
         for _ in range(128):
-        # Over-approximation is deliberate: bare .git existence is the SAFE
-        # direction for this OPPOSITE contract (find a temp base with no repo
-        # above it). Rejecting doubtful .git entries is more conservative about
-        # isolation; do not harden this probe to the production ascent predicate.
+            # Over-approximation is deliberate: bare .git existence is the SAFE
+            # direction for this OPPOSITE contract (find a temp base with no repo
+            # above it). Rejecting doubtful .git entries is more conservative about
+            # isolation; do not harden this probe to the production ascent predicate.
             if (cursor / ".git").exists():
                 blocked = True
                 break
@@ -84,22 +85,41 @@ def _seed_contract(repo: Path) -> None:
     shutil.copy2(CONTRACT_SOURCE, target)
 
 
-def _seed_older_authority(root: Path) -> Path:
-    """Create ``.task-state/handoff.db`` older than a soon-to-be-written snapshot.
+def _seed_handoff_db(primary: Path, rows: list[tuple[str, str, str]]) -> Path:
+    """Create ``primary/.task-state/handoff.db`` holding live ``rows``.
 
-    Freshness requires a defined authority (finding 9943): a fully absent
-    ``.task-state/`` answers not-fresh, so a snapshot arm that needs the cache
-    path reachable must seed an older main DB before writing the snapshot.
+    Each row is ``(task_ref, target_branch, target_worktree_path)`` with status
+    ``in_progress``. Production-shaped ``handoff_state`` subset plus the partial
+    active-status index the hook's read-only fast path is planned on.
     """
-    import os
-
-    state_dir = root / ".task-state"
+    state_dir = primary / ".task-state"
     state_dir.mkdir(parents=True, exist_ok=True)
     db_path = state_dir / "handoff.db"
-    if not db_path.exists():
-        db_path.write_bytes(b"")
-    older = db_path.stat().st_mtime - 120.0
-    os.utime(db_path, (older, older))
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE handoff_state (
+                task_ref TEXT PRIMARY KEY,
+                objective TEXT NOT NULL DEFAULT 'objective',
+                status TEXT NOT NULL,
+                target_branch TEXT,
+                target_worktree_path TEXT,
+                task_plan_path TEXT,
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            CREATE INDEX idx_handoff_state_active_status
+            ON handoff_state(status, updated_at DESC) WHERE status != 'done';
+            """
+        )
+        conn.executemany(
+            "INSERT INTO handoff_state (task_ref, status, target_branch, target_worktree_path) "
+            "VALUES (?, 'in_progress', ?, ?)",
+            rows,
+        )
+        conn.commit()
+    finally:
+        conn.close()
     return db_path
 
 
@@ -201,8 +221,7 @@ def test_worktree_drift_allows_edit_into_target_worktree(tmp_path: Path) -> None
         active_task=context,
     )
     assert decision is None, (
-        "file-mutation edits inside the task's target_worktree must pass through; "
-        f"got decision={decision!r}"
+        f"file-mutation edits inside the task's target_worktree must pass through; got decision={decision!r}"
     )
 
 
@@ -306,66 +325,41 @@ def test_worktree_drift_over_budget_keeps_resolved_identity(tmp_path: Path) -> N
         workspace_root=feature_root,
         active_task=context,
     )
-    assert cross is not None, (
-        "handoff_probe_over_budget must not disable cross-worktree isolation"
-    )
+    assert cross is not None, "handoff_probe_over_budget must not disable cross-worktree isolation"
     assert cross.outcome == "block", (
         "cross-worktree Edit under handoff_probe_over_budget must still block; "
         f"got outcome={cross.outcome!r} reason={cross.reason!r}"
     )
 
 
-def test_multi_task_snapshot_at_primary_allows_edit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Primary-checkout edit with a multi-task snapshot must ALLOW, not block.
+def test_multi_task_db_at_primary_allows_edit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Primary-checkout edit with several unrelated live tasks must ALLOW.
 
-    Live repro wedge: CURRENT_TASK.json lists several live tasks (none matching
-    the primary root as a target worktree). The snapshot path must fall through
-    so the post-database probe_error is the allowlisted handoff_unavailable
-    token, and the drift evaluator permits the edit.
+    Live repro wedge: handoff.db lists several live tasks, none targeting the
+    primary root. The read-only DB fast path must fall through so the
+    post-probe token is the allowlisted handoff_unavailable, and the drift
+    evaluator permits the edit rather than blocking on a guessed row.
     """
     primary, _feature = _make_two_worktrees(tmp_path)
     (primary / "docs" / "scopes").mkdir(parents=True)
     monkeypatch.delenv("ALT_ALLOW_WORKTREE_DRIFT", raising=False)
-
-    snapshot = {
-        "schema_version": 2,
-        "shape": "workspace_ambiguous",
-        "staleness_note": "May lag; authoritative state via load_session.",
-        "generated_at": "2026-07-29T03:23:00Z",
-        "tasks": [
-            {
-                "task_ref": "internal",
-                "status": "in_progress",
-                "target_branch": "feature/a",
-                "target_worktree_path": "/elsewhere/repo-a",
-            },
-            {
-                "task_ref": "internal",
-                "status": "in_progress",
-                "target_branch": "feature/b",
-                "target_worktree_path": "/elsewhere/repo-b",
-            },
-            {
-                "task_ref": "internal",
-                "status": "in_progress",
-                "target_branch": "feature/c",
-                "target_worktree_path": "/elsewhere/repo-c",
-            },
+    monkeypatch.delenv("WORKBAY_HANDOFF_STATE_DIR", raising=False)
+    monkeypatch.delenv("WORKBAY_LANE_ID", raising=False)
+    monkeypatch.delenv("WORKBAY_HANDOFF_ACTIVE_TASK", raising=False)
+    _seed_handoff_db(
+        primary,
+        [
+            ("internal", "feature/a", "/elsewhere/repo-a"),
+            ("internal", "feature/b", "/elsewhere/repo-b"),
+            ("internal", "feature/c", "/elsewhere/repo-c"),
         ],
-    }
-    (primary / "CURRENT_TASK.json").write_text(json.dumps(snapshot), encoding="utf-8")
-
-    monkeypatch.setattr(
-        atc, "_primary_workspace_root", lambda _root, *, timeout=5.0: str(primary)
     )
+
+    monkeypatch.setattr(atc, "_primary_workspace_root", lambda _root, *, timeout=5.0: str(primary))
     monkeypatch.setattr(atc, "_load_handoff_exports", lambda: None)
 
-    snap = atc._try_load_active_task_from_snapshot(primary)
-    assert snap is None, (
-        f"multi-task no-match snapshot must fall through (None); got {snap!r}"
-    )
+    fast = atc._try_load_active_task_from_db(primary)
+    assert fast is None, f"multi-task no-match DB must fall through (None); got {fast!r}"
 
     context = atc._load_active_task(primary)
     assert context.probe_error == "handoff_unavailable", (
@@ -383,62 +377,39 @@ def test_multi_task_snapshot_at_primary_allows_edit(
         workspace_root=primary,
         active_task=context,
     )
-    assert decision is None or (
-        getattr(decision, "outcome", None) not in {"block"}
-    ), (
-        "primary-checkout edit under multi-task unusable snapshot must allow, "
-        f"not block; got decision={decision!r}"
+    assert decision is None or decision.outcome != "block", (
+        f"primary-checkout edit under unrelated live tasks must allow, not block; got decision={decision!r}"
     )
-    if decision is not None:
-        assert decision.outcome != "block"
-        assert "snapshot_no_worktree_match" not in (decision.reason or "")
-        assert "snapshot_worktree_ambiguous" not in (decision.reason or "")
 
 
-def test_resolved_snapshot_context_still_blocks_mismatched_worktree(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Isolation pin: a confident snapshot match still enforces drift.
+def test_resolved_db_context_still_blocks_mismatched_worktree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Isolation pin: a confident DB answer still enforces drift.
 
-    When CURRENT_TASK.json resolves a task for the feature worktree, an Edit
-    into the primary worktree must hard-block. Fallthrough must not silently
-    drop isolation for resolvable snapshots.
+    When handoff.db resolves a task for the feature worktree, an Edit into the
+    primary worktree must hard-block. The fast path must not silently drop
+    isolation for resolvable rows.
     """
     primary, feature_root = _make_two_worktrees(tmp_path)
     (primary / "docs" / "scopes").mkdir(parents=True)
     monkeypatch.delenv("ALT_ALLOW_WORKTREE_DRIFT", raising=False)
-
-    # This arm needs the snapshot to be USED, so the authority it names must
-    # exist and be older than it; an absent .task-state/ answers not-fresh
-    # [finding 9943] and would exercise the fall-through instead.
-    _seed_older_authority(primary)
-
-    # shape=single: confident match without multi-row ambiguity fallback notes.
-    snapshot = {
-        "schema_version": 2,
-        "shape": "single",
-        "staleness_note": "May lag; authoritative state via load_session.",
-        "generated_at": "2026-07-29T03:23:00Z",
-        "authority_db_path": str(primary / ".task-state" / "handoff.db"),
-        "authority_projection_dir": str(primary / ".task-state" / "current"),
-        "active": {
-            "task_ref": "internal",
-            "status": "in_progress",
-            "target_branch": "feature/wb-hook-latency-01",
-            "target_worktree_path": str(feature_root),
-        },
-    }
-    (primary / "CURRENT_TASK.json").write_text(json.dumps(snapshot), encoding="utf-8")
-
-    monkeypatch.setattr(
-        atc, "_primary_workspace_root", lambda _root, *, timeout=5.0: str(primary)
+    monkeypatch.delenv("WORKBAY_HANDOFF_STATE_DIR", raising=False)
+    monkeypatch.delenv("WORKBAY_LANE_ID", raising=False)
+    monkeypatch.delenv("WORKBAY_HANDOFF_ACTIVE_TASK", raising=False)
+    db_path = _seed_handoff_db(
+        primary,
+        [("internal", "feature/wb-hook-latency-01", str(feature_root))],
     )
+    before = db_path.read_bytes()
 
-    context = atc._try_load_active_task_from_snapshot(feature_root)
+    monkeypatch.setattr(atc, "_primary_workspace_root", lambda _root, *, timeout=5.0: str(primary))
+
+    context = atc._try_load_active_task_from_db(feature_root)
     assert context is not None
     assert context.task_ref == "internal"
     assert context.probe_error is None
+    assert context.resolution_note is None
     assert context.target_worktree == str(feature_root)
+    assert db_path.read_bytes() == before, "the read-only fast path must not write handoff.db"
 
     payload = {
         "toolName": "Edit",
@@ -453,28 +424,27 @@ def test_resolved_snapshot_context_still_blocks_mismatched_worktree(
     )
     assert decision is not None
     assert decision.outcome == "block", (
-        "resolved snapshot task must still enforce cross-worktree isolation; "
+        "resolved DB task must still enforce cross-worktree isolation; "
         f"got outcome={decision.outcome!r} reason={decision.reason!r}"
     )
 
 
-def test_legacy_snapshot_without_authority_keys_falls_through(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Snapshots missing or empty authority keys must fall through [DATA-01].
+def test_current_task_json_without_db_falls_through(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A CURRENT_TASK.json naming a task is not an answer without handoff.db.
 
-    The freshness helper rejects a cache answer when authority_db_path or
-    authority_projection_dir is absent, empty, or non-string. That is not a
-    usable context — the loader returns None so the authoritative probe runs.
+    The snapshot fast path is retired: whatever the file claims, a missing
+    database means the read-only probe returns None so the authoritative probe
+    runs [DATA-01].
     """
     primary, feature_root = _make_two_worktrees(tmp_path)
     monkeypatch.delenv("ALT_ALLOW_WORKTREE_DRIFT", raising=False)
+    monkeypatch.delenv("WORKBAY_HANDOFF_STATE_DIR", raising=False)
 
     snapshot = {
         "schema_version": 2,
         "shape": "single",
-        "staleness_note": "May lag; authoritative state via load_session.",
-        "generated_at": "2026-07-29T03:23:00Z",
+        "authority_db_path": str(primary / ".task-state" / "handoff.db"),
+        "authority_projection_dir": str(primary / ".task-state" / "current"),
         "active": {
             "task_ref": "internal",
             "status": "in_progress",
@@ -484,29 +454,11 @@ def test_legacy_snapshot_without_authority_keys_falls_through(
     }
     (primary / "CURRENT_TASK.json").write_text(json.dumps(snapshot), encoding="utf-8")
 
-    monkeypatch.setattr(
-        atc, "_primary_workspace_root", lambda _root, *, timeout=5.0: str(primary)
-    )
+    monkeypatch.setattr(atc, "_primary_workspace_root", lambda _root, *, timeout=5.0: str(primary))
 
-    context = atc._try_load_active_task_from_snapshot(feature_root)
-    assert context is None, (
-        "legacy snapshot without authority keys must fall through (None); "
-        f"got {context!r}"
-    )
-
-    snapshot_empty_keys = {
-        **snapshot,
-        "authority_db_path": "",
-        "authority_projection_dir": "",
-    }
-    (primary / "CURRENT_TASK.json").write_text(
-        json.dumps(snapshot_empty_keys), encoding="utf-8"
-    )
-    context_empty = atc._try_load_active_task_from_snapshot(feature_root)
-    assert context_empty is None, (
-        "snapshot with empty-string authority keys must fall through (None); "
-        f"got {context_empty!r}"
-    )
+    context = atc._try_load_active_task_from_db(feature_root)
+    assert context is None, f"CURRENT_TASK.json alone must not resolve a task (None); got {context!r}"
+    assert not (primary / ".task-state").exists(), "the probe must not create the state dir"
 
 
 def test_worktree_drift_blocks_unrecognised_probe_error(tmp_path: Path) -> None:
@@ -700,6 +652,6 @@ def test_worktree_drift_module_source_preserves_file_mutation_surface() -> None:
     # refactor demotes this hook to advisory-only, update the Cold-Start
     # runbook (branch-lifecycle/body.md:73-88) in the same change.
     assert 'outcome="block"' in source, (
-        "_worktree_drift.py must still emit `outcome=\"block\"` decisions for "
+        '_worktree_drift.py must still emit `outcome="block"` decisions for '
         "wrong-worktree edits — this is the load-bearing Cold-Start contract."
     )

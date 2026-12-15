@@ -99,8 +99,12 @@ def run(argv: list[str]) -> int:
     if not task_ref:
         try:
             view = _common.derive_workspace_summary_view(repo)
+            view.require_readable()
         except _common.WorkspaceSummaryRenderError as exc:
-            _common.emit({"ok": False, "command": "finalize-plan", "error": str(exc)})
+            receipt = {"ok": False, "command": "finalize-plan", "error": str(exc)}
+            if exc.probe_error is not None:
+                receipt["probe_error"] = exc.probe_error
+            _common.emit(receipt)
             return 2
         if view.shape == "single" and view.task_ref:
             task_ref = view.task_ref

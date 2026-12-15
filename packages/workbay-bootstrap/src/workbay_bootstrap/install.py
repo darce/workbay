@@ -413,6 +413,8 @@ def _preserve_existing_manifest_keys(
     if existing_receipt is not None and _EMBEDDINGS_INFERENCE_RECEIPT_KEY not in manifest:
         manifest[_EMBEDDINGS_INFERENCE_RECEIPT_KEY] = _validate_embeddings_inference_receipt(existing_receipt)
 
+    # Reap retired overlays before retained-harness accounting: a reaped path is never recorded as retained.
+    _prune_retired_overlay_artifacts(target, existing, _projected_row_paths(manifest))
     if selected_harnesses is not None:
         _record_retained_unselected(target, existing, manifest, selected_harnesses)
 
@@ -441,6 +443,16 @@ def _default_codemap_mode(manifest: dict[str, object]) -> None:
     """
     if manifest.get(_CODEMAP_MODE_KEY) is None:
         manifest[_CODEMAP_MODE_KEY] = _CODEMAP_MODE_DEFAULT
+
+
+def _default_remote_exec_mode(manifest: dict[str, object]) -> None:
+    if "remote_exec_mode" not in manifest:
+        from workbay_protocol.bootstrap import DETACHED_CONTROL_PLANE_BACKENDS
+
+        manifest["remote_exec_mode"] = {
+            "default": "attached",
+            "per_backend": {backend: "detached" for backend in sorted(DETACHED_CONTROL_PLANE_BACKENDS)},
+        }
 
 
 def _persist_install_manifest_bytes(target: Path, manifest: dict[str, object]) -> None:
@@ -509,6 +521,7 @@ def _write_install_manifest(
         _record_installed_gitonly_closure_pin(manifest, installed_gitonly_mcp_tools)
         _preserve_existing_manifest_keys(target, manifest, installed_gitonly_mcp_tools=installed_gitonly_mcp_tools)
         _default_codemap_mode(manifest)
+        _default_remote_exec_mode(manifest)
         _record_consumer_venv_closure_skew(target, manifest, uv_tools_root=uv_tools_root)
         _persist_install_manifest_bytes(target, manifest)
 
@@ -541,6 +554,7 @@ def _finalize_install_manifest(
             selected_harnesses=selected_harnesses,
         )
         _default_codemap_mode(manifest)
+        _default_remote_exec_mode(manifest)
         _record_consumer_venv_closure_skew(target, manifest, uv_tools_root=uv_tools_root)
         # Write-side gate first so a bad ``stack_source`` is refused with the
         # field-level message (not a generic pydantic wrap) BEFORE the ledger is
@@ -755,7 +769,6 @@ LIFECYCLE_TARGET_NAMES = frozenset(
         "doctor",
         "project-events-replay",
         "tasks-gc",
-        "dashboard",
         "format",
     }
 )
@@ -1677,7 +1690,7 @@ def _resolve_gitonly_member_specs(
     return None
 
 
-class _GitonlyMcpInstallResult(list[dict[str, str]]):
+class _GitonlyMcpInstallResult(list[dict[str, Any]]):
     """Installed tool rows plus the front-door receipt classification.
 
     ``receipt_classification`` is ``absent``, ``unknown``, ``present``, or
@@ -1711,6 +1724,7 @@ def _install_gitonly_mcp_tools(
     When ``embeddings_mode`` is ``"verified"`` (``install --with-embeddings``),
     every tool environment carries the handoff ``[embeddings]`` extra, whether
     handoff is the tool's own ``--from`` or a closure member via ``--with``.
+    The installed row records that selection under ``member_extras``.
 
     The return value is a list of rows that also carries the front-door
     ``receipt_classification`` / ``receipt_error``. A caller that must keep that
@@ -1726,12 +1740,13 @@ def _install_gitonly_mcp_tools(
         DeclaredFastmcpRequirementError,
         _fallback_uv_tools_root,
         build_uv_tool_install_argv,
+        front_door_uv_receipt_path,
         scrub_git_spec_userinfo,
     )
     from workbay_bootstrap.install_receipt import InstallExecutionError
 
     tools_root = uv_tools_root if uv_tools_root is not None else _fallback_uv_tools_root()
-    classification, recorded, receipt_error = _probe_front_door_receipt(tools_root)
+    classification, recorded, receipt_error, *receipt_extra = _probe_front_door_receipt(tools_root)
     # Unknown evidence is not a match and not a clean absence. Keep the
     # installed front door: a failed read is not stale/mismatch evidence.
     # The result classification is what tells unknown apart from absent.
@@ -1739,18 +1754,26 @@ def _install_gitonly_mcp_tools(
     installed.receipt_classification = classification
     installed.receipt_error = receipt_error
     packages = list(GITONLY_MCP_PACKAGES)
+    capability = GITONLY_EMBEDDINGS_CAPABILITY
+    member_extras = {capability.package: capability.extras} if embeddings_mode == "verified" else {}
     if classification in {"present", "stale"}:
         desired = {name: scrub_git_spec_userinfo(spec) for name, spec in member_specs.items()}
-        if classification == "stale" or (recorded is not None and recorded != desired):
+        refresh_front_door = classification == "stale" or recorded != desired
+        if not refresh_front_door and member_extras:
+            # Production probes include the extra. Legacy three-field test probes
+            # can still supply the classification and pins independently.
+            has_extra = (
+                receipt_extra[0]
+                if receipt_extra
+                else _uv_receipt_has_embeddings_extra(front_door_uv_receipt_path(tools_root=tools_root))
+            )
+            refresh_front_door = has_extra is False
+        if refresh_front_door:
             packages.append(FRONT_DOOR_TOOL_NAME)
     for package in packages:
         from_spec = member_specs.get(package) or _closure_sibling_spec(
             member_specs["workbay-bootstrap"], "workbay-bootstrap", package
         )
-        # AGT-02: embeddings-on signal is install()'s embeddings_mode=="verified"
-        # (CLI --with-embeddings), not a global or gate file.
-        capability = GITONLY_EMBEDDINGS_CAPABILITY
-        member_extras = {capability.package: capability.extras} if embeddings_mode == "verified" else {}
         package_extras = member_extras.get(package, ())
         # Install argv may still carry whatever the resolver produced (private
         # clones that rely on ephemeral URL userinfo). The *recorded* from_spec
@@ -1775,14 +1798,50 @@ def _install_gitonly_mcp_tools(
             call_class="uv_tool_install_gitonly_mcp",
             cwd=str(target),
         )
-        installed.append({"name": package, "from_spec": scrub_git_spec_userinfo(from_spec)})
+        row: dict[str, Any] = {"name": package, "from_spec": scrub_git_spec_userinfo(from_spec)}
+        if member_extras:
+            row["member_extras"] = {name: list(extras) for name, extras in member_extras.items()}
+        installed.append(row)
     return installed
+
+
+def _uv_receipt_has_embeddings_extra(receipt_path: Path) -> bool | None:
+    """Check the handoff requirement's extra, returning None on a failed read."""
+    try:
+        receipt = tomllib.loads(receipt_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return None
+    return _receipt_has_embeddings_extra(receipt)
+
+
+def _receipt_has_embeddings_extra(receipt: Mapping[str, object]) -> bool:
+    from workbay_bootstrap.gitonly_closure import GITONLY_EMBEDDINGS_CAPABILITY
+
+    tool = receipt.get("tool")
+    requirements = tool.get("requirements") if isinstance(tool, dict) else None
+    capability = GITONLY_EMBEDDINGS_CAPABILITY
+    if isinstance(requirements, list):
+        for requirement in requirements:
+            if not isinstance(requirement, dict) or requirement.get("name") != capability.package:
+                continue
+            extras = requirement.get("extras")
+            if isinstance(extras, list) and all(extra in extras for extra in capability.extras):
+                return True
+    return False
 
 
 def _probe_front_door_uv_receipt(
     receipt_path: Path,
 ) -> tuple[dict[str, str] | None, Literal["stale", "unknown"] | None, str | None]:
     """Return grounded pins or distinguish stale readable receipt from failed evidence."""
+    recorded, state, error, _ = _probe_front_door_uv_receipt_snapshot(receipt_path)
+    return recorded, state, error
+
+
+def _probe_front_door_uv_receipt_snapshot(
+    receipt_path: Path,
+) -> tuple[dict[str, str] | None, Literal["stale", "unknown"] | None, str | None, bool | None]:
+    """Derive the grounded pins and extra from the same receipt read."""
     from workbay_bootstrap.gitonly_closure import member_specs_from_uv_receipt
 
     # Only FileNotFoundError means the receipt is absent. Path.exists()
@@ -1791,31 +1850,28 @@ def _probe_front_door_uv_receipt(
     try:
         receipt_path.stat()
     except FileNotFoundError:
-        return None, None, None
+        return None, None, None, None
     except OSError as exc:
-        return None, "unknown", f"{type(exc).__name__}: {exc}"
+        return None, "unknown", f"{type(exc).__name__}: {exc}", None
 
     try:
-        recorded = member_specs_from_uv_receipt(receipt_path)
+        receipt = tomllib.loads(receipt_path.read_text(encoding="utf-8"))
+        recorded = member_specs_from_uv_receipt(receipt)
+        has_extra = _receipt_has_embeddings_extra(receipt)
     except Exception as exc:  # noqa: BLE001 — the receipt is advisory evidence, never an install failure
-        return None, "unknown", f"{type(exc).__name__}: {exc}"
-    if recorded is not None:
-        return recorded, None, None
+        return None, "unknown", f"{type(exc).__name__}: {exc}", None
+    if recorded is None:
+        return None, "stale", "receipt is readable but does not contain grounded closure pins", has_extra
+    return recorded, None, None, has_extra
 
-    # The parser intentionally collapses unreadable, malformed and incomplete
-    # receipts to None. Read and parse again to separate failed evidence from a
-    # readable but ungrounded receipt, which retains the existing refresh path.
-    try:
-        tomllib.loads(receipt_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
-        return None, "unknown", f"{type(exc).__name__}: {exc}"
-    return None, "stale", "receipt is readable but does not contain grounded closure pins"
+
+FrontDoorReceiptState = Literal["absent", "unknown", "present", "stale"]
 
 
 def _probe_front_door_receipt(
     tools_root: Path,
-) -> tuple[Literal["absent", "unknown", "present", "stale"], dict[str, str] | None, str | None]:
-    """Return ``(classification, receipt, error)`` for one tools root.
+) -> tuple[FrontDoorReceiptState, dict[str, str] | None, str | None, bool | None]:
+    """Return ``(classification, pins, error, has_extra)`` for one tools root.
 
     Only ``FileNotFoundError`` is ``absent``. Any other stat, read, or parse
     failure is ``unknown`` and is never a verified match. A readable receipt
@@ -1823,14 +1879,14 @@ def _probe_front_door_receipt(
     """
     from workbay_bootstrap.gitonly_closure import front_door_uv_receipt_path
 
-    recorded, state, error = _probe_front_door_uv_receipt(front_door_uv_receipt_path(tools_root=tools_root))
-    if state == "unknown":
-        return "unknown", None, error
-    if state == "stale":
-        return "stale", None, error
+    recorded, state, error, has_extra = _probe_front_door_uv_receipt_snapshot(
+        front_door_uv_receipt_path(tools_root=tools_root)
+    )
+    if state is not None:
+        return state, None, error, has_extra
     if recorded is None:
-        return "absent", None, None
-    return "present", recorded, None
+        return "absent", None, None, None
+    return "present", recorded, None, has_extra
 
 
 _FRONT_DOOR_RECEIPT_REASON_PREFIX = "front-door uv receipt: "
@@ -1900,7 +1956,7 @@ def _record_consumer_venv_closure_skew(
     # One classification for this tools root. Append that result once,
     # before every early return, instead of probing again on each return.
     tools_root = uv_tools_root if uv_tools_root is not None else _fallback_uv_tools_root()
-    classification, recorded_receipt, receipt_error = _probe_front_door_receipt(tools_root)
+    classification, recorded_receipt, receipt_error, *_ = _probe_front_door_receipt(tools_root)
     _append_unknown_front_door_receipt_step(manifest, classification, receipt_error)
 
     # stat(), not exists(): on Python 3.14+ exists() swallows every OSError, so
@@ -2397,12 +2453,20 @@ def _package_remote_url(target: Path, remote_url: str | None, remote_ref: str | 
     return _load_existing_manifest_str(target, "gitonly_closure_url")
 
 
-def _gitonly_tool_embeddings_mode(target: Path, embeddings_mode: str) -> str:
-    """Honor persisted opt-outs before inheriting the verified tool extra.
+def _gitonly_tool_embeddings_mode(
+    target: Path, embeddings_mode: str, *, uv_tools_root: Path | None = None
+) -> str:
+    """Resolve the tool extra from explicit intent, the ledger, and uv receipts.
 
-    A reinstall without ``--with-embeddings`` otherwise rebuilds the uv tool
-    bare while the ledger still claims ``embeddings_mode=verified`` (#12).
+    A presync replay can suppress the extra for one install.
+    Process-only ``WORKBAY_HANDOFF_EMBEDDINGS_DISABLED=1`` is a runtime kill
+    switch. Under ``preferred`` or ``required``, tool reinstalls still select
+    the extra. A disabled gate in ``.workbay/embedding.env`` or operator policy
+    ``off`` suppresses inherited extras.
     """
+    override = _INSTALL_TOOL_EMBEDDINGS_OVERRIDE.get()
+    if override is not None:
+        return override
     if embeddings_mode != "unspecified":
         return embeddings_mode
     if _persisted_embeddings_opted_out(target):
@@ -2410,34 +2474,22 @@ def _gitonly_tool_embeddings_mode(target: Path, embeddings_mode: str) -> str:
     recorded_mode = _load_existing_manifest_str(target, "embeddings_mode")
     if recorded_mode == "verified":
         return recorded_mode
-    if recorded_mode == "disabled":
-        # A disabled receipt is history; a current operator choice (already
-        # known not to be off above) overrides it, matching
-        # _finish_inherited_install_embeddings.
-        from workbay_protocol.embedding_policy import load_embeddings_policy
+    from workbay_protocol.embedding_policy import load_embeddings_policy
 
-        try:
-            policy_status = load_embeddings_policy(target).status
-        except Exception:  # noqa: BLE001 - policy uncertainty must not opt in
-            return recorded_mode
-        if policy_status != "ok":
-            return recorded_mode
-    from workbay_bootstrap.gitonly_closure import default_uv_tools_root
-
-    receipt_path = default_uv_tools_root() / "mcp-workbay-handoff" / "uv-receipt.toml"
     try:
-        receipt = tomllib.loads(receipt_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
-        return embeddings_mode
-    tool = receipt.get("tool")
-    requirements = tool.get("requirements") if isinstance(tool, dict) else None
-    if isinstance(requirements, list):
-        for requirement in requirements:
-            if not isinstance(requirement, dict) or requirement.get("name") != "mcp-workbay-handoff":
-                continue
-            extras = requirement.get("extras")
-            if isinstance(extras, list) and "embeddings" in extras:
-                return "verified"
+        policy = load_embeddings_policy(target)
+    except Exception:  # noqa: BLE001 - policy uncertainty must not opt in
+        return "disabled"
+    if policy.status == "ok":
+        return "verified" if policy.embeddings_policy in {"preferred", "required"} else "disabled"
+    if recorded_mode == "disabled":
+        return recorded_mode
+    from workbay_bootstrap.gitonly_closure import GITONLY_EMBEDDINGS_CAPABILITY, default_uv_tools_root
+
+    tools_root = uv_tools_root if uv_tools_root is not None else default_uv_tools_root()
+    receipt_path = tools_root / GITONLY_EMBEDDINGS_CAPABILITY.package / "uv-receipt.toml"
+    if _uv_receipt_has_embeddings_extra(receipt_path):
+        return "verified"
     return embeddings_mode
 
 
@@ -3897,6 +3949,9 @@ _CODEBASE_GRAPH_FLAG = "--with-codebase-graph"
 # The install plan calls the generator before writing its MCP configs or ledger.
 # Scope the request's opt-in to this install and target until the plan returns.
 _INSTALL_CODEBASE_GRAPH_TARGET: ContextVar[Path | None] = ContextVar("install_codebase_graph_target", default=None)
+_INSTALL_TOOL_EMBEDDINGS_OVERRIDE: ContextVar[str | None] = ContextVar(
+    "_INSTALL_TOOL_EMBEDDINGS_OVERRIDE", default=None
+)
 
 
 def _installed_with_codebase_graph(manifest: Mapping[str, object]) -> bool:
@@ -4017,6 +4072,93 @@ def _prune_retired_lifecycle_hoists(target: Path) -> None:
             continue
         if stale.is_dir():
             shutil.rmtree(stale)
+
+
+# Pre-canon rules docs the payload no longer ships. Reaped only when the previous
+# ledger recorded the file as bootstrap-owned; a consumer-owned copy is kept.
+RETIRED_OVERLAY_RULE_DESTS: tuple[str, ...] = (
+    "docs/workbay/rules/engineering-heuristics.md",
+    "docs/workbay/rules/graph-theory-heuristics.md",
+)
+_BOOTSTRAP_OWNED_SOURCES: frozenset[str] = frozenset({"shared", "generated"})
+
+
+def _has_symlink_component(target: Path, rel: str) -> bool:
+    """True when any component of ``target/rel``, including the leaf, is a symlink."""
+    current = target
+    for part in Path(rel).parts:
+        current = current / part
+        if current.is_symlink():
+            return True
+    return False
+
+
+def _tree_has_symlink(root: Path) -> bool:
+    """True when a symlink sits anywhere under ``root``; ``rglob`` does not descend through one."""
+    return any(child.is_symlink() for child in root.rglob("*"))
+
+
+def _projected_row_paths(manifest: Mapping[str, object]) -> frozenset[str]:
+    """Paths this run's manifest projects through its ``surfaces`` and ``configs`` rows."""
+    paths: set[str] = set()
+    for key in ("surfaces", "configs"):
+        rows = manifest.get(key)
+        if isinstance(rows, list):
+            paths.update(row["path"] for row in rows if isinstance(row, dict) and isinstance(row.get("path"), str))
+    return frozenset(paths)
+
+
+def _prune_retired_overlay_artifacts(
+    target: Path, previous: Mapping[str, object], projected: Iterable[str] = ()
+) -> tuple[str, ...]:
+    """Reap retired overlay artifacts the previous ledger recorded as bootstrap-owned.
+
+    An artifact is retired when this release no longer projects it: a pre-canon
+    rules doc in :data:`RETIRED_OVERLAY_RULE_DESTS`, or a ``.grok/`` mirror outside
+    the live grok projections (the plugin mirror, the merged ``config.toml``, and
+    the opt-in ``.grok/hooks`` wiring). Only paths recorded in the previous
+    ledger's ``surfaces`` with ``source`` ``shared`` or ``generated`` are
+    candidates, so a ``local`` row or an unrecorded file is never touched. A path
+    named in ``projected`` (what this run's manifest projects) is never reaped.
+    Symlinks are never followed or removed, and a tree containing one is kept.
+    A bootstrap-owned directory is reaped whole, like a receipt-owned copy.
+    Idempotent. Runs under ``_lock_install_writer`` before retained-harness
+    accounting, so a reaped path is never recorded as retained.
+    """
+    rows = previous.get("surfaces")
+    if not isinstance(rows, list):
+        return ()
+    owned = {
+        row["path"]
+        for row in rows
+        if isinstance(row, dict)
+        and isinstance(row.get("path"), str)
+        and row.get("source") in _BOOTSTRAP_OWNED_SOURCES
+        and not Path(row["path"]).is_absolute()
+        and ".." not in Path(row["path"]).parts
+    }
+    live = (GROK_PLUGIN_DEST.as_posix(), _GROK_MCP_CONFIG_PATH, ".grok/hooks")
+
+    def is_live(rel: str) -> bool:
+        # A live projection, or an ancestor of one: never reap either.
+        return any(rel == base or rel.startswith(base + "/") or base.startswith(rel + "/") for base in live)
+
+    retired = set(RETIRED_OVERLAY_RULE_DESTS) | {rel for rel in owned if rel.startswith(".grok/") and not is_live(rel)}
+    still_projected = frozenset(projected)
+    reaped: list[str] = []
+    for rel in sorted((owned & retired) - still_projected):
+        path = target / rel
+        if _has_symlink_component(target, rel) or not path.exists():
+            continue
+        if path.is_dir():
+            if _tree_has_symlink(path):
+                continue
+            shutil.rmtree(path)
+        else:
+            path.unlink()
+        _prune_empty_parent_dirs(path.parent, target)
+        reaped.append(rel)
+    return tuple(reaped)
 
 
 def _install_lifecycle_profile(target: Path, clone: Path) -> list[dict[str, str]]:
@@ -4531,81 +4673,83 @@ def _verify_embeddings_for_install(target: Path) -> None:
         )
 
 
-def _verify_embeddings_runtime_console(target: Path) -> None:
-    """Provision handoff and prove embeddings in every MCP tool interpreter.
-
-    Every MCP console must satisfy the launcher's module capability contract.
-    Only handoff provisions the model; the front door is not a serving console.
-
-    This runs after the tools are installed and probes their resolved
-    interpreters directly. Fail-closed; thin patchable seam for tests.
-    """
-    from workbay_bootstrap.gitonly_closure import (
-        GITONLY_EMBEDDINGS_CAPABILITY,
-        GITONLY_MCP_PACKAGES,
-    )
-    from workbay_bootstrap.install_receipt import InstallPreflightError
-    from workbay_bootstrap.runtime_interp import resolve_tool_python
-
-    repair = (
-        f"re-run `workbay install --target {target} --with-embeddings` "
+def _embeddings_runtime_error(target: Path, detail: str) -> InstallPreflightError:
+    return InstallPreflightError(
+        f"embeddings runtime-verify failed: {detail}. "
+        f"Repair: re-run `workbay install --target {target} --with-embeddings` "
         "to reinstall the MCP runtime tools with "
-        '`--with "mcp-workbay-handoff[embeddings] @ <git spec>"`'
+        '`--with "mcp-workbay-handoff[embeddings] @ <git spec>"`',
+        failure_class="application",
     )
-    provision_probe = "; ".join(
-        (
-            "from pathlib import Path",
-            "from workbay_handoff_mcp.embeddings.provider import EmbeddingProvider",
-            "from workbay_bootstrap.embedding_provision import provision, set_embeddings_gate",
-            f"target = Path({str(target)!r})",
-            "provision(worktree_root=target)",
-            "set_embeddings_gate(target, enabled=True)",
-        )
-    )
+
+
+def _run_embeddings_runtime_probe(
+    target: Path, tool_name: str, runtime_python: str, probe: str, *, timeout: int
+) -> None:
     from workbay_bootstrap.external import (
         ExternalCallTimeout,
         run_resolved_interpreter_probe,
     )
 
-    # Cold import of numpy/ONNX can exceed the shared probe default (30s); keep
-    # that default cheap for other probes and bound this heavyweight check at 120s.
+    try:
+        result = run_resolved_interpreter_probe(runtime_python, probe, timeout=timeout)
+    except ExternalCallTimeout as exc:
+        raise _embeddings_runtime_error(
+            target, f"the {tool_name} verification probe timed out after {exc.timeout} seconds"
+        ) from exc
+    if result.returncode != 0:
+        tail = (result.stderr or result.stdout or "").strip().splitlines()
+        detail = tail[-1] if tail else f"exit {result.returncode}"
+        raise _embeddings_runtime_error(
+            target, f"the {tool_name} uv-tool interpreter could not import/provision the embeddings stack ({detail})"
+        )
+
+
+def _verify_embeddings_runtime_console(target: Path) -> None:
+    """Check every MCP runtime before provisioning embeddings through handoff."""
+    from workbay_bootstrap.gitonly_closure import (
+        GITONLY_EMBEDDINGS_CAPABILITY,
+        GITONLY_MCP_PACKAGES,
+    )
+    from workbay_bootstrap.runtime_interp import resolve_tool_python
+
     capability = GITONLY_EMBEDDINGS_CAPABILITY
     module_probe = (
-        "import importlib.util\n"
+        "import importlib.util, sys\n"
+        "sys.dont_write_bytecode = True\n"
         f"missing = [name for name in {capability.modules!r} if importlib.util.find_spec(name) is None]\n"
         "if missing: raise SystemExit('verified_embedding_capability_missing:' + ','.join(missing))\n"
     )
+    runtime_pythons = {}
     for tool_name in GITONLY_MCP_PACKAGES:
-        probe = module_probe
-        probe_timeout = 30
-        if tool_name == capability.package:
-            probe += provision_probe
-            probe_timeout = 120
         runtime_python = resolve_tool_python(tool_name)
         if not runtime_python:
-            raise InstallPreflightError(
-                "embeddings runtime-verify failed: could not resolve the "
-                f"{tool_name} uv-tool interpreter. Repair: {repair}",
-                failure_class="application",
-            )
-        try:
-            result = run_resolved_interpreter_probe(runtime_python, probe, timeout=probe_timeout)
-        except ExternalCallTimeout as exc:
-            raise InstallPreflightError(
-                f"embeddings runtime-verify failed: the {tool_name} "
-                f"verification probe timed out after {exc.timeout} seconds. "
-                f"Repair: {repair}",
-                failure_class="application",
-            ) from exc
-        if result.returncode != 0:
-            tail = (result.stderr or result.stdout or "").strip().splitlines()
-            detail = tail[-1] if tail else f"exit {result.returncode}"
-            raise InstallPreflightError(
-                f"embeddings runtime-verify failed: the {tool_name} uv-tool "
-                f"interpreter could not import/provision the embeddings stack ({detail}). "
-                f"Repair: {repair}",
-                failure_class="application",
-            )
+            raise _embeddings_runtime_error(target, f"could not resolve the {tool_name} uv-tool interpreter")
+        probe = module_probe
+        if tool_name == capability.package:
+            probe += "from workbay_handoff_mcp.embeddings.provider import EmbeddingProvider\n"
+        _run_embeddings_runtime_probe(
+            target, tool_name, runtime_python, probe, timeout=120 if tool_name == capability.package else 30
+        )
+        runtime_pythons[tool_name] = runtime_python
+
+    _provision_verified_embeddings(target, runtime_pythons[capability.package])
+
+
+def _provision_verified_embeddings(target: Path, runtime_python: str) -> None:
+    from workbay_bootstrap.embedding_provision import set_embeddings_gate
+    from workbay_bootstrap.gitonly_closure import GITONLY_EMBEDDINGS_CAPABILITY
+
+    provision_probe = (
+        "from pathlib import Path\n"
+        "from workbay_bootstrap.embedding_provision import provision\n"
+        f"target = Path({str(target)!r})\n"
+        "provision(worktree_root=target)\n"
+    )
+    _run_embeddings_runtime_probe(
+        target, GITONLY_EMBEDDINGS_CAPABILITY.package, runtime_python, provision_probe, timeout=120
+    )
+    set_embeddings_gate(target, enabled=True)
 
 
 def _preflight_install_modes(
@@ -4642,8 +4786,8 @@ def _preflight_install_modes(
                 failure_class="application",
             )
         # Advisory only: the published front door is deliberately extra-less.
-        # The runtime uv tool is installed with [embeddings] later and is the
-        # only interpreter whose import/provision result may gate success.
+        # The MCP uv tools are installed with the embeddings capability and
+        # verified before provisioning.
         _verify_embeddings_for_install(target)
 
 
@@ -4675,7 +4819,12 @@ def _finish_install_embeddings(
                 embeddings_policy="preferred",
                 reinjection_policy="on",
             )
-        elif policy.status != "ok":
+        elif policy.status == "ok":
+            # Provisioning refreshed the artifact paths. Restore the ledger's policy fields.
+            from workbay_bootstrap.embedding_provision import repair_embeddings_projection
+
+            repair_embeddings_projection(target)
+        else:
             from workbay_bootstrap.embedding_provision import migrate_embeddings_policy
 
             report = migrate_embeddings_policy(target)
@@ -4857,6 +5006,7 @@ def install(
     allow_member_skew: bool = False,
     execution_mode: str = "inherit",
     embeddings_mode: str = "unspecified",
+    finalize_embeddings: bool = True,
     force_reuse_state: bool = False,
     harnesses: str | Sequence[str] | None = None,
     verify_mcp: bool | None = None,
@@ -4946,6 +5096,10 @@ def install(
             ``"verified"`` hard-verifies the [embeddings] extra and digest pin,
             ``"disabled"`` opts out, and ``"unspecified"`` (default) inherits the
             recorded mode or uses best-effort provisioning on first install.
+        finalize_embeddings: Complete embeddings consent and projection after
+            materialization. Explicit ``embeddings_mode="verified"`` requires
+            finalization. Presync repair sets this to False so repair can
+            publish ``embedding.env`` atomically at the end.
         force_reuse_state: Pass ``--force-reuse-state`` to init-state only when
             the operator explicitly opts in to reusing an unmanifested state DB.
         verify_mcp: Boot every managed MCP server after the manifest write and
@@ -4975,6 +5129,10 @@ def install(
         subprocess.CalledProcessError: ``git`` command failed.
         InstallPreflightError: remote-only install probe or embeddings hard-verify failed.
     """
+    if not finalize_embeddings and embeddings_mode == "verified":
+        message = "finalize_embeddings=False cannot be combined with explicit embeddings_mode='verified'"
+        raise ValueError(message)
+
     from workbay_protocol.release_store import parse_harnesses_spec
 
     from workbay_bootstrap.install_plan import InstallRequest, run_install
@@ -5073,22 +5231,27 @@ def install(
                 overrides["remote_ref"] = advanced_ref
         graph_enabled = isinstance(mcp_servers, Mapping) and _CODEBASE_GRAPH_MCP in mcp_servers
         graph_token = _INSTALL_CODEBASE_GRAPH_TARGET.set(target if graph_enabled else None)
+        embeddings_token = _INSTALL_TOOL_EMBEDDINGS_OVERRIDE.set(
+            "disabled" if not finalize_embeddings and (no_embeddings or embeddings_mode == "disabled") else None
+        )
         try:
             manifest = run_install(replace(request, mcp_servers=mcp_servers, **overrides))
         finally:
+            _INSTALL_TOOL_EMBEDDINGS_OVERRIDE.reset(embeddings_token)
             _INSTALL_CODEBASE_GRAPH_TARGET.reset(graph_token)
-    if embeddings_mode != "unspecified" or no_embeddings:
-        _finish_install_embeddings(
-            target,
-            embeddings_mode=embeddings_mode,
-            no_embeddings=no_embeddings,
-        )
-    else:
-        _finish_inherited_install_embeddings(
-            target,
-            recorded_mode=manifest.get("embeddings_mode"),
-            prior_opt_out=opt_out,
-        )
+    if finalize_embeddings:
+        if embeddings_mode != "unspecified" or no_embeddings:
+            _finish_install_embeddings(
+                target,
+                embeddings_mode=embeddings_mode,
+                no_embeddings=no_embeddings,
+            )
+        else:
+            _finish_inherited_install_embeddings(
+                target,
+                recorded_mode=manifest.get("embeddings_mode"),
+                prior_opt_out=opt_out,
+            )
     if preserved_mcp and on_mcp_preserved is not None and isinstance(mcp_servers, Mapping):
         on_mcp_preserved(tuple(sorted({_mcp_launch_form(name, spec) for name, spec in mcp_servers.items()})))
     _verify_installed_mcp(

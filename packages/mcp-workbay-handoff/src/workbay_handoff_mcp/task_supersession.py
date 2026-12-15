@@ -15,17 +15,18 @@ import re
 import sqlite3
 import stat
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from importlib import import_module
 from pathlib import Path
 from typing import Any, TypeGuard
 from uuid import uuid4
 
+from . import lanes_custody
 from . import lifecycle_resource_producer as production
 from .config import _resolve_primary_worktree_root
 from .enums import TERMINAL_LANE_STATUSES
-from .runtime import get_runtime_config
+from .runtime import RuntimeNotConfiguredError, get_runtime_config
 
 SCHEMA_VERSION = 1
 ARCHIVED = "handoff_archived"
@@ -79,6 +80,10 @@ _GENERATION_SCHEMA = {
 
 class SupersessionRefusal(ValueError):
     pass
+
+
+class _CustodyLockOrderRetry(Exception):
+    """Release handoff custody before retrying a repository reservation."""
 
 
 def _identity(path: Path, *, directory: bool = False) -> dict[str, int]:
@@ -200,18 +205,40 @@ def native_reservation(repository: Mapping[str, Any], *, task_ref: str, operatio
 
 @contextmanager
 def reactivation_reservation(proof: object, *, task_ref: str) -> Iterator[bool]:
-    if not archive_has_custody(proof):
+    """Reserve lane custody before snapshot writes and report preparation."""
+    if lanes_custody.is_custody_lock_held():
+        if not lanes_custody._status_write_holds_custody(task_ref):
+            # A separate writer in this context still competes with the reaper.
+            raise SupersessionRefusal(lanes_custody.LOCK_BUSY_KIND)
+        # A live-to-archive race can discover a native reservation after the
+        # caller took custody. Retry in repository -> handoff order [CON-13].
+        if archive_has_custody(proof):
+            raise _CustodyLockOrderRetry
         yield False
         return
-    selection = proof.get("selection")
-    if (
-        not isinstance(selection, dict)
-        or selection.get("task_ref") != task_ref
-        or not isinstance(selection.get("repository"), dict)
-    ):
-        raise SupersessionRefusal("supersession_archive_selection_mismatch")
-    with native_reservation(selection["repository"], task_ref=task_ref, operation="supersession_handoff_reopen"):
-        yield True
+
+    with ExitStack() as custody:
+        reserved = False
+        if archive_has_custody(proof):
+            selection = proof.get("selection")
+            if (
+                not isinstance(selection, dict)
+                or selection.get("task_ref") != task_ref
+                or not isinstance(selection.get("repository"), dict)
+            ):
+                raise SupersessionRefusal("supersession_archive_selection_mismatch")
+            # Native retirement and the reaper both acquire the repository lock first.
+            custody.enter_context(
+                native_reservation(selection["repository"], task_ref=task_ref, operation="supersession_handoff_reopen")
+            )
+            reserved = True
+        try:
+            custody.enter_context(lanes_custody._branch_open_lock(lanes_custody.LANE_CUSTODY_LOCK_TIMEOUT_S))
+        except lanes_custody._LockBusy:
+            raise SupersessionRefusal(lanes_custody.LOCK_BUSY_KIND) from None
+        except (OSError, RuntimeNotConfiguredError) as exc:
+            raise SupersessionRefusal(lanes_custody.LOCK_UNAVAILABLE_KIND) from exc
+        yield reserved
 
 
 def native_lane_id(task_ref: str) -> str:

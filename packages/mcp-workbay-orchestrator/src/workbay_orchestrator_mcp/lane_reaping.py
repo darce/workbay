@@ -24,16 +24,19 @@ import tempfile
 import threading
 import time
 import uuid
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
+from heapq import merge
 from pathlib import Path
-from typing import Any, TypeVar, cast
+from typing import Any, Literal, TypeVar, cast
 
+from workbay_handoff_mcp import lane_archival, lanes_custody
 from workbay_handoff_mcp.enums import LaneStatus
 from workbay_handoff_mcp.lane_status_edges import LANE_STATUS_EDGES
+from workbay_handoff_mcp.runtime import RuntimeNotConfiguredError
 from workbay_handoff_mcp.shared_primitives import LIVE_ACTIVE_STATUSES
 from workbay_protocol.bootstrap_ledger_view import InvalidHostReceipt, InvalidLedgerShape, load_ledger_view
 from workbay_protocol.paths import RUNTIME_ROOT_DIRNAME
@@ -51,6 +54,7 @@ from .lanes_support import (
 from .lanes_support import (
     _get_db_connection as _unbounded_db_connection,
 )
+from .orchestration import worktree_root
 from .orchestration.adapters._proc import terminate_process_group
 from .orchestration.audit_preservation import preserve_audit_trails
 from .orchestration.lane_reclaim import ReclaimVerdict, _scan_read_pass, lane_branch_reclaimable
@@ -78,6 +82,12 @@ def _registry_reap_remaining() -> float | None:
     if remaining <= 0:
         raise TimeoutError("registry reap deadline exceeded")
     return remaining
+
+
+def _reap_lane_custody_timeout() -> float:
+    timeout = lanes_custody.LANE_CUSTODY_LOCK_TIMEOUT_S
+    remaining = _registry_reap_remaining()
+    return timeout if remaining is None else min(timeout, remaining)
 
 
 @contextmanager
@@ -1125,6 +1135,16 @@ def _fenced_mutation_custody(argv: Sequence[str], env: Mapping[str, str] | None)
     pinned = [token for item in _FENCED_MUTATION_PINNED_CONFIG for token in ("-c", item)]
     pinned += ["-c", f"core.hooksPath={hooks_dir if hooks_dir is not None else os.devnull}"]
     return ("", ["git", *options, *pinned, *subcommand])
+
+
+def _precheck_fenced_mutation_custody(argv: Sequence[str], env: Mapping[str, str] | None = None) -> str | None:
+    """Check an existing fence before recording the removal intent."""
+    if not _ACTIVE_RECLAIM_FENCE_LOCK_FDS.get():
+        return None
+    if _ACTIVE_RECLAIM_FENCE_THREAD.get() != threading.get_ident():
+        return "fence_thread_handoff"
+    refusal, _ = _fenced_mutation_custody(argv, env)
+    return refusal or None
 
 
 #: Every asynchronous signal whose handler raises in the post-merge hook: the rowless watchdog
@@ -4251,6 +4271,24 @@ class _RegistryBranchHandoff:
     lane_id: str
     branch: str
     queued: bool = False
+    require_main_containment: bool = False
+    main_binding: tuple[str, str] | None = None
+    authorized_sha: str | None = None
+
+    def authorize_tip(self, root: Path, tip: str | None) -> bool:
+        """Bind a non-main handoff to the exact tip admitted by local main."""
+        if not self.require_main_containment:
+            return True
+        self.authorized_sha = None
+        if tip is None or self.main_binding is None:
+            return False
+        live_main_binding = _direct_local_main_binding(root)
+        if live_main_binding is None or live_main_binding != self.main_binding:
+            return False
+        if _reclaim_oid_is_ancestor(root, tip, live_main_binding[1]) is not True:
+            return False
+        self.authorized_sha = tip
+        return True
 
 
 #: Set by the sweep around one removal whose branch it queues. ``None`` keeps the branch.
@@ -4424,6 +4462,8 @@ def _record_registry_removal_intent(
     handoff = _REGISTRY_BRANCH_HANDOFF.get()
     if handoff is not None and handoff.branch != branch:
         return (None, {}, "removal_intent_branch_mismatch")
+    if handoff is not None and not handoff.authorize_tip(Path(repo_root), str(observed["head_sha"])):
+        handoff = None
     if review is not None:
         if observed != expected_incarnation or (branch, observed["head_sha"]) != (review["branch"], review["tip"]):
             return (None, {}, "review_removal_incarnation_changed")
@@ -4448,6 +4488,16 @@ def _record_registry_removal_intent(
         intent["review_preservation"] = review
         # Keep the held registration outside Git's worktrees/ enumeration.
         intent["admin_tombstone_path"] = str(admin.parent.parent / f".workbay-retire-{nonce}")
+        stage = review.get("stage")
+        if isinstance(stage, dict) and "review_lane_proof" in stage:
+            from .orchestration.supersession_retirement import _file_identity  # noqa: PLC0415
+
+            if _owned_review_reclaim_fence(stage.get("task_ref"), lane_id) is None:
+                return (None, {}, "review_removal_reclaim_fence_missing")
+            try:
+                intent["review_checkout_gitfile"] = _file_identity(original / ".git")
+            except OSError:
+                return (None, {}, "review_removal_gitfile_identity_unavailable")
     if attached_supersession is not None:
         intent.update(attached_supersession=attached_supersession, phase="prepared", branch_handoff=None)
     try:
@@ -4649,17 +4699,27 @@ def _settle_registry_removal_intent_locked(intent_path: Path, intent: Mapping[st
             or ("review_holder_identities" in intent and _review_holder_identities(intent) is None)
         ):
             return ("pending", "review_removal_identity_invalid")
+        custom = review and _custom_review_removal_intent(intent)
+        if custom:
+            state = _reprove_custom_review_removal(intent_path, intent)
+            if state is not None:
+                return state
         absent, detail = _registry_recovery_paths_absent(intent)
         if not absent:
             if not review:
                 return ("pending", detail)
-            if _review_removal_is_untouched(intent) and _review_removal_archive_matches(root, intent):
+            if custom and "review_holder_identities" not in intent:
+                interrupted = _resume_custom_review_cutover(intent_path, intent)
+                if interrupted is not None:
+                    return interrupted
+                absent, detail = _registry_recovery_paths_absent(intent)
+            if not absent and _review_removal_is_untouched(intent) and _review_removal_archive_matches(root, intent):
                 from .orchestration.worktree_tombstone import _remove_intent  # noqa: PLC0415
 
                 _registry_reap_remaining()
                 _remove_intent(intent_path)
                 return ("aborted", "review_removal_untouched")
-            if not _replay_detached_review_removal(intent_path, intent):
+            if not absent and not _replay_detached_review_removal(intent_path, intent):
                 return ("pending", detail)
         elif review:
             if not _review_removal_archive_matches(root, intent):
@@ -4798,7 +4858,15 @@ def _generic_review_worktree_deferral(root: Path | str, worktree_path: str) -> s
 
 
 def _review_removal_pending(root: Path, branch: str, *, include_legacy: bool = False) -> bool:
-    for path in _registry_removal_intent_dir(root).glob("*.json"):
+    try:
+        paths = list(_registry_removal_intent_dir(root).iterdir())
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    for path in paths:
+        if path.suffix != ".json":
+            continue
         try:
             intent = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -5022,13 +5090,79 @@ def _retire_review_removal_directories(intent: Mapping[str, object]) -> tuple[bo
     return True, ""
 
 
-def _detached_review_authority_matches(intent_path: Path, intent: Mapping[str, object]) -> bool:
+def _custom_review_removal_intent(intent: Mapping[str, object]) -> bool:
     from .orchestration.review_stage_reap import _review_branch_parts  # noqa: PLC0415
 
+    return _review_branch_parts(str(intent.get("branch", ""))) is None
+
+
+def _custom_review_removal_row(
+    root: Path, intent: Mapping[str, object], *, fence: str | None, recover: bool = False,
+) -> dict[str, Any] | None:
+    from .orchestration import review_stage_reap  # noqa: PLC0415
+    from .orchestration.branch_reclaim_delete import review_preservation_ref  # noqa: PLC0415
+
+    preservation = intent.get("review_preservation")
+    stage = preservation.get("stage") if isinstance(preservation, dict) else None
+    branch, tip, path = (intent.get(key) for key in ("branch", "head_sha", "original_worktree_path"))
     handoff = intent.get("branch_handoff")
     if (
-        _review_branch_parts(str(intent["branch"])) is None
-        or "branch_handoff" not in intent
+        not isinstance(stage, dict) or not isinstance(handoff, dict)
+        or not isinstance(branch, str) or not branch or branch.startswith("refs/")
+        or branch in review_stage_reap._INTEGRATION_TARGET_NAMES or review_stage_reap._REVIEW_BRANCH_RE.fullmatch(branch)
+        or not isinstance(tip, str) or not review_stage_reap._FULL_SHA_RE.fullmatch(tip)
+        or not isinstance(path, str) or not Path(path).is_absolute() or path == str(root)
+        or _shared_path_identity(path, root) != path
+        or not all(isinstance(stage.get(key), str) and stage[key] for key in ("task_ref", "lane_id", "integration_tip"))
+        or not review_stage_reap._FULL_SHA_RE.fullmatch(stage["integration_tip"])
+        or any(type(stage.get(key)) is not int or stage[key] < 1 for key in ("row_id", "identity_seq"))
+        or stage["lane_id"] != intent.get("lane_id")
+        or handoff != {"task_ref": stage["task_ref"], "lane_id": stage["lane_id"], "authorized_sha": tip}
+        or preservation.get("bundle_path") != str(review_stage_reap._review_lane_archive_path(root, branch, tip))
+        or preservation.get("pin_ref") != review_preservation_ref(root, branch, tip)
+    ):
+        return None
+    ref_format = review_stage_reap._git(root, "check-ref-format", f"refs/heads/{branch}")
+    if ref_format is None or ref_format.returncode != 0:
+        return None
+    try:
+        incarnation = cast(dict[str, dict[str, str]], intent["incarnation"])["admin"]
+        gitdir = os.fsdecode(bytes.fromhex(incarnation["gitdir"])).rstrip("\n")
+        if (
+            incarnation["HEAD"] != f"ref: refs/heads/{branch}\n".encode().hex()
+            or (Path(str(intent["admin_git_dir"])) / gitdir).resolve() != Path(path) / ".git"
+        ):
+            return None
+        rows = review_stage_reap._review_lane_rows((branch,), deadline=_REGISTRY_REAP_DEADLINE.get()).get(branch, [])
+    except (sqlite3.Error, KeyError, OSError, RuntimeError, TypeError, ValueError):
+        return None
+    if not all(row["terminal"] for row in rows):
+        return None
+    if recover:
+        recorded = next((row for row in rows if row["id"] == stage["row_id"]), None)
+        if recorded is not None:
+            fence = _review_reclaim_holder_for_row(recorded)
+    lane, proof, _ = review_stage_reap._review_lane_proof(
+        root, path, tip, stage["integration_tip"], rows, owned_fence=fence, landed=False,
+    )
+    if lane is None or _close_authority_for_row(lane)[1]:
+        return None
+    expected = review_stage_reap._review_lane_binding(lane, path, stage["integration_tip"], tip, proof)
+    if stage == expected:
+        return lane
+    # The pre-fence journal bound a terminal row by generation. Require its
+    # exact recorded tip when recovering such a receipt.
+    if lane["branch_tip_sha"] == tip and stage == {
+        key: value for key, value in expected.items() if key not in {"observed_tip", "branch_tip_sha"}
+    }:
+        return lane
+    return None
+
+
+def _detached_review_authority_matches(intent_path: Path, intent: Mapping[str, object]) -> bool:
+    handoff = intent.get("branch_handoff")
+    if (
+        "branch_handoff" not in intent
         or (
             handoff is not None
             and (
@@ -5040,6 +5174,12 @@ def _detached_review_authority_matches(intent_path: Path, intent: Mapping[str, o
     ):
         return False
     root = intent_path.parents[3]
+    if _custom_review_removal_intent(intent):
+        if not isinstance(handoff, dict):
+            return False
+        owned = _owned_review_reclaim_fence(handoff["task_ref"], handoff["lane_id"])
+        if _custom_review_removal_row(root, intent, fence=owned) is None:
+            return False
     common = _run_reclaim_command(["git", "-C", str(root), "rev-parse", "--path-format=absolute", "--git-common-dir"])
     return (
         common is not None
@@ -5047,6 +5187,115 @@ def _detached_review_authority_matches(intent_path: Path, intent: Mapping[str, o
         and str(Path(_probe_command_stdout(common).strip()).resolve()) == intent["git_common_dir"]
         and _review_removal_archive_matches(root, intent)
     )
+
+
+def _reprove_custom_review_removal(
+    intent_path: Path, intent: Mapping[str, object],
+) -> tuple[str, str] | None:
+    """Settle custom journals with a freshly claimed fence, or verify the caller's fence."""
+    root = intent_path.parents[3]
+    handoff = intent.get("branch_handoff")
+    if not isinstance(handoff, dict):
+        return ("pending", "review_removal_authority_unverified")
+    owned = _owned_review_reclaim_fence(handoff.get("task_ref"), handoff.get("lane_id"))
+    if owned is not None:
+        if not _detached_review_authority_matches(intent_path, intent):
+            return ("pending", "review_removal_authority_unverified")
+        return None
+    # A crash can leave a native holder for this review generation. The claim
+    # must also prove that holder's kernel lock has been released.
+    lane = _custom_review_removal_row(root, intent, fence=None, recover=True)
+    if lane is None or _git_common_dir(root) != Path(str(intent["git_common_dir"])):
+        return ("pending", "review_removal_authority_unverified")
+    if not _review_removal_archive_matches(root, intent):
+        return ("pending", "review_removal_preservation_unverified")
+    generation = {key: lane[key] for key in (
+        "id", "identity_seq", "task_ref", "lane_id", "branch", "branch_tip_sha", "worktree_path",
+        "lane_kind", "status", "notes", "reclaim_fence",
+    )}
+    refusal, result, release = _run_under_reclaim_fence(
+        task_ref=lane["task_ref"], lane_id=lane["lane_id"], authority=_close_authority_for_row(lane)[0],
+        actuator=lambda: _settle_registry_removal_intent_locked(intent_path, intent),
+        review_generation=generation, prior_review_fence=lane["reclaim_fence"],
+    )
+    if release and release != "released":
+        return ("pending", f"review_removal_reclaim_fence_release:{release}")
+    return result if result is not None else ("pending", refusal)
+
+
+def _resume_custom_review_cutover(
+    intent_path: Path, intent: Mapping[str, object],
+) -> tuple[str, str] | None:
+    """Recover an untouched checkout or finish the journal's interrupted pair of moves."""
+    from .orchestration.review_stage_reap import _live_review_removal_proof  # noqa: PLC0415
+    from .orchestration.supersession_retirement import _clean_hold, _process_hold  # noqa: PLC0415
+    from .orchestration.worktree_tombstone import _remove_intent  # noqa: PLC0415
+
+    gitfile = intent.get("review_checkout_gitfile")
+    paths = _review_removal_targets(intent)
+    candidates = _review_removal_identities(intent.get("incarnation"))
+    if not isinstance(gitfile, dict) or paths is None or candidates is None:
+        return None
+    root = intent_path.parents[3]
+    preservation = cast(dict[str, object], intent["review_preservation"])
+    with ExitStack() as stack:
+        targets = _open_registry_removal_targets(stack, paths)
+        checkout, admin = targets["worktree"], targets["admin"]
+        if admin.original_absent():
+            return None
+        if not admin.original_matches(candidates["admin"]) or not _registry_removal_incarnation_matches(intent, admin.original):
+            return ("pending", "review_removal_incarnation_changed")
+        observations = {kind: target.observe_holder(candidates[kind]) for kind, target in targets.items()}
+        if observations["admin"][1]:
+            return ("pending", "review_removal_incarnation_changed")
+        checkout_moved = observations["worktree"][1]
+        if checkout_moved:
+            if not shutil.rmtree.avoids_symlink_attacks or not checkout.original_absent() or observations["admin"][0] is None:
+                return ("pending", "review_removal_incarnation_changed")
+            try:
+                stack.enter_context(lanes_custody._branch_open_lock(_reap_lane_custody_timeout()))
+            except lanes_custody._LockBusy:
+                return ("pending", lanes_custody.LOCK_BUSY_KIND)
+        elif not checkout.original_matches(candidates["worktree"]):
+            return ("pending", "review_removal_incarnation_changed")
+        with _review_checkout_write_exclusion(root, intent, preservation, recoverable_locks=True) as retained:
+            if not retained:
+                return ("pending", "review_removal_git_custody_unavailable")
+            if not checkout_moved:
+                if not _registry_removal_incarnation_matches(intent, admin.original):
+                    return ("pending", "review_removal_incarnation_changed")
+                for kind, target in targets.items():
+                    identity, _ = observations[kind]
+                    if identity is not None:
+                        target.remove_holder(identity, candidates[kind])
+            else:
+                held = checkout.holder / "candidate"
+                if _process_hold(root, held):
+                    return ("pending", "review_removal_stage_proof_changed")
+                if hold := _clean_hold(
+                    held, admin.original, Path(str(intent["git_common_dir"])), gitfile,
+                    allow_locked=True, checkout_parent_fd=checkout.holder_fd,
+                ):
+                    return ("pending", hold)
+                if (
+                    not _registry_removal_incarnation_matches(intent, admin.original) or not checkout.original_absent()
+                    or any(target.observe_holder(candidates[kind]) != observations[kind] for kind, target in targets.items())
+                ):
+                    return ("pending", "review_removal_incarnation_changed")
+                # The prepared refs above hold the current main through the replayed move.
+                if (
+                    not _live_review_removal_proof(root, preservation, allow_integration_advance=True)
+                    or not _review_removal_archive_matches(root, intent)
+                ):
+                    return ("pending", "review_removal_stage_proof_changed")
+                _registry_reap_remaining()
+                admin.move_candidate()
+                if not _finish_detached_review_removal(intent_path, intent, targets, candidates, replay_stack=stack):
+                    return ("pending", "review_removal_detached_unverified")
+                return None
+        _registry_reap_remaining()
+        _remove_intent(intent_path)
+        return ("aborted", "review_removal_untouched")
 
 
 def _replay_detached_review_removal(intent_path: Path, intent: Mapping[str, object]) -> bool:
@@ -5170,6 +5419,7 @@ def _review_checkout_write_exclusion(
     admin_path: Path | None = None,
     recorded_locks: Mapping[str, object] | None = None,
     record_locks: Callable[[dict[str, dict[str, int]]], None] | None = None,
+    recoverable_locks: bool = False,
 ) -> Iterator[bool]:
     """Hold Git's checkout and exact-ref write locks through retirement."""
     admin = admin_path if admin_path is not None else Path(str(intent["admin_git_dir"]))
@@ -5178,11 +5428,12 @@ def _review_checkout_write_exclusion(
         yield False
         return
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    durable_locks = recoverable_locks or record_locks is not None
     with ExitStack() as cleanup:
         try:
             directory = os.open(admin, flags)
             cleanup.callback(os.close, directory)
-            if record_locks is not None:
+            if durable_locks:
                 candidates = _review_removal_identities(intent.get("incarnation"))
                 if candidates is None or not _review_removal_directory_matches(
                     os.fstat(directory), candidates["admin"]
@@ -5190,9 +5441,9 @@ def _review_checkout_write_exclusion(
                     raise OSError("checkout registration changed")
             identities = {}
             # Git's registration lock also excludes an ordinary worktree move or prune.
-            names = ("locked", "index.lock", "HEAD.lock") if record_locks is not None else ("index.lock", "HEAD.lock")
+            names = ("locked", "index.lock", "HEAD.lock") if durable_locks else ("index.lock", "HEAD.lock")
             for name in names:
-                marker = _review_checkout_lock_marker(intent, name) if record_locks is not None else None
+                marker = _review_checkout_lock_marker(intent, name) if durable_locks else None
                 try:
                     if marker is None:
                         descriptor = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
@@ -5212,8 +5463,9 @@ def _review_checkout_write_exclusion(
                         raise OSError("foreign checkout lock")
                 identities[name] = identity
                 cleanup.callback(_release_review_checkout_lock, directory, name, descriptor)
-            if record_locks is not None:
+            if durable_locks:
                 os.fsync(directory)
+            if record_locks is not None:
                 record_locks(identities)
         except OSError:
             yield False
@@ -5336,11 +5588,23 @@ def _remove_preserved_review_worktree(
     task_ref: str | None,
 ) -> tuple[bool, str]:
     from .orchestration.orchestrator_lanes import _landing_mutation_lock  # noqa: PLC0415
-    from .orchestration.review_stage_reap import _live_review_removal_proof  # noqa: PLC0415
+    from .orchestration.review_stage_reap import (  # noqa: PLC0415
+        _live_review_removal_proof,
+        _record_superseded_checkout,
+    )
+    from .orchestration.supersession_retirement import _owns_registration_lock  # noqa: PLC0415
 
-    with _landing_mutation_lock(root, operation="review_stage_worktree_remove", lane=lane_id) as locked:
+    custom = _custom_review_removal_intent(preservation)
+    with _landing_mutation_lock(root, operation="review_stage_worktree_remove", lane=lane_id) as locked, ExitStack() as locks:
         if locked is not True:
             return False, "review_removal_repo_lock_unavailable"
+        if custom and not lanes_custody.is_custody_lock_held():
+            try:
+                locks.enter_context(lanes_custody._branch_open_lock(_reap_lane_custody_timeout()))
+            except lanes_custody._LockBusy:
+                return False, lanes_custody.LOCK_BUSY_KIND
+            except (OSError, RuntimeNotConfiguredError):
+                return False, lanes_custody.LOCK_UNAVAILABLE_KIND
         common = _run_reclaim_command(
             ["git", "-C", str(root), "rev-parse", "--path-format=absolute", "--git-common-dir"]
         )
@@ -5366,7 +5630,7 @@ def _remove_preserved_review_worktree(
         ):
             return False, "review_removal_binding_changed"
 
-        with _review_checkout_write_exclusion(root, intent, preservation) as custody:
+        with _review_checkout_write_exclusion(root, intent, preservation, recoverable_locks=custom) as custody:
             if not custody:
                 return False, "review_removal_git_custody_unavailable"
             if not _review_removal_archive_matches(root, intent):
@@ -5403,8 +5667,17 @@ def _remove_preserved_review_worktree(
                 if refusal:
                     return False, refusal
                 observed, _ = _observe_registry_removal(original, verify_links=True)
-                if observed != incarnation or os.path.lexists(admin / "locked"):
+                locked = os.path.lexists(admin / "locked")
+                if observed != incarnation or (locked and not (custom and _owns_registration_lock(intent, admin))):
                     return False, "review_removal_topology_changed_before_remove"
+                if custom and not _live_review_removal_proof(root, preservation):
+                    return False, "review_removal_stage_proof_changed"
+                stage = preservation.get("stage")
+                if isinstance(stage, dict) and "superseded_by_branch" in stage:
+                    try:
+                        _record_superseded_checkout(root, preservation)
+                    except OSError:
+                        return False, "review_supersession_checkout_evidence_unavailable"
                 retired, detail = _retire_review_removal_directories(intent)
                 if not retired:
                     return False, detail
@@ -5513,6 +5786,9 @@ def _remove_lane_worktree_unreleased(
         changed_detail = _primary_copy_changed_detail(str(worktree_path))
         if changed_detail:
             return (False, changed_detail)
+        handoff = _REGISTRY_BRANCH_HANDOFF.get()
+        if handoff is not None:
+            handoff.authorize_tip(Path(repo_root), expected_tip)
         # landing_lock_held is True only when the caller already holds the landing
         # lock in this process (lane_land); otherwise the drain takes it itself.
         return retire_worktree(
@@ -5526,7 +5802,18 @@ def _remove_lane_worktree_unreleased(
             **({"landing_intent_id": landing_intent_id} if landing_intent_id is not None else {}),
         )
     argv = ["git", "-C", str(repo_root), "worktree", "remove", str(worktree_path)]
-    run = runner if runner is not None else _run_reclaim_command
+    env = None
+    if runner is None:
+        # Use the same environment for precheck and spawn. The retirement guard
+        # adds fence descriptors at spawn even without an outer reclaim fence.
+        env = os.environ.copy()
+        if _ACTIVE_RECLAIM_FENCE_LOCK_FDS.get():
+            refusal = _precheck_fenced_mutation_custody(argv, env)
+        else:
+            refusal, _ = _fenced_mutation_custody(argv, env)
+        if refusal:
+            _logger.warning("reclaim_mutation_refused:%s: %s", refusal, " ".join(argv)[:300])
+            return (False, "git_worktree_remove_unavailable")
     intent_path: Path | None = None
     intent: dict[str, object] = {}
     if _REGISTRY_REMOVAL_INTENTS.get():
@@ -5546,9 +5833,10 @@ def _remove_lane_worktree_unreleased(
             _remove_intent(intent_path)
         return (False, changed_detail)
     # An interruption, including the hook watchdog, leaves the intent for the next sweep.
-    proc = run(argv)
+    proc = _run_reclaim_command(argv, env=env) if runner is None else runner(argv)
     if intent_path is not None:
-        settled, settle_detail = _settle_registry_removal_intent(intent_path, intent)
+        settle = _settle_registry_removal_intent_locked if landing_lock_held else _settle_registry_removal_intent
+        settled, settle_detail = settle(intent_path, intent)
         handoff = _REGISTRY_BRANCH_HANDOFF.get()
         if handoff is not None and settled == "completed" and intent.get("branch_handoff") is not None:
             handoff.queued = True
@@ -6642,7 +6930,7 @@ class _RowlessLaneRowIndex:
 
     error: str | None
     row_path_branches: dict[int, tuple[object, object]]
-    branch_rows: dict[str, tuple[int, sqlite3.Row]]
+    branch_rows: dict[str, list[tuple[int, sqlite3.Row]]]
     path_rows: dict[str, tuple[int, sqlite3.Row]]
     basename_rows: dict[str, list[tuple[int, str, sqlite3.Row]]]
     resolved_path_rows: dict[str, tuple[int, sqlite3.Row]]
@@ -6665,20 +6953,69 @@ _ROWLESS_LANE_ROW_FORCE_FRESH: contextvars.ContextVar[bool] = contextvars.Contex
     default=False,
 )
 
-# Fresh scans cap rows that are new or whose path/branch changed since the
-# sweep snapshot. SQLite cannot compare realpath/symlink identity, so changed
-# rows are checked in Python; overflow refuses authorization rather than
-# silently omitting an unexamined possible alias.
+# The rowless removal probe bounds changes since the sweep's snapshot.
 _ROWLESS_FRESH_INSERT_FALLBACK_LIMIT = 256
+_ROWLESS_ALIAS_SCAN_BATCH_SIZE = 512
+_ROWLESS_TERMINAL_STATUS_SQL = ", ".join(f"'{status}'" for status in sorted(TERMINAL_LANE_STATUSES))
+_ROWLESS_BLOCKING_LANE_SQL = f"status NOT IN ({_ROWLESS_TERMINAL_STATUS_SQL}) OR lane_kind = 'review'"
+_ROWLESS_FRESH_QUERY_INDEXES: dict[tuple[str, int, int], tuple[int, dict[str, bool]]] = {}
+_ROWLESS_FRESH_QUERY_INDEX_LOCK = threading.Lock()
 
 
-def _ensure_rowless_fresh_query_indexes(conn: sqlite3.Connection) -> None:
-    """Index normalized SQL predicates used by per-candidate fresh probes."""
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_rowless_worktree_lanes_branch_trim ON worktree_lanes(trim(branch))")
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_rowless_worktree_lanes_path_norm "
-        "ON worktree_lanes(rtrim(trim(worktree_path), '/'))"
-    )
+def _rowless_lane_columns(conn: sqlite3.Connection) -> dict[str, bool]:
+    return {str(row[1]): bool(row[3]) for row in conn.execute("PRAGMA table_info(worktree_lanes)").fetchall()}
+
+
+def _ensure_rowless_fresh_query_indexes(conn: sqlite3.Connection) -> tuple[int, dict[str, bool]]:
+    """Initialize fresh-probe indexes once per file and schema generation."""
+    filename = next((row[2] for row in conn.execute("PRAGMA database_list").fetchall() if row[1] == "main"), "")
+    key = None
+    if filename not in ("", ":memory:"):
+        path = os.path.realpath(filename)
+        info = os.stat(path)
+        key = (path, info.st_dev, info.st_ino)
+    remaining = _registry_reap_remaining()
+    timeout = -1 if remaining is None else min(remaining, threading.TIMEOUT_MAX)
+    if not _ROWLESS_FRESH_QUERY_INDEX_LOCK.acquire(timeout=timeout):
+        raise TimeoutError("registry reap deadline exceeded")
+    try:
+        version = int(conn.execute("PRAGMA main.schema_version").fetchone()[0])
+        cached = _ROWLESS_FRESH_QUERY_INDEXES.get(key) if key is not None else None
+        if cached is not None and cached[0] == version:
+            return cached
+
+        # Cache the columns with the schema version that actually described
+        # them, including when another connection is migrating a legacy DB.
+        conn.execute("SAVEPOINT rowless_fresh_indexes")
+        try:
+            columns = _rowless_lane_columns(conn)
+            try:
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_rowless_worktree_lanes_branch_trim ON worktree_lanes(trim(branch))"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_rowless_worktree_lanes_path_norm "
+                    "ON worktree_lanes(rtrim(trim(worktree_path), '/'))"
+                )
+                if {"status", "lane_kind"} <= columns.keys():
+                    conn.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_rowless_worktree_lanes_blocking_id "
+                        f"ON worktree_lanes(id) WHERE worktree_path IS NOT NULL AND ({_ROWLESS_BLOCKING_LANE_SQL})"
+                    )
+            except sqlite3.OperationalError as exc:
+                if (getattr(exc, "sqlite_errorcode", 0) & 0xFF) != sqlite3.SQLITE_READONLY:
+                    raise
+            result = (int(conn.execute("PRAGMA main.schema_version").fetchone()[0]), columns)
+        except BaseException:
+            conn.execute("ROLLBACK TO rowless_fresh_indexes")
+            raise
+        finally:
+            conn.execute("RELEASE rowless_fresh_indexes")
+        if key is not None:
+            _ROWLESS_FRESH_QUERY_INDEXES[key] = result
+        return result
+    finally:
+        _ROWLESS_FRESH_QUERY_INDEX_LOCK.release()
 
 
 def _rowless_path_has_symlink_component(path_text: str, cache: dict[str, bool]) -> bool:
@@ -6704,6 +7041,61 @@ def _rowless_path_has_symlink_component(path_text: str, cache: dict[str, bool]) 
     return False
 
 
+class _RowlessAliasProbeError(RuntimeError):
+    """The filesystem could not establish a recorded path's identity."""
+
+
+def _probe_rowless_path_identity(
+    path_text: str, *, lstat_cache: dict[str, tuple[int | None, str | None]] | None = None
+) -> str | None:
+    """Resolve path components, returning None only for a proven absent path."""
+    pending = deque(path_text.split(os.sep))
+    hops = 0
+    try:
+        resolved = os.sep if os.path.isabs(path_text) else os.getcwd()
+        while pending:
+            part = pending.popleft()
+            if part in ("", "."):
+                continue
+            if part == "..":
+                resolved = os.path.dirname(resolved)
+                continue
+            component = os.path.join(resolved, part)
+            cached = lstat_cache.get(component) if lstat_cache is not None else None
+            if cached is None:
+                try:
+                    mode, target = os.lstat(component).st_mode, None
+                except (FileNotFoundError, NotADirectoryError):
+                    if lstat_cache is not None:
+                        lstat_cache[component] = (None, None)
+                    return None
+            else:
+                mode, target = cached
+            if mode is None:
+                return None
+            if stat.S_ISLNK(mode):
+                hops += 1
+                if hops > 40:
+                    raise OSError(errno.ELOOP, "too many symbolic links", path_text)
+                # A failed readlink leaves an observed symlink unresolved. Only
+                # lstat on its target's components can establish their absence.
+                if target is None:
+                    target = os.readlink(component)
+            if lstat_cache is not None and cached is None:
+                lstat_cache[component] = (mode, target)
+            if target is not None:
+                if os.path.isabs(target):
+                    resolved = os.sep
+                pending.extendleft(reversed(target.split(os.sep)))
+            elif pending and not stat.S_ISDIR(mode):
+                return None
+            else:
+                resolved = component
+    except OSError as exc:
+        raise _RowlessAliasProbeError(type(exc).__name__) from exc
+    return resolved
+
+
 def _load_rowless_lane_row_index() -> _RowlessLaneRowIndex:
     """Read all lane rows once and index only fields used by rowless checks."""
     try:
@@ -6712,8 +7104,7 @@ def _load_rowless_lane_row_index() -> _RowlessLaneRowIndex:
             # normalized branch/path predicates. Symlink identity is not a
             # SQL property and is handled through the bounded candidate sets
             # below instead of resolving every recorded path per worktree.
-            _ensure_rowless_fresh_query_indexes(conn)
-            columns = {str(row["name"]) for row in conn.execute("PRAGMA table_info(worktree_lanes)").fetchall()}
+            _, columns = _ensure_rowless_fresh_query_indexes(conn)
             identity_seq_column_available = "identity_seq" in columns
             identity_seq_select = ", identity_seq" if identity_seq_column_available else ""
             counter_table_available = identity_seq_column_available and (
@@ -6768,7 +7159,7 @@ def _load_rowless_lane_row_index() -> _RowlessLaneRowIndex:
         )
 
     row_tuple = tuple(row for row in rows if row["id"] is not None)
-    branch_rows: dict[str, tuple[int, sqlite3.Row]] = {}
+    branch_rows: dict[str, list[tuple[int, sqlite3.Row]]] = {}
     path_rows: dict[str, tuple[int, sqlite3.Row]] = {}
     basename_rows: dict[str, list[tuple[int, str, sqlite3.Row]]] = {}
     resolved_path_rows: dict[str, tuple[int, sqlite3.Row]] = {}
@@ -6778,7 +7169,7 @@ def _load_rowless_lane_row_index() -> _RowlessLaneRowIndex:
     for index, row in enumerate(row_tuple):
         row_branch = _recorded_branch_short_name(row["branch"])
         if row_branch is not None:
-            branch_rows.setdefault(row_branch, (index, row))
+            branch_rows.setdefault(row_branch, []).append((index, row))
         row_path = _normalize_optional_text(row["worktree_path"])
         if row_path is None:
             continue
@@ -6830,7 +7221,9 @@ def _rowless_lane_row_verdict(worktree_path: str, branch: object) -> tuple[bool 
 
     earliest_row: tuple[int, sqlite3.Row] | None = None
     if wanted_branch is not None:
-        earliest_row = index.branch_rows.get(wanted_branch)
+        branch_rows = index.branch_rows.get(wanted_branch)
+        if branch_rows:
+            earliest_row = branch_rows[0]
     literal_path_row = index.path_rows.get(worktree_path.rstrip("/"))
     if literal_path_row is not None and (earliest_row is None or literal_path_row[0] < earliest_row[0]):
         earliest_row = literal_path_row
@@ -6875,13 +7268,24 @@ def _rowless_lane_row_match_kind(
     resolved_worktree_path: str,
     resolved_row_paths: dict[str, str] | None = None,
     symlink_component_cache: dict[str, bool] | None = None,
+    strict_path_probe: bool = False,
+    lstat_cache: dict[str, tuple[int | None, str | None]] | None = None,
+    probed_paths: dict[str, str | None] | None = None,
 ) -> str | None:
     """Apply the rowless branch/path predicate to a prefiltered lane row."""
+    row_path = _normalize_optional_text(row["worktree_path"])
+    probed_row_path = None
+    if strict_path_probe and row_path is not None:
+        if probed_paths is not None and row_path in probed_paths:
+            probed_row_path = probed_paths[row_path]
+        else:
+            probed_row_path = _probe_rowless_path_identity(row_path, lstat_cache=lstat_cache)
+            if probed_paths is not None:
+                probed_paths[row_path] = probed_row_path
     row_branch = _recorded_branch_short_name(row["branch"])
     if wanted_branch is not None and row_branch == wanted_branch:
         return "branch"
 
-    row_path = _normalize_optional_text(row["worktree_path"])
     if row_path is None:
         return None
     normalized_row_path = row_path.rstrip("/")
@@ -6889,6 +7293,8 @@ def _rowless_lane_row_match_kind(
     if normalized_row_path in {normalized_worktree_path, resolved_worktree_path.rstrip("/")}:
         return "path"
 
+    if strict_path_probe:
+        return "path" if probed_row_path is not None and probed_row_path.rstrip("/") == resolved_worktree_path else None
     resolved_row_path = resolved_row_paths.get(row_path) if resolved_row_paths is not None else None
     if resolved_row_path is None:
         path_symlink_cache = symlink_component_cache if symlink_component_cache is not None else {}
@@ -6902,51 +7308,103 @@ def _rowless_lane_row_match_kind(
     return None
 
 
-def _rowless_lane_row_verdict_fresh(worktree_path: str, branch: object) -> tuple[bool | None, str]:
-    """Read plausible current lane rows before authorizing worktree removal."""
+def _rowless_fresh_query_inputs(
+    index: _RowlessLaneRowIndex | None,
+    literal_path: str,
+    resolved_path: str,
+    wanted_branch: str | None,
+    *,
+    all_branch_rows: bool = False,
+) -> tuple[str, list[object], set[int]]:
+    candidate_ids: set[int] = set()
+    if index is not None:
+        if wanted_branch is not None:
+            branch_rows = index.branch_rows.get(wanted_branch, [])
+            candidate_ids.update(int(row["id"]) for _, row in (branch_rows if all_branch_rows else branch_rows[:1]))
+        path_row = index.path_rows.get(literal_path)
+        if path_row is not None:
+            candidate_ids.add(int(path_row[1]["id"]))
+        resolved_row = index.resolved_path_rows.get(resolved_path)
+        if resolved_row is not None:
+            candidate_ids.add(int(resolved_row[1]["id"]))
+        candidate_ids.update(index.resolved_path_row_ids.get(resolved_path, ()))
+        candidate_ids.update(int(row["id"]) for _, _, row in index.basename_rows.get(Path(literal_path).name, ()))
+    predicates = ["rtrim(trim(worktree_path), '/') IN (?, ?)"]
+    parameters: list[object] = [literal_path, resolved_path]
+    if wanted_branch is not None:
+        predicates.append("trim(branch) IN (?, ?)")
+        parameters.extend((wanted_branch, f"refs/heads/{wanted_branch}"))
+    return " OR ".join(predicates), parameters, candidate_ids
+
+
+def _rowless_fresh_candidate_rows(
+    conn: sqlite3.Connection, fields: str, candidate_ids: set[int]
+) -> Iterator[sqlite3.Row]:
+    ordered_ids = sorted(candidate_ids)
+    for chunk_start in range(0, len(ordered_ids), _ROWLESS_ALIAS_SCAN_BATCH_SIZE):
+        _registry_reap_remaining()
+        chunk = ordered_ids[chunk_start : chunk_start + _ROWLESS_ALIAS_SCAN_BATCH_SIZE]
+        placeholders = ", ".join("?" for _ in chunk)
+        yield from conn.execute(
+            f"SELECT {fields} FROM worktree_lanes WHERE id IN ({placeholders}) ORDER BY id", chunk
+        ).fetchall()
+
+
+def _rowless_legacy_snapshot_diff(
+    conn: sqlite3.Connection, fields: str, index: _RowlessLaneRowIndex
+) -> list[sqlite3.Row]:
+    # Older schemas have no database-owned identity cursor. Keep the exact
+    # snapshot diff when the reader and database migrations are out of sync.
+    conn.execute(
+        "CREATE TEMP TABLE IF NOT EXISTS _rowless_lane_row_snapshot (id INTEGER PRIMARY KEY, worktree_path, branch)"
+    )
+    conn.execute("DELETE FROM _rowless_lane_row_snapshot")
+    conn.executemany(
+        "INSERT INTO _rowless_lane_row_snapshot (id, worktree_path, branch) VALUES (?, ?, ?)",
+        ((row_id, path, row_branch) for row_id, (path, row_branch) in index.row_path_branches.items()),
+    )
+    return conn.execute(
+        "WITH changed AS ("
+        "SELECT current.* FROM worktree_lanes AS current "
+        "LEFT JOIN _rowless_lane_row_snapshot AS snapshot ON snapshot.id = current.id "
+        "WHERE snapshot.id IS NULL "
+        "OR current.worktree_path IS NOT snapshot.worktree_path "
+        "OR current.branch IS NOT snapshot.branch) "
+        f"SELECT {fields} FROM changed ORDER BY id LIMIT ?",
+        (_ROWLESS_FRESH_INSERT_FALLBACK_LIMIT + 1,),
+    ).fetchall()
+
+
+def _rowless_lane_row_verdict_fresh(
+    worktree_path: str, branch: object, *, require_terminal_rows: bool = False
+) -> tuple[bool | None, str]:
+    """Read current matching rows to prove rowlessness or exclusive terminal custody."""
+    if require_terminal_rows:
+        return _terminal_registry_lane_row_verdict(worktree_path, branch)
     try:
         wanted_branch = _recorded_branch_short_name(branch)
         literal_path = (_normalize_optional_text(worktree_path) or worktree_path).rstrip("/")
         resolved_path = _resolved_path_text(worktree_path).rstrip("/")
-        basename = Path(literal_path).name
         index = _ROWLESS_LANE_ROW_INDEX.get()
         if index is not None and index.error is not None:
             return (None, index.error)
 
-        candidate_ids: set[int] = set()
-        if index is not None:
-            if wanted_branch is not None:
-                branch_row = index.branch_rows.get(wanted_branch)
-                if branch_row is not None:
-                    candidate_ids.add(int(branch_row[1]["id"]))
-            path_row = index.path_rows.get(literal_path)
-            if path_row is not None:
-                candidate_ids.add(int(path_row[1]["id"]))
-            resolved_row = index.resolved_path_rows.get(resolved_path)
-            if resolved_row is not None:
-                candidate_ids.add(int(resolved_row[1]["id"]))
-            candidate_ids.update(index.resolved_path_row_ids.get(resolved_path, ()))
-            candidate_ids.update(int(row["id"]) for _row_index, _row_path, row in index.basename_rows.get(basename, ()))
-
-        path_expr = "rtrim(trim(worktree_path), '/')"
-        predicates = [f"{path_expr} IN (?, ?)"]
-        parameters: list[object] = [literal_path, resolved_path]
-        if wanted_branch is not None:
-            predicates.append("trim(branch) IN (?, ?)")
-            parameters.extend((wanted_branch, f"refs/heads/{wanted_branch}"))
-
+        predicate, parameters, candidate_ids = _rowless_fresh_query_inputs(
+            index, literal_path, resolved_path, wanted_branch
+        )
+        fields = "id, lane_id, task_ref, worktree_path, branch"
         with _get_db_connection() as conn:
             _ensure_rowless_fresh_query_indexes(conn)
             if index is not None and index.identity_seq_available:
                 direct_and_changed_rows = conn.execute(
-                    "SELECT id, lane_id, task_ref, worktree_path, branch, "
+                    f"SELECT {fields}, "
                     "1 AS _rowless_direct, 0 AS _rowless_changed FROM ("
-                    "SELECT id, lane_id, task_ref, worktree_path, branch FROM worktree_lanes "
-                    f"WHERE ({' OR '.join(predicates)}) ORDER BY id) "
+                    f"SELECT {fields} FROM worktree_lanes "
+                    f"WHERE ({predicate}) ORDER BY id) "
                     "UNION ALL "
-                    "SELECT id, lane_id, task_ref, worktree_path, branch, "
+                    f"SELECT {fields}, "
                     "0 AS _rowless_direct, 1 AS _rowless_changed FROM ("
-                    "SELECT id, lane_id, task_ref, worktree_path, branch FROM worktree_lanes "
+                    f"SELECT {fields} FROM worktree_lanes "
                     "WHERE identity_seq > ? ORDER BY identity_seq LIMIT ?)",
                     [
                         *parameters,
@@ -6958,64 +7416,23 @@ def _rowless_lane_row_verdict_fresh(worktree_path: str, branch: object) -> tuple
                 delta_rows = [row for row in direct_and_changed_rows if row["_rowless_changed"]]
             else:
                 rows = conn.execute(
-                    "SELECT id, lane_id, task_ref, worktree_path, branch FROM worktree_lanes "
-                    f"WHERE ({' OR '.join(predicates)}) ORDER BY id",
+                    f"SELECT {fields} FROM worktree_lanes WHERE ({predicate}) ORDER BY id",
                     parameters,
                 ).fetchall()
                 delta_rows = []
-            candidate_rows: list[sqlite3.Row] = []
-            candidate_id_values = sorted(candidate_ids)
-            for chunk_start in range(0, len(candidate_id_values), 800):
-                chunk = candidate_id_values[chunk_start : chunk_start + 800]
-                placeholders = ", ".join("?" for _ in chunk)
-                candidate_rows.extend(
-                    conn.execute(
-                        "SELECT id, lane_id, task_ref, worktree_path, branch FROM worktree_lanes "
-                        f"WHERE id IN ({placeholders}) ORDER BY id",
-                        chunk,
-                    ).fetchall()
-                )
+            candidate_rows = list(_rowless_fresh_candidate_rows(conn, fields, candidate_ids))
             # Preserve the append-only fallback for rows whose ids exceed the
             # snapshot high-water mark. The sequence delta also catches new
             # identities whose ids were reused below it.
             recent_rows = conn.execute(
-                "SELECT id, lane_id, task_ref, worktree_path, branch FROM worktree_lanes "
-                "WHERE id > ? ORDER BY id LIMIT ?",
+                f"SELECT {fields} FROM worktree_lanes WHERE id > ? ORDER BY id LIMIT ?",
                 (
                     index.max_row_id if index is not None else 0,
                     _ROWLESS_FRESH_INSERT_FALLBACK_LIMIT + 1,
                 ),
             ).fetchall()
-            if index is None:
-                # With no snapshot every row is potentially changed. Keep the
-                # bounded fallback and refuse if the complete set will not fit.
-                delta_rows: list[sqlite3.Row] = []
-            elif not index.identity_seq_available:
-                # Older schemas have no database-owned identity cursor. Keep
-                # the exact snapshot diff for those databases rather than
-                # skipping a change check when readers and DB upgrades skew.
-                conn.execute(
-                    "CREATE TEMP TABLE IF NOT EXISTS _rowless_lane_row_snapshot "
-                    "(id INTEGER PRIMARY KEY, worktree_path, branch)"
-                )
-                conn.execute("DELETE FROM _rowless_lane_row_snapshot")
-                conn.executemany(
-                    "INSERT INTO _rowless_lane_row_snapshot (id, worktree_path, branch) VALUES (?, ?, ?)",
-                    [(row_id, path, row_branch) for row_id, (path, row_branch) in index.row_path_branches.items()],
-                )
-                delta_rows = conn.execute(
-                    "WITH changed AS ("
-                    "SELECT current.id, current.lane_id, current.task_ref, "
-                    "current.worktree_path, current.branch "
-                    "FROM worktree_lanes AS current "
-                    "LEFT JOIN _rowless_lane_row_snapshot AS snapshot ON snapshot.id = current.id "
-                    "WHERE snapshot.id IS NULL "
-                    "OR current.worktree_path IS NOT snapshot.worktree_path "
-                    "OR current.branch IS NOT snapshot.branch) "
-                    "SELECT id, lane_id, task_ref, worktree_path, branch FROM changed "
-                    "ORDER BY id LIMIT ?",
-                    (_ROWLESS_FRESH_INSERT_FALLBACK_LIMIT + 1,),
-                ).fetchall()
+            if index is not None and not index.identity_seq_available:
+                delta_rows = _rowless_legacy_snapshot_diff(conn, fields, index)
 
         changed_rows_by_id = {int(row["id"]): row for row in (*recent_rows, *delta_rows)}
         changed_rows = [changed_rows_by_id[row_id] for row_id in sorted(changed_rows_by_id)]
@@ -7031,21 +7448,15 @@ def _rowless_lane_row_verdict_fresh(worktree_path: str, branch: object) -> tuple
         symlink_component_cache: dict[str, bool] = {}
 
         for row in (rows_by_id[row_id] for row_id in sorted(rows_by_id)):
-            row_branch = _recorded_branch_short_name(row["branch"])
-            if wanted_branch is not None and row_branch == wanted_branch:
-                return (False, f"lane_row_branch:{row['lane_id']} task={row['task_ref']}")
-
-            row_path = _normalize_optional_text(row["worktree_path"])
-            if row_path is None:
-                continue
-            normalized_row_path = row_path.rstrip("/")
-            if normalized_row_path in {literal_path, resolved_path}:
-                return (False, f"lane_row_path:{row['lane_id']} task={row['task_ref']}")
-            if not _rowless_path_has_symlink_component(row_path, symlink_component_cache):
-                continue
-            resolved_row_path = _resolved_path_text(row_path).rstrip("/")
-            if resolved_row_path == resolved_path:
-                return (False, f"lane_row_path:{row['lane_id']} task={row['task_ref']}")
+            match = _rowless_lane_row_match_kind(
+                row,
+                wanted_branch=wanted_branch,
+                literal_worktree_path=literal_path,
+                resolved_worktree_path=resolved_path,
+                symlink_component_cache=symlink_component_cache,
+            )
+            if match is not None:
+                return (False, f"lane_row_{match}:{row['lane_id']} task={row['task_ref']}")
         if changed_rows_overflow:
             if index is not None and any(int(row["id"]) in index.row_path_branches for row in changed_rows):
                 return (None, "rowless_row_probe_failed:changed_row_fallback_exceeded")
@@ -7053,6 +7464,165 @@ def _rowless_lane_row_verdict_fresh(worktree_path: str, branch: object) -> tuple
     except Exception as exc:  # noqa: BLE001 — rowlessness is an authorization gate
         return (None, f"rowless_row_probe_failed:{exc}"[:_RECLAIM_DETAIL_CAP])
     return (True, "")
+
+
+def _rowless_lane_row_pages(
+    conn: sqlite3.Connection,
+    fields: str,
+    predicate: str,
+    parameters: Sequence[object] = (),
+    *,
+    newest_first: bool = False,
+) -> Iterator[sqlite3.Row]:
+    comparison, direction = ("<", "DESC") if newest_first else (">", "ASC")
+    last_id: int | None = None
+    while True:
+        _registry_reap_remaining()
+        after = f"id {comparison} ? AND " if last_id is not None else ""
+        keyset = () if last_id is None else (last_id,)
+        batch = conn.execute(
+            f"SELECT {fields} FROM worktree_lanes WHERE {after}({predicate}) ORDER BY id {direction} LIMIT ?",
+            (*keyset, *parameters, _ROWLESS_ALIAS_SCAN_BATCH_SIZE),
+        ).fetchall()
+        for row in batch:
+            _registry_reap_remaining()
+            yield row
+        if len(batch) < _ROWLESS_ALIAS_SCAN_BATCH_SIZE:
+            return
+        last_id = int(batch[-1]["id"])
+
+
+def _terminal_registry_candidate_rows(
+    conn: sqlite3.Connection,
+    fields: str,
+    index: _RowlessLaneRowIndex | None,
+    literal_path: str,
+    resolved_path: str,
+    wanted_branch: str,
+) -> Iterator[sqlite3.Row]:
+    predicate, parameters, candidate_ids = _rowless_fresh_query_inputs(
+        index, literal_path, resolved_path, wanted_branch, all_branch_rows=True
+    )
+    direct = _rowless_lane_row_pages(conn, fields, predicate, parameters)
+    if index is None:
+        return direct
+    if index.identity_seq_available:
+        delta = conn.execute(
+            f"SELECT {fields} FROM worktree_lanes WHERE identity_seq > ? ORDER BY identity_seq LIMIT ?",
+            (index.max_identity_seq, _ROWLESS_FRESH_INSERT_FALLBACK_LIMIT),
+        ).fetchall()
+    else:
+        delta = _rowless_legacy_snapshot_diff(conn, fields, index)
+    recent = conn.execute(
+        f"SELECT {fields} FROM worktree_lanes WHERE id > ? ORDER BY id LIMIT ?",
+        (index.max_row_id, _ROWLESS_FRESH_INSERT_FALLBACK_LIMIT),
+    ).fetchall()
+    # Rows changed after the sweep are additional candidates. The alias scan
+    # still establishes custody if either set of hints reaches its limit.
+    return merge(
+        direct,
+        _rowless_fresh_candidate_rows(conn, fields, candidate_ids),
+        recent,
+        sorted(delta, key=lambda row: int(row["id"])),
+        key=lambda row: int(row["id"]),
+    )
+
+
+def _fresh_terminal_registry_lane_row_verdict(
+    worktree_path: str, branch: object
+) -> tuple[bool | None, str, str | None, str | None]:
+    """Prove exclusive terminal custody and select its newest matching row."""
+    wanted_branch = _recorded_branch_short_name(branch)
+    if not wanted_branch:
+        return (None, "open_row_probe_failed:branch_unreadable", None, None)
+    try:
+        index = _ROWLESS_LANE_ROW_INDEX.get()
+        if index is not None and index.error is not None:
+            return (None, index.error, None, None)
+        with _get_db_connection() as conn:
+            version, columns = _ensure_rowless_fresh_query_indexes(conn)
+            conn.execute("BEGIN")
+            if int(conn.execute("PRAGMA main.schema_version").fetchone()[0]) != version:
+                columns = _rowless_lane_columns(conn)
+            has_kind = "lane_kind" in columns
+            fields = "id, lane_id, task_ref, worktree_path, branch, status, " + (
+                "lane_kind" if has_kind else "NULL AS lane_kind"
+            )
+            literal_path = (_normalize_optional_text(worktree_path) or worktree_path).rstrip("/")
+            lstat_cache: dict[str, tuple[int | None, str | None]] = {}
+            candidate_path = _probe_rowless_path_identity(worktree_path, lstat_cache=lstat_cache)
+            resolved_path = (candidate_path or literal_path).rstrip("/")
+            probed_paths = {worktree_path: candidate_path}
+
+            def match_kind(row: sqlite3.Row) -> str | None:
+                return _rowless_lane_row_match_kind(
+                    row,
+                    wanted_branch=wanted_branch,
+                    literal_worktree_path=literal_path,
+                    resolved_worktree_path=resolved_path,
+                    strict_path_probe=True,
+                    lstat_cache=lstat_cache,
+                    probed_paths=probed_paths,
+                )
+
+            checked_ids: set[int] = set()
+            terminal_row: sqlite3.Row | None = None
+            for row in _terminal_registry_candidate_rows(
+                conn, fields, index, literal_path, resolved_path, wanted_branch
+            ):
+                _registry_reap_remaining()
+                row_id = int(row["id"])
+                if row_id in checked_ids:
+                    continue
+                checked_ids.add(row_id)
+                if match := match_kind(row):
+                    if row["status"] not in TERMINAL_LANE_STATUSES or row["lane_kind"] == "review":
+                        return (False, f"lane_row_{match}:{row['lane_id']} task={row['task_ref']}", None, None)
+                    terminal_row = row
+
+            # Filesystem retargeting can change an alias without a SQLite write.
+            # Only rows that can block custody need inspecting on this path.
+            blocking = _ROWLESS_BLOCKING_LANE_SQL if has_kind else f"status NOT IN ({_ROWLESS_TERMINAL_STATUS_SQL})"
+            if not columns.get("status"):
+                blocking += " OR status IS NULL"
+            if columns.get("worktree_path"):
+                # SQLite can discard IS NOT NULL on a NOT NULL column. The
+                # text comparison keeps the partial index usable, including
+                # for empty paths whose branch may still match.
+                named_path = "worktree_path IS NOT NULL AND worktree_path >= ''"
+            else:
+                # Old tables may have branch-only claims with a NULL path.
+                named_path = "(worktree_path IS NOT NULL OR branch IS NOT NULL)"
+            for row in _rowless_lane_row_pages(conn, fields, f"{named_path} AND ({blocking})"):
+                if int(row["id"]) not in checked_ids and (match := match_kind(row)):
+                    return (False, f"lane_row_{match}:{row['lane_id']} task={row['task_ref']}", None, None)
+
+            if terminal_row is None:
+                terminal = f"{named_path} AND status IN ({_ROWLESS_TERMINAL_STATUS_SQL})"
+                if has_kind:
+                    terminal += " AND lane_kind IS NOT 'review'"
+                for row in _rowless_lane_row_pages(conn, fields, terminal, newest_first=True):
+                    if int(row["id"]) not in checked_ids and match_kind(row):
+                        terminal_row = row
+                        break
+            _registry_reap_remaining()
+            if terminal_row is None:
+                return (False, "terminal_lane_row_missing", None, None)
+            return (True, "", terminal_row["task_ref"], terminal_row["lane_id"])
+    except _RowlessAliasProbeError as exc:
+        return (None, f"rowless_row_probe_failed:alias_probe_error:{exc}", None, None)
+    except TimeoutError:
+        return (None, "rowless_row_probe_failed:alias_scan_incomplete", None, None)
+    except Exception as exc:  # noqa: BLE001 — rowlessness is an authorization gate
+        deadline = _REGISTRY_REAP_DEADLINE.get()
+        detail = "alias_scan_incomplete" if deadline is not None and time.monotonic() >= deadline else str(exc)
+        return (None, f"rowless_row_probe_failed:{detail}"[:_RECLAIM_DETAIL_CAP], None, None)
+
+
+def _terminal_registry_lane_row_verdict(worktree_path: str, branch: object) -> tuple[bool | None, str]:
+    """Return the terminal custody decision without its lane identity."""
+    eligible, detail, _, _ = _fresh_terminal_registry_lane_row_verdict(worktree_path, branch)
+    return eligible, detail
 
 
 def _removal_time_rowless_lane_row_verdict(worktree_path: str, branch: object) -> tuple[bool | None, str]:
@@ -7064,12 +7634,64 @@ def _removal_time_rowless_lane_row_verdict(worktree_path: str, branch: object) -
         _ROWLESS_LANE_ROW_FORCE_FRESH.reset(token)
 
 
+_RegistryOwnership = Literal["unowned_rowless", "terminal_owned", "active_or_review_owned", "unknown_hold"]
+
+
+@dataclass(frozen=True)
+class _RegistryOwnershipVerdict:
+    """A point-in-time classification of custody for one registered checkout."""
+
+    state: _RegistryOwnership
+    detail: str = ""
+    task_ref: str | None = None
+    lane_id: str | None = None
+
+
+def _classify_registry_worktree_ownership(
+    worktree_path: str, branch: object, *, include_terminal_rows: bool, fresh: bool = False
+) -> _RegistryOwnershipVerdict:
+    if not fresh or not include_terminal_rows:
+        no_row, detail = (
+            _removal_time_rowless_lane_row_verdict(worktree_path, branch)
+            if fresh
+            else _rowless_lane_row_verdict(worktree_path, branch)
+        )
+        if no_row is None:
+            return _RegistryOwnershipVerdict("unknown_hold", detail)
+        if no_row:
+            return _RegistryOwnershipVerdict("unowned_rowless")
+        if not include_terminal_rows:
+            return _RegistryOwnershipVerdict("active_or_review_owned", detail)
+
+    eligible, detail, task_ref, lane_id = _fresh_terminal_registry_lane_row_verdict(worktree_path, branch)
+    if eligible is None:
+        return _RegistryOwnershipVerdict("unknown_hold", detail)
+    if not eligible:
+        return _RegistryOwnershipVerdict("active_or_review_owned", detail)
+    return _RegistryOwnershipVerdict("terminal_owned", task_ref=task_ref, lane_id=lane_id)
+
+
+def _registry_reclaim_row_refusal(
+    worktree_path: str, branch: object, *, terminal_row: bool = False
+) -> tuple[str, str] | None:
+    ownership = _classify_registry_worktree_ownership(
+        worktree_path, branch, include_terminal_rows=terminal_row, fresh=True
+    )
+    if ownership.state == "unknown_hold":
+        return ("refused_rowless_row_unknown", ownership.detail)
+    required = "terminal_owned" if terminal_row else "unowned_rowless"
+    if ownership.state != required:
+        return ("refused_rowless_row_present", ownership.detail)
+    return None
+
+
 def _rowless_worktree_landed_verdict(
     *,
     repo_root: Path,
     branch: object,
     worktree_path: str,
     integration_ref: str,
+    keep_integration_tip: bool = False,
 ) -> tuple[bool | None, str]:
     """Prove the attached worktree tip is wholly contained in integration."""
     name = _recorded_branch_short_name(branch)
@@ -7085,6 +7707,10 @@ def _rowless_worktree_landed_verdict(
         return (None, "rowless_commit_probe_unknown")
     if branch_tip != worktree_tip:
         return (False, "rowless_branch_tip_changed")
+    if branch_tip == integration_tip and (
+        keep_integration_tip or _recorded_branch_short_name(integration_ref) != _RECLAIM_INTEGRATION_REF
+    ):
+        return (False, "never_started")
     ancestor = _branch_merged_into_integration(repo_root, name, integration_ref)
     if ancestor is None:
         return (None, "rowless_ancestry_unknown")
@@ -7156,7 +7782,53 @@ _CLOSE_AUTHORITY_SNAPSHOT_KEYS = (
 )
 
 
-def _parse_close_authority(notes: object) -> tuple[dict[str, Any] | None, bool]:
+def _write_review_lane_close(
+    conn: sqlite3.Connection, lane: dict[str, Any], status: str, main: str, proof: str,
+    preservation: dict[str, Any], *, rule: int,
+) -> dict[str, Any] | None:
+    """Persist the receipt in the same write transaction as the proved review lane close."""
+    from workbay_handoff_mcp.lane_notes import notes_envelope  # noqa: PLC0415
+
+    if (lane["status"], status) not in LANE_STATUS_EDGES:
+        return None
+    tip = preservation["tip"]
+    notes = notes_envelope(lane["notes"])
+    if notes is None:
+        notes = {"close_notes": [lane["notes"]]} if lane["notes"] else {}
+    prior = notes.get("close_notes", [])
+    notes["close_notes"] = [*(prior if isinstance(prior, list) else [prior]), proof]
+    updated = conn.execute(
+        """
+        UPDATE worktree_lanes
+        SET status = ?, notes = ?, branch_tip_sha = ?, branch_tip_source = 'branch',
+            branch_tip_observed_at = datetime('now'), updated_at = datetime('now'),
+            landing_commit_sha = CASE WHEN ? = 'merged' THEN ? ELSE landing_commit_sha END
+        WHERE id = ? AND task_ref = ? AND lane_id = ? AND identity_seq = ? AND reclaim_fence IS NULL
+            AND lane_kind = 'review' AND status = ? AND (branch_tip_sha IS NULL OR branch_tip_sha = ?)
+        """,
+        (status, json.dumps(notes, sort_keys=True), tip, status, main, lane["id"], lane["task_ref"], lane["lane_id"],
+         lane["identity_seq"], lane["status"], tip),
+    )
+    if updated.rowcount != 1:
+        return None
+    row = dict(conn.execute("SELECT * FROM worktree_lanes WHERE id = ?", (lane["id"],)).fetchone())
+    notes["close_authority"] = {
+        "schema": 1,
+        "rule": rule,
+        "disposition_kind": "review_persisted" if status == "closed" else "merged_ancestry",
+        "authorized_tip": tip,
+        "integration_ref": "refs/heads/main",
+        "integration_tip": main,
+        "closed_identity": {key: row[key] for key in _CLOSE_AUTHORITY_IDENTITY_KEYS},
+        "closed_snapshot": {key: row[key] for key in _CLOSE_AUTHORITY_SNAPSHOT_KEYS},
+        "evidence": {**preservation, "review_lane_proof": proof},
+    }
+    row["notes"] = json.dumps(notes, sort_keys=True)
+    conn.execute("UPDATE worktree_lanes SET notes = ? WHERE id = ?", (row["notes"], row["id"]))
+    return {**row, "terminal": 1, "task_status": lane["task_status"]}
+
+
+def _parse_close_authority(notes: object, *, archived: bool = False) -> tuple[dict[str, Any] | None, bool]:
     """Return ``(authority, malformed)`` from a row's note envelope.
 
     ``(None, False)`` is a legacy row closed before close authority was
@@ -7166,11 +7838,13 @@ def _parse_close_authority(notes: object) -> tuple[dict[str, Any] | None, bool]:
     try:
         envelope = json.loads(notes or "null")
     except (TypeError, ValueError):
-        return (None, '"close_authority"' in str(notes or ""))
+        text = str(notes or "")
+        unreadable_archive = archived and (not isinstance(notes, str) or text.lstrip().startswith("{"))
+        return (None, unreadable_archive or '"close_authority"' in text)
     if not isinstance(envelope, dict) or "close_authority" not in envelope:
         return (None, False)
     authority = envelope["close_authority"]
-    if not isinstance(authority, dict) or authority.get("schema") != 1:
+    if not isinstance(authority, dict) or type(authority.get("schema")) is not int or authority["schema"] != 1:
         return (None, True)
     tip = authority.get("authorized_tip")
     identity = authority.get("closed_identity")
@@ -7201,9 +7875,16 @@ def _close_authority_row_refusal(row: Mapping[str, Any] | None, authority: Mappi
         return "row_changed_after_close"
     identity = authority["closed_identity"]
     snapshot = authority["closed_snapshot"]
+    review_proof = _review_lane_close_proof(authority)
+    merged_review = (
+        row.get("status") == "merged" and row.get("lane_kind") == "review"
+        and review_proof == "review_lane_tip_landed"
+        and row.get("landing_commit_sha") == authority.get("integration_tip")
+    )
     changed = (
         any(row.get(key) != value for key, value in identity.items())
-        or row.get("status") not in _CLOSED_LANE_STATUSES
+        or (review_proof is not None and row.get("lane_kind") != "review")
+        or (row.get("status") not in _CLOSED_LANE_STATUSES and not merged_review)
         or row.get("status") != snapshot.get("status")
         or row.get("branch_tip_sha") != authority["authorized_tip"]
     )
@@ -7216,6 +7897,12 @@ def _close_authority_row_refusal(row: Mapping[str, Any] | None, authority: Mappi
     elif not changed:
         changed = _parse_close_authority(row.get("notes"))[0] != authority
     return "row_changed_after_close" if changed else ""
+
+
+def _review_lane_close_proof(authority: Mapping[str, Any] | None) -> str | None:
+    evidence = authority.get("evidence") if authority is not None else None
+    proof = evidence.get("review_lane_proof") if isinstance(evidence, dict) else None
+    return proof if proof in ("review_lane_task_done", "review_lane_tip_landed") else None
 
 
 def _read_durable_lane_row(*, task_ref: object, lane_id: str) -> tuple[dict[str, Any] | None, bool]:
@@ -7267,12 +7954,20 @@ def _durable_close_authority(
         return (None, None, "lane_identity_ambiguous")
     if row is None:
         return (None, None, "")
-    authority, malformed = _parse_close_authority(row.get("notes"))
+    authority, refusal = _close_authority_for_row(row)
+    return (row, authority, refusal)
+
+
+def _close_authority_for_row(row: Mapping[str, Any]) -> tuple[dict[str, Any] | None, str]:
+    archived = row.get("lane_partition") == "archive"
+    if archived and (type(row["id"]) is not int or row["id"] <= 0 or "notes" not in row):
+        return (None, "lane_row_read_failed")
+    authority, malformed = _parse_close_authority(row.get("notes"), archived=archived)
     if malformed:
-        return (row, None, "authority_mismatch")
+        return (None, "authority_mismatch")
     if authority is None:
-        return (row, None, "")
-    return (row, authority, _close_authority_row_refusal(row, authority))
+        return (None, "")
+    return (authority, _close_authority_row_refusal(row, authority))
 
 
 _T = TypeVar("_T")
@@ -7296,6 +7991,14 @@ _ACTIVE_RECLAIM_FENCE_LOCK_FDS: contextvars.ContextVar[tuple[int, ...]] = contex
 _ACTIVE_RECLAIM_FENCE_THREAD: contextvars.ContextVar[int | None] = contextvars.ContextVar(
     "_ACTIVE_RECLAIM_FENCE_THREAD", default=None
 )
+_ACTIVE_REVIEW_RECLAIM_FENCE: contextvars.ContextVar[tuple[str, str, str] | None] = contextvars.ContextVar(
+    "_ACTIVE_REVIEW_RECLAIM_FENCE", default=None
+)
+
+
+def _owned_review_reclaim_fence(task_ref: object, lane_id: object) -> str | None:
+    owned = _ACTIVE_REVIEW_RECLAIM_FENCE.get()
+    return owned[2] if owned is not None and owned[:2] == (task_ref, lane_id) else None
 
 
 @dataclass(frozen=True)
@@ -7399,14 +8102,76 @@ def _reclaim_fence_recoverable(fence: str, *, held: _ReclaimFenceLock) -> bool:
     )
 
 
+def _review_reclaim_holder_for_row(row: Mapping[str, Any]) -> str | None:
+    fence = row.get("reclaim_fence")
+    if not isinstance(fence, str) or row.get("lane_kind") != "review":
+        return None
+    try:
+        holder = json.loads(fence)
+    except (ValueError, RecursionError):
+        return None
+    if (
+        isinstance(holder, dict)
+        and isinstance(holder.get("token"), str) and re.fullmatch(r"[0-9a-f]{32}", holder["token"])
+        and (holder.get("task_ref"), holder.get("lane_id")) == (row["task_ref"], row["lane_id"])
+        and type(holder.get("review_row_id")) is int and holder["review_row_id"] == row["id"]
+        and type(holder.get("review_identity_seq")) is int and holder["review_identity_seq"] == row["identity_seq"]
+    ):
+        return fence
+    return None
+
+
+def _release_abandoned_review_fence(root: Path, row: Mapping[str, Any]) -> bool:
+    """Clear an abandoned native review fence when no removal journal owns it [RES-19]."""
+    from .orchestration.review_stage_reap import _review_evidence_root  # noqa: PLC0415
+
+    fence = _review_reclaim_holder_for_row(row)
+    branch = _recorded_branch_short_name(row.get("branch"))
+    if fence is None or not branch:
+        return False
+    task_ref, lane_id = row["task_ref"], row["lane_id"]
+    try:
+        evidence_root = _review_evidence_root(root)
+        if evidence_root is None:
+            return False
+        with ExitStack() as locks:
+            worker, _ = _acquire_lane_worker_lock(lane_id)
+            if worker is None:
+                return False
+            locks.callback(_release_lane_worker_lock, worker)
+            _, held = _acquire_reclaim_fence_lock(_reclaim_fence_lock_path(task_ref, lane_id))
+            if held is None:
+                return False
+            locks.callback(_close_reclaim_fence_lock, held.descriptor)
+            if not _reclaim_fence_recoverable(fence, held=held):
+                return False
+
+            # The worker lock spans publication and replay of a native review journal.
+            if _review_removal_pending(evidence_root, branch, include_legacy=True):
+                return False
+
+            with _get_db_connection(begin_immediate=True) as conn:
+                return conn.execute(
+                    "UPDATE worktree_lanes SET reclaim_fence = NULL "
+                    "WHERE id = ? AND task_ref = ? AND lane_id = ? AND identity_seq = ? AND reclaim_fence = ? "
+                    "AND lane_kind = 'review'",
+                    (row["id"], task_ref, lane_id, row["identity_seq"], fence),
+                ).rowcount == 1
+    except (sqlite3.Error, OSError, RuntimeError, ValueError):
+        _logger.warning("Could not release abandoned review fence for lane %s", lane_id, exc_info=True)
+        return False
+
+
 def _claim_reclaim_fence(
     conn: sqlite3.Connection,
     *,
     task_ref: str,
     lane_id: str,
-    authority: Mapping[str, Any],
+    authority: Mapping[str, Any] | None,
     holder_json: str,
     held: _ReclaimFenceLock,
+    review_generation: Mapping[str, object] | None = None,
+    prior_review_fence: str | None = None,
 ) -> tuple[str, int | None]:
     """Set the row's fence if the row still matches ``authority``. Runs inside the caller's transaction.
 
@@ -7440,10 +8205,14 @@ def _claim_reclaim_fence(
     if found is None:
         return ("row_changed_after_close", None)
     row = dict(found)
-    refusal = _close_authority_row_refusal(row, authority)
-    if refusal:
-        return (refusal, None)
     observed = row.get("reclaim_fence")
+    if review_generation is not None:
+        if observed is not None and observed != prior_review_fence:
+            return ("reclaim_fence_held", None)
+        if any(row.get(key) != value for key, value in review_generation.items() if key != "reclaim_fence"):
+            return ("row_changed_after_close", None)
+    if authority is not None and (refusal := _close_authority_row_refusal(row, authority)):
+        return (refusal, None)
     if observed is not None:
         if not _reclaim_fence_recoverable(str(observed), held=held):
             return ("reclaim_fence_held", None)
@@ -7454,10 +8223,17 @@ def _claim_reclaim_fence(
             held.path,
             observed,
         )
-    cursor = conn.execute(
-        "UPDATE worktree_lanes SET reclaim_fence = ? WHERE id = ? AND reclaim_fence IS ?",
-        (holder_json, row["id"], observed),
-    )
+    if review_generation is None:
+        cursor = conn.execute(
+            "UPDATE worktree_lanes SET reclaim_fence = ? WHERE id = ? AND reclaim_fence IS ?",
+            (holder_json, row["id"], observed),
+        )
+    else:
+        cursor = conn.execute(
+            "UPDATE worktree_lanes SET reclaim_fence = ? "
+            "WHERE id = ? AND task_ref = ? AND lane_id = ? AND identity_seq = ? AND reclaim_fence IS ?",
+            (holder_json, row["id"], task_ref, lane_id, row["identity_seq"], observed),
+        )
     if cursor.rowcount != 1:
         return ("reclaim_fence_held", None)
     return ("", int(row["id"]))
@@ -7598,7 +8374,8 @@ def _release_reclaim_fence(
 
 
 def _run_under_reclaim_fence(
-    *, task_ref: str, lane_id: str, authority: Mapping[str, Any], actuator: Callable[[], _T]
+    *, task_ref: str, lane_id: str, authority: Mapping[str, Any] | None, actuator: Callable[[], _T],
+    review_generation: Mapping[str, object] | None = None, prior_review_fence: str | None = None,
 ) -> tuple[str, _T | None, str]:
     """Run ``actuator`` while a kernel lock and the durable reclaim fence pin the closed row.
 
@@ -7648,6 +8425,8 @@ def _run_under_reclaim_fence(
     [AGT-10]. When the actuator raises, the exception propagates unchanged and carries the release
     state as ``reclaim_fence_release`` (``reclaim_fence_release_of``).
     """
+    if authority is None and review_generation is None:
+        return ("reclaim_fence_unavailable", None, "")
     _assert_no_reaper_write_lock(reason="fcntl.flock")
     try:
         lock_path = _reclaim_fence_lock_path(task_ref, lane_id)
@@ -7685,13 +8464,16 @@ def _run_under_reclaim_fence(
                 "lock_dev": held.device,
                 "lock_ino": held.inode,
                 "lock_kind": _RECLAIM_FENCE_LOCK_KIND,
+                **({"review_identity_seq": review_generation["identity_seq"], "review_row_id": review_generation["id"]}
+                   if review_generation is not None else {}),
             },
             sort_keys=True,
         )
         try:
             with _get_db_connection(begin_immediate=True) as conn:
                 refusal, row_id = _claim_reclaim_fence(
-                    conn, task_ref=task_ref, lane_id=lane_id, authority=authority, holder_json=holder_json, held=held
+                    conn, task_ref=task_ref, lane_id=lane_id, authority=authority, holder_json=holder_json, held=held,
+                    review_generation=review_generation, prior_review_fence=prior_review_fence,
                 )
         except Exception:  # noqa: BLE001 — an unproven fence never authorizes removal
             _logger.warning(
@@ -7701,7 +8483,12 @@ def _run_under_reclaim_fence(
         if refusal or row_id is None:
             return (refusal or "reclaim_fence_unavailable", None, "")
         try:
-            result = actuator()
+            token = _ACTIVE_REVIEW_RECLAIM_FENCE.set((task_ref, lane_id, holder_json)) if review_generation else None
+            try:
+                result = actuator()
+            finally:
+                if token is not None:
+                    _ACTIVE_REVIEW_RECLAIM_FENCE.reset(token)
         except BaseException as exc:
             relinquish()
             release = _release_reclaim_fence(row_id=row_id, holder_json=holder_json, lane_id=lane_id, held=held)
@@ -7820,17 +8607,28 @@ def _branch_ref_state(repo_root: Path | str, branch: object) -> tuple[str, str]:
     return ("present", sha)
 
 
-def _reopen_moved_closed_row(row: Mapping[str, Any]) -> str:
+def _reopen_moved_closed_row(row: Mapping[str, Any], *, handoff_lock_held: bool = False) -> str:
     """Reopen a closed row whose authorized tip moved to ``blocked``, with a ``moved_after_close`` event.
 
     Returns ``""`` when the row reopened and its event was recorded, else the
     detail naming what failed. A refused reopen (the status rules may forbid
     closed to blocked) leaves the row closed; the typed event is still recorded
     and every later retire refuses on the tip.
+
+    A caller already holding lane custody passes ``handoff_lock_held=True``.
     """
     from .orchestration.lane_retire_sweep import _close_lane_cas  # noqa: PLC0415
 
-    reopened = _close_lane_cas(dict(row), target_status="blocked", note="moved_after_close")
+    with ExitStack() as locks:
+        if not handoff_lock_held:
+            timeout = _reap_lane_custody_timeout()
+            try:
+                locks.enter_context(lanes_custody._branch_open_lock(timeout))
+            except lanes_custody._LockBusy:
+                return f"moved_after_close:reopen_failed:{lanes_custody.LOCK_BUSY_KIND}"
+            except (OSError, RuntimeNotConfiguredError) as exc:
+                return f"moved_after_close:reopen_failed:lane_custody_lock_unavailable:{type(exc).__name__}"
+        reopened = _close_lane_cas(dict(row), target_status="blocked", note="moved_after_close")
     if reopened.get("ok") is not True:
         return f"moved_after_close:reopen_failed:{reopened.get('reason')}"[:_RECLAIM_DETAIL_CAP]
     return str(reopened.get("blocker_event") or "")[:_RECLAIM_DETAIL_CAP]
@@ -7842,6 +8640,7 @@ def _reopen_tip_moved_at_removal(
     lane_id: str | None,
     authority: Mapping[str, Any] | None,
     locked_row: Mapping[str, Any] | None,
+    handoff_lock_held: bool = False,
 ) -> str:
     """Reopen the row for a tip move seen at removal time, and return the reopen detail.
 
@@ -7850,9 +8649,9 @@ def _reopen_tip_moved_at_removal(
     """
     row, current, refusal = _durable_close_authority(task_ref=task_ref, lane_id=lane_id)
     if row is not None and current is not None and not refusal:
-        return _reopen_moved_closed_row(row)
+        return _reopen_moved_closed_row(row, handoff_lock_held=handoff_lock_held)
     if authority is not None and locked_row is not None:
-        return _reopen_moved_closed_row(locked_row)
+        return _reopen_moved_closed_row(locked_row, handoff_lock_held=handoff_lock_held)
     return ""
 
 
@@ -7871,6 +8670,8 @@ def _reclaim_lane_worktree(
     allow_terminal_never_started: bool = False,
     allow_terminal_unmerged_bundled: bool = False,
     allow_rowless_work_complete: bool = False,
+    terminal_registry_row: bool = False,
+    keep_integration_tip: bool = False,
     trusted_landing: Mapping[str, object] | None = None,
     landing_lock_held: bool = False,
     preserving_ref: str | None = None,
@@ -7907,6 +8708,8 @@ def _reclaim_lane_worktree(
     5e. no live task names the worktree or its branch as its target. Check
         custody under the worker flock before returning a preview or removing
         the checkout.
+    5f. terminal registry removal holds the repository mutation lock and
+        Handoff's lane-writer lock for the final custody checks and actuator.
 
     ``landing_lock_held`` is True only when the caller already holds
     ``_landing_mutation_lock`` for this repo in this process; the removal then
@@ -7950,12 +8753,9 @@ def _reclaim_lane_worktree(
     if review_hold := _generic_review_deferral(root, branch):
         return ("refused_review_stage", review_hold)
 
-    if allow_rowless_work_complete:
-        no_row, row_detail = _removal_time_rowless_lane_row_verdict(path, branch)
-        if no_row is None:
-            return ("refused_rowless_row_unknown", row_detail)
-        if not no_row:
-            return ("refused_rowless_row_present", row_detail)
+    if allow_rowless_work_complete and not terminal_registry_row:
+        if row_refusal := _registry_reclaim_row_refusal(path, branch):
+            return row_refusal
 
     from workbay_orchestrator_mcp.orchestration.lane_postmerge import (  # noqa: PLC0415
         _try_authoritative_lane_base_sha,
@@ -7974,6 +8774,7 @@ def _reclaim_lane_worktree(
             branch=branch,
             worktree_path=path,
             integration_ref=integration_ref,
+            keep_integration_tip=keep_integration_tip,
         )
     elif trusted_landing is not None:
         merged, merged_detail = _trusted_landing_reclaim_verdict(
@@ -8100,9 +8901,11 @@ def _reclaim_lane_worktree(
             return ("refused_lock_held", lock_detail)
         own_lock = True
 
-    primary_grants_token = _PRIMARY_COPY_GRANTS.set({})
-    bootstrap_token = _RECLAIM_BOOTSTRAP_INTEGRATION.set((root, integration_ref))
-    try:
+    with ExitStack() as locks:
+        if own_lock:
+            locks.callback(_release_lane_worker_lock, lock_handle)
+        locks.callback(_PRIMARY_COPY_GRANTS.reset, _PRIMARY_COPY_GRANTS.set({}))
+        locks.callback(_RECLAIM_BOOTSTRAP_INTEGRATION.reset, _RECLAIM_BOOTSTRAP_INTEGRATION.set((root, integration_ref)))
         # Re-read the authority under the lock, before any dry-run return, so a
         # dry run never reports would_reclaim for a row apply would refuse.
         locked_row, locked_authority, locked_refusal = _durable_close_authority(task_ref=task_ref, lane_id=lane_id)
@@ -8120,9 +8923,15 @@ def _reclaim_lane_worktree(
             if tip_refusal:
                 return (tip_refusal, "authorized branch tip unavailable")
         if not apply:
+            if terminal_registry_row:
+                if row_refusal := _registry_reclaim_row_refusal(path, branch, terminal_row=True):
+                    return row_refusal
             custody_refusal, custody_detail = _live_task_target_refusal(root, branch, path)
             if custody_refusal:
                 return (custody_refusal, custody_detail)
+            handoff = _REGISTRY_BRANCH_HANDOFF.get()
+            if handoff is not None and handoff.require_main_containment:
+                handoff.authorize_tip(root, expected_tip or _observe_branch_tip(root, handoff.branch))
             if never_started_candidate or terminal_unmerged_candidate:
                 row_terminal, _terminal_detail = _terminal_never_started_lane_row(
                     task_ref=task_ref,
@@ -8169,6 +8978,7 @@ def _reclaim_lane_worktree(
                 branch=branch,
                 worktree_path=path,
                 integration_ref=integration_ref,
+                keep_integration_tip=keep_integration_tip,
             )
         elif trusted_landing is not None:
             locked_merged, locked_detail = _trusted_landing_reclaim_verdict(
@@ -8230,12 +9040,28 @@ def _reclaim_lane_worktree(
         else:
             merged_detail = locked_detail
 
+        if terminal_registry_row:
+            # Materialization takes the repository lock before registering its
+            # lane. Direct upserts take the Handoff lock beside the database.
+            repo_locked = locks.enter_context(
+                _branch_open_lock(root, held=landing_lock_held, operation="terminal_registry_remove", lane=lane_id)
+            )
+            if repo_locked is not True:
+                detail = "branch_open_lock_unavailable" if repo_locked is None else "branch_open_lock_held"
+                return ("refused_lock_unavailable" if repo_locked is None else "refused_lock_held", detail)
+            landing_lock_held = True
+
+            timeout = _reap_lane_custody_timeout()
+            try:
+                locks.enter_context(lanes_custody._branch_open_lock(timeout))
+            except lanes_custody._LockBusy:
+                return ("refused_lock_held", lanes_custody.LOCK_BUSY_KIND)
+            except OSError as exc:
+                return ("refused_lock_unavailable", f"lane_custody_lock_unavailable:{type(exc).__name__}")
+
         if allow_rowless_work_complete:
-            no_row, row_detail = _removal_time_rowless_lane_row_verdict(path, branch)
-            if no_row is None:
-                return ("refused_rowless_row_unknown", row_detail)
-            if not no_row:
-                return ("refused_rowless_row_present", row_detail)
+            if row_refusal := _registry_reclaim_row_refusal(path, branch, terminal_row=terminal_registry_row):
+                return row_refusal
 
         if review_hold := _generic_review_deferral(root, branch):
             return ("refused_review_stage", review_hold)
@@ -8269,7 +9095,11 @@ def _reclaim_lane_worktree(
                     # Same reopen policy as the plain arm. The outcome and detail stay
                     # byte-identical, so a failed reopen is logged rather than returned.
                     reopen_detail = _reopen_tip_moved_at_removal(
-                        task_ref=task_ref, lane_id=lane_id, authority=authority, locked_row=locked_row
+                        task_ref=task_ref,
+                        lane_id=lane_id,
+                        authority=authority,
+                        locked_row=locked_row,
+                        handoff_lock_held=terminal_registry_row,
                     )
                     if reopen_detail:
                         _logger.warning(
@@ -8294,7 +9124,11 @@ def _reclaim_lane_worktree(
                 # reopen policy for a row that carries close authority.
                 detail = "authorized branch tip changed before tombstone drain"
                 reopen_detail = _reopen_tip_moved_at_removal(
-                    task_ref=task_ref, lane_id=lane_id, authority=authority, locked_row=locked_row
+                    task_ref=task_ref,
+                    lane_id=lane_id,
+                    authority=authority,
+                    locked_row=locked_row,
+                    handoff_lock_held=terminal_registry_row,
                 )
                 if reopen_detail:
                     detail = f"{detail};{reopen_detail}"
@@ -8306,11 +9140,6 @@ def _reclaim_lane_worktree(
                 return (reason, remove_detail)
         # A removal that ran under the row's fence but could not release it says so beside its success.
         return ("reclaimed", _with_fence_release_detail(f"{merged_detail};{ignored_detail}", remove_detail))
-    finally:
-        _RECLAIM_BOOTSTRAP_INTEGRATION.reset(bootstrap_token)
-        _PRIMARY_COPY_GRANTS.reset(primary_grants_token)
-        if own_lock:
-            _release_lane_worker_lock(lock_handle)
 
 
 @dataclass(frozen=True)
@@ -8870,7 +9699,7 @@ def _terminal_dispose_ref_sha(root: Path, ref: str) -> str | None:
     return value or None
 
 
-def _terminal_dispose_ancestor(root: Path, tip_sha: str, integration_ref: str) -> bool | None:
+def _reclaim_oid_is_ancestor(root: Path, tip_sha: str, integration_ref: str) -> bool | None:
     result = _run_reclaim_command(["git", "-C", str(root), "merge-base", "--is-ancestor", tip_sha, integration_ref])
     return _probe_command_tristate(_PROBE_SITE_MERGE_BASE, result)
 
@@ -8984,7 +9813,7 @@ def _terminal_disposition_for_item(
         except Exception:  # noqa: BLE001 - absent runtime/evidence is not proof
             state_dir = None
         evidence = _terminal_dispose_receipt_has_evidence(state_dir, task_ref, lane_id)
-        is_ancestor = _terminal_dispose_ancestor(root, authorized_sha, integration_ref)
+        is_ancestor = _reclaim_oid_is_ancestor(root, authorized_sha, integration_ref)
         no_commits = _terminal_dispose_no_commits(root, row, authorized_sha) if row is not None else None
     except Exception as exc:  # noqa: BLE001 - malformed queue items must not abort the drain
         _logger.warning("terminal disposition skipped for queue item: %s", type(exc).__name__)
@@ -9074,6 +9903,31 @@ def _note_raised_branch_reclaim_release(result: dict[str, object], item: Any, ex
     result["cleanup_pending"] = fields["cleanup_pending"]
 
 
+def _branch_missing_ack_refusal(root: Path, exact_ref: str, *, task_ref: str, lane_id: str) -> str:
+    """Prove ref absence and settle any interrupted native review fence before ack [RES-19]."""
+    from workbay_orchestrator_mcp.orchestration.branch_reclaim_delete import (  # noqa: PLC0415
+        _ref_absence_refusal,
+        _row_generation,
+    )
+
+    if detail := _ref_absence_refusal(root, exact_ref):
+        return detail
+    row, authority, refusal = _durable_close_authority(task_ref=task_ref, lane_id=lane_id)
+    if refusal or row is None or row.get("lane_kind") != "review" or row["reclaim_fence"] is None:
+        return refusal
+    if not _release_abandoned_review_fence(root, row):
+        return "reclaim_fence_held"
+    current, current_authority, refusal = _durable_close_authority(task_ref=task_ref, lane_id=lane_id)
+    if refusal == "lane_row_read_failed":
+        return refusal
+    if (
+        refusal or current is None or current.get("lane_kind") != "review" or current_authority != authority
+        or _row_generation(current) != _row_generation({**row, "reclaim_fence": None})
+    ):
+        return "reclaim_fence_held"
+    return ""
+
+
 def _drain_one_branch_reclaim_item(
     item: Any,
     *,
@@ -9086,9 +9940,7 @@ def _drain_one_branch_reclaim_item(
     skipped: list[dict[str, object]],
     probe_failed: list[dict[str, object]],
 ) -> Any | None:
-    from workbay_orchestrator_mcp.orchestration.branch_reclaim_delete import (  # noqa: PLC0415
-        delete_authorized_branch,
-    )
+    from workbay_orchestrator_mcp.orchestration.branch_reclaim_delete import delete_authorized_branch  # noqa: PLC0415
     from workbay_orchestrator_mcp.orchestration.branch_reclaim_queue import (  # noqa: PLC0415
         queue_item_is_drainable,
         record_branch_reclaim_failure,
@@ -9117,11 +9969,13 @@ def _drain_one_branch_reclaim_item(
     # A squash proof is intentionally unavailable in dry-run, so it may still
     # proceed to the apply-time live proof after the bundle guard [RLSE-08].
     result = delete_authorized_branch(**delete_args, apply=False)
+    branch = item.branch.strip()
+    exact_ref = branch if branch.startswith("refs/heads/") else f"refs/heads/{branch}"
     bundle: dict[str, object] | None = None
     if apply and result.reason in {"would_delete", "live_proof_failed"}:
         bundle = _bundle_before_reap(
             orchestrator_root,
-            item.branch.strip().removeprefix("refs/heads/"),
+            exact_ref.removeprefix("refs/heads/"),
             retention_count=bundle_retention_count,
         )
         if not bundle.get("ok") or bundle.get("tip_sha") != item.authorized_sha:
@@ -9142,6 +9996,22 @@ def _drain_one_branch_reclaim_item(
     if result.reason == "would_delete":
         would_drain.append(_branch_reclaim_item_summary(item, result))
         return None
+    if apply and result.reason == "branch_missing":
+        # The disposition can report absence without proving that the queued
+        # local ref is gone. Keep the job pending until Git confirms it.
+        if detail := _branch_missing_ack_refusal(
+            orchestrator_root, exact_ref, task_ref=item.task_ref, lane_id=item.lane_id,
+        ):
+            summary = _branch_reclaim_item_summary(item, result, acked=False, bundle=bundle)
+            summary["delete_detail"] = detail
+            if detail == "reclaim_fence_held":
+                summary["delete_reason"] = detail
+                skipped.append(summary)
+            else:
+                record_branch_reclaim_failure(item=item, error=detail)
+                summary["delete_reason"] = "probe_failed"
+                probe_failed.append(summary)
+            return None
     if apply and (result.deleted or result.reason == "branch_missing"):
         drained.append(_branch_reclaim_item_summary(item, result, acked=False, bundle=bundle))
         return item
@@ -11265,11 +12135,12 @@ _TASK_INTEGRATION_TARGET_STATUSES = ("in_progress", "review")
 _PRESERVED_BRANCH_KEPT = "preserved_by_non_main_ref"
 
 
-def _read_live_task_targets(*, include_done: bool = False) -> list[sqlite3.Row]:
+def _read_live_task_targets(*, include_done: bool = False, read_deadline: float | None = None) -> list[sqlite3.Row]:
     """Current live targets and archive presence for integration-ref eligibility."""
     statuses = (*LIVE_ACTIVE_STATUSES, "done") if include_done else LIVE_ACTIVE_STATUSES
     placeholders = ",".join("?" for _ in statuses)
-    with _get_db_connection() as conn:
+
+    def read(conn: sqlite3.Connection) -> list[sqlite3.Row]:
         return conn.execute(
             "SELECT hs.task_ref, hs.target_branch, hs.target_worktree_path, hs.status, "
             "EXISTS (SELECT 1 FROM task_archives ta WHERE ta.task_ref = hs.task_ref) AS has_archive "
@@ -11277,12 +12148,21 @@ def _read_live_task_targets(*, include_done: bool = False) -> list[sqlite3.Row]:
             statuses,
         ).fetchall()
 
+    if read_deadline is not None:
+        from workbay_handoff_mcp import get_runtime_config  # noqa: PLC0415
+        from workbay_handoff_mcp.shared_schema import bounded_handoff_read  # noqa: PLC0415
+
+        # SQLite lock waits can defer the hook's Python watchdog while on its thread.
+        return bounded_handoff_read(get_runtime_config().db_path, read, deadline=read_deadline)
+    with _get_db_connection() as conn:
+        return read(conn)
+
 
 def _read_live_task_target_branches() -> list[str]:
     return list(
         dict.fromkeys(
             str(row["target_branch"])
-            for row in _read_live_task_targets()
+            for row in _read_live_task_targets(read_deadline=_REGISTRY_REAP_DEADLINE.get())
             if row["status"] in _TASK_INTEGRATION_TARGET_STATUSES and not row["has_archive"] and row["target_branch"]
         )
     )
@@ -11295,17 +12175,21 @@ def _live_task_target_refusal(
     *,
     exclude_task_ref: str | None = None,
     include_done: bool = False,
+    exact_short: bool = False,
 ) -> tuple[str | None, str]:
     """A live task retains custody of its exact checkout and local branch."""
     try:
-        wanted_branch = _recorded_branch_short_name(branch)
+        wanted_branch = _normalize_optional_text(branch) if exact_short else _recorded_branch_short_name(branch)
+        spellings = (wanted_branch, f"refs/heads/{wanted_branch}") if exact_short else (wanted_branch,)
         wanted_path = _shared_path_identity(worktree_path, root)
         # switch_task can restore a live row while keeping its historical snapshot.
         targets = _read_live_task_targets(include_done=True) if include_done else _read_live_task_targets()
         for row in targets:
             if row["task_ref"] == exclude_task_ref:
                 continue
-            if wanted_branch and wanted_branch == _recorded_branch_short_name(row["target_branch"]):
+            target = row["target_branch"]
+            target_branch = _normalize_optional_text(target) if exact_short else _recorded_branch_short_name(target)
+            if wanted_branch and target_branch in spellings:
                 return ("refused_owned", f"live_task_target_branch:{row['task_ref']}"[:_RECLAIM_DETAIL_CAP])
             if wanted_path and wanted_path == _shared_path_identity(row["target_worktree_path"], root):
                 return ("refused_owned", f"live_task_target_worktree:{row['task_ref']}"[:_RECLAIM_DETAIL_CAP])
@@ -11329,30 +12213,31 @@ def _live_task_integration_refs(root: Path, integration_ref: str) -> tuple[tuple
             raise
         return ((), f"integration_refs_degraded:{type(exc).__name__}"[:_RECLAIM_DETAIL_CAP])
     main_name = _recorded_branch_short_name(integration_ref)
-    names: set[str] = set()
-    for target in targets:
-        name = _recorded_branch_short_name(target)
-        if name is None or name == main_name:
-            continue
-        proc = _run_reclaim_command(["git", "-C", str(root), "show-ref", "--verify", "--quiet", f"refs/heads/{name}"])
-        if proc is None or getattr(proc, "returncode", None) not in (0, 1):
-            return ((), "integration_refs_degraded:ref_probe_failed")
-        if proc.returncode == 0:
-            names.add(name)
-    return (tuple(sorted(names)), None)
+    candidates = {name for target in targets if (name := _recorded_branch_short_name(target)) and name != main_name}
+    if not candidates:
+        return ((), None)
+    prefix = "refs/heads/"
+    proc = _run_reclaim_command(["git", "-C", str(root), "for-each-ref", "--format=%(refname)", prefix])
+    if proc is None or getattr(proc, "returncode", None) != 0:
+        return ((), "integration_refs_degraded:ref_probe_failed")
+    heads = (ref.removeprefix(prefix) for ref in _probe_command_stdout(proc).splitlines() if ref.startswith(prefix))
+    return (tuple(sorted(candidates.intersection(heads))), None)
 
 
 def _open_lane_row_names_branch(branch: str) -> tuple[bool | None, str]:
-    """True if a non-terminal lane row names this branch; None on probe failure."""
+    """Check a branch spelling or full ref for non-terminal lane rows."""
+    name = _recorded_branch_short_name(branch)
+    if not name:
+        return (None, "open_row_probe_failed:branch_unreadable")
     try:
         terminals = tuple(sorted(_ARCHIVED_ORPHAN_TERMINAL_STATUSES))
         placeholders = ",".join("?" for _ in terminals)
         with _get_db_connection() as conn:
             row = conn.execute(
                 "SELECT lane_id, task_ref FROM worktree_lanes "
-                f"WHERE branch = ? AND COALESCE(status, '') NOT IN ({placeholders}) "
+                f"WHERE trim(branch) IN (?, ?) AND COALESCE(status, '') NOT IN ({placeholders}) "
                 "LIMIT 1",
-                (branch, *terminals),
+                (name, f"refs/heads/{name}", *terminals),
             ).fetchone()
     except Exception as exc:  # noqa: BLE001 — fail closed
         return (None, f"open_row_probe_failed:{exc}"[:_RECLAIM_DETAIL_CAP])
@@ -11401,25 +12286,92 @@ def _observe_branch_tip(root: Path, branch: str) -> str | None:
     return sha or None
 
 
+def _direct_local_main_binding(root: Path) -> tuple[str, str] | None:
+    """Read the direct local main ref and the commit it names."""
+    ref = f"refs/heads/{_RECLAIM_INTEGRATION_REF}"
+    probe = _run_reclaim_command(
+        ["git", "-C", str(root), "for-each-ref", "--format=%(refname)%00%(objectname)%00%(objecttype)%00%(symref)", ref]
+    )
+    if probe is None or probe.returncode != 0:
+        return None
+    fields = _probe_command_stdout(probe).rstrip("\n").split("\x00")
+    if len(fields) != 4:
+        return None
+    name, tip, object_type, symref = fields
+    return (ref, tip) if name == ref and tip and object_type == "commit" and not symref else None
+
+
 def _row_identity_for_branch(branch: str) -> tuple[str | None, str | None]:
     """Newest lane row naming this branch (any status) → (task_ref, lane_id).
 
     A failed read raises. Callers that authorize deletion must refuse, not read
     an unreadable row as a rowless branch.
     """
+    name = _recorded_branch_short_name(branch)
+    if not name:
+        raise ValueError("branch_unreadable")
     with _get_db_connection() as conn:
         row = conn.execute(
-            "SELECT task_ref, lane_id FROM worktree_lanes WHERE branch = ? ORDER BY id DESC LIMIT 1",
-            (branch,),
+            "SELECT task_ref, lane_id FROM worktree_lanes WHERE trim(branch) IN (?, ?) ORDER BY id DESC LIMIT 1",
+            (name, f"refs/heads/{name}"),
         ).fetchone()
     if row is None:
         return (None, None)
     return (row["task_ref"], row["lane_id"])
 
 
+def _read_full_sweep_branch_rows(short_name: str) -> list[dict[str, Any]]:
+    """Read every matching lane row in one snapshot across both partitions."""
+    if not short_name:
+        raise ValueError("branch_unreadable")
+    spellings = (short_name, f"refs/heads/{short_name}")
+    with _get_db_connection() as conn:
+        # The archive move can commit between the two SELECTs.
+        conn.execute("BEGIN")
+        rows = [
+            dict(row)
+            for row in conn.execute(
+                "SELECT * FROM worktree_lanes WHERE trim(branch) IN (?, ?) ORDER BY id DESC",
+                spellings,
+            )
+        ]
+        if lane_archival.archive_table_exists(conn):
+            for row in conn.execute(
+                "SELECT * FROM worktree_lanes_archive WHERE trim(branch) IN (?, ?) ORDER BY source_lane_row_id DESC",
+                spellings,
+            ):
+                rows.append({**dict(row), "id": row["source_lane_row_id"], "lane_partition": "archive"})
+    return rows
+
+
+def _full_sweep_branch_close_authority(
+    rows: list[dict[str, Any]],
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, str]:
+    """Resolve the branch's authority across all matching terminal lane identities."""
+    identity_row = rows[0] if rows else None
+    authority = None
+    conflicting = False
+    for row in rows:
+        current, refusal = _close_authority_for_row(row)
+        if refusal:
+            return (None, None, refusal)
+        if current is None:
+            continue
+        if authority is None:
+            identity_row, authority = row, current
+        elif current != authority:
+            conflicting = True
+    return (identity_row, authority, "ambiguous_close_authority" if conflicting else "")
+
+
 def _registry_reclaim_queue_identity(task_ref: str | None, lane_id: str | None, branch: str) -> tuple[str, str]:
     """``(task_ref, lane_id)`` a registry-swept branch is queued under; rowless gets a stand-in."""
     return ((task_ref or "").strip() or "merged-registry-reclaim", (lane_id or "").strip() or f"registry-{branch}")
+
+
+def _registry_reclaim_queue_branch(short_name: str) -> str:
+    """Qualify a literal refs/ name so the drain resolves the same local head."""
+    return f"refs/heads/{short_name}" if short_name.startswith("refs/") else short_name
 
 
 def _enqueue_merged_registry_reclaim_candidate(
@@ -11434,10 +12386,9 @@ def _enqueue_merged_registry_reclaim_candidate(
 ) -> None:
     """Enqueue one authorized tip for a qualifying merged branch.
 
-    ``authorized_sha`` is the close-authorized tip when the row has one; the
-    observed tip is authority only for a rowless branch. Queue writes must never
-    fail the sweep: a raise is recorded on ``failed`` and the caller continues
-    [Release It!].
+    ``authorized_sha`` carries the exact tip proved by the caller. Queue writes
+    must never fail the sweep: a raise is recorded on ``failed`` and the caller
+    continues [Release It!].
     """
     record: dict[str, object] = {"worktree_path": worktree_path, "branch": branch}
     try:
@@ -11445,7 +12396,7 @@ def _enqueue_merged_registry_reclaim_candidate(
             enqueue_branch_reclaim_candidate,
         )
 
-        sha = authorized_sha or _observe_branch_tip(root, branch)
+        sha = authorized_sha if authorized_sha is not None else _observe_branch_tip(root, branch)
         if sha is None:
             failed.append({**record, "stage": "branch_reclaim_enqueue", "detail": "tip_unresolvable"})
             return
@@ -11453,7 +12404,7 @@ def _enqueue_merged_registry_reclaim_candidate(
         accepted = enqueue_branch_reclaim_candidate(
             task_ref=queued_task,
             lane_id=queued_lane,
-            branch=branch,
+            branch=_registry_reclaim_queue_branch(branch),
             authorized_sha=sha,
         )
         if not accepted:
@@ -11476,6 +12427,7 @@ def _enqueue_merged_registry_reclaim_skip(
     lane_id: str | None,
     failed: list[dict[str, object]],
     reason: str,
+    authorized_sha: str | None = None,
 ) -> None:
     """Persist one typed refusal without creating a new candidate.
 
@@ -11489,7 +12441,7 @@ def _enqueue_merged_registry_reclaim_skip(
             enqueue_branch_reclaim_outcome,
         )
 
-        sha = _observe_branch_tip(root, branch)
+        sha = authorized_sha if authorized_sha is not None else _observe_branch_tip(root, branch)
         if sha is None:
             failed.append({**record, "stage": "branch_reclaim_enqueue", "detail": "tip_unresolvable"})
             return
@@ -11497,7 +12449,7 @@ def _enqueue_merged_registry_reclaim_skip(
         accepted = enqueue_branch_reclaim_outcome(
             task_ref=queued_task,
             lane_id=queued_lane,
-            branch=branch,
+            branch=_registry_reclaim_queue_branch(branch),
             authorized_sha=sha,
             reason=reason,
         )
@@ -11949,7 +12901,10 @@ def _bundle_before_reap(
     bundle_dir: Path | str | None = None,
     prune_to_cap: bool = True,
 ) -> dict[str, object]:
-    """Write and verify the rollback bundle that must exist before a ref is deleted.
+    """Write and verify a rollback bundle for an exact short local branch name.
+
+    The short name may itself start with ``refs/heads/``. Git receives the
+    same fully qualified ref for both the tip probe and bundle creation.
 
     Returns a typed envelope; a failure here is a *refusal to delete*, never a
     warning to step over [RLSE-08].
@@ -12335,7 +13290,7 @@ def _delete_merged_branch(
     if review_hold := _generic_review_deferral(root, exact_ref, current_sha or None):
         return (False, review_hold)
     if protect_live_task_targets:
-        custody_refusal, custody_detail = _live_task_target_refusal(root, branch)
+        custody_refusal, custody_detail = _live_task_target_refusal(root, branch, exact_short=True)
         if custody_refusal:
             return (False, f"{custody_refusal}:{custody_detail}")
     # Both actuators take their ``-d`` argv from branch_reclaim_delete, the designated delete module.
@@ -12604,6 +13559,7 @@ def _rowless_branch_sweep(
     skipped: list[dict[str, object]],
     failed: list[dict[str, object]],
     schedule_candidates: Callable[[Iterable[str]], Iterable[str]] | None = None,
+    kept_branches: frozenset[str] = frozenset(),
 ) -> str:
     """Delete rowless local branches already contained in the integration ref; returns an incomplete reason.
 
@@ -12616,7 +13572,7 @@ def _rowless_branch_sweep(
     listing and every SQLite read. Each deletion re-proves, under the branch-open lock,
     that no worktree has the branch, that no lane row (any writer spelling), live task,
     manifest declaration or durable removal intent claims it, and binds the guarded ``-d``
-    to the integration ref and OID its eligibility used [CON-11][SECD-03].
+    to the local main ref and OID used to prove containment [CON-11][SECD-03].
     """
     started = time.monotonic()
     if deadline is not None and deadline - started < _BRANCH_SWEEP_RESERVE_S:
@@ -12634,6 +13590,13 @@ def _rowless_branch_sweep(
         integration_oid = _probe_command_stdout(probe).strip().lower() if probe is not None else ""
         if getattr(probe, "returncode", None) != 0 or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", integration_oid):
             return "integration_ref_unresolved"
+        main_ref = f"refs/heads/{_RECLAIM_INTEGRATION_REF}"
+        delete_binding = (integration_full, integration_oid)
+        if integration_full != main_ref:
+            main_tip = _observe_branch_tip(root, _RECLAIM_INTEGRATION_REF)
+            if main_tip is None:
+                return "main_ref_unresolved"
+            delete_binding = (main_ref, main_tip)
         heads = _run_reclaim_command(
             ["git", "-C", str(root), "for-each-ref", "--format=%(refname)%00%(objectname)", "refs/heads/"]
         )
@@ -12646,7 +13609,7 @@ def _rowless_branch_sweep(
                 continue
             # Strip exactly one prefix: ``refs/heads/refs/heads/x`` is the branch ``refs/heads/x``.
             short = full_ref[len("refs/heads/") :]
-            if not short or full_ref == integration_full or short == root_branch:
+            if not short or full_ref in (integration_full, main_ref) or short == root_branch or short in kept_branches:
                 continue
             candidates.append((full_ref, short, tip.strip().lower()))
         candidates.sort()
@@ -12666,6 +13629,11 @@ def _rowless_branch_sweep(
                 skipped.append({**record, "reason": "keep:rowless_unmerged"})
             elif rc != 0:
                 failed.append({**record, "stage": "rowless_branch_merge_probe", "detail": "merge_unknown"})
+            elif (
+                integration_full != main_ref
+                and _branch_merged_into_integration(root, short, delete_binding[1]) is not True
+            ):
+                skipped.append({**record, "reason": _PRESERVED_BRANCH_KEPT})
             else:
                 contained[full_ref] = (full_ref, short, tip)
         scheduled = iter(
@@ -12701,7 +13669,7 @@ def _rowless_branch_sweep(
                     full_ref=full_ref,
                     short=short,
                     tip=tip,
-                    integration=(integration_full, integration_oid),
+                    integration=delete_binding,
                     deadline=sub_deadline,
                     bundle_retention_count=bundle_retention_count,
                     deleted_branches=deleted_branches,
@@ -12786,7 +13754,7 @@ def _rowless_branch_delete_one(
         if rows:
             skipped.append({**record, "reason": "keep:rowless_has_row"})
             return ""
-        custody, custody_detail = _live_task_target_refusal(root, short)
+        custody, custody_detail = _live_task_target_refusal(root, short, exact_short=True)
         if custody:
             skipped.append({**record, "reason": "keep:rowless_live_owner", "detail": custody_detail})
             return ""
@@ -12811,6 +13779,150 @@ def _rowless_branch_delete_one(
     return ""
 
 
+def _reclaim_full_sweep_branch(
+    root: Path,
+    branch: str,
+    *,
+    apply: bool,
+    observed_tip: str,
+    live_main_binding: tuple[str, str],
+    non_main_integration: bool,
+    bundle_retention_count: int,
+    deleted_branches: list[dict[str, object]],
+    would_delete_branch: list[dict[str, object]],
+    skipped: list[dict[str, object]],
+    failed: list[dict[str, object]],
+) -> None:
+    """Recheck a branch-only candidate and hold custody through its queue write and deletion."""
+    record = {"worktree_path": None, "branch": branch}
+    with ExitStack() as locks:
+        if apply:
+            # Materialization takes the repository lock before writing lane custody [CON-13].
+            repo_locked = locks.enter_context(_branch_open_lock(root, operation="branch_only_reclaim", lane=branch))
+            if repo_locked is None:
+                failed.append({**record, "stage": "branch_lock", "detail": "branch_open_lock_unavailable"})
+                return
+            if repo_locked is not True:
+                skipped.append({**record, "reason": "refused_lock_held", "detail": "branch_open_lock_held"})
+                return
+            timeout = _reap_lane_custody_timeout()
+            try:
+                locks.enter_context(lanes_custody._branch_open_lock(timeout))
+            except lanes_custody._LockBusy:
+                skipped.append({**record, "reason": "refused_lock_held", "detail": lanes_custody.LOCK_BUSY_KIND})
+                return
+            except RuntimeNotConfiguredError:
+                failed.append({**record, "stage": "close_authority", "detail": "lane_row_read_failed"})
+                return
+            except OSError as exc:
+                failed.append(
+                    {
+                        **record,
+                        "stage": "branch_lock",
+                        "detail": f"lane_custody_lock_unavailable:{type(exc).__name__}",
+                    }
+                )
+                return
+
+        try:
+            rows = _read_full_sweep_branch_rows(branch)
+        except Exception:  # noqa: BLE001 — an unreadable row never authorizes deletion
+            failed.append({**record, "stage": "close_authority", "detail": "lane_row_read_failed"})
+            return
+        for row in rows:
+            if row["status"] not in _ARCHIVED_ORPHAN_TERMINAL_STATUSES:
+                detail = f"open_lane:{row['lane_id']} task={row['task_ref']}"
+                skipped.append({**record, "reason": "open_lane_row", "detail": detail})
+                return
+        identity_row, authority, authority_refusal = _full_sweep_branch_close_authority(rows)
+        if authority_refusal:
+            failed.append({**record, "stage": "close_authority", "detail": authority_refusal})
+            return
+        task_ref = identity_row["task_ref"] if identity_row is not None else None
+        lane_id = identity_row["lane_id"] if identity_row is not None else None
+        archived = identity_row is not None and identity_row.get("lane_partition") == "archive"
+        custody_refusal, custody_detail = _live_task_target_refusal(root, branch, exact_short=True)
+        if custody_refusal:
+            skipped.append({**record, "reason": custody_refusal, "detail": custody_detail})
+            return
+        if apply:
+            listing = _run_reclaim_command(["git", "-C", str(root), "worktree", "list", "--porcelain"])
+            if listing is None or listing.returncode != 0:
+                failed.append({**record, "stage": "branch_checkout", "detail": "worktree_registry_unavailable"})
+                return
+            if any(entry["branch"] == branch for entry in _parse_worktree_registry(_probe_command_stdout(listing))):
+                skipped.append({**record, "reason": "skipped_checked_out"})
+                _enqueue_merged_registry_reclaim_skip(
+                    root=root,
+                    branch=branch,
+                    task_ref=task_ref,
+                    lane_id=lane_id,
+                    failed=failed,
+                    reason="skipped_checked_out",
+                    authorized_sha=observed_tip,
+                )
+                return
+        # Queue and delete may use only the exact tip proved by containment.
+        authorized_tip = str(authority["authorized_tip"]) if authority is not None else observed_tip
+        if _direct_local_main_binding(root) != live_main_binding:
+            reason = _PRESERVED_BRANCH_KEPT if non_main_integration else "merge_unknown"
+            skipped.append({**record, "reason": reason})
+            return
+        current_tip = _observe_branch_tip(root, branch)
+        if authorized_tip != observed_tip or current_tip != authorized_tip:
+            if authority is not None and current_tip is not None and current_tip != authorized_tip:
+                entry = {**record, "stage": "branch_delete", "detail": "tip_moved_after_close"}
+                if apply and identity_row is not None and not archived:
+                    entry["reopen"] = _reopen_moved_closed_row(identity_row, handoff_lock_held=True)
+                failed.append(entry)
+            else:
+                reason = "merge_unknown" if current_tip is None else "branch_tip_changed"
+                skipped.append({**record, "reason": reason})
+            return
+        if not apply:
+            would_delete_branch.append(record)
+            return
+        _enqueue_merged_registry_reclaim_candidate(
+            root=root,
+            branch=branch,
+            task_ref=task_ref,
+            lane_id=lane_id,
+            failed=failed,
+            authorized_sha=authorized_tip,
+        )
+        bundle_record: dict[str, object] = {}
+        # The custody lock serializes archive restore through the expected-tip
+        # delete. Reclaim fences are stored on hot rows.
+        deleted, delete_detail = _delete_merged_branch(
+            root,
+            branch,
+            bundle_record=bundle_record,
+            retention_count=bundle_retention_count,
+            expected_tip=authorized_tip,
+            close_authority=None if archived else authority,
+            task_ref=task_ref,
+            lane_id=lane_id,
+            protect_live_task_targets=True,
+            integration_binding=live_main_binding,
+        )
+        if deleted:
+            rollback = {key: bundle_record[key] for key in _BUNDLE_RECORD_FIELDS if key in bundle_record}
+            deleted_branches.append({**record, **rollback, **_reap_fence_release(bundle_record)})
+            failed[:] = [
+                item for item in failed if not (item.get("branch") == branch and item.get("stage") == "branch_delete")
+            ]
+        else:
+            entry = {**record, **bundle_record, "stage": "branch_delete", "detail": delete_detail}
+            if (
+                delete_detail == "tip_moved_after_close"
+                and authority is not None
+                and identity_row is not None
+                and not archived
+            ):
+                entry["reopen"] = _reopen_moved_closed_row(identity_row, handoff_lock_held=True)
+            failed.append(entry)
+
+
 def reap_merged_registry_worktrees(
     *,
     apply: bool = False,
@@ -12820,6 +13932,7 @@ def reap_merged_registry_worktrees(
     min_age_hours: float = _REGISTRY_SWEEP_MIN_AGE_HOURS,
     bundle_retention_count: int = _DEFAULT_BUNDLE_RETENTION_COUNT,
     rowless_only: bool = False,
+    include_terminal_rows: bool = False,
     current_worktree: Path | None = None,
     deadline: float | None = None,
     schedule_candidates: Callable[[Iterable[str]], Iterable[str]] | None = None,
@@ -12828,7 +13941,7 @@ def reap_merged_registry_worktrees(
     """Reclaim merged worktrees and branches found in git itself, not rows.
 
     ``sweep_merged_branches`` lets the rowless arm also delete rowless local refs already
-    contained in ``integration_ref`` (Decision #52476), under its own bounded sub-deadline;
+    contained in ``integration_ref`` and ``main`` (Decision #52476), under its own bounded sub-deadline;
     a sweep cut short reports ``branch_sweep_incomplete`` with the reason.
 
     Candidates come from ``git worktree list --porcelain`` and ``refs/heads``
@@ -12836,13 +13949,17 @@ def reap_merged_registry_worktrees(
     ancestor of ``integration_ref``, is not sitting *on* that ref (a
     never-started lane is trivially an ancestor of the ref it was cut from),
     and was registered at least ``min_age_hours`` ago. ``rowless_only`` is the
-    post-merge hook arm: it admits only clean sibling worktrees with no lane row
-    for either path or branch, an integration-contained tip, and the dedicated
-    ``WORKBAY_ROWLESS_REAP_GRACE_S`` registration grace. Worktree removal reuses the guarded
+    post-merge hook arm: it admits clean worktrees in the sibling or configured per-repo
+    layout with an integration-contained tip. Worktrees with no lane row for their path
+    or branch honor ``WORKBAY_ROWLESS_REAP_GRACE_S``. ``include_terminal_rows`` also admits
+    worktrees whose matching rows are all terminal and outside review custody. Those
+    worktrees skip the registration grace. The opt-in mode and non-main integration sweeps
+    keep worktrees at the integration tip. Worktree removal reuses the guarded
     :func:`_reclaim_lane_worktree` chain (clean, ignored, owner, heartbeat,
     shared-path, flock, removal-time re-probe). Branch deletion runs after —
     and only after — the worktree is gone, always from the integration root,
-    always ``-d``. Live handoff tasks retain their exact worktree and branch;
+    always ``-d``. Non-main sweeps also require proof of containment in local ``main``
+    before deleting a branch. Live handoff tasks retain their exact worktree and branch;
     branches named by non-terminal lane rows are also held. Dry-run by default;
     ordinary failures return structured errors.
     The hook watchdog may unwind the sweep immediately. In the rowless arm,
@@ -12855,19 +13972,22 @@ def reap_merged_registry_worktrees(
     integration branch (``target_branch`` of an in-progress or review handoff
     task) preserves it: an ancestor of that ref, or with zero unlanded
     patch-equivalent commits. Such a worktree is removed with ``preserved_by``
-    set, but its branch is KEPT (``branch_kept: preserved_by_non_main_ref``)
-    because ``-d`` answers only to ``integration_ref``. A branch at the tip of
-    a live ref is ``never_started`` and its worktree is kept. An unreadable
+    set and its branch kept (``branch_kept: preserved_by_non_main_ref``).
+    A branch at the tip of a live ref is ``never_started`` and its worktree is kept. An unreadable
     live-ref list degrades to ``integration_ref`` only, reported as
     ``integration_refs_degraded``. The hook arm instead stops on that degradation
     and passes its absolute monotonic ``deadline`` through SQLite and git waits.
     """
+    if include_terminal_rows and not rowless_only:
+        raise ValueError("include_terminal_rows=True requires rowless_only=True")
+
     reclaimed: list[dict[str, object]] = []
     would_reclaim: list[dict[str, object]] = []
     deleted_branches: list[dict[str, object]] = []
     would_delete_branch: list[dict[str, object]] = []
     skipped: list[dict[str, object]] = []
     failed: list[dict[str, object]] = []
+    kept_branches: set[str] = set()
     rowless_index_token: contextvars.Token[_RowlessLaneRowIndex | None] | None = None
     integration_refs_degraded: str | None = None
     removal_intents: list[dict[str, object]] = []
@@ -12952,13 +14072,29 @@ def reap_merged_registry_worktrees(
             if current_resolved not in resolved_registry_paths.values():
                 return result(ok=False, error="rowless_current_worktree_unknown")
             rowless_index_token = _ROWLESS_LANE_ROW_INDEX.set(_load_rowless_lane_row_index())
-        root_parent = Path(root_resolved).parent
-        rowless_grace_s = _rowless_reap_grace_seconds() if rowless_only else 0.0
-        checked_out = {str(entry.get("branch")) for entry in registry if entry.get("branch")}
         extra_refs, integration_refs_degraded = _live_task_integration_refs(root, integration_ref)
         _registry_reap_remaining()
         if rowless_only and integration_refs_degraded:
             return result(ok=False, error=integration_refs_degraded)
+        root_path = Path(root_resolved)
+        allowed_parents: set[Path] = {root_path.parent}
+        if rowless_only:
+            with suppress(worktree_root.WorktreeRootError, OSError):
+                configured = worktree_root.configured_root(root)
+                if configured is not None:
+                    canonical_configured = Path(os.path.realpath(configured, strict=True))
+                    per_repo_dir = canonical_configured / Path(root_resolved).name
+                    if (
+                        per_repo_dir.parent == canonical_configured
+                        and not per_repo_dir.is_symlink()
+                        and Path(os.path.realpath(per_repo_dir, strict=True)) == per_repo_dir
+                    ):
+                        allowed_parents.add(per_repo_dir)
+        rowless_grace_s = _rowless_reap_grace_seconds() if rowless_only else 0.0
+        checked_out = {str(entry.get("branch")) for entry in registry if entry.get("branch")}
+        integration_name = _recorded_branch_short_name(integration_ref)
+        non_main_integration = integration_name != _RECLAIM_INTEGRATION_REF
+        main_binding = _direct_local_main_binding(root) if non_main_integration else None
         root_branch: str | None = None
         for entry in registry:
             entry_path = str(entry.get("path"))
@@ -12984,13 +14120,16 @@ def reap_merged_registry_worktrees(
                 rowless_index = _ROWLESS_LANE_ROW_INDEX.get()
                 if rowless_index is not None:
                     rowless_index.resolved_worktree_paths[path] = resolved_path
+                resolved_worktree = Path(resolved_path)
                 if resolved_path == root_resolved or (
-                    rowless_only and resolved_path in (current_resolved, cwd_resolved)
+                    rowless_only
+                    and (resolved_path in (current_resolved, cwd_resolved) or resolved_worktree in root_path.parents)
                 ):
                     if rowless_only:
                         skipped.append({**record, "reason": "keep:rowless_protected_worktree"})
                     continue
-                if rowless_only and Path(resolved_path).parent != root_parent:
+                outside_allowed_parents = rowless_only and resolved_worktree.parent not in allowed_parents
+                if outside_allowed_parents and not include_terminal_rows:
                     skipped.append({**record, "reason": "keep:rowless_outside_sibling_prefix"})
                     continue
                 if entry.get("detached") or not branch:
@@ -12998,32 +14137,57 @@ def reap_merged_registry_worktrees(
                     skipped.append({**record, "reason": reason})
                     continue
                 branch = str(branch)
-                if branch == integration_ref or branch == root_branch:
+                if branch in (integration_name, _RECLAIM_INTEGRATION_REF, root_branch):
                     reason = "keep:rowless_integration_branch" if rowless_only else "integration_branch"
                     skipped.append({**record, "reason": reason})
                     continue
                 if review_hold := _generic_review_deferral(root, branch):
                     skipped.append({**record, "reason": "keep:review_stage", "detail": review_hold})
                     continue
+                is_terminal_row = False
+                task_ref: str | None = None
+                lane_id: str | None = None
                 if rowless_only:
-                    no_row, row_detail = _rowless_lane_row_verdict(path, branch)
-                    if no_row is None:
-                        failed.append({**record, "stage": "rowless_row_probe", "detail": row_detail})
-                        continue
-                    if not no_row:
-                        skipped.append({**record, "reason": "keep:rowless_has_row", "detail": row_detail})
-                        continue
+                    ownership = _classify_registry_worktree_ownership(
+                        path, branch, include_terminal_rows=include_terminal_rows
+                    )
+                    match ownership:
+                        case _RegistryOwnershipVerdict("unknown_hold", detail):
+                            failed.append({**record, "stage": "rowless_row_probe", "detail": detail})
+                            continue
+                        case _RegistryOwnershipVerdict("active_or_review_owned", detail):
+                            skipped.append({**record, "reason": "keep:rowless_has_row", "detail": detail})
+                            continue
+                        case _RegistryOwnershipVerdict("unowned_rowless") if outside_allowed_parents:
+                            skipped.append({**record, "reason": "keep:rowless_outside_sibling_prefix"})
+                            continue
+                        case _RegistryOwnershipVerdict("unowned_rowless"):
+                            pass
+                        case _RegistryOwnershipVerdict("terminal_owned", task_ref=task_ref, lane_id=lane_id):
+                            if outside_allowed_parents and not resolved_worktree.is_dir():
+                                skipped.append({**record, "reason": "keep:rowless_outside_sibling_prefix"})
+                                continue
+                            is_terminal_row = True
+                        case _:
+                            failed.append(
+                                {**record, "stage": "rowless_row_probe", "detail": "unknown_registry_ownership"}
+                            )
+                            continue
                     landed, landed_detail = _rowless_worktree_landed_verdict(
                         repo_root=root,
                         branch=branch,
                         worktree_path=path,
                         integration_ref=integration_ref,
+                        keep_integration_tip=include_terminal_rows,
                     )
                     if landed is None:
                         failed.append({**record, "stage": "rowless_merge_probe", "detail": landed_detail})
                         continue
+                    if landed_detail == "never_started":
+                        skipped.append({**record, "reason": "keep:rowless_never_started"})
+                        continue
                     if not landed:
-                        # Not contained in main: a live task integration branch may still preserve it.
+                        # A live task integration branch can also preserve the lane.
                         preserved_by, preserve_reason, preserve_detail = _preserving_integration_ref(
                             repo_root=root,
                             branch=branch,
@@ -13050,22 +14214,23 @@ def reap_merged_registry_worktrees(
                     if not clean:
                         skipped.append({**record, "reason": "keep:rowless_dirty", "detail": clean_detail})
                         continue
-                    age_hours = _worktree_registration_age_hours(path)
-                    if age_hours is None or age_hours * 3600.0 < rowless_grace_s:
-                        age_detail = (
-                            "registration_age_unknown"
-                            if age_hours is None
-                            else f"age_s={age_hours * 3600.0:.1f} grace_s={rowless_grace_s:g}"
-                        )
-                        skipped.append({**record, "reason": "keep:rowless_grace", "detail": age_detail})
-                        continue
+                    if not is_terminal_row:
+                        age_hours = _worktree_registration_age_hours(path)
+                        if age_hours is None or age_hours * 3600.0 < rowless_grace_s:
+                            age_detail = (
+                                "registration_age_unknown"
+                                if age_hours is None
+                                else f"age_s={age_hours * 3600.0:.1f} grace_s={rowless_grace_s:g}"
+                            )
+                            skipped.append({**record, "reason": "keep:rowless_grace", "detail": age_detail})
+                            continue
                 else:
                     if review_hold := _generic_review_deferral(root, branch):
                         skipped.append({**record, "reason": "keep:review_stage", "detail": review_hold})
                         continue
                     merged = _branch_merged_into_integration(root, branch, integration_ref)
                     if merged is False:
-                        # Not contained in main: a live task integration branch may still preserve it.
+                        # A live task integration branch can also preserve the lane.
                         preserved_by, preserve_reason, preserve_detail = _preserving_integration_ref(
                             repo_root=root,
                             branch=branch,
@@ -13131,21 +14296,24 @@ def reap_merged_registry_worktrees(
                     reason = "keep:rowless_live_owner" if rowless_only else custody_refusal
                     skipped.append({**record, "reason": reason, "detail": custody_detail})
                     continue
-                try:
-                    task_ref, lane_id = _row_identity_for_worktree_path(path)
-                except Exception:  # noqa: BLE001 — an unreadable row never authorizes removal
-                    failed.append({**record, "stage": "close_authority", "detail": "lane_row_read_failed"})
-                    continue
+                if not rowless_only or (is_terminal_row and task_ref is None):
+                    try:
+                        task_ref, lane_id = _row_identity_for_worktree_path(path)
+                    except Exception:  # noqa: BLE001 — an unreadable row never authorizes removal
+                        failed.append({**record, "stage": "close_authority", "detail": "lane_row_read_failed"})
+                        continue
                 if lane_id is None:
                     lane_id = f"registry-{Path(path).name}"
-                # A branch kept for a live non-main ref is never queued. Any other removal
-                # records its branch hand-off in the removal intent before ``git worktree
-                # remove``, so an interruption after the remove still queues the branch.
+                # Pass local main's binding to the removal. The exact tip in its intent
+                # determines whether recovery can queue this branch after interruption.
                 handoff = (
                     None
                     if preserved_by
                     else _RegistryBranchHandoff(
-                        *_registry_reclaim_queue_identity(task_ref, lane_id, branch), branch=branch
+                        *_registry_reclaim_queue_identity(task_ref, lane_id, branch),
+                        branch=branch,
+                        require_main_containment=non_main_integration,
+                        main_binding=main_binding,
                     )
                 )
                 handoff_token = _REGISTRY_BRANCH_HANDOFF.set(handoff)
@@ -13160,15 +14328,18 @@ def reap_merged_registry_worktrees(
                         task_ref=task_ref,
                         lane_id=lane_id,
                         allow_rowless_work_complete=rowless_only,
+                        terminal_registry_row=is_terminal_row,
+                        keep_integration_tip=include_terminal_rows,
                         preserving_ref=preserved_by,
                     )
                 finally:
                     _REGISTRY_BRANCH_HANDOFF.reset(handoff_token)
                 record = {**record, **_worktree_reclaim_release_fields(detail)}
-                # A worktree preserved only by a live task ref leaves its branch alone:
-                # ``-d`` answers to the integration root's main ancestry, not to that ref.
+                keep_branch_by = preserved_by
+                if non_main_integration and (handoff is None or handoff.authorized_sha is None):
+                    keep_branch_by = keep_branch_by or integration_ref
                 kept_fields: dict[str, object] = (
-                    {"preserved_by": preserved_by, "branch_kept": _PRESERVED_BRANCH_KEPT} if preserved_by else {}
+                    {"preserved_by": keep_branch_by, "branch_kept": _PRESERVED_BRANCH_KEPT} if keep_branch_by else {}
                 )
                 if outcome == "would_reclaim":
                     attributed_record = {
@@ -13193,6 +14364,7 @@ def reap_merged_registry_worktrees(
                     # in this same run instead of waiting for the next tick.
                     checked_out.discard(branch)
                     if kept_fields:
+                        kept_branches.add(branch)
                         continue
                     # The close authority binds the branch delete as it does on the
                     # branch-only arm. The worktree is already gone, so a refusal leaves
@@ -13204,6 +14376,11 @@ def reap_merged_registry_worktrees(
                         failed.append({**record, "stage": "close_authority", "detail": authority_refusal})
                         continue
                     authorized_tip = None if authority is None else str(authority["authorized_tip"])
+                    if handoff is not None and handoff.authorized_sha is not None:
+                        if authorized_tip not in (None, handoff.authorized_sha):
+                            failed.append({**record, "stage": "close_authority", "detail": "authority_mismatch"})
+                            continue
+                        authorized_tip = handoff.authorized_sha
                     if handoff is None or not handoff.queued:
                         _enqueue_merged_registry_reclaim_candidate(
                             root=root,
@@ -13225,6 +14402,7 @@ def reap_merged_registry_worktrees(
                         task_ref=task_ref,
                         lane_id=lane_id,
                         protect_live_task_targets=True,
+                        integration_binding=main_binding,
                     )
                     rollback = {key: bundle_record[key] for key in _BUNDLE_RECORD_FIELDS if key in bundle_record}
                     if rollback:
@@ -13235,9 +14413,11 @@ def reap_merged_registry_worktrees(
                         deleted_branches.append({**record, **rollback, **_reap_fence_release(bundle_record)})
                     else:
                         entry = {**record, **bundle_record, "stage": "branch_delete", "detail": delete_detail}
-                        if delete_detail == "tip_moved_after_close" and identity_row is not None:
+                        if delete_detail == "tip_moved_after_close" and authority is not None and identity_row is not None:
                             entry["reopen"] = _reopen_moved_closed_row(identity_row)
                         failed.append(entry)
+                elif is_terminal_row and outcome == "refused_rowless_row_unknown":
+                    failed.append({**record, "stage": "rowless_row_probe", "detail": detail})
                 else:
                     rowless_reasons = {
                         "refused_dirty": "keep:rowless_dirty",
@@ -13272,6 +14452,7 @@ def reap_merged_registry_worktrees(
                     would_delete_branch=would_delete_branch,
                     skipped=skipped,
                     failed=failed,
+                    kept_branches=frozenset(kept_branches),
                     schedule_candidates=_rowless_branch_scheduler(root, deadline)
                     if schedule_candidates is not None
                     else None,
@@ -13280,26 +14461,48 @@ def reap_merged_registry_worktrees(
                     sweep_extra["branch_sweep_incomplete"] = incomplete
             return result(skipped_counts=_registry_skip_counts(skipped), **sweep_extra)
 
-        heads = _run_reclaim_command(
-            ["git", "-C", str(root), "for-each-ref", "--format=%(refname:short)", "refs/heads"]
-        )
+        prefix = "refs/heads/"
+        heads = _run_reclaim_command(["git", "-C", str(root), "for-each-ref", "--format=%(refname)", prefix])
         if heads is not None and getattr(heads, "returncode", None) == 0:
-            for branch in _probe_command_stdout(heads).splitlines():
-                branch = branch.strip()
+            sweep_main_binding = None
+            if non_main_integration:
+                integration_oid = _reclaim_rev_parse(root, integration_ref)
+            else:
+                sweep_main_binding = _direct_local_main_binding(root)
+                integration_oid = sweep_main_binding[1] if sweep_main_binding is not None else None
+            for ref in _probe_command_stdout(heads).splitlines():
+                if not ref.startswith(prefix):
+                    continue
+                branch = ref.removeprefix(prefix)
                 record = {"worktree_path": None, "branch": branch}
                 try:
-                    if not branch:
+                    if not branch or branch in kept_branches:
                         continue
                     if any(str(item.get("branch")) == branch for item in deleted_branches):
                         continue
-                    if branch == integration_ref or branch == root_branch:
+                    if branch in (integration_name, _RECLAIM_INTEGRATION_REF, root_branch):
                         skipped.append({**record, "reason": "integration_branch"})
                         continue
-                    merged = _branch_merged_into_integration(root, branch, integration_ref)
+                    observed_tip = _observe_branch_tip(root, branch)
+                    if observed_tip is None or integration_oid is None:
+                        skipped.append({**record, "reason": "merge_unknown"})
+                        continue
+                    merged = _reclaim_oid_is_ancestor(root, observed_tip, integration_oid)
                     if merged is not True:
                         skipped.append({**record, "reason": "unmerged" if merged is False else "merge_unknown"})
                         continue
-                    open_row, open_detail = _open_lane_row_names_branch(branch)
+                    live_main_binding = _direct_local_main_binding(root)
+                    if non_main_integration:
+                        if (
+                            live_main_binding is None
+                            or _reclaim_oid_is_ancestor(root, observed_tip, live_main_binding[1]) is not True
+                        ):
+                            skipped.append({**record, "reason": _PRESERVED_BRANCH_KEPT})
+                            continue
+                    elif live_main_binding is None or live_main_binding != sweep_main_binding:
+                        skipped.append({**record, "reason": "merge_unknown"})
+                        continue
+                    open_row, open_detail = _open_lane_row_names_branch(ref)
                     if open_row is None:
                         failed.append(
                             {
@@ -13318,12 +14521,12 @@ def reap_merged_registry_worktrees(
                             }
                         )
                         continue
-                    try:
-                        task_ref, lane_id = _row_identity_for_branch(branch)
-                    except Exception:  # noqa: BLE001 — an unreadable row never authorizes deletion
-                        failed.append({**record, "stage": "close_authority", "detail": "lane_row_read_failed"})
-                        continue
                     if branch in checked_out:
+                        try:
+                            task_ref, lane_id = _row_identity_for_branch(ref)
+                        except Exception:  # noqa: BLE001 — unreadable custody cannot attribute the skip
+                            failed.append({**record, "stage": "close_authority", "detail": "lane_row_read_failed"})
+                            continue
                         skipped.append({**record, "reason": "skipped_checked_out"})
                         if apply:
                             _enqueue_merged_registry_reclaim_skip(
@@ -13333,57 +14536,22 @@ def reap_merged_registry_worktrees(
                                 lane_id=lane_id,
                                 failed=failed,
                                 reason="skipped_checked_out",
+                                authorized_sha=observed_tip,
                             )
                         continue
-                    # A closed row's authorized tip binds the delete. A rowless
-                    # or legacy branch has no authority, so it keeps today's path.
-                    identity_row, authority, authority_refusal = _durable_close_authority(
-                        task_ref=task_ref, lane_id=lane_id
-                    )
-                    if authority_refusal:
-                        failed.append({**record, "stage": "close_authority", "detail": authority_refusal})
-                        continue
-                    custody_refusal, custody_detail = _live_task_target_refusal(root, branch)
-                    if custody_refusal:
-                        skipped.append({**record, "reason": custody_refusal, "detail": custody_detail})
-                        continue
-                    if not apply:
-                        would_delete_branch.append(record)
-                        continue
-                    authorized_tip = None if authority is None else str(authority["authorized_tip"])
-                    _enqueue_merged_registry_reclaim_candidate(
-                        root=root,
-                        branch=branch,
-                        task_ref=task_ref,
-                        lane_id=lane_id,
-                        failed=failed,
-                        authorized_sha=authorized_tip,
-                    )
-                    bundle_record = {}
-                    deleted, delete_detail = _delete_merged_branch(
+                    _reclaim_full_sweep_branch(
                         root,
                         branch,
-                        bundle_record=bundle_record,
-                        retention_count=bundle_retention_count,
-                        expected_tip=authorized_tip,
-                        close_authority=authority,
-                        task_ref=task_ref,
-                        lane_id=lane_id,
-                        protect_live_task_targets=True,
+                        apply=apply,
+                        observed_tip=observed_tip,
+                        live_main_binding=live_main_binding,
+                        non_main_integration=non_main_integration,
+                        bundle_retention_count=bundle_retention_count,
+                        deleted_branches=deleted_branches,
+                        would_delete_branch=would_delete_branch,
+                        skipped=skipped,
+                        failed=failed,
                     )
-                    rollback = {key: bundle_record[key] for key in _BUNDLE_RECORD_FIELDS if key in bundle_record}
-                    if deleted:
-                        deleted_branches.append({**record, **rollback, **_reap_fence_release(bundle_record)})
-                        failed[:] = [
-                            item
-                            for item in failed
-                            if not (item.get("branch") == branch and item.get("stage") == "branch_delete")
-                        ]
-                    else:
-                        entry = {**record, **bundle_record, "stage": "branch_delete", "detail": delete_detail}
-                        if delete_detail == "tip_moved_after_close" and identity_row is not None:
-                            entry["reopen"] = _reopen_moved_closed_row(identity_row)
-                        failed.append(entry)
                 except Exception as exc:  # noqa: BLE001 — per-entry degrade
                     failed.append({**record, "stage": "branch", "detail": str(exc)})
         else:

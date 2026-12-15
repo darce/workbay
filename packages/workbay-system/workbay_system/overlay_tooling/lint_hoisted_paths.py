@@ -29,7 +29,6 @@ ALLOWED_RULES_BY_PATH: dict[str, set[str]] = {
     ".github/hooks/guard-main-branch.py": {"brittle-file-parent-walk"},
     ".github/hooks/guard-worktree-drift.py": {"brittle-file-parent-walk"},
     "scripts/hooks/_worktree_drift.py": {"brittle-file-parent-walk"},
-    "scripts/hooks/lint-dashboard-txt.py": {"brittle-file-parent-walk"},
     "scripts/hooks/lint-expected-revision.py": {"brittle-file-parent-walk"},
     "scripts/hooks/lint-no-inline-python-heredoc.py": {"brittle-file-parent-walk"},
 }

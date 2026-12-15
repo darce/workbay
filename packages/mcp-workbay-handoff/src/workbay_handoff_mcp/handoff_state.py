@@ -6,6 +6,8 @@ Contains set_handoff_state and get_handoff_state.
 from __future__ import annotations
 
 import sqlite3
+from contextlib import ExitStack
+from contextvars import ContextVar
 from dataclasses import dataclass
 
 from .concept_embed_hook import embed_concept_on_write
@@ -34,10 +36,10 @@ from .read_profiles import (
     resolve_state_shape,
     state_shape_payload,
 )
+from .runtime import RuntimeNotConfiguredError
 from .shared_db_utils import _fetch_handoff_rows
 from .shared_primitives import (
     HANDOFF_ACTIVE_STATUSES,
-    LIVE_ACTIVE_STATUSES,
     RATIONALE_HARD_LIMIT_CHARS,
     RATIONALE_SOFT_LIMIT_CHARS,
     SLICE_COMPLETE_HARD_LIMIT_CHARS,
@@ -67,6 +69,32 @@ from .write_contracts import registry_export as _write_contracts_registry_export
 # and expected_revision is omitted, the write auto-adopts the row's current
 # revision inside the open transaction. All other updates keep the fence.
 REVISION_OPTIONAL_FIELDS = frozenset({"focus", "task_plan_path"})
+_REQUIRE_LIVE_CUSTODY_LOCK = ContextVar("require_live_custody_lock", default=False)
+
+
+class _LiveCustodyLockRequired(Exception):
+    """Roll back an archive-path attempt that encountered a live row."""
+
+
+def _ensure_task_active_generations(conn: sqlite3.Connection) -> None:
+    """Install generation tracking inside the caller's write transaction."""
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS task_active_generations (
+            task_ref TEXT PRIMARY KEY NOT NULL,
+            generation INTEGER NOT NULL CHECK (typeof(generation) = 'integer' AND generation > 0)
+        )"""
+    )
+    # Keep the counter after deletion. The triggers cover every SQL writer,
+    # including archive/restore and direct replacement of a live row.
+    for event, row in (("INSERT", "NEW"), ("DELETE", "OLD")):
+        conn.execute(
+            f"""CREATE TRIGGER IF NOT EXISTS handoff_state_generation_{event.lower()}
+                AFTER {event} ON handoff_state WHEN {row}.task_ref IS NOT NULL
+                BEGIN
+                    INSERT INTO task_active_generations (task_ref, generation) VALUES ({row}.task_ref, 1)
+                    ON CONFLICT(task_ref) DO UPDATE SET generation = generation + 1;
+                END"""
+        )
 
 
 def set_handoff_state(
@@ -123,6 +151,7 @@ def set_handoff_state(
     # Resolve actor/git context outside the write lock, then re-read the task and
     # archive rows under BEGIN IMMEDIATE. This keeps external resolution out of
     # SQLite's RESERVED window while making the create fence atomic with INSERT.
+    from . import lanes_custody  # noqa: PLC0415
     from .core import MAX_OPTIMISTIC_REVISION_ATTEMPTS  # noqa: PLC0415
     from .lane_landing_proof import LANDING_PROBE_STALE, probe_task_landing  # noqa: PLC0415
 
@@ -149,31 +178,37 @@ def set_handoff_state(
         if status == "done" and task_row is not None and str(task_row["status"]) != "done":
             with _get_db_connection() as conn:
                 landing_probe = probe_task_landing(conn, str(task_row["task_ref"]))
-        with _get_db_connection(begin_immediate=True) as conn:
-            fenced_binding = _fence_producer_binding(
-                conn,
-                task_ref=task_ref,
-                target_branch=target_branch,
-                target_worktree_path=target_worktree_path,
-                prepared_target=prepared_target,
-                binding=producer_binding,
-            )
-            result = _set_handoff_state_with_conn(
-                conn,
-                task_ref=task_ref,
-                objective=objective,
-                focus=focus,
-                status=status,
-                expected_revision=expected_revision,
-                actor=actor,
-                target_branch=target_branch,
-                target_worktree_path=target_worktree_path,
-                task_plan_path=task_plan_path,
-                event_id=event_id,
-                resolved_ctx=resolved_ctx,
-                producer_binding=fenced_binding,
-                landing_probe=landing_probe,
-            )
+        with ExitStack() as custody:
+            try:
+                if not lanes_custody._status_write_holds_custody(task_ref):
+                    custody.enter_context(lanes_custody._branch_open_lock(lanes_custody.LANE_CUSTODY_LOCK_TIMEOUT_S))
+            except (lanes_custody._LockBusy, OSError, RuntimeNotConfiguredError) as exc:
+                return lanes_custody._handoff_write_lock_refusal(task_ref, exc)
+            with _get_db_connection(begin_immediate=True) as conn:
+                fenced_binding = _fence_producer_binding(
+                    conn,
+                    task_ref=task_ref,
+                    target_branch=target_branch,
+                    target_worktree_path=target_worktree_path,
+                    prepared_target=prepared_target,
+                    binding=producer_binding,
+                )
+                result = _set_handoff_state_with_conn(
+                    conn,
+                    task_ref=task_ref,
+                    objective=objective,
+                    focus=focus,
+                    status=status,
+                    expected_revision=expected_revision,
+                    actor=actor,
+                    target_branch=target_branch,
+                    target_worktree_path=target_worktree_path,
+                    task_plan_path=task_plan_path,
+                    event_id=event_id,
+                    resolved_ctx=resolved_ctx,
+                    producer_binding=fenced_binding,
+                    landing_probe=landing_probe,
+                )
         data = result.get("data") if isinstance(result, dict) else None
         if not (
             result.get("ok") is False
@@ -183,26 +218,6 @@ def set_handoff_state(
         ):
             break
     if result.get("ok"):
-        from .current_task_rendering import (  # noqa: PLC0415
-            _write_per_task_projection,
-            _write_workspace_summary_current_task_json,
-        )
-
-        scope = result.get("scope") if isinstance(result, dict) else None
-        projected_task_ref = scope.get("task_ref") if isinstance(scope, dict) else task_ref
-        _write_per_task_projection(str(projected_task_ref or task_ref))
-        # Identity fields (target_branch / target_worktree_path) and terminal
-        # status transitions must flush CURRENT_TASK.json unconditionally so the
-        # snapshot cannot advertise a prior task's branch/worktree or a task
-        # that has left LIVE_ACTIVE_STATUSES [OBS-08][ARCH-13]. Routine
-        # mid-lifecycle (live-to-live) writes stay derive-on-read gated.
-        # Terminal gate mirrors import_export.update_task_status.
-        if (
-            target_branch is not None
-            or target_worktree_path is not None
-            or (status is not None and status not in LIVE_ACTIVE_STATUSES)
-        ):
-            _write_workspace_summary_current_task_json(unconditional=True)
         # Embed objective/focus after the row committed (best-effort).
         # None params (e.g. a status-only update) are a no-op, so unchanged text
         # never re-embeds. task_plan_path is deliberately not embedded: it is
@@ -293,6 +308,12 @@ def _set_handoff_state_with_conn(
     producer_binding: ProducerBinding | None = None,
     landing_probe: LandingProbe | None = None,
 ) -> dict:
+    if _REQUIRE_LIVE_CUSTODY_LOCK.get():
+        from . import lanes_custody  # noqa: PLC0415
+
+        if not lanes_custody.is_custody_lock_held():
+            raise _LiveCustodyLockRequired
+
     if resolved_ctx is None:
         task_row = _get_handoff_row_for_task(conn, task_ref)
         resolved_ctx = _resolve_write_actor(
@@ -435,6 +456,7 @@ def _mutate_handoff_state_with_conn(
         effective_target_worktree_path = target_worktree_path
 
         def insert_state(connection):
+            _ensure_task_active_generations(connection)
             connection.execute(
                 """
                 INSERT INTO handoff_state (

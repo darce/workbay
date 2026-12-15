@@ -18,7 +18,7 @@ set -euo pipefail
 
 REF="${1:-}"
 if [[ -z "${REF}" ]]; then
-  echo "usage: $0 <git-ref-or-tag>   e.g.  $0 v0.1.55" >&2
+  echo "usage: $0 <git-ref-or-tag>   e.g.  $0 v0.2.8" >&2
   exit 2
 fi
 

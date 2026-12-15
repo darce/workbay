@@ -36,6 +36,15 @@ from workbay_orchestrator_mcp.orchestration.remote_job_ledger import (
     UNIT_DEAD_NO_RECEIPT,
     remote_status_state,
 )
+from workbay_orchestrator_mcp.orchestration.remote_job_ledger import (
+    is_adapter_custody_job as _is_adapter_custody_job,
+)
+from workbay_orchestrator_mcp.orchestration.remote_job_ledger import (
+    is_non_native_a2a_job as _is_non_native_a2a_job,
+)
+from workbay_orchestrator_mcp.orchestration.remote_job_ledger import (
+    is_synchronous_adapter_custody_job as _is_synchronous_adapter_custody_job,
+)
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -3405,9 +3414,9 @@ def _reap_blocked_lanes_maintenance(ctx: OrchestratorContext) -> None:
 
     Arm 1 runs the widened non-terminal sweep (not only aged blocked lanes): any
     non-terminal status whose worktree is gone and branch is merged/deleted can
-    close to ``closed_stale``. The AGING report is still read-only on the
-    dashboard; this is the write side on the same lane-heartbeat cadence that
-    already polls merge-ready lanes.
+    close to ``closed_stale``. The AGING report itself stays read-only; this is
+    the write side on the same lane-heartbeat cadence that already polls
+    merge-ready lanes.
 
     ``apply`` is gated on ``dry_run`` (a dry-run daemon reports would-close only
     and writes nothing). The reaper never raises, but each arm is defensively
@@ -4673,7 +4682,6 @@ def _enqueue_terminal_jobs(
 
 def _complete_remote_wake(ctx: OrchestratorContext, event: Any) -> None:
     """Apply one wake. Raise to leave the cursor unmoved for the next tick."""
-    from workbay_orchestrator_mcp.orchestration import offload_pass  # noqa: PLC0415
     from workbay_orchestrator_mcp.orchestration.remote_job_ledger import (  # noqa: PLC0415
         RemoteCompletionDeferred,
         RemoteJobLedger,
@@ -4682,8 +4690,14 @@ def _complete_remote_wake(ctx: OrchestratorContext, event: Any) -> None:
     ledger = RemoteJobLedger(_remote_job_root(ctx))
     record = ledger.read_job(event.job_id)
     stage = record.get("stage")
+    if _is_adapter_custody_job(record):
+        ctx.log("INFO", "remote_job_wake_skipped_adapter_custody", job_id=event.job_id, stage=stage)
+        return
     if stage == "dead_letter":
         return
+
+    from workbay_orchestrator_mcp.orchestration import offload_pass  # noqa: PLC0415
+
     if stage not in {"done", "completed"}:
         rc = 1 if event.kind == UNIT_DEAD_NO_RECEIPT else event.rc
         lost = event.kind in REMOTE_JOB_LOSS_STATES
@@ -4727,7 +4741,33 @@ def _group_open_remote_jobs(
 ) -> tuple[dict[str, list[str]], dict[str, str]]:
     grouped: dict[str, list[str]] = {}
     pass_by_job: dict[str, str] = {}
+    a2a_warning_prefix = "non_native_a2a:"
+    sync_warning_prefix = "sync_adapter_custody:"
+    active_custody_warning_keys: set[str] = set()
     for record in open_records:
+        if _is_synchronous_adapter_custody_job(record):
+            warning = sync_warning_prefix, "remote_job_status_skipped_sync_adapter_custody"
+        elif _is_non_native_a2a_job(record):
+            warning = a2a_warning_prefix, "remote_job_status_skipped_non_native_a2a"
+        else:
+            warning = None
+        if warning is not None:
+            warning_prefix, warning_event = warning
+            raw_job_id = record.get("job_id")
+            if not isinstance(raw_job_id, str) or not raw_job_id:
+                spec = record.get("spec")
+                raw_job_id = spec.get("job_id") if isinstance(spec, collections.abc.Mapping) else None
+            job_id = raw_job_id if isinstance(raw_job_id, str) else None
+            warning_key = f"{warning_prefix}{job_id or 'unknown'}"
+            active_custody_warning_keys.add(warning_key)
+            _warn_remote_job_once(
+                ctx,
+                warning_key,
+                warning_event,
+                job_id=job_id,
+                stage=record.get("stage"),
+            )
+            continue
         identity = _remote_job_identity(record)
         if identity is None:
             ctx.log("ERROR", "remote_job_status_identity_invalid", error_type="ValueError")
@@ -4735,6 +4775,12 @@ def _group_open_remote_jobs(
         script, job_id, pass_id = identity
         grouped.setdefault(script, []).append(job_id)
         pass_by_job[job_id] = pass_id
+    stale_custody_warning_keys = {
+        key
+        for key in ctx.remote_job_warnings_emitted
+        if key.startswith((a2a_warning_prefix, sync_warning_prefix)) and key not in active_custody_warning_keys
+    }
+    ctx.remote_job_warnings_emitted.difference_update(stale_custody_warning_keys)
     return grouped, pass_by_job
 
 
@@ -4824,16 +4870,14 @@ def _remote_job_poll_body(ctx: OrchestratorContext) -> None:
     pending = _pending_wake_job_ids(ctx, ledger)
     if pending is None:
         return
-    if not open_records and not _wake_backlog(ledger):
-        return
     grouped, pass_by_job = _group_open_remote_jobs(ctx, open_records)
     enqueued, status_calls = _poll_grouped_remote_status(ctx, ledger, grouped, pass_by_job, pending)
     completed_count = _account_remote_wake_drain(ctx, ledger)
-    if open_records or completed_count or enqueued:
+    if pass_by_job or completed_count or enqueued:
         ctx.log(
             "INFO",
             "remote_job_poll",
-            open_jobs=len(open_records),
+            open_jobs=len(pass_by_job),
             status_calls=status_calls,
             enqueued=enqueued,
             completed=completed_count,
@@ -4848,7 +4892,7 @@ def _complete_remote_wake_for(ctx: OrchestratorContext):
 
 
 def _remote_job_poll_phase(ctx: OrchestratorContext) -> None:
-    """One batched status for every open remote job, then a bounded completion drain.
+    """Batch native SSH job status, then perform a bounded completion drain.
 
     An empty ledger does no remote work. A completion-handler failure is logged
     with its exception type and leaves the wake cursor where ``drain_wake``
@@ -5241,7 +5285,6 @@ def _build_orchestrator_context(
     runtime = RuntimeConfig.for_repo(
         orchestrator_root,
         state_dir=state_dir,
-        current_task_path=orchestrator_root / "CURRENT_TASK.json",
         exports_dir=state_dir / "exports",
     )
     configure_runtime(runtime)
@@ -5297,7 +5340,6 @@ def _build_remote_jobs_context(
     runtime = RuntimeConfig.for_repo(
         orchestrator_root,
         state_dir=state_dir,
-        current_task_path=orchestrator_root / "CURRENT_TASK.json",
         exports_dir=state_dir / "exports",
     )
     configure_runtime(runtime)
@@ -6049,7 +6091,6 @@ def _build_maintenance_context(
         RuntimeConfig.for_repo(
             orchestrator_root,
             state_dir=state_dir,
-            current_task_path=orchestrator_root / "CURRENT_TASK.json",
             exports_dir=state_dir / "exports",
         )
     )
@@ -6311,7 +6352,6 @@ def _startup_reconcile_worker_main() -> int:
             RuntimeConfig.for_repo(
                 orchestrator_root,
                 state_dir=state_dir,
-                current_task_path=orchestrator_root / "CURRENT_TASK.json",
                 exports_dir=state_dir / "exports",
             )
         )
@@ -6375,7 +6415,6 @@ def main() -> int:
         runtime = RuntimeConfig.for_repo(
             orchestrator_root,
             state_dir=state_dir,
-            current_task_path=orchestrator_root / "CURRENT_TASK.json",
             exports_dir=state_dir / "exports",
         )
         configure_runtime(runtime)

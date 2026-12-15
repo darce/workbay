@@ -15,7 +15,7 @@ import subprocess
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import tomlkit
 import yaml
@@ -25,6 +25,13 @@ from workbay_protocol import (
     HARNESS_CONTRACT_RELPATH,
     RUNTIME_ROOT_DIRNAME,
 )
+
+from workbay_bootstrap.state_machine_projection import project_registry_to_harnesses
+
+if TYPE_CHECKING:
+    # Imported lazily at runtime (inside each ``compile_permissions``) so this
+    # module keeps its cycle-free, lightweight import boundary.
+    from workbay_bootstrap.harness_permissions import PermissionProjectionResult
 
 # Structural plugin/marketplace/owner names route the brand slug through the SSOT
 # so a future rebrand is a one-line constant edit (matches the generator's
@@ -125,6 +132,12 @@ def plugin_tree_out(target: Path, kind: str) -> Path:
     return _plugin_tree_out(target, kind)
 
 
+def state_machine_registry_harness_dirs(target: Path) -> dict[str, Path]:
+    """Return the effective plugin directories, including Copilot for VS Code."""
+    effective = plugin_tree_out(target, "effective")
+    return {key: effective / key for key in ("claude", "codex", "cursor", "copilot", "grok", "agy")}
+
+
 def relative_plugin_tree_path(kind: str, harness: str) -> str:
     from workbay_bootstrap.surfaces import relative_plugin_tree_path as _relative
 
@@ -150,6 +163,18 @@ def plugin_activation_row(clone: Path, harness_key: str) -> dict[str, Any] | Non
     return None
 
 
+def permission_projection_row(clone: Path, harness_key: str) -> dict[str, Any] | None:
+    """Return the contract ``permission_projection`` row for ``harness_key``, if declared."""
+    protocol = load_harness_protocol(clone)
+    capabilities = protocol.get("harness_capabilities") or {}
+    block = capabilities.get("permission_projection") or {}
+    rows = block.get("rows") or []
+    for row in rows:
+        if isinstance(row, dict) and row.get("harness_key") == harness_key:
+            return row
+    return None
+
+
 class HarnessAdapter(Protocol):
     key: str
     tree_dir_name: str
@@ -162,6 +187,9 @@ class HarnessAdapter(Protocol):
     def pin_surfaces(self, ctx: HarnessContext, *, write_json: Any, deep_merge: Any) -> list[dict[str, str]]: ...
     def activation_step(self, ctx: HarnessContext) -> dict[str, str]: ...
     def materialization(self, ctx: HarnessContext) -> tuple[dict[str, str], dict[str, str]] | None: ...
+    def compile_permissions(
+        self, policy: Any, *, scope: str | None = None, enabled_mcp_servers: Any = None
+    ) -> PermissionProjectionResult: ...
 
 
 @dataclass(frozen=True)
@@ -264,6 +292,13 @@ class ClaudeHarnessAdapter:
     def materialization(self, ctx: HarnessContext) -> tuple[dict[str, str], dict[str, str]] | None:
         return None
 
+    def compile_permissions(
+        self, policy: Any, *, scope: str | None = None, enabled_mcp_servers: Any = None
+    ) -> PermissionProjectionResult:
+        from workbay_bootstrap.harness_permissions import compile_claude_permissions_projection
+
+        return compile_claude_permissions_projection(policy, scope=scope, enabled_mcp_servers=enabled_mcp_servers)
+
 
 @dataclass(frozen=True)
 class CodexHarnessAdapter:
@@ -332,6 +367,13 @@ class CodexHarnessAdapter:
     def materialization(self, ctx: HarnessContext) -> tuple[dict[str, str], dict[str, str]] | None:
         return None
 
+    def compile_permissions(
+        self, policy: Any, *, scope: str | None = None, enabled_mcp_servers: Any = None
+    ) -> PermissionProjectionResult:
+        from workbay_bootstrap.harness_permissions import compile_codex_permissions_projection
+
+        return compile_codex_permissions_projection(policy, scope=scope, enabled_mcp_servers=enabled_mcp_servers)
+
 
 @dataclass(frozen=True)
 class VscodeHarnessAdapter:
@@ -361,6 +403,13 @@ class VscodeHarnessAdapter:
 
     def materialization(self, ctx: HarnessContext) -> tuple[dict[str, str], dict[str, str]] | None:
         return None
+
+    def compile_permissions(
+        self, policy: Any, *, scope: str | None = None, enabled_mcp_servers: Any = None
+    ) -> PermissionProjectionResult:
+        from workbay_bootstrap.harness_permissions import compile_vscode_permissions_projection
+
+        return compile_vscode_permissions_projection(policy, scope=scope, enabled_mcp_servers=enabled_mcp_servers)
 
 
 @dataclass(frozen=True)
@@ -423,6 +472,13 @@ class CursorHarnessAdapter:
     def materialization(self, ctx: HarnessContext) -> tuple[dict[str, str], dict[str, str]] | None:
         return None
 
+    def compile_permissions(
+        self, policy: Any, *, scope: str | None = None, enabled_mcp_servers: Any = None
+    ) -> PermissionProjectionResult:
+        from workbay_bootstrap.harness_permissions import compile_cursor_permissions_projection
+
+        return compile_cursor_permissions_projection(policy, scope=scope, enabled_mcp_servers=enabled_mcp_servers)
+
 
 @dataclass(frozen=True)
 class GrokHarnessAdapter:
@@ -478,6 +534,13 @@ class GrokHarnessAdapter:
         }
         return surface, config
 
+    def compile_permissions(
+        self, policy: Any, *, scope: str | None = None, enabled_mcp_servers: Any = None
+    ) -> PermissionProjectionResult:
+        from workbay_bootstrap.harness_permissions import compile_grok_permissions_projection
+
+        return compile_grok_permissions_projection(policy, scope=scope, enabled_mcp_servers=enabled_mcp_servers)
+
 
 @dataclass(frozen=True)
 class AgyCliHarnessAdapter:
@@ -514,6 +577,13 @@ class AgyCliHarnessAdapter:
 
     def materialization(self, ctx: HarnessContext) -> tuple[dict[str, str], dict[str, str]] | None:
         return None
+
+    def compile_permissions(
+        self, policy: Any, *, scope: str | None = None, enabled_mcp_servers: Any = None
+    ) -> PermissionProjectionResult:
+        from workbay_bootstrap.harness_permissions import compile_agy_permissions_projection
+
+        return compile_agy_permissions_projection(policy, scope=scope, enabled_mcp_servers=enabled_mcp_servers)
 
 
 HARNESSES: dict[str, HarnessAdapter] = {
@@ -672,6 +742,7 @@ def write_plugin_pins(
 ) -> list[dict[str, str]]:
     from workbay_bootstrap.fsutil import deep_merge, write_json_file
 
+    project_registry_to_harnesses(target, state_machine_registry_harness_dirs(target))
     ctx = HarnessContext(
         target=target,
         clone=clone or target,
@@ -1508,6 +1579,8 @@ def materialize_grok_plugin_symlink(
             f"effective grok plugin tree is missing at {source_root}; "
             "run plugin emission before materializing Grok surfaces"
         )
+    if source_root.resolve().is_relative_to(target.resolve()):
+        project_registry_to_harnesses(target, state_machine_registry_harness_dirs(target))
     if dest_root.exists() and not dest_root.is_symlink():
         surface = {"path": GROK_PLUGIN_DEST.as_posix(), "source": "local"}
         config = {

@@ -107,6 +107,63 @@ def test_venv_python_finds_windows_layout(interp, tmp_path: Path) -> None:
     assert interp._venv_python(str(tmp_path)) == str(win_py)
 
 
+def test_resolver_shares_discovery_with_handler_and_skips_unused_primary(interp, tmp_path, monkeypatch):
+    venv = _make_venv(tmp_path)
+    hooks = tmp_path / "scripts" / "hooks"
+    hooks.mkdir(parents=True)
+    wrapper, handler = hooks / "_run_guard.py", hooks / "example.py"
+    wrapper.write_text("import shared_helper\nimport workbay_protocol\n")
+    handler.write_text("import shared_helper\nimport workbay_handoff_mcp\n")
+    shared = hooks / "shared_helper.py"
+    shared.write_text("import workbay_system\n")
+    monkeypatch.setattr(sys, "argv", [str(wrapper), "--fail-mode=closed", str(handler)])
+    roots, parsed, seen = [], [], set()
+    monkeypatch.setattr(interp, "_git_repo_root", lambda: roots.append(1) or str(tmp_path))
+    monkeypatch.setattr(interp, "_primary_checkout_root", lambda: pytest.fail("unnecessary primary venv probe"))
+    parse = interp.ast.parse
+
+    def count_parse(source, filename, **kwargs):
+        parsed.append(Path(filename))
+        return parse(source, filename=filename, **kwargs)
+
+    def check_origins(**kwargs):
+        seen.update(interp._current_hook_import_names(kwargs["repo_root"]))
+
+    from unittest.mock import Mock
+
+    monkeypatch.setattr(
+        interp,
+        "ast",
+        Mock(wraps=interp.ast, parse=count_parse, Import=interp.ast.Import, ImportFrom=interp.ast.ImportFrom),
+    )
+    monkeypatch.setattr(interp, "_guard_current_hook", check_origins)
+    assert interp.resolve_deps_python() == str(venv)
+    assert len(roots) == 1
+    assert seen == {"workbay_system", "workbay_protocol", "workbay_handoff_mcp"}
+    assert parsed.count(shared.resolve()) == 1
+
+
+def test_hook_anchors_share_one_file_relative_git_probe(interp, tmp_path, monkeypatch):
+    calls = []
+    primary, linked = tmp_path.resolve() / "primary", tmp_path.resolve() / "linked"
+
+    def git(cwd, *args):
+        calls.append((cwd, args))
+        return f"{linked}\n{primary}/.git"
+
+    monkeypatch.setattr(interp, "_git_from_dir", git)
+    assert interp._hook_checkout_anchors() == (str(linked), str(primary))
+    assert calls == [
+        (str(HELPER.resolve().parent), ("rev-parse", "--show-toplevel", "--path-format=absolute", "--git-common-dir"))
+    ]
+
+
+@pytest.mark.parametrize("output", ["", "/only-one", "/first\n/second\n/third", "/first\n--unsupported"])
+def test_incomplete_anchor_probe_trusts_no_paths(interp, monkeypatch, output):
+    monkeypatch.setattr(interp, "_git_from_dir", lambda *_: output)
+    assert interp._hook_checkout_anchors() == ()
+
+
 def test_venv_python_falls_back_to_primary_checkout(interp, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     # git toplevel (a linked worktree) has NO .venv; the primary checkout does.
     worktree = tmp_path / "wt"

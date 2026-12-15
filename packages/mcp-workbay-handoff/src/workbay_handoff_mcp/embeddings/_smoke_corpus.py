@@ -78,11 +78,7 @@ def build_smoke_runtime_corpus(workspace_root: Path) -> tuple[FakeOneHotProvider
     """
     state_dir = workspace_root / ".task-state"
     state_dir.mkdir(parents=True, exist_ok=True)
-    runtime = RuntimeConfig.for_workspace(
-        workspace_root,
-        state_dir=state_dir,
-        current_task_path=workspace_root / "CURRENT_TASK.json",
-    )
+    runtime = RuntimeConfig.for_workspace(workspace_root, state_dir=state_dir)
     mcp_server.configure_runtime(runtime)
     provider = FakeOneHotProvider()
     task_ref = SMOKE_TASK_REF

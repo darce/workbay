@@ -30,7 +30,7 @@ door, use the manual git closure (escape hatch; kept in
 [`docs/CONSUMER.md`](../../docs/CONSUMER.md)):
 
 ```bash
-REF=v0.1.55
+REF=v0.2.8
 R="git+https://github.com/darce/workbay.git@$REF"
 uv tool install --no-sources --force --link-mode copy \
   --with "$R#subdirectory=packages/workbay-protocol" \

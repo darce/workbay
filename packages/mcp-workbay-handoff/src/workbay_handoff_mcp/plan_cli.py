@@ -45,8 +45,6 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Override WORKBAY_HANDOFF_WORKSPACE_ROOT for one invocation.",
     )
     parser.add_argument("--state-dir")
-    parser.add_argument("--current-task-path")
-    parser.add_argument("--dashboard-path")
     sub = parser.add_subparsers(dest="subcommand", required=True)
 
     show = sub.add_parser(

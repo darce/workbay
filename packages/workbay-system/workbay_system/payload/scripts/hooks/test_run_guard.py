@@ -28,6 +28,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -357,7 +358,7 @@ def test_python_handler_spawned_under_deps_interpreter(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     mod = _load_guard()
-    monkeypatch.setattr(mod, "_deps_python", lambda: "/fake/venv/python")
+    monkeypatch.setattr(mod, "_deps_python", lambda **kwargs: "/fake/venv/python")
     monkeypatch.setattr(mod, "_resolve_handler", lambda root, handler: "/abs/guard.py")
     captured: dict = {}
 
@@ -413,6 +414,75 @@ def test_deps_python_fails_open_to_launch_interpreter(
     mod = _load_guard()
     monkeypatch.setattr(mod, "_load_sibling_module", lambda name: None)
     assert mod._deps_python() == sys.executable
+
+
+def test_linked_worktree_batches_interpreter_git_probes(tmp_path: Path) -> None:
+    primary = tmp_path / "primary"
+    primary.mkdir()
+    linked = tmp_path / "linked"
+    for args in (
+        ["init", "-q"],
+        ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "test", "--allow-empty"],
+        ["worktree", "add", "-qd", str(linked)],
+    ):
+        subprocess.run(["git", *args], cwd=primary, check=True, capture_output=True, timeout=15)
+    venv = primary / ".venv"
+    venv.symlink_to(sys.prefix, target_is_directory=True)
+    anchor = _make_workspace(tmp_path)
+    handler = "scripts/hooks/guard-worktree.py"
+    (anchor / handler).write_text("import sys\nprint(sys.executable)\n", encoding="utf-8")
+    trace = tmp_path / "git.jsonl"
+
+    result = _run_wrapper(
+        linked,
+        handler,
+        env_extra={"CLAUDE_PROJECT_DIR": str(anchor), "GIT_TRACE2_EVENT": str(trace)},
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == str(venv / "bin/python")
+    starts = [
+        event["argv"][1:]
+        for event in map(json.loads, trace.read_text(encoding="utf-8").splitlines())
+        if event["event"] == "start"
+    ]
+    root_flags = ["rev-parse", "--show-toplevel", "--path-format=absolute", "--git-common-dir"]
+    assert starts == [
+        ["-C", ".", *root_flags],
+        ["-C", str(WRAPPER.resolve().parent), *root_flags],
+    ]
+
+
+@pytest.mark.parametrize("cwd_changed", [False, True])
+def test_uncertain_worktree_probe_uses_normal_resolver(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cwd_changed: bool,
+) -> None:
+    mod = _load_guard()
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".git").touch()
+    new_cwd = tmp_path / "other"
+    new_cwd.mkdir()
+    calls = []
+
+    def probe(*args):
+        if cwd_changed:
+            monkeypatch.chdir(new_cwd)
+            return f"{tmp_path}\n{tmp_path / 'common'}"
+        return f"{tmp_path}\nrelative-common-dir"
+
+    def resolve(repo_root=None):
+        calls.append((Path.cwd(), repo_root))
+        return sys.executable
+
+    helper = SimpleNamespace(
+        _git_from_dir=probe,
+        _primary_checkout_root=lambda: pytest.fail("unexpected primary lookup"),
+        resolve_deps_python=resolve,
+    )
+    monkeypatch.setattr(mod, "_load_sibling_module", lambda name: helper)
+
+    assert mod._deps_python(batch_worktree_probes=True) == sys.executable
+    assert calls == [(new_cwd if cwd_changed else tmp_path, None)]
 
 
 def _source_query_payload(command: str = "rg foo src/a.py") -> str:
@@ -483,17 +553,87 @@ def _write_codemap_manifest(root: Path, mode: str) -> None:
     )
 
 
+def _write_fresh_codemap_receipt(root: Path) -> None:
+    """Give source-query fixtures a receipt that matches their synthetic HEAD."""
+    subprocess.run(["git", "init", str(root)], check=True, capture_output=True, text=True)
+    subprocess.run(["git", "-C", str(root), "add", ".workbay-bootstrap.json"], check=True)
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=fixture",
+            "-c",
+            "user.email=fixture@example.com",
+            "-C",
+            str(root),
+            "commit",
+            "-m",
+            "fixture manifest",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    head = subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    receipt = root / ".task-state" / "codemap-freshness.json"
+    receipt.parent.mkdir()
+    receipt.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "status": "ok",
+                "repo_root": str(root.resolve()),
+                "verified_head": True,
+                "indexed_sha": head,
+                "last_ok_indexed_sha": head,
+                "generation": 1,
+                "recorded_at": "2026-01-01T00:00:00Z",
+                "reason": None,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
 def _protocol_shim_env(tmp_path: Path, *, capability_mode: str | None) -> dict[str, str]:
-    """Shadow workbay_protocol so the real wrapper loads a missing or raising reader."""
+    """Supply a synthetic protocol import without an untrusted filesystem origin."""
     shim = tmp_path / "workbay-protocol-shim"
-    pkg = shim / "workbay_protocol"
-    pkg.mkdir(parents=True)
-    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    shim.mkdir()
+    bootstrap = """\
+import importlib.machinery
+import sys
+import types
+
+protocol = types.ModuleType("workbay_protocol")
+protocol.__path__ = []
+protocol.__spec__ = importlib.machinery.ModuleSpec("workbay_protocol", loader=None, is_package=True)
+sys.modules["workbay_protocol"] = protocol
+"""
     if capability_mode is not None:
-        (pkg / "capability_mode.py").write_text(capability_mode, encoding="utf-8")
+        bootstrap += (
+            "capability_mode = types.ModuleType('workbay_protocol.capability_mode')\n"
+            f"exec({capability_mode!r}, capability_mode.__dict__)\n"
+            "sys.modules['workbay_protocol.capability_mode'] = capability_mode\n"
+        )
+    (shim / "sitecustomize.py").write_text(bootstrap, encoding="utf-8")
     current = os.environ.get("PYTHONPATH", "")
     pythonpath = str(shim) if not current else f"{shim}{os.pathsep}{current}"
-    return {"PYTHONPATH": pythonpath}
+    home = tmp_path / "isolated-home"
+    home.mkdir(exist_ok=True)
+    return {
+        "HOME": str(home),
+        "PYTHONPATH": pythonpath,
+        "WORKBAY_TOOL_PYTHON": "",
+        "UV_TOOL_BIN_DIR": "",
+        "XDG_BIN_HOME": "",
+        "UV_TOOL_DIR": "",
+        "XDG_DATA_HOME": "",
+    }
 
 
 _RAISING_CAPABILITY_MODE = """\
@@ -577,9 +717,14 @@ def test_fail_mode_closed_explicit_off_allows_source_query(tmp_path: Path) -> No
 
 
 def test_fail_mode_open_unavailable_reader_stays_advisory(tmp_path: Path) -> None:
-    """Open mode keeps current advisory behaviour when the reader is absent."""
+    """Open mode keeps current advisory behaviour when the reader is absent.
+
+    A fresh receipt keeps index freshness advice from masking the source-query
+    advisory that this reader-absence case is meant to exercise.
+    """
     root = _make_workspace(tmp_path)
     _write_codemap_manifest(root, "off")
+    _write_fresh_codemap_receipt(root)
 
     result = _run_wrapper(
         root,
@@ -590,7 +735,8 @@ def test_fail_mode_open_unavailable_reader_stays_advisory(tmp_path: Path) -> Non
     )
 
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "unknown_intent" in result.stdout
+    assert "codemap-first: this command reads source files" in result.stdout
+    assert "codemap_index_unreceipted" not in result.stdout
     assert "broken_enforcement" not in result.stderr
 
 

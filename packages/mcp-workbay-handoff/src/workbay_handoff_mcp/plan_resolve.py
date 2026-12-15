@@ -44,11 +44,10 @@ _BASELINE_BRANCH = "main"
 PlanPreference = Literal["baseline", "working_copy", "auto"]
 
 # LIVE_ACTIVE_STATUSES (in_progress/review/blocked) is the canonical "live for
-# resolver/renderer purposes" subset of HANDOFF_ACTIVE_STATUSES. Excludes
-# `done` because completed tasks have nothing left for the operator to act on
-# and must not be promoted into CURRENT_TASK.json by the renderer. internal
-# implementation note promoted the symbol from this module into shared_primitives.py so
-# all consumers (plan_resolve, current_task_rendering, lifecycle handlers,
+# resolver purposes" subset of HANDOFF_ACTIVE_STATUSES. Excludes `done`
+# because completed tasks have nothing left for the operator to act on.
+# internal promoted the symbol from this module into
+# shared_primitives.py so all consumers (plan_resolve, lifecycle handlers,
 # workspace resolver) import the same source of truth.
 
 
@@ -135,8 +134,8 @@ def resolve_plan_location(
       so implementers can read the in-flight draft.
     - ``"auto"`` (default): probe ``main`` first; return the baseline
       view when the plan is present there, else fall back to the
-      working-copy view. This is the read path used by ``status`` and
-      the dashboard so the same call returns the steady-state view
+      working-copy view. This is the read path used by ``status`` so
+      the same call returns the steady-state view
       post-acceptance without surprising pre-acceptance callers.
 
     Raises ``PlanPathNotRegistered`` when the task has no
@@ -178,35 +177,6 @@ def resolve_plan_location(
         path=path,
         exists_on_branch=_branch_has_path(branch=resolved_branch, path=path),
     )
-
-
-def resolve_plan_baseline_status(task_ref: str, plan_path: str | None) -> tuple[str, str | None]:
-    """Return ``(status, reason)`` for the plan-baseline view on ``main``.
-
-    internal: a local sibling of the ``workbay-system``
-    ``evaluate_plan_baseline`` evaluator. The dashboard renderer cannot
-    import lifecycle handlers (cross-package boundary), so this helper
-    answers the narrower question the dashboard surface needs: is the
-    registered plan committed on ``main`` (``accepted``), known-absent
-    (``missing``), or unverifiable (``unknown``)?
-
-    ``status`` values:
-
-    - ``accepted``: ``git cat-file -e main:<plan_path>`` succeeded.
-    - ``missing``: probe succeeded with a non-zero exit (path absent).
-    - ``unknown``: plan_path unset, or the probe itself failed (no git
-      on PATH, workspace not a repo). Callers render this as a neutral
-      "cannot verify" rather than a definite gap.
-    """
-    path = plan_path.strip() if isinstance(plan_path, str) else ""
-    if not path:
-        return ("unknown", "task_plan_path_unset")
-    try:
-        if _branch_has_path(branch=_BASELINE_BRANCH, path=path):
-            return ("accepted", None)
-        return ("missing", "plan_baseline_missing")
-    except Exception:
-        return ("unknown", "baseline_probe_failed")
 
 
 class PlanRegistrationError(Exception):
@@ -305,9 +275,6 @@ def register_plan_path(task_ref: str, plan_path: str) -> dict:
     if not result.get("ok"):
         err = result.get("data", {}).get("error") if isinstance(result.get("data"), dict) else result
         raise PlanRegistrationError(f"set_handoff_state rejected the update: {err}")
-    from .current_task_rendering import _write_per_task_projection
-
-    _write_per_task_projection(task_ref)
     return result
 
 

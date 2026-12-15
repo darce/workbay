@@ -64,7 +64,6 @@ for receipts and permissions. Scope these entry points to the task.
 7. Only a confirmed defect gets `review_findings(review={"operation":"record", "session":<session>, "task_ref":<task>, "review_mode":"branch", "finding_id":<finding-id>, "severity":<high|medium|low>, "file_path":<workspace-relative-path>, "description":<confirmed defect and evidence>, "actor":{"commit_sha":<HEAD>, "lane_id":<lane>}})`; reuse an existing matching finding ID rather than duplicating it. After confirming the root cause, implement the smallest in-scope fix and rerun the actual failing sequence. Add a regression test when behavior/risk warrants one; documentation protocol corrections may use existing materialization/contracts without an implementation-mirroring test.
 8. Resolve ONLY the explicitly diagnosed and fixed IDs through `review_findings(review={"operation":"resolve", "task_ref":<task>, "finding_ids":[<fixed-id>], "verification_evidence":<command, result and exact tested HEAD>, "resolution_notes":<how this commit fixes each named finding>, "actor":{"commit_sha":<HEAD>, "lane_id":<lane>}})`. The commit-backed path classifies those IDs against the current commit and populates verification provenance. Before claiming resolution, inspect each returned finding's status and guard evidence and confirm the receipt's `workspace_commit_sha` and each result's `verified_commit_sha` equal the tested HEAD; retain the receipt. If HEAD changes after verification, rerun the failing sequence and record fresh evidence before resolving. Never use `all_open:true` or manually claim fixed through an update. Leave unrelated findings untouched. For an existing confirmed finding whose investigation is inconclusive, defer that explicit ID with attempts and the next discriminator in `resolution_notes`; do not infer `wontfix` from nonreproduction. If its task is orphaned/already done, use the `disposition` operation for the named ID with evidence and rationale instead.
 9. Record the outcome with `record_event(event={"event_kind":"decision", ...})`: accepted/refuted/inconclusive hypotheses, confirmed finding IDs, changed paths, commit-backed verification, attempts, remaining uncertainty and next discriminator. Keep provenance walkable ([GRPH-14] **Record provenance as a walkable lineage graph** (Building Knowledge Graphs, ch. 8 + Mental Models, ch. 8)).
-10. Refresh the operator view with `render_handoff(kind='dashboard')` if needed; render `CURRENT_TASK.json` only for an explicit legacy export request.
 
 ### Useful commands
 
@@ -127,7 +126,6 @@ and record the limitation.
 - An applied fix is minimal and verified by the relevant failing sequence or existing documentation contracts, with a regression test when warranted.
 - Only confirmed defects have findings; only explicitly diagnosed/fixed IDs are resolved with commit-backed evidence.
 - The investigation outcome is recorded with `record_event(event={"event_kind":"decision", ...})`.
-- `render_handoff(kind='dashboard')` has been run after state-changing writes that did not already refresh the operator view.
 
 ## See Also
 

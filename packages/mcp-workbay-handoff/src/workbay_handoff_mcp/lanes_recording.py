@@ -36,7 +36,12 @@ from .shared_primitives import (
     _resolve_task_ref,
     _row_to_dict,
 )
-from .shared_schema import WORKTREE_LANE_BRANCH_TIP_SOURCES, _get_db_connection, connect_handoff_db
+from .shared_schema import (
+    WORKTREE_LANE_BRANCH_TIP_SOURCES,
+    WORKTREE_LANES_TERMINAL_STATUS_SQL,
+    _get_db_connection,
+    connect_handoff_db,
+)
 from .shared_write_context import (
     WriteActor,
     _resolve_write_actor,
@@ -90,18 +95,6 @@ LANE_CENSUS_OBSERVATION = (
     "worktree_path",
     "notes",
 )
-
-# Machine-readable cause when the CURRENT_TASK side-effect fails after a
-# committed lane SQL write (FW2-WV04-F1 / OBS-04). Callers must not string-match
-# the prose ``error`` field.
-CURRENT_TASK_SIDE_EFFECT_ERROR_TYPE = "current_task_side_effect_failed"
-# Programming / contract errors (TypeError, AttributeError, ImportError) from the
-# side-effect path must not be typed as infrastructure failure (OBS-08).
-CURRENT_TASK_SIDE_EFFECT_PROGRAMMING_ERROR_TYPE = "current_task_side_effect_programming_error"
-
-# Exception classes that indicate a programming/contract bug in the side-effect
-# call path rather than an infrastructure/render failure.
-_PROGRAMMING_SIDE_EFFECT_ERRORS = (TypeError, AttributeError, ImportError)
 
 # Full identity only. A short SHA is refused, never truncated or padded.
 _FULL_COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -159,68 +152,6 @@ def _echo_identity_shas(lane: dict[str, Any] | None) -> dict[str, object]:
         "branch_tip_source": lane.get("branch_tip_source"),
         "branch_tip_observed_at": lane.get("branch_tip_observed_at"),
     }
-
-
-def _current_task_md_written_from_result(result: object) -> bool:
-    """Interpret a ``generate_current_task_md`` / ``render_handoff`` envelope.
-
-    Production returns a v2 envelope ``{ok: True, data: {written: bool, ...}}``.
-    Only a recognised success envelope with nested ``written is True`` reports
-    written; every other shape (including unrecognised) is NOT written (OBS-08 /
-    FW2-WV04-F2). The ``ok is not True`` guard is load-bearing: a falsy ok with a
-    valid nested ``data.written is True`` must still report NOT written (TEST-15 /
-    CARD-07).
-    """
-    if not isinstance(result, dict):
-        return False
-    if result.get("ok") is not True:
-        return False
-    data = result.get("data")
-    if not isinstance(data, dict):
-        return False
-    return data.get("written") is True
-
-
-def _write_current_task_md_for_task(conn: object, task_ref: str) -> tuple[bool, str | None]:
-    """Regenerate CURRENT_TASK side-effect after a successful lane SQL write.
-
-    Returns ``(written, error_type)``. ``written`` is True only when the render
-    call returns a recognised success envelope with nested ``data.written is
-    True``. Unrecognised shapes, ``ok is not True``, and ``written is not True``
-    all report ``written=False`` with ``error_type`` set to the infrastructure
-    side-effect constant (OBS-08). Never raises: callers surface dual-write
-    outcome on the MCP envelope instead of leaking exceptions
-    [cs0166-r13-17]. ``conn`` is discarded — generate_current_task_md opens its
-    own connection. Callers must invoke this **after** the primary write
-    transaction commits (HOLDERCLASS-R1-F3 / CON-18): the nested open + full
-    render + file write must not run while RESERVED is held.
-
-    On swallowed exceptions, logs the exception type (OBS-08) and classifies
-    TypeError / AttributeError / ImportError under the programming-error
-    ``error_type`` so a signature/refactor bug is not misreported as
-    infrastructure failure. Other exceptions keep the infrastructure type.
-    Broad ``Exception`` is still caught and not re-raised.
-    """
-    del conn
-    try:
-        from . import generate_current_task_md  # noqa: PLC0415
-
-        result = generate_current_task_md(task_ref=task_ref, write_file=True)
-    except Exception as exc:
-        # OBS-08: do not hide the exception class when swallowing.
-        _log.warning(
-            "CURRENT_TASK side-effect failed for task_ref=%s: %s: %s",
-            task_ref,
-            type(exc).__name__,
-            exc,
-            exc_info=True,
-        )
-        if isinstance(exc, _PROGRAMMING_SIDE_EFFECT_ERRORS):
-            return False, CURRENT_TASK_SIDE_EFFECT_PROGRAMMING_ERROR_TYPE
-        return False, CURRENT_TASK_SIDE_EFFECT_ERROR_TYPE
-    if _current_task_md_written_from_result(result):
-        return True, None
-    return False, CURRENT_TASK_SIDE_EFFECT_ERROR_TYPE
 
 
 def _get_lane_row(conn: sqlite3.Connection, task_ref: str, lane_id: str) -> sqlite3.Row | None:
@@ -442,7 +373,6 @@ def _lane_replay(conn, *, tool: str, task_ref: str, lane_id: str, event_id: str 
         "task_ref": task_ref,
         "lifecycle_resource": receipt,
         "idempotent": True,
-        "current_task_md_written": None,
     }
     if tool == "close_lane":
         data["pruned_lane_messages"] = 0
@@ -482,7 +412,6 @@ def _already_terminal_close(
             "terminal_status": row["status"],
             "reason": "already_terminal",
             "pruned_lane_messages": 0,
-            "current_task_md_written": None,
             **_echo_identity_shas(lane),
         },
         warnings=warnings,
@@ -960,29 +889,6 @@ def open_lane(
         lane_dict = _row_to_dict(row)
         if lifecycle_resource["knowledge"] == "unknown":
             warnings.append("lifecycle_resource_unknown: " + lifecycle_resource["reason"])
-        # HOLDERCLASS-R1-F3 / CON-18: defer CURRENT_TASK render past commit.
-        # Primary SQL write lands on with-block exit; render opens its own
-        # connection and must not hold RESERVED across nested open + file I/O.
-    md_written, side_effect_error_type = _write_current_task_md_for_task(object(), resolved_task_ref)
-    if not md_written:
-        # Primary SQL write already landed; keep diagnostics + typed cause
-        # so callers can tell the row committed (FW2-WV04-F1 / OBS-04 /
-        # DATA-01). current_task_md_written is False (attempted+failed),
-        # not None (never attempted) — OBS-08 three-state.
-        return _envelope(
-            ok=False,
-            tool="open_lane",
-            data={
-                "error": "Lane row written but CURRENT_TASK side-effect failed.",
-                "error_type": side_effect_error_type or CURRENT_TASK_SIDE_EFFECT_ERROR_TYPE,
-                "lane": lane_dict,
-                "lifecycle_resource": lifecycle_resource,
-                "task_ref": resolved_task_ref,
-                "current_task_md_written": False,
-            },
-            entity="lane",
-            warnings=warnings,
-        )
     return _envelope(
         ok=True,
         tool="open_lane",
@@ -990,7 +896,6 @@ def open_lane(
             "lane": lane_dict,
             "lifecycle_resource": lifecycle_resource,
             "task_ref": resolved_task_ref,
-            "current_task_md_written": True,
         },
         entity="lane",
         warnings=warnings,
@@ -1156,15 +1061,13 @@ def update_lane(
                 conflict = cas_conflict(existing)
                 if conflict["ok"] is False:
                     return conflict
-            # No SQL patch and no CURRENT_TASK render attempt. OBS-08 three-state:
-            # None = never attempted (distinct from False = attempted and failed).
+            # No SQL patch: echo the stored row unchanged.
             return _envelope(
                 ok=True,
                 tool="update_lane",
                 data={
                     "lane": _row_to_dict(existing),
                     "task_ref": resolved_task_ref,
-                    "current_task_md_written": None,
                 },
                 entity="lane",
                 warnings=warnings,
@@ -1294,26 +1197,6 @@ def update_lane(
         lane_dict = _row_to_dict(row)
         if lifecycle_resource["knowledge"] == "unknown":
             warnings.append("lifecycle_resource_unknown: " + lifecycle_resource["reason"])
-        # HOLDERCLASS-R1-F3 / CON-18: defer CURRENT_TASK render past commit.
-    md_written, side_effect_error_type = _write_current_task_md_for_task(object(), resolved_task_ref)
-    if not md_written:
-        # Primary SQL write already landed; keep diagnostics + typed cause
-        # so callers can tell the row committed (FW2-WV04-F1 / OBS-04 /
-        # DATA-01). current_task_md_written is False (attempted+failed).
-        return _envelope(
-            ok=False,
-            tool="update_lane",
-            data={
-                "error": "Lane row written but CURRENT_TASK side-effect failed.",
-                "error_type": side_effect_error_type or CURRENT_TASK_SIDE_EFFECT_ERROR_TYPE,
-                "lane": lane_dict,
-                "lifecycle_resource": lifecycle_resource,
-                "task_ref": resolved_task_ref,
-                "current_task_md_written": False,
-            },
-            entity="lane",
-            warnings=warnings,
-        )
     return _envelope(
         ok=True,
         tool="update_lane",
@@ -1321,7 +1204,6 @@ def update_lane(
             "lane": lane_dict,
             "lifecycle_resource": lifecycle_resource,
             "task_ref": resolved_task_ref,
-            "current_task_md_written": True,
         },
         entity="lane",
         warnings=warnings,
@@ -1631,39 +1513,6 @@ def close_lane(
         if lifecycle_resource["knowledge"] == "unknown":
             warnings.append("lifecycle_resource_unknown: " + lifecycle_resource["reason"])
         pruned_count = pruned.rowcount
-        # HOLDERCLASS-R1-F3 / CON-18: defer CURRENT_TASK render past commit.
-        # The DB transition (status + message reclaim) commits on with-block
-        # exit; render must not extend the RESERVED window.
-    md_written, side_effect_error_type = _write_current_task_md_for_task(object(), resolved_task_ref)
-    if not md_written:
-        # Direction for FW2-WV04-F3 / DATA-01 / CLM-04: the DB transition
-        # (status + message reclaim) is the primary effect and is committed
-        # by ``_get_db_connection`` on with-block exit. Returning ok=False
-        # would misreport that committed mutation as a failure and is more
-        # likely to provoke a naive retry. It does not, by itself, change
-        # retry prune accounting — a second close still reports
-        # pruned_lane_messages=0 after a successful first reclaim. Honest
-        # envelope is success with an explicit typed side-effect warning so
-        # a retry is less likely to be provoked.
-        typed_cause = side_effect_error_type or CURRENT_TASK_SIDE_EFFECT_ERROR_TYPE
-        side_effect_warnings = list(warnings)
-        side_effect_warnings.append(typed_cause)
-        return _envelope(
-            ok=True,
-            tool="close_lane",
-            data={
-                "lane": lane_dict,
-                "lifecycle_resource": lifecycle_resource,
-                "task_ref": resolved_task_ref,
-                "pruned_lane_messages": pruned_count,
-                # OBS-08 three-state: False = attempted and failed.
-                "current_task_md_written": False,
-                "error_type": typed_cause,
-                **_echo_identity_shas(lane_dict),
-            },
-            entity="lane",
-            warnings=side_effect_warnings,
-        )
     return _envelope(
         ok=True,
         tool="close_lane",
@@ -1672,7 +1521,6 @@ def close_lane(
             "lifecycle_resource": lifecycle_resource,
             "task_ref": resolved_task_ref,
             "pruned_lane_messages": pruned_count,
-            "current_task_md_written": True,
             **_echo_identity_shas(lane_dict),
         },
         entity="lane",
@@ -1949,6 +1797,61 @@ def latest_branch_reclaim_candidate(*, lane_id: str, task_ref: str) -> dict[str,
         task_ref=task_ref,
         decision_id_builder=branch_reclaim_candidate_decision_id,
         tool="latest_branch_reclaim_candidate",
+    )
+
+
+def read_checkout_ownership(*, task_ref: str, deadline: float) -> dict[str, Any]:
+    """Project the requested task and cross-task owners from one read snapshot."""
+    tool = "read_checkout_ownership"
+    if not isinstance(task_ref, str) or not task_ref.strip():
+        return _envelope(ok=False, tool=tool, entity="lane", data={"error": "An explicit task ref is required."})
+
+    # Keep the old 100 x 100 bound on rows that can contribute ownership.
+    limit = 10_000
+    # Retain invalid nonterminal statuses for the guard to refuse. Map corrupt
+    # non-text fields to null so they survive the guard's JSON transport.
+    projection = f"""
+        SELECT id,
+               CASE WHEN typeof(task_ref) = 'text' THEN task_ref END AS task_ref,
+               CASE WHEN typeof(status) = 'text' THEN status END AS status,
+               CASE WHEN typeof(worktree_path) = 'text' THEN worktree_path END AS worktree_path
+        FROM worktree_lanes WHERE status NOT IN {WORKTREE_LANES_TERMINAL_STATUS_SQL}
+    """
+    with closing(connect_handoff_db(get_runtime_config().db_path, read_only=True, deadline=deadline)) as conn:
+        conn.execute("BEGIN")
+        # Check IDs even for retired rows. NULL status would otherwise be
+        # hidden by SQL's three-valued NOT IN predicate.
+        malformed = conn.execute(
+            "SELECT EXISTS(SELECT 1 FROM worktree_lanes WHERE id <= 0) "
+            "OR EXISTS(SELECT 1 FROM worktree_lanes WHERE status IS NULL)"
+        ).fetchone()[0]
+        if malformed:
+            return _envelope(
+                ok=False,
+                tool=tool,
+                entity="lane",
+                task_ref=task_ref,
+                data={"error_kind": "malformed_ownership", "error": "Invalid lane ID or missing status."},
+            )
+        registry = [dict(row) for row in conn.execute(projection + " LIMIT ?", (limit + 1,))]
+        if len(registry) > limit:
+            return _envelope(
+                ok=False,
+                tool=tool,
+                entity="lane",
+                task_ref=task_ref,
+                data={"error_kind": "malformed_ownership", "error": "Lane ownership row limit exceeded."},
+            )
+        requested = [
+            dict(row)
+            for row in conn.execute(projection + " AND worktree_lanes.task_ref = ? LIMIT ?", (task_ref, limit + 1))
+        ]
+    return _envelope(
+        ok=True,
+        tool=tool,
+        entity="lane",
+        task_ref=task_ref,
+        data={"requested": requested, "registry": registry},
     )
 
 
@@ -2435,14 +2338,8 @@ def rebind_lane(
         if cursor.rowcount != 1:
             return refuse("lane_rebind_stale", "Corrected row changed during the correction.")
         lane = _row_to_dict(_get_lane_row(conn, target_task, target_lane))
-    md_written, side_effect_error_type = _write_current_task_md_for_task(object(), target_task)
-    data = {"lane": lane, "superseded": identity, "correction": marker, "current_task_md_written": md_written}
-    if not md_written:
-        data.update(
-            error="Registry correction written but CURRENT_TASK side-effect failed.",
-            error_type=side_effect_error_type or CURRENT_TASK_SIDE_EFFECT_ERROR_TYPE,
-        )
-    return _envelope(ok=md_written, tool=tool, entity="lane", task_ref=target_task, data=data)
+    data = {"lane": lane, "superseded": identity, "correction": marker}
+    return _envelope(ok=True, tool=tool, entity="lane", task_ref=target_task, data=data)
 
 
 def list_nonterminal_lanes_with_worktree_path() -> dict[str, Any]:

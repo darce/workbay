@@ -529,6 +529,17 @@ def _load_prompt_lane_config(task_ref: str, lane_id: str, *, orchestrator_root: 
         return {}
 
 
+def _resolve_capability_repository_root(worktree_path: str, orchestrator_root: Path | None) -> Path | None:
+    """Prefer an existing lane checkout even when it lacks a capability table."""
+    if worktree_path:
+        worktree_root = Path(worktree_path)
+        if worktree_root.is_dir():
+            return worktree_root
+    if orchestrator_root is not None and orchestrator_root.is_dir():
+        return orchestrator_root
+    return None
+
+
 def _runtime_guidance(
     *,
     orchestrator_root: Path,
@@ -547,11 +558,14 @@ def _runtime_guidance(
     if not test_commands and isinstance(lane_row, dict):
         _lane_test_state, lane_test_cmd = classify_test_cmd(lane_row.get("test_cmd"))
         if lane_test_cmd:
-            # Supply-state (held) is not admission. Reuse the dispatcher's
-            # classifier with repository_root=None so prompt rendering does
-            # not touch the filesystem; offload_pass re-admits with the real
-            # root at dispatch time.
-            admission, reason = classify_remote_test_cmd(lane_test_cmd, repository_root=None)
+            # Classify against the lane checkout, falling back to the
+            # orchestrator checkout only when the lane directory is absent.
+            # This guides the worker. offload_pass enforces admission
+            # independently against the dispatch repository before launch.
+            admission, reason = classify_remote_test_cmd(
+                lane_test_cmd,
+                repository_root=_resolve_capability_repository_root(worktree_path, orchestrator_root),
+            )
             if admission == "ok":
                 test_commands.append(lane_test_cmd)
             else:

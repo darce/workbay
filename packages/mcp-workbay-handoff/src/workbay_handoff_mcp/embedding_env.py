@@ -56,6 +56,11 @@ def embedding_env_path(repo_root: str | Path) -> Path:
 
 def embedding_workspace_root(caller_path: Path) -> Path:
     """Locate the caller's worktree, which owns pins even when state is shared."""
+    return probe_embedding_workspace_root(caller_path) or caller_path
+
+
+def probe_embedding_workspace_root(caller_path: Path) -> Path | None:
+    """Keep a transient Git failure distinguishable from a verified root."""
     try:
         probe = subprocess.run(
             ["git", "-C", str(caller_path), "rev-parse", "--show-toplevel"],
@@ -68,7 +73,7 @@ def embedding_workspace_root(caller_path: Path) -> Path:
             return Path(probe.stdout.strip()).resolve()
     except (OSError, subprocess.SubprocessError):
         pass
-    return caller_path
+    return None
 
 
 def _parse_line(line: str) -> tuple[str, str] | None:

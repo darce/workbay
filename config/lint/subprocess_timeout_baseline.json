@@ -108,7 +108,6 @@
     "scripts/hooks/guard_archived_plan_checklist.py:8cda581555aca9e2ad9856e003d44b7e1c77c0c5c9f822b710e61a5937fe395a",
     "scripts/hooks/guard_archived_plan_checklist.py:9e832410fe5dda66cf60004d6dcdf09a7ad365a99df888ee42c9f9aa81222dcd",
     "scripts/hooks/guard_archived_plan_checklist.py:ce1509ee72cef4a50b17c9d7ae4d60ada2529e8339a967437564d153844c55c7",
-    "scripts/hooks/lint-dashboard-txt.py:34c8b231334fb33d392f926ed74e2d6bc6de26890f65bc245009aaeffa2d5f77",
     "scripts/hooks/test_active_task_context.py:3dca2f2de966f0be9e4f3397fa8414acea5825fe0d73aa9cb180690a785d1b92",
     "scripts/hooks/test_active_task_context.py:4e71789bd0cfe6610531fed314870c7a1d2128a0910b6a583b9c80207757fd7d",
     "scripts/hooks/test_active_task_context_identity_import.py:ad1f8bda16320f5660e818a7c796fed4fe776d1b270d23d10696f861c3813896",

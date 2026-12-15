@@ -25,7 +25,7 @@ import tempfile
 import time
 import uuid
 from collections.abc import Callable, Mapping
-from contextlib import closing
+from contextlib import closing, suppress
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
@@ -75,6 +75,10 @@ _DEFAULT_DORMANT_MAX_WALL_CLOCK_SECONDS = 300
 ADMISSION_DEFER_BREAKER_THRESHOLD = 3
 ADMISSION_DEFER_SLEEP_POLL_MULTIPLIER = 3
 _DEFAULT_AGE_PROBE_TIMEOUT_SECONDS = 5.0
+_N3_RECLAIM_INTERVAL_SECONDS = 300.0
+_N3_RECLAIM_MAX_SECONDS = 2.0
+_N3_RECLAIM_MAX_ITEMS = 200
+_N3_RECLAIM_MAX_SCAN = 2048
 _CHECKPOINT_GIT_TIMEOUT_SECONDS = 30.0
 _HANDOFF_QUARANTINE_LIMIT = 20
 _DEGENERATE_NO_ATTEMPT_RETRY_BUDGET = 1
@@ -3072,6 +3076,9 @@ class WorkerRunContext:
     native_validation_attempt_id: str | None = None
     native_validation_prepared: bool = False
     native_validation_error: str | None = None
+    n3_reclaim_last_monotonic: float | None = None
+    n3_reclaim_cursor: str | None = None
+    n3_reclaim_pending_child: subprocess.Popen[bytes] | None = None
 
     def __setattr__(self, name: str, value: object) -> None:
         # Couple post-init handoff_exit writes to attempted-ness so a recorded
@@ -6894,6 +6901,111 @@ def _remote_sandbox_reap_maintenance(run_ctx: WorkerRunContext) -> None:
         pass
 
 
+_N3_RECLAIM_CHILD = """\
+import json
+import sys
+import time
+
+from workbay_orchestrator_mcp.orchestration.state_reclaimer_n3 import reclaim_state
+
+request = json.load(sys.stdin)
+deadline = request.pop("deadline")
+receipt = reclaim_state(**request, max_seconds=max(0.0, deadline - time.monotonic()))
+print(json.dumps(receipt.to_dict()), flush=True)
+"""
+
+
+def _run_n3_reclaim_bounded(run_ctx: WorkerRunContext, *, timeout_s: float) -> dict[str, Any]:
+    """Keep reclaimer filesystem I/O within a killable child process."""
+    start = time.monotonic()
+    config = run_ctx.config
+    # Anchor both paths lexically so the child can reject a symlink at state_dir.
+    payload = json.dumps(
+        {
+            "workspace_root": str(Path(config.orchestrator_root).absolute()),
+            "state_dir": str(Path(run_ctx.state_dir).absolute()),
+            "dry_run": config.dry_run,
+            "max_items": _N3_RECLAIM_MAX_ITEMS,
+            "max_scan": _N3_RECLAIM_MAX_SCAN,
+            "open_custody_holds": [config.pass_id] if config.pass_id else [],
+            "after": run_ctx.n3_reclaim_cursor,
+            "deadline": start + 0.9 * timeout_s,
+        }
+    ).encode("utf-8")
+    packages_dir = PACKAGE_SRC.parents[1]
+    pythonpath = os.pathsep.join(
+        (
+            str(PACKAGE_SRC),
+            str(packages_dir / "workbay-protocol" / "src"),
+            str(packages_dir / "mcp-workbay-handoff" / "src"),
+        )
+    )
+    child = subprocess.Popen(
+        [sys.executable, "-P", "-s", "-B", "-c", _N3_RECLAIM_CHILD],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        close_fds=True,
+        env={"PYTHONPATH": pythonpath},
+    )
+    try:
+        stdout, _ = child.communicate(payload, timeout=max(0.0, start + timeout_s - time.monotonic()))
+    except BaseException:
+        with suppress(OSError):
+            child.kill()
+        # A filesystem-blocked child may take longer to exit after SIGKILL.
+        if child.poll() is None:
+            run_ctx.n3_reclaim_pending_child = child
+        raise
+    finally:
+        for pipe in (child.stdin, child.stdout, child.stderr):
+            if pipe is not None:
+                with suppress(OSError):
+                    pipe.close()
+
+    if child.returncode != 0:
+        raise RuntimeError(f"N3 state reclaimer child exited with code {child.returncode}")
+    receipt = json.loads(stdout)
+    if not isinstance(receipt, dict) or "next_cursor" not in receipt:
+        raise ValueError("Invalid N3 state reclaimer receipt")
+    return receipt
+
+
+def _state_reclaimer_n3_maintenance(run_ctx: WorkerRunContext, *, now: float | None = None) -> None:
+    """Run a bounded N3 sweep when maintenance is due."""
+    level = "WARNING"
+    try:
+        clock = time.monotonic() if now is None else now
+        last = run_ctx.n3_reclaim_last_monotonic
+        if last is not None and clock - last < _N3_RECLAIM_INTERVAL_SECONDS:
+            return
+        run_ctx.n3_reclaim_last_monotonic = clock
+        pending = run_ctx.n3_reclaim_pending_child
+        if pending is not None and pending.poll() is None:
+            receipt = {"skipped": True, "skip_reason": "previous_child_unreaped"}
+        else:
+            run_ctx.n3_reclaim_pending_child = None
+            receipt = _run_n3_reclaim_bounded(run_ctx, timeout_s=_N3_RECLAIM_MAX_SECONDS)
+            cursor = receipt["next_cursor"]
+            if cursor is not None and not isinstance(cursor, str):
+                raise ValueError("Invalid N3 state reclaimer cursor")
+            run_ctx.n3_reclaim_cursor = cursor
+            if not receipt.get("refused") and not receipt.get("incomplete"):
+                level = "INFO"
+    except subprocess.TimeoutExpired:
+        receipt = {
+            "interrupted": True,
+            "skip_reason": "maintenance_timeout",
+            "timeout_seconds": _N3_RECLAIM_MAX_SECONDS,
+        }
+    except Exception as exc:  # noqa: BLE001 - maintenance is a daemon bulkhead
+        receipt = {"skipped": True, "skip_reason": "maintenance_exception", "error": type(exc).__name__}
+    try:
+        run_ctx.log(level, "state_reclaimer_n3_maintenance", **receipt)
+    except Exception:  # noqa: BLE001 - observability cannot take down the worker
+        pass
+
+
 def worker_loop_from_kwargs(
     *,
     orchestrator_root: Path,
@@ -8015,6 +8127,7 @@ def worker_loop(config: WorkerConfig, lock: WorkerLock | None = None) -> int:
         # Reap only after a completed ordinary poll; recovery and failed polls
         # must keep their subprocess and durable-artifact behavior isolated.
         _remote_sandbox_reap_maintenance(run_ctx)
+        _state_reclaimer_n3_maintenance(run_ctx)
         dormant_state, should_wake, dormant_polls, should_stop = _handle_dormant_state(
             run_ctx, lane_state, dormant_state, dormant_polls
         )

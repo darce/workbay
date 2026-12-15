@@ -223,7 +223,6 @@ def workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]
         runtime = RuntimeConfig.for_workspace(
             tmp_path,
             state_dir=state_dir,
-            current_task_path=tmp_path / "CURRENT_TASK.json",
         )
         configure_runtime(runtime)
         set_handoff_state(
@@ -668,7 +667,6 @@ def test_reinject_no_active_task_skips(tmp_path: Path, monkeypatch: pytest.Monke
             RuntimeConfig.for_workspace(
                 tmp_path,
                 state_dir=state_dir,
-                current_task_path=tmp_path / "CURRENT_TASK.json",
             )
         )
 
@@ -781,7 +779,6 @@ def workspace_ambiguous_tasks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
         runtime = RuntimeConfig.for_workspace(
             tmp_path,
             state_dir=state_dir,
-            current_task_path=tmp_path / "CURRENT_TASK.json",
         )
         configure_runtime(runtime)
         import time

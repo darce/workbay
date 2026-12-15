@@ -32,6 +32,7 @@ from workbay_protocol.review_impact import (
     is_threat_model_reason,
     sanitize_model_impact_reason,
 )
+from workbay_protocol.review_paths import REVIEW_SCRATCH_DIFF_EXCLUDES, REVIEW_SCRATCH_PREFIXES, is_review_scratch_path
 from workbay_protocol.threat_model import ThreatClass
 
 from workbay_orchestrator_mcp.orchestration._env import WORKER_REASONING_EFFORT_CHOICES, apply_backend_runtime_hints
@@ -927,15 +928,16 @@ def _required_git_stdout(worktree_path: Path, *args: str) -> str:
 
 def _changed_files(worktree_path: Path) -> list[str]:
     """Return workspace-relative paths of UNCOMMITTED changes in the lane worktree."""
-    result = _run_review_git(worktree_path, "diff", "--name-only", "HEAD", "-z")
-    staged = _run_review_git(worktree_path, "diff", "--name-only", "--cached", "-z")
+    diff_paths = ("--", ".", *REVIEW_SCRATCH_DIFF_EXCLUDES)
+    result = _run_review_git(worktree_path, "diff", "--name-only", "HEAD", "-z", *diff_paths)
+    staged = _run_review_git(worktree_path, "diff", "--name-only", "--cached", "-z", *diff_paths)
     untracked = _run_review_git(worktree_path, "ls-files", "--others", "--exclude-standard", "-z")
     files: set[str] = set()
     for proc in (result, staged, untracked):
         if proc.returncode != 0:
             raise ReviewScopeDiscoveryError(f"review scope git command failed: {proc.args}")
         files.update(path for path in proc.stdout.split("\0") if path)
-    return sorted(f for f in files if not f.startswith(".review/"))
+    return sorted(path for path in files if not is_review_scratch_path(path))
 
 
 def _synthetic_root_base(worktree_path: Path) -> str | None:
@@ -1039,10 +1041,12 @@ def _committed_branch_files(
         merge_base, base = synthetic_base, f"synthetic root {synthetic_base[:10]}"
     else:
         merge_base, base = resolved
-    diff = _git_stdout(worktree_path, "diff", "--name-only", merge_base, "HEAD", "-z")
+    diff = _git_stdout(
+        worktree_path, "diff", "--name-only", merge_base, "HEAD", "-z", "--", ".", *REVIEW_SCRATCH_DIFF_EXCLUDES
+    )
     if diff is None:
         raise ReviewScopeDiscoveryError(f"committed review scope diff failed against {merge_base}")
-    files = sorted({path for path in diff.split("\0") if path and not path.startswith(".review/")})
+    files = sorted({path for path in diff.split("\0") if path})
     return files, base
 
 
@@ -1104,7 +1108,7 @@ def _diff_stat(worktree_path: Path, committed_base: tuple[str, str] | None = Non
         if resolved is None:
             return ""
         refs = [resolved[0], "HEAD"]
-    return _required_git_stdout(worktree_path, "diff", "--stat", *refs, "--", ".", ":(exclude).review/**")
+    return _required_git_stdout(worktree_path, "diff", "--stat", *refs, "--", ".", *REVIEW_SCRATCH_DIFF_EXCLUDES)
 
 
 def _review_diff(worktree_path: Path, committed_base: tuple[str, str] | None = None) -> str:
@@ -1120,13 +1124,13 @@ def _review_diff(worktree_path: Path, committed_base: tuple[str, str] | None = N
             return ""
         refs = [resolved[0], "HEAD"]
     raw = _required_git_stdout(
-        worktree_path, "diff", "--no-color", "--no-renames", *refs, "--", ".", ":(exclude).review/**"
+        worktree_path, "diff", "--no-color", "--no-renames", *refs, "--", ".", *REVIEW_SCRATCH_DIFF_EXCLUDES
     )
     # Untracked files are part of the historical dirty scope as well.
     if dirty:
         untracked = _required_git_stdout(worktree_path, "ls-files", "--others", "--exclude-standard", "-z")
         for filename in untracked.split("\0"):
-            if not filename or filename.startswith(".review/"):
+            if not filename or is_review_scratch_path(filename):
                 continue
             result = _run_review_git(
                 worktree_path, "diff", "--no-color", "--no-renames", "--no-index", "--", "/dev/null", filename
@@ -1276,6 +1280,15 @@ def _lookup_related_prior_work(
             task_ref=task_ref,
             limit=RELATED_PRIOR_WORK_LIMIT,
         )
+    except ImportError as exc:
+        if (exc.name or "").split(".", 1)[0] not in {"numpy", "onnxruntime", "tokenizers"}:
+            raise
+        logger.warning(
+            "prior-work lookup unavailable (%s): %s",
+            type(exc).__name__,
+            exc,
+        )
+        return None
     except (OSError, RuntimeNotConfiguredError, sqlite3.Error) as exc:
         logger.warning(
             "prior-work lookup unavailable (%s): %s",
@@ -1543,7 +1556,7 @@ def _build_review_prompt(
     sections.append(
         "Use the typed REVIEW SUBJECT to establish the review boundary; this DIFF section is the authoritative "
         "change under review; "
-        "ignore any .review/ files in the checkout unless they appear in the diff."
+        f"ignore files under {' or '.join(REVIEW_SCRATCH_PREFIXES)} unless they appear in the diff."
     )
     sections.append("\n--- INSTRUCTIONS ---\n")
     sections.append(

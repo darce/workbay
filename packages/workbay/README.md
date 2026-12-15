@@ -13,7 +13,7 @@ Install the front-door CLI (helper expands the multi-package git closure), then
 hoist the overlay:
 
 ```sh
-REF=v0.1.55
+REF=v0.2.8
 curl -fsSL "https://raw.githubusercontent.com/darce/workbay/${REF}/scripts/install-workbay-cli.sh" \
   | bash -s -- "$REF"
 workbay install --target <repo> --remote-ref "$REF"
@@ -29,7 +29,7 @@ provider files. To repair an existing installation at the same ref, add
 `--force` to the applicable `uv tool install` command.
 
 ```sh
-REF=v0.1.55
+REF=v0.2.8
 R="git+https://github.com/darce/workbay.git@$REF"
 # --no-sources is required (each member pyproject carries a workspace source);
 # the whole runtime closure is git-sourced via --with at the same release tag.
@@ -53,7 +53,7 @@ workbay install --target /path/to/repo --remote-ref "$REF" --with-codebase-graph
 Or install the bootstrap CLI directly and pin a consumer tag:
 
 ```sh
-REF=v0.1.55
+REF=v0.2.8
 R="git+https://github.com/darce/workbay.git@$REF"
 uv tool install --no-sources --link-mode copy \
   --with "$R#subdirectory=packages/workbay-protocol" \

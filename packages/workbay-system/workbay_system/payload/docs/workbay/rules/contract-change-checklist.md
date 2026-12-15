@@ -52,8 +52,8 @@ Schema evolution:
 
 Rules:
 
-- Greenfield default: `Compatibility required: no`.
-- No backward-compatibility shims unless explicitly documented.
+- Default: `Compatibility required: yes`. Change shapes with backward compatibility and expand-contract: add the new shape, migrate consumers, then retire the old shape.
+- Data is preserved by default. A breaking removal or destructive migration needs a documented exception.
 - Downstream consumers validate the canonical shape only.
 
 ## Healthy Data Patterns

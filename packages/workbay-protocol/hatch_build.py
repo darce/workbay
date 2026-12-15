@@ -22,6 +22,7 @@ except ModuleNotFoundError:  # keep pure discover_scrub_targets importable for t
 _TEXT_SUFFIXES = {
     ".md",
     ".py",
+    ".swift",
     ".yaml",
     ".yml",
     ".json",

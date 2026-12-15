@@ -10,29 +10,19 @@ from __future__ import annotations
 
 import re
 import sqlite3
-from collections.abc import Collection, Iterator
-from contextlib import ExitStack, contextmanager, nullcontext
+from collections.abc import Callable, Collection, Iterator, Mapping
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import replace
+from functools import wraps
 from pathlib import Path
 
 from . import artifact_index as artifact_index
+from . import handoff_state, lanes_custody, task_supersession
 from . import read_budget as read_budget_module
 from . import read_profiles as read_profiles_module
 from .compaction import build_context_refresh_packet
 from .continuation import _PhaseTimer
-from .current_task_rendering import (  # noqa: F401
-    _build_current_task_state_from_snapshot,
-    _collect_all_deferred_findings,
-    _collect_all_open_findings,
-    _collect_dashboard_rows,
-    _collect_task_snapshot,
-    _fetch_related_open_findings,
-    _render_current_task_json,
-    _render_current_task_md,
-    _write_current_task_md_from_state,
-    _write_workspace_current_task_json,
-)
 from .decisions import (  # noqa: F401
     _collect_task_provenance_integrity,
     _normalize_changed_files_payload,
@@ -46,6 +36,7 @@ from .decisions import (  # noqa: F401
     update_next_actions,
 )
 from .embeddings.retrieval import DEFAULT_RELATED_PRIOR_WORK_MIN_SCORE as DEFAULT_RELATED_PRIOR_WORK_MIN_SCORE
+from .embeddings.retrieval import is_optional_embeddings_entry_import_error, is_optional_embeddings_import_error
 
 # Re-exports: domain modules (all accessed via api.py as core.X)
 from .handoff_state import _set_handoff_state_with_conn, set_handoff_state  # noqa: F401
@@ -55,7 +46,6 @@ from .import_export import (  # noqa: F401
     _prepare_task_resource_binding,
     _recheck_task_resource_binding,
     _set_import_active_state,
-    archive_task_state,
     archives_retention_gc,
     classify_live_tasks,
     export_handoff_state,
@@ -67,8 +57,9 @@ from .import_export import (  # noqa: F401
     reap_tasks,
     switch_task,
     tasks_gc,
-    update_task_status,  # library re-export; not a served MCP tool
 )
+from .import_export import archive_task_state as _import_export_archive_task_state
+from .import_export import update_task_status as _import_export_update_task_status
 from .lane_completion_attention import read_completion_attention
 from .lanes_api import close_lane, get_lane, list_lanes, open_lane, update_lane  # noqa: F401
 from .lanes_recording import (  # noqa: F401
@@ -99,7 +90,7 @@ from .review_findings_updates import (  # noqa: F401
     _check_commit_relation_guard,
     _check_reopen_escalation_guard,
 )
-from .runtime import get_runtime_config
+from .runtime import RuntimeNotConfiguredError, get_runtime_config
 from .shared_db_utils import _count_task_rows, _fetch_handoff_rows, _paginated_query  # noqa: F401
 from .shared_primitives import (  # noqa: F401
     ACTION_STATUSES,
@@ -143,6 +134,7 @@ from .shared_schema import (  # noqa: F401
     HANDOFF_FTS_SCHEMA_SQL,
     HANDOFF_SCHEMA_SQL,
     _get_db_connection,
+    connect_handoff_db,
 )
 from .shared_tool_adapters import _invoke_tool  # noqa: F401
 from .shared_write_context import (  # noqa: F401
@@ -200,6 +192,72 @@ _ARTIFACT_TEXT_SUMMARY_TRUNCATE = 200
 _ARTIFACT_CHUNK_TITLE_SUMMARY_TRUNCATE = 120
 _ARTIFACT_CHUNK_SUMMARY_LIMIT = 3
 _HANDOFF_SEARCH_SUMMARY_TRUNCATE = 80
+
+
+@wraps(_import_export_archive_task_state)
+def archive_task_state(*args, **kwargs) -> dict:
+    # An independent archive can use the same row writer during status-update
+    # preparation. Scope the live-row retry signal to the status update.
+    token = handoff_state._REQUIRE_LIVE_CUSTODY_LOCK.set(False)
+    try:
+        return _import_export_archive_task_state(*args, **kwargs)
+    finally:
+        handoff_state._REQUIRE_LIVE_CUSTODY_LOCK.reset(token)
+
+
+@wraps(_import_export_update_task_status)
+def update_task_status(
+    task_ref: str,
+    status: str,
+    expected_revision: int | None = None,
+    actor: WriteActor | None = None,
+    expected_state: Mapping[str, object] | None = None,
+    integration_ref: str = "main",
+    completion_hold: Callable[[Mapping[str, object]], str | None] | None = None,
+) -> dict:
+    args = (task_ref, status, expected_revision, actor, expected_state, integration_ref, completion_hold)
+    if status not in HANDOFF_ACTIVE_STATUSES or (expected_state is not None and expected_state.get("task_ref") != task_ref):
+        return _import_export_update_task_status(*args)
+
+    try:
+        with closing(connect_handoff_db(get_runtime_config().db_path, read_only=True)) as conn:
+            live = conn.execute("SELECT 1 FROM handoff_state WHERE task_ref = ?", (task_ref,)).fetchone() is not None
+    except RuntimeNotConfiguredError as exc:
+        return lanes_custody._handoff_write_lock_refusal(task_ref, exc)
+    except sqlite3.OperationalError:
+        # An unopened or legacy DB may need initialization by the producer.
+        live = True
+
+    for _ in range(3):
+        try:
+            with ExitStack() as custody:
+                if live:
+                    try:
+                        custody.enter_context(lanes_custody._branch_open_lock(lanes_custody.LANE_CUSTODY_LOCK_TIMEOUT_S))
+                    except (lanes_custody._LockBusy, OSError, RuntimeNotConfiguredError) as exc:
+                        return lanes_custody._handoff_write_lock_refusal(task_ref, exc)
+                    token = lanes_custody._STATUS_WRITE_CUSTODY_TASK.set(task_ref)
+                    custody.callback(lanes_custody._STATUS_WRITE_CUSTODY_TASK.reset, token)
+                else:
+                    # The archive reservation reads its own custody proof and
+                    # acquires the repo lock first when that proof requires it.
+                    token = handoff_state._REQUIRE_LIVE_CUSTODY_LOCK.set(True)
+                    custody.callback(handoff_state._REQUIRE_LIVE_CUSTODY_LOCK.reset, token)
+                return _import_export_update_task_status(*args)
+        except handoff_state._LiveCustodyLockRequired:
+            live = True
+        except task_supersession._CustodyLockOrderRetry:
+            live = False
+
+    return _envelope(
+        ok=False,
+        tool="set_handoff_state",
+        task_ref=task_ref,
+        data={
+            "error": "The active task changed during the status update. Refresh its state before retrying.",
+            "error_code": "task_changed",
+        },
+    )
 
 
 def get_handoff_state(
@@ -1644,7 +1702,7 @@ def _run_close_slice_postcommit_side_effects(
     ``ok=True`` is not mistaken for full success ([RES-02], [RES-06]).
 
     Safe to re-run on idempotent close_slice replay so a crash between commit
-    and projection can heal filesystem drift ([RES-01]).
+    and the embed write can heal ([RES-01]).
     """
     side_effect_failures: list[dict] = []
 
@@ -1678,81 +1736,22 @@ def _run_close_slice_postcommit_side_effects(
                     }
                 )
 
-    try:
-        from .current_task_rendering import _write_per_task_projection  # noqa: PLC0415
-
-        _write_per_task_projection(resolved_task_ref)
-    except Exception as exc:
-        msg = f"per-task projection failed during close_slice: {exc}"
-        warnings.append(msg)
-        side_effect_failures.append(
-            {
-                "effect": "per_task_projection",
-                "error_class": _close_slice_side_effect_error_class(exc),
-                "detail": msg,
-            }
-        )
-
-    current_task_md_written = False
-    try:
-        current_task_md_written = bool(_write_current_task_md_from_state(resolved_task_ref))
-    except Exception as exc:
-        msg = f"current_task.md write failed during close_slice: {exc}"
-        warnings.append(msg)
-        side_effect_failures.append(
-            {
-                "effect": "current_task_md",
-                "error_class": _close_slice_side_effect_error_class(exc),
-                "detail": msg,
-            }
-        )
-
-    dashboard_written = False
-    dashboard_path = "DASHBOARD.txt"
-    try:
-        from .dashboard_rendering import generate_dashboard_md  # noqa: PLC0415
-
-        dashboard_result = generate_dashboard_md(write_file=True)
-        dashboard_written = bool(dashboard_result.get("written"))
-        rendered_path = dashboard_result.get("path")
-        if rendered_path:
-            dashboard_path = str(rendered_path)
-    except Exception as exc:
-        msg = f"dashboard render failed during close_slice: {exc}"
-        warnings.append(msg)
-        side_effect_failures.append(
-            {
-                "effect": "dashboard",
-                "error_class": _close_slice_side_effect_error_class(exc),
-                "detail": msg,
-            }
-        )
-
-    return {
-        "current_task_md_written": current_task_md_written,
-        "dashboard_written": dashboard_written,
-        "dashboard_path": dashboard_path,
-        "side_effect_failures": side_effect_failures,
-    }
+    return {"side_effect_failures": side_effect_failures}
 
 
 def _apply_close_slice_side_effect_fields(data: dict, side_effects: dict) -> None:
-    """Merge post-commit outcomes into close_slice envelope data ([RES-06])."""
-    data["current_task_md_written"] = side_effects["current_task_md_written"]
-    data["dashboard_written"] = side_effects["dashboard_written"]
+    """Merge post-commit outcomes into close_slice envelope data ([RES-06]).
+
+    Embed staleness is carried by the ``side_effect_failures`` entry
+    (effect=embed_concept_on_write) plus agent_errors.embedding_failed
+    ([OBS-08], [RES-06]).
+    """
     failures = list(side_effects.get("side_effect_failures") or [])
     if failures:
         data["partial"] = True
         data["side_effect_failures"] = failures
     else:
         data["partial"] = False
-    # projection_stale means filesystem projections (per-task / current_task_md)
-    # may be behind the durable commit. Dashboard-only and embed-only failures
-    # do NOT set it: dashboard is a separate artifact, and embed staleness is
-    # carried by the side_effect_failures entry (effect=embed_concept_on_write)
-    # plus agent_errors.embedding_failed — not by this flag ([OBS-08], [RES-06]).
-    if any(f.get("effect") not in ("dashboard", "embed_concept_on_write") for f in failures):
-        data["projection_stale"] = True
 
 
 def _heal_close_slice_postcommit(
@@ -1761,12 +1760,12 @@ def _heal_close_slice_postcommit(
     decision_row: dict | None,
     warnings: list[str],
 ) -> dict:
-    """Re-run post-commit projections on idempotent replay ([RES-01]).
+    """Re-run post-commit side effects on idempotent replay ([RES-01]).
 
-    Decision+state rows are already durable; embed has an independent backfill.
-    Projection / CURRENT_TASK / DASHBOARD do not — replaying the same close must
-    re-attempt them so a crash between commit and projection can heal.
-    Appends any degrade warnings onto the caller's ``warnings`` list.
+    Decision+state rows are already durable; replaying the same close
+    re-attempts the decision embed so a crash between commit and the embed
+    write can heal. Appends any degrade warnings onto the caller's
+    ``warnings`` list.
     """
     # Prefer the stored decision rationale for embed heal when available.
     rationale = None
@@ -1805,8 +1804,8 @@ def _idempotent_close_slice_envelope(
             (task_ref,),
         ).fetchone()
     current_revision = int(revision_row["revision"]) if revision_row is not None else None
-    # RES-01: re-run post-commit pipeline on replay so filesystem projections
-    # heal after a crash between commit and side effects.
+    # RES-01: re-run post-commit pipeline on replay so side effects heal
+    # after a crash between commit and their execution.
     heal_warnings: list[str] = []
     side_effects = _heal_close_slice_postcommit(
         task_ref=task_ref,
@@ -1818,8 +1817,6 @@ def _idempotent_close_slice_envelope(
         "state_updated": False,
         "state_error": None,
         "idempotent": True,
-        "current_task_md_written": False,
-        "dashboard_written": False,
         "decision": decision_row,
         "task_revision": current_revision,
         "revision_retries": revision_retries,
@@ -1830,18 +1827,6 @@ def _idempotent_close_slice_envelope(
         tool="close_slice",
         data=data,
         task_ref=task_ref,
-        artifacts=[
-            {
-                "type": "current_task_md",
-                "path": "CURRENT_TASK.json",
-                "written": bool(data.get("current_task_md_written")),
-            },
-            {
-                "type": "dashboard",
-                "path": str(side_effects.get("dashboard_path") or "DASHBOARD.txt"),
-                "written": bool(data.get("dashboard_written")),
-            },
-        ],
         warnings=heal_warnings or None,
     )
 
@@ -1863,7 +1848,6 @@ def _close_slice_revision_conflict(
             "state_updated": False,
             "expected_revision": expected_revision,
             "current_revision": current_revision,
-            "current_task_md_written": False,
             "revision_retries": revision_retries,
         },
         task_ref=task_ref,
@@ -1893,10 +1877,9 @@ def close_slice(
     Concurrent revision conflicts on this idempotent write path are auto-retried
     up to ``MAX_OPTIMISTIC_REVISION_ATTEMPTS`` times ([RES-01] / T8).
 
-    Always regenerates DASHBOARD.txt. CURRENT_TASK.json is regenerated only when
-    ``current_task_auto_regen`` is enabled; otherwise it is refreshed on demand via
-    ``render_handoff(kind='current_task')``. The result reports ``dashboard_written``
-    and ``current_task_md_written``.
+    Post-commit, the decision rationale is embedded best-effort; embed
+    failures surface as ``partial=True`` plus ``side_effect_failures`` rather
+    than failing the committed write.
     """
     with _get_db_connection() as conn:
         resolved_task_ref = _resolve_task_ref(conn, task_ref)
@@ -1933,7 +1916,6 @@ def close_slice(
                     "decision_recorded": False,
                     "state_updated": False,
                     "current_revision": current_revision,
-                    "current_task_md_written": False,
                     "revision_retries": 0,
                 },
                 task_ref=resolved_task_ref,
@@ -1953,7 +1935,6 @@ def close_slice(
                     "state_error": _CLOSE_SLICE_ARCHIVED_ERROR,
                     "decision_recorded": False,
                     "state_updated": False,
-                    "current_task_md_written": False,
                     "revision_retries": 0,
                 },
                 task_ref=resolved_task_ref,
@@ -2030,7 +2011,6 @@ def close_slice(
                             "decision_recorded": False,
                             "state_updated": False,
                             "current_revision": current_revision,
-                            "current_task_md_written": False,
                             "revision_retries": revision_retries,
                         },
                         task_ref=resolved_task_ref,
@@ -2040,9 +2020,8 @@ def close_slice(
                     # lower than the live revision, i.e. plausibly read before a
                     # concurrent bump ([RES-01] / T8) — may be auto-adopted. A
                     # token AHEAD of the live revision was never valid, so
-                    # "healing" it would let the state update (and the
-                    # CURRENT_TASK artifact writes that follow state success)
-                    # proceed off a fabricated caller view.
+                    # "healing" it would let the state update proceed off a
+                    # fabricated caller view.
                     if working_revision > current_revision or attempt >= MAX_OPTIMISTIC_REVISION_ATTEMPTS - 1:
                         return _close_slice_revision_conflict(
                             task_ref=resolved_task_ref,
@@ -2212,7 +2191,6 @@ def close_slice(
                         "state_error": state_error,
                         "decision_recorded": False,
                         "state_updated": False,
-                        "current_task_md_written": False,
                         "revision_retries": revision_retries,
                     },
                     task_ref=resolved_task_ref,
@@ -2247,8 +2225,6 @@ def close_slice(
             "state_updated": False,
             "state_error": None,
             "idempotent": True,
-            "current_task_md_written": False,
-            "dashboard_written": False,
             "decision": decision_for_heal,
             "task_revision": idempotent_in_lock.get("task_revision"),
             "revision_retries": idempotent_in_lock.get("revision_retries", revision_retries),
@@ -2259,18 +2235,6 @@ def close_slice(
             tool="close_slice",
             data=data,
             task_ref=heal_task_ref,
-            artifacts=[
-                {
-                    "type": "current_task_md",
-                    "path": "CURRENT_TASK.json",
-                    "written": bool(data.get("current_task_md_written")),
-                },
-                {
-                    "type": "dashboard",
-                    "path": str(side_effects.get("dashboard_path") or "DASHBOARD.txt"),
-                    "written": bool(data.get("dashboard_written")),
-                },
-            ],
             warnings=heal_warnings or None,
         )
 
@@ -2279,7 +2243,7 @@ def close_slice(
     # ([RES-01], [RES-02], [OBS-08]). Side-effect failures must degrade to
     # warnings + typed side_effect_failures — never raise or imply the close
     # failed (internal part a). Shared helper is also used on idempotent
-    # replay so projection drift can heal ([RES-01]).
+    # replay so side-effect drift can heal ([RES-01]).
     state_data = state_envelope.get("data", {}) or {}
     active_block = state_data.get("active", {}) or {}
     state_warnings = state_envelope.get("warnings")
@@ -2314,18 +2278,6 @@ def close_slice(
             "operation": "close_slice",
             "task_revision": active_block.get("revision"),
         },
-        artifacts=[
-            {
-                "type": "current_task_md",
-                "path": "CURRENT_TASK.json",
-                "written": bool(result_data.get("current_task_md_written")),
-            },
-            {
-                "type": "dashboard",
-                "path": str(side_effects.get("dashboard_path") or "DASHBOARD.txt"),
-                "written": bool(result_data.get("dashboard_written")),
-            },
-        ],
         warnings=warnings or None,
     )
 
@@ -2376,15 +2328,22 @@ def find_related_prior_work(
     try:
         from .embeddings.related_prior_work import find_related_prior_work_public
     except ImportError as exc:
+        if not is_optional_embeddings_entry_import_error(exc, "related_prior_work"):
+            raise
         return _related_prior_work_without_embeddings(exc, text=text, finding_id=finding_id, min_score=min_score)
 
-    return find_related_prior_work_public(
-        text=text,
-        finding_id=finding_id,
-        task_ref=task_ref,
-        include_task_refs=include_task_refs,
-        include_plan_paths=include_plan_paths,
-        include_statuses=include_statuses,
-        limit=limit,
-        min_score=DEFAULT_RELATED_PRIOR_WORK_MIN_SCORE if min_score is None else min_score,
-    )
+    try:
+        return find_related_prior_work_public(
+            text=text,
+            finding_id=finding_id,
+            task_ref=task_ref,
+            include_task_refs=include_task_refs,
+            include_plan_paths=include_plan_paths,
+            include_statuses=include_statuses,
+            limit=limit,
+            min_score=DEFAULT_RELATED_PRIOR_WORK_MIN_SCORE if min_score is None else min_score,
+        )
+    except ImportError as exc:
+        if not is_optional_embeddings_import_error(exc):
+            raise
+        return _related_prior_work_without_embeddings(exc, text=text, finding_id=finding_id, min_score=min_score)

@@ -35,7 +35,7 @@ pinned issues redirecting to the monorepo.
    workbay-bootstrap update \
        --target . \
        --remote-url git@github.com:darce/workbay.git \
-       --remote-ref v0.1.55
+       --remote-ref v0.2.8
    ```
 
    Subsequent upgrades only need `--remote-ref`.
@@ -172,7 +172,7 @@ range:
 ```toml
 # pyproject.toml — git-sourced, pinned to the monorepo tag
 [tool.uv.sources]
-workbay-protocol = { git = "https://github.com/darce/workbay.git", tag = "v0.1.55", subdirectory = "packages/workbay-protocol" }
+workbay-protocol = { git = "https://github.com/darce/workbay.git", tag = "v0.2.8", subdirectory = "packages/workbay-protocol" }
 ```
 
 ## Worktree bootstrap hook (`LIFECYCLE_WORKTREE_BOOTSTRAP`)

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from .current_task_rendering import _write_workspace_current_task_json
 from .review_findings_queries import (
     _collect_review_coverage,
     _collect_review_findings_integrity,
@@ -27,7 +26,6 @@ from .review_findings_support import (
     _annotate_review_finding,
     _classify_commit_relation,
     _detect_git_write_context,
-    _write_current_task_md_for_active_context,
 )
 from .review_findings_updates import (
     integrate_review_findings,
@@ -62,6 +60,4 @@ __all__ = [
     "_collect_review_coverage",
     "_collect_review_findings_integrity",
     "_detect_git_write_context",
-    "_write_current_task_md_for_active_context",
-    "_write_workspace_current_task_json",
 ]

@@ -6,7 +6,7 @@ boundary_owner: agentic-tooling
 
 ## Purpose
 
-`workbay-handoff-mcp` is the portable MCP server for agent coordination state. After the internal event, review, next-action, and artifact-domain consolidation plus profile-removal stretch work, internal verified-test search/read support, internal observatory dashboard split, the internal slice-complete decision-id preflight surface, and the internal discriminated-operation flattening pass, it exposes a single MCP tool surface (count pinned by `EXPECTED_HANDOFF_TOOL_COUNT` in `workbay_handoff_mcp.invariants`) for task state, review findings, verification evidence, artifacts, touch ledger, integrity checks (working-tree / post-merge / close), session compaction, export/import, decision-id and write preflight, and DASHBOARD.txt generation. Orchestration, daemon lifecycle, lane management, and turn metrics are served by [`workbay-orchestrator-mcp`](workbay-orchestrator-mcp.md).
+`workbay-handoff-mcp` is the portable MCP server for agent coordination state. After the internal event, review, next-action, and artifact-domain consolidation plus profile-removal stretch work, internal verified-test search/read support, internal observatory dashboard split, the internal slice-complete decision-id preflight surface, and the internal discriminated-operation flattening pass, it exposes a single MCP tool surface (count pinned by `EXPECTED_HANDOFF_TOOL_COUNT` in `workbay_handoff_mcp.invariants`) for task state, review findings, verification evidence, artifacts, touch ledger, integrity checks (working-tree / post-merge / close), session compaction, export/import, decision-id and write preflight. Orchestration, daemon lifecycle, lane management, and turn metrics are served by [`workbay-orchestrator-mcp`](workbay-orchestrator-mcp.md).
 
 ## Runtime Configuration
 
@@ -16,7 +16,6 @@ Supported config inputs:
 
 - `--workspace-root` or `WORKBAY_HANDOFF_WORKSPACE_ROOT`
 - `--state-dir` or `WORKBAY_HANDOFF_STATE_DIR`
-- `--current-task-path` or `WORKBAY_HANDOFF_CURRENT_TASK_PATH`
 - `--exports-dir` or `WORKBAY_HANDOFF_EXPORTS_DIR`
 - `--tool-profile` or `WORKBAY_HANDOFF_TOOL_PROFILE` — legacy compatibility input. `all`, `core`, and `extended` are accepted, but all launches now expose the same surface (count pinned by `EXPECTED_HANDOFF_TOOL_COUNT`).
 - `WORKBAY_HANDOFF_DEFAULT_AGENT`
@@ -28,40 +27,8 @@ Default workspace-owned state:
 - DB: `.task-state/handoff.db`
 - artifact DB: `.task-state/mcp-artifacts.db`
 - exports: `.task-state/exports/`
-- generated machine-readable snapshot: `CURRENT_TASK.json` (v2 workspace summary)
-- generated human-readable dashboard: `DASHBOARD.txt` (pure ASCII, human-scoped observatory view)
 
-`CURRENT_TASK.json` is a deterministic v2 workspace-summary payload (`schema_version: 2`) describing which live task — if any — owns the current workspace. It exposes one of three shapes:
-
-- `shape="single"`: exactly one live task owns the workspace. The payload carries `task_ref` and a compact `active` block with the identity fields a reader needs to route to the right task (`task_ref`, `objective`, `status`, `target_branch`, `target_worktree_path`, `task_plan_path`, `revision`, and update provenance).
-- `shape="workspace_ambiguous"`: more than one live task is resident on the same workspace path. The payload carries a `tasks[]` list of compact per-task descriptors so the caller can disambiguate before writing.
-- `shape="none"`: no live task is resolvable for the workspace.
-
-The workspace summary intentionally does **not** embed the detailed per-task sections (full decision/test/finding/blocker/action/lane history). Those live behind the task-state and dashboard read surfaces: use `get_handoff_state(task_ref=...)` or `load_session(task_ref=...)` for the structured per-task ledger, and `render_handoff(kind='dashboard')` / `DASHBOARD.txt` for the cross-task observatory. `DASHBOARD.txt` is the human-readable ASCII observatory: Needs Attention summary, All Tasks table, cross-task open findings, deferred/wontfix findings, and registered extension sections (e.g. Lane Health from workbay-orchestrator-mcp). Use `render_handoff(kind='current_task')` to refresh the JSON workspace summary and `render_handoff(kind='dashboard')` to refresh the ASCII dashboard.
-
-### `render_handoff` current-task resolution
-
-For `kind="current_task"`, the response envelope separates resolver output
-from the rendered workspace summary. `data.task_ref` is the authoritative task
-selected for this read. An explicit `task_ref` argument takes precedence;
-otherwise normal active-task resolution applies, including a valid
-`WORKBAY_HANDOFF_ACTIVE_TASK` pin. A configured pin that is missing or not live
-is an error and is never replaced silently with an unpinned selection.
-
-`data.current_task_json` is the rendered snapshot string when
-`write_file=False`, and is `null` when the snapshot was written to disk. Its
-shape describes workspace occupancy, so it may remain `workspace_ambiguous`
-and list multiple live tasks even when `data.task_ref` names the resolver's
-read-time selection. Lifecycle `context` may consume that selected task while
-also surfacing the ambiguity; lifecycle readers that require a unique
-workspace owner may intentionally reject the ambiguous summary instead.
-
-`data.tiebreak_note` and `data.tiebreak_candidates` are nullable resolution
-sidecars. Both are `null` when no resolver tiebreak occurred. When the resolver
-uses its allowed all-`MAINT-` integration-branch recency tiebreak,
-`data.tiebreak_note` explains the choice and pin recovery, and
-`data.tiebreak_candidates` names every candidate considered. Consumers must
-not infer a tiebreak from `data.current_task_json` alone.
+Use `get_handoff_state(task_ref=...)` or `load_session(task_ref=...)` to read the structured task ledger.
 
 Delivery is **git-only** (internal): consumers install from
 tagged refs on [`darce/workbay`](https://github.com/darce/workbay); PyPI
@@ -125,7 +92,6 @@ mcp-workbay-handoff --workspace-root "$(pwd)" doctor
 Notes:
 
 - `doctor` hard-fails when the local SQLite build lacks FTS5; artifact indexing depends on it.
-- `dashboard-live` does not require optional UI packages. `dashboard-tui` uses Textual when installed, then `rich.live`, then plain text.
 
 ## MCP Tool Surface
 
@@ -141,16 +107,16 @@ Surface classes:
 | `get_handoff_state` | query | yes | Canonical task-state read. `sections` accepts a comma-separated subset of task-state sections; `active` and `limits` remain always included. `detail` accepts `full` (default) or `summary` to truncate long rationale and verification fields without changing the default payload shape. internal layered read controls: `read_profile` selects a stable named shape (`identity`, `hot_summary`, `review_packet`, `open_items`, `full_debug`); explicit `sections`/`detail`/`top_n_*` override profile defaults. `response_budget_bytes` enables the server-side budget planner (paired with `budget_policy="warn"|"auto_summary"|"fail"`; default `warn`, or `auto_summary` when a budget is set without an explicit policy). Responses surface `data.read_shape.applied_profile` and `data.read_budget = {requested_bytes, policy, estimated_initial_bytes, estimated_after_bytes, applied_reductions[], omitted_sections[], over_budget_after, retry_with?}` when shaping was applied. |
 | `record_event` | action | no | Appends decision/test-result/blocker state through a typed `event` payload. `event.event_kind` selects the variant and required fields. |
 | `next_actions` | action | no | Typed next-actions domain surface. `action.operation` selects `list`, `add`, `update`, `complete`, or `skip`. |
-| `review_findings` | action | no | Typed review-findings domain surface. `review.operation` selects `record`, `batch_record`, `update`, `resolve`, `repair_provenance`, `merge`, or `list`. `resolve` is the commit-backed reconciliation path: it classifies selected open findings against the current workspace commit, marks only eligible findings `fixed`, reports `pending_uncommitted` when the fix is not yet commit-backed, and refuses ambiguous root-workspace writes instead of guessing. Any fixed-finding mutation through this path refreshes `DASHBOARD.txt` in the same action. `merge` is coordinator-centric and additive: it copies findings from `source_task_refs` under `target_task_ref` with `merged_from` provenance while **preserving each source row's `status` and resolution metadata** (plain `batch_record` still reopens to `open`). |
+| `review_findings` | action | no | Typed review-findings domain surface. `review.operation` selects `record`, `batch_record`, `update`, `resolve`, `repair_provenance`, `merge`, or `list`. `resolve` is the commit-backed reconciliation path: it classifies selected open findings against the current workspace commit, marks only eligible findings `fixed`, reports `pending_uncommitted` when the fix is not yet commit-backed, and refuses ambiguous root-workspace writes instead of guessing. `merge` is coordinator-centric and additive: it copies findings from `source_task_refs` under `target_task_ref` with `merged_from` provenance while **preserving each source row's `status` and resolution metadata** (plain `batch_record` still reopens to `open`). |
 | `review_runs` | action | no | Typed review-runs domain surface. `review.operation` selects `record`, `list`, or `coverage`. |
 | `integrity_check` | generator | yes | Typed integrity-check domain surface. `payload.kind` selects `working_tree` (workspace-vs-HEAD diff against an allowlist), `post_merge` (post-fast-forward diff against `merged_sha` and an explicit allowed-changes list), or `close` (handoff close-readiness verdict). Replaces the legacy `working_tree_integrity_check`, `post_merge_integrity_check`, and `handoff_close_check` tools. |
-| `render_handoff` | generator | no | Compound renderer. `kind="current_task"` writes the v2 workspace-summary JSON to `CURRENT_TASK.json` by default. The payload carries `schema_version: 2` and one of three shapes — `single` (one live task owns the workspace; `task_ref` + compact `active` identity block), `workspace_ambiguous` (multiple live tasks on the same workspace path; `tasks[]` descriptors), or `none` (no live task resolvable). Detailed per-task sections (full decisions, tests, findings, blockers, actions, lanes) are **not** embedded — read them via `get_handoff_state` / `load_session` for task-state, or `render_handoff(kind='dashboard')` / `DASHBOARD.txt` for the cross-task observatory. `kind="dashboard"` renders the human observatory view and writes pure-ASCII `DASHBOARD.txt` by default (All Tasks table, Needs Attention, Open Findings, Deferred/Won't Fix, and registered extension sections such as Lane Health / Worker Status from `workbay-orchestrator-mcp`). Pass `write_file=False` for the **canonical pure-read path** (no DB mutation, no file mtime change): the rendered v2 workspace-summary payload is returned in the envelope's `current_task_json` field. Client-side lifecycle handlers (`task_start.py`, `context.py`, `task_finish.py`, `shell_out.py` in `workbay-system`) consume this entry point via `mcp-workbay-handoff render-handoff --kind=current_task --no-write` rather than reading `CURRENT_TASK.json` directly — keeps readers consistent with the internal derive-on-read contract. |
+| `render_handoff` | generator | yes | Renders one of `plan_checklist`, `resource_history`, `resource_status`, `task_history`, or `task_status`. |
 | `export_handoff_state` | generator | yes | Produces portable snapshot output. |
 | `import_handoff_state` | action | no | Imports snapshot into local DB; destructive in replace modes. |
 | `archive` | action | no | Typed archive lifecycle surface. `payload.operation` selects `archive` (snapshot a completed task into archive storage), `gc` (dry-run by default; `apply=True` commits aged system-decision pruning and MAINT archiving: before the empty-candidate return, prunes `decision_origin='system'` decisions older than `DEFAULT_SYSTEM_DECISION_GC_DAYS` (180 days, excluding lane-landing decisions) and, when any are pruned, writes summary decision `tasks_gc_system_decisions_prune_<UTC stamp>`; archives done `MAINT-*` rows whose `target_branch` is unset or an integration target (`main`/`master`), skipping rows with open high findings; parentless rows archive on their own, while rows referencing an internal `internal-*` parent archive only when that parent is already archived), `reap` (classify live rows as closeable/active/ambiguous and optionally close+archive closeable rows; dry-run by default, pass `apply=True` to apply), `reap_scratch` (close+archive reviewer-scratch rows with no open findings, including done rows; dry-run by default, pass `apply=True` to apply), `reap_done` (archive done non-scratch rows with no open findings and a merged or integration-target branch; dry-run by default, pass `apply=True` to apply), `retention` (prune stale `task_archives` rows older than `older_than_days` (default 90); dry-run by default, pass `apply=True` to prune), or `get` (read an archived row by `task_ref`; set `include_snapshot=False` to omit its parsed snapshot). Replaces the legacy `archive_task_state`, `tasks_gc`, and `get_archived_task` tools. |
 | `get_verified_tests` | query | yes | Lists verified test rows with optional task, lane, branch, commit, and pass/fail filters. |
 | `load_session` | query | yes | **Compound**: calls `get_handoff_state` + `review_findings(review={"operation":"list","status":"open"})` + the `touched_files(payload={"operation":"list",...})` ledger read in one invocation. Use at session start to minimise round trips. `sections` is passed through only to the nested `state` payload from `get_handoff_state`; `detail` is passed through to both nested state and findings; `top_n_touched_files` (default 20, max 200) bounds the additive `touched_files` list. Defaults preserve the pre-parameterization full payload behavior. internal: accepts the same `read_profile`/`response_budget_bytes`/`budget_policy` parameters as `get_handoff_state`. The compound budget is split across state, open_findings, and touched_files so a single round trip lands within the requested ceiling; the response carries the same `data.read_shape` and `data.read_budget` blocks. |
-| `close_slice` | action | no | **Compound**: records a slice-complete decision, re-applies the active task as `in_progress`, and regenerates `CURRENT_TASK.json` plus `DASHBOARD.txt`. Requires `expected_revision` when the target task is currently active. Accepts the same optional `changed_files` list as the decision variant of `record_event` and passes it through to the nested decision write. |
+| `close_slice` | action | no | **Compound**: records a slice-complete decision, re-applies the active task as `in_progress`, and updates handoff state. Requires `expected_revision` when the target task is currently active. Accepts the same optional `changed_files` list as the decision variant of `record_event` and passes it through to the nested decision write. |
 | `audit_decision_ids` | query | yes | Audits up to `limit` decisions (newest first; max 500), classifies each as `canonical`, `legacy_slice` (grandfathered `slice_complete_*`), `malformed_slice`, or `freeform`, and lets `include_categories` select which categories appear in `violations` (default: `malformed_slice` and `freeform`). |
 | `list_handoff_rows` | query | yes | Operator/debug listing of raw handoff ledger rows by status filter. CLI mirror: `mcp-workbay-handoff handoff-rows --status-filter <filter>`. |
 | `validate` | query | yes | Side-effect-free preflight validator. `payload.kind="decision_id"` validates a slice-complete decision id against the server-published registry; `payload.kind="write"` validates an arbitrary write payload against the registry's required-fields and field-grammar rules. Replaces the legacy `validate_decision_id` and `validate_write` tools. |
@@ -204,19 +170,12 @@ Terminal-guard state is dormant by design in normal operation. Empty terminal-gu
 (`in_progress`, `review`, `blocked`, `done`). It is the *write-validation*
 contract: any status persisted to a row must belong to this set.
 
-`LIVE_ACTIVE_STATUSES` is the narrower *resolver/renderer* contract — the
-subset (`in_progress`, `review`, `blocked`) that counts as "live" for active-task
-selection. The workspace-path resolver, `render_handoff(kind='current_task')`,
+`LIVE_ACTIVE_STATUSES` contains the statuses eligible for active-task
+selection (`in_progress`, `review`, `blocked`). The workspace-path resolver,
 the `plans-list` surface, and the `make task-start` lifecycle handler all
-enumerate candidates through this set so that:
-
-- a `status=done` row is never promoted into `CURRENT_TASK.json.active`, even
-  when no live row exists for the workspace;
-- after `archive(payload={"operation": "archive", "active_cleared": True})`, the next renderer pass
-  writes `task_ref=null` instead of re-promoting another stale `status=done`
-  row;
-- `make task-start TASK=<NEW>` succeeds against a workspace whose only
-  surviving rows are `status=done`.
+use this set to enumerate candidates. Active-task selection excludes `done`
+rows even when the archive operation reports `active_cleared: true`.
+`make task-start TASK=<NEW>` can start a task when only `done` rows remain.
 
 Use `list_handoff_rows(status_filter=...)` (CLI: `mcp-workbay-handoff handoff-rows
 --status in_progress review blocked`) when tooling needs to enumerate live
@@ -289,7 +248,7 @@ Rules:
 
 Example outcomes:
 
-- `fixed`: the current committed fix is the finding commit or a valid descendant; the finding is updated with `verified_commit_sha` and `DASHBOARD.txt` is refreshed.
+- `fixed`: the current committed fix is the finding commit or a valid descendant; the finding is updated with `verified_commit_sha`.
 - `pending_uncommitted`: the workspace appears to contain the fix, but tracked changes are still uncommitted; the finding stays open.
 - `blocked_by_context`: the current commit is not the finding commit or a valid descendant, or the required verification commit is missing.
 - ambiguous-root failure: when multiple live tasks are active and no unique task can be resolved, the action refuses to mutate anything.
@@ -298,7 +257,7 @@ Retry guidance:
 
 - Retry `query` and pure `generator` surfaces when the failure is transport-level, timeout-based, or due to a transient read lock.
 - Do not auto-retry `action` surfaces unless the caller can prove the operation is safe to repeat.
-- Treat `render_handoff` and `close_slice` as write-affecting surfaces even though they derive output from current state.
+- Treat `close_slice` as write-affecting surfaces even though they derive output from current state.
 
 ## MCP Troubleshooting Ladder
 
@@ -309,7 +268,7 @@ Symptoms:
 - `workbay-handoff-mcp` binary not found
 - import or launcher failure
 - wrong `--workspace-root` / `--state-dir`
-- missing `.task-state` or unwritable `CURRENT_TASK.json` / `DASHBOARD.txt`
+- missing or unwritable `.task-state`
 
 Checks:
 
@@ -371,7 +330,6 @@ Recovery:
 Symptoms:
 
 - a decision, finding, or test write is described in prose but not persisted
-- `CURRENT_TASK.json` is out of sync with handoff state
 - review close checks fail because fresh verification evidence is missing
 
 Checks:
@@ -386,7 +344,6 @@ Recovery:
 
 - reissue the write with the live signature and minimal valid payload
 - record verification with `record_event(event={event_kind=\"test_result\", ...})` instead of prose-only rationale
-- regenerate `CURRENT_TASK.json` after decision writes when the workflow requires it
 
 ## Artifact Read Shaping
 
@@ -632,7 +589,7 @@ get_handoff_state(
 
 ## Verified Test Read Surface (`get_verified_tests`)
 
-`get_verified_tests` returns verified test rows from the handoff ledger without requiring a broader dashboard read.
+Use `get_verified_tests` to read verified test rows directly from the handoff ledger.
 
 ```python
 get_verified_tests(
@@ -733,17 +690,11 @@ get_verified_tests(
 - The `test_result` variant's `result` field on `record_event` is a concise verification-summary field, not a full log sink. Keep short proof lines such as `55 passed in 7.02s`, `diff-check clean`, or `REVIEW READY: READY`; store longer output in artifacts/files instead of the `verified_tests` table.
 - `import_handoff_state(mode="replace_task")` rejects destructive clears unless `allow_destructive_clear=true`.
 - `close_slice` requires a `session` string (same as the decision variant of `record_event`). Pass `task_ref` explicitly in multi-task flows. `focus` updates the active-task working context after the decision is recorded. `changed_files` passes through to the decision variant of `record_event` for structured review scope. The success response includes `decision` (full row) and `task_revision` (int) so callers can confirm state without a follow-up read.
-- Any final user-facing response after MCP writes must include a compact write receipt using row ids from the tool responses. Format: `MCP writes: <summary>; test_result id <id>; verdict decision id <id> (<decision_key>); review_run id <id>. DASHBOARD.txt refreshed. Handoff updated: decision <decision_key> recorded.` Omit clauses that do not apply, but never replace row ids with prose-only "recorded" claims.
-- `export_handoff_state` defaults to `include_markdown=False`. Pass `include_markdown=True` explicitly to embed CURRENT_TASK.json markdown in the export.
-- `render_handoff(kind="current_task")` renders the v2 workspace-summary payload described in the §Default workspace-owned state intro (shapes `single`/`workspace_ambiguous`/`none`); detailed per-task sections live on `get_handoff_state` / `load_session` and cross-task observatory sections are produced by `render_handoff(kind="dashboard")`. The "All Review Findings History" section has been removed from the default render; historical findings are available via `review_findings(review={"operation":"list","status":"all"})`.
-- `render_handoff(kind="dashboard")` accepts `write_file` (default `True`) to control whether `DASHBOARD.txt` is written to disk. Pass `write_file=False` to get the text without writing a file (useful in tests and CI diff checks). Extension sections (Lane Health, Worker Status) are contributed by `workbay-orchestrator-mcp` via `register_dashboard_extension`.
-- `set_handoff_state` accepts an optional `target_branch` parameter. When provided, it sets the task's intended work branch. When omitted on subsequent calls, the existing value is preserved. The field appears in `get_handoff_state` responses and in the CURRENT_TASK.json Active Status section.
+- Any final user-facing response after MCP writes must include a compact write receipt using row ids from the tool responses. Format: `MCP writes: <summary>; test_result id <id>; verdict decision id <id> (<decision_key>); review_run id <id>. Handoff updated: decision <decision_key> recorded.` Omit clauses that do not apply, but never replace row ids with prose-only "recorded" claims.
+- `set_handoff_state` accepts an optional `target_branch` parameter. When provided, it sets the task's intended work branch. When omitted on subsequent calls, the existing value is preserved. The field appears in `get_handoff_state` responses.
 - `set_handoff_state` accepts an optional `target_worktree_path` parameter (introduced in the lane-orchestration improvements slice). It records the absolute filesystem path of the linked worktree where the task should be implemented. Used by `make context` and write-side context-drift warnings to fail-fast when an agent runs from the wrong directory in a multi-agent / multi-worktree workflow. When omitted on subsequent calls, the existing value is preserved.
 - `set_handoff_state` accepts an optional `task_plan_path` parameter. This is the canonical write surface for root-visible task-plan discovery; `focus` is not a fallback source. When omitted on update, the existing `task_plan_path` value is preserved. Pass an empty string to clear it.
 - `get_handoff_state` active rows always include the task-plan metadata quartet: `task_plan_path`, `task_plan_abs_path`, `task_plan_exists`, and `task_plan_resolution`. `task_plan_abs_path` resolves relative paths against `target_worktree_path` when present, otherwise against the configured workspace root. `task_plan_resolution` is `worktree`, `workspace`, `absolute`, `unresolved` (when a relative plan path is present but workspace-root resolution fails), or `null` when no plan path is set.
-- Routine writes keep `CURRENT_TASK.json` on-demand by default. With `current_task_auto_regen=False` (the runtime default), routine mutation surfaces do not rewrite the file; legacy consumers can opt back in with `WORKBAY_HANDOFF_CURRENT_TASK_AUTO_REGEN=1`. Explicit export/render paths such as `render_handoff(kind="current_task")` and `export_handoff_state(..., include_markdown=True)` remain unconditional. Terminal transitions also flush unconditionally (internal): `archive(operation="archive", ...)` and `set_handoff_state(status_only=True, ...)` where the resolved status is outside `LIVE_ACTIVE_STATUSES` (i.e. `done`, or any future terminal vocabulary in `shared_primitives.LIVE_ACTIVE_STATUSES`) force the on-disk workspace summary to match the post-write derive — mirroring the `decisions.py:758` close-check precedent — so legacy file consumers never observe a stale archived/terminated task.
-- `DASHBOARD.txt` is server-maintained. Every public mutating MCP tool exported from `workbay_handoff_mcp/api.py` regenerates `DASHBOARD.txt` once per outer call (coalesced via a per-call `ContextVar` so batch tools render at most once) after the underlying transaction commits. Each successful mutation envelope carries an additive `dashboard_md_regen` field with one of `"ok" | "skipped" | "failed"` and an optional `dashboard_md_regen_error` string when the post-commit render fails. Render failure is reported but never rolls back the underlying mutation. Read-only tools (`get_handoff_state`, `load_session`, `*.list`, `search_handoff`, `render_handoff`, `audit_decision_ids`, integrity checks) are explicitly excluded from the auto-regen wrap and pay zero render cost. Auto-regen defaults to enabled (`dashboard_auto_regen=True`); legacy / CI consumers managing the file out-of-band can opt out with `WORKBAY_HANDOFF_DASHBOARD_AUTO_REGEN=0` (or `RuntimeConfig(dashboard_auto_regen=False)`) and continue to invoke `render_handoff(kind="dashboard")` explicitly. The render path is bounded by a 50 ms wall-clock budget enforced by a CI benchmark on a representative-load fixture.
-- `render_handoff(kind="dashboard")` includes an `ACTIVE TASK PLANS` section that lists each active task's task ref, target branch, declared `task_plan_path`, resolved absolute path, and an existence marker (`✓` for present, `✗` for missing). When no active rows exist it renders `(no active tasks)`; when active rows exist but none have `task_plan_path`, it renders `(no active tasks have task_plan_path set)` plus the `set_handoff_state(task_plan_path='docs/tasks/...')` hint; active tasks without a plan path are summarized in a `(no task_plan_path set for: ...)` footer.
 - Write surfaces that resolve actor context (`set_handoff_state`, `record_event`, `next_actions`, `review_findings`, and `review_runs`) emit `context_drift` warnings when the resolved actor branch differs from the active task's `target_branch`, or when the current process working directory differs from the active task's `target_worktree_path`.
 - Branch drift is warning-only by default. When `WORKBAY_HANDOFF_ENFORCE_BRANCH` is truthy and `WORKBAY_HANDOFF_SKIP_BRANCH_ENFORCEMENT` is not, writes targeting enforceable branches fail before mutation with `BranchMismatchError` for direct Python callers.
 - MCP clients do not receive a transport exception for this case. The MCP wrapper converts `BranchMismatchError` into the normal v2 envelope with `ok=false` and `data.error`, `data.task_ref`, `data.expected_branch`, and `data.actual_branch` populated so agents can handle the failure as structured tool output.
@@ -784,7 +735,7 @@ Primary entrypoints:
 Fallback subcommands:
 
 - `state`
-- `dashboard`
+- `render-handoff`
 - `set`
 - `decision` — requires `--session` and `--decision`; `--rationale` is optional but mandatory for `slice_complete_*` decisions:
 
@@ -824,7 +775,7 @@ Fallback subcommands:
 
 Orchestration subcommands (`orchestrator-start`, `worker-start`, `dispatch`, `orchestrator-cycle`, `worker-events`, `list-backends`, `metrics`, etc.) are served exclusively by `workbay-orchestrator-mcp`. See [`workbay-orchestrator-mcp.md`](workbay-orchestrator-mcp.md).
 
-**CLI surface note:** `workbay-handoff-mcp` CLI is ledger-only. It exposes `serve-stdio`, `serve-http`, `doctor`, `dashboard`, and the 19 ledger MCP tools that have CLI wrappers (`load_session` and `close_slice` remain MCP-only), plus two CLI-only artifact variants (`artifact-list`, `artifact-terms`). All orchestration and lane-management commands are exclusively on `workbay-orchestrator-mcp`.
+**CLI surface note:** `workbay-handoff-mcp` CLI is ledger-only. It exposes `serve-stdio`, `serve-http`, `doctor`, `render-handoff`, and the 19 ledger MCP tools that have CLI wrappers (`load_session` and `close_slice` remain MCP-only), plus two CLI-only artifact variants (`artifact-list`, `artifact-terms`). All orchestration and lane-management commands are exclusively on `workbay-orchestrator-mcp`.
 
 ## HTTP Transport
 
@@ -903,11 +854,11 @@ to the declared playbook file(s).
 
 **Trigger:** `switch_task(task_ref=...)` completes (creates or reactivates the target handoff row without archiving or evicting other tasks, and activates the target).
 
-**Side effects allowed:** `CURRENT_TASK.json` and `DASHBOARD.txt` regeneration. `render_handoff(kind="current_task")` runs for the new active task so the machine-readable snapshot and human-readable mirror reflect the switch immediately.
+**Side effects allowed:** Handoff state updates for the selected task.
 
-**Required durable output:** Updated machine-readable `CURRENT_TASK.json` plus human-readable `DASHBOARD.txt` for the new task. If regeneration fails, the failure must be surfaced in the `switch_task` response, not silently swallowed.
+**Required durable output:** Updated handoff state for the selected task.
 
-**Operator visibility:** `DASHBOARD.txt` must be current after `switch_task` returns, and `CURRENT_TASK.json` must remain parseable machine state. If either file appears stale, run `render_handoff(kind="current_task", task_ref=<new-task>)` explicitly.
+**Operator visibility:** Read the selected task using `get_handoff_state` or `load_session`.
 
 ---
 

@@ -46,9 +46,9 @@ _ENVFILE = f"{_SURFACE}/_envfile.py"
 # Reviewed executable-ast@2 catalogue, excluding only docstring text as the
 # wheel scrubber does. Arbitrary future imports/loaders cannot enlarge scope.
 _AST = {
-    _MANAGED[0]: "824b7efe166ac85255020479e0f83f90bf6b3fa7cb8f74fbf957b7b3a838d732",
-    _MANAGED[1]: "1005e752923b75b6f6913280f1bc682f78f49bac47a69f68ddab90cc0687a65f",
-    _ENVFILE: "aa763ba0ebad2006ae01be0e370695ff1c4b1f2583ddf536c1058b0bcc44bb67",
+    _MANAGED[0]: "e677f137fe6246dec90b7e5356fa50c8703f26488e8d17033b461c029d9073e3",
+    _MANAGED[1]: "6f2fe896beef5bfea935041f702d1b639f49717fe6fd4fbdebc49dfdad252ae0",
+    _ENVFILE: "9cc456932715522ca261dfa2a3dc7b7ed375dc8379d0c61c4518346e4ae58e5c",
 }
 
 

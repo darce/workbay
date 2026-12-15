@@ -251,7 +251,7 @@ def load_audit(
             report = json.loads(Path(args.state_machine_audit_json).read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             return None, {"error": "state_machine_audit_unreadable", "detail": str(exc)}
-        return tgr.state_machine_audit_is_clean(report), report
+        return tgr.state_machine_audit_is_clean(report, changed_paths=files), report
     if args.run_state_machine_audit:
         mismatch = audit_tree_mismatch(repo, branch_sha)
         if mismatch is not None:
@@ -262,7 +262,7 @@ def load_audit(
             report = audit_changed_paths(repo, files).model_dump(mode="json")
         except Exception as exc:  # noqa: BLE001 - any audit failure fails closed
             return None, {"error": "state_machine_audit_failed", "detail": f"{type(exc).__name__}: {exc}"}
-        return tgr.state_machine_audit_is_clean(report), report
+        return tgr.state_machine_audit_is_clean(report, changed_paths=files), report
     return None, None
 
 

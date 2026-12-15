@@ -3,9 +3,11 @@
 The concept-embedding store lives in the optional ``embeddings`` subpackage
 (numpy / onnxruntime / tokenizers). Core write paths import THIS shim — which has
 no heavy imports at module load — and call :func:`embed_concept_on_write` AFTER
-their row has committed. The store is imported lazily; when the optional extra is
-absent the call is a silent no-op, so the default server path stays numpy-free
-and byte-identical to today.
+their row has committed. When the optional runtime is absent, the hook returns
+``skipped_no_provider`` and leaves the committed row available for backfill.
+
+The store classifies an unconfigured runtime as ``skipped_no_provider`` at
+DEBUG level; the hook provides the same guard if the exception escapes.
 """
 
 from __future__ import annotations
@@ -13,8 +15,22 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING
 
+from workbay_handoff_mcp.runtime import RuntimeNotConfiguredError
+
 if TYPE_CHECKING:
     from workbay_handoff_mcp.embeddings.store import AnchorStoreOutcome, ConceptEmbedOutcome
+
+
+def _is_optional_runtime_import_error(exc: ImportError) -> bool:
+    return (exc.name or "").split(".", 1)[0] in {"numpy", "onnxruntime", "tokenizers"}
+
+
+def _is_optional_store_import_error(exc: ImportError) -> bool:
+    return _is_optional_runtime_import_error(exc) or (
+        isinstance(exc, ModuleNotFoundError)
+        and exc.name in {"workbay_handoff_mcp.embeddings", "workbay_handoff_mcp.embeddings.store"}
+    )
+
 
 # Re-export the outcome Literals for callers that type-check against the hook
 # surface without importing the optional embeddings subpackage at runtime.
@@ -24,7 +40,9 @@ try:
         AnchorStoreOutcome,
         ConceptEmbedOutcome,
     )
-except ImportError:  # optional embeddings extra absent
+except ImportError as exc:
+    if not _is_optional_store_import_error(exc):
+        raise
     from typing import Literal
 
     ConceptEmbedOutcome = Literal[  # type: ignore[misc,assignment]
@@ -48,27 +66,40 @@ _log = logging.getLogger("workbay_handoff_mcp")
 
 
 def embed_concept_on_write(entity_kind: str, entity_id: object, task_ref: str, text: str | None) -> ConceptEmbedOutcome:
-    """Best-effort: embed + store one concept after its row committed. Never raises.
+    """Best-effort: embed + store one concept after its row committed.
 
     Must be called *after* the concept row's own write transaction has committed
     — the store opens its own connection, so calling it mid-transaction would
-    contend with the open write lock. A missing embeddings extra (numpy) makes
+    contend with the open write lock. A missing embeddings extra makes
     this a no-op; gaps are reconciled by the resumable backfill.
 
     Returns a :data:`~workbay_handoff_mcp.embeddings.store.ConceptEmbedOutcome`
     (``stored`` / ``skipped`` / ``skipped_no_provider`` / ``skipped_empty`` /
     ``failed``). Callers that surface partial failure (e.g. ``close_slice``)
-    must treat ``failed`` as a typed signal — production failures are swallowed
-    inside the store and never re-raised. Callers that cannot act on the
-    outcome still get a WARNING log here plus the store's
+    must treat ``failed`` as a typed signal for failures handled by the store.
+    Unexpected import errors that escape the store propagate. Callers that
+    ignore the outcome still get a WARNING log here plus the store's
     ``agent_errors.embedding_failed`` telemetry so a provider outage is not
     silent ([DATA-13], [OBS-08]).
     """
     try:
         from .embeddings.store import embed_concept_best_effort
-    except ImportError:
-        return "skipped_no_provider"  # optional embeddings extra absent -> semantic feature off
-    outcome = embed_concept_best_effort(entity_kind, entity_id, task_ref, text)
+    except ImportError as exc:
+        if not _is_optional_store_import_error(exc):
+            raise
+        _log.debug("[OBS-08] concept embedding skipped: optional import failed (%s)", exc.name)
+        return "skipped_no_provider"
+
+    try:
+        outcome = embed_concept_best_effort(entity_kind, entity_id, task_ref, text)
+    except ImportError as exc:
+        if not _is_optional_runtime_import_error(exc):
+            raise
+        _log.debug("[OBS-08] concept embedding skipped: optional import failed (%s)", exc.name)
+        return "skipped_no_provider"
+    except RuntimeNotConfiguredError:
+        _log.debug("[OBS-08] concept embedding skipped: runtime not configured")
+        return "skipped_no_provider"
     if outcome == "failed":
         # Surface for every consumer of this public hook so discard-style
         # call sites still leave an observable trace ([DATA-13], [OBS-08]).
@@ -93,22 +124,36 @@ def embed_compaction_anchor_on_write(
     """Best-effort: embed transcript text and persist the compaction anchor.
 
     internal. Called *after* the ``session_compactions`` row committed;
-    the store opens its own connection. A missing embeddings extra (numpy) makes
+    the store opens its own connection. A missing embeddings extra makes
     this a no-op (``anchor_vector`` stays NULL -> reinjection degrades to today's
     selection); gaps are reconciled by the resumable backfill.
 
     Returns an :data:`~workbay_handoff_mcp.embeddings.store.AnchorStoreOutcome`
     so callers can observe store/skip/fail rather than discarding the typed
     result ([ARCH-13], [OBS-08]). The store already logs WARNING + increments
-    process-local counters on failure.
+    process-local counters on failure. Unexpected import errors that escape
+    the store propagate.
     """
     try:
         from .embeddings.store import store_compaction_anchor_best_effort
-    except ImportError:
-        return "skipped_no_provider"  # optional embeddings extra absent -> semantic feature off
-    return store_compaction_anchor_best_effort(
-        compaction_id, task_ref, text, expected_rowid=expected_rowid, expected_source_hash=expected_source_hash
-    )
+    except ImportError as exc:
+        if not _is_optional_store_import_error(exc):
+            raise
+        _log.debug("[OBS-08] anchor embedding skipped: optional import failed (%s)", exc.name)
+        return "skipped_no_provider"
+
+    try:
+        return store_compaction_anchor_best_effort(
+            compaction_id, task_ref, text, expected_rowid=expected_rowid, expected_source_hash=expected_source_hash
+        )
+    except ImportError as exc:
+        if not _is_optional_runtime_import_error(exc):
+            raise
+        _log.debug("[OBS-08] anchor embedding skipped: optional import failed (%s)", exc.name)
+        return "skipped_no_provider"
+    except RuntimeNotConfiguredError:
+        _log.debug("[OBS-08] anchor embedding skipped: runtime not configured")
+        return "skipped_no_provider"
 
 
 def _as_text(value: object) -> str | None:

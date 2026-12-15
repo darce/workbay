@@ -1,0 +1,145 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "WorkBay permission policy (schema 2)",
+  "description": "Harness-neutral semantic permission policy. Every rule is exactly one of three kinds (mcp, shell, file) and each kind closes its own property set. Anchored patterns end with (?![\\s\\S]) rather than $, so a trailing newline never satisfies a pattern.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "rules"],
+  "properties": {
+    "schema": {
+      "const": 2
+    },
+    "rules": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/PermissionRule"
+      }
+    }
+  },
+  "$defs": {
+    "PermissionRule": {
+      "description": "Discriminated union on kind.",
+      "oneOf": [
+        {"$ref": "#/$defs/McpPermissionRule"},
+        {"$ref": "#/$defs/ShellPermissionRule"},
+        {"$ref": "#/$defs/FilePermissionRule"}
+      ]
+    },
+    "RuleId": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]*(?![\\s\\S])"
+    },
+    "Effect": {
+      "type": "string",
+      "enum": ["deny", "ask", "allow"]
+    },
+    "Canon": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "\\S"
+      }
+    },
+    "Why": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
+    "McpPermissionRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind", "effect", "global_safe", "canon", "why", "server", "tool"],
+      "properties": {
+        "id": {"$ref": "#/$defs/RuleId"},
+        "kind": {"const": "mcp"},
+        "effect": {"$ref": "#/$defs/Effect"},
+        "global_safe": {"type": "boolean"},
+        "canon": {"$ref": "#/$defs/Canon"},
+        "why": {"$ref": "#/$defs/Why"},
+        "server": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]*(?![\\s\\S])"
+        },
+        "tool": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "if": {
+        "properties": {"effect": {"const": "allow"}}
+      },
+      "then": {
+        "properties": {
+          "tool": {"pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]*(?![\\s\\S])"}
+        }
+      },
+      "else": {
+        "properties": {
+          "tool": {"pattern": "^[a-zA-Z0-9*][a-zA-Z0-9*?_-]*(?![\\s\\S])"}
+        }
+      }
+    },
+    "ShellPermissionRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind", "effect", "global_safe", "canon", "why", "command_pattern"],
+      "properties": {
+        "id": {"$ref": "#/$defs/RuleId"},
+        "kind": {"const": "shell"},
+        "effect": {"$ref": "#/$defs/Effect"},
+        "global_safe": {"type": "boolean"},
+        "canon": {"$ref": "#/$defs/Canon"},
+        "why": {"$ref": "#/$defs/Why"},
+        "command_pattern": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x1f\\x7f\\s](?:[^\\x00-\\x1f\\x7f]*[^\\x00-\\x1f\\x7f\\s])?(?![\\s\\S])"
+        }
+      },
+      "if": {
+        "properties": {"effect": {"const": "allow"}}
+      },
+      "then": {
+        "properties": {"global_safe": {"const": false}}
+      }
+    },
+    "FilePermissionRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind", "effect", "global_safe", "canon", "why", "action", "path_pattern"],
+      "properties": {
+        "id": {"$ref": "#/$defs/RuleId"},
+        "kind": {"const": "file"},
+        "effect": {"$ref": "#/$defs/Effect"},
+        "global_safe": {"type": "boolean"},
+        "canon": {"$ref": "#/$defs/Canon"},
+        "why": {"$ref": "#/$defs/Why"},
+        "action": {
+          "type": "string",
+          "enum": ["write", "edit", "read"]
+        },
+        "path_pattern": {
+          "type": "string",
+          "minLength": 1,
+          "not": {
+            "anyOf": [
+              {"pattern": "(^|/)\\.\\.(/|$)"},
+              {"pattern": "\\\\"},
+              {"pattern": "[\\x00-\\x1f\\x7f]"},
+              {"pattern": "^\\s|\\s$"}
+            ]
+          }
+        }
+      },
+      "if": {
+        "properties": {"effect": {"const": "allow"}}
+      },
+      "then": {
+        "properties": {"global_safe": {"const": false}}
+      }
+    }
+  }
+}

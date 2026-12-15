@@ -9,6 +9,9 @@ models (with :class:`NodeKind` / :class:`EdgeKind` enums), a SQLite-backed
 
 from __future__ import annotations
 
+from importlib import import_module
+from typing import TYPE_CHECKING, Any
+
 from workbay_canvas_mcp.annotations import (
     Annotation,
     AnnotationError,
@@ -38,12 +41,6 @@ from workbay_canvas_mcp.export import (
 from workbay_canvas_mcp.export_png import to_png
 from workbay_canvas_mcp.export_svg import to_svg
 from workbay_canvas_mcp.models import Canvas, CanvasSpec, Edge, EdgeKind, Node, NodeKind
-from workbay_canvas_mcp.server import (
-    DB_ENV_VAR,
-    WORKSPACE_DB_RELPATH,
-    build_server,
-    resolve_db_path,
-)
 from workbay_canvas_mcp.store import CanvasStore
 from workbay_canvas_mcp.templates import (
     TemplateError,
@@ -51,6 +48,14 @@ from workbay_canvas_mcp.templates import (
     build_template_canvas,
     list_templates,
 )
+
+if TYPE_CHECKING:
+    from workbay_canvas_mcp.server import (
+        DB_ENV_VAR,
+        WORKSPACE_DB_RELPATH,
+        build_server,
+        resolve_db_path,
+    )
 
 __all__ = [
     "DB_ENV_VAR",
@@ -89,3 +94,27 @@ __all__ = [
     "to_png",
     "to_svg",
 ]
+
+# Fleet preflight only inspects the CLI and HTTP capabilities.
+_LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
+    "DB_ENV_VAR": (".server", "DB_ENV_VAR"),
+    "WORKSPACE_DB_RELPATH": (".server", "WORKSPACE_DB_RELPATH"),
+    "build_server": (".server", "build_server"),
+    "resolve_db_path": (".server", "resolve_db_path"),
+    "server": (".server", None),
+}
+
+
+def __getattr__(name: str) -> Any:
+    target = _LAZY_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attribute_name = target
+    module = import_module(module_name, __name__)
+    value = module if attribute_name is None else getattr(module, attribute_name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(globals().keys() | _LAZY_EXPORTS.keys())

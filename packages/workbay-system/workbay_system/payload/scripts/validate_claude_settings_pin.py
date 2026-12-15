@@ -6,6 +6,13 @@ Run as a script:
 Exit code is 0 when the file matches the internal pin contract, 1 when
 any rule fails. Errors are written one-per-line to stderr.
 
+When ``permissions`` is present it must be an object whose ``deny``/``ask``/
+``allow`` entries are lists of non-empty rule strings without leading or
+trailing whitespace, and ``allow`` must not grant a whole MCP server
+(``mcp__<server>``, ``mcp__<server>__*``, ``mcp__*``, or any other MCP
+wildcard, padded or not): MCP allow rules name exactly one tool, matching
+the semantic permission policy they are compiled from ([SEC-04], [SECD-05]).
+
 The validator is also importable: ``validate_settings(parsed_dict)``
 returns a list of human-readable error strings (empty on success).
 """
@@ -24,6 +31,54 @@ class SettingsPinError(Exception):
 
 REQUIRED_SOURCE_DISCRIMINATOR = "directory"
 EFFECTIVE_PLUGIN_PREFIX = "./.workbay/generated/plugins/workbay-system/effective/"
+PERMISSION_EFFECTS = ("deny", "ask", "allow")
+MCP_RULE_PREFIX = "mcp__"
+MCP_RULE_SEPARATOR = "__"
+# Claude permission matching treats these as glob syntax.
+RULE_GLOB_CHARS = frozenset("*?[")
+
+
+def _broad_mcp_allow_problem(rule: str) -> str | None:
+    """Return why an allow rule grants more than one MCP tool, if it does.
+
+    Claude reads ``mcp__<server>`` (no tool) as every tool of that server;
+    glob characters in the server or tool widen the grant the same way.
+    """
+    if not rule.startswith(MCP_RULE_PREFIX):
+        return None
+    server, separator, tool = rule[len(MCP_RULE_PREFIX) :].partition(MCP_RULE_SEPARATOR)
+    if not separator or not server or not tool:
+        return "grants every tool of an MCP server; name exactly one tool as mcp__<server>__<tool>"
+    if any(char in RULE_GLOB_CHARS for char in rule):
+        return "is a broad MCP wildcard; MCP allow rules must name exactly one tool"
+    return None
+
+
+def _validate_permissions(permissions: object) -> list[str]:
+    if not isinstance(permissions, dict):
+        return ["permissions must be an object"]
+    errors: list[str] = []
+    for effect in PERMISSION_EFFECTS:
+        if effect not in permissions:
+            continue
+        rules = permissions[effect]
+        if not isinstance(rules, list):
+            errors.append(f"permissions.{effect} must be a list of rule strings")
+            continue
+        for index, rule in enumerate(rules):
+            if not isinstance(rule, str) or not rule.strip():
+                errors.append(f"permissions.{effect}[{index}] must be a non-empty rule string")
+                continue
+            if rule != rule.strip():
+                # Claude matches rules verbatim: a padded deny never restricts,
+                # and padding must not hide an allow from the checks below.
+                errors.append(f"permissions.{effect}[{index}] {rule!r} must not have leading or trailing whitespace")
+            if effect != "allow":
+                continue
+            problem = _broad_mcp_allow_problem(rule.strip())
+            if problem is not None:
+                errors.append(f"permissions.allow[{index}] {rule!r} {problem}")
+    return errors
 
 
 def _validate_marketplace_pin(settings_path: Path) -> list[str]:
@@ -48,20 +103,14 @@ def _validate_marketplace_pin(settings_path: Path) -> list[str]:
             continue
         source = plugin.get("source")
         if not isinstance(source, str) or not source:
-            errors.append(
-                f"{marketplace_path}.plugins[{index}].source must be a non-empty string"
-            )
+            errors.append(f"{marketplace_path}.plugins[{index}].source must be a non-empty string")
             continue
         source_path = Path(source)
         if source_path.is_absolute():
-            errors.append(
-                f"{marketplace_path}.plugins[{index}].source must be a relative path"
-            )
+            errors.append(f"{marketplace_path}.plugins[{index}].source must be a relative path")
             continue
         if ".." in source_path.parts:
-            errors.append(
-                f"{marketplace_path}.plugins[{index}].source must not traverse outside the repo"
-            )
+            errors.append(f"{marketplace_path}.plugins[{index}].source must not traverse outside the repo")
             continue
 
         plugin_path = repo_root / source.removeprefix("./")
@@ -73,9 +122,7 @@ def _validate_marketplace_pin(settings_path: Path) -> list[str]:
     return errors
 
 
-def validate_settings(
-    parsed: object, *, settings_path: Path | None = None
-) -> list[str]:
+def validate_settings(parsed: object, *, settings_path: Path | None = None) -> list[str]:
     errors: list[str] = []
 
     if not isinstance(parsed, dict):
@@ -92,10 +139,7 @@ def validate_settings(
             continue
         source = entry.get("source")
         if not isinstance(source, dict):
-            errors.append(
-                f"extraKnownMarketplaces.{name}.source must be an object "
-                f"with 'source' and 'path' keys"
-            )
+            errors.append(f"extraKnownMarketplaces.{name}.source must be an object with 'source' and 'path' keys")
             continue
         discriminator = source.get("source")
         if discriminator != REQUIRED_SOURCE_DISCRIMINATOR:
@@ -107,10 +151,7 @@ def validate_settings(
             )
         path = source.get("path")
         if not isinstance(path, str) or not path:
-            errors.append(
-                f"extraKnownMarketplaces.{name}.source.path must be a "
-                f"non-empty string"
-            )
+            errors.append(f"extraKnownMarketplaces.{name}.source.path must be a non-empty string")
         elif Path(path).is_absolute():
             errors.append(
                 f"extraKnownMarketplaces.{name}.source.path must be a "
@@ -127,9 +168,7 @@ def validate_settings(
     declared_marketplaces = set(extra.keys()) if isinstance(extra, dict) else set()
     for key in enabled.keys():
         if "@" not in key:
-            errors.append(
-                f"enabledPlugins key {key!r} must use <plugin>@<marketplace> form"
-            )
+            errors.append(f"enabledPlugins key {key!r} must use <plugin>@<marketplace> form")
             continue
         _, _, marketplace = key.partition("@")
         if marketplace not in declared_marketplaces:
@@ -138,6 +177,9 @@ def validate_settings(
                 f"{marketplace!r}, which is not declared in "
                 f"extraKnownMarketplaces"
             )
+
+    if "permissions" in parsed:
+        errors.extend(_validate_permissions(parsed["permissions"]))
 
     if settings_path is not None:
         errors.extend(_validate_marketplace_pin(Path(settings_path)))

@@ -28,6 +28,7 @@ sys.path.insert(0, str(REPO_ROOT / "scripts" / "hooks"))
 import _active_task_context as ctx  # noqa: E402
 from _worktree_drift import evaluate_payload  # noqa: E402
 
+
 def _find_packages_dir(start: Path) -> Path:
     """Locate the monorepo ``packages/`` dir from EITHER twin's location.
 
@@ -50,9 +51,7 @@ def _find_packages_dir(start: Path) -> Path:
     """
     for candidate in (start, *start.parents):
         packages = candidate / "packages"
-        if (packages / "workbay-protocol" / "src").is_dir() and (
-            packages / "mcp-workbay-handoff" / "src"
-        ).is_dir():
+        if (packages / "workbay-protocol" / "src").is_dir() and (packages / "mcp-workbay-handoff" / "src").is_dir():
             return packages
     return start / "packages"
 
@@ -85,9 +84,7 @@ def pinned_handoff() -> Any:
             del sys.modules[name]
     try:
         shared_primitives = importlib.import_module("workbay_handoff_mcp.shared_primitives")
-        if "strict" not in inspect.signature(
-            shared_primitives.resolve_active_task_ref_for_hook
-        ).parameters:
+        if "strict" not in inspect.signature(shared_primitives.resolve_active_task_ref_for_hook).parameters:
             pytest.skip("in-tree strict-capable hook resolver not resolvable on sys.path")
         yield
     finally:
@@ -135,9 +132,7 @@ def _init_repo(tmp_path: Path) -> Path:
 
 
 def _git(*args: str, cwd: Path) -> str:
-    proc = subprocess.run(
-        ["git", *args], cwd=cwd, capture_output=True, text=True, timeout=5, check=True
-    )
+    proc = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, timeout=5, check=True)
     return proc.stdout.strip()
 
 
@@ -153,10 +148,10 @@ def _dir_with_no_git_ancestor() -> Path:
         cursor = base.resolve(strict=False)
         blocked = False
         for _ in range(128):
-        # Over-approximation is deliberate: bare .git existence is the SAFE
-        # direction for this OPPOSITE contract (find a temp base with no repo
-        # above it). Rejecting doubtful .git entries is more conservative about
-        # isolation; do not harden this probe to the production ascent predicate.
+            # Over-approximation is deliberate: bare .git existence is the SAFE
+            # direction for this OPPOSITE contract (find a temp base with no repo
+            # above it). Rejecting doubtful .git entries is more conservative about
+            # isolation; do not harden this probe to the production ascent predicate.
             if (cursor / ".git").exists():
                 blocked = True
                 break
@@ -237,13 +232,13 @@ def test_load_active_task_falls_back_when_handoff_unavailable(monkeypatch: pytes
     assert result.target_branch is None
     # Explicit call-site fallback when primary is unresolvable; otherwise the
     # real primary root from the identity helper (never a silent fabrication).
-    expected_primary = ctx._primary_workspace_root(tmp_path) or str(
-        tmp_path.resolve(strict=False)
-    )
+    expected_primary = ctx._primary_workspace_root(tmp_path) or str(tmp_path.resolve(strict=False))
     assert result.primary_worktree == expected_primary
 
 
-def _stub_exports(get_state_returns: Any, *, raises: BaseException | None = None) -> tuple[Any, Any, Any, type[BaseException]]:
+def _stub_exports(
+    get_state_returns: Any, *, raises: BaseException | None = None
+) -> tuple[Any, Any, Any, type[BaseException]]:
     class _Runtime:
         def __init__(self, workspace_root: Path) -> None:
             self.workspace_root = str(workspace_root.resolve(strict=False))
@@ -435,9 +430,7 @@ def test_load_active_task_via_handoff_maps_other_sqlite_to_probe_failed(
     monkeypatch.setattr(
         ctx,
         "_load_handoff_exports",
-        lambda: _stub_exports(
-            None, raises=sqlite3.OperationalError("no such table: handoff_state")
-        ),
+        lambda: _stub_exports(None, raises=sqlite3.OperationalError("no such table: handoff_state")),
     )
     result = ctx._load_active_task_via_handoff(tmp_path)
     assert result.probe_error == "handoff_probe_failed"
@@ -492,14 +485,15 @@ def test_load_active_task_via_handoff_identity_typeerror_propagates(
     result = ctx._load_active_task_via_handoff(tmp_path)
 
     assert identity_calls == [{"sections": "identity"}], (
-        "identity TypeError must not be swallowed and re-issued; "
-        f"calls={identity_calls!r}"
+        f"identity TypeError must not be swallowed and re-issued; calls={identity_calls!r}"
     )
     assert result.probe_error == "handoff_probe_failed"
     assert result.task_ref is None
 
 
-def test_load_active_task_propagates_unresolved_task_context_error(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_load_active_task_propagates_unresolved_task_context_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     exports = _stub_exports(None)
     Runtime, configure, get_state, Unresolved = exports
 
@@ -513,6 +507,110 @@ def test_load_active_task_propagates_unresolved_task_context_error(monkeypatch: 
     )
     with pytest.raises(Unresolved):
         ctx._load_active_task(tmp_path)
+
+
+def _bootstrap_real_db(repo: Path) -> None:
+    """Bootstrap the real handoff schema for ``repo`` with no task rows."""
+    from workbay_handoff_mcp import RuntimeConfig, configure_runtime
+    from workbay_handoff_mcp.shared_schema import _open_db_connection
+
+    configure_runtime(RuntimeConfig.for_repo(repo))
+    _open_db_connection().close()
+
+
+def _parity_fields(context: Any) -> tuple[Any, ...]:
+    return (
+        context.task_ref,
+        context.target_branch,
+        context.target_worktree,
+        context.resolution_note,
+        context.probe_error,
+        context.identity_state,
+    )
+
+
+def test_db_fast_path_matches_real_resolver_for_worktree_row(
+    pinned_handoff: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Parity: on the real schema, the read-only DB answer for a uniquely
+    matched worktree equals the authoritative package probe's answer, and the
+    package is never consulted on the fast path."""
+    _scrub_resolver_env(monkeypatch)
+    monkeypatch.delenv("WORKBAY_GUARD_AMBIGUITY_FALLBACK", raising=False)
+    monkeypatch.delenv("WORKBAY_HANDOFF_STATE_DIR", raising=False)
+    repo = _init_repo(tmp_path)
+    _seed_ambiguous_feature_rows(repo)
+    worktree = repo / "wt-a"
+    worktree.mkdir()
+    # The authoritative resolver's first candidate tier is the process cwd.
+    monkeypatch.chdir(worktree)
+
+    authoritative = ctx._load_active_task_via_handoff(worktree)
+    monkeypatch.setattr(ctx, "_load_handoff_exports", lambda: pytest.fail("fast path imported the package"))
+    fast = ctx._load_active_task(worktree)
+
+    assert fast.task_ref == "internal"
+    assert _parity_fields(fast) == _parity_fields(authoritative)
+    assert fast.primary_worktree == str(repo.resolve())
+
+
+def test_db_fast_path_lane_binding_matches_real_resolver(
+    pinned_handoff: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Parity: WORKBAY_LANE_ID binds through worktree_lanes exactly as the
+    package's ``_resolve_lane_bound_task_ref`` does on the real schema."""
+    _scrub_resolver_env(monkeypatch)
+    monkeypatch.delenv("WORKBAY_GUARD_AMBIGUITY_FALLBACK", raising=False)
+    monkeypatch.delenv("WORKBAY_HANDOFF_STATE_DIR", raising=False)
+    repo = _init_repo(tmp_path)
+    _seed_ambiguous_feature_rows(repo)
+    db_path = repo / ".task-state" / "handoff.db"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            "INSERT INTO worktree_lanes (task_ref, lane_id, worktree_path, branch, status) "
+            "VALUES ('internal', 'lane-parity', ?, 'feature/a', 'active')",
+            (str(repo / "wt-a"),),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    monkeypatch.setenv("WORKBAY_LANE_ID", "lane-parity")
+    monkeypatch.chdir(repo)
+
+    authoritative = ctx._load_active_task_via_handoff(repo)
+    monkeypatch.setattr(ctx, "_load_handoff_exports", lambda: pytest.fail("fast path imported the package"))
+    fast = ctx._load_active_task(repo)
+
+    assert fast.task_ref == "internal", "lane binding outranks the more recent internal"
+    assert _parity_fields(fast) == _parity_fields(authoritative)
+
+
+def test_db_fast_path_empty_real_db_is_identity_none(
+    pinned_handoff: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A bootstrapped DB with no live rows is a verified clean negative.
+
+    The package probe reports the same verified absence as
+    ``identity_state="none"``; the fast path reaches it without the import and
+    without a probe_error, so "no active task" stays distinguishable from a
+    probe that could not answer.
+    """
+    _scrub_resolver_env(monkeypatch)
+    monkeypatch.delenv("WORKBAY_HANDOFF_STATE_DIR", raising=False)
+    repo = _init_repo(tmp_path)
+    _bootstrap_real_db(repo)
+    monkeypatch.chdir(repo)
+
+    authoritative = ctx._load_active_task_via_handoff(repo)
+    monkeypatch.setattr(ctx, "_load_handoff_exports", lambda: pytest.fail("fast path imported the package"))
+    fast = ctx._load_active_task(repo)
+
+    assert authoritative.identity_state == "none"
+    assert fast.identity_state == "none"
+    assert fast.task_ref is None
+    assert fast.target_worktree is None
+    assert fast.probe_error is None
 
 
 def test_load_handoff_exports_returns_none_when_module_missing(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -555,9 +653,7 @@ def test_ensure_handoff_import_paths_includes_workbay_protocol() -> None:
     assert handoff.is_dir(), f"expected monorepo handoff tree at {handoff}"
 
     resolved_protocol = ctx._resolve_protocol_src()
-    assert resolved_protocol is not None, (
-        "payload-depth candidates must resolve monorepo protocol from this nest"
-    )
+    assert resolved_protocol is not None, "payload-depth candidates must resolve monorepo protocol from this nest"
     assert resolved_protocol.resolve() == protocol.resolve()
 
     # Re-run ensure against a clean view of membership (idempotent insert).
@@ -630,8 +726,6 @@ def test_resolve_protocol_src_no_indexerror_on_shallow_path(
     """
     # Exactly 4 parents: hooks, scripts, repo, / — mirrors measured /repo layout.
     shallow = Path("/repo/scripts/hooks/_active_task_context.py")
-    assert len(shallow.parents) <= 4, (
-        f"pin requires at most 4 parents; got {len(shallow.parents)} for {shallow}"
-    )
+    assert len(shallow.parents) <= 4, f"pin requires at most 4 parents; got {len(shallow.parents)} for {shallow}"
     monkeypatch.setattr(ctx, "__file__", str(shallow))
     assert ctx._resolve_protocol_src() is None

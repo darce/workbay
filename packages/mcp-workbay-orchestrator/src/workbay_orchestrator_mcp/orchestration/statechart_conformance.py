@@ -393,7 +393,20 @@ def check_machine_hygiene(chart: Mapping[str, Any], *, machines: Sequence[str] =
         elif initial not in state_set:
             errors.append(f"{machine_id}: initial {initial!r} is not in states[]")
 
+        if len(states) != len(state_set):
+            errors.append(f"{machine_id}: duplicate state declaration")
+        if key == "outer" and "projection" in machine:
+            from workbay_handoff_mcp.enums import HandoffStatus
+
+            projection = machine["projection"]
+            if not isinstance(projection, Mapping) or set(projection) != state_set:
+                errors.append(f"{machine_id}: projection must cover exactly states[]")
+            elif any(value not in tuple(HandoffStatus) for value in projection.values()):
+                errors.append(f"{machine_id}: projection contains an unknown handoff status")
+
         terminals = _as_str_list(machine.get("terminals"))
+        if len(terminals) != len(set(terminals)):
+            errors.append(f"{machine_id}: duplicate terminal declaration")
         for terminal in terminals:
             if terminal not in state_set:
                 errors.append(f"{machine_id}: terminal {terminal!r} not in states[]")

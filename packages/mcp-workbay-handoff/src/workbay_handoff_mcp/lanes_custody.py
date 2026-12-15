@@ -54,7 +54,9 @@ import os
 import sqlite3
 import time
 from collections.abc import Iterator, Mapping, Sequence
+from contextvars import ContextVar
 from pathlib import Path
+from threading import get_ident
 from typing import Any
 
 from .lane_resource_producer import LaneResourceConflict, replay_receipt
@@ -108,6 +110,11 @@ _OPEN_LOCK_SUFFIX = ".lane-branch-open.lock"
 LANE_CUSTODY_LOCK_TIMEOUT_S = 10.0
 _LOCK_POLL_S = 0.01
 LOCK_BUSY_KIND = "lane_custody_lock_busy"
+LOCK_UNAVAILABLE_KIND = "lane_custody_lock_unavailable"
+_HELD_CUSTODY_DATABASES: ContextVar[frozenset[tuple[int, Path]]] = ContextVar(
+    "held_lane_custody_databases", default=frozenset()
+)
+_STATUS_WRITE_CUSTODY_TASK: ContextVar[str | None] = ContextVar("status_write_custody_task", default=None)
 
 _DDL = (
     f"""
@@ -149,6 +156,16 @@ class _MalformedRecord(ValueError):
 
 class _LockBusy(RuntimeError):
     """The custody lock stayed held past the caller's deadline."""
+
+
+def _handoff_write_lock_refusal(task_ref: str | None, exc: _LockBusy | OSError | RuntimeNotConfiguredError) -> dict:
+    if isinstance(exc, _LockBusy):
+        error = "Another lane custody writer holds the branch lock. Retry the handoff write."
+        kind = LOCK_BUSY_KIND
+    else:
+        error = "Unable to acquire the lane custody lock."
+        kind = LOCK_UNAVAILABLE_KIND
+    return _envelope(ok=False, tool="set_handoff_state", task_ref=task_ref, data={"error": error, "error_kind": kind})
 
 
 def _incarnation(row: dict[str, Any]) -> dict[str, Any]:
@@ -874,7 +891,9 @@ def branch_lane_consolidation_preview(
 
 
 @contextlib.contextmanager
-def _branch_open_lock(timeout_s: float | None = None) -> Iterator[None]:
+def _branch_open_lock(
+    timeout_s: float | None = None, *, db_path: str | os.PathLike[str] | None = None
+) -> Iterator[None]:
     """Serialize participating lane writers across threads and processes.
 
     ``lanes_recording`` commits its own transaction, so the uniqueness check
@@ -889,9 +908,9 @@ def _branch_open_lock(timeout_s: float | None = None) -> Iterator[None]:
         raise ValueError("lock_timeout_s must be finite and > 0")
     budget = LANE_CUSTODY_LOCK_TIMEOUT_S if timeout_s is None else float(timeout_s)
     deadline = time.monotonic() + budget
-    db_path = _active_db_path()
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(db_path.parent / f".{db_path.name}{_OPEN_LOCK_SUFFIX}", os.O_RDWR | os.O_CREAT, 0o600)
+    database = _active_db_path() if db_path is None else Path(os.path.realpath(db_path))
+    database.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(database.parent / f".{database.name}{_OPEN_LOCK_SUFFIX}", os.O_RDWR | os.O_CREAT, 0o600)
     try:
         while True:
             try:
@@ -902,9 +921,24 @@ def _branch_open_lock(timeout_s: float | None = None) -> Iterator[None]:
                 if remaining <= 0:
                     raise _LockBusy from None
                 time.sleep(min(_LOCK_POLL_S, remaining))
-        yield
+        token = _HELD_CUSTODY_DATABASES.set(_HELD_CUSTODY_DATABASES.get() | {(get_ident(), database)})
+        try:
+            yield
+        finally:
+            _HELD_CUSTODY_DATABASES.reset(token)
     finally:
         os.close(fd)
+
+
+def is_custody_lock_held() -> bool:
+    """Whether this context holds the custody lock for the active handoff DB."""
+    held = _HELD_CUSTODY_DATABASES.get()
+    return bool(held) and (get_ident(), _active_db_path()) in held
+
+
+def _status_write_holds_custody(task_ref: str | None) -> bool:
+    """Reuse custody only within the status writer's own task scope."""
+    return task_ref is not None and _STATUS_WRITE_CUSTODY_TASK.get() == task_ref and is_custody_lock_held()
 
 
 LOCK_TIMEOUT_INVALID_KIND = "lane_custody_lock_timeout_invalid"
@@ -1114,11 +1148,8 @@ def _supersede_terminal_rows(
 
 
 def _committed(result: dict[str, Any]) -> bool:
-    """The producer's row committed: success, or the post-commit CURRENT_TASK failure."""
-    data = result.get("data") or {}
-    return bool(result.get("ok")) or (
-        data.get("current_task_md_written") is False and isinstance(data.get("lane"), dict)
-    )
+    """The producer's row committed: the producer reports success."""
+    return bool(result.get("ok"))
 
 
 def _complete_replayed_supersession(tool: str, result: dict[str, Any], *, task: str, lane_id: str) -> None:
@@ -1157,8 +1188,7 @@ def open_lane(*, lock_timeout_s: float | None = None, **kwargs: Any) -> dict[str
     snapshot, unchanged, after any supersession that event left pending is
     completed (R2-05). Otherwise the open is refused when another lane id of
     the same task still holds the branch live. After the producer's own
-    transaction commits (including a post-commit CURRENT_TASK failure),
-    terminal same-task rows that are still current are superseded (see
+    transaction commits, terminal same-task rows that are still current are superseded (see
     :func:`_supersede_terminal_rows`). Earlier validated records stay in force,
     so successive registrations form a chain that resolves to the newest row.
     """
@@ -1167,10 +1197,12 @@ def open_lane(*, lock_timeout_s: float | None = None, **kwargs: Any) -> dict[str
         return _invalid_timeout(tool, lock_timeout_s)
     lane_id = _normalize_optional_text(kwargs.get("lane_id"))
     short_name = _normalize_branch_lookup_name(kwargs.get("branch"))
-    if lane_id is None or short_name is None:
+    if lane_id is None:
         return _recording_open_lane(**kwargs)
     try:
         with _branch_open_lock(lock_timeout_s):
+            if short_name is None:
+                return _recording_open_lane(**kwargs)
             task = _resolve_task(kwargs.get("task_ref"))
             if _is_replay(tool, task=task, lane_id=lane_id, event_id=kwargs.get("event_id")):
                 result = _recording_open_lane(**kwargs)

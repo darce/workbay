@@ -15,10 +15,9 @@ from .shared_schema import _get_db_connection
 # The MCP tool dispatch wrapper (``_wrap_branch_mismatch_for_mcp``) enters
 # this boundary for the four read tools, and the reinject hook enters it
 # explicitly around its ``get_handoff_state`` call. Every other in-process
-# caller (dashboard/close-check/hook-resolver/cross-package readers, the
-# internal ``load_session`` -> ``get_handoff_state`` delegation, and the
-# ``close_slice`` -> ``render_handoff`` current_task refresh) runs with the
-# flag OFF and therefore records no telemetry. Driving the switch through a
+# caller (close-check/hook-resolver/cross-package readers and the
+# internal ``load_session`` -> ``get_handoff_state`` delegation) runs with
+# the flag OFF and therefore records no telemetry. Driving the switch through a
 # ``ContextVar`` keeps it off the public tool input schema, so a caller
 # cannot pass a parameter to force-enable or force-disable recording.
 _ORIENTATION_READ_BOUNDARY: ContextVar[bool] = ContextVar("workbay_orientation_read_boundary", default=False)

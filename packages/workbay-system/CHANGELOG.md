@@ -3,6 +3,18 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.4.71] — 2026-12-15
+
+### Changed
+- Synchronized `remote_agent.sh` boundary runtime (`0.3.74`) with `mcp-workbay-orchestrator` for WorkBay `v0.2.9`.
+
+## [0.4.70] — 2026-12-15
+
+### Changed
+- Updated hooks and lifecycle scripts for automatic post-merge worktree reaping (including `GIT_EXEC_PATH` scrubbing, decoupled hook budgets, and pre-intent custody checks), harness-neutral permission compilation, and 6-harness state-machine registry projection.
+- Updated `remote_agent.sh` to boundary runtime `0.3.73` with seekable `bash -n` preflight, detached-mode teardown hardening, explicit review routing trust derivation, and VM `/tmp` scratch reclamation.
+- Synchronized `workbay-protocol>=0.3.45` dependency floor for WorkBay `v0.2.9`.
+
 ## [0.4.69] — 2026-12-11
 
 ### Changed

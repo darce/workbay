@@ -725,7 +725,7 @@ def _find_patterns(argv):
                 yield operand[0]
 
 
-_ESCAPES = dict(zip("abefnrtv\\", "\a\b\x1b\f\n\r\t\v\\", strict=True))
+_ESCAPES = dict(zip("abefnrtv\\", "\a\b\x1b\f\n\r\t\v\\"))  # noqa: B905 - Python 3.9 hook floor
 _ESCAPE = re.compile(r"\\(.)", re.DOTALL)
 _PRINTF_CONVERSION = re.compile(r"(%[sb%])")
 
@@ -771,7 +771,7 @@ def _literal_stdout(name, args, check):
         for _ in range(repeats):
             check()
             output.append(literals[0])
-            for option, trailing in zip(conversions, literals[1:], strict=True):
+            for option, trailing in zip(conversions, literals[1:]):  # noqa: B905 - Python 3.9 hook floor
                 value = "%" if option == "%%" else next(values, "")
                 output.extend((_expand_escapes(value) if option == "%b" else value, trailing))
         return "".join(output)

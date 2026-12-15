@@ -63,7 +63,7 @@ import tempfile
 import tomllib
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from pathlib import Path
@@ -76,6 +76,7 @@ from workbay_protocol.bootstrap_ledger_view import (
     HOST_RECEIPT_REL,
     InvalidHostReceipt,
     build_host_receipt,
+    host_receipt_matches,
     overlay_ledger_view,
     parse_host_receipt,
     split_ledger,
@@ -599,8 +600,10 @@ def _sync_mcp_configs_pinned(
             exit_code=1,
         )
 
+    _assert_ledger_identity(pinned)
+    ledger = _preflight_ledger(pinned, tracked_only=True)
     if ownership is None:
-        ownership = _read_mcp_ownership(pinned, _preflight_ledger(pinned, tracked_only=True))
+        ownership = _read_mcp_ownership(pinned, ledger)
     if prune_removed_managed:
         previously_managed = set(_read_ledger_mcp_servers(pinned))
         if any(_CODEBASE_GRAPH_MCP in ownership.surfaces.get(name, {}) for name in requested):
@@ -631,6 +634,13 @@ def _sync_mcp_configs_pinned(
             ledger_names=(),
             exit_code=1 if any_drift else 0,
         )
+
+    # Replay a prior interrupted rebind before any writer can publish, including
+    # a bytes-only surface update that skips the ownership journal.
+    if ledger is not None:
+        with _open_pinned_host_receipt(pinned) as receipt:
+            if receipt is not None:
+                _recover_host_receipt_rebind(pinned, ledger, receipt)
 
     if ownership.needs_write:
         _write_mcp_scope_state(pinned, ownership)
@@ -1047,10 +1057,17 @@ def _open_relative_regular_file(dir_fd: int, rel: str) -> int:
             os.close(fd)
 
 
+def _stat_ledger_identity(pinned: _PinnedRoot) -> tuple[int, int]:
+    info = os.stat(BOOTSTRAP_MANIFEST_NAME, dir_fd=pinned.fd, follow_symlinks=False)
+    if not stat.S_ISREG(info.st_mode):
+        raise SurfacePathRefusalError(f"refusing non-regular ledger {BOOTSTRAP_MANIFEST_NAME}")
+    return info.st_dev, info.st_ino
+
+
 def _assert_ledger_identity(pinned: _PinnedRoot) -> None:
     """HARM3FIX09R3RV-003: ledger inode must still be the preflighted object."""
     try:
-        info = os.stat(BOOTSTRAP_MANIFEST_NAME, dir_fd=pinned.fd, follow_symlinks=False)
+        identity = _stat_ledger_identity(pinned)
     except FileNotFoundError as exc:
         if pinned.ledger_identity is not None:
             raise SurfacePathRefusalError(
@@ -1061,9 +1078,7 @@ def _assert_ledger_identity(pinned: _PinnedRoot) -> None:
         raise SurfacePathRefusalError(
             f"refusing unusable ledger {BOOTSTRAP_MANIFEST_NAME}"
         ) from exc
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
-        raise SurfacePathRefusalError(f"refusing non-regular ledger {BOOTSTRAP_MANIFEST_NAME}")
-    if pinned.ledger_identity is not None and (info.st_dev, info.st_ino) != pinned.ledger_identity:
+    if pinned.ledger_identity is not None and identity != pinned.ledger_identity:
         raise SurfacePathRefusalError(f"refusing swapped ledger {BOOTSTRAP_MANIFEST_NAME}")
 
 
@@ -1710,14 +1725,24 @@ def _rewrite_ledger_mcp_servers(
             # one server order. Mapping equality keeps the no-op check below.
             updated[_MCP_OWNERSHIP_KEY] = _canonical_mcp_ownership(updated[_MCP_OWNERSHIP_KEY])
 
-        with _open_pinned_host_receipt(pinned) as receipt:
+        with _open_pinned_host_receipt(pinned) as opened_receipt:
+            receipt = opened_receipt
+            if ledger_exists and receipt is not None:
+                receipt = _recover_host_receipt_rebind(pinned, payload, receipt)
             tracked, host = split_ledger(updated)
             if updated == payload and not host:
                 return result  # Preserve the original bytes of a no-op sync.
             data = (json.dumps(tracked, indent=2) + "\n").encode("utf-8")
             stage = _stage_ledger_bytes(parent_fd, dest_name, data) if tracked != payload else nullcontext()
             with stage as staged:
-                with _rebind_host_receipt(pinned, receipt, tracked, host, ledger_exists=ledger_exists):
+                with _rebind_host_receipt(
+                    pinned,
+                    receipt,
+                    tracked,
+                    host,
+                    previous=payload if ledger_exists else None,
+                    staged_ledger_identity=staged[1] if staged is not None else None,
+                ) as backup_name:
                     _assert_ledger_identity(pinned)
                     if staged is not None:
                         os.replace(staged[0], dest_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
@@ -1725,11 +1750,61 @@ def _rewrite_ledger_mcp_servers(
                     _assert_replaced_destination_identity(parent_fd, dest_name, staged[1], dest)
                     pinned.ledger_identity = staged[1]
                     _fsync_directory(parent_fd)
+                if receipt is not None and backup_name is not None:
+                    with suppress(FileNotFoundError):
+                        os.unlink(backup_name, dir_fd=receipt.parent_fd)
     return result
 
 
+def _rebind_backup_name(name: str, ledger: Mapping[str, Any], new_receipt: bytes) -> str:
+    # Include the full ledger, even fields omitted from the compatibility digest.
+    digest = sha256(json.dumps(ledger, sort_keys=True).encode("utf-8"))
+    digest.update(b"\0")
+    digest.update(new_receipt)
+    # Covered by the same private ignore pattern as the random receipt stages.
+    return f".{name}.rebind-{digest.hexdigest()}.tmp"
+
+
+def _recover_host_receipt_rebind(
+    pinned: _PinnedRoot,
+    ledger: Mapping[str, Any],
+    receipt: _PinnedHostReceipt,
+) -> _PinnedHostReceipt:
+    """Under the writer lock, consume the backup for this interrupted rebind."""
+    if host_receipt_matches(ledger, receipt.payload):
+        return receipt
+    parent_fd = receipt.parent_fd
+    backup = _rebind_backup_name(receipt.name, ledger, receipt.data)
+    try:
+        data, info = _read_file(parent_fd, backup, limit=_HOST_RECEIPT_MAX_BYTES)
+        prior = parse_host_receipt(data)
+    except FileNotFoundError:
+        return receipt
+    except (OSError, _Refused, InvalidHostReceipt) as exc:
+        raise SurfacePathRefusalError(f"refusing unusable backup for {HOST_RECEIPT_REL}") from exc
+    if info.st_uid != os.geteuid() or info.st_mode & 0o077 or not host_receipt_matches(ledger, prior):
+        raise SurfacePathRefusalError(f"refusing unbound or non-private backup for {HOST_RECEIPT_REL}")
+
+    identity = (info.st_dev, info.st_ino)
+    _assert_ledger_identity(pinned)
+    receipt.validate(require_dest=True)
+    _assert_replaced_destination_identity(parent_fd, receipt.name, receipt.identity, receipt.path)
+    _assert_replaced_destination_identity(parent_fd, backup, identity, receipt.path.with_name(backup))
+    os.replace(backup, receipt.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+    receipt.validate(require_dest=True)
+    _assert_replaced_destination_identity(parent_fd, receipt.name, identity, receipt.path)
+    _fsync_directory(parent_fd)
+    return replace(receipt, data=data, identity=identity, payload=prior)
+
+
 @contextmanager
-def _stage_ledger_bytes(parent_fd: int, name: str, data: bytes) -> Iterator[tuple[str, tuple[int, int]]]:
+def _stage_ledger_bytes(
+    parent_fd: int,
+    name: str,
+    data: bytes,
+    *,
+    recoverable_as: str | None = None,
+) -> Iterator[tuple[str, tuple[int, int]]]:
     tmp_name = f".{name}.{uuid.uuid4().hex}.tmp"
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
     fd = os.open(tmp_name, flags, 0o600, dir_fd=parent_fd)
@@ -1739,7 +1814,12 @@ def _stage_ledger_bytes(parent_fd: int, name: str, data: bytes) -> Iterator[tupl
             out.flush()
             os.fsync(out.fileno())
             staged = os.fstat(out.fileno())
-        yield tmp_name, (staged.st_dev, staged.st_ino)
+        if recoverable_as is not None:
+            os.replace(tmp_name, recoverable_as, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+            _fsync_directory(parent_fd)
+        # The rebind owns a named backup after promotion. Stage cleanup
+        # only removes the temporary name.
+        yield recoverable_as or tmp_name, (staged.st_dev, staged.st_ino)
     finally:
         try:
             os.unlink(tmp_name, dir_fd=parent_fd)
@@ -1754,18 +1834,19 @@ def _rebind_host_receipt(
     tracked: Mapping[str, Any],
     host: Mapping[str, Any],
     *,
-    ledger_exists: bool,
-) -> Iterator[None]:
+    previous: Mapping[str, Any] | None,
+    staged_ledger_identity: tuple[int, int] | None,
+) -> Iterator[str | None]:
     # This writer changes MCP policy only. Carry forward host facts even
     # when an earlier Git update already changed the tracked declarations.
-    prior = receipt.payload if receipt is not None and ledger_exists else {}
+    prior = receipt.payload if receipt is not None and previous is not None else {}
     if not prior and not host:
-        yield
+        yield None
         return
     rebound = {key: value for key, value in prior.items() if key != "declaration_digest"}
     rebound.update(build_host_receipt(tracked, {**prior.get("facts", {}), **host}))
     if rebound == prior:
-        yield
+        yield None
         return
 
     data = json.dumps(rebound, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "backslashreplace")
@@ -1777,9 +1858,18 @@ def _rebind_host_receipt(
     else:
         parent = nullcontext((receipt.parent_fd, receipt.name, receipt.path, receipt.validate))
 
-    # The ledger rename commits the receipt. Restore its prior bytes on failure.
+    # Keep the backup discoverable until the ledger commit or receipt
+    # restoration. The caller retires it after syncing the ledger directory.
+    prior_ledger_identity = pinned.ledger_identity
+    backup_name = None
+    if receipt is not None and previous is not None and tracked != previous and host_receipt_matches(previous, prior):
+        backup_name = _rebind_backup_name(receipt.name, previous, data)
     with parent as (parent_fd, name, path, validate):
-        backup = _stage_ledger_bytes(parent_fd, name, receipt.data) if receipt is not None else nullcontext()
+        backup = (
+            _stage_ledger_bytes(parent_fd, name, receipt.data, recoverable_as=backup_name)
+            if receipt is not None
+            else nullcontext()
+        )
         with _stage_ledger_bytes(parent_fd, name, data) as (staged, identity), backup as prior_stage:
             validate(require_dest=receipt is not None)
             if receipt is not None:
@@ -1789,15 +1879,41 @@ def _rebind_host_receipt(
                 validate(require_dest=True)
                 _assert_replaced_destination_identity(parent_fd, name, identity, path)
                 _fsync_directory(parent_fd)
-                yield
+                yield backup_name
             except BaseException:
-                validate(require_dest=True)
-                _assert_replaced_destination_identity(parent_fd, name, identity, path)
-                if prior_stage is None:
-                    os.unlink(name, dir_fd=parent_fd)
+                # The ledger rename can land before os.replace returns. Probe
+                # under the writer lock before changing either receipt name.
+                try:
+                    _assert_final_pinned_root(pinned)
+                    ledger_identity = _stat_ledger_identity(pinned)
+                except (OSError, SurfacePathRefusalError):
+                    pass  # Keep the live receipt and its named backup.
                 else:
-                    os.replace(prior_stage[0], name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
-                _fsync_directory(parent_fd)
+                    if ledger_identity == prior_ledger_identity:
+                        validate(require_dest=True)
+                        _assert_replaced_destination_identity(parent_fd, name, identity, path)
+                        if prior_stage is None:
+                            os.unlink(name, dir_fd=parent_fd)
+                        else:
+                            _assert_replaced_destination_identity(
+                                parent_fd, prior_stage[0], prior_stage[1], path.with_name(prior_stage[0]),
+                            )
+                            os.replace(prior_stage[0], name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+                        _fsync_directory(parent_fd)
+                    elif ledger_identity == staged_ledger_identity:
+                        pinned.ledger_identity = ledger_identity
+                        # The staged ledger and receipt were built from the same
+                        # declarations. Sync the commit before retiring the backup.
+                        with suppress(OSError, SurfacePathRefusalError):
+                            _fsync_directory(pinned.fd)
+                            if backup_name is not None and prior_stage is not None:
+                                validate(require_dest=True)
+                                _assert_replaced_destination_identity(parent_fd, name, identity, path)
+                                _assert_replaced_destination_identity(
+                                    parent_fd, backup_name, prior_stage[1], path.with_name(backup_name),
+                                )
+                                os.unlink(backup_name, dir_fd=parent_fd)
+                                _fsync_directory(parent_fd)
                 raise
 
 

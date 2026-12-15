@@ -65,15 +65,11 @@ INSTALL_DIRNAME = "install"
 HANDOFF_DB_FILENAME = "handoff.db"
 ARTIFACTS_DB_FILENAME = "mcp-artifacts.db"
 EXPORTS_DIRNAME = "exports"
-CURRENT_TASK_FILENAME = "CURRENT_TASK.json"
-DASHBOARD_FILENAME = "DASHBOARD.txt"
 
 __all__ = [
     "ARTIFACTS_DB_FILENAME",
     "BOOTSTRAP_MANIFEST_NAME",
     "CONTRACTS_DIR",
-    "CURRENT_TASK_FILENAME",
-    "DASHBOARD_FILENAME",
     "DOCS_MIRROR_DIR",
     "EXPORTS_DIRNAME",
     "HANDOFF_DB_FILENAME",
@@ -118,8 +114,7 @@ class WorkspaceStatePaths:
     is the installer-owned tree: all of ``.workbay`` under ``legacy`` and only
     ``.workbay/install`` under ``consolidated``. ``runs_dir``, ``artifacts_dir``,
     ``cache_dir`` and ``tmp_dir`` follow ``StateLayout`` exactly. The DB files and
-    ``exports_dir`` hang off ``state_dir``. ``current_task_path`` and
-    ``dashboard_path`` stay at the workspace root (decision D1).
+    ``exports_dir`` live under ``state_dir``.
     """
 
     workspace_root: Path
@@ -134,8 +129,6 @@ class WorkspaceStatePaths:
     handoff_db_path: Path
     artifacts_db_path: Path
     exports_dir: Path
-    current_task_path: Path
-    dashboard_path: Path
 
     @classmethod
     def from_state_layout(cls, state_layout: StateLayout) -> WorkspaceStatePaths:
@@ -161,8 +154,6 @@ class WorkspaceStatePaths:
             handoff_db_path=state_dir / HANDOFF_DB_FILENAME,
             artifacts_db_path=state_dir / ARTIFACTS_DB_FILENAME,
             exports_dir=state_dir / EXPORTS_DIRNAME,
-            current_task_path=workspace_root / CURRENT_TASK_FILENAME,
-            dashboard_path=workspace_root / DASHBOARD_FILENAME,
         )
 
     def resolved(self) -> WorkspaceStatePaths:

@@ -302,7 +302,6 @@ def _format_revision_history_reason(rel_path: str, lines: list[int]) -> str:
             "  record_event(event={...})      # decision, test_result, blocker",
             "  close_slice(...)               # slice-complete decision + rationale",
             "  review_findings(review={...})  # review findings and dispositions",
-            "  render_handoff(kind='dashboard'|'current_task')",
             "",
             "Legacy numbered plans under docs/plans/** are historical artifacts and",
             "remain out of scope for this guard. New task plans must keep their",

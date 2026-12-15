@@ -48,11 +48,8 @@ _DISABLE_ENV = "WORKBAY_DISABLE_LIVE_STATE_GUARD"
 
 _WATCHED_ROOT_FILES = (
     ".task-state/checklist_sync.json",
-    ".task-state/CURRENT_TASK.json",
-    ".task-state/DASHBOARD.txt",
 )
 _WATCHED_STATE_DIRS = (
-    ".task-state/DASHBOARD.d",
     ".task-state/current",
     ".task-state/exports",
 )

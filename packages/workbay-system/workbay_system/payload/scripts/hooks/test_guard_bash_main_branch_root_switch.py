@@ -15,9 +15,11 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -278,6 +280,29 @@ def test_detect_root_branch_switch_toplevel_timeout_fails_closed(
     assert "subprocess deadline exhausted" in msg
 
 
+def test_session_checkout_reuses_only_the_same_directory(primary_with_linked, monkeypatch):
+    primary, linked = primary_with_linked
+    monkeypatch.chdir(primary)
+    mod = _load_guard_module("session_checkout_guard")
+    original = mod._checkout
+    calls = []
+
+    def probe():
+        calls.append(mod._payload_workdir)
+        return original()
+
+    monkeypatch.setattr(mod, "_checkout", probe)
+    mod._payload_workdir = Path.cwd()
+    assert mod._session_checkout(primary) is None
+    assert calls == []
+    mod._payload_workdir = linked
+    assert mod._session_checkout(linked) == (primary.resolve(), "main")
+    assert calls == [None]
+    assert mod._payload_workdir == linked
+    monkeypatch.setattr(mod, "_checkout", lambda: mod._COULD_NOT_DETERMINE)
+    assert mod._session_checkout(linked) is mod._COULD_NOT_DETERMINE
+
+
 def _load_guard_module(name: str):
     import importlib.util
 
@@ -289,6 +314,52 @@ def _load_guard_module(name: str):
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+def test_checkout_probe_timeout_does_not_retry_or_authorize(tmp_path: Path, monkeypatch, capsys):
+    mod = _load_guard_module("checkout_probe_timeout")
+    monkeypatch.chdir(tmp_path)
+    payload = {"toolName": "Bash", "toolInput": {"command": "git status --short"}}
+    monkeypatch.setattr(mod, "_load_payload", lambda: payload)
+    monkeypatch.setattr(mod, "time", SimpleNamespace(monotonic=lambda: 1.0))
+    monkeypatch.setattr(mod, "_HOOK_SUBPROCESS_BUDGET_SECONDS", 0.5)
+    grants = []
+
+    def timeout(argv, *, timeout, cwd, **_kwargs):
+        assert cwd is None  # The implicit call inherits the process cwd.
+        grants.append(timeout)
+        raise subprocess.TimeoutExpired(argv, timeout)
+
+    monkeypatch.setattr(mod.subprocess, "run", timeout)
+    assert mod.main() == 2
+    assert grants == [0.5]
+    assert "could not determine repository root" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("nested_repo", [False, True], ids=["primary-subdir", "nested-repo"])
+def test_nested_shell_switch_probes_the_target_independently(primary_with_linked, tmp_path, nested_repo):
+    primary, linked = primary_with_linked
+    target = primary / "subdir"
+    target.mkdir()
+    if nested_repo:
+        _init_repo(target)
+    trace = tmp_path / "switch-git-trace.jsonl"
+    switch = f"git -C {shlex.quote(str(target))} switch -c feature/target"
+
+    proc = _invoke(
+        linked,
+        f"bash -c {shlex.quote(switch)}",
+        extra_env={
+            "GIT_TRACE2_EVENT": str(trace),
+            "WORKBAY_TERMINAL_GUARD_RECORD": f"{shlex.quote(sys.executable)} -c pass",
+        },
+    )
+
+    assert proc.returncode == (0 if nested_repo else 2), proc.stderr
+    events = (json.loads(line) for line in trace.read_text().splitlines())
+    starts = [event["argv"] for event in events if event["event"] == "start"]
+    assert len(starts) == 2, starts
+    assert starts[1][1:] == ["-C", str(target.resolve()), "rev-parse", "--show-toplevel"]
 
 
 def test_primary_none_single_worktree_allows_switch(

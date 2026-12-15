@@ -51,6 +51,8 @@ logger = logging.getLogger(__name__)
 # retires them in milliseconds). It fits stop()'s 10 s and a timed-out tick's
 # bound; a collector that ignores SIGTERM is still SIGKILLed after it.
 STOP_GRACE_S = 2.0
+# Leave time for subprocess startup and JSON output beyond the snapshot budget.
+_DEFAULT_TIMEOUT_CAP_S = 45.0
 _SNAPSHOT_FILE = Path("snapshot.json")
 
 _COLLECTOR_MAIN = """\
@@ -244,7 +246,7 @@ class FleetRefresher:
     def __init__(self, root, *, interval_s=60.0, timeout_s=None, collector_argv=None):
         self.root = Path(root).absolute()
         self.interval_s = float(interval_s)
-        self.timeout_s = min(30.0, self.interval_s * 0.8) if timeout_s is None else float(timeout_s)
+        self.timeout_s = min(_DEFAULT_TIMEOUT_CAP_S, self.interval_s * 0.8) if timeout_s is None else float(timeout_s)
         if not math.isfinite(self.interval_s) or self.interval_s <= 0:
             raise ValueError("interval_s must be finite and positive")
         if not math.isfinite(self.timeout_s) or self.timeout_s <= 0:

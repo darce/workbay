@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import subprocess
 import sys
@@ -76,6 +77,23 @@ def get_context(response: dict) -> str | None:
     if hso:
         return hso.get("additionalContext")
     return None
+
+
+def test_short_stdout_skips_shell_adapter(monkeypatch) -> None:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("filter_hook_noop_guard", HOOK)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(
+        make_bash_payload("git status --short", " M file.py")
+    )))
+    output = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", output)
+    monkeypatch.setattr(mod, "_shell_tool_payload", lambda: pytest.fail("adapter loaded"))
+    mod.main()
+    assert output.getvalue() == "{}\n"
 
 
 # ---------------------------------------------------------------------------

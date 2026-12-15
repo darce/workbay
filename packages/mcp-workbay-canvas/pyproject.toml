@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "mcp-workbay-canvas"
-version = "0.1.54"
+version = "0.1.56"
 description = "Portable MCP server for a shared visual/spatial planning surface."
 requires-python = ">=3.12"
 # README carries internal ticket refs that hatchling would otherwise bake verbatim
@@ -15,8 +15,8 @@ dynamic = ["readme"]
 dependencies = [
     "fastmcp>=3.4,<4",
     "pydantic>=2.6.0,<3.0.0",
-    "mcp-workbay-handoff>=0.3.68,<0.4.0",
-    "mcp-workbay-orchestrator>=0.3.72,<0.4.0",
+    "mcp-workbay-handoff>=0.3.70,<0.4.0",
+    "mcp-workbay-orchestrator>=0.3.74,<0.4.0",
 ]
 
 [project.scripts]
@@ -29,6 +29,9 @@ studio = "workbay_canvas_mcp.cli:workbay_studio_front_door"
 # TODO: Add the missing-renderer blocker wording to the canonical
 # payload skills/ux-map/body.md when that actual source path is admitted to the lane write-set.
 
+[project.entry-points."workbay.permission_policies"]
+workbay-canvas-mcp = "workbay_canvas_mcp.permissions_fragment:load_permission_policy_fragment"
+
 [project.urls]
 Homepage = "https://github.com/darce/workbay"
 Source = "https://github.com/darce/workbay/tree/main/packages/mcp-workbay-canvas"
@@ -36,10 +39,11 @@ Changelog = "https://github.com/darce/workbay/blob/main/packages/mcp-workbay-can
 Issues = "https://github.com/darce/workbay/issues"
 
 [project.optional-dependencies]
-test = ["pytest>=8.0.0", "pytest-timeout>=2.3.0"]
+test = ["pytest>=8.0.0", "pytest-timeout>=2.3.0", "hypothesis>=6.0.0"]
 dev = [
     "pytest>=8.0.0",
     "pytest-timeout>=2.3.0",
+    "hypothesis>=6.0.0",
     "ruff==0.15.17",
     "mypy>=1.13.0,<2.0.0",
 ]

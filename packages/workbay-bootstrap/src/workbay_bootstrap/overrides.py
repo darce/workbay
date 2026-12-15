@@ -9,7 +9,10 @@ names the one the recorded digest is compared with: projected, the space
 relock and accept-upstream record in, unless the recorded digest equals the
 composer digest or the receipt predates the projected key, and
 ``recorded_matches_current`` says whether it names the current base in
-either space. The status comes from the receipt either way.
+either space. The status comes from the receipt either way. Declared
+permission overrides (canonical ``components.permissions`` and its
+``components.claude_permissions`` alias) are not composed plugin components,
+so they are reported under ``permission_overrides`` rather than as rows.
 ``accept_upstream`` re-records one skill override's ``upstream_digest``
 against the current base tree (and, for ``patch`` mode,
 refreshes the stored ``base_path`` fork copy), writing accept provenance into
@@ -24,6 +27,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -92,10 +96,29 @@ def _load_override_manifest(override_root: Path) -> LoadedPluginOverrideManifest
     return loaded_manifest
 
 
+# Bootstrap-separated components that declare permission overrides, canonical first.
+PERMISSION_OVERRIDE_COMPONENTS = ("permissions", "claude_permissions")
+
+
 def _write_override_manifest(override_root: Path, loaded_manifest: LoadedPluginOverrideManifest) -> None:
-    """Write every validated component carried by the loaded manifest."""
+    """Write every validated component carried by the loaded manifest.
+
+    Bootstrap-separated components (``permissions``, ``claude_permissions``,
+    ``claude_settings_shared``) round-trip in their validated declared shape
+    alongside the strict plugin model, so maintenance commands never drop or
+    lower a consumer's permission overrides.
+    """
     manifest_path = override_root / PLUGIN_OVERRIDE_MANIFEST
     manifest_path.write_text(yaml.safe_dump(loaded_manifest.to_payload(), sort_keys=False))
+
+
+def _permission_overrides_report(loaded_manifest: LoadedPluginOverrideManifest) -> dict[str, Any]:
+    """Return each declared permission override component as validated."""
+    return {
+        component: deepcopy(loaded_manifest.separated_components[component])
+        for component in PERMISSION_OVERRIDE_COMPONENTS
+        if component in loaded_manifest.separated_components
+    }
 
 
 def _effective_lock_entries(target: Path) -> dict[tuple[str, str], dict[str, Any]]:
@@ -201,7 +224,11 @@ def overrides_status(*, target: Path, plugin_overrides: Path | None = None) -> d
         override_root_display = override_root.relative_to(target).as_posix()
     except ValueError:
         override_root_display = str(override_root)
-    return {"override_root": override_root_display, "components": components}
+    report: dict[str, Any] = {"override_root": override_root_display, "components": components}
+    permission_overrides = _permission_overrides_report(loaded_manifest)
+    if permission_overrides:
+        report["permission_overrides"] = permission_overrides
+    return report
 
 
 def _override_root_is_dirty(target: Path, override_root: Path) -> bool:

@@ -8,7 +8,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 usage() {
   cat <<'EOF'
 Usage:
-  scripts/worktree-lane create --orchestrator-root ROOT --lane-id LANE [--branch BRANCH] [--worktree-path PATH] [--title TITLE] [--objective TEXT] [--owner-agent AGENT] [--status STATUS] [--notes TEXT] [--dry-run]
+  scripts/worktree-lane create --orchestrator-root ROOT --lane-id LANE [--branch BRANCH] [--worktree-path PATH] [--title TITLE] [--objective TEXT] [--owner-agent AGENT] [--status STATUS] [--notes TEXT] [--jit|--no-worktree|--materialize|--eager] [--dry-run]
   scripts/worktree-lane brief --orchestrator-root ROOT --task-ref TASK --lane-id LANE --branch BRANCH --worktree-path PATH [--title TITLE] [--objective TEXT] [--owned-path PATH]... [--required-doc DOC]... [--test-command CMD]... [--non-goal TEXT]... [--definition TEXT]
   scripts/worktree-lane status --orchestrator-root ROOT [--task-ref TASK] [--lane-id LANE] [--worktree-path PATH]
   scripts/worktree-lane close --orchestrator-root ROOT --task-ref TASK --lane-id LANE [--worktree-path PATH] [--branch BRANCH] [--force] [--dry-run]
@@ -16,6 +16,9 @@ Usage:
 
 Notes:
   - create is intended to run from the orchestrator root
+  - create --status planned defers the branch and worktree until dispatch
+  - --jit/--no-worktree requires --status planned
+  - --materialize/--eager creates the worktree immediately
   - status and report are intended to run from the worker worktree
   - close is intended to run from the orchestrator root
   - shared MCP state always lives under the orchestrator root
@@ -369,8 +372,8 @@ adopt_overlay_into_worktree() {
 shared_mcp_args() {
   local orchestrator_root="$1"
   local workspace_root="$2"
-  printf -- '--workspace-root\0%s\0--state-dir\0%s/.task-state\0--current-task-path\0%s/CURRENT_TASK.json\0--exports-dir\0%s/.task-state/exports\0' \
-    "$workspace_root" "$orchestrator_root" "$orchestrator_root" "$orchestrator_root"
+  printf -- '--workspace-root\0%s\0--state-dir\0%s/.task-state\0--exports-dir\0%s/.task-state/exports\0' \
+    "$workspace_root" "$orchestrator_root" "$orchestrator_root"
 }
 
 _run_cli_json() {
@@ -772,6 +775,8 @@ case "$subcommand" in
     status="active"
     notes=""
     dry_run=0
+    jit=0
+    materialize=0
 
     while [ "$#" -gt 0 ]; do
       case "$1" in
@@ -784,6 +789,8 @@ case "$subcommand" in
         --owner-agent) owner_agent="$2"; shift 2 ;;
         --status) status="$2"; shift 2 ;;
         --notes) notes="$2"; shift 2 ;;
+        --jit|--no-worktree) jit=1; shift ;;
+        --materialize|--eager) materialize=1; shift ;;
         --dry-run) dry_run=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) die "unknown create argument: $1" ;;
@@ -792,6 +799,14 @@ case "$subcommand" in
 
     [ -n "$orchestrator_root" ] || die "--orchestrator-root is required"
     [ -n "$lane_id" ] || die "--lane-id is required"
+    if [ "$jit" -eq 1 ]; then
+      [ "$materialize" -eq 0 ] || die "cannot combine --jit/--no-worktree with --materialize/--eager"
+      [ "$status" = planned ] || die "--jit/--no-worktree requires --status planned (got $status)"
+    fi
+    defer_worktree=0
+    if [ "$status" = planned ] && [ "$materialize" -eq 0 ]; then
+      defer_worktree=1
+    fi
     orchestrator_root="$(cd "$orchestrator_root" && pwd)"
     [ -n "$branch" ] || branch="codex/${lane_id}"
     if [ -n "$worktree_path" ]; then
@@ -800,24 +815,89 @@ case "$subcommand" in
       worktree_path="$(default_worktree_path "$orchestrator_root" "$lane_id" "$branch")"
     fi
 
+    case "$worktree_path" in
+      /*) ;;
+      *) worktree_path="$orchestrator_root/$worktree_path" ;;
+    esac
+    while [ "$worktree_path" != / ] && [ "${worktree_path%/}" != "$worktree_path" ]; do
+      worktree_path="${worktree_path%/}"
+    done
+    has_worktree=0
+    workspace_root="$orchestrator_root"
+    if [ -e "$worktree_path" ] || [ -L "$worktree_path" ]; then
+      if [ -L "$worktree_path" ] || [ ! -d "$worktree_path" ]; then
+        die "worktree path is occupied by a non-directory: $worktree_path"
+      fi
+      if [ -e "$worktree_path/.git" ] || [ -L "$worktree_path/.git" ]; then
+        primary_git_dir="$(git -C "$orchestrator_root" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" ||
+          die "cannot identify the orchestrator repository: $orchestrator_root"
+        checkout_git_dir="$(git -C "$worktree_path" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" ||
+          die "worktree path is not a registered checkout of $orchestrator_root: $worktree_path"
+        checkout_root="$(git -C "$worktree_path" rev-parse --show-toplevel 2>/dev/null)" ||
+          die "worktree path is not a registered checkout of $orchestrator_root: $worktree_path"
+        canonical_checkout="$(cd "$worktree_path" && pwd -P)" || die "cannot resolve worktree path: $worktree_path"
+        if [ "$checkout_git_dir" != "$primary_git_dir" ] || [ "$checkout_root" != "$canonical_checkout" ]; then
+          die "worktree path is not a registered checkout of $orchestrator_root: $worktree_path"
+        fi
+        existing_ref="$(git -C "$worktree_path" symbolic-ref --quiet HEAD 2>/dev/null || true)"
+        if [ "$existing_ref" != "refs/heads/$branch" ]; then
+          existing_branch="${existing_ref#refs/heads/}"
+          die "existing worktree at $worktree_path is on branch ${existing_branch:-<unresolved>}, expected $branch; switch it back before lane-open"
+        fi
+        # The checkout's .git pointer can be copied. Verify its path and ref
+        # against the primary repository's registrations.
+        if ! git -C "$orchestrator_root" worktree list --porcelain -z |
+          "${PYTHON_CMD[@]}" -c '
+import os
+import sys
+
+checkout = os.fsencode(sys.argv[1])
+expected_branch = b"branch " + os.fsencode(sys.argv[2])
+listing = sys.stdin.buffer.read()
+if not listing.endswith(b"\0\0"):
+    sys.exit(1)
+
+matches = []
+for record in listing[:-2].split(b"\0\0"):
+    path_line, *fields = record.split(b"\0")
+    if not path_line.startswith(b"worktree "):
+        sys.exit(1)
+    if os.path.realpath(path_line[len(b"worktree "):]) == checkout:
+        matches.append(fields)
+
+if len(matches) != 1 or b"detached" in matches[0]:
+    sys.exit(1)
+sys.exit([line for line in matches[0] if line.startswith(b"branch ")] != [expected_branch])
+' "$canonical_checkout" "refs/heads/$branch"; then
+          die "worktree path is not a registered checkout of $orchestrator_root on branch $branch: $worktree_path"
+        fi
+        has_worktree=1
+        workspace_root="$worktree_path"
+      else
+        worktree_entries="$(ls -Aq "$worktree_path")" || die "cannot inspect worktree path: $worktree_path"
+        [ -z "$worktree_entries" ] || die "worktree path is occupied by a non-worktree directory: $worktree_path"
+      fi
+    fi
+
     if [ "$dry_run" -eq 1 ]; then
-      cat <<EOF
+      if [ "$defer_worktree" -eq 1 ]; then
+        printf '[dry-run] deferring git worktree add %s -b %s (JIT materialization at dispatch)\n' "$worktree_path" "$branch"
+      else
+        cat <<EOF
 [dry-run] git -C $orchestrator_root worktree add $worktree_path -b $branch
 [dry-run] workbay-bootstrap adopt-worktree --target $worktree_path
-[dry-run] mcp-workbay-orchestrator lane-upsert for lane $lane_id using shared state at $orchestrator_root/.task-state
 EOF
+      fi
+      printf '[dry-run] mcp-workbay-orchestrator lane-upsert for lane %s using shared state at %s/.task-state\n' "$lane_id" "$orchestrator_root"
       exit 0
     fi
 
-    if [ ! -d "$worktree_path/.git" ] && [ ! -f "$worktree_path/.git" ]; then
-      git -C "$orchestrator_root" worktree add -q -b "$branch" "$worktree_path"
-      provision_root_venv "$orchestrator_root" "$worktree_path"
-      adopt_overlay_into_worktree "$worktree_path" || die "refusing to leave worktree without a reported overlay adopt outcome"
-    else
-      existing_branch="$(git -C "$worktree_path" branch --show-current 2>/dev/null || true)"
-      if [ -n "$existing_branch" ] && [ "$existing_branch" != "$branch" ]; then
-        die "existing worktree at $worktree_path is on branch $existing_branch, expected $branch; switch it back before lane-open"
+    if [ "$defer_worktree" -eq 0 ]; then
+      if [ "$has_worktree" -eq 0 ]; then
+        git -C "$orchestrator_root" worktree add -q -b "$branch" "$worktree_path"
+        provision_root_venv "$orchestrator_root" "$worktree_path"
       fi
+      workspace_root="$worktree_path"
       # Idempotent re-adopt heals lanes that were created before this chokepoint
       # carried overlay adoption; failure is visible, not silent.
       adopt_overlay_into_worktree "$worktree_path" || die "refusing to leave worktree without a reported overlay adopt outcome"
@@ -833,7 +913,7 @@ EOF
     if [ -n "$notes" ]; then
       create_args+=(--notes "$notes")
     fi
-    run_lane_mcp "$orchestrator_root" "$worktree_path" "${create_args[@]}"
+    run_lane_mcp "$orchestrator_root" "$workspace_root" "${create_args[@]}"
     ;;
 
   brief)

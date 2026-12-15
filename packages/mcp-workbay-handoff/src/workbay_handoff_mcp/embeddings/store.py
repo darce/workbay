@@ -43,6 +43,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NotRequired, Protocol, TypedDict, cast, overload
 
 from workbay_handoff_mcp.bounded_call import run_with_daemon_timeout
+from workbay_handoff_mcp.config import EmbeddingConfigRootDeferred
 from workbay_handoff_mcp.embeddings.health import (
     DEFAULT_STALE_AFTER_MS,
     embedding_policy_disabled,
@@ -100,7 +101,7 @@ from workbay_handoff_mcp.embeddings.vector_codec import (
     serialize_vector,
     text_hash,
 )
-from workbay_handoff_mcp.runtime import get_runtime_config
+from workbay_handoff_mcp.runtime import RuntimeNotConfiguredError, get_runtime_config
 from workbay_handoff_mcp.shared_schema import (
     _EMBED_DIRTY_PENDING_SQL,
     HANDOFF_SQLITE_BUSY_TIMEOUT_MS,
@@ -607,7 +608,12 @@ class SemanticTarget:
 
 def semantic_target(provider: SupportsEmbed | None, *, env: Mapping[str, str] | None = None) -> SemanticTarget | None:
     """Capture the enabled index contract without loading, pinging or inferring."""
-    environment = resolve_embedding_env(env)
+    try:
+        environment = resolve_embedding_env(env)
+    except EmbeddingConfigRootDeferred:
+        # The pin's owning worktree is unknown. Leave the work pending so the
+        # next lock-free pass can discover the root and verify the target.
+        return None
     if embedding_policy_disabled(environment) or _provider_route(environment) in ("empty", "unrecognized"):
         return None
     try:
@@ -959,6 +965,9 @@ def embed_concept_best_effort(
         if "skipped" in results:
             return _record_concept_outcome("skipped")
         return _record_concept_outcome("skipped_empty")
+    except RuntimeNotConfiguredError:
+        _log.debug("[OBS-08] concept embedding skipped: runtime not configured")
+        return _record_concept_outcome("skipped_no_provider")
     except TimeoutError as exc:
         # Timeout is UNKNOWN ([DATA-13]): inference may have completed in the
         # orphaned worker, so leave no negative cache row and let backfill retry.
@@ -1144,6 +1153,9 @@ def store_compaction_anchor_best_effort(
                 return _record_anchor_outcome(error)
             conn.commit()
         return _record_anchor_outcome("stored")
+    except RuntimeNotConfiguredError:
+        _log.debug("[OBS-08] anchor embedding skipped: runtime not configured")
+        return _record_anchor_outcome("skipped_no_provider")
     except TimeoutError as exc:
         _record_best_effort_embedding_failure(
             exc,

@@ -236,7 +236,37 @@ def _resolve_handler(root: str, handler: str) -> str | None:
     return None
 
 
-def _deps_python(*, repo_root: str | None = None, budget_seconds: float | None = None) -> str:
+def _worktree_git_roots(helper) -> tuple[str, str] | None:
+    # A linked checkout at cwd can need both its toplevel and its primary
+    # checkout for venv discovery. The gitfile only gates the batched probe.
+    if not os.path.isfile(".git"):
+        return None
+    try:
+        cwd = os.getcwd()
+        root, common_dir = helper._git_from_dir(
+            ".", "rev-parse", "--show-toplevel", "--path-format=absolute", "--git-common-dir"
+        ).splitlines()
+        if root == cwd == os.getcwd() and os.path.isabs(common_dir):
+            return root, os.path.dirname(common_dir)
+    except (AttributeError, OSError, ValueError):
+        pass
+    return None
+
+
+def _resolve_worktree_deps_python(helper) -> str:
+    roots = _worktree_git_roots(helper)
+    if roots is None:
+        return helper.resolve_deps_python()
+    root, primary_root = roots
+    return helper.resolve_deps_python(root, primary_root=primary_root)
+
+
+def _deps_python(
+    *,
+    repo_root: str | None = None,
+    budget_seconds: float | None = None,
+    batch_worktree_probes: bool = False,
+) -> str:
     """Interpreter carrying the workbay stack deps, for Python subprocesses.
 
     Python hook handlers and the errors-record module fallback import the
@@ -258,6 +288,8 @@ def _deps_python(*, repo_root: str | None = None, budget_seconds: float | None =
         diagnostics = contextlib.nullcontext() if deadline is None else contextlib.redirect_stderr(io.StringIO())
         with diagnostics:
             if repo_root is None:
+                if batch_worktree_probes:
+                    return _resolve_worktree_deps_python(helper) or sys.executable
                 return helper.resolve_deps_python() or sys.executable
             return helper.resolve_deps_python(repo_root) or sys.executable
     except Exception as exc:  # noqa: BLE001 -- fail open to the launch interpreter
@@ -636,7 +668,7 @@ def main(argv: list[str]) -> int:
         # Python handlers may import the workbay stack; spawn them under a
         # deps-bearing interpreter, not the (possibly deps-less) launch python3
         # (MAINT-postmerge-review REV-B-HOOK-INTERP-01).
-        cmd = [_deps_python(), resolved, *handler_args]
+        cmd = [_deps_python(batch_worktree_probes=True), resolved, *handler_args]
 
     try:
         # stdin/stdout/stderr inherited: byte-transparent passthrough.

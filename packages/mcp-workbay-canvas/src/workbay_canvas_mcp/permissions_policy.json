@@ -1,0 +1,213 @@
+{
+  "schema": 2,
+  "rules": [
+    {
+      "id": "mcp.workbay-canvas-mcp.upsert_ux_map",
+      "kind": "mcp",
+      "effect": "ask",
+      "server": "workbay-canvas-mcp",
+      "tool": "upsert_ux_map",
+      "global_safe": true,
+      "canon": [
+        "SECD-05 lexicons/security.md:255",
+        "SECD-03 lexicons/security.md:253"
+      ],
+      "why": "Writes the filesystem UX map source of truth and requires operator review."
+    },
+    {
+      "id": "mcp.workbay-canvas-mcp.save_lab_experiment",
+      "kind": "mcp",
+      "effect": "ask",
+      "server": "workbay-canvas-mcp",
+      "tool": "save_lab_experiment",
+      "global_safe": true,
+      "canon": [
+        "SECD-05 lexicons/security.md:255",
+        "SECD-03 lexicons/security.md:253"
+      ],
+      "why": "Writes a git-owned lab experiment artifact and requires operator review."
+    },
+    {
+      "id": "mcp.workbay-canvas-mcp.apply_reconciliation",
+      "kind": "mcp",
+      "effect": "ask",
+      "server": "workbay-canvas-mcp",
+      "tool": "apply_reconciliation",
+      "global_safe": true,
+      "canon": [
+        "SECD-05 lexicons/security.md:255",
+        "SECD-03 lexicons/security.md:253"
+      ],
+      "why": "Mutates the stored canvas graph and requires operator review."
+    },
+    {
+      "id": "mcp.workbay-canvas-mcp.refresh_review_bundle",
+      "kind": "mcp",
+      "effect": "ask",
+      "server": "workbay-canvas-mcp",
+      "tool": "refresh_review_bundle",
+      "global_safe": true,
+      "canon": [
+        "SECD-05 lexicons/security.md:255",
+        "SECD-03 lexicons/security.md:253"
+      ],
+      "why": "Persists the review bundle and may write handoff evidence, so it requires operator review."
+    },
+    {
+      "id": "mcp.workbay-canvas-mcp.critique_ux_map",
+      "kind": "mcp",
+      "effect": "ask",
+      "server": "workbay-canvas-mcp",
+      "tool": "critique_ux_map",
+      "global_safe": true,
+      "canon": [
+        "SECD-05 lexicons/security.md:255",
+        "SECD-03 lexicons/security.md:253"
+      ],
+      "why": "The optional emit_to_handoff flag writes handoff records, so critique requires operator review."
+    },
+    {
+      "id": "mcp.workbay-canvas-mcp.get_canvas",
+      "kind": "mcp",
+      "effect": "allow",
+      "server": "workbay-canvas-mcp",
+      "tool": "get_canvas",
+      "global_safe": true,
+      "canon": [
+        "SECD-08 lexicons/security.md:258",
+        "SEC-04 lexicons/security.md:69"
+      ],
+      "why": "Reads one stored canvas."
+    },
+    {
+      "id": "mcp.workbay-canvas-mcp.list_canvases",
+      "kind": "mcp",
+      "effect": "allow",
+      "server": "workbay-canvas-mcp",
+      "tool": "list_canvases",
+      "global_safe": true,
+      "canon": [
+        "SECD-08 lexicons/security.md:258",
+        "SEC-04 lexicons/security.md:69"
+      ],
+      "why": "Lists stored canvases."
+    },
+    {
+      "id": "mcp.workbay-canvas-mcp.list_templates",
+      "kind": "mcp",
+      "effect": "allow",
+      "server": "workbay-canvas-mcp",
+      "tool": "list_templates",
+      "global_safe": true,
+      "canon": [
+        "SECD-08 lexicons/security.md:258",
+        "SEC-04 lexicons/security.md:69"
+      ],
+      "why": "Lists registered canvas templates."
+    },
+    {
+      "id": "mcp.workbay-canvas-mcp.reconcile_canvas",
+      "kind": "mcp",
+      "effect": "allow",
+      "server": "workbay-canvas-mcp",
+      "tool": "reconcile_canvas",
+      "global_safe": true,
+      "canon": [
+        "SECD-08 lexicons/security.md:258",
+        "SEC-04 lexicons/security.md:69"
+      ],
+      "why": "Reports drift between a stored canvas and live state without mutating the canvas."
+    },
+    {
+      "id": "mcp.workbay-canvas-mcp.list_annotations",
+      "kind": "mcp",
+      "effect": "allow",
+      "server": "workbay-canvas-mcp",
+      "tool": "list_annotations",
+      "global_safe": true,
+      "canon": [
+        "SECD-08 lexicons/security.md:258",
+        "SEC-04 lexicons/security.md:69"
+      ],
+      "why": "Lists annotations on a stored canvas."
+    },
+    {
+      "id": "mcp.workbay-canvas-mcp.export_canvas",
+      "kind": "mcp",
+      "effect": "allow",
+      "server": "workbay-canvas-mcp",
+      "tool": "export_canvas",
+      "global_safe": true,
+      "canon": [
+        "SECD-08 lexicons/security.md:258",
+        "SEC-04 lexicons/security.md:69"
+      ],
+      "why": "Exports a stored canvas as mermaid, svg, or png content without persisting it."
+    },
+    {
+      "id": "mcp.workbay-canvas-mcp.get_ux_map",
+      "kind": "mcp",
+      "effect": "allow",
+      "server": "workbay-canvas-mcp",
+      "tool": "get_ux_map",
+      "global_safe": true,
+      "canon": [
+        "SECD-08 lexicons/security.md:258",
+        "SEC-04 lexicons/security.md:69"
+      ],
+      "why": "Reads a UX map."
+    },
+    {
+      "id": "mcp.workbay-canvas-mcp.render_ux_map",
+      "kind": "mcp",
+      "effect": "allow",
+      "server": "workbay-canvas-mcp",
+      "tool": "render_ux_map",
+      "global_safe": true,
+      "canon": [
+        "SECD-08 lexicons/security.md:258",
+        "SEC-04 lexicons/security.md:69"
+      ],
+      "why": "Renders a UX map as ascii, mermaid, or markdown text without writing files."
+    },
+    {
+      "id": "mcp.workbay-canvas-mcp.list_review_bundles",
+      "kind": "mcp",
+      "effect": "allow",
+      "server": "workbay-canvas-mcp",
+      "tool": "list_review_bundles",
+      "global_safe": true,
+      "canon": [
+        "SECD-08 lexicons/security.md:258",
+        "SEC-04 lexicons/security.md:69"
+      ],
+      "why": "Lists configured review bundle summaries."
+    },
+    {
+      "id": "mcp.workbay-canvas-mcp.get_review_bundle",
+      "kind": "mcp",
+      "effect": "allow",
+      "server": "workbay-canvas-mcp",
+      "tool": "get_review_bundle",
+      "global_safe": true,
+      "canon": [
+        "SECD-08 lexicons/security.md:258",
+        "SEC-04 lexicons/security.md:69"
+      ],
+      "why": "Reads the stored review bundle JSON for a map."
+    },
+    {
+      "id": "mcp.workbay-canvas-mcp.get_lab_experiment",
+      "kind": "mcp",
+      "effect": "allow",
+      "server": "workbay-canvas-mcp",
+      "tool": "get_lab_experiment",
+      "global_safe": true,
+      "canon": [
+        "SECD-08 lexicons/security.md:258",
+        "SEC-04 lexicons/security.md:69"
+      ],
+      "why": "Reads a lab experiment artifact."
+    }
+  ]
+}

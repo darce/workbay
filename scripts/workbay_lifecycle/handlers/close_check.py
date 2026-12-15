@@ -26,19 +26,24 @@ from . import _common, review_ready
 
 if TYPE_CHECKING:
     from workbay_protocol.state_machine_audit import (
+        StateMachine,
         StateMachineAuditReport,
         TlaEscalationRequired,
         UndeclaredStateMachine,
     )
 
-_STATE_MACHINE_REGISTRY = Path("config/state-machines/state_machine_registry.yaml")
+_STATE_MACHINE_REGISTRIES = (
+    Path("config/state-machines/state_machine_registry.yaml"),
+    Path(".workbay/state_machine_registry.yaml"),
+)
+_STATE_MACHINE_REGISTRY_PATHS = {path.as_posix() for path in _STATE_MACHINE_REGISTRIES}
 _AUDIT_COMMANDS = "Run `make audit-state-machines` or `workbay audit-state-machines --changed` for details."
 _FindingFingerprint = tuple[str, str, str, str]
 
 
 @dataclass(frozen=True)
 class _StateMachineAuditProbe:
-    summary: dict[str, str | int]
+    summary: dict[str, str | int | bool]
     reason: str | None = None
     warning: str | None = None
 
@@ -157,17 +162,21 @@ def _finding_fingerprint(finding: UndeclaredStateMachine | TlaEscalationRequired
     return finding.path or "", finding.kind, "", finding.machine_id or ""
 
 
-def _git_blob_paths(repo: Path, revision: str, paths: set[str]) -> set[str]:
+def _git_tree_entries(repo: Path, revision: str, paths: set[str]) -> dict[str, bytes]:
     if not paths:
-        return set()
+        return {}
     tree = _git_bytes(
         repo, "--literal-pathspecs", "ls-tree", "-z", "--format=%(objecttype)%x09%(path)",
         "--end-of-options", revision, "--", *sorted(paths),
     )
     tree.check_returncode()
-    return {
-        os.fsdecode(entry.removeprefix(b"blob\t")) for entry in tree.stdout.split(b"\0") if entry.startswith(b"blob\t")
-    } & paths
+    entries = {}
+    for entry in tree.stdout.split(b"\0"):
+        object_type, _, raw_path = entry.partition(b"\t")
+        path = os.fsdecode(raw_path)
+        if path in paths:
+            entries[path] = object_type
+    return entries
 
 
 def _materialize_blobs(repo: Path, revision: str, destination: Path, paths: set[str]) -> None:
@@ -177,6 +186,53 @@ def _materialize_blobs(repo: Path, revision: str, destination: Path, paths: set[
         source = destination / path
         source.parent.mkdir(parents=True, exist_ok=True)
         source.write_bytes(blob.stdout)
+
+
+def _baseline_registry_path(entries: dict[str, bytes]) -> Path | None:
+    registries = [path for path in _STATE_MACHINE_REGISTRIES if path.as_posix() in entries]
+    if len(registries) > 1:
+        message = f"Both default state-machine registries exist at merge base ({registries[0]} and {registries[1]})"
+        raise ValueError(message)
+    if not registries:
+        return None
+    (registry,) = registries
+    if entries[registry.as_posix()] != b"blob":
+        message = f"Expected a state-machine registry blob at merge base ({registry})"
+        raise ValueError(message)
+    return registry
+
+
+def _registry_affected_paths(repo: Path, merge_base: str, registry_path: Path) -> set[str]:
+    """Find existing source paths whose registry declaration or exemption changed."""
+    from workbay_protocol.state_machine_audit import StateMachineRegistry, _load_registry
+
+    _, candidate, _ = _load_registry(repo, registry_path)
+    baseline_path = _baseline_registry_path(_git_tree_entries(repo, merge_base, _STATE_MACHINE_REGISTRY_PATHS))
+    baseline_machines: dict[str, StateMachine] = {}
+    patterns: set[str] = set()
+    if baseline_path is not None:
+        blob = _git_bytes(repo, "show", "--end-of-options", f"{merge_base}:{baseline_path.as_posix()}")
+        blob.check_returncode()
+        baseline = StateMachineRegistry.model_validate_json(blob.stdout)
+        baseline_machines = {machine.id: machine for machine in baseline.machines}
+        patterns.update(set(baseline.exempt_paths).difference(candidate.exempt_paths))
+
+    candidate_machines = {machine.id: machine for machine in candidate.machines}
+    for machine_id in baseline_machines.keys() | candidate_machines.keys():
+        before = baseline_machines.get(machine_id)
+        after = candidate_machines.get(machine_id)
+        if before == after:
+            continue
+        for machine in (before, after):
+            if machine is not None:
+                patterns.update(machine.authority_paths)
+
+    return {
+        path.relative_to(repo).as_posix()
+        for pattern in patterns
+        for path in repo.glob(pattern)
+        if path.is_file() and path.resolve().is_relative_to(repo)
+    }
 
 
 def _baseline_fingerprints(
@@ -191,33 +247,40 @@ def _baseline_fingerprints(
             implicated.update(machine.paths)
 
     implicated_paths = {path for path in paths if _json_text(path) in implicated}
-    if not implicated_paths:
-        return Counter()
-    registry_path = _STATE_MACHINE_REGISTRY.as_posix()
-    blobs = _git_blob_paths(repo, merge_base, implicated_paths | {registry_path})
+    entries = _git_tree_entries(repo, merge_base, implicated_paths | _STATE_MACHINE_REGISTRY_PATHS)
+    existing_registry = _baseline_registry_path(entries)
+    blobs = {path for path, object_type in entries.items() if object_type == b"blob"}
     existing_paths = blobs & implicated_paths
     if not existing_paths:
         return Counter()
 
+    baseline_registry_path = existing_registry or _STATE_MACHINE_REGISTRIES[0]
     with tempfile.TemporaryDirectory(prefix="workbay-state-machine-baseline-") as directory:
         baseline = Path(directory)
         _materialize_blobs(repo, merge_base, baseline, blobs)
-        if registry_path not in blobs:
-            registry_file = baseline / _STATE_MACHINE_REGISTRY
+        if existing_registry is None:
+            registry_file = baseline / baseline_registry_path
             registry_file.parent.mkdir(parents=True, exist_ok=True)
             registry_file.write_text(
                 '{"schema": "workbay/state-machine-registry@1", "machines": [], "exempt_paths": []}',
                 encoding="utf-8",
             )
-        _, registry = _load_registry(baseline, _STATE_MACHINE_REGISTRY)
+        _, registry, _ = _load_registry(baseline, baseline_registry_path)
         spec_paths = {machine.tla_spec for machine in registry.machines if machine.tla_spec is not None} - blobs
-        _materialize_blobs(repo, merge_base, baseline, _git_blob_paths(repo, merge_base, spec_paths))
-        baseline_report = audit_changed_paths(baseline, existing_paths, registry_path=_STATE_MACHINE_REGISTRY)
+        specs = _git_tree_entries(repo, merge_base, spec_paths)
+        spec_blobs = {path for path, object_type in specs.items() if object_type == b"blob"}
+        _materialize_blobs(repo, merge_base, baseline, spec_blobs)
+        baseline_report = audit_changed_paths(baseline, existing_paths, registry_path=baseline_registry_path)
 
-    # Escalation counts can name missing paths. Require an authority at the merge base.
-    baseline_paths = {_json_text(path) for path in existing_paths}
-    baseline_machines = {machine.machine_id for machine in baseline_report.covered_machines}
-    fingerprints = Counter(_finding_fingerprint(finding) for finding in baseline_report.undeclared_findings)
+    # Escalations can be reported independently of source analysis, including for incomplete paths.
+    uncovered = {entry.path for entry in (*baseline_report.unsupported_paths, *baseline_report.failed_paths)}
+    baseline_paths = {_json_text(path) for path in existing_paths} - uncovered
+    baseline_machines = {
+        machine.machine_id for machine in baseline_report.covered_machines if uncovered.isdisjoint(machine.paths)
+    }
+    fingerprints = Counter(
+        _finding_fingerprint(finding) for finding in baseline_report.undeclared_findings if finding.path in baseline_paths
+    )
     fingerprints.update(
         _finding_fingerprint(finding)
         for finding in baseline_report.escalation_findings
@@ -226,11 +289,33 @@ def _baseline_fingerprints(
     return fingerprints
 
 
+def _state_machine_audit_error(detail: str) -> _StateMachineAuditProbe:
+    return _StateMachineAuditProbe(
+        {"status": "error", "preexisting_count": 0, "new_count": 1},
+        reason="state_machine_audit_failed",
+        warning=f"State-machine audit could not complete ({detail}). {_AUDIT_COMMANDS}",
+    )
+
+
 def _probe_state_machine_audit(repo: Path, base: str) -> _StateMachineAuditProbe | None:
     """Ratchet the changed-path audit against the branch's merge base."""
     repo = repo.resolve()
-    if not (repo / _STATE_MACHINE_REGISTRY).exists():
+    registries = []
+    for path in _STATE_MACHINE_REGISTRIES:
+        try:
+            (repo / path).lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as exc:
+            return _state_machine_audit_error(str(exc))
+        registries.append(path)
+    if not registries:
         return None
+    if len(registries) > 1:
+        return _state_machine_audit_error(
+            f"Both default state-machine registries exist at {registries[0]} and {registries[1]}"
+        )
+    (registry_path,) = registries
 
     try:
         from workbay.cli import _state_machine_git_paths
@@ -258,18 +343,14 @@ def _probe_state_machine_audit(repo: Path, base: str) -> _StateMachineAuditProbe
         )
 
     try:
-        report = audit_changed_paths(repo, paths, registry_path=_STATE_MACHINE_REGISTRY)
-        baseline = (
-            _baseline_fingerprints(repo, merge_base, paths, report)
-            if report.undeclared_findings or report.escalation_findings
-            else Counter()
-        )
+        audit_paths = paths
+        if paths & _STATE_MACHINE_REGISTRY_PATHS:
+            audit_paths = paths | _registry_affected_paths(repo, merge_base, registry_path)
+        report = audit_changed_paths(repo, audit_paths, registry_path=registry_path)
+        # Registry authority at the merge base also matters when the candidate audit is clean.
+        baseline = _baseline_fingerprints(repo, merge_base, audit_paths, report)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        return _StateMachineAuditProbe(
-            {"status": "error", "preexisting_count": 0, "new_count": 1},
-            reason="state_machine_audit_failed",
-            warning=f"State-machine audit could not complete ({exc}). {_AUDIT_COMMANDS}",
-        )
+        return _state_machine_audit_error(str(exc))
 
     remaining = baseline.copy()
     new_blocking = []
@@ -283,15 +364,42 @@ def _probe_state_machine_audit(repo: Path, base: str) -> _StateMachineAuditProbe
                 continue
         new_blocking.append(finding)
 
-    summary = {
-        "status": "fail" if new_blocking else "pass",
+    coverage_complete = (
+        report.coverage_complete
+        and report.status != "incomplete_coverage"
+        and not report.unsupported_paths
+        and not report.failed_paths
+    )
+    summary: dict[str, str | int | bool] = {
+        "status": "fail" if new_blocking else "pass" if coverage_complete else "incomplete_coverage",
         "scanned_file_count": len(report.scanned_files),
         "undeclared_count": len(report.undeclared_findings),
         "escalation_count": len(report.escalation_findings),
         "finding_count": len(report.findings),
         "preexisting_count": preexisting_count,
         "new_count": len(new_blocking),
+        "coverage_complete": coverage_complete,
+        "eligible_count": len(report.eligible_paths),
+        "analyzed_count": len(report.analyzed_paths),
+        "unsupported_count": len(report.unsupported_paths),
+        "failed_count": len(report.failed_paths),
+        "exempt_count": len(report.exempt_paths),
+        "declaration_only_count": len(report.declaration_only_paths),
+        "deleted_count": len(report.deleted_paths),
     }
+    coverage_warning = ""
+    if not coverage_complete:
+        coverage_warning = "State-machine audit coverage is incomplete. "
+        gaps = report.unsupported_paths[:3] + report.failed_paths[:3]
+        if gaps:
+            examples = ", ".join(f"{gap.path} ({gap.reason})" for gap in gaps[:3])
+            coverage_warning += f"{examples}. "
+        if not new_blocking:
+            return _StateMachineAuditProbe(
+                summary,
+                reason="state_machine_audit_incomplete_coverage",
+                warning=f"{coverage_warning}{_AUDIT_COMMANDS}",
+            )
     if not new_blocking:
         if preexisting_count:
             noun = "finding" if preexisting_count == 1 else "findings"
@@ -317,7 +425,9 @@ def _probe_state_machine_audit(repo: Path, base: str) -> _StateMachineAuditProbe
             locations.append(f"{finding.path} ({finding.machine_id}, missing TLA+ spec)")
     count = f"{len(new_blocking)} {'finding' if len(new_blocking) == 1 else 'findings'}"
     return _StateMachineAuditProbe(
-        summary, reason=reason, warning=f"State-machine audit found {count}. {', '.join(locations)}. {_AUDIT_COMMANDS}"
+        summary,
+        reason=reason,
+        warning=f"State-machine audit found {count}. {', '.join(locations)}. {coverage_warning}{_AUDIT_COMMANDS}",
     )
 
 

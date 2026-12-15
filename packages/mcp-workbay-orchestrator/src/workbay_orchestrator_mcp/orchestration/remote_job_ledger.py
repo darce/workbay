@@ -15,6 +15,7 @@ import json
 import math
 import os
 import re
+import sys
 import tempfile
 import time
 from contextlib import contextmanager
@@ -22,7 +23,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import BinaryIO, Callable, Iterator, Mapping
+from typing import BinaryIO, Callable, Iterator, Mapping, TypeGuard
 
 from .lane_lifecycle_contracts import JOB_ID_RE, ContractError, RemoteJobSpec, WakeEvent
 
@@ -42,11 +43,28 @@ _MAX_HANDLER_ATTEMPTS = 5
 COMPLETION_DEFERRAL_MAX_AGE_SECONDS = 6 * 60 * 60
 _LOCK_RETRY_INTERVAL_SECONDS = 0.01
 _WAKE_LOCK_TIMEOUT_SECONDS = 5.0
+_WAKE_DRAIN_CONTEXT: ContextVar[tuple[Path, float | None] | None] = ContextVar(
+    "remote_job_ledger_wake_drain_context", default=None
+)
 _INVALID_WAKE_SAMPLE_LIMIT = 8
 _INVALID_WAKE_SAMPLE_BYTES = 256
 # Consumed prefixes are rewritten out only above this size (RES-07).
 WAKE_COMPACT_THRESHOLD_BYTES = 64 * 1024
 _UNDECODABLE_WAKE_ERRORS = (ContractError, TypeError, ValueError, RecursionError, UnicodeDecodeError)
+
+
+def _is_lock_deadline(value: object) -> TypeGuard[int | float]:
+    return (type(value) is int or type(value) is float) and -sys.float_info.max <= value <= sys.float_info.max
+
+
+def _active_offload_completion_deadline() -> float | None:
+    # Offload completion imports the ledger. Use the loaded module to avoid a cycle.
+    offload_pass = sys.modules.get("workbay_orchestrator_mcp.orchestration.offload_pass")
+    context = getattr(offload_pass, "_ACTIVE_COMPLETION_DEADLINE", None)
+    if context is None:
+        return None
+    deadline = context.get()
+    return deadline if _is_lock_deadline(deadline) else None
 
 
 def remote_status_state(state: str, loss_cause: object) -> str:
@@ -75,6 +93,54 @@ def legacy_attached_record(record: Mapping[str, object]) -> bool:
     if kind is None:
         kind = record.get("kind")
     return isinstance(kind, str) and kind in LEGACY_ATTACHED_KINDS
+
+
+def is_synchronous_adapter_custody_job(record: object) -> bool:
+    """Recognize current and legacy synchronous SSH custody stamps."""
+    if not isinstance(record, Mapping):
+        return False
+    spec = record.get("spec")
+    if not isinstance(spec, Mapping):
+        return False
+    extras = spec.get("extras")
+    if spec.get("sync_custody") is True or (isinstance(extras, Mapping) and extras.get("sync_custody") is True):
+        return True
+    if "submit_digest" in record:
+        return False
+    ssh_transports = ("detached-ssh", "attached-ssh")
+    return spec.get("transport") in ssh_transports or (
+        isinstance(extras, Mapping) and extras.get("transport") in ssh_transports
+    )
+
+
+def is_non_native_a2a_job(record: object) -> bool:
+    """Recognize A2A custody records before using the ledger spec as native argv."""
+    route = "a2a-remote"
+    if not isinstance(record, Mapping):
+        return False
+    if record.get("transport") == route:
+        return True
+    spec = record.get("spec")
+    if not isinstance(spec, Mapping):
+        return False
+    extras = spec.get("extras")
+    remote_exec_mode = spec.get("remote_exec_mode")
+    mode = spec.get("mode")
+    argv = spec.get("argv")
+    return (
+        spec.get("transport") == route
+        or (isinstance(extras, Mapping) and extras.get("transport") == route)
+        or remote_exec_mode == "a2a"
+        or (isinstance(remote_exec_mode, Mapping) and remote_exec_mode.get("mode") == "a2a")
+        or mode == "a2a"
+        or (isinstance(mode, Mapping) and mode.get("mode") == "a2a")
+        or (isinstance(argv, list) and bool(argv) and argv[0] == route)
+    )
+
+
+def is_adapter_custody_job(record: object) -> bool:
+    """Return whether an adapter owns the job's lifecycle."""
+    return is_synchronous_adapter_custody_job(record) or is_non_native_a2a_job(record)
 
 
 def _decode_wake_line(line: bytes) -> WakeEvent | None:
@@ -227,7 +293,7 @@ class RemoteJobLedger:
 
     @contextmanager
     def intent_lock_deadline(self, deadline: float) -> Iterator[None]:
-        """Set the monotonic lock deadline for ledger writes in this context."""
+        """Set the monotonic deadline for intent and completion lock waits in this context."""
         token = self._intent_lock_deadline.set(deadline)
         try:
             yield
@@ -864,8 +930,13 @@ class RemoteJobLedger:
 
         return self._update_job(job_id, update)
 
-    def mark_completed(self, job_id: str) -> dict:
-        """Mark a done job as fully collected and handled."""
+    def mark_completed(self, job_id: str, *, deadline: float | None = None) -> dict:
+        """Mark a done job as handled, sharing a deadline with deferral cleanup.
+
+        A retry can clear the saved deferral if cleanup times out after the job update.
+        """
+
+        effective_deadline = self._completion_lock_deadline(deadline=deadline, default_wake_timeout=True)
 
         def update(record: dict) -> None:
             if plan_review_failure(record) is not None:
@@ -882,8 +953,8 @@ class RemoteJobLedger:
             elif record["stage"] != "completed":
                 raise RemoteJobLedgerError("invalid_transition")
 
-        record = self._update_job(job_id, update)
-        self._remove_completion_deferral(job_id)
+        record = self._update_job(job_id, update, deadline=effective_deadline)
+        self._remove_completion_deferral(job_id, deadline=effective_deadline)
         return record
 
     def read_job(self, job_id: str) -> dict:
@@ -895,6 +966,9 @@ class RemoteJobLedger:
             raise RemoteJobLedgerError("job_not_found") from exc
 
     def _deliver_wake(self, event: WakeEvent, saved: dict | None, handler: Callable[[WakeEvent], None]) -> None:
+        if saved is not None and is_adapter_custody_job(saved):
+            return
+
         # Plan review consumes its own immutable packet and canonical review
         # reservation. A VM wake cannot transfer that authority to a lane pass.
         if saved is not None:
@@ -930,15 +1004,16 @@ class RemoteJobLedger:
         # glob can suppress a directory read failure and return no jobs.
         return (path for path in self.ledger_dir.iterdir() if path.name.startswith("j") and path.name.endswith(".json"))
 
-    def deferred_jobs(self) -> dict[str, dict]:
+    def deferred_jobs(self, *, deadline: float | None = None) -> dict[str, dict]:
         """Return a detached snapshot of jobs awaiting completion retry."""
+        effective_deadline = self._completion_lock_deadline(deadline=deadline, default_wake_timeout=True)
         self._ensure_layout()
-        with self._locked(self.deferrals_lock_path):
+        with self._locked(self.deferrals_lock_path, deadline=effective_deadline):
             return self._copy_record(self._read_deferrals())
 
-    def has_deferred_jobs(self) -> bool:
+    def has_deferred_jobs(self, *, deadline: float | None = None) -> bool:
         """Return whether any completion deferrals need a retry."""
-        return bool(self.deferred_jobs())
+        return bool(self.deferred_jobs(deadline=deadline))
 
     def enqueue_wake(self, event: WakeEvent) -> None:
         """Append one wake event, repairing an interrupted prior append first."""
@@ -995,8 +1070,8 @@ class RemoteJobLedger:
         cooperative deadline/cancellation checks, not a timeout for a running
         handler or blocking storage operation. Retry limits (RES-06) and
         durable-before-cursor ordering (DATA-14) hold for bounded drains as
-        well. Stop callback exceptions propagate without charging a handler
-        attempt.
+        well. Lock timeouts raised by the handler and stop callback exceptions
+        propagate without charging a handler attempt.
         """
         if not callable(handler):
             raise RemoteJobLedgerError("invalid_handler")
@@ -1018,7 +1093,7 @@ class RemoteJobLedger:
             "failure": None,
         }
         budget_used = 0
-        with self._locked(self.state_dir / "wake.drain.lock", deadline=self._wake_lock_deadline()):
+        with self._wake_drain_lock():
             try:
                 if self._maintenance_due():
                     self._maintain_wake_journal()
@@ -1064,6 +1139,8 @@ class RemoteJobLedger:
                         self._deliver_wake(event, saved, handler)
                     except RemoteCompletionDeferred as exc:
                         self._record_completion_deferral(event, exc)
+                    except LedgerLockTimeout:
+                        raise
                     except Exception as exc:
                         self._increment_deferred_attempts(job_id)
                         attempts = self._record_handler_failure(job_id, exc)
@@ -1144,6 +1221,8 @@ class RemoteJobLedger:
                         budget_used += 1
                         position = next_offset
                         continue
+                    except LedgerLockTimeout:
+                        raise
                     except Exception as exc:
                         attempts = self._record_handler_failure(event.job_id, exc)
                         if attempts >= _MAX_HANDLER_ATTEMPTS:
@@ -1158,13 +1237,13 @@ class RemoteJobLedger:
                             "attempts": attempts,
                             "reason": _exception_reason(exc),
                         }
-                        return result
+                        break
                     self._write_cursor(next_offset)
                     result["processed"] += 1
                     budget_used += 1
                     position = next_offset
-            finally:
                 self._report_completion_deferrals(result, deferral_max_age_seconds)
+            finally:
                 if self._maintenance_due():
                     self._maintain_wake_journal()
         return result
@@ -1404,11 +1483,44 @@ class RemoteJobLedger:
 
     @staticmethod
     def _wake_lock_deadline() -> float:
-        """Bound waits for wake append/drain locks independently of ledger writes."""
+        """Return a fresh deadline for a wake lock operation."""
         return time.monotonic() + _WAKE_LOCK_TIMEOUT_SECONDS
+
+    @contextmanager
+    def _wake_drain_lock(self) -> Iterator[None]:
+        with self._locked(self.state_dir / "wake.drain.lock", deadline=self._wake_lock_deadline()):
+            # A wake handler can reopen this ledger to record completion.
+            token = _WAKE_DRAIN_CONTEXT.set((self.state_dir, self._intent_lock_deadline.get()))
+            try:
+                yield
+            finally:
+                _WAKE_DRAIN_CONTEXT.reset(token)
+
+    def _completion_lock_deadline(
+        self, *, deadline: float | None = None, default_wake_timeout: bool = False
+    ) -> float | None:
+        """Use an explicit deadline or the earliest bound in the active contexts."""
+        if deadline is not None:
+            if not _is_lock_deadline(deadline):
+                raise ValueError("invalid_lock_deadline")
+            return deadline
+
+        bounds = [self._intent_lock_deadline.get(), _active_offload_completion_deadline()]
+        drain = _WAKE_DRAIN_CONTEXT.get()
+        if drain is not None:
+            state_dir, drain_deadline = drain
+            if self.state_dir == state_dir:
+                bounds.append(self._wake_lock_deadline() if drain_deadline is None else drain_deadline)
+        active_bounds = [bound for bound in bounds if bound is not None]
+        if any(not _is_lock_deadline(bound) for bound in active_bounds):
+            raise ValueError("invalid_lock_deadline")
+        if active_bounds:
+            return min(active_bounds)
+        return self._wake_lock_deadline() if default_wake_timeout else None
 
     def _record_handler_failure(self, job_id: str, exc: Exception) -> int:
         reason = _exception_reason(exc)
+        effective_deadline = self._completion_lock_deadline()
 
         def update(record: dict) -> None:
             record["attempts"] = int(record.get("attempts", 0)) + 1
@@ -1417,15 +1529,18 @@ class RemoteJobLedger:
                 record["stage"] = "dead_letter"
                 record["dead_letter_at"] = _utc_now()
 
-        record = self._update_job(job_id, update)
+        record = self._update_job(job_id, update, deadline=effective_deadline)
         if record["attempts"] >= _MAX_HANDLER_ATTEMPTS:
-            self._remove_completion_deferral(job_id)
+            self._remove_completion_deferral(job_id, deadline=effective_deadline)
         return int(record["attempts"])
 
-    def _record_completion_deferral(self, event: WakeEvent, hold: RemoteCompletionDeferred) -> dict:
+    def _record_completion_deferral(
+        self, event: WakeEvent, hold: RemoteCompletionDeferred, *, deadline: float | None = None
+    ) -> dict:
         """Atomically retain a retryable wake before its cursor is advanced."""
 
         job_id = event.job_id
+        effective_deadline = self._completion_lock_deadline(deadline=deadline, default_wake_timeout=True)
 
         def update(record: dict) -> None:
             record.setdefault("completion_deferred_at", _utc_now())
@@ -1433,8 +1548,8 @@ class RemoteJobLedger:
 
         first_deferred_at = _utc_now()
         if not hold.preserve_job:
-            first_deferred_at = self._update_job(job_id, update)["completion_deferred_at"]
-        with self._locked(self.deferrals_lock_path):
+            first_deferred_at = self._update_job(job_id, update, deadline=effective_deadline)["completion_deferred_at"]
+        with self._locked(self.deferrals_lock_path, deadline=effective_deadline):
             records = self._read_deferrals()
             previous = records.get(job_id, {})
             deferred = {
@@ -1453,8 +1568,9 @@ class RemoteJobLedger:
             self._write_deferrals(records)
             return self._copy_record(deferred)
 
-    def _increment_deferred_attempts(self, job_id: str) -> None:
-        with self._locked(self.deferrals_lock_path):
+    def _increment_deferred_attempts(self, job_id: str, *, deadline: float | None = None) -> None:
+        effective_deadline = self._completion_lock_deadline(deadline=deadline, default_wake_timeout=True)
+        with self._locked(self.deferrals_lock_path, deadline=effective_deadline):
             records = self._read_deferrals()
             deferred = records.get(job_id)
             if deferred is None:
@@ -1463,10 +1579,11 @@ class RemoteJobLedger:
             deferred["last_attempt_at"] = _utc_now()
             self._write_deferrals(records)
 
-    def _remove_completion_deferral(self, job_id: str) -> None:
+    def _remove_completion_deferral(self, job_id: str, *, deadline: float | None = None) -> None:
+        effective_deadline = self._completion_lock_deadline(deadline=deadline, default_wake_timeout=True)
         self._validate_job_id(job_id)
         self._ensure_layout()
-        with self._locked(self.deferrals_lock_path):
+        with self._locked(self.deferrals_lock_path, deadline=effective_deadline):
             records = self._read_deferrals()
             if job_id in records:
                 del records[job_id]
@@ -1551,11 +1668,12 @@ class RemoteJobLedger:
         if stalled:
             result["completion_stalled"] = stalled
 
-    def _update_job(self, job_id: str, update: Callable[[dict], None]) -> dict:
+    def _update_job(self, job_id: str, update: Callable[[dict], None], *, deadline: float | None = None) -> dict:
+        effective_deadline = self._completion_lock_deadline(deadline=deadline)
         self._validate_job_id(job_id)
         self._ensure_layout()
         path = self._job_path(job_id)
-        with self._locked(self.ledger_dir / ".ledger.lock", deadline=self._intent_lock_deadline.get()):
+        with self._locked(self.ledger_dir / ".ledger.lock", deadline=effective_deadline):
             try:
                 record = self._read_json(path)
             except FileNotFoundError as exc:
@@ -1645,6 +1763,8 @@ class RemoteJobLedger:
     @contextmanager
     def _locked(self, path: Path, *, deadline: float | None = None) -> Iterator[None]:
         """Acquire a ledger lock, polling non-blockingly when a deadline is supplied."""
+        if deadline is not None and not _is_lock_deadline(deadline):
+            raise ValueError("invalid_lock_deadline")
         self._ensure_layout()
         fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
         locked = False

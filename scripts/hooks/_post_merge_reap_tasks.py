@@ -2,11 +2,12 @@
 """Best-effort auto-reap of closeable tasks after a merge into an integration branch.
 
 Invoked by ``scripts/hooks/git/post-merge`` when the current branch is ``main``,
-``master``, or any ``integration_branch`` registered in
-``config/lane-orchestration/*.json``. Runs review-stage and rowless sweeps
-within one watchdog budget. Identifies task rows whose
-``target_branch`` tip matches the commit just merged into the integration
-branch and runs a scoped ``reap_tasks(apply=True, task_ref=...)``. Rows that
+``master``, an ``integration_branch`` registered in
+``config/lane-orchestration/*.json``, or a live task's ``target_branch``. Runs
+the lane ancestry binder in a bounded child interpreter, then splits a shared
+watchdog budget between the review-stage and registry sweeps. It finds task
+rows whose ``target_branch`` tip matches the commit just merged into the
+integration branch and runs a scoped ``reap_tasks(apply=True, task_ref=...)``. Rows that
 are active or ambiguous are left untouched — the reaper is conservative by
 construction. Failures are recorded to the shared hook-failure sink and the
 process still exits 0: a git hook must never break a merge.
@@ -23,12 +24,19 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterable
+from contextlib import closing
+from contextvars import ContextVar
 from functools import partial
 from pathlib import Path
+from unicodedata import category
 
 _INTEGRATION_BRANCHES = frozenset({"main", "master"})
+_GIT_COMMON_DIR_PROBE = ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"]
+_LIVE_TARGET_AUTHORITIES: ContextVar[list[tuple[Path, Path]] | None] = ContextVar(
+    "_LIVE_TARGET_AUTHORITIES", default=None
+)
 _SOURCE = "post-merge-reap"
-_ROWLESS_REAP_TIMEOUT_S = 20.0
+_ROWLESS_REAP_TIMEOUT_S = 40.0
 _REVIEW_WAKE_LAUNCH_TIMEOUT_S = 0.5
 _RUN_FAILURES: list[dict[str, str | None]] | None = None
 # Signals whose Python handlers can unwind the hook; defer them while mutating
@@ -36,6 +44,13 @@ _RUN_FAILURES: list[dict[str, str | None]] | None = None
 _DEFERRED_SIGNALS = frozenset({signal.SIGALRM, signal.SIGTERM, signal.SIGINT})
 # Phase the run is in, and the first termination signal with the phase it hit.
 _RUN_STATE: dict[str, object] = {"phase": "idle", "signal": None, "interrupted": None}
+
+
+def _accepts_kwarg(sig: inspect.Signature, name: str) -> bool:
+    param = sig.parameters.get(name)
+    if param is not None:
+        return param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    return any(param.kind is inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values())
 
 
 def _on_main_thread() -> bool:
@@ -241,11 +256,70 @@ def _purge_resolved_hook_failures_safe(resolved_task_refs: set[str]) -> None:
 
 def _run(cmd: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
     try:
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=10, check=False, cwd=cwd)
+        # The common-dir parser must see carriage returns before newline translation.
+        proc = subprocess.run(cmd, capture_output=True, text=cmd != _GIT_COMMON_DIR_PROBE, timeout=10, check=False, cwd=cwd)
     except (subprocess.TimeoutExpired, OSError):
         # A hung or unspawnable git call must never break the merge; surface it
         # to callers as a non-zero result they already treat as "unknown".
         return subprocess.CompletedProcess(cmd, returncode=1, stdout="", stderr="")
+    if isinstance(proc.stdout, bytes):
+        return subprocess.CompletedProcess(cmd, proc.returncode, os.fsdecode(proc.stdout), os.fsdecode(proc.stderr))
+    return proc
+
+
+def _verified_primary_root(checkout: Path) -> Path | None:
+    """Verify the primary checkout against Git's common directory."""
+    try:
+        proc = _run(_GIT_COMMON_DIR_PROBE, checkout)
+        if proc.returncode != 0:
+            return None
+        common_raw = proc.stdout
+        if common_raw.endswith("\r\n"):
+            common_raw = common_raw[:-2]
+        elif common_raw.endswith("\n"):
+            common_raw = common_raw[:-1]
+        if not common_raw or common_raw != common_raw.strip() or any(char in common_raw for char in "\n\r\x00"):
+            return None
+        common_path = Path(common_raw)
+        if not common_path.is_absolute():
+            return None
+        common = common_path.resolve(strict=True)
+        if common.name != ".git" or not common.is_dir():
+            return None
+
+        primary = common.parent.resolve(strict=True)
+        git_entry = primary / ".git"
+        if not git_entry.is_dir() or git_entry.is_symlink() or git_entry.resolve(strict=True) != common:
+            return None
+
+        if (checkout / ".git").is_file():
+            _ensure_hooks_dir_on_path()
+            from _worktree_identity import primary_workspace_root  # noqa: PLC0415
+
+            recorded_primary = primary_workspace_root(checkout)
+            if recorded_primary is not None and Path(recorded_primary).resolve(strict=True) != primary:
+                return None
+    except (ImportError, OSError, RuntimeError, ValueError):
+        return None
+    return primary
+
+
+def _require_runtime_authority(
+    workspace_root: Path,
+    db_path: Path,
+    expected: tuple[Path, Path],
+    *,
+    resolve_expected: bool = False,
+) -> None:
+    try:
+        actual = workspace_root.resolve(strict=True), db_path.resolve(strict=True)
+        if resolve_expected:
+            primary, db = expected
+            expected = primary.resolve(strict=True), db.resolve(strict=True)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise RuntimeError(f"runtime_authority_mismatch: could not resolve runtime authority: {exc}") from exc
+    if actual != expected:
+        raise RuntimeError("runtime_authority_mismatch: workspace root or handoff database differs from live target")
 
 
 def _repo_root() -> Path:
@@ -260,6 +334,24 @@ def _current_branch(repo: Path) -> str:
     if proc.returncode != 0:
         return ""
     return proc.stdout.strip()
+
+
+def _normalize_local_branch_name(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    branch = value.strip().removeprefix("refs/heads/")
+    if (
+        not branch
+        or branch == "@"
+        or branch.startswith(("refs/", "-"))
+        or branch.endswith(".")
+        or ".." in branch
+        or "@{" in branch
+        or any(char.isspace() or category(char) == "Cc" or char in "~^:?*[\\" for char in branch)
+        or any(not part or part.startswith(".") or part.endswith(".lock") for part in branch.split("/"))
+    ):
+        return None
+    return branch
 
 
 def _add_integration_branch_values(collected: set[str], value: object) -> None:
@@ -307,12 +399,59 @@ def _registered_integration_branches(repo: Path) -> set[str]:
     return collected
 
 
-def _is_eligible_integration_branch(repo: Path, branch: str) -> bool:
-    if not branch:
+def _is_live_task_target_branch(repo: Path, branch: str) -> bool:
+    """Check for an unarchived live task targeting this local branch."""
+    normalized = _normalize_local_branch_name(branch)
+    if normalized is None:
         return False
-    if branch in _INTEGRATION_BRANCHES:
+    try:
+        primary = _verified_primary_root(repo)
+        if primary is None:
+            return False
+
+        from workbay_protocol.state_layout import resolve_state_layout  # noqa: PLC0415
+
+        db = (resolve_state_layout(primary).state_dir / "handoff.db").resolve(strict=True)
+        if not db.is_file():
+            return False
+
+        try:
+            from workbay_handoff_mcp import RuntimeConfig  # noqa: PLC0415
+        except ImportError:
+            pass  # The read-only probe can run without the execution runtime.
+        else:
+            runtime = RuntimeConfig.for_repo(repo)
+            _require_runtime_authority(runtime.workspace_root, runtime.db_path, (primary, db))
+
+        import sqlite3  # noqa: PLC0415
+
+        with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True, timeout=1.0)) as conn:
+            matched = conn.execute(
+                """
+                SELECT 1
+                FROM handoff_state hs
+                WHERE hs.status IN ('in_progress', 'review')
+                  AND (trim(hs.target_branch) = ? OR trim(hs.target_branch) = ?)
+                  AND NOT EXISTS (SELECT 1 FROM task_archives ta WHERE ta.task_ref = hs.task_ref)
+                LIMIT 1
+                """,
+                (normalized, f"refs/heads/{normalized}"),
+            ).fetchone() is not None
+    except Exception:  # noqa: BLE001 -- legacy and unavailable DBs leave manifest and static eligibility intact
+        return False
+    authorities = _LIVE_TARGET_AUTHORITIES.get()
+    if matched and authorities is not None:
+        authorities.append((primary, db))
+    return matched
+
+
+def _is_eligible_integration_branch(repo: Path, branch: str) -> bool:
+    normalized = _normalize_local_branch_name(branch)
+    if normalized is None:
+        return False
+    if normalized in _INTEGRATION_BRANCHES:
         return True
-    return branch in _registered_integration_branches(repo)
+    return normalized in _registered_integration_branches(repo) or _is_live_task_target_branch(repo, normalized)
 
 
 def _commit_sha(repo: Path, ref: str) -> str:
@@ -552,46 +691,114 @@ def _reap_scoped(task_ref: str, integration_ref: str) -> bool:
     return saw_failure
 
 
-def _close_merged_lanes_safe(repo: Path, merged_tips: Iterable[str] | None = None) -> None:
+#: argv flag that turns this file into the ancestry-binder child.
+_LANE_CLOSE_CHILD_FLAG = "--lane-merge-close-child"
+#: Wall-clock bound on the binder child. A binder stuck on git or SQLite is
+#: killed and recorded; it can never wedge the merge [RES-02].
+_LANE_CLOSE_TIMEOUT_S = 60.0
+#: Relayed child stderr is bounded so a chatty binder cannot flood the console.
+_LANE_CLOSE_STDERR_TAIL = 4000
+
+
+def _lane_close_child_argv() -> list[str]:
+    """Re-invoke this same hook copy under the interpreter already running it."""
+    return [sys.executable, str(Path(__file__).resolve()), _LANE_CLOSE_CHILD_FLAG]
+
+
+def _lane_close_failure(kind: str, detail: str) -> None:
+    message = f"lane_merge_close {detail}"
+    _record_failure(kind=kind, detail=message)
+    print(f"post-merge-reap: {message}", file=sys.stderr)
+
+
+def _relay_child_stderr(text: object) -> str:
+    """Pass the child's diagnostics through to the hook's stderr; return the last line."""
+    if isinstance(text, bytes):
+        text = text.decode("utf-8", errors="replace")
+    if not isinstance(text, str) or not text.strip():
+        return ""
+    tail = text[-_LANE_CLOSE_STDERR_TAIL:]
+    sys.stderr.write(tail if tail.endswith("\n") else f"{tail}\n")
+    return tail.strip().splitlines()[-1][:200]
+
+
+def _run_lane_close_child(repo: Path, request: dict[str, object]) -> dict | None:
+    """Run the binder child once; return its envelope, or record why there is none."""
+    try:
+        proc = subprocess.run(
+            _lane_close_child_argv(),
+            input=json.dumps(request),
+            capture_output=True,
+            text=True,
+            timeout=_LANE_CLOSE_TIMEOUT_S,
+            check=False,
+            cwd=repo,
+        )
+    except subprocess.TimeoutExpired as exc:
+        # run() has already killed the child; nothing it owned keeps running here.
+        _relay_child_stderr(exc.stderr)
+        _lane_close_failure("exception", f"TimeoutExpired: binder child exceeded {_LANE_CLOSE_TIMEOUT_S:g}s")
+        return None
+    except (OSError, ValueError) as exc:
+        _lane_close_failure("exception", f"{type(exc).__name__}: {exc}")
+        return None
+    last_line = _relay_child_stderr(proc.stderr)
+    if proc.returncode != 0:
+        _lane_close_failure("returncode", f"child exited rc={proc.returncode}: {last_line or '-'}")
+        return None
+    try:
+        envelope = json.loads(proc.stdout)
+    except ValueError:
+        envelope = None
+    if not isinstance(envelope, dict) or not isinstance(envelope.get("status"), str):
+        _lane_close_failure("returncode", "child returned a malformed envelope")
+        return None
+    return envelope
+
+
+def _close_merged_lanes_safe(
+    repo: Path,
+    merged_tips: Iterable[str] | None = None,
+    *,
+    expected_workspace_root: Path | str | None = None,
+    expected_db_path: Path | str | None = None,
+) -> None:
     """Bind merge → worktree_lanes terminal via close_offload_lane_merged.
 
-    Best-effort: ImportError / exceptions are recorded and swallowed so the
-    merge never fails. Does not delete worktrees or branches.
-
-    ``active_only=True`` (and ``merged_tips`` when supplied) are forwarded only
-    when the installed binder names those parameters, so a skewed orchestrator
-    install keeps the legacy full-table call instead of raising TypeError.
+    The binder runs in a child interpreter (``_lane_close_child``), never in
+    the hook process: the orchestrator import graph and its process-global
+    state stay out of the hook, and the child is killed at
+    ``_LANE_CLOSE_TIMEOUT_S``. The request goes in on stdin and one JSON
+    envelope comes back on stdout; the child's stderr is relayed as
+    diagnostics [AGT-15]. Every failure is recorded and swallowed so the merge
+    never fails. Does not delete worktrees or branches.
     """
     try:
-        from workbay_orchestrator_mcp.orchestration.offload_pass import (  # noqa: PLC0415
-            close_lanes_merged_into_integration,
-        )
-    except ImportError as exc:
-        detail = f"lane_merge_close ImportError: {exc}"
-        _record_failure(kind="exception", detail=detail)
-        print(f"post-merge-reap: {detail}", file=sys.stderr)
-        return
-    try:
         branch = _current_branch(repo)
-        kwargs: dict[str, object] = {}
-        try:
-            parameters = inspect.signature(close_lanes_merged_into_integration).parameters
-        except (TypeError, ValueError):
-            parameters = {}
-        if "active_only" in parameters:
-            kwargs["active_only"] = True
-        if merged_tips is not None and "merged_tips" in parameters:
-            kwargs["merged_tips"] = sorted(set(merged_tips))
-        result = close_lanes_merged_into_integration(
-            orchestrator_root=repo,
-            integration_refs=[branch] if branch else None,
-            **kwargs,
-        )
-    except Exception as exc:  # noqa: BLE001 -- never break the merge
-        detail = f"lane_merge_close {type(exc).__name__}: {exc}"
-        _record_failure(kind="exception", detail=detail)
-        print(f"post-merge-reap: {detail}", file=sys.stderr)
-        return
+        request: dict[str, object] = {
+            "orchestrator_root": str(repo),
+            "integration_refs": [branch] if branch else None,
+            "merged_tips": sorted(set(merged_tips)) if merged_tips is not None else None,
+        }
+        for key, path in (("expected_workspace_root", expected_workspace_root), ("expected_db_path", expected_db_path)):
+            if path is not None:
+                value = os.fspath(path)
+                if not isinstance(value, str) or not value:
+                    raise ValueError(f"{key} must be a non-empty string")  # noqa: TRY301
+                request[key] = value
+        envelope = _run_lane_close_child(repo, request)
+        if envelope is None:
+            return
+        if envelope["status"] != "ok":
+            _lane_close_failure("exception", f"{envelope.get('error_type') or 'Error'}: {envelope.get('error')}")
+            return
+        _report_lane_close_result(envelope.get("result"))
+    except Exception as exc:  # noqa: BLE001 -- never break the merge, even on a malformed result
+        _lane_close_failure("exception", f"{type(exc).__name__}: {exc}")
+
+
+def _report_lane_close_result(result: object) -> None:
+    """Record and print one binder result exactly as the in-process caller did."""
     if not isinstance(result, dict):
         detail = "lane_merge_close: non-dict result"
         _record_failure(kind="returncode", detail=detail)
@@ -650,6 +857,87 @@ def _close_merged_lanes_safe(repo: Path, merged_tips: Iterable[str] | None = Non
             f"post-merge-reap: held {len(skipped)} lane(s): {histogram}",
             file=sys.stderr,
         )
+
+
+def _string_list(value: object) -> bool:
+    return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+
+def _lane_close_child(request_text: str) -> dict[str, object]:
+    """Child half: configure the runtime, call the installed binder once, describe the outcome.
+
+    ``active_only=True`` (and ``merged_tips`` when supplied) are forwarded only
+    when the installed binder names those parameters, so a skewed orchestrator
+    install keeps the legacy full-table call instead of raising TypeError.
+    """
+    try:
+        request = json.loads(request_text)
+        root = request["orchestrator_root"]
+        integration_refs = request["integration_refs"]
+        merged_tips = request["merged_tips"]
+        if not isinstance(root, str) or not root:
+            raise ValueError("orchestrator_root must be a non-empty string")  # noqa: TRY301
+        if integration_refs is not None and not _string_list(integration_refs):
+            raise ValueError("integration_refs must be a list of strings")  # noqa: TRY301
+        if merged_tips is not None and not _string_list(merged_tips):
+            raise ValueError("merged_tips must be a list of strings")  # noqa: TRY301
+        expected_workspace_root = request.get("expected_workspace_root")
+        expected_db_path = request.get("expected_db_path")
+        authority = None
+        if expected_workspace_root is not None or expected_db_path is not None:
+            if not isinstance(expected_workspace_root, str) or not expected_workspace_root:
+                raise ValueError("expected_workspace_root must be a non-empty string")  # noqa: TRY301
+            if not isinstance(expected_db_path, str) or not expected_db_path:
+                raise ValueError("expected_db_path must be a non-empty string")  # noqa: TRY301
+            authority = Path(expected_workspace_root), Path(expected_db_path)
+    except (ValueError, KeyError, TypeError) as exc:
+        return {"status": "protocol_error", "error_type": type(exc).__name__, "error": f"invalid request: {exc}"}
+    try:
+        from workbay_handoff_mcp import RuntimeConfig, configure_runtime  # noqa: PLC0415
+        from workbay_orchestrator_mcp.orchestration.offload_pass import (  # noqa: PLC0415
+            close_lanes_merged_into_integration,
+        )
+    except ImportError as exc:
+        return {"status": "import_error", "error_type": "ImportError", "error": str(exc)}
+    try:
+        child_runtime = RuntimeConfig.for_repo(Path(root))
+        if authority is not None:
+            _require_runtime_authority(
+                child_runtime.workspace_root, child_runtime.db_path, authority, resolve_expected=True
+            )
+        configure_runtime(child_runtime)
+        kwargs: dict[str, object] = {}
+        try:
+            parameters = inspect.signature(close_lanes_merged_into_integration).parameters
+        except (TypeError, ValueError):
+            parameters = {}
+        if "active_only" in parameters:
+            kwargs["active_only"] = True
+        if merged_tips is not None and "merged_tips" in parameters:
+            kwargs["merged_tips"] = merged_tips
+        result = close_lanes_merged_into_integration(
+            orchestrator_root=Path(root),
+            integration_refs=integration_refs,
+            **kwargs,
+        )
+    except Exception as exc:  # noqa: BLE001 -- reported to the parent, which never breaks the merge
+        return {"status": "exception", "error_type": type(exc).__name__, "error": str(exc)}
+    return {"status": "ok", "result": result}
+
+
+def _lane_close_child_main() -> int:
+    """Entry for ``_LANE_CLOSE_CHILD_FLAG``: stdout carries only the envelope [AGT-15].
+
+    Anything else written to file descriptor 1, by the binder or its own
+    subprocesses, is diverted to stderr so it cannot corrupt the envelope.
+    """
+    sys.stdout.flush()
+    with os.fdopen(os.dup(sys.stdout.fileno()), "w", encoding="utf-8") as envelope_out:
+        os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
+        envelope = _lane_close_child(sys.stdin.read())
+        sys.stdout.flush()
+        envelope_out.write(json.dumps(envelope, default=str) + "\n")
+    return 0
 
 
 class _RowlessReapWatchdog(BaseException):
@@ -915,9 +1203,28 @@ def _run_sweep_watchdog(run: Callable[[float, bool], dict | None], *, deadline: 
     return result
 
 
+def _is_primary_checkout(repo: Path, current_worktree: Path | None) -> bool:
+    """Prove the invocation and runtime roots identify the primary checkout."""
+    if current_worktree is None:
+        return False
+    try:
+        git_entry = current_worktree / ".git"
+        if not git_entry.is_dir() or git_entry.is_symlink():
+            return False
+
+        primary = _verified_primary_root(current_worktree)
+        return primary is not None and primary == current_worktree.resolve(strict=True) == repo.resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
 def _reap_rowless_registry_safe(
-    repo: Path, *, deadline: float | None = None, current_worktree: Path | None = None
-) -> None:
+    repo: Path,
+    *,
+    deadline: float | None = None,
+    current_worktree: Path | None = None,
+    current_branch: str | None = None,
+) -> dict | None:
     """Run guarded registry cleanup with its native deadline."""
     phase = "rowless_registry_reap"
 
@@ -926,16 +1233,37 @@ def _reap_rowless_registry_safe(
             reap_merged_registry_worktrees,
         )
 
-        kwargs = {}
-        if current_worktree is not None:
-            kwargs["current_worktree"] = current_worktree
-            if "schedule_candidates" in inspect.signature(reap_merged_registry_worktrees).parameters:
-                from workbay_orchestrator_mcp.orchestration.post_merge_reap import schedule_candidates  # noqa: PLC0415
+        sig = inspect.signature(reap_merged_registry_worktrees)
+        kwargs = {"apply": True, "repo_root": repo, "rowless_only": True, "deadline": deadline}
+        branch = _normalize_local_branch_name(current_branch)
+        if branch is not None and _accepts_kwarg(sig, "integration_ref"):
+            kwargs["integration_ref"] = branch
+        if _accepts_kwarg(sig, "include_terminal_rows"):
+            kwargs["include_terminal_rows"] = True
+        if _accepts_kwarg(sig, "current_worktree"):
+            if current_worktree is not None:
+                kwargs["current_worktree"] = current_worktree
+        elif not _is_primary_checkout(repo, current_worktree):
+            return {"ok": False, "error": "current_worktree_guard_unsupported"}
 
-                kwargs["schedule_candidates"] = partial(schedule_candidates, root=repo, phase=phase, deadline=deadline)
-        return reap_merged_registry_worktrees(
-            apply=True, repo_root=repo, rowless_only=True, deadline=deadline, **kwargs
+        if current_worktree is not None and _accepts_kwarg(sig, "schedule_candidates"):
+            from workbay_orchestrator_mcp.orchestration.post_merge_reap import schedule_candidates  # noqa: PLC0415
+
+            kwargs["schedule_candidates"] = partial(schedule_candidates, root=repo, phase=phase, deadline=deadline)
+
+        # Some callables take the core sweep arguments positionally.
+        positional_only = [param for param in sig.parameters.values() if param.kind is inspect.Parameter.POSITIONAL_ONLY]
+        last_positional = max(
+            (index for index, param in enumerate(positional_only) if param.name in kwargs),
+            default=-1,
         )
+        args = []
+        for param in positional_only[: last_positional + 1]:
+            value = kwargs.pop(param.name, param.default)
+            if value is inspect.Parameter.empty:
+                raise TypeError(f"missing required positional argument: {param.name}")
+            args.append(value)
+        return reap_merged_registry_worktrees(*args, **kwargs)
 
     try:
         if deadline is None:
@@ -956,6 +1284,7 @@ def _reap_rowless_registry_safe(
         detail = f"rowless_registry_reap stage={entry.get('stage', '?')}: {entry.get('detail', '')}"
         _record_failure(kind="returncode", detail=detail)
         print(f"post-merge-reap: {detail}", file=sys.stderr)
+    return result
 
 
 def _note_termination(signum: int) -> None:
@@ -1018,8 +1347,15 @@ def _main_body(argv: list[str] | None = None) -> int:
 
     repo = _repo_root()
     branch = _current_branch(repo)
-    if not _is_eligible_integration_branch(repo, branch):
-        return 0
+    # Collect authority only for live-target eligibility in this invocation.
+    authorities: list[tuple[Path, Path]] = []
+    token = _LIVE_TARGET_AUTHORITIES.set(authorities)
+    try:
+        if not _is_eligible_integration_branch(repo, branch):
+            return 0
+    finally:
+        _LIVE_TARGET_AUTHORITIES.reset(token)
+    authority = authorities[0] if authorities else None
 
     try:
         from workbay_handoff_mcp import RuntimeConfig, configure_runtime
@@ -1029,6 +1365,8 @@ def _main_body(argv: list[str] | None = None) -> int:
 
     try:
         runtime = RuntimeConfig.for_repo(repo)
+        if authority is not None:
+            _require_runtime_authority(runtime.workspace_root, runtime.db_path, authority)
         configure_runtime(runtime)
     except Exception as exc:  # noqa: BLE001 -- degrade loudly, never break merge
         _record_failure(
@@ -1040,7 +1378,17 @@ def _main_body(argv: list[str] | None = None) -> int:
     # MERGECLOSE-01: ancestry binder runs on every integration post-merge,
     # independent of tip discovery. Squash is already short-circuited above.
     _RUN_STATE["phase"] = "lane_merge_close"
-    _close_merged_lanes_safe(repo)
+    close_kwargs: dict[str, Path] = {}
+    if authority is not None:
+        try:
+            close_sig = inspect.signature(_close_merged_lanes_safe)
+        except (TypeError, ValueError):
+            pass
+        else:
+            if _accepts_kwarg(close_sig, "expected_workspace_root") and _accepts_kwarg(close_sig, "expected_db_path"):
+                expected_primary, expected_db = authority
+                close_kwargs = {"expected_workspace_root": expected_primary, "expected_db_path": expected_db}
+    _close_merged_lanes_safe(repo, **close_kwargs)
     # The native CLI uses the same primary workspace for dispatcher evidence.
     # Keep merge discovery and registry cwd protection anchored at the invocation.
     started = time.monotonic()
@@ -1059,8 +1407,15 @@ def _main_body(argv: list[str] | None = None) -> int:
                 runtime.workspace_root, result=review[1], deadline=started + _ROWLESS_REAP_TIMEOUT_S
             )
     _RUN_STATE["phase"] = "rowless_registry_reap"
+    rowless_deadline = started + _ROWLESS_REAP_TIMEOUT_S
+    rowless_kwargs = {}
+    try:
+        if _accepts_kwarg(inspect.signature(_reap_rowless_registry_safe), "current_branch"):
+            rowless_kwargs["current_branch"] = branch
+    except (TypeError, ValueError):
+        pass
     _reap_rowless_registry_safe(
-        runtime.workspace_root, deadline=started + _ROWLESS_REAP_TIMEOUT_S, current_worktree=repo
+        runtime.workspace_root, deadline=rowless_deadline, current_worktree=repo, **rowless_kwargs
     )
     _RUN_STATE["phase"] = "task_reap"
 
@@ -1180,6 +1535,8 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    # Git exports GIT_EXEC_PATH to hooks, and fenced mutations refuse inherited overrides [SECD-05].
+    os.environ.pop("GIT_EXEC_PATH", None)
     # Scrub the hook process before interpreter discovery and shared Git probes.
     # Keep this in sync with review_pipeline.checkout_git_env so the hook can
     # bootstrap with a Python that does not yet have the WorkBay package.
@@ -1200,4 +1557,7 @@ if __name__ == "__main__":
         "GIT_SHALLOW_FILE",
     ):
         os.environ.pop(name, None)
+    if sys.argv[1:] == [_LANE_CLOSE_CHILD_FLAG]:
+        # The parent hook already chose this interpreter; skip its re-exec and signal setup.
+        sys.exit(_lane_close_child_main())
     sys.exit(main())

@@ -8,7 +8,7 @@ import uuid
 from bisect import bisect_right
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
-from functools import partial
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -135,26 +135,39 @@ def review_sweep_action(root: Path, *, branch: str, worktree: str | None, deadli
             release_worker_lock(action)
 
 
-def _review_scheduler(keys: Iterable[str], *, root: Path, deadline: float, request: str) -> Iterator[str]:
-    holds = json.loads(request)["holds"]
-    excluded = {branch for _, branch in holds}
-    linked_paths = {Path(path).resolve() for path, _ in holds} - {root}
-    if linked_paths:
-        # Replay may run from the primary checkout after a protected linked
-        # worktree changed branches. Preserve the path as well as its old ref.
-        from .review_stage_reap import _worktree_registry  # noqa: PLC0415
+@dataclass(frozen=True)
+class ReviewSweepScheduler:
+    root: Path
+    deadline: float
+    request: str
 
-        registry, reason = _worktree_registry(root)
-        if registry is None:
-            raise RuntimeError(reason)
-        excluded.update(
-            entry["branch"]
-            for entry in registry
-            if entry.get("branch") and Path(entry["path"]).resolve() in linked_paths
+    def excluded_branches(self, registry: Iterable[dict[str, Any]]) -> set[str]:
+        """Count only schedulable branches when the reaper budgets its scan."""
+        holds = json.loads(self.request)["holds"]
+        excluded = {branch for _, branch in holds}
+        linked_paths = {Path(path).resolve() for path, _ in holds} - {self.root}
+        # A protected worktree may have switched branches since publication.
+        if linked_paths:
+            excluded.update(
+                entry["branch"]
+                for entry in registry
+                if entry.get("branch") and Path(entry["path"]).resolve() in linked_paths
+            )
+        return excluded
+
+    def __call__(self, keys: Iterable[str]) -> Iterator[str]:
+        registry = []
+        holds = json.loads(self.request)["holds"]
+        if any(Path(path).resolve() != self.root for path, _ in holds):
+            from .review_stage_reap import _worktree_registry  # noqa: PLC0415
+
+            registry, reason = _worktree_registry(self.root)
+            if registry is None:
+                raise RuntimeError(reason)
+        yield from schedule_candidates(
+            keys, root=self.root, phase=REVIEW_PHASE, deadline=self.deadline,
+            exclude=self.excluded_branches(registry), request=self.request,
         )
-    yield from schedule_candidates(
-        keys, root=root, phase=REVIEW_PHASE, deadline=deadline, exclude=excluded, request=request
-    )
 
 
 def review_sweep_complete(result: dict[str, Any]) -> bool:
@@ -186,7 +199,7 @@ def consume_review_sweep(
         if row is None:
             return None
         request = row["rationale"]
-        schedule = partial(_review_scheduler, root=root, deadline=deadline, request=request)
+        schedule = ReviewSweepScheduler(root, deadline, request)
         result = run(schedule)
         if isinstance(result, dict) and review_sweep_complete(result):
             # Publication can race this scan. Match the payload containing our

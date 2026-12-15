@@ -1047,7 +1047,20 @@ class EgressGateway:
         headers: Sequence[tuple[str, str]],
         body: bytes,
     ) -> bytes:
-        """Handle the shim's operation after the listener parses HTTP framing."""
+        """Return the validated provider response body."""
+        return self.model_call_reply(scope, peer=peer, method=method, path=path, headers=headers, body=body).body
+
+    def model_call_reply(
+        self,
+        scope: AttemptScope,
+        *,
+        peer: SocketPeer,
+        method: str,
+        path: str,
+        headers: Sequence[tuple[str, str]],
+        body: bytes,
+    ) -> UpstreamReply:
+        """Return the provider response together with its recorded request ID."""
         if (method, path) != ("POST", "/v1/model-call"):
             raise GatewayRefusal("gateway operation is outside the allowlist")
         parsed: dict[str, str] = {}
@@ -1100,7 +1113,7 @@ class EgressGateway:
                 self._save(replace(current, evidence=calls), db)
             # Commit conflicting evidence as well so signing still refuses it after restart.
             _require_consistent_verdicts(calls.values())
-            return reply.body
+            return UpstreamReply(evidence.provider_request_id, reply.body)
         finally:
             if reserved:
                 with self._lock:

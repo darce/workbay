@@ -2122,7 +2122,7 @@ def authenticated_legacy_predecessor_charges(
     (no TOCTOU). ``ledger is None`` reads and re-verifies the ledger file per
     pass as before. Unproven or damaged history raises ``RatchetRefused``.
     """
-    from .invocation_disposition import _json, regular_bytes
+    from .invocation_disposition import regular_bytes
     from .nonexecution_history import _legacy_superseded_candidate
     from .review_cycle_ledger import KINDS
 
@@ -2134,7 +2134,7 @@ def authenticated_legacy_predecessor_charges(
         pass_id = path.name.removeprefix("offload-pass-").removesuffix(".json")
         try:
             raw = regular_bytes(path)
-            state = _json(raw)
+            state = _pass_for_subject(raw, subject_branch)
         except (OSError, ValueError) as exc:
             if _provably_foreign_oversized_pass(path, exc, subject_branch):
                 continue
@@ -2242,6 +2242,46 @@ def _pass_nonexecution_proven(
         raise _nonexecution_proof_refusal(pass_id, exc) from exc
 
 
+# Exact-byte, per-reservation exclusions only. The import and locked
+# predecessor scans both re-open and authenticate every file. Retain neither
+# pass payloads nor positive accounting decisions across those snapshots.
+_foreign_passes: ContextVar[tuple[str, set[bytes]] | None] = ContextVar("foreign_passes", default=None)
+_FOREIGN_PASS_LIMIT = 16384
+
+
+@contextmanager
+def reservation_history(subject: str):
+    token = _foreign_passes.set((subject, set()))
+    try:
+        yield
+    finally:
+        _foreign_passes.reset(token)
+
+
+def _pass_for_subject(raw: bytes, subject: str) -> dict | None:
+    from .invocation_disposition import _json
+
+    scope = _foreign_passes.get()
+    excluded = scope[1] if scope is not None and scope[0] == subject else None
+    digest = hashlib.sha256(raw).digest() if excluded is not None else None
+    if excluded is not None and digest in excluded:
+        return None
+    state = _json(raw)
+    branch = _historical_pass_branch(state)
+    if branch is None or branch == subject:
+        return state
+    # Busy publications need a lane identity check even when the recorded
+    # branch differs. Never cache them as unrelated on branch alone.
+    from .offload_pass import _PUBLICATION_BUSY_REASON
+
+    result = state.get("result")
+    if isinstance(result, dict) and result.get("error") == _PUBLICATION_BUSY_REASON:
+        return state
+    if excluded is not None and digest is not None and len(excluded) < _FOREIGN_PASS_LIMIT:
+        excluded.add(digest)
+    return None
+
+
 def _historical_pass_branch(state: dict) -> str | None:
     """Scope a scan from retained identity, without granting history authority.
 
@@ -2261,6 +2301,248 @@ def _historical_pass_branch(state: dict) -> str | None:
     return branch if branch is not None else bound
 
 
+def _verify_busy_spool(spool: Path, directory: int, receipt: dict) -> None:
+    from .adapters.remote_exec import _source_provenance_from_json
+    from .invocation_disposition import _json, _regular
+    from .nonexecution_history import _host_record_bytes
+    from .review_cycle_dispatch import enforce_route, executed_route
+
+    reason = "busy_pass_stream_unproven"
+    stream = spool / "agent-stream.jsonl"
+    # The stream may be large. Its contents are worker output. Identity comes
+    # from the shell's spec and its dispatch nonce/ref in the source receipt.
+    with _regular(stream):
+        artifacts = receipt.get("producer_artifacts", {})
+        if not isinstance(artifacts, dict):
+            raise ValueError(reason)
+        for key, name in (("stream", stream.name), ("provenance", "source-provenance.json"),
+                          ("result", "result.json"), ("patch", "turn.patch")):
+            if key in artifacts and artifacts[key] != str(spool / name):
+                raise ValueError(reason)
+        spec = _json(_host_record_bytes(directory, "spec.json", reason))
+        argv = spec["argv"]
+        if (spec["branch"] != receipt["source_branch"] or spec["head_sha"] != receipt["source_head"]
+                or not isinstance(argv, list) or not all(isinstance(arg, str) and "\0" not in arg for arg in argv)
+                or _host_record_bytes(directory, "spec.argv", reason) != b"".join(arg.encode() + b"\0" for arg in argv)
+                or executed_route(spec) != receipt["executed_route"]):
+            raise ValueError(reason)
+        enforce_route(spec, receipt["decision"]["row"])
+
+        retained = _json(_host_record_bytes(directory, "source-provenance.json", reason))
+        proof, failure = _source_provenance_from_json(
+            spool / "source-provenance.json", branch=receipt["source_branch"],
+            head_sha=receipt["source_head"], head_tree=receipt["source_tree"],
+        )
+        if (failure or proof != retained or type(retained["schema_version"]) is not int
+                or retained.get("model_process_started") is not True
+                or not re.fullmatch(r"[0-9]+-[0-9a-f]{16}", retained["dispatch_nonce"])
+                or receipt["native_dispatch"] != {key: retained[key] for key in ("dispatch_nonce", "dispatch_ref")}):
+            raise ValueError(reason)
+
+
+def _authenticate_busy_streams(state_dir: Path, claims: dict) -> None:
+    """Join claimed stream locators to unique adapter spools under the host state root."""
+    from .invocation_disposition import _directory, _identity, _json, _private
+    from .nonexecution_history import _host_record_bytes
+
+    matched = set()
+    reason = "busy_pass_stream_unproven"
+    with _directory(state_dir) as root, os.scandir(root) as entries:
+        before = os.fstat(root)
+        for entry in entries:
+            if not entry.name.startswith("remote-exec-") or not entry.is_dir(follow_symlinks=False):
+                continue
+            spool = state_dir / entry.name
+            # Reuse the pinned parent across all spools instead of resolving
+            # every ancestor again for each unrelated pass.
+            directory = os.open(entry.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root)
+            try:
+                try:
+                    marker = _json(_host_record_bytes(directory, "pass-identity.json", reason))
+                except FileNotFoundError:
+                    continue  # Older spools carry no managed pass identity.
+                pass_id = marker["pass_id"]
+                if pass_id not in claims:
+                    continue
+                locator, receipt = claims[pass_id]
+                managed = receipt["managed_identity"]
+                stream = spool / "agent-stream.jsonl"
+                if (pass_id in matched or locator != str(stream)
+                        or type(marker["schema_version"]) is not int or marker["schema_version"] != 1
+                        or any(marker[key] != managed[key] for key in ("pass_id", "task_ref", "lane_id"))):
+                    raise ValueError(reason)
+                _private(spool, directory=True)
+                _verify_busy_spool(spool, directory, receipt)
+                matched.add(pass_id)
+            finally:
+                os.close(directory)
+        if matched != claims.keys() or _identity(before) != _identity(os.fstat(root)):
+            raise ValueError(reason)
+
+
+def _authenticate_busy_passes(
+    repo: Path, state_dir: Path, passes: dict[str, tuple[Path, bytes]], branch: str, lane: dict
+) -> None:
+    """Scan protected receipts and the settlement clock once for this history read."""
+    from .invocation_disposition import _json, regular_bytes
+    from .nonexecution_history import _host_json_records, _subject_ref
+    from .review_cycle_dispatch import authority
+    from .review_cycle_holds import receipt_name
+    from .review_cycle_ledger import KINDS, _Hold
+
+    unavailable = "review_ratchet_legacy_source_proof_unavailable"
+    try:
+        ledger = _read_native_history_ledger(repo)
+        _validate_settlement_sequences(ledger)
+        matched = set()
+        streams = {}
+        for name, receipt in _host_json_records(authority(repo) / "review_cycle_dispatch", unavailable):
+            identity = receipt["identity"]
+            dispatch_id = identity["dispatch_id"]
+            if (not isinstance(dispatch_id, str) or not dispatch_id.strip() or name != receipt_name(dispatch_id)
+                    or _subject_ref(identity["subject_branch"]) is None or identity["kind"] not in KINDS):
+                raise ValueError("busy_pass_receipt_identity_unproven")
+            if "managed_identity" in receipt:
+                managed_id = receipt["managed_identity"]["pass_id"]
+                if not isinstance(managed_id, str) or not managed_id.strip():
+                    raise ValueError("busy_pass_managed_identity_unproven")
+                if managed_id in passes and managed_id != dispatch_id:
+                    raise ValueError("busy_pass_receipt_ambiguous")
+            if dispatch_id in passes:
+                path, digest = passes[dispatch_id]
+                raw = regular_bytes(path)
+                if hashlib.sha256(raw).digest() != digest:
+                    raise ValueError("busy_pass_state_changed")
+                state = _json(raw)
+                _authenticate_synchronous_busy_history(repo, state, path, dispatch_id, branch, lane, receipt, ledger["rows"])
+                if state.get("agent_stream_path") is not None:
+                    streams[dispatch_id] = (state["agent_stream_path"], receipt)
+                matched.add(dispatch_id)
+        if matched != passes.keys():
+            raise ValueError("busy_pass_receipt_missing")
+        if streams:
+            _authenticate_busy_streams(state_dir, streams)
+    except RatchetRefused:
+        raise
+    except (_Hold, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        raise RatchetRefused(unavailable, str(exc)) from exc
+
+
+def _authenticate_synchronous_busy_history(
+    repo: Path, state: dict, path: Path, pass_id: str, branch: str, lane: dict, protected: dict, rows: dict
+) -> None:
+    """Join an implementation publication failure to its original native reservation."""
+    from .invocation_disposition import _pass_path
+    from .review_cycle_holds import _settled_child_reservation, receipt_name
+    from .review_cycle_ledger import _encoded
+
+    unavailable = "review_ratchet_legacy_source_proof_unavailable"
+    try:
+        result = state["result"]
+        request = state["completion_config"]
+        binding = state["lane_cycle_binding"]
+        copies = (state, result, request)
+        managed = dict(
+            task_ref=lane["task_ref"], lane_id=lane["lane_id"], worktree_path=lane["worktree_path"], pass_id=pass_id
+        )
+        issuer = dict(row_id=lane["id"], task_ref=managed["task_ref"], lane_id=managed["lane_id"])
+        request_id = f"offload-pass:{managed['task_ref']}:{managed['lane_id']}:{pass_id}"
+        engine_id, head = state.get("dispatch_id"), request["start_head_ref"]
+        token = state.get("invocation_token")
+        lane_spec = state.get("lane_spec")
+        if (
+            state["status"] != "done"
+            or result["outcome"] != "error"
+            or any(record.get("dry_run", False) is not False for record in copies)
+            or any(record.get(key) is not None for record in copies for key in ("job_id", "attempt"))
+            or any(record.get("agent_stream_path") is not None for record in (result, request))
+            or (state.get("agent_stream_path") is not None and token is None)
+            or any(record["remote_exec_selection"].get("mode") != "attached" for record in copies
+                   if record.get("remote_exec_selection") is not None)
+            or any(state.get(key) is not None for key in ("detached_checkpoint", "detached_collection", "custody_hold"))
+            or state.get("superseded_invocations", []) != []
+            or any(key in state for key in ("queue_intent", "queue_claim", "queue_intent_committed"))
+            or (token is not None and (not isinstance(token, str) or not re.fullmatch("[0-9a-f]{32}", token)))
+            or (lane_spec is not None and lane_spec.get("lane_kind", "implement") != "implement")
+            or path != _pass_path(path.parent, pass_id)
+            or (engine_id is not None and (
+                not isinstance(engine_id, str) or not engine_id.strip() or engine_id in (pass_id, request_id)
+            ))
+            or request["dispatch_id"] != request_id
+            or any(state.get(key) != issuer[key] for key in ("task_ref", "lane_id"))
+            or type(binding["v"]) is not int or binding["v"] != 1
+            or type(binding["row_id"]) is not int or binding["row_id"] < 1
+            or any(binding.get(key) != value for key, value in issuer.items())
+            or binding["branch"] != branch or binding["worktree_path"] != managed["worktree_path"]
+            or not isinstance(managed["worktree_path"], str) or not Path(managed["worktree_path"]).is_absolute()
+            or result["pass_id"] != pass_id or request["pass_id"] != pass_id
+            or any(record.get(key, value) != value for record in copies for key, value in
+                   {**managed, "branch": branch, "invocation_token": token, "start_head_ref": head}.items())
+            or result.get("dispatch_id", engine_id) != engine_id
+            or not isinstance(head, str) or not re.fullmatch("[0-9a-f]{40}", head)
+        ):
+            raise ValueError("busy_pass_identity_mismatch")
+
+        subject = protected["identity"]["subject_branch"]
+        identity = dict(dispatch_id=pass_id, subject_branch=subject, kind="implement")
+        tree = _git(repo, "--no-replace-objects", "rev-parse", head + "^{tree}")
+        if _git(repo, "--no-replace-objects", "rev-parse", head + "^{commit}") != head:
+            raise ValueError("busy_pass_source_not_commit")
+        _git(repo, "--no-replace-objects", "merge-base", "--is-ancestor", head, f"refs/heads/{branch}")
+        decision = protected["decision"]
+        reserved = decision["row"]
+        if (
+            protected["identity"] != identity or protected["managed_identity"] != managed
+            or protected["source_issuer"] != issuer or type(protected["source_issuer"]["row_id"]) is not int
+            or protected["managed_source"] != dict(branch=branch, head_sha=head, head_tree=tree)
+            or (protected["source_branch"], protected["source_head"], protected["source_tree"]) != (branch, head, tree)
+            or protected["state"] != "transport_started" or protected["settlement_owner"] != "engine"
+            or not isinstance(protected.get("token"), str) or not re.fullmatch("[0-9a-f]{48}", protected["token"])
+            or any(protected.get(key) is not None for key in ("native_pre_model_refusal", "adapter_pre_dispatch_refusal"))
+            or decision["status"] != "reserved" or reserved["decision"] != "reserved"
+            or reserved["outcome_class"] != "pending" or reserved["completion"] is not None
+            or any(key in reserved for key in ("settled_sequence", "settlement_status", "provider_refusal", "round_charged"))
+            or any(reserved.get(key) != value for key, value in identity.items())
+        ):
+            raise ValueError("busy_pass_receipt_mismatch")
+
+        if subject != branch or "source_task_subject" in protected:
+            charged = protected["source_task_subject"]
+            if charged["subject_branch"] != subject or charged["task_ref"] != issuer["task_ref"]:
+                raise ValueError("busy_pass_charged_subject_mismatch")
+        if subject != branch:
+            # The charged account and the issuing lane are distinct. Use the
+            # scope frozen at transfer, even after either branch advances.
+            scope = protected["source_issuer_scope"]
+            source = scope["binding"]
+            record = _scope_record(repo, source)
+            if ((scope["head"], scope["tree"]) != (head, tree) or source["subject_branch"] != branch
+                    or any(source[key] != issuer[key] for key in ("task_ref", "lane_id"))
+                    or record is None or not _same_worktree(record["worktree_path"], managed["worktree_path"])
+                    or scope["owned_paths"] not in record["authorized_scopes"]):
+                raise ValueError("busy_pass_retained_subject_mismatch")
+
+        row = rows[pass_id]
+        settled = protected.get("settlement")
+        if (
+            not _settled_child_reservation(receipt_name(pass_id), protected, rows)
+            or not isinstance(row["completion"]["outcome"], str)
+            or (settled is not None and (settled["status"] != "settled" or _encoded(settled["row"]) != _encoded(row)))
+        ):
+            raise ValueError("busy_pass_ledger_mismatch")
+
+        # A newer fallback can retain the running state's reservation. Its
+        # copy must agree in full and still goes through the protected join.
+        expected = dict(review_cycle_dispatch_id=pass_id, review_cycle_subject_branch=subject, review_cycle=decision)
+        if (any(state.get(key) is not None for key in expected)
+            and any(_encoded(state.get(key)) != _encoded(value) for key, value in expected.items())) or any(
+            record.get(key) is not None for record in (result, request) for key in expected
+        ):
+            raise ValueError("busy_pass_reservation_copy_mismatch")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as exc:
+        raise RatchetRefused(unavailable, str(path)) from exc
+
+
 def verified_legacy_source_history(repo: Path, subject_branch: str) -> list[dict]:
     """Authenticate original synchronous and detached sources, never a count.
 
@@ -2276,8 +2558,7 @@ def verified_legacy_source_history(repo: Path, subject_branch: str) -> list[dict
     from workbay_handoff_mcp.shared_schema import _get_db_connection
 
     from .adapters.remote_exec import _source_provenance_from_json
-    from .invocation_disposition import _json
-    from .offload_pass import _detached_artifact_paths
+    from .offload_pass import _PUBLICATION_BUSY_REASON, _detached_artifact_paths
     from .remote_job_ledger import RemoteJobLedger, RemoteJobLedgerError
     from .review_cycle_dispatch import enforce_route, registered_lane
     from .review_cycle_ledger import _Hold
@@ -2474,11 +2755,14 @@ def verified_legacy_source_history(repo: Path, subject_branch: str) -> list[dict
 
     records = []
     detached_states = set()
+    detached_pass_ids = set()
     try:
         ledger = RemoteJobLedger(config.state_dir / "remote-jobs")
         for path in sorted(ledger.ledger_dir.glob("j*.json")):
             job = ledger.read_job(path.stem)
             spec = job["spec"]
+            if isinstance(spec.get("pass_id"), str):
+                detached_pass_ids.add(spec["pass_id"])
             if spec.get("branch") != subject_branch or job.get("stage") == "intent":
                 continue
             state_path = config.state_dir / f"offload-pass-{spec['pass_id']}.json"
@@ -2516,23 +2800,40 @@ def verified_legacy_source_history(repo: Path, subject_branch: str) -> list[dict
             )
             detached_states.add(state_path)
         scan_cache: list = []
+        busy_passes = {}
         for path in sorted(config.state_dir.glob("offload-pass-*.json")):
             from .invocation_disposition import regular_bytes
 
             try:
                 raw = regular_bytes(path)
-                state = _json(raw)
+                state = _pass_for_subject(raw, subject_branch)
+            except RatchetRefused:
+                raise
             except (OSError, ValueError) as exc:
                 _exclude_unreadable_foreign_pass(path, lane["task_ref"], exc, subject_branch=subject_branch)
                 continue
+            if state is None:
+                continue
             record_branch = _historical_pass_branch(state)
+            result = state.get("result")
+            busy = isinstance(result, dict) and result.get("error") == _PUBLICATION_BUSY_REASON
             if record_branch is not None and record_branch != subject_branch:
+                if busy and any(
+                    (record.get("task_ref"), record.get("lane_id")) == (lane["task_ref"], lane["lane_id"])
+                    for record in (state, state.get("lane_cycle_binding") or {})
+                ):
+                    raise RatchetRefused(mismatch)
                 continue
             # Exact-record host recovery authority, never an untrusted label,
             # absent dispatch or inferred outcome. Invalid custody holds.
             recovered_pass_id = path.name.removeprefix("offload-pass-").removesuffix(".json")
             if _pass_nonexecution_proven(repo, config.state_dir, recovered_pass_id, raw, _scan_cache=scan_cache):
                 continue
+            if busy:
+                if recovered_pass_id in detached_pass_ids:
+                    raise RatchetRefused(unavailable)
+                busy_passes[recovered_pass_id] = (path, hashlib.sha256(raw).digest())
+                continue  # verify together against the same protected namespace and ledger
             if state.get("branch") != subject_branch:
                 continue
             if (state.get("completion_config") or {}).get("dry_run") is True:
@@ -2570,6 +2871,8 @@ def verified_legacy_source_history(repo: Path, subject_branch: str) -> list[dict
                     started_at=state["started_at"],
                 )
             )
+        if busy_passes:
+            _authenticate_busy_passes(repo, config.state_dir, busy_passes, subject_branch, lane)
     except RatchetRefused:
         raise
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RemoteJobLedgerError) as exc:

@@ -170,14 +170,6 @@ class DoctorLifecycle:
 
 
 @dataclass(frozen=True)
-class DoctorDashboard:
-    exists: bool
-    fresh: bool
-    fragments_present: bool
-    last_regen_at: str | None
-
-
-@dataclass(frozen=True)
 class DoctorHooks:
     """Hook-wiring visibility facet.
 
@@ -409,7 +401,6 @@ class DoctorReceipt:
     mcp: DoctorMcp
     branch: DoctorBranch
     lifecycle: DoctorLifecycle
-    dashboard: DoctorDashboard
     hooks: DoctorHooks
     next_command: NextCommand
     warnings: list[ReceiptWarning] = field(default_factory=list)
@@ -468,7 +459,7 @@ class StatusReceipt:
     )
     # internal: workspace_role / canonical_worktree_path teach
     # `status` to point at the implementation plane from root `main`
-    # without grepping `git worktree list` or DASHBOARD.txt. See
+    # without grepping `git worktree list`. See
     # docs/workbay/rules/development-workflow.md "Canonical Workflow
     # Loop" for the operator-facing rule.
     workspace_role: str = "unknown"

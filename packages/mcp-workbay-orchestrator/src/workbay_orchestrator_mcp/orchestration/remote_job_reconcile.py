@@ -13,8 +13,8 @@ and collected under the quarantine directory; their results are not applied.
 Legacy attached sandboxes
 are left to the rescue_probe path. A ledger read error other than
 ``job_not_found`` sets ``ok`` false and refuses the row as ``ledger_read_error``
-with the exception class. A record with no spec identity is refused as
-``spec_identity_missing``.
+with the exception class. A record with no spec identity sets ``ok`` false and
+is refused as ``spec_identity_missing``.
 
 Exactly-once completion is a claim on the adoption record (RES-10). The claim
 is written under the adoption lock before ``complete_pass`` and cleared only
@@ -95,6 +95,10 @@ from .remote_job_ledger import (
     _mkdir_durable,
     plan_review_failure,
 )
+
+_is_adapter_custody_job = remote_job_ledger.is_adapter_custody_job
+_is_non_native_a2a_job = remote_job_ledger.is_non_native_a2a_job
+_is_synchronous_adapter_custody_job = remote_job_ledger.is_synchronous_adapter_custody_job
 
 _logger = logging.getLogger(__name__)
 
@@ -672,7 +676,7 @@ def reconcile_remote_jobs_at_startup(
     complete_pass: Callable[..., object] | None = None,
     clock: Callable[[], datetime] | None = None,
 ) -> dict[str, Any]:
-    """Re-adopt running ledger jobs and quarantine VM jobs missing from the ledger.
+    """Re-adopt daemon-owned ledger jobs and quarantine VM jobs missing from the ledger.
 
     ``vm_jobs`` is an in-process sweep report. Otherwise ``sweep`` or
     ``sweep_argv`` supplies that report. With none of them set, ledger jobs are
@@ -718,7 +722,7 @@ def reconcile_remote_jobs_at_startup(
     observed: list[Mapping[str, Any]] = []
     for report in jobs or ():
         job_id = _ingest_job_id(report, result)
-        if job_id is None:
+        if job_id is None or job_id in held_jobs:
             continue
         observed.append(report)
         state = report.get("state")
@@ -793,7 +797,7 @@ def reconcile_remote_jobs_at_startup(
     purged, purge_failures = _purge_quarantine(
         resolved_state / "remote-jobs" / "quarantine",
         now,
-        skip_ids=rewritten_ids,
+        skip_ids=rewritten_ids | held_jobs,
     )
     result["purged"] = purged
     result["purge_failures"] = purge_failures
@@ -818,10 +822,20 @@ def _open_ledger_jobs(ledger: RemoteJobLedger, result: dict[str, Any], held_jobs
         )
 
     try:
-        return ledger.open_jobs(on_read_error=refuse_record)
+        records = ledger.open_jobs(on_read_error=refuse_record)
     except (OSError, ValueError, RecursionError, RemoteJobLedgerError) as exc:
         _refuse_ledger_inventory(result, exc)
         return None
+
+    daemon_records = []
+    for record in records:
+        identity = _spec_identity(record)
+        if identity is not None and _is_adapter_custody_job(record):
+            held_jobs.add(identity[0])
+            continue
+        # Readoption reports malformed identities. Orphan detection uses ledger.job_ids().
+        daemon_records.append(record)
+    return daemon_records
 
 
 def _refuse_ledger_inventory(result: dict[str, Any], exc: Exception) -> None:
@@ -1014,7 +1028,10 @@ def _completion_candidate(
 ) -> tuple[str, int, dict[str, Any]] | None:
     identity = _spec_identity(record)
     if identity is None:
-        _refuse(result, job_id=job_id, attempt=_presented_attempt(report, 0), reason="spec_identity_missing")
+        _refuse_missing_spec_identity(result, job_id=job_id, attempt=_presented_attempt(report, 0))
+        return None
+    # A report can resolve to an adapter record outside the open-job snapshot.
+    if _is_adapter_custody_job(record):
         return None
     # A legacy native row cannot invert its job digest on the VM. Verify its
     # preimage against the retained spec before presenting the recovered fence.
@@ -1500,8 +1517,11 @@ def _replay_pending_cleanups(state_dir: Path, result: dict[str, Any], held_jobs:
             if isinstance(pending, dict) and pending.get("local_done") is True and pending.get("vm_done") is True:
                 continue
             owner = CollectionLockOwner(hint.get("pass_id"), job_id, hint.get("attempt"))
-            if "pending_cleanup" not in hint and (
-                _claim_is_live(hint.get("claim")) or not _ledger_cleanup_candidate(ledger.read_job(job_id))
+            if "pending_cleanup" not in hint and _claim_is_live(hint.get("claim")):
+                continue
+            job = ledger.read_job(job_id)
+            if _is_adapter_custody_job(job) or (
+                "pending_cleanup" not in hint and not _ledger_cleanup_candidate(job)
             ):
                 continue
         except (ValueError, RecursionError) as exc:
@@ -2077,6 +2097,7 @@ def _spec_identity_parts(record: Mapping[str, Any]) -> tuple[str | None, str | N
 
 
 def _refuse_missing_spec_identity(result: dict[str, Any], *, job_id: str | None, attempt: int | None) -> None:
+    result["ok"] = False
     if job_id is not None and attempt is not None:
         _refuse(result, job_id=job_id, attempt=attempt, reason="spec_identity_missing")
         return

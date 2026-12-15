@@ -21,6 +21,7 @@ import inspect
 import io
 import json
 import os
+import pwd
 import re
 import secrets
 import shutil
@@ -187,6 +188,10 @@ class ResourcePermissionError(PermissionError):
         self.stage = stage
 
 
+class LaneReleaseSyncError(OSError):
+    """The release directory could not be synced after a record was unlinked."""
+
+
 def resource_operation(stage, function, *args, **kwargs):
     try:
         return function(*args, **kwargs)
@@ -231,7 +236,12 @@ def atomic_json(path, data):
 
 def read_regular(path):
     """Read a bounded regular file without following its final symlink."""
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    return read_regular_snapshot(path)[0]
+
+
+def read_regular_snapshot(path, *, dir_fd=None):
+    """Return the bytes and revision of the same open regular file."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_size > FILE_CAP:
@@ -239,7 +249,7 @@ def read_regular(path):
         data = stream.read(FILE_CAP + 1)
         if len(data) > FILE_CAP:
             raise ValueError("file exceeds 2 MB")
-        return data
+        return data, info
 
 
 def open_bundle_candidate(path, *, dir_fd=None):
@@ -1864,6 +1874,7 @@ def sandbox_records(root):
 
 def lane_fields(summary):
     summary.setdefault("lane_sandbox_released", 0)
+    summary.setdefault("lane_sandbox_release_retired", 0)
     summary.setdefault("lane_sandbox_reclaimed", {"count": 0, "bytes": 0})
     summary.setdefault("lane_sandbox_holds", {})
     summary.setdefault("lane_sandbox_assessments", [])
@@ -2110,8 +2121,13 @@ def _rescue_generation_matches(directory, receipt):
 # END SANDBOX_RESCUE_CUSTODY
 
 
-def lane_record(path, root):
-    data = json.loads(read_regular(path))
+def lane_target_names(key):
+    return key, f"{VENV_PREFIX}{key}", f".venv-sync-stamp-{key}", f"{SANDBOX_BASE_PREFIX}{key}"
+
+
+def lane_record(path, root, release_fd):
+    raw, revision = read_regular_snapshot(path.name, dir_fd=release_fd)
+    data = json.loads(raw)
     if not isinstance(data, dict):
         raise ValueError("release is not an object")
     key = data["key"]
@@ -2136,28 +2152,51 @@ def lane_record(path, root):
     if not re.fullmatch(r"(?:[0-9a-f]{64})?", data.get("proven_rescue", "")):
         raise ValueError("release rescue proof invalid")
     paths = data["paths"]
-    base = root / f"{SANDBOX_BASE_PREFIX}{key}"
-    regular = {str(root / f".venv-sync-stamp-{key}"), str(base)}
-    allowed = {str(root / key), str(root / f".venv-lane-{key}"), *regular}
+    allowed = {str(root / name) for name in lane_target_names(key)}
     if (not isinstance(paths, list) or not paths or any(not isinstance(p, str) for p in paths)
             or len(paths) != len(set(paths)) or not set(paths) <= allowed or str(root / key) not in paths):
         raise ValueError("release paths invalid")
-    for value in paths:
-        info = Path(value).lstat()
-        expected = stat.S_ISREG if value in regular else stat.S_ISDIR
+    return data, raw, revision
+
+
+def lane_targets_absent(record, root_fd):
+    """Validate target types and distinguish complete absence from partial cleanup."""
+    key, venv, stamp, base = lane_target_names(record["key"])
+    paths = [Path(value).name for value in record["paths"]]
+    # Check the listed paths and legacy base first. Schema 1 can omit companions
+    # that were absent at publication, so check those too once the sandbox is absent.
+    names = dict.fromkeys([*paths, base, venv, stamp])
+    missing = {}
+    for name in names:
+        if name not in paths and name != base and key not in missing:
+            continue
+        try:
+            info = os.lstat(name, dir_fd=root_fd)
+        except FileNotFoundError as exc:
+            missing[name] = exc
+            continue
+        expected = stat.S_ISDIR if name in (key, venv) else stat.S_ISREG
         if not expected(info.st_mode):
             raise ValueError("release path is not a real allowed child")
-    # An older release may not list the base record.
-    if os.path.lexists(base) and not stat.S_ISREG(base.lstat().st_mode):
-        raise ValueError("sandbox base is not a regular file")
-    return data
+    if key in missing:
+        if len(missing) != len(names):
+            raise Refusal("hold_release_invalid", "release_target_partially_absent")
+        return True
+    for name in paths:
+        if name in missing:
+            raise missing[name]
+    return False
 
 
-def lane_locks(root, key, stack, read_only):
+def lane_locks(root, key, stack, read_only, *, root_fd: int | None = None):
+    """Take the lane locks, borrowing the caller's root descriptor if supplied."""
+    if root_fd is None:
+        root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        stack.callback(os.close, root_fd)
     for name in (f".lane-lock-{key}", f".lane-lease-{key}.lock"):
         try:
-            fd = os.open(root / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-                         | (0 if read_only else os.O_CREAT), 0o600)
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+                         | (0 if read_only else os.O_CREAT), 0o600, dir_fd=root_fd)
         except FileNotFoundError:
             if read_only:
                 continue
@@ -2165,16 +2204,26 @@ def lane_locks(root, key, stack, read_only):
         except OSError:
             raise Refusal("hold_lane_locked", "lane_lock_unreadable") from None
         stack.callback(os.close, fd)
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        opened = os.fstat(fd)
+        if not stat.S_ISREG(opened.st_mode):
             raise Refusal("hold_lane_locked", "lane_lock_not_regular")
         if read_only:
-            if observed_lock_busy(os.fstat(fd)):
+            if observed_lock_busy(opened):
                 raise Refusal("hold_lane_locked", "lane_lock_busy")
         else:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError:
                 raise Refusal("hold_lane_locked", "lane_lock_busy") from None
+            # Lease cleanup can unlink a lock after we open it but before we flock it.
+            locked = os.fstat(fd)
+            try:
+                current = os.lstat(name, dir_fd=root_fd)
+            except FileNotFoundError as exc:
+                raise Refusal("hold_lane_locked", "lane_lock_replaced") from exc
+            if (not stat.S_ISREG(locked.st_mode) or not stat.S_ISREG(current.st_mode)
+                    or not os.path.samestat(locked, current)):
+                raise Refusal("hold_lane_locked", "lane_lock_replaced")
 
 
 def lane_revalidate(record, root, deadline=None):
@@ -2755,6 +2804,663 @@ def idle_host_retention(root, *, apply=False):
     return idle_retention([Path(root).resolve()], category, apply=apply)
 
 
+# ---------------------------------------------------------------------------
+# Ephemeral /tmp scratch (state machine ephemeral_tmp_scratch)
+# ---------------------------------------------------------------------------
+# docs/specs/tla/EphemeralTmpScratchReclaim.tla models one candidate:
+#   absent -> active_unit | foreign_or_held | exited_eligible -> reclaiming -> reclaimed
+# Candidates come from a strict allowlist, never a bare /tmp glob: a workbay-run-*
+# directory (the per-lane TMPDIR remote_agent.sh creates) or an owned directory
+# whose producer stamped .workbay-scratch. No other /tmp entry is opened,
+# measured or deleted [SECD-05]. The receipt never folds "did not look" into
+# "nothing eligible" [OBS-08].
+TMP_SCRATCH_ROOT = Path("/tmp")  # noqa: S108 - fixed host scratch root; this arm creates no temp files
+TMP_SCRATCH_PREFIX = "workbay-run-"
+TMP_SCRATCH_MARKER = ".workbay-scratch"
+# Other daemons' private /tmp state is never opened, not even to look for a marker.
+TMP_SCRATCH_NEVER = ("systemd-private-", ".s.PGSQL", "swifttc", "acm-tools")
+TMP_SCRATCH_LANE_KEY = re.compile(r"[A-Za-z0-9._-]+")
+# Exactly the names this arm mints when it moves a candidate out of the live namespace.
+TMP_SCRATCH_TOMBSTONE = re.compile(r"\.workbay-tmp-reclaim-(?P<pid>[0-9]{1,10})-[0-9a-f]{16}\Z")
+# A stamped tree opted in to reclaim; an unmarked workbay-run-* waits the unmarked window.
+TMP_SCRATCH_MARKED_IDLE_SECONDS = IDLE_SECONDS
+TMP_SCRATCH_MAX_SCAN = 8192
+TMP_SCRATCH_MARKER_CAP = 4096
+TMP_SCRATCH_SAMPLE_CAP = 32
+# status() gives this arm (and, separately, the unit probe) an allowance after its
+# shared 30 s budget, so both stay inside the doctor's 60 s kill.
+TMP_SCRATCH_STATUS_SECONDS = 10
+# Typed holds. hold_active_unit is the model's active_unit state; every other
+# hold is foreign_or_held.
+TMP_SCRATCH_HOLDS = (
+    "hold_active_unit", "hold_foreign_owner", "hold_open_fd", "hold_symlink", "hold_recent_unmarked",
+    "hold_recent", "hold_probe_degraded", "hold_unsafe_entry", "hold_deadline",
+)
+LANE_UNIT_PREFIXES = ("workbay-lane-", "grok-lane-")
+QUEUE_PATH_UNIT = "workbay-lane-queue.path"
+_TMP_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+
+class TmpScratchHold(Exception):
+    """A candidate failed a proof; ``reason`` is one of TMP_SCRATCH_HOLDS."""
+
+    def __init__(self, reason, detail=None):
+        super().__init__(detail or reason)
+        self.reason, self.detail = reason, detail
+
+
+def host_tmp_scratch_root(root):
+    """TMP_SCRATCH_ROOT and the user manager are host-global: only a pass over the invoking
+    user's own home reaches them, so a pass rooted anywhere else (every fixture) never does."""
+    try:
+        home = Path(pwd.getpwuid(os.geteuid()).pw_dir).resolve()
+        return TMP_SCRATCH_ROOT if Path(root).expanduser().resolve() == home else None
+    except (KeyError, OSError, RuntimeError):
+        return None
+
+
+def tmp_scratch_scope(root, tmp_scratch_root):
+    """``auto`` follows host_tmp_scratch_root; None is off; a path is explicit."""
+    if tmp_scratch_root == "auto":
+        return host_tmp_scratch_root(root)
+    return None if tmp_scratch_root is None else Path(tmp_scratch_root)
+
+
+def tmp_scratch_root_arg(value):
+    if value in {"auto", "off"}:
+        return None if value == "off" else value
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        raise argparse.ArgumentTypeError("expected auto, off or an absolute directory")
+    return path
+
+
+def list_active_units(deadline=None):
+    """Live user-manager units, or None when the manager cannot prove the set."""
+    timeout = UNIT_QUERY_TIMEOUT_SECONDS
+    if deadline is not None:
+        timeout = min(timeout, deadline - time.monotonic())
+    if timeout <= 0:
+        return None
+    try:
+        result = run(["systemctl", "--user", "list-units", "--all", "--plain", "--no-legend", "--no-pager"],
+                     timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    units = set()
+    for line in result.stdout.splitlines():
+        fields = line.split(None, 4)
+        if not fields:
+            continue
+        if len(fields) < 4:
+            return None  # A row this parser cannot read proves nothing.
+        if fields[2] not in {"inactive", "failed"}:
+            units.add(fields[0])
+    return frozenset(units)
+
+
+def lane_unit_live(key, units):
+    """The first live unit a lane key names: its scope, -sv scope or -job-* service."""
+    for unit in sorted(units):
+        stem = unit.rpartition(".")[0] or unit
+        for prefix in LANE_UNIT_PREFIXES:
+            rest = stem[len(prefix):] if stem.startswith(prefix) else None
+            if rest is not None and (rest == key or rest.startswith(f"{key}-")):
+                return unit
+    return None
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def check_queue_path_health(deadline=None, unit=QUEUE_PATH_UNIT):
+    """Observe the lane queue path unit. A failed unit (for example
+    unit-start-limit-hit) alarms; an unreadable manager is reported, never read as healthy."""
+    health = {"unit": unit, "load_state": None, "active_state": None, "sub_state": None, "result": None,
+              "alarm": None}
+    timeout = UNIT_QUERY_TIMEOUT_SECONDS
+    if deadline is not None:
+        timeout = min(timeout, deadline - time.monotonic())
+    if timeout <= 0:
+        return {**health, "reason": "deadline"}
+    try:
+        result = run(["systemctl", "--user", "show", "-p", "LoadState", "-p", "ActiveState", "-p", "SubState",
+                      "-p", "Result", unit], timeout=timeout)
+    except FileNotFoundError:
+        return {**health, "reason": "systemctl_unavailable"}
+    except (OSError, subprocess.TimeoutExpired):
+        return {**health, "reason": "systemctl_failed"}
+    if result.returncode != 0:
+        return {**health, "reason": "manager_unavailable"}
+    properties = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+    if "LoadState" not in properties or "ActiveState" not in properties:
+        return {**health, "reason": "unparseable"}
+    health.update(load_state=properties["LoadState"], active_state=properties["ActiveState"],
+                  sub_state=properties.get("SubState"), result=properties.get("Result"))
+    if health["active_state"] == "failed":
+        health["alarm"] = "queue_path_failed"
+    return health
+
+
+def tmp_scratch_marker(dfd, uid):
+    """Fields of a stamped .workbay-scratch, None when absent; any other shape holds."""
+    try:
+        fd = os.open(TMP_SCRATCH_MARKER, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        reason = "hold_symlink" if exc.errno == errno.ELOOP else "hold_unsafe_entry"
+        raise TmpScratchHold(reason, "marker_unsafe") from None
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise TmpScratchHold("hold_unsafe_entry", "marker_not_regular")
+        if info.st_uid != uid:
+            raise TmpScratchHold("hold_foreign_owner", "marker_foreign_owner")
+        data = stream.read(TMP_SCRATCH_MARKER_CAP + 1)
+    if len(data) > TMP_SCRATCH_MARKER_CAP:
+        raise TmpScratchHold("hold_unsafe_entry", "marker_too_large")
+    fields = {}
+    for line in data.decode("utf-8", "replace").splitlines():
+        key, separator, value = line.partition("=")
+        if separator:
+            fields.setdefault(key.strip(), value.strip())
+    return fields
+
+
+def _tmp_walk_error(error):
+    raise error
+
+
+def tmp_scratch_tree(dfd, uid, deadline, *, skip=()):
+    """(allocated bytes, newest content mtime, root mtime) of an owned tree, walked by
+    descriptor without following a symlink. ``skip`` names top-level entries this
+    arm itself touched (the .lock it takes before a delete)."""
+    top = os.fstat(dfd)
+    allocated, newest, links = top.st_blocks * 512, 0.0, set()
+    for parent, dirs, files, fd in os.fwalk(".", dir_fd=dfd, follow_symlinks=False, onerror=_tmp_walk_error):
+        for name in chain(dirs, files):
+            if time.monotonic() >= deadline:
+                raise TmpScratchHold("hold_deadline", "scan_deadline")
+            if parent == "." and name in skip:
+                continue
+            entry = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if entry.st_dev != top.st_dev:
+                raise TmpScratchHold("hold_unsafe_entry", "mount_boundary")
+            if entry.st_uid != uid:
+                raise TmpScratchHold("hold_foreign_owner", "foreign_entry_inside")
+            newest = max(newest, entry.st_mtime)
+            if not stat.S_ISDIR(entry.st_mode) and entry.st_nlink > 1:
+                if entry.st_ino in links:
+                    continue
+                links.add(entry.st_ino)
+            allocated += entry.st_blocks * 512
+    return allocated, newest, top.st_mtime
+
+
+def tmp_scratch_foreign_bytes(path, deadline):
+    """Visible allocated bytes of a foreign tree; False when part of it stayed unread."""
+    complete, total, links = True, 0, set()
+
+    def unreadable(_error):
+        nonlocal complete
+        complete = False
+
+    try:
+        total = path.lstat().st_blocks * 512
+        for _parent, dirs, files, fd in os.fwalk(path, follow_symlinks=False, onerror=unreadable):
+            for name in chain(dirs, files):
+                if time.monotonic() >= deadline:
+                    return total, False
+                try:
+                    entry = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                except OSError:
+                    complete = False
+                    continue
+                if not stat.S_ISDIR(entry.st_mode) and entry.st_nlink > 1:
+                    if entry.st_ino in links:
+                        continue
+                    links.add(entry.st_ino)
+                total += entry.st_blocks * 512
+    except OSError:
+        return total, False
+    return total, complete
+
+
+def tmp_scratch_mounts(tmp_root):
+    """Mount points strictly inside tmp_root; None when Linux cannot prove the set."""
+    if not sys.platform.startswith("linux"):
+        return frozenset()  # st_dev still refuses a crossing inside each walk.
+    try:
+        lines = Path("/proc/self/mountinfo").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    points = set()
+    for line in lines:
+        fields = line.split()
+        if len(fields) < 5:
+            return None
+        point = Path(re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), fields[4]))
+        if tmp_root in point.parents:
+            points.add(point)
+    return frozenset(points)
+
+
+def tmp_scratch_holders(tmp_root, census, ignored_fds=()):
+    """One /proc sweep: {top-level name under tmp_root: borrower} for every name a live
+    process references, or (None, diagnostic) when the census cannot prove the set.
+
+    Same facets (cwd, exe, fds, maps) and opaque-task contract as lane_live, so one
+    sweep classifies every candidate; a delete still rechecks its own tree afresh.
+    """
+    prefix = f"{tmp_root}/"
+    holders = {}
+
+    def note(value, pid):
+        value = value.removesuffix(" (deleted)")
+        if value.startswith(prefix):
+            name = value[len(prefix):].split("/", 1)[0]
+            if name:
+                holders.setdefault(name, f"pid:{pid}")
+
+    try:
+        for process in census.children(Path("/proc")):
+            if not process.name.isdigit():
+                continue
+            owned = None
+            try:
+                census.check()
+                owned = process.stat().st_uid == os.geteuid()
+                for slot in ("cwd", "exe"):
+                    census.check()
+                    try:
+                        note(os.readlink(process / slot), process.name)
+                    except FileNotFoundError:
+                        continue
+                for fd in census.children(process / "fd"):
+                    if process.name == str(os.getpid()) and fd.name in ignored_fds:
+                        continue
+                    try:
+                        note(os.readlink(fd), process.name)
+                    except FileNotFoundError:
+                        continue
+                census.locate(process / "maps", "read_process_maps")
+                census.check()
+                for line in read_regular(process / "maps").decode("utf-8").splitlines():
+                    census.check()
+                    fields = line.split(None, 5)
+                    if len(fields) == 6:
+                        note(re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), fields[5]),
+                             process.name)
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            except (CensusLimit, ScanDeadline):
+                raise
+            except (OSError, ValueError, RuntimeError) as exc:
+                if owned is False:
+                    continue
+                if owned and isinstance(exc, OSError) and exc.errno in {errno.EACCES, errno.EPERM}:
+                    excluded = excluded_opaque_task(process, census)
+                    if excluded:
+                        census.excluded_opaque.append(excluded)
+                        continue
+                return None, census.diagnostic(exc)
+    except (OSError, ValueError, RuntimeError, ScanDeadline) as exc:
+        return None, census.diagnostic(exc)
+    return holders, None
+
+
+def tmp_scratch_lock(dfd, stack, *, acquire):
+    """Probe (or, before a delete, take) the tree's own .lock, which the lane launcher
+    holds for the whole agent run: contention is a live owner, never waited on [RES-21]."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | (os.O_CREAT if acquire else 0)
+    try:
+        fd = os.open(".lock", flags, 0o600, dir_fd=dfd)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        reason = "hold_symlink" if exc.errno == errno.ELOOP else "hold_unsafe_entry"
+        raise TmpScratchHold(reason, "lock_unsafe") from None
+    stack.callback(os.close, fd)
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode):
+        raise TmpScratchHold("hold_unsafe_entry", "lock_not_regular")
+    if not acquire and sys.platform.startswith("linux"):
+        try:
+            busy = observed_lock_busy(info)
+        except (OSError, ValueError):
+            raise TmpScratchHold("hold_probe_degraded", "lock_census_unknown") from None
+        if busy:
+            raise TmpScratchHold("hold_open_fd", "lock_busy")
+        return fd
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise TmpScratchHold("hold_open_fd", "lock_busy") from None
+    return fd
+
+
+class TmpScratchPass:
+    """One bounded inventory or reclaim pass over the allowlisted entries of a tmp root."""
+
+    def __init__(self, root, root_fd, uid, units, *, apply, limit, deadline, unmarked_idle, marked_idle,
+                 fixed_units):
+        self.root, self.root_fd, self.uid, self.units = root, root_fd, uid, units
+        self.apply, self.limit, self.deadline = apply, limit, deadline
+        self.idle = {True: marked_idle, False: unmarked_idle}
+        self.fixed_units = fixed_units
+        self.mounts = tmp_scratch_mounts(root)
+        self.degraded = set()
+        if units is None:
+            self.degraded.add("unit_probe_unknown")
+        if self.mounts is None:
+            self.degraded.add("mountinfo_unreadable")
+        self.holds = Counter()
+        self.foreign = []
+        self._holders = self._census_diagnostic = None
+        self._census_ran = False
+        self.receipt = {
+            "examined_entries": 0, "examined_candidates": 0, "eligible_count": 0, "eligible_bytes": 0,
+            "reclaimed_count": 0, "reclaimed_bytes": 0, "remaining_eligible": 0, "tombstones_finished": 0,
+            "tombstones_pending": 0, "entries": [], "entries_truncated": False, "errors": [],
+        }
+
+    def sample(self, row):
+        if len(self.receipt["entries"]) < TMP_SCRATCH_SAMPLE_CAP:
+            self.receipt["entries"].append(row)
+        else:
+            self.receipt["entries_truncated"] = True
+
+    def holders(self, ignored):
+        if not self._census_ran:
+            self._census_ran = True
+            census = DependencyCensus(self.deadline)
+            census.start()
+            self._holders, self._census_diagnostic = tmp_scratch_holders(self.root, census, ignored)
+            if self._holders is None:
+                self.degraded.add("process_census_unknown")
+        return self._holders
+
+    @staticmethod
+    def lane_keys(name, marker):
+        """Every lane a candidate names. The marker sits in the agent-writable TMPDIR, so its
+        lane_key adds to a workbay-run-<key> name and never replaces it: a rewritten marker
+        cannot steer the active-unit guard to another lane [SECD-05]."""
+        keys = []
+        if name.startswith(TMP_SCRATCH_PREFIX) and len(name) > len(TMP_SCRATCH_PREFIX):
+            keys.append(name[len(TMP_SCRATCH_PREFIX):])
+        stamped = (marker or {}).get("lane_key")
+        if stamped and stamped not in keys:
+            keys.append(stamped)
+        if not keys or not all(TMP_SCRATCH_LANE_KEY.fullmatch(key) for key in keys):
+            raise TmpScratchHold("hold_active_unit", "lane_key_unknown")
+        return tuple(keys)
+
+    def require_unit_exited(self, keys, marker, units):
+        if units is None:
+            raise TmpScratchHold("hold_active_unit", "unit_probe_unknown")
+        for key in keys:
+            unit = lane_unit_live(key, units)
+            if unit is not None:
+                raise TmpScratchHold("hold_active_unit", unit)
+        pid = (marker or {}).get("pid", "")
+        if pid:
+            if not pid.isdecimal() or not 0 < int(pid) < 2**31:
+                raise TmpScratchHold("hold_unsafe_entry", "marker_pid_invalid")
+            if pid_alive(int(pid)):
+                raise TmpScratchHold("hold_active_unit", "owner_pid_live")
+
+    def classify(self, name, info, named, row, stack):
+        """Return the open tree fd and its marker once every proof holds, None off the allowlist."""
+        if named:
+            self.receipt["examined_candidates"] += 1
+            if stat.S_ISLNK(info.st_mode):
+                raise TmpScratchHold("hold_symlink", "candidate_symlink")
+            if not stat.S_ISDIR(info.st_mode):
+                raise TmpScratchHold("hold_unsafe_entry", "not_a_directory")
+            if info.st_uid != self.uid:
+                self.foreign.append(name)
+                raise TmpScratchHold("hold_foreign_owner", f"uid:{info.st_uid}")
+        try:
+            dfd = os.open(name, _TMP_DIR_FLAGS, dir_fd=self.root_fd)
+        except OSError as exc:
+            if not named:
+                return None
+            reason = "hold_symlink" if exc.errno == errno.ELOOP else "hold_unsafe_entry"
+            raise TmpScratchHold(reason, "candidate_unopenable") from None
+        stack.callback(os.close, dfd)
+        opened = os.fstat(dfd)
+        try:
+            if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                raise TmpScratchHold("hold_unsafe_entry", "directory_changed")
+            marker = tmp_scratch_marker(dfd, self.uid)
+        except TmpScratchHold:
+            if not named:
+                self.receipt["examined_candidates"] += 1
+            raise
+        if not named:
+            if marker is None:
+                return None
+            self.receipt["examined_candidates"] += 1
+        row["lane_key"] = (marker or {}).get("lane_key") or (name[len(TMP_SCRATCH_PREFIX):] if named else "")
+        keys = self.lane_keys(name, marker)
+        self.require_unit_exited(keys, marker, self.units)
+        if self.mounts is None:
+            raise TmpScratchHold("hold_probe_degraded", "mountinfo_unreadable")
+        if any(inside(point, self.root / name) for point in self.mounts):
+            raise TmpScratchHold("hold_unsafe_entry", "mount_boundary")
+        size, newest, top_mtime = tmp_scratch_tree(dfd, self.uid, self.deadline)
+        row["bytes"] = size
+        if max(newest, top_mtime) >= time.time() - self.idle[marker is not None]:
+            raise TmpScratchHold("hold_recent" if marker is not None else "hold_recent_unmarked")
+        found = self.holders({str(dfd)})
+        if found is None:
+            raise TmpScratchHold("hold_probe_degraded", "process_census_unknown")
+        if name in found:
+            raise TmpScratchHold("hold_open_fd", found[name])
+        with ExitStack() as probe:
+            tmp_scratch_lock(dfd, probe, acquire=False)
+        row["state"] = "exited_eligible"
+        return dfd, marker, keys
+
+    def reclaim(self, name, row, dfd, marker, keys, initial):
+        """Re-take every proof under the tree's own lock, move the tree out of the live
+        namespace, then delete it: check and act share one lock [CON-11]."""
+        with ExitStack() as stack:
+            lock = tmp_scratch_lock(dfd, stack, acquire=True)
+            fresh = tmp_scratch_marker(dfd, self.uid)
+            if (fresh is None) != (marker is None):
+                raise TmpScratchHold("hold_unsafe_entry", "marker_changed")
+            units = self.fixed_units if self.fixed_units is not None else list_active_units(self.deadline)
+            # A marker rewritten since classification adds its lane; it never drops one.
+            keys = tuple(dict.fromkeys((*keys, *self.lane_keys(name, fresh))))
+            self.require_unit_exited(keys, fresh, units)
+            live = idle_live(self.root / name, self.deadline, {str(dfd), str(lock)}, True)
+            if live and live.get("reason") == "process_reference_inside":
+                raise TmpScratchHold("hold_open_fd", live.get("borrower"))
+            if live:
+                raise TmpScratchHold("hold_probe_degraded", "process_census_unknown")
+            size, newest, _ = tmp_scratch_tree(dfd, self.uid, self.deadline, skip={".lock"})
+            if newest >= time.time() - self.idle[marker is not None]:
+                raise TmpScratchHold("hold_recent" if marker is not None else "hold_recent_unmarked",
+                                     "changed_under_lock")
+            if not shutil.rmtree.avoids_symlink_attacks:
+                raise TmpScratchHold("hold_unsafe_entry", "safe_delete_unavailable")
+            current = os.stat(name, dir_fd=self.root_fd, follow_symlinks=False)
+            if (current.st_dev, current.st_ino) != (initial.st_dev, initial.st_ino):
+                raise TmpScratchHold("hold_unsafe_entry", "directory_changed")
+            tombstone = f".workbay-tmp-reclaim-{os.getpid()}-{secrets.token_hex(8)}"
+            os.rename(name, tombstone, src_dir_fd=self.root_fd, dst_dir_fd=self.root_fd)
+            row["state"] = "reclaiming"
+            moved = os.stat(tombstone, dir_fd=self.root_fd, follow_symlinks=False)
+            if (moved.st_dev, moved.st_ino) != (initial.st_dev, initial.st_ino):
+                # Whatever was swapped in is put back if its name is still free; never deleted here.
+                try:
+                    os.stat(name, dir_fd=self.root_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    os.rename(tombstone, name, src_dir_fd=self.root_fd, dst_dir_fd=self.root_fd)
+                    row["state"] = "foreign_or_held"
+                raise TmpScratchHold("hold_unsafe_entry", "directory_changed")
+        delete_tree(self.root / tombstone)
+        row.update(state="reclaimed", bytes=size)
+        return size
+
+    def tombstone(self, name, match):
+        """Finish a tree an earlier pass moved out of the live namespace but did not delete."""
+        try:
+            info = os.stat(name, dir_fd=self.root_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        pid = int(match["pid"])
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != self.uid or not 0 < pid < 2**31:
+            return  # Not a tree this arm minted.
+        if pid == os.getpid() or pid_alive(pid) or not (self.apply and self.limit > 0):
+            self.receipt["tombstones_pending"] += 1
+            return
+        self.limit -= 1
+        try:
+            delete_tree(self.root / name)
+        except (OSError, Refusal) as exc:
+            self.receipt["errors"].append({"name": name, "reason": str(exc) or type(exc).__name__})
+            self.degraded.add("tombstone_incomplete")
+            self.receipt["tombstones_pending"] += 1
+            return
+        self.receipt["tombstones_finished"] += 1
+
+    def entry(self, name):
+        if name.startswith(TMP_SCRATCH_NEVER):
+            return
+        match = TMP_SCRATCH_TOMBSTONE.fullmatch(name)
+        if match:
+            self.tombstone(name, match)
+            return
+        try:
+            info = os.stat(name, dir_fd=self.root_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        named = name.startswith(TMP_SCRATCH_PREFIX) and len(name) > len(TMP_SCRATCH_PREFIX)
+        if not named and not (stat.S_ISDIR(info.st_mode) and info.st_uid == self.uid):
+            return  # Off the allowlist: only an owned real directory may opt in with a marker.
+        row = {"name": name, "state": "foreign_or_held", "reason": None, "detail": None, "bytes": None}
+        try:
+            with ExitStack() as stack:
+                proven = self.classify(name, info, named, row, stack)
+                if proven is None:
+                    return
+                if not (self.apply and self.limit > 0):
+                    self.receipt["eligible_count"] += 1
+                    self.receipt["eligible_bytes"] += row["bytes"]
+                    self.receipt["remaining_eligible"] += bool(self.apply)
+                    self.sample(row)
+                    return
+                self.limit -= 1
+                size = self.reclaim(name, row, *proven, info)
+            self.receipt["eligible_count"] += 1
+            self.receipt["eligible_bytes"] += size
+            self.receipt["reclaimed_count"] += 1
+            self.receipt["reclaimed_bytes"] += size
+        except TmpScratchHold as hold:
+            row.update(reason=hold.reason, detail=hold.detail)
+            if row["state"] == "reclaiming":
+                self.degraded.add("tombstone_restore_failed")
+            else:
+                row["state"] = "active_unit" if hold.reason == "hold_active_unit" else "foreign_or_held"
+            self.holds[hold.reason] += 1
+            if hold.reason in {"hold_probe_degraded", "hold_deadline"} or hold.detail == "unit_probe_unknown":
+                self.degraded.add(hold.detail or hold.reason)
+        except (OSError, Refusal, ScanDeadline, ValueError, RuntimeError) as exc:
+            if row["state"] == "reclaiming":
+                self.degraded.add("delete_failed")
+                row["reason"] = "delete_failed"
+                self.receipt["errors"].append({"name": name, "reason": str(exc) or type(exc).__name__})
+            else:
+                row.update(state="foreign_or_held", reason="hold_unsafe_entry", detail=type(exc).__name__)
+                self.holds["hold_unsafe_entry"] += 1
+        self.sample(row)
+
+    def finish(self):
+        foreign_bytes, unmeasured = 0, 0
+        for name in self.foreign:
+            measured, complete = tmp_scratch_foreign_bytes(self.root / name, self.deadline)
+            foreign_bytes += measured
+            unmeasured += not complete
+        receipt = self.receipt
+        receipt.update(
+            held_counts=dict(sorted(self.holds.items())),
+            unexamined_foreign_count=len(self.foreign),
+            unexamined_foreign_bytes=foreign_bytes,
+            unexamined_foreign_unmeasured=unmeasured,
+            degraded_reasons=sorted(self.degraded),
+        )
+        if self._census_diagnostic:
+            receipt["process_census"] = self._census_diagnostic
+        receipt["status"] = ("degraded" if self.degraded
+                             else "ok" if receipt["eligible_count"] else "examined_nothing_eligible")
+        return receipt
+
+
+def reclaim_ephemeral_tmp_scratch(tmp_root=TMP_SCRATCH_ROOT, active_units=None, current_uid=None, apply=False,
+                                  deadline=None, *, limit=10, unmarked_stale_hours=DEFAULT_UNMARKED_STALE_HOURS,
+                                  marked_idle_seconds=TMP_SCRATCH_MARKED_IDLE_SECONDS,
+                                  max_scan=TMP_SCRATCH_MAX_SCAN):
+    """Inventory (default) or reclaim dead WorkBay scratch directly under ``tmp_root``.
+
+    Candidates are allowlisted ``workbay-run-*`` trees and owned trees stamped
+    ``.workbay-scratch``. A candidate is held while its lane's unit or stamped
+    owner pid lives, while any process references it, while it or anything in it
+    is younger than its idle window, or when it, its marker or anything inside is
+    foreign or a symlink. ``active_units`` (a set of unit names) fixes the
+    manager snapshot; None probes ``systemctl --user`` before classification and
+    again under the lock before every delete. Each pass inspects at most
+    ``max_scan`` names, deletes at most ``limit`` trees and stops at ``deadline``.
+
+    ``status`` is ``ok`` (something eligible), ``examined_nothing_eligible`` (a
+    complete pass found nothing) or ``degraded`` (a probe could not prove its
+    answer, the pass stopped early or a delete failed; ``degraded_reasons`` says
+    which): a pass that could not look is never reported as a clean zero [OBS-08].
+    """
+    deadline = deadline if deadline is not None else time.monotonic() + CENSUS_TIMEOUT_SECONDS
+    uid = os.geteuid() if current_uid is None else current_uid
+    head = {"schema": "workbay/ephemeral-tmp-scratch@1", "root": str(tmp_root), "apply": bool(apply),
+            "limit": limit}
+    try:
+        resolved = Path(tmp_root).resolve(strict=True)
+        root_fd = os.open(resolved, _TMP_DIR_FLAGS)
+    except (OSError, RuntimeError) as exc:
+        return {**head, "status": "degraded", "degraded_reasons": ["root_unreadable"], "examined_entries": 0,
+                "examined_candidates": 0, "eligible_count": 0, "eligible_bytes": 0, "reclaimed_count": 0,
+                "reclaimed_bytes": 0, "held_counts": {}, "unexamined_foreign_count": 0,
+                "unexamined_foreign_bytes": 0, "unexamined_foreign_unmeasured": 0,
+                "errors": [{"name": str(tmp_root), "reason": type(exc).__name__}]}
+    try:
+        units = frozenset(active_units) if active_units is not None else list_active_units(deadline)
+        scan = TmpScratchPass(resolved, root_fd, uid, units, apply=apply, limit=limit, deadline=deadline,
+                              unmarked_idle=unmarked_stale_hours * 3600, marked_idle=marked_idle_seconds,
+                              fixed_units=None if active_units is None else units)
+        names = sorted(os.listdir(root_fd))
+        if len(names) > max_scan:
+            scan.degraded.add("scan_truncated")
+            names = names[:max_scan]
+        for name in names:
+            if time.monotonic() >= deadline:
+                scan.degraded.add("scan_deadline")
+                break
+            scan.receipt["examined_entries"] += 1
+            scan.entry(name)
+        return {**head, "root": str(resolved), **scan.finish()}
+    finally:
+        os.close(root_fd)
+
+
 def codemap_cache_groups(cache_fd, census):
     """Group SQLite sidecars and nested staging copies with their owner."""
     groups = {}
@@ -3100,18 +3806,50 @@ def lane_assess(record, root, jobs_root, deadline=None, assessment=None):
                               cap_hit=census.cap_hit)
 
 
+def lane_pending_release_paths(*, completing_intent=None, deadline=None):
+    def check_deadline():
+        if deadline is not None and time.monotonic() >= deadline:
+            raise Refusal("hold_recovery", "scan_deadline")
+
+    check_deadline()
+    try:
+        intents = os.scandir(state_root())
+    except FileNotFoundError:
+        check_deadline()
+        return
+    with intents:
+        for entry in intents:
+            check_deadline()
+            if not fnmatchcase(entry.name, "pending-*.json"):
+                continue
+            intent = Path(entry.path)
+            if intent == completing_intent:
+                continue
+            try:
+                data = json.loads(read_regular(intent))
+            except FileNotFoundError:
+                continue
+            if not isinstance(data, dict):
+                raise ValueError("invalid pending reclaim intent")
+            release = data.get("lane_release_record")
+            if isinstance(release, str):
+                yield release
+    check_deadline()
+
+
+def lane_release_pending(record, *, completing_intent=None):
+    with closing(lane_pending_release_paths(completing_intent=completing_intent)) as paths:
+        return str(record) in paths
+
+
 def lane_cleanup_record(receipt, completing_intent):
     # All names were validated before their durable intents were published.
     # The record is the last thing removed, including during recovery.
     if receipt.get("lane_sandbox_key") and not any(os.path.lexists(p) for p in receipt["lane_release_paths"]):
         record = Path(receipt["lane_release_record"])
         # A failed deletion can leave other tombstones whose live names are gone.
-        for intent in state_root().glob("pending-*.json"):
-            if intent == completing_intent:
-                continue
-            data = json.loads(read_regular(intent))
-            if data.get("lane_release_record") == str(record):
-                return
+        if lane_release_pending(record, completing_intent=completing_intent):
+            return
         try:
             if json.loads(read_regular(record)) != receipt["lane_release_proof"]:
                 return  # A writer has published a newer release for the same key.
@@ -3364,17 +4102,76 @@ def lane_sandboxes(root, jobs_root, summary, *, read_only=False, deadline=None, 
     if error:
         lane_hold(summary, ".workbay-release", "hold_release_invalid", error)
         return
+    pending_releases = None
+    pending_census_hold = None
     for record_path in records:
         key = record_path.stem
         assessment = {"key": key, "excluded_opaque": [], "probes": 0, "dependency_probes": 0, "cap_hit": None}
         summary["lane_sandbox_assessments"].append(assessment)
         try:
-            record = lane_record(record_path, root)
+            if read_only and deadline is not None and time.monotonic() >= deadline:
+                raise Refusal("hold_recovery", "scan_deadline")
             with ExitStack() as stack:
-                lane_locks(root, key, stack, read_only)
+                flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                root_fd = os.open(root, flags)
+                stack.callback(os.close, root_fd)
+                release_dir = record_path.parent.name
+                release_fd = os.open(release_dir, flags, dir_fd=root_fd)
+                stack.callback(os.close, release_fd)
+                if os.fstat(release_fd).st_mode & 0o077:
+                    raise ValueError("release namespace is not private")
+                record, raw, revision = lane_record(record_path, root, release_fd)
+                absent = lane_targets_absent(record, root_fd)
+                lane_locks(root, key, stack, read_only, root_fd=root_fd)
                 # The writer uses these locks too. Do not act on a replaced record.
-                if lane_record(record_path, root) != record:
+                locked_raw, locked_revision = read_regular_snapshot(record_path.name, dir_fd=release_fd)
+                if locked_raw != raw or not same_file_revision(revision, locked_revision):
                     raise Refusal("hold_release_invalid", "release_changed")
+                if not absent and lane_targets_absent(record, root_fd):
+                    raise Refusal("hold_release_invalid", "release_path_changed")
+                # A pending deletion can leave every live name absent while its
+                # tombstone still needs the release for recovery.
+                if absent and read_only:
+                    if pending_releases is None and pending_census_hold is None:
+                        try:
+                            pending_releases = set(lane_pending_release_paths(deadline=deadline))
+                        except Refusal as exc:
+                            pending_census_hold = (exc.kind, str(exc))
+                        except (OSError, ValueError) as exc:
+                            pending_census_hold = ("hold_release_invalid", type(exc).__name__)
+                    if pending_census_hold is not None:
+                        raise Refusal(*pending_census_hold)
+                    pending = str(record_path) in pending_releases
+                else:
+                    pending = absent and lane_release_pending(record_path)
+                if pending:
+                    raise Refusal("hold_recovery", "release_recovery_pending")
+                namespace = os.lstat(release_dir, dir_fd=root_fd)
+                if (not os.path.samestat(root.lstat(), os.fstat(root_fd))
+                        or not os.path.samestat(namespace, os.fstat(release_fd)) or namespace.st_mode & 0o077):
+                    raise Refusal("hold_release_invalid", "release_namespace_changed")
+                current = os.lstat(record_path.name, dir_fd=release_fd)
+                if not stat.S_ISREG(current.st_mode) or not same_file_revision(current, locked_revision):
+                    raise Refusal("hold_release_invalid", "release_changed")
+                if absent:
+                    # Recheck companions under the lane locks after the pending-intent census.
+                    if not lane_targets_absent(record, root_fd):
+                        raise Refusal("hold_release_invalid", "release_path_changed")
+                    if read_only:
+                        assessment.update(decision="absent_target_retirable", reason="release_target_absent")
+                    else:
+                        os.unlink(record_path.name, dir_fd=release_fd)
+                        try:
+                            os.fsync(release_fd)
+                        except OSError as exc:
+                            raise LaneReleaseSyncError(
+                                exc.errno,
+                                f"release directory fsync failed after unlink, durability uncertain ({exc.strerror})",
+                                str(record_path),
+                            ) from exc
+                        assessment.update(decision="retired_absent_target", reason="release_target_absent")
+                        summary["lane_sandbox_release_retired"] += 1
+                    continue
                 hold = lane_assess(record, root, jobs_root, deadline, assessment)
                 if hold:
                     kind, detail = hold
@@ -3443,8 +4240,9 @@ def lane_sandboxes(root, jobs_root, summary, *, read_only=False, deadline=None, 
                 record_path.unlink(missing_ok=True)
                 fsync_dir(record_path.parent)
         except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+            # Post-unlink sync failures must reach the pass error handler.
             # Unexpected termination during deletion must leave intents for recovery.
-            if isinstance(exc, RuntimeError):
+            if isinstance(exc, (LaneReleaseSyncError, RuntimeError)):
                 raise
             lane_hold(summary, key, "hold_release_invalid", type(exc).__name__)
             assessment.update(decision="hold_release_invalid", reason=type(exc).__name__)
@@ -3686,8 +4484,15 @@ def status(
     floor_pct=None,
     unmarked_stale_hours=DEFAULT_UNMARKED_STALE_HOURS,
     extra_scratch_globs=(),
+    tmp_scratch_root="auto",
 ):
-    """Report observed state only; never create state, acquire locks or reclaim."""
+    """Report observed state only; never create state, acquire locks or reclaim.
+
+    ``tmp_scratch_root`` scopes the host-global observations (the /tmp scratch
+    inventory and the lane queue path unit): ``auto`` reaches them only when
+    ``root`` is the invoking user's home, None skips them, a path is explicit.
+    In scope they add ``ephemeral_tmp_scratch`` and ``queue_path_health``.
+    """
     started = time.monotonic()
     root = Path(root or Path.home()).expanduser().resolve()
     sandbox_options = {} if sandbox_root is None else {"sandbox_root": sandbox_root}
@@ -3780,6 +4585,21 @@ def status(
         unmarked_bytes += size
     if idle["errors"] or any(row.get("reason") == "scan_deadline" for row in idle["entries"]):
         alarms.append("idle_retention_scan_incomplete")
+    # Host-global observations run after the shared budget, each on its own allowance.
+    # Out of scope they are absent, exactly as before this arm existed; in scope
+    # every outcome, degraded included, is reported.
+    host_global = {}
+    tmp_root = tmp_scratch_scope(root, tmp_scratch_root)
+    if tmp_root is not None:
+        host_global["ephemeral_tmp_scratch"] = reclaim_ephemeral_tmp_scratch(
+            tmp_root, deadline=time.monotonic() + TMP_SCRATCH_STATUS_SECONDS,
+            unmarked_stale_hours=unmarked_stale_hours,
+        )
+        host_global["queue_path_health"] = check_queue_path_health(time.monotonic() + UNIT_QUERY_TIMEOUT_SECONDS)
+        if host_global["ephemeral_tmp_scratch"]["status"] == "degraded":
+            alarms.append("tmp_scratch_incomplete")
+        if host_global["queue_path_health"]["alarm"]:
+            alarms.append(host_global["queue_path_health"]["alarm"])
     if (last_run or {}).get("lane_sandbox_reclaimed"):
         lane_fields(lanes)
         lanes["lane_sandbox_reclaimed"] = last_run["lane_sandbox_reclaimed"]
@@ -3793,6 +4613,7 @@ def status(
         **lanes,
         **cache_recovery,
         "idle_retention": idle,
+        **host_global,
         "schema": 1,
         "root": str(root),
         **capacity,
@@ -4157,8 +4978,9 @@ def write_last_run(state, summary, trigger, started_at, error=None):
                 )
             },
             **{key: summary[key] for key in
-               ("lane_sandbox_released", "lane_sandbox_reclaimed", "lane_sandbox_holds",
-                "lane_sandbox_assessments", "idle_retention") if key in summary},
+               ("lane_sandbox_released", "lane_sandbox_release_retired", "lane_sandbox_reclaimed", "lane_sandbox_holds",
+                "lane_sandbox_assessments", "idle_retention", "ephemeral_tmp_scratch", "queue_path_health")
+               if key in summary},
             **({"codemap_cache": codemap} if codemap.get("entries") else {}),
             **{key: summary[key] for key in ("starved", "lease_released") if summary.get(key)},
             "error": error,
@@ -4190,6 +5012,7 @@ def apply(
     extra_scratch_globs=(),
     codemap_cache_idle_seconds=DEFAULT_CODEMAP_CACHE_IDLE_SECONDS,
     codemap_cache_max_files=DEFAULT_CODEMAP_CACHE_MAX_FILES,
+    tmp_scratch_root="auto",
 ):
     home = Path(root or Path.home()).expanduser().absolute()
     root = home.resolve()
@@ -4381,6 +5204,18 @@ def apply(
             for totals in idle["categories"].values():
                 summary["reclaimed"] += totals["reclaimed_count"]
                 summary["bytes_freed"] += totals["reclaimed_bytes"]
+            tmp_root = tmp_scratch_scope(home, tmp_scratch_root)
+            if tmp_root is not None:
+                tmp_scratch = summary["ephemeral_tmp_scratch"] = reclaim_ephemeral_tmp_scratch(
+                    tmp_root, apply=True, unmarked_stale_hours=unmarked_stale_hours,
+                    limit=max(0, max_dirs - summary["reclaimed"] - summary["recovered"]
+                              - summary.get("lane_sandbox_reclaimed", {}).get("count", 0)),
+                )
+                summary["reclaimed"] += tmp_scratch["reclaimed_count"]
+                summary["bytes_freed"] += tmp_scratch["reclaimed_bytes"]
+                queue_path = summary["queue_path_health"] = check_queue_path_health()
+                if queue_path["alarm"]:
+                    print("QUEUE_PATH_FAILED " + json.dumps(queue_path, sort_keys=True), file=sys.stderr)
             codemap = summary["codemap_cache"] = reclaim_codemap_cache(
                 home, apply=max_dirs > 0, idle_seconds=codemap_cache_idle_seconds, max_files=codemap_cache_max_files,
             )
@@ -4421,6 +5256,17 @@ def apply(
                 message = "; ".join(f"{row['path']}: {row['reason']}" for row in idle["errors"])
                 if error is None:
                     error = {"type": "idle_retention_failed", "message": message}
+                else:
+                    error["message"] += "; " + message
+                summary["error"] = error
+            tmp_scratch = summary.get("ephemeral_tmp_scratch", {})
+            if tmp_scratch.get("status") == "degraded" and summary["outcome"] == "ok":
+                summary["outcome"] = "degraded"
+            if tmp_scratch.get("errors"):
+                summary["outcome"] = "error"
+                message = "; ".join(f"{row['name']}: {row['reason']}" for row in tmp_scratch["errors"])
+                if error is None:
+                    error = {"type": "tmp_scratch_failed", "message": message}
                 else:
                     error["message"] += "; " + message
                 summary["error"] = error
@@ -4494,6 +5340,12 @@ def main(argv=None):
     host_parser = commands.add_parser("idle-host", help="inventory or reclaim local diagnostic scratch")
     host_parser.add_argument("--root", default="/tmp")  # noqa: S108 - fixed inventory root, no temp files
     host_parser.add_argument("--apply", action="store_true")
+    tmp_parser = commands.add_parser("tmp-scratch", help="inventory or reclaim dead WorkBay /tmp scratch")
+    tmp_parser.add_argument("--root", type=Path, default=TMP_SCRATCH_ROOT, help="scratch root (default /tmp)")
+    tmp_parser.add_argument("--apply", action="store_true", help="reclaim eligible trees (default: inventory only)")
+    tmp_parser.add_argument("--max", type=nonnegative, default=10, help="maximum trees to reclaim per pass")
+    tmp_parser.add_argument("--unmarked-stale-hours", type=positive, default=DEFAULT_UNMARKED_STALE_HOURS,
+                            help="minimum age of an unmarked workbay-run-* tree and its contents (default 48 hours)")
     codemap_parser = commands.add_parser("codemap-cache", help="inventory or reclaim stale codebase-memory cache files")
     codemap_parser.add_argument("--root", default=str(Path.home()), help="home directory containing the cache")
     codemap_mode = codemap_parser.add_mutually_exclusive_group()
@@ -4568,6 +5420,10 @@ def main(argv=None):
         command.add_argument("--extra-scratch-glob", action="append", type=extra_scratch_glob, default=[],
                              help="optional WorkBay scratch path to scan, such as '~/workbay-closeout-authority.*'; "
                              "quote wildcards and repeat for multiple paths")
+    for command in (status_parser, apply_parser):
+        command.add_argument("--tmp-scratch-root", type=tmp_scratch_root_arg, default="auto",
+                             help="root of the /tmp scratch arm and lane queue unit probe: auto (default) "
+                             "reaches /tmp only when --root is the invoking user's home; off skips both")
     for command in (scan_parser, apply_parser, codemap_parser):
         command.add_argument("--codemap-cache-idle-seconds", type=positive, default=DEFAULT_CODEMAP_CACHE_IDLE_SECONDS,
                              help="minimum age for codebase-memory cache files (default 48 hours)")
@@ -4604,6 +5460,12 @@ def main(argv=None):
                 return 0
         elif args.command == "idle-host":
             output = idle_host_retention(args.root, apply=args.apply)
+        elif args.command == "tmp-scratch":
+            output = reclaim_ephemeral_tmp_scratch(args.root, apply=args.apply, limit=args.max,
+                                                   unmarked_stale_hours=args.unmarked_stale_hours)
+            if output["errors"]:
+                print(json.dumps(output, sort_keys=True))
+                return 3
         elif args.command == "codemap-cache":
             output = reclaim_codemap_cache(
                 args.root, apply=args.apply, idle_seconds=args.codemap_cache_idle_seconds,
@@ -4623,6 +5485,7 @@ def main(argv=None):
                 floor_pct=args.floor_pct,
                 unmarked_stale_hours=args.unmarked_stale_hours,
                 extra_scratch_globs=args.extra_scratch_glob,
+                tmp_scratch_root=args.tmp_scratch_root,
             )
             if not args.json:
                 for alarm in output["alarms"]:
@@ -4665,6 +5528,7 @@ def main(argv=None):
                 extra_scratch_globs=args.extra_scratch_glob,
                 codemap_cache_idle_seconds=args.codemap_cache_idle_seconds,
                 codemap_cache_max_files=args.codemap_cache_max_files,
+                tmp_scratch_root=args.tmp_scratch_root,
             )
             output.update(capacity)
             if output["outcome"] == "error" or (output.get("starved") and (trigger == "headroom" or not timer_invocation)):

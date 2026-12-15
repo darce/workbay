@@ -3,6 +3,18 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.70] — 2026-12-15
+
+### Changed
+- Synchronized `mcp-workbay-orchestrator>=0.3.74` floor for WorkBay `v0.2.9`.
+
+## [0.3.69] — 2026-12-15
+
+### Changed
+- Added fail-safe local embeddings degradation (`preferred` policy falls back cleanly when optional embedding dependencies are absent), deterministic continuation preparation, and environment-isolated embedding teardown guards.
+- Hardened lane reaping hotpaths (`worktreeRoot` support, terminal-row and parent-integration cleanup, unlimited alias scanning with 4-state ownership classification, and hotpath latency reductions).
+- Synchronized `workbay-protocol>=0.3.45` and `mcp-workbay-orchestrator>=0.3.73` dependency floors for WorkBay `v0.2.9`.
+
 ## [0.3.68] — 2026-12-11
 
 ### Changed

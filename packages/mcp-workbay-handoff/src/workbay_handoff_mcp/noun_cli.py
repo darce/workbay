@@ -230,8 +230,6 @@ HANDLER_PARAM_EXEMPTIONS: Mapping[str, Mapping[str, str]] = {
 _RUNTIME_FLAGS: tuple[tuple[str, dict[str, Any]], ...] = (
     ("--workspace-root", {"help": "Workspace root directory."}),
     ("--state-dir", {"help": "Explicit handoff state directory."}),
-    ("--current-task-path", {"help": "Explicit CURRENT_TASK.json path."}),
-    ("--dashboard-path", {"help": "Explicit dashboard path."}),
     ("--exports-dir", {"help": "Explicit exports directory."}),
     ("--json", {"action": "store_true", "help": "Emit compact JSON envelope (always enabled for noun commands)."}),
 )

@@ -6,6 +6,27 @@ prose processed when discovery includes `docs`. The policy keeps plans,
 runbooks, source, and test inputs eligible. It takes effect on the next index.
 [Upstream v0.10.8 discovery rules](https://github.com/DeusData/codebase-memory-mcp/blob/v0.10.8/docs/cbmignore.md)
 
+## WorkBay runner profile
+
+The lifecycle `codemap-reindex` runner sends `mode: moderate` when the host
+reports positive physical memory of 8 GiB or less. Moderate filters discovery
+and keeps semantic indexing. The runner reads `SC_PHYS_PAGES` and `SC_PAGE_SIZE`
+through `os.sysconf`. For larger hosts or indeterminate readings, the runner
+omits `mode` and uses the indexer's default.
+
+Set `WORKBAY_CODEMAP_INDEX_MODE=full` or `WORKBAY_CODEMAP_INDEX_MODE=moderate`
+in the runner's environment to select that profile explicitly. An unset or
+unrecognized value uses automatic selection. For example, run a one-off full
+index through the lifecycle runner when the host has enough headroom.
+
+```bash
+WORKBAY_CODEMAP_INDEX_MODE=full .venv/bin/python scripts/workbay_lifecycle codemap-reindex --sha "$(git rev-parse HEAD)" --json
+```
+
+The runner uses one profile per attempt. A memory-budget failure follows the
+existing retry suppression for that target SHA, including when an operator
+changes the profile.
+
 ## Reindex after landing
 
 1. Set the operator's codemap configuration to `auto_watch=false` and restart

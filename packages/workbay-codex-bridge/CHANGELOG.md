@@ -3,6 +3,11 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.38] — 2026-12-15
+
+### Changed
+- Bumped `workbay-codex-bridge` for WorkBay `v0.2.9` public mirror tag synchronization.
+
 ## [0.3.37] — 2026-12-11
 
 ### Changed

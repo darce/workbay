@@ -52,6 +52,7 @@ from workbay_handoff_mcp.codemap_lease import (
     read_reindex_requests,
     release_reindex_lease,
 )
+from workbay_handoff_mcp.host_resources import has_at_most_8_gib
 from workbay_handoff_mcp.shared_schema import connect_handoff_db
 from workbay_handoff_mcp.shared_write_context import acquire_flock, blocking_sleep
 
@@ -154,6 +155,14 @@ def _default_run(
         return subprocess.CompletedProcess(list(argv), proc.returncode, out.read(), err.read())
 
 
+def _index_mode() -> str | None:
+    """Select an explicit profile, or leave the indexer's default in effect."""
+    override = os.environ.get("WORKBAY_CODEMAP_INDEX_MODE")
+    if override in ("full", "moderate"):
+        return override
+    return "moderate" if has_at_most_8_gib() else None
+
+
 def _index_argv(repo_path: Path | str, *, cli_path: str | None = None) -> list[str] | None:
     """Build argv for live-tree index_repository.
 
@@ -163,11 +172,11 @@ def _index_argv(repo_path: Path | str, *, cli_path: str | None = None) -> list[s
     resolved = cli_path if cli_path is not None else _resolve_codemap_cli()
     if not resolved:
         return None
-    body = json.dumps(
-        {"repo_path": str(repo_path)},
-        sort_keys=True,
-        separators=(",", ":"),
-    )
+    params = {"repo_path": str(repo_path)}
+    mode = _index_mode()
+    if mode is not None:
+        params["mode"] = mode
+    body = json.dumps(params, sort_keys=True, separators=(",", ":"))
     return [resolved, "cli", "index_repository", body]
 
 

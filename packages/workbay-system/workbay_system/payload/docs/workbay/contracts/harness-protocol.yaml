@@ -98,6 +98,60 @@ harness_capabilities:
         materialization: copytree
         adopt_materialization: copytree
         notes: "S1/S1b: agy discovers project plugins via .agents/plugins.json pointing at ./.workbay/generated/plugins/workbay-system/effective with include_only: [agy]. Symlinked paths escaping the worktree root and external absolute paths are refused by agy; linked worktrees must materialize effective/agy as a real in-worktree directory copy."
+  permission_projection:
+    # Declarative projection of the semantic permission policy (permission-policy
+    # schema 2) into each harness's native permission surface. A `projected` row is
+    # compiled from the policy; an `unsupported_by_harness` row records a typed reason
+    # so no rule is dropped silently. `supports_tiers` lists the effect tiers emitted
+    # natively; any other tier is left to the harness default.
+    rows:
+      - harness_key: claude-code
+        status: projected
+        target_scope: repo
+        target_path: .claude/settings.json
+        auto_sync_on_install: true
+        rule_syntax: "mcp__<server>__<tool> | Bash(<cmd>) | Write(<glob>) | Edit(<glob>)"
+        supports_tiers: [deny, ask, allow]
+        unsupported_reason: null
+      - harness_key: agy-cli
+        status: projected
+        target_scope: user_home
+        target_path: "~/.gemini/antigravity-cli/settings.json"
+        auto_sync_on_install: false
+        sync_command: "workbay permissions sync --harness agy --apply"
+        rule_syntax: "mcp(<server>/<tool>) | command(<cmd>) | write_file(<glob>) | edit_file(<glob>)"
+        supports_tiers: [deny, ask, allow]
+        unsupported_reason: null
+      - harness_key: cursor
+        status: projected
+        target_scope: repo_or_user_home
+        target_path: .cursor/cli.json
+        auto_sync_on_install: false
+        sync_command: "workbay permissions sync --harness cursor --apply"
+        rule_syntax: "Mcp(<server>:<tool>) | Shell(<cmd>)"
+        supports_tiers: [deny, allow]
+        unsupported_reason: null
+      - harness_key: codex
+        status: unsupported_by_harness
+        target_scope: repo
+        target_path: .codex/config.toml
+        auto_sync_on_install: false
+        supports_tiers: []
+        unsupported_reason: no_per_tool_mcp_approval_granularity
+      - harness_key: vscode
+        status: unsupported_by_harness
+        target_scope: user_home
+        target_path: null
+        auto_sync_on_install: false
+        supports_tiers: []
+        unsupported_reason: no_repo_declarative_mcp_allowlist
+      - harness_key: grok
+        status: unsupported_by_harness
+        target_scope: repo
+        target_path: .grok/
+        auto_sync_on_install: false
+        supports_tiers: []
+        unsupported_reason: no_declarative_mcp_permission_surface
 
 cold_start:
   shared_steps:
@@ -211,10 +265,6 @@ branch_isolation:
   # directory; ignored-untracked generated projections remain local
   # per-checkout state and do not hard-block normal control-plane use.
   state_dirty_surfaces:
-    - pattern: "CURRENT_TASK.json"
-      reason: "Machine-readable active-task snapshot must not be dirty on main post-merge"
-    - pattern: "DASHBOARD.txt"
-      reason: "Human-readable dashboard render must not be dirty on main post-merge"
     - pattern: ".task-state/handoff.db"
       reason: "Handoff database file must not be dirty on main post-merge"
     - pattern: ".task-state/handoff.db-shm"
@@ -246,10 +296,6 @@ branch_isolation:
       reason: "Generated agentic artifacts can update on main"
     - pattern: "docs/tasks/archive/**"
       reason: "Archived task snapshots stay editable on main"
-    - pattern: "DASHBOARD.txt"
-      reason: "Dashboard artifact is regenerated on main"
-    - pattern: "CURRENT_TASK.json"
-      reason: "Current-task snapshot is regenerated on main"
     - pattern: ".claude/settings.json"
       reason: "Operator config stays editable on main under MAINT-* tasks"
     - pattern: ".claude/settings.hooks.json"
@@ -271,8 +317,6 @@ python_api_fallback:
     - review_runs
     - record_event
     - render_handoff
-    - generate_current_task_md
-    - generate_dashboard_md
     - integrity_check
     - set_handoff_state
     - switch_task

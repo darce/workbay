@@ -51,7 +51,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, cast
 
 from workbay_protocol.reasoning_effort import ModelId
 
@@ -697,7 +697,7 @@ class GateTierDecision:
         }
 
 
-def _line_count(value: object) -> int | None:
+def _nonnegative_int(value: object) -> int | None:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         return None
     return value
@@ -774,7 +774,7 @@ def classify_gate_tier(
         elif normalized not in non_regular:
             non_regular.append(normalized)
 
-    added, deleted = _line_count(added_lines), _line_count(deleted_lines)
+    added, deleted = _nonnegative_int(added_lines), _nonnegative_int(deleted_lines)
     line_delta = None if added is None or deleted is None else added + deleted
     if line_delta is None:
         reasons.append("line_delta_unknown")
@@ -862,24 +862,111 @@ def classify_gate_tier(
     )
 
 
-def state_machine_audit_is_clean(report: object) -> bool | None:
-    """``True`` only for a ``workbay audit-state-machines --json`` pass with an explicit empty findings list.
+def state_machine_audit_is_clean(report: object, *, changed_paths: Sequence[str] | None = None) -> bool | None:
+    """Read a legacy or coverage-aware ``workbay audit-state-machines --json`` verdict.
 
-    ``False`` for an explicit fail or a pass that carries findings; ``None`` for
-    anything unrecognisable, including a pass whose ``findings`` is absent or
-    not a list (an omitted list is not evidence of zero findings).
+    Coverage-aware passes must account for every supplied changed path.
+    Malformed reports return ``None``.
     """
+    try:
+        from workbay_protocol import state_machine_audit
+    except ImportError:
+        pass
+    else:
+        validate_report = getattr(state_machine_audit, "state_machine_audit_is_clean_report", None)
+        if validate_report is not None:
+            return cast(bool | None, validate_report(report, changed_paths=changed_paths))
+
+    # Compatibility with protocol versions predating the shared validator.
     if not isinstance(report, Mapping):
         return None
-    status = report.get("status")
-    if status == "fail":
-        return False
-    if status != "pass":
+    versioned = "report_schema" in report
+    if versioned and report["report_schema"] != "workbay/state-machine-audit-report@2":
         return None
+    status = report.get("status")
+    if not isinstance(status, str):
+        return None
+    verdict = {"pass": True, "fail": False, "incomplete_coverage": False}.get(status)
+    if verdict is not True:
+        return verdict
     findings = report.get("findings")
     if not isinstance(findings, list):
         return None
-    return not findings
+    if findings:
+        return False
+
+    coverage_fields = {
+        "coverage_complete",
+        "eligible_paths",
+        "analyzed_paths",
+        "unsupported_paths",
+        "failed_paths",
+        "exempt_paths",
+        "declaration_only_paths",
+        "deleted_paths",
+        "adapter_coverage",
+    }
+    scanned = report.get("scanned_files", [])
+    if not isinstance(scanned, list) or any(not isinstance(path, str) for path in scanned):
+        return None
+    if versioned:
+        if not (coverage_fields | {"scanned_files"}).issubset(report):
+            return None
+    elif coverage_fields.isdisjoint(report):
+        return True
+
+    coverage_complete = report.get("coverage_complete")
+    if not isinstance(coverage_complete, bool):
+        return None
+
+    analyzed = report.get("analyzed_paths", scanned)
+    eligible = report.get("eligible_paths", analyzed)
+    deleted = report.get("deleted_paths", [])
+    for paths in (eligible, analyzed, deleted):
+        if not isinstance(paths, list) or any(not isinstance(path, str) for path in paths):
+            return None
+
+    unsupported = report.get("unsupported_paths", [])
+    failed = report.get("failed_paths", [])
+    exempt = report.get("exempt_paths", [])
+    declaration_only = report.get("declaration_only_paths", [])
+    adapters = report.get("adapter_coverage", [])
+    if any(not isinstance(items, list) for items in (unsupported, failed, exempt, declaration_only, adapters)):
+        return None
+    dispositions = [*exempt, *declaration_only]
+    if any(not isinstance(item, Mapping) for item in dispositions):
+        return None
+    if not coverage_complete or unsupported or failed:
+        return False
+
+    analyzed_set = set(analyzed)
+    if any(len(paths) != len(analyzed_set) or set(paths) != analyzed_set for paths in (eligible, analyzed, scanned)):
+        return False
+
+    failed_total = analyzed_total = 0
+    for adapter in adapters:
+        if not isinstance(adapter, Mapping):
+            return None
+        failed_count = _nonnegative_int(adapter.get("failed_count"))
+        analyzed_count = _nonnegative_int(adapter.get("analyzed_count"))
+        if failed_count is None or analyzed_count is None:
+            return None
+        failed_total += failed_count
+        analyzed_total += analyzed_count
+    if failed_total or (adapters and analyzed_total != len(analyzed_set)):
+        return False
+    if analyzed_total and not {"eligible_paths", "analyzed_paths", "scanned_files"}.issubset(report):
+        return False
+
+    if changed_paths is None:
+        return True
+    covered_paths = analyzed_set.union(deleted)
+    for disposition in dispositions:
+        path = disposition.get("path")
+        if not isinstance(path, str):
+            return None
+        covered_paths.add(path)
+    return all(PurePosixPath(path).as_posix() in covered_paths for path in changed_paths)
 
 
 # ---------------------------------------------------------------------------

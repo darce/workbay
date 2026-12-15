@@ -30,7 +30,6 @@ from .review_findings_support import (
     _normalize_source_task_refs,
     _validate_impact_origin,
     _validate_review_mode_or_envelope,
-    _write_current_task_md_for_active_context,
     cast_details,
 )
 from .shared_primitives import (
@@ -487,7 +486,6 @@ def _record_review_finding_impl(
         row = conn.execute(
             "SELECT * FROM review_findings WHERE task_ref = ? AND finding_id = ?", (resolved_task_ref, finding_id)
         ).fetchone()
-        _write_current_task_md_for_active_context(conn, resolved_task_ref)
         data: dict[str, object] = {"finding": _row_to_dict(row)}
         if existing is not None and str(existing["status"]) != FindingStatus.OPEN.value:
             data["reopened"] = True
@@ -1203,7 +1201,6 @@ def batch_record_review_findings(
             session=session,
             findings=canonical_findings,
         )
-        _write_current_task_md_for_active_context(conn, resolved_task_ref)
         task_revision = _current_task_revision(conn, resolved_task_ref)
         first_id = None
         if results:
@@ -1420,7 +1417,6 @@ def merge_review_findings(
                 target_task_ref=target,
                 session=effective_session,
             )
-        _write_current_task_md_for_active_context(conn, resolved_task_ref)
         task_revision = _current_task_revision(conn, resolved_task_ref)
 
     return _envelope(

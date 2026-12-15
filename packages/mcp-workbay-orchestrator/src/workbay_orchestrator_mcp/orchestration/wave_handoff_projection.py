@@ -22,7 +22,6 @@ from typing import Any
 from workbay_handoff_mcp import api as handoff
 from workbay_handoff_mcp.config import RuntimeConfig
 from workbay_handoff_mcp.lanes_api import get_lane
-from workbay_protocol import resolve_env_alias
 
 from workbay_orchestrator_mcp import lanes
 
@@ -335,9 +334,7 @@ def project_wave_journal_to_handoff(
         with ExitStack() as locks:
             with wave_journal.open_journal_store(store_path, repo=repo, read_only=True) as conn:
                 if not dry_run:
-                    config = RuntimeConfig.for_repo(
-                        repo, current_task_path=resolve_env_alias("WORKBAY_HANDOFF_CURRENT_TASK_PATH")
-                    )
+                    config = RuntimeConfig.for_repo(repo)
                     locks.enter_context(_projection_lock(config.state_dir))
                 states, evidence = _read_wave(conn, result)
             if config is not None and not result.errors and states:

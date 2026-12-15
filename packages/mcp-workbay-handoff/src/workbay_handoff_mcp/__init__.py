@@ -88,11 +88,6 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "ReviewFindingDetails": (".core", "ReviewFindingDetails"),
     "TokenUsage": (".core", "TokenUsage"),
     "WriteActor": (".core", "WriteActor"),
-    "DashboardContext": (".dashboard_rendering", "DashboardContext"),
-    "DashboardExtension": (".dashboard_rendering", "DashboardExtension"),
-    "DashboardSection": (".dashboard_rendering", "DashboardSection"),
-    "clear_dashboard_extensions": (".dashboard_rendering", "clear_dashboard_extensions"),
-    "register_dashboard_extension": (".dashboard_rendering", "register_dashboard_extension"),
     "ReviewKind": (".enums", "ReviewKind"),
     "ReviewScopeSource": (".enums", "ReviewScopeSource"),
     "orientation_read_boundary": (".orientation_reads", "orientation_read_boundary"),
@@ -190,22 +185,9 @@ class _LazyExportPackage(ModuleType):
 sys.modules[__name__].__class__ = _LazyExportPackage
 
 
-def generate_current_task_md(task_ref: str | None = None, write_file: bool = True) -> dict:
-    """Backward-compatible alias for rendering CURRENT_TASK.json."""
-    return __getattr__("render_handoff")(kind="current_task", task_ref=task_ref, write_file=write_file)
-
-
-def generate_dashboard_md(write_file: bool = True) -> dict:
-    """Backward-compatible alias for rendering DASHBOARD.txt."""
-    return __getattr__("render_handoff")(kind="dashboard", write_file=write_file)
-
-
 __all__ = [
     "__version__",
     "TASK_REF_RE",
-    "DashboardContext",
-    "DashboardExtension",
-    "DashboardSection",
     "BranchMismatchError",
     "CompactionRecord",
     "CompactionSettings",
@@ -229,7 +211,6 @@ __all__ = [
     "backfill_blocker_lane_ids",
     "build_handoff_mcp",
     "build_write_actor",
-    "clear_dashboard_extensions",
     "close_slice",
     "compact_session",
     "configure_runtime",
@@ -238,11 +219,8 @@ __all__ = [
     "export_handoff_state",
     "extract_plan_id",
     "format_suggested_branch_name",
-    "generate_current_task_md",
-    "generate_dashboard_md",
     "orientation_read_boundary",
     "render_handoff",
-    "register_dashboard_extension",
     "get_archived_task",
     "get_artifact",
     "get_compaction",

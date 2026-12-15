@@ -5,6 +5,29 @@ Lifted from `_worktree_drift.py` so multiple hooks (PreToolUse drift
 guard, SessionStart / UserPromptSubmit advisory) can resolve the active
 task identity from the same source of truth without duplicating the
 `workbay_handoff_mcp` import dance and the canonicalization logic.
+
+Fast path: a read-only stdlib ``sqlite3`` query against ``handoff.db``
+(``_try_load_active_task_from_db``). It never imports the handoff package and
+never creates, writes or schema-touches ``handoff.db`` itself (``?mode=ro`` URI
+plus ``PRAGMA query_only=ON``). Opening a WAL-mode database read-only may still
+create SQLite's ``-wal`` / ``-shm`` sidecar files next to it; that is SQLite's
+shared-memory protocol, not a write to the database. When the query cannot
+answer confidently, including on any unexpected non-lock error, it returns
+``None`` and ``_load_active_task`` falls through to the authoritative
+handoff-package probe.
+
+Lock contention is the exception: a locked/busy database answers
+``handoff_probe_locked`` at once, without importing ``workbay_handoff_mcp``,
+rather than paying the multi-second import against the same lock [NDM-02].
+This module only reports the token. Whether an edit may proceed under lock is
+policy in ``_worktree_drift.py`` (``_PROBE_ERRORS_ALLOW``).
+
+Python floor: these hooks run under bare ``python3`` with a 3.9 floor, so this
+module must not use 3.10+ syntax or stdlib (``match``, ``zip(strict=)``,
+runtime ``X | Y`` unions, ...). The handoff and protocol packages need newer
+interpreters, so below their floors they are neither put on sys.path nor
+imported, and the fallback answers ``handoff_unavailable`` instead of crashing
+[API-09].
 """
 
 from __future__ import annotations
@@ -18,6 +41,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from collections.abc import Sequence
 from contextlib import redirect_stdout
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -71,17 +95,34 @@ def _resolve_protocol_src() -> Path | None:
     return None
 
 
+# Interpreter floors of the monorepo packages put on sys.path below, pinned to
+# their pyproject ``requires-python``. Hooks start under a 3.9 floor. Below a
+# package's floor its import fails with TypeError / SyntaxError (for example
+# ``dataclass(slots=True)``), not ImportError, and crashes callers whose degrade
+# paths only expect ImportError (``_load_handoff_exports``,
+# ``_protocol.validate_event``). So a tree stays off sys.path for an interpreter
+# its package does not support, and the import is never attempted [API-09].
+_PROTOCOL_MIN_PYTHON = (3, 11)
+_HANDOFF_MIN_PYTHON = (3, 12)
+
+
 def _ensure_handoff_import_paths() -> None:
-    """Insert monorepo src trees so bare python3 can import the handoff package."""
-    protocol_src = _resolve_protocol_src()
-    if protocol_src is not None:
-        protocol_str = str(protocol_src)
-        if protocol_str not in sys.path:
-            sys.path.insert(0, protocol_str)
-    package_src = _resolve_package_src()
-    package_str = str(package_src)
-    if package_str not in sys.path:
-        sys.path.insert(0, package_str)
+    """Insert monorepo src trees so bare python3 can import the handoff package.
+
+    Each tree is inserted only when the running interpreter meets its package's
+    floor (``_PROTOCOL_MIN_PYTHON`` / ``_HANDOFF_MIN_PYTHON``). Below it, the
+    lazy imports raise ImportError and degrade the way an absent package does.
+    """
+    if sys.version_info >= _PROTOCOL_MIN_PYTHON:
+        protocol_src = _resolve_protocol_src()
+        if protocol_src is not None:
+            protocol_str = str(protocol_src)
+            if protocol_str not in sys.path:
+                sys.path.insert(0, protocol_str)
+    if sys.version_info >= _HANDOFF_MIN_PYTHON:
+        package_str = str(_resolve_package_src())
+        if package_str not in sys.path:
+            sys.path.insert(0, package_str)
 
 
 PACKAGE_SRC = _resolve_package_src()
@@ -89,35 +130,51 @@ PROTOCOL_SRC = _resolve_protocol_src()
 
 _ensure_handoff_import_paths()
 
-# CURRENT_TASK.json workspace-summary schema emitted by the handoff writer.
-_SNAPSHOT_SCHEMA_VERSION = 2
-# Bound on how long a content-fresh snapshot may be trusted [RES-08]. This is
-# defence in depth, not the invalidation key: the identity fields this module
-# reads are covered exactly by the handoff_state fingerprint, and the payload
-# fields by the projection mtime, so a snapshot satisfying both terms is
-# correct for everything read here no matter its age. The window covers only
-# inputs those two terms cannot enumerate. It is deliberately generous: the
-# snapshot is rewritten by handoff writes rather than by hook invocations, so
-# a short window expires during any lull in write traffic and forces the
-# handoff-package fallback this cache exists to avoid -- seconds of wall time
-# under load, against a much tighter harness timeout.
-_SNAPSHOT_MAX_STALENESS_SECONDS = 900.0
-# Wall-clock budget for the handoff-package fallback when the snapshot is
-# absent or unusable. A Python import cannot be preempted in-process, so this
+# Wall-clock budget for the handoff-package fallback when the read-only DB
+# probe cannot answer. A Python import cannot be preempted in-process, so this
 # is observability rather than a hard interrupt: the probe still returns its
 # answer, but over-budget paths set probe_error so the cold path is not silent
 # [OBS-08]. Overridable via WORKBAY_HANDOFF_FALLBACK_BUDGET_S (seconds).
 _HANDOFF_FALLBACK_BUDGET_S = 1.0
 _HANDOFF_FALLBACK_BUDGET_ENV = "WORKBAY_HANDOFF_FALLBACK_BUDGET_S"
-# Live task statuses for snapshot fast-path selection. Mirrors
+# Live task statuses for DB fast-path selection. Mirrors
 # workbay_handoff_mcp.shared_primitives.LIVE_ACTIVE_STATUSES — hooks cannot
 # import the handoff package under the bare interpreter, so this is a local
 # pin of the same three-element tuple.
 _LIVE_ACTIVE_STATUSES: tuple[str, ...] = ("in_progress", "review", "blocked")
-# Terminal task statuses for snapshot fast-path clean-negatives. Mirrors the
-# handoff_state CHECK set minus the live statuses above — only ``done`` is
-# terminal; hooks cannot import the handoff package, so this is a local pin.
-_TERMINAL_TASK_STATUSES: tuple[str, ...] = ("done",)
+
+# handoff.db location. Mirrors workbay_protocol.state_layout (legacy layout:
+# nonblank WORKBAY_HANDOFF_STATE_DIR, relative overrides anchored at the
+# primary worktree, else ``<primary>/.task-state``) plus HANDOFF_DB_FILENAME;
+# hooks cannot import workbay_protocol under the bare interpreter [DATA-14].
+_HANDOFF_STATE_DIR_ENV = "WORKBAY_HANDOFF_STATE_DIR"
+_DEFAULT_STATE_DIRNAME = ".task-state"
+_HANDOFF_DB_FILENAME = "handoff.db"
+# SQLite busy timeout for the read-only probe. Lock contention past this bound
+# answers handoff_probe_locked instead of stalling the hook [NDM-02][PERF-08].
+_DB_PROBE_TIMEOUT_S = 1.0
+_LANE_ID_ENV = "WORKBAY_LANE_ID"
+_ACTIVE_TASK_PIN_ENV = "WORKBAY_HANDOFF_ACTIVE_TASK"
+# Live handoff rows. The predicates are SQL literals, never bound parameters:
+# SQLite uses a partial index only when it can prove the query WHERE implies the
+# index WHERE, and ``status != 'done'`` is the literal guard of
+# idx_handoff_state_active_status. Without it the planner falls back to a full
+# SCAN of handoff_state [PERF-08]. The IN list must equal _LIVE_ACTIVE_STATUSES.
+_ACTIVE_ROWS_SQL = (
+    "SELECT task_ref, status, target_branch, target_worktree_path, task_plan_path "
+    "FROM handoff_state "
+    "WHERE status != 'done' AND status IN ('in_progress', 'review', 'blocked')"
+)
+# Non-terminal lanes carrying WORKBAY_LANE_ID, newest first. Mirrors
+# workbay_handoff_mcp.shared_primitives._resolve_lane_bound_task_ref; the NOT IN
+# literal equals enums.TERMINAL_LANE_STATUSES and is the guard of the partial
+# idx_worktree_lanes_active_status. The live-task join is applied in Python
+# against the rows read by _ACTIVE_ROWS_SQL on the same connection.
+_LANE_TASK_REFS_SQL = (
+    "SELECT task_ref FROM worktree_lanes "
+    "WHERE lane_id = ? AND status NOT IN ('closed', 'closed_stale', 'merged') "
+    "ORDER BY updated_at DESC, id DESC"
+)
 
 
 def _handoff_fallback_budget_s() -> float:
@@ -156,11 +213,18 @@ class ActiveTaskContext:
     # without string-matching sentences [OBS-08].
     probe_error: str | None = None
     # Additive identity classification: only an explicit successful empty
-    # identity response establishes "none". All unproven cases stay unknown.
+    # identity response (package probe) or a verified zero-live-row handoff.db
+    # read (DB fast path) establishes "none". All unproven cases stay unknown.
     identity_state: Literal["registered", "none", "unknown"] = "unknown"
 
 
 def _load_handoff_exports() -> tuple[Any, Any, Any, Any] | None:
+    if sys.version_info < _HANDOFF_MIN_PYTHON:
+        # Below the package floor the import cannot succeed, and a copy reached
+        # some other way (PYTHONPATH, a .pth link) would raise TypeError rather
+        # than ImportError. Unavailable, exactly like an absent package [API-09].
+        # On supported interpreters a broken package still raises: fail closed.
+        return None
     try:
         module = importlib.import_module("workbay_handoff_mcp")
     except ImportError:
@@ -222,6 +286,7 @@ def _empty_context(
     *,
     probe_error: str | None = None,
     resolution_note: str | None = None,
+    identity_state: Literal["registered", "none", "unknown"] = "unknown",
 ) -> ActiveTaskContext:
     return ActiveTaskContext(
         task_ref=None,
@@ -231,21 +296,28 @@ def _empty_context(
         task_plan_path=None,
         resolution_note=resolution_note,
         probe_error=probe_error,
+        identity_state=identity_state,
     )
+
+
+def _is_sqlite_lock_contention(exc: BaseException) -> bool:
+    """True for a transient SQLite locked/busy OperationalError [CARD-10]."""
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    detail = str(exc).lower()
+    return "locked" in detail or "busy" in detail
 
 
 def _context_from_task_entry(
     entry: dict[str, Any],
     primary: str,
-    *,
-    resolution_note: str | None = None,
 ) -> ActiveTaskContext | None:
-    """Build a context from a per-task projection / active payload.
+    """Build a context from a ``handoff_state`` row mapping.
 
     Returns a populated context only for live statuses (see
     ``_LIVE_ACTIVE_STATUSES``). A non-live or unrecognised status is not a
-    confident snapshot answer — returns None so the caller falls through to
-    the authoritative handoff probe rather than emitting a clean negative.
+    confident answer — returns None so the caller falls through to the
+    authoritative handoff probe rather than emitting a clean negative.
     """
     status = entry.get("status")
     if status not in _LIVE_ACTIVE_STATUSES:
@@ -260,369 +332,185 @@ def _context_from_task_entry(
     return ActiveTaskContext(
         task_ref=str(task_ref) if isinstance(task_ref, str) and task_ref else None,
         target_worktree=(
-            str(target_worktree_path)
-            if isinstance(target_worktree_path, str) and target_worktree_path
-            else None
+            str(target_worktree_path) if isinstance(target_worktree_path, str) and target_worktree_path else None
         ),
-        target_branch=(
-            str(target_branch)
-            if isinstance(target_branch, str) and target_branch
-            else None
-        ),
+        target_branch=(str(target_branch) if isinstance(target_branch, str) and target_branch else None),
         primary_worktree=primary,
-        task_plan_path=(
-            str(task_plan_path)
-            if isinstance(task_plan_path, str) and task_plan_path
-            else None
-        ),
-        resolution_note=resolution_note,
+        task_plan_path=(str(task_plan_path) if isinstance(task_plan_path, str) and task_plan_path else None),
+        resolution_note=None,
         probe_error=None,
         identity_state="registered" if isinstance(task_ref, str) and task_ref else "unknown",
     )
 
 
-def _scan_workspace_ambiguous_tasks(
-    tasks: list[Any],
+def _handoff_db_path(primary: str) -> Path | None:
+    """Locate handoff.db for ``primary`` the way ``RuntimeConfig.for_repo`` does.
+
+    Honors a nonblank ``WORKBAY_HANDOFF_STATE_DIR`` (``~`` expanded, relative
+    values anchored at the primary worktree), else ``<primary>/.task-state``.
+    Lexical only: no file probes here. Returns None when the override cannot
+    be expanded (unresolvable ``~user``) so the caller falls through.
+    """
+    raw = (os.environ.get(_HANDOFF_STATE_DIR_ENV) or "").strip()
+    try:
+        state_dir = Path(raw).expanduser() if raw else Path(_DEFAULT_STATE_DIRNAME)
+    except RuntimeError:
+        return None
+    if not state_dir.is_absolute():
+        state_dir = Path(primary) / state_dir
+    return state_dir / _HANDOFF_DB_FILENAME
+
+
+def _read_live_rows(db_path: Path, lane_id: str) -> tuple[list[dict[str, Any]], list[str]]:
+    """Read live handoff rows (and lane bindings) over one read-only handle.
+
+    Never creates, writes or schema-touches ``handoff.db`` itself: the caller
+    checks ``is_file()`` first, the URI carries ``mode=ro``, and ``PRAGMA
+    query_only`` rejects any write on the handle. On a WAL-mode database SQLite
+    may still create the ``-wal`` / ``-shm`` sidecars to serve a read-only
+    open; the database file's bytes and mtime are untouched.
+    ``WORKBAY_LANE_ID`` lookups reuse the same handle inside one deferred read
+    transaction, so the lane rows and the live rows they are joined against
+    come from the same committed state (the authoritative resolver gets that
+    from a single JOIN). Errors propagate to the caller, which classifies them;
+    the read transaction is discarded by ``close()``.
+    """
+    uri = f"{db_path.resolve().as_uri()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=_DB_PROBE_TIMEOUT_S)
+    try:
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("BEGIN")
+        cursor = conn.execute(_ACTIVE_ROWS_SQL)
+        columns = [column[0] for column in cursor.description]
+        # Plain zip: ``strict=`` is 3.10+ and the hook floor is 3.9 [API-09],
+        # so B905 cannot be honoured here. sqlite3 rows always match
+        # cursor.description in length.
+        live_rows = [dict(zip(columns, row)) for row in cursor.fetchall()]  # noqa: B905
+        lane_task_refs: list[str] = []
+        if lane_id:
+            lane_task_refs = [str(row[0]) for row in conn.execute(_LANE_TASK_REFS_SQL, (lane_id,)).fetchall() if row[0]]
+    finally:
+        conn.close()
+    return live_rows, lane_task_refs
+
+
+def _select_live_row(
+    live_rows: Sequence[dict[str, Any]],
+    lane_task_refs: Sequence[str],
     workspace_root: Path,
     primary: str,
 ) -> ActiveTaskContext | None:
-    """Select among workspace_ambiguous tasks[] for this worktree.
+    """Apply the hook resolution order to rows read from handoff.db.
 
-    Prefer a live match (``_LIVE_ACTIVE_STATUSES``: in_progress, review,
-    blocked) over any terminal match. Two live matches for the same worktree,
-    or no match at all, are not confident snapshot answers: return None so the
-    caller falls through to the handoff probe.
+    Mirrors ``resolve_active_task_ref_ex`` / ``_resolve_workspace_handoff_row``
+    for every case it can answer without git or the handoff package, and
+    returns None (fall through to the authoritative probe) for the rest:
 
-    When multiple live tasks exist in the workspace but exactly one matches
-    this worktree, carry ``resolution_note`` so the drift guard's ambiguity
-    fallback valve can stand down instead of blocking against a guessed
-    row [OBS-01][D5].
+    1. ``WORKBAY_LANE_ID``: the newest non-terminal lane whose task is live.
+       An unbound lane falls through to the next step, never hard-fails.
+    2. ``WORKBAY_HANDOFF_ACTIVE_TASK``: the pinned live row. A pin naming no
+       live row returns None so the authoritative probe classifies it.
+    3. No live rows: a verified clean negative, ``identity_state="none"``.
+    4. One live row: that row, wherever it points.
+    5. Several live rows: exact match on the git toplevel only. Callers pass
+       ``workspace_root`` as ``git rev-parse --show-toplevel`` (see
+       ``_workspace_root``); the unique row whose canonical
+       ``target_worktree_path`` equals that canonical toplevel answers. There
+       is no prefix / ancestor tier: a row whose target merely contains or sits
+       under the toplevel does not match here. No exact match, several exact
+       matches, or an uncanonicalizable root return None, and the authoritative
+       resolver (cwd tier, prefix tier, on-main MAINT demotion, tiebreak)
+       answers instead.
     """
-    try:
-        want = str(Path(workspace_root).expanduser().resolve(strict=False))
-    except (RuntimeError, OSError, ValueError, TypeError):
-        # Unusable snapshot outcome: fall through rather than emit a terminal
-        # probe_error that short-circuits the authoritative probe [OBS-08].
-        return None
+    by_ref = {row["task_ref"]: row for row in live_rows if isinstance(row.get("task_ref"), str) and row["task_ref"]}
+    for task_ref in lane_task_refs:
+        lane_row = by_ref.get(task_ref)
+        if lane_row is not None:
+            return _context_from_task_entry(lane_row, primary)
 
-    live_matches: list[dict[str, Any]] = []
-    terminal_matches: list[dict[str, Any]] = []
-    for entry in tasks:
-        if not isinstance(entry, dict):
-            continue
-        entry_path = entry.get("target_worktree_path")
-        if not isinstance(entry_path, str) or not entry_path:
-            continue
-        # expanduser can raise RuntimeError for an unresolvable ~user prefix;
-        # one malformed entry must not abort the whole scan [CON-11][D6].
-        try:
-            canonical = _canonical_target_worktree(entry_path)
-        except (RuntimeError, OSError, ValueError, TypeError):
-            continue
-        if canonical is None or canonical != want:
-            continue
-        status = entry.get("status")
-        if status in _LIVE_ACTIVE_STATUSES:
-            live_matches.append(entry)
-        elif status in _TERMINAL_TASK_STATUSES:
-            terminal_matches.append(entry)
-        else:
-            # Unrecognised status must never contribute to a clean negative —
-            # fall through so the authoritative probe answers [OBS-08].
+    pinned = os.environ.get(_ACTIVE_TASK_PIN_ENV, "").strip()
+    if pinned:
+        pinned_row = by_ref.get(pinned)
+        if pinned_row is None:
             return None
+        return _context_from_task_entry(pinned_row, primary)
 
-    # Env-bound identity is authoritative over worktree-path selection.
-    # A lane binding can never be proven from the snapshot (no lane field),
-    # so fall through whenever WORKBAY_LANE_ID is set [OBS-08][finding 9944].
-    lane_id = os.environ.get("WORKBAY_LANE_ID", "").strip()
-    if lane_id:
-        return None
-    active_pin = os.environ.get("WORKBAY_HANDOFF_ACTIVE_TASK", "").strip()
+    if not live_rows:
+        return _empty_context(primary, probe_error=None, identity_state="none")
+    if len(live_rows) == 1:
+        return _context_from_task_entry(live_rows[0], primary)
 
-    if len(live_matches) > 1:
-        # Ambiguous live rows are not a confident snapshot answer — fall through.
+    want = _canonical_target_worktree(str(workspace_root))
+    if want is None:
         return None
-    if len(live_matches) == 1:
-        entry = live_matches[0]
-        if active_pin:
-            # Serve only when the selected entry agrees with the env pin;
-            # otherwise the DB resolver would answer a different task.
-            task_ref = entry.get("task_ref")
-            if not isinstance(task_ref, str) or task_ref != active_pin:
-                return None
-        # Multi-task workspace: keep the ambiguity valve alive so drift can
-        # fall back when the env allows it, and stay fail-closed when
-        # WORKBAY_GUARD_AMBIGUITY_FALLBACK disables the valve [OBS-01][D5].
-        note: str | None = None
-        if not _ambiguity_fallback_disabled():
-            note = (
-                "snapshot_workspace_ambiguous: selected by target_worktree_path "
-                "match among multiple live tasks"
-            )
-        return _context_from_task_entry(entry, primary, resolution_note=note)
-    if terminal_matches:
-        # Projection status is stale-capable (file lag vs DB). An affirmative
-        # clean negative here fails open when the DB still has a live row —
-        # fall through so the authoritative probe answers [OBS-08][finding 9984].
-        return None
-    # Tasks present but none name this worktree — not a confident snapshot
-    # answer; fall through to the authoritative probe.
+    matches: list[dict[str, Any]] = []
+    for row in live_rows:
+        target = row.get("target_worktree_path")
+        if not isinstance(target, str) or not target:
+            continue
+        # One unresolvable path (e.g. ``~nosuchuser``) must not abort the
+        # scan; _canonical_target_worktree answers None for it [CON-11].
+        if _canonical_target_worktree(target) == want:
+            matches.append(row)
+    if len(matches) == 1:
+        return _context_from_task_entry(matches[0], primary)
     return None
 
 
-def _handoff_content_revision(db_path: Path) -> str | None:
-    """Short fingerprint of handoff_state content, or None when unreadable.
-
-    Composite of COUNT(*), SUM(revision), and MAX(updated_at) over
-    ``handoff_state``. That triple discriminates an insert, a revision-bump
-    update, and a delete. Opened read-only via a file URI with ``mode=ro``
-    and a small timeout; stdlib ``sqlite3`` only — hooks must never import
-    the handoff package [RES-08][OBS-08].
-
-    Counterpart: workbay_handoff_mcp.current_task_rendering._handoff_content_revision
-    — both copies must define the fingerprint identically. Hooks cannot import
-    the handoff package, so this helper is intentionally duplicated.
-    """
-    try:
-        uri = Path(db_path).resolve().as_uri() + "?mode=ro"
-        con = sqlite3.connect(uri, uri=True, timeout=1.0)
-    except (sqlite3.Error, OSError, ValueError):
-        return None
-    try:
-        try:
-            row = con.execute(
-                "SELECT COUNT(*), COALESCE(SUM(revision), 0), MAX(updated_at) "
-                "FROM handoff_state"
-            ).fetchone()
-        except sqlite3.Error:
-            return None
-    finally:
-        con.close()
-    if row is None:
-        return None
-    count, sum_rev, max_updated = row
-    return f"{int(count)}:{int(sum_rev)}:{max_updated if max_updated is not None else ''}"
-
-
-def _handoff_db_authority_mtime(
-    db_path: Path,
-    projection_dir: Path | None = None,
-) -> float | None:
-    """Newest mtime among handoff.db, -wal/-shm, and projection JSONs, or None.
-
-    Under WAL mode a committed write updates the ``-wal`` sidecar while the
-    main database file mtime can stay unchanged until checkpoint. The
-    authority timestamp is therefore the newest mtime among whichever of the
-    three DB files exist, plus the newest mtime among ``*.json`` files in
-    ``projection_dir`` when that directory is provided. Returns None when none
-    exist (undefined authority).
-
-    Counterpart: workbay_handoff_mcp.current_task_rendering._handoff_db_authority_mtime
-    — both copies must define the timestamp identically. Hooks cannot import
-    the handoff package, so this helper is intentionally duplicated.
-    """
-    mtimes: list[float] = []
-    for path in (
-        db_path,
-        Path(str(db_path) + "-wal"),
-        Path(str(db_path) + "-shm"),
-    ):
-        try:
-            mtimes.append(path.stat().st_mtime)
-        except FileNotFoundError:
-            continue
-    if projection_dir is not None:
-        try:
-            if projection_dir.is_dir():
-                for entry in projection_dir.iterdir():
-                    if not entry.is_file() or entry.suffix != ".json":
-                        continue
-                    try:
-                        mtimes.append(entry.stat().st_mtime)
-                    except FileNotFoundError:
-                        continue
-        except OSError:
-            raise
-    if not mtimes:
-        return None
-    return max(mtimes)
-
-
-def _snapshot_fresh_enough(snapshot_path: Path, payload: dict[str, Any]) -> bool:
-    """Return True when CURRENT_TASK.json may be used as a cache answer.
-
-    Consistency model [DATA-01][RES-08]: when the payload carries a non-empty
-    string ``authority_content_revision``, freshness requires all three of:
-    (1) the observed ``handoff_state`` fingerprint equals the stamp (observed
-    None is not-fresh [OBS-08]); (2) the snapshot mtime is at least as new as
-    the newest projection JSON under ``authority_projection_dir`` (missing dir
-    or no JSON files impose no constraint; unstattable projection contents
-    answer not-fresh [OBS-08]); (3) the snapshot is no older than
-    ``_SNAPSHOT_MAX_STALENESS_SECONDS`` (bounds inputs the fingerprint cannot
-    enumerate, e.g. live compaction_advisory). handoff.db / -wal / -shm mtimes
-    never participate in this branch: peers and the read-only fingerprint probe
-    itself advance those sidecars without content change [RES-08].
-
-    When the stamp is absent (legacy snapshots written before this field),
-    keep the mtime rule exactly as before: snapshot mtime against the newest
-    mtime among the db, -wal/-shm sidecars, and projection JSON files named by
-    ``authority_db_path`` + ``authority_projection_dir``. No subprocess, no
-    package import. When either authority field is missing/empty/non-string,
-    the authority is newer than the snapshot, or mtimes cannot be determined,
-    return False so the caller falls through to the handoff probe
-    [REVHOO-RED-01]. Do not re-derive a hardcoded db path [DATA-01].
-
-    A completely absent authority (no main file, no sidecars, no projection
-    JSON) is not evidence of freshness: ``.task-state/`` is disposable, so
-    serving an arbitrarily old CURRENT_TASK.json when authority is gone fails
-    open. Return False so the caller falls through [OBS-08][finding 9943].
-    A partially-initialised state (main file absent but ``-wal`` present)
-    also answers not-fresh rather than computing an authority.
-    When the payload names an authority database path and that path does not
-    exist, and neither write-ahead sidecar (``-wal`` / ``-shm``) exists,
-    answer not-fresh even if projection JSON files survive: those projections
-    must never silently become the authority on their own [OBS-08].
-    """
-    stamped = payload.get("authority_content_revision")
-    if isinstance(stamped, str) and stamped:
-        db_raw = payload.get("authority_db_path")
-        if not isinstance(db_raw, str) or not db_raw:
-            return False
-        observed = _handoff_content_revision(Path(db_raw))
-        if observed is None or observed != stamped:
-            return False
-        try:
-            snap_mtime = snapshot_path.stat().st_mtime
-        except OSError:
-            return False
-        if (time.time() - snap_mtime) > _SNAPSHOT_MAX_STALENESS_SECONDS:
-            return False
-        proj_raw = payload.get("authority_projection_dir")
-        if isinstance(proj_raw, str) and proj_raw:
-            projection_dir = Path(proj_raw)
-            try:
-                if projection_dir.is_dir():
-                    proj_mtimes: list[float] = []
-                    for entry in projection_dir.iterdir():
-                        if not entry.is_file() or entry.suffix != ".json":
-                            continue
-                        try:
-                            proj_mtimes.append(entry.stat().st_mtime)
-                        except FileNotFoundError:
-                            continue
-                        except OSError:
-                            return False
-                    if proj_mtimes and snap_mtime < max(proj_mtimes):
-                        return False
-            except OSError:
-                return False
-        return True
-
-    # Legacy path: no stamp → mtime rule (sidecars included) unchanged.
-    try:
-        snap_mtime = snapshot_path.stat().st_mtime
-    except OSError:
-        return False
-    db_raw = payload.get("authority_db_path")
-    proj_raw = payload.get("authority_projection_dir")
-    if not isinstance(db_raw, str) or not db_raw:
-        return False
-    if not isinstance(proj_raw, str) or not proj_raw:
-        return False
-    db_path = Path(db_raw)
-    projection_dir = Path(proj_raw)
-    try:
-        main_missing = not db_path.exists()
-    except OSError:
-        return False
-    if main_missing:
-        # Partial init (main gone, -wal/-shm present) is already not-fresh.
-        # Named main absent with neither sidecar must also be not-fresh so
-        # surviving projection files cannot collapse into a false authority
-        # [OBS-08].
-        return False
-    try:
-        authority = _handoff_db_authority_mtime(db_path, projection_dir)
-    except OSError:
-        return False
-    if authority is None:
-        # Fully absent authority is not freshness — fall through [finding 9943].
-        return False
-    return snap_mtime >= authority
-
-
-def _try_load_active_task_from_snapshot(
+def _try_load_active_task_from_db(
     workspace_root: Path,
 ) -> ActiveTaskContext | None:
-    """Answer from CURRENT_TASK.json when it can; None when it cannot.
+    """Answer from a read-only stdlib sqlite3 query, or None when it cannot.
 
-    Handles the three shapes the writer emits (``single``, ``none``,
-    ``workspace_ambiguous``). Missing or unusable snapshots return None so the
-    caller falls through to the handoff package. Only a confident snapshot
-    answer (resolved task, clean negative for a finished worktree task, or
-    shape=none) returns an ActiveTaskContext. Unusable outcomes must not emit
-    a terminal ``probe_error`` context that short-circuits the authoritative
-    probe: that wedge hard-blocks primary-checkout edits under the drift guard.
+    Hook fast path [PERF-08]: opens ``handoff.db`` with ``?mode=ro`` and
+    ``PRAGMA query_only=ON`` and never imports the handoff package. Returns a
+    context only for a confident answer (see ``_select_live_row``). Returns
+    None — fall through to the authoritative handoff probe — when the primary
+    worktree is unresolvable, the database file is absent (it is never created
+    here [DATA-14]), the file is unreadable / not bootstrapped / corrupt, the
+    rows do not identify one task, or the read or selection raises anything
+    other than SQLite lock contention. The fast path is an optimisation, so it
+    must never crash the fail-closed guard that calls it [API-09].
 
-    The snapshot is a freshness-checked cache, not an authority that replaces
-    the handoff probe: when the DB authority timestamp is newer (or
-    unstattable) this returns None so the caller falls through [REVHOO-RED-01].
+    Lock contention is the exception: a locked/busy database answers
+    ``probe_error="handoff_probe_locked"`` at once, without falling through and
+    without importing ``workbay_handoff_mcp``, because the fallback is a
+    multi-second package import that would hit the same lock against the
+    harness hook timeout [NDM-02][OBS-08]. The token reports contention; it
+    does not decide the edit. ``_worktree_drift.py`` owns that policy and
+    currently allowlists it.
     """
     primary = _primary_workspace_root(workspace_root)
     if primary is None:
         # Identity could not resolve a primary worktree (import degrade, layout
-        # unknown). Do not fabricate an anchor and treat shape=none as a clean
-        # negative: that composition fails OPEN when handoff.db is also missing
-        # (identity-degrade/missing-DB). Fall through to the handoff probe so a
+        # unknown). Do not fabricate an anchor: fall through so a
         # could-not-determine path carries probe_error rather than silence.
         return None
-
-    snapshot_path = Path(primary) / "CURRENT_TASK.json"
-    try:
-        raw = snapshot_path.read_text(encoding="utf-8")
-    except FileNotFoundError:
+    db_path = _handoff_db_path(primary)
+    if db_path is None:
         return None
+    try:
+        if not db_path.is_file():
+            return None
     except OSError:
-        # Unreadable snapshot is not evidence about the task — fall through.
         return None
-
+    lane_id = (os.environ.get(_LANE_ID_ENV) or "").strip()
     try:
-        parsed = json.loads(raw)
-    except (json.JSONDecodeError, ValueError, TypeError):
+        live_rows, lane_task_refs = _read_live_rows(db_path, lane_id)
+        return _select_live_row(live_rows, lane_task_refs, workspace_root, primary)
+    except sqlite3.Error as exc:
+        if _is_sqlite_lock_contention(exc):
+            # Fail fast: no fallback, no package import [NDM-02].
+            return _empty_context(primary, probe_error="handoff_probe_locked")
+        # Not bootstrapped, corrupt, schema skew: the authoritative probe owns
+        # those answers.
         return None
-
-    if not isinstance(parsed, dict):
+    except Exception:
+        # Anything else (OSError, interpreter skew such as a TypeError, a bug)
+        # is could-not-determine. Fall through to the authoritative probe; a
+        # TypeError escaping here would crash the fail-closed drift guard,
+        # whose call site only classifies ValueError [API-09].
         return None
-
-    if not _snapshot_fresh_enough(snapshot_path, parsed):
-        # Stale, pre-authority, or unstattable cache → fall through.
-        return None
-
-    # Unrecognised schema is not a confident answer — fall through.
-    if parsed.get("schema_version") != _SNAPSHOT_SCHEMA_VERSION:
-        return None
-
-    shape = parsed.get("shape")
-    if shape == "none":
-        return _empty_context(primary, probe_error=None)
-
-    if shape == "single":
-        active = parsed.get("active")
-        if not isinstance(active, dict):
-            return None
-        return _context_from_task_entry(active, primary)
-
-    if shape == "workspace_ambiguous":
-        tasks = parsed.get("tasks")
-        if not isinstance(tasks, list):
-            return None
-        try:
-            return _scan_workspace_ambiguous_tasks(tasks, workspace_root, primary)
-        except (KeyError, TypeError, ValueError, RuntimeError):
-            return None
-
-    # Unrecognised shape value is not a confident answer — fall through.
-    return None
 
 
 def _with_over_budget_probe_error(result: ActiveTaskContext) -> ActiveTaskContext:
@@ -710,10 +598,8 @@ def _load_active_task_via_handoff(workspace_root: Path) -> ActiveTaskContext:
         # must not hard-block every Edit/Write [CARD-10]. Unrecognised / other
         # exceptions stay handoff_probe_failed (still blocking) [AGT-10].
         probe_error = "handoff_probe_failed"
-        if isinstance(exc, sqlite3.OperationalError):
-            detail = str(exc).lower()
-            if "locked" in detail or "busy" in detail:
-                probe_error = "handoff_probe_locked"
+        if _is_sqlite_lock_contention(exc):
+            probe_error = "handoff_probe_locked"
         return ActiveTaskContext(
             task_ref=None,
             target_worktree=None,
@@ -739,10 +625,7 @@ def _load_active_task_via_handoff(workspace_root: Path) -> ActiveTaskContext:
             data = parsed.get("data")
             if isinstance(data, dict) and isinstance(data.get("error"), str):
                 error = data.get("error")
-        if isinstance(error, str) and (
-            "Ambiguous active task" in error
-            or "No active task in handoff_state" in error
-        ):
+        if isinstance(error, str) and ("Ambiguous active task" in error or "No active task in handoff_state" in error):
             # Return a probe_error token rather than raise: evaluate_payload
             # would convert ValueError into an unconditional block, and
             # ambiguous active task is a recurring recoverable state (make
@@ -785,21 +668,11 @@ def _load_active_task_via_handoff(workspace_root: Path) -> ActiveTaskContext:
     return ActiveTaskContext(
         task_ref=str(task_ref) if isinstance(task_ref, str) and task_ref else None,
         target_worktree=(
-            str(target_worktree_path)
-            if isinstance(target_worktree_path, str) and target_worktree_path
-            else None
+            str(target_worktree_path) if isinstance(target_worktree_path, str) and target_worktree_path else None
         ),
-        target_branch=(
-            str(target_branch)
-            if isinstance(target_branch, str) and target_branch
-            else None
-        ),
+        target_branch=(str(target_branch) if isinstance(target_branch, str) and target_branch else None),
         primary_worktree=str(runtime.workspace_root),
-        task_plan_path=(
-            str(task_plan_path)
-            if isinstance(task_plan_path, str) and task_plan_path
-            else None
-        ),
+        task_plan_path=(str(task_plan_path) if isinstance(task_plan_path, str) and task_plan_path else None),
         resolution_note=resolution_note,
         probe_error=None,
         identity_state=(
@@ -853,23 +726,20 @@ def _load_bounded_handoff(workspace_root: Path, deadline: float) -> ActiveTaskCo
     return failed_context("handoff_probe_failed")
 
 
-def _load_active_task(
-    workspace_root: Path, *, edit_deadline: float | None = None
-) -> ActiveTaskContext:
-    # Cheap snapshot cache first (freshness-checked against handoff.db); never
-    # import the package when the snapshot already answered — including clean
-    # negatives for a finished worktree task. Stale/missing snapshot → None
-    # and fall through to the probe [REVHOO-RED-01].
-    snapshot = _try_load_active_task_from_snapshot(workspace_root)
-    if snapshot is not None:
-        return snapshot
+def _load_active_task(workspace_root: Path, *, edit_deadline: float | None = None) -> ActiveTaskContext:
+    # Read-only handoff.db query first; never import the package when it
+    # answered — including a verified clean negative and the fail-fast
+    # handoff_probe_locked token. None (no DB, unbootstrapped, ambiguous,
+    # unexpected non-lock error) falls through to the authoritative probe
+    # [PERF-08][NDM-02].
+    fast = _try_load_active_task_from_db(workspace_root)
+    if fast is not None:
+        return fast
 
     if edit_deadline is not None:
-        return _load_bounded_handoff(
-            workspace_root, min(edit_deadline, _handoff_fallback_budget_s())
-        )
+        return _load_bounded_handoff(workspace_root, min(edit_deadline, _handoff_fallback_budget_s()))
 
-    # Absent/unusable snapshot: measure the whole handoff fallback (import +
+    # DB probe could not answer: measure the whole handoff fallback (import +
     # get_handoff_state). Cannot preempt an in-process import, so over-budget
     # is observability rather than a hard interrupt [OBS-08].
     started = time.monotonic()

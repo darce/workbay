@@ -484,6 +484,26 @@ run)
         exec 9>.gate.lock
         flock -n 9 || { echo 'remote-gate: gate busy (another run holds the clone lock)' >&2; exit 75; }
         git checkout -qf ${sha} || exit 1
+        # A competing checkout can invalidate a running gate even while this
+        # process owns the lock. Never publish success for a mixed revision.
+        gate_root=\"\$PWD\"
+        gate_head_log=\"\$gate_root/.git/logs/HEAD\"
+        gate_log_size() {
+            if [ -f \"\$gate_head_log\" ]; then
+                wc -c < \"\$gate_head_log\"
+            else
+                echo absent
+            fi
+        }
+        gate_start_size=\$(gate_log_size) || exit 1
+        require_gate_checkout() {
+            gate_head=\$(git -C \"\$gate_root\" rev-parse --verify HEAD) &&
+                gate_size=\$(gate_log_size) &&
+                [ \"\$gate_head\" = '${sha}' ] &&
+                [ \"\$gate_size\" = \"\$gate_start_size\" ] && return 0
+            echo 'remote-gate: checkout changed during validation, discard results' >&2
+            exit 1
+        }
         # .pytest_cache and the venv stamp survive the clean so warm runs reuse them.
         git clean -fdq -e .venv -e .venv-handoff -e ${CLONE_SENTINEL} -e .gate.lock \
             -e .pytest_cache -e .remote-gate-venv-stamp || exit 1
@@ -529,6 +549,7 @@ ${REMOTE_VENV_SYNC}
         rg_lean_check='${REMOTE_LEAN_CHECK}'
         overall=0
         for t in ${targets[*]}; do
+            require_gate_checkout
             echo \"=== \$t ===\"
             # lean-check is run by this script, not make; any other target is a make target.
             set -- make \"\$t\"
@@ -542,6 +563,7 @@ ${REMOTE_VENV_SYNC}
                 PATH=\"\$PWD/.venv/bin:\$HOME/.local/bin:\$HOME/.elan/bin:\$PATH\" \
                 \"\$@\"
             rc=\$?
+            require_gate_checkout
             echo \"EXIT=\$rc (\$t)\"
             [ \"\$rc\" -eq 0 ] || overall=1
         done

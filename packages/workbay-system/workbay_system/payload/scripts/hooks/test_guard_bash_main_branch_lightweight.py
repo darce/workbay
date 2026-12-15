@@ -1,9 +1,7 @@
-"""internal: regression coverage for the Bash main-branch surface.
+"""Regression coverage for Bash main-branch enforcement and checkout probes.
 
-The implementation note goal is a contract-pinning slice with no behaviour edit to
-``guard-bash-main-branch.py`` itself. We prove three claims by driving
-the hook as a subprocess against a tmp repo that mirrors the production
-contract:
+Drive the hook as a subprocess against temporary repositories that use the
+production contract:
 
 - **Plain branch creation is allowed.** ``git checkout -b
   feature/internal-03-smoke`` from a main worktree must exit 0 — the
@@ -32,6 +30,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -74,9 +73,13 @@ def main_repo(tmp_path: Path) -> Path:
     return repo
 
 
-def _invoke(repo: Path, command: str) -> subprocess.CompletedProcess[str]:
-    payload = {"toolName": "Bash", "toolInput": {"command": command}}
+def _invoke(repo: Path, command: str, *, workdir: Path | None = None) -> subprocess.CompletedProcess[str]:
+    tool_input = {"command": command}
+    if workdir is not None:
+        tool_input["workdir"] = str(workdir)
+    payload = {"toolName": "Bash", "toolInput": tool_input}
     env = os.environ.copy()
+    env["WORKBAY_TERMINAL_GUARD_RECORD"] = f"{shlex.quote(sys.executable)} -c pass"
     return subprocess.run(
         [sys.executable, str(HOOK_SCRIPT)],
         cwd=repo,
@@ -153,6 +156,68 @@ def test_rm_on_protected_code_file_still_blocked(main_repo: Path) -> None:
 def test_read_only_command_not_blocked(main_repo: Path) -> None:
     proc = _invoke(main_repo, "git status --porcelain")
     assert proc.returncode == 0, proc.stderr
+
+
+def _git_starts(trace: Path) -> list[list[str]]:
+    events = (json.loads(line) for line in trace.read_text().splitlines())
+    return [event["argv"] for event in events if event["event"] == "start"]
+
+
+@pytest.mark.parametrize("explicit_workdir", [False, True])
+def test_read_only_command_uses_one_checkout_probe(
+    main_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, explicit_workdir: bool
+) -> None:
+    trace = tmp_path / "git-trace.jsonl"
+    monkeypatch.setenv("GIT_TRACE2_EVENT", str(trace))
+
+    proc = _invoke(main_repo, "git status --short", workdir=main_repo.resolve() if explicit_workdir else None)
+
+    assert proc.returncode == 0, proc.stderr
+    starts = _git_starts(trace)
+    assert len(starts) == 1, starts
+
+
+def test_distinct_session_checkout_keeps_its_own_probe_and_write_scan(
+    main_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    linked = (tmp_path / "linked").resolve()
+    _git("worktree", "add", "-qb", "feature/selected", str(linked), cwd=main_repo)
+    trace = tmp_path / "git-trace.jsonl"
+    with monkeypatch.context() as env:
+        env.setenv("GIT_TRACE2_EVENT", str(trace))
+        proc = _invoke(main_repo, "git status --short", workdir=linked)
+
+    assert proc.returncode == 0, proc.stderr
+    starts = _git_starts(trace)
+    assert len(starts) == 2, starts
+
+    protected = main_repo / "packages/foo/bar.py"
+    proc = _invoke(main_repo, f"echo x > {shlex.quote(str(protected))}", workdir=linked)
+    assert proc.returncode == 2, proc.stderr
+    assert f"checkout {main_repo.resolve()}" in proc.stderr
+
+
+@pytest.mark.parametrize("unborn", [False, True], ids=["detached", "unborn"])
+def test_unresolved_revision_still_checks_branch_and_blocks_write(
+    main_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unborn: bool
+) -> None:
+    if unborn:
+        _git("switch", "--orphan", "master", cwd=main_repo)
+        _seed_contract(main_repo)
+    else:
+        _git("switch", "--detach", cwd=main_repo)
+    trace = tmp_path / "git-trace.jsonl"
+    monkeypatch.setenv("GIT_TRACE2_EVENT", str(trace))
+
+    proc = _invoke(main_repo, "echo x > packages/foo/bar.py")
+
+    assert proc.returncode == 2, proc.stderr
+    label = "master" if unborn else "detached HEAD"
+    assert label in proc.stderr
+    starts = _git_starts(trace)
+    # Discovery, the fallback branch check, and the independent write-path check.
+    assert len(starts) == 3, starts
+    assert starts[1][-2:] == ["branch", "--show-current"]
 
 
 def test_pytest_invocation_not_blocked(main_repo: Path) -> None:

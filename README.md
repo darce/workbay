@@ -108,7 +108,7 @@ your repo. The helper script expands the multi-package git closure so you do
 not list member subdirectories by hand:
 
 ```bash
-REF=v0.1.55   # needs a mirror tag that ships scripts/install-workbay-cli.sh
+REF=v0.2.8   # needs a mirror tag that ships scripts/install-workbay-cli.sh
 curl -fsSL "https://raw.githubusercontent.com/darce/workbay/${REF}/scripts/install-workbay-cli.sh" \
   | bash -s -- "$REF"
 workbay install --target /path/to/your/repo --remote-ref "$REF"
@@ -117,8 +117,8 @@ workbay install --target /path/to/your/repo --remote-ref "$REF"
 From a monorepo or mirror checkout of the same tag:
 
 ```bash
-./scripts/install-workbay-cli.sh v0.1.55
-workbay install --target /path/to/your/repo --remote-ref v0.1.55
+./scripts/install-workbay-cli.sh v0.2.8
+workbay install --target /path/to/your/repo --remote-ref v0.2.8
 ```
 
 On locked-down hosts that need the full runtime package list written out,
@@ -451,9 +451,9 @@ or the Claude plugin path. You do not name component packages one at a time.
 
 | You want to… | Command |
 | --- | --- |
-| Install the CLI from a tag | `./scripts/install-workbay-cli.sh v0.1.55` (or the curl one-liner above) |
-| Install or upgrade the overlay in a repo | `workbay install --target . --remote-ref v0.1.55` |
-| Install via bootstrap CLI | `workbay-bootstrap install --target . --remote-ref v0.1.55` |
+| Install the CLI from a tag | `./scripts/install-workbay-cli.sh v0.2.8` (or the curl one-liner above) |
+| Install or upgrade the overlay in a repo | `workbay install --target . --remote-ref v0.2.8` |
+| Install via bootstrap CLI | `workbay-bootstrap install --target . --remote-ref v0.2.8` |
 | Track `main` or a fork ref | `workbay install --target . --remote-ref <ref>` |
 
 The component trees (`workbay-protocol`, `mcp-workbay-handoff`,

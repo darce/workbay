@@ -42,6 +42,13 @@ WIRED_HOOKS: tuple[tuple[str, str], ...] = (
 # test, both out of scope for this slice.
 
 
+@pytest.fixture(autouse=True)
+def isolated_hook_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Stop resolves the compaction policy before validating the event. Keep
+    # every hook in this suite off the checkout's real handoff database.
+    monkeypatch.setenv("WORKBAY_HANDOFF_STATE_DIR", str(tmp_path / ".task-state"))
+
+
 def _run_hook(script: str, payload: dict, *, strict: bool) -> subprocess.CompletedProcess:
     env = os.environ.copy()
     if strict:

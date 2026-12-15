@@ -34,7 +34,7 @@ from workbay_orchestrator_mcp import lanes as _lanes
 from workbay_orchestrator_mcp.lanes_support import TERMINAL_LANE_STATUSES
 from workbay_orchestrator_mcp.orchestration import host_reservation_client as _host_reservation_client
 from workbay_orchestrator_mcp.orchestration import lane_status as _lane_status
-from workbay_orchestrator_mcp.orchestration import wave_scheduler
+from workbay_orchestrator_mcp.orchestration import wave_scheduler, worktree_root
 from workbay_orchestrator_mcp.orchestration._env import resolve_lane_python
 from workbay_orchestrator_mcp.orchestration.lane_test_cmd import classify_test_cmd, requires_ui_test_browser
 from workbay_orchestrator_mcp.orchestration.offload_timeout_ssot import (
@@ -604,23 +604,6 @@ plan_cursor = _lanes.plan_cursor
 # Additional tools that belong to the orchestration surface
 get_latest_slice_review_packet = _lanes.get_latest_slice_review_packet
 
-
-def _register_dashboard_extensions() -> None:
-    """Register orchestrator-side dashboard extensions at module load time.
-
-    Late-binding imports per rg-014: ``workbay_handoff_mcp`` symbols are
-    imported inside this function, not at module top level.
-    """
-    from workbay_handoff_mcp.dashboard_rendering import register_dashboard_extension  # noqa: PLC0415
-
-    from workbay_orchestrator_mcp.orchestration.dashboard_extension import (  # noqa: PLC0415
-        lane_worker_extension,
-    )
-
-    register_dashboard_extension(lane_worker_extension)
-
-
-_register_dashboard_extensions()
 
 # One sentence for the MCP tool description and run_offload_pass.__doc__.
 # The contract test reads both; a second copy would drift.
@@ -1210,12 +1193,98 @@ def _worker_paths() -> dict[str, Path]:
     }
 
 
+class _LaneOmittedFromManifest(FileNotFoundError):
+    """The task manifest was read successfully and has no entry for this lane."""
+
+
 def _worker_lane_config(task_ref: str, lane_id: str) -> dict[str, Any]:
     lane_manifest = _import_orchestration_module("lane_manifest")
     lane = lane_manifest.get_lane_config(task_ref, lane_id, orchestrator_root=str(get_runtime_config().workspace_root))
     if not isinstance(lane, dict):
-        raise RuntimeError(f"Lane '{lane_id}' is not defined in the manifest for task '{task_ref}'.")
+        raise _LaneOmittedFromManifest(f"Lane '{lane_id}' is not defined in the manifest for task '{task_ref}'.")
     return lane
+
+
+def _resolve_lane_base_ref(
+    *, primary_repo: Path, task_ref: str, lane_id: str, lane_row: Mapping[str, Any] | None
+) -> str | None:
+    """Resolve the creation base only for a planned lane."""
+    if lane_row is None or lane_row.get("status") != "planned":
+        return None
+    row_branch = lane_row.get("branch")
+    if not isinstance(row_branch, str) or not row_branch.strip():
+        return None
+    row_branch = row_branch.strip()
+    lane_branch = row_branch.removeprefix("refs/heads/")
+    try:
+        lane_manifest = _import_orchestration_module("lane_manifest")
+        manifest = lane_manifest.load_manifest(task_ref, orchestrator_root=str(primary_repo))
+    except FileNotFoundError:
+        manifest_path = lane_manifest.manifest_dir(orchestrator_root=str(primary_repo)) / f"{task_ref}.json"
+        if os.path.lexists(manifest_path):
+            return None
+    except (OSError, RuntimeError, ValueError) as exc:
+        _logger.warning("cannot resolve creation base task_ref=%s lane_id=%s: %s", task_ref, lane_id, exc)
+        return None
+    else:
+        lanes = manifest.get("lanes") if isinstance(manifest, Mapping) else None
+        lane = lanes.get(lane_id) if isinstance(lanes, Mapping) else None
+        if not isinstance(lane, Mapping):
+            return None
+        manifest_branch = lane.get("branch")
+        manifest_path = lane.get("worktree_path")
+        row_path = lane_row.get("worktree_path")
+        if not isinstance(manifest_branch, str) or manifest_branch.strip() != row_branch:
+            return None
+        if not isinstance(manifest_path, str) or not manifest_path.strip():
+            return None
+        if not isinstance(row_path, str) or not row_path.strip():
+            return None
+        try:
+            expanded = worktree_root.expand_lane_path(manifest_path, orchestrator_root=primary_repo)
+            if Path(expanded).expanduser().resolve() != Path(row_path).expanduser().resolve():
+                return None
+        except (OSError, RuntimeError, ValueError):
+            return None
+        if "base_sha" in lane or "base_sha" in manifest:
+            pin = lane.get("base_sha", manifest.get("base_sha"))
+            sha = pin.strip() if isinstance(pin, str) else ""
+            return sha if re.fullmatch(r"[0-9a-fA-F]{40}", sha) and sha != lane_branch else None
+        integration_branch = manifest.get("integration_branch")
+        base = integration_branch.strip() if isinstance(integration_branch, str) else ""
+        return base if base and base.removeprefix("refs/heads/") != lane_branch else None
+
+    try:
+        with core._get_db_connection() as conn:
+            target = conn.execute("SELECT target_branch FROM handoff_state WHERE task_ref = ?", (task_ref,)).fetchone()
+    except (OSError, RuntimeError, sqlite3.Error) as exc:
+        _logger.warning("cannot read creation base task_ref=%s lane_id=%s: %s", task_ref, lane_id, exc)
+        return None
+    target_branch = str(target[0] or "").strip() if target is not None else ""
+    if target_branch and target_branch.removeprefix("refs/heads/") != lane_branch:
+        return target_branch
+    return "main" if lane_branch != "main" else None
+
+
+def _execution_mode_policy_root(worktree_path: Path, primary_root: Path) -> Path:
+    lane_worktree = _import_orchestration_module("lane_worktree")
+    try:
+        if (worktree_path / ".workbay-bootstrap.json").is_file() and lane_worktree._is_git_worktree(worktree_path):
+            args = ("rev-parse", "--path-format=absolute", "--git-common-dir")
+            checkout = lane_worktree._git(worktree_path, *args, timeout=5)
+            primary = lane_worktree._git(primary_root, *args, timeout=5)
+            if checkout.returncode == primary.returncode == 0:
+                checkout_dir = Path(checkout.stdout.removesuffix("\n"))
+                primary_dir = Path(primary.stdout.removesuffix("\n"))
+                if (
+                    checkout_dir.is_absolute()
+                    and primary_dir.is_absolute()
+                    and checkout_dir.resolve(strict=True) == primary_dir.resolve(strict=True)
+                ):
+                    return worktree_path
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        _logger.warning("cannot verify lane execution policy root %s: %s", worktree_path, exc)
+    return primary_root
 
 
 def _stamp_rematerialized_payload(
@@ -1921,11 +1990,43 @@ def worker_start(
     paths = _worker_paths()
     try:
         backend_registry = _import_orchestration_module("backend_registry")
+        lane_worktree = _import_orchestration_module("lane_worktree")
         offload_profiles = _import_orchestration_module("offload_profiles")
-        lane = _worker_lane_config(task_ref, lane_id)
         worker_daemon_ctl = _import_orchestration_module("worker_daemon_ctl")
     except RuntimeError as exc:
         return core._json_response({"ok": False, "error": str(exc)})
+
+    lane_row_for_pin: dict[str, Any] | None = None
+    try:
+        with core._get_db_connection() as conn:
+            lane_row_for_pin = _lanes._get_lane_row(conn, task_ref, lane_id)
+    except Exception:  # noqa: BLE001 — a manifest-backed worker can still start without a row for routing
+        pass
+    planned = lane_row_for_pin is not None and lane_row_for_pin.get("status") == "planned"
+    try:
+        lane = _worker_lane_config(task_ref, lane_id)
+    except FileNotFoundError as exc:
+        if planned and isinstance(exc, _LaneOmittedFromManifest):
+            return core._json_response(
+                {
+                    "ok": False,
+                    "outcome": lane_worktree.OUTCOME_WORKTREE_UNRECOVERABLE,
+                    "failure_kind": lane_worktree.FAILURE_BASE_REF_UNRESOLVABLE,
+                    "error": str(exc),
+                }
+            )
+        if lane_row_for_pin is None or lane_row_for_pin.get("status") not in {"planned", "active", "blocked", "review"}:
+            return core._json_response({"ok": False, "error": str(exc)})
+        lane = lane_row_for_pin
+    except (OSError, RuntimeError, ValueError) as exc:  # Includes malformed manifest JSON.
+        return core._json_response(
+            {
+                "ok": False,
+                "outcome": lane_worktree.OUTCOME_WORKTREE_UNRECOVERABLE,
+                "failure_kind": lane_worktree.FAILURE_BASE_REF_UNRESOLVABLE,
+                "error": str(exc),
+            }
+        )
 
     worktree_path = Path(str(lane.get("worktree_path") or "")).expanduser().resolve()
     # Rematerialization stamp; set only after ensure_lane_worktree runs below
@@ -1962,12 +2063,6 @@ def worker_start(
     # candidate as explicit arg > manifest pin > lane row > execution-mode
     # default (same helper as run_offload_pass / manage_worker start). Explicit
     # local backends under remote_only refuse with typed remote_required.
-    lane_row_for_pin: dict[str, Any] | None = None
-    try:
-        with core._get_db_connection() as conn:
-            lane_row_for_pin = _lanes._get_lane_row(conn, task_ref, lane_id)
-    except Exception:  # noqa: BLE001 — row optional for pin order; never block spawn
-        lane_row_for_pin = None
     candidate_backend, pin_meta = _resolve_admission_backend_candidate(
         backend,
         task_ref=task_ref,
@@ -1979,7 +2074,7 @@ def worker_start(
     _pin_lookup_error = pin_meta.get("pin_lookup_error")
     resolved_backend, remote_required_error = offload_profiles.resolve_offload_backend_for_execution_mode(
         candidate_backend,
-        repo_root=worktree_path,
+        repo_root=_execution_mode_policy_root(worktree_path, paths["workspace_root"]),
     )
     if remote_required_error is not None:
         return core._json_response(
@@ -2011,9 +2106,6 @@ def worker_start(
     # C-D1: actionability MUST precede the lane-worktree guard so a non-actionable
     # lane (even with a missing/unrecoverable worktree) still refuses with
     # no_actionable_work rather than worktree_unrecoverable.
-    # Intended asymmetry vs _run_offload_pass_impl: spawn edge refuses empty
-    # inboxes before rebuild; pass edge rebuilds first because the engine needs
-    # a checkout and evaluates actionability inside the pass. [REF-26]
     worker_daemon = _import_orchestration_module("worker_daemon")
     try:
         lane_state = worker_daemon.poll_lane_state(
@@ -2089,11 +2181,25 @@ def worker_start(
         # LANE WORKTREE RE-MATERIALIZATION CONTRACT v1: after actionability + admission,
         # ensure_lane_worktree owns present-vs-missing (strict non-worktree refusal is
         # live for production callers — not short-circuited on exists()). [ARCH-13] [RES-19]
-        lane_worktree = _import_orchestration_module("lane_worktree")
+        base_ref = _resolve_lane_base_ref(
+            primary_repo=paths["workspace_root"], task_ref=task_ref, lane_id=lane_id, lane_row=_admission_row
+        )
+        if planned and base_ref is None and not lane_worktree._is_git_worktree(worktree_path):
+            return core._json_response(
+                _worker_start_payload(
+                    {
+                        "ok": False,
+                        "error": f"No authoritative creation base for planned lane '{lane_id}'.",
+                        "outcome": lane_worktree.OUTCOME_WORKTREE_UNRECOVERABLE,
+                        "failure_kind": lane_worktree.FAILURE_BASE_REF_UNRESOLVABLE,
+                    }
+                )
+            )
         _wt_ensure = lane_worktree.ensure_lane_worktree(
             primary_repo=paths["workspace_root"],
             worktree_path=worktree_path,
             branch=str(lane.get("branch") or "").strip(),
+            base_ref=base_ref,
             lane_id=lane_id,
             task_ref=str(task_ref or lane.get("task_ref") or "").strip(),
         )
@@ -2291,7 +2397,7 @@ def worker_resume(task_ref: str, lane_id: str) -> dict:
     # the caller would read the resume as success.
     try:
         lane = _worker_lane_config(task_ref, lane_id)
-    except RuntimeError as exc:
+    except (FileNotFoundError, RuntimeError) as exc:
         return core._json_response({"ok": False, "error": str(exc)})
     worktree_path = Path(str(lane.get("worktree_path") or "")).expanduser().resolve()
     worker_daemon = _import_orchestration_module("worker_daemon")
@@ -3298,7 +3404,7 @@ def _resolve_dispatch_backend(backend: str | None, *, worktree_path: str) -> tup
     offload_profiles = _import_orchestration_module("offload_profiles")
     return offload_profiles.resolve_offload_backend_for_execution_mode(
         backend,
-        repo_root=Path(worktree_path),
+        repo_root=_execution_mode_policy_root(Path(worktree_path), get_runtime_config().workspace_root),
     )
 
 
@@ -3702,12 +3808,6 @@ def dispatch_lane_work(
         message_row = None
         outcome = "params_only"
         actionable = False
-        # OBS-08 / FW2-WV04-N6: None when CURRENT_TASK write was not attempted.
-        current_task_md_written: bool | None = None
-        side_effect_error_type: str | None = None
-        # HOLDERCLASS-R1-F3: set True only on the brief path that previously
-        # rendered under RESERVED; render runs after commit (see below).
-        pending_current_task_render = False
         if normalized_brief is not None:
             payload: dict[str, Any] | None = None
             if normalized_dispatch_id is not None or review_context_phase is not None:
@@ -3814,8 +3914,8 @@ def dispatch_lane_work(
                 )
                 message_row = _lanes._decode_lane_message_row_dict(dict(existing))
                 # Undo parameter pins and any supersession before returning on
-                # the clean-exit path. Neither conflicts nor replays enqueue,
-                # render CURRENT_TASK, or start a worker.
+                # the clean-exit path. Neither conflicts nor replays enqueue
+                # or start a worker.
                 conn.rollback()
                 if not matches:
                     return core._json_response(
@@ -3834,7 +3934,6 @@ def dispatch_lane_work(
                     "lane": lane_row,
                     "message": message_row,
                     "worker_start": None,
-                    "current_task_md_written": None,
                 }
                 if ui_test_in_turn_unavailable:
                     duplicate_response["capabilities"] = {
@@ -3847,11 +3946,6 @@ def dispatch_lane_work(
             if message_row is not None:
                 message_row = _lanes._decode_lane_message_row_dict(message_row)
             actionable = message_row is not None and message_row.get("status") == "open"
-            # HOLDERCLASS-R1-F3 / CON-18: mark CURRENT_TASK render pending;
-            # run it after the with-block commits so RESERVED is not held
-            # across nested open + full render + file write. Fold the
-            # (written, error_type) pair into the response below.
-            pending_current_task_render = True
         elif normalized_dispatch_id is not None:
             # implementation note R2 [continuation contract]: a no-brief re-dispatch that
             # names an existing OPEN brief:dispatch on the lane is a checkpoint
@@ -3900,9 +3994,8 @@ def dispatch_lane_work(
             _logger.warning("%s", UI_TEST_IN_TURN_WARNING)
         # internal / CON-18: assemble the DB-side response under the short
         # write window, then exit the with-block so RESERVED is released *before*
-        # CURRENT_TASK render and worker_start (network/subprocess). Reorder only
-        # — no mid-function commit; the connection factory commits on clean
-        # with-block exit.
+        # worker_start (network/subprocess). Reorder only — no mid-function
+        # commit; the connection factory commits on clean with-block exit.
         response: dict[str, Any] = {
             "ok": True,
             "outcome": outcome,
@@ -3910,14 +4003,12 @@ def dispatch_lane_work(
             "lane": updated_lane,
             "message": message_row,
             "worker_start": None,
-            "current_task_md_written": current_task_md_written,
         }
         if ui_test_in_turn_unavailable:
             response["capabilities"] = {
                 "ui_test_in_turn": "unavailable",
                 "ui_test_verified_by": "off_box_self_verify",
             }
-        # error_type folded after post-commit CURRENT_TASK render when pending.
         if warnings:
             response["warnings"] = warnings
             response["warning"] = warnings[0].split(":", 1)[0].strip()
@@ -3933,61 +4024,8 @@ def dispatch_lane_work(
         _spawn_backend = resolved_dispatch_backend
         _spawn_model = model or lane_row["model"]
         _spawn_effort = reasoning_effort or lane_row["reasoning_effort"] or "inherit"
-        _pending_ct_render = pending_current_task_render
-        _ct_render_task_ref = resolved_task_ref
 
     # Outside the DB with-block: RESERVED is released.
-    # HOLDERCLASS-R1-F3: CURRENT_TASK render runs here, then folds into response.
-    if _pending_ct_render:
-        # Two-region guard so a raise or non-tuple return cannot roll back the
-        # primary lane_messages write (DATA-01 / CLM-04 / OBS-04) — already
-        # committed. Uniform guard shape (D3) with D1 pre-try fallback and D2
-        # writer classification passthrough (fallback only when writer supplied
-        # none). Region 1 import+call → infrastructure on any exception; region 2
-        # unpack/validate → TypeError is programming error (OBS-08 / CLM-04).
-        # Programming-error type bound only after import succeeds.
-        _side_effect_fallback: str = _lanes.CURRENT_TASK_SIDE_EFFECT_WRITER_UNAVAILABLE_TYPE
-        try:
-            from workbay_handoff_mcp.lanes_recording import (  # noqa: PLC0415
-                CURRENT_TASK_SIDE_EFFECT_ERROR_TYPE,
-                CURRENT_TASK_SIDE_EFFECT_PROGRAMMING_ERROR_TYPE,
-                _write_current_task_md_for_task,
-            )
-
-            _side_effect_fallback = CURRENT_TASK_SIDE_EFFECT_ERROR_TYPE
-            _programming_error_type = CURRENT_TASK_SIDE_EFFECT_PROGRAMMING_ERROR_TYPE
-            _writer_result = _write_current_task_md_for_task(object(), _ct_render_task_ref)
-        except Exception as exc:
-            _logger.warning(
-                "CURRENT_TASK side-effect failed for task_ref=%s: %s: %s",
-                _ct_render_task_ref,
-                type(exc).__name__,
-                exc,
-            )
-            current_task_md_written = False
-            side_effect_error_type = _side_effect_fallback
-        else:
-            try:
-                current_task_md_written, side_effect_error_type = _writer_result
-            except Exception as exc:
-                _logger.warning(
-                    "CURRENT_TASK side-effect failed for task_ref=%s: %s: %s",
-                    _ct_render_task_ref,
-                    type(exc).__name__,
-                    exc,
-                )
-                current_task_md_written = False
-                if isinstance(exc, TypeError):
-                    side_effect_error_type = _programming_error_type
-                else:
-                    side_effect_error_type = _side_effect_fallback
-        # D2: preserve writer classification; generic only when writer gave none.
-        if current_task_md_written is False:
-            side_effect_error_type = side_effect_error_type or _side_effect_fallback
-        response["current_task_md_written"] = current_task_md_written
-        if current_task_md_written is False:
-            response["error_type"] = side_effect_error_type
-
     # Barrier must still be armed (assert_safe_for_lane_dispatch raises if a
     # sibling conn holds lock).
     if start_worker:
@@ -4181,7 +4219,7 @@ def _prepare_offload_pass_request(run_args: dict) -> tuple[dict | None, dict | N
     offload_profiles = _import_orchestration_module("offload_profiles")
     resolved_backend, remote_required_error = offload_profiles.resolve_offload_backend_for_execution_mode(
         candidate_backend,
-        repo_root=worktree_path,
+        repo_root=_execution_mode_policy_root(worktree_path, paths["workspace_root"]),
     )
     return {
         "task_ref": resolved_task_ref,
@@ -4201,7 +4239,7 @@ def _prepare_offload_pass_request(run_args: dict) -> tuple[dict | None, dict | N
     }, None
 
 
-def _offload_policy_refusal(prepared: dict, lane_id: str, pass_id: str | None) -> dict | None:
+def _offload_policy_refusal(prepared: dict, lane_id: str, pass_id: str | None, *, dry_run: bool = False) -> dict | None:
     """Publish only remote_required; callers must already own publication authority.
 
     This function cannot enter the engine, even when policy allows execution.
@@ -4227,15 +4265,39 @@ def _offload_policy_refusal(prepared: dict, lane_id: str, pass_id: str | None) -
         "findings": [],
         "error": prepared["mode_error"],
     }
-    offload_pass = _import_orchestration_module("offload_pass")
-    offload_pass.write_pass_state(
-        prepared["paths"]["state_dir"],
-        resolved_pass_id,
-        {"status": "done", "task_ref": prepared["task_ref"], "lane_id": lane_id, "result": result},
-    )
+    if dry_run:
+        result.update(mode="preview", model_dispatched=False, worktree_rematerialized=False)
+    else:
+        offload_pass = _import_orchestration_module("offload_pass")
+        offload_pass.write_pass_state(
+            prepared["paths"]["state_dir"],
+            resolved_pass_id,
+            {"status": "done", "task_ref": prepared["task_ref"], "lane_id": lane_id, "result": result},
+        )
     if prepared["pin_lookup_error"] is not None:
         result["pin_lookup_error"] = prepared["pin_lookup_error"]
     return core._json_response({"ok": True, **result})
+
+
+def _check_planned_jit_actionability(*, orchestrator_root: Path, task_ref: str, lane_id: str) -> dict[str, str] | None:
+    """Check the lane inbox from the primary checkout before materializing."""
+    worker_daemon = _import_orchestration_module("worker_daemon")
+    try:
+        lane_state = worker_daemon.poll_lane_state(
+            orchestrator_root=orchestrator_root,
+            task_ref=task_ref,
+            lane_id=lane_id,
+            worktree_path=orchestrator_root,
+        )
+    except (OSError, RuntimeError) as exc:
+        return {"outcome": "error", "error": str(exc)}
+    if lane_state == "actionable":
+        return None
+    return {
+        "outcome": "no_actionable_work",
+        "error": _non_actionable_lane_message(lane_id, lane_state),
+        "lane_state": lane_state,
+    }
 
 
 def _run_offload_pass_impl(
@@ -4293,12 +4355,14 @@ def _run_offload_pass_impl(
     if refusal is not None:
         return refusal
     assert prepared is not None
-    refusal = _offload_policy_refusal(prepared, lane_id, pass_id)
+    refusal = _offload_policy_refusal(prepared, lane_id, pass_id, dry_run=dry_run)
     if refusal is not None:
         return refusal
     resolved_task_ref = prepared["task_ref"]
     lane_row, paths = prepared["lane_row"], prepared["paths"]
     worktree_path = prepared["worktree_path"]
+    planned = lane_row.get("status") == "planned"
+    planned_preview = dry_run and planned
     resolved_backend = prepared["resolved_backend"]
     _pin_lookup_error = prepared["pin_lookup_error"]
     model = prepared["routing"]["model"]
@@ -4310,6 +4374,8 @@ def _run_offload_pass_impl(
     # never pre-empted by worktree_unrecoverable (D-1). [AGT-10]
     _worktree_rematerialized = False
     _rematerialized_flag_key: str | None = None
+    first_materialization = False
+    report_unmaterialized = planned_preview
     # Shared-path guard observability on the success arm (REV-WTOWN2-1).
     _path_share_scope: str | None = None
     _shared_path_lookup_error: str | None = None
@@ -4320,6 +4386,8 @@ def _run_offload_pass_impl(
             rematerialized=_worktree_rematerialized,
             flag_key=_rematerialized_flag_key,
         )
+        if report_unmaterialized and not _worktree_rematerialized:
+            stamped = {**stamped, "worktree_rematerialized": False}
         if _path_share_scope is not None:
             stamped = {**stamped, "path_share_scope": _path_share_scope}
         if _shared_path_lookup_error is not None:
@@ -4348,6 +4416,38 @@ def _run_offload_pass_impl(
     _remote_block = backend_registry.grok_remote_dispatch_block_reason(backend_name)
     if _remote_block is not None:
         return core._json_response(_offload_payload({"ok": False, "error": _remote_block}))
+
+    def refuse_before_pass(outcome: str, error: str, **fields: object) -> dict:
+        import uuid  # noqa: PLC0415
+
+        resolved_pass_id = (str(pass_id).strip() or None) if pass_id is not None else None
+        resolved_pass_id = resolved_pass_id or str(uuid.uuid4())
+        result = _offload_payload(
+            {
+                "ok": False,
+                "outcome": outcome,
+                "pass_id": resolved_pass_id,
+                "task_ref": resolved_task_ref,
+                "lane_id": lane_id,
+                "backend": backend_name,
+                "model": model or lane_row.get("model"),
+                "reasoning_effort": reasoning_effort,
+                "tier": tier,
+                "commit_landed": False,
+                "failed_stage": None,
+                "findings": [],
+                "error": error,
+                **fields,
+            }
+        )
+        if not dry_run:
+            offload_pass.write_pass_state(
+                paths["state_dir"],
+                resolved_pass_id,
+                {"status": "done", "task_ref": resolved_task_ref, "lane_id": lane_id, "result": result},
+            )
+        return core._json_response(result)
+
     # internal D2: gate at pass start (a real pass spawns a heavy worker).
     # dry_run never spawns, so it is not gated. Evaluate-only — the worker holds
     # the slot. A refuse/defer returns the typed admission outcome.
@@ -4406,13 +4506,41 @@ def _run_offload_pass_impl(
         # Admission uses only workspace_root and the lane row, so no checkout
         # input is required before this point. [ARCH-13] [RES-19]
         lane_worktree = _import_orchestration_module("lane_worktree")
-        _wt_ensure = lane_worktree.ensure_lane_worktree(
+        first_materialization = planned and not lane_worktree._is_git_worktree(worktree_path)
+        report_unmaterialized = report_unmaterialized or first_materialization
+        base_ref = (
+            _resolve_lane_base_ref(
+                primary_repo=paths["workspace_root"], task_ref=resolved_task_ref, lane_id=lane_id, lane_row=lane_row
+            )
+            if first_materialization
+            else None
+        )
+        if first_materialization and not dry_run:
+            if base_ref is None:
+                return refuse_before_pass(
+                    lane_worktree.OUTCOME_WORKTREE_UNRECOVERABLE,
+                    f"No authoritative creation base for planned lane '{lane_id}'.",
+                    failure_kind=lane_worktree.FAILURE_BASE_REF_UNRESOLVABLE,
+                )
+            actionability_refusal = _check_planned_jit_actionability(
+                orchestrator_root=paths["workspace_root"], task_ref=resolved_task_ref, lane_id=lane_id
+            )
+            if actionability_refusal is not None:
+                return refuse_before_pass(**actionability_refusal)
+
+        worktree_kwargs = dict(
             primary_repo=paths["workspace_root"],
             worktree_path=worktree_path,
             branch=str(lane_row.get("branch") or "").strip(),
+            base_ref=base_ref,
             lane_id=lane_id,
-            task_ref=str(resolved_task_ref or lane_row.get("task_ref") or "").strip(),
         )
+        if planned_preview:
+            _wt_ensure = lane_worktree.preview_lane_worktree(**worktree_kwargs)
+        else:
+            _wt_ensure = lane_worktree.ensure_lane_worktree(
+                **worktree_kwargs, task_ref=str(resolved_task_ref or lane_row.get("task_ref") or "").strip()
+            )
         # Assign stamps before the failure return so both arms surface
         # path_share_scope / shared_path_lookup_error when set (REV-WTOWN3-2).
         # A complete sweep always sets path_share_scope (including clean
@@ -4421,42 +4549,11 @@ def _run_offload_pass_impl(
         _path_share_scope = _wt_ensure.path_share_scope
         _shared_path_lookup_error = _wt_ensure.shared_path_lookup_error
         if not _wt_ensure.ok:
-            # Mirror remote_required: durable pass-state so await_offload_pass /
-            # multipass recovery observe the typed refusal ([AGT-10] [RES-10]).
-            import uuid  # noqa: PLC0415
-
-            resolved_pass_id = (str(pass_id).strip() or None) if pass_id is not None else None
-            resolved_pass_id = resolved_pass_id or str(uuid.uuid4())
-            outcome = _wt_ensure.outcome or lane_worktree.OUTCOME_WORKTREE_UNRECOVERABLE
-            result = {
-                "outcome": outcome,
-                "pass_id": resolved_pass_id,
-                "task_ref": resolved_task_ref,
-                "lane_id": lane_id,
-                "backend": backend_name,
-                "model": model or lane_row.get("model"),
-                "reasoning_effort": reasoning_effort,
-                "tier": tier,
-                "commit_landed": False,
-                "failed_stage": None,
-                "findings": [],
-                "error": _wt_ensure.error or f"Lane worktree does not exist for lane '{lane_id}': {worktree_path}",
-            }
-            if _wt_ensure.failure_kind:
-                result["failure_kind"] = _wt_ensure.failure_kind
-            offload_pass.write_pass_state(
-                paths["state_dir"],
-                resolved_pass_id,
-                {
-                    "status": "done",
-                    "task_ref": resolved_task_ref,
-                    "lane_id": lane_id,
-                    "result": result,
-                },
+            return refuse_before_pass(
+                _wt_ensure.outcome or lane_worktree.OUTCOME_WORKTREE_UNRECOVERABLE,
+                _wt_ensure.error or f"Lane worktree does not exist for lane '{lane_id}': {worktree_path}",
+                **({"failure_kind": _wt_ensure.failure_kind} if _wt_ensure.failure_kind else {}),
             )
-            # This hard pre-pass refusal is a completed MCP response, but its lane
-            # result remains ``ok: false``.
-            return core._json_response(_offload_payload({"ok": False, **result}))
         worktree_path = _wt_ensure.worktree_path
         _worktree_rematerialized = bool(_wt_ensure.rematerialized)
         if _worktree_rematerialized:
@@ -4511,8 +4608,17 @@ def _run_offload_pass_impl(
             canon_proposal_path=canon_proposal_path,
             **prepared.get("native_validation", {}),
         )
-    except ValueError as exc:
-        return core._json_response(_offload_payload({"ok": False, "error": str(exc)}))
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        if planned_preview:
+            # The engine binds its receipt to the actual checkout's HEAD and tree.
+            reason = error = str(exc)
+            if first_materialization and isinstance(exc, subprocess.CalledProcessError):
+                reason = "refused_worktree_missing"
+                error = f"Preview requires the lane checkout at {worktree_path}."
+            return refuse_before_pass("preview_refused", error, reason=reason, mode="preview", model_dispatched=False)
+        if isinstance(exc, ValueError):
+            return core._json_response(_offload_payload({"ok": False, "error": str(exc)}))
+        raise
     finally:
         if owns_admission:
             admission.release_stock_claim()
@@ -4730,9 +4836,17 @@ def _run_offload_preview(run_args: dict) -> dict:
     assert prepared is not None
     pass_id = str(run_args.get("pass_id") or uuid.uuid4()).strip()
     paths = prepared["paths"]
+    planned = prepared["lane_row"].get("status") == "planned"
     try:
         with _offload_invocation_lease(paths["state_dir"], pass_id):
-            with _offload_lane_admission(paths["state_dir"], prepared["task_ref"], run_args["lane_id"]):
+            with _offload_lane_admission(
+                paths["state_dir"], prepared["task_ref"], run_args["lane_id"], require_checkout=not planned
+            ):
+                if planned:
+                    return _run_offload_pass_impl(**{**run_args, "pass_id": pass_id}, prepared_request=prepared)
+                refusal = _offload_policy_refusal(prepared, run_args["lane_id"], pass_id, dry_run=True)
+                if refusal is not None:
+                    return refusal
                 routing = prepared["routing"]
                 result = _import_orchestration_module("offload_pass").run_offload_pass_engine(
                     orchestrator_root=paths["workspace_root"],
@@ -4767,6 +4881,7 @@ def _run_offload_preview(run_args: dict) -> dict:
                 "reason": str(exc),
                 "pass_id": pass_id,
                 "model_dispatched": False,
+                **({"worktree_rematerialized": False} if planned else {}),
             }
         )
 
@@ -5780,13 +5895,6 @@ def _finish_rescue_owner_close(task_ref: str, lane_id: str) -> bool:
     except Exception:  # noqa: BLE001 - a failed reclaim must refuse path handover
         _logger.exception("pass rescue owner close inbox reclaim failed for %s/%s", task_ref, lane_id)
         return False
-
-    try:
-        from workbay_handoff_mcp.lanes_recording import _write_current_task_md_for_task  # noqa: PLC0415
-
-        _write_current_task_md_for_task(object(), task_ref)
-    except Exception:  # noqa: BLE001 - the status CAS already committed; render is best effort
-        _logger.exception("pass rescue owner close CURRENT_TASK refresh failed for %s", task_ref)
     return True
 
 

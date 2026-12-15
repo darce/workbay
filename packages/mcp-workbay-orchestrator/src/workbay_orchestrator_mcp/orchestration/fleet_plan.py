@@ -13,10 +13,12 @@ import os
 import re
 import stat
 import time
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 
 from workbay_handoff_mcp.config import RuntimeConfig
+from workbay_handoff_mcp.enums import LIVE_LANE_STATUSES, HandoffStatus, PlanCursorState
 from workbay_handoff_mcp.shared_schema import bounded_handoff_read
 
 from .lane_lifecycle_contracts import JOB_ID_RE, job_id_for
@@ -52,6 +54,9 @@ _OPEN_STAGES = frozenset({"intent", "submitted"})
 _CLOSED_STAGES = frozenset({"done", "completed", "dead_letter"})
 _SAFE_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
 _MODE_FIELDS = frozenset({"mode", "backend_id", "source", "repo_root", "config_identity"})
+_SMALL_SCAN_FILES = 16
+_PROGRESS_BATCHES = 8
+_PROGRESS_INTERVAL_S = 0.5
 
 
 def _iso(now):
@@ -65,7 +70,8 @@ def _stamp(value):
 
 
 def _source(state="fresh", reason=None, *, now, complete=True, **fields):
-    return dict(state=state, reason=reason, complete=complete, observed_at=_iso(now), read_at=_iso(now), **fields)
+    stamp = _iso(now)
+    return dict(state=state, reason=reason, complete=complete, observed_at=stamp, read_at=stamp, **fields)
 
 
 def _good(source):
@@ -316,8 +322,10 @@ def join_worker_presence(task_ref, lane_id, host_jobs, vm, *, now=None, source=N
     gaps = [] if vm_reason else [g for g in (_facet_gap(vm, f) for f in ("jobs", "processes", "sandboxes")) if g]
     jobs_gap = vm_reason or _facet_gap(vm, "jobs")
     host_gap = None if not source or _good(source) else source.get("reason") or "host_jobs_unavailable"
-    jobs = [] if vm_reason else [j for j in vm.get("jobs", []) or [] if isinstance(j, dict)]
-    processes = [] if vm_reason else _processes(vm)
+    jobs, processes = [], []
+    if matching and not vm_reason:
+        jobs = [j for j in vm.get("jobs", []) or [] if isinstance(j, dict)]
+        processes = _processes(vm)
     workers, confirmed = [], False
     for record in matching:
         spec = record["spec"]
@@ -450,10 +458,10 @@ def join_worker_presence(task_ref, lane_id, host_jobs, vm, *, now=None, source=N
     )
 
 
-def _bind(task_ref, item, lane, cursors, items):
-    """Decision 6: exact item first, else one exact same-task lane row."""
-    item_rows = [r for r in cursors if r.get("task_ref") == task_ref and r.get("plan_item_id") == item]
-    lane_rows = [r for r in cursors if r.get("task_ref") == task_ref and r.get("lane_id") == lane]
+def _bind(item, lane, cursors, items):
+    """Decision 6: exact item first, else one exact lane row among same-task cursors."""
+    item_rows = [r for r in cursors if r.get("plan_item_id") == item]
+    lane_rows = [r for r in cursors if r.get("lane_id") == lane]
     if item_rows:
         # Ambiguity keeps every raw row naming this item or this lane.
         raw = item_rows + [r for r in lane_rows if r not in item_rows]
@@ -518,10 +526,28 @@ def project_plan(
         sources = {row["name"]: {k: v for k, v in row.items() if k != "name"} for row in sources}
     sources = copy.deepcopy(sources or {})
     identities = set(manifests)
-    for row in [*tasks, *cursors, *lanes]:
+    for row in tasks:
         ref = row if isinstance(row, str) else row.get("task_ref")
         if isinstance(ref, str) and ref:
             identities.add(ref)
+    cursors_by_task, lanes_by_key, jobs_by_key = defaultdict(list), defaultdict(list), defaultdict(list)
+    for row in cursors:
+        ref = row.get("task_ref")
+        if isinstance(ref, str) and ref:
+            identities.add(ref)
+            cursors_by_task[ref].append(row)
+    for row in lanes:
+        ref, lane = row.get("task_ref"), row.get("lane_id")
+        if isinstance(ref, str) and ref:
+            identities.add(ref)
+            if isinstance(lane, str):
+                lanes_by_key[ref, lane].append(row)
+    for record in host_jobs:
+        spec = record.get("spec") if isinstance(record, dict) else None
+        if isinstance(spec, dict):
+            ref, lane = spec.get("task_ref"), spec.get("lane_id")
+            if isinstance(ref, str) and isinstance(lane, str):
+                jobs_by_key[ref, lane].append(record)
     from .fleet_snapshot import MAX_FILES
 
     limits = set(limits_hit)
@@ -573,19 +599,22 @@ def project_plan(
         )
         declared = manifest.get("lanes", {})
         item_by_lane = {lane: row.get("plan_item_id") or lane for lane, row in declared.items()}
-        by_item = {}
+        item_counts = Counter(item_by_lane.values())
+        task_cursors = cursors_by_task.get(ref, ())
         for lane, declared_row in sorted(declared.items(), key=lambda p: (item_by_lane[p[0]], p[0])):
             item = item_by_lane[lane]
             node_id = f"plan:{ref}:{item}"
-            method, bound, conflicts = _bind(ref, item, lane, cursors, set(item_by_lane.values()))
+            method, bound, conflicts = _bind(item, lane, task_cursors, item_counts)
             bound = sorted(bound, key=lambda r: (str(r.get("plan_item_id")), str(r.get("id"))))
-            raw_lanes = [copy.deepcopy(r) for r in lanes if (r.get("task_ref"), r.get("lane_id")) == (ref, lane)]
+            raw_lanes = [copy.deepcopy(r) for r in lanes_by_key.get((ref, lane), ())]
             raw_lanes.sort(key=lambda r: str(r.get("id")))
             if len(raw_lanes) > 1:
                 conflicts.append("ambiguous_lane_rows")
-            if list(item_by_lane.values()).count(item) > 1:
+            if item_counts[item] > 1:
                 conflicts.append("ambiguous_plan_item_identity")
-            presence = join_worker_presence(ref, lane, host_jobs, vm, now=now, source=sources.get("host_jobs"))
+            presence = join_worker_presence(
+                ref, lane, jobs_by_key.get((ref, lane), ()), vm, now=now, source=sources.get("host_jobs")
+            )
             workers = presence.pop("workers")
             cursor = bound[0] if len(bound) == 1 else {}
             lane_row = raw_lanes[0] if len(raw_lanes) == 1 else {}
@@ -615,7 +644,6 @@ def project_plan(
             )
             node["display_status"] = _display(node, cursor_source=cursor_source, lane_source=lane_source)
             task["nodes"].append(node)
-            by_item[item] = node
         for dependent, prerequisites in sorted(manifest.get("depends_on", {}).items()):
             for prerequisite in sorted(prerequisites):
                 if prerequisite in item_by_lane and dependent in item_by_lane:
@@ -739,32 +767,40 @@ def _scan(directory, budget, limit):
     return sorted(paths), None
 
 
-def _source_status(root, manifest, budget):
+def _source_status(root, manifest, budget, observations):
     """The S1 extraction/validation/digest implementation, on bounded bytes."""
     from .generate_lane_manifest import build_manifest_from_plan
 
     source = manifest.get("plan_source")
     if source is None:
         return dict(state="untracked", reason="manifest has no plan_source")
-    try:
-        selected = Path(source["path"])
-        if selected.is_absolute() or ".." in selected.parts:
-            raise ValueError("unsafe_plan_path")
-        raw = _read_bytes(root / selected, budget)
-        current = build_manifest_from_plan(
-            root=root, task_ref=manifest["task_ref"], plan_path=selected, plan_bytes=raw
-        )["plan_source"]
-        return dict(
-            state="matched" if current["decomposition_digest"] == source["decomposition_digest"] else "drifted",
-            reason="decomposition digest matches manifest"
-            if current["decomposition_digest"] == source["decomposition_digest"]
-            else "plan edited since manifest",
-            path=source["path"],
-            manifest_digest=source["decomposition_digest"],
-            current_digest=current["decomposition_digest"],
-        )
-    except (OSError, ValueError, RuntimeError, TypeError, KeyError) as exc:
-        return dict(state="unknown", reason=f"{type(exc).__name__}: {exc}"[:500], path=source.get("path"))
+    selected = Path(source["path"])
+    if selected not in observations:
+        # Share the validated current digest (or read failure). Each manifest
+        # still compares that observation against its own recorded digest.
+        try:
+            if selected.is_absolute() or ".." in selected.parts:
+                raise ValueError("unsafe_plan_path")
+            raw = _read_bytes(root / selected, budget)
+            current = build_manifest_from_plan(
+                root=root, task_ref=manifest["task_ref"], plan_path=selected, plan_bytes=raw
+            )["plan_source"]
+            observations[selected] = (current["decomposition_digest"], None)
+        except (OSError, ValueError, RuntimeError, TypeError, KeyError) as exc:
+            if isinstance(exc, TimeoutError):
+                budget.issues.add("deadline")
+            observations[selected] = (None, f"{type(exc).__name__}: {exc}"[:500])
+    digest, reason = observations[selected]
+    if reason is not None:
+        return dict(state="unknown", reason=reason, path=source["path"])
+    matched = digest == source["decomposition_digest"]
+    return dict(
+        state="matched" if matched else "drifted",
+        reason="decomposition digest matches manifest" if matched else "plan edited since manifest",
+        path=source["path"],
+        manifest_digest=source["decomposition_digest"],
+        current_digest=digest,
+    )
 
 
 def collect_plan_projection(root, *, vm=None, deadline=None, runtime=None, budget=None, publish=None, now=None):
@@ -806,8 +842,10 @@ def _collect_plan_projection(root, *, vm, runtime, budget, publish, now):
     now = time.time() if now is None else now
     sources, manifests, db_rows, host_jobs = {}, {}, {}, []
     limits = set()
+    last_emit = 0.0
 
     def emit():
+        nonlocal last_emit
         projected = project_plan(
             manifests,
             db_rows.get("cursors", []),
@@ -819,68 +857,21 @@ def _collect_plan_projection(root, *, vm, runtime, budget, publish, now):
             now=now,
             limits_hit=limits,
         )
-        if publish:
+        if publish is not None:
             publish(projected)
+            last_emit = time.monotonic()
         return projected
 
-    directory = root / "config/lane-orchestration"
-    nodes_read = edges_read = 0
-    try:
-        paths, reason = _scan(directory, budget, MAX_FILES)
-        sources["manifests"] = _source(
-            "unknown" if reason else "fresh", reason, now=now, complete=not reason, path=str(directory)
-        )
-        if reason:
-            limits.add(reason)
-        for path in paths:
-            manifests[path.stem] = dict(path=str(path), reason="manifest_not_read")
-        for path in paths:
-            ref = path.stem
-            entry = dict(path=str(path))
-            manifests[ref] = entry
-            file_source = sources["manifest:" + ref] = _source(now=now, path=str(path))
-            try:
-                value = json.loads(_read_bytes(path, budget))
-                if not isinstance(value, dict) or value.get("task_ref") != ref:
-                    raise ValueError("manifest_task_identity_mismatch")
-                valid = validate_manifest(value, path)
-                lane_count = len(valid["lanes"])
-                edge_count = sum(len(v) for v in valid.get("depends_on", {}).values()) + len(
-                    valid.get("conflict_edges") or []
-                )
-                if nodes_read + lane_count > MAX_FILES or edges_read + edge_count > MAX_FILES:
-                    limits.add("graph_rows_limit")
-                    raise ValueError("graph_rows_limit")
-                entry["manifest"] = valid
-                nodes_read += lane_count
-                edges_read += edge_count
-                entry["source"] = _source_status(root, value, budget)
-                if value.get("plan_source"):
-                    status = entry["source"]
-                    sources["plan_source:" + ref] = _source(
-                        "unknown" if status["state"] == "unknown" else "fresh",
-                        status["reason"] if status["state"] == "unknown" else None,
-                        now=now,
-                        complete=status["state"] != "unknown",
-                        path=str(root / value["plan_source"]["path"]),
-                    )
-            except (OSError, ValueError, RuntimeError, TypeError, KeyError, TimeoutError) as exc:
-                entry["reason"] = f"manifest_unreadable:{type(exc).__name__}:{exc}"[:500]
-                file_source.update(state="unknown", complete=False, reason=entry["reason"])
-                limits.add("manifest_unreadable")
-                if isinstance(exc, TimeoutError):
-                    limits.add("deadline")
-                    emit()
-                    break
+    def publish_progress(processed, total, *, active_count=0):
+        if publish is None or processed == total:
+            return
+        # Publish the active prefix before the first historical read can stall.
+        active_boundary = 0 < active_count < total and processed == active_count
+        if total <= _SMALL_SCAN_FILES or active_boundary or (
+            processed % math.ceil(total / _PROGRESS_BATCHES) == 0
+            and time.monotonic() - last_emit >= _PROGRESS_INTERVAL_S
+        ):
             emit()
-    except FileNotFoundError:
-        # An absent manifest namespace is a complete observation of no graphs.
-        sources["manifests"] = _source(now=now, path=str(directory))
-    except (OSError, ValueError, TimeoutError) as exc:
-        sources["manifests"] = _source(
-            "unknown", f"manifests:{type(exc).__name__}", now=now, complete=False, path=str(directory)
-        )
-    emit()
 
     def read(conn):
         result = {}
@@ -903,6 +894,8 @@ def _collect_plan_projection(root, *, vm, runtime, budget, publish, now):
         conn.rollback()
         return result
 
+    # Preserve live DB evidence even if historical manifest reads use the
+    # remaining deadline. Each source still reports its own read failures.
     try:
         observations = bounded_handoff_read(runtime.db_path, read, deadline=budget.deadline)
     except Exception as exc:
@@ -914,18 +907,99 @@ def _collect_plan_projection(root, *, vm, runtime, budget, publish, now):
         )
         if reason:
             limits.add(reason)
-    emit()
+    if publish is not None:
+        emit()
+
+    active_refs = {
+        row["task_ref"]
+        for row in db_rows["tasks"]
+        if row.get("status") in (HandoffStatus.IN_PROGRESS, HandoffStatus.BLOCKED, HandoffStatus.REVIEW)
+    }
+    active_refs.update(row["task_ref"] for row in db_rows["lanes"] if row.get("status") in LIVE_LANE_STATUSES)
+    active_refs.update(row["task_ref"] for row in db_rows["cursors"] if row.get("state") == PlanCursorState.DISPATCHED)
+    directory = root / "config/lane-orchestration"
+    nodes_read = edges_read = 0
+    plan_reads = {}
+    try:
+        paths, reason = _scan(directory, budget, MAX_FILES)
+        sources["manifests"] = _source(
+            "unknown", reason or "manifests_pending", now=now, complete=False, path=str(directory)
+        )
+        if reason:
+            limits.add(reason)
+        for path in paths:
+            manifests[path.stem] = dict(path=str(path), reason="manifest_not_read")
+        paths.sort(key=lambda path: path.stem not in active_refs)
+        active_count = sum(1 for path in paths if path.stem in active_refs)
+        for processed, path in enumerate(paths, 1):
+            ref = path.stem
+            entry = dict(path=str(path))
+            manifests[ref] = entry
+            file_source = sources["manifest:" + ref] = _source(now=now, path=str(path))
+            try:
+                value = json.loads(_read_bytes(path, budget))
+                if not isinstance(value, dict) or value.get("task_ref") != ref:
+                    raise ValueError("manifest_task_identity_mismatch")
+                valid = validate_manifest(value, path)
+                lane_count = len(valid["lanes"])
+                edge_count = sum(len(v) for v in valid.get("depends_on", {}).values()) + len(
+                    valid.get("conflict_edges") or []
+                )
+                if nodes_read + lane_count > MAX_FILES or edges_read + edge_count > MAX_FILES:
+                    limits.add("graph_rows_limit")
+                    raise ValueError("graph_rows_limit")
+                entry["manifest"] = valid
+                nodes_read += lane_count
+                edges_read += edge_count
+                entry["source"] = _source_status(root, value, budget, plan_reads)
+                if value.get("plan_source"):
+                    status = entry["source"]
+                    sources["plan_source:" + ref] = _source(
+                        "unknown" if status["state"] == "unknown" else "fresh",
+                        status["reason"] if status["state"] == "unknown" else None,
+                        now=now,
+                        complete=status["state"] != "unknown",
+                        path=str(root / value["plan_source"]["path"]),
+                    )
+            except (OSError, ValueError, RuntimeError, TypeError, KeyError) as exc:
+                entry["reason"] = f"manifest_unreadable:{type(exc).__name__}:{exc}"[:500]
+                file_source.update(state="unknown", complete=False, reason=entry["reason"])
+                limits.add("manifest_unreadable")
+                if isinstance(exc, TimeoutError):
+                    budget.issues.add("deadline")
+            if "deadline" in budget.issues:
+                limits.add("deadline")
+                sources["manifests"]["reason"] = "deadline"
+                break
+            publish_progress(processed, len(paths), active_count=active_count)
+        else:
+            if not reason:
+                sources["manifests"] = _source(now=now, path=str(directory))
+    except FileNotFoundError:
+        # An absent manifest namespace is a complete observation of no graphs.
+        sources["manifests"] = _source(now=now, path=str(directory))
+    except (OSError, ValueError) as exc:
+        sources["manifests"] = _source(
+            "unknown", f"manifests:{type(exc).__name__}", now=now, complete=False, path=str(directory)
+        )
+        if isinstance(exc, TimeoutError):
+            limits.add("deadline")
+    # Publish an interrupted scan's prefix too, before opening the host ledger.
+    if publish is not None:
+        emit()
     directory = runtime.state_dir / "remote-jobs/ledger"
     try:
         paths, reason = _scan(directory, budget, MAX_FILES)
         sources["host_jobs"] = _source(
             "unknown", reason or "host_jobs_pending", now=now, complete=False, path=str(directory)
         )
+        if reason:
+            limits.add(reason)
         for path in paths:
             sources["host_job:" + path.stem] = _source(
                 "unknown", "host_job_not_read", now=now, complete=False, path=str(path)
             )
-        for path in paths:
+        for processed, path in enumerate(paths, 1):
             file_source = sources["host_job:" + path.stem] = _source(now=now, path=str(path))
             try:
                 record = json.loads(_read_bytes(path, budget))
@@ -944,7 +1018,7 @@ def _collect_plan_projection(root, *, vm, runtime, budget, publish, now):
                 if issue:
                     sources["host_jobs"].update(state="unknown", complete=False, reason=issue)
                     file_source.update(state="unknown", complete=False, reason=issue)
-            except (OSError, ValueError, TypeError, KeyError, TimeoutError) as exc:
+            except (OSError, ValueError, TypeError, KeyError) as exc:
                 file_source.update(
                     state="unknown", complete=False, reason=f"host_jobs:{type(exc).__name__}:{exc}"[:500]
                 )
@@ -953,19 +1027,19 @@ def _collect_plan_projection(root, *, vm, runtime, budget, publish, now):
                 )
                 if isinstance(exc, TimeoutError):
                     limits.add("deadline")
-                    emit()
                     break
-            emit()
-        if not reason and all(_good(sources["host_job:" + path.stem]) for path in paths):
-            sources["host_jobs"] = _source(now=now, path=str(directory))
-        if reason:
-            limits.add(reason)
+            publish_progress(processed, len(paths))
+        else:
+            if not reason and all(_good(sources["host_job:" + path.stem]) for path in paths):
+                sources["host_jobs"] = _source(now=now, path=str(directory))
     except FileNotFoundError:
         sources["host_jobs"] = _source(now=now, path=str(directory))
-    except (OSError, ValueError, TimeoutError) as exc:
+    except (OSError, ValueError) as exc:
         sources["host_jobs"] = _source(
             "unknown", f"host_jobs:{type(exc).__name__}", now=now, complete=False, path=str(directory)
         )
+        if isinstance(exc, TimeoutError):
+            limits.add("deadline")
     vm = vm or {}
     for facet in ("jobs", "processes", "sandboxes"):
         # The VM observation was read once by the snapshot; record its own time.

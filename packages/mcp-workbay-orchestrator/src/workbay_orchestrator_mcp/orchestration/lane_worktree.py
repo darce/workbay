@@ -4,17 +4,17 @@ LANE WORKTREE RE-MATERIALIZATION CONTRACT v1
 
 1. A missing lane worktree is RECOVERABLE whenever the lane branch ref still
    resolves in the primary repository. Recover with
-   ``git worktree add <path> <branch>`` and continue. An existing *empty*
-   non-worktree directory is the same recoverable shape (``git worktree add``
+   ``git worktree add <path> <branch>`` and continue. An admitted planned lane
+   can also create a missing branch from its resolved creation base. An existing
+   *empty* non-worktree directory is the same recoverable shape (``git worktree add``
    accepts empty dirs; this is the leftover a worktree sweep leaves behind).
 2. Recovery is IDEMPOTENT — already-present registered worktrees are a no-op
    success. A non-empty non-worktree occupier (including a dir with only
    dotfiles) remains a typed ``occupied_non_worktree`` refusal.
 3. Recovery is NEVER silent — warning log + explicit result flag.
 4. Impossible recovery returns a typed ``outcome`` (never bare ok:false).
-5. ONE implementation; both API call sites use this helper unconditionally so
-   present-vs-missing and occupied-non-worktree are owned here (live in
-   production, not only unit-direct calls). [ARCH-13]
+5. Dispatch shares this implementation for checkout recovery. Planned previews
+   use the same presence and ref checks without claiming the lane. [ARCH-13]
 """
 
 from __future__ import annotations
@@ -23,11 +23,13 @@ import fcntl
 import json
 import logging
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
 import time
-from dataclasses import dataclass, field
+import uuid
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -86,6 +88,9 @@ FAILURE_REMATERIALIZATION_RESTORE_REFUSED = "rematerialization_restore_refused"
 # A few seconds bounds that wait; timeout is not evidence the checkout is gone.
 GIT_WORKTREE_LIST_TIMEOUT_SECONDS = 5.0
 GIT_WORKTREE_LIST_TIMEOUT_CAUSE = "git_worktree_list_timeout"
+GIT_REF_TIMEOUT_SECONDS = 5.0
+GIT_WORKTREE_ADD_TIMEOUT_SECONDS = 120.0
+GIT_WORKTREE_REMOVE_TIMEOUT_SECONDS = 5.0
 _REMAT_CLAIM_KIND = "rematerialize"
 _REMAT_CLAIM_BARRIER_ENV = "WORKBAY_TEST_REMAT_CLAIM_BARRIER"
 _REMAT_PRECLAIM_BARRIER_ENV = "WORKBAY_TEST_REMAT_PRECLAIM_BARRIER"
@@ -285,7 +290,14 @@ def _git(
     *args: str,
     timeout: float | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    """Run git. ``timeout=None`` omits the kwarg so existing callers stay unchanged."""
+    """Run git with default deadlines for ref and worktree mutations."""
+    if timeout is None:
+        if args[:2] == ("worktree", "add"):
+            timeout = GIT_WORKTREE_ADD_TIMEOUT_SECONDS
+        elif args[:2] == ("worktree", "remove"):
+            timeout = GIT_WORKTREE_REMOVE_TIMEOUT_SECONDS
+        elif args and args[0] in {"branch", "update-ref"}:
+            timeout = GIT_REF_TIMEOUT_SECONDS
     run_kwargs: dict[str, Any] = {
         "capture_output": True,
         "text": True,
@@ -297,18 +309,15 @@ def _git(
 
 
 def _branch_resolves(primary: Path, branch: str) -> bool:
-    """True when *branch* names a commit in *primary*."""
-    for candidate in (branch, f"refs/heads/{branch}"):
-        proc = _git(primary, "rev-parse", "--verify", f"{candidate}^{{commit}}")
-        if proc.returncode == 0 and (proc.stdout or "").strip():
-            return True
-    return False
+    """Check the exact local head, without Git's revision-name search."""
+    return _git(primary, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}").returncode == 0
 
 
-def _ref_resolves(primary: Path, ref: str) -> bool:
-    """True when *ref* directly names a commit in *primary*."""
-    proc = _git(primary, "rev-parse", "--verify", f"{ref}^{{commit}}")
-    return proc.returncode == 0 and bool((proc.stdout or "").strip())
+def _resolve_base_commit(primary: Path, ref: str) -> str | None:
+    proc = _git(primary, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}")
+    if proc.returncode != 0:
+        return None
+    return proc.stdout.strip() or None
 
 
 def _provision_lane_surfaces(primary: Path, path: Path) -> tuple[list[str], list[dict[str, str]]]:
@@ -554,6 +563,67 @@ def _read_checked_out_branch(path: Path) -> tuple[bool, str]:
         detail = (proc.stderr or proc.stdout or "").strip() or f"exit {proc.returncode}"
         return False, detail
     return True, (proc.stdout or "").strip()
+
+
+def _unrecoverable(path: Path, error: str, failure_kind: str) -> EnsureLaneWorktreeResult:
+    return EnsureLaneWorktreeResult(
+        ok=False, worktree_path=path, outcome=OUTCOME_WORKTREE_UNRECOVERABLE, error=error, failure_kind=failure_kind
+    )
+
+
+def _inspect_lane_checkout(path: Path, branch: str, lane_label: str) -> tuple[bool, EnsureLaneWorktreeResult | None]:
+    if _is_git_worktree(path):
+        if not branch:
+            return True, None  # Historical behavior for a present checkout.
+        ok_read, found = _read_checked_out_branch(path)
+        if not ok_read:
+            error = f"Lane worktree for lane '{lane_label}' has an unreadable checked-out branch at {path}: {found}"
+        elif found != branch or found == "HEAD":
+            error = f"Lane worktree for lane '{lane_label}' is checked out on '{found}', expected '{branch}' ({path})"
+        else:
+            return True, None
+        return False, _unrecoverable(path, error, FAILURE_BRANCH_MISMATCH)
+    if os.path.lexists(path) and not _is_empty_directory(path):
+        error = f"Lane worktree path for lane '{lane_label}' is occupied by a non-worktree path: {path}"
+        return False, _unrecoverable(path, error, FAILURE_OCCUPIED_NON_WORKTREE)
+    return False, None
+
+
+def _resolve_materialization_tip(
+    primary: Path, path: Path, branch: str, base_ref: str, lane_label: str
+) -> tuple[str | None, bool, EnsureLaneWorktreeResult | None]:
+    if branch == "HEAD" or branch.startswith(("-", "refs/")) or re.fullmatch(r"[0-9a-fA-F]{40}", branch):
+        return None, False, _unrecoverable(path, f"Invalid lane branch name: {branch!r}", FAILURE_BRANCH_UNRESOLVABLE)
+    branch_check = _git(primary, "check-ref-format", "--branch", branch)
+    if branch_check.returncode != 0 or branch_check.stdout.strip() != branch:
+        return None, False, _unrecoverable(path, f"Invalid lane branch name: {branch!r}", FAILURE_BRANCH_UNRESOLVABLE)
+
+    if _branch_resolves(primary, branch):
+        tip = _resolve_base_commit(primary, f"refs/heads/{branch}")
+        if tip is not None:
+            return tip, False, None
+    elif base_ref:
+        tip = None if branch == base_ref.removeprefix("refs/heads/") else _resolve_base_commit(primary, base_ref)
+        if tip is not None:
+            return tip, True, None
+        error = (
+            f"Lane worktree for lane '{lane_label}' cannot be created at {path} (base ref does not resolve: {base_ref})"
+        )
+        return None, False, _unrecoverable(path, error, FAILURE_BASE_REF_UNRESOLVABLE)
+    error = f"Lane worktree does not exist for lane '{lane_label}': {path} (branch ref does not resolve: {branch})"
+    return None, False, _unrecoverable(path, error, FAILURE_BRANCH_UNRESOLVABLE)
+
+
+def preview_lane_worktree(
+    *, primary_repo: Path, worktree_path: Path, branch: str, base_ref: str | None, lane_id: str
+) -> EnsureLaneWorktreeResult:
+    """Check a planned checkout without claiming the row or changing Git or the path."""
+    if not branch:
+        return _unrecoverable(worktree_path, f"No branch ref for planned lane '{lane_id}'.", FAILURE_EMPTY_BRANCH)
+    present, refusal = _inspect_lane_checkout(worktree_path, branch, lane_id)
+    if not present and refusal is None:
+        _, _, refusal = _resolve_materialization_tip(primary_repo, worktree_path, branch, base_ref or "", lane_id)
+    return refusal if refusal is not None else EnsureLaneWorktreeResult(ok=True, worktree_path=worktree_path)
 
 
 def _list_lanes(
@@ -992,7 +1062,9 @@ def _shared_path_ownership_guard(
     )
 
 
-def _claim_planned_rematerialization(task_ref: str, lane_id: str, claim: dict | None = None) -> bool:
+def _claim_planned_rematerialization(
+    task_ref: str, lane_id: str, claim: dict | None = None, *, creation_target: tuple[str, Path] | None = None
+) -> bool:
     """Move planned rows out of the releasable state before any filesystem write.
 
     Missing identity and an unconfigured handoff runtime both mean there is
@@ -1013,10 +1085,21 @@ def _claim_planned_rematerialization(task_ref: str, lane_id: str, claim: dict | 
             "SELECT * FROM worktree_lanes WHERE task_ref=? AND lane_id=?",
             (task_ref, lane_id),
         ).fetchone()
-    # New provisioning has no row yet; release cannot win against a missing row.
+    # Recheck a managed branch-creation target under the worker lock. The
+    # dispatch snapshot may predate a status or identity change.
     if row is None or row["status"] in {"active", "blocked", "review"}:
-        return True
-    result = update_lane(task_ref=task_ref, lane_id=lane_id, status="active", expected_status="planned")
+        return creation_target is None
+    if creation_target is not None:
+        branch, path = creation_target
+        if row["branch"] != branch or not _paths_equivalent(Path(row["worktree_path"]), path):
+            return False
+    result = update_lane(
+        task_ref=task_ref,
+        lane_id=lane_id,
+        status="active",
+        expected_status="planned",
+        _expected_row=dict(row) if creation_target is not None else None,
+    )
     committed = (result.get("data") or {}).get("lane")
     if claim is not None and row["status"] == "planned" and committed and committed.get("status") == "active":
         claim.update(committed)
@@ -1031,67 +1114,198 @@ class _RestoreAttempt:
     refusal_cause: str | None = None
 
 
-def _restore_failed_rematerialization(primary: Path, path: Path, claim: dict) -> _RestoreAttempt:
-    """Restore only our committed claim, after proving no checkout remains.
+@dataclass(frozen=True)
+class _CreatedCheckout:
+    ref: str
+    tip: str
+    identity: os.stat_result
 
-    Absence is positive only when the path is missing and a completed porcelain
-    listing does not name it. A failed or timed-out listing is not absence, so
-    the claimed row stays put.
-    """
-    from workbay_handoff_mcp.lane_status_edges import LANE_STATUS_EDGES
-    from workbay_handoff_mcp.shared_schema import _get_db_connection
 
-    if not claim:
-        return _RestoreAttempt(restored=True)
+def _remove_created_checkout(primary: Path, path: Path, checkout: _CreatedCheckout, record: list[str]) -> bool:
+    timeout = GIT_WORKTREE_LIST_TIMEOUT_SECONDS
+    if (
+        f"branch {checkout.ref}" not in record
+        or f"HEAD {checkout.tip}" not in record
+        or path.is_symlink()
+        or not os.path.samestat(path.lstat(), checkout.identity)
+    ):
+        return False
+    expected_tree = _git(primary, "rev-parse", "--verify", f"{checkout.tip}^{{tree}}", timeout=timeout)
+    actual_tree = _git(path, "rev-parse", "--verify", "HEAD^{tree}", timeout=timeout)
+    if expected_tree.returncode or actual_tree.returncode or not expected_tree.stdout:
+        return False
+    if expected_tree.stdout != actual_tree.stdout:
+        return False
+    status = _git(
+        path,
+        "--no-optional-locks",
+        "-c",
+        "core.fsmonitor=false",
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=all",
+        "--ignored=matching",
+        "--ignore-submodules=none",
+        timeout=timeout,
+    )
+    if status.returncode or status.stdout or not os.path.samestat(path.lstat(), checkout.identity):
+        return False
+    return _git(primary, "worktree", "remove", "--", str(path)).returncode == 0
+
+
+def _rollback_rematerialized_checkout(
+    primary: Path,
+    path: Path,
+    *,
+    created_branch: tuple[str, str] | None,
+    created_checkout: _CreatedCheckout | None,
+    preexisting_empty_dir: bool,
+) -> str | None:
+    """Remove a verified checkout and prove Git no longer registers the path."""
+
+    def worktree_records() -> list[list[str]]:
+        listing = _git(primary, "worktree", "list", "--porcelain", "-z", timeout=GIT_WORKTREE_LIST_TIMEOUT_SECONDS)
+        if listing.returncode != 0 or not listing.stdout:
+            raise RuntimeError("cannot verify worktree registrations")
+        records = [record.split("\0") for record in listing.stdout.rstrip("\0").split("\0\0")]
+        if any(not record[0].startswith("worktree ") for record in records):
+            raise RuntimeError("invalid worktree registrations")
+        return records
+
+    def matches_path(record: list[str]) -> bool:
+        return Path(record[0][9:]).resolve() == path
+
     try:
+        records = worktree_records()
+        matching = [record for record in records if matches_path(record)]
+        if created_checkout is not None and len(matching) == 1:
+            if not _remove_created_checkout(primary, path, created_checkout, matching[0]):
+                return "created_checkout_cleanup_failed"
+            if preexisting_empty_dir:
+                path.mkdir()
+            records = worktree_records()
+        if any(matches_path(record) for record in records):
+            return "checkout_still_registered"
         try:
             path.lstat()
         except FileNotFoundError:
-            pass
+            if preexisting_empty_dir:
+                path.mkdir()
         else:
-            return _RestoreAttempt(restored=False)
-        try:
-            listing = _git(
-                primary,
-                "worktree",
-                "list",
-                "--porcelain",
-                "-z",
-                timeout=GIT_WORKTREE_LIST_TIMEOUT_SECONDS,
-            )
-        except subprocess.TimeoutExpired:
-            return _RestoreAttempt(restored=False, refusal_cause=GIT_WORKTREE_LIST_TIMEOUT_CAUSE)
-        if listing.returncode != 0 or not listing.stdout:
-            return _RestoreAttempt(restored=False)
-        for field in listing.stdout.split("\0"):
-            if field.startswith("worktree ") and _paths_equivalent(Path(field[9:]), path):
-                return _RestoreAttempt(restored=False)
-        # All observed fields are compared, including identity_seq (delete/reinsert
-        # and path/branch ABA), status, and concurrent metadata changes.
-        columns = tuple(claim)
-        with _get_db_connection(begin_immediate=True) as conn:
-            current = conn.execute("SELECT status FROM worktree_lanes WHERE id=?", (claim["id"],)).fetchone()
-            if current is None:
-                return _RestoreAttempt(restored=False)
-            source = current[0]
-            if source != "planned" and (source, "planned") not in LANE_STATUS_EDGES:
-                return _RestoreAttempt(restored=False, refusal_cause=f"illegal_transition:{source}->planned")
-            cursor = conn.execute(
-                "UPDATE worktree_lanes SET status='planned', updated_at=datetime('now') WHERE "
-                + " AND ".join(f'"{column}" IS ?' for column in columns),
-                tuple(claim[column] for column in columns),
-            )
-            restored = cursor.rowcount == 1
-        if restored:
-            _logger.warning(
-                "Restored planned lane after failed rematerialization task_ref=%s lane_id=%s path=%s",
-                claim["task_ref"],
-                claim["lane_id"],
-                path,
-            )
-        return _RestoreAttempt(restored=restored)
-    except Exception:  # noqa: BLE001 -- uncertain cleanup/CAS must remain fail-closed
-        return _RestoreAttempt(restored=False)
+            if not preexisting_empty_dir or path.is_symlink() or not _is_empty_directory(path):
+                return "checkout_still_present"
+        if created_branch is not None and any(f"branch {created_branch[0]}" in record for record in records):
+            return "created_branch_checked_out"
+    except subprocess.TimeoutExpired as exc:
+        return GIT_WORKTREE_LIST_TIMEOUT_CAUSE if "list" in exc.cmd else "created_checkout_cleanup_timeout"
+    except Exception:  # noqa: BLE001 — uncertainty about Git or the filesystem leaves custody intact
+        return "checkout_absence_unverified"
+    return None
+
+
+def _restore_failed_rematerialization(
+    primary: Path,
+    path: Path,
+    claim: dict,
+    *,
+    created_branch: tuple[str, str] | None,
+    created_checkout: _CreatedCheckout | None,
+    preexisting_empty_dir: bool,
+) -> _RestoreAttempt:
+    """Undo this call's checkout and ref under the original lane claim."""
+    from workbay_handoff_mcp.shared_schema import _get_db_connection, unproven_reclaim_fence_guards
+
+    if not claim and created_branch is None and created_checkout is None and not preexisting_empty_dir:
+        return _RestoreAttempt(restored=True)
+
+    columns = tuple(claim)
+    exact_row = " AND ".join(f'"{column}" IS ?' for column in columns)
+    expected = tuple(claim[column] for column in columns)
+    ref_to_guard = created_branch
+    if ref_to_guard is None and created_checkout is not None:
+        ref_to_guard = (created_checkout.ref, created_checkout.tip)
+    fence = None
+    try:
+        if claim:
+            with _get_db_connection(begin_immediate=True) as conn:
+                if conn.execute("SELECT id FROM worktree_lanes WHERE " + exact_row, expected).fetchone() is None:
+                    return _RestoreAttempt(restored=False, refusal_cause="claim_ownership_changed")
+                if ref_to_guard is not None:
+                    if claim.get("reclaim_fence") is not None or unproven_reclaim_fence_guards(conn):
+                        return _RestoreAttempt(restored=False, refusal_cause="claim_fence_unavailable")
+                    # Freeze the verified row through Git I/O without holding
+                    # the SQLite write lock while Git runs.
+                    fence = json.dumps(
+                        {
+                            "purpose": "rematerialization_rollback",
+                            "token": uuid.uuid4().hex,
+                            "branch_ref": ref_to_guard[0],
+                            "expected_oid": ref_to_guard[1],
+                        }
+                    )
+                    cursor = conn.execute("UPDATE worktree_lanes SET reclaim_fence=? WHERE id=?", (fence, claim["id"]))
+                    if cursor.rowcount != 1:
+                        return _RestoreAttempt(restored=False, refusal_cause="claim_fence_unavailable")
+                    expected = tuple(fence if column == "reclaim_fence" else claim[column] for column in columns)
+
+        refusal = _rollback_rematerialized_checkout(
+            primary,
+            path,
+            created_branch=created_branch,
+            created_checkout=created_checkout,
+            preexisting_empty_dir=preexisting_empty_dir,
+        )
+        if refusal is not None:
+            if fence is not None:
+                with _get_db_connection(begin_immediate=True) as conn:
+                    cursor = conn.execute("UPDATE worktree_lanes SET reclaim_fence=NULL WHERE " + exact_row, expected)
+                    if cursor.rowcount != 1:
+                        return _RestoreAttempt(restored=False, refusal_cause="claim_fence_release_failed")
+            return _RestoreAttempt(restored=False, refusal_cause=refusal)
+
+        if claim:
+            with _get_db_connection(begin_immediate=True) as conn:
+                cursor = conn.execute(
+                    "UPDATE worktree_lanes SET status='planned', updated_at=datetime('now'), reclaim_fence=NULL WHERE "
+                    + exact_row,
+                    expected,
+                )
+                if cursor.rowcount != 1:
+                    return _RestoreAttempt(restored=False, refusal_cause="claim_ownership_changed")
+                if created_branch is not None:
+                    # The status update advances cycle_epoch with the fence
+                    # cleared. Reinstall it in this transaction for ref deletion.
+                    cursor = conn.execute("UPDATE worktree_lanes SET reclaim_fence=? WHERE id=?", (fence, claim["id"]))
+                    if cursor.rowcount != 1:
+                        conn.rollback()
+                        return _RestoreAttempt(restored=False, refusal_cause="claim_fence_unavailable")
+        if created_branch is not None:
+            ref, tip = created_branch
+            deleted = _git(primary, "update-ref", "--no-deref", "-d", ref, tip)
+            if fence is not None:
+                status = "planned" if deleted.returncode == 0 else claim["status"]
+                with _get_db_connection(begin_immediate=True) as conn:
+                    cursor = conn.execute(
+                        "UPDATE worktree_lanes SET reclaim_fence=NULL, status=?, updated_at=datetime('now') "
+                        "WHERE id=? AND identity_seq IS ? AND status='planned' AND reclaim_fence=?",
+                        (status, claim["id"], claim["identity_seq"], fence),
+                    )
+                    if cursor.rowcount != 1:
+                        return _RestoreAttempt(restored=False, refusal_cause="claim_fence_release_failed")
+            if deleted.returncode != 0:
+                return _RestoreAttempt(restored=False, refusal_cause="created_branch_cleanup_failed")
+    except Exception:  # noqa: BLE001 — claim or ref cleanup could not be proven
+        return _RestoreAttempt(restored=False, refusal_cause="claim_or_ref_restore_failed")
+
+    if claim:
+        _logger.warning(
+            "Restored planned lane after failed rematerialization task_ref=%s lane_id=%s path=%s",
+            claim["task_ref"],
+            claim["lane_id"],
+            path,
+        )
+    return _RestoreAttempt(restored=True)
 
 
 def ensure_lane_worktree(
@@ -1105,9 +1319,7 @@ def ensure_lane_worktree(
 ) -> EnsureLaneWorktreeResult:
     """Ensure a lane worktree exists, re-materializing from *branch* when missing.
 
-    TODO(internal): The task-start/API and manage-worktree surfaces must
-    expose their requested integration ref and pass it here as ``base_ref``;
-    those production call sites are owned by sibling lanes.
+    Dispatch supplies ``base_ref`` for planned lanes after admission.
 
     Parameters
     ----------
@@ -1192,76 +1404,12 @@ def ensure_lane_worktree(
             )
         )
 
-    if path.exists():
-        # Four-way presence check (git worktree add semantics):
-        # 1. valid registered worktree on the requested branch → no-op success
-        # 2. empty non-worktree directory → fall through to rematerialize
-        #    (sweep leftover; git accepts empty dirs)
-        # 3. non-empty non-worktree (or non-directory) → typed refusal
-        #    [RLSE-05] Both production call sites invoke this helper
-        #    unconditionally so this branch is live for real callers.
-        # 4. valid worktree on a different branch (or detached HEAD) → typed
-        #    branch_mismatch refusal — never spawn a worker in the wrong tree.
-        #    [DATA-14] [AGT-02]
-        if _is_git_worktree(path):
-            # Empty branch_name: keep historical behaviour (accept present
-            # worktree). The missing-path empty-branch refusal below still
-            # covers recovery without a ref.
-            if not branch_name:
-                # Shared-path ownership still applies: same-path dual live
-                # occupancy is not a branch-identity problem.
-                refused = _run_shared_path_guard()
-                if refused is not None:
-                    return refused
-                return _present_success()
-            ok_read, found = _read_checked_out_branch(path)
-            if not ok_read:
-                error = (
-                    f"Lane worktree path for lane '{lane_label}' is a git "
-                    f"worktree but the checked-out branch could not be read "
-                    f"at {path}: {found}"
-                )
-                return EnsureLaneWorktreeResult(
-                    ok=False,
-                    worktree_path=path,
-                    rematerialized=False,
-                    outcome=OUTCOME_WORKTREE_UNRECOVERABLE,
-                    error=error,
-                    failure_kind=FAILURE_BRANCH_MISMATCH,
-                )
-            # Detached HEAD reports as "HEAD"; treat as mismatch — a detached
-            # checkout is not a lane worktree for branch_name.
-            if found != branch_name:
-                error = (
-                    f"Lane worktree path for lane '{lane_label}' is checked "
-                    f"out on '{found}' but branch '{branch_name}' was requested "
-                    f"({path})"
-                )
-                return EnsureLaneWorktreeResult(
-                    ok=False,
-                    worktree_path=path,
-                    rematerialized=False,
-                    outcome=OUTCOME_WORKTREE_UNRECOVERABLE,
-                    error=error,
-                    failure_kind=FAILURE_BRANCH_MISMATCH,
-                )
-            # Matching branch: shared-path guard catches same-path + same-
-            # branch two-live-lane occupancy that branch-identity misses.
-            refused = _run_shared_path_guard()
-            if refused is not None:
-                return refused
-            return _present_success()
-        if not _is_empty_directory(path):
-            error = f"Lane worktree path for lane '{lane_label}' is occupied by a non-worktree path: {path}"
-            return EnsureLaneWorktreeResult(
-                ok=False,
-                worktree_path=path,
-                rematerialized=False,
-                outcome=OUTCOME_WORKTREE_UNRECOVERABLE,
-                error=error,
-                failure_kind=FAILURE_OCCUPIED_NON_WORKTREE,
-            )
-        # Empty non-worktree directory: rematerialize like a missing path.
+    present, refusal = _inspect_lane_checkout(path, branch_name, lane_label)
+    if refusal is not None:
+        return refusal
+    if present:
+        refused = _run_shared_path_guard()
+        return refused if refused is not None else _present_success()
 
     if not branch_name:
         error = f"Lane worktree does not exist for lane '{lane_label}': {path} (no branch ref to recover from)"
@@ -1332,35 +1480,12 @@ def ensure_lane_worktree(
         # Branch resolution and the shared-path sweep run *under* the flock so
         # their verdicts still hold at ``git worktree add`` time. ``finally``
         # below releases the claim on every one of these early returns.
-        branch_resolves = _branch_resolves(primary, branch_name)
-        create_branch = not branch_resolves and bool(base_ref_name)
-        if not branch_resolves:
-            if not create_branch:
-                error = (
-                    f"Lane worktree does not exist for lane '{lane_label}': {path} "
-                    f"(branch ref does not resolve: {branch_name})"
-                )
-                return EnsureLaneWorktreeResult(
-                    ok=False,
-                    worktree_path=path,
-                    rematerialized=False,
-                    outcome=OUTCOME_WORKTREE_UNRECOVERABLE,
-                    error=error,
-                    failure_kind=FAILURE_BRANCH_UNRESOLVABLE,
-                )
-            if not _ref_resolves(primary, base_ref_name):
-                error = (
-                    f"Lane worktree does not exist for lane '{lane_label}': {path} "
-                    f"(base ref does not resolve: {base_ref_name})"
-                )
-                return EnsureLaneWorktreeResult(
-                    ok=False,
-                    worktree_path=path,
-                    rematerialized=False,
-                    outcome=OUTCOME_WORKTREE_UNRECOVERABLE,
-                    error=error,
-                    failure_kind=FAILURE_BASE_REF_UNRESOLVABLE,
-                )
+        tip, create_branch, refusal = _resolve_materialization_tip(
+            primary, path, branch_name, base_ref_name, lane_label
+        )
+        if refusal is not None:
+            return refusal
+        assert tip is not None
 
         # Case (b): a live lane row still claims P while P is absent on disk.
         # Refuse before re-materializing so B's fresh checkout does not become
@@ -1370,25 +1495,36 @@ def ensure_lane_worktree(
             return refused
 
         claim: dict = {}
+        created_branch: tuple[str, str] | None = None
+        created_checkout: _CreatedCheckout | None = None
+        preexisting_empty_dir = False
+
+        def repair_required(cause: str) -> EnsureLaneWorktreeResult:
+            return _stamp(
+                _unrecoverable(
+                    path,
+                    f"Failed to safely restore planned lane; repair required ({cause}).",
+                    FAILURE_REMATERIALIZATION_RESTORE_REFUSED,
+                )
+            )
 
         def failed(result: EnsureLaneWorktreeResult) -> EnsureLaneWorktreeResult:
-            attempt = _restore_failed_rematerialization(primary, path, claim)
+            attempt = _restore_failed_rematerialization(
+                primary,
+                path,
+                claim,
+                created_branch=created_branch,
+                created_checkout=created_checkout,
+                preexisting_empty_dir=preexisting_empty_dir,
+            )
             if not attempt.restored:
-                cause = attempt.refusal_cause or result.failure_kind
-                return _stamp(
-                    EnsureLaneWorktreeResult(
-                        ok=False,
-                        worktree_path=path,
-                        rematerialized=False,
-                        outcome=OUTCOME_WORKTREE_UNRECOVERABLE,
-                        failure_kind=FAILURE_REMATERIALIZATION_RESTORE_REFUSED,
-                        error=f"Failed to safely restore planned lane; repair required ({cause}).",
-                    )
-                )
-            return _stamp(result)
+                return repair_required(attempt.refusal_cause or "restore_unverified")
+            return _stamp(replace(result, rematerialized=False))
 
         try:
-            claimed = _claim_planned_rematerialization(task_ref, lane_id, claim)
+            claimed = _claim_planned_rematerialization(
+                task_ref, lane_id, claim, creation_target=(branch_name, path) if create_branch else None
+            )
         except Exception:  # noqa: BLE001 -- commit outcome may be unknown
             return _stamp(
                 EnsureLaneWorktreeResult(
@@ -1402,14 +1538,7 @@ def ensure_lane_worktree(
             )
         if not claimed:
             return failed(
-                EnsureLaneWorktreeResult(
-                    ok=False,
-                    worktree_path=path,
-                    rematerialized=False,
-                    outcome=OUTCOME_WORKTREE_UNRECOVERABLE,
-                    failure_kind="lane_status_conflict",
-                    error="Lane status changed or the released row is terminal.",
-                )
+                _unrecoverable(path, "Lane status or identity changed before materialization.", "lane_status_conflict")
             )
 
         # Drop only the stale admin registration for *this* path when the
@@ -1422,43 +1551,52 @@ def ensure_lane_worktree(
             _prune_stale_worktree_registration(primary, path)
 
             path.parent.mkdir(parents=True, exist_ok=True)
+            ref = f"refs/heads/{branch_name}"
             if create_branch:
-                add = _git(primary, "worktree", "add", "-b", branch_name, str(path), base_ref_name)
-            else:
-                add = _git(primary, "worktree", "add", str(path), branch_name)
+                # An atomic create establishes ownership even if checkout fails.
+                # The empty old value requires the ref to be absent.
+                create = _git(primary, "update-ref", "--no-deref", ref, tip, "")
+                if create.returncode != 0:
+                    detail = (create.stderr or create.stdout or "").strip() or f"exit {create.returncode}"
+                    return failed(
+                        _unrecoverable(
+                            path, f"Could not create lane branch {branch_name!r}: {detail}", FAILURE_GIT_WORKTREE_ADD
+                        )
+                    )
+                created_branch = (ref, tip)
+            preexisting_empty_dir = path.exists() and _is_empty_directory(path)
+            add = _git(primary, "worktree", "add", str(path), branch_name)
+        except subprocess.TimeoutExpired as exc:
+            cause = "git_worktree_add_timeout" if "worktree" in exc.cmd else "git_branch_creation_timeout"
+            return repair_required(cause)
         except Exception:  # noqa: BLE001 -- compensate failed filesystem operations
             return failed(
-                EnsureLaneWorktreeResult(
-                    ok=False,
-                    worktree_path=path,
-                    rematerialized=False,
-                    outcome=OUTCOME_WORKTREE_UNRECOVERABLE,
-                    failure_kind=FAILURE_GIT_WORKTREE_ADD,
-                    error="Worktree materialization raised an exception.",
-                )
+                _unrecoverable(path, "Worktree materialization raised an exception.", FAILURE_GIT_WORKTREE_ADD)
             )
         if add.returncode != 0:
             detail = (add.stderr or add.stdout or "").strip() or f"exit {add.returncode}"
             error = f"Lane worktree does not exist for lane '{lane_label}': {path} (git worktree add failed: {detail})"
-            return failed(
-                EnsureLaneWorktreeResult(
-                    ok=False,
-                    worktree_path=path,
-                    rematerialized=False,
-                    outcome=OUTCOME_WORKTREE_UNRECOVERABLE,
-                    error=error,
-                    failure_kind=FAILURE_GIT_WORKTREE_ADD,
-                )
-            )
+            return failed(_unrecoverable(path, error, FAILURE_GIT_WORKTREE_ADD))
+
+        try:
+            created_checkout = _CreatedCheckout(ref, tip, path.lstat())
+        except OSError:
+            return repair_required("created_checkout_identity_unverified")
+        result = _present_success(rematerialized=True)
+        if not result.ok:
+            # Scopeless callers have historically retained their checkout for
+            # surface repair. A scoped materialization owns checkout rollback.
+            return failed(result) if task_ref and lane_id else result
 
         # Contract item 3: never silent. [OBS-08] [AGT-10]
         _logger.warning(
-            "re-materialized missing lane worktree lane_id=%s path=%s branch=%s",
+            "re-materialized missing lane worktree lane_id=%s path=%s branch=%s base_ref=%s",
             lane_label,
             path,
             branch_name,
+            base_ref_name if create_branch else None,
         )
-        return _present_success(rematerialized=True)
+        return result
     finally:
         if remat_lock is not None:
             _release_rematerialize_claim(remat_lock)

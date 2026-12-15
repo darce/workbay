@@ -39,8 +39,10 @@ import json
 import os
 import sqlite3
 from collections.abc import Iterable, Mapping, Sequence
+from contextlib import ExitStack, closing
 from typing import Any
 
+from . import lanes_custody
 from .enums import TERMINAL_LANE_STATUSES
 from .shared_schema import (
     WORKTREE_LANES_ARCHIVE_OWN_COLUMNS,
@@ -48,6 +50,7 @@ from .shared_schema import (
     WORKTREE_LANES_TERMINAL_STATUS_SQL,
     _migrate_add_worktree_lanes_active_set_and_archive,
     _retained_registration_store,
+    _sqlite_write_target,
     connect_handoff_db,
 )
 
@@ -449,7 +452,9 @@ def _rollback_move(conn: sqlite3.Connection, *, savepoint: bool) -> None:
             pass
         return
     try:
-        conn.rollback()
+        if conn.in_transaction:
+            # Roll back even when the tracked connection's statement deadline has expired.
+            sqlite3.Connection.execute(conn, "ROLLBACK")
     except sqlite3.OperationalError:
         pass
 
@@ -786,6 +791,11 @@ def _restore_on_connection(
         if conflicts:
             raise _RestoreConflict(conflicts)
         restored = _restore_rows(conn, rows)
+        if savepoint:
+            conn.execute("RELEASE SAVEPOINT worktree_lanes_archive_move")
+        else:
+            # Pair explicit BEGIN IMMEDIATE with SQL COMMIT in autocommit mode too.
+            conn.execute("COMMIT")
     except _RestoreConflict as exc:
         _rollback_move(conn, savepoint=savepoint)
         receipt.update(
@@ -799,10 +809,6 @@ def _restore_on_connection(
     except BaseException:
         _rollback_move(conn, savepoint=savepoint)
         raise
-    if savepoint:
-        conn.execute("RELEASE SAVEPOINT worktree_lanes_archive_move")
-    else:
-        conn.commit()
     receipt.update(
         applied=True,
         candidates=len(rows),
@@ -832,6 +838,8 @@ def restore_archived_lanes(
     after a restore selects nothing, so the operation is idempotent. The
     ``retained_registration_snapshots`` written at archive time are
     append-only history and stay: they carry the same row identity.
+    File-backed apply holds lane custody through commit and requires a
+    connection outside a caller-managed transaction.
 
     Receipt keys: ``ok``, ``applied``, ``dry_run``, ``candidates``,
     ``candidate_rows``, ``restored_count``, ``conflicts`` (and ``error``).
@@ -840,15 +848,33 @@ def restore_archived_lanes(
         lane_filter = _validate_restore_args(task_ref=task_ref, lane_ids=lane_ids, limit=limit)
     except (TypeError, ValueError) as exc:
         return {"ok": False, "applied": False, "dry_run": not apply, "error": f"invalid_argument: {exc}"}
-    owns_connection = not isinstance(db_path_or_conn, sqlite3.Connection)
     try:
-        if owns_connection:
-            conn = connect_handoff_db(db_path_or_conn, read_only=not apply)
-        else:
-            conn = db_path_or_conn
-        saved_row_factory = conn.row_factory
-        conn.row_factory = sqlite3.Row
-        try:
+        with ExitStack() as custody:
+            conn = db_path_or_conn if isinstance(db_path_or_conn, sqlite3.Connection) else None
+            if conn is not None:
+                custody.callback(setattr, conn, "row_factory", conn.row_factory)
+                conn.row_factory = sqlite3.Row
+            if apply:
+                if conn is not None:
+                    database = next((row[2] for row in conn.execute("PRAGMA database_list") if row[1] == "main"), None)
+                    if database and conn.in_transaction:
+                        return {"ok": False, "applied": False, "dry_run": False, "error": "restore_transaction_active"}
+                else:
+                    database = _sqlite_write_target(db_path_or_conn)
+                if database:
+                    try:
+                        custody.enter_context(lanes_custody._branch_open_lock(db_path=database))
+                    except lanes_custody._LockBusy:
+                        return {"ok": False, "applied": False, "dry_run": False, "error": lanes_custody.LOCK_BUSY_KIND}
+                    except OSError:
+                        return {
+                            "ok": False,
+                            "applied": False,
+                            "dry_run": False,
+                            "error": "lane_custody_lock_unavailable",
+                        }
+            if conn is None:
+                conn = custody.enter_context(closing(connect_handoff_db(db_path_or_conn, read_only=not apply)))
             return _restore_on_connection(
                 conn,
                 apply=bool(apply),
@@ -856,10 +882,6 @@ def restore_archived_lanes(
                 lane_ids=lane_filter,
                 limit=limit,
             )
-        finally:
-            conn.row_factory = saved_row_factory
-            if owns_connection:
-                conn.close()
     except sqlite3.Error as exc:
         return {
             "ok": False,

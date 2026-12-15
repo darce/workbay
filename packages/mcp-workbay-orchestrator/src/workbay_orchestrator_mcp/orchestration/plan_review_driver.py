@@ -41,6 +41,7 @@ from .remote_job_ledger import RemoteJobLedger, RemoteJobLedgerError, plan_revie
 _LOG = logging.getLogger(__name__)
 
 # Exit statuses belong to this driver; native rc remains in the error receipt.
+# 27 is retired; a published exit status is never reassigned.
 FAILURES = {
     "review_parameters_invalid": 20,
     "review_identity_conflict": 21,
@@ -49,7 +50,6 @@ FAILURES = {
     "review_result_invalid": 24,
     "review_recording_partial": 25,
     "review_completion_conflict": 26,
-    "review_dashboard_unknown": 27,
     "review_busy": 28,
     "review_subject_unavailable": 29,
     remote_job_ledger.UNIT_DEAD_NO_RECEIPT: 30,
@@ -1075,20 +1075,6 @@ def _execute(repo: Path, directory: Path, subject: dict, packet: dict, args: Any
         raise ReviewFailure("review_transport_failed", str(exc)[:800]) from exc
 
 
-def _dashboard(task: str, session: str, prefix: str) -> None:
-    done = prefix + "_dashboard_done"
-    if _decision(task, done):
-        return
-    claim = prefix + "_dashboard_claim"
-    if _decision(task, claim):
-        # A crash between an external file effect and its acknowledgment cannot
-        # establish exactly once. Never hide that ambiguity by rendering again.
-        raise ReviewFailure("review_dashboard_unknown", "prior dashboard attempt unacknowledged")
-    _record_decision(task, session, claim, {"attempt": 1})
-    _checked(api.render_handoff(kind="dashboard", write_file=True), "review_dashboard_unknown")
-    _record_decision(task, session, done, {"rendered": True})
-
-
 def drive(repo: Path, subject: dict, lint: dict, args: Any) -> tuple[int, dict]:
     """Consume one authoritative DTO and return an honest machine receipt."""
     receipt = {
@@ -1182,7 +1168,6 @@ def drive(repo: Path, subject: dict, lint: dict, args: Any) -> tuple[int, dict]:
                 ids = _completed_ids(subject["task_ref"], subject["review_run_id"], final["finding_count"])
                 receipt.update(review_completed=True, cas="complete", finding_ids=ids, **final)
                 _reclaim_review_source(directory, lock_fd)
-                _dashboard(subject["task_ref"], session, prefix)
                 receipt["ok"] = True
                 return 0, receipt
             if prior_binding is None:
@@ -1235,7 +1220,6 @@ def drive(repo: Path, subject: dict, lint: dict, args: Any) -> tuple[int, dict]:
             receipt.update(review_completed=True, cas="complete", **expected_final)
             RemoteJobLedger(get_runtime_config().state_dir / "remote-jobs").mark_completed(identity.job_id)
             _reclaim_review_source(directory, lock_fd)
-            _dashboard(subject["task_ref"], session, prefix)
             receipt["ok"] = True
             return 0, receipt
     except ReviewFailure as exc:

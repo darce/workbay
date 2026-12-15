@@ -20,7 +20,9 @@ The validator fails fast with a named error for any drift between the contract
 and the committed surface. Generated per-agent artifacts such as
 ``.claude/settings.json`` are optional at this layer; when present with
 ``_managed_by: workbay-bootstrap`` the checker validates only the managed
-subtree (hooks + plugin pins), leaving non-managed user keys untouched.
+subtree (hooks, plugin pins, and the permissions bootstrap projects from the
+schema-2 policy for the target's registered MCP servers), leaving
+non-managed user keys untouched.
 """
 
 from __future__ import annotations
@@ -76,7 +78,7 @@ CLAUDE_PLUGIN_MARKETPLACE_NAME = "workbay-marketplace"
 CLAUDE_OVERRIDE_ROOT_REL = Path("workbay-overrides") / "workbay-system"
 # Bootstrap validates these independently; keep parity with its loader and the
 # standalone generator without requiring a newer workbay_protocol at runtime.
-BOOTSTRAP_SEPARATED_OVERRIDE_COMPONENTS = frozenset({"claude_permissions", "claude_settings_shared"})
+BOOTSTRAP_SEPARATED_OVERRIDE_COMPONENTS = frozenset({"permissions", "claude_permissions", "claude_settings_shared"})
 FIXTURE_COPY_FILES = (
     Path(".vscode/settings.json"),
     Path(".github/hooks/guard-main-branch.py"),
@@ -485,47 +487,300 @@ def _expected_managed_claude_hooks(contract: dict, *, repo_root: Path = REPO_ROO
     )["hooks"]
 
 
+# Claude projection of semantic ``schema: 2`` permission rules. Literal copy of
+# ``workbay_bootstrap.permission_policy``'s compiler: this checker runs from the
+# overlay clone without workbay_bootstrap installed. Bootstrap owns full rule
+# validation (it refuses to render an unsafe rule); this only checks shape.
+_SEMANTIC_PERMISSION_TARGET_FIELDS = {
+    "mcp": ("server", "tool"),
+    "shell": ("command_pattern",),
+    "file": ("action", "path_pattern"),
+}
+_SEMANTIC_PERMISSION_FILE_TOOLS = {"write": "Write", "edit": "Edit", "read": "Read"}
+_SEMANTIC_PERMISSION_POLICY_RELATIVE = Path("config/permissions/policy.json")
+_LEGACY_PERMISSION_POLICY_RELATIVE = Path("config/claude-permissions/policy.json")
+_PERMISSION_EFFECTS = frozenset({"deny", "ask", "allow"})
+_SEMANTIC_PERMISSION_SCHEMA = 2
+_LEGACY_PERMISSION_SCHEMA = 1
+# Literal copies of bootstrap's MCP registration inputs, parity-tested against
+# ``permission_policy.CORE_MCP_SERVERS``, ``workbay_protocol.BOOTSTRAP_MANIFEST_NAME``
+# and ``claude_settings.MCP_JSON_PATH``. Core server rules always project; any
+# other governed server's rules project only when the target registers it.
+_CORE_MCP_SERVERS = frozenset({"workbay-handoff-mcp", "workbay-orchestrator-mcp"})
+_CODEBASE_GRAPH_MCP = "codebase-graph-mcp"
+_BOOTSTRAP_LEDGER_NAME = ".workbay-bootstrap.json"
+_MCP_JSON_NAME = ".mcp.json"
+_MCP_RULE_PREFIX = "mcp__"
+_MCP_RULE_SEPARATOR = "__"
+
+
+def _has_claude_permission_metadata(rule: dict) -> bool:
+    effect = rule.get("effect")
+    canon = rule.get("canon")
+    why = rule.get("why")
+    return (
+        # Type first: a YAML list value (``effect: [allow]``) is unhashable.
+        isinstance(effect, str)
+        and effect in _PERMISSION_EFFECTS
+        and isinstance(canon, list)
+        and bool(canon)
+        and all(isinstance(item, str) and item.strip() for item in canon)
+        and isinstance(why, str)
+        and bool(why.strip())
+    )
+
+
+def _is_claude_permission_addition(rule: object) -> bool:
+    return (
+        isinstance(rule, dict)
+        and set(rule) == {"rule", "effect", "canon", "why"}
+        and isinstance(rule["rule"], str)
+        and bool(rule["rule"].strip())
+        # Bootstrap refuses a padded rule: Claude would never match it.
+        and rule["rule"] == rule["rule"].strip()
+        and _has_claude_permission_metadata(rule)
+    )
+
+
+def _compile_semantic_permission_rule(rule: object, *, context: str) -> dict:
+    """Lower one semantic rule to its Claude ``{rule, effect, canon, why}`` dict."""
+    kind = rule.get("kind") if isinstance(rule, dict) else None
+    fields = _SEMANTIC_PERMISSION_TARGET_FIELDS.get(kind) if isinstance(kind, str) else None
+    if (
+        fields is None
+        or set(rule) != {"id", "kind", "effect", "global_safe", "canon", "why", *fields}
+        or any(not isinstance(rule[name], str) or not rule[name].strip() for name in ("id", *fields))
+        or not isinstance(rule["global_safe"], bool)
+        or not _has_claude_permission_metadata(rule)
+    ):
+        raise ValueError(f"{context} is not a semantic permission rule")
+    if rule["kind"] == "mcp":
+        name = f"mcp__{rule['server']}__{rule['tool']}"
+    elif rule["kind"] == "shell":
+        name = f"Bash({rule['command_pattern']})"
+    elif rule["action"] in _SEMANTIC_PERMISSION_FILE_TOOLS:
+        name = f"{_SEMANTIC_PERMISSION_FILE_TOOLS[rule['action']]}({rule['path_pattern']})"
+    else:
+        raise ValueError(f"{context} has unknown file action {rule['action']!r}")
+    return {"rule": name, "effect": rule["effect"], "canon": list(rule["canon"]), "why": rule["why"]}
+
+
+def _lower_canonical_permission_addition(item: object, *, context: str) -> dict:
+    """Lower a ``components.permissions`` addition: semantic (``kind``) or Claude-string."""
+    if isinstance(item, dict) and "kind" in item:
+        return _compile_semantic_permission_rule(item, context=context)
+    if not _is_claude_permission_addition(item):
+        raise ValueError(f"{context} is malformed")
+    return dict(item)
+
+
+def _claude_rule_mcp_server(name: str) -> str | None:
+    """The MCP server a Claude rule governs (``mcp__<server>__<tool>``), if any."""
+    if not name.startswith(_MCP_RULE_PREFIX):
+        return None
+    server, separator, _tool = name[len(_MCP_RULE_PREFIX) :].partition(_MCP_RULE_SEPARATOR)
+    return server if separator else None
+
+
+def _load_managed_permission_policy(
+    payload_roots: tuple[Path, ...],
+) -> tuple[Path, list[tuple[str | None, dict]], dict[str, str]]:
+    """Load the permission policy bootstrap renders from, as bootstrap resolves it.
+
+    The semantic ``config/permissions/policy.json`` wins over the legacy
+    ``config/claude-permissions/policy.json`` in any payload root; the legacy
+    file is read only when no semantic policy exists. Like bootstrap, the file's
+    declared ``schema`` (2, or legacy 1) decides how it is read. Returns the
+    policy path, its ``(mcp_server_or_None, claude_rule)`` pairs in policy
+    order, and the ``schema: 2`` rule id to Claude rule map (empty for legacy).
+    """
+    policy_path = next(
+        (
+            root / relative
+            for relative in (_SEMANTIC_PERMISSION_POLICY_RELATIVE, _LEGACY_PERMISSION_POLICY_RELATIVE)
+            for root in payload_roots
+            if (root / relative).is_file()
+        ),
+        None,
+    )
+    if policy_path is None:
+        probed = ", ".join(str(root) for root in payload_roots)
+        raise FileNotFoundError(f"no permission policy under any payload root ({probed})")
+    policy = json.loads(policy_path.read_text())
+    schema = policy.get("schema") if isinstance(policy, dict) else None
+    rules = policy.get("rules") if isinstance(policy, dict) else None
+    if type(schema) is not int or schema not in {_SEMANTIC_PERMISSION_SCHEMA, _LEGACY_PERMISSION_SCHEMA}:
+        raise ValueError(f"{policy_path} must use permission policy schema 2 (or legacy Claude schema 1)")
+    if not isinstance(rules, list) or not rules:
+        raise ValueError(f"{policy_path} must contain a nonempty rules list")
+    loaded: list[tuple[str | None, dict]] = []
+    names_by_id: dict[str, str] = {}
+    for index, rule in enumerate(rules):
+        context = f"{policy_path} rules[{index}]"
+        if schema == _SEMANTIC_PERMISSION_SCHEMA:
+            lowered = _compile_semantic_permission_rule(rule, context=context)
+            if rule["id"] in names_by_id:
+                raise ValueError(f"{policy_path} contains duplicate rule id {rule['id']!r}")
+            names_by_id[rule["id"]] = lowered["rule"]
+            loaded.append((rule["server"] if rule["kind"] == "mcp" else None, lowered))
+            continue
+        if not _is_claude_permission_addition(rule):
+            raise ValueError(f"{context} is malformed")
+        loaded.append((_claude_rule_mcp_server(rule["rule"]), dict(rule)))
+    if len({rule["rule"] for _server, rule in loaded}) != len(loaded):
+        raise ValueError(f"{policy_path} contains duplicate rule names")
+    return policy_path, loaded, names_by_id
+
+
+def _read_json_object(path: Path) -> dict | None:
+    try:
+        if not path.is_file():
+            return None
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return document if isinstance(document, dict) else None
+
+
+def _registered_mcp_servers(target: Path) -> frozenset[str]:
+    """Literal copy of ``claude_settings.registered_mcp_servers``.
+
+    Sources are the bootstrap ledger (``mcp_servers``, plus
+    ``codebase_graph_enabled: true``) and the project ``.mcp.json``
+    (``mcpServers`` keys); unreadable or malformed files contribute nothing.
+    """
+    names: set[str] = set()
+    ledger = _read_json_object(target / _BOOTSTRAP_LEDGER_NAME)
+    if ledger is not None:
+        declared = ledger.get("mcp_servers")
+        if isinstance(declared, (list, dict)):
+            names.update(name for name in declared if isinstance(name, str))
+        if ledger.get("codebase_graph_enabled") is True:
+            names.add(_CODEBASE_GRAPH_MCP)
+    mcp_json = _read_json_object(target / _MCP_JSON_NAME)
+    if mcp_json is not None:
+        servers = mcp_json.get("mcpServers")
+        if isinstance(servers, dict):
+            names.update(name for name in servers if isinstance(name, str))
+    return frozenset(names)
+
+
+def _bootstrap_permission_policy_module():
+    """``workbay_bootstrap.permission_policy`` when importable with the fragment API, else None."""
+    try:
+        module = importlib.import_module("workbay_bootstrap.permission_policy")
+    except ImportError:
+        return None
+    required = (
+        "compile_rule_to_claude",
+        "discover_permission_policy_fragments",
+        "load_permission_policy",
+        "merge_permission_policies",
+    )
+    return module if all(hasattr(module, name) for name in required) else None
+
+
+def _fragment_permission_rules(
+    policy_path: Path,
+    requested: frozenset[str],
+    outside_policy: frozenset[str],
+) -> tuple[list[tuple[str | None, dict]], dict[str, str]]:
+    """Mirror bootstrap's installed-fragment merge for servers the base policy does not govern.
+
+    Bootstrap discovers installed ``workbay.permission_policies`` fragments
+    when a registered server lies outside the base policy, validates them all
+    against the base, and merges only the fragments governing a registered
+    server. Fragment discovery runs installed provider code, so it needs
+    ``workbay_bootstrap``; without it the checker names every server it cannot
+    verify instead of reporting a silent false drift.
+    """
+    permission_policy = _bootstrap_permission_policy_module()
+    if permission_policy is None:
+        raise ValueError(
+            "; ".join(
+                f"cannot verify fragment-contributed MCP server {name!r} without workbay_bootstrap"
+                for name in sorted(outside_policy)
+            )
+            + " (install workbay-bootstrap, or unregister the server)"
+        )
+    base = permission_policy.load_permission_policy(policy_path)
+    fragments = permission_policy.discover_permission_policy_fragments()
+    # Validation only, as in bootstrap: every installed fragment merges cleanly.
+    permission_policy.merge_permission_policies(base, fragments)
+    selected = [fragment for fragment in fragments if requested & fragment.mcp_servers()]
+    if not selected:
+        return [], {}
+    merged = permission_policy.merge_permission_policies(base, selected)
+    loaded: list[tuple[str | None, dict]] = []
+    names_by_id: dict[str, str] = {}
+    for rule in merged.rules[len(base.rules) :]:
+        name = permission_policy.compile_rule_to_claude(rule)
+        names_by_id[rule.id] = name
+        lowered = {"rule": name, "effect": rule.effect, "canon": list(rule.canon), "why": rule.why}
+        loaded.append((getattr(rule, "server", None), lowered))
+    return loaded, names_by_id
+
+
+def _migrate_legacy_managed_allows(tracked_allows: list[str], policy_rules: list[dict]) -> list[str]:
+    """Literal copy of bootstrap's legacy ``make`` wildcard allow migration."""
+    exact_make_allows = [
+        rule["rule"] for rule in policy_rules if rule["effect"] == "allow" and rule["rule"].startswith("Bash(make ")
+    ]
+    equivalents = {
+        "Bash(make test-* *)": [rule for rule in exact_make_allows if rule.startswith("Bash(make test-")],
+        "Bash(make check-* *)": [rule for rule in exact_make_allows if rule.startswith("Bash(make check-")],
+        "Bash(make context *)": [rule for rule in exact_make_allows if rule == "Bash(make context)"],
+    }
+    retained: list[str] = []
+    for rule in tracked_allows:
+        retained.extend(equivalents.get(rule, [rule]))
+    return retained
+
+
 def _expected_managed_claude_permissions(
     *,
     repo_root: Path,
     settings_path: Path,
     existing_permissions: object,
 ) -> dict[str, list[str]]:
-    policy_relative = Path("config/claude-permissions/policy.json")
+    """Render the managed ``permissions`` subtree exactly as bootstrap does.
+
+    The schema-2 SSOT (legacy schema-1 fallback) is projected for the MCP
+    servers the target repository (``settings_path.parent.parent``) registers:
+    core server rules always, a governed server's rules only when registered,
+    and fragment-contributed servers through bootstrap's own fragment loader.
+    A removal is effective when its rule is projected and inert when the
+    loaded policy defines it for an unregistered server. Allows carried over
+    from the tracked document never resurrect an effectively removed rule or a
+    rule of an unregistered server.
+    """
     payload_roots = (
         repo_root / "workbay_system" / "payload",
         repo_root / "payload",
         repo_root / "packages" / "workbay-system" / "workbay_system" / "payload",
     )
-    policy_path = next(
-        (root / policy_relative for root in payload_roots if (root / policy_relative).is_file()),
-        payload_roots[0] / policy_relative,
-    )
-    policy = json.loads(policy_path.read_text())
-    if not isinstance(policy, dict) or policy.get("schema") != 1:
-        raise ValueError(f"{policy_path} must use Claude permission schema 1")
-    rules = policy.get("rules")
-    if not isinstance(rules, list) or not rules:
-        raise ValueError(f"{policy_path} must contain a nonempty rules list")
-    for index, rule in enumerate(rules):
-        if (
-            not isinstance(rule, dict)
-            or not isinstance(rule.get("rule"), str)
-            or not rule["rule"].strip()
-            or rule.get("effect") not in {"deny", "ask", "allow"}
-            or not isinstance(rule.get("canon"), list)
-            or not rule["canon"]
-            or any(not isinstance(item, str) or not item.strip() for item in rule["canon"])
-            or not isinstance(rule.get("why"), str)
-            or not rule["why"].strip()
-        ):
-            raise ValueError(f"{policy_path} rules[{index}] is malformed")
-    if len({rule["rule"] for rule in rules}) != len(rules):
-        raise ValueError(f"{policy_path} contains duplicate rule names")
+    policy_path, loaded, names_by_id = _load_managed_permission_policy(payload_roots)
+    target_root = settings_path.parent.parent
+    requested = _registered_mcp_servers(target_root)
+    policy_servers = frozenset(server for server, _rule in loaded if server is not None)
+    outside_policy = requested - policy_servers
+    if outside_policy:
+        fragment_rules, fragment_ids = _fragment_permission_rules(policy_path, requested, outside_policy)
+        loaded = [*loaded, *fragment_rules]
+        names_by_id = {**names_by_id, **fragment_ids}
+        policy_servers |= frozenset(server for server, _rule in fragment_rules if server is not None)
+    enabled_servers = _CORE_MCP_SERVERS | (requested & policy_servers)
+    rules = [rule for server, rule in loaded if server is None or server in enabled_servers]
+    if not rules:
+        raise ValueError(f"{policy_path} projects to an empty Claude permission policy")
+    rule_by_name = {rule["rule"]: rule for rule in rules}
+    loaded_names = {rule["rule"] for _server, rule in loaded}
+    unprojected_names = loaded_names - set(rule_by_name)
 
-    override_root = settings_path.parent.parent / CLAUDE_OVERRIDE_ROOT_REL
+    override_root = target_root / CLAUDE_OVERRIDE_ROOT_REL
     manifest_path = override_root / "overrides.yaml"
     declared: dict = {}
+    canonical: dict = {}
     if manifest_path.is_file():
         manifest = yaml.safe_load(manifest_path.read_text()) or {}
         if not isinstance(manifest, dict):
@@ -536,26 +791,19 @@ def _expected_managed_claude_permissions(
         declared = components.get("claude_permissions", {})
         if not isinstance(declared, dict) or set(declared) - {"add", "remove"}:
             raise ValueError(f"{manifest_path} components.claude_permissions is malformed")
+        canonical = components.get("permissions", {})
+        if not isinstance(canonical, dict) or set(canonical) - {"add", "remove"}:
+            raise ValueError(f"{manifest_path} components.permissions is malformed")
     additions = declared.get("add", [])
     removals = declared.get("remove", [])
-    if not isinstance(additions, list) or not isinstance(removals, list):
+    canonical_additions = canonical.get("add", [])
+    canonical_removals = canonical.get("remove", [])
+    if not all(isinstance(items, list) for items in (additions, removals, canonical_additions, canonical_removals)):
         raise ValueError(f"{manifest_path} permission add and remove must be lists")
     for index, rule in enumerate(additions):
-        if (
-            not isinstance(rule, dict)
-            or set(rule) != {"rule", "effect", "canon", "why"}
-            or not isinstance(rule.get("rule"), str)
-            or not rule["rule"].strip()
-            or rule.get("effect") not in {"deny", "ask", "allow"}
-            or not isinstance(rule.get("canon"), list)
-            or not rule["canon"]
-            or any(not isinstance(item, str) or not item.strip() for item in rule["canon"])
-            or not isinstance(rule.get("why"), str)
-            or not rule["why"].strip()
-        ):
+        if not _is_claude_permission_addition(rule):
             raise ValueError(f"{manifest_path} claude_permissions.add[{index}] is malformed")
-    rule_by_name = {rule["rule"]: rule for rule in rules}
-    removed_names: set[str] = set()
+    alias_removal_names: set[str] = set()
     for index, removal in enumerate(removals):
         if (
             not isinstance(removal, dict)
@@ -566,20 +814,63 @@ def _expected_managed_claude_permissions(
             or not removal["why"].strip()
         ):
             raise ValueError(f"{manifest_path} claude_permissions.remove[{index}] requires rule and why")
-        if removal["rule"] not in rule_by_name:
+        if removal["rule"] not in loaded_names:
             raise ValueError(f"{manifest_path} claude_permissions.remove[{index}] is not a policy rule")
-        if removal["rule"] in removed_names:
+        if removal["rule"] in alias_removal_names:
             raise ValueError(f"{manifest_path} contains duplicate permission removals")
-        removed_names.add(removal["rule"])
+        alias_removal_names.add(removal["rule"])
+
+    # Canonical ``components.permissions`` lowers into the alias shape exactly
+    # as bootstrap's ``claude_settings._effective_permission_overrides`` does.
+    lowered_additions = [
+        _lower_canonical_permission_addition(item, context=f"{manifest_path} permissions.add[{index}]")
+        for index, item in enumerate(canonical_additions)
+    ]
+    canonical_removal_names: set[str] = set()
+    for index, removal in enumerate(canonical_removals):
+        context = f"{manifest_path} permissions.remove[{index}]"
+        key = "id" if isinstance(removal, dict) and set(removal) == {"id", "why"} else "rule"
+        if (
+            not isinstance(removal, dict)
+            or set(removal) != {key, "why"}
+            or not isinstance(removal[key], str)
+            or not removal[key].strip()
+            or not isinstance(removal["why"], str)
+            or not removal["why"].strip()
+        ):
+            raise ValueError(f"{context} requires exactly one of id or rule, plus why")
+        name = removal[key]
+        if key == "id":
+            name = names_by_id.get(removal["id"])
+            if name is None:
+                raise ValueError(f"{context} id {removal['id']!r} is not a policy rule id")
+        if name not in loaded_names:
+            raise ValueError(f"{context} is not a policy rule")
+        if name in canonical_removal_names:
+            raise ValueError(f"{manifest_path} components.permissions contains duplicate permission removals")
+        canonical_removal_names.add(name)
+    conflicts = ({rule["rule"] for rule in lowered_additions} | canonical_removal_names) & (
+        {rule["rule"] for rule in additions} | alias_removal_names
+    )
+    if conflicts:
+        raise ValueError(
+            f"{manifest_path} components.permissions and components.claude_permissions both declare "
+            f"{', '.join(map(repr, sorted(conflicts)))}"
+        )
+    # Removing a projected rule is effective; removing a rule the loaded
+    # policy defines for an unregistered server is inert.
+    removed_names = (alias_removal_names | canonical_removal_names) & set(rule_by_name)
 
     effective_rules = [rule for rule in rules if rule["rule"] not in removed_names]
     by_name = {rule["rule"]: rule for rule in effective_rules}
-    for index, rule in enumerate(additions):
+    declared_additions = [
+        *((f"claude_permissions.add[{index}]", rule) for index, rule in enumerate(additions)),
+        *((f"permissions.add[{index}]", rule) for index, rule in enumerate(lowered_additions)),
+    ]
+    for where, rule in declared_additions:
         current = by_name.get(rule["rule"])
         if current is not None and current["effect"] != rule["effect"]:
-            raise ValueError(
-                f"{manifest_path} claude_permissions.add[{index}] conflicts with policy rule {rule['rule']!r}"
-            )
+            raise ValueError(f"{manifest_path} {where} conflicts with policy rule {rule['rule']!r}")
         if current is None:
             effective_rules.append(rule)
             by_name[rule["rule"]] = rule
@@ -595,7 +886,14 @@ def _expected_managed_claude_permissions(
             not isinstance(rule, str) or not rule.strip() for rule in tracked_allow
         ):
             raise ValueError("tracked Claude permissions.allow must be a list of rules")
-        allowed.extend(tracked_allow)
+        # Mirrors bootstrap's carry-forward: legacy ``make`` wildcards migrate
+        # to the remaining exact policy allows, and the carry-forward never
+        # resurrects a removed rule or a rule of an unregistered server.
+        policy_after_removals = [rule for rule in rules if rule["rule"] not in removed_names]
+        retired = removed_names | unprojected_names
+        allowed.extend(
+            rule for rule in _migrate_legacy_managed_allows(tracked_allow, policy_after_removals) if rule not in retired
+        )
     unique_allowed = list(dict.fromkeys(allowed))
     restrictions = [*deny, *ask]
     allowed = [
@@ -1034,16 +1332,12 @@ def _check_agy_plugin_hooks(
         if not isinstance(agy_command, str) or not agy_command.strip():
             unsupported_reason = item.get("unsupported_reason")
             if not (
-                item.get("agy_enabled") is False
-                and isinstance(unsupported_reason, str)
-                and unsupported_reason.strip()
+                item.get("agy_enabled") is False and isinstance(unsupported_reason, str) and unsupported_reason.strip()
             ):
                 errors.append(f"missing agy_command on pre_tool_use guard `{hook_id}`")
             continue
         if item.get("agy_enabled") is False:
-            errors.append(
-                f"pre_tool_use guard `{hook_id}` declares `agy_enabled: false` but still sets agy_command"
-            )
+            errors.append(f"pre_tool_use guard `{hook_id}` declares `agy_enabled: false` but still sets agy_command")
         matcher = item.get("agy_matcher", item.get("matcher", ""))
         if (matcher, agy_command) not in agy_pairs:
             errors.append(f"missing agy plugin hook `{hook_id}` (pre_tool_use)")
@@ -1063,9 +1357,7 @@ def _check_agy_plugin_hooks(
 
 def _check_agy_plugin_mcp_config(*, repo_root: Path = REPO_ROOT) -> CheckFindings:
     """Assert emitted agy plugin ``mcp_config.json`` matches ``mcp_servers.yaml``."""
-    mcp_manifest_path = _candidate_path(
-        repo_root, Path("config/agent-workflows/mcp_servers.yaml")
-    )
+    mcp_manifest_path = _candidate_path(repo_root, Path("config/agent-workflows/mcp_servers.yaml"))
     if not mcp_manifest_path.is_file():
         return CheckFindings()
     manifest = yaml.safe_load(mcp_manifest_path.read_text()) or {}
@@ -1084,9 +1376,7 @@ def _check_agy_plugin_mcp_config(*, repo_root: Path = REPO_ROOT) -> CheckFinding
             return CheckFindings(absences=[named])
         except OSError as exc:
             return CheckFindings([f"unable to stat generated agy plugin MCP config `{named}`: {exc}"])
-        return CheckFindings(
-            [f"generated agy plugin MCP config `{named}` exists but is not a readable regular file"]
-        )
+        return CheckFindings([f"generated agy plugin MCP config `{named}` exists but is not a readable regular file"])
 
     payload = json.loads(mcp_config_path.read_text())
     if not isinstance(payload, dict) or not isinstance(payload.get("mcpServers"), dict):
@@ -1451,7 +1741,6 @@ def _check_branch_isolation(
                 "CLAUDE.md",
                 ".github/copilot-instructions.md",
                 "docs/workbay/contracts/harness-protocol.yaml",
-                "DASHBOARD.txt",
             ),
         )
     )
@@ -1516,8 +1805,7 @@ def _check_branch_isolation(
                 entry
                 for entry in claude_payload.get("hooks", {}).get("PreToolUse", [])
                 if any(
-                    isinstance(hook, dict)
-                    and hook.get("command") == expected_claude_main_guard
+                    isinstance(hook, dict) and hook.get("command") == expected_claude_main_guard
                     for hook in entry.get("hooks", [])
                 )
             ),
@@ -1769,7 +2057,7 @@ def _seed_active_task(
                 "from workbay_handoff_mcp import RuntimeConfig, configure_runtime, get_handoff_state, set_handoff_state; "
                 # Exercise resolved identity without relying on cold import speed
                 # on shared CI workers. The contract separately bounds cold probes.
-                f"configure_runtime(RuntimeConfig.for_repo(Path({str(repo)!r}), current_task_auto_regen=True)); "
+                f"configure_runtime(RuntimeConfig.for_repo(Path({str(repo)!r}))); "
                 "identity = get_handoff_state(sections='identity'); "
                 "parsed = json.loads(identity) if isinstance(identity, str) else identity; "
                 "data = parsed.get('data') if isinstance(parsed, dict) else None; "
@@ -1882,78 +2170,6 @@ def _check_worktree_drift(
     return errors
 
 
-_DASHBOARD_ALLOW_MARKER = "<!-- lint-dashboard-txt: allow -->"
-_DASHBOARD_EXTRA_FILES = (
-    Path("CLAUDE.md"),
-    Path(".github/copilot-instructions.md"),
-    Path("Makefile"),
-    Path("packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/dashboard_extension.py"),
-)
-
-
-def _iter_dashboard_lint_files(repo_root: Path) -> list[Path]:
-    def _should_skip(rel: str) -> bool:
-        if rel.startswith("docs/tasks/archive/"):
-            return True
-        if rel.startswith("docs/assessments/dashboard-md-vs-txt-"):
-            return True
-        if "/test_fixtures/" in rel or rel.startswith("test_fixtures/"):
-            return True
-        parts = rel.split("/")
-        for i, part in enumerate(parts):
-            if part == "tests" and i + 1 < len(parts) and parts[i + 1] == "fixtures":
-                return True
-        return False
-
-    targets: list[Path] = []
-    for relative in _DASHBOARD_EXTRA_FILES:
-        candidate = repo_root / relative
-        if candidate.exists():
-            targets.append(candidate)
-
-    try:
-        proc = subprocess.run(
-            ["git", "-C", str(repo_root), "ls-files", "-z", "--", "*.md"],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-    except (subprocess.CalledProcessError, FileNotFoundError):
-        return targets
-
-    seen = {p.resolve() for p in targets}
-    for rel in proc.stdout.split("\0"):
-        if not rel or not rel.endswith(".md") or _should_skip(rel):
-            continue
-        path = repo_root / rel
-        if not path.exists():
-            continue
-        resolved = path.resolve()
-        if resolved in seen:
-            continue
-        targets.append(path)
-        seen.add(resolved)
-    return targets
-
-
-def _check_dashboard_naming(*, repo_root: Path = REPO_ROOT) -> list[str]:
-    errors: list[str] = []
-    gitignore_path = repo_root / ".gitignore"
-    if gitignore_path.exists() and "DASHBOARD.md" not in gitignore_path.read_text():
-        errors.append(".gitignore is missing the `DASHBOARD.md` exclusion")
-
-    for path in _iter_dashboard_lint_files(repo_root):
-        try:
-            lines = path.read_text().splitlines()
-        except OSError:
-            continue
-        for lineno, line in enumerate(lines, start=1):
-            if "DASHBOARD.md" in line and _DASHBOARD_ALLOW_MARKER not in line:
-                rel = path.relative_to(repo_root)
-                errors.append(f"dashboard_naming: stale `DASHBOARD.md` reference in `{rel}:{lineno}`")
-    return errors
-
-
 def _check_python_api_surface(contract: dict, *, packages_root: Path = PACKAGES_ROOT) -> list[str]:
     exports_path = packages_root / "mcp-workbay-handoff" / "src" / "workbay_handoff_mcp" / "__init__.py"
     exports = _load_python_exports(exports_path)
@@ -2006,6 +2222,46 @@ def _check_compaction_contract(contract: dict) -> list[str]:
     return errors
 
 
+def _check_state_machine_registry_projections(*, repo_root: Path = REPO_ROOT) -> list[str]:
+    effective = repo_root / ".workbay/generated/plugins/workbay-system/effective"
+    has_projection = False
+    for directory in effective.glob("*/config"):
+        path = directory / "state_machine_registry.projected.json"
+        try:
+            # A dangling projection still needs verification.
+            path.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as exc:
+            return [f"could not inspect state-machine registry projection {path} ({exc})"]
+        has_projection = True
+        break
+
+    try:
+        # Standalone workbay-system consumers may run without bootstrap.
+        if not has_projection and not effective.is_dir():
+            return []
+
+        from workbay_bootstrap.harnesses import state_machine_registry_harness_dirs
+        from workbay_bootstrap.state_machine_projection import (
+            resolve_authoritative_registry,
+            verify_registry_projections,
+        )
+
+        if not has_projection and resolve_authoritative_registry(repo_root) is None:
+            return []
+        report = verify_registry_projections(repo_root, state_machine_registry_harness_dirs(repo_root))
+    except (ImportError, OSError, ValueError) as exc:
+        return [f"could not verify state-machine registry projections ({exc})"]
+
+    errors: list[str] = []
+    if has_projection and report["source_registry_sha256"] is None:
+        errors.append("state-machine registry projections have no authoritative registry")
+    errors.extend(f"missing state-machine registry projection for {key}" for key in report["missing"])
+    errors.extend(f"drifted state-machine registry projection for {key}" for key in report["drifted"])
+    return errors
+
+
 def run_checks(
     contract: dict,
     *,
@@ -2024,9 +2280,9 @@ def run_checks(
     errors.extend(_check_cold_start(contract, repo_root=repo_root))
     errors.extend(_check_compaction_contract(contract))
     errors.extend(_check_workspace_settings(repo_root=repo_root))
+    errors.extend(_check_state_machine_registry_projections(repo_root=repo_root))
     errors.extend(_check_branch_isolation(contract, repo_root=repo_root, packages_root=packages_root))
     errors.extend(_check_worktree_drift(contract, repo_root=repo_root, packages_root=packages_root))
-    errors.extend(_check_dashboard_naming(repo_root=repo_root))
     if check_api_surface:
         errors.extend(_check_python_api_surface(contract, packages_root=packages_root))
     return errors

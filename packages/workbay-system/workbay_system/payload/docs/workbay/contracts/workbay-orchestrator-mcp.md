@@ -18,7 +18,6 @@ Supported config inputs:
 
 - `--workspace-root` or `WORKBAY_HANDOFF_WORKSPACE_ROOT`
 - `--state-dir` or `WORKBAY_HANDOFF_STATE_DIR`
-- `--current-task-path` or `WORKBAY_HANDOFF_CURRENT_TASK_PATH`
 - `--exports-dir` or `WORKBAY_HANDOFF_EXPORTS_DIR`
 
 Default workspace-owned state:
@@ -69,7 +68,7 @@ Surface classes: `action` (mutates state/runtime), `query` (read-only), `generat
 
 | Tool                   | Surface class | Idempotent | Notes                                                                                                                                       |
 | ---------------------- | ------------- | ---------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| `upsert_worktree_lane` | action        | no         | Updates lane metadata and regenerates `CURRENT_TASK.json`.                                                                                    |
+| `upsert_worktree_lane` | action        | no         | Updates lane metadata.                                                                                    |
 | `manage_worktree_lane` | action/query  | varies     | Discriminated `upsert`, `update_routing`, `close`, `list`, and `retire` wrapper. `update_routing` changes only the routing fields and mirrors them into an existing lane manifest. `retire` reclaims one terminal lane worktree through the reaper's guarded helper. |
 | `close_worktree_lane`  | action        | no         | Transitions lane status to merged or closed.                                                                                                |
 | `list_worktree_lanes`  | query         | yes        | Lists registered lane rows.                                                                                                                 |

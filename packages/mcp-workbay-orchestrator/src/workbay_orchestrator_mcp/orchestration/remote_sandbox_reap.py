@@ -43,6 +43,7 @@ import inspect
 import json
 import os
 import re
+import shlex
 import subprocess
 import tarfile
 import tempfile
@@ -55,9 +56,12 @@ from importlib import resources
 from pathlib import Path
 from typing import Any
 
+from workbay_protocol.review_paths import REVIEW_SCRATCH_PREFIXES
+
 from workbay_orchestrator_mcp.orchestration.lane_worktree import (
     _TERMINAL_LANE_STATUSES,
 )
+from workbay_orchestrator_mcp.orchestration.secure_sandbox import REVIEW_CONTEXT_ARTIFACTS
 
 __all__ = (
     "KIND_LOCK_HELD",
@@ -103,7 +107,7 @@ _MAPPED_RUNTIME_ARTIFACTS = (
     ".brief.md", ".schema.json", ".agent-result.json", ".grok-result.json",
     ".agent-phases.json", ".grok-phases.json", ".grok-run.log", ".grok-debug.log",
     ".grok-selfverify.json", ".grok-selfverify.log", ".agent-stream.jsonl",
-    ".review/", ".ruff_cache/",
+    *REVIEW_SCRATCH_PREFIXES, ".ruff_cache/",
 )
 _EVIDENCE_KEY_RE = re.compile(r"^attempt-evidence-[A-Za-z0-9][A-Za-z0-9._-]*-[0-9a-f]{8}-[0-9]+-[0-9a-f]{16}$")
 _EVIDENCE_LISTING_RE = re.compile(r"^EVIDENCE (?P<key>\S+) age=(?P<age>[0-9]+)(?: bytes=(?P<bytes>[0-9]+))?(?: status=(?P<status>evidence_completed|retained_unmarked|retained_post_merge_attempt|skipped_unsafe))?$")
@@ -4215,6 +4219,99 @@ WORKBAY_RESCUE_PROOF
 """
 
 
+_IGNORED_CACHE_SHAPE_PY = r"""import os, stat, sys
+
+root, path = sys.argv[1:]
+directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+def phpunit_shapes_safe(directory):
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if entry.name == ".phpunit.result.cache":
+                mode = os.stat(entry.name, dir_fd=directory, follow_symlinks=False).st_mode
+                if not stat.S_ISREG(mode):
+                    return False
+            elif entry.is_dir(follow_symlinks=False):
+                child = os.open(entry.name, directory_flags, dir_fd=directory)
+                try:
+                    if not phpunit_shapes_safe(child):
+                        return False
+                finally:
+                    os.close(child)
+    return True
+
+try:
+    is_directory = path.endswith("/")
+    parts = path.removesuffix("/").split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        sys.exit(1)
+    parent = os.open(root, directory_flags)
+    try:
+        for part in (parts if is_directory else parts[:-1]):
+            child = os.open(part, directory_flags, dir_fd=parent)
+            os.close(parent)
+            parent = child
+        if is_directory:
+            safe = phpunit_shapes_safe(parent)
+        else:
+            safe = stat.S_ISREG(os.stat(parts[-1], dir_fd=parent, follow_symlinks=False).st_mode)
+    finally:
+        os.close(parent)
+except (OSError, RecursionError, ValueError):
+    sys.exit(1)
+sys.exit(0 if safe else 1)
+"""
+
+
+_REVIEW_SCRATCH_SHAPE_PY = r"""import os, stat, sys
+from contextlib import ExitStack
+
+root, record, scratch, *artifacts = sys.argv[1:]
+namespace, _, review = scratch.rpartition("/")
+flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+try:
+    with ExitStack() as pins:
+        def pin(name, parent=None):
+            fd = os.open(name, flags, dir_fd=parent)
+            pins.callback(os.close, fd)
+            return fd
+
+        repo_fd = pin(root)
+        namespace_fd = pin(namespace, repo_fd) if namespace else repo_fd
+        review_fd = pin(review, namespace_fd)
+        pinned = [(namespace_fd, review, os.fstat(review_fd))]
+        if namespace:
+            pinned.append((repo_fd, namespace, os.fstat(namespace_fd)))
+        collapsed = bool(namespace) and record == namespace + "/"
+        if collapsed:
+            # Git collapsed the namespace. Every entry, including dotfiles, is hidden.
+            with os.scandir(namespace_fd) as entries:
+                if any(entry.name != review for entry in entries):
+                    sys.exit(1)
+        members = set()
+        with os.scandir(review_fd) as entries:
+            for entry in entries:
+                if entry.name not in artifacts:
+                    sys.exit(1)
+                info = os.stat(entry.name, dir_fd=review_fd, follow_symlinks=False)
+                if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o111:
+                    sys.exit(1)
+                members.add(scratch + "/" + entry.name)
+        if not collapsed and record != scratch + "/" and record not in members:
+            sys.exit(1)
+        # Reject replacement or directory membership changes during enumeration.
+        for parent, name, before in pinned:
+            after = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            if not os.path.samestat(before, after) or before.st_ctime_ns != after.st_ctime_ns:
+                sys.exit(1)
+        if not os.path.samestat(os.fstat(repo_fd), os.lstat(root)):
+            sys.exit(1)
+except OSError:
+    sys.exit(1)
+"""
+
+
 def _remote_helpers(root: str, *, operation_timeout: float | None = None, mapped_proof: bool = False) -> str:
     """Shared remote shell helpers.
 
@@ -4225,12 +4322,14 @@ def _remote_helpers(root: str, *, operation_timeout: float | None = None, mapped
     quoted_root = _sh_single_quote(root)
     artifact_cases = []
     for name in _MAPPED_RUNTIME_ARTIFACTS if mapped_proof else ():
-        if name == ".ruff_cache/":
-            continue  # Covered by the shared ignored cache inventory.
+        if name == ".ruff_cache/" or name in REVIEW_SCRATCH_PREFIXES:
+            continue  # Dedicated inventory checks below.
         if name.endswith("/"):
+            directory = name.removesuffix("/")
             artifact_cases.append(
                 f"        {_sh_single_quote('! ' + name)})\n"
-                f'          if [ -d "$1/{name[:-1]}" ] && [ ! -L "$1/{name[:-1]}" ]; then continue; fi; _inventory_refused=1 ;;\n'
+                f'          if [ -d "$1/{directory}" ] && [ ! -L "$1/{directory}" ]; '
+                'then continue; fi; _inventory_refused=1 ;;\n'
             )
         else:
             artifact_cases.append(
@@ -4246,6 +4345,33 @@ def _remote_helpers(root: str, *, operation_timeout: float | None = None, mapped
         else ""
     )
     if mapped_proof:
+        review_records = '    case "$_entry" in\n'
+        for prefix in REVIEW_SCRATCH_PREFIXES:
+            scratch = prefix.removesuffix("/")
+            namespace = scratch.rpartition("/")[0]
+            pattern = _sh_single_quote("! " + prefix) + "*"
+            if namespace:
+                # A top-level ignore rule can collapse the entire parent in Git status.
+                pattern += "|" + _sh_single_quote(f"! {namespace}/")
+            review_records += f"""      {pattern})
+        if [ "${{3:-rowless}}" = mapped ] && _review_scratch_safe "$_path" {_sh_single_quote(scratch)}; then continue; fi
+        _inventory_refused=1
+        _inventory_paths+=("$_path")
+        continue ;;
+"""
+        review_records += "    esac\n"
+        scratch_args = shlex.join(REVIEW_CONTEXT_ARTIFACTS)
+        cache_shape_guard = f"""_review_scratch_safe() {{
+  local _remaining
+  _remaining=$(_guard_remaining) || return 1
+  timeout --foreground --signal=KILL "$_remaining" python3 -c {_sh_single_quote(_REVIEW_SCRATCH_SHAPE_PY)} "$_inventory_root" "$1" "$2" {scratch_args}
+}}
+_ignored_cache_shape_safe() {{
+  local _remaining
+  _remaining=$(_guard_remaining) || return 1
+  timeout --foreground --signal=KILL "$_remaining" python3 -c {_sh_single_quote(_IGNORED_CACHE_SHAPE_PY)} "$_inventory_root" "$1"
+}}
+"""
         # Exact host custody keeps precedence (RP83-R1-03): a native sandbox
         # whose commits the host already holds is proven exactly, never as a
         # synthetic-base DELTA, and its content keeps the raw proof.
@@ -4292,7 +4418,7 @@ def _remote_helpers(root: str, *, operation_timeout: float | None = None, mapped
 )
 """
     else:
-        exact_guard = content_deferral = delta_helper = ""
+        review_records = cache_shape_guard = exact_guard = content_deferral = delta_helper = ""
         translation = (
             "    # Only the unchanged parentless synthetic root can be translated. Host\n"
             "    # ancestry and its exact tree are authenticated by the local planner.\n"
@@ -4447,7 +4573,7 @@ _rowless_worktree_safe() {{
 _rowless_inventory_git() {{
   git -c core.ignorecase=false -c core.filemode=true -c core.symlinks=true -c core.fsmonitor=false -c core.untrackedCache=false -c core.trustctime=true -c core.checkStat=default -C "$_inventory_root" --work-tree="$_inventory_root" --git-dir="$_inventory_root/.git" "$@"
 }}
-_rowless_inventory_safe() {{
+{cache_shape_guard}_rowless_inventory_safe() {{
   local LC_ALL=C
   _inventory_root="$1"
   _source_commit=
@@ -4472,12 +4598,20 @@ _rowless_inventory_safe() {{
         fi ;;
       *) return 1 ;;
     esac
-    # A cache-shaped filename or symlink has no slash after its name. Only
-    # ignored directories and their ignored members are regenerable.
-    if [[ "$_entry" == '! '* && "$_path" =~ (^|/)(\\.pytest_cache|\\.ruff_cache|\\.mypy_cache|[^/]*\\.egg-info|\\.venv|node_modules|\\.task-state)/ ]]; then
-      continue
-    fi
-    if [ "${{3:-rowless}}" = mapped ]; then
+{review_records}    # Reserve every PHPUnit cache component for the regular-file check.
+    if [[ "$_path" =~ (^|/)\\.phpunit\\.result\\.cache(/|$) ]]; then
+      if [[ "$_entry" == '! '* && ! "$_path" =~ (^|/)\\.phpunit\\.result\\.cache/ ]] &&
+         _ignored_cache_shape_safe "$_path"; then
+        continue
+      fi
+      _inventory_refused=1
+    elif [[ "$_entry" == '! '* && "$_path" =~ (^|/)(\\.pytest_cache|\\.ruff_cache|\\.mypy_cache|[^/]*\\.egg-info|\\.venv|node_modules|\\.task-state|vendor|public/assets/dist|\\.phpstan-cache)/ ]]; then
+      # Git can collapse an ignored directory and its descendants to one entry.
+      if [[ "$_path" != */ ]] || _ignored_cache_shape_safe "$_path"; then
+        continue
+      fi
+      _inventory_refused=1
+    elif [ "${{3:-rowless}}" = mapped ]; then
       # Preserve the dispatcher's sibling venv symlink and runtime artifacts.
       case "$_entry" in
         '! .venv')

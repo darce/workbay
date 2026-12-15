@@ -13,7 +13,7 @@ caller is about to write) is an ancestor of the registered integration ref.
 A not-landed lane is harmless only when
 
 * it is a review lane (``lane_kind='review'``) and every commit ahead of
-  integration touches only ``.review/`` (retire bundles and pins those), or
+  integration touches only review scratch (retire bundles and pins those), or
 * an exact decision ``lane_discarded_<task>_<lane>_<tip40>`` exists for each
   not-landed tip, so a tip that moves after the decision needs a new one.
 
@@ -60,6 +60,8 @@ from dataclasses import dataclass
 from importlib import import_module
 from pathlib import Path
 
+from workbay_protocol.review_paths import is_review_scratch_path
+
 from .runtime import get_runtime_config
 from .shared_write_context import WriteLockHeldAcrossBlockingWorkError, assert_no_write_lock_held
 
@@ -67,7 +69,6 @@ _HEX40 = re.compile(r"[0-9a-f]{40}")
 DISCARD_DECISION_PREFIX = "lane_discarded_"
 REOPEN_DECISION_PREFIX = "lane_reopened_"
 _RELEASE_LINE = "main"
-_REVIEW_SCRATCH = ".review"
 # Reason prefix when a probe raised instead of answering; unknown is unlanded [CAL-02].
 PROBE_FAILED_REASON = "probe_failed"
 # Retryable refusal of a task-level terminal write whose pre-lock probe is missing or stale.
@@ -279,7 +280,7 @@ def read_branch_tip(root: Path, branch: str | None) -> tuple[str, str | None]:
 
 
 def _review_scratch_only(root: Path, tip: str, integration_shas: list[str]) -> bool:
-    """Every commit of ``tip`` not on integration touches only ``.review/``; unknown is False."""
+    """Prove that every commit ahead of integration touches only review scratch."""
     from .import_export import _reap_git  # noqa: PLC0415
 
     if _HEX40.fullmatch(tip) is None or any(_HEX40.fullmatch(sha) is None for sha in integration_shas):
@@ -299,8 +300,9 @@ def _review_scratch_only(root: Path, tip: str, integration_shas: list[str]) -> b
     )
     if proc is None or proc.returncode != 0:
         return False
-    paths = [os.fsdecode(field).strip("\n") for field in proc.stdout.split(b"\0")]
-    return all(path == _REVIEW_SCRATCH or path.startswith(f"{_REVIEW_SCRATCH}/") for path in paths if path)
+    return all(
+        is_review_scratch_path(os.fsdecode(path), include_root=True) for path in proc.stdout.split(b"\0") if path
+    )
 
 
 def _discarded(conn: sqlite3.Connection, task_ref: str, lane_id: str, tip: str) -> bool:

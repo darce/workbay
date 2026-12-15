@@ -433,8 +433,6 @@ class ValidationReviewController:
         """Fence completions while an operator decides how to proceed."""
         with bounded_file_lock(self._lock_target):
             snapshot = self._load()
-            if snapshot.state.phase not in ("executing", "reviewing", "verifier_blocked"):
-                return _result(snapshot)
             return self._apply(snapshot, transition_review_loop(snapshot.state, ReviewLoopEvent("operator_pause")))
 
     def resume_from_operator(self, decision: Literal["retry", "abort"]) -> BridgeStepResult:
@@ -446,11 +444,9 @@ class ValidationReviewController:
             snapshot = self._load()
             if snapshot.state.phase not in ("paused_by_operator", "verifier_blocked"):
                 return _result(snapshot)
-            state = transition_review_loop(snapshot.state, ReviewLoopEvent("operator_resume")).state
             if decision == "abort":
-                # The Wave 2A FSM represents terminal holds with escalation.
-                state = replace(state, phase="escalated", active_operation_id=None)
-                return self._apply(snapshot, ReviewLoopTransition(state, ("escalated",)))
+                return self._apply(snapshot, transition_review_loop(snapshot.state, ReviewLoopEvent("operator_abort")))
+            state = transition_review_loop(snapshot.state, ReviewLoopEvent("operator_resume")).state
             if state.active_operation_id is not None:
                 # Retire the interrupted operation before consuming a retry.
                 state = transition_review_loop(

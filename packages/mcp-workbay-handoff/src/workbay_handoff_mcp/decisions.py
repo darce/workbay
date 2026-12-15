@@ -28,7 +28,6 @@ from workbay_protocol.review_impact import is_blocking
 from . import canon_telemetry
 from .concept_embed_hook import embed_concept_on_write
 from .coordination_declaration import immutable_fact_condition, native_fact_provenance_issue
-from .current_task_rendering import _collect_task_snapshot
 from .decision_influences import (
     ensure_decision_influences_schema,
     normalize_canon_rule_id,
@@ -44,7 +43,6 @@ from .projection_event_dedupe import (
 from .related_prior_attach import attach_related_prior
 from .shared_primitives import (
     ACTION_STATUSES,
-    _current_task_path,
     _decision_rationale_size_warning,
     _envelope,
     _has_structured_slice_summary,
@@ -66,6 +64,7 @@ from .shared_write_context import (
     write_deadline,
 )
 from .slice_decision import classify_decision_id, is_slice_complete_decision
+from .task_snapshot import _collect_task_snapshot
 
 _log = logging.getLogger(__name__)
 _DECISION_LINT_MODULE = "workbay_canon_lint.adapters.decision"
@@ -1880,7 +1879,6 @@ def _evaluate_close_failures(
     open_findings: list,
     review_integrity: dict,
     provenance_integrity: dict,
-    current_task_in_sync: bool,
     require_fresh_tests: bool,
     fresh_test_count: int,
     failed_test_count: int,
@@ -1996,17 +1994,11 @@ def handoff_close_check(
     lane_id: str | None = None,
     lane_paths: list[str] | None = None,
 ) -> dict:
-    """Validate that the active task is ready to close and materialize CURRENT_TASK.json.
+    """Validate that the active task is ready to close.
 
-    Side effect: atomically rewrites ``CURRENT_TASK.json`` from the live
-    derive-on-read workspace summary before the in-sync comparison. This
-    is the on-demand materialization point for the workspace summary —
-    after this call returns, the on-disk export reflects live handoff
-    state. Routine MCP writes still respect
-    ``current_task_auto_regen`` (default ``False``); close-check is the
-    one path that always writes, so callers (orchestrator review-ready,
-    archive flows, lifecycle Makefiles) never need a caller-side
-    ``render_handoff`` pre-render.
+    Read-only against the filesystem: the gate evaluates native DB state,
+    the working tree, and (with ``enforce``) the configured verification
+    commands. It renders and writes no projection files.
 
     Review-finding gate: with neither ``lane_id`` nor ``lane_paths`` every
     open finding holds the close (task-wide, unchanged). With a lane scope
@@ -2108,7 +2100,7 @@ def handoff_close_check(
             resolved_task_ref = str(active_rows[0]["task_ref"])
         else:
             resolved_task_ref = task_ref
-        snapshot = _collect_task_snapshot(conn, resolved_task_ref)
+        snapshot = _collect_task_snapshot(conn, resolved_task_ref, max_findings_per_bucket=5)
         active = snapshot["active"]
         active_task_matches = active is not None
         active_status = str(active["status"]) if active is not None else None
@@ -2156,36 +2148,6 @@ def handoff_close_check(
             conn, resolved_task_ref, apply=False, lane_scope=lane_scope
         )
         provenance_integrity = _collect_task_provenance_integrity(conn, resolved_task_ref)
-        from .current_task_rendering import (  # noqa: PLC0415
-            _normalize_current_task_json_for_compare,
-            _render_current_task_json,
-            _write_workspace_summary_current_task_json,
-        )
-
-        # On-demand export: the close check is the materialization point for
-        # CURRENT_TASK.json. Routine MCP writes leave the on-disk file stale
-        # by design (current_task_auto_regen=False, internal derive-on-read),
-        # which used to force every caller — `make review-ready`, archive
-        # flows, monorepo lifecycle scripts — to call `render_handoff` first
-        # or accept a spurious `is_in_sync=False`. Writing here makes the
-        # check self-contained: after close_check returns, the on-disk file
-        # always matches the live derivation, so callers never need a
-        # caller-side pre-render.
-        _write_workspace_summary_current_task_json(unconditional=True)
-        expected_current_task = _render_current_task_json()
-        current_task_exists = _current_task_path().exists()
-        # Tautological in the happy path — we just wrote `expected_current_task`
-        # to disk above. The read-back + compare remains as a defense-in-depth
-        # sentinel for torn writes, racing concurrent writers, or on-disk
-        # corruption between os.replace and the read. Do not delete it as
-        # dead code: the comparison turns silent disk-layer failures into a
-        # visible `is_in_sync=False` signal.
-        current_task_in_sync = bool(
-            current_task_exists
-            and active_task_matches
-            and _normalize_current_task_json_for_compare(_current_task_path().read_text())
-            == _normalize_current_task_json_for_compare(expected_current_task)
-        )
         close_check_cwd = _resolve_close_check_cwd(conn, resolved_task_ref)
     latest_structured_current_commit_decision = (
         structured_current_commit_decisions[0] if structured_current_commit_decisions else None
@@ -2234,7 +2196,6 @@ def handoff_close_check(
         open_findings=open_findings,
         review_integrity=review_integrity,
         provenance_integrity=provenance_integrity,
-        current_task_in_sync=current_task_in_sync,
         require_fresh_tests=require_fresh_tests,
         fresh_test_count=fresh_test_count,
         failed_test_count=failed_test_count,
@@ -2275,13 +2236,6 @@ def handoff_close_check(
             },
             "review_integrity": review_integrity,
             "write_provenance": provenance_integrity,
-            "current_task_sync": {
-                "path": str(_current_task_path()),
-                "exists": current_task_exists,
-                "is_in_sync": current_task_in_sync,
-                "is_violation": False,
-                "mode": "on_demand_export",
-            },
             "fresh_tests": {
                 "required": require_fresh_tests,
                 "current_commit_sha": normalized_current_commit_sha,

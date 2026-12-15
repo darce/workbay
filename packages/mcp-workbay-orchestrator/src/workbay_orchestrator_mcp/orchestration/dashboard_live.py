@@ -277,67 +277,13 @@ def _metrics_summary_line(task_ref: str, state_dir: Path, orchestrator_root: Pat
         return f"  metrics: error ({exc})"
 
 
-_NATIVE_RENDER_SCRIPT = """
-import sys
-from pathlib import Path
-root, state, current, dashboard, namespace, task_ref, handoff_src, orchestrator_src, protocol_src = sys.argv[1:]
-sys.path[:0] = [handoff_src, orchestrator_src, protocol_src]
-from workbay_handoff_mcp import api
-from workbay_handoff_mcp.config import RuntimeConfig
-from workbay_handoff_mcp.lifecycle_resource_views import resource_view_scope
-from workbay_protocol.resource_lifecycle import Owner
-api.configure_runtime(RuntimeConfig.for_workspace(
-    Path(root), state_dir=Path(state), current_task_path=Path(current), dashboard_path=Path(dashboard)))
-with resource_view_scope(Owner(repository=namespace)):
-    current = api.render_handoff(kind='current_task', task_ref=task_ref, write_file=True)
-    dashboard = api.render_handoff(kind='dashboard', write_file=True)
-sys.exit(0 if current.get('ok') and dashboard.get('ok') else 1)
-"""
-
-
-def _render_native_resource_views(*, runtime, owner, task_ref: str) -> bool:
-    """Bound the two native renderers together, including their lock/probe waits.
-
-    Fixed program/argv only; this is a view renderer, never a model, collector,
-    provider runner or externally supplied command. DEVNULL keeps private
-    renderer diagnostics out of the public dashboard. Failure is explicit.
-    """
-    import workbay_handoff_mcp  # noqa: PLC0415
-    import workbay_protocol  # noqa: PLC0415
-
-    # Match the parent's imported source, even in an editable/source checkout.
-    # Do not let a child fall back to another installed worktree's modules.
-    source_roots = [
-        str(Path(workbay_handoff_mcp.__file__).resolve().parents[1]),
-        str(Path(__file__).resolve().parents[2]),
-        str(Path(workbay_protocol.__file__).resolve().parents[1]),
-    ]
-    try:
-        rendered = subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                _NATIVE_RENDER_SCRIPT,
-                str(runtime.workspace_root),
-                str(runtime.state_dir),
-                str(runtime.current_task_path),
-                str(runtime.dashboard_path),
-                owner.repository,
-                task_ref,
-                *source_roots,
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=20,
-            check=False,
-        )
-    except (subprocess.TimeoutExpired, OSError):
-        return False
-    return rendered.returncode == 0
-
-
 def _resource_viewer_cycle(*, runtime, owner, task_ref: str, consumer: str) -> dict:
-    """Refresh both native file views from authority; report failures visibly."""
+    """Read one owner-scoped lifecycle snapshot from authority; report failures visibly.
+
+    Synthetic arrivals are observed only after a connected snapshot was read, so a
+    disconnected poll never claims arrival and the next poll retries it. An
+    observation failure keeps the snapshot and names the failure in ``reason``.
+    """
 
     from workbay_orchestrator_mcp.orchestration.orca_resource_views import (  # noqa: PLC0415
         observe_rendered_synthetics,
@@ -348,9 +294,6 @@ def _resource_viewer_cycle(*, runtime, owner, task_ref: str, consumer: str) -> d
     if view.get("connection") != "connected":
         return view
     try:
-        if not _render_native_resource_views(runtime=runtime, owner=owner, task_ref=task_ref):
-            raise ValueError("native_render_failed")
-        view["native_views"] = "rendered"
         view["synthetic_observations"] = observe_rendered_synthetics(
             db_path=runtime.db_path,
             owner=owner,
@@ -358,8 +301,7 @@ def _resource_viewer_cycle(*, runtime, owner, task_ref: str, consumer: str) -> d
             view=view,
         )
     except (ImportError, OSError, ValueError, RuntimeError, sqlite3.Error):
-        view["native_views"] = "unavailable"
-        view["reason"] = "native_view_render_failed"
+        view["reason"] = "synthetic_observation_failed"
     return view
 
 

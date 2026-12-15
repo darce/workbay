@@ -81,7 +81,7 @@ Codex and analysis turns refuse `boundary_runtime_version_mismatch` when it diff
 Run the git-only install as the gate user, with the same release tag as the transport:
 
 ```bash
-REF=v0.1.92
+REF=v0.2.8
 R="git+https://github.com/darce/workbay.git@$REF"
 uv tool install --no-sources --force \
   --with "$R#subdirectory=packages/workbay-protocol" \

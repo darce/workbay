@@ -351,23 +351,23 @@ def main() -> None:
         except ImportError:
             pass
 
-    # This hook never filtered on tool name, so the adapter reads none
-    # (``name_keys=()``): any payload carrying a command qualifies.
-    call = _shell_tool_payload().extract_shell_call(payload, name_keys=(), allow_untyped=True)
-    if call is None or not is_test_command(call.command):
-        print("{}")
-        return
-
     # tool_response is normally a dict ({stdout, stderr, exitCode}), but some
     # harnesses emit a bare string when the Bash tool itself failed (timeout,
     # process error, etc.). Defend against that — `or {}` is not enough because
     # a non-empty string is truthy and would fall through to .get().
-    response = payload.get("tool_response")
+    response = payload.get("tool_response") if isinstance(payload, dict) else None
     if not isinstance(response, dict):
         print("{}")
         return
     stdout = response.get("stdout") or ""
     if not isinstance(stdout, str) or len(stdout) < 30:
+        print("{}")
+        return
+
+    # This hook never filtered on tool name, so the adapter reads none
+    # (``name_keys=()``): any payload carrying a command qualifies.
+    call = _shell_tool_payload().extract_shell_call(payload, name_keys=(), allow_untyped=True)
+    if call is None or not is_test_command(call.command):
         print("{}")
         return
 

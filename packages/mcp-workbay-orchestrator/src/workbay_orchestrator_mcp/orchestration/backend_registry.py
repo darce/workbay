@@ -449,6 +449,10 @@ class BackendSpec:
     # Optional dispatch default consumed by backend_spec's flock defaults
     # resolver. None preserves every existing row's historical default.
     default_effort: str | None = None
+    # Explicit branch review access is distinct from automatic reviewer
+    # selection. Unknown transports receive no branch context. A stripped
+    # checkout needs the same bounded, redacted payload on every harness.
+    review_context: Literal["local_git", "remote_git", "remote_payload"] | None = None
 
     @property
     def launch_recipe_hook(self) -> Callable[..., list[str]] | None:
@@ -497,6 +501,7 @@ BACKENDS: dict[str, BackendSpec] = {
         model_family="codex",
         # implementation note S2: preferred local cross-model gate for a grok implementer.
         review_rank=10,
+        review_context="local_git",
         description="Shell out to codex exec.",
         list_models_argv=CODEX_LIST_MODELS_ARGV,
         probe_model_argv=CODEX_PROBE_MODEL_ARGV,
@@ -516,6 +521,7 @@ BACKENDS: dict[str, BackendSpec] = {
         model_family="codex",
         # Bridge / COST_HEAVY: not eligible as a local reviewer; rank after CLIs.
         review_rank=50,
+        review_context="local_git",
         description="Codex app-server via bridge module.",
         list_models_argv=CODEX_LIST_MODELS_ARGV,
         probe_model_argv=CODEX_PROBE_MODEL_ARGV,
@@ -537,6 +543,7 @@ BACKENDS: dict[str, BackendSpec] = {
         module="vscode_copilot_bridge",
         model_family="copilot",
         review_rank=60,
+        review_context="local_git",
         description="VS Code Copilot runSubagent bridge (no worktree isolation).",
         capabilities=BackendCapabilities(
             supports_structured_output=False,
@@ -553,6 +560,7 @@ BACKENDS: dict[str, BackendSpec] = {
         cost_class=COST_REMOTE_API,
         model_family="claude",
         review_rank=20,
+        review_context="local_git",
         description="Anthropic Claude Code CLI.",
         capabilities=BackendCapabilities(
             supports_structured_output=True,
@@ -685,6 +693,7 @@ BACKENDS: dict[str, BackendSpec] = {
         # this row is eligible; off-box codex twins scale unboundedly per
         # implement lane. Rank left at 6 (see above).
         review_eligible=True,
+        review_context="remote_payload",
         description=("Ship a codex exec turn to the remote OCI VM via remote_agent.sh --agent-spec (implementation note)."),
         shaping_adapter_path=("workbay_orchestrator_mcp.orchestration.adapters.codex_cli.CodexCliAdapter"),
         availability_probe_path=("workbay_orchestrator_mcp.orchestration.backend_registry._probe_codex_remote"),
@@ -788,6 +797,7 @@ BACKENDS: dict[str, BackendSpec] = {
         # supports_structured_output=False — a reviewer must return a parseable
         # findings block; this transport cannot be an authoritative reviewer.
         review_eligible=False,
+        review_context="remote_payload",
         description=("Ship a cursor-agent turn to the remote OCI VM via remote_agent.sh --agent-spec (implementation note S7)."),
         shaping_adapter_path=("workbay_orchestrator_mcp.orchestration.adapters.cursor_cli.CursorCliAdapter"),
         availability_probe_path=("workbay_orchestrator_mcp.orchestration.backend_registry._probe_cursor_remote"),
@@ -836,6 +846,7 @@ BACKENDS: dict[str, BackendSpec] = {
         model_family="claude",
         review_rank=9,
         review_eligible=False,
+        review_context="remote_git",
         description=("Ship a Claude Code turn to the remote OCI VM via remote_agent.sh --agent-spec."),
         shaping_adapter_path="workbay_orchestrator_mcp.orchestration.adapters.claude_code.ClaudeCodeAdapter",
         availability_probe_path="workbay_orchestrator_mcp.orchestration.backend_registry._probe_claude_remote",
@@ -970,6 +981,7 @@ BACKENDS: dict[str, BackendSpec] = {
         cost_class=COST_REMOTE,
         model_family="agy",
         review_eligible=False,
+        review_context="remote_payload",
         description=("Ship an Antigravity CLI (agy) turn to the remote OCI VM via remote_agent.sh --agent-spec."),
         shaping_adapter_path="workbay_orchestrator_mcp.orchestration.adapters.agy_cli.AgyCliAdapter",
         availability_probe_path="workbay_orchestrator_mcp.orchestration.backend_registry._probe_agy_remote",
@@ -1009,6 +1021,7 @@ BACKENDS: dict[str, BackendSpec] = {
         cost_class=COST_REMOTE_API,
         model_family="cursor",
         review_rank=30,
+        review_context="local_git",
         description=(
             f"Shell out to the Cursor CLI (cursor-agent) running {DEFAULT_CURSOR_MODEL}; "
             f"pin via WORKBAY_CURSOR_MODEL. Harness and model are separate axes here — "
@@ -4082,6 +4095,41 @@ def _probe_codex_remote(
     probe_runner: Callable[..., Any] | None = None,
     probe_timeout_s: float = 20.0,
 ) -> dict[str, Any]:
+    """Report SSH availability with opt-in A2A readiness."""
+    try:
+        requested_timeout = float(probe_timeout_s)
+    except (TypeError, ValueError):
+        requested_timeout = 20.0
+    if not 0.0 < requested_timeout <= 20.0:
+        requested_timeout = min(20.0, max(0.1, requested_timeout)) if requested_timeout > 20.0 else 20.0
+
+    payload = _probe_codex_remote_ssh(
+        workspace_root=workspace_root, probe_runner=probe_runner, probe_timeout_s=requested_timeout
+    )
+    if not os.environ.get("WORKBAY_A2A_CANARY_LEDGER_DIR"):
+        return payload
+    try:
+        from .a2a_readiness_probe import probe_a2a_from_env
+
+        # Discovery and the ledger read share this one readiness budget.
+        readiness_timeout = min(3.0, requested_timeout)
+        snapshot = probe_a2a_from_env(os.environ, timeout_seconds=readiness_timeout).to_dict()
+    except Exception as exc:
+        snapshot = {
+            "status": "degraded",
+            "a2a_available": False,
+            "reasons": [f"a2a_probe_failed:{type(exc).__name__}"],
+        }
+    # Keep this live, read-only snapshot out of the SSH probe cache.
+    return {**payload, "a2a_canary": snapshot}
+
+
+def _probe_codex_remote_ssh(
+    *,
+    workspace_root: Path | str | None,
+    probe_runner: Callable[..., Any] | None,
+    probe_timeout_s: float,
+) -> dict[str, Any]:
     """Boundedly check the minimum Codex version, adapter flags, and auth status."""
     # Import inside the probe so codex_lane_config stays the single owner of the
     # minimum version literal (lane 07) — never duplicate the pin into this module.
@@ -4091,13 +4139,6 @@ def _probe_codex_remote(
     pin, pin_source, pin_loaded_at = _codex_cli_version_pin()
     base = BACKENDS["codex-remote"].capabilities
     host = _resolve_remote_gate_host_for_probe(workspace_root=workspace_root)
-    try:
-        requested_timeout = float(probe_timeout_s)
-    except (TypeError, ValueError):
-        requested_timeout = 20.0
-    if not 0.0 < requested_timeout <= 20.0:
-        requested_timeout = min(20.0, max(0.1, requested_timeout)) if requested_timeout > 20.0 else 20.0
-    probe_timeout_s = requested_timeout
 
     def pin_detail(probed_version: str | None = None) -> str:
         return _codex_pin_detail(

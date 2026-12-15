@@ -87,8 +87,8 @@ dispatch, exact-tip review, integration, and cleanup.
    ```
 
    Keep the overall task `in_progress` as individual lanes enter review, merge,
-   or close. The orchestrator updates task truth and regenerates the dashboard
-   after successful writes. Task snapshots are on-demand exports.
+   or close. The orchestrator records lane status updates. Task snapshots are
+   available through on-demand exports.
 
 ## Optional Interactive MCP
 

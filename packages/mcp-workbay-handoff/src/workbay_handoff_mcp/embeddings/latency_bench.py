@@ -194,11 +194,7 @@ def _seed_bench_state(workspace_root: Path, state_dir: Path, task_ref: str, *, m
     from workbay_handoff_mcp.shared_schema import _get_db_connection
 
     state_dir.mkdir(parents=True, exist_ok=True)
-    runtime = RuntimeConfig.for_workspace(
-        workspace_root,
-        state_dir=state_dir,
-        current_task_path=workspace_root / "CURRENT_TASK.json",
-    )
+    runtime = RuntimeConfig.for_workspace(workspace_root, state_dir=state_dir)
     configure_runtime(runtime)
     try:
         with _get_db_connection() as conn:

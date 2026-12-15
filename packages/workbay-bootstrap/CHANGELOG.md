@@ -3,6 +3,23 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.4.66] — 2026-12-15
+
+### Changed
+- Synchronized `workbay-system>=0.4.71` floor for WorkBay `v0.2.9`.
+
+## [0.4.65] — 2026-12-15
+
+### Changed
+- Updated audited `executable-ast@2` hook catalogues in `configured_hooks` and `native_launcher_surfaces` for WorkBay `v0.2.9` consumer installs.
+
+## [0.4.64] — 2026-12-15
+
+### Changed
+- Added deterministic embeddings closure synchronization across WorkBay runtimes, repair-path embedding projection, native operator permission SSOT compilation, and Closed-Laptop doctor checks.
+- Hardened bootstrap install-marker gates, 6-harness state-machine registry projection, and hotpath performance.
+- Synchronized `workbay-protocol>=0.3.45` and `workbay-system>=0.4.70` floors for WorkBay `v0.2.9`.
+
 ## [0.4.63] — 2026-12-11
 
 ### Changed

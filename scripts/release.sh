@@ -11,7 +11,6 @@
 # Flags:
 #   --dry-run       print what would be done, take no destructive action
 #   --skip-tests    skip the per-package pytest run (still runs audit corpus, contract + rehearsal)
-#   --auto-stash-dashboard   temporarily stash a dirty DASHBOARD.txt during release checks/tagging
 #
 # Delivery: released git-only from darce/workbay; the per-package <pkg>-vX.Y.Z
 # tags are pushed by the public mirror sync + tag-sync (scripts/release_public.py,
@@ -29,14 +28,11 @@ cd "$REPO_ROOT"
 
 DRY_RUN=0
 SKIP_TESTS=0
-AUTO_STASH_DASHBOARD=0
 JSON_OUTPUT=0
 POSITIONAL=()
 
 PACKAGES=()
 WORKTREE_PREPARED=0
-STASHED_DASHBOARD=0
-STASH_REF=""
 RUN_ID=""
 RUN_LOG_DIR=""
 LAST_FAILURE_LOG=""
@@ -46,7 +42,6 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --dry-run) DRY_RUN=1; shift ;;
         --skip-tests) SKIP_TESTS=1; shift ;;
-        --auto-stash-dashboard) AUTO_STASH_DASHBOARD=1; shift ;;
         --json) JSON_OUTPUT=1; shift ;;
         -h|--help)
             sed -n '3,14p' "${BASH_SOURCE[0]}"; exit 0 ;;
@@ -147,50 +142,7 @@ dirty_paths() {
     git status --porcelain | sed -E 's/^...//' | sed '/^$/d'
 }
 
-maybe_stash_dashboard() {
-    local dirty before_count after_count
-    [[ $AUTO_STASH_DASHBOARD -eq 1 ]] || return 0
-    [[ $WORKTREE_PREPARED -eq 0 ]] || return 0
-
-    dirty="$(dirty_paths || true)"
-    if [[ -z "$dirty" ]]; then
-        return 0
-    fi
-    if [[ "$dirty" != "DASHBOARD.txt" ]]; then
-        return 0
-    fi
-
-    if [[ $DRY_RUN -eq 1 ]]; then
-        warn "dry-run: would stash DASHBOARD.txt to satisfy the clean-tree release gate"
-        WORKTREE_PREPARED=1
-        return 0
-    fi
-
-    before_count="$(git stash list | wc -l | tr -d ' ')"
-    log "temporarily stashing generated DASHBOARD.txt for release"
-    git stash push --include-untracked -m "release-auto-stash-dashboard" -- DASHBOARD.txt >/dev/null
-    after_count="$(git stash list | wc -l | tr -d ' ')"
-    if [[ "$after_count" != "$before_count" ]]; then
-        STASHED_DASHBOARD=1
-        STASH_REF="$(git stash list -1 --format='%gd')"
-    fi
-    WORKTREE_PREPARED=1
-}
-
-restore_dashboard_stash() {
-    [[ $STASHED_DASHBOARD -eq 1 ]] || return 0
-    log "restoring stashed DASHBOARD.txt"
-    if git stash apply --index "$STASH_REF" >/dev/null 2>&1; then
-        git stash drop "$STASH_REF" >/dev/null 2>&1 || true
-    else
-        warn "failed to restore stashed DASHBOARD.txt automatically; your stash is still available as $STASH_REF"
-    fi
-    STASHED_DASHBOARD=0
-    STASH_REF=""
-}
-
 prepare_release_workspace() {
-    maybe_stash_dashboard
     WORKTREE_PREPARED=1
 }
 
@@ -543,12 +495,6 @@ ensure_no_existing_tag() {
         die "tag $tag already exists on origin — releases are bump-and-fix, not re-publish."
     fi
 }
-
-cleanup() {
-    restore_dashboard_stash
-}
-
-trap cleanup EXIT
 
 load_release_packages
 

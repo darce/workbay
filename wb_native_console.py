@@ -108,10 +108,14 @@ def _build_runtime(root: Path) -> Path:
 
     # Only the provider entrypoint is substituted. -I -S qualification never
     # executes sitecustomize and still checks every original provider source.
-    (site / "sitecustomize.py").write_text(
+    # Debian also ships a stdlib sitecustomize. Put only our test transport
+    # first on the fixture's path and scope it to this console invocation.
+    startup = root / "scenario-startup"
+    startup.mkdir()
+    (startup / "sitecustomize.py").write_text(
         "import os\nimport sys\nimport types\n"
         "_scenario = os.environ.get('WORKBAY_TEST_HANDOFF_SCENARIO')\n"
-        "if _scenario:\n"
+        f"if _scenario and os.path.abspath(sys.argv[0]) == {str(prefix / 'bin' / 'mcp-workbay-handoff')!r}:\n"
         "    cli = types.ModuleType('workbay_handoff_mcp.cli')\n"
         "    def _scenario_main():\n"
         f"        os.execv({shutil.which('bash')!r}, ['bash', _scenario, *sys.argv[1:]])\n"
@@ -142,6 +146,7 @@ def qualified_handoff_console(tmp_path: Path) -> HandoffConsoleBuilder:
             {
                 "MCP_WORKBAY_HANDOFF_BIN": str(console),
                 "WORKBAY_TEST_HANDOFF_SCENARIO": str(scenario),
+                "PYTHONPATH": str(root / "scenario-startup"),
                 "WORKBAY_HANDOFF_EMBEDDINGS_DISABLED": "1",
                 "WORKBAY_REINJECT_SEMANTIC": "0",
                 "PYTHONNOUSERSITE": "1",

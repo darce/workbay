@@ -8,8 +8,8 @@ import subprocess
 import sys
 import threading
 from dataclasses import asdict
-from pathlib import Path
-from typing import TYPE_CHECKING
+from pathlib import Path, PurePath
+from typing import TYPE_CHECKING, Any, get_args, get_origin, get_type_hints
 
 from .offload_queue_intent import claimable, read_intent, runtime_scope
 
@@ -18,17 +18,32 @@ if TYPE_CHECKING:
 
 _MODULE = "workbay_orchestrator_mcp.orchestration.offload_queue_worker"
 _LOG = logging.getLogger(__name__)
-_PATH_FIELDS = (
-    "workspace_root",
-    "state_dir",
-    "db_path",
-    "current_task_path",
-    "dashboard_path",
-    "exports_dir",
-    "artifact_db_path",
-    "state_workspace_root",
-    "git_workspace_root",
-)
+
+
+def _wire_default(value: object) -> str:
+    if isinstance(value, PurePath):
+        return str(value)
+    raise TypeError(f"{type(value).__name__} is not RuntimeConfig wire-serializable")
+
+
+def _config_from_wire(values: dict[str, Any]) -> RuntimeConfig:
+    """Rebuild the parent's RuntimeConfig from its JSON field values.
+
+    Path and tuple fields are restored from the dataclass type hints, so the
+    wire follows whatever fields RuntimeConfig declares; ``None`` stays ``None``.
+    """
+    from workbay_handoff_mcp.config import RuntimeConfig  # noqa: PLC0415
+
+    hints = get_type_hints(RuntimeConfig)
+    for key, value in values.items():
+        hint = hints.get(key)
+        if value is None or hint is None:
+            continue
+        if Path in (hint, *get_args(hint)):
+            values[key] = Path(value)
+        elif get_origin(hint) is tuple:
+            values[key] = tuple(value)
+    return RuntimeConfig(**values)
 
 
 def wake(config: RuntimeConfig, pass_id: str | None = None) -> None:
@@ -37,10 +52,7 @@ def wake(config: RuntimeConfig, pass_id: str | None = None) -> None:
     try:
         # The pipe carries runtime configuration only. The worker loads its
         # request and claim permission from the native pass record.
-        values = asdict(config)
-        for key in _PATH_FIELDS:
-            values[key] = str(values[key])
-        wire = json.dumps(values).encode()
+        wire = json.dumps(asdict(config), default=_wire_default).encode()
         process = subprocess.Popen(
             [sys.executable, "-P", "-m", _MODULE, *([pass_id] if pass_id is not None else [])],
             cwd=config.workspace_root,
@@ -102,15 +114,9 @@ def recover(config: RuntimeConfig) -> None:
 
 
 def main() -> None:
-    from workbay_handoff_mcp.config import RuntimeConfig
     from workbay_handoff_mcp.runtime import configure_runtime
 
-    values = json.load(sys.stdin)
-    for key in _PATH_FIELDS:
-        values[key] = Path(values[key])
-    for key in ("dashboard_attention_severities", "close_check_required_commands"):
-        values[key] = tuple(values[key])
-    config = RuntimeConfig(**values)
+    config = _config_from_wire(json.load(sys.stdin))
     configure_runtime(config)
     if len(sys.argv) == 2:
         consume(config, sys.argv[1])

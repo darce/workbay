@@ -109,9 +109,7 @@ def _dispose(root: Path, task_ref: str, apply: bool) -> dict[str, Any]:
         from workbay_handoff_mcp import RuntimeConfig, configure_runtime
         from workbay_handoff_mcp.import_export import expire_terminal_plan_cursors
 
-        configure_runtime(
-            RuntimeConfig.for_workspace(root, state_dir=root / ".task-state", current_task_auto_regen=False)
-        )
+        configure_runtime(RuntimeConfig.for_workspace(root, state_dir=root / ".task-state"))
         return expire_terminal_plan_cursors(task_ref=task_ref, apply=apply)
     except Exception as exc:
         return {

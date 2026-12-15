@@ -15,8 +15,12 @@ artifacts upsert keeps the same numeric ``source_id`` on update.
 Prepared drafts (Consumer #64 C1+C5)
 ------------------------------------
 ``prepare`` derives a draft packet from the local handoff database only (no
-network, no embeddings/ONNX, no orchestrator import). The draft is a pure
-function of the rows it reads, so the same handoff state yields the same
+network, no embeddings/ONNX, no orchestrator import). Its inputs are the rows
+it reads plus two named non-row inputs: whether each live lane's worktree
+directory exists (probed on the caller thread after the bounded read, never
+inside it) and, only when ``WORKBAY_HEURISTICS_CANON_ROOT`` is set, that canon
+release's manifest (hashed; its ``version`` bounded to 64 characters). The
+draft is a pure function of those inputs, so the same state yields the same
 ``prepared_id`` (a content digest). Drafts live in the same sidecar under
 ``source_kind='continuation_prepared'`` keyed by ``prepared:<prepared_id>``
 and are bounded to ``PREPARED_KEEP`` per ``(task_ref, lane_id)``. A draft is
@@ -30,6 +34,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import sqlite3
 import time
 import uuid
@@ -885,6 +890,30 @@ _PREPARED_LINE_MAX_CHARS = 280
 # ``saved_at``) so the prepare-time trim measures the shape load_session attaches.
 _BUDGET_PROBE_PACKET_ID = "cont-00000000T000000000000Z-00000000"
 _BUDGET_PROBE_SAVED_AT = "0000-00-00T00:00:00.000000Z"
+# Opt-in canon release pointer ([DATA-14]). Read only when the root is set; the
+# manifest is hashed and its version bounded, so a bad release never refuses a draft.
+CANON_ROOT_ENV = "WORKBAY_HEURISTICS_CANON_ROOT"
+CANON_MANIFEST_RELATIVE_PATH = ("meta", "release-manifest.json")
+CANON_MANIFEST_MAX_BYTES = 256 * 1024
+CANON_VERSION_MAX_CHARS = 64
+_PREPARED_HANDLE_LIMIT = 10
+_PREPARED_STALE_LANE_LIMIT = 10
+# CARD-21 selection: over budget, drop the lowest-value line first in this order.
+# Gotchas go last because they carry the blockers a resumed agent must not miss.
+_PREPARED_TRIM_ORDER: tuple[str, ...] = ("done_do_not_redo", "verified_anchors", "next_actions", "gotchas")
+_PREPARE_SOURCE_KEYS: tuple[str, ...] = (
+    "state",
+    "next_actions",
+    "decisions",
+    "verified_tests",
+    "blockers",
+    "findings",
+    "compactions",
+    "lanes",
+    "worker_handles",
+    "embed_dirty",
+    "stale_lanes",
+)
 
 
 def _prepared_source_label(prepared_id: str) -> str:
@@ -909,6 +938,60 @@ def _optional_rows(conn: sqlite3.Connection, sql: str, params: list[object]) -> 
         raise
 
 
+def _empty_prepare_sources() -> dict[str, list[dict]]:
+    return {key: [] for key in _PREPARE_SOURCE_KEYS}
+
+
+def _worktree_present(path: object) -> bool:
+    """Probe one lane worktree directory. Runs outside the bounded read (A1, [RES-02])."""
+    text = _non_blank_string(path)
+    if text is None:
+        return False
+    try:
+        return Path(text).is_dir()
+    except (OSError, ValueError):
+        return False
+
+
+def _stale_lane_rows(lanes: list[dict]) -> list[dict]:
+    """Lane rows whose worktree directory is missing. Call on the caller thread only."""
+    return [row for row in lanes if not _worktree_present(row.get("worktree_path"))]
+
+
+def _canon_release_pointer() -> tuple[dict[str, str] | None, str | None]:
+    """Return ``(canon_release, warning)``; reads nothing unless the canon root is set.
+
+    The pinned release manifest is hashed (SHA-256 of its bytes) and its
+    ``version`` must be a non-blank string of at most ``CANON_VERSION_MAX_CHARS``.
+    A problem is reported as a warning and the pointer is omitted ([AGT-10]).
+    """
+    root = os.environ.get(CANON_ROOT_ENV, "").strip()
+    if not root:
+        return None, None
+    manifest = Path(root, *CANON_MANIFEST_RELATIVE_PATH)
+    try:
+        with manifest.open("rb") as handle:
+            data = handle.read(CANON_MANIFEST_MAX_BYTES + 1)
+    except OSError as exc:
+        return (
+            None,
+            f"continuation_prepare_canon_release_skipped: {type(exc).__name__} reading {CANON_ROOT_ENV} manifest.",
+        )
+    if len(data) > CANON_MANIFEST_MAX_BYTES:
+        return None, f"continuation_prepare_canon_release_skipped: {CANON_ROOT_ENV} manifest exceeds the size bound."
+    try:
+        parsed = json.loads(data)
+    except ValueError:
+        return None, f"continuation_prepare_canon_release_skipped: {CANON_ROOT_ENV} manifest is not JSON."
+    version = _non_blank_string(parsed.get("version")) if isinstance(parsed, dict) else None
+    if version is None or len(version) > CANON_VERSION_MAX_CHARS:
+        return None, (
+            "continuation_prepare_canon_release_skipped: manifest version is missing or longer than "
+            f"{CANON_VERSION_MAX_CHARS} characters."
+        )
+    return {"version": version, "manifest_sha256": hashlib.sha256(data).hexdigest()}, None
+
+
 def _read_prepare_sources(conn: sqlite3.Connection, task_ref: str, lane_id: str | None) -> dict[str, list[dict]]:
     """Read the handoff rows a draft is derived from, as detached dicts in a fixed order.
 
@@ -924,7 +1007,7 @@ def _read_prepare_sources(conn: sqlite3.Connection, task_ref: str, lane_id: str 
         return [dict(row) for row in _optional_rows(conn, sql, params)]
 
     state = rows(
-        "SELECT focus, task_plan_path, target_branch FROM handoff_state WHERE task_ref = ?",
+        "SELECT focus, task_plan_path, target_branch, updated_commit_sha FROM handoff_state WHERE task_ref = ?",
         [task_ref],
     )
     actions = rows(
@@ -957,6 +1040,23 @@ def _read_prepare_sources(conn: sqlite3.Connection, task_ref: str, lane_id: str 
         "SELECT compaction_id FROM session_compactions WHERE task_ref = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
         [task_ref],
     )
+    # Live lanes only: planned and closed lanes have no worktree that must exist on disk.
+    lanes = rows(
+        "SELECT id, lane_id, status, worktree_path FROM worktree_lanes WHERE task_ref = ?"
+        f" AND status IN ('active', 'blocked', 'review', 'validated', 'gated'){lane_clause}"
+        " ORDER BY id ASC LIMIT ?",
+        [task_ref, *lane_params, _PREPARED_ROW_LIMIT],
+    )
+    # Submitted-but-unacknowledged remote deliveries are the handles a resume must cite.
+    worker_handles = rows(
+        "SELECT delivery_id FROM worker_reports WHERE task_ref = ? AND status = 'submitted'"
+        f" AND delivery_id IS NOT NULL{lane_clause} ORDER BY id DESC LIMIT ?",
+        [task_ref, *lane_params, _PREPARED_HANDLE_LIMIT],
+    )
+    embed_dirty = rows(
+        "SELECT COUNT(*) AS pending FROM embed_dirty WHERE lexical_epoch < marker_epoch OR semantic_epoch < marker_epoch",
+        [],
+    )
     return {
         "state": state,
         "next_actions": actions,
@@ -965,6 +1065,9 @@ def _read_prepare_sources(conn: sqlite3.Connection, task_ref: str, lane_id: str 
         "blockers": blockers,
         "findings": findings,
         "compactions": compactions,
+        "lanes": lanes,
+        "worker_handles": worker_handles,
+        "embed_dirty": embed_dirty,
     }
 
 
@@ -988,6 +1091,7 @@ def _draft_from_sources(sources: dict[str, list[dict]]) -> tuple[dict[str, list[
         lines["verified_anchors"].append(_clip_line(f"- plan: {plan_path}"))
     if branch is not None:
         lines["verified_anchors"].append(_clip_line(f"- branch: {branch}"))
+    commit = _non_blank_string(state.get("updated_commit_sha"))
     # The newest run of each command decides: passing -> anchor, failing -> gotcha.
     seen_commands: set[str] = set()
     failing: list[dict] = []
@@ -1016,6 +1120,11 @@ def _draft_from_sources(sources: dict[str, list[dict]]) -> tuple[dict[str, list[
         )
     for row in failing[:_PREPARED_DECISION_LIMIT]:
         lines["gotchas"].append(_clip_line(f"- last run failed: `{row['command']}` (exit {row['exit_code']})"))
+    stale_lanes = list(sources.get("stale_lanes", []))
+    for row in stale_lanes[:_PREPARED_STALE_LANE_LIMIT]:
+        lines["gotchas"].append(
+            _clip_line(f"- stale lane {row['lane_id']} [{row['status']}]: worktree missing at {row['worktree_path']}")
+        )
 
     pointers: dict[str, Any] = {}
     if sources["compactions"]:
@@ -1027,7 +1136,17 @@ def _draft_from_sources(sources: dict[str, list[dict]]) -> tuple[dict[str, list[
     finding_refs = [ref for ref in (_non_blank_string(row["finding_id"]) for row in sources["findings"]) if ref]
     if finding_refs:
         pointers["finding_refs"] = finding_refs
+    handles: list[str] = []
+    for row in sources.get("worker_handles", []):
+        handle = _non_blank_string(row.get("delivery_id"))
+        if handle is not None and handle not in handles:
+            handles.append(handle)
+    if handles:
+        pointers["remote_handles"] = handles
 
+    # The commit anchor accompanies content only, so a task with no rows stays an empty draft.
+    if commit is not None and any(lines.values()):
+        lines["verified_anchors"].insert(0, _clip_line(f"- commit: {commit[:12]}"))
     counts = {
         "next_actions": len(sources["next_actions"]),
         "decisions": len(sources["decisions"]),
@@ -1035,6 +1154,8 @@ def _draft_from_sources(sources: dict[str, list[dict]]) -> tuple[dict[str, list[
         "blockers": len(sources["blockers"]),
         "findings": len(sources["findings"]),
         "compactions": len(sources["compactions"]),
+        "stale_lanes": len(stale_lanes),
+        "remote_handles": len(handles),
     }
     return lines, pointers, counts
 
@@ -1046,11 +1167,13 @@ def _render_sections(lines: dict[str, list[str]]) -> dict[str, str]:
 def _fit_prepared_draft(
     lines: dict[str, list[str]], pointers: dict[str, Any], *, task_ref: str, lane_id: str | None
 ) -> tuple[dict[str, str], dict[str, int]]:
-    """Drop tail lines, largest section first, until the draft attaches to a bare load_session.
+    """Select lines out, lowest value first, until the draft attaches to a bare load_session.
 
-    Deterministic: the target is the save-time soft limit and ties break on
-    ``SECTION_KEYS`` order, so equal inputs trim equally ([AGT-10] the caller
-    sees ``trimmed_lines`` instead of a silent omission at load time).
+    CARD-21 selection, not truncation: each step drops one line from the first
+    non-empty section in ``_PREPARED_TRIM_ORDER`` (oldest decision first, then
+    the tail of the others). Gotchas are dropped last. The target is the
+    save-time soft limit, so equal inputs trim equally, and the caller sees
+    ``trimmed_lines`` instead of a silent omission at load time ([AGT-10]).
     """
     working = {key: list(lines[key]) for key in SECTION_KEYS}
     trimmed = {key: 0 for key in SECTION_KEYS}
@@ -1072,11 +1195,14 @@ def _fit_prepared_draft(
             and session_continuation_transport_bytes(probe, task_ref=task_ref) <= LOAD_SESSION_SOFT_WARN_BYTES
         ):
             return sections, {key: n for key, n in trimmed.items() if n}
-        largest = max(
-            SECTION_KEYS, key=lambda key: (len(sections.get(key, "").encode("utf-8")), -SECTION_KEYS.index(key))
-        )
-        working[largest].pop()
-        trimmed[largest] += 1
+        victim = next((key for key in _PREPARED_TRIM_ORDER if working[key]), None)
+        if victim is None:
+            return sections, {key: n for key, n in trimmed.items() if n}
+        if victim == "done_do_not_redo":
+            working[victim].pop(0)  # decisions are rendered oldest-first: keep the newest
+        else:
+            working[victim].pop()
+        trimmed[victim] += 1
 
 
 def prepared_id_for(draft: dict[str, Any]) -> str:
@@ -1215,8 +1341,12 @@ def prepare_continuation(*, task_ref: str | None = None, lane_id: str | None = N
 
     Local-only: reads the handoff database read-only and writes one bounded
     ``continuation_prepared`` artifact; no network, embeddings or orchestrator.
-    The draft is never loaded by ``load``/``load_session``; pass its
-    ``prepared_id`` to ``save`` to merge it into the head packet.
+    Named non-row inputs: lane worktree directories (probed after the bounded
+    read) and, when ``WORKBAY_HEURISTICS_CANON_ROOT`` is set, the canon release
+    manifest. ``embed_dirty_pending`` is reported on the receipt only, so index
+    churn never changes ``prepared_id``. The draft is never loaded by
+    ``load``/``load_session``; pass its ``prepared_id`` to ``save`` to merge it
+    into the head packet.
     """
     deadline = time.monotonic() + _CONTINUATION_BUDGET_SECONDS
     timer = _PhaseTimer()
@@ -1251,18 +1381,10 @@ def prepare_continuation(*, task_ref: str | None = None, lane_id: str | None = N
                 deadline=deadline,
             )
         else:
-            sources = {
-                key: []
-                for key in (
-                    "state",
-                    "next_actions",
-                    "decisions",
-                    "verified_tests",
-                    "blockers",
-                    "findings",
-                    "compactions",
-                )
-            }
+            sources = _empty_prepare_sources()
+        # A1: worktree probes run here, after the bounded read has returned, so a
+        # hung mount can never hold the shared resolver worker ([RES-02]).
+        sources["stale_lanes"] = _stale_lane_rows(sources["lanes"])
     except Exception as exc:  # noqa: BLE001 — an unreadable source is not an empty task
         return finish(
             _envelope(
@@ -1276,8 +1398,16 @@ def prepare_continuation(*, task_ref: str | None = None, lane_id: str | None = N
     timer.mark("read_sources")
 
     lines, raw_pointers, counts = _draft_from_sources(sources)
+    embed_dirty_pending = sum(int(row.get("pending") or 0) for row in sources["embed_dirty"])
     prepare_warnings: list[str] = []
-    normalized_pointers = _normalize_pointers(raw_pointers)
+    # canon_release joins the raw pointers before validation, so the schema and the
+    # 4 KiB cap apply to it exactly as to caller pointers ([DATA-14]).
+    canon_release, canon_warning = _canon_release_pointer()
+    if canon_warning is not None:
+        prepare_warnings.append(canon_warning)
+    if canon_release is not None:
+        raw_pointers = {**raw_pointers, "canon_release": canon_release}
+    normalized_pointers = _normalize_pointers(raw_pointers or None)
     if normalized_pointers is not None and "error" in normalized_pointers:
         # Derived from stored rows (e.g. too many long finding ids): keep the
         # sections, drop the pointers and say so ([AGT-10]).
@@ -1378,6 +1508,7 @@ def prepare_continuation(*, task_ref: str | None = None, lane_id: str | None = N
                 **base,
                 "outcome": "prepared",
                 "prepared_id": prepared_id,
+                "embed_dirty_pending": embed_dirty_pending,
                 "source_id": upsert["source_id"],
                 "source_label": source_label,
                 "sections": sections,

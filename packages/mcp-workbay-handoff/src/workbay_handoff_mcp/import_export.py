@@ -31,13 +31,6 @@ from workbay_protocol import resolve_env_alias
 from . import lane_completion_production as production
 from . import task_supersession as supersession
 from .coordination_declaration import immutable_fact_condition
-from .current_task_rendering import (
-    TaskSnapshot,
-    _build_current_task_state_from_snapshot,
-    _collect_task_snapshot,
-    _render_current_task_md,
-    _write_workspace_current_task_json,
-)
 from .decision_influences import (
     ARCHIVED_DECISION_IDENTITIES,
     OPAQUE_DECISION_SOURCE,
@@ -64,6 +57,7 @@ from .decision_influences import (
 from .decisions import _normalize_reversal_fields
 from .enums import LIVE_LANE_STATUSES, TERMINAL_LANE_STATUSES, HandoffStatus
 from .git_merge import branch_is_merged
+from .handoff_state import _ensure_task_active_generations
 from .lane_close_evidence import OPENINGS as _PRIVATE_CLOSE_OPENINGS_TABLE
 from .lane_close_evidence import TABLE as _PRIVATE_CLOSE_EVIDENCE_TABLE
 from .lane_landing_proof import (
@@ -88,7 +82,6 @@ from .shared_primitives import (
     _resolve_import_lane_id,
     _resolve_import_row_actor,
     _resolve_task_ref,
-    _resolve_workspace_handoff_row,
     _row_to_dict,
     _side_effect_error_class,
     _surface_side_effect_failure,
@@ -122,6 +115,7 @@ from .shared_write_context import (
     collect_target_context_warnings,
     normalize_actor_harness,
 )
+from .task_snapshot import TaskSnapshot, _collect_task_snapshot
 
 _log = logging.getLogger("workbay_handoff_mcp")
 
@@ -224,8 +218,8 @@ def _ensure_finding_backlog_row(
 ) -> None:
     """Create the dated backlog handoff_state row if missing (reuse if present).
 
-    Drain policy for this row (bounded remedy [RES-07]): weekly debt digest on
-    DASHBOARD + periodic findings-triage disposition pass.
+    Drain policy for this row (bounded remedy [RES-07]): weekly finding-debt
+    digest + periodic findings-triage disposition pass.
     """
     live = conn.execute(
         "SELECT 1 FROM handoff_state WHERE task_ref = ?",
@@ -895,9 +889,7 @@ def _snapshot_with_test_traces(
     return payload
 
 
-def export_handoff_state(
-    task_ref: str | None = None, output_path: str | None = None, include_markdown: bool = False
-) -> dict:
+def export_handoff_state(task_ref: str | None = None, output_path: str | None = None) -> dict:
     with _get_db_connection() as conn:
         conn.execute("BEGIN")  # Pin the findings, their runs and the attempt history to one read snapshot.
         resolved_task_ref = _resolve_task_ref(conn, task_ref)
@@ -919,9 +911,6 @@ def export_handoff_state(
         "snapshot": payload_snapshot,
     }
     snapshot_typed = cast(TaskSnapshot, payload_snapshot)
-    if include_markdown:
-        render_state = _build_current_task_state_from_snapshot(snapshot_typed)
-        payload["current_task_markdown"] = _render_current_task_md(render_state)
     destination = _resolve_output_path(output_path, resolved_task_ref)
     destination.write_text(json.dumps(payload, indent=2, sort_keys=True))
     return _envelope(
@@ -936,7 +925,7 @@ def export_handoff_state(
                 **({"decision_influences": len(decision_influences)} if decision_influences is not None else {}),
                 "verified_tests": len(snapshot_typed["verified_tests"]),
                 "review_findings": len(snapshot_typed["review_findings"]),
-                "review_findings_archive": len(snapshot.get("review_findings_archive", [])),
+                "review_findings_archive": len(cast(list, payload_snapshot["review_findings_archive"])),
                 "worktree_lanes": len(snapshot_typed["worktree_lanes"]),
                 "worker_reports": len(snapshot_typed["worker_reports"]),
                 "lane_messages": len(snapshot_typed["lane_messages"]),
@@ -3392,10 +3381,6 @@ def import_handoff_state(
             },
         )
     settlement_pending = _settle_report_imports(production_imports)
-    if set_active and isinstance(snapshot.get("active"), dict):
-        from .current_task_rendering import _write_per_task_projection
-
-        _write_per_task_projection(task_ref)
     return _envelope(
         ok=True,
         tool="import_handoff_state",
@@ -5161,12 +5146,22 @@ def _final_source_hold(
     target_names = _source_branch_names(target_branch)
     names = _reap_source_names(lanes, target_branch, integration_ref)
     wanted = _reap_source_refs(names)
-    listed = _reap_git(root, "for-each-ref", "--format=%(refname)%00%(objectname)%00%(objecttype)")
-    no_repository = (listed is None or listed.returncode != 0) and _reap_no_repository(root)
-    if (listed is None or listed.returncode != 0) and not no_repository:
+    if wanted:
+        # Git also matches descendants, so keep exact membership below.
+        # Fall back to a full listing when the selectors cannot fit in argv.
+        selectors = sorted(wanted)
+        if any("\0" in ref for ref in selectors) or sum(len(os.fsencode(ref)) + 1 for ref in selectors) > 32768:
+            selectors = []
+        source = _reap_git(root, "for-each-ref", "--format=%(refname)%00%(objectname)%00%(objecttype)", "--", *selectors)
+    else:
+        # With no refs to read, check repository access without listing refs.
+        source = _reap_git(root, "rev-parse", "--git-dir")
+    source_failed = source is None or source.returncode != 0
+    no_repository = source_failed and _reap_no_repository(root)
+    if source_failed and not no_repository:
         return _reap_hold("source_unreadable", "source refs unreadable")
     tips: dict[str, str] = {}
-    for line in listed.stdout.splitlines() if listed is not None and not no_repository else ():
+    for line in source.stdout.splitlines() if wanted and source is not None and not no_repository else ():
         ref, _, rest = os.fsdecode(line).partition("\0")
         if ref not in wanted:
             continue
@@ -6597,15 +6592,6 @@ def _restore_completion_source_status(
         return held
     conn.commit()
     data["status_restored"] = True
-    from .current_task_rendering import _write_per_task_projection  # noqa: PLC0415
-
-    # Derived files observe the committed authority, outside its writer lock.
-    try:
-        with _get_db_connection() as projection_conn:
-            _write_workspace_current_task_json(projection_conn, task_ref)
-        _write_per_task_projection(task_ref)
-    except Exception:  # noqa: BLE001 -- the restore committed; projections refresh on the next write
-        _log.exception("projection refresh failed after restoring %s from %s", task_ref, completion_source["status"])
     return held
 
 
@@ -6977,6 +6963,7 @@ def archive_task_state(
         _reap_task_tool_roster_after_archive(conn, resolved_task_ref)
         active_cleared = False
         if clear_active_if_matches:
+            _ensure_task_active_generations(conn)
             deleted = conn.execute("DELETE FROM handoff_state WHERE task_ref = ?", (resolved_task_ref,))
             active_cleared = deleted.rowcount > 0
         pruned = False
@@ -7015,26 +7002,6 @@ def archive_task_state(
             )
     # archive_terminal_review_findings — bounded MOVE of terminal rows
     cull_error = _run_terminal_review_findings_archive()
-    if active_cleared:
-        # internal sub-implementation note.3: reap the per-task projection file once
-        # its backing handoff_state row is gone. Prevents orphan files
-        # under .task-state/current/ that the workspace summary derive
-        # path would otherwise have to filter out.
-        from .current_task_rendering import (  # noqa: PLC0415
-            _remove_per_task_projection,
-            _write_workspace_summary_current_task_json,
-        )
-
-        _remove_per_task_projection(resolved_task_ref)
-        for cascaded_ref in cascade_archived:
-            _remove_per_task_projection(cascaded_ref)
-        # internal: archive is a terminal transition for the
-        # workspace summary. Mirror decisions.py:758 (close_check
-        # unconditional flush) so the on-disk CURRENT_TASK.json reflects
-        # the post-archive derive immediately. Without this, legacy file
-        # readers see a stale summary that still lists the archived task
-        # and trip `task_ref_ambiguous` on the next make task-start.
-        _write_workspace_summary_current_task_json(unconditional=True)
     result = _envelope(
         ok=True,
         tool="archive_task_state",
@@ -7075,8 +7042,8 @@ def archive_task_state(
 def get_archived_task(task_ref: str, include_snapshot: bool = True) -> dict:
     """Read an archived task row from ``task_archives`` by ``task_ref``.
 
-    The handoff dashboard surfaces archive metadata in the cross-task view,
-    but there is no MCP-side read tool for inspecting individual archive
+    Archive metadata is otherwise reachable only through bulk listings;
+    there is no other MCP-side read tool for inspecting individual archive
     rows directly. Without this, callers (audit scripts, lifecycle tooling,
     review-handoff agents) had to either drop to raw sqlite — guessing
     column names — or roundtrip through ``export_handoff_state`` which only
@@ -7152,6 +7119,27 @@ def _reactivation_refusal(tool: str, task_ref: str, reason: str) -> dict:
     return _envelope(ok=False, tool=tool, task_ref=task_ref, data={"error": reason, "error_code": reason})
 
 
+def _decode_archived_task_snapshot(archive_json: str) -> dict | None:
+    try:
+        snapshot = json.loads(archive_json)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    return snapshot if isinstance(snapshot, dict) else None
+
+
+def _task_status_row(conn: sqlite3.Connection, task_ref: str, *, include_archive: bool = False) -> sqlite3.Row:
+    # Anchor on the requested task so the counter survives an absent live row.
+    return conn.execute(
+        """SELECT live.*, COALESCE(generations.generation, 0) AS active_generation,
+                  archive.snapshot_json AS archive_snapshot, archive.notes AS archive_notes
+        FROM (SELECT ? AS task_ref) AS task
+        LEFT JOIN handoff_state AS live ON live.task_ref = task.task_ref
+        LEFT JOIN task_active_generations AS generations ON generations.task_ref = task.task_ref
+        LEFT JOIN task_archives AS archive ON archive.task_ref = task.task_ref AND ?""",
+        (task_ref, include_archive),
+    ).fetchone()
+
+
 def update_task_status(
     task_ref: str,
     status: str,
@@ -7186,11 +7174,26 @@ def update_task_status(
     from .core import MAX_OPTIMISTIC_REVISION_ATTEMPTS  # noqa: PLC0415
 
     working_revision = expected_revision
+    observed_live = False
+    observed_generation = 0
+    observed_archive_snapshot: str | None = None
     revision_retries = 0
     landing_probe_retries = 0
     for attempt in range(MAX_OPTIMISTIC_REVISION_ATTEMPTS):
         with _get_db_connection() as conn:
-            # Resolve actor first so git work is outside any write lock
+            if not _sqlite_table_exists(conn, "task_active_generations"):
+                # Commit the triggers before observing a legacy row so even a
+                # direct delete/reinsert between the snapshot and lock is tracked.
+                conn.execute("BEGIN IMMEDIATE")
+                _ensure_task_active_generations(conn)
+                conn.commit()
+            observation = _task_status_row(conn, task_ref, include_archive=attempt == 0)
+            branch_row = observation if observation["task_ref"] is not None else None
+            if attempt == 0:
+                observed_live = branch_row is not None
+                observed_generation = int(observation["active_generation"])
+                observed_archive_snapshot = observation["archive_snapshot"]
+            # Resolve actor before the status write lock so git work stays outside it
             # ([CON-18], [CON-11], [internal]). Off-canonical status=done
             # may lack a worktree; allow missing fallback. BEGIN IMMEDIATE is
             # acquired below (after worktree precompute, before the clear) so
@@ -7214,10 +7217,6 @@ def update_task_status(
             # (DURREV-HARM-02 / CON-18 / [CON-21] hold-and-wait).
             precomputed_target_worktree_path: str | None = None
             worktree_probe_attempted = False
-            branch_row = conn.execute(
-                "SELECT * FROM handoff_state WHERE task_ref = ?",
-                (task_ref,),
-            ).fetchone()
             target_branch_for_ctx = (
                 _normalize_optional_text(branch_row["target_branch"])
                 if branch_row is not None and branch_row["target_branch"]
@@ -7259,71 +7258,63 @@ def update_task_status(
                         data={"error": reason, "error_code": "completion_held"},
                     )
             conn.execute("BEGIN IMMEDIATE")
+            current = _task_status_row(conn, task_ref)
+            active_row = current if current["task_ref"] is not None else None
+            if (active_row is not None) != observed_live or current["active_generation"] != observed_generation:
+                conn.execute("ROLLBACK")
+                return _envelope(
+                    ok=False,
+                    tool="set_handoff_state",
+                    task_ref=task_ref,
+                    data={
+                        "error": "The active task changed during the status update. Refresh its state before retrying.",
+                        "error_code": "task_changed",
+                    },
+                )
             if expected_state is not None and (
                 not _arch_c_matches(conn, expected_state)
                 or (completion_hold is None and _count_open_findings(conn, task_ref))
             ):
                 return _arch_c_changed("set_handoff_state", task_ref)
-            producer_binding = _recheck_task_resource_binding(conn, task_ref, producer_source_row, producer_binding)
-            if status == "done":
-                # Pure-SQL mirror of clear_worktree_pointer_for_close using the
-                # pre-lock porcelain result. Re-probe under RESERVED is forbidden;
-                # when the pre-lock probe found a live worktree, leave the pointer.
-                if expected_state is None and worktree_probe_attempted and precomputed_target_worktree_path is None:
-                    clear_row = conn.execute(
-                        "SELECT task_ref,target_branch,target_worktree_path FROM handoff_state WHERE task_ref = ?",
-                        (task_ref,),
-                    ).fetchone()
-                    if clear_row is not None and _task_source_identity(clear_row) == _task_source_identity(
-                        producer_source_row
-                    ):
-                        conn.execute(
-                            "UPDATE handoff_state SET target_branch = NULL, "
-                            "target_worktree_path = NULL WHERE task_ref = ?",
-                            (task_ref,),
-                        )
-            active_row = conn.execute(
-                "SELECT * FROM handoff_state WHERE task_ref = ?",
-                (task_ref,),
-            ).fetchone()
-
             if active_row is None:
-                # Fall through to archived-snapshot path below.
+                conn.execute("ROLLBACK")
                 break
+
+            producer_binding = _recheck_task_resource_binding(conn, task_ref, producer_source_row, producer_binding)
+            # Pure-SQL mirror of clear_worktree_pointer_for_close using the
+            # pre-lock probe. Keep the pointer when that probe found a worktree.
+            if (
+                status == "done"
+                and expected_state is None
+                and worktree_probe_attempted
+                and precomputed_target_worktree_path is None
+                and _task_source_identity(active_row) == _task_source_identity(producer_source_row)
+            ):
+                conn.execute(
+                    "UPDATE handoff_state SET target_branch = NULL, target_worktree_path = NULL WHERE task_ref = ?",
+                    (task_ref,),
+                )
 
             from .handoff_state import _set_handoff_state_with_conn  # noqa: PLC0415
 
-            inferred_revision = working_revision
-            if working_revision is None and status == "done":
-                # internal: elide expected_revision for status='done'.
-                # status='done' is an end-of-lifecycle transition where forcing
-                # callers to pre-fetch the revision was pure cold-start friction.
-                # Other statuses are mid-lifecycle and still require explicit
-                # stale-write protection (rejected below by set_handoff_state).
-                # Exclusive lock already held (BEGIN IMMEDIATE above the clear).
-                try:
-                    current = conn.execute(
-                        "SELECT revision FROM handoff_state WHERE task_ref = ?",
-                        (task_ref,),
-                    ).fetchone()
-                    if current is None:
-                        conn.execute("ROLLBACK")
-                        return _envelope(
-                            ok=False,
-                            tool="set_handoff_state",
-                            data={
-                                "error": "Active row vanished between resolve and update.",
-                                "revision_retries": revision_retries,
-                            },
-                            task_ref=task_ref,
-                        )
-                    inferred_revision = int(current["revision"])
-                except Exception:
-                    try:
-                        conn.execute("ROLLBACK")
-                    except sqlite3.Error:
-                        pass
-                    raise
+            if status == "done":
+                current_revision = int(active_row["revision"])
+                if working_revision is None:
+                    # Keep the first locked revision across landing probe retries.
+                    working_revision = current_revision
+                elif attempt > 0 and working_revision != current_revision:
+                    conn.execute("ROLLBACK")
+                    return _envelope(
+                        ok=False,
+                        tool="set_handoff_state",
+                        task_ref=task_ref,
+                        data={
+                            "error": "Revision conflict.",
+                            "expected_revision": working_revision,
+                            "current_revision": current_revision,
+                            "revision_retries": revision_retries,
+                        },
+                    )
 
             # Pass pre-resolved ctx and precomputed worktree path only — do
             # NOT pass a precomputed warnings list; that skips in-lock pure-SQL
@@ -7332,7 +7323,7 @@ def update_task_status(
                 conn,
                 task_ref=task_ref,
                 status=status,
-                expected_revision=inferred_revision,
+                expected_revision=working_revision,
                 actor=actor,
                 resolved_ctx=ctx,
                 precomputed_target_worktree_path=precomputed_target_worktree_path,
@@ -7354,10 +7345,13 @@ def update_task_status(
                     landing_probe_retries += 1
                     continue
                 if state_data.get("error") == "Revision conflict.":
-                    latest = state_data.get("current_revision")
+                    latest_revision = state_data.get("current_revision")
                     if (
                         expected_state is not None
                         or status == "done"
+                        or working_revision is None
+                        or not isinstance(latest_revision, int)
+                        or working_revision >= latest_revision
                         or attempt >= MAX_OPTIMISTIC_REVISION_ATTEMPTS - 1
                     ):
                         # Non-exception exit commits via CM; roll back the
@@ -7373,12 +7367,8 @@ def update_task_status(
                             data=conflict_data,
                             task_ref=task_ref,
                         )
-                    if latest is not None:
-                        working_revision = int(latest)
+                    working_revision = latest_revision
                     revision_retries += 1
-                    # continue is a normal CM exit → commit; roll back first.
-                    if status == "done":
-                        conn.execute("ROLLBACK")
                     continue
                 # Soft / returned failure (not Revision conflict.): same
                 # normal-exit commit hazard as the conflict returns above.
@@ -7421,110 +7411,69 @@ def update_task_status(
             break
 
     if active_path_succeeded:
-        # internal sub-implementation note.3: refresh the per-task projection so a
-        # separate connection sees the post-commit row. Done outside
-        # the ``with`` block so the writer's own connection observes
-        # the committed data.
-        from .current_task_rendering import (  # noqa: PLC0415
-            _write_per_task_projection,
-            _write_workspace_summary_current_task_json,
-        )
-
-        # Derived files observe the committed authority, outside its writer lock.
-        assert active_path_envelope is not None
-        try:
-            with _get_db_connection() as projection_conn:
-                _write_workspace_current_task_json(projection_conn, task_ref)
-            active_path_envelope["data"]["current_task_md_regen"] = "ok"
-            active_path_envelope["artifacts"] = [{"type": "file", "path": "CURRENT_TASK.json"}]
-        except Exception as exc:  # noqa: BLE001 -- primary write committed
-            active_path_envelope["data"].update(current_task_md_regen="failed", current_task_md_regen_error=str(exc))
-        _write_per_task_projection(task_ref)
-        # internal: terminal-status transitions flush the
-        # workspace summary unconditionally. Gated on LIVE_ACTIVE_STATUSES
-        # complement (per shared_primitives.LIVE_ACTIVE_STATUSES) so any
-        # future expansion of the terminal vocabulary is honored without
-        # touching this branch. Mirrors decisions.py:758 (close_check)
-        # and the archive flush above. Live-to-live transitions stay
-        # routine-gated on current_task_auto_regen via the existing
-        # _write_workspace_current_task_json call in the active path.
-        if status not in LIVE_ACTIVE_STATUSES:
-            _write_workspace_summary_current_task_json(unconditional=True)
         assert active_path_envelope is not None
         return active_path_envelope
 
     with ExitStack() as custody, _get_db_connection() as conn:
         ctx = _resolve_write_actor(conn, actor, task_ref=task_ref)
         warnings = collect_target_context_warnings(conn, ctx, task_ref=task_ref)
-        archive_row = conn.execute(
-            "SELECT snapshot_json,notes FROM task_archives WHERE task_ref=?",
-            (task_ref,),
-        ).fetchone()
-        if archive_row is None:
-            return _envelope(
-                ok=False,
-                tool="set_handoff_state",
-                task_ref=task_ref,
-                data={
-                    "error": "Task is neither active nor archived; switch to it or archive it before updating its inactive status.",
-                },
-            )
-        archive_json = archive_row["snapshot_json"]
-        try:
-            snapshot = json.loads(archive_json)
-            if not isinstance(snapshot, dict):
-                raise ValueError("snapshot must be an object")
-        except (TypeError, ValueError):
-            return _envelope(
-                ok=False,
-                tool="set_handoff_state",
-                task_ref=task_ref,
-                data={"error": "Archived snapshot is invalid JSON."},
-            )
-        active_block = snapshot.get("active")
-        if not isinstance(active_block, dict):
-            active_block = {"task_ref": task_ref}
-            snapshot["active"] = active_block
-        if active_block.get("task_ref", task_ref) != task_ref:
-            return _envelope(
-                ok=False,
-                tool="set_handoff_state",
-                task_ref=task_ref,
-                data={"error": "Archived task identity mismatch.", "error_code": "task_identity_mismatch"},
-            )
-        binding = _prepare_task_resource_binding(ctx, active_block)
-        archive_notes = _append_resolution_note(archive_row["notes"], f"Updated archived status to {status}")
-        active_block.update(
-            task_ref=task_ref,
-            status=status,
-            updated_by=ctx.agent,
-            updated_branch=ctx.branch,
-            updated_commit_sha=ctx.commit_sha,
+        snapshot = (
+            _decode_archived_task_snapshot(observed_archive_snapshot) if observed_archive_snapshot is not None else None
         )
-        proof = snapshot.get("task_supersession")
-        try:
-            reserved = custody.enter_context(supersession.reactivation_reservation(proof, task_ref=task_ref))
-        except supersession.SupersessionRefusal as exc:
-            return _reactivation_refusal("set_handoff_state", task_ref, str(exc))
-        if reserved:
-            conn.execute("PRAGMA synchronous=FULL")
-        if status != "done" and supersession.archive_has_custody(proof):
-            proof["custody_phase"] = supersession.REACTIVATED
+        if snapshot is not None:
+            active_block = snapshot.get("active")
+            if not isinstance(active_block, dict):
+                active_block = {"task_ref": task_ref}
+                snapshot["active"] = active_block
+            if active_block.get("task_ref", task_ref) != task_ref:
+                return _envelope(
+                    ok=False,
+                    tool="set_handoff_state",
+                    task_ref=task_ref,
+                    data={"error": "Archived task identity mismatch.", "error_code": "task_identity_mismatch"},
+                )
+            binding = _prepare_task_resource_binding(ctx, active_block)
+            active_block.update(
+                task_ref=task_ref,
+                status=status,
+                updated_by=ctx.agent,
+                updated_branch=ctx.branch,
+                updated_commit_sha=ctx.commit_sha,
+            )
+            proof = snapshot.get("task_supersession")
+            try:
+                reserved = custody.enter_context(supersession.reactivation_reservation(proof, task_ref=task_ref))
+            except supersession.SupersessionRefusal as exc:
+                return _reactivation_refusal("set_handoff_state", task_ref, str(exc))
+            if reserved:
+                conn.execute("PRAGMA synchronous=FULL")
+            if status != "done" and supersession.archive_has_custody(proof):
+                proof["custody_phase"] = supersession.REACTIVATED
         # Archive status is intentionally revisionless in the public API. Fence
-        # the exact observed snapshot and active-row absence under the write lock.
+        # the initial snapshot and live generation under the write lock.
         conn.execute("BEGIN IMMEDIATE")
-        current = conn.execute("SELECT snapshot_json FROM task_archives WHERE task_ref=?", (task_ref,)).fetchone()
+        current = _task_status_row(conn, task_ref, include_archive=True)
         if (
-            current is None
-            or current["snapshot_json"] != archive_json
-            or conn.execute("SELECT 1 FROM handoff_state WHERE task_ref=?", (task_ref,)).fetchone()
+            current["task_ref"] is not None
+            or current["active_generation"] != observed_generation
+            or current["archive_snapshot"] != observed_archive_snapshot
         ):
+            conn.execute("ROLLBACK")
             return _envelope(
                 ok=False,
                 tool="set_handoff_state",
                 task_ref=task_ref,
                 data={"error": "Archived task changed during preparation; retry.", "error_code": "task_changed"},
             )
+        if snapshot is None:
+            conn.execute("ROLLBACK")
+            error = (
+                "Task is neither active nor archived; switch to it or archive it before updating its inactive status."
+                if observed_archive_snapshot is None
+                else "Archived snapshot is invalid JSON."
+            )
+            return _envelope(ok=False, tool="set_handoff_state", task_ref=task_ref, data={"error": error})
+        archive_notes = _append_resolution_note(current["archive_notes"], f"Updated archived status to {status}")
 
         def mutate_archive(connection):
             _persist_task_archive_snapshot(
@@ -7541,27 +7490,11 @@ def update_task_status(
             state_change=mutate_archive,
         )
     warnings.extend(_resource_warnings(lifecycle))
-    # Regenerate only after commit, reading the authority from a fresh connection.
-    regen_result = "skipped"
-    with _get_db_connection() as conn:
-        try:
-            active_task_row = _resolve_workspace_handoff_row(conn)
-        except ValueError:
-            active_task_row = None
-        if active_task_row is not None:
-            try:
-                _write_workspace_current_task_json(conn, str(active_task_row["task_ref"]))
-                regen_result = "ok"
-            except Exception as exc:  # noqa: BLE001 -- primary transaction committed
-                regen_result = str(exc)
     data_archived: dict[str, object] = {
         "status": status,
         "updated_scope": "archived",
-        "current_task_md_regen": regen_result,
         "lifecycle_resource": lifecycle,
     }
-    if regen_result not in {"ok", "skipped"}:
-        data_archived.update(current_task_md_regen="failed", current_task_md_regen_error=regen_result)
     return _envelope(
         ok=True,
         tool="set_handoff_state",
@@ -7573,7 +7506,6 @@ def update_task_status(
             "affected_ids": [task_ref],
             "task_revision": None,
         },
-        artifacts=[{"type": "file", "path": "CURRENT_TASK.json"}] if regen_result == "ok" else None,
         warnings=warnings or None,
     )
 
@@ -7607,14 +7539,32 @@ def switch_task(
         archive_json = archive_row["snapshot_json"] if archive_row is not None else None
         stored = existing or {}
         proof = None
-        if existing is None and archive_json is not None:
-            try:
-                snapshot = json.loads(archive_json)
-                stored = snapshot.get("active") or {}
-                proof = snapshot.get("task_supersession")
-            except (ValueError, TypeError):
-                stored = {}
-            if not isinstance(stored, dict) or stored.get("task_ref", task_ref) != task_ref:
+        if existing is None and archive_row is not None:
+            snapshot = _decode_archived_task_snapshot(archive_json)
+            if snapshot is None:
+                return _envelope(
+                    ok=False,
+                    tool="switch_task",
+                    task_ref=task_ref,
+                    data={
+                        "error": "Archived snapshot must be a JSON object.",
+                        "error_code": "invalid_archive_snapshot",
+                    },
+                )
+            active_raw = snapshot.get("active")
+            if active_raw is not None and not isinstance(active_raw, dict):
+                return _envelope(
+                    ok=False,
+                    tool="switch_task",
+                    task_ref=task_ref,
+                    data={
+                        "error": "Archived snapshot active state must be a JSON object.",
+                        "error_code": "invalid_archive_snapshot",
+                    },
+                )
+            stored = active_raw if active_raw is not None else {}
+            proof = snapshot.get("task_supersession")
+            if stored.get("task_ref", task_ref) != task_ref:
                 return _envelope(
                     ok=False,
                     tool="switch_task",
@@ -7665,20 +7615,15 @@ def switch_task(
                     "error_code": "task_target_mismatch",
                 },
             )
-        warning_task = task_ref if existing is not None or archive_json is not None else None
-        try:
-            warnings = collect_target_context_warnings(
-                conn,
-                ctx,
-                task_ref=warning_task,
-                target_worktree_path=worktree,
-                enforce_branch=False,
-            )
-        except ValueError:
-            if warning_task is not None:
-                raise
-            # A new task cannot borrow an unrelated ambiguous workspace row.
-            warnings = []
+        warning_task = task_ref if existing is not None or archive_row is not None else None
+        warnings = collect_target_context_warnings(
+            conn,
+            ctx,
+            task_ref=warning_task,
+            target_worktree_path=worktree,
+            enforce_branch=False,
+            allow_unresolved_workspace=warning_task is None,
+        )
     with ExitStack() as custody:
         try:
             reserved = custody.enter_context(supersession.reactivation_reservation(proof, task_ref=task_ref))
@@ -7726,6 +7671,7 @@ def switch_task(
                 if changed.rowcount != 1:
                     raise RuntimeError("task switch lost its revision fence")
             else:
+                _ensure_task_active_generations(connection)
                 connection.execute(
                     "INSERT INTO handoff_state (id,task_ref,objective,focus,status,target_branch,target_worktree_path,"
                     "task_plan_path,revision,updated_at,updated_by,updated_branch,updated_commit_sha) "
@@ -7755,27 +7701,14 @@ def switch_task(
         )
         active = _row_to_dict(conn.execute("SELECT * FROM handoff_state WHERE task_ref=?", (task_ref,)).fetchone())
     warnings.extend(_resource_warnings(lifecycle))
-    regen_error = None
-    try:
-        from .current_task_rendering import _write_per_task_projection, _write_workspace_summary_current_task_json
-
-        with _get_db_connection() as conn:
-            _write_workspace_current_task_json(conn, task_ref)
-        _write_per_task_projection(task_ref)
-        _write_workspace_summary_current_task_json(unconditional=True)
-    except Exception as exc:  # noqa: BLE001 -- primary transaction already committed
-        regen_error = str(exc)
     data = {
         "active": active,
         "lifecycle_resource": lifecycle,
-        "current_task_md_regen": "failed" if regen_error else "ok",
     }
     if existing is not None:
         data["already_active"] = True
     else:
         data.update(switched=True, archived_previous=False, previous_task_ref=None)
-    if regen_error is not None:
-        data["current_task_md_regen_error"] = regen_error
     return _envelope(
         ok=True,
         tool="switch_task",
@@ -7787,7 +7720,6 @@ def switch_task(
             "affected_ids": [task_ref],
             "task_revision": active.get("revision"),
         },
-        artifacts=[{"type": "file", "path": "CURRENT_TASK.json"}] if regen_error is None else None,
         warnings=warnings or None,
     )
 

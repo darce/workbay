@@ -27,7 +27,6 @@ from .review_findings_support import (
     _current_task_revision,
     _current_task_revision_for,
     _validate_impact_origin,
-    _write_current_task_md_for_active_context,
 )
 from .runtime import RuntimeNotConfiguredError, get_runtime_config
 from .shared_primitives import (
@@ -1359,12 +1358,6 @@ def resolve_review_findings(
         outcome_key = str(entry["outcome"])
         counts[outcome_key] = counts.get(outcome_key, 0) + 1
 
-    dashboard = None
-    if fixed_ids:
-        from .dashboard_rendering import generate_dashboard_md  # noqa: PLC0415
-
-        dashboard = generate_dashboard_md(write_file=True)
-
     receipt = {
         "task_ref": resolved_task_ref,
         "workspace_branch": resolve_branch,
@@ -1375,8 +1368,6 @@ def resolve_review_findings(
     }
     if session is not None:
         receipt["session"] = session
-    if dashboard is not None:
-        receipt["dashboard"] = dashboard.get("data", {})
     return _envelope(
         ok=True,
         tool="resolve_review_findings",
@@ -1677,7 +1668,6 @@ def _apply_finding_update(update_ctx: FindingUpdateContext, update_input: Findin
             ),
         )
     row = update_ctx.conn.execute("SELECT * FROM review_findings WHERE id = ?", (target_db_id,)).fetchone()
-    _write_current_task_md_for_active_context(update_ctx.conn, update_ctx.task_ref)
     # internal: surface the resolution-anchor commit on the
     # commit-guard envelope so callers can render it pre-implementation note (e.g. for
     # operator receipts) without re-querying the row. Only populated on a
@@ -2034,7 +2024,6 @@ def _reanchor_review_finding_impl(
             )
 
         row = conn.execute("SELECT * FROM review_findings WHERE id = ?", (target_db_id,)).fetchone()
-        _write_current_task_md_for_active_context(conn, resolved_task_ref)
         task_revision = _current_task_revision(conn, resolved_task_ref)
         return _envelope(
             ok=True,
@@ -2584,7 +2573,6 @@ def repair_review_finding_provenance(
         audit_row_id = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
 
         row = conn.execute("SELECT * FROM review_findings WHERE id = ?", (target_db_id,)).fetchone()
-        _write_current_task_md_for_active_context(conn, resolved_task_ref)
         task_revision = _current_task_revision(conn, resolved_task_ref)
 
         return _envelope(
@@ -3668,8 +3656,6 @@ def integrate_review_findings(
                 resolved_task_ref=resolved_task_ref,
                 ineligible_json=ineligible_json,
             )
-            if promoted:
-                _write_current_task_md_for_active_context(conn, resolved_task_ref)
             task_revision = _current_task_revision(conn, resolved_task_ref)
             observed_row = conn.execute(
                 "SELECT last_observed_integration_sha FROM handoff_state WHERE task_ref = ?",

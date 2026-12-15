@@ -43,7 +43,7 @@ from workbay_protocol.canon_pin import CANON_MANIFEST_FILENAME, resolve_canon_pi
 from . import a2a_dispatch_cas, wave_transport
 from . import a2a_egress_gateway as egress
 from . import a2a_phase0_launcher as launcher
-from .a2a_backend_adapter import provisioned_slot_allocator
+from .a2a_backend_adapter import A2A_PROTOCOL_VERSION, provisioned_slot_allocator
 from .a2a_phase0_launcher import CAPABILITY_DROP_FLAGS, drops_every_capability
 from .adapters.git_control_paths import patch_touches_git_control_paths
 from .lane_lifecycle_contracts import WakeEvent, job_id_for
@@ -307,6 +307,7 @@ class _Assembly:
     manifest: launcher.VersionTupleManifest
     digest: str
     gateway_socket: Path
+    probe_executable: str | None = None
 
     def sandbox(
         self,
@@ -318,11 +319,12 @@ class _Assembly:
         mcp_allowlist: Sequence[str] = (),
     ) -> tuple[str, ...]:
         uids = launcher.slot_uids(slot)
+        script_args = ("-c", script, "matrix", *args)
         command = launcher.build_bwrap_argv(
             self.manifest,
             expected_workbay_commit=self.manifest.workbay_commit,
             expected_workbay_version=self.manifest.workbay_version,
-            negotiated_a2a_protocol_version=_PROTOCOL,
+            negotiated_a2a_protocol_version=self.manifest.a2a_protocol_version,
             role="writer" if tree is None else "reviewer",
             workspace=workspace,
             gateway_socket=self.gateway_socket,
@@ -330,18 +332,18 @@ class _Assembly:
             disabled_hooks=self.git.hooks,
             tree_oid=tree,
             mcp_allowlist=mcp_allowlist,
-            args=("-c", script, "matrix", *args),
+            args=script_args,
         )
+        if self.probe_executable is not None:
+            # The fixed stimuli use the shell in the pinned live runtime. The
+            # real CLI pins still go through the launcher's version checks.
+            command = (*command[: -len(script_args) - 1], self.probe_executable, "sh", *script_args)
         # Rootless fixture user namespace maps the caller to the selected UID.
         uid = str(uids.writer_uid if tree is None else uids.reviewer_uid)
         return (command[0], "--uid", uid, "--gid", uid, *command[1:])
 
 
-@contextmanager
-def _assemble(root: Path, variant: str) -> Iterator[_Assembly]:
-    hooks = root / "disabled-hooks"
-    hooks.mkdir(mode=0o700)
-    git = _Git(_tool("git"), hooks)
+def _fixture_manifest(root: Path, variant: str, git: _Git) -> launcher.VersionTupleManifest:
     source = Path(__file__).resolve()
     checkout = Path(os.fsdecode(git.read(source.parent, "rev-parse", "--show-toplevel")).strip())
     workbay_project = checkout / "packages/workbay/pyproject.toml"
@@ -380,7 +382,7 @@ def _assemble(root: Path, variant: str) -> Iterator[_Assembly]:
     adapter = root / "a2a-adapter.json"
     adapter.write_bytes(_json({"protocol": _PROTOCOL, "variant": variant, "implementation_sha256": _pin(source)}))
     artifacts["a2a_sdk" if variant == "B" else "a2a_adapter"] = adapter
-    manifest = launcher.build_version_tuple(
+    return launcher.build_version_tuple(
         tools,
         workbay_commit=git.oid(checkout),
         workbay_version=version,
@@ -391,17 +393,75 @@ def _assemble(root: Path, variant: str) -> Iterator[_Assembly]:
         a2a_sdk_version=_PROTOCOL if variant == "B" else None,
         docker_agent_expected_sha256=_pin(tools["docker-agent"]) if variant == "A" else None,
     )
-    digest = launcher.verify_version_tuple(
+
+
+def verify_live_variant_b_tuple(
+    manifest: launcher.VersionTupleManifest,
+    *,
+    trusted_sha256: str | None,
+    expected_workbay_commit: str | None,
+    expected_workbay_version: str | None,
+) -> str:
+    """Verify the release owner's tuple before probing any pinned executable."""
+    if manifest.variant != "variant_b" or manifest.a2a_protocol_version != A2A_PROTOCOL_VERSION:
+        raise launcher.Phase0Refusal("live matrix requires Variant B and the supported A2A protocol")
+    if not (trusted_sha256 and expected_workbay_commit and expected_workbay_version):
+        raise launcher.Phase0Refusal("live matrix requires trusted tuple digest and WorkBay release provenance")
+    if manifest.sha256 != trusted_sha256:
+        raise launcher.Phase0Refusal("live version tuple differs from trusted release provenance")
+    return launcher.verify_version_tuple(
         manifest,
-        expected_workbay_commit=git.oid(checkout),
-        expected_workbay_version=version,
-        negotiated_a2a_protocol_version=_PROTOCOL,
+        expected_workbay_commit=expected_workbay_commit,
+        expected_workbay_version=expected_workbay_version,
+        negotiated_a2a_protocol_version=A2A_PROTOCOL_VERSION,
     )
+
+
+@contextmanager
+def _matrix_gateway(root: Path) -> Iterator[Path]:
     with socket.socket(socket.AF_UNIX) as gateway_socket:
         address = root / "gw.sock"
         gateway_socket.bind(str(address))
         gateway_socket.listen()
-        yield _Assembly(root, git, manifest, digest, address)
+        yield address
+
+
+@contextmanager
+def _assemble(
+    root: Path,
+    variant: str,
+    assembled_manifest: launcher.VersionTupleManifest | None = None,
+    *,
+    trusted_sha256: str | None = None,
+    expected_workbay_commit: str | None = None,
+    expected_workbay_version: str | None = None,
+) -> Iterator[_Assembly]:
+    hooks = root / "disabled-hooks"
+    hooks.mkdir(mode=0o700)
+    if assembled_manifest is None:
+        git = _Git(_tool("git"), hooks)
+        manifest = _fixture_manifest(root, variant, git)
+        digest = launcher.verify_version_tuple(
+            manifest,
+            expected_workbay_commit=manifest.workbay_commit,
+            expected_workbay_version=manifest.workbay_version,
+            negotiated_a2a_protocol_version=_PROTOCOL,
+        )
+        probe = None
+    else:
+        manifest = assembled_manifest
+        digest = verify_live_variant_b_tuple(
+            manifest,
+            trusted_sha256=trusted_sha256,
+            expected_workbay_commit=expected_workbay_commit,
+            expected_workbay_version=expected_workbay_version,
+        )
+        git = _Git(Path(next(item.realpath for item in manifest.executables if item.name == "git")), hooks)
+        runtime = Path(manifest.runtime.realpath)
+        busybox = launcher._readable_file(runtime / "bin/busybox", executable=True)
+        probe = f"/usr/{busybox.relative_to(runtime).as_posix()}"
+    with _matrix_gateway(root) as address:
+        yield _Assembly(root, git, manifest, digest, address, probe)
 
 
 _BOUNDARY_INVENTORY = r"""
@@ -725,14 +785,16 @@ class _LiveWriter:
 
 @contextmanager
 def _writer_slot(
-    assembly: _Assembly, workspace: Path, view: Path, attempt: str, script: str = _IDLE_WRITER
+    assembly: _Assembly, workspace: Path, view: Path, attempt: str, script: str = _IDLE_WRITER,
+    *, slot: int = 0,
 ) -> Iterator[_LiveWriter]:
-    with _capture_mount(workspace, view) as mount, _scoped(assembly.sandbox(workspace, script), start=False) as group:
+    argv = assembly.sandbox(workspace, script, slot=slot)
+    with _capture_mount(workspace, view) as mount, _scoped(argv, start=False) as group:
         mount_id, options = mount.read().split()
         if "rw" not in options.split(","):
             raise _FixtureError("positive capture mount is not writable")
         allocator = _slot_allocator()
-        lease = _allocate(allocator, assembly, 0, attempt, group, int(mount_id))
+        lease = _allocate(allocator, assembly, slot, attempt, group, int(mount_id))
         yield _LiveWriter(allocator, lease, group, mount)
 
 
@@ -2842,11 +2904,20 @@ def _run_row(
         artifact["error"] = error
     if row_id == 1:
         artifact["version_tuple_manifest"] = json.loads(assembly.manifest.to_json())
+        if assembly.probe_executable is not None:
+            artifact["assembly"] = "live_variant_b"
     return ScenarioProofRecord(row_id, name, proof.control_passed, recovered, bool(proof.disconfirmers), artifact)
 
 
-def run_matrix(variant: str = "B") -> MatrixRunReport:
-    """Run all §5 scenarios with a freshly assembled fixture for variant A or B.
+def run_matrix(
+    variant: str = "B",
+    *,
+    assembled_manifest: launcher.VersionTupleManifest | None = None,
+    trusted_sha256: str | None = None,
+    expected_workbay_commit: str | None = None,
+    expected_workbay_version: str | None = None,
+) -> MatrixRunReport:
+    """Run §5 against the operator's installed Variant B tuple or the default fixture.
 
     Under workbay-a2a-launcher.service the process starts with launcher
     capabilities in its ambient set. Clearing it first keeps every child out of
@@ -2856,10 +2927,17 @@ def run_matrix(variant: str = "B") -> MatrixRunReport:
     """
     if variant not in ("A", "B"):
         raise ValueError("variant must be A or B")
+    if assembled_manifest is not None and variant != "B":
+        raise ValueError("live assembly is supported only for Variant B")
     launcher.drop_inherited_capabilities()
     with tempfile.TemporaryDirectory(prefix="wb-a2a-") as scratch:
         root = Path(scratch).resolve()
-        with _assemble(root, variant) as assembly:
+        with _assemble(
+            root, variant, assembled_manifest,
+            trusted_sha256=trusted_sha256,
+            expected_workbay_commit=expected_workbay_commit,
+            expected_workbay_version=expected_workbay_version,
+        ) as assembly:
             rows = tuple(
                 _run_row(assembly, row_id, name, scenario) for row_id, (name, scenario) in enumerate(_SCENARIOS, 1)
             )
@@ -2869,6 +2947,10 @@ def run_matrix(variant: str = "B") -> MatrixRunReport:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--variant", choices=("A", "B"), default="B")
+    parser.add_argument("--live-manifest", type=Path, help="operator-frozen installed Variant B tuple")
+    parser.add_argument("--trusted-sha256", help="tuple digest from trusted release provenance")
+    parser.add_argument("--expected-workbay-commit", help="WorkBay commit from trusted release provenance")
+    parser.add_argument("--expected-workbay-version", help="WorkBay version from trusted release provenance")
     parser.add_argument("--out", type=Path, required=True, help="JSON report path")
     parser.add_argument(
         "--launcher-unit",
@@ -2876,10 +2958,22 @@ def main(argv: list[str] | None = None) -> int:
         help=f"print a oneshot {launcher.LAUNCHER_SERVICE} that runs this matrix in workbay.slice, then exit",
     )
     options = parser.parse_args(argv)
+    provenance = (options.trusted_sha256, options.expected_workbay_commit, options.expected_workbay_version)
+    if options.live_manifest is not None and (options.variant != "B" or not all(provenance)):
+        parser.error("--live-manifest requires Variant B and all three trusted release provenance arguments")
+    if options.live_manifest is None and any(provenance):
+        parser.error("trusted release provenance arguments require --live-manifest")
     if options.launcher_unit:
         # Resolved, so a symlink cannot route the report into the unit's private /tmp.
         out = Path(os.path.realpath(options.out))
         command = (sys.executable, "-m", __spec__.name if __spec__ else __name__, "--variant", options.variant)
+        if options.live_manifest is not None:
+            command += (
+                "--live-manifest", str(options.live_manifest.resolve()),
+                "--trusted-sha256", options.trusted_sha256,
+                "--expected-workbay-commit", options.expected_workbay_commit,
+                "--expected-workbay-version", options.expected_workbay_version,
+            )
         try:
             unit = launcher.render_launcher_systemd_unit(
                 (*command, "--out", str(out)), service_type="oneshot", read_write_paths=(out.parent,)
@@ -2889,7 +2983,16 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.write(unit)
         return 0
     try:
-        report = run_matrix(options.variant)
+        if options.live_manifest is None:
+            report = run_matrix(options.variant)
+        else:
+            manifest = launcher.VersionTupleManifest.from_json(options.live_manifest.read_bytes())
+            report = run_matrix(
+                options.variant, assembled_manifest=manifest,
+                trusted_sha256=options.trusted_sha256,
+                expected_workbay_commit=options.expected_workbay_commit,
+                expected_workbay_version=options.expected_workbay_version,
+            )
         options.out.parent.mkdir(parents=True, exist_ok=True)
         _atomic_write(options.out, report.to_json().encode())
     except (OSError, ValueError, _FixtureError) as exc:

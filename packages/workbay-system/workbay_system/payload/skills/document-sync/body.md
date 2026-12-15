@@ -130,7 +130,6 @@ Fix any broken cross-references found.
 
 - Record the sync decision with `record_event` using `document_sync_<date>_<slug>`. Include changed files, verification, contract updates, and open threads.
 - Record drift requiring user judgment with `review_findings` using `DOCSYNC-<n>`, the affected path, and `review_mode="planning"`.
-- Refresh `render_handoff(kind="dashboard")`. Render `CURRENT_TASK.json` only for an explicit legacy export.
 - Report updated and current files, items awaiting judgment, and the actual write receipts.
 
 ## Recovery
@@ -145,7 +144,6 @@ Fix any broken cross-references found.
 - Cross-doc consistency check passes (no broken references).
 - A `record_event(event={"event_kind": "decision", ...})` entry exists with the sync summary using slice-complete template structure.
 - Any deferred items are recorded as MCP findings.
-- `DASHBOARD.txt` has been refreshed when the sync changed handoff-visible state.
 - Response ends with the MCP write receipt (row ids).
 
 ## See Also

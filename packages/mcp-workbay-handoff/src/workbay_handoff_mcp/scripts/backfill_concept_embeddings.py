@@ -83,8 +83,6 @@ def _build_parser() -> argparse.ArgumentParser:
     # .task-state/handoff.db as the rest of the toolchain.
     parser.add_argument("--workspace-root")
     parser.add_argument("--state-dir")
-    parser.add_argument("--current-task-path")
-    parser.add_argument("--dashboard-path")
     parser.add_argument("--exports-dir")
     return parser
 

@@ -552,25 +552,9 @@ def _dispatch_event_record(args: argparse.Namespace) -> Any:
 
 
 def _resolve_installed_package_version(package_name: str) -> str | None:
-    """Best-effort version provenance for the named (module) package.
+    from .errors_record_cli import _resolve_installed_package_version as resolve_version  # noqa: PLC0415
 
-    Tries the name as a distribution first, then maps module -> dist via
-    ``packages_distributions`` (e.g. ``workbay_handoff_mcp`` ->
-    ``mcp-workbay-handoff``). Returns None when unresolvable — the
-    error row still lands, just without version provenance.
-    """
-    try:
-        from importlib import metadata as importlib_metadata  # noqa: PLC0415
-
-        try:
-            return importlib_metadata.version(package_name)
-        except importlib_metadata.PackageNotFoundError:
-            dists = importlib_metadata.packages_distributions().get(package_name)
-            if dists:
-                return importlib_metadata.version(dists[0])
-    except Exception:
-        pass
-    return None
+    return resolve_version(package_name)
 
 
 def _dispatch_errors_record(args: argparse.Namespace) -> dict:
@@ -768,7 +752,12 @@ def _dispatch_render_handoff(args: argparse.Namespace) -> Any:
     return render_handoff(
         kind=args.kind,
         task_ref=getattr(args, "task_ref", None),
-        write_file=not args.no_write,
+        owner_repository=getattr(args, "owner_repository", None),
+        resource_kind=getattr(args, "resource_kind", None),
+        identity=getattr(args, "identity", None),
+        lane_id=getattr(args, "lane_id", None),
+        after_id=getattr(args, "after_id", 0),
+        limit=getattr(args, "limit", 25),
     )
 
 
@@ -776,7 +765,6 @@ def _dispatch_export(args: argparse.Namespace) -> Any:
     return export_handoff_state(
         task_ref=args.task_ref,
         output_path=args.output_path,
-        include_markdown=not args.no_markdown,
     )
 
 
@@ -1423,10 +1411,6 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--workspace-root")
     parser.add_argument("--state-dir")
-    parser.add_argument("--current-task-path")
-    # internal: parity with sibling CLIs (compaction_cli, plan_cli).
-    # Picked up by RuntimeConfig.from_args() precedence (arg → env).
-    parser.add_argument("--dashboard-path")
     parser.add_argument("--exports-dir")
     parser.add_argument(
         "--tool-profile",

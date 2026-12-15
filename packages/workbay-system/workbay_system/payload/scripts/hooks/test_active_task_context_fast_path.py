@@ -1,42 +1,49 @@
-"""Hook-facing task resolution must not depend on the handoff package.
+"""Hook-facing task resolution answers from a read-only handoff.db query.
 
-internal. ``_load_active_task`` answers by importing
-``workbay_handoff_mcp`` and calling ``get_handoff_state``. Both assumptions
-fail where it matters most -- inside a ``PreToolUse`` hook:
+internal established why hooks cannot lean on the handoff package:
+the bare ``python3`` hooks are spawned with often cannot import it, and where it
+does import, ``get_handoff_state`` against a large database costs seconds on the
+blocking ``Edit|Write`` path, against a 5s harness budget.
 
-1. **The interpreter cannot import it.** Hooks are spawned with bare
-   ``python3``, which on the primary host is a pyenv shim. Measured: the shim
-   yields ``probe_error='handoff_unavailable'`` while ``.venv/bin/python``
-   resolves the task. So every hook invocation takes the could-not-determine
-   path, and a guard that can only ever say "I don't know" is a guard that never
-   speaks [OBS-08]. Replacing a false warning with permanent silence is not a
-   fix; it is a harder-to-notice version of the same defect.
+The first fix answered from the ``CURRENT_TASK.json`` snapshot, which then
+needed a freshness protocol (content fingerprints, sidecar mtimes, staleness
+windows) to stop serving stale identity. internal removes that cache:
+``_try_load_active_task_from_db`` reads ``handoff_state`` directly with stdlib
+``sqlite3`` over a ``?mode=ro`` URI. The database is the authority, so there is
+nothing to keep fresh.
 
-2. **Where it does import, it is far too slow.** Measured on the working
-   interpreter: 40.7s and 44.0s wall against a 5s harness budget, of which only
-   ~1.5s is CPU. The cost is ``get_handoff_state`` against a 154MB SQLite file,
-   and the *second* call is slower than the first, so it is not cold-cache
-   warmup. The console script this replaced cost 2118ms.
+The invariants these arms pin, on both hand-maintained twins:
 
-This matters beyond the advisory main-branch guard: ``_worktree_drift.py`` --
-the *blocking* ``PreToolUse`` guard matched on ``Edit|Write`` -- calls the same
-resolver, as does ``advise-worktree-cd.py``. The originally reported symptom
-(``PreToolUse:Edit`` timing out 82 times in 2227 runs, ``Write`` 59 in 1375) is
-this resolver on the blocking path, where a killed hook denies the edit.
-
-The invariant these arms pin: **hook-facing resolution answers from the
-maintained snapshot, using only the standard library, or it says so** -- it
-never reports "could not determine" as "no active task", and never reports a
-task that is not there.
-
-A snapshot read was measured at 1.6ms against the same question.
+* **Answer or say so.** A confident DB answer (a resolved task, or a verified
+  empty database with ``identity_state="none"``) never reaches the package
+  fallback. Anything the query cannot settle returns ``None`` so the
+  authoritative probe answers; it never reports "could not determine" as "no
+  active task", and never reports a task that is not there [OBS-08].
+* **Read-only.** The database is never created, written or schema-touched
+  [DATA-14].
+* **Indexed.** The live-row query is planned on
+  ``idx_handoff_state_active_status``, never a full ``SCAN handoff_state``
+  [PERF-08].
+* **Fail fast under contention.** A locked/busy database answers
+  ``handoff_probe_locked`` instead of paying the multi-second import [NDM-02].
+* **Never crash the guard.** Any other reader or selection error falls through
+  to ``None``; only lock contention short-circuits [API-09].
+* **Resolution parity.** ``WORKBAY_LANE_ID`` (via ``worktree_lanes`` on the same
+  connection), ``WORKBAY_HANDOFF_ACTIVE_TASK`` and the canonical worktree match
+  follow the handoff package's hook resolver order.
+* **Python 3.9 floor.** The hook sources parse and run without 3.10+ syntax or
+  stdlib, since bare ``python3`` may be macOS's 3.9 [API-09][TEST-15].
 """
 
 from __future__ import annotations
 
+import ast
+import hashlib
 import importlib
 import importlib.util
 import json
+import re
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -70,368 +77,257 @@ def _find_repo_root(start: Path) -> Path:
 
 
 REPO_ROOT = _find_repo_root(HOOKS_DIR)
-PAYLOAD_HOOKS_DIR = (
-    REPO_ROOT
-    / "packages"
-    / "workbay-system"
-    / "workbay_system"
-    / "payload"
-    / "scripts"
-    / "hooks"
-)
+PAYLOAD_HOOKS_DIR = REPO_ROOT / "packages" / "workbay-system" / "workbay_system" / "payload" / "scripts" / "hooks"
 
-# Freshness contract must hold on both hand-maintained twins.
-FRESHNESS_TWINS = [
+# Every contract must hold on both hand-maintained twins.
+TWINS = [
     pytest.param(HOOKS_DIR, id="root"),
     pytest.param(PAYLOAD_HOOKS_DIR, id="payload"),
 ]
 
+# Minimal mirror of the production DDL (workbay_handoff_mcp.shared_schema):
+# the columns the hook reads plus both partial indexes, verbatim. The
+# package-schema arms below re-check the planner against the real bootstrap.
+_FIXTURE_SCHEMA_SQL = """
+CREATE TABLE handoff_state (
+    id                   INTEGER UNIQUE CHECK (id IS NULL OR id = 1),
+    task_ref             TEXT PRIMARY KEY,
+    objective            TEXT NOT NULL,
+    status               TEXT NOT NULL DEFAULT 'in_progress'
+                         CHECK (status IN ('in_progress', 'blocked', 'review', 'done')),
+    target_branch        TEXT,
+    target_worktree_path TEXT,
+    task_plan_path       TEXT,
+    revision             INTEGER NOT NULL DEFAULT 0,
+    updated_at           TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX idx_handoff_state_active_status
+ON handoff_state(status, updated_at DESC)
+WHERE status != 'done';
+CREATE TABLE worktree_lanes (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_ref      TEXT NOT NULL,
+    lane_id       TEXT NOT NULL,
+    worktree_path TEXT NOT NULL DEFAULT '',
+    branch        TEXT NOT NULL DEFAULT '',
+    status        TEXT NOT NULL DEFAULT 'planned',
+    updated_at    TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(task_ref, lane_id)
+);
+CREATE INDEX idx_worktree_lanes_active_status
+ON worktree_lanes(status, task_ref, updated_at DESC)
+WHERE status NOT IN ('closed', 'closed_stale', 'merged');
+"""
 
-def _load_module(hooks_dir: Path | None = None):
-    hooks_dir = hooks_dir or HOOKS_DIR
+_REMOVED_SNAPSHOT_SURFACE = (
+    "_try_load_active_task_from_snapshot",
+    "_snapshot_fresh_enough",
+    "_handoff_content_revision",
+    "_handoff_db_authority_mtime",
+    "_SNAPSHOT_SCHEMA_VERSION",
+    "_SNAPSHOT_MAX_STALENESS_SECONDS",
+    "_scan_workspace_ambiguous_tasks",
+)
+
+
+def _load_module(hooks_dir: Path):
     name = f"_active_task_context_under_test_{hooks_dir.resolve().as_posix().replace('/', '_')}"
-    spec = importlib.util.spec_from_file_location(
-        name, hooks_dir / "_active_task_context.py"
-    )
+    spec = importlib.util.spec_from_file_location(name, hooks_dir / "_active_task_context.py")
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
-    # Register before exec: the module defines a @dataclass, and dataclasses
-    # resolves string annotations through sys.modules[cls.__module__]. Without
-    # this the import itself raises, which would redden every arm below for a
-    # reason unrelated to the property each one names.
+    # Register before exec: dataclasses resolves string annotations through
+    # sys.modules[cls.__module__]; without this the import itself raises.
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
 
 
-def _snapshot_dict(root: Path, *, shape: str = "workspace_ambiguous", **fields) -> dict:
-    """Build CURRENT_TASK.json in the shape production emits (schema 2).
+@pytest.fixture(autouse=True)
+def _scrub_resolver_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ambient identity/state env must not steer any arm unless it sets it."""
+    for name in (
+        "WORKBAY_HANDOFF_STATE_DIR",
+        "WORKBAY_LANE_ID",
+        "WORKBAY_HANDOFF_ACTIVE_TASK",
+        "WORKBAY_GUARD_AMBIGUITY_FALLBACK",
+    ):
+        monkeypatch.delenv(name, raising=False)
 
-    Always embeds authority_db_path / authority_projection_dir at the
-    conventional ``.task-state`` locations under ``root`` so freshness uses
-    the same paths the tests seed for handoff.db and projections. Callers may
-    override either field via ``**fields``.
-    """
+
+@pytest.fixture(params=TWINS)
+def atc(request: pytest.FixtureRequest):
+    return _load_module(request.param)
+
+
+@pytest.fixture
+def primary(atc, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    """A primary worktree the resolver is pinned to (no git needed)."""
+    root = tmp_path / "primary"
+    root.mkdir()
+    monkeypatch.setattr(atc, "_primary_workspace_root", lambda _root: str(root))
+    return root
+
+
+def _row(
+    task_ref: str,
+    worktree: Path | str | None,
+    *,
+    status: str = "in_progress",
+    branch: str | None = None,
+    plan: str | None = None,
+    updated_at: str = "2026-12-01 00:00:00",
+) -> dict:
     return {
-        "schema_version": 2,
-        "shape": shape,
-        "staleness_note": "May lag; authoritative state via load_session.",
-        "generated_at": "2026-07-29T03:23:00Z",
-        "authority_db_path": str(root / ".task-state" / "handoff.db"),
-        "authority_projection_dir": str(root / ".task-state" / "current"),
-        **fields,
+        "task_ref": task_ref,
+        "objective": f"objective for {task_ref}",
+        "status": status,
+        "target_branch": branch if branch is not None else f"feature/{task_ref.lower()}",
+        "target_worktree_path": None if worktree is None else str(worktree),
+        "task_plan_path": plan,
+        "updated_at": updated_at,
     }
 
 
-def _seed_older_authority(root: Path) -> Path:
-    """Create ``.task-state/handoff.db`` older than a soon-to-be-written snapshot.
+def _lane(task_ref: str, lane_id: str, *, status: str = "active", updated_at: str = "2026-12-01 00:00:00") -> dict:
+    return {"task_ref": task_ref, "lane_id": lane_id, "status": status, "updated_at": updated_at}
 
-    Freshness requires a defined authority (finding 9943). Non-freshness arms
-    need the fast path reachable, so seed an older main DB before writing the
-    snapshot. Callers that deliberately test absent authority must remove it.
-    """
-    import os
 
-    state_dir = root / ".task-state"
-    state_dir.mkdir(parents=True, exist_ok=True)
-    db_path = state_dir / "handoff.db"
-    if not db_path.exists():
-        db_path.write_bytes(b"")
-    # Stamp an older mtime now; the snapshot write that follows is newer.
-    older = db_path.stat().st_mtime - 120.0
-    os.utime(db_path, (older, older))
+def _seed_db(
+    root: Path,
+    rows: list[dict] | tuple[dict, ...] = (),
+    lanes: list[dict] | tuple[dict, ...] = (),
+    *,
+    state_dir: Path | None = None,
+    wal: bool = True,
+    schema: str = _FIXTURE_SCHEMA_SQL,
+) -> Path:
+    """Create a handoff.db (production-shaped schema) and return its path."""
+    state = state_dir if state_dir is not None else root / ".task-state"
+    state.mkdir(parents=True, exist_ok=True)
+    db_path = state / "handoff.db"
+    conn = sqlite3.connect(db_path)
+    try:
+        if wal:
+            conn.execute("PRAGMA journal_mode=WAL")
+        else:
+            conn.execute("PRAGMA journal_mode=DELETE")
+        conn.executescript(schema)
+        conn.executemany(
+            "INSERT INTO handoff_state (task_ref, objective, status, target_branch, "
+            "target_worktree_path, task_plan_path, updated_at) VALUES "
+            "(:task_ref, :objective, :status, :target_branch, :target_worktree_path, "
+            ":task_plan_path, :updated_at)",
+            list(rows),
+        )
+        if lanes:
+            conn.executemany(
+                "INSERT INTO worktree_lanes (task_ref, lane_id, status, updated_at) "
+                "VALUES (:task_ref, :lane_id, :status, :updated_at)",
+                list(lanes),
+            )
+        conn.commit()
+    finally:
+        conn.close()
     return db_path
 
 
-def _write_snapshot(root: Path, *, shape: str = "workspace_ambiguous", **fields) -> None:
-    """Write the maintained snapshot in the shape production emits (schema 2)."""
-    import os
-
-    root.mkdir(parents=True, exist_ok=True)
-    # Defined authority so non-freshness arms stay on the fast path [9943].
-    db_path = _seed_older_authority(root)
-    payload = _snapshot_dict(root, shape=shape, **fields)
-    snap_path = root / "CURRENT_TASK.json"
-    snap_path.write_text(json.dumps(payload), encoding="utf-8")
-    # Guarantee snap >= authority even on coarse FS clocks.
-    snap_mtime = snap_path.stat().st_mtime
-    older = snap_mtime - 120.0
-    os.utime(db_path, (older, older))
-
-
-def _write_ambiguous(root: Path, tasks: list[dict]) -> None:
-    _write_snapshot(root, shape="workspace_ambiguous", tasks=tasks)
-
-
-def _without_handoff_package(monkeypatch, module):
-    """Simulate the production interpreter, which cannot import the package.
-
-    This is not a hypothetical: the pyenv shim that hooks are spawned with
-    fails exactly here, which is why this whole path is dead in production
-    while the existing suite -- which stubs the resolver outright -- stays
-    green.
-    """
+def _without_handoff_package(monkeypatch: pytest.MonkeyPatch, module) -> None:
+    """Simulate the production interpreter, which cannot import the package."""
     real_import = importlib.import_module
 
     def _blocked(name, *args, **kwargs):
-        if name == "workbay_handoff_mcp":
-            raise ImportError("No module named 'workbay_handoff_mcp'")
+        if name == "workbay_handoff_mcp" or name.startswith("workbay_handoff_mcp."):
+            raise ImportError(f"No module named {name!r}")
         return real_import(name, *args, **kwargs)
 
     monkeypatch.setattr(module.importlib, "import_module", _blocked)
 
 
-def _pin_primary(monkeypatch, module, root: Path):
-    monkeypatch.setattr(
-        module,
-        "_primary_workspace_root",
-        lambda _root, *, timeout=5.0: str(root),
-    )
+def _forbid_fallback(monkeypatch: pytest.MonkeyPatch, module) -> None:
+    """Fail the arm if the package fallback runs (in-process or bounded worker)."""
+
+    def _in_process():
+        raise AssertionError("the handoff-package fallback ran although the DB answered")
+
+    def _bounded(_root, _deadline):
+        raise AssertionError("the bounded handoff worker ran although the DB answered")
+
+    monkeypatch.setattr(module, "_load_handoff_exports", _in_process)
+    monkeypatch.setattr(module, "_load_bounded_handoff", _bounded)
 
 
-ACTIVE = {
-    "task_ref": "internal",
-    "status": "in_progress",
-    "target_branch": "feature/wb-hook-latency-01",
-    "target_worktree_path": "/somewhere/repo-wb-hook-latency-01",
-    "objective": "irrelevant to resolution",
-}
+class _RecordingConnection:
+    """Thin proxy over a real sqlite3 connection that logs executed SQL."""
+
+    def __init__(self, inner: sqlite3.Connection, log: list[str]) -> None:
+        self._inner = inner
+        self._log = log
+
+    def execute(self, sql: str, *args):
+        self._log.append(sql)
+        return self._inner.execute(sql, *args)
+
+    def close(self) -> None:
+        self._inner.close()
 
 
-def _active_here(root: Path, **overrides) -> dict:
-    """The active task, named against the worktree the hook is resolving.
+def _record_connects(monkeypatch: pytest.MonkeyPatch, module) -> tuple[list[tuple], list[str]]:
+    """Spy on the module's sqlite3.connect; returns (connect calls, executed SQL)."""
+    calls: list[tuple] = []
+    executed: list[str] = []
+    real_connect = sqlite3.connect
 
-    The snapshot is workspace-wide (``shape: workspace_ambiguous``), so a task
-    entry only identifies *this* workspace when its ``target_worktree_path``
-    points at it. Arms that seed a task without doing so are describing a task
-    that belongs to some other worktree.
-    """
-    return {**ACTIVE, "target_worktree_path": str(root), **overrides}
+    def _spy(database, *args, **kwargs):
+        calls.append((database, args, kwargs))
+        return _RecordingConnection(real_connect(database, *args, **kwargs), executed)
+
+    monkeypatch.setattr(module.sqlite3, "connect", _spy)
+    return calls, executed
 
 
-def test_resolution_survives_an_unimportable_handoff_package(monkeypatch, tmp_path):
-    """The production case: no handoff package, but a snapshot is right there.
+def _plan(conn: sqlite3.Connection, sql: str, params: tuple = ()) -> list[str]:
+    return [str(row[3]) for row in conn.execute("EXPLAIN QUERY PLAN " + sql, params).fetchall()]
 
-    This is the arm that is red today. The resolver gives up the moment the
-    import fails, even though the answer sits in a 109KB JSON file that parses
-    in ~1.6ms and needs nothing outside the standard library.
-    """
-    module = _load_module()
-    _pin_primary(monkeypatch, module, tmp_path)
-    _write_ambiguous(tmp_path, [_active_here(tmp_path)])
-    _without_handoff_package(monkeypatch, module)
 
-    ctx = module._load_active_task(tmp_path)
+def _file_fingerprint(path: Path) -> tuple[str, int]:
+    return hashlib.sha256(path.read_bytes()).hexdigest(), path.stat().st_mtime_ns
 
-    assert ctx.task_ref == "internal", (
-        "the resolver could not answer without the handoff package, even with "
-        "the maintained snapshot present. In production every hook invocation "
-        "takes this path, so the guard is permanently silent."
-    )
-    assert ctx.probe_error is None, (
-        f"a snapshot answer is an answer, not a degraded one: {ctx.probe_error!r}"
-    )
+
+# --- Answers without the handoff package -------------------------------------------
+
+
+def test_db_answers_without_an_importable_handoff_package(atc, primary, monkeypatch):
+    """The production interpreter case: no package, but handoff.db is right there."""
+    _seed_db(primary, [_row("internal", primary, branch="feature/wb-hook-latency-01")])
+    _without_handoff_package(monkeypatch, atc)
+
+    ctx = atc._load_active_task(primary)
+
+    assert ctx.task_ref == "internal"
+    assert ctx.probe_error is None, f"a DB answer is an answer, not a degraded one: {ctx.probe_error!r}"
     assert ctx.target_branch == "feature/wb-hook-latency-01"
+    assert ctx.target_worktree == str(primary)
+    assert ctx.primary_worktree == str(primary)
+    assert ctx.identity_state == "registered"
 
 
-def test_a_genuine_absence_is_still_reported_as_absence(monkeypatch, tmp_path):
-    """Terminal-only projection status must fall through, not clean-negative.
+def test_db_answer_never_reaches_the_handoff_fallback(atc, primary, monkeypatch):
+    """Both entry shapes (unbounded and edit-deadline) stop at the DB answer."""
+    _seed_db(primary, [_row("internal", primary, plan="docs/plans/0001-x.md")])
+    _forbid_fallback(monkeypatch, atc)
 
-    Finding 9984: projection ``status`` can lag the DB (spool fail-open). A
-    ``done`` entry is therefore not proof of absence — the snapshot path must
-    return None so the authoritative probe answers. With no package that is
-    handoff_unavailable (could-not-determine), not probe_error=None ALLOW.
-    """
-    module = _load_module()
-    _pin_primary(monkeypatch, module, tmp_path)
-    _write_ambiguous(tmp_path, [_active_here(tmp_path, status="done")])
-    _without_handoff_package(monkeypatch, module)
+    unbounded = atc._load_active_task(primary)
+    bounded = atc._load_active_task(primary, edit_deadline=0.5)
 
-    snap = module._try_load_active_task_from_snapshot(tmp_path)
-    assert snap is None, (
-        f"terminal-only projection must fall through (None), not clean negative; "
-        f"got {snap!r}"
-    )
-
-    ctx = module._load_active_task(tmp_path)
-
-    assert ctx.task_ref is None, "a completed task must not count as active"
-    assert ctx.probe_error == "handoff_unavailable", (
-        "terminal-only snapshot is not a clean negative; after fallthrough with "
-        f"no package expected handoff_unavailable, got {ctx.probe_error!r}"
-    )
+    assert unbounded == bounded
+    assert unbounded.task_ref == "internal"
+    assert unbounded.task_plan_path == "docs/plans/0001-x.md"
+    assert unbounded.resolution_note is None
 
 
-def test_a_missing_snapshot_is_could_not_determine_not_absence(monkeypatch, tmp_path):
-    """Control: with neither package nor snapshot, say so.
-
-    This is the distinction the whole branch exists to preserve. Losing it here
-    would reintroduce the original defect -- a probe that cannot answer,
-    phrased to the operator as 'without an active handoff task' [OBS-08].
-    """
-    module = _load_module()
-    _pin_primary(monkeypatch, module, tmp_path)
-    _without_handoff_package(monkeypatch, module)
-
-    ctx = module._load_active_task(tmp_path)
-
-    assert ctx.task_ref is None
-    assert ctx.probe_error == "handoff_unavailable", (
-        f"no package and no snapshot means the probe could not determine "
-        f"anything; expected handoff_unavailable, got {ctx.probe_error!r}"
-    )
-
-
-def test_a_corrupt_snapshot_falls_through_to_handoff_probe(monkeypatch, tmp_path):
-    """Malformed snapshot is not evidence about the task — fall through [OBS-08].
-
-    An unusable CURRENT_TASK.json must return None from the snapshot loader so
-    the authoritative probe runs. With no handoff package that probe ends as
-    handoff_unavailable (allowlisted by the drift guard), not a terminal
-    snapshot_* token that hard-blocks primary-checkout edits.
-    """
-    module = _load_module()
-    _pin_primary(monkeypatch, module, tmp_path)
-    tmp_path.mkdir(parents=True, exist_ok=True)
-    (tmp_path / "CURRENT_TASK.json").write_text(
-        '{"schema_version": 2, "shape": "workspace_ambiguous", "tasks": [{"task_',
-        encoding="utf-8",
-    )
-    _without_handoff_package(monkeypatch, module)
-
-    snap = module._try_load_active_task_from_snapshot(tmp_path)
-    assert snap is None, (
-        f"unusable snapshot must fall through (None), not a probe_error context; "
-        f"got {snap!r}"
-    )
-
-    ctx = module._load_active_task(tmp_path)
-
-    assert ctx.task_ref is None
-    assert ctx.probe_error == "handoff_unavailable", (
-        f"after fallthrough with no package, expected handoff_unavailable, "
-        f"got {ctx.probe_error!r}"
-    )
-
-
-def test_corrupt_snapshot_with_importable_package_falls_through(
-    monkeypatch, tmp_path
-):
-    """Unusable snapshot must consult the package path, not terminalise.
-
-    A present-but-unusable snapshot is not a final answer. The loader must
-    fall through so the authoritative probe can answer.
-    """
-    module = _load_module()
-    _pin_primary(monkeypatch, module, tmp_path)
-    tmp_path.mkdir(parents=True, exist_ok=True)
-    (tmp_path / "CURRENT_TASK.json").write_text("{not-json", encoding="utf-8")
-
-    called: list[str] = []
-
-    def _exports():
-        called.append("exports")
-        return None
-
-    monkeypatch.setattr(module, "_load_handoff_exports", _exports)
-
-    snap = module._try_load_active_task_from_snapshot(tmp_path)
-    assert snap is None
-
-    ctx = module._load_active_task(tmp_path)
-
-    assert ctx.task_ref is None
-    assert called == ["exports"], "package path must run after an unusable snapshot"
-    assert ctx.probe_error == "handoff_unavailable"
-
-
-def test_the_matching_worktree_wins_among_many_active_tasks(monkeypatch, tmp_path):
-    """The production shape: 46 tasks, 44 of them in_progress.
-
-    The snapshot's own ``shape`` is ``workspace_ambiguous`` -- it is a
-    workspace-wide list, not a pointer to one task. So ``in_progress`` alone
-    never identifies the active task, and a resolver that returns the first
-    in_progress entry would answer confidently and wrongly on every real
-    invocation while passing an arm that seeds a single-element list.
-
-    What disambiguates is the worktree the hook is running in:
-    ``target_worktree_path`` must match the workspace being resolved.
-    """
-    module = _load_module()
-    here = tmp_path / "repo-wb-hook-latency-01"
-    here.mkdir()
-    _pin_primary(monkeypatch, module, tmp_path)
-    _write_ambiguous(
-        tmp_path,
-        [
-            {**ACTIVE, "task_ref": "internal", "target_worktree_path": "/elsewhere/repo-a"},
-            {**ACTIVE, "task_ref": "internal", "target_worktree_path": "/elsewhere/repo-b"},
-            {**ACTIVE, "task_ref": "internal", "target_worktree_path": str(here)},
-            {**ACTIVE, "task_ref": "internal", "target_worktree_path": "/elsewhere/repo-c"},
-        ],
-    )
-    _without_handoff_package(monkeypatch, module)
-
-    ctx = module._load_active_task(here)
-
-    assert ctx.task_ref == "internal", (
-        "four tasks are in_progress and only one names this worktree; the "
-        "resolver must match on target_worktree_path rather than picking the "
-        "first active entry it sees"
-    )
-    assert ctx.probe_error is None
-
-
-def test_many_active_tasks_and_no_match_falls_through(monkeypatch, tmp_path):
-    """No worktree match is not a confident snapshot answer — fall through.
-
-    When several tasks are active and none names this worktree, the snapshot
-    loader returns None so the authoritative probe runs. Guessing a candidate
-    or emitting a terminal snapshot_* probe_error both hard-wedge the primary
-    checkout under the drift guard.
-    """
-    module = _load_module()
-    here = tmp_path / "unknown-worktree"
-    here.mkdir()
-    _pin_primary(monkeypatch, module, tmp_path)
-    _write_ambiguous(
-        tmp_path,
-        [
-            {**ACTIVE, "task_ref": "internal", "target_worktree_path": "/elsewhere/repo-a"},
-            {**ACTIVE, "task_ref": "internal", "target_worktree_path": "/elsewhere/repo-b"},
-        ],
-    )
-    _without_handoff_package(monkeypatch, module)
-
-    snap = module._try_load_active_task_from_snapshot(here)
-    assert snap is None, (
-        f"no worktree match must fall through (None); got {snap!r}"
-    )
-
-    ctx = module._load_active_task(here)
-
-    assert ctx.task_ref is None, (
-        "no task in the snapshot names this worktree, so naming one of them "
-        "is a fabricated answer"
-    )
-    assert ctx.probe_error == "handoff_unavailable", (
-        f"after fallthrough with no package, expected handoff_unavailable, "
-        f"got {ctx.probe_error!r}"
-    )
-
-
-def test_the_snapshot_path_does_not_import_the_handoff_package(monkeypatch, tmp_path):
-    """The cost pin, asserted structurally rather than as a wall-clock bound.
-
-    A timing assertion here would be flaky and machine-specific. What actually
-    has to hold is that the fast path never reaches the 154MB database at all:
-    if it imports the package, it will pay the 14-20s query on the blocking
-    edit path no matter how the timing happens to land on one host.
-    """
-    module = _load_module()
-    _pin_primary(monkeypatch, module, tmp_path)
-    _write_ambiguous(tmp_path, [_active_here(tmp_path)])
-
+def test_db_path_does_not_import_the_handoff_package(atc, primary, monkeypatch):
+    """Structural cost pin: the fast path never imports the package."""
+    _seed_db(primary, [_row("internal", primary)])
     imported: list[str] = []
     real_import = importlib.import_module
 
@@ -439,1055 +335,970 @@ def test_the_snapshot_path_does_not_import_the_handoff_package(monkeypatch, tmp_
         imported.append(name)
         return real_import(name, *args, **kwargs)
 
-    monkeypatch.setattr(module.importlib, "import_module", _record)
+    monkeypatch.setattr(atc.importlib, "import_module", _record)
 
-    ctx = module._load_active_task(tmp_path)
-
-    assert ctx.task_ref == "internal"
-    assert "workbay_handoff_mcp" not in imported, (
-        "the snapshot already answered, but the resolver still imported the "
-        "handoff package -- which is where the 14-20s query lives. This path "
-        "runs on the blocking Edit|Write guard."
-    )
-
-
-# --- D1: all three snapshot shapes -------------------------------------------------
-
-
-def test_shape_single_answers_from_active(monkeypatch, tmp_path):
-    """D1: shape=single must answer without falling through to the package."""
-    module = _load_module()
-    _pin_primary(monkeypatch, module, tmp_path)
-    _write_snapshot(
-        tmp_path,
-        shape="single",
-        task_ref="internal",
-        active=_active_here(tmp_path),
-    )
-    _without_handoff_package(monkeypatch, module)
-
-    ctx = module._load_active_task(tmp_path)
+    ctx = atc._load_active_task(primary)
 
     assert ctx.task_ref == "internal"
-    assert ctx.probe_error is None
-    assert ctx.target_branch == "feature/wb-hook-latency-01"
+    assert "workbay_handoff_mcp" not in imported
 
 
-def test_shape_none_is_clean_negative(monkeypatch, tmp_path):
-    """D1: shape=none is an authoritative clean negative."""
-    module = _load_module()
-    _pin_primary(monkeypatch, module, tmp_path)
-    _write_snapshot(tmp_path, shape="none")
-    _without_handoff_package(monkeypatch, module)
+# --- Verified clean negative ----------------------------------------------------------
 
-    ctx = module._load_active_task(tmp_path)
+
+@pytest.mark.parametrize("strict", [False, True], ids=["fallback-default", "fallback-off"])
+def test_verified_empty_db_is_a_clean_negative(atc, primary, monkeypatch, strict):
+    """Zero live rows is a verified absence: identity_state none, no probe_error."""
+    if strict:
+        monkeypatch.setenv("WORKBAY_GUARD_AMBIGUITY_FALLBACK", "0")
+    _seed_db(primary)
+    _forbid_fallback(monkeypatch, atc)
+
+    ctx = atc._load_active_task(primary)
+
+    assert ctx.task_ref is None
+    assert ctx.target_worktree is None
+    assert ctx.probe_error is None, f"a verified empty DB is not a probe failure: {ctx.probe_error!r}"
+    assert ctx.identity_state == "none"
+    assert ctx.primary_worktree == str(primary)
+
+
+def test_done_rows_only_is_a_clean_negative(atc, primary, monkeypatch):
+    """The DB is the authority, so ``done`` rows are proof of absence (unlike a
+    lagging projection)."""
+    _seed_db(primary, [_row("internal", primary, status="done"), _row("internal", None, status="done")])
+    _forbid_fallback(monkeypatch, atc)
+
+    ctx = atc._load_active_task(primary)
 
     assert ctx.task_ref is None
     assert ctx.probe_error is None
+    assert ctx.identity_state == "none"
 
 
-@pytest.mark.parametrize("hooks_dir", FRESHNESS_TWINS)
-def test_stale_snapshot_when_handoff_db_newer_returns_none(
-    hooks_dir, monkeypatch, tmp_path
-):
-    """REVHOO-RED-01: stale CURRENT_TASK.json must not replace the handoff probe.
-
-    Measured live: CURRENT_TASK.json was 11 minutes older than
-    ``.task-state/handoff.db`` while DASHBOARD.txt had been regenerated.
-    ``_load_active_task`` returned the snapshot whenever it was non-None
-    (including shape==\"none\", a clean negative), so the main-branch guard
-    failed OPEN on a stale cache.
-
-    Contract: snapshot is a freshness-checked cache. When handoff.db is newer
-    (or unstattable), ``_try_load_active_task_from_snapshot`` returns None so
-    the caller falls through to the probe. Stat-only — no subprocess, no
-    package import. Both root and payload twins.
-    """
-    import os
-    import time
-
-    module = _load_module(hooks_dir)
-    _pin_primary(monkeypatch, module, tmp_path)
-    _write_snapshot(tmp_path, shape="none")
-
-    state_dir = tmp_path / ".task-state"
-    state_dir.mkdir(parents=True, exist_ok=True)
-    db_path = state_dir / "handoff.db"
-    db_path.write_bytes(b"")
-    # Ensure DB mtime is strictly newer than the snapshot (the live defect).
-    snap_path = tmp_path / "CURRENT_TASK.json"
-    snap_mtime = snap_path.stat().st_mtime
-    newer = snap_mtime + 120.0
-    os.utime(db_path, (newer, newer))
-    # Guard against coarse filesystem clocks collapsing the delta.
-    if db_path.stat().st_mtime <= snap_path.stat().st_mtime:
-        time.sleep(0.05)
-        db_path.write_bytes(b"")
-        newer = snap_path.stat().st_mtime + 120.0
-        os.utime(db_path, (newer, newer))
-
-    result = module._try_load_active_task_from_snapshot(tmp_path)
-
-    assert result is None, (
-        f"{hooks_dir.name} twin: CURRENT_TASK.json shape=none with a newer "
-        ".task-state/handoff.db must return None from the snapshot path so "
-        f"_load_active_task falls through to the handoff probe; got {result!r}"
-    )
+# --- Fall through (None) ---------------------------------------------------------------
 
 
-@pytest.mark.parametrize("hooks_dir", FRESHNESS_TWINS)
-def test_missing_handoff_db_still_uses_snapshot(hooks_dir, monkeypatch, tmp_path):
-    """Fully absent authority is not freshness — fall through [finding 9943].
+def test_missing_db_falls_through_and_is_never_created(atc, primary, monkeypatch):
+    """No handoff.db: could-not-determine via the fallback, and nothing created."""
+    _without_handoff_package(monkeypatch, atc)
 
-    Formerly encoded fail-open: missing handoff.db treated as "no newer
-    authority" and served the snapshot. ``.task-state/`` is disposable, so an
-    arbitrarily old CURRENT_TASK.json must not answer when authority is gone.
-    Both twins.
-    """
-    import shutil
+    assert atc._try_load_active_task_from_db(primary) is None
+    assert not (primary / ".task-state").exists(), "the read-only probe must not create the state dir"
 
-    module = _load_module(hooks_dir)
-    _pin_primary(monkeypatch, module, tmp_path)
-    _write_snapshot(tmp_path, shape="none")
-    # Remove the fixture-seeded authority so none remains on disk.
-    shutil.rmtree(tmp_path / ".task-state", ignore_errors=True)
-    assert not (tmp_path / ".task-state").exists()
-
-    result = module._try_load_active_task_from_snapshot(tmp_path)
-
-    assert result is None, (
-        f"{hooks_dir.name} twin: CURRENT_TASK.json with fully absent authority "
-        f"must return None so the probe runs; got {result!r}"
-    )
-    snap_path = tmp_path / "CURRENT_TASK.json"
-    assert module._snapshot_fresh_enough(
-        snap_path, _snapshot_dict(tmp_path, shape="none")
-    ) is False
-
-
-# --- Authority timestamp (WAL-aware freshness) ------------------------------------
-
-
-@pytest.mark.parametrize("hooks_dir", FRESHNESS_TWINS)
-def test_wal_sidecar_newer_than_snapshot_is_not_fresh(
-    hooks_dir, monkeypatch, tmp_path
-):
-    """Main DB older than snapshot but -wal newer must answer not-fresh.
-
-    WAL commits leave the main file mtime unchanged while the sidecar moves.
-    Comparing only the main file would serve a stale snapshot as authoritative.
-    """
-    import os
-
-    module = _load_module(hooks_dir)
-    _pin_primary(monkeypatch, module, tmp_path)
-    _write_snapshot(tmp_path, shape="none")
-    snap_path = tmp_path / "CURRENT_TASK.json"
-    snap_mtime = snap_path.stat().st_mtime
-
-    state_dir = tmp_path / ".task-state"
-    state_dir.mkdir(parents=True, exist_ok=True)
-    db_path = state_dir / "handoff.db"
-    wal_path = Path(str(db_path) + "-wal")
-    db_path.write_bytes(b"")
-    wal_path.write_bytes(b"wal")
-    older = snap_mtime - 120.0
-    newer = snap_mtime + 120.0
-    os.utime(db_path, (older, older))
-    os.utime(wal_path, (newer, newer))
-
-    result = module._try_load_active_task_from_snapshot(tmp_path)
-
-    assert result is None, (
-        f"{hooks_dir.name} twin: main handoff.db older than CURRENT_TASK.json "
-        "but a newer -wal sidecar must return None so the probe runs; "
-        f"got {result!r}"
-    )
-    assert module._snapshot_fresh_enough(
-        snap_path, _snapshot_dict(tmp_path, shape="none")
-    ) is False
-
-
-@pytest.mark.parametrize("hooks_dir", FRESHNESS_TWINS)
-def test_main_db_absent_with_wal_sidecar_is_not_fresh(
-    hooks_dir, monkeypatch, tmp_path
-):
-    """Main database absent with -wal present is partially initialised → not-fresh."""
-    module = _load_module(hooks_dir)
-    _pin_primary(monkeypatch, module, tmp_path)
-    _write_snapshot(tmp_path, shape="none")
-    snap_path = tmp_path / "CURRENT_TASK.json"
-
-    state_dir = tmp_path / ".task-state"
-    state_dir.mkdir(parents=True, exist_ok=True)
-    db_path = state_dir / "handoff.db"
-    wal_path = Path(str(db_path) + "-wal")
-    # Fixture seeds an older main DB for non-freshness arms; remove it so this
-    # arm exercises partial-init (main missing, -wal present).
-    if db_path.exists():
-        db_path.unlink()
-    assert not db_path.exists()
-    wal_path.write_bytes(b"wal")
-
-    result = module._try_load_active_task_from_snapshot(tmp_path)
-
-    assert result is None, (
-        f"{hooks_dir.name} twin: handoff.db missing with -wal present must "
-        f"return None (partially-initialised, not-fresh); got {result!r}"
-    )
-    assert module._snapshot_fresh_enough(
-        snap_path, _snapshot_dict(tmp_path, shape="none")
-    ) is False
-
-
-@pytest.mark.parametrize("hooks_dir", FRESHNESS_TWINS)
-def test_named_db_missing_with_older_projection_is_not_fresh(
-    hooks_dir, monkeypatch, tmp_path
-):
-    """Named authority DB gone must not fail open via surviving projections.
-
-    Reproduce: projection older than the database, snapshot stamped to the
-    database mtime, then delete the database (no -wal/-shm). Both present
-    must stay fresh; DB deleted with projections surviving must answer
-    not-fresh so partial authority absence cannot fail open [OBS-08].
-    """
-    import os
-
-    module = _load_module(hooks_dir)
-    _pin_primary(monkeypatch, module, tmp_path)
-
-    state_dir = tmp_path / ".task-state"
-    proj_dir = state_dir / "current"
-    proj_dir.mkdir(parents=True, exist_ok=True)
-    db_path = state_dir / "handoff.db"
-    db_path.write_bytes(b"")
-    proj_path = proj_dir / "active.json"
-    proj_path.write_text("{}", encoding="utf-8")
-
-    db_time = 1_700_000_100.0
-    proj_time = 1_700_000_000.0  # older than the database
-    os.utime(db_path, (db_time, db_time))
-    os.utime(proj_path, (proj_time, proj_time))
-
-    payload = _snapshot_dict(tmp_path, shape="none")
-    snap_path = tmp_path / "CURRENT_TASK.json"
-    snap_path.write_text(json.dumps(payload), encoding="utf-8")
-    # Writer stamps snapshot to the previous authority maximum (the DB).
-    os.utime(snap_path, (db_time, db_time))
-
-    assert module._snapshot_fresh_enough(snap_path, payload) is True, (
-        f"{hooks_dir.name} twin: db+projection present with snap at db mtime "
-        "must be fresh (control arm); got False"
-    )
-    both_present = module._try_load_active_task_from_snapshot(tmp_path)
-    assert both_present is not None, (
-        f"{hooks_dir.name} twin: both-present control must keep the fast path; "
-        f"got {both_present!r}"
-    )
-
-    db_path.unlink()
-    assert not db_path.exists()
-    assert not Path(str(db_path) + "-wal").exists()
-    assert not Path(str(db_path) + "-shm").exists()
-    assert proj_path.exists()
-
-    assert module._snapshot_fresh_enough(snap_path, payload) is False, (
-        f"{hooks_dir.name} twin: named authority db deleted with older "
-        "projection surviving must answer not-fresh; got True"
-    )
-    result = module._try_load_active_task_from_snapshot(tmp_path)
-    assert result is None, (
-        f"{hooks_dir.name} twin: named db missing with surviving projection "
-        f"must fall through (None); got {result!r}"
-    )
-
-
-@pytest.mark.parametrize("hooks_dir", FRESHNESS_TWINS)
-def test_all_authority_files_absent_preserves_snapshot_use(
-    hooks_dir, monkeypatch, tmp_path
-):
-    """No main DB, no -wal, no -shm, no projection JSON → not fresh [9943].
-
-    Formerly encoded fail-open (served snapshot when authority was gone).
-    Fully absent authority is not evidence of freshness.
-    """
-    import shutil
-
-    module = _load_module(hooks_dir)
-    _pin_primary(monkeypatch, module, tmp_path)
-    _write_snapshot(tmp_path, shape="none")
-    snap_path = tmp_path / "CURRENT_TASK.json"
-    shutil.rmtree(tmp_path / ".task-state", ignore_errors=True)
-    db_path = tmp_path / ".task-state" / "handoff.db"
-    assert not db_path.exists()
-    assert not Path(str(db_path) + "-wal").exists()
-    assert not Path(str(db_path) + "-shm").exists()
-    assert not (tmp_path / ".task-state").exists()
-
-    result = module._try_load_active_task_from_snapshot(tmp_path)
-
-    assert result is None, (
-        f"{hooks_dir.name} twin: completely absent authority must fall through "
-        f"(None); got {result!r}"
-    )
-    assert module._snapshot_fresh_enough(
-        snap_path, _snapshot_dict(tmp_path, shape="none")
-    ) is False
-
-
-@pytest.mark.parametrize("hooks_dir", FRESHNESS_TWINS)
-def test_quiescent_snapshot_equals_authority_is_fresh(
-    hooks_dir, monkeypatch, tmp_path
-):
-    """Snapshot mtime equal to authority keeps the fast path reachable."""
-    import os
-
-    module = _load_module(hooks_dir)
-    _pin_primary(monkeypatch, module, tmp_path)
-    _write_snapshot(tmp_path, shape="none")
-    snap_path = tmp_path / "CURRENT_TASK.json"
-
-    state_dir = tmp_path / ".task-state"
-    state_dir.mkdir(parents=True, exist_ok=True)
-    db_path = state_dir / "handoff.db"
-    db_path.write_bytes(b"")
-    authority = 1_700_000_000.0
-    os.utime(db_path, (authority, authority))
-    os.utime(snap_path, (authority, authority))
-
-    result = module._try_load_active_task_from_snapshot(tmp_path)
-
-    assert result is not None, (
-        f"{hooks_dir.name} twin: snapshot mtime equal to authority must stay "
-        "fresh so the fast path remains reachable; got None"
-    )
-    assert result.task_ref is None
-    assert result.probe_error is None, (
-        f"{hooks_dir.name} twin: expected probe_error=None, "
-        f"got probe_error={result.probe_error!r}"
-    )
-    assert module._snapshot_fresh_enough(
-        snap_path, _snapshot_dict(tmp_path, shape="none")
-    ) is True
-    assert module._handoff_db_authority_mtime(db_path) == authority
-
-
-@pytest.mark.parametrize("hooks_dir", FRESHNESS_TWINS)
-def test_identity_degrade_missing_db_does_not_clean_negative(
-    hooks_dir, monkeypatch, tmp_path
-):
-    """Identity-degrade + missing-DB must not fail OPEN as a clean negative.
-
-    When ``_primary_workspace_root`` cannot resolve (identity helper unimportable)
-    and ``.task-state/handoff.db`` is absent, a present shape=none snapshot under
-    a fabricated workspace_root anchor used to return probe_error=None. The
-    main-branch guard then treats "no active task" as fact. Fall through to the
-    handoff probe so the composed path carries could-not-determine. Both twins.
-    """
-    module = _load_module(hooks_dir)
-    # Do not pin primary: force the real resolver, then make identity unimportable.
-    monkeypatch.setitem(sys.modules, "_worktree_identity", None)
-    _write_snapshot(tmp_path, shape="none")
-    # Identity-degrade path returns before freshness; drop seeded authority so
-    # the composed missing-DB story remains explicit.
-    db_path = tmp_path / ".task-state" / "handoff.db"
-    if db_path.exists():
-        db_path.unlink()
-    assert not db_path.exists()
-    _without_handoff_package(monkeypatch, module)
-
-    snap = module._try_load_active_task_from_snapshot(tmp_path)
-    assert snap is None, (
-        f"{hooks_dir.name} twin: unresolvable primary must not answer from the "
-        f"snapshot path; got {snap!r}"
-    )
-
-    ctx = module._load_active_task(tmp_path)
+    ctx = atc._load_active_task(primary)
     assert ctx.task_ref is None
-    assert ctx.probe_error is not None, (
-        f"{hooks_dir.name} twin: identity-degrade + missing-DB + shape=none must "
-        f"be could-not-determine, not a clean negative; probe_error={ctx.probe_error!r}"
+    assert ctx.probe_error == "handoff_unavailable", (
+        f"no package and no DB means could-not-determine, got {ctx.probe_error!r}"
     )
+    assert not (primary / ".task-state" / "handoff.db").exists()
 
 
-def test_shape_workspace_ambiguous_scans_tasks(monkeypatch, tmp_path):
-    """D1: shape=workspace_ambiguous keeps the existing worktree scan."""
-    module = _load_module()
-    _pin_primary(monkeypatch, module, tmp_path)
-    _write_ambiguous(tmp_path, [_active_here(tmp_path)])
-    _without_handoff_package(monkeypatch, module)
+def test_unbootstrapped_db_falls_through_untouched(atc, primary):
+    """A zero-byte file is a valid empty SQLite DB without our tables."""
+    state = primary / ".task-state"
+    state.mkdir()
+    db_path = state / "handoff.db"
+    db_path.write_bytes(b"")
 
-    ctx = module._load_active_task(tmp_path)
-
-    assert ctx.task_ref == "internal"
-    assert ctx.probe_error is None
+    assert atc._try_load_active_task_from_db(primary) is None
+    assert db_path.read_bytes() == b"", "the probe must not bootstrap schema"
 
 
-def test_unrecognised_shape_falls_through(monkeypatch, tmp_path):
-    """D1: unknown shape is not a confident snapshot answer — fall through."""
-    module = _load_module()
-    _pin_primary(monkeypatch, module, tmp_path)
-    _write_snapshot(tmp_path, shape="future_shape_v9")
-    _without_handoff_package(monkeypatch, module)
+def test_corrupt_db_falls_through(atc, primary):
+    state = primary / ".task-state"
+    state.mkdir()
+    (state / "handoff.db").write_bytes(b"this is not a sqlite database at all" * 200)
 
-    snap = module._try_load_active_task_from_snapshot(tmp_path)
-    assert snap is None
+    assert atc._try_load_active_task_from_db(primary) is None
 
-    ctx = module._load_active_task(tmp_path)
 
+def test_db_path_that_is_a_directory_falls_through(atc, primary):
+    (primary / ".task-state" / "handoff.db").mkdir(parents=True)
+
+    assert atc._try_load_active_task_from_db(primary) is None
+
+
+def test_lane_table_absent_falls_through(atc, primary, monkeypatch):
+    """Schema skew under a lane binding is the authoritative probe's to answer."""
+    monkeypatch.setenv("WORKBAY_LANE_ID", "lane-x")
+    handoff_only = _FIXTURE_SCHEMA_SQL.split("CREATE TABLE worktree_lanes")[0]
+    _seed_db(primary, [_row("internal", primary)], schema=handoff_only)
+
+    assert atc._try_load_active_task_from_db(primary) is None
+
+
+def test_unresolvable_primary_falls_through_not_clean_negative(atc, monkeypatch, tmp_path):
+    """Identity degrade must not compose into a clean negative."""
+    _seed_db(tmp_path)  # a verified-empty DB that must NOT be consulted
+    monkeypatch.setattr(atc, "_primary_workspace_root", lambda _root: None)
+    _without_handoff_package(monkeypatch, atc)
+
+    assert atc._try_load_active_task_from_db(tmp_path) is None
+    ctx = atc._load_active_task(tmp_path)
     assert ctx.task_ref is None
+    assert ctx.probe_error is not None, "could-not-determine must carry a probe_error"
+
+
+def test_many_live_rows_without_worktree_match_fall_through(atc, primary, monkeypatch):
+    """Several live rows, none naming this worktree: not a confident answer."""
+    here = primary.parent / "unknown-worktree"
+    here.mkdir()
+    _seed_db(primary, [_row("internal", "/elsewhere/repo-a"), _row("internal", "/elsewhere/repo-b")])
+    _without_handoff_package(monkeypatch, atc)
+
+    assert atc._try_load_active_task_from_db(here) is None
+    ctx = atc._load_active_task(here)
+    assert ctx.task_ref is None, "naming one of the unrelated tasks would be a fabricated answer"
     assert ctx.probe_error == "handoff_unavailable"
 
 
-def test_unrecognised_schema_version_falls_through(monkeypatch, tmp_path):
-    """D1: unknown schema_version must fall through, not terminalise."""
-    module = _load_module()
-    _pin_primary(monkeypatch, module, tmp_path)
-    tmp_path.mkdir(parents=True, exist_ok=True)
-    (tmp_path / "CURRENT_TASK.json").write_text(
-        json.dumps(
-            {
-                "schema_version": 99,
-                "shape": "single",
-                "task_ref": "internal",
-                "active": _active_here(tmp_path),
-            }
-        ),
-        encoding="utf-8",
-    )
-    _without_handoff_package(monkeypatch, module)
+def test_two_live_rows_for_one_worktree_fall_through(atc, primary):
+    """Same-worktree contention needs on-main MAINT demotion / tiebreak."""
+    _seed_db(primary, [_row("TASK-A", primary), _row("TASK-B", primary)])
 
-    snap = module._try_load_active_task_from_snapshot(tmp_path)
-    assert snap is None
-
-    ctx = module._load_active_task(tmp_path)
-
-    assert ctx.task_ref is None
-    assert ctx.probe_error == "handoff_unavailable"
+    assert atc._try_load_active_task_from_db(primary) is None
 
 
-# --- D2: live entry preferred over terminal; order-independent --------------------
+# --- Read-only contract and query plan -------------------------------------------------
 
 
-def test_live_entry_preferred_over_terminal_same_worktree(monkeypatch, tmp_path):
-    """D2: a done entry must not mask a live one for the same worktree."""
-    module = _load_module()
-    _pin_primary(monkeypatch, module, tmp_path)
-    done = _active_here(tmp_path, task_ref="AAA-FINISHED", status="done")
-    live = _active_here(tmp_path, task_ref="ZZZ-LIVE", status="in_progress")
-    _write_ambiguous(tmp_path, [done, live])
-    _without_handoff_package(monkeypatch, module)
+def test_probe_opens_read_only_uri_and_sets_query_only(atc, primary, monkeypatch):
+    _seed_db(primary, [_row("internal", primary)])
+    calls, executed = _record_connects(monkeypatch, atc)
 
-    ctx = module._load_active_task(tmp_path)
+    ctx = atc._try_load_active_task_from_db(primary)
 
-    assert ctx.task_ref == "ZZZ-LIVE"
-    assert ctx.probe_error is None
-
-
-def test_scan_is_order_independent_for_live_over_terminal(monkeypatch, tmp_path):
-    """D2: both list orders must yield the same live answer."""
-    module = _load_module()
-    _pin_primary(monkeypatch, module, tmp_path)
-    done = _active_here(tmp_path, task_ref="AAA-FINISHED", status="done")
-    live = _active_here(tmp_path, task_ref="ZZZ-LIVE", status="in_progress")
-    _without_handoff_package(monkeypatch, module)
-
-    _write_ambiguous(tmp_path, [done, live])
-    first = module._load_active_task(tmp_path)
-    _write_ambiguous(tmp_path, [live, done])
-    second = module._load_active_task(tmp_path)
-
-    assert first.task_ref == second.task_ref == "ZZZ-LIVE"
-    assert first.probe_error is second.probe_error is None
-
-
-def test_two_live_entries_same_worktree_falls_through(monkeypatch, tmp_path):
-    """D2: two live matches for one worktree is not a confident snapshot answer."""
-    module = _load_module()
-    _pin_primary(monkeypatch, module, tmp_path)
-    a = _active_here(tmp_path, task_ref="TASK-A", status="in_progress")
-    b = _active_here(tmp_path, task_ref="TASK-B", status="in_progress")
-    _write_ambiguous(tmp_path, [a, b])
-    _without_handoff_package(monkeypatch, module)
-
-    snap = module._try_load_active_task_from_snapshot(tmp_path)
-    assert snap is None, (
-        f"two live matches must fall through (None), not guess or terminalise; "
-        f"got {snap!r}"
-    )
-
-    ctx = module._load_active_task(tmp_path)
-
-    assert ctx.task_ref is None
-    assert ctx.probe_error == "handoff_unavailable"
-
-
-# --- D4: dead git_primary_timeout instrumentation removed -------------------------
-
-
-def test_git_primary_timeout_token_absent_from_module_source() -> None:
-    """Dead-token control: git_primary_timeout must not reappear [OBS-08].
-
-    Primary-root resolution is pure filesystem work and spawns no child
-    process, so subprocess.TimeoutExpired / git_primary_timeout were
-    unreachable instrumentation. Absence is the honest pin — regressions
-    restore the token.
-    """
-    source = (HOOKS_DIR / "_active_task_context.py").read_text(encoding="utf-8")
-    assert "git_primary_timeout" not in source, (
-        "git_primary_timeout must not appear in _active_task_context.py; "
-        "the token could never be emitted once primary resolution became pure FS"
-    )
-    assert "_SNAPSHOT_PRIMARY_TIMEOUT_S" not in source, (
-        "_SNAPSHOT_PRIMARY_TIMEOUT_S was discarded-timeout decoration; "
-        "it must not return alongside a pure-FS primary probe"
-    )
-
-
-# --- D5: payload twin carries resolution_note for workspace_ambiguous -------------
-
-
-def test_payload_snapshot_sets_resolution_note_on_ambiguous_workspace(
-    monkeypatch, tmp_path
-):
-    """D5: payload twin must keep the ambiguity valve reachable from snapshot."""
-    payload_path = PAYLOAD_HOOKS_DIR / "_active_task_context.py"
-    assert payload_path.is_file(), f"payload twin missing at {payload_path}"
-
-    spec = importlib.util.spec_from_file_location(
-        "_active_task_context_payload_under_test", payload_path
-    )
-    assert spec and spec.loader
-    payload_mod = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = payload_mod
-    spec.loader.exec_module(payload_mod)
-
-    monkeypatch.setattr(
-        payload_mod,
-        "_primary_workspace_root",
-        lambda _root, *, timeout=5.0: str(tmp_path),
-    )
-    monkeypatch.delenv("WORKBAY_GUARD_AMBIGUITY_FALLBACK", raising=False)
-
-    # workspace_ambiguous with one match for this worktree + one elsewhere.
-    other = {
-        **ACTIVE,
-        "task_ref": "internal",
-        "target_worktree_path": "/elsewhere/other",
-    }
-    _write_ambiguous(tmp_path, [_active_here(tmp_path), other])
-
-    real_import = importlib.import_module
-
-    def _blocked(name, *args, **kwargs):
-        if name == "workbay_handoff_mcp" or name.startswith("workbay_handoff_mcp."):
-            raise ImportError(name)
-        return real_import(name, *args, **kwargs)
-
-    monkeypatch.setattr(payload_mod.importlib, "import_module", _blocked)
-
-    ctx = payload_mod._load_active_task(tmp_path)
-
+    assert ctx is not None
     assert ctx.task_ref == "internal"
-    assert ctx.resolution_note, (
-        "workspace_ambiguous snapshot answers must carry resolution_note so "
-        "the drift guard's ambiguity fallback valve is not silently dead"
-    )
+    assert len(calls) == 1
+    database, args, kwargs = calls[0]
+    assert database == f"{(primary / '.task-state' / 'handoff.db').resolve().as_uri()}?mode=ro"
+    assert kwargs.get("uri") is True
+    assert kwargs.get("timeout") == 1.0
+    assert not args
+    assert executed[0] == "PRAGMA query_only=ON", f"query_only must precede any read; executed={executed!r}"
+
+
+@pytest.mark.parametrize("wal", [True, False], ids=["wal", "rollback-journal"])
+def test_probe_never_writes_the_db(atc, primary, wal):
+    db_path = _seed_db(primary, [_row("internal", primary)], wal=wal)
+    before = _file_fingerprint(db_path)
+
+    assert atc._try_load_active_task_from_db(primary) is not None
+    assert atc._try_load_active_task_from_db(primary.parent) is not None
+
+    assert _file_fingerprint(db_path) == before, "handoff.db bytes or mtime changed under a read-only probe"
+
+
+def test_query_plan_hits_partial_indexes(atc, primary):
+    """PERF-08: the live-row read is a SEARCH on the partial index, never a SCAN."""
+    db_path = _seed_db(primary)
+    conn = sqlite3.connect(db_path)
+    try:
+        active = _plan(conn, atc._ACTIVE_ROWS_SQL)
+        lanes = _plan(conn, atc._LANE_TASK_REFS_SQL, ("lane-x",))
+    finally:
+        conn.close()
+
+    assert any("idx_handoff_state_active_status" in step for step in active), active
+    assert not any(step.startswith("SCAN handoff_state") for step in active), active
+    assert not any(step == "SCAN worktree_lanes" for step in lanes), lanes
+
+
+def test_query_plan_on_package_schema(atc, primary, monkeypatch):
+    """Same planner invariant against the real handoff bootstrap, when available."""
+    monkeypatch.setenv("WORKBAY_HANDOFF_EMBEDDINGS_DISABLED", "1")
+    shared_schema = pytest.importorskip("workbay_handoff_mcp.shared_schema")
+    db_path = primary / "package-handoff.db"
+    conn = shared_schema.connect_handoff_db(db_path)
+    try:
+        shared_schema._bootstrap_handoff_schema(conn)
+        conn.commit()
+        active = _plan(conn, atc._ACTIVE_ROWS_SQL)
+        lanes = _plan(conn, atc._LANE_TASK_REFS_SQL, ("lane-x",))
+    finally:
+        conn.close()
+
+    assert any("idx_handoff_state_active_status" in step for step in active), active
+    assert not any(step.startswith("SCAN handoff_state") for step in active), active
+    assert not any(step == "SCAN worktree_lanes" for step in lanes), lanes
+
+
+def test_sql_literals_pin_package_status_sets(atc, monkeypatch):
+    """The SQL literals must equal the package's live / terminal-lane sets."""
+    monkeypatch.setenv("WORKBAY_HANDOFF_EMBEDDINGS_DISABLED", "1")
+    primitives = pytest.importorskip("workbay_handoff_mcp.shared_primitives")
+    enums = pytest.importorskip("workbay_handoff_mcp.enums")
+
+    live_sql = ", ".join(f"'{status}'" for status in atc._LIVE_ACTIVE_STATUSES)
+    assert atc._LIVE_ACTIVE_STATUSES == primitives.LIVE_ACTIVE_STATUSES
+    assert f"status IN ({live_sql})" in atc._ACTIVE_ROWS_SQL
+    assert "status != 'done'" in atc._ACTIVE_ROWS_SQL
+    terminal_sql = ", ".join(f"'{status}'" for status in sorted(enums.TERMINAL_LANE_STATUSES))
+    assert f"status NOT IN ({terminal_sql})" in atc._LANE_TASK_REFS_SQL
+
+
+# --- Lock contention ------------------------------------------------------------------
+
+
+def test_lock_contention_is_fail_closed_without_fallback(atc, primary, monkeypatch):
+    """NDM-02: a locked DB answers handoff_probe_locked; the import never runs."""
+    db_path = _seed_db(primary, [_row("internal", primary)], wal=False)
+    monkeypatch.setattr(atc, "_DB_PROBE_TIMEOUT_S", 0.05)
+    _forbid_fallback(monkeypatch, atc)
+    writer = sqlite3.connect(db_path, isolation_level=None)
+    try:
+        writer.execute("BEGIN EXCLUSIVE")
+        unbounded = atc._load_active_task(primary)
+        bounded = atc._load_active_task(primary, edit_deadline=0.5)
+    finally:
+        writer.execute("ROLLBACK")
+        writer.close()
+
+    for ctx in (unbounded, bounded):
+        assert ctx.probe_error == "handoff_probe_locked", ctx
+        assert ctx.task_ref is None
+        assert ctx.identity_state == "unknown", "contention is could-not-determine, not absence"
+        assert ctx.primary_worktree == str(primary)
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected"),
+    [
+        (sqlite3.OperationalError("database is locked"), True),
+        (sqlite3.OperationalError("database table is locked: handoff_state"), True),
+        (sqlite3.OperationalError("database is busy"), True),
+        (sqlite3.OperationalError("no such table: handoff_state"), False),
+        (sqlite3.DatabaseError("file is not a database"), False),
+        (ValueError("locked"), False),
+    ],
+)
+def test_lock_classifier(atc, exc, expected):
+    assert atc._is_sqlite_lock_contention(exc) is expected
+
+
+# --- Unexpected reader errors [API-09] -------------------------------------------------
+
+
+def _raise_from(exc: BaseException):
+    def _raiser(*_args, **_kwargs):
+        raise exc
+
+    return _raiser
+
+
+_NON_LOCK_ERRORS = [
+    # The 3.9 failure itself: zip() takes no keyword arguments before 3.10.
+    pytest.param(TypeError("zip() takes no keyword arguments"), id="type-error"),
+    pytest.param(AttributeError("'NoneType' object has no attribute 'description'"), id="attribute-error"),
+    pytest.param(KeyError("task_ref"), id="key-error"),
+    pytest.param(OSError("disk I/O error"), id="os-error"),
+    pytest.param(sqlite3.OperationalError("no such table: handoff_state"), id="sqlite-schema-skew"),
+    pytest.param(sqlite3.DatabaseError("file is not a database"), id="sqlite-corrupt"),
+]
+
+
+@pytest.mark.parametrize("stage", ["_read_live_rows", "_select_live_row"])
+@pytest.mark.parametrize("exc", _NON_LOCK_ERRORS)
+def test_unexpected_non_lock_error_falls_through_to_none(atc, primary, monkeypatch, stage, exc):
+    """A reader or selection failure is could-not-determine, never a crash.
+
+    Under the 3.9 floor ``zip(..., strict=True)`` raised TypeError on every
+    read. It escaped the fast path and crashed the fail-closed drift guard,
+    whose call site only classifies ValueError [API-09].
+    """
+    _seed_db(primary, [_row("internal", primary)])
+    monkeypatch.setattr(atc, stage, _raise_from(exc))
+
+    assert atc._try_load_active_task_from_db(primary) is None
+
+
+@pytest.mark.parametrize("edit_deadline", [None, 0.5], ids=["unbounded", "edit-deadline"])
+def test_unexpected_reader_error_reaches_the_authoritative_probe(atc, primary, monkeypatch, edit_deadline):
+    """The guard's entry point gets the authoritative answer, not the TypeError."""
+    _seed_db(primary, [_row("internal", primary)])
+    monkeypatch.setattr(atc, "_read_live_rows", _raise_from(TypeError("zip() takes no keyword arguments")))
+    authoritative = atc._empty_context(str(primary), probe_error="handoff_unavailable")
+    calls: list[tuple[str, Path]] = []
+
+    def _in_process(root):
+        calls.append(("in-process", root))
+        return authoritative
+
+    def _bounded(root, _deadline):
+        calls.append(("bounded", root))
+        return authoritative
+
+    monkeypatch.setattr(atc, "_load_active_task_via_handoff", _in_process)
+    monkeypatch.setattr(atc, "_load_bounded_handoff", _bounded)
+
+    ctx = atc._load_active_task(primary, edit_deadline=edit_deadline)
+
+    assert ctx is authoritative
+    assert calls == [("in-process" if edit_deadline is None else "bounded", primary)]
+
+
+@pytest.mark.parametrize(
+    "message",
+    ["database is locked", "database table is locked: handoff_state", "database is busy"],
+)
+def test_lock_error_from_reader_still_fails_fast(atc, primary, monkeypatch, message):
+    """The widened handler must not turn contention into a fallthrough [NDM-02]."""
+    _seed_db(primary, [_row("internal", primary)])
+    monkeypatch.setattr(atc, "_read_live_rows", _raise_from(sqlite3.OperationalError(message)))
+    _forbid_fallback(monkeypatch, atc)
+
+    direct = atc._try_load_active_task_from_db(primary)
+    unbounded = atc._load_active_task(primary)
+    bounded = atc._load_active_task(primary, edit_deadline=0.5)
+
+    for ctx in (direct, unbounded, bounded):
+        assert ctx is not None
+        assert ctx.probe_error == "handoff_probe_locked", ctx
+        assert ctx.task_ref is None
+        assert ctx.identity_state == "unknown"
+        assert ctx.primary_worktree == str(primary)
+
+
+def test_reader_answers_under_py39_zip_semantics(atc, primary, monkeypatch):
+    """Runtime twin of the AST floor check: ``zip`` that rejects keywords, as on 3.9."""
+    _seed_db(primary, [_row("internal", primary, branch="feature/wb-db-01")])
+    builtin_zip = zip
+
+    def _zip_py39(*iterables, **kwargs):
+        if kwargs:
+            raise TypeError("zip() takes no keyword arguments")
+        return builtin_zip(*iterables)
+
+    # A module global shadows the builtin for every lookup inside the module.
+    monkeypatch.setattr(atc, "zip", _zip_py39, raising=False)
+    _forbid_fallback(monkeypatch, atc)
+
+    ctx = atc._load_active_task(primary)
+
+    assert ctx.task_ref == "internal", "the DB must answer, not fall through, on 3.9"
+    assert ctx.target_branch == "feature/wb-db-01"
     assert ctx.probe_error is None
 
 
-def test_payload_strict_ambiguity_fallback_suppresses_note(monkeypatch, tmp_path):
-    """D5: WORKBAY_GUARD_AMBIGUITY_FALLBACK=0 must keep the valve fail-closed."""
-    payload_path = PAYLOAD_HOOKS_DIR / "_active_task_context.py"
-    spec = importlib.util.spec_from_file_location(
-        "_active_task_context_payload_strict", payload_path
-    )
-    assert spec and spec.loader
-    payload_mod = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = payload_mod
-    spec.loader.exec_module(payload_mod)
+# --- Database location ----------------------------------------------------------------
 
-    monkeypatch.setattr(
-        payload_mod,
-        "_primary_workspace_root",
-        lambda _root, *, timeout=5.0: str(tmp_path),
+
+def test_state_dir_env_absolute_is_honored(atc, primary, monkeypatch, tmp_path):
+    _seed_db(primary, [_row("internal", primary)])
+    elsewhere = tmp_path / "hermetic-state"
+    _seed_db(primary, [_row("internal", primary)], state_dir=elsewhere)
+    monkeypatch.setenv("WORKBAY_HANDOFF_STATE_DIR", str(elsewhere))
+
+    ctx = atc._try_load_active_task_from_db(primary)
+
+    assert ctx is not None
+    assert ctx.task_ref == "internal"
+
+
+def test_state_dir_env_relative_anchors_at_primary(atc, primary, monkeypatch):
+    _seed_db(primary, [_row("internal", primary)], state_dir=primary / "custom-state")
+    monkeypatch.setenv("WORKBAY_HANDOFF_STATE_DIR", "custom-state")
+
+    ctx = atc._try_load_active_task_from_db(primary.parent)
+
+    assert ctx is not None
+    assert ctx.task_ref == "internal"
+
+
+def test_state_dir_env_blank_is_unset(atc, primary, monkeypatch):
+    _seed_db(primary, [_row("internal", primary)])
+    monkeypatch.setenv("WORKBAY_HANDOFF_STATE_DIR", "   ")
+
+    ctx = atc._try_load_active_task_from_db(primary)
+
+    assert ctx is not None
+    assert ctx.task_ref == "internal"
+
+
+def test_state_dir_env_without_db_falls_through(atc, primary, monkeypatch, tmp_path):
+    """An override naming an absent DB must not silently read the default one."""
+    _seed_db(primary, [_row("internal", primary)])
+    empty = tmp_path / "empty-state"
+    empty.mkdir()
+    monkeypatch.setenv("WORKBAY_HANDOFF_STATE_DIR", str(empty))
+
+    assert atc._try_load_active_task_from_db(primary) is None
+    assert not (empty / "handoff.db").exists()
+
+
+# --- Selection ------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("status", ["in_progress", "review", "blocked"])
+def test_single_live_row_answers_for_any_worktree(atc, primary, status):
+    """One live row resolves wherever it points, so drift can still engage."""
+    task_worktree = primary.parent / "task-worktree"
+    task_worktree.mkdir()
+    mismatched = primary.parent / "mismatched-worktree"
+    mismatched.mkdir()
+    _seed_db(
+        primary,
+        [
+            _row("internal", task_worktree, status=status, branch="feature/wb-live-status"),
+            _row("internal", mismatched, status="done"),
+        ],
     )
+
+    ctx = atc._try_load_active_task_from_db(mismatched)
+
+    assert ctx is not None
+    assert ctx.task_ref == "internal", f"status={status!r} is live"
+    assert ctx.probe_error is None
+    assert ctx.target_worktree == str(task_worktree)
+    assert ctx.target_branch == "feature/wb-live-status"
+    want_target = atc._canonical_target_worktree(ctx.target_worktree)
+    assert want_target == str(task_worktree.resolve(strict=False))
+    assert want_target != str(mismatched.resolve(strict=False)), "drift needs a distinct target to deny"
+
+
+def test_matching_worktree_wins_among_many_live_rows(atc, primary):
+    """Several live rows: the row naming this worktree resolves, unambiguously."""
+    here = primary.parent / "repo-wb-hook-latency-01"
+    here.mkdir()
+    _seed_db(
+        primary,
+        [
+            _row("internal", "/elsewhere/repo-a", updated_at="2026-12-03 00:00:00"),
+            _row("internal", "/elsewhere/repo-b", status="review"),
+            _row("internal", here, updated_at="2026-11-01 00:00:00"),
+            _row("internal", "/elsewhere/repo-c", status="blocked"),
+        ],
+    )
+
+    ctx = atc._try_load_active_task_from_db(here)
+
+    assert ctx is not None
+    assert ctx.task_ref == "internal", "must match target_worktree_path, not recency"
+    assert ctx.probe_error is None
+    # Parity with the handoff resolver: a unique exact worktree match carries
+    # no tiebreak note, so the drift guard enforces instead of falling back.
+    assert ctx.resolution_note is None
+
+
+def test_worktree_match_is_independent_of_ambiguity_kill_switch(atc, primary, monkeypatch):
+    here = primary.parent / "feature"
+    here.mkdir()
+    _seed_db(primary, [_row("internal", here), _row("internal", "/elsewhere/other")])
     monkeypatch.setenv("WORKBAY_GUARD_AMBIGUITY_FALLBACK", "0")
 
-    other = {
-        **ACTIVE,
-        "task_ref": "internal",
-        "target_worktree_path": "/elsewhere/other",
-    }
-    _write_ambiguous(tmp_path, [_active_here(tmp_path), other])
+    ctx = atc._try_load_active_task_from_db(here)
 
-    real_import = importlib.import_module
-
-    def _blocked(name, *args, **kwargs):
-        if name == "workbay_handoff_mcp" or name.startswith("workbay_handoff_mcp."):
-            raise ImportError(name)
-        return real_import(name, *args, **kwargs)
-
-    monkeypatch.setattr(payload_mod.importlib, "import_module", _blocked)
-
-    ctx = payload_mod._load_active_task(tmp_path)
-
+    assert ctx is not None
     assert ctx.task_ref == "internal"
-    assert ctx.resolution_note is None, (
-        "strict FALLBACK=0 must not emit resolution_note (fail-closed for drift)"
+    assert ctx.resolution_note is None
+
+
+def test_worktree_match_canonicalizes_stored_path(atc, primary):
+    """Canonicalization happens in Python (symlinks, ``..``), not in SQL."""
+    real = primary.parent / "real-worktree"
+    real.mkdir()
+    link = primary.parent / "linked-name"
+    link.symlink_to(real, target_is_directory=True)
+    _seed_db(
+        primary,
+        [
+            _row("internal", link),
+            _row("internal", primary.parent / "real-worktree" / ".." / "other-worktree"),
+        ],
     )
 
+    via_symlink = atc._try_load_active_task_from_db(real)
+    via_dotdot = atc._try_load_active_task_from_db(primary.parent / "other-worktree")
 
-# --- D6: expanduser RuntimeError must not crash the scan --------------------------
+    assert via_symlink is not None
+    assert via_symlink.task_ref == "internal"
+    assert via_symlink.target_worktree == str(link), "the stored value is reported as stored"
+    assert via_dotdot is not None
+    assert via_dotdot.task_ref == "internal"
 
 
-def test_malformed_expanduser_entry_is_skipped_not_fatal(monkeypatch, tmp_path):
-    """D6: ~nosuchuser expanduser RuntimeError must not abort the scan."""
-    module = _load_module()
-    _pin_primary(monkeypatch, module, tmp_path)
-    bad = {
-        **ACTIVE,
-        "task_ref": "internal",
-        "target_worktree_path": "~nosuchuser1234/x",
-    }
-    good = _active_here(tmp_path)
-    _write_ambiguous(tmp_path, [bad, good])
-    _without_handoff_package(monkeypatch, module)
-
-    # Force expanduser to raise RuntimeError for the bad prefix even if the
-    # host happens to resolve unknown users.
+def test_unresolvable_stored_path_is_skipped_not_fatal(atc, primary, monkeypatch):
+    """An expanduser RuntimeError on one row must not abort the scan [CON-11]."""
+    _seed_db(primary, [_row("internal", "~nosuchuser1234/x"), _row("internal", primary)])
     real_expanduser = Path.expanduser
 
-    def _expanduser(self):  # noqa: ANN001
-        s = str(self)
-        if s.startswith("~nosuchuser"):
+    def _expanduser(self):
+        if str(self).startswith("~nosuchuser"):
             raise RuntimeError("Could not determine home directory")
         return real_expanduser(self)
 
     monkeypatch.setattr(Path, "expanduser", _expanduser)
 
-    ctx = module._load_active_task(tmp_path)
+    ctx = atc._try_load_active_task_from_db(primary)
 
+    assert ctx is not None
     assert ctx.task_ref == "internal"
-    assert ctx.probe_error is None
 
 
-def test_canonical_target_worktree_expanduser_runtime_error_returns_none(
-    monkeypatch,
-) -> None:
-    """W3: expanduser RuntimeError in _canonical_target_worktree returns None.
+def test_canonical_target_worktree_expanduser_runtime_error_returns_none(atc, monkeypatch):
+    """The canonicalizer itself degrades to None on an unresolvable ``~``."""
 
-    Distinct from the snapshot-scan skip arm above: this pins the guard on the
-    canonicalizer itself so a bare ``except ():`` mutation cannot survive.
-    """
-    module = _load_module()
-
-    def _raise_expanduser(self):  # noqa: ANN001
+    def _raise_expanduser(self):
         raise RuntimeError("Could not determine home directory")
 
     monkeypatch.setattr(Path, "expanduser", _raise_expanduser)
-    assert module._canonical_target_worktree("~/anything") is None
-    assert module._canonical_target_worktree("~nosuchuser/path") is None
+    assert atc._canonical_target_worktree("~/anything") is None
+    assert atc._canonical_target_worktree("~nosuchuser/path") is None
 
 
-# --- Unusable snapshot fallthrough (primary-checkout wedge fix) -------------------
-#
-# Tokens that previously terminalised the snapshot path as probe_error contexts.
-# Each must now return None so the loader falls through to the authoritative
-# database. Assert exact stable token strings never appear as a populated
-# probe_error from the snapshot helper.
+# --- Env-bound identity ---------------------------------------------------------------
 
 
-_UNUSABLE_SNAPSHOT_TOKENS = (
-    "snapshot_unreadable",
-    "snapshot_schema_unsupported",
-    "snapshot_shape_unknown",
-    "snapshot_single_invalid",
-    "snapshot_tasks_invalid",
-    "snapshot_worktree_ambiguous",
-    "snapshot_no_worktree_match",
+def test_active_task_pin_selects_the_pinned_live_row(atc, primary, monkeypatch):
+    here = primary.parent / "feature"
+    here.mkdir()
+    _seed_db(primary, [_row("internal", here), _row("internal", "/elsewhere/pinned")])
+    monkeypatch.setenv("WORKBAY_HANDOFF_ACTIVE_TASK", " internal ")
+
+    ctx = atc._try_load_active_task_from_db(here)
+
+    assert ctx is not None
+    assert ctx.task_ref == "internal", "the env pin outranks the worktree match"
+    assert ctx.target_worktree == "/elsewhere/pinned"
+
+
+@pytest.mark.parametrize("pinned", ["internal", "internal"])
+def test_active_task_pin_without_a_live_row_falls_through(atc, primary, monkeypatch, pinned):
+    """The authoritative resolver raises for these pins; let it classify them."""
+    _seed_db(primary, [_row("internal", primary), _row("internal", primary, status="done")])
+    monkeypatch.setenv("WORKBAY_HANDOFF_ACTIVE_TASK", pinned)
+
+    assert atc._try_load_active_task_from_db(primary) is None
+
+
+def test_lane_id_binds_through_worktree_lanes(atc, primary, monkeypatch):
+    here = primary.parent / "feature"
+    here.mkdir()
+    _seed_db(
+        primary,
+        [_row("internal", here), _row("internal", "/elsewhere/lane")],
+        [_lane("internal", "lane-fix-hooklat")],
+    )
+    monkeypatch.setenv("WORKBAY_LANE_ID", "lane-fix-hooklat")
+
+    ctx = atc._try_load_active_task_from_db(here)
+
+    assert ctx is not None
+    assert ctx.task_ref == "internal", "the lane binding outranks the worktree match"
+
+
+def test_lane_binding_takes_newest_lane_with_a_live_task(atc, primary, monkeypatch):
+    _seed_db(
+        primary,
+        [
+            _row("internal", "/elsewhere/old"),
+            _row("internal", "/elsewhere/new"),
+            _row("internal", "/elsewhere/done", status="done"),
+        ],
+        [
+            _lane("internal", "shared-lane", updated_at="2026-12-01 00:00:00"),
+            _lane("internal", "shared-lane", updated_at="2026-12-02 00:00:00"),
+            _lane("internal", "shared-lane", updated_at="2026-12-03 00:00:00"),
+        ],
+    )
+    monkeypatch.setenv("WORKBAY_LANE_ID", "shared-lane")
+
+    ctx = atc._try_load_active_task_from_db(primary)
+
+    assert ctx is not None
+    assert ctx.task_ref == "internal", "newest lane whose task is live (a done task never binds)"
+
+
+@pytest.mark.parametrize("lane_status", ["closed", "closed_stale", "merged"])
+def test_terminal_lane_does_not_bind(atc, primary, monkeypatch, lane_status):
+    here = primary.parent / "feature"
+    here.mkdir()
+    _seed_db(
+        primary,
+        [_row("internal", here), _row("internal", "/elsewhere/lane")],
+        [_lane("internal", "lane-x", status=lane_status)],
+    )
+    monkeypatch.setenv("WORKBAY_LANE_ID", "lane-x")
+
+    ctx = atc._try_load_active_task_from_db(here)
+
+    assert ctx is not None
+    assert ctx.task_ref == "internal", "an ended lane falls through to worktree resolution"
+
+
+def test_lane_binding_beats_active_task_pin(atc, primary, monkeypatch):
+    _seed_db(
+        primary,
+        [_row("internal", "/elsewhere/pinned"), _row("internal", "/elsewhere/lane")],
+        [_lane("internal", "lane-x")],
+    )
+    monkeypatch.setenv("WORKBAY_LANE_ID", "lane-x")
+    monkeypatch.setenv("WORKBAY_HANDOFF_ACTIVE_TASK", "internal")
+
+    ctx = atc._try_load_active_task_from_db(primary)
+
+    assert ctx is not None
+    assert ctx.task_ref == "internal"
+
+
+def test_stale_lane_id_falls_back_to_the_pin(atc, primary, monkeypatch):
+    _seed_db(primary, [_row("internal", "/elsewhere/pinned"), _row("internal", "/elsewhere/other")])
+    monkeypatch.setenv("WORKBAY_LANE_ID", "lane-that-does-not-exist")
+    monkeypatch.setenv("WORKBAY_HANDOFF_ACTIVE_TASK", "internal")
+
+    ctx = atc._try_load_active_task_from_db(primary)
+
+    assert ctx is not None
+    assert ctx.task_ref == "internal"
+
+
+def test_lane_lookup_reuses_the_read_only_connection(atc, primary, monkeypatch):
+    _seed_db(primary, [_row("internal", primary)], [_lane("internal", "lane-x")])
+    monkeypatch.setenv("WORKBAY_LANE_ID", "lane-x")
+    calls, executed = _record_connects(monkeypatch, atc)
+
+    ctx = atc._try_load_active_task_from_db(primary)
+
+    assert ctx is not None
+    assert ctx.task_ref == "internal"
+    assert len(calls) == 1, "the lane lookup must not open a second connection"
+    assert calls[0][0].endswith("?mode=ro")
+    assert executed == ["PRAGMA query_only=ON", "BEGIN", atc._ACTIVE_ROWS_SQL, atc._LANE_TASK_REFS_SQL]
+
+
+def test_blank_lane_id_skips_the_lane_lookup(atc, primary, monkeypatch):
+    _seed_db(primary, [_row("internal", primary)])
+    monkeypatch.setenv("WORKBAY_LANE_ID", "   ")
+    _calls, executed = _record_connects(monkeypatch, atc)
+
+    ctx = atc._try_load_active_task_from_db(primary)
+
+    assert ctx is not None
+    assert ctx.task_ref == "internal"
+    assert atc._LANE_TASK_REFS_SQL not in executed
+
+
+# --- Removed snapshot surface ---------------------------------------------------------
+
+
+def test_snapshot_helpers_are_gone(atc):
+    for name in _REMOVED_SNAPSHOT_SURFACE:
+        assert not hasattr(atc, name), f"{name} belongs to the retired CURRENT_TASK.json fast path"
+    # guard-bash-lifecycle-primitives.py imports the authoritative probe.
+    assert callable(atc._load_active_task_via_handoff)
+    assert callable(atc._try_load_active_task_from_db)
+
+
+def test_current_task_json_is_not_consulted(atc, primary):
+    """A CURRENT_TASK.json naming a task is not evidence; the DB is."""
+    (primary / "CURRENT_TASK.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 2,
+                "shape": "single",
+                "active": _row("internal", primary),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert atc._try_load_active_task_from_db(primary) is None
+
+    _seed_db(primary, [_row("internal", primary)])
+    ctx = atc._try_load_active_task_from_db(primary)
+    assert ctx is not None
+    assert ctx.task_ref == "internal"
+
+
+def test_git_primary_timeout_token_absent_from_module_source(atc) -> None:
+    """Dead-token control: primary resolution is pure FS [OBS-08]."""
+    source = Path(atc.__file__).read_text(encoding="utf-8")
+    assert "git_primary_timeout" not in source
+    assert "_SNAPSHOT_PRIMARY_TIMEOUT_S" not in source
+
+
+def test_fixture_schema_matches_package_partial_indexes(monkeypatch):
+    """Keep the local DDL mirror honest against the package definitions."""
+    monkeypatch.setenv("WORKBAY_HANDOFF_EMBEDDINGS_DISABLED", "1")
+    shared_schema = pytest.importorskip("workbay_handoff_mcp.shared_schema")
+
+    def _normalized(sql: str) -> str:
+        return " ".join(sql.replace("IF NOT EXISTS ", "").split())
+
+    fixture = _normalized(_FIXTURE_SCHEMA_SQL)
+    assert _normalized(shared_schema._HANDOFF_STATE_ACTIVE_STATUS_INDEX_SQL) in fixture
+    assert _normalized(shared_schema._WORKTREE_LANES_ACTIVE_STATUS_INDEX_SQL) in fixture
+    assert shared_schema.HANDOFF_STATE_ACTIVE_STATUS_INDEX == "idx_handoff_state_active_status"
+
+
+# --- Python 3.9 floor [API-09][TEST-15] ------------------------------------------------
+
+# Hooks start under bare ``python3`` with a 3.9 floor (the _launch_python.sh
+# startup probe, _run_guard._MIN_LAUNCH_PYTHON); macOS ships 3.9. A 3.10+
+# construct here raises TypeError / SyntaxError / ImportError at hook time,
+# which a fail-closed guard turns into a block. _worktree_identity.py is the
+# fast path's import closure: a SyntaxError there escapes the ImportError
+# guard in _primary_workspace_root.
+_PY39_FLOOR_SOURCES = ("_active_task_context.py", "advise-worktree-cd.py", "_worktree_identity.py")
+
+# Grammar the 3.9 parser lacks. ast.parse(feature_version=...) is documented as
+# best-effort, so these node types are also rejected directly.
+_POST_39_NODE_TYPES = tuple(
+    node_type
+    for node_type in (
+        getattr(ast, name, None) for name in ("Match", "TryStar", "TypeAlias", "TypeVar", "ParamSpec", "TypeVarTuple")
+    )
+    if node_type is not None
+)
+# Keywords added after 3.9 to callables that exist on 3.9: they parse and import
+# fine and only raise TypeError when the call runs.
+_POST_39_CALL_KEYWORDS = {
+    "zip": frozenset({"strict"}),
+    "bisect": frozenset({"key"}),
+    "bisect_left": frozenset({"key"}),
+    "bisect_right": frozenset({"key"}),
+    "insort": frozenset({"key"}),
+    "insort_left": frozenset({"key"}),
+    "insort_right": frozenset({"key"}),
+    "dataclass": frozenset({"slots", "kw_only", "match_args"}),
+}
+_POST_39_MODULES = frozenset({"tomllib"})
+_POST_39_MODULE_ATTRS = frozenset(
+    {
+        ("itertools", "pairwise"),
+        ("itertools", "batched"),
+        ("contextlib", "aclosing"),
+        ("contextlib", "chdir"),
+        ("datetime", "UTC"),
+        ("enum", "StrEnum"),
+        ("dataclasses", "KW_ONLY"),
+        ("typing", "TypeAlias"),
+        ("typing", "ParamSpec"),
+        ("typing", "Concatenate"),
+        ("typing", "TypeGuard"),
+        ("typing", "Self"),
+        ("typing", "Never"),
+        ("typing", "LiteralString"),
+        ("typing", "assert_never"),
+        ("typing", "Required"),
+        ("typing", "NotRequired"),
+        ("typing", "Unpack"),
+        ("typing", "TypeVarTuple"),
+        ("typing", "override"),
+    }
+)
+_POST_39_BUILTINS = frozenset({"aiter", "anext", "EncodingWarning", "ExceptionGroup", "BaseExceptionGroup"})
+# Method names unambiguous enough to ban by attribute alone.
+_POST_39_METHODS = frozenset({"bit_count", "hardlink_to", "is_junction", "with_segments", "add_note"})
+# Operands that make ``X | Y`` a PEP 604 union (3.10+ at runtime) rather than
+# an integer or set ``|``.
+_UNION_OPERAND_NAMES = frozenset(
+    {"str", "int", "float", "bytes", "bool", "list", "dict", "tuple", "set", "frozenset", "type", "object", "Path"}
 )
 
 
-def _seed_unusable_snapshot(token: str, root: Path, workspace: Path) -> None:
-    """Materialise a CURRENT_TASK.json that triggers the named unusable branch."""
-    root.mkdir(parents=True, exist_ok=True)
-    if token == "snapshot_unreadable":
-        (root / "CURRENT_TASK.json").write_text("{not-json", encoding="utf-8")
-        return
-    if token == "snapshot_schema_unsupported":
-        (root / "CURRENT_TASK.json").write_text(
-            json.dumps(
-                {
-                    "schema_version": 99,
-                    "shape": "single",
-                    "active": _active_here(workspace),
-                }
-            ),
-            encoding="utf-8",
-        )
-        return
-    if token == "snapshot_shape_unknown":
-        _write_snapshot(root, shape="future_shape_v9")
-        return
-    if token == "snapshot_single_invalid":
-        _write_snapshot(root, shape="single", active="not-a-dict")
-        return
-    if token == "snapshot_tasks_invalid":
-        _write_snapshot(root, shape="workspace_ambiguous", tasks="not-a-list")
-        return
-    if token == "snapshot_worktree_ambiguous":
-        a = _active_here(workspace, task_ref="TASK-A", status="in_progress")
-        b = _active_here(workspace, task_ref="TASK-B", status="in_progress")
-        _write_ambiguous(root, [a, b])
-        return
-    if token == "snapshot_no_worktree_match":
-        _write_ambiguous(
-            root,
-            [
-                {
-                    **ACTIVE,
-                    "task_ref": "internal",
-                    "target_worktree_path": "/elsewhere/repo-a",
-                },
-                {
-                    **ACTIVE,
-                    "task_ref": "internal",
-                    "target_worktree_path": "/elsewhere/repo-b",
-                },
-            ],
-        )
-        return
-    raise AssertionError(f"unknown unusable token fixture: {token!r}")
+def _annotation_node_ids(tree: ast.AST) -> set[int]:
+    roots: list[ast.AST] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.arg) and node.annotation is not None:
+            roots.append(node.annotation)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.returns is not None:
+            roots.append(node.returns)
+        elif isinstance(node, ast.AnnAssign):
+            roots.append(node.annotation)
+    return {id(child) for root in roots for child in ast.walk(root)}
 
 
-@pytest.mark.parametrize("token", _UNUSABLE_SNAPSHOT_TOKENS)
-def test_unusable_snapshot_loader_returns_none_not_probe_error(
-    token, monkeypatch, tmp_path
-):
-    """Each unusable-snapshot branch returns None, not a probe_error context.
+def _is_union_operand(node: ast.expr) -> bool:
+    if isinstance(node, ast.Constant) and node.value is None:
+        return True
+    return isinstance(node, ast.Name) and node.id in _UNION_OPERAND_NAMES
 
-    A truthiness-only assertion cannot catch a wrong-token regression: assert
-    the snapshot helper is exactly None and never carries the named token.
-    """
-    module = _load_module()
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    _pin_primary(monkeypatch, module, tmp_path)
-    _seed_unusable_snapshot(token, tmp_path, workspace)
 
-    result = module._try_load_active_task_from_snapshot(workspace)
+def _py39_floor_violations(source: str, filename: str) -> list[str]:
+    """List every 3.10+ construct in ``source`` that breaks a 3.9 interpreter."""
+    violations: list[str] = []
+    try:
+        ast.parse(source, filename=filename, feature_version=(3, 9))
+    except SyntaxError as exc:
+        violations.append(f"{filename}:{exc.lineno}: not 3.9 grammar: {exc.msg}")
+    try:
+        tree = ast.parse(source, filename=filename)
+    except SyntaxError as exc:
+        violations.append(f"{filename}:{exc.lineno}: unparseable on the host: {exc.msg}")
+        return violations
 
-    assert result is None, (
-        f"token={token!r}: unusable snapshot must return None for fallthrough, "
-        f"got {result!r} with probe_error="
-        f"{getattr(result, 'probe_error', None)!r}"
+    future_annotations = any(
+        isinstance(node, ast.ImportFrom)
+        and node.module == "__future__"
+        and any(alias.name == "annotations" for alias in node.names)
+        for node in tree.body
     )
+    in_annotation = _annotation_node_ids(tree)
+
+    def flag(node: ast.AST, what: str) -> None:
+        violations.append(f"{filename}:{getattr(node, 'lineno', '?')}: {what}")
+
+    for node in ast.walk(tree):
+        if isinstance(node, _POST_39_NODE_TYPES):
+            flag(node, f"3.10+ syntax node ast.{type(node).__name__}")
+        elif isinstance(node, ast.Call):
+            func = node.func
+            name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else None
+            for keyword in node.keywords:
+                if keyword.arg in _POST_39_CALL_KEYWORDS.get(name or "", ()):
+                    flag(node, f"{name}(..., {keyword.arg}=...) is 3.10+")
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+            if id(node) in in_annotation:
+                if not future_annotations:
+                    flag(node, "X | Y annotation needs `from __future__ import annotations` on 3.9")
+            elif _is_union_operand(node.left) or _is_union_operand(node.right):
+                flag(node, "runtime X | Y union is 3.10+")
+        elif isinstance(node, ast.Name) and node.id in _POST_39_BUILTINS:
+            flag(node, f"builtin {node.id} is 3.10+")
+        elif isinstance(node, ast.Attribute):
+            if node.attr in _POST_39_METHODS:
+                flag(node, f".{node.attr}() is 3.10+")
+            elif isinstance(node.value, ast.Name) and (node.value.id, node.attr) in _POST_39_MODULE_ATTRS:
+                flag(node, f"{node.value.id}.{node.attr} is 3.10+")
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name in _POST_39_MODULES:
+                    flag(node, f"module {alias.name} is 3.10+")
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            if node.module in _POST_39_MODULES:
+                flag(node, f"module {node.module} is 3.10+")
+            for alias in node.names:
+                if (node.module, alias.name) in _POST_39_MODULE_ATTRS:
+                    flag(node, f"{node.module}.{alias.name} is 3.10+")
+    return violations
 
 
-def test_snapshot_resolves_task_for_matching_worktree(monkeypatch, tmp_path):
-    """Confident snapshot match still returns a populated context (isolation pin)."""
-    module = _load_module()
-    here = tmp_path / "repo-feature"
-    here.mkdir()
-    _pin_primary(monkeypatch, module, tmp_path)
-    _write_ambiguous(
-        tmp_path,
-        [
-            {
-                **ACTIVE,
-                "task_ref": "internal",
-                "target_worktree_path": "/elsewhere/repo-a",
-            },
-            {
-                **ACTIVE,
-                "task_ref": "internal",
-                "target_worktree_path": str(here),
-                "target_branch": "feature/wb-hook-latency-01",
-            },
-        ],
-    )
+@pytest.mark.parametrize("hooks_dir", TWINS)
+@pytest.mark.parametrize("source_name", _PY39_FLOOR_SOURCES)
+def test_hook_sources_stay_within_the_python39_floor(hooks_dir, source_name):
+    source = (hooks_dir / source_name).read_text(encoding="utf-8")
 
-    result = module._try_load_active_task_from_snapshot(here)
-
-    assert result is not None
-    assert result.task_ref == "internal"
-    assert result.probe_error is None
-    assert result.target_worktree == str(here)
-    assert result.target_branch == "feature/wb-hook-latency-01"
+    assert _py39_floor_violations(source, source_name) == []
 
 
-# --- Live-status set: review/blocked are active; unrecognised falls through -------
-#
-# The snapshot only lists tasks whose status is in LIVE_ACTIVE_STATUSES
-# (in_progress, review, blocked). The fast path must treat that full set as
-# live. A clean negative for review/blocked drops target_worktree and silently
-# disables branch isolation. Unrecognised statuses must fall through to the
-# authoritative probe, not claim "known and not active".
+_PY39_FLOOR_BREAKERS = {
+    "zip-strict": "pairs = [dict(zip(columns, row, strict=True)) for row in rows]\n",
+    "match": "match value:\n    case 1:\n        pass\n",
+    "except-star": "try:\n    pass\nexcept* ValueError:\n    pass\n",
+    "type-statement": "type Pair = tuple[int, int]\n",
+    "generic-def": "def first[T](items: list[T]) -> T:\n    return items[0]\n",
+    "runtime-union-isinstance": "ok = isinstance(value, str | None)\n",
+    "runtime-union-alias": "MaybeText = None | str\n",
+    "annotation-union-without-future": "def f(x: str | None) -> None:\n    pass\n",
+    "bisect-key": "import bisect\nbisect.bisect_left(rows, 3, key=len)\n",
+    "dataclass-slots": "from dataclasses import dataclass\n@dataclass(frozen=True, slots=True)\nclass C:\n    x: int\n",
+    "from-itertools-pairwise": "from itertools import pairwise\n",
+    "contextlib-chdir": "import contextlib\nwith contextlib.chdir('/'):\n    pass\n",
+    "tomllib": "import tomllib\n",
+    "anext": "value = anext(iterator)\n",
+    "bit-count": "n = (5).bit_count()\n",
+}
+
+_PY39_FLOOR_SAFE = {
+    "plain-zip": "pairs = [dict(zip(columns, row)) for row in rows]\n",
+    "future-annotation-union": (
+        "from __future__ import annotations\n"
+        "def f(x: str | None) -> int | None:\n"
+        "    y: list[str] | None = None\n"
+        "    return None\n"
+    ),
+    "integer-or": "flags = left | right\n",
+    "removeprefix": "name = 'abc'.removeprefix('a')\n",
+    "parenthesized-with": "with (open(a) as b, open(c) as d):\n    pass\n",
+}
 
 
-@pytest.mark.parametrize("status", ["review", "blocked"])
-def test_live_status_resolves_active_and_enforces_drift_target(
-    status, monkeypatch, tmp_path
-):
-    """review/blocked are live; target_worktree stays set so drift can engage.
-
-    Resolves from a mismatched worktree against a shape=single snapshot whose
-    target is the real task worktree. The answer must be active (task_ref set,
-    probe_error is None) and keep target_worktree pointing at the task path —
-    not None — so a drift guard can still deny the mismatched location.
-    """
-    module = _load_module()
-    task_worktree = tmp_path / "task-worktree"
-    task_worktree.mkdir()
-    mismatched = tmp_path / "mismatched-worktree"
-    mismatched.mkdir()
-    _pin_primary(monkeypatch, module, tmp_path)
-    _write_snapshot(
-        tmp_path,
-        shape="single",
-        active=_active_here(
-            task_worktree,
-            status=status,
-            task_ref="internal",
-            target_branch="feature/wb-live-status",
-        ),
-    )
-    _without_handoff_package(monkeypatch, module)
-
-    ctx = module._load_active_task(mismatched)
-
-    assert ctx.task_ref == "internal", (
-        f"status={status!r} is live and must resolve as active, not a clean "
-        f"negative; got task_ref={ctx.task_ref!r}"
-    )
-    assert ctx.probe_error is None, (
-        f"a live snapshot answer must not set probe_error; got {ctx.probe_error!r}"
-    )
-    assert ctx.target_worktree == str(task_worktree), (
-        f"drift needs a concrete target_worktree; got {ctx.target_worktree!r}"
-    )
-    assert ctx.target_branch == "feature/wb-live-status"
-    # Guard engagement pin: the resolved target must differ from the mismatched
-    # worktree so isolation is not silently dropped to "no target".
-    want_target = module._canonical_target_worktree(ctx.target_worktree)
-    mismatched_canonical = str(mismatched.resolve(strict=False))
-    assert want_target == str(task_worktree.resolve(strict=False))
-    assert want_target != mismatched_canonical, (
-        "target_worktree must remain distinct from the mismatched worktree so "
-        "the drift guard has something to deny"
-    )
+@pytest.mark.parametrize("snippet", [pytest.param(code, id=key) for key, code in _PY39_FLOOR_BREAKERS.items()])
+def test_python39_floor_check_rejects_known_breakers(snippet):
+    """Negative controls: the floor check is not vacuous."""
+    assert _py39_floor_violations(snippet, "<snippet>"), snippet
 
 
-def test_non_live_status_falls_through_not_clean_negative(monkeypatch, tmp_path):
-    """A status outside the live set must fall through, not claim absence.
+@pytest.mark.parametrize("snippet", [pytest.param(code, id=key) for key, code in _PY39_FLOOR_SAFE.items()])
+def test_python39_floor_check_allows_39_idioms(snippet):
+    assert _py39_floor_violations(snippet, "<snippet>") == []
 
-    Returning a clean negative (probe_error=None, task_ref=None) from an
-    unrecognised status is the same class of bug as treating review/blocked as
-    inactive: it is an affirmative "no active task" answer that drops isolation.
-    """
-    module = _load_module()
-    _pin_primary(monkeypatch, module, tmp_path)
-    _write_snapshot(
-        tmp_path,
-        shape="single",
-        active=_active_here(tmp_path, status="paused", task_ref="internal"),
-    )
-    _without_handoff_package(monkeypatch, module)
 
-    snap = module._try_load_active_task_from_snapshot(tmp_path)
-    assert snap is None, (
-        f"non-live status must fall through (None), not a clean negative or "
-        f"populated context; got {snap!r} with probe_error="
-        f"{getattr(snap, 'probe_error', None)!r} task_ref="
-        f"{getattr(snap, 'task_ref', None)!r}"
-    )
+# The handoff / protocol packages need newer interpreters than the hooks. On a
+# real 3.9, importing them raised TypeError (``dataclass(slots=True)``), which
+# crashed the unbounded fallback and made the advisory hook exit 1. Below a
+# package's floor its tree stays off sys.path and the import is never tried.
+_PACKAGE_FLOORS = [
+    pytest.param("_PROTOCOL_MIN_PYTHON", "workbay-protocol", id="protocol"),
+    pytest.param("_HANDOFF_MIN_PYTHON", "mcp-workbay-handoff", id="handoff"),
+]
+_UNREACHABLE_FLOOR = (99, 0)
 
-    ctx = module._load_active_task(tmp_path)
 
+@pytest.mark.parametrize(("constant", "package"), _PACKAGE_FLOORS)
+def test_package_floor_pins_requires_python(atc, constant, package):
+    tomllib = pytest.importorskip("tomllib")
+    pyproject = REPO_ROOT / "packages" / package / "pyproject.toml"
+    if not pyproject.is_file():
+        pytest.skip(f"{package} is not in this checkout")
+    spec = tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]["requires-python"]
+    floor = re.fullmatch(r">=\s*(\d+)\.(\d+)", spec.strip())
+    assert floor, f"unexpected requires-python shape: {spec!r}"
+
+    assert getattr(atc, constant) == (int(floor[1]), int(floor[2]))
+
+
+@pytest.mark.parametrize(
+    ("protocol_supported", "handoff_supported"),
+    [(False, False), (True, False), (True, True)],
+    ids=["below-both", "protocol-only", "both"],
+)
+def test_src_trees_follow_package_floors(atc, monkeypatch, protocol_supported, handoff_supported):
+    if handoff_supported and sys.version_info < atc._HANDOFF_MIN_PYTHON:
+        pytest.skip("the host interpreter is below the handoff floor")
+    if not protocol_supported:
+        monkeypatch.setattr(atc, "_PROTOCOL_MIN_PYTHON", _UNREACHABLE_FLOOR)
+    if not handoff_supported:
+        monkeypatch.setattr(atc, "_HANDOFF_MIN_PYTHON", _UNREACHABLE_FLOOR)
+    protocol_src = atc._resolve_protocol_src()
+    assert protocol_src is not None, "the monorepo protocol tree must resolve here"
+    protocol_str, handoff_str = str(protocol_src), str(atc._resolve_package_src())
+    monkeypatch.setattr(sys, "path", [entry for entry in sys.path if entry not in {protocol_str, handoff_str}])
+
+    atc._ensure_handoff_import_paths()
+
+    assert (protocol_str in sys.path) is protocol_supported
+    assert (handoff_str in sys.path) is handoff_supported
+
+
+def test_below_handoff_floor_fallback_is_unavailable_not_a_crash(atc, primary, monkeypatch):
+    monkeypatch.setattr(atc, "_HANDOFF_MIN_PYTHON", _UNREACHABLE_FLOOR)
+    attempted: list[str] = []
+
+    def _import_like_py39(name, *_args, **_kwargs):
+        attempted.append(name)
+        raise TypeError("dataclass() got an unexpected keyword argument 'slots'")
+
+    monkeypatch.setattr(atc.importlib, "import_module", _import_like_py39)
+
+    assert atc._load_handoff_exports() is None
+    # No handoff.db, so the fast path falls through to the in-process fallback.
+    ctx = atc._load_active_task(primary)
+
+    assert ctx.probe_error == "handoff_unavailable"
     assert ctx.task_ref is None
-    assert ctx.probe_error == "handoff_unavailable", (
-        f"after fallthrough with no package, expected handoff_unavailable, "
-        f"got {ctx.probe_error!r}"
-    )
+    assert ctx.identity_state == "unknown"
+    assert attempted == [], "the package import must not even be attempted below its floor"
 
 
-def test_multi_task_scan_review_lands_in_live_not_terminal(monkeypatch, tmp_path):
-    """workspace_ambiguous: review is a live match, not a terminal clean-negative.
+def test_broken_package_on_a_supported_interpreter_still_raises(atc, monkeypatch):
+    """The floor gate is not a blanket catch: fail closed where the package should load."""
+    if sys.version_info < atc._HANDOFF_MIN_PYTHON:
+        pytest.skip("the host interpreter is below the handoff floor")
+    monkeypatch.setattr(atc.importlib, "import_module", _raise_from(TypeError("broken handoff package")))
 
-    A done entry for the same worktree must not win over a review entry, and
-    the review entry must not be filed as terminal (which would drop isolation).
-    """
-    module = _load_module()
-    _pin_primary(monkeypatch, module, tmp_path)
-    done = _active_here(tmp_path, task_ref="AAA-FINISHED", status="done")
-    review = _active_here(
-        tmp_path,
-        task_ref="ZZZ-REVIEW",
-        status="review",
-        target_branch="feature/zz-review",
-    )
-    _write_ambiguous(tmp_path, [done, review])
-    _without_handoff_package(monkeypatch, module)
-
-    ctx = module._load_active_task(tmp_path)
-
-    assert ctx.task_ref == "ZZZ-REVIEW", (
-        f"review must land in live matches and be preferred over terminal done; "
-        f"got task_ref={ctx.task_ref!r}"
-    )
-    assert ctx.probe_error is None, (
-        f"live review match must not set probe_error; got {ctx.probe_error!r}"
-    )
-    assert ctx.target_worktree == str(tmp_path)
-    assert ctx.target_branch == "feature/zz-review"
-
-
-# --- Fail-open closures: findings 9943 / 9944 / 9984 ---------------------------------
-
-
-@pytest.mark.parametrize("hooks_dir", FRESHNESS_TWINS)
-def test_absent_task_state_authority_is_not_fresh(hooks_dir, monkeypatch, tmp_path):
-    """Finding 9943: fully absent .task-state is not freshness evidence.
-
-    Build a real temp tree with CURRENT_TASK.json and no .task-state directory
-    at all. Do not mock freshness helpers — the real path must fall through.
-    """
-    import shutil
-
-    module = _load_module(hooks_dir)
-    _pin_primary(monkeypatch, module, tmp_path)
-    _write_snapshot(tmp_path, shape="none")
-    snap_path = tmp_path / "CURRENT_TASK.json"
-    assert snap_path.is_file()
-    shutil.rmtree(tmp_path / ".task-state", ignore_errors=True)
-    assert not (tmp_path / ".task-state").exists()
-
-    payload = _snapshot_dict(tmp_path, shape="none")
-    assert module._handoff_db_authority_mtime(
-        Path(payload["authority_db_path"]),
-        Path(payload["authority_projection_dir"]),
-    ) is None
-    assert module._snapshot_fresh_enough(snap_path, payload) is False
-
-    result = module._try_load_active_task_from_snapshot(tmp_path)
-    assert result is None, (
-        f"{hooks_dir.name} twin: absent .task-state must fall through; got {result!r}"
-    )
-
-
-@pytest.mark.parametrize("hooks_dir", FRESHNESS_TWINS)
-def test_authority_present_and_not_newer_still_serves_snapshot(
-    hooks_dir, monkeypatch, tmp_path
-):
-    """Finding 9943 negative control: defined older authority keeps fast path."""
-    module = _load_module(hooks_dir)
-    _pin_primary(monkeypatch, module, tmp_path)
-    _write_snapshot(tmp_path, shape="none")
-    assert (tmp_path / ".task-state" / "handoff.db").is_file()
-
-    result = module._try_load_active_task_from_snapshot(tmp_path)
-    assert result is not None, (
-        f"{hooks_dir.name} twin: older handoff.db must keep shape=none reachable; "
-        f"got None"
-    )
-    assert result.task_ref is None
-    assert result.probe_error is None
-
-
-@pytest.mark.parametrize("hooks_dir", FRESHNESS_TWINS)
-def test_lane_id_env_forces_fast_path_fallthrough(hooks_dir, monkeypatch, tmp_path):
-    """Finding 9944: WORKBAY_LANE_ID set → snapshot cannot prove agreement."""
-    module = _load_module(hooks_dir)
-    _pin_primary(monkeypatch, module, tmp_path)
-    monkeypatch.delenv("WORKBAY_HANDOFF_ACTIVE_TASK", raising=False)
-    monkeypatch.setenv("WORKBAY_LANE_ID", "lane-fix-hooklat")
-    _write_ambiguous(tmp_path, [_active_here(tmp_path)])
-
-    result = module._try_load_active_task_from_snapshot(tmp_path)
-    assert result is None, (
-        f"{hooks_dir.name} twin: WORKBAY_LANE_ID set must fall through; got {result!r}"
-    )
-
-
-@pytest.mark.parametrize("hooks_dir", FRESHNESS_TWINS)
-def test_active_task_pin_mismatch_forces_fast_path_fallthrough(
-    hooks_dir, monkeypatch, tmp_path
-):
-    """Finding 9944: pin set to a different task_ref → fall through."""
-    module = _load_module(hooks_dir)
-    _pin_primary(monkeypatch, module, tmp_path)
-    monkeypatch.delenv("WORKBAY_LANE_ID", raising=False)
-    monkeypatch.setenv("WORKBAY_HANDOFF_ACTIVE_TASK", "internal")
-    _write_ambiguous(tmp_path, [_active_here(tmp_path)])  # task_ref internal
-
-    result = module._try_load_active_task_from_snapshot(tmp_path)
-    assert result is None, (
-        f"{hooks_dir.name} twin: pin mismatch must fall through; got {result!r}"
-    )
-
-
-@pytest.mark.parametrize("hooks_dir", FRESHNESS_TWINS)
-def test_active_task_pin_match_still_serves_snapshot(hooks_dir, monkeypatch, tmp_path):
-    """Finding 9944 negative: pin equals selected task_ref → still serves."""
-    module = _load_module(hooks_dir)
-    _pin_primary(monkeypatch, module, tmp_path)
-    monkeypatch.delenv("WORKBAY_LANE_ID", raising=False)
-    monkeypatch.setenv("WORKBAY_HANDOFF_ACTIVE_TASK", "internal")
-    _write_ambiguous(tmp_path, [_active_here(tmp_path)])
-
-    result = module._try_load_active_task_from_snapshot(tmp_path)
-    assert result is not None, (
-        f"{hooks_dir.name} twin: matching pin must still serve; got None"
-    )
-    assert result.task_ref == "internal"
-    assert result.probe_error is None
-
-
-@pytest.mark.parametrize("hooks_dir", FRESHNESS_TWINS)
-def test_no_env_identity_still_serves_worktree_match(hooks_dir, monkeypatch, tmp_path):
-    """Finding 9944 negative: neither env set → worktree match still answers."""
-    module = _load_module(hooks_dir)
-    _pin_primary(monkeypatch, module, tmp_path)
-    monkeypatch.delenv("WORKBAY_LANE_ID", raising=False)
-    monkeypatch.delenv("WORKBAY_HANDOFF_ACTIVE_TASK", raising=False)
-    _write_ambiguous(tmp_path, [_active_here(tmp_path)])
-
-    result = module._try_load_active_task_from_snapshot(tmp_path)
-    assert result is not None
-    assert result.task_ref == "internal"
-    assert result.probe_error is None
-
-
-@pytest.mark.parametrize("hooks_dir", FRESHNESS_TWINS)
-def test_terminal_done_projection_falls_through_not_clean_negative(
-    hooks_dir, monkeypatch, tmp_path
-):
-    """Finding 9984: status 'done' must not produce affirmative absence."""
-    module = _load_module(hooks_dir)
-    _pin_primary(monkeypatch, module, tmp_path)
-    monkeypatch.delenv("WORKBAY_LANE_ID", raising=False)
-    monkeypatch.delenv("WORKBAY_HANDOFF_ACTIVE_TASK", raising=False)
-    _write_ambiguous(tmp_path, [_active_here(tmp_path, status="done")])
-
-    result = module._try_load_active_task_from_snapshot(tmp_path)
-    assert result is None, (
-        f"{hooks_dir.name} twin: terminal-only done must fall through; got {result!r}"
-    )
-
-
-@pytest.mark.parametrize("hooks_dir", FRESHNESS_TWINS)
-def test_live_in_progress_still_serves_after_terminal_fallthrough_fix(
-    hooks_dir, monkeypatch, tmp_path
-):
-    """Finding 9984 negative: live status still serves from the fast path."""
-    module = _load_module(hooks_dir)
-    _pin_primary(monkeypatch, module, tmp_path)
-    monkeypatch.delenv("WORKBAY_LANE_ID", raising=False)
-    monkeypatch.delenv("WORKBAY_HANDOFF_ACTIVE_TASK", raising=False)
-    _write_ambiguous(tmp_path, [_active_here(tmp_path, status="in_progress")])
-
-    result = module._try_load_active_task_from_snapshot(tmp_path)
-    assert result is not None
-    assert result.task_ref == "internal"
-    assert result.probe_error is None
+    with pytest.raises(TypeError, match="broken handoff package"):
+        atc._load_handoff_exports()

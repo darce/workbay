@@ -48,7 +48,7 @@ make evals-list LIFECYCLE_ARGS=--json
 make evals-run SUITE=lifecycle-smoke [TASK=<task-ref>] LIFECYCLE_ARGS=--json
 ```
 
-Suites that opt into handoff mirroring only write review findings when the runner is given a concrete `TASK=<task-ref>`; repo-wide dry runs may still update the eval ledger and dashboard without creating task-scoped findings.
+Suites that opt into handoff mirroring only write review findings when the runner is given a concrete `TASK=<task-ref>`; repo-wide dry runs may still update the eval ledger without creating task-scoped findings.
 
 1. **status** — orient on the current checkout. From root `main` the
    receipt classifies the checkout as the control plane and points at
@@ -73,8 +73,7 @@ Suites that opt into handoff mirroring only write review findings when the runne
    by owner (feature branch / handoff evidence / mergeability /
    root-main hygiene).
 
-Routine implementation does not require `cat DASHBOARD.txt`,
-`sqlite3 .task-state/handoff.db`, or raw MCP calls before this loop.
+Routine implementation uses the structured lifecycle commands for orientation.
 
 ## Root `main` is a Control Plane
 
@@ -176,11 +175,7 @@ Do not move compaction thresholds or transcript discovery into harness-specific 
 
 ## Workspace Cardinality and Task Kinds (internal)
 
-The handoff DB (`handoff_state` rows) is multi-task by design: more than
-one task can be live concurrently. The per-workspace projection at
-`CURRENT_TASK.json` honors that cardinality with three explicit shapes
-— `single`, `workspace_ambiguous`, `none` — but the workflow policy
-still segregates *kinds* of work by where they run.
+The handoff DB (`handoff_state` rows) supports multiple live tasks. Use `make tasks` to inspect workspace state.
 
 Pinned discriminator (CTP-internal): a task is treated as
 *planning/maintenance* iff its `target_branch == "main"`; otherwise it
@@ -298,25 +293,6 @@ planning/maintenance discriminator, per CTP-internal):
 conflicts are about the *target* worktree path and branch claim, not
 the primary checkout.
 
-### `current_task_auto_regen` flag re-scope
-
-The `current_task_auto_regen` flag in
-`packages/mcp-workbay-handoff/src/workbay_handoff_mcp/config.py` is
-**re-scoped** by internal (CTP-internal + CTP-PR-T3-01):
-
-- Per-task projection writes to `.task-state/current/<task_ref>.json`
-  are **always-on** on every task-affecting DB write
-  (`set_handoff_state`, `close_slice`, `archive`)
-  regardless of the flag — derive-on-read needs them as the source of
-  truth.
-- The flag now only controls whether the workspace-summary
-  `CURRENT_TASK.json` is **also** eagerly re-derived-and-written
-  alongside each per-task write. Default `False` keeps
-  `CURRENT_TASK.json` derive-on-read only; `True` opts cold-start
-  readers (e.g. raw `cat CURRENT_TASK.json`) into eager refresh.
-- DASHBOARD.txt is unaffected: it remains the always-current operator
-  surface (CTP-PR-T2-03).
-
 ### Per-task projection lifecycle
 
 Each `.task-state/current/<task_ref>.json` file is reaped on
@@ -328,15 +304,7 @@ consume.
 
 ### Canonical "what's active here" surface
 
-`make tasks` is the canonical way to ask "which tasks are currently
-live in this workspace?" — it queries the live `handoff_state` rows
-DB-direct, never the file projection, and is therefore correct under
-all three projection shapes (including `workspace_ambiguous`, where
-`CURRENT_TASK.json` deliberately refuses to collapse to a single
-active block). Use `make tasks` instead of reading
-`CURRENT_TASK.json` for that question; readers that still consume the
-file go through `_common.load_workspace_summary` and branch on
-`view.shape`.
+`make tasks` queries live handoff state to identify tasks in this workspace.
 
 ## Dirty-Main Policy
 

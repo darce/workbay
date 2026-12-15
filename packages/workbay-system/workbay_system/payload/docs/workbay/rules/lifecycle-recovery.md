@@ -75,9 +75,7 @@ vendor-specific steps:
 ## Surface 2: handoff-close-check view drift
 
 - **Guard**: `handoff_close_check`
-  (`packages/mcp-workbay-handoff/src/workbay_handoff_mcp/decisions.py`),
-  which materializes `CURRENT_TASK.json` from the live workspace summary
-  before its in-sync comparison.
+  (`packages/mcp-workbay-handoff/src/workbay_handoff_mcp/decisions.py`).
 - **Invariant**: close-check evaluates the live state of the named task,
   not a stale rendered view carried over from a different worktree.
   Same root cause as Surface 1 (internal).
@@ -170,7 +168,7 @@ vendor-specific steps:
   by the write-side worktree guard.
 - **Escape hatch**: route post-merge audits and review writes through a
   `MAINT-*` task on `main`; run the documented close sequence
-  (`set_handoff_state status=done` → archive → dashboard) even when the
+  (`set_handoff_state status=done` → archive) even when the
   worktree pointer is already stale.
 
 ## Restore: owner repo wrongly bare (`core.bare=true` leak)

@@ -202,7 +202,7 @@ def _primary_checkout_root() -> str:
     return ""
 
 
-def _venv_python(repo_root: str | None = None) -> str:
+def _venv_python(repo_root: str | None = None, *, primary_root: str | None = None) -> str:
     """First existing project-venv interpreter, or "" if none found.
 
     Probes, in order: the git toplevel's ``.venv`` then the primary
@@ -210,19 +210,29 @@ def _venv_python(repo_root: str | None = None) -> str:
     and within each both POSIX (``bin/python``) and Windows
     (``Scripts/python.exe``) layouts.
     """
-    roots: list[str] = []
+
+    def in_checkout(base: str) -> str:
+        if base:
+            for rel in (("bin", "python"), ("Scripts", "python.exe")):
+                candidate = os.path.join(base, ".venv", *rel)
+                if os.path.exists(candidate):
+                    return candidate
+        return ""
+
     root = repo_root if repo_root is not None else _git_repo_root()
-    if root:
-        roots.append(root)
+    candidate = in_checkout(root)
+    if candidate:
+        return candidate
+    # Only the venv fallback can reuse a paired probe. Origin verification
+    # independently derives its trust anchors from the hook's directory.
+    if primary_root is not None:
+        try:
+            if os.getcwd() == root:
+                return in_checkout(primary_root) if primary_root != root else ""
+        except OSError:
+            pass
     primary = _primary_checkout_root()
-    if primary and primary not in roots:
-        roots.append(primary)
-    for base in roots:
-        for rel in (("bin", "python"), ("Scripts", "python.exe")):
-            candidate = os.path.join(base, ".venv", *rel)
-            if os.path.exists(candidate):
-                return candidate
-    return ""
+    return in_checkout(primary) if primary != root else ""
 
 
 # Package-mode tool interpreters, probed in ``_launch_python.sh`` order.
@@ -457,6 +467,8 @@ def _package_tool_python() -> str:
 def _deps_python_candidate(
     repo_root: str | None = None,
     origin_probe_timeout_seconds: float | None = None,
+    *,
+    primary_root: str | None = None,
 ) -> str:
     """The guarded hook interpreter; "" means the current one.
 
@@ -469,7 +481,10 @@ def _deps_python_candidate(
     the chosen venv or from the current interpreter is not trusted; nothing is
     loaded from it, so the hook's own import of it fails.
     """
-    venv = _venv_python() if repo_root is None else _venv_python(repo_root)
+    if primary_root is None:
+        venv = _venv_python() if repo_root is None else _venv_python(repo_root)
+    else:
+        venv = _venv_python(repo_root, primary_root=primary_root)
     if venv or _hooks_in_source_checkout():
         with contextlib.suppress(HookDepsMissing):
             _guard_current_hook(
@@ -591,7 +606,7 @@ print(json.dumps({
 """
 
 
-def _workbay_import_names(path: Path, hooks_root: Path) -> set[str]:
+def _workbay_import_names(paths: list[Path], hooks_root: Path) -> set[str]:
     """Follow imports from the hook being launched and collect workbay roots."""
     aliases: dict[str, Path] = {}
     if hooks_root.is_dir():
@@ -606,7 +621,7 @@ def _workbay_import_names(path: Path, hooks_root: Path) -> set[str]:
                 if len(parts) == 1:
                     aliases.setdefault(parts[0], candidate)
 
-    work = [path]
+    work = list(paths)
     visited: set[Path] = set()
     names: set[str] = set()
     while work:
@@ -696,10 +711,8 @@ def _current_hook_import_names(repo_root: str | None = None) -> set[str]:
         return set()
     root = Path(repo_root).resolve() if repo_root else Path(_git_repo_root() or "").resolve()
     hooks_root = root / "scripts" / "hooks"
-    names: set[str] = set()
-    for path in candidates:
-        names.update(_workbay_import_names(path, hooks_root))
-    return names
+    # The wrapper and handler share one alias index and visited set.
+    return _workbay_import_names(candidates, hooks_root)
 
 
 def _git_from_dir(cwd: str, *args: str) -> str:
@@ -734,16 +747,17 @@ def _hook_checkout_anchors() -> tuple[str, ...]:
     if cached is not None:
         return cached
     interp_dir = str(Path(__file__).resolve().parent)
-    found: list[str] = []
-    toplevel = _git_from_dir(interp_dir, "rev-parse", "--show-toplevel")
-    if toplevel:
-        found.append(str(Path(toplevel).resolve()))
-    common = _git_from_dir(interp_dir, "rev-parse", "--path-format=absolute", "--git-common-dir")
-    if common:
-        primary = str(Path(common).resolve().parent)
-        if primary not in found:
-            found.append(primary)
-    _HOOK_ANCHOR_CACHE = tuple(found)
+    # Ask Git for both paths in one process. Reject ambiguous records (for
+    # example, a newline in a path) instead of accepting a partial trust root.
+    paths = _git_from_dir(
+        interp_dir, "rev-parse", "--show-toplevel", "--path-format=absolute", "--git-common-dir"
+    ).splitlines()
+    if len(paths) != 2 or not all(Path(path).is_absolute() for path in paths):
+        _HOOK_ANCHOR_CACHE = ()
+    else:
+        toplevel, common = map(Path, paths)
+        linked, primary = str(toplevel.resolve()), str(common.resolve().parent)
+        _HOOK_ANCHOR_CACHE = (linked,) if linked == primary else (linked, primary)
     return _HOOK_ANCHOR_CACHE
 
 
@@ -1166,7 +1180,7 @@ def _deps_present() -> bool:
     return True
 
 
-def resolve_deps_python(repo_root: str | None = None) -> str:
+def resolve_deps_python(repo_root: str | None = None, *, primary_root: str | None = None) -> str:
     """Return an interpreter that carries the workbay deps.
 
     For hooks that run the stack in a *subprocess* (no re-exec -- safe for
@@ -1176,7 +1190,15 @@ def resolve_deps_python(repo_root: str | None = None) -> str:
     workbay tool interpreter that carries the hook's packages stands in for a
     missing venv. Fall back to the current interpreter only when neither exists.
     """
-    candidate = _deps_python_candidate(repo_root)
+    # Use one cwd snapshot for venv discovery and the handler import scan.
+    # Trust anchors are independently resolved from the hook file below.
+    if repo_root is None:
+        repo_root = _git_repo_root()
+    candidate = (
+        _deps_python_candidate(repo_root)
+        if primary_root is None
+        else _deps_python_candidate(repo_root, primary_root=primary_root)
+    )
     if candidate and os.path.abspath(candidate) != os.path.abspath(sys.executable):
         return candidate
     if _deps_present():

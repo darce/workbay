@@ -53,6 +53,15 @@ class _SemanticFailure(RuntimeError):
         self.reason = reason
 
 
+def _embedding_import_skip_reason(exc: BaseException) -> str | None:
+    if not isinstance(exc, ImportError):
+        return None
+    root_pkg = (exc.name or "").split(".", 1)[0]
+    if root_pkg in {"numpy", "onnxruntime", "tokenizers"}:
+        return f"embeddings_extra_not_installed:{root_pkg}"
+    return None
+
+
 def _result(
     *,
     status: str,
@@ -418,7 +427,8 @@ class _DeadlineEmbeddingAdapter:
         try:
             import numpy as np  # noqa: PLC0415
         except ImportError as exc:
-            raise _SemanticFailure("embeddings_extra_not_installed:numpy") from exc
+            reason = _embedding_import_skip_reason(exc) or "embeddings_extra_not_installed:numpy"
+            raise _SemanticFailure(reason) from exc
 
         remaining = self._deadline - time.monotonic()
         request_budget = remaining - _MIN_EMBED_RESERVE_SECONDS
@@ -427,7 +437,8 @@ class _DeadlineEmbeddingAdapter:
         try:
             vectors = self._client.embed(texts, deadline_seconds=request_budget)
         except Exception as exc:  # noqa: BLE001 - map adapter faults to typed degradation
-            raise _SemanticFailure("semantic_embedding_unavailable") from exc
+            reason = _embedding_import_skip_reason(exc) or "semantic_embedding_unavailable"
+            raise _SemanticFailure(reason) from exc
         if isinstance(vectors, self._unavailable_type):
             reason = str(getattr(vectors, "reason", "unavailable"))
             raise _SemanticFailure(f"semantic_embedding_{reason}")
@@ -449,6 +460,10 @@ def _ensure_client_ready(client: Any, *, deadline: float, unavailable_type: type
     if callable(ping):
         try:
             ready = ping(timeout_seconds=min(0.25, max(0.01, remaining)))
+        except ImportError as exc:
+            if (reason := _embedding_import_skip_reason(exc)) is None:
+                raise
+            raise _SemanticFailure(reason) from exc
         except Exception:  # noqa: BLE001 - startup path below returns a typed result
             ready = False
         if ready is True:
@@ -465,7 +480,8 @@ def _ensure_client_ready(client: Any, *, deadline: float, unavailable_type: type
     try:
         unavailable = client.ensure_started()
     except Exception as exc:  # noqa: BLE001 - startup errors are typed below
-        raise _SemanticFailure("semantic_embedding_startup_failed") from exc
+        reason = _embedding_import_skip_reason(exc) or "semantic_embedding_startup_failed"
+        raise _SemanticFailure(reason) from exc
     if unavailable is not None:
         reason = str(getattr(unavailable, "reason", "startup_failed"))
         raise _SemanticFailure(f"semantic_embedding_{reason}")
@@ -614,52 +630,53 @@ def build_lane_semantic_context(
             raise _SemanticFailure("semantic_deadline")
         try:
             components = _load_service_components()
-        except ImportError as exc:
-            if getattr(exc, "name", None) != "numpy":
-                raise
-            raise _SemanticFailure("embeddings_extra_not_installed:numpy") from exc
-        remaining = deadline - time.monotonic()
-        if remaining <= _MIN_PACKET_RESERVE_SECONDS:
-            raise _SemanticFailure("semantic_deadline")
-        startup_cap = min(_MAX_STARTUP_SECONDS, remaining - _MIN_PACKET_RESERVE_SECONDS)
-        with _canonical_embedding_env(Path(runtime.workspace_root), deadline=deadline):
-            client = components.EmbeddingClient(
-                state_dir=runtime.state_dir,
-                load_timeout_seconds=startup_cap,
+            remaining = deadline - time.monotonic()
+            if remaining <= _MIN_PACKET_RESERVE_SECONDS:
+                raise _SemanticFailure("semantic_deadline")
+            startup_cap = min(_MAX_STARTUP_SECONDS, remaining - _MIN_PACKET_RESERVE_SECONDS)
+            with _canonical_embedding_env(Path(runtime.workspace_root), deadline=deadline):
+                client = components.EmbeddingClient(
+                    state_dir=runtime.state_dir,
+                    load_timeout_seconds=startup_cap,
+                )
+                _ensure_client_ready(client, deadline=deadline, unavailable_type=components.SidecarUnavailable)
+            provider = _DeadlineEmbeddingAdapter(
+                client,
+                deadline=deadline,
+                unavailable_type=components.SidecarUnavailable,
             )
-            _ensure_client_ready(client, deadline=deadline, unavailable_type=components.SidecarUnavailable)
-        provider = _DeadlineEmbeddingAdapter(
-            client,
-            deadline=deadline,
-            unavailable_type=components.SidecarUnavailable,
-        )
 
-        config = components.ReinjectionConfig.from_env()
-        requested_budget = (
-            config.refresh_budget_chars if semantic_content_budget_chars is None else semantic_content_budget_chars
-        )
-        try:
-            content_budget = max(0, min(_MAX_CONTEXT_CHARS, int(requested_budget)))
-        except (TypeError, ValueError, OverflowError):
-            content_budget = min(_MAX_CONTEXT_CHARS, int(config.refresh_budget_chars))
-        texts = _visible_texts(
-            task_ref=resolved_ref,
-            lane_id=lane_id,
-            objective=objective,
-            declared_file_anchors=declared_file_anchors,
-            anchor_texts=anchor_texts,
-        )
-        if not texts:
-            raise _SemanticFailure("semantic_anchor_unavailable")
-        packet = components.build_semantic_reinjection_packet(
-            conn,
-            task_ref=resolved_ref,
-            provider=provider,
-            persisted_anchor=None,
-            visible_texts=texts,
-            semantic_content_budget_chars=content_budget,
-            config=config,
-        )
+            config = components.ReinjectionConfig.from_env()
+            requested_budget = (
+                config.refresh_budget_chars if semantic_content_budget_chars is None else semantic_content_budget_chars
+            )
+            try:
+                content_budget = max(0, min(_MAX_CONTEXT_CHARS, int(requested_budget)))
+            except (TypeError, ValueError, OverflowError):
+                content_budget = min(_MAX_CONTEXT_CHARS, int(config.refresh_budget_chars))
+            texts = _visible_texts(
+                task_ref=resolved_ref,
+                lane_id=lane_id,
+                objective=objective,
+                declared_file_anchors=declared_file_anchors,
+                anchor_texts=anchor_texts,
+            )
+            if not texts:
+                raise _SemanticFailure("semantic_anchor_unavailable")
+            packet = components.build_semantic_reinjection_packet(
+                conn,
+                task_ref=resolved_ref,
+                provider=provider,
+                persisted_anchor=None,
+                visible_texts=texts,
+                semantic_content_budget_chars=content_budget,
+                config=config,
+            )
+        except ImportError as exc:
+            reason = _embedding_import_skip_reason(exc)
+            if reason is None:
+                raise
+            raise _SemanticFailure(reason) from exc
         if time.monotonic() >= deadline:
             raise _SemanticFailure("semantic_deadline")
         lines, provenance, reason = _packet_lines(packet, max_chars=content_budget)

@@ -29,6 +29,7 @@ import sys
 import time
 import zlib
 from pathlib import Path
+from typing import NamedTuple
 
 # internal: WORKBAY_* is the primary bypass name per the Tier-4
 # env-var convention; the ALT_* form remains a deprecated legacy fallback.
@@ -413,6 +414,74 @@ def _repo_root() -> Path | object:
     return Path(proc.stdout.strip() or ".")
 
 
+class _Checkout(NamedTuple):
+    root: Path
+    verified_branch: str | None = None
+
+
+def _probe_checkout(directory: Path) -> _Checkout | object | None:
+    """Read the toplevel and attached branch from one Git start when possible."""
+    timeout = _probe_timeout(_REPO_ROOT_TIMEOUT_CAP)
+    if timeout <= 0:
+        return None
+    try:
+        proc = subprocess.run(
+            [
+                "git", "rev-parse", "--path-format=absolute", "--git-path", "HEAD",
+                "--show-toplevel", "--is-inside-work-tree",
+                "--symbolic-full-name", "--revs-only", "HEAD",
+            ],
+            cwd=_payload_workdir,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return _COULD_NOT_DETERMINE
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return None
+    # The work-tree flag separates the two paths from the optional ref (Git
+    # may omit it for an unborn HEAD). Extra lines make the framing ambiguous.
+    lines = proc.stdout.removesuffix("\n").split("\n")
+    if lines[-1] in ("true", "false"):
+        lines.append("")
+    if proc.returncode != 0 or len(lines) != 4:
+        return None
+    head, top, inside, ref = lines
+    if inside != "true" or not Path(head).is_absolute() or not Path(top).is_absolute():
+        return None
+    root = Path(top.strip())
+    # The legacy branch probe runs at the root. Reuse only when Git was
+    # invoked in that exact directory, including with Git's inherited env.
+    if directory != root or top != top.strip() or not ref.startswith("refs/heads/"):
+        return _Checkout(root)
+    # rev-parse can DWIM a revision named HEAD. Require the Git-selected
+    # HEAD file to corroborate the direct ref before using it as a branch.
+    # Detached, symbolic chains and unfamiliar layouts use branch --show-current.
+    try:
+        expected = os.fsencode(f"ref: {ref}\n")
+        fd = os.open(head, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as stream:
+            if stat.S_ISREG(os.fstat(stream.fileno()).st_mode) and stream.read(len(expected) + 1) == expected:
+                return _Checkout(root, ref.removeprefix("refs/heads/"))
+    except (OSError, ValueError):
+        pass
+    return _Checkout(root)
+
+
+def _checkout(*, probe_branch: bool = True) -> _Checkout | object:
+    if probe_branch and (directory := _safe_cwd()) is not None and directory.is_absolute():
+        snapshot = _probe_checkout(directory)
+        if snapshot is not None:
+            return snapshot
+    root = _repo_root()
+    if root is _COULD_NOT_DETERMINE:
+        return root
+    assert isinstance(root, Path)
+    return _Checkout(root)
+
+
 def _session_checkout(repo_root: Path) -> tuple[Path, str | None] | object | None:
     """``(root, branch)`` of the hook's own cwd when the payload chose another checkout.
 
@@ -427,20 +496,29 @@ def _session_checkout(repo_root: Path) -> tuple[Path, str | None] | object | Non
     global _payload_workdir
     if _payload_workdir is None:
         return None
+    # The first root probe already ran in this exact directory. Never
+    # infer equality from a shared parent or a shared Git common dir.
+    try:
+        if _payload_workdir == Path.cwd():
+            return None
+    except OSError:
+        return _COULD_NOT_DETERMINE
     selected, _payload_workdir = _payload_workdir, None
     try:
-        root = _repo_root()
+        checkout = _checkout()
     finally:
         _payload_workdir = selected
-    if root is _COULD_NOT_DETERMINE:
+    if checkout is _COULD_NOT_DETERMINE:
         return _COULD_NOT_DETERMINE
-    assert isinstance(root, Path)
+    assert isinstance(checkout, _Checkout)
+    root = checkout.root
     try:
         if root.resolve(strict=False) == repo_root.resolve(strict=False):
             return None
     except OSError:
         pass
-    return root, _current_branch(root)
+    branch = checkout.verified_branch
+    return root, branch if branch is not None else _current_branch(root)
 
 
 def _anchored_command(command: str) -> str:
@@ -1111,10 +1189,11 @@ def _main() -> int:
     # [SECD-03]; exec_command payloads are guarded exactly like Bash [SECD-05].
     call = _shell_tool_payload().extract_shell_call(payload)
     _payload_workdir = call.workdir if call is not None else None
-    repo_root = _repo_root()
-    if repo_root is _COULD_NOT_DETERMINE:
+    checkout = _checkout(probe_branch=call is not None)
+    if checkout is _COULD_NOT_DETERMINE:
         return _repo_root_could_not_determine()
-    assert isinstance(repo_root, Path)
+    assert isinstance(checkout, _Checkout)
+    repo_root = checkout.root
 
     try:
         from _protocol import validate_event  # type: ignore[import-not-found]
@@ -1134,7 +1213,9 @@ def _main() -> int:
     # Probe branch BEFORE the switch path can spend the entire deadline, so a
     # single hung checkout intent cannot starve the write-scan gate into a
     # silent skip [RES-03][D1].
-    branch = _current_branch(repo_root)
+    branch = checkout.verified_branch
+    if branch is None:
+        branch = _current_branch(repo_root)
     session = _session_checkout(repo_root)
     if session is _COULD_NOT_DETERMINE:
         return _repo_root_could_not_determine()

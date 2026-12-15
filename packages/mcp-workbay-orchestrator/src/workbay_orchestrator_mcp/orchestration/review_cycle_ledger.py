@@ -12,14 +12,14 @@ proposal decisions, enforce returned routes/scope, and cover common submit|build
 plus run_offload_pass exactly once. No caller threshold arguments are accepted.
 Proposal files are JSON: rule_ids: nonempty list[str], change_from_previous:
 nonempty str. Their bytes, digest, pin and correction are retained. Effective
-infrastructure stops leave the correction and exact-round grant available for
-retry. Runtime alone asserts Claude exhaustion at construction; this module
-never chooses a fallback.
+infrastructure stops leave the correction and refunded grant available for
+retry, including when the next round shifts. Runtime alone asserts Claude
+exhaustion at construction; this module never chooses a fallback.
 
 Kinds: ``implement`` (source), ``gate`` (merge judgment) and ``analysis``, a
 read-only classification/diagnosis role whose native consumer must refuse any
 source or HEAD change. Analysis charges its own kind and never touches the
-subject's fix, gate or repeated state. Only an exact-round operator grant can
+subject's fix, gate or repeated state. Only a usable operator grant can
 clear a stored terminal flag, for any kind. Analysis is never a source pass or
 budget forgiveness. Routes below apply to new rows only; a
 replay returns the stored row, so historical ``required_route`` is immutable.
@@ -61,23 +61,14 @@ them. Decode accepts such ledgers unchanged and fails closed on a malformed,
 duplicated or out-of-range issuance value (SECD-05; GRPH-14 lineage).
 
 Bounded convergence (Decision #54217) is an opt-in breaker on
-``TrustedPolicy.convergence``; ``None`` keeps every decision and row byte-equal
-(API-09) and the breaker never enters ``binding()``. It may stand in for the
-exact-round operator grant of ONE kind only: an ``implement`` continuation
-above its approval threshold. Gate rounds never admit themselves (a judge
-cannot vouch for its own continuation) and analysis keeps the standard policy,
-so neither consumes gate evidence. The breaker admits only strict progress
-between the subject's two latest judged gates, ``P_r`` a proper subset of
-``P_r-1`` (every remaining blocker was already open and at least one closed),
-under the trusted round ceiling and spend cap. New fingerprints are bloat, or
-oscillation when an earlier judged gate already held them; both are terminal
-trips that set the subject's ``terminal`` flag, which only an exact-round
-operator grant clears. An equal set stalls. Evidence is fresh only when the
-latest charged source round settled strictly between the two gates and the
-newer gate was reserved after that settlement; one gate pair admits at most one
-charged round (OPS-70). A terminal subject, a pending gate, an incomparable
-fingerprint format and any invalid spend observation all fail closed to the
-ordinary grant (SECD-05).
+``TrustedPolicy.convergence`` and stays outside ``binding()`` (API-09). A fix
+above its approval threshold needs a shrinking blocker set from the two
+latest judged gates. Introduced blockers require remediation hunk proof.
+Bloat, oscillation, and new escape hatch blockers set the subject's terminal
+flag. Only a usable operator grant clears it. Automatic verification
+requires a fresh settled fix and can charge one gate per fix. The trusted
+round ceiling and optional spend cap apply to both. Analysis always follows
+its own approval policy.
 
 D1 and release0173 remain integration prerequisites. No handoff DB/history reads,
 model spawning, severity classification, or live infinite-loop enforcement here.
@@ -96,10 +87,13 @@ import shlex
 import tempfile
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from typing import Callable, Iterable
 
 from workbay_orchestrator_mcp.orchestration.pass_outcome_class import PassOutcomeClass, classify_pass_outcome
+
+from .review_cycle_grant_policy import select_usable_grant
 
 
 def _encoded(value: object) -> bytes:
@@ -383,12 +377,12 @@ def _canonical_effort(effort: object) -> bool:
 #: that execute it). A gate route meets the floor only on a listed backend at
 #: or above the minimum effort (Canon v0.31.1 ARCH-13: the gate role, not the
 #: file shape, decides admission). ``claude-opus-5-5-high`` is admitted only on
-#: ``agy-remote`` and only when a gate turn explicitly requests it: floor
-#: policies bind ``allowed_routes[0]`` when unrequested, so the committed
-#: config lists it last (SECD-05 fail-safe default, API-09 add-don't-change).
+#: ``agy-remote`` by policies that explicitly enable it. The committed policy
+#: still binds ``allowed_routes[0]`` for unrequested gates.
 GATE_ROUTE_FLOOR: dict[str, tuple[str, frozenset[str]]] = {
     "claude-fable-5-2": ("high", frozenset({"claude-remote"})),
     "gpt-6.2-astra": ("xhigh", frozenset({"codex-remote"})),
+    "gpt-6.3-astra": ("high", frozenset({"codex-remote"})),
     "claude-opus-5-5-high": ("high", frozenset({"agy-remote"})),
 }
 
@@ -441,20 +435,27 @@ CONVERGENCE_SCHEMA = "workbay/review-cycle-convergence@1"
 CONVERGENCE_ADMIT = "admit_auto"
 CONVERGENCE_TRIP = "trip"
 #: Trips that set the subject's ``terminal`` flag (Decision #54217).
-CONVERGENCE_TERMINAL_REASONS = frozenset({"non_shrinking_bloat", "oscillating"})
+CONVERGENCE_TERMINAL_REASONS = frozenset({"non_shrinking_bloat", "oscillating", "escape_hatch_new_blocker"})
 
 
 def _finite_number(value: object) -> bool:
-    return type(value) in (int, float) and math.isfinite(value)
+    try:
+        return type(value) in (int, float) and math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _valid_spend(value: object) -> bool:
+    return _finite_number(value) and value >= 0
 
 
 @dataclass(frozen=True)
 class ConvergencePolicy:
     """Trusted bounds for the convergence breaker, never read from a request.
 
-    ``round_ceiling`` is the highest ``implement`` round number the breaker may
-    admit; ``spend_cap_usd`` (optional) is the subject's cumulative spend at or
-    beyond which no further round is auto-admitted.
+    ``round_ceiling`` is the highest round number the breaker may admit.
+    ``spend_cap_usd`` (optional) is the subject's cumulative spend at or beyond
+    which no further round is auto-admitted.
     """
 
     round_ceiling: int
@@ -476,6 +477,20 @@ def _fingerprint_set(values: object) -> frozenset[str] | None:
     return frozenset(items)
 
 
+def _convergence_bound_reason(
+    round_number: int, policy: ConvergencePolicy, spend_usd: object, prior_spend_usd: float | None,
+) -> str | None:
+    if type(round_number) is not int or round_number > policy.round_ceiling:
+        return "ceiling_reached"
+    if not _valid_spend(spend_usd):
+        return "invalid_spend_usd" if spend_usd is not None or policy.spend_cap_usd is not None else None
+    if prior_spend_usd is not None and spend_usd < prior_spend_usd:
+        return "spend_usd_regressed"
+    if policy.spend_cap_usd is not None and spend_usd >= policy.spend_cap_usd:
+        return "spend_cap_exceeded"
+    return None
+
+
 def evaluate_convergence_progress(
     previous: Iterable[str],
     current: Iterable[str],
@@ -486,26 +501,24 @@ def evaluate_convergence_progress(
     comparable: bool = True,
     earlier: Iterable[str] = (),
     prior_spend_usd: float | None = None,
+    in_remediation_hunk: Iterable[str] = (),
+    escape_hatch: Iterable[str] = (),
+    unanchored: Iterable[str] = (),
 ) -> dict:
     """Classify one judged-gate transition ``previous -> current``; pure, no I/O.
 
-    Only a proper subset (``current < previous``, nonempty) may return
-    ``admit_auto``, and only under the ceiling and spend cap. Any fingerprint
-    absent from ``previous`` trips terminally: ``oscillating`` when an
-    ``earlier`` judged gate held it, else ``non_shrinking_bloat``. An equal set
-    or an incomparable format is ``stalled``; an empty ``current`` leaves
-    nothing to fix. Spend must be a finite non-negative number that never
-    falls below the subject's recorded observation, and is required whenever
-    a cap is configured.
+    A nonempty shrink may admit a round within the ceiling and spend cap.
+    Introduced blockers require hunk proof. Returning blockers, escape hatches,
+    and introduced blockers outside the proven shrink trip terminally.
     """
     prev, curr = _fingerprint_set(previous), _fingerprint_set(current)
+    in_hunk, esc, unanch = map(_fingerprint_set, (in_remediation_hunk, escape_hatch, unanchored))
     older = _fingerprint_set(earlier) or frozenset()
-    valid_spend = _finite_number(spend_usd) and spend_usd >= 0
     record = {
         "schema": CONVERGENCE_SCHEMA,
         "round": round_number,
         "round_ceiling": policy.round_ceiling,
-        "spend_usd": spend_usd if valid_spend else None,
+        "spend_usd": spend_usd if _valid_spend(spend_usd) else None,
         "spend_cap_usd": policy.spend_cap_usd,
     }
 
@@ -513,26 +526,29 @@ def evaluate_convergence_progress(
         return {**record, "verdict": verdict, "reason": reason,
                 "terminal_trip": reason in CONVERGENCE_TERMINAL_REASONS}
 
-    if not comparable or prev is None or curr is None:
+    if not comparable or prev is None or curr is None or in_hunk is None or esc is None or unanch is None:
         return decide(CONVERGENCE_TRIP, "stalled")
+    introduced = curr - prev
     record.update(previous_count=len(prev), current_count=len(curr),
-                  resolved=sorted(prev - curr), introduced=sorted(curr - prev))
-    if curr - prev:
-        return decide(CONVERGENCE_TRIP, "oscillating" if (curr - prev) & older else "non_shrinking_bloat")
-    if not curr:
+                  resolved=sorted(prev - curr), introduced=sorted(introduced))
+    progress_reason = "strict_progress"
+    if introduced:
+        eligible_in_hunk = in_hunk - esc - unanch
+        record["in_remediation_hunk"] = sorted(introduced & eligible_in_hunk)
+        if introduced & older:
+            return decide(CONVERGENCE_TRIP, "oscillating")
+        if introduced & esc:
+            return decide(CONVERGENCE_TRIP, "escape_hatch_new_blocker")
+        if len(curr) >= len(prev) or not introduced <= eligible_in_hunk:
+            return decide(CONVERGENCE_TRIP, "non_shrinking_bloat")
+        progress_reason = "shrinking_in_hunk_progress"
+    elif not curr:
         return decide(CONVERGENCE_TRIP, "no_open_blockers")
-    if curr == prev:
+    elif curr == prev:
         return decide(CONVERGENCE_TRIP, "stalled")
-    # Here curr < prev: strict progress. Bounds decide whether it is automatic.
-    if type(round_number) is not int or round_number > policy.round_ceiling:
-        return decide(CONVERGENCE_TRIP, "ceiling_reached")
-    if not valid_spend and (spend_usd is not None or policy.spend_cap_usd is not None):
-        return decide(CONVERGENCE_TRIP, "invalid_spend_usd")
-    if valid_spend and prior_spend_usd is not None and spend_usd < prior_spend_usd:
-        return decide(CONVERGENCE_TRIP, "spend_usd_regressed")
-    if policy.spend_cap_usd is not None and spend_usd >= policy.spend_cap_usd:
-        return decide(CONVERGENCE_TRIP, "spend_cap_exceeded")
-    return decide(CONVERGENCE_ADMIT, "strict_progress")
+
+    reason = _convergence_bound_reason(round_number, policy, spend_usd, prior_spend_usd)
+    return decide(CONVERGENCE_TRIP, reason) if reason else decide(CONVERGENCE_ADMIT, progress_reason)
 
 
 @dataclass(frozen=True)
@@ -845,22 +861,17 @@ def subject_accounting(data: dict, subject_branch: str, policy: TrustedPolicy) -
     """Read-only view of what the fold implies for the subject's next reservation."""
     rows = [row for row in data["rows"].values() if row["subject_branch"] == subject_branch]
     charged = {
-        kind: sum(
-            1
-            for row in rows
-            if row["kind"] == kind
-            and row["decision"] == "reserved"
-            and effective_outcome_class(data, row) != PassOutcomeClass.INFRA_STOP.value
-        )
+        kind: sum(1 for row in rows if row["kind"] == kind and _charged(data, row))
         for kind in sorted(KINDS)
     }
     state = data["subjects"].get(subject_branch) or {}
     number = charged["implement"] + 1
     threshold = policy.threshold("implement")
+    fixes = _subject_fixes(data, subject_branch)
     return {
         "charged_rows": charged,
-        "fixes": _subject_fixes(data, subject_branch),
-        "fixes_fold": _subject_fixes(data, subject_branch),
+        "fixes": fixes,
+        "fixes_fold": fixes,
         "continuation": state.get("continuation"),
         "repeated": state.get("repeated", False),
         "terminal": state.get("terminal", False),
@@ -1047,6 +1058,29 @@ def _charged(data: dict, row: dict) -> bool:
     return row["decision"] == "reserved" and effective_outcome_class(data, row) != PassOutcomeClass.INFRA_STOP.value
 
 
+def _prior_convergence_spend(rows: list[dict]) -> float | None:
+    # Every recorded observation counts, including trips.
+    observed = [row["convergence"].get("spend_usd") for row in rows if isinstance(row.get("convergence"), dict)]
+    return max((spend for spend in observed if _valid_spend(spend)), default=None)
+
+
+def _judged_gate_progress(
+    gates: list[dict], number: int, policy: ConvergencePolicy, spend_usd: object, prior_spend_usd: float | None,
+) -> dict:
+    previous, latest = (gate["completion"] for gate in gates[-2:])
+    has_legacy = "legacy_blocking_fingerprints" in latest
+    earlier = [value for gate in gates[:-2] if ("legacy_blocking_fingerprints" in gate["completion"]) == has_legacy
+               for value in gate["completion"]["blocking_fingerprints"]]
+    return evaluate_convergence_progress(
+        previous["blocking_fingerprints"], latest["blocking_fingerprints"],
+        round_number=number, policy=policy, spend_usd=spend_usd, prior_spend_usd=prior_spend_usd,
+        comparable=("legacy_blocking_fingerprints" in previous) == has_legacy, earlier=earlier,
+        in_remediation_hunk=latest.get("in_remediation_hunk_fingerprints", ()),
+        escape_hatch=latest.get("escape_hatch_fingerprints", ()),
+        unanchored=latest.get("unanchored_fingerprints", ()),
+    )
+
+
 def _convergence_decision(data: dict, subject: str, number: int, policy: ConvergencePolicy, spend_usd: object) -> dict:
     """Bind the breaker to fresh, unconsumed judged-gate evidence (OPS-70), then classify it.
 
@@ -1086,23 +1120,69 @@ def _convergence_decision(data: dict, subject: str, number: int, policy: Converg
     watermark = latest.get("settlement_watermark")
     if type(watermark) is not int or watermark < fix["settled_sequence"]:
         return no_evidence("gate_reserved_before_source_settled")
-    recorded = [row for row in rows if isinstance(row.get("convergence"), dict)]
     if any(row["convergence"].get("verdict") == CONVERGENCE_ADMIT
            and row["convergence"].get("gate_dispatch_ids") == base["gate_dispatch_ids"]
-           and _charged(data, row) for row in recorded):
+           and _charged(data, row) for row in rows if isinstance(row.get("convergence"), dict)):
         return no_evidence("gate_pair_consumed")
-    legacy = "legacy_blocking_fingerprints" in latest["completion"]
-    earlier = [value for row in gates[:-2] if ("legacy_blocking_fingerprints" in row["completion"]) == legacy
-               for value in row["completion"]["blocking_fingerprints"]]
-    # Every recorded observation counts, even a trip's: cumulative spend never falls.
-    observed = [row["convergence"]["spend_usd"] for row in recorded if _finite_number(row["convergence"].get("spend_usd"))]
-    decision = evaluate_convergence_progress(
-        previous["completion"]["blocking_fingerprints"], latest["completion"]["blocking_fingerprints"],
-        round_number=number, policy=policy, spend_usd=spend_usd,
-        comparable=("legacy_blocking_fingerprints" in previous["completion"]) == legacy,
-        earlier=earlier, prior_spend_usd=max(observed, default=None),
-    )
+    decision = _judged_gate_progress(gates, number, policy, spend_usd, _prior_convergence_spend(rows))
     return {**decision, "gate_dispatch_ids": base["gate_dispatch_ids"], "fix_dispatch_id": fix["dispatch_id"]}
+
+
+def _paired_gate_decision(
+    data: dict, subject: str, number: int, policy: ConvergencePolicy, spend_usd: object, *, implement_threshold: int,
+) -> dict:
+    """Bind an automatic verification gate to one fresh, settled fix."""
+    rows = [row for row in data["rows"].values() if row["subject_branch"] == subject]
+    binding = {"fix_dispatch_id": None, "gate_dispatch_ids": []}
+    record = {"schema": CONVERGENCE_SCHEMA, "round": number, "round_ceiling": policy.round_ceiling,
+              "spend_usd": None, "spend_cap_usd": policy.spend_cap_usd}
+
+    def no_evidence(detail: str) -> dict:
+        return {**record, **binding, "verdict": CONVERGENCE_TRIP, "reason": "no_new_evidence",
+                "evidence_detail": detail, "terminal_trip": False}
+
+    if any(row["kind"] == "gate" and row["decision"] == "reserved"
+           and row["outcome_class"] == PassOutcomeClass.PENDING.value for row in rows):
+        return no_evidence("gate_judgment_pending")
+    sources = [row for row in rows if row["kind"] == "implement" and _charged(data, row)]
+    if not sources:
+        return no_evidence("no_charged_source_round")
+    if any(row["completion"] is None or type(row.get("settled_sequence")) is not int for row in sources):
+        return no_evidence("source_round_unsettled")
+    fix = max(sources, key=lambda row: row["settled_sequence"])
+    binding["fix_dispatch_id"] = fix["dispatch_id"]
+    if effective_outcome_class(data, fix) != PassOutcomeClass.VERDICT.value:
+        return no_evidence("source_round_unjudged")
+    fix_admitted = (fix.get("convergence") or {}).get("verdict") == CONVERGENCE_ADMIT
+    fix_granted = fix.get("operator_approval") is not None
+    if not (fix["round"] <= implement_threshold or fix_granted or fix_admitted):
+        return no_evidence("source_round_not_admitted")
+
+    charged_gates = [row for row in rows if row["kind"] == "gate" and _charged(data, row)]
+    gates = sorted((row for row in charged_gates if _judged_gate(data, row)), key=lambda row: row["settled_sequence"])
+    binding["gate_dispatch_ids"] = [gate["dispatch_id"] for gate in gates[-2:]]
+    fix_sequence = fix["settled_sequence"]
+    for row in charged_gates:
+        watermark, sequence = row.get("settlement_watermark"), row.get("settled_sequence")
+        convergence = row.get("convergence") or {}
+        if ((type(watermark) is int and watermark >= fix_sequence)
+                or (row.get("completion") is not None and type(sequence) is int and sequence > fix_sequence)
+                or (convergence.get("verdict") == CONVERGENCE_ADMIT
+                    and convergence.get("fix_dispatch_id") == fix["dispatch_id"])):
+            return no_evidence("fix_already_judged")
+    if gates and gates[-1]["settled_sequence"] >= fix_sequence:
+        return no_evidence("no_new_fix_since_last_gate")
+
+    prior_spend = _prior_convergence_spend(rows)
+    if not fix_admitted and not fix_granted and len(gates) >= 2:
+        progress = _judged_gate_progress(gates, number, policy, spend_usd, prior_spend)
+        if progress["verdict"] != CONVERGENCE_ADMIT:
+            return {**progress, **binding}
+
+    record["spend_usd"] = spend_usd if _valid_spend(spend_usd) else None
+    reason = _convergence_bound_reason(number, policy, spend_usd, prior_spend)
+    return {**record, **binding, "verdict": CONVERGENCE_TRIP if reason else CONVERGENCE_ADMIT,
+            "reason": reason or "paired_verification_gate", "terminal_trip": False}
 
 
 def _legacy_state_dir(repo: Path) -> Path:
@@ -1168,17 +1248,16 @@ class ReviewCycleLedger:
         self.repo = Path(repo).resolve() if repo is not None else None
 
     def _approval(self, data: dict, subject: str, kind: str, number: int) -> dict | None:
-        # The ledger lock serializes reservations. Only effective infrastructure
-        # stops allow retrying a used grant, and the grant bytes must still match.
-        uses: dict[str, list[dict]] = {}
-        for row in data["rows"].values():
-            if approval := row.get("operator_approval"):
-                uses.setdefault(approval["approval_id"], []).append(row)
-        return next((record for record in read_approvals(self.path.parent)
-                     if (record["subject_branch"], record["kind"], record["round"]) == (subject, kind, number)
-                     and all(row["operator_approval"] == record
-                             and effective_outcome_class(data, row) == PassOutcomeClass.INFRA_STOP.value
-                             for row in uses.get(record["approval_id"], []))), None)
+        return select_usable_grant(
+            read_approvals(self.path.parent),
+            data["rows"].values(),
+            subject=subject,
+            kind=kind,
+            number=number,
+            effective_outcome_fn=partial(effective_outcome_class, data),
+            infra_stop_value=PassOutcomeClass.INFRA_STOP.value,
+            pending_value=PassOutcomeClass.PENDING.value,
+        )
 
     def _announcement(self, data: dict, subject: str, kind: str, number: int, *, extra_legacy: int = 0,
                       convergence: dict | None = None) -> dict:
@@ -1305,6 +1384,9 @@ class ReviewCycleLedger:
                         }
                     else:
                         data = self._read(project_corrections=project_corrections)
+                        if activation:
+                            # Reopening validates the existing rollout anchor.
+                            raise _Unchanged(operation(data))
                     result = operation(data)
                     self._write(data)
                     return result
@@ -1373,7 +1455,7 @@ class ReviewCycleLedger:
         self, dispatch_id: str, subject_branch: str, kind: str, *, canon_proposal_path: Path | None = None,
         requested_route: dict | None = None,
         extra_charged_rounds: int | None = None,
-        spend_usd: float | None = None,
+        spend_usd: float | Callable[[dict], float | None] | None = None,
         _verify_close: Callable[[dict], None] | None = None,
     ) -> LedgerDecision:
         """Reserve before spawn, checking the allowance and repeated gate state.
@@ -1388,8 +1470,8 @@ class ReviewCycleLedger:
         repo's review ratchet. Analysis never counts source predecessors.
 
         ``spend_usd`` is the trusted runtime's observed cumulative spend for the
-        subject. Only the convergence breaker reads it, and only for an
-        ``implement`` round that would otherwise need an operator grant.
+        subject. An observer receives the same ledger snapshot used to decide
+        admission while the reservation lock is held.
         """
         if not dispatch_id or not subject_branch or kind not in KINDS:
             return LedgerDecision("ledger_hold", "invalid_identity")
@@ -1405,22 +1487,16 @@ class ReviewCycleLedger:
             old = data["rows"].get(dispatch_id)
             if old is not None:
                 if (old["subject_branch"], old["kind"]) != (subject_branch, kind):
-                    return LedgerDecision("ledger_hold", "dispatch_identity_mismatch")
+                    raise _Unchanged(LedgerDecision("ledger_hold", "dispatch_identity_mismatch"))
                 if (requested_route is not None and old.get("route_mode") in ROUTE_MODES
                         and not _same_bound_route(requested_route, old["required_route"])):
                     # Mid-turn downgrade/upgrade: the turn's route was bound once.
                     raise _Unchanged(LedgerDecision(
                         "ledger_hold", "review_cycle_reserved_route_immutable", copy.deepcopy(old)))
-                return LedgerDecision(old["decision"], "replay", copy.deepcopy(old))
+                raise _Unchanged(LedgerDecision(old["decision"], "replay", copy.deepcopy(old)))
             state = self._subject(data, subject_branch)
             rows = [row for row in data["rows"].values() if row["subject_branch"] == subject_branch]
-            charged = [
-                row
-                for row in rows
-                if row["kind"] == kind
-                and row["decision"] == "reserved"
-                and effective_outcome_class(data, row) != PassOutcomeClass.INFRA_STOP.value
-            ]
+            charged = [row for row in rows if row["kind"] == kind and _charged(data, row)]
             extra_legacy = 0
             if kind != "analysis":
                 if extra_charged_rounds is not None:
@@ -1453,20 +1529,22 @@ class ReviewCycleLedger:
             needs_approval = state["terminal"] or number > threshold or repeated_gate or incomparable
             approval = self._approval(data, subject_branch, kind, number) if needs_approval else None
             convergence = None
-            if (needs_approval and approval is None and self.policy.convergence is not None
-                    and kind == "implement" and number > threshold
-                    and not (state["terminal"] or repeated_gate or incomparable)):
-                # The breaker may stand in for the threshold grant only; a
-                # terminal subject or a repeated/incomparable gate never reaches it.
-                convergence = _convergence_decision(data, subject_branch, number, self.policy.convergence, spend_usd)
+            policy = self.policy.convergence
+            if (needs_approval and approval is None and policy is not None and not (state["terminal"] or incomparable)
+                    and kind in {"implement", "gate"}):
+                observed_spend = spend_usd(data) if callable(spend_usd) else spend_usd
+                if kind == "implement":
+                    convergence = _convergence_decision(data, subject_branch, number, policy, observed_spend)
+                else:
+                    convergence = _paired_gate_decision(data, subject_branch, number, policy, observed_spend,
+                                                        implement_threshold=self.policy.threshold("implement"))
             admitted = convergence is not None and convergence["verdict"] == CONVERGENCE_ADMIT
             if needs_approval and approval is None and not admitted:
                 status, reason = "approval_required", (
                     "gate_fingerprint_comparison_unavailable" if incomparable else "operator_approval_required"
                 )
                 if convergence is not None and convergence["terminal_trip"]:
-                    # Bloat/oscillation: no automatic round until an operator
-                    # grants an exact round, which alone clears the flag.
+                    # Only a usable operator grant clears a terminal trip.
                     reason = "convergence_stall"
                     state["terminal"] = True
             elif kind == "gate" and any(
@@ -1551,6 +1629,10 @@ class ReviewCycleLedger:
         blocking_fingerprints: tuple[str, ...] | None = None,
         legacy_blocking_fingerprints: tuple[str, ...] | None = None,
         provider_refusal: dict | None = None,
+        in_remediation_hunk_fingerprints: tuple[str, ...] | list[str] | None = None,
+        escape_hatch_fingerprints: tuple[str, ...] | list[str] | None = None,
+        unanchored_fingerprints: tuple[str, ...] | list[str] | None = None,
+        reviewed_head: str | None = None,
     ) -> LedgerDecision:
         """Settle actual D2 outcome; harvest supplies canonical, classified blockers.
 
@@ -1595,14 +1677,33 @@ class ReviewCycleLedger:
                 return LedgerDecision("ledger_hold", "invalid_completion")
             completion["legacy_blocking_fingerprints"] = sorted(set(legacy_blocking_fingerprints))
 
+        gate_fingerprints = {
+            "in_remediation_hunk_fingerprints": in_remediation_hunk_fingerprints,
+            "escape_hatch_fingerprints": escape_hatch_fingerprints,
+            "unanchored_fingerprints": unanchored_fingerprints,
+        }
+        blocking_set = set(completion["blocking_fingerprints"])
+        for key, values in gate_fingerprints.items():
+            if values is None:
+                continue
+            if (not isinstance(values, (tuple, list))
+                    or not all(isinstance(value, str) and value and value in blocking_set for value in values)):
+                return LedgerDecision("ledger_hold", "invalid_completion")
+            if values:
+                completion[key] = sorted(set(values))
+        if reviewed_head is not None:
+            if not isinstance(reviewed_head, str) or _GIT_ID.fullmatch(reviewed_head) is None:
+                return LedgerDecision("ledger_hold", "invalid_completion")
+            completion["reviewed_head"] = reviewed_head
+
         def operation(data):
             nonlocal classification
             actual_completion = dict(completion)
             row = data["rows"].get(dispatch_id)
             if row is None or (row["subject_branch"], row["kind"]) != (subject_branch, kind):
-                return LedgerDecision("ledger_hold", "dispatch_identity_mismatch")
+                raise _Unchanged(LedgerDecision("ledger_hold", "dispatch_identity_mismatch"))
             if row["decision"] != "reserved":
-                return LedgerDecision("ledger_hold", "dispatch_was_not_reserved")
+                raise _Unchanged(LedgerDecision("ledger_hold", "dispatch_was_not_reserved"))
             if row["completion"] is not None:
                 if proven_provider and row.get("provider_refusal") is not None:
                     # Replays use the already committed bound, never the current
@@ -1611,16 +1712,21 @@ class ReviewCycleLedger:
                         actual_completion.update(outcome="error", refusal_reason=None)
                     if any(row["provider_refusal"][key] != provider_refusal[key]
                            for key in ("stream_sha256", "message", "http_status", "error_code", "request_id")):
-                        return LedgerDecision("ledger_hold", "dispatch_outcome_mismatch")
+                        raise _Unchanged(LedgerDecision("ledger_hold", "dispatch_outcome_mismatch"))
                 if ("legacy_blocking_fingerprints" in actual_completion
                         and "legacy_blocking_fingerprints" not in row["completion"]):
                     # An exact replay of a BASE settlement uses its original format.
                     actual_completion["blocking_fingerprints"] = actual_completion.pop("legacy_blocking_fingerprints")
+                optional_evidence = (*gate_fingerprints, "reviewed_head")
+                if row["completion"].keys().isdisjoint(optional_evidence):
+                    # Older completions replay without backfilling evidence.
+                    for key in optional_evidence:
+                        actual_completion.pop(key, None)
                 if row["completion"] != actual_completion:
-                    return LedgerDecision("ledger_hold", "dispatch_outcome_mismatch")
+                    raise _Unchanged(LedgerDecision("ledger_hold", "dispatch_outcome_mismatch"))
                 raise _Unchanged(_settled_decision(row["settlement_status"], "replay", row))
             if classification == PassOutcomeClass.PENDING:
-                return LedgerDecision("pending", "actual_outcome_required", copy.deepcopy(row))
+                raise _Unchanged(LedgerDecision("pending", "actual_outcome_required", copy.deepcopy(row)))
             if proven_provider:
                 attempt = _provider_refusal_attempt(data, subject_branch, kind)
                 exhausted = attempt > PROVIDER_REFUSAL_FREE_ATTEMPTS

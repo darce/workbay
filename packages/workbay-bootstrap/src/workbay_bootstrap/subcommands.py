@@ -13,13 +13,16 @@ The CLI in ``workbay_bootstrap.cli`` is a thin argparse wrapper over these.
 from __future__ import annotations
 
 import importlib.util
+import inspect
 import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tomllib
+from collections import Counter
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -31,6 +34,13 @@ from typing import Any, Literal, Mapping
 import yaml
 from workbay_protocol import LEGACY_WORKBAY_OVERLAY_MANIFEST_NAME, RUNTIME_ROOT_DIRNAME
 from workbay_protocol.bootstrap_ledger_view import InvalidHostReceipt, InvalidLedgerShape, load_ledger_view
+from workbay_protocol.embedding_policy import (
+    OPERATOR_POLICY_FIELD,
+    EmbeddingPolicyError,
+    EmbeddingPolicyRead,
+    load_embeddings_policy,
+    require_readable_policy,
+)
 
 from workbay_bootstrap._mcp_pins import DEFAULT_MCP_SERVERS, MCP_REGISTRATION
 from workbay_bootstrap.embedding_backfill_doctor import (
@@ -46,6 +56,7 @@ from workbay_bootstrap.harnesses import (
     agy_plugin_surface_problems,
     cursor_native_surface_problems,
     plugin_activation_row,
+    state_machine_registry_harness_dirs,
     write_plugin_activation,
 )
 from workbay_bootstrap.install import (
@@ -73,6 +84,7 @@ from workbay_bootstrap.install import (
     SURFACE_CHILD_EXCLUSIONS,
     BootstrapManifestValidationError,
     _discover_plugin_override_root,
+    _gitonly_tool_embeddings_mode,
     _installed_with_codebase_graph,
     _is_literal_mcp_credential,
     _is_uvx_command,
@@ -108,6 +120,7 @@ from workbay_bootstrap.mcp_sync import (
     resolve_mcp_profile_servers,
 )
 from workbay_bootstrap.mcp_sync import _SURFACE_PATHS as _CONFIG_PATH_BY_MANAGED_SURFACE
+from workbay_bootstrap.state_machine_projection import PROJECTED_REGISTRY_RELPATH, verify_registry_projections
 from workbay_bootstrap.surfaces import surfaces_for_kind
 from workbay_bootstrap.worktree import (
     WorktreeError,
@@ -934,6 +947,7 @@ def _resolve_init_state_check_command(target: Path, spec: dict[str, Any]) -> lis
 
 
 Finding = dict[str, str]
+_EMBEDDINGS_PROJECTION_DRIFT = "embeddings_policy_projection_disagreement"
 
 
 class RepairModeError(RuntimeError):
@@ -1117,7 +1131,7 @@ def _doctor_embeddings_policy_missing(manifest: Mapping[str, object]) -> list[Fi
     """Warn when a verified embeddings receipt lacks its operator policy."""
     if manifest.get("embeddings_mode") != "verified":
         return []
-    if manifest.get("embeddings_operator_policy") is not None:
+    if manifest.get(OPERATOR_POLICY_FIELD) is not None:
         return []
     return [
         {
@@ -1130,6 +1144,50 @@ def _doctor_embeddings_policy_missing(manifest: Mapping[str, object]) -> list[Fi
             ),
         }
     ]
+
+
+def _inspect_embeddings_projection(target: Path) -> tuple[EmbeddingPolicyRead | None, Finding | None]:
+    """Read operator intent and report drift or an unreadable projection."""
+    from workbay_bootstrap.embedding_provision import EMBEDDING_ENV_REL, embeddings_projection_disagreement
+
+    try:
+        policy = require_readable_policy(load_embeddings_policy(target))
+    except (EmbeddingPolicyError, OSError) as exc:
+        return None, {
+            "kind": "embeddings_policy_unreadable",
+            "path": BOOTSTRAP_MANIFEST_NAME,
+            "severity": "warning",
+            "message": f"Cannot read the persisted embeddings operator policy ({exc}).",
+        }
+    if policy.status != "ok":
+        return policy, None
+
+    path = EMBEDDING_ENV_REL.as_posix()
+    try:
+        disagreement: dict[str, Any] | None = embeddings_projection_disagreement(target)
+    except (EmbeddingPolicyError, OSError, UnicodeError) as exc:
+        return policy, {
+            "kind": "embeddings_policy_projection_unreadable",
+            "path": path,
+            "severity": "warning",
+            "message": f"Cannot read the embeddings policy projection ({exc}).",
+        }
+    if disagreement is None:
+        return policy, None
+
+    keys = disagreement["keys"]
+    return policy, {
+        "kind": _EMBEDDINGS_PROJECTION_DRIFT,
+        "path": path,
+        "severity": "warning",
+        "message": (
+            f"Embedding settings differ from persisted operator policy for {', '.join(keys)}. "
+            "Run `workbay repair` to re-derive the settings."
+        ),
+        "policy_revision": disagreement["policy_revision"],
+        "projected_revision": disagreement["projected_revision"],
+        "keys": keys,
+    }
 
 
 def _doctor_consumer_venv_stack(target: Path, manifest: Mapping[str, object]) -> list[Finding]:
@@ -1285,10 +1343,40 @@ def _gitonly_mcp_tools_step_needs_repair(step: object) -> bool:
     return status == "failed" and step.get("criticality") == "abort"
 
 
+def _repair_embeddings_mode(target: Path, policy: EmbeddingPolicyRead) -> str:
+    """Honor a disabled install receipt before considering operator policy."""
+    if policy.embeddings_mode == "disabled":
+        return "disabled"
+    if policy.status == "ok":
+        return "disabled" if policy.embeddings_policy == "off" else "verified"
+    return _gitonly_tool_embeddings_mode(target, "unspecified")
+
+
+def _install_repair_options(
+    retry: Callable[..., tuple[list[Finding], list[Finding]]], *, no_embeddings: bool
+) -> dict[str, bool]:
+    """Keep legacy three-argument retries callable during a one-run opt-out."""
+    if not no_embeddings:
+        return {}
+    parameters = inspect.signature(retry).parameters.values()
+    if any(
+        param.kind is inspect.Parameter.VAR_KEYWORD
+        or (
+            param.name == "no_embeddings"
+            and param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        )
+        for param in parameters
+    ):
+        return {"no_embeddings": True}
+    return {}
+
+
 def _repair_deferred_install_steps(
     target: Path,
     manifest: dict[str, object],
     mcp_servers: Mapping[str, Mapping[str, Any]] | None,
+    *,
+    no_embeddings: bool = False,
 ) -> tuple[list[Finding], list[Finding]]:
     """Retry receipt-marked deferred (and gitonly failed+abort) install steps.
 
@@ -1438,7 +1526,9 @@ def _repair_deferred_install_steps(
                 "or front-door uv-receipt pin"
             )
         else:
-            embeddings_mode = str(manifest.get("embeddings_mode") or "unspecified")
+            embeddings_mode = "disabled"
+            if not no_embeddings:
+                embeddings_mode = _repair_embeddings_mode(target, load_embeddings_policy(target))
             try:
                 installed = _install_gitonly_mcp_tools(
                     target,
@@ -1540,6 +1630,8 @@ def _repair_failed_presync_install(
     target: Path,
     manifest: dict[str, object],
     mcp_servers: Mapping[str, Mapping[str, Any]] | None,
+    *,
+    no_embeddings: bool = False,
 ) -> tuple[list[Finding], list[Finding]]:
     """Converge a presync-abort snapshot by re-running the full install
     (internal, S6-02).
@@ -1593,25 +1685,34 @@ def _repair_failed_presync_install(
                 "detail": str(exc),
             }
         ]
-    from workbay_bootstrap.install import install
+    from workbay_bootstrap.install import _lock_install_writer, install
     from workbay_bootstrap.install_receipt import InstallExecutionError
 
+    remote_ref = str(manifest.get("remote_ref") or "main")
     try:
-        # Recovery path is deliberately lenient: required-surface enforcement
-        # belongs to first install / update, not to abort convergence. Live
-        # MCP verification is suppressed mid-repair (verify_mcp=False), the
-        # same as repair's adopt_worktree / sync_mcp_configs calls: a boot
-        # failure here would mask a converged manifest as a skipped repair.
-        install(
-            target=target,
-            remote_url=str(remote_url),
-            remote_ref=str(manifest.get("remote_ref") or "main"),
-            profile=profile,
-            mcp_servers=mcp_servers,
-            enforce_required_surfaces=False,
-            verify_mcp=False,
-        )
-    except InstallExecutionError as exc:
+        # Read the receipt and operator policy under the replay's writer lock.
+        with _lock_install_writer(target):
+            prior = _load_manifest(target, for_partial_write=True)
+            policy = require_readable_policy(load_embeddings_policy(target))
+            prior_mode = prior.get("embeddings_mode", "unspecified")
+            if prior_mode != policy.embeddings_mode:
+                raise EmbeddingPolicyError("Invalid embeddings mode in the current install receipt.")
+            # An unspecified mode inherits the receipt. The opt-out applies
+            # to tool installation for this replay.
+            install(
+                target=target,
+                remote_url=str(remote_url),
+                remote_ref=remote_ref,
+                mcp_servers=mcp_servers,
+                profile=profile,
+                enforce_required_surfaces=False,
+                embeddings_mode="unspecified",
+                execution_mode="inherit",
+                no_embeddings=no_embeddings or prior_mode == "disabled",
+                finalize_embeddings=False,
+                verify_mcp=False,
+            )
+    except (EmbeddingPolicyError, InstallExecutionError) as exc:
         return [], [
             {
                 "kind": "install_step_repair_skipped",
@@ -2568,8 +2669,10 @@ def doctor(
     mcp_servers: Mapping[str, Mapping[str, Any]] | None = None,
     plugin_overrides: Path | None = None,
     include_embedding_state: bool = False,
+    include_orca_remote_host: bool | None = None,
     verify_mcp_health: bool | None = None,
     verify_mcp_timeout_s: float = 60.0,
+    include_harness_permissions: bool | None = None,
 ) -> list[Finding]:
     """Return drift findings for ``target``; see ``_doctor_findings`` for kinds.
 
@@ -2604,6 +2707,16 @@ def doctor(
     manifest is unreadable / invalid (OBS-08, CAL-02). ``None`` runs it on the CLI path
     (``include_embedding_state``) unless ``WORKBAY_BOOTSTRAP_SKIP_MCP_VERIFY``
     is set; an explicit ``True`` / ``False`` always wins.
+
+    ``include_harness_permissions`` appends the read-only harness permission
+    facets of :func:`_doctor_harness_permissions` (``agy_permissions`` and
+    ``permission_capability``; ``info``/``warning``, never exit-gating).
+    ``None`` follows ``include_embedding_state``, so like embedding state they
+    stay off repair's drift loop. They read, and never write,
+    ``~/.gemini/antigravity-cli/settings.json``.
+
+    ``include_orca_remote_host`` adds advisory Orca admission diagnostics.
+    ``None`` follows ``include_embedding_state``, keeping them off repair's drift loop.
     """
     findings = _doctor_findings(
         target=target,
@@ -2617,8 +2730,14 @@ def doctor(
         profile_finding = _doctor_control_plane_profile(resolved, mcp_servers)
         if profile_finding is not None:
             findings.append(profile_finding)
+    if include_embedding_state if include_harness_permissions is None else include_harness_permissions:
+        findings.extend(_doctor_harness_permissions(Path(target).resolve()))
     if _doctor_should_verify_mcp(verify_mcp_health, include_embedding_state=include_embedding_state):
         findings.append(_doctor_mcp_health(Path(target).resolve(), timeout_s=verify_mcp_timeout_s))
+    if include_embedding_state if include_orca_remote_host is None else include_orca_remote_host:
+        from workbay_bootstrap.orca_doctor import inspect_orca_remote_host
+
+        findings.append(inspect_orca_remote_host(Path(target).resolve()))
     return findings
 
 
@@ -2763,6 +2882,8 @@ def _doctor_findings(
       surface that is absent from the consumer tree.
     - ``embeddings_policy_missing`` — a verified embeddings receipt has no
       operator policy; rerun install to migrate the field.
+    - ``embeddings_policy_projection_disagreement`` — policy keys in
+      ``.workbay/embedding.env`` differ from the persisted operator policy.
     - ``consumer_venv_stack_missing`` / ``consumer_venv_stack_skew`` — a
       consumer ``.venv`` selected by the lifecycle make fragment cannot import
       the stack or differs from ledger ``stack_members``.
@@ -2808,6 +2929,8 @@ def _doctor_findings(
       Path B: entry-set mismatch vs the effective cursor plugin tree). Inferred
       from native-plugin registration state; repaired by
       ``materialize_cursor_plugin``.
+    - ``state_machine_registry_projection_drift`` — the effective plugin trees
+      have a missing, invalid, or stale registry projection.
     - ``tracked_overlay_boundary`` — a consumer path crosses the declared
       tracked-vs-overlay boundary (duplicate tracked skill, or a self-host
       source path that would be silently gitignored).
@@ -2855,11 +2978,15 @@ def _doctor_findings(
       or ``WORKBAY_*`` cap env keys the permissions audit would flag. Severity
       ``warning`` (does not fail doctor). ``detail`` is counts per kind.
       Omitted when the file is missing or clean. Never rewrites the file.
+      (Antigravity and cross-harness permission facets are opt-in; see
+      ``doctor(include_harness_permissions=...)``.)
     Returns an empty list when everything is clean.
     """
     target = Path(target).resolve()
     findings: list[Finding] = _doctor_ledger_baseline(target)
     findings.extend(_doctor_mcp_launcher_version_skew(target))
+    if _plugin_tree_out(target, "effective").is_dir():
+        findings.extend(_doctor_state_machine_registry_projections(target))
 
     # Worktree short-circuit (M4): a bare linked worktree lacks the whole overlay,
     # so the marker/clone/surface checks below would emit a missing_clone +
@@ -2880,6 +3007,9 @@ def _doctor_findings(
     # its surfaces locally. Check those surfaces and their hook commands
     # without running the consumer clone checks against the absent clone.
     if _is_selfhost_worktree(target):
+        _, projection_finding = _inspect_embeddings_projection(target)
+        if projection_finding is not None:
+            findings.append(projection_finding)
         return _with_claude_permissions(
             target,
             [
@@ -2900,6 +3030,9 @@ def _doctor_findings(
     except InvalidHostReceipt as exc:
         findings.append({"kind": "corrupt_host_receipt", "path": ".workbay/host-receipt.json", "detail": str(exc)})
         return _with_claude_permissions(target, findings)
+    except OSError as exc:
+        findings.append({"kind": "unreadable_manifest", "path": BOOTSTRAP_MANIFEST_NAME, "detail": str(exc)})
+        return _with_claude_permissions(target, findings)
     except ValueError:
         # A torn/corrupt manifest is exactly the failure doctor exists to
         # surface — report it instead of crashing on the read.
@@ -2911,6 +3044,10 @@ def _doctor_findings(
 
     findings.extend(doctor_lifecycle(target, manifest))
     findings.extend(_doctor_embeddings_policy_missing(manifest))
+    if manifest.get(OPERATOR_POLICY_FIELD) is not None:
+        _, projection_finding = _inspect_embeddings_projection(target)
+        if projection_finding is not None:
+            findings.append(projection_finding)
     findings.extend(_doctor_consumer_venv_stack(target, manifest))
     findings.extend(_doctor_execution_mode(target, manifest))
     source_kind = str(manifest.get("source_kind") or "git_overlay")
@@ -3035,7 +3172,7 @@ def _doctor_findings(
     # drift: it must not enter the findings list that drives repair's drift loop
     # / `if not findings` short-circuit (an always-present info/warning note would
     # make every clean install look drifted). The CLI `doctor` command opts in to
-    # surface it; repair re-heals the artifact via maybe_provision_embeddings.
+    # surface it. Repair refreshes artifacts when publishing embedding.env.
     # internal: reinject readiness rides the same opt-in seam [OBS-08].
     if include_embedding_state:
         artifacts = _doctor_embedding_artifacts(target)
@@ -3126,6 +3263,939 @@ def _doctor_claude_permissions(target: Path) -> list[Finding]:
             "detail": detail,
         }
     ]
+
+
+# --------------------------------------------------------------------------- #
+# Harness permission projection: ``permissions sync`` and read-only doctor facets
+# --------------------------------------------------------------------------- #
+
+PERMISSIONS_SYNC_HARNESSES = ("agy", "agy-cli", "claude", "claude-code", "cursor", "all")
+_PERMISSIONS_SYNC_KEYS = {
+    "agy": "agy-cli",
+    "agy-cli": "agy-cli",
+    "claude": "claude-code",
+    "claude-code": "claude-code",
+    "cursor": "cursor",
+    "all": "all",
+}
+_AGY_SYNC_COMMAND = "workbay permissions sync --harness agy --apply"
+_CLAUDE_SETTINGS_REL = ".claude/settings.json"
+# Harnesses whose permission file lives in the target repository.
+_REPO_SCOPED_HARNESSES = frozenset({"claude-code", "cursor"})
+# ``.workbay-bootstrap.json`` MCP-ownership surface name -> harness key.
+_MCP_SURFACE_HARNESS = {
+    "claude": "claude-code",
+    "vscode": "vscode",
+    "codex": "codex",
+    "cursor": "cursor",
+    "agy": "agy-cli",
+    "grok": "grok",
+}
+
+
+class PermissionsSyncError(ValueError):
+    """``permissions sync`` refused the request; ``exit_code`` is the CLI exit code."""
+
+    def __init__(self, message: str, *, exit_code: int = 2) -> None:
+        super().__init__(message)
+        self.exit_code = exit_code
+
+
+def _permission_policy_source(target: Path) -> Path:
+    """Return the overlay root whose ``config/permissions/policy.json`` governs ``target``'s repo-scoped files.
+
+    The installed overlay (clone, worktree, or packaged payload) is preferred;
+    without a readable ledger the target itself is probed, and
+    ``load_permission_policy`` falls back to the installed workbay-system
+    payload. Only repo-scoped projections (Claude, Cursor) may use it: the
+    result can be repository-controlled. Machine-global projections use
+    :func:`_trusted_agy_policy_source`.
+    """
+    try:
+        root = _resolve_installed_overlay_root(target, load_ledger_view(target))
+    except Exception:  # noqa: BLE001 - any unreadable ledger falls back to probing the target
+        return target
+    return root if root.exists() else target
+
+
+def _trusted_agy_policy_source(target: Path) -> Path:
+    """Return the overlay root trusted to govern machine-global (Antigravity) permissions.
+
+    ``~/.gemini/antigravity-cli/settings.json`` applies to every repository
+    on the machine, so a repository must never choose its policy. The target
+    itself is never probed. Only a ``git_overlay`` ledger selects the managed
+    ``.workbay/remote`` clone, and only when ``.workbay``, ``.workbay/remote``
+    and ``.workbay/remote/.git`` are all real directories (``lstat``: a
+    symlink, or the gitlink file a committed git submodule checks out as its
+    ``.git``, is refused) and the target's ``.gitmodules`` declares no
+    submodule at or under ``.workbay`` (see
+    :func:`_gitmodules_declares_workbay_submodule`). Git never checks out a
+    committed ``.git`` path, so committed content cannot otherwise forge that
+    layout. A ``package`` or ``worktree`` ledger, a missing or unreadable one,
+    and any refused clone resolve to the installed workbay-system payload.
+    """
+    from workbay_bootstrap.install import _package_source_root
+
+    try:
+        manifest = load_ledger_view(target)
+    except Exception:  # noqa: BLE001 - an unreadable ledger selects the installed payload
+        manifest = None
+    if isinstance(manifest, Mapping) and str(manifest.get("source_kind") or "git_overlay") == "git_overlay":
+        runtime = target / CLONE_SUBDIR[0]
+        clone = target.joinpath(*CLONE_SUBDIR)
+        try:
+            real_dirs = all(stat.S_ISDIR(os.lstat(path).st_mode) for path in (runtime, clone, clone / ".git"))
+        except OSError:
+            real_dirs = False
+        if real_dirs and not _gitmodules_declares_workbay_submodule(target):
+            return clone
+    return _package_source_root(None)
+
+
+# A ``.gitmodules`` larger than this is not scanned: the trusted-source check fails closed.
+_GITMODULES_MAX_BYTES = 1 << 20
+_GIT_CONFIG_KEY = re.compile(r"([A-Za-z][A-Za-z0-9-]*)[ \t]*(=?)")
+_GIT_CONFIG_ESCAPES = {"n": "\n", "t": "\t", "b": "\b", '"': '"', "\\": "\\"}
+
+
+def _gitmodules_declares_workbay_submodule(target: Path) -> bool:
+    """Whether ``<target>/.gitmodules`` may declare a submodule at or under ``.workbay`` (fail closed).
+
+    Every ``path`` value is read with git-config syntax (comments, quotes,
+    escapes, and line continuations) and normalized (backslashes, ``./``,
+    repeated and trailing slashes, case, trailing dots and spaces). A path at
+    or under ``.workbay``, the repository root, an absolute path, or one with
+    a ``..`` component counts as a declaration. So does a ``.gitmodules`` that
+    is a symlink, not a regular file, unreadable, oversized, not UTF-8, or not
+    parseable. An absent ``.gitmodules`` declares nothing.
+    """
+    gitmodules = target / ".gitmodules"
+    try:
+        info = os.lstat(gitmodules)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    if not stat.S_ISREG(info.st_mode) or info.st_size > _GITMODULES_MAX_BYTES:
+        return True
+    try:
+        text = gitmodules.read_bytes().decode("utf-8")
+    except (OSError, UnicodeError):
+        return True
+    paths = _git_config_path_values(text)
+    return paths is None or any(_submodule_path_reaches_workbay(path) for path in paths)
+
+
+def _git_config_path_values(text: str) -> list[str] | None:
+    """Return every ``path`` value in git-config ``text`` (any section), or ``None`` when it is malformed."""
+    lines = text.replace("\r\n", "\n").split("\n")
+    paths: list[str] = []
+    index = 0
+    while index < len(lines):
+        line = lines[index].lstrip(" \t")
+        index += 1
+        if line.startswith("["):
+            close = _git_config_header_end(line)
+            if close is None:
+                return None
+            line = line[close + 1 :].lstrip(" \t")
+        if not line.strip() or line[0] in "#;":
+            continue
+        match = _GIT_CONFIG_KEY.match(line)
+        if match is None:
+            return None
+        rest = line[match.end() :]
+        if not match.group(2):
+            if rest.strip() and rest.lstrip(" \t")[0] not in "#;":
+                return None
+            continue
+        parsed = _git_config_value(rest, lines, index)
+        if parsed is None:
+            return None
+        value, index = parsed
+        if match.group(1).lower() == "path":
+            paths.append(value)
+    return paths
+
+
+def _git_config_header_end(line: str) -> int | None:
+    """Index of the ``]`` closing the section header that opens ``line``; quoted names may escape."""
+    quoted = False
+    position = 1
+    while position < len(line):
+        char = line[position]
+        if quoted and char == "\\":
+            position += 2
+            continue
+        if char == '"':
+            quoted = not quoted
+        elif char == "]" and not quoted:
+            return position
+        position += 1
+    return None
+
+
+def _git_config_value(rest: str, lines: list[str], index: int) -> tuple[str, int] | None:
+    """Parse one git-config value as git does; returns ``(value, next line index)`` or ``None`` if malformed."""
+    value: list[str] = []
+    spaces = ""
+    quoted = False
+    line = rest
+    position = 0
+    while True:
+        if position >= len(line):
+            if quoted:
+                return None
+            return "".join(value), index
+        char = line[position]
+        position += 1
+        if char == "\\":
+            if position >= len(line):
+                # Line continuation.
+                if index >= len(lines):
+                    return None
+                line, position, index = lines[index], 0, index + 1
+                continue
+            escaped = _GIT_CONFIG_ESCAPES.get(line[position])
+            if escaped is None:
+                return None
+            position += 1
+            value.append(spaces + escaped)
+            spaces = ""
+            continue
+        if char == '"':
+            quoted = not quoted
+            continue
+        if not quoted and char in "#;":
+            return "".join(value), index
+        if not quoted and char in " \t":
+            if value:
+                spaces += " "
+            continue
+        value.append(spaces + char)
+        spaces = ""
+
+
+def _submodule_path_reaches_workbay(path: str) -> bool:
+    """Whether a submodule ``path`` may resolve to, under, or above ``.workbay`` (fail closed)."""
+    normalized = path.replace("\\", "/").strip()
+    if not normalized or normalized.startswith("/") or re.match(r"[A-Za-z]:", normalized):
+        return True
+    parts = [part for part in normalized.split("/") if part not in {"", "."}]
+    if not parts or ".." in parts:
+        return True
+    # Case-insensitive and trailing-dot/space-insensitive, as macOS and Windows checkouts resolve it.
+    return parts[0].rstrip(". ").casefold() == CLONE_SUBDIR[0].casefold()
+
+
+def load_trusted_agy_permission_policy(target: Path) -> Any:
+    """Load the policy for machine-global projections from :func:`_trusted_agy_policy_source`.
+
+    Installed ``workbay.permission_policies`` fragments are merged, so
+    optional packages contribute their servers without being named here.
+    Used by ``permissions sync --harness agy``/``all``, ``permissions-audit
+    --harness agy``, and the ``doctor`` permission facets, so all of them
+    agree on one trusted source.
+    """
+    from workbay_bootstrap.permission_policy import load_permission_policy
+
+    return load_permission_policy(_trusted_agy_policy_source(target), include_installed_fragments=True)
+
+
+def _repo_scoped_permission_policy(target: Path, servers: Iterable[str] | None) -> tuple[Any, frozenset[str]]:
+    """Resolve the policy and MCP servers exactly as the repo-scoped Claude projection does.
+
+    ``servers`` defaults to the servers the target registers. Core servers are
+    always projected, and an installed fragment is merged only when it governs
+    a requested server, so an unregistered optional package never reaches a
+    repository that did not opt in to it.
+    """
+    from workbay_bootstrap.claude_settings import _resolve_permission_policy, registered_mcp_servers
+
+    requested = registered_mcp_servers(target) if servers is None else frozenset(servers)
+    return _resolve_permission_policy(_permission_policy_source(target), requested)
+
+
+def permissions_sync(
+    *,
+    harness: str,
+    target: Path,
+    scope: str | None = None,
+    servers: Iterable[str] | None = None,
+    apply: bool = False,
+    settings_path: Path | None = None,
+) -> dict[str, Any]:
+    """Preview (default) or apply one harness's permission projection from the semantic SSOT.
+
+    * ``agy``: plans (or, with ``apply``, writes) the machine-global
+      ``~/.gemini/antigravity-cli/settings.json`` through
+      :mod:`workbay_bootstrap.agy_permissions`, from
+      :func:`load_trusted_agy_permission_policy` (never the target
+      repository's own files). ``scope`` defaults to ``mcp``.
+    * ``cursor``: plans (or applies) ``<target>/.cursor/cli.json`` through
+      :mod:`workbay_bootstrap.harness_permissions`.
+    * ``claude``: previews the repo-managed ``.claude/settings.json``
+      projection against the file. ``apply`` is refused: ``workbay repair``
+      and ``workbay update`` own that file.
+    * ``all``: compiles every registered harness exactly as its single-harness
+      path does (Claude Code and Cursor from the repo-scoped policy and server
+      set, Antigravity, Codex, VS Code, and Grok from the trusted
+      machine-global policy) and returns each typed receipt,
+      ``unsupported_by_harness`` ones included. A harness whose policy or
+      compilation fails yields a typed ``error`` receipt instead of dropping
+      the others. ``apply`` is refused.
+
+    ``servers`` (``--servers``) selects MCP servers:
+
+    * ``claude``/``cursor`` (repo-scoped): the core WorkBay servers are always
+      kept, plus each requested governed optional server. Omitted, the
+      target's registered MCP servers are used.
+    * ``agy`` (machine-global): exactly the requested governed servers.
+      Omitted, every server the trusted policy governs, installed fragments
+      included, so syncing from different repositories never flip-flops the
+      machine-global file.
+
+    Every name must be a schema-2 server id (``^[a-z0-9][a-z0-9-]{0,63}$``)
+    that a policy governs (its base policy or an installed fragment);
+    otherwise the request is refused with exit code 2 (see
+    :func:`_refuse_ungoverned_servers`). A single harness accepts only the
+    servers its own policy governs: the repo-scoped one for ``claude`` and
+    ``cursor``, the trusted machine-global one for ``agy``. ``all`` accepts a
+    server governed by either policy and exits 2 only for one neither
+    governs. Each harness then projects the requested servers its own policy
+    governs: Claude Code and Cursor leave the rest out (core servers are
+    always kept), and Antigravity yields a typed ``error`` receipt (exit 1)
+    when none of the requested servers is left to project under its scope.
+
+    Each result records the ``policy_source`` it was compiled from. The
+    report's ``policy_sources`` maps each harness to its source, and its
+    ``policy_source`` is that source when every result shares it (``None``
+    when the harnesses used different sources).
+
+    Raises :class:`PermissionsSyncError` for a refused request and
+    ``ValueError``/``OSError`` when the policy or a target file is unusable.
+    """
+    key = _PERMISSIONS_SYNC_KEYS.get(harness)
+    if key is None:
+        raise PermissionsSyncError(
+            f"unknown harness {harness!r}; expected one of {', '.join(sorted(set(_PERMISSIONS_SYNC_KEYS)))}"
+        )
+    if settings_path is not None and key != "agy-cli":
+        raise PermissionsSyncError("--settings-path applies to --harness agy only")
+    if apply and key == "all":
+        raise PermissionsSyncError(
+            "--apply needs one harness: run `workbay permissions sync --harness agy --apply` or "
+            "`--harness cursor --apply`; --harness all only reports every harness's projection"
+        )
+    if apply and key == "claude-code":
+        raise PermissionsSyncError(
+            f"Claude Code permissions are repo-managed in {_CLAUDE_SETTINGS_REL}; run `workbay repair` "
+            "(or `workbay update`) to re-project them. Omit --apply to preview the projection."
+        )
+    server_list = _validated_server_names(servers)
+    target = Path(target).resolve()
+    if server_list is not None:
+        _refuse_ungoverned_servers(target, key, server_list)
+    report: dict[str, Any] = {
+        "harness": key,
+        "apply": apply,
+        "scope": scope,
+        "servers": server_list,
+        "target": str(target),
+    }
+    if key == "agy-cli":
+        results = [
+            _sync_agy_permissions(target, scope=scope, servers=server_list, apply=apply, settings_path=settings_path)
+        ]
+    elif key == "cursor":
+        results = [_sync_cursor_permissions(target, scope=scope, servers=server_list, apply=apply)]
+    elif key == "claude-code":
+        results = [_preview_claude_permissions(target, scope=scope, servers=server_list)]
+    else:
+        results = _compile_all_harness_permissions(target, scope=scope, servers=server_list)
+    sources = {str(result["harness"]): result.get("policy_source") for result in results}
+    distinct = {source for source in sources.values() if source is not None}
+    report["policy_source"] = next(iter(distinct)) if len(distinct) == 1 else None
+    report["policy_sources"] = sources
+    report["results"] = results
+    return report
+
+
+def _validated_server_names(servers: Iterable[str] | None) -> list[str] | None:
+    """Return the sorted unique ``--servers`` names, refusing anything but schema-2 server ids (exit 2).
+
+    An invalid name is identified by position, not echoed, because it is free
+    operator text.
+    """
+    from workbay_bootstrap.permission_audit import SAFE_MCP_SERVER_ID, is_safe_mcp_server_id
+
+    if servers is None:
+        return None
+    if isinstance(servers, (str, bytes)):
+        raise PermissionsSyncError("servers must be a collection of MCP server names, not a single string")
+    names = list(servers)
+    if not names:
+        raise PermissionsSyncError("--servers needs at least one MCP server name")
+    invalid = [str(position) for position, name in enumerate(names, start=1) if not is_safe_mcp_server_id(name)]
+    if invalid:
+        raise PermissionsSyncError(
+            f"--servers entry {', '.join(invalid)} is not a valid MCP server id; a server id must match "
+            f"^{SAFE_MCP_SERVER_ID.pattern}$ (lowercase letters, digits, and hyphens)"
+        )
+    return sorted(set(names))
+
+
+def _repo_governed_mcp_servers(target: Path, requested: Iterable[str]) -> frozenset[str]:
+    """MCP servers the repo-scoped policy governs: its base policy, plus installed fragments when consulted.
+
+    Fragments are loaded only when a requested server lies outside the base
+    policy, exactly as :func:`_repo_scoped_permission_policy` consults them.
+    """
+    from workbay_bootstrap.permission_policy import load_permission_policy
+
+    source = _permission_policy_source(target)
+    governed = load_permission_policy(source).mcp_servers()
+    if set(requested) <= governed:
+        return governed
+    return load_permission_policy(source, include_installed_fragments=True).mcp_servers()
+
+
+def _refuse_ungoverned_servers(target: Path, key: str, server_list: list[str]) -> None:
+    """Refuse (exit 2) a requested server no policy governs for ``key``.
+
+    ``all`` accepts a server governed by either the repo-scoped or the
+    machine-global policy. When neither loads, the check is skipped and each
+    harness reports the load failure in its own ``error`` receipt.
+    """
+    loaders: list[Callable[[], frozenset[str]]] = []
+    if key in _REPO_SCOPED_HARNESSES or key == "all":
+        loaders.append(lambda: _repo_governed_mcp_servers(target, server_list))
+    if key == "agy-cli" or key == "all":
+        loaders.append(lambda: load_trusted_agy_permission_policy(target).mcp_servers())
+    governed: set[str] = set()
+    failures = 0
+    for load in loaders:
+        try:
+            governed.update(load())
+        except (OSError, ValueError):
+            if key != "all":
+                raise
+            failures += 1
+    if failures == len(loaders):
+        return
+    ungoverned = sorted(set(server_list) - governed)
+    if ungoverned:
+        raise PermissionsSyncError(
+            f"--servers names MCP server(s) no permission policy governs: {', '.join(ungoverned)}; "
+            f"governed servers: {', '.join(sorted(governed)) or 'none'}"
+        )
+
+
+def _sync_agy_permissions(
+    target: Path,
+    *,
+    scope: str | None,
+    servers: list[str] | None,
+    apply: bool,
+    settings_path: Path | None,
+) -> dict[str, Any]:
+    from workbay_bootstrap.agy_permissions import (
+        SCOPE_MCP,
+        apply_agy_permissions_sync,
+        default_agy_settings_path,
+        plan_agy_permissions_sync,
+    )
+    from workbay_bootstrap.harnesses import HARNESSES
+
+    policy = load_trusted_agy_permission_policy(target)
+    projection = HARNESSES["agy-cli"].compile_permissions(policy, scope=scope, enabled_mcp_servers=servers)
+    resolved_path = default_agy_settings_path() if settings_path is None else Path(settings_path)
+    options = {
+        "settings_path": resolved_path,
+        "scope": scope or SCOPE_MCP,
+        "enabled_mcp_servers": servers,
+    }
+    if apply:
+        sync = apply_agy_permissions_sync(policy, apply=True, **options)
+        action = str(sync["status"])
+    else:
+        sync = plan_agy_permissions_sync(policy, **options)
+        action = "preview" if sync["changed"] else "unchanged"
+    return {
+        "harness": "agy-cli",
+        "projection_status": projection.status,
+        "action": action,
+        "policy_source": str(policy.source),
+        "projection": projection.to_dict(),
+        "sync": _sanitize_agy_sync_receipt(sync),
+    }
+
+
+# A WorkBay-compiled Antigravity rule naming one MCP tool: safe to echo even when no longer desired.
+_AGY_PRINTABLE_WORKBAY_RULE = re.compile(r"mcp\([a-z0-9][a-z0-9-]{0,63}/[a-z0-9_][a-z0-9_-]{0,127}\)")
+_REDACTED_RULE = "<redacted>"
+
+
+def _operator_rule_counts(tiers: Mapping[str, Any], managed: Mapping[str, Any]) -> dict[str, int]:
+    """Per tier, the entries of ``tiers`` WorkBay does not manage (multiset: each managed rule fills one slot)."""
+    return {
+        str(tier): sum((Counter(map(str, rules)) - Counter(map(str, managed.get(tier) or ()))).values())
+        for tier, rules in tiers.items()
+        if isinstance(rules, list)
+    }
+
+
+def _sanitize_agy_sync_receipt(sync: Mapping[str, Any]) -> dict[str, Any]:
+    """Return the Antigravity sync receipt with no operator-authored rule text (SEC-01).
+
+    ``resulting_permissions`` holds every operator rule in the machine-global
+    settings file verbatim, so it is replaced with
+    ``preserved_operator_rule_counts`` (per tier, the entries WorkBay does not
+    manage, an operator entry equal to a desired rule included). A rule in
+    ``added``, ``removed``, ``preserved_stricter``, or ``warnings`` is echoed
+    only when WorkBay authored it (it is desired or managed) or it is a
+    single-tool ``mcp(<server>/<tool>)`` rule; any other rule, such as one a
+    corrupted sidecar claimed, becomes ``<redacted>``, in the warning message
+    too.
+    """
+    desired = sync.get("desired_permissions") or {}
+    managed = sync.get("managed_rules") or {}
+    authored = {str(rule) for tiers in (desired, managed) for rules in tiers.values() for rule in rules}
+
+    def shown(rule: Any) -> str:
+        text = str(rule)
+        return text if text in authored or _AGY_PRINTABLE_WORKBAY_RULE.fullmatch(text) else _REDACTED_RULE
+
+    def entries(key: str) -> list[dict[str, Any]]:
+        return [
+            {**entry, "rule": shown(entry.get("rule"))} if "rule" in entry else dict(entry)
+            for entry in sync.get(key) or ()
+            if isinstance(entry, Mapping)
+        ]
+
+    receipt = {key: value for key, value in sync.items() if key != "resulting_permissions"}
+    receipt["preserved_operator_rule_counts"] = _operator_rule_counts(sync.get("resulting_permissions") or {}, managed)
+    for key in ("added", "removed", "preserved_stricter"):
+        receipt[key] = entries(key)
+    warnings: list[dict[str, Any]] = []
+    for warning in sync.get("warnings") or ():
+        if not isinstance(warning, Mapping):
+            continue
+        sanitized = dict(warning)
+        rule = warning.get("rule")
+        if rule is not None and shown(rule) == _REDACTED_RULE:
+            sanitized["rule"] = _REDACTED_RULE
+            message = str(warning.get("message", ""))
+            sanitized["message"] = message.replace(repr(rule), f"'{_REDACTED_RULE}'").replace(str(rule), _REDACTED_RULE)
+        warnings.append(sanitized)
+    receipt["warnings"] = warnings
+    return receipt
+
+
+def _sync_cursor_permissions(
+    target: Path,
+    *,
+    scope: str | None,
+    servers: list[str] | None,
+    apply: bool,
+) -> dict[str, Any]:
+    from workbay_bootstrap.harness_permissions import apply_cursor_permissions_sync
+    from workbay_bootstrap.harnesses import HARNESSES
+
+    policy, enabled = _repo_scoped_permission_policy(target, servers)
+    projection = HARNESSES["cursor"].compile_permissions(policy, scope=scope, enabled_mcp_servers=enabled)
+    sync = apply_cursor_permissions_sync(target, projection, apply=apply)
+    return {
+        "harness": "cursor",
+        "projection_status": projection.status,
+        "action": sync["action"],
+        "policy_source": str(policy.source),
+        "projection": projection.to_dict(),
+        "sync": _sanitize_cursor_sync_receipt(sync, projection.rules),
+    }
+
+
+def _permission_tiers(document: Any) -> dict[str, list[Any]]:
+    permissions = document.get("permissions") if isinstance(document, Mapping) else None
+    if not isinstance(permissions, Mapping):
+        return {}
+    return {str(tier): rules for tier, rules in permissions.items() if isinstance(rules, list)}
+
+
+def _sanitize_cursor_sync_receipt(sync: Mapping[str, Any], desired: Mapping[str, Any]) -> dict[str, Any]:
+    """Return the Cursor sync receipt with no operator-authored rule text (SEC-01).
+
+    The raw ``before``/``after`` documents are dropped and
+    ``preserved_operator_rule_counts`` counts, per tier, the entries of the
+    resulting file WorkBay does not manage. An entry WorkBay neither projects,
+    manages, adds, nor prunes is operator-authored: it becomes ``<redacted>``
+    in ``conflicts`` and inside ``warnings``.
+    """
+    before, after = _permission_tiers(sync.get("before")), _permission_tiers(sync.get("after"))
+    managed = sync.get("managed") or {}
+    authored = {
+        str(rule)
+        for group in (desired, managed, sync.get("added") or {}, sync.get("removed") or {})
+        for rules in group.values()
+        for rule in rules
+    }
+    operator = sorted(
+        {rule for tiers in (before, after) for rules in tiers.values() for rule in rules if isinstance(rule, str)}
+        - authored,
+        key=len,
+        reverse=True,
+    )
+
+    def redact(text: Any) -> str:
+        message = str(text)
+        for rule in operator:
+            message = message.replace(rule, _REDACTED_RULE)
+        return message
+
+    receipt = {key: value for key, value in sync.items() if key not in {"before", "after"}}
+    receipt["preserved_operator_rule_counts"] = _operator_rule_counts(
+        {tier: after.get(tier, []) for tier in dict.fromkeys([*managed, *after])}, managed
+    )
+    receipt["conflicts"] = [
+        {**conflict, "allow": _REDACTED_RULE if conflict.get("allow") in operator else conflict.get("allow")}
+        for conflict in sync.get("conflicts") or ()
+        if isinstance(conflict, Mapping)
+    ]
+    receipt["warnings"] = [redact(warning) for warning in sync.get("warnings") or ()]
+    return receipt
+
+
+def _preview_claude_permissions(target: Path, *, scope: str | None, servers: list[str] | None) -> dict[str, Any]:
+    """Compare the Claude projection with ``.claude/settings.json``; never writes.
+
+    Rules the file's ``_permission_overrides`` audit block records as removed
+    by ``overrides.yaml`` or as shadowed allows are deliberate exclusions:
+    they are listed under ``overridden``, not ``missing``. ``status`` is
+    ``absent`` only when nothing exists at the path; a directory, a dangling
+    or non-file symlink, unparsable JSON, or a non-object document is
+    ``unreadable``.
+    """
+    from workbay_bootstrap.harnesses import HARNESSES
+
+    policy, enabled = _repo_scoped_permission_policy(target, servers)
+    projection = HARNESSES["claude-code"].compile_permissions(policy, scope=scope, enabled_mcp_servers=enabled)
+    result: dict[str, Any] = {
+        "harness": "claude-code",
+        "projection_status": projection.status,
+        "action": "preview",
+        "target_path": _CLAUDE_SETTINGS_REL,
+        "policy_source": str(policy.source),
+        "projection": projection.to_dict(),
+        "remedy": "workbay repair",
+    }
+    settings_file = target / _CLAUDE_SETTINGS_REL
+    if not os.path.lexists(settings_file):
+        result.update(status="absent", missing=projection.to_dict()["rules"])
+        return result
+    if not settings_file.is_file():
+        result.update(status="unreadable", detail=f"{_CLAUDE_SETTINGS_REL} is not a regular file")
+        return result
+    try:
+        document = json.loads(settings_file.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        result.update(status="unreadable", detail=f"{_CLAUDE_SETTINGS_REL} is unreadable: {exc}")
+        return result
+    if not isinstance(document, dict):
+        result.update(
+            status="unreadable",
+            detail=f"{_CLAUDE_SETTINGS_REL} must be a JSON object, not {type(document).__name__}",
+        )
+        return result
+    permissions = document.get("permissions")
+    tiers = permissions if isinstance(permissions, dict) else {}
+    excluded = _claude_override_exclusions(document.get("_permission_overrides"))
+    missing: dict[str, list[str]] = {}
+    overridden: dict[str, list[str]] = {}
+    for tier, rules in projection.rules.items():
+        present = tiers.get(tier)
+        held = set(present) if isinstance(present, list) else set()
+        for rule in rules:
+            if rule not in held:
+                (overridden if rule in excluded else missing).setdefault(tier, []).append(rule)
+    result.update(status="drift" if missing else "in_sync", missing=missing, overridden=overridden)
+    return result
+
+
+def _claude_override_exclusions(audit_block: object) -> frozenset[str]:
+    """Rules ``.claude/settings.json`` records as removed by overrides or shadowed by a restriction."""
+    if not isinstance(audit_block, dict):
+        return frozenset()
+    excluded: set[str] = set()
+    removed = audit_block.get("removed")
+    for entry in removed if isinstance(removed, list) else []:
+        if isinstance(entry, dict) and isinstance(entry.get("rule"), str):
+            excluded.add(entry["rule"])
+    shadowed = audit_block.get("shadowed_allows")
+    if isinstance(shadowed, list):
+        excluded.update(rule for rule in shadowed if isinstance(rule, str))
+    return frozenset(excluded)
+
+
+def _compile_all_harness_permissions(
+    target: Path,
+    *,
+    scope: str | None,
+    servers: list[str] | None,
+) -> list[dict[str, Any]]:
+    """Compile every registered harness exactly as its single-harness path does.
+
+    Claude Code and Cursor compile from :func:`_repo_scoped_permission_policy`
+    with its resolved server set (core servers always kept). Antigravity and
+    the harnesses without a projection (Codex, VS Code, Grok) compile from
+    :func:`load_trusted_agy_permission_policy` with the requested servers,
+    exactly as ``permissions sync --harness agy`` does. A policy that fails to
+    load, or an adapter that raises ``ValueError``, yields a typed ``error``
+    receipt, so one harness never drops the others' receipts
+    (``unsupported_by_harness`` ones included).
+    """
+    from workbay_bootstrap.harnesses import HARNESSES
+
+    loaded: dict[bool, tuple[Any, Any] | Exception] = {}
+    try:
+        loaded[True] = _repo_scoped_permission_policy(target, servers)
+    except (OSError, ValueError) as exc:
+        loaded[True] = exc
+    try:
+        loaded[False] = (load_trusted_agy_permission_policy(target), servers)
+    except (OSError, ValueError) as exc:
+        loaded[False] = exc
+    results: list[dict[str, Any]] = []
+    for key, adapter in HARNESSES.items():
+        source = loaded[key in _REPO_SCOPED_HARNESSES]
+        if isinstance(source, Exception):
+            results.append(_permission_error_receipt(key, source, policy_source=None))
+            continue
+        policy, enabled = source
+        try:
+            projection = adapter.compile_permissions(policy, scope=scope, enabled_mcp_servers=enabled)
+        except ValueError as exc:
+            results.append(_permission_error_receipt(key, exc, policy_source=str(policy.source)))
+            continue
+        results.append(
+            {
+                "harness": key,
+                "projection_status": projection.status,
+                "action": "compiled",
+                "reason": projection.reason,
+                "policy_source": str(policy.source),
+                "projection": projection.to_dict(),
+            }
+        )
+    return results
+
+
+def _permission_error_receipt(key: str, exc: Exception, *, policy_source: str | None) -> dict[str, Any]:
+    """Typed receipt for a harness whose policy or projection failed under ``--harness all``."""
+    return {
+        "harness": key,
+        "projection_status": "error",
+        "action": "error",
+        "reason": str(exc),
+        "policy_source": policy_source,
+        "projection": None,
+    }
+
+
+def _active_permission_harnesses(target: Path) -> frozenset[str]:
+    """Return the harness keys ``.workbay-bootstrap.json`` records as installed.
+
+    A harness counts as active when the ledger carries its plugin-activation
+    row or an MCP-ownership surface. An unreadable ledger yields nothing.
+    """
+    from workbay_bootstrap.harnesses import HARNESSES
+
+    try:
+        manifest = load_ledger_view(target)
+    except Exception:  # noqa: BLE001 - doctor never crashes on a ledger it cannot read
+        return frozenset()
+    activation_kinds = {adapter.activation_kind: key for key, adapter in HARNESSES.items()}
+    active: set[str] = set()
+    configs = manifest.get("configs")
+    for row in configs if isinstance(configs, list) else []:
+        if not isinstance(row, dict) or str(row.get("action", "")).startswith(("skipped", "failed")):
+            continue
+        key = activation_kinds.get(str(row.get("kind") or ""))
+        if key is not None:
+            active.add(key)
+    ownership = manifest.get(_MCP_OWNERSHIP_KEY)
+    surfaces = ownership.get("surfaces") if isinstance(ownership, dict) else None
+    for surface in surfaces if isinstance(surfaces, dict) else {}:
+        key = _MCP_SURFACE_HARNESS.get(str(surface))
+        if key is not None:
+            active.add(key)
+    return frozenset(active & set(HARNESSES))
+
+
+def _doctor_harness_permissions(target: Path) -> list[Finding]:
+    """Read-only permission drift and capability facets (never writes any file).
+
+    * ``agy_permissions`` when Antigravity is active or its user-home settings
+      file exists: ``warning`` (never exit-gating, like ``claude_permissions``)
+      for a broad ``mcp(<server>/*)`` allow or a missing required ``deny``/``ask``
+      guard; ``info`` when the file is absent or only optional allows are
+      missing or stale. The user-home file is only ever read.
+    * ``permission_capability`` (``info``) for each active harness whose
+      permission projection is ``unsupported_by_harness``.
+    """
+    from workbay_bootstrap.agy_permissions import AgyPermissionSyncError, default_agy_settings_path
+    from workbay_bootstrap.harness_permissions import HARNESS_PERMISSION_SPECS
+
+    target = Path(target).resolve()
+    active = _active_permission_harnesses(target)
+    try:
+        # Resolved at call time (not import time) so a redirected HOME is honoured.
+        agy_settings: Path | None = default_agy_settings_path()
+    except AgyPermissionSyncError:
+        agy_settings = None
+    check_agy = agy_settings is not None and ("agy-cli" in active or os.path.lexists(agy_settings))
+    unsupported = any(
+        key in HARNESS_PERMISSION_SPECS and HARNESS_PERMISSION_SPECS[key].status == "unsupported_by_harness"
+        for key in active
+    )
+    if not check_agy and not unsupported:
+        return []
+    policy: Any = None
+    policy_error: str | None = None
+    try:
+        # The machine-global file is checked against the trusted policy, never the repository's own.
+        policy = load_trusted_agy_permission_policy(target)
+    except (OSError, ValueError) as exc:
+        policy_error = str(exc)
+    findings = _doctor_agy_permissions(agy_settings, policy, policy_error) if check_agy and agy_settings else []
+    findings.extend(_doctor_permission_capabilities(active, policy))
+    return findings
+
+
+def _doctor_agy_permissions(settings_path: Path, policy: Any, policy_error: str | None) -> list[Finding]:
+    """Summarize Antigravity drift without echoing operator-authored rule text.
+
+    A broad grant names its server only when the server is a schema-2 server
+    id (:func:`workbay_bootstrap.permission_audit.is_safe_mcp_server_id`);
+    any other server text (``Bearer ...``, ``ghp_...``) is reported as an
+    unspecified MCP server. A refusal to read the file has its quoted file
+    content redacted.
+    """
+    from workbay_bootstrap.agy_permissions import AgyPermissionSyncError, inspect_agy_permissions_drift
+    from workbay_bootstrap.permission_audit import (
+        agy_settings_display_paths,
+        is_safe_mcp_server_id,
+        redact_untrusted_text,
+    )
+
+    path = str(settings_path)
+    if policy is None:
+        return [
+            {
+                "kind": "agy_permissions",
+                "path": path,
+                "severity": "warning",
+                "detail": f"cannot load the permission policy to check Antigravity drift: {policy_error}",
+            }
+        ]
+    try:
+        report = inspect_agy_permissions_drift(policy, settings_path=settings_path)
+    except AgyPermissionSyncError as exc:
+        return [
+            {
+                "kind": "agy_permissions",
+                "path": path,
+                "severity": "warning",
+                "detail": "cannot inspect Antigravity permissions: "
+                + redact_untrusted_text(str(exc), keep=agy_settings_display_paths(settings_path)),
+            }
+        ]
+    entries = [entry for entry in report.get("findings", []) if isinstance(entry, dict)]
+    counts: dict[str, int] = {}
+    for entry in entries:
+        counts[str(entry.get("kind"))] = counts.get(str(entry.get("kind")), 0) + 1
+    summary = " ".join(f"{kind}={counts[kind]}" for kind in sorted(counts))
+    status = report.get("status")
+    if status == "absent":
+        return [
+            {
+                "kind": "agy_permissions",
+                "path": path,
+                "severity": "info",
+                "status": "absent",
+                "detail": (
+                    "Antigravity settings file is absent; preview with `workbay permissions sync --harness agy`, "
+                    f"then run `{_AGY_SYNC_COMMAND}` to project WorkBay's MCP permissions"
+                ),
+            }
+        ]
+    broad = [entry for entry in entries if entry.get("kind") == "broad_mcp_grant"]
+    missing_guards = [entry for entry in entries if entry.get("kind") == "missing_required_rule"]
+    if broad or missing_guards:
+        remedies = []
+        if missing_guards:
+            remedies.append(f"run `{_AGY_SYNC_COMMAND}` to restore the required deny/ask guards")
+        if broad:
+            named = {entry.get("server") for entry in broad}
+            labels = {str(server) for server in named if is_safe_mcp_server_id(server)}
+            if any(not is_safe_mcp_server_id(server) for server in named):
+                labels.add("an unspecified MCP server")
+            servers = ", ".join(sorted(labels))
+            remedies.append(
+                f"narrow or remove the broad mcp(<server>/*) allow for {servers} by hand "
+                "(WorkBay never edits operator-authored rules)"
+            )
+        return [
+            {
+                "kind": "agy_permissions",
+                "path": path,
+                "severity": "warning",
+                "status": str(status),
+                "detail": f"{summary}; " + "; ".join(remedies),
+            }
+        ]
+    if entries:
+        return [
+            {
+                "kind": "agy_permissions",
+                "path": path,
+                "severity": "info",
+                "status": str(status),
+                "detail": f"{summary}; run `{_AGY_SYNC_COMMAND}` to sync WorkBay's optional allows",
+            }
+        ]
+    return []
+
+
+def _doctor_permission_capabilities(active: frozenset[str], policy: Any) -> list[Finding]:
+    """One ``info`` note per active harness with no permission projection (zero silent drops)."""
+    from workbay_bootstrap.harness_permissions import HARNESS_PERMISSION_SPECS
+    from workbay_bootstrap.harnesses import HARNESSES
+
+    findings: list[Finding] = []
+    for key in sorted(active):
+        spec = HARNESS_PERMISSION_SPECS.get(key)
+        if spec is None or spec.status != "unsupported_by_harness":
+            continue
+        reason = spec.unsupported_reason or "unsupported_by_harness"
+        detail = f"{key}: unsupported_by_harness ({reason}); WorkBay permission rules are not projected"
+        if policy is not None:
+            try:
+                projection = HARNESSES[key].compile_permissions(policy)
+            except ValueError:
+                projection = None
+            if projection is not None and projection.warnings:
+                detail = f"{key}: unsupported_by_harness ({reason}); {projection.warnings[0]}"
+        findings.append(
+            {
+                "kind": "permission_capability",
+                "path": spec.target_path or key,
+                "severity": "info",
+                "harness": key,
+                "reason": reason,
+                "detail": detail,
+            }
+        )
+    return findings
 
 
 def _doctor_embedding_artifacts(target: Path) -> list[Finding]:
@@ -3255,9 +4325,7 @@ def _doctor_embedding_artifacts(target: Path) -> list[Finding]:
         else:
             interpreter = f"{sys.executable} (handoff MCP console unresolved)"
             try:
-                extra_absent = (
-                    importlib.util.find_spec("onnxruntime") is None or importlib.util.find_spec("tokenizers") is None
-                )
+                extra_absent = any(importlib.util.find_spec(mod) is None for mod in _EMBEDDINGS_RUNTIME_MODULES)
             except ImportError:
                 extra_absent = True
         if reason:
@@ -5153,6 +6221,34 @@ def _doctor_legacy_generated_surfaces(
     return [{"kind": "generated_drift", "path": surface} for surface in sorted(drifted)]
 
 
+def _doctor_state_machine_registry_projections(target: Path) -> list[Finding]:
+    kind = "state_machine_registry_projection_drift"
+    effective = _plugin_tree_out(target, "effective").relative_to(target).as_posix()
+    harness_dirs = state_machine_registry_harness_dirs(target)
+    try:
+        report = verify_registry_projections(target, harness_dirs)
+    except (OSError, ValueError) as exc:
+        return [{"kind": kind, "path": effective, "detail": f"Invalid authoritative state-machine registry ({exc})"}]
+
+    if report["ok"]:
+        return []
+
+    findings: list[Finding] = []
+    if report["source_registry_sha256"] is None:
+        findings.append({"kind": kind, "path": effective, "detail": "Missing authoritative state-machine registry"})
+    for status in ("missing", "drifted"):
+        for key in report[status]:
+            path = harness_dirs[key] / PROJECTED_REGISTRY_RELPATH
+            findings.append(
+                {
+                    "kind": kind,
+                    "path": path.relative_to(target).as_posix(),
+                    "detail": f"State-machine registry projection for {key} is {status}",
+                }
+            )
+    return findings
+
+
 def _doctor_plugin_generated_surfaces(
     target: Path,
     clone: Path,
@@ -5223,10 +6319,39 @@ def _doctor_plugin_generated_surfaces(
             findings.append({"kind": "generated_drift", "path": surface})
             continue
 
-        if proc.returncode != 0 and not _plugin_check_reports_only_stale_override(target / surface, proc.stderr):
+        if proc.returncode == 0:
+            continue
+        stderr = proc.stderr or ""
+        if surface == effective_surface and proc.returncode == 1:
+            filtered = _plugin_check_without_registry_projections(target, stderr)
+            if stderr != filtered and not filtered.strip():
+                continue
+            stderr = filtered
+        if not _plugin_check_reports_only_stale_override(target / surface, stderr):
             findings.append({"kind": "generated_drift", "path": surface})
 
     return findings
+
+
+def _plugin_check_without_registry_projections(target: Path, stderr: str) -> str:
+    header = "Plugin tree is out of sync with the canonical inputs:\n"
+    notes, found, detail = stderr.partition(header)
+    if not found:
+        return stderr
+
+    # The generator prints file mismatches after this header. The registry
+    # verifier owns these exact paths on the effective surface.
+    owned_extras = {
+        f"- unexpected plugin tree file: {directory / PROJECTED_REGISTRY_RELPATH}"
+        for directory in state_machine_registry_harness_dirs(target).values()
+    }
+    lines = detail.splitlines()
+    remaining = [line for line in lines if line.strip() not in owned_extras]
+    if remaining == lines:
+        return stderr
+    if not any(line.strip() for line in remaining):
+        return notes
+    return notes + header + "\n".join(remaining)
 
 
 def _plugin_check_reports_only_stale_override(plugin_root: Path, stderr: str) -> bool:
@@ -6560,9 +7685,7 @@ def update(
                 post_adoption[transient_key] = result[transient_key]
         result = post_adoption
     result["adopted_redundant"] = adopted
-    _verify_updated_mcp(
-        target, result, verify_mcp=verify_mcp, timeout_s=verify_mcp_timeout_s, strict=verify_mcp_strict
-    )
+    _verify_updated_mcp(target, result, verify_mcp=verify_mcp, timeout_s=verify_mcp_timeout_s, strict=verify_mcp_strict)
     return result
 
 
@@ -6707,6 +7830,50 @@ def _rematerialize_carved_parent(
     return entries
 
 
+def _disabled_embeddings_receipt_conflict(policy: EmbeddingPolicyRead) -> Finding | None:
+    if policy.embeddings_mode == "disabled" and policy.embeddings_policy in {"preferred", "required"}:
+        return {
+            "kind": "embeddings_disabled_receipt_conflict",
+            "path": BOOTSTRAP_MANIFEST_NAME,
+            "severity": "warning",
+            "message": (
+                f"The disabled embeddings receipt conflicts with operator policy {policy.embeddings_policy!r}. "
+                "Run `workbay install --with-embeddings` to enable embeddings explicitly."
+            ),
+        }
+    return None
+
+
+def _write_repair_embedding_env(target: Path, staged_env: str, policy: EmbeddingPolicyRead) -> None:
+    """Merge verified artifact settings and current policy under the writer lock."""
+    from workbay_protocol.embedding_policy import POLICY_REVISION_ENV_KEY
+
+    from workbay_bootstrap.embedding_provision import (
+        EMBEDDINGS_DISABLED_ENV_KEY,
+        REINJECT_SEMANTIC_ENV_KEY,
+        _atomic_write_embedding_env,
+        _upsert_embedding_env_lines,
+        embedding_env_path,
+    )
+
+    path = embedding_env_path(target)
+    existing = path.read_text(encoding="utf-8") if path.is_file() else ""
+    lines = existing.splitlines()
+    for line in staged_env.splitlines():
+        key, value = line.split("=", 1)
+        lines = _upsert_embedding_env_lines(lines, key, value=value)
+    if policy.status == "ok":
+        # The caller has already ruled out artifact publication for an opt-out.
+        lines = _upsert_embedding_env_lines(lines, EMBEDDINGS_DISABLED_ENV_KEY, value=None)
+        lines = _upsert_embedding_env_lines(
+            lines, REINJECT_SEMANTIC_ENV_KEY, value="0" if policy.reinjection_policy == "off" else "1"
+        )
+        lines = _upsert_embedding_env_lines(lines, POLICY_REVISION_ENV_KEY, value=str(policy.policy_revision))
+    content = "\n".join(lines) + "\n"
+    if content != existing:
+        _atomic_write_embedding_env(path, content)
+
+
 def _finish_repair(
     target: Path,
     *,
@@ -6714,13 +7881,82 @@ def _finish_repair(
     repaired: list[Finding],
     skipped: list[Finding],
 ) -> dict[str, list[Finding]]:
-    import sys
+    from workbay_bootstrap.embedding_provision import (
+        EMBEDDING_ENV_REL,
+        EmbeddingProvisionUnavailable,
+        _bootstrap_writer_lock,
+        _load_model_pin,
+        _project_embedding_env_from_policy,
+        _record_embedding_degrade,
+        embeddings_disabled,
+        embeddings_projection_disagreement,
+        provision,
+        render_embedding_env_content,
+    )
 
-    from workbay_bootstrap.embedding_provision import maybe_provision_embeddings
+    report = {"repaired": repaired, "skipped": skipped}
+    policy, finding = _inspect_embeddings_projection(target)
+    if policy is not None:
+        finding = _disabled_embeddings_receipt_conflict(policy) or finding
+    if policy is None or (finding is not None and finding["kind"] != _EMBEDDINGS_PROJECTION_DRIFT):
+        if finding is not None:
+            skipped.append(finding)
+        return report
+    if no_embeddings:
+        if finding is not None:
+            skipped.append({**finding, "message": "Projection repair skipped because --no-embeddings was passed."})
+        return report
 
-    for line in maybe_provision_embeddings(target, no_embeddings=no_embeddings):
-        print(line, file=sys.stderr)
-    return {"repaired": repaired, "skipped": skipped}
+    try:
+        staged_env = None
+        if _repair_embeddings_mode(target, policy) != "disabled" and not embeddings_disabled():
+            try:
+                artifacts = provision()
+                staged_env = render_embedding_env_content(artifacts, _load_model_pin())
+            except EmbeddingProvisionUnavailable as exc:
+                warning = f"embedding provision skipped: {exc}"
+                _record_embedding_degrade(warning, worktree_root=target)
+                print(warning, file=sys.stderr)
+        if staged_env is None and finding is None:
+            return report
+
+        with _bootstrap_writer_lock(target):
+            current, finding = _inspect_embeddings_projection(target)
+            if current is not None:
+                finding = _disabled_embeddings_receipt_conflict(current) or finding
+            if current is None or (finding is not None and finding["kind"] != _EMBEDDINGS_PROJECTION_DRIFT):
+                if finding is not None:
+                    skipped.append(finding)
+                return report
+            if current.status != "manifest_missing":
+                manifest = _load_manifest(target, check_schema=True)
+                if manifest.get("embeddings_mode", "unspecified") != current.embeddings_mode:
+                    raise EmbeddingPolicyError("Invalid embeddings mode in the current install receipt.")
+            elif policy.status != "manifest_missing":
+                raise EmbeddingPolicyError("The install receipt disappeared during repair.")
+            if policy.status == "ok" and current.status != "ok":
+                raise EmbeddingPolicyError("Persisted embeddings policy is no longer available.")
+
+            if staged_env is not None:
+                if _repair_embeddings_mode(target, current) == "disabled":
+                    if finding is not None:
+                        skipped.append({**finding, "message": "Embeddings were disabled during artifact staging."})
+                    return report
+                _write_repair_embedding_env(target, staged_env, current)
+            elif finding is not None:
+                _project_embedding_env_from_policy(target, current)
+            else:
+                return report
+
+            if embeddings_projection_disagreement(target) is not None:
+                raise EmbeddingPolicyError("Embedding projection still differs from persisted policy.")
+            if finding is not None:
+                repaired.append(finding)
+    except (BootstrapManifestValidationError, OSError, ValueError) as exc:
+        if finding is None:
+            finding = {"kind": "embedding_artifact_repair_skipped", "path": EMBEDDING_ENV_REL.as_posix()}
+        skipped.append({**finding, "message": f"Cannot repair the embeddings policy projection ({exc})."})
+    return report
 
 
 def _repair_agy_activation(
@@ -6965,10 +8201,10 @@ def repair(
             # A refused carrier (e.g. a symlinked ``.agents``) is a skipped
             # repair with its cause, never a crash or a silent success.
             finding["message"] = str(exc)
-            return _finish_repair(target, no_embeddings=no_embeddings, repaired=mode_repairs, skipped=[finding])
+            return {"repaired": mode_repairs, "skipped": [finding]}
         if not adoption["ok"]:
             finding["message"] = str(adoption["reason"])
-            return _finish_repair(target, no_embeddings=no_embeddings, repaired=mode_repairs, skipped=[finding])
+            return {"repaired": mode_repairs, "skipped": [finding]}
         return _finish_repair(
             target,
             no_embeddings=no_embeddings,
@@ -7025,7 +8261,12 @@ def repair(
         use_recorded_mcp = mcp_servers is not None
     if mcp_servers is None:
         mcp_servers = _mcp_servers_from_manifest(target, manifest)
-    presync_repairs, presync_skips = _repair_failed_presync_install(target, manifest, mcp_servers)
+    presync_repairs, presync_skips = _repair_failed_presync_install(
+        target,
+        manifest,
+        mcp_servers,
+        **_install_repair_options(_repair_failed_presync_install, no_embeddings=no_embeddings),
+    )
     if presync_repairs:
         # The convergence re-run wrote a fresh manifest; everything below
         # (deferred-step retry, doctor, drift repair) must read it, not the
@@ -7042,7 +8283,12 @@ def repair(
                     else:
                         manifest.pop("execution_mode", None)
                     _persist_install_manifest_bytes(target, manifest)
-    deferred_repairs, deferred_skips = _repair_deferred_install_steps(target, manifest, mcp_servers)
+    deferred_repairs, deferred_skips = _repair_deferred_install_steps(
+        target,
+        manifest,
+        mcp_servers,
+        **_install_repair_options(_repair_deferred_install_steps, no_embeddings=no_embeddings),
+    )
     receipt_repairs = list(mode_repairs) + list(presync_repairs) + list(deferred_repairs)
     override_root = _discover_plugin_override_root(
         target,
@@ -7102,6 +8348,14 @@ def repair(
         if finding.get("severity") == "info":
             # Informational notes (local_override) are never repair-eligible:
             # consumer-authored content in a managed path is respected.
+            continue
+
+        if kind in {
+            _EMBEDDINGS_PROJECTION_DRIFT,
+            "embeddings_policy_unreadable",
+            "embeddings_policy_projection_unreadable",
+        }:
+            # Finish handles these after the other repairs and provisioning.
             continue
 
         if kind == "agy_plugin_drift":

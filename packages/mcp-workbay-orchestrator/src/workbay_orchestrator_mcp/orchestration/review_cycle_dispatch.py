@@ -2,6 +2,11 @@
 
 Canon 0.26.2 FM-08 (AI Engineering): reserve before transport; partial/unknown
 model outcomes charge. No task-lifetime counters or caller budget overrides.
+
+``trusted_policy()`` arms the bounded convergence breaker (Decision #54217)
+with ``DEFAULT_CONVERGENCE_POLICY``. Shrinking blocker sets can admit a fix
+and its verification gate up to round 6. An explicit spend cap requires
+complete host-receipt telemetry, which some providers still lack.
 """
 from __future__ import annotations
 
@@ -17,12 +22,13 @@ import stat
 import subprocess
 import sys
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
+from functools import partial
 from pathlib import Path
-from typing import Literal, NotRequired, TypedDict
+from typing import Any, Literal, NotRequired, TypedDict, TypeVar
 
 from workbay_protocol import reasoning_effort as model_routing
 from workbay_protocol.canon_pin import CANON_MANIFEST_FILENAME, CanonPin, CanonPinError, resolve_canon_pin
@@ -34,11 +40,15 @@ from .review_cycle_ledger import (
     ROUTE_EFFORT_UNPROVABLE,
     ROUTE_MODEL_QUARANTINED,
     SLUG_EFFORT_BACKENDS,
+    ConvergencePolicy,
     LedgerDecision,
     ReviewCycleLedger,
     ReviewCycleRoutesError,
+    SettlementDecision,
     TrustedPolicy,
+    _charged,
     _Hold,
+    _valid_spend,
     canonical_route,
     model_quarantined,
     published_slug_effort,
@@ -421,7 +431,19 @@ def _matches_canon_index(ids: list[str], entry: dict) -> bool:
             and type(count) is int and len(ids) == count and sorted(ids) == sorted(declared_ids))
 
 
+#: Trusted default bounds for the convergence breaker (Decision #54217). Built
+#: here in trusted code, never from a dispatch request, route file or env value
+#: (SECD-05). The ceiling bounds automatic fixes and paired verification gates.
+#: A configured spend cap requires complete vendor cost telemetry on host receipts.
+DEFAULT_CONVERGENCE_POLICY = ConvergencePolicy(round_ceiling=6, spend_cap_usd=None)
+
+
 def trusted_policy() -> TrustedPolicy:
+    """Verified Canon pin and rule index, with the trusted convergence default.
+
+    ``TrustedPolicy`` itself still defaults ``convergence`` to ``None`` (API-09).
+    The breaker never enters ``binding()``, so stored pins stay byte-equal.
+    """
     pin = _trusted_canon_pin()
     root = pin.root
     expected_digest = os.environ.get("WORKBAY_HEURISTICS_CANON_DIGEST")
@@ -454,7 +476,7 @@ def trusted_policy() -> TrustedPolicy:
         rules.extend(ids)
     if not rules or len(set(rules)) != len(rules) or not _matches_canon_index(rules, manifest):
         raise ValueError("trusted_canon_rule_index_mismatch")
-    return TrustedPolicy(pin.version, pin.manifest_sha256, frozenset(rules))
+    return TrustedPolicy(pin.version, pin.manifest_sha256, frozenset(rules), convergence=DEFAULT_CONVERGENCE_POLICY)
 
 
 def _read_optional_review_cycle_routes(path: Path, *, dir_fd: int | None = None) -> bytes | None:
@@ -668,6 +690,10 @@ def trusted_context_hold(repo: Path) -> str | None:
     return None
 
 
+class _LedgerBusy(ValueError):
+    """The activation transaction failed to acquire the ledger flock."""
+
+
 def runtime_ledger(repo: Path) -> ReviewCycleLedger:
     # Validate both authorities before creating any ledger or lock files.
     config = _configured_review_cycle(repo)
@@ -679,12 +705,16 @@ def runtime_ledger(repo: Path) -> ReviewCycleLedger:
     root.mkdir(parents=True, exist_ok=True)
     ledger = ReviewCycleLedger(root / "review_cycle_ledger.json", policy, repo=repo)
     activated = ledger.activate()  # idempotent, no import of historical counts
+    if activated.status == "ledger_hold" and activated.reason == "ledger_busy":
+        raise _LedgerBusy(activated.reason)
     if activated.status != "activated":
         raise ValueError(activated.reason)
     return ledger
 
 
-def dispatch(request: dict, *, repo: Path | None = None, _verify_close=None) -> LedgerDecision | dict:
+def dispatch(
+    request: dict, *, repo: Path | None = None, _verify_close=None, _trusted_gate_evidence: dict | None = None,
+) -> LedgerDecision | dict:
     """Frozen stdin protocol; root/policy/threshold are never request fields."""
     try:
         operation = request["operation"]
@@ -695,7 +725,8 @@ def dispatch(request: dict, *, repo: Path | None = None, _verify_close=None) -> 
                     {"outcome", "refusal_reason", "blocking_ids", "blocking_fingerprints", "legacy_blocking_fingerprints"})
         if operation not in {"reserve", "settle"} or set(request) - allowed:
             return LedgerDecision("ledger_hold", "invalid_protocol")
-        ledger = runtime_ledger(repo or Path.cwd())
+        repo = repo or Path.cwd()
+        ledger = runtime_ledger(repo)
         identity = {key: request[key] for key in ("dispatch_id", "subject_branch", "kind")}
         if (not all(isinstance(value, str) and value for value in identity.values())
                 or identity["kind"] not in KINDS):
@@ -703,16 +734,23 @@ def dispatch(request: dict, *, repo: Path | None = None, _verify_close=None) -> 
         if operation == "reserve":
             # Analysis charges only its own row; source fix/gate history cannot
             # affect it, and must not make a read-only reservation unavailable.
-            if identity["kind"] != "analysis":
-                held = _import_legacy_sources(repo or Path.cwd(), ledger, identity["subject_branch"])
+            trusted_spend = None
+            if identity["kind"] in {"implement", "gate"}:
+                held = _import_legacy_sources(repo, ledger, identity["subject_branch"])
                 if held is not None:
                     return held
+                if ledger.policy.convergence is not None:
+                    trusted_spend = partial(
+                        _trusted_subject_spend_usd,
+                        repo, subject_branch=identity["subject_branch"],
+                        require_complete=ledger.policy.convergence.spend_cap_usd is not None,
+                    )
             proposal = request.get("canon_proposal_path")
             return ledger.reserve(**identity, canon_proposal_path=Path(proposal) if proposal else None,
-                                  requested_route=request.get("requested_route"),
+                                  requested_route=request.get("requested_route"), spend_usd=trusted_spend,
                                   **({"_verify_close": _verify_close} if _verify_close is not None else {}))
         return ledger.settle(**identity, **{key: value for key, value in request.items()
-                                          if key not in {"operation", *identity}})
+                                          if key not in {"operation", *identity}}, **(_trusted_gate_evidence or {}))
     except (_Hold, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         return LedgerDecision("ledger_hold", str(exc))
 
@@ -811,7 +849,33 @@ def _dispatch_subject(repo: Path, branch: str, *, registered, dispatch_id: str,
 
 
 DISPATCH_RETRY = "dispatch_retry"
-_LEDGER_RETRY_ATTEMPTS = 3
+_Decision = TypeVar("_Decision", bound=LedgerDecision | None)
+
+
+def _retry_busy(operation: Callable[[], _Decision]) -> _Decision:
+    """Retry only a failed lock acquisition, never transport or model work.
+
+    Each attempt takes a fresh snapshot. Keep the kernel lock nonblocking and
+    cap cumulative sleep below five seconds, even on a stalled host.
+    """
+    result = operation()
+    for delay_ms in (50, 100, 200, 400, 800, 1200, 1800):
+        if result is None or result.status != "ledger_hold" or result.reason not in {
+            "ledger_busy", "provider_refusal_receipt_busy",
+        }:
+            break
+        time.sleep((delay_ms + secrets.randbelow(50)) / 1000)
+        result = operation()
+    return result
+
+
+def _record_settlement(receipt: dict, decision: dict) -> bool:
+    """Under the receipt lock, a late observer cannot demote a completed round."""
+    previous = receipt.get("settlement")
+    if isinstance(previous, dict) and previous.get("status") in {"settled", "cycle_budget_stop"}:
+        return previous == decision and "producer_artifacts" not in receipt
+    receipt["settlement"] = decision
+    return True
 
 
 def _retry_decision(cause: str) -> LedgerDecision:
@@ -990,6 +1054,42 @@ def _bounded_regular_bytes(path: Path, limit: int) -> bytes | None:
     finally:
         os.close(descriptor)
     return None if size > limit else b"".join(chunks)
+
+
+def _read_host_receipt(repo: Path, dispatch_id: str, subject_branch: str) -> dict | None:
+    """Read the host receipt bound to this dispatch and subject."""
+    try:
+        raw = _bounded_regular_bytes(_receipt_path(repo, dispatch_id), 4 * 1024 * 1024)
+        receipt = json.loads(raw) if raw is not None else None
+    except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
+        return None
+    identity = receipt.get("identity") if isinstance(receipt, dict) else None
+    if (isinstance(identity, dict) and identity.get("dispatch_id") == dispatch_id
+            and identity.get("subject_branch") == subject_branch):
+        return receipt
+    return None
+
+
+def _trusted_subject_spend_usd(
+    repo: Path, data: dict, subject_branch: str, *, require_complete: bool,
+) -> float | None:
+    """Sum complete receipts for all settled charged fix, gate and analysis rows on the subject."""
+    try:
+        charged = [row for row in data["rows"].values() if row["subject_branch"] == subject_branch and _charged(data, row)]
+        observations = []
+        for row in charged:
+            if row["completion"] is None:
+                continue
+            receipt = _read_host_receipt(repo, row["dispatch_id"], subject_branch)
+            spend = receipt.get("observed_spend_usd") if receipt is not None else None
+            if not _valid_spend(spend):
+                return None
+            observations.append(spend)
+        if observations or (require_complete and not charged):
+            return math.fsum(observations)
+    except (_Hold, OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
+        return None
+    return None
 
 
 def _concrete_route(value: object) -> dict | None:
@@ -1456,24 +1556,23 @@ def _reserve_resolved(repo: Path, *, dispatch_id: str, subject_branch: str, kind
                 "decision": asdict(LedgerDecision("ledger_hold", "dispatch_already_reserved")),
                 "identity": identity,
             }
-        if close_releases:
+        def reserve_once() -> LedgerDecision:
+            if not close_releases:
+                return dispatch(request, repo=repo)
             from .lane_close_release import close_admission_verifier
 
             try:
                 with close_admission_verifier(repo, close_releases) as verify:
-                    decision = dispatch(request, repo=repo, _verify_close=verify)
+                    return dispatch(request, repo=repo, _verify_close=verify)
             except _Hold as exc:
-                decision = LedgerDecision("ledger_hold", str(exc))
-        else:
-            decision = dispatch(request, repo=repo)
-            for attempt in range(1, _LEDGER_RETRY_ATTEMPTS):
-                if not (decision.status == "ledger_hold" and decision.reason == "ledger_busy"):
-                    break
-                # Bounded retry with jitter; persistent contention is a typed retry.
-                time.sleep(secrets.randbelow(100) / 1000 * attempt)
-                decision = dispatch(request, repo=repo)
-            if decision.status == "ledger_hold" and decision.reason == "ledger_busy":
-                decision = _retry_decision("ledger_busy")
+                return LedgerDecision("ledger_hold", str(exc))
+
+        from .review_ratchet import reservation_history
+
+        with reservation_history(subject_branch):
+            decision = _retry_busy(reserve_once)
+        if decision.status == "ledger_hold" and decision.reason == "ledger_busy":
+            decision = _retry_decision("ledger_busy")
         receipt = {"decision": asdict(decision), "identity": identity}
         if decision.status != "reserved":
             return receipt
@@ -2726,41 +2825,110 @@ def provider_refusal_proof(stream_path, spec_path, *, result, patch, refusal_cod
         return None
 
 
+def _record_provider_settlement(receipt: dict, decision: dict, artifacts: dict | None, *, native_changed: bool) -> bool:
+    """Publish verified shell artifacts with their settlement under the proof lock."""
+    # Only the shell can bind (or replace provisional) producer locators.
+    if artifacts is None and "producer_artifacts" in receipt:
+        return False
+    previous = receipt.get("settlement")
+    if "settlement" not in receipt or (
+        isinstance(previous, dict) and previous.get("status") in ("pending", "ledger_hold")
+        and "provider_refusal" not in previous
+    ):
+        receipt["settlement"] = decision
+    else:
+        # A terminal receipt can be completed only by the same proven ledger
+        # replay. Compare JSON types too: e.g. 0 is not a saved false charge.
+        if (artifacts is None or decision["reason"] != "replay"
+                or not isinstance(previous, dict) or previous.get("reason") not in ("", "replay")):
+            return False
+        expected = dict(decision, reason=previous["reason"])
+        if json.dumps(previous, sort_keys=True, allow_nan=False) != json.dumps(
+            expected, sort_keys=True, allow_nan=False
+        ):
+            return False
+        if "producer_artifacts" in receipt:
+            # A premodel shell can already have bound these exact files.
+            return native_changed and receipt["producer_artifacts"] == artifacts
+    if artifacts is not None:
+        receipt["producer_artifacts"] = artifacts
+    return True
+
+
+def _settle_provider_refusal(repo: Path, identity: dict, provider_refusal: dict, *, outcome: str,
+                             refusal_reason: str | None, judgment: bool, commit_landed: bool,
+                             producer_artifacts: dict | None, native_rc: str | None = None) -> LedgerDecision | None:
+    """Try once under the proof lock. Missing proof falls through to ordinary accounting."""
+    try:
+        path = _receipt_path(repo, identity["dispatch_id"])
+        with path.with_suffix(".lock").open("a+b") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return LedgerDecision("ledger_hold", "provider_refusal_receipt_busy")
+            receipt = json.loads(path.read_bytes())
+            locators = producer_artifacts if producer_artifacts is not None else dict(
+                stream=provider_refusal.get("_stream_path"), result=provider_refusal.get("_result"),
+                patch=provider_refusal.get("_patch"))
+            verified = provider_refusal_proof(
+                locators["stream"], provider_refusal.get("_spec_path"), result=locators["result"],
+                patch=locators["patch"], refusal_code=provider_refusal.get("_refusal_code"))
+            if (verified is None or verified != provider_refusal or receipt["identity"] != identity
+                    or refusal_reason != "provider_model_refused" or judgment or commit_landed
+                    or outcome not in {"dispatch_refused", "transport_failure"}
+                    or verified["_head_sha"] != _git(repo, "rev-parse", "HEAD")):
+                return None
+            # Stage the observation locally. A conflict must fail before accounting,
+            # and a hold or mismatched ledger replay must never publish the staged rc.
+            native_changed = False
+            if native_rc is not None or "native_completion" in receipt:
+                native_changed = _record_native_completion(
+                    receipt, native_rc if native_rc is not None else "18", "dispatch_refused")
+            try:
+                ledger = runtime_ledger(repo)
+            except ValueError as exc:
+                # Activation propagates its typed ledger hold as a ValueError.
+                return LedgerDecision("ledger_hold", str(exc))
+            settled = ledger.settle(**identity, outcome="dispatch_refused", refusal_reason="provider_model_refused",
+                                    provider_refusal=verified)
+            if not isinstance(settled, SettlementDecision):
+                return settled
+            row = settled.row
+            if (settled.status not in {"settled", "cycle_budget_stop"}
+                    or not row or not isinstance(row.get("provider_refusal"), dict)
+                    or row.get("settlement_status") != settled.status
+                    or any(row.get(key) != value for key, value in identity.items())
+                    or row.get("round_charged") is not settled.round_charged
+                    or row["provider_refusal"].get("bound_exhausted") is not settled.round_charged):
+                return LedgerDecision("ledger_hold", "dispatch_outcome_mismatch")
+            if _record_provider_settlement(receipt, asdict(settled), producer_artifacts, native_changed=native_changed):
+                _save(path, receipt)
+                if settled.reason != "replay":
+                    p = row["provider_refusal"]
+                    print("remote_agent: review_cycle provider_model_refused "
+                          f"attempt={p['attempt']}/3 round_charged={str(row['round_charged']).lower()} "
+                          f"retry_after_seconds={p['retry_after_seconds']}", file=sys.stderr)
+            return settled
+    except _NativeCompletionChanged:
+        raise
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
+        return LedgerDecision("ledger_hold", "provider_refusal_receipt_unavailable")
+
+
 def settle_actual(repo: Path, identity: dict, *, outcome: str, model_started: bool = False,
                   judgment: bool = False, commit_landed: bool = False, refusal_reason: str | None = None,
                   harvest: dict | None = None, provider_refusal: dict | None = None) -> LedgerDecision:
     """Producer evidence dominates model claims of pending/infra forgiveness."""
     from .pass_outcome_class import PassOutcomeClass, classify_pass_outcome
     if provider_refusal is not None:
-        path = _receipt_path(repo, identity["dispatch_id"])
         try:
-            with path.with_suffix(".lock").open("a+b") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                receipt = json.loads(path.read_bytes())
-                verified = provider_refusal_proof(
-                    provider_refusal.get("_stream_path"), provider_refusal.get("_spec_path"),
-                    result=provider_refusal.get("_result"), patch=provider_refusal.get("_patch"),
-                    refusal_code=provider_refusal.get("_refusal_code"))
-                if (verified is not None and verified == provider_refusal and receipt["identity"] == identity
-                        and refusal_reason == "provider_model_refused"
-                        and outcome in {"dispatch_refused", "transport_failure"}
-                        and not judgment and not commit_landed
-                        and verified["_head_sha"] == _git(repo, "rev-parse", "HEAD")):
-                    # The proof overrides only model_started. A judgment or real
-                    # commit still charges. The ledger bounds and stores this
-                    # exception atomically with ordinary charge accounting.
-                    settled = runtime_ledger(repo).settle(**identity, outcome="dispatch_refused",
-                        refusal_reason="provider_model_refused", provider_refusal=verified)
-                    if settled.row is not None and settled.row.get("provider_refusal") is not None:
-                        receipt["settlement"] = asdict(settled)
-                        _save(path, receipt)
-                        p = settled.row["provider_refusal"]
-                        print("remote_agent: review_cycle provider_model_refused "
-                              f"attempt={p['attempt']}/3 round_charged={str(settled.row['round_charged']).lower()} "
-                              f"retry_after_seconds={p['retry_after_seconds']}", file=sys.stderr)
-                    return settled
-        except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
-            return LedgerDecision("ledger_hold", "provider_refusal_receipt_unavailable")
+            settled = _retry_busy(lambda: _settle_provider_refusal(
+                repo, identity, provider_refusal, outcome=outcome, refusal_reason=refusal_reason,
+                judgment=judgment, commit_landed=commit_landed, producer_artifacts=None))
+        except _NativeCompletionChanged as exc:
+            return LedgerDecision("ledger_hold", str(exc))
+        if settled is not None:
+            return settled
     # A claim without verified producer bytes cannot use the classifier's
     # provider exception, even when the caller omits model_started.
     if refusal_reason == "provider_model_refused":
@@ -2782,42 +2950,120 @@ def settle_actual(repo: Path, identity: dict, *, outcome: str, model_started: bo
             harvest = {**harvest, "blocking_findings": []}
         if not isinstance(harvest, dict) or "blocking_findings" not in harvest:
             return LedgerDecision("ledger_hold", "gate_harvest_required")
-        from workbay_handoff_mcp.review_findings_recording import _finding_content_fingerprint
-        # Harvest has already applied workbay_protocol.review_impact.is_blocking.
-        rows = harvest["blocking_findings"]
         try:
-            named = listed_scope(reserved_row(repo, identity), harvest)
+            prepared, evidence = _gate_settlement_request(repo, request, harvest)
         except ValueError as exc:
             return LedgerDecision("ledger_hold", str(exc))
+
+        def settle_gate():
+            return dispatch(prepared, repo=repo, _trusted_gate_evidence=evidence)
+
+        return _retry_busy(settle_gate)
+    return _retry_busy(lambda: dispatch(request, repo=repo))
+
+
+def _canonical_finding_identity(row: Mapping[str, Any]) -> tuple[str, str]:
+    """Unwrap writer rekeys when the description confirms the original ID."""
+    from .review_runner import _rekeyed_description
+
+    finding_id = str(row["finding_id"])
+    description = str(row["description"])
+    while True:
+        original, separator, attempt = finding_id.rpartition("-R")
+        if not (separator and original and attempt.isdecimal()):
+            break
+        prefix = _rekeyed_description(original, "")
+        if not description.startswith(prefix):
+            break
+        finding_id = original
+        description = description.removeprefix(prefix)
+    return finding_id, description
+
+
+def _gate_settlement_request(repo: Path, request: dict, harvest: dict) -> tuple[dict, dict]:
+    from workbay_handoff_mcp.review_findings_recording import _finding_content_fingerprint
+
+    reservation = reserved_row(repo, request)
+    try:
+        named = listed_scope(reservation, harvest)
+    except (KeyError, TypeError) as exc:
+        raise ValueError("review_cycle_reservation_unreadable") from exc
+
+    # Harvest has already applied workbay_protocol.review_impact.is_blocking.
+    rows = harvest["blocking_findings"]
+    hunk_scope = harvest.get("hunk_scope_summary")
+    has_hunk_scope = isinstance(hunk_scope, dict)
+    try:
+        if has_hunk_scope:
+            rows = [row for row in rows if row.get("scope_downgraded") is not True]
         if named is not None:
-            rows = [row for row in rows if str(row["finding_id"]) in named]
-        try:
-            legacy = [_finding_content_fingerprint(row["file_path"], row["description"]) for row in rows]
-            # Pre-upgrade harvest snapshots can supply the same stable identity
-            # when they retain the task, branch, file and finding ID.
-            fingerprints = [
-                row.get("fingerprint") or json.dumps(
-                    [row["task_ref"], row["branch"], row["file_path"], row["finding_id"]],
-                    ensure_ascii=False, separators=(",", ":"),
-                )
-                for row in rows
-            ]
-        except (KeyError, TypeError, ValueError):
-            return LedgerDecision("ledger_hold", "gate_fingerprint_subject_unavailable")
-        request.update(blocking_ids=[str(row["finding_id"]) for row in rows],
-                       blocking_fingerprints=fingerprints, legacy_blocking_fingerprints=legacy)
-    return dispatch(request, repo=repo)
+            if has_hunk_scope:
+                rows = [row for row in rows if str(row["finding_id"]) in named
+                        or any(row.get(flag) is True for flag in
+                               ("carried_over", "in_remediation_hunk", "escape_hatch", "unanchored"))]
+            else:
+                rows = [row for row in rows if str(row["finding_id"]) in named]
+        blocking_ids = [str(row["finding_id"]) for row in rows]
+        legacy = []
+        fingerprints = []
+        for row in rows:
+            canonical_id, canonical_desc = _canonical_finding_identity(row)
+            legacy.append(_finding_content_fingerprint(row["file_path"], canonical_desc))
+            fingerprint_id = row["finding_id"]
+            fingerprint = row.get("fingerprint")
+            if canonical_id != str(fingerprint_id):
+                fingerprint_id = canonical_id
+                fingerprint = None
+            # Match the database fingerprint for the original finding, including
+            # older harvests that provide only the identity fields.
+            fingerprints.append(fingerprint or json.dumps(
+                [row["task_ref"], row["branch"], row["file_path"], fingerprint_id],
+                ensure_ascii=False, separators=(",", ":"),
+            ))
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        raise ValueError("gate_fingerprint_subject_unavailable") from exc
+
+    evidence = {}
+    if has_hunk_scope:
+        if not all(isinstance(fp, str) and fp for fp in fingerprints):
+            raise ValueError("gate_fingerprint_subject_unavailable")
+        flagged = list(zip(rows, fingerprints, strict=True))
+        evidence["escape_hatch_fingerprints"] = sorted({fp for row, fp in flagged if row.get("escape_hatch") is True})
+        evidence["unanchored_fingerprints"] = sorted({fp for row, fp in flagged if row.get("unanchored") is True})
+        if hunk_scope.get("applied") is True:
+            evidence["in_remediation_hunk_fingerprints"] = sorted({
+                fp for row, fp in flagged if row.get("in_remediation_hunk") is True
+                and row.get("escape_hatch") is not True and row.get("unanchored") is not True
+            })
+
+    receipt = _read_host_receipt(repo, request["dispatch_id"], request["subject_branch"]) or {}
+    source_scope = receipt.get("source_review_scope")
+    for head in (source_scope.get("tip_sha") if isinstance(source_scope, dict) else None,
+                 receipt.get("source_head"), hunk_scope.get("tip_sha") if has_hunk_scope else None):
+        if isinstance(head, str) and _COMMIT_SHA_RE.fullmatch(head):
+            evidence["reviewed_head"] = head
+            break
+
+    return dict(request, blocking_ids=blocking_ids, blocking_fingerprints=fingerprints,
+                legacy_blocking_fingerprints=legacy), evidence
+
+
+class _ReservationUnavailable(ValueError):
+    """The committed ledger cannot establish ownership of the reservation."""
 
 
 def reserved_row(repo: Path, identity: dict) -> dict:
-    """Read-only copy of this dispatch's reservation from the trusted ledger."""
+    """Read the committed ledger inode without activating a writer transaction."""
     try:
-        row = runtime_ledger(repo)._read()["rows"].get(identity["dispatch_id"])
+        ledger = ReviewCycleLedger(authority(repo) / "review_cycle_ledger.json", trusted_policy())
+        row = ledger._read()["rows"].get(identity["dispatch_id"])
+        matches = (isinstance(row, dict) and row["decision"] == "reserved"
+                   and row.get("dispatch_id") == identity["dispatch_id"]
+                   and (row["subject_branch"], row["kind"]) == (identity["subject_branch"], identity["kind"]))
     except (_Hold, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
-        raise ValueError("review_cycle_reservation_unreadable") from exc
-    if (not isinstance(row, dict) or row["decision"] != "reserved"
-            or (row["subject_branch"], row["kind"]) != (identity["subject_branch"], identity["kind"])):
-        raise ValueError("review_cycle_reservation_unavailable")
+        raise _ReservationUnavailable("review_cycle_reservation_unreadable") from exc
+    if not matches:
+        raise _ReservationUnavailable("review_cycle_reservation_unavailable")
     return row
 
 
@@ -2825,8 +3071,7 @@ def listed_scope(row: dict, harvest: dict) -> set[str] | None:
     """Named IDs a listed-only final gate may judge; None for an unscoped gate.
 
     Named blockers the canonical harvest still carries as unverified stay in
-    scope, so a remaining named blocker always stops. Unlisted candidates
-    never widen it.
+    scope, so a remaining named blocker always stops.
     """
     if not row.get("listed_open_only"):
         return None
@@ -2849,7 +3094,9 @@ def scope_harvest(repo: Path, identity: dict, harvest: dict) -> dict:
     except ValueError as exc:
         # Unscoped is the stricter result; settlement re-reads the ledger itself.
         return {**harvest, "review_cycle_scope": {"status": "unavailable", "reason": str(exc)}}
-    if named is None:
+    native_result = identity.get("native_result_sha256")
+    if named is None or (isinstance(native_result, str) and native_result):
+        # Native harvest classifies the full set against the remediation diff next.
         return harvest
     rows = harvest["blocking_findings"]
     return {**harvest, "blocking_findings": [item for item in rows if str(item["finding_id"]) in named],
@@ -3122,18 +3369,78 @@ if __name__ == "__main__":
     main()
 
 
-def _publish_native_completion(path: Path, rc: str, outcome: str) -> dict:
-    """Persist the host-observed rc/outcome before harvest reads the receipt.
-
-    The lock is released on return: the evidence consumer takes it
-    non-blocking and fails closed while a producer holds it.
-    """
+@contextmanager
+def _ordinary_shell_receipt(repo: Path, path: Path, settled: LedgerDecision | None = None) -> Iterator[dict | None]:
+    """Exclude provider-owned rows under the same receipt lock used to settle them."""
     with path.with_suffix(".lock").open("a+b") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        receipt = json.loads(path.read_text())
-        receipt["native_completion"] = dict(rc=rc, outcome=outcome)
-        _save(path, receipt)
-    return receipt
+        receipt = json.loads(path.read_bytes())
+        identity = receipt["identity"]
+        if isinstance(settled, SettlementDecision):
+            row = settled.row  # immutable terminal decision, including an exhausted refusal
+        else:
+            # Holds and pending observations cannot establish ownership. The committed
+            # ledger inode is readable even while its next transaction is contended.
+            try:
+                row = reserved_row(repo, identity)
+            except _ReservationUnavailable:
+                row = None
+        if not row or "provider_refusal" in row or any(row.get(key) != value for key, value in identity.items()):
+            yield None
+        else:
+            yield receipt
+
+
+class _NativeCompletionChanged(ValueError):
+    """An observed rc or outcome conflicts with the protected receipt."""
+
+
+def _record_native_completion(receipt: dict, rc: str, outcome: str) -> bool:
+    completion = dict(rc=rc, outcome=outcome)
+    if "native_completion" in receipt:
+        if receipt["native_completion"] != completion:
+            raise _NativeCompletionChanged("native_completion_changed")
+        return False
+    receipt["native_completion"] = completion
+    return True
+
+
+def _extract_observed_spend_usd(result: dict, provenance: dict) -> float | None:
+    """Read the first finite, non-negative vendor cost from host collection artifacts."""
+    for artifact in (result, provenance):
+        if not isinstance(artifact, dict):
+            continue
+        usage = artifact.get("token_usage")
+        for cost in (artifact.get("total_cost_usd"), usage.get("total_cost_usd") if isinstance(usage, dict) else None):
+            if _valid_spend(cost):
+                return float(cost)
+    return None
+
+
+def _publish_native_completion(
+    repo: Path, path: Path, rc: str, outcome: str, *, observed_spend_usd: float | None = None,
+) -> dict | None:
+    """Persist an ordinary host observation before harvest reads the receipt."""
+    with _ordinary_shell_receipt(repo, path) as receipt:
+        if receipt is None:
+            return None
+        changed = _record_native_completion(receipt, rc, outcome)
+        if observed_spend_usd is not None and "observed_spend_usd" not in receipt:
+            receipt["observed_spend_usd"] = observed_spend_usd
+            changed = True
+        if changed:
+            _save(path, receipt)
+        return receipt
+
+
+def _record_execution_refusal(repo: Path, receipt: dict, provenance: dict, rc: str, effect_path: Path) -> str:
+    """Only a proof bound to a committed reservation can authorize the refund."""
+    try:
+        record_native_pre_model_refusal(repo, phase="execution_preflight", active=receipt,
+                                       execution=dict(provenance=provenance, rc=rc, effect=read_execution_effect(effect_path)))
+    except _ReservationUnavailable:
+        return "error"
+    return "dispatch_refused"
 
 
 def shell_entry() -> None:
@@ -3198,42 +3505,55 @@ def shell_entry() -> None:
                 outcome = "error"
             elif phases_path:
                 outcome = "admission_deferred"
+        identity = receipt["identity"]
+        artifacts = dict(result=result_path, provenance=provenance_path, patch=patch_path)
+        if stream_path is not None:
+            artifacts["stream"] = stream_path
         if provider_refusal is not None:
-            outcome = "dispatch_refused"
+            if identity != dict(dispatch_id=dispatch_id, subject_branch=subject, kind=kind):
+                raise ValueError("dispatch_identity_mismatch")
+            settlement = _retry_busy(lambda: _settle_provider_refusal(
+                repo, identity, provider_refusal, outcome="dispatch_refused", refusal_reason="provider_model_refused",
+                judgment=bool(result), commit_landed=patch, producer_artifacts=artifacts,
+                native_rc=rc if mode == "settle" else None))
+            if settlement is not None:
+                print("remote_agent: review_cycle " + json.dumps(asdict(settlement), sort_keys=True), file=sys.stderr)
+                return
+            outcome = "error"  # producer evidence changed during proof or backoff
         path = _receipt_path(repo, dispatch_id)
         if mode == "settle":  # only a completed synchronous run has a native rc
             # This call owns the transport exit and retained producer files.
             # Never infer no-work from generic exit7 or from result JSON.
-            if (not started and not result and not patch
-                    and execution_refusal_reason(receipt, provenance, rc, effect=read_execution_effect(Path(provenance_path + ".effect"))) is not None):
-                outcome = "dispatch_refused"
-                record_native_pre_model_refusal(repo, phase="execution_preflight", active=receipt,
-                    execution={"provenance": provenance, "rc": rc, "effect": read_execution_effect(Path(provenance_path + ".effect"))})
-            receipt = _publish_native_completion(path, rc, outcome)
-        settlement = settle_actual(repo, receipt["identity"], outcome=outcome, model_started=started,
-                                   judgment=bool(result), commit_landed=patch,
-                                   refusal_reason="provider_model_refused" if provider_refusal else None,
-                                   provider_refusal=provider_refusal,
-                                   harvest=harvest_shell_gate(repo, receipt, result) if kind == "gate" and result else None)
+            if not started and not result and not patch:
+                effect_path = Path(provenance_path + ".effect")
+                if execution_refusal_reason(receipt, provenance, rc, effect=read_execution_effect(effect_path)) is not None:
+                    outcome = _record_execution_refusal(repo, receipt, provenance, rc, effect_path)
+            receipt = _publish_native_completion(
+                repo, path, rc, outcome, observed_spend_usd=_extract_observed_spend_usd(result, provenance),
+            )
+        harvest = harvest_shell_gate(repo, receipt, result) if receipt is not None and kind == "gate" and result else None
+        settlement = settle_actual(repo, identity, outcome=outcome, model_started=started,
+                                   judgment=bool(result), commit_landed=patch, harvest=harvest)
         decision = asdict(settlement)
-        with path.with_suffix(".lock").open("a+b") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            receipt = json.loads(path.read_text())
-            # These extra pending arguments come from the host submit call, never
-            # from collected artifacts or the worker's result payload.
-            if mode == "pending" and len(sys.argv) == 13:
-                nonce, ref = sys.argv[11:13]
-                if re.fullmatch(r"[0-9]+-[0-9a-f]{16}", nonce) is None or not is_transport_ref(ref, nonce):
-                    raise ValueError("native_dispatch_identity_invalid")
-                native = dict(dispatch_nonce=nonce, dispatch_ref=ref)
-                if receipt.get("native_dispatch", native) != native:
-                    raise ValueError("native_dispatch_identity_changed")
-                receipt["native_dispatch"] = native
-            receipt["settlement"] = decision
-            receipt["producer_artifacts"] = dict(result=result_path, provenance=provenance_path, patch=patch_path)
-            if stream_path is not None:
-                receipt["producer_artifacts"]["stream"] = stream_path
-            _save(path, receipt)
+        with _ordinary_shell_receipt(repo, path, settlement) as receipt:
+            if receipt is not None:
+                receipt_changed = False
+                # These extra pending arguments come from the host submit call, never
+                # from collected artifacts or the worker's result payload.
+                if mode == "pending" and len(sys.argv) == 13:
+                    nonce, ref = sys.argv[11:13]
+                    if re.fullmatch(r"[0-9]+-[0-9a-f]{16}", nonce) is None or not is_transport_ref(ref, nonce):
+                        raise ValueError("native_dispatch_identity_invalid")
+                    native = dict(dispatch_nonce=nonce, dispatch_ref=ref)
+                    if receipt.get("native_dispatch", native) != native:
+                        raise ValueError("native_dispatch_identity_changed")
+                    receipt_changed = "native_dispatch" not in receipt
+                    receipt["native_dispatch"] = native
+                if _record_settlement(receipt, decision):
+                    receipt["producer_artifacts"] = artifacts
+                    receipt_changed = True
+                if receipt_changed:
+                    _save(path, receipt)
     print("remote_agent: review_cycle " + json.dumps(decision, sort_keys=True), file=sys.stderr)
     if mode == "reserve" and decision["status"] != "reserved":
         raise SystemExit(76)
@@ -3903,7 +4223,7 @@ def _incoming_integration_branch(repo: Path, branch: str, hold_proof: dict | Non
         return "main"
     root = orchestrator_root or authority(repo).parent.parent
     try:
-        lanes, _ = _registry(RuntimeConfig.for_repo(root).db_path)
+        lanes, _ = _registry(RuntimeConfig.for_repo(root).db_path, integration_candidate=name)
     except (SnapshotContended, OSError, sqlite3.Error):
         return "main"
     rows = [row for row in lanes if _short_branch(row.get("branch")) == name and row.get("lane_kind") != "review"]
@@ -4517,25 +4837,25 @@ def shell_collect() -> None:
     patch = (bundle / "stdout").stat().st_size > 0
     outcome = native_collect_outcome(bundle, dispatch_id, recorded_rc, receipt=receipt)
     if outcome == "dispatch_refused":
-        record_native_pre_model_refusal(repo, phase="execution_preflight", active=receipt,
-            execution={"provenance": provenance, "rc": recorded_rc,
-                       "effect": read_execution_effect(bundle / "artifacts/preflight-effect-out")})
+        outcome = _record_execution_refusal(repo, receipt, provenance, recorded_rc, bundle / "artifacts/preflight-effect-out")
     if engine_preflight:
         # The collector owns authenticated wrapper/artifact bytes, including the
         # ROOT-only effect. Retain its positive proof before deleting the bundle;
         # the late engine consumer owns settlement of this original reservation.
         # Unknown/contradictory bytes create no refund authority or completion.
         if outcome == "dispatch_refused":
-            _publish_native_completion(path, recorded_rc, outcome)
+            _publish_native_completion(repo, path, recorded_rc, outcome)
         return
-    receipt = _publish_native_completion(path, recorded_rc, outcome)
+    identity = receipt["identity"]
+    receipt = _publish_native_completion(
+        repo, path, recorded_rc, outcome, observed_spend_usd=_extract_observed_spend_usd(result, provenance),
+    )
     # Like shell_entry, only a collected result is a review product to harvest.
-    harvest = harvest_shell_gate(repo, receipt, result) if receipt["identity"]["kind"] == "gate" and result else None
-    settled = settle_actual(repo, receipt["identity"], outcome=outcome, judgment=bool(result), commit_landed=patch,
+    harvest = (harvest_shell_gate(repo, receipt, result)
+               if receipt is not None and identity["kind"] == "gate" and result else None)
+    settled = settle_actual(repo, identity, outcome=outcome, judgment=bool(result), commit_landed=patch,
                             model_started=provenance.get("model_process_started") is True, harvest=harvest)
-    with path.with_suffix(".lock").open("a+b") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        receipt = json.loads(path.read_text())
-        receipt["settlement"] = asdict(settled)
-        _save(path, receipt)
+    with _ordinary_shell_receipt(repo, path, settled) as receipt:
+        if receipt is not None and _record_settlement(receipt, asdict(settled)):
+            _save(path, receipt)
     print("remote_agent: review_cycle " + json.dumps(asdict(settled)), file=sys.stderr)

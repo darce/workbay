@@ -38,7 +38,7 @@ They do not exist in this package's source tree.
 
 This repository uses Semantic Versioning. The current package release is
 `workbay-system 0.4.14` (see `pyproject.toml`); the current monorepo
-distribution tag is `v0.1.55`. See `CHANGELOG.md` for the full history.
+distribution tag is `v0.2.8`. See `CHANGELOG.md` for the full history.
 The skill catalog lives under `workbay_system/payload/skills/` (25 skill
 directories at this release).
 

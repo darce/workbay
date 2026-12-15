@@ -3,6 +3,13 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.45] — 2026-12-15
+
+### Changed
+- Added SwiftSyntax state-machine audit adapter, exhaustive path coverage buckets, fail-closed `incomplete_coverage` verdicts, and SQLite lexer-based state-machine scanning.
+- Added harness-neutral MCP permission policy contracts, `.workbay/` state consolidation contracts, bounded convergence policy contracts, and ephemeral VM scratch reclaim contracts.
+- Retired legacy `DASHBOARD.txt`, `CURRENT_TASK.json`, `.task-state/current/`, and `.task-state/DASHBOARD.d/` projections.
+
 ## [0.3.44] — 2026-12-11
 
 ### Changed

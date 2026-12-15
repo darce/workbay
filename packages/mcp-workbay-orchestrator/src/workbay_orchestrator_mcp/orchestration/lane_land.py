@@ -22,6 +22,8 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from workbay_protocol.review_paths import REVIEW_SCRATCH_ROOTS
+
 _HEX40 = re.compile(r"^[0-9a-f]{40}$")
 _HEX32 = re.compile(r"^[0-9a-f]{32}$")
 _LANDING_INCARNATION_FIELDS = ("id", "identity_seq", "cycle_epoch", "task_ref", "lane_id", "branch", "worktree_path")
@@ -3624,7 +3626,7 @@ def _land_once(
                     conflicting_paths=_conflicting_paths(merge_tree.stdout, merge_tree.stderr),
                 )
 
-            # Validate the merge effect, allowing removal of legacy reviewer scratch.
+            # Validate the merge effect, allowing removal of reviewer scratch.
             scratch_detail = None
             try:
                 merged_tree = merge_tree.stdout.splitlines()[0].strip()
@@ -3637,7 +3639,7 @@ def _land_once(
                     integration_before,
                     merged_tree,
                     "--",
-                    ".review",
+                    *REVIEW_SCRATCH_ROOTS,
                     ".review-input",
                 )
                 if scratch_probe.returncode != 0:

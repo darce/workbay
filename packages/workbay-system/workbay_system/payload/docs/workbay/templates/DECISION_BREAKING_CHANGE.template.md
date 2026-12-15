@@ -23,7 +23,7 @@ Required:
 Optional:
 
 - `contract_path`: Owning contract document, if one exists.
-- `deprecation_timeline`: Use `greenfield; no deprecation needed` when applicable.
+- `deprecation_timeline`: Required by default: the expand-contract window and the removal date for the old shape. Omit only under a documented exception that names the evidence no consumer depends on the old shape.
 - `ctx7_library_id`: Resolved `ctx7` library id if upstream docs informed the decision.
 
 ## Suggested Decision Body

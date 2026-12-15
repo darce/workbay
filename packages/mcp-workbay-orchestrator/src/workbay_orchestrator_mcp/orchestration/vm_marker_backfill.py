@@ -13,9 +13,9 @@ import os
 import re
 import sqlite3
 import tempfile
-from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import closing
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -25,10 +25,10 @@ from .remote_sandbox_reap import (
     SSH_TIMEOUT_S,
     TERMINAL_ROW_STATUSES,
     SshRunner,
-    _ListedSandbox,
     _coerce_ssh_result,
     _derive_lane_key,
     _list_remote_sandboxes,
+    _ListedSandbox,
     _remote_lane_product_preserved,
     _resolve_sandbox_root,
     _sh_single_quote,
@@ -38,6 +38,40 @@ from .remote_sandbox_reap import (
 MAX_MARKERS = 50
 LEDGER_NAME = "vm-marker-backfill-confirmed.json"
 _logger = logging.getLogger(__name__)
+
+
+@dataclass(slots=True)
+class _KeyAggregate:
+    open_veto: bool = False
+    lookup_error: bool = False
+    all_review: bool = True
+    base_tip: bool = False
+    proof_row: Mapping[str, Any] | None = None
+    proof_sha: str | None = None
+    proof_landing: str | None = None
+
+    def observe_history(self, row: Mapping[str, Any], *, ancestors: set[str], first_parent: set[str]) -> None:
+        self.all_review &= row.get("lane_kind") == "review"
+        landing = str(row.get("landing_commit_sha") or "").strip().lower()
+        tip = str(row.get("branch_tip_sha") or "").strip().lower()
+        landing_proven = re.fullmatch(r"[0-9a-f]{40}", landing) and landing in ancestors
+        tip_on_main = re.fullmatch(r"[0-9a-f]{40}", tip) and tip in ancestors
+        tip_is_base = bool(tip_on_main and tip in first_parent)
+        self.base_tip |= tip_is_base
+        if self.proof_row is None:
+            proof_landing = landing if landing_proven else None
+            proof_sha = proof_landing or (tip if tip_on_main and not tip_is_base else None)
+            if proof_sha is not None:
+                self.proof_row = row
+                self.proof_sha = proof_sha
+                self.proof_landing = proof_landing
+
+    def missing_proof_reason(self) -> str:
+        if self.base_tip:
+            return "retained_base_tip"
+        if self.all_review:
+            return "retained_review_lane"
+        return "retained_not_on_main"
 
 
 def _result() -> dict[str, Any]:
@@ -60,28 +94,54 @@ def _result() -> dict[str, Any]:
     }
 
 
-def _lane_rows(state_dir: Path) -> list[Mapping[str, Any]]:
+def _iter_lane_rows(state_dir: Path, *, page_size: int = 500) -> Iterator[Mapping[str, Any]]:
+    if page_size <= 0:
+        raise ValueError("page_size must be positive")
     with closing(sqlite3.connect((state_dir / "handoff.db").resolve().as_uri() + "?mode=ro", uri=True)) as conn:
         conn.row_factory = sqlite3.Row
-        return [dict(row) for row in conn.execute("SELECT * FROM worktree_lanes")]
+        # Keep one read snapshot across pages so concurrent lane writes cannot change sibling evidence mid-scan.
+        conn.execute("BEGIN")
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info('worktree_lanes')")}
+        optional = ("lane_kind", "landing_commit_sha", "branch_tip_sha", "task_ref")
+        projection = ", ".join(col if col in columns else f"NULL AS {col}" for col in optional)
+        query = f"SELECT rowid AS lane_rowid, branch, status, {projection} FROM worktree_lanes"
+        # The first page includes zero and negative rowids in older registries.
+        page = conn.execute(f"{query} ORDER BY rowid LIMIT ?", (page_size,))
+        while True:
+            last_rowid = None
+            for row in page:
+                lane = dict(row)
+                last_rowid = lane.pop("lane_rowid")
+                yield lane
+            if last_rowid is None:
+                break
+            page = conn.execute(f"{query} WHERE rowid > ? ORDER BY rowid LIMIT ?", (last_rowid, page_size))
+
+
+def _lane_row_is_open(row: Mapping[str, Any]) -> bool:
+    return str(row.get("status") or "").strip().lower() not in TERMINAL_ROW_STATUSES
+
+
+def _lane_rows(state_dir: Path) -> list[Mapping[str, Any]]:
+    return list(_iter_lane_rows(state_dir))
 
 
 def _sibling_veto(
-    key: str, *, state_dir: Path, rows: Sequence[Mapping[str, Any]] | None = None,
+    key: str, *, state_dir: Path, rows: Iterable[Mapping[str, Any]] | None = None,
 ) -> str | None:
     """All tasks own the key together; an unreadable registry never grants release."""
+    found = False
+    open_veto = False
     try:
-        siblings = [
-            row for row in (_lane_rows(state_dir) if rows is None else rows)
-            if (branch := str(row.get("branch") or "").strip()) and _derive_lane_key(branch) == key
-        ]
-        if not siblings:
-            return "retained_no_row"
-        if any(str(row.get("status") or "").strip().lower() not in TERMINAL_ROW_STATUSES for row in siblings):
-            return "retained_open_row"
+        for row in _iter_lane_rows(state_dir) if rows is None else rows:
+            if (branch := str(row.get("branch") or "").strip()) and _derive_lane_key(branch) == key:
+                found = True
+                open_veto = open_veto or _lane_row_is_open(row)
     except Exception:  # noqa: BLE001 — a lookup miss cannot authorize evidence removal
         return "retained_lookup_failed"
-    return None
+    if open_veto:
+        return "retained_open_row"
+    return None if found else "retained_no_row"
 
 
 def _main_history(repo: Path) -> tuple[str, set[str], set[str]]:
@@ -95,25 +155,14 @@ def _marker_eligibility(
     repo: Path, main_sha: str, sandbox: _ListedSandbox | None = None,
 ) -> tuple[tuple[Mapping[str, Any], str] | None, str | None]:
     """Shared host and VM proof for immediate delivery and bounded backfill."""
-    base_tip = False
-    proof = None
-    landing = None
+    aggregate = _KeyAggregate(all_review=bool(siblings))
     for row in siblings:
-        row_landing = str(row.get("landing_commit_sha") or "").strip().lower()
-        tip = str(row.get("branch_tip_sha") or "").strip().lower()
-        if re.fullmatch(r"[0-9a-f]{40}", row_landing) and row_landing in ancestors:
-            proof, landing = (row, row_landing), row_landing
+        aggregate.observe_history(row, ancestors=ancestors, first_parent=first_parent)
+        if aggregate.proof_row is not None:
             break
-        if re.fullmatch(r"[0-9a-f]{40}", tip) and tip in ancestors:
-            if tip not in first_parent:
-                proof = (row, tip)
-                break
-            base_tip = True
-    if proof is None:
-        reason = "retained_base_tip" if base_tip else "retained_not_on_main"
-        if not base_tip and siblings and all(row.get("lane_kind") == "review" for row in siblings):
-            reason = "retained_review_lane"
-        return None, reason
+    if aggregate.proof_row is None or aggregate.proof_sha is None:
+        return None, aggregate.missing_proof_reason()
+    proof = (aggregate.proof_row, aggregate.proof_sha)
     if sandbox is not None:
         if sandbox.occupant_live or sandbox.lock_held:
             return None, "retained_sandbox_live"
@@ -121,7 +170,7 @@ def _marker_eligibility(
             return None, "retained_unproven_harvest"
         if not _tip_is_ancestor(repo, sandbox.tip_sha, main_sha):
             preserved, _ = _remote_lane_product_preserved(
-                sandbox, repo, expected_tip=proof[1], landing_commit=landing or main_sha,
+                sandbox, repo, expected_tip=aggregate.proof_sha, landing_commit=aggregate.proof_landing or main_sha,
             )
             if not preserved:
                 return None, "retained_unharvested"
@@ -240,7 +289,7 @@ def backfill_vm_merged_markers(
     *,
     repo: Path,
     state_dir: Path,
-    rows: Sequence[Mapping[str, Any]] | None = None,
+    rows: Iterable[Mapping[str, Any]] | None = None,
     runner: SshRunner | None = None,
     focus_branch: str | None = None,
 ) -> dict[str, Any]:
@@ -272,39 +321,47 @@ def backfill_vm_merged_markers(
                 raise ValueError("invalid VM marker confirmation ledger")
             confirmed = set(loaded)
             main_sha, ancestors, first_parent = _main_history(repo)
-            if rows is None:
-                try:
-                    rows = _lane_rows(state_dir)
-                except Exception:  # noqa: BLE001 — retain on failed ownership lookup
+            aggregates: dict[str, _KeyAggregate] = {}
+            try:
+                for row in _iter_lane_rows(state_dir) if rows is None else rows:
+                    branch = str(row.get("branch") or "").strip()
+                    if not branch:
+                        continue
+                    key = _derive_lane_key(branch)
+                    if key not in aggregates:
+                        aggregates[key] = _KeyAggregate()
+                    aggregate = aggregates[key]
+                    if not (aggregate.open_veto or aggregate.lookup_error):
+                        try:
+                            aggregate.open_veto = _lane_row_is_open(row)
+                        except Exception:  # noqa: BLE001 — unreadable sibling status cannot authorize release
+                            aggregate.lookup_error = True
+                    aggregate.observe_history(row, ancestors=ancestors, first_parent=first_parent)
+            except Exception:  # noqa: BLE001 — retain on failed ownership lookup
+                if rows is None:
                     result["retained"]["retained_lookup_failed"] += 1
                     result["reason"] = "retained_lookup_failed"
-                    raise
-            by_key: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
-            for row in rows:
-                branch = str(row.get("branch") or "").strip()
-                if branch:
-                    by_key[_derive_lane_key(branch)].append(row)
+                raise
             landed_at = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
-            candidates: dict[str, list[Mapping[str, Any]]] = {}
+            candidates: dict[str, Mapping[str, Any]] = {}
             task_refs: dict[str, str] = {}
-            for key, siblings in sorted(by_key.items()):
-                veto = _sibling_veto(key, state_dir=state_dir, rows=siblings)
-                if veto:
-                    retain(key, veto)
+            for key, aggregate in sorted(aggregates.items()):
+                if aggregate.lookup_error:
+                    retain(key, "retained_lookup_failed")
                     continue
-                proof, reason = _marker_eligibility(
-                    siblings, ancestors=ancestors, first_parent=first_parent, repo=repo, main_sha=main_sha,
-                )
-                if proof is not None:
-                    task_refs[key] = str(proof[0].get("task_ref") or "").strip()
-                if proof is None:
-                    retain(key, reason)
-                elif key in confirmed:
+                if aggregate.open_veto:
+                    retain(key, "retained_open_row")
+                    continue
+                if aggregate.proof_row is None:
+                    retain(key, aggregate.missing_proof_reason())
+                    continue
+                task_refs[key] = str(aggregate.proof_row.get("task_ref") or "").strip()
+                if key in confirmed:
                     result["already_marked"] += 1
                     if key == focus_key:
                         result["focus_marker"] = {"ok": True}
                 elif len(candidates) < MAX_MARKERS:
-                    candidates[key] = siblings
+                    candidates[key] = aggregate.proof_row
             root = _resolve_sandbox_root(None)
             if root is None:
                 raise ValueError("sandbox_root is empty or unsafe")
@@ -315,15 +372,17 @@ def backfill_vm_merged_markers(
             # duplicate, or out-of-selection entries instead of treating them as
             # an evidence-only key. Nothing has been written or ledgered yet.
             try:
-                inventory = _sandbox_inventory(ssh_runner, root, list(candidates))
+                inventory = (
+                    _sandbox_inventory(ssh_runner, root, list(candidates)) if (candidates or runner is not None) else {}
+                )
             except Exception as exc:  # noqa: BLE001 — inventory is an all-or-nothing preflight
                 _logger.warning("VM marker backfill inventory failed: %s: %s", type(exc).__name__, exc)
                 return {**result, "ok": False, "reason": "inventory_failed", "failed": 1,
                         "error": f"{type(exc).__name__}: {exc}"}
             sandbox_tips: dict[str, str] = {}
-            for key, siblings in candidates.items():
+            for key, proof_row in candidates.items():
                 proof, reason = _marker_eligibility(
-                    siblings, ancestors=ancestors, first_parent=first_parent, repo=repo,
+                    [proof_row], ancestors=ancestors, first_parent=first_parent, repo=repo,
                     main_sha=main_sha, sandbox=inventory.get(key),
                 )
                 if proof is None:
@@ -333,10 +392,13 @@ def backfill_vm_merged_markers(
                 selected.append((key, {"branch": str(row["branch"]).strip(), "receipt_sha": sha, "landed_at": landed_at}))
                 if key in inventory:
                     sandbox_tips[key] = inventory[key].tip_sha
-            raw = ssh_runner(_marker_script(root, selected, sandbox_tips), timeout=SSH_TIMEOUT_S)
-            stdout, stderr, code = _coerce_ssh_result(raw)
-            if code not in (0, None):
-                raise RuntimeError(f"ssh exited {code}: {(stderr or stdout)[:300]}")
+            stdout = ""
+            # An explicit runner or opt-in still collects PRESENT telemetry on empty batches.
+            if candidates or runner is not None or os.environ.get("WORKBAY_VM_MARKER_BACKFILL_SKIP_EMPTY_SSH") == "0":
+                raw = ssh_runner(_marker_script(root, selected, sandbox_tips), timeout=SSH_TIMEOUT_S)
+                stdout, stderr, code = _coerce_ssh_result(raw)
+                if code not in (0, None):
+                    raise RuntimeError(f"ssh exited {code}: {(stderr or stdout)[:300]}")
             expected = {key for key, _ in selected}
             receipts: dict[str, str] = {}
             moved: set[str] = set()
@@ -349,7 +411,7 @@ def backfill_vm_merged_markers(
                     moved.add(key)
                 elif kind == "PRESENT" and key:
                     present.add(key)
-            result["retained"]["retained_no_row"] = len(present - by_key.keys())
+            result["retained"]["retained_no_row"] = len(present - aggregates.keys())
             for key in moved:
                 receipts.pop(key, None)
                 retain(key, "retained_sandbox_moved")

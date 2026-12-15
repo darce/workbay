@@ -37,7 +37,20 @@ Every other dispatch, and every dispatch after a rollback, keeps detached SSH.
 - Admission checks the kill-switch and the toggle. A kill-switch closes
   admission whatever a wedged promotion later writes to the toggle. Only a
   fresh promotion that observed that exact kill-switch clears it ([CON-05]
-  Lost update).
+  Lost update). Conditional cleanup publishes a private close marker for its
+  promotion. Locked readers reconcile it with the matching toggle.
+
+- evaluate_phase2_graduation judges Phase 2 graduation on one locked snapshot.
+  Reservations bind a promotion ID and generation, tuple and cohort. Only
+  completion verified against a deployed launcher key can settle a lease and
+  credit that promotion in the same durable ledger write ([SECD-05], [DATA-14]).
+  The ledger bounds execution history while preserving the active promotion's
+  total ([RES-07]). The rollback journal counts ended rollback episodes.
+- verify_rollback_drill rehearses the forced rollback in an isolated scratch
+  ledger through the production paths. It proves zero a2a admissions while
+  the kill-switch is armed and that only a promotion that observed its exact
+  digest clears it. The live ledger is only read ([TEST-15] Prove the green
+  can go red).
 
 The canary toggle is binary (rolled_back true or false). It adds no state
 machine beyond the declared A2A contracts. Every refusal names its reason and
@@ -60,10 +73,11 @@ import os
 import re
 import stat
 import sys
+import tempfile
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -81,16 +95,23 @@ from .a2a_backend_adapter import (
     A2ACanaryDecision,
     A2ACanaryPolicy,
     A2ARouteRefusal,
+    A2ATask,
     CanarySlotLease,
     canary_policy_refusal,
     select_canary_route,
 )
+from .a2a_egress_gateway import _MAX_SAFE_INT, AttemptScope
 from .a2a_phase0_launcher import SLOT_COUNT, Phase0Refusal, _prepare_state_file
+from .lane_lifecycle_contracts import JOB_ID_RE
 
 CANARY_TOGGLE_FILE = "canary-state.json"
 CANARY_LEDGER_FILE = "canary-ledger.json"
 CANARY_LOCK_FILE = "canary.lock"
 CANARY_KILLSWITCH_FILE = "canary-rollback-killswitch.json"
+CANARY_GRADUATION_JOURNAL_FILE = "canary-graduation-journal.json"
+GRADUATION_SCHEMA = "workbay.a2a.p1.graduation.v1"
+ROLLBACK_DRILL_SCHEMA = "workbay.a2a.p1.rollback-drill.v1"
+DEFAULT_MIN_COMPLETED_RUNS = 5
 DEFAULT_LOCK_TIMEOUT_SECONDS = 2.0
 DEFAULT_LEASE_TTL_SECONDS = 4 * 3600.0
 MAX_LEASE_TTL_SECONDS = 24 * 3600.0
@@ -106,7 +127,13 @@ SCENARIO_COUNT = 13
 _SCHEMA = 1
 _LOCK_POLL_SECONDS = 0.002
 _MAX_FILE_BYTES = 1024 * 1024
+_MAX_RETAINED_COMPLETIONS = 256
+_MAX_INLINE_ATTEMPT_BYTES = 1024
+# Allow one bounded attempt and its completion metadata per reserved slot.
+_LEASE_HEADROOM_BYTES = _MAX_INLINE_ATTEMPT_BYTES + 1024
 _PROMOTION_DOMAIN = b"workbay.a2a.p1.canary.promotion.v1\n"
+_EXECUTION_DOMAIN = b"workbay.a2a.p1.canary.execution.v1\n"
+_EXECUTION_PROOF = "workbay.canary_execution"
 _BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _LEASE_ID = re.compile(r"[0-9a-f]{32}")
@@ -117,6 +144,11 @@ _LANE_KIND = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 _LEASE_FIELDS = frozenset({"lease_id", "backend", "pid", "boot_id", "acquired_at", "expires_at"})
 _TOGGLE_FIELDS = frozenset({"schema_version", "rolled_back", "promotion", "rollback"})
 _KILLSWITCH_FIELDS = frozenset({"schema_version", "killswitch_id", "rolled_back", "rollback"})
+_JOURNAL_FIELDS = frozenset({"schema_version", "completed_runs", "rollback_episodes", "lease_cohorts"})
+# A journal written before leases were bound to their admitting cohort has no lease_cohorts map.
+_UNBOUND_JOURNAL_FIELDS = _JOURNAL_FIELDS - {"lease_cohorts"}
+_JOURNAL_UNVERIFIED = "canary_graduation_journal_unverified"
+_LEDGER_UNVERIFIED = "canary_ledger_unverified"
 _COHORT_FIELDS = frozenset({"backends", "models", "lane_kinds", "max_in_flight", "lease_ttl_seconds"})
 # Every way reading launcher-custody state can fail. Rollback records these as unverified, never raises them.
 _UNVERIFIED = (A2ARouteRefusal, OSError, ValueError, OverflowError, RecursionError)
@@ -438,7 +470,8 @@ def _publish_private_json(path: Path, payload: Mapping[str, Any]) -> None:
 def _lease_record(value: object) -> dict[str, Any]:
     if (
         not isinstance(value, dict)
-        or set(value) != _LEASE_FIELDS
+        or set(value) - {"unresolved", "promotion", "attempt"} != _LEASE_FIELDS
+        or type(value.get("unresolved", False)) is not bool
         or not isinstance(value["lease_id"], str)
         or not _LEASE_ID.fullmatch(value["lease_id"])
         or not isinstance(value["backend"], str)
@@ -447,7 +480,13 @@ def _lease_record(value: object) -> dict[str, Any]:
         or not isinstance(value["boot_id"], str)
         or any(type(value[key]) is not float or not math.isfinite(value[key]) for key in ("acquired_at", "expires_at"))
     ):
-        raise A2ARouteRefusal("canary_ledger_unverified")
+        raise A2ARouteRefusal(_LEDGER_UNVERIFIED)
+    if "promotion" in value:
+        value["promotion"] = _parse_promotion_identity(value["promotion"], _LEDGER_UNVERIFIED).execution_binding()
+    if "attempt" in value:
+        if "promotion" not in value or value.get("unresolved") is not True:
+            raise A2ARouteRefusal(_LEDGER_UNVERIFIED)
+        value["attempt"] = _read_attempt_binding(value["attempt"])
     return value
 
 
@@ -473,6 +512,185 @@ def _sealed_cohort(payload: Mapping[str, Any]) -> CanaryCohortPolicy:
     return sealed
 
 
+def _promoted_cohort(toggle: Mapping[str, Any] | None) -> CanaryCohortPolicy | None:
+    """The cohort the toggle's recorded promotion sealed, or None if none was recorded. Tampering raises."""
+    promotion = toggle["promotion"] if toggle is not None else None
+    if promotion is None:
+        return None
+    payload = promotion.get("payload")
+    if not isinstance(payload, dict) or promotion.get("payload_sha256") != _sha256(payload):
+        raise A2ARouteRefusal("canary_toggle_unverified")
+    return _sealed_cohort(payload)
+
+
+@dataclass(frozen=True, slots=True)
+class PromotionIdentity:
+    promotion_id: str
+    version_tuple_sha256: str
+    cohort_sha256: str
+    promotion_generation: int = 0  # Pre-upgrade bindings share the reserved generation zero.
+    publication_nonce: str | None = None
+
+    def __post_init__(self) -> None:
+        if not _valid_counter(self.promotion_generation) or any(
+            not isinstance(value, str) or not pattern.fullmatch(value)
+            for value, pattern in (
+                (self.promotion_id, _LEASE_ID),
+                (self.version_tuple_sha256, _SHA256),
+                (self.cohort_sha256, _SHA256),
+            )
+        ):
+            raise ValueError("invalid canary promotion identity")
+        if self.publication_nonce is not None and (
+            not isinstance(self.publication_nonce, str) or not _LEASE_ID.fullmatch(self.publication_nonce)
+        ):
+            raise ValueError("invalid canary publication nonce")
+
+    def execution_binding(self) -> dict[str, str | int]:
+        """Return the promotion fields used to bind leases and launcher proofs."""
+        return {
+            "promotion_id": self.promotion_id,
+            "version_tuple_sha256": self.version_tuple_sha256,
+            "cohort_sha256": self.cohort_sha256,
+            "promotion_generation": self.promotion_generation,
+        }
+
+
+def _parse_promotion_identity(value: object, refusal: str) -> PromotionIdentity:
+    try:
+        if not isinstance(value, dict):
+            raise ValueError("promotion identity must be an object")
+        return PromotionIdentity(**value)
+    except (TypeError, ValueError) as exc:
+        raise A2ARouteRefusal(refusal) from exc
+
+
+def _promotion_identity(toggle: Mapping[str, Any]) -> PromotionIdentity:
+    promotion = toggle["promotion"]
+    payload = promotion["payload"]
+    if "promotion_id" in promotion:
+        promotion_id = promotion["promotion_id"]
+    else:
+        # Pre-upgrade promotions keep a stable identity for new reservations.
+        promotion_id = _sha256(promotion)[:32]
+    return _parse_promotion_identity(
+        {
+            "promotion_id": promotion_id,
+            "version_tuple_sha256": payload.get("version_tuple_sha256"),
+            "cohort_sha256": payload.get("cohort_sha256"),
+            "promotion_generation": promotion.get("promotion_generation", 0),
+            "publication_nonce": promotion.get("publication_nonce"),
+        },
+        "canary_toggle_unverified",
+    )
+
+
+def _attempt(value: object) -> AttemptScope:
+    try:
+        if not isinstance(value, dict):
+            raise ValueError("attempt binding must be an object")
+        scope = AttemptScope(**value)
+    except (TypeError, ValueError) as exc:
+        raise A2ARouteRefusal(_LEDGER_UNVERIFIED) from exc
+    if scope.role != "writer":
+        raise A2ARouteRefusal(_LEDGER_UNVERIFIED)
+    return scope
+
+
+def _valid_counter(value: object) -> bool:
+    return type(value) is int and 0 <= value <= _MAX_SAFE_INT
+
+
+def _attempt_key(binding: Mapping[str, Any]) -> str:
+    if "key_sha256" in binding:
+        return binding["key_sha256"]
+    return _sha256((binding["repo"], binding["job_id"], binding["generation"]))
+
+
+def _attempt_binding(scope: AttemptScope) -> dict[str, Any]:
+    """Keep ordinary scopes inline and bound the storage of arbitrarily long repo or lane IDs."""
+    binding = asdict(scope)
+    if len(_canonical(binding)) <= _MAX_INLINE_ATTEMPT_BYTES:
+        return binding
+    return {
+        "job_id": scope.job_id, "generation": scope.generation,
+        "scope_sha256": _sha256(binding), "key_sha256": _attempt_key(binding),
+    }
+
+
+def _read_attempt_binding(value: object) -> dict[str, Any]:
+    if not isinstance(value, dict) or "scope_sha256" not in value:
+        return _attempt_binding(_attempt(value))
+    if (
+        set(value) != {"job_id", "generation", "scope_sha256", "key_sha256"}
+        or not isinstance(value["job_id"], str) or not JOB_ID_RE.fullmatch(value["job_id"])
+        or not _valid_counter(value["generation"]) or value["generation"] == 0
+        or any(not isinstance(value[key], str) or not _SHA256.fullmatch(value[key]) for key in ("scope_sha256", "key_sha256"))
+    ):
+        raise A2ARouteRefusal(_LEDGER_UNVERIFIED)
+    return value
+
+
+def _execution_payload(
+    task: A2ATask, promotion: PromotionIdentity, lease_id: str, key_id: str, *, legacy: bool = False,
+) -> bytes:
+    identity = promotion.execution_binding()
+    if legacy:
+        del identity["promotion_generation"]
+    return _EXECUTION_DOMAIN + _canonical({
+        "key_id": key_id,
+        **identity,
+        "lease_id": lease_id,
+        "terminal_sha256": _sha256(task.to_wire()),
+    })
+
+
+def attest_canary_execution(
+    task: A2ATask, *, promotion: PromotionIdentity, lease_id: str, key_id: str, private_key: Ed25519PrivateKey,
+) -> A2ATask:
+    """Attach the launcher's signature to its durable writer result."""
+    if (
+        task.state != "completed" or task.scope.role != "writer" or task.result is None
+        or _EXECUTION_PROOF in task.result or not _KEY_ID.fullmatch(key_id) or not _LEASE_ID.fullmatch(lease_id)
+    ):
+        raise Phase0Refusal("canary execution attestation requires a completed writer task")
+    signature = private_key.sign(_execution_payload(task, promotion, lease_id, key_id))
+    proof = {"key_id": key_id, "signature": _base64url(signature)}
+    return replace(task, result={**task.result, _EXECUTION_PROOF: proof})
+
+
+def _verified_execution_digest(
+    task: A2ATask, promotion: PromotionIdentity, lease_id: str, public_keys: Mapping[str, Ed25519PublicKey],
+) -> str:
+    try:
+        if task.state != "completed" or task.scope.role != "writer" or task.result is None:
+            raise ValueError("terminal writer result required")
+        result = dict(task.result)
+        proof = result.pop(_EXECUTION_PROOF)
+        if not isinstance(proof, dict) or set(proof) != {"key_id", "signature"}:
+            raise ValueError("malformed launcher signature")
+        key_id, signature = proof["key_id"], proof["signature"]
+        if not _KEY_ID.fullmatch(key_id) or not _SIGNATURE.fullmatch(signature):
+            raise ValueError("malformed launcher key ID or signature encoding")
+        unsigned = replace(task, result=result)
+        payload = _execution_payload(unsigned, promotion, lease_id, key_id)
+        decoded = base64.urlsafe_b64decode(signature + "==")
+        if _base64url(decoded) != signature:
+            raise ValueError("noncanonical launcher signature encoding")
+        key = public_keys[key_id]
+        try:
+            key.verify(decoded, payload)
+        except InvalidSignature:
+            if promotion.promotion_generation != 0:
+                raise
+            # A legacy unresolved execution can still settle its own original lease.
+            payload = _execution_payload(unsigned, promotion, lease_id, key_id, legacy=True)
+            key.verify(decoded, payload)
+        return _sha256({"payload_sha256": hashlib.sha256(payload).hexdigest(), "proof": proof})
+    except (KeyError, TypeError, ValueError, InvalidSignature, RecursionError) as exc:
+        raise A2ARouteRefusal("canary_terminal_evidence_unverified") from exc
+
+
 _KillSwitchIdentity = tuple[int, int, str]
 
 
@@ -480,6 +698,25 @@ def _acknowledged(toggle: Mapping[str, Any] | None, identity: _KillSwitchIdentit
     """Whether the toggle's open promotion observed, and so cleared, exactly this kill-switch."""
     promotion = toggle.get("promotion") if toggle is not None and toggle.get("rolled_back") is False else None
     return isinstance(promotion, dict) and promotion.get("cleared_killswitch_sha256") == identity[2]
+
+
+def _generation(record: Mapping[str, Any] | None) -> int:
+    return record.get("generation", 0) if record is not None else 0
+
+
+@dataclass(slots=True)
+class _LedgerState:
+    leases: list[dict[str, Any]]
+    completions: dict[str, dict[str, Any]]
+    promotion_generation: int = 0
+    compacted_completion: dict[str, Any] | None = None
+
+    def compacted_runs(self, promotion: dict[str, Any] | None) -> int:
+        summary = self.compacted_completion
+        return summary["completed_runs"] if summary is not None and summary["promotion"] == promotion else 0
+
+    def next_promotion_generation(self, current: PromotionIdentity | None) -> int:
+        return max(self.promotion_generation, current.promotion_generation if current is not None else 0) + 1
 
 
 class CanaryAdmissionLedger:
@@ -512,6 +749,7 @@ class CanaryAdmissionLedger:
         clock: Callable[[], float] = time.monotonic,
         pid_alive: Callable[[int], bool] = _pid_alive,
         boot_id: str | None = None,
+        launcher_public_keys: Mapping[str, Ed25519PublicKey] | None = None,
     ) -> None:
         if cohort_sha256 is not None and (not isinstance(cohort_sha256, str) or not _SHA256.fullmatch(cohort_sha256)):
             raise ValueError("canary cohort digest must be a SHA-256 hex digest")
@@ -521,6 +759,7 @@ class CanaryAdmissionLedger:
         self._clock = clock
         self._pid_alive = pid_alive
         self._boot_id = _current_boot_id() if boot_id is None else boot_id
+        self._launcher_public_keys = dict(launcher_public_keys or {})
 
     @property
     def toggle_path(self) -> Path:
@@ -533,6 +772,10 @@ class CanaryAdmissionLedger:
     @property
     def killswitch_path(self) -> Path:
         return self.root / CANARY_KILLSWITCH_FILE
+
+    @property
+    def journal_path(self) -> Path:
+        return self.root / CANARY_GRADUATION_JOURNAL_FILE
 
     @contextmanager
     def locked(self, timeout_seconds: float | None = None) -> Iterator[None]:
@@ -558,6 +801,8 @@ class CanaryAdmissionLedger:
                     if time.monotonic() >= deadline:
                         raise A2ARouteRefusal("canary_ledger_lock_timeout") from None
                     time.sleep(_LOCK_POLL_SECONDS)
+                except OSError as exc:
+                    raise A2ARouteRefusal("canary_ledger_unavailable") from exc
             try:
                 yield
             finally:
@@ -570,7 +815,9 @@ class CanaryAdmissionLedger:
         if payload is None:
             return None, None
         if (
-            set(payload) != _TOGGLE_FIELDS
+            set(payload) not in (_TOGGLE_FIELDS, _TOGGLE_FIELDS | {"generation"})
+            or type(_generation(payload)) is not int
+            or _generation(payload) < 0
             or type(payload["rolled_back"]) is not bool
             or not isinstance(payload["promotion"], (dict, type(None)))
             or not isinstance(payload["rollback"], (dict, type(None)))
@@ -578,6 +825,69 @@ class CanaryAdmissionLedger:
         ):
             raise A2ARouteRefusal("canary_toggle_unverified")
         return payload, raw
+
+    def _close_marker_path(self, promotion: PromotionIdentity) -> Path:
+        suffix = f"-{promotion.promotion_generation}" if promotion.promotion_generation else ""
+        if promotion.publication_nonce is not None:
+            suffix += f"-{promotion.publication_nonce}"
+        return self.root / f"canary-close-{promotion.promotion_id}{suffix}.json"
+
+    def _pending_close(self, promotion: PromotionIdentity) -> dict[str, Any] | None:
+        refusal = "canary_rollback_pending"
+        marker, _ = _read_private_json(self._close_marker_path(promotion), refusal)
+        if marker is not None and (
+            set(marker) - {"promotion_generation", "publication_nonce"} != {"schema_version", "promotion_id", "reason", "requested_at"}
+            or marker["promotion_id"] != promotion.promotion_id or not _text(marker["reason"])
+            or not _valid_counter(marker.get("promotion_generation", 0))
+            or marker.get("promotion_generation", 0) != promotion.promotion_generation
+            or marker.get("publication_nonce") != promotion.publication_nonce
+            or type(marker["requested_at"]) is not float or not math.isfinite(marker["requested_at"])
+        ):
+            raise A2ARouteRefusal(refusal)
+        return marker
+
+    def _publish_pending_close(self, promotion: PromotionIdentity, reason: str, now: float) -> None:
+        marker = {
+            "schema_version": _SCHEMA, "promotion_id": promotion.promotion_id,
+            "promotion_generation": promotion.promotion_generation, "reason": reason, "requested_at": float(now),
+        }
+        if promotion.publication_nonce is not None:
+            marker["publication_nonce"] = promotion.publication_nonce
+        _publish_private_json(self._close_marker_path(promotion), marker)
+
+    def _require_no_pending_close(self, promotion: PromotionIdentity) -> None:
+        if self._pending_close(promotion) is not None:
+            raise A2ARouteRefusal("canary_rollback_pending")
+
+    def _discard_pending_close(self, promotion: PromotionIdentity) -> None:
+        # The durable toggle already closes this promotion if cleanup fails.
+        with suppress(OSError):
+            self._close_marker_path(promotion).unlink(missing_ok=True)
+            _fsync_directory(self.root)
+
+    def _effective_toggle(self) -> dict[str, Any] | None:
+        """Observe and fold a close marker for this promotion only. Hold the lock."""
+        toggle, _ = self._toggle()
+        if toggle is None or toggle["promotion"] is None or toggle["rolled_back"]:
+            return toggle
+        _promoted_cohort(toggle)
+        binding = _promotion_identity(toggle)
+        marker = self._pending_close(binding)
+        if marker is None:
+            return toggle
+        receipt, promotion = self._drain_receipt(marker["reason"], marker["requested_at"], lock_acquired=False)
+        rollback = {"receipt": receipt, "receipt_sha256": _sha256(receipt)}
+        generation = self._rollback_generation()
+        try:
+            self._flip_toggle(rollback, promotion, generation)
+        except A2ARouteRefusal as exc:
+            if exc.reason != "canary_toggle_unavailable":
+                raise
+            # Even with a persistently unwritable toggle, readers see the close.
+            pass
+        else:
+            self._discard_pending_close(binding)
+        return {**toggle, "generation": generation, "rolled_back": True, "rollback": rollback}
 
     def _killswitch(self) -> tuple[dict[str, Any] | None, _KillSwitchIdentity | None]:
         """The forced-rollback kill-switch and its (device, inode, content digest) identity, or (None, None).
@@ -593,7 +903,9 @@ class CanaryAdmissionLedger:
         payload = _loads(data, "canary_ledger_unverified")
         if (
             not isinstance(payload, dict)
-            or set(payload) != _KILLSWITCH_FIELDS
+            or set(payload) not in (_KILLSWITCH_FIELDS, _KILLSWITCH_FIELDS | {"generation"})
+            or type(_generation(payload)) is not int
+            or _generation(payload) < 0
             or payload["schema_version"] != _SCHEMA
             or not isinstance(payload["killswitch_id"], str)
             or not _LEASE_ID.fullmatch(payload["killswitch_id"])
@@ -608,7 +920,7 @@ class CanaryAdmissionLedger:
     def _killswitch_identity(self) -> _KillSwitchIdentity | None:
         return self._killswitch()[1]
 
-    def _admission(self) -> CanaryCohortPolicy:
+    def _admission(self) -> tuple[CanaryCohortPolicy, PromotionIdentity]:
         """The sealed cohort admission enforces, or raise naming why admission is closed. Hold the lock.
 
         Checks the kill-switch file and the toggle file. Either one closes
@@ -616,39 +928,146 @@ class CanaryAdmissionLedger:
         reopen it while a kill-switch it never observed exists.
         """
         killswitch, identity = self._killswitch()
-        toggle, _ = self._toggle()
+        toggle = self._effective_toggle()
         if toggle is not None and toggle["rolled_back"]:
             raise A2ARouteRefusal("canary_rolled_back")
         if killswitch is not None and identity is not None and not _acknowledged(toggle, identity):
             raise A2ARouteRefusal("canary_rolled_back")
         if toggle is None or toggle["promotion"] is None:
             raise A2ARouteRefusal("canary_not_promoted")
-        promotion = toggle["promotion"]
-        payload = promotion.get("payload")
-        if not isinstance(payload, dict) or promotion.get("payload_sha256") != _sha256(payload):
-            raise A2ARouteRefusal("canary_toggle_unverified")
-        if self._cohort_sha256 is None or payload.get("cohort_sha256") != self._cohort_sha256:
+        sealed = _promoted_cohort(toggle)
+        binding = _promotion_identity(toggle)
+        if sealed is None or binding.cohort_sha256 != self._cohort_sha256:
             raise A2ARouteRefusal("canary_cohort_not_promoted")
-        return _sealed_cohort(payload)
+        return sealed, binding
+
+    def admitted_promotion(self) -> PromotionIdentity:
+        with self.locked():
+            return self._admission()[1]
+
+    def _ledger_state(self) -> _LedgerState:
+        payload, _ = _read_private_json(self.ledger_path, _LEDGER_UNVERIFIED)
+        if payload is None:
+            return _LedgerState([], {})
+        optional = {"completed_executions", "compacted_completion", "promotion_generation"}
+        generation = payload.get("promotion_generation", 0)
+        if (
+            set(payload) - optional != {"schema_version", "leases"}
+            or not isinstance(payload["leases"], list) or not _valid_counter(generation)
+        ):
+            raise A2ARouteRefusal(_LEDGER_UNVERIFIED)
+        leases = [_lease_record(item) for item in payload["leases"]]
+        held_ids = {lease["lease_id"] for lease in leases}
+        completions = payload.get("completed_executions", {})
+        if len(held_ids) != len(leases) or not isinstance(completions, dict) or held_ids.intersection(completions):
+            raise A2ARouteRefusal(_LEDGER_UNVERIFIED)
+        attempts = set()
+        for lease_id, item in completions.items():
+            if (
+                not _LEASE_ID.fullmatch(lease_id) or not isinstance(item, dict)
+                or set(item) - {"sequence"} != {"promotion", "attempt", "terminal_evidence_sha256"}
+                or not _valid_counter(item.get("sequence", 0))
+                or not isinstance(item["terminal_evidence_sha256"], str)
+                or not _SHA256.fullmatch(item["terminal_evidence_sha256"])
+            ):
+                raise A2ARouteRefusal(_LEDGER_UNVERIFIED)
+            item["promotion"] = _parse_promotion_identity(item["promotion"], _LEDGER_UNVERIFIED).execution_binding()
+            item["attempt"] = _read_attempt_binding(item["attempt"])
+            attempt = _attempt_key(item["attempt"])
+            if attempt in attempts:
+                raise A2ARouteRefusal(_LEDGER_UNVERIFIED)
+            attempts.add(attempt)
+        summary = payload.get("compacted_completion")
+        if summary is not None:
+            if (
+                not isinstance(summary, dict) or set(summary) != {"promotion", "completed_runs"}
+                or not _valid_counter(summary["completed_runs"]) or summary["completed_runs"] == 0
+            ):
+                raise A2ARouteRefusal(_LEDGER_UNVERIFIED)
+            summary["promotion"] = _parse_promotion_identity(summary["promotion"], _LEDGER_UNVERIFIED).execution_binding()
+        return _LedgerState(leases, completions, generation, summary)
 
     def _leases(self) -> list[dict[str, Any]]:
-        payload, _ = _read_private_json(self.ledger_path, "canary_ledger_unverified")
-        if payload is None:
-            return []
-        if set(payload) != {"schema_version", "leases"} or not isinstance(payload["leases"], list):
-            raise A2ARouteRefusal("canary_ledger_unverified")
-        leases = [_lease_record(item) for item in payload["leases"]]
-        if len({lease["lease_id"] for lease in leases}) != len(leases):
-            raise A2ARouteRefusal("canary_ledger_unverified")
-        return leases
+        return self._ledger_state().leases
 
     def _live(self, lease: Mapping[str, Any]) -> bool:
-        """A lease holds its slot until release, owner exit or reboot. Expiry alone never evicts it."""
-        return lease["boot_id"] == self._boot_id and bool(self._pid_alive(lease["pid"]))
+        """A remote outcome hold survives owner exit and local reboot until reconciliation."""
+        return lease.get("unresolved", False) or (
+            lease["boot_id"] == self._boot_id and bool(self._pid_alive(lease["pid"]))
+        )
 
-    def _store(self, leases: Sequence[Mapping[str, Any]]) -> None:
+    def _compact_completions(self, state: _LedgerState, promotion: PromotionIdentity | None) -> None:
+        """Keep recent dedup records and fold older active credits into a promotion-scoped total. Hold the lock."""
+        active = promotion.execution_binding() if promotion is not None else None
+        linked = [lease["promotion"] for lease in state.leases if "promotion" in lease and self._live(lease)]
+        relevant = [
+            (lease_id, item) for lease_id, item in state.completions.items()
+            if item["promotion"] == active or item["promotion"] in linked
+        ]
+        relevant.sort(
+            key=lambda entry: (
+                entry[1]["promotion"] == active, entry[1].get("sequence", 0), entry[1]["attempt"].get("expires_at", 0),
+            ),
+            reverse=True,
+        )
+        evicted = sum(item["promotion"] == active for _, item in relevant[_MAX_RETAINED_COMPLETIONS:])
+        total = state.compacted_runs(active) + evicted
+        state.compacted_completion = {"promotion": active, "completed_runs": total} if total else None
+        state.completions = dict(relevant[:_MAX_RETAINED_COMPLETIONS])
+
+    def _journal(self) -> dict[str, Any]:
+        """Read rollback history and validate any legacy journal fields. Hold the lock."""
+        payload, _ = _read_private_json(self.journal_path, _JOURNAL_UNVERIFIED)
+        if payload is None:
+            return {"schema_version": _SCHEMA, "rollback_episodes": 0}
+        runs = payload.get("completed_runs", {})
+        episodes = payload.get("rollback_episodes")
+        bindings = payload.get("lease_cohorts", {})
+        if (
+            set(payload) not in (_JOURNAL_FIELDS, _UNBOUND_JOURNAL_FIELDS, {"schema_version", "rollback_episodes"})
+            or not isinstance(runs, dict)
+            or not all(_SHA256.fullmatch(cohort) and type(count) is int and count > 0 for cohort, count in runs.items())
+            or type(episodes) is not int
+            or episodes < 0
+            or not isinstance(bindings, dict)
+            or not all(
+                _LEASE_ID.fullmatch(lease_id) and isinstance(cohort, str) and _SHA256.fullmatch(cohort)
+                for lease_id, cohort in bindings.items()
+            )
+        ):
+            raise A2ARouteRefusal(_JOURNAL_UNVERIFIED)
+        return payload
+
+    def _journal_update(self) -> None:
+        """Count an ended rollback. Legacy cohort counters never authorize graduation."""
+        record = {"schema_version": _SCHEMA, "rollback_episodes": self._journal()["rollback_episodes"] + 1}
+        _replace_private_json(self.journal_path, record)
+
+    def _graduation_snapshot(
+        self,
+    ) -> tuple[_KillSwitchIdentity | None, dict[str, Any] | None, PromotionIdentity | None, int, int, int]:
+        """Read and count only the active promotion's executions under one lock."""
+        with self.locked():
+            identity = self._killswitch_identity()
+            toggle = self._effective_toggle()
+            state = self._ledger_state()
+            binding = _promotion_identity(toggle) if toggle is not None and _promoted_cohort(toggle) else None
+            expected = binding.execution_binding() if binding is not None else None
+            completed = state.compacted_runs(expected) + sum(item["promotion"] == expected for item in state.completions.values())
+            live = sum(self._live(lease) for lease in state.leases)
+            return identity, toggle, binding, live, completed, self._journal()["rollback_episodes"]
+
+    def _store(
+        self, state: _LedgerState, *, headroom: int = 0, before_replace: Callable[[], None] | None = None,
+    ) -> None:
+        data = {
+            "schema_version": _SCHEMA, "leases": state.leases, "completed_executions": state.completions,
+            "promotion_generation": state.promotion_generation, "compacted_completion": state.compacted_completion,
+        }
+        if len(_canonical(data)) + 1 + headroom > _MAX_FILE_BYTES:
+            raise A2ARouteRefusal("canary_ledger_capacity_exceeded")
         try:
-            _replace_private_json(self.ledger_path, {"schema_version": _SCHEMA, "leases": list(leases)})
+            _replace_private_json(self.ledger_path, data, before_replace=before_replace)
         except OSError as exc:
             raise A2ARouteRefusal("canary_ledger_unavailable") from exc
 
@@ -669,15 +1088,16 @@ class CanaryAdmissionLedger:
         ):
             raise A2ARouteRefusal("canary_load_unverified")
         with self.locked():
-            sealed = self._admission()
+            sealed, binding = self._admission()
             if backend not in sealed.backends:
                 raise A2ARouteRefusal("backend_outside_canary_cohort")
             if self._pid_alive(pid) is not True:
                 # A dead owner could never release, and its lease would be reclaimed at once.
                 raise A2ARouteRefusal("canary_load_unverified")
             now = self._clock()
-            leases = [lease for lease in self._leases() if self._live(lease)]
-            if len(leases) >= min(max_in_flight, sealed.max_in_flight):
+            state = self._ledger_state()
+            state.leases = [lease for lease in state.leases if self._live(lease)]
+            if len(state.leases) >= min(max_in_flight, sealed.max_in_flight):
                 raise A2ARouteRefusal("canary_concurrency_exhausted")
             record = {
                 "lease_id": uuid4().hex,
@@ -686,28 +1106,139 @@ class CanaryAdmissionLedger:
                 "boot_id": self._boot_id,
                 "acquired_at": float(now),
                 "expires_at": float(now + sealed.lease_ttl_seconds),
+                "promotion": binding.execution_binding(),
             }
-            self._store([*leases, record])
+            self._compact_completions(state, binding)
+            state.leases.append(record)
+            self._store(
+                state, headroom=len(state.leases) * _LEASE_HEADROOM_BYTES,
+                before_replace=lambda: self._require_no_pending_close(binding),
+            )
+            try:
+                self._require_no_pending_close(binding)
+            except A2ARouteRefusal:
+                state.leases.pop()
+                self._store(state)
+                raise
         return _lease(record)
 
     def release(self, lease: CanarySlotLease) -> bool:
-        """Release a slot on terminal completion. False if it was already released or reclaimed."""
+        """Release capacity for a lease without an unresolved remote outcome."""
         if type(lease) is not CanarySlotLease:
             raise A2ARouteRefusal("canary_load_unverified")
         return self.release_lease_id(lease.lease_id, backend=lease.backend)
 
     def release_lease_id(self, lease_id: str, *, backend: str | None = None) -> bool:
+        """Compatibility release for leases that have no unresolved remote outcome."""
+        return self._release_lease_id(lease_id, backend=backend, reconciled=False)
+
+    def release_completed_lease_id(
+        self, lease_id: str, *, terminal_task: A2ATask, expected_promotion: PromotionIdentity, backend: str | None = None,
+    ) -> bool:
+        """Verify, release and credit the bound execution with one durable ledger replacement."""
+        if not isinstance(terminal_task, A2ATask) or not isinstance(lease_id, str) or not _LEASE_ID.fullmatch(lease_id):
+            raise A2ARouteRefusal("canary_terminal_evidence_required")
+        with self.locked():
+            _, promotion = self._admission()
+            if promotion != expected_promotion:
+                raise A2ARouteRefusal("canary_promotion_changed")
+            state = self._ledger_state()
+            for lease in state.leases:
+                if lease["lease_id"] == lease_id and backend in (None, lease["backend"]) and self._live(lease):
+                    break
+            else:
+                return False
+            attempt = _attempt_binding(terminal_task.scope)
+            binding = promotion.execution_binding()
+            if lease.get("promotion") != binding or lease.get("attempt") != attempt:
+                raise A2ARouteRefusal("canary_terminal_attempt_mismatch")
+            digest = _verified_execution_digest(terminal_task, promotion, lease_id, self._launcher_public_keys)
+            key = _attempt_key(attempt)
+            if any(_attempt_key(item["attempt"]) == key for item in state.completions.values()):
+                raise A2ARouteRefusal("canary_execution_already_credited")
+            sequence = max((item.get("sequence", 0) for item in state.completions.values()), default=0) + 1
+            state.completions[lease_id] = {
+                "promotion": binding,
+                "attempt": attempt,
+                "terminal_evidence_sha256": digest,
+                "sequence": sequence,
+            }
+            state.leases.remove(lease)
+            self._compact_completions(state, promotion)
+            self._store(state, before_replace=lambda: self._admission())
+            return True
+
+    def release_failed_lease_id(self, lease_id: str, *, backend: str | None = None) -> bool:
+        """Release capacity after confirmed non-execution, terminal failure, or fencing."""
+        return self._release_lease_id(lease_id, backend=backend, reconciled=True)
+
+    def mark_lease_uncertain(
+        self, lease: CanarySlotLease, *, expected_promotion: PromotionIdentity | None = None,
+    ) -> PromotionIdentity:
+        """Persist the hold before contacting the peer, including across a caller crash."""
+        with self.locked():
+            _, promotion = self._admission()
+            if expected_promotion is not None and promotion != expected_promotion:
+                raise A2ARouteRefusal("canary_promotion_changed")
+            state = self._ledger_state()
+            for record in state.leases:
+                if _lease(record) == lease and self._live(record) and not record.get("unresolved"):
+                    if record.get("promotion") != promotion.execution_binding():
+                        raise A2ARouteRefusal("canary_promotion_changed")
+                    record["unresolved"] = True
+                    self._compact_completions(state, promotion)
+                    self._store(state, before_replace=lambda: self._require_no_pending_close(promotion))
+                    return promotion
+        raise A2ARouteRefusal("canary_lease_unresolved_or_missing")
+
+    def bind_lease_attempt(self, lease: CanarySlotLease, scope: AttemptScope) -> None:
+        """Bind the prepared attempt before its first executable request."""
+        if scope.role != "writer":
+            raise A2ARouteRefusal("canary_terminal_attempt_mismatch")
+        with self.locked():
+            _, promotion = self._admission()
+            state = self._ledger_state()
+            for record in state.leases:
+                if _lease(record) == lease and record.get("unresolved") is True:
+                    break
+            else:
+                raise A2ARouteRefusal("canary_lease_unresolved_or_missing")
+            if record.get("promotion") != promotion.execution_binding():
+                raise A2ARouteRefusal("canary_promotion_changed")
+            attempt = _attempt_binding(scope)
+            if record.get("attempt", attempt) != attempt:
+                raise A2ARouteRefusal("canary_terminal_attempt_mismatch")
+            key = _attempt_key(attempt)
+            occupied = [
+                item["attempt"] for item in [*state.leases, *state.completions.values()] if item is not record and "attempt" in item
+            ]
+            if any(_attempt_key(item) == key for item in occupied):
+                raise A2ARouteRefusal("canary_attempt_already_bound")
+            record["attempt"] = attempt
+            self._compact_completions(state, promotion)
+            self._store(state, before_replace=lambda: self._require_no_pending_close(promotion))
+
+    def _release_lease_id(self, lease_id: str, *, backend: str | None, reconciled: bool) -> bool:
         if not isinstance(lease_id, str) or not _LEASE_ID.fullmatch(lease_id):
             raise A2ARouteRefusal("canary_load_unverified")
         with self.locked():
-            leases = self._leases()
-            live = [lease for lease in leases if self._live(lease)]
+            state = self._ledger_state()
+            live = [lease for lease in state.leases if self._live(lease)]
             kept = [
-                lease for lease in live if not (lease["lease_id"] == lease_id and backend in (None, lease["backend"]))
+                lease for lease in live
+                if not (
+                    lease["lease_id"] == lease_id and backend in (None, lease["backend"])
+                    and (reconciled or not lease.get("unresolved"))
+                )
             ]
             released = len(kept) != len(live)
-            if kept != leases:
-                self._store(kept)
+            if kept != state.leases:
+                state.leases = kept
+                with suppress(*_UNVERIFIED, KeyError, TypeError):
+                    toggle, _ = self._toggle()
+                    if _promoted_cohort(toggle) is not None:
+                        self._compact_completions(state, _promotion_identity(toggle))
+                self._store(state)
         return released
 
     def live_leases(self) -> tuple[CanarySlotLease, ...]:
@@ -717,7 +1248,7 @@ class CanaryAdmissionLedger:
 
     def toggle(self) -> dict[str, Any] | None:
         with self.locked():
-            return self._toggle()[0]
+            return self._effective_toggle()
 
     def drain_report(self) -> dict[str, Any]:
         """Whether admission is open, and which leases still hold slots after a rollback.
@@ -728,9 +1259,14 @@ class CanaryAdmissionLedger:
         """
         with self.locked():
             killswitch, identity = self._killswitch()
-            toggle, _ = self._toggle()
+            toggle = self._effective_toggle()
             now = self._clock()
-            live = [lease for lease in self._leases() if self._live(lease)]
+            state = self._ledger_state()
+            live = [lease for lease in state.leases if self._live(lease)]
+            binding = None
+            with suppress(*_UNVERIFIED, KeyError, TypeError):
+                if toggle is not None and toggle["promotion"] is not None:
+                    binding = _promotion_identity(toggle)
         toggle_rolled_back = toggle is not None and toggle["rolled_back"]
         active = killswitch if identity is not None and not _acknowledged(toggle, identity) else None
         rolled_back = toggle_rolled_back or active is not None
@@ -740,6 +1276,8 @@ class CanaryAdmissionLedger:
         held = [asdict(_lease(lease)) for lease in live]
         promoted = toggle is not None and toggle["promotion"] is not None
         return {
+            "generation": max(_generation(toggle), _generation(killswitch)),
+            "next_promotion_generation": state.next_promotion_generation(binding),
             "rolled_back": rolled_back,
             "promoted": promoted,
             "admission_open": promoted and not rolled_back,
@@ -752,7 +1290,11 @@ class CanaryAdmissionLedger:
             "drained": rolled_back and not live,
         }
 
-    def record_promotion(self, promotion: Mapping[str, Any], *, now: float) -> dict[str, Any]:
+    def record_promotion(
+        self, promotion: Mapping[str, Any], *, now: float,
+        expected_generation: int | None = None, refuse_if_rolled_back: bool = False,
+        expected_promotion_generation: int | None = None,
+    ) -> dict[str, Any]:
         """Open admission for a verified promotion. Use CanaryController.promote, which verifies it.
 
         A forced rollback always wins. The promotion clears only the kill-switch
@@ -760,38 +1302,85 @@ class CanaryAdmissionLedger:
         It never unlinks it, so no interleaving can remove a newer one. A
         kill-switch that appears or changes before or after the toggle rename
         refuses the promotion and keeps admission closed.
+
+        A promotion that reopens a rolled-back toggle, clears a kill-switch or
+        replaces an unverifiable toggle ends a rollback episode. The graduation
+        journal counts it just before the rename, so a crash can only overcount.
+        A journal write that fails refuses the promotion. An unverifiable journal
+        is left as found, which the graduation evaluator refuses.
         """
         payload = promotion.get("payload") if isinstance(promotion, Mapping) else None
         if not isinstance(payload, dict) or promotion.get("payload_sha256") != _sha256(payload):
             raise A2ARouteRefusal("canary_toggle_unverified")
+        if expected_generation is not None and (type(expected_generation) is not int or expected_generation < 0):
+            raise A2ARouteRefusal("promotion_precondition_failed")
+        if expected_promotion_generation is not None and not _valid_counter(expected_promotion_generation):
+            raise A2ARouteRefusal("promotion_precondition_failed")
         _sealed_cohort(payload)
         with self.locked():
-            observed = self._killswitch_identity()
+            killswitch, observed = self._killswitch()
             try:
-                toggle, _ = self._toggle()
-            except A2ARouteRefusal:
-                toggle = None
+                toggle = self._effective_toggle()
+                toggle_verified = True
+            except A2ARouteRefusal as exc:
+                if exc.reason == "canary_rollback_pending":
+                    raise
+                toggle, toggle_verified = None, False
+            current = _promotion_identity(toggle) if toggle is not None and toggle["promotion"] is not None else None
+            ends_rollback = (
+                not toggle_verified
+                or (toggle is not None and toggle["rolled_back"])
+                or (observed is not None and not _acknowledged(toggle, observed))
+            )
+            generation = max(_generation(toggle), _generation(killswitch))
+            if refuse_if_rolled_back and ends_rollback:
+                raise A2ARouteRefusal("canary_rolled_back")
+            if expected_generation is not None and (not toggle_verified or generation != expected_generation):
+                raise A2ARouteRefusal("promotion_precondition_failed")
+            state = self._ledger_state()
+            promotion_generation = state.next_promotion_generation(current)
+            if expected_promotion_generation is not None and promotion_generation != expected_promotion_generation:
+                raise A2ARouteRefusal("promotion_precondition_failed")
             record = {
                 "schema_version": _SCHEMA,
+                "generation": generation + 1,
                 "rolled_back": False,
                 "promotion": {
+                    "promotion_id": uuid4().hex,
                     **promotion,
+                    "promotion_generation": promotion_generation,
                     "promoted_at": float(now),
                     "cleared_killswitch_sha256": observed[2] if observed is not None else None,
                 },
                 "rollback": toggle["rollback"] if toggle is not None else None,
             }
+            binding = _promotion_identity(record)
+            if current is not None and current.promotion_id == binding.promotion_id:
+                raise A2ARouteRefusal("promotion_precondition_failed")
 
-            def no_new_killswitch() -> None:
+            # Allocate durably before publishing the toggle. A failed rename or
+            # a lockless forced rollback can consume a generation but cannot reuse it.
+            self._compact_completions(state, current)
+            state.promotion_generation = promotion_generation
+            self._store(state)
+
+            def check_close_requests() -> None:
                 if self._killswitch_identity() != observed:
                     raise A2ARouteRefusal("canary_rolled_back")
+                self._require_no_pending_close(binding)
+
+            def before_rename() -> None:
+                check_close_requests()
+                if ends_rollback:
+                    with suppress(A2ARouteRefusal):
+                        self._journal_update()
 
             try:
-                _replace_private_json(self.toggle_path, record, before_replace=no_new_killswitch)
+                _replace_private_json(self.toggle_path, record, before_replace=before_rename)
             except OSError as exc:
                 raise A2ARouteRefusal("canary_toggle_unavailable") from exc
             # A kill-switch published during the rename was never observed, so admission stays closed.
-            no_new_killswitch()
+            check_close_requests()
         return record
 
     def _drain_receipt(self, reason: str, now: float, *, lock_acquired: bool) -> tuple[dict[str, Any], Any]:
@@ -830,8 +1419,19 @@ class CanaryAdmissionLedger:
         }
         return receipt, promotion
 
-    def _flip_toggle(self, rollback: Mapping[str, Any], promotion: Any) -> None:
-        record = {"schema_version": _SCHEMA, "rolled_back": True, "promotion": promotion, "rollback": dict(rollback)}
+    def _rollback_generation(self) -> int:
+        generation = 0
+        with suppress(*_UNVERIFIED):
+            generation = _generation(self._toggle()[0])
+        with suppress(*_UNVERIFIED):
+            generation = max(generation, _generation(self._killswitch()[0]))
+        return generation + 1
+
+    def _flip_toggle(self, rollback: Mapping[str, Any], promotion: Any, generation: int) -> None:
+        record = {
+            "schema_version": _SCHEMA, "generation": generation,
+            "rolled_back": True, "promotion": promotion, "rollback": dict(rollback),
+        }
         try:
             _replace_private_json(self.toggle_path, record)
         except OSError as exc:
@@ -846,8 +1446,10 @@ class CanaryAdmissionLedger:
         """
         receipt, promotion = self._drain_receipt(reason, now, lock_acquired=False)
         rollback = {"receipt": receipt, "receipt_sha256": _sha256(receipt)}
+        generation = self._rollback_generation()
         killswitch = {
             "schema_version": _SCHEMA,
+            "generation": generation,
             "killswitch_id": uuid4().hex,
             "rolled_back": True,
             "rollback": rollback,
@@ -858,27 +1460,49 @@ class CanaryAdmissionLedger:
         except OSError:
             published = False
         try:
-            self._flip_toggle(rollback, promotion)
+            self._flip_toggle(rollback, promotion, generation)
         except A2ARouteRefusal:
             if not published:
                 raise
         return CanaryDrainReceipt(receipt, rollback["receipt_sha256"])
 
     def close_admission(
-        self, reason: str, *, now: float, lock_timeout_seconds: float = ROLLBACK_LOCK_TIMEOUT_SECONDS
-    ) -> CanaryDrainReceipt:
+        self, reason: str, *, now: float, lock_timeout_seconds: float = ROLLBACK_LOCK_TIMEOUT_SECONDS,
+        expected_promotion: PromotionIdentity | None = None,
+    ) -> CanaryDrainReceipt | None:
         """Flip the toggle file to rolled_back under the lock. A wedged lock delays, never blocks, the flip."""
         if not _text(reason):
             raise ValueError("a rollback names its reason")
+        if expected_promotion is not None and not isinstance(expected_promotion, PromotionIdentity):
+            raise ValueError("invalid rollback promotion identity")
         limit = _positive_seconds(lock_timeout_seconds, MAX_LOCK_TIMEOUT_SECONDS, "lock timeout")
+        marker_published = False
         try:
             with self.locked(limit):
+                if expected_promotion is not None:
+                    toggle, _ = self._toggle()
+                    if (
+                        toggle is None or toggle["promotion"] is None or toggle["rolled_back"]
+                        or _promotion_identity(toggle) != expected_promotion
+                    ):
+                        return None
+                    with suppress(OSError):
+                        self._publish_pending_close(expected_promotion, reason, now)
+                        marker_published = True
                 receipt, promotion = self._drain_receipt(reason, now, lock_acquired=True)
                 receipt_sha256 = _sha256(receipt)
-                self._flip_toggle({"receipt": receipt, "receipt_sha256": receipt_sha256}, promotion)
+                self._flip_toggle(
+                    {"receipt": receipt, "receipt_sha256": receipt_sha256}, promotion, self._rollback_generation()
+                )
+                if expected_promotion is not None:
+                    self._discard_pending_close(expected_promotion)
                 return CanaryDrainReceipt(receipt, receipt_sha256)
         except A2ARouteRefusal as refusal:
             if refusal.reason not in _LOCK_FAILURES:
+                raise
+            if expected_promotion is not None:
+                if not marker_published:
+                    self._publish_pending_close(expected_promotion, reason, now)
                 raise
         # Without the lock, a reservation or promotion already inside it can still land. The separate
         # kill-switch closes admission whatever a wedged promotion later writes to the toggle, and the
@@ -958,7 +1582,9 @@ def rollback_to_detached_ssh(
     a drain receipt listing the in-flight leases left running.
     """
     target = ledger if ledger is not None else CanaryAdmissionLedger(root)
-    return target.close_admission(reason, now=wall_clock(), lock_timeout_seconds=lock_timeout_seconds)
+    receipt = target.close_admission(reason, now=wall_clock(), lock_timeout_seconds=lock_timeout_seconds)
+    assert receipt is not None
+    return receipt
 
 
 # --- Promotion gate (RLSE-07) -----------------------------------------------------------------
@@ -1199,6 +1825,7 @@ class CanaryController:
         wall_clock: Callable[[], float] = time.time,
         pid_alive: Callable[[int], bool] = _pid_alive,
         boot_id: str | None = None,
+        launcher_public_keys: Mapping[str, Ed25519PublicKey] | None = None,
     ) -> None:
         self.policy = policy if policy is not None else CanaryCohortPolicy()
         if not isinstance(self.policy, CanaryCohortPolicy):
@@ -1212,6 +1839,7 @@ class CanaryController:
             clock=clock,
             pid_alive=pid_alive,
             boot_id=boot_id,
+            launcher_public_keys=launcher_public_keys,
         )
 
     def route(self, dispatch: CanaryDispatch, *, owner_pid: int | None = None) -> A2ACanaryDecision:
@@ -1251,15 +1879,29 @@ class CanaryController:
         return check_promotion(self.policy, evidence, public_keys=public_keys)
 
     def promote(
-        self, evidence: CanaryPromotionEvidence, *, public_keys: Mapping[str, Ed25519PublicKey]
+        self, evidence: CanaryPromotionEvidence, *, public_keys: Mapping[str, Ed25519PublicKey],
+        expected_generation: int | None = None, refuse_if_rolled_back: bool = False,
+        expected_promotion_generation: int | None = None,
+        promotion_id: str | None = None, evidence_bundle: Mapping[str, str] | None = None,
+        publication_nonce: str | None = None,
     ) -> CanaryPromotionCheck:
         """Open admission for this cohort only if every Phase 0 prerequisite verifies."""
         check = self.check_promotion(evidence, public_keys=public_keys)
         if not check.passed:
             raise CanaryPromotionRefused(check.failures)
+        promotion = {"payload": check.payload, "payload_sha256": check.payload_sha256, "seal": dict(evidence.seal)}
+        if promotion_id is not None:
+            promotion["promotion_id"] = promotion_id
+        if publication_nonce is not None:
+            promotion["publication_nonce"] = publication_nonce
+        if evidence_bundle is not None:
+            promotion["evidence_bundle"] = dict(evidence_bundle)
         self.ledger.record_promotion(
-            {"payload": check.payload, "payload_sha256": check.payload_sha256, "seal": dict(evidence.seal)},
+            promotion,
             now=self._wall_clock(),
+            expected_generation=expected_generation,
+            expected_promotion_generation=expected_promotion_generation,
+            refuse_if_rolled_back=refuse_if_rolled_back,
         )
         return check
 
@@ -1277,6 +1919,318 @@ class CanaryController:
     def drain_report(self) -> dict[str, Any]:
         """Which in-flight leases from the last rollback still hold slots."""
         return self.ledger.drain_report()
+
+
+# --- Phase 2 graduation and rollback drill ----------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class GraduationVerdict:
+    """Whether the Phase 1 canary may graduate to Phase 2, with every reason it may not.
+
+    rollback_events counts ended rollback episodes plus one for a rollback
+    still in force. Ended episodes are the journal's count, and at least one
+    when an open toggle still carries a rollback receipt. cohort_sha256 names
+    the promoted cohort, and completed_runs counts only leases it admitted.
+    """
+
+    eligible: bool
+    reasons: tuple[str, ...]
+    completed_runs: int
+    active_leases: int
+    killswitch_active: bool
+    schema: str
+    rollback_events: int = 0
+    cohort_sha256: str | None = None
+    promotion_id: str | None = None
+    promotion_generation: int | None = None
+    version_tuple_sha256: str | None = None
+
+    def to_wire(self) -> dict[str, Any]:
+        return asdict(self) | {"reasons": list(self.reasons)}
+
+
+def _graduation_refused(reason: str) -> GraduationVerdict:
+    return GraduationVerdict(False, (reason,), 0, 0, False, GRADUATION_SCHEMA)
+
+
+def _ended_rollback(toggle: Mapping[str, Any] | None) -> bool:
+    """Whether an open toggle still carries the receipt of a rollback a promotion ended. Tampering raises.
+
+    record_promotion keeps the last rollback receipt, so it outlives a deleted
+    graduation journal and predates any journal on an upgraded ledger.
+    """
+    if toggle is None or toggle["rolled_back"] or toggle["rollback"] is None:
+        return False
+    try:
+        verify_drain_receipt({"rolled_back": True, "rollback": toggle["rollback"]})
+    except A2ARouteRefusal as exc:
+        raise A2ARouteRefusal("canary_toggle_unverified") from exc
+    return True
+
+
+def evaluate_phase2_graduation(
+    ledger_dir: str | os.PathLike[str],
+    *,
+    min_completed_runs: int = DEFAULT_MIN_COMPLETED_RUNS,
+    max_rollback_events: int = 0,
+    require_zero_active_leases: bool = True,
+    ledger: CanaryAdmissionLedger | None = None,
+    expected_promotion: PromotionIdentity | None = None,
+    expected_version_tuple_sha256: str | None = None,
+) -> GraduationVerdict:
+    """Judge Phase 1 -> Phase 2 graduation on one locked snapshot. Fails closed ([SECD-05]).
+
+    Reads the kill-switch, toggle, lease ledger and graduation journal under
+    one lock acquisition and applies drain_report's rules: a kill-switch the
+    toggle's promotion did not acknowledge is armed, and every live lease,
+    overdue or not, is undrained. Eligibility needs a verified promotion, no
+    armed kill-switch, no rollback in force, at least min_completed_runs
+    verified executions credited to the promoted tuple, at most
+    max_rollback_events rollback episodes and, by default, no live lease. An
+    open toggle's rollback receipt counts at least one ended episode, and a
+    tampered one refuses as canary_toggle_unverified.
+
+    A missing ledger directory or lock file is never provisioned. Existing
+    state can fold a pending rollback marker into the toggle while locked.
+    """
+    if type(min_completed_runs) is not int or min_completed_runs < 1:
+        raise ValueError("graduation needs a positive whole number of completed canary runs")
+    if type(max_rollback_events) is not int or max_rollback_events < 0:
+        raise ValueError("the rollback event cap must be a non-negative whole number")
+    if type(require_zero_active_leases) is not bool:
+        raise ValueError("require_zero_active_leases must be a boolean")
+    if expected_promotion is not None and not isinstance(expected_promotion, PromotionIdentity):
+        raise ValueError("invalid expected promotion identity")
+    if expected_version_tuple_sha256 is not None and (
+        not isinstance(expected_version_tuple_sha256, str) or not _SHA256.fullmatch(expected_version_tuple_sha256)
+    ):
+        raise ValueError("invalid expected version tuple digest")
+    target = ledger if ledger is not None else CanaryAdmissionLedger(ledger_dir)
+    if not os.path.lexists(target.root):
+        return _graduation_refused("canary_ledger_missing")
+    if not os.path.lexists(target.root / CANARY_LOCK_FILE):
+        return _graduation_refused("canary_not_promoted")
+    try:
+        identity, toggle, binding, live, completed, journal_episodes = target._graduation_snapshot()
+        ended_rollback = _ended_rollback(toggle)
+    except A2ARouteRefusal as refusal:
+        return _graduation_refused(refusal.reason)
+    killswitch_active = identity is not None and not _acknowledged(toggle, identity)
+    rolled_back = toggle is not None and toggle["rolled_back"]
+    # A deleted or pre-journal journal cannot erase the ended episode the open toggle still records (NB-1).
+    ended_episodes = max(journal_episodes, int(ended_rollback))
+    rollback_events = ended_episodes + int(rolled_back or killswitch_active)
+    reasons = []
+    if killswitch_active:
+        reasons.append("canary_killswitch_active")
+    if rolled_back:
+        reasons.append("canary_rolled_back")
+    if binding is None:
+        reasons.append("canary_not_promoted")
+    if (
+        expected_promotion is not None and binding != expected_promotion
+        or expected_version_tuple_sha256 is not None
+        and (binding is None or binding.version_tuple_sha256 != expected_version_tuple_sha256)
+    ):
+        reasons.append("canary_promotion_changed")
+        completed = 0
+    if completed < min_completed_runs:
+        reasons.append("insufficient_completed_runs")
+    if rollback_events > max_rollback_events:
+        reasons.append("rollback_events_above_cap")
+    if require_zero_active_leases and live:
+        reasons.append("canary_leases_active")
+    return GraduationVerdict(
+        eligible=not reasons,
+        reasons=tuple(reasons),
+        completed_runs=completed,
+        active_leases=live,
+        killswitch_active=killswitch_active,
+        schema=GRADUATION_SCHEMA,
+        rollback_events=rollback_events,
+        cohort_sha256=binding.cohort_sha256 if binding is not None else None,
+        promotion_id=binding.promotion_id if binding is not None else None,
+        promotion_generation=binding.promotion_generation if binding is not None else None,
+        version_tuple_sha256=binding.version_tuple_sha256 if binding is not None else None,
+    )
+
+
+# A drill against a ledger with no verified promotion rehearses this cohort.
+_DRILL_POLICY = CanaryCohortPolicy(
+    enabled=True,
+    backends=frozenset({"codex-remote"}),
+    models=frozenset({"rollback-drill"}),
+    lane_kinds=frozenset({"rollback-drill"}),
+    max_in_flight=1,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class RollbackDrillReport:
+    """What a rollback drill proved in its isolated scratch ledger. passed needs every check."""
+
+    passed: bool
+    drill_id: str
+    reasons: tuple[str, ...]
+    cohort_sha256: str
+    admitted_before_arm: int
+    admitted_while_armed: int
+    armed_refusals: tuple[str, ...]
+    stale_digest_admitted: int
+    cleared_by_exact_digest: bool
+    killswitch_sha256: str | None
+    live_ledger_unchanged: bool
+    schema: str = ROLLBACK_DRILL_SCHEMA
+
+    def to_wire(self) -> dict[str, Any]:
+        return asdict(self) | {"reasons": list(self.reasons), "armed_refusals": list(self.armed_refusals)}
+
+
+def _ledger_fingerprint(root: Path) -> dict[str, str | None]:
+    """A read-only digest of every entry in a ledger directory, to prove a drill never wrote there."""
+    try:
+        names = sorted(os.listdir(root))
+    except OSError as exc:
+        return {"": type(exc).__name__}
+    fingerprint: dict[str, str | None] = {}
+    for name in names:
+        data = _raw_bytes(root / name)
+        fingerprint[name] = hashlib.sha256(data).hexdigest() if data is not None else None
+    return fingerprint
+
+
+def _drill_policy(live_root: Path) -> CanaryCohortPolicy:
+    """The live sealed cohort, read without the lock or any write, else the synthetic drill cohort."""
+    with suppress(*_UNVERIFIED, TypeError):
+        sealed = _promoted_cohort(CanaryAdmissionLedger(live_root)._toggle()[0])
+        if sealed is not None:
+            return sealed
+    return _DRILL_POLICY
+
+
+def _run_drill(root: Path, policy: CanaryCohortPolicy, drill_id: str) -> dict[str, Any]:
+    """Arm and clear the kill-switch in a scratch ledger, counting a2a admissions at each step."""
+    controller = CanaryController(root, policy)
+    ledger = controller.ledger
+    dispatch = CanaryDispatch(min(policy.backends), API_KEY_CREDENTIAL, min(policy.models), min(policy.lane_kinds))
+    payload = {
+        "schema_version": _SCHEMA,
+        "cohort": policy.cohort(),
+        "cohort_sha256": policy.cohort_sha256,
+        "version_tuple_sha256": _sha256({"rollback_drill_id": drill_id}),
+        "rollback_drill_id": drill_id,
+    }
+    promotion = {"payload": payload, "payload_sha256": _sha256(payload), "seal": None}
+
+    def admissions() -> tuple[int, list[str]]:
+        """Try every slot of the cohort at once, then release whatever was admitted."""
+        decisions = [controller.route(dispatch) for _ in range(policy.max_in_flight)]
+        for decision in decisions:
+            controller.release(decision)
+        return sum(decision.uses_a2a for decision in decisions), [d.reason for d in decisions if not d.uses_a2a]
+
+    promoted = ledger.record_promotion(promotion, now=time.time())
+    admitted_before, _ = admissions()
+    ledger._force_close(f"rollback drill {drill_id}", time.time())
+    killswitch = _raw_bytes(ledger.killswitch_path)
+    killswitch_sha256 = hashlib.sha256(killswitch).hexdigest() if killswitch is not None else None
+    # Replay the lost update: a wedged promotion renames its promoted toggle over the forced flip.
+    _replace_private_json(ledger.toggle_path, promoted)
+    admitted_armed, armed_refusals = admissions()
+    # A promotion that acknowledged any other kill-switch digest must leave this one armed.
+    stale_digest = hashlib.sha256(b"stale:" + (killswitch or b"")).hexdigest()
+    stale = promoted | {"promotion": promoted["promotion"] | {"cleared_killswitch_sha256": stale_digest}}
+    _replace_private_json(ledger.toggle_path, stale)
+    admitted_stale, _ = admissions()
+    # A fresh promotion that observed this exact kill-switch clears it by digest, never by unlink.
+    cleared = ledger.record_promotion(promotion, now=time.time())
+    admitted_after, _ = admissions()
+    return {
+        "admitted_before_arm": admitted_before,
+        "admitted_while_armed": admitted_armed,
+        "armed_refusals": tuple(armed_refusals),
+        "stale_digest_admitted": admitted_stale,
+        "cleared_by_exact_digest": killswitch_sha256 is not None
+        and cleared["promotion"]["cleared_killswitch_sha256"] == killswitch_sha256
+        and _raw_bytes(ledger.killswitch_path) == killswitch
+        and admitted_after == policy.max_in_flight,
+        "killswitch_sha256": killswitch_sha256,
+    }
+
+
+def verify_rollback_drill(
+    ledger_dir: str | os.PathLike[str],
+    *,
+    drill_id: str,
+    scratch_parent: str | os.PathLike[str] | None = None,
+) -> RollbackDrillReport:
+    """Rehearse the forced rollback in an isolated scratch ledger. The live ledger is only read.
+
+    The drill records the live sealed cohort (or a synthetic cohort when the
+    live ledger has no verified promotion) as promoted in a fresh temporary
+    ledger, then proves through the production admission path that:
+
+    1. admission is open and fills the cohort's cap (the green control);
+    2. the kill-switch, published with O_CREAT | O_EXCL and an exclusive link,
+       closes admission on its own: zero a2a admissions while it is armed, all
+       refused as canary_rolled_back, even after a promoted toggle is renamed
+       back over the flip;
+    3. a promotion that acknowledged any other digest leaves it armed;
+    4. a fresh promotion that observed its exact digest clears it, leaves the
+       file in place and reopens admission.
+
+    The live ledger directory is fingerprinted before and after, so the report
+    also proves the drill wrote nothing there ([TEST-15] Prove the green can go
+    red; [RLSE-08] Rollback written before ship). Live canary traffic during
+    the drill also changes the fingerprint and fails the drill closed, so run
+    it while the live cohort is quiet.
+    """
+    if not isinstance(drill_id, str) or not _KEY_ID.fullmatch(drill_id):
+        raise ValueError("invalid rollback drill ID")
+    live_root = Path(os.path.abspath(ledger_dir))
+    scratch_base = Path(tempfile.gettempdir() if scratch_parent is None else os.path.abspath(scratch_parent))
+    if scratch_base.resolve().is_relative_to(live_root.resolve()):
+        raise ValueError("a rollback drill never runs inside the live ledger directory")
+    before = _ledger_fingerprint(live_root)
+    policy = _drill_policy(live_root)
+    reasons: list[str] = []
+    observed: dict[str, Any] = {
+        "admitted_before_arm": 0,
+        "admitted_while_armed": 0,
+        "armed_refusals": (),
+        "stale_digest_admitted": 0,
+        "cleared_by_exact_digest": False,
+        "killswitch_sha256": None,
+    }
+    with tempfile.TemporaryDirectory(prefix="workbay-canary-drill-", dir=scratch_base) as scratch:
+        try:
+            observed = _run_drill(Path(scratch).resolve() / "ledger", policy, drill_id)
+        except _UNVERIFIED as exc:
+            reasons.append(f"drill_aborted:{exc.reason if isinstance(exc, A2ARouteRefusal) else type(exc).__name__}")
+    live_unchanged = _ledger_fingerprint(live_root) == before
+    if observed["admitted_before_arm"] != policy.max_in_flight:
+        reasons.append("drill_green_control_failed")
+    if observed["killswitch_sha256"] is None:
+        reasons.append("drill_killswitch_not_published")
+    if observed["admitted_while_armed"] != 0:
+        reasons.append("drill_admitted_while_armed")
+    if any(reason != "canary_rolled_back" for reason in observed["armed_refusals"]):
+        reasons.append("drill_armed_refusal_not_killswitch")
+    if observed["stale_digest_admitted"] != 0:
+        reasons.append("drill_stale_digest_cleared_killswitch")
+    if not observed["cleared_by_exact_digest"]:
+        reasons.append("drill_exact_digest_did_not_clear")
+    if not live_unchanged:
+        reasons.append("drill_touched_live_ledger")
+    return RollbackDrillReport(
+        passed=not reasons,
+        drill_id=drill_id,
+        reasons=tuple(reasons),
+        cohort_sha256=policy.cohort_sha256,
+        live_ledger_unchanged=live_unchanged,
+        **observed,
+    )
 
 
 # --- CLI ----------------------------------------------------------------------------------------

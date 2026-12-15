@@ -389,19 +389,20 @@ def git_roots(start: str | Path) -> list[str]:
     """Actual worktree then its same-Git primary; no environment anchors."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
 
-    def git(*args):
-        try:
-            proc = subprocess.run(
-                ["git", "-C", str(start), "rev-parse", *args], capture_output=True, text=True, timeout=5, env=env
-            )
-            return proc.stdout.strip() if proc.returncode == 0 else ""
-        except (OSError, subprocess.SubprocessError):
-            return ""
-
-    root = git("--show-toplevel")
-    if not root:
+    # Resolve both anchors in one process. Never mix the first worktree
+    # with a second Git context if the checkout moves between two probes.
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(start), "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"],
+            capture_output=True, text=True, timeout=5, env=env,
+        )
+        if proc.returncode:
+            return []
+        root, common = proc.stdout.splitlines()
+        if not Path(root).is_absolute() or not Path(common).is_absolute() or "\x00" in root + common:
+            return []
+    except (OSError, ValueError, subprocess.SubprocessError):
         return []
-    common = git("--path-format=absolute", "--git-common-dir")
     roots = [str(Path(root).resolve())]
     primary = str(Path(common).resolve().parent) if common else ""
     # A bare repo or a forged common-dir path is not a primary worktree.
@@ -1099,7 +1100,7 @@ def _probe(request: dict) -> dict:
             or env.get("WORKBAY_REINJECT_SEMANTIC") == "0"
         )
         if not disabled:
-            for name in ("onnxruntime",):
+            for name in ("numpy", "onnxruntime", "tokenizers"):
                 if importlib.util.find_spec(name) is None:
                     raise ValueError("verified_embedding_capability_missing:" + name)
             capabilities.append("verified_embeddings_modules")

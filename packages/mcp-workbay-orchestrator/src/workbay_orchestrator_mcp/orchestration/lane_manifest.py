@@ -17,6 +17,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict
 
+from workbay_protocol.review_paths import is_review_scratch_path
+
 if TYPE_CHECKING:
     from workbay_handoff_mcp.lane_completion_recording import ContractRecord
 
@@ -649,12 +651,8 @@ def _normalize_owned_path(path: str) -> str:
 
 
 def _is_review_scratch_path(path: str) -> bool:
-    """Return whether a repo-relative path is review scratch.
-
-    Review diffs use the same ``.review/`` prefix exclusion as review_runner.
-    The root itself is also scratch when it appears as an owned-path root.
-    """
-    return path == ".review" or path.startswith(".review/")
+    """Recognize review scratch directories and their contents in owned paths."""
+    return is_review_scratch_path(path, include_root=True)
 
 
 def _owned_path_roots_overlap(left: str, right: str) -> bool:

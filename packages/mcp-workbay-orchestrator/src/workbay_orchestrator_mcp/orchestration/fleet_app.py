@@ -5,10 +5,13 @@ from __future__ import annotations
 import ctypes
 import ctypes.util
 import errno
+import fcntl
 import hashlib
 import http.client
 import json
+import logging
 import os
+import re
 import secrets
 import stat
 import subprocess
@@ -18,6 +21,7 @@ import time
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
+from itertools import islice
 from pathlib import Path
 
 from . import fleet_cli, fleet_launchd
@@ -33,7 +37,7 @@ _APP_NAME = "WorkBayFleetApp"
 _APP_BIN_NAME = "workbay-fleet-app"
 _PACKAGE_PATH = Path("apps/WorkBayFleet")
 _BUILD_TIMEOUT = 300
-_APP_PROBE_TIMEOUT = 2.0
+_APP_PROBE_TIMEOUT = 15.0  # A fresh Mach-O inode can trigger AMFI and XProtect verification.
 _MAX_APP_BYTES = 128 * 1024**2
 _APP_CAPABILITIES = ("scoped_workspace_header", "scoped_state_dir_header", "scoped_role_header")
 _APP_CAPABILITY_SENTINEL = (
@@ -166,6 +170,11 @@ _ABSENT_XATTR_ERRNOS = frozenset({_ENOATTR, errno.ENODATA})
 
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _STAGE_PREFIX = "workbay-fleet-bin-"
+_STAGE_NAME_RE = re.compile(rf"^{re.escape(_STAGE_PREFIX)}[0-9a-f]{{32}}$")
+_LEASE_NAME = ".lease"
+_STAGING_RECLAIM_LIMIT = 64
+_PRE_LEASE_GRACE_SECONDS = 60
+_LOGGER = logging.getLogger(__name__)
 _ACL_TYPE_EXTENDED = 0x00000100  # macOS <sys/acl.h>
 # No extended ACL, or a filesystem without ACL support. Anything else fails closed.
 _ABSENT_ACL_ERRNOS = frozenset({errno.ENOENT, errno.ENOTSUP})
@@ -275,19 +284,19 @@ def _sha256_fd(fd: int) -> bytes:
 
 @dataclass
 class _Staging:
-    """What this process created below the staging parent, by identity."""
+    """The verified entries below a staging parent, by identity."""
 
     parent_fd: int
     name: str
     directory_identity: tuple[int, int] | None = None
     executable_identity: tuple[int, int] | None = None
+    lease_identity: tuple[int, int] | None = None
 
 
 def _remove_staging(staging: _Staging) -> bool:
-    """Remove only the directory and binary this process created.
+    """Remove only the verified staging directory, binary and lease.
 
-    Cleanup never deletes by pathname: if the staging entry or its binary is
-    not the exact inode created here, it stops and leaves everything in place.
+    A changed directory or binary inode, or an unrecorded or changed lease, leaves everything in place.
     """
     try:
         if staging.directory_identity is None:
@@ -302,13 +311,105 @@ def _remove_staging(staging: _Staging) -> bool:
                 binary = os.lstat(_APP_NAME, dir_fd=directory_fd)
                 if not stat.S_ISREG(binary.st_mode) or _identity(binary) != staging.executable_identity:
                     return False
+            lease: os.stat_result | None
+            try:
+                lease = os.lstat(_LEASE_NAME, dir_fd=directory_fd)
+            except FileNotFoundError:
+                if staging.lease_identity is not None:
+                    return False
+                lease = None
+            if lease is not None and (not stat.S_ISREG(lease.st_mode) or _identity(lease) != staging.lease_identity):
+                return False
+            if staging.executable_identity is not None:
                 os.unlink(_APP_NAME, dir_fd=directory_fd)
+            if lease is not None:
+                os.unlink(_LEASE_NAME, dir_fd=directory_fd)
         finally:
             os.close(directory_fd)
+        if _identity(os.lstat(staging.name, dir_fd=staging.parent_fd)) != staging.directory_identity:
+            return False
         os.rmdir(staging.name, dir_fd=staging.parent_fd)  # Only ever removes an empty directory.
         return True
     except OSError:
         return False
+
+
+def _reclaim_staging_entry(parent_fd: int, name: str, *, libc) -> None:
+    with ExitStack() as descriptors:
+        directory_fd = os.open(name, _DIRECTORY_FLAGS, dir_fd=parent_fd)
+        descriptors.callback(os.close, directory_fd)
+        info = os.fstat(directory_fd)
+        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            return
+        old = time.time() - info.st_mtime > _PRE_LEASE_GRACE_SECONDS
+        if not old:
+            # Avoid contending with a launcher that just created this directory.
+            try:
+                os.lstat(_LEASE_NAME, dir_fd=directory_fd)
+            except FileNotFoundError:
+                return
+        if libc is not None:
+            _require_no_extended_acl(directory_fd, libc=libc)
+        # The launcher keeps this lock until cleanup or the lease handoff. In
+        # particular, the reclaimer cannot see a newly created, unlocked lease.
+        fcntl.flock(directory_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with os.scandir(directory_fd) as entries:
+            names = {entry.name for entry in islice(entries, 3)}
+        if names - {_APP_NAME, _LEASE_NAME}:
+            return
+
+        staging = _Staging(parent_fd, name, _identity(info))
+        if _LEASE_NAME in names:
+            lease = os.lstat(_LEASE_NAME, dir_fd=directory_fd)
+            if not stat.S_ISREG(lease.st_mode):
+                return
+            lease_fd = os.open(_LEASE_NAME, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
+            descriptors.callback(os.close, lease_fd)
+            if not os.path.samestat(lease, os.fstat(lease_fd)):
+                return
+            if libc is not None:
+                _require_no_extended_acl(lease_fd, libc=libc)
+            fcntl.flock(lease_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            staging.lease_identity = _identity(lease)
+        elif time.time() - os.fstat(directory_fd).st_mtime <= _PRE_LEASE_GRACE_SECONDS:
+            return
+
+        if _APP_NAME in names:
+            staging.executable_identity = _identity(os.lstat(_APP_NAME, dir_fd=directory_fd))
+        if not _remove_staging(staging):
+            _LOGGER.debug("Could not reclaim Fleet app staging entry %r", name)
+
+
+def _reclaim_stale_staging(parent_fd: int) -> None:
+    """Reap a bounded number of idle Fleet staging directories under the verified parent."""
+    libc = _acl_libc()
+    selected: list[str] = []
+    seen = 0
+    try:
+        with os.scandir(parent_fd) as entries:
+            # Reservoir sampling gives every matched name the same chance within the reclaim budget.
+            for entry in entries:
+                name = entry.name
+                if not _STAGE_NAME_RE.fullmatch(name):
+                    continue
+                seen += 1
+                if len(selected) < _STAGING_RECLAIM_LIMIT:
+                    selected.append(name)
+                else:
+                    slot = secrets.randbelow(seen)
+                    if slot < _STAGING_RECLAIM_LIMIT:
+                        selected[slot] = name
+    except OSError as exc:
+        _LOGGER.debug("Could not scan Fleet app staging: %s", exc)
+        return
+
+    for name in selected:
+        try:
+            _reclaim_staging_entry(parent_fd, name, libc=libc)
+        except (BlockingIOError, FileNotFoundError, NotADirectoryError):
+            continue  # A live holder, a completed cleanup, or a non-directory entry.
+        except OSError as exc:
+            _LOGGER.debug("Skipping Fleet app staging entry %r: %s", name, exc)
 
 
 def _darwin_libc():
@@ -352,9 +453,12 @@ class _StagedApp:
     executable_identity: tuple[int, int]
     digest: bytes
     parent_fd: int = field(repr=False)
+    directory_fd: int = field(repr=False)
+    staging: _Staging = field(repr=False)
+    removal: ExitStack = field(repr=False)
 
-    def verify(self) -> None:
-        """Refuse execution unless the staged directory and exact bytes are still ours.
+    def verify(self) -> _StagedApp:
+        """Return the staged app if the directory and exact bytes are still ours.
 
         Run before the probe and before the GUI starts. The trusted ancestors,
         the staging directory and the binary carry no extended ACL (macOS), the
@@ -384,6 +488,28 @@ class _StagedApp:
                 _require_no_extended_acl(binary_fd, libc=libc)
             if _sha256_fd(binary_fd) != self.digest:
                 raise changed
+        return self
+
+    def lock_lease(self, descriptors: ExitStack) -> int:
+        """Open the lease for GUI launch and register the parent's descriptor cleanup."""
+        lease_fd = os.open(
+            _LEASE_NAME, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW, 0o600, dir_fd=self.directory_fd,
+        )
+        descriptors.callback(os.close, lease_fd)
+        self.staging.lease_identity = _identity(os.fstat(lease_fd))
+        libc = _acl_libc()
+        if libc is not None:
+            _require_no_extended_acl(lease_fd, libc=libc)
+        fcntl.flock(lease_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if lease_fd < 3:
+            # DEVNULL replaces standard streams in the child. The duplicate shares the held flock.
+            lease_fd = fcntl.fcntl(lease_fd, fcntl.F_DUPFD_CLOEXEC, 3)
+            descriptors.callback(os.close, lease_fd)
+        return lease_fd
+
+    def retain(self) -> None:
+        """Leave the staged files on disk after the GUI inherits the lease."""
+        self.removal.pop_all()
 
 
 def _executable_by_current_user(info: os.stat_result) -> bool:
@@ -451,9 +577,11 @@ def _stage_scoped_app(binary: Path, cleanup: ExitStack, *, newest_source: int | 
                 attempt.callback(os.close, parent_fd)  # Registered first: closed after cleanup.
                 staging = _Staging(parent_fd, f"{_STAGE_PREFIX}{secrets.token_hex(16)}")
                 os.mkdir(staging.name, 0o700, dir_fd=parent_fd)
-                attempt.callback(_remove_staging, staging)
+                guard = attempt.enter_context(ExitStack())
+                removal = attempt.enter_context(ExitStack())
+                removal.callback(_remove_staging, staging)
                 directory_fd = os.open(staging.name, _DIRECTORY_FLAGS, dir_fd=parent_fd)
-                descriptors.callback(os.close, directory_fd)
+                guard.callback(os.close, directory_fd)  # Hold the directory lock through removal or GUI handoff.
                 stage = os.fstat(directory_fd)
                 staging.directory_identity = _identity(stage)
                 if (
@@ -463,6 +591,7 @@ def _stage_scoped_app(binary: Path, cleanup: ExitStack, *, newest_source: int | 
                     return None
                 if libc is not None:
                     _require_no_extended_acl(directory_fd, libc=libc)
+                fcntl.flock(directory_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 output_fd = os.open(
                     _APP_NAME, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o700, dir_fd=directory_fd,
                 )
@@ -482,7 +611,7 @@ def _stage_scoped_app(binary: Path, cleanup: ExitStack, *, newest_source: int | 
             app = _StagedApp(
                 source=binary, executable=parent / staging.name / _APP_NAME, parent=parent,
                 directory_identity=_identity(stage), executable_identity=_identity(staged),
-                digest=digest, parent_fd=parent_fd,
+                digest=digest, parent_fd=parent_fd, directory_fd=directory_fd, staging=staging, removal=removal,
             )
             app.verify()
             if not _probe_scoped_app(app.executable):
@@ -556,9 +685,13 @@ def resolve_or_build_app_binary(workspace_root: Path | None = None) -> Iterator[
 def _resolve_app(cleanup: ExitStack) -> _StagedApp:
     # Refuse an unsafe staging location before staging, probing or building any candidate.
     try:
-        _staging_parent()
+        _, parent_fd = _open_staging_parent()
     except OSError as exc:
         raise RuntimeError(f"{exc}. Set TMPDIR to a private directory.") from exc
+    try:
+        _reclaim_stale_staging(parent_fd)
+    finally:
+        os.close(parent_fd)
     override = os.environ.get("WORKBAY_FLEET_APP_BIN")
     if override is not None:
         if not override.strip():
@@ -734,18 +867,22 @@ def _launch_verified_app(app: _StagedApp, *, workspace_root: Path, port: int, st
                 f"The Fleet daemon on port {port} needs an upgrade for workspace, ledger, and role headers. "
                 "Run `workbay fleet daemon install` from the current WorkBay and Studio installation."
             )
-    app.verify()
-    subprocess.Popen(
-        [str(app.executable)],
-        env=dict(
-            os.environ, WORKBAY_FLEET_PORT=str(port), WORKBAY_FLEET_ROOT=str(workspace_root),
-            WORKBAY_FLEET_STATE_DIR=str(state_dir),
-        ),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
+    verified = app.verify()
+    with ExitStack() as descriptors:
+        lease_fd = verified.lock_lease(descriptors)
+        subprocess.Popen(
+            [str(app.executable)],
+            env=dict(
+                os.environ, WORKBAY_FLEET_PORT=str(port), WORKBAY_FLEET_ROOT=str(workspace_root),
+                WORKBAY_FLEET_STATE_DIR=str(state_dir),
+            ),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            pass_fds=(lease_fd,),
+        )
+        verified.retain()
     return 0
 
 

@@ -50,7 +50,7 @@ from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Callable, Literal, TypedDict
+from typing import TYPE_CHECKING, Any, Callable, Literal, TypedDict
 
 from workbay_protocol import reasoning_effort as model_routing
 
@@ -104,11 +104,18 @@ from ..lane_test_cmd import resolve_dispatch_test_cmd as resolve_dispatch_test_c
 from ..prompt_input_budget import evaluate_prompt_input_budget
 from ..remote_agent_root import resolve_remote_agent_root
 from ..remote_exec_staging_reaper import pid_is_live
-from ..remote_job_ledger import LedgerLockTimeout, RemoteJobLedger, RemoteJobLedgerError, detached_pass_outcome
+from ..remote_job_ledger import (
+    LedgerLockTimeout,
+    RemoteJobLedger,
+    RemoteJobLedgerError,
+    _fsync_directory,
+    detached_pass_outcome,
+)
 from ..remote_phase_budget import (
     MODEL_CLOCK_CARRIER_ABSENT,
     MODEL_CLOCK_CARRIER_MALFORMED,
     PHASE_BUDGET_EXHAUSTED,
+    PHASE_BUDGET_INVALID,
     PhaseBudgetError,
     model_clock_carrier_state,
     plan_dispatch_clocks,
@@ -139,6 +146,20 @@ from .grok_cli import (
     _text_result_dicts,
     _worktree_branch,
 )
+
+if TYPE_CHECKING:
+    from ..a2a_backend_adapter import A2ATask
+    from ..a2a_dispatch_router import (
+        A2AAttemptPreparer,
+        A2ACanaryDispatchRouter,
+        A2ADispatchConfig,
+        A2AWriterArtifactCollector,
+        CollectedA2AWriterResult,
+        ExpectedA2AIdentity,
+        PreparedA2AAttempt,
+    )
+    from ..a2a_p1_canary_deploy import CanaryDispatch
+    from ..remote_exec_mode import RemoteExecSelection
 
 #: Paths touched by a ``git format-patch`` / ``git apply``-able unified diff.
 #: Used by ``_changed_files_from_patch`` (b-side, unquoted ``a/`` / ``b/`` only).
@@ -834,6 +855,215 @@ def _lookup_persisted_job_record(state_dir: Path, job_id: str) -> dict[str, Any]
         return None
 
 
+_JOB_LEDGER_READ_ERRORS = (OSError, RemoteJobLedgerError, ValueError, RecursionError)
+_JOB_CUSTODY_UPDATE_TIMEOUT = 1.0
+
+
+def _is_a2a_job(record: Mapping[str, Any]) -> bool:
+    spec = record.get("spec")
+    if not isinstance(spec, Mapping):
+        return False
+    if spec.get("transport") == "a2a-remote":
+        return True
+    stamp = spec.get("remote_exec_mode")
+    return stamp == "a2a" or (isinstance(stamp, Mapping) and stamp.get("mode") == "a2a")
+
+
+def _remote_job_custody_hold(
+    backend_id: str, job_id: str, record: Mapping[str, Any] | None, *, reason: str = "remote_job_custody_retained",
+    persisted_selection: RemoteExecSelection | None = None,
+) -> BackendResult:
+    raw: dict[str, Any] = {
+        "job_id": job_id,
+        "failure_reason": reason,
+        "reconciliation_required": True,
+        "retryable": False,
+        "a2a_fallback_allowed": False,
+    }
+    if persisted_selection is not None:
+        raw.update(remote_exec_mode=persisted_selection.mode, remote_exec_selection=persisted_selection.to_mapping())
+    if record is not None:
+        raw.update(job_stage=record.get("stage"), submit_state=record.get("submit_state"))
+        if _is_a2a_job(record):
+            raw.update(
+                remote_exec_mode="a2a", transport="a2a-remote", a2a_lease_id=record.get("a2a_lease_id"),
+                a2a_task_id=record.get("a2a_task_id"), a2a_uncertain=record.get("uncertain"),
+                a2a_failure_reason=record.get("a2a_failure_reason"),
+            )
+    return BackendResult(
+        handoff_action="needs_guidance",
+        merge_ready=False,
+        summary=f"{backend_id} remote job requires custody reconciliation",
+        details=f"Reconcile the transport record for job {job_id} before another delivery.",
+        blockers=[reason],
+        raw_payload=_typed_payload(raw),
+    )
+
+
+def _remote_job_spec(
+    identity: RemoteJobIdentity, *, backend_id: str, branch: str, argv: list[str], timeout: int,
+    mode: dict[str, Any] | None, extras: dict[str, Any],
+) -> RemoteJobSpec:
+    return RemoteJobSpec(
+        job_id=identity.job_id, task_ref=identity.task_ref, lane_id=identity.lane_id,
+        pass_id=identity.pass_id, attempt=identity.attempt, backend=backend_id, branch=branch,
+        lane_key=_remote_lane_key_for_branch(branch), argv=argv, bound_seconds=timeout,
+        created_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), remote_exec_mode=mode, extras=extras,
+    )
+
+
+def _require_owned_intent(record: dict[str, Any], claim: dict[str, Any] | None) -> None:
+    if not claim or not claim.get("intent_created"):
+        raise RemoteJobLedgerError("submit_claim_taken")
+    if record != {key: value for key, value in claim.items() if key != "intent_created"}:
+        raise RemoteJobLedgerError("submit_claim_taken")
+
+
+def _claim_synchronous_ssh_intent(
+    ledger: RemoteJobLedger, spec: RemoteJobSpec, *, deadline: float,
+) -> dict[str, Any] | BackendResult:
+    """Claim before either synchronous SSH runner sends."""
+    claim = None
+
+    def claim_send(record: dict[str, Any]) -> None:
+        _require_owned_intent(record, claim)
+        record["spec"]["remote_exec_mode"] = spec.remote_exec_mode
+
+    def reopen(record: dict[str, Any]) -> None:
+        # Recheck and replace under the same lock. Another transport or retry
+        # may have already advanced the refusal since the initial read.
+        if not (ledger._can_reopen(record) and ledger.same_submit_identity(record, spec)):
+            raise RemoteJobLedgerError("submit_claim_taken")
+        record.update(
+            spec=json.loads(spec.to_json()), stage="intent", rc=None,
+            intent_at=datetime.now(timezone.utc).isoformat(),
+        )
+        del record["submit_state"]
+        record.pop("done_at", None)
+
+    try:
+        with ledger.intent_lock_deadline(deadline):
+            # Synchronous SSH sends through its existing runner. An unstamped
+            # intent reserves the ID without rendering a native submit packet
+            # that only the submit-only runner can consume.
+            try:
+                claim = ledger.record_intent(replace(spec, remote_exec_mode=None))
+            except RemoteJobLedgerError as exc:
+                if exc.reason != "job_id_conflict":
+                    raise
+                return {**ledger._update_job(spec.job_id, reopen), "intent_created": True}
+            if claim["intent_created"]:
+                return {**ledger._update_job(spec.job_id, claim_send), "intent_created": True}
+    except RemoteJobLedgerError as exc:
+        if exc.reason not in {"job_id_conflict", "submit_claim_taken"}:
+            return _remote_job_custody_hold(spec.backend, spec.job_id, None, reason=exc.reason)
+        try:
+            claim = ledger.read_job(spec.job_id)
+        except _JOB_LEDGER_READ_ERRORS:
+            return _remote_job_custody_hold(spec.backend, spec.job_id, None, reason="ssh_custody_unknown")
+    except (OSError, ValueError, RecursionError):
+        return _remote_job_custody_hold(spec.backend, spec.job_id, None, reason="ssh_custody_unknown")
+    return _remote_job_custody_hold(spec.backend, spec.job_id, claim)
+
+
+def _complete_synchronous_ssh_intent(
+    ledger: RemoteJobLedger, job_id: str, claim: dict[str, Any] | None, host_validation: dict[str, Any],
+) -> None:
+    def record_validation(record: dict[str, Any]) -> None:
+        if claim is not None:
+            _require_owned_intent(record, claim)
+        record["host_validation"] = host_validation
+
+    ledger._update_job(job_id, record_validation)
+    ledger.mark_done(job_id, host_validation["rc"])
+    ledger.mark_completed(job_id)
+
+
+def _native_ssh_submit_stderr(rc: int, stderr_text: str) -> str:
+    # submit_only and run_detached wrap the native submit's stderr.
+    return re.sub(rf"\Aremote_job_submit_failed rc={rc}(?=\s|\Z)", "", stderr_text.strip()).lstrip()
+
+
+def _is_proven_ssh_pre_publication_refusal(rc: int, stderr_text: str) -> bool:
+    """Recognize native refusal evidence that permits closing an unsent intent."""
+    native_stderr = _native_ssh_submit_stderr(rc, stderr_text)
+    if rc == _RC_ADMISSION_DEFERRED:
+        return re.search(
+            r"^remote_agent: (?:admission_deferred|vm_measured_saturation|vm_admission_unmeasured|"
+            r"vm_pid_saturation|vm_queue_unavailable publication=not_published|vm_queue_publication_lock_timeout|"
+            r"submit_lock_timeout|vm_admission_lock_timeout|residual timeout exhausted after pre-dispatch|"
+            r"VM MemAvailable|lane cap|same-branch lane already active|(?:same-branch lane still )?occupying sandbox|"
+            r"lane_scope_busy|host reservation)\b",
+            native_stderr, re.MULTILINE,
+        ) is not None
+    if rc == _RC_HOST_UNCONFIGURED:
+        return "remote_agent: vm_linger_disabled" in native_stderr.splitlines()
+    if rc == _RC_USAGE:
+        return native_stderr.startswith(("remote_job_identity_missing ", "remote_job_invalid_command "))
+    return rc == _RC_REVIEW_CYCLE_REFUSED
+
+
+def _synchronous_ssh_submit_state(completed: subprocess.CompletedProcess) -> str | None:
+    """Distinguish refusals and ambiguous delivery from collected terminal exits."""
+    rc = completed.returncode
+    stderr = completed.stderr or ""
+    if isinstance(stderr, bytes):
+        stderr = stderr.decode("utf-8", errors="replace")
+    argv = completed.args
+    phase = argv[1] if isinstance(argv, (list, tuple)) and len(argv) > 1 else None
+    # A native collect/status reply follows publication and cannot reopen
+    # admission, even if its stderr contains a familiar refusal marker.
+    if phase not in {"collect", "status"} and _is_proven_ssh_pre_publication_refusal(rc, stderr):
+        return "refused"
+    if (
+        rc in {_RC_ADMISSION_DEFERRED, 255}
+        or rc < 0
+        or phase == "status"
+        or isinstance(completed, remote_job_runner.UnitDeadNoReceipt)
+        or stderr.startswith(("remote_job_submit_failed ", "remote_job_unknown ", "remote_job_status_invalid ", "remote_job_lost "))
+    ):
+        return "ambiguous"
+    return None
+
+
+def _release_unsent_a2a_intent(ledger: RemoteJobLedger, job_id: str, claim: dict[str, Any]) -> None:
+    # Share the same lock and durable directory with SSH's record_intent.
+    # Only this call's definitively unsent record is eligible for removal.
+    path = ledger._job_path(job_id)
+    with ledger._locked(ledger.ledger_dir / ".ledger.lock", deadline=time.monotonic() + _JOB_CUSTODY_UPDATE_TIMEOUT):
+        _require_owned_intent(ledger.read_job(job_id), claim)
+        path.unlink()
+        _fsync_directory(path.parent)
+
+
+@dataclass
+class _A2AWriterCollection:
+    collector: A2AWriterArtifactCollector
+    config: A2ADispatchConfig | None
+    task_id: str | None = None
+    lease_id: str | None = None
+    collected: CollectedA2AWriterResult | None = None
+
+    def collect(
+        self, prepared: PreparedA2AAttempt, terminal_task: A2ATask, worktree_path: Path,
+    ) -> CollectedA2AWriterResult:
+        from ..a2a_backend_adapter import A2ARouteRefusal
+        from ..a2a_p1_canary_deploy import CanaryAdmissionLedger, _attempt_binding
+
+        self.task_id = terminal_task.id
+        if self.config is not None:
+            # The router has verified the terminal proof and still holds the
+            # bound lease. Observe its ID before completion credit removes it.
+            try:
+                leases = CanaryAdmissionLedger(self.config.ledger_dir)._leases()
+                binding = _attempt_binding(prepared.scope)
+                self.lease_id = next((lease["lease_id"] for lease in leases if lease.get("attempt") == binding), None)
+            except (OSError, ValueError, A2ARouteRefusal) as exc:
+                logger.warning("A2A lease evidence unavailable for task %s: %s", self.task_id, type(exc).__name__)
+        self.collected = self.collector.collect(prepared, terminal_task, worktree_path)
+        return self.collected
+
+
 def _selection_from_persisted_stamp(
     stamp: Any,
     *,
@@ -1134,8 +1364,13 @@ def _detached_begin_result(
     from ..remote_job_ledger import RemoteCompletionDeferred, SubmitPreparationTimeout
 
     state_dir = _state_dir_for_remote_exec(orchestrator_root, env)
-    existing_job = _lookup_persisted_job_record(state_dir, identity.job_id)
+    try:
+        existing_job = _lookup_persisted_job_record(state_dir, identity.job_id)
+    except _JOB_LEDGER_READ_ERRORS:
+        return _remote_job_custody_hold(backend_id, identity.job_id, None, reason="ssh_custody_unknown")
     if existing_job is not None:
+        if _is_a2a_job(existing_job):
+            return _remote_job_custody_hold(backend_id, identity.job_id, existing_job)
         persisted_selection, persisted_err = resolve_persisted_remote_exec_selection(
             existing_job,
             None,
@@ -1254,19 +1489,9 @@ def _detached_begin_result(
         submit_env=env,
         submit_executable=getattr(command, "snapshot", None),
     )
-    spec = RemoteJobSpec(
-        job_id=identity.job_id,
-        task_ref=identity.task_ref,
-        lane_id=identity.lane_id,
-        pass_id=identity.pass_id,
-        attempt=identity.attempt,
-        backend=backend_id,
-        branch=branch,
-        lane_key=_remote_lane_key_for_branch(branch),
-        argv=list(command),
-        bound_seconds=max(1, int(timeout)),
-        remote_exec_mode=remote_exec_selection,
-        created_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    spec = _remote_job_spec(
+        identity, backend_id=backend_id, branch=branch, argv=list(command), timeout=max(1, int(timeout)),
+        mode=remote_exec_selection,
         extras={"recovery_transport": recovery_binding} if recovery_binding is not None else {},
     )
     try:
@@ -1534,10 +1759,7 @@ def _detached_begin_result(
     stderr = (completed.stderr or "").strip()
     # A native admission refusal precedes queue publication. A transport
     # exit or unusable success reply alone says nothing about acceptance.
-    # submit_only wraps a failed submit as ``remote_job_submit_failed rc=N``
-    # plus `` <stderr>`` only when stderr was non-empty; strip both shapes so
-    # an empty diagnostic reads the same as on the attached path.
-    native_stderr = re.sub(rf"\Aremote_job_submit_failed rc={close_rc}(?=\s|\Z)", "", stderr).lstrip()
+    native_stderr = _native_ssh_submit_stderr(close_rc, stderr)
     # Exit 78 is decoded by the same classifier as attached runs (issue #65).
     # The diagnosis is evidence only: it never decides submit custody below.
     exit_78 = _classify_exit_78_refusal(native_stderr) if close_rc == _RC_HOST_UNCONFIGURED else None
@@ -1546,19 +1768,7 @@ def _detached_begin_result(
         if exit_78 is not None
         else {}
     )
-    refused = (
-        close_rc == 75
-        and re.search(
-            r"^remote_agent: (?:admission_deferred|vm_measured_saturation|vm_admission_unmeasured|"
-            r"vm_pid_saturation|vm_queue_unavailable publication=not_published|vm_queue_publication_lock_timeout|"
-            r"submit_lock_timeout|vm_admission_lock_timeout|residual timeout exhausted after pre-dispatch|"
-            r"VM MemAvailable|lane cap)\b",
-            native_stderr, re.MULTILINE,
-        )
-        or close_rc == 78 and "remote_agent: vm_linger_disabled" in native_stderr.splitlines()
-        or close_rc == 2 and stderr.startswith(("remote_job_identity_missing ", "remote_job_invalid_command "))
-    )
-    if not refused:
+    if not _is_proven_ssh_pre_publication_refusal(close_rc, native_stderr):
         detail = stderr or f"Detached launch returned no usable receipt (exit {close_rc})."
         defer_reason = None
         try:
@@ -9143,8 +9353,7 @@ def _local_transport_parse_check(
 ) -> WritableRootsProbe | None:
     """Host-local ``bash -n`` of the transport before any contact; None means parseable.
 
-    ``source`` parses admitted bytes on stdin, so the check reads exactly what
-    would run rather than a pathname that can change between check and use.
+    With ``source``, Bash parses the exact admitted bytes from a seekable stdin.
     """
     try:
         if source is None:
@@ -9157,14 +9366,19 @@ def _local_transport_parse_check(
                 check=False,
             )
         else:
-            precheck = subprocess.run(
-                ["bash", "-n"],
-                input=source,
-                cwd=str(cwd),
-                capture_output=True,
-                timeout=timeout,
-                check=False,
-            )
+            # A seekable descriptor lets Bash buffer its reads.
+            with tempfile.TemporaryFile(mode="w+b") as source_file:
+                source_file.write(source)
+                source_file.flush()
+                source_file.seek(0)
+                precheck = subprocess.run(
+                    ["bash", "-n"],
+                    stdin=source_file,
+                    cwd=str(cwd),
+                    capture_output=True,
+                    timeout=timeout,
+                    check=False,
+                )
     except subprocess.TimeoutExpired as exc:
         return WritableRootsProbe(
             False,
@@ -10178,6 +10392,9 @@ class RemoteExecAdapter(BackendAdapter):
         module_name, class_name = shaping_path.rsplit(".", 1)
         shaping_cls = getattr(importlib.import_module(module_name), class_name)
         self.backend_id = backend_id
+        self._a2a_preparer: A2AAttemptPreparer | None = kwargs.pop("a2a_preparer", None)
+        self._a2a_router: A2ACanaryDispatchRouter | None = kwargs.pop("a2a_router", None)
+        self._a2a_writer_collector: A2AWriterArtifactCollector | None = kwargs.pop("a2a_writer_collector", None)
         # CodexCliAdapter has no timeout= ctor; wall-clock bound lives on the
         # transport (supports_adapter_timeout_bounds). Grok shaping keeps timeout.
         transport_timeout = kwargs.pop("timeout", None)
@@ -10204,6 +10421,226 @@ class RemoteExecAdapter(BackendAdapter):
             # adapter-timeout pin, so the shaping adapter's timeout is the
             # transport bound. Unreachable for adapter-timeout rows.
             self._transport_timeout = int(getattr(self._shaping, "timeout", 300))
+
+    def _execute_a2a(
+        self,
+        a2a_router: A2ACanaryDispatchRouter,
+        dispatch: CanaryDispatch,
+        prompt: str,
+        schema: dict[str, Any],
+        worktree_path: Path,
+        *,
+        ledger: RemoteJobLedger,
+        spec: RemoteJobSpec,
+        expected_identity: ExpectedA2AIdentity,
+        deadline: float,
+        reasoning_effort: str | None,
+        writer_collector: A2AWriterArtifactCollector | None,
+        settle: Callable[..., BackendResult],
+    ) -> BackendResult | None:
+        """Dispatch after atomically claiming the same job record SSH uses."""
+        from ..a2a_backend_adapter import A2A_REMOTE_ROUTE, DETACHED_SSH_ROUTE, A2ARouteRefusal
+        from ..a2a_dispatch_router import A2ADispatchConfig, A2ADispatchUncertainOrFailed
+
+        job_id = spec.job_id
+
+        def refusal(reason: str, details: str, **evidence: Any) -> BackendResult:
+            return BackendResult(
+                handoff_action="needs_guidance", merge_ready=False,
+                summary=f"{self.backend_id} A2A dispatch requires guidance", details=details,
+                blockers=[f"a2a_dispatch_failed:{reason}"], response_model=dispatch.model,
+                reasoning_effort=reasoning_effort,
+                raw_payload=_typed_payload({
+                    "job_id": job_id, "remote_exec_mode": "a2a", "transport": A2A_REMOTE_ROUTE,
+                    "failure_reason": reason, "retryable": False, "a2a_fallback_allowed": False, **evidence,
+                }),
+            )
+
+        def custody_hold(
+            record: dict[str, Any] | None = None, *, reason: str = "remote_job_custody_retained",
+        ) -> BackendResult:
+            return settle(_remote_job_custody_hold(self.backend_id, job_id, record, reason=reason), outcome="dispatch_refused")
+
+        def claim_send(record: dict[str, Any]) -> None:
+            _require_owned_intent(record, claim)
+            # A crash anywhere inside the router must leave a reconcile-only
+            # intent. Only a definitive pre-send response can release it.
+            del record["submit_state"]
+
+        try:
+            with ledger.intent_lock_deadline(deadline):
+                claim = ledger.record_intent(spec)
+                if claim["intent_created"]:
+                    claim = {**ledger._update_job(job_id, claim_send), "intent_created": True}
+        except RemoteJobLedgerError as exc:
+            if exc.reason in {"job_id_conflict", "submit_claim_taken"}:
+                try:
+                    existing_job = ledger.read_job(job_id)
+                except _JOB_LEDGER_READ_ERRORS:
+                    return custody_hold(reason="ssh_custody_unknown")
+                return custody_hold(existing_job)
+            return custody_hold(reason=exc.reason)
+        except (OSError, ValueError, RecursionError):
+            return custody_hold(reason="ssh_custody_unknown")
+        if not claim["intent_created"]:
+            return custody_hold(claim)
+
+        def release_unsent() -> bool:
+            try:
+                _release_unsent_a2a_intent(ledger, job_id, claim)
+            except _JOB_LEDGER_READ_ERRORS as exc:
+                logger.warning("A2A unsent intent %s could not be released: %s", job_id, type(exc).__name__)
+                return False
+            return True
+
+        def custody_update_failed(response: BackendResult, exc: Exception) -> BackendResult:
+            logger.warning("A2A custody update for job %s failed: %s", job_id, exc)
+            failure = "a2a_custody_update_failed"
+            return response.with_fields(
+                handoff_action="needs_guidance", merge_ready=False,
+                blockers=[*response.blockers, failure],
+                raw_payload={
+                    **response.raw_payload, "a2a_custody_error": type(exc).__name__, "failure_reason": failure,
+                    "reconciliation_required": True, "retryable": False,
+                },
+            )
+
+        collection = None
+        if writer_collector is None:
+            writer_collector = getattr(a2a_router, "_writer_collector", None)
+        if writer_collector is not None and expected_identity.role == "writer":
+            config = getattr(a2a_router, "_config", None)
+            collection = _A2AWriterCollection(writer_collector, config if isinstance(config, A2ADispatchConfig) else None)
+
+        remaining = deadline - time.monotonic()
+        verified = False
+        lease_id = task_id = None
+        try:
+            if remaining <= 0:
+                raise A2ARouteRefusal("a2a_budget_expired")
+            outcome = a2a_router.try_dispatch(
+                dispatch, prompt, schema, worktree_path, reasoning_effort=reasoning_effort,
+                expected_identity=expected_identity, timeout=remaining,
+                writer_collector=collection, require_writer_collection=True,
+            )
+        except A2ADispatchUncertainOrFailed as exc:
+            logger.error("A2A dispatch failed for %s: %s", self.backend_id, exc)
+            lease_id, task_id = exc.lease_id, exc.task_id
+            if exc.pre_send is True and exc.uncertain is False:
+                reason = exc.reason
+                evidence = {
+                    "outcome": "dispatch_refused", "a2a_uncertain": False,
+                    "a2a_lease_id": lease_id, "a2a_task_id": task_id,
+                }
+                if reason == "a2a_budget_expired":
+                    if not release_unsent():
+                        return custody_hold(claim)
+                    return settle(refusal(reason, str(exc), **evidence), outcome="dispatch_refused")
+
+                def keep_pre_send_hold(record: dict[str, Any]) -> None:
+                    _require_owned_intent(record, claim)
+                    # Reserve this identity for reconciliation through the A2A lease.
+                    record.update(
+                        submit_state="pre_send_hold", pre_send=True, uncertain=False,
+                        a2a_lease_id=lease_id, a2a_task_id=task_id, a2a_failure_reason=reason,
+                    )
+
+                evidence.update(a2a_failure_reason=reason, reconciliation_required=True)
+                try:
+                    with ledger.intent_lock_deadline(time.monotonic() + _JOB_CUSTODY_UPDATE_TIMEOUT):
+                        ledger._update_job(job_id, keep_pre_send_hold)
+                except _JOB_LEDGER_READ_ERRORS as update_exc:
+                    return settle(
+                        custody_update_failed(refusal(reason, str(exc), **evidence), update_exc),
+                        outcome="dispatch_refused",
+                    )
+                return settle(refusal(reason, str(exc), submit_state="pre_send_hold", **evidence), outcome="dispatch_refused")
+            result = refusal(exc.reason, str(exc), a2a_uncertain=exc.uncertain)
+        except A2ARouteRefusal as exc:
+            if exc.reason == "a2a_budget_expired":
+                if release_unsent():
+                    return settle(refusal(
+                        exc.reason, "The A2A deadline expired before send.", outcome="dispatch_refused", a2a_uncertain=False,
+                    ), outcome="dispatch_refused")
+                return custody_hold(claim)
+            result = refusal(exc.reason, "Reconcile the A2A attempt before retrying.", a2a_uncertain=True)
+        except Exception as exc:
+            logger.exception("A2A dispatch raised after claiming job %s", job_id)
+            result = refusal("a2a_dispatch_error", type(exc).__name__, a2a_uncertain=True)
+        else:
+            if outcome.fallback_allowed is True and outcome.route == DETACHED_SSH_ROUTE and outcome.result is None:
+                if outcome.reason == "a2a_writer_collector_required":
+                    def keep_unsent(record: dict[str, Any]) -> None:
+                        _require_owned_intent(record, claim)
+                        record["submit_state"] = "before_send"
+
+                    try:
+                        with ledger.intent_lock_deadline(time.monotonic() + _JOB_CUSTODY_UPDATE_TIMEOUT):
+                            ledger._update_job(job_id, keep_unsent)
+                    except _JOB_LEDGER_READ_ERRORS:
+                        return custody_hold(claim)
+                    return settle(refusal(
+                        outcome.reason, "Configure a verified writer collector and reconcile the unsent intent.",
+                        submit_state="before_send", a2a_uncertain=False, reconciliation_required=True,
+                    ), outcome="dispatch_refused")
+                if not release_unsent():
+                    return custody_hold(claim)
+                logger.warning(
+                    "A2A SSH fallback for %s: %s", self.backend_id, outcome.reason, extra={"a2a_reason": outcome.reason},
+                )
+                return None
+            if outcome.fallback_allowed is False and outcome.route == A2A_REMOTE_ROUTE and outcome.result is not None:
+                result = outcome.result
+                lease_id = result.raw_payload.get("a2a_lease_id")
+                task_id = result.raw_payload.get("a2a_task_id")
+                if expected_identity.role == "writer" and (collection is None or collection.collected is None):
+                    result = refusal("a2a_writer_collection_failed", "Verified local writer artifacts are required.")
+                else:
+                    verified = True
+                    if collection is not None and collection.collected is not None:
+                        result = result.with_fields(changed_files=list(collection.collected.changed_files))
+            else:
+                result = refusal("a2a_result_missing", "Reconcile the A2A attempt before retrying.", a2a_uncertain=True)
+
+        if collection is not None:
+            lease_id = lease_id or collection.lease_id
+            task_id = task_id or collection.task_id
+        raw = {
+            **result.raw_payload, "job_id": job_id, "attempt": spec.attempt, "remote_exec_mode": "a2a",
+            "transport": A2A_REMOTE_ROUTE, "a2a_task_id": task_id, "a2a_lease_id": lease_id,
+            "a2a_fallback_allowed": False,
+        }
+
+        def mark_submitted(record: dict[str, Any]) -> None:
+            _require_owned_intent(record, claim)
+            uncertain = not verified and raw.get("a2a_uncertain") is not False
+            record.update(
+                stage="submitted", submit_state="ambiguous" if uncertain else "submitted",
+                submitted_at=datetime.now(timezone.utc).isoformat(), transport=A2A_REMOTE_ROUTE,
+                a2a_lease_id=lease_id, a2a_task_id=task_id, uncertain=uncertain,
+            )
+            if not verified:
+                record["a2a_failure_reason"] = raw.get("failure_reason")
+
+        actual_outcome = result.handoff_action if verified else "error"
+        result = result.with_fields(raw_payload=raw)
+        custody_persisted = False
+        try:
+            with ledger.intent_lock_deadline(time.monotonic() + _JOB_CUSTODY_UPDATE_TIMEOUT):
+                ledger._update_job(job_id, mark_submitted)
+            custody_persisted = True
+        except _JOB_LEDGER_READ_ERRORS as exc:
+            result = custody_update_failed(result, exc)
+        result = settle(result, outcome=actual_outcome, judgment=verified)
+        settlement = result.raw_payload.get("review_cycle_settlement")
+        if verified and custody_persisted and (settlement is None or settlement.get("status") in ("allow", "settled")):
+            try:
+                with ledger.intent_lock_deadline(time.monotonic() + _JOB_CUSTODY_UPDATE_TIMEOUT):
+                    ledger.mark_done(job_id, 0)
+                    ledger.mark_completed(job_id)
+            except Exception as exc:
+                result = custody_update_failed(result, exc)
+        return result
 
     def resolve_reasoning_effort(
         self,
@@ -10284,27 +10721,65 @@ class RemoteExecAdapter(BackendAdapter):
         mode_repo_root = Path(kwargs.get("orchestrator_root") or worktree_path)
         persisted_state_dir: Path | None = None
         persisted_job: dict[str, Any] | None = None
-        persisted_job_id: str | None = None
+        raw_lane_id = kwargs.get("lane_id")
+        lane_id = str(raw_lane_id).strip() if raw_lane_id else ""
+        raw_task_ref, raw_pass_id = kwargs.get("task_ref"), kwargs.get("pass_id")
+        identity_fields = (
+            raw_task_ref.strip() if isinstance(raw_task_ref, str) else "",
+            lane_id,
+            raw_pass_id.strip() if isinstance(raw_pass_id, str) else "",
+        )
+        attempt_token = str(mode_env.get("WORKBAY_REMOTE_JOB_ATTEMPT", "0"))
+        try:
+            first_attempt = int(attempt_token) if re.fullmatch(r"[0-9]+", attempt_token) else None
+        except ValueError:
+            first_attempt = None
+        job_identity = (
+            RemoteJobIdentity(*identity_fields, first_attempt)
+            if all(identity_fields) and first_attempt is not None else None
+        )
+        persisted_job_id = job_identity.job_id if job_identity is not None else None
         raw_explicit_job_id = kwargs.get("job_id")
         if isinstance(raw_explicit_job_id, str) and raw_explicit_job_id.strip():
-            persisted_job_id = raw_explicit_job_id.strip()
-        elif kwargs.get("orchestrator_root") is not None:
-            raw_id_fields = [kwargs.get(key) for key in ("task_ref", "lane_id", "pass_id")]
-            if all(isinstance(value, str) and value.strip() for value in raw_id_fields):
-                attempt_token = str(mode_env.get("WORKBAY_REMOTE_JOB_ATTEMPT", "0"))
-                if re.fullmatch(r"[0-9]+", attempt_token):
-                    persisted_job_id = RemoteJobIdentity(
-                        *(value.strip() for value in raw_id_fields),
-                        int(attempt_token),
-                    ).job_id
+            explicit_job_id = raw_explicit_job_id.strip()
+            if persisted_job_id is not None and explicit_job_id != persisted_job_id:
+                return _remote_job_custody_hold(self.backend_id, explicit_job_id, None, reason="remote_job_identity_conflict")
+            persisted_job_id = explicit_job_id
         if persisted_job_id is not None:
-            persisted_state_dir = _state_dir_for_remote_exec(mode_repo_root, mode_env)
             try:
+                persisted_state_dir = _state_dir_for_remote_exec(mode_repo_root, mode_env)
                 persisted_job = _lookup_persisted_job_record(persisted_state_dir, persisted_job_id)
-            except (OSError, RemoteJobLedgerError):
-                persisted_job = None
+            except _JOB_LEDGER_READ_ERRORS:
+                return _remote_job_custody_hold(self.backend_id, persisted_job_id, None, reason="ssh_custody_unknown")
 
         if persisted_job is not None:
+            assert persisted_job_id is not None
+            if _is_a2a_job(persisted_job):
+                return _remote_job_custody_hold(self.backend_id, persisted_job_id, persisted_job)
+            host_validation = persisted_job.get("host_validation")
+            host_validation = host_validation if isinstance(host_validation, Mapping) else {}
+            if host_validation.get("authorized") is False:
+                return _remote_job_custody_hold(
+                    self.backend_id, persisted_job_id, persisted_job,
+                    reason=str(host_validation.get("failure_reason") or "host_validation_refused"),
+                )
+            persisted_spec = persisted_job.get("spec") or {}
+            # RemoteJobSpec flattens extras. Recognize the older synchronous
+            # stamp too, which preceded host validation and had no submit digest.
+            sync_custody = persisted_spec.get("sync_custody") is True or (
+                persisted_spec.get("transport") == "detached-ssh" and "submit_digest" not in persisted_job
+            )
+            rc = persisted_job.get("rc")
+            if sync_custody:
+                if kwargs.get("detached_pass_begin") is True:
+                    return _remote_job_custody_hold(self.backend_id, persisted_job_id, persisted_job)
+                if not RemoteJobLedger._can_reopen(persisted_job):
+                    if persisted_job.get("stage") != "completed" or rc != _RC_PATCH:
+                        return _remote_job_custody_hold(self.backend_id, persisted_job_id, persisted_job)
+                    if host_validation.get("authorized") is not True:
+                        return _remote_job_custody_hold(
+                            self.backend_id, persisted_job_id, persisted_job, reason="ssh_host_validation_missing",
+                        )
             persisted_selection, persisted_err = resolve_persisted_remote_exec_selection(
                 persisted_job,
                 None,
@@ -10335,13 +10810,17 @@ class RemoteExecAdapter(BackendAdapter):
                     constructor_refusal=True,
                 )
             mode_selection = persisted_selection
+            if persisted_selection.mode == "attached" and persisted_job.get("stage") in {"intent", "submitted"}:
+                return _remote_job_custody_hold(
+                    self.backend_id, persisted_job_id, persisted_job, persisted_selection=persisted_selection,
+                )
             if (
                 persisted_job.get("stage") in {"done", "completed"}
-                and persisted_job.get("rc") == 0
+                and rc == _RC_PATCH
                 and kwargs.get("detached_pass_begin") is not True
                 and persisted_state_dir is not None
             ):
-                return _collect_finished_persisted_job_result(
+                collected = _collect_finished_persisted_job_result(
                     job_record=persisted_job,
                     persisted_selection=persisted_selection,
                     state_dir=persisted_state_dir,
@@ -10352,6 +10831,14 @@ class RemoteExecAdapter(BackendAdapter):
                     effective_model=effective_model,
                     applied_effort=applied_effort,
                 )
+                if sync_custody and host_validation.get("merge_ready") is not True and (
+                    collected.merge_ready or collected.handoff_action == "merge_ready"
+                ):
+                    return _remote_job_custody_hold(
+                        self.backend_id, persisted_job_id, persisted_job, reason="ssh_merge_readiness_not_authorized",
+                        persisted_selection=persisted_selection,
+                    )
+                return collected
         else:
             try:
                 mode_selection = kwargs.get("remote_exec_selection") or current_remote_exec_selection(
@@ -10462,22 +10949,16 @@ class RemoteExecAdapter(BackendAdapter):
             if reasoning_effort is None:
                 return default_effort_for_model(self.backend_id, selected)
             return applied_effort
-        first_attempt = 0
-        if remote_exec_mode == "detached":
-            token = str(mode_env.get("WORKBAY_REMOTE_JOB_ATTEMPT", "0"))
-            if not re.fullmatch(r"[0-9]+", token):
-                return BackendResult(
-                    handoff_action="needs_guidance", summary="Invalid detached job attempt",
-                    blockers=["remote_job_identity_invalid"],
-                    raw_payload={"failure_reason": "remote_job_identity_invalid"},
-                )
-            first_attempt = int(token)
+        if remote_exec_mode == "detached" and first_attempt is None:
+            return BackendResult(
+                handoff_action="needs_guidance", summary="Invalid detached job attempt",
+                blockers=["remote_job_identity_invalid"],
+                raw_payload={"failure_reason": "remote_job_identity_invalid"},
+            )
         if cycle_receipt is None:
             dispatch_id = kwargs.get("dispatch_id")
-            if dispatch_id is None and remote_exec_mode == "detached":
-                fields = [kwargs.get(key) for key in ("task_ref", "lane_id", "pass_id")]
-                if all(isinstance(value, str) and value.strip() for value in fields):
-                    dispatch_id = RemoteJobIdentity(*(value.strip() for value in fields), first_attempt).job_id
+            if dispatch_id is None and remote_exec_mode == "detached" and job_identity is not None:
+                dispatch_id = job_identity.job_id
             # Resolve ONE concrete provider selection (backend, model, effort)
             # BEFORE reserving, and reuse it for the constructor check and the
             # argv (Canon v0.31.1 ARCH-13): an omitted model is the live
@@ -10558,8 +11039,6 @@ class RemoteExecAdapter(BackendAdapter):
                 cycle_decision["row"]["listed_blocking_ids"])
 
         runner = kwargs.get("remote_runner") or _default_remote_runner
-        raw_lane_id = kwargs.get("lane_id")
-        lane_id = str(raw_lane_id).strip() if raw_lane_id else ""
         # Off-box self-verify command (item 26): when set, the VM runs it in the
         # sandbox venv after grok commits and reports the outcome, which the
         # worker consumes instead of re-running locally. Empty/None → not shipped
@@ -10626,6 +11105,113 @@ class RemoteExecAdapter(BackendAdapter):
                 backend_id=self.backend_id,
                 constructor_refusal=True,
             )
+        phase_budget = kwargs.get("remote_phase_budget")
+        # Only a stable identity with no existing custody can offer A2A
+        # admission. record_intent arbitrates races with either SSH mode.
+        a2a_router = kwargs.get("a2a_router", self._a2a_router)
+        if (
+            self.backend_id != "agy-remote"
+            and persisted_job is None
+            and job_identity is not None
+            and persisted_state_dir is not None
+            and (a2a_router is not None or mode_env.get("WORKBAY_A2A_CANARY_LEDGER_DIR"))
+        ):
+            a2a_preparer = kwargs.get("a2a_preparer", self._a2a_preparer)
+            if a2a_router is None and a2a_preparer is None:
+                logger.warning(
+                    "A2A SSH fallback for %s: a2a_preparer_unavailable",
+                    self.backend_id,
+                    extra={"a2a_reason": "a2a_preparer_unavailable"},
+                )
+            else:
+                from ..a2a_backend_adapter import A2A_REMOTE_ROUTE, API_KEY_CREDENTIAL, OAUTH_SUBSCRIPTION_CREDENTIAL
+                from ..a2a_dispatch_router import A2ACanaryDispatchRouter, ExpectedA2AIdentity
+                from ..a2a_p1_canary_deploy import CanaryDispatch
+
+                def settle_a2a(result: BackendResult, *, outcome: str, judgment: bool = False) -> BackendResult:
+                    raw = {**result.raw_payload, "review_cycle": cycle_decision}
+                    if not cycle_engine_owned:
+                        try:
+                            settlement_decision = settle_actual(
+                                worktree_path, cycle_receipt["identity"], outcome=outcome, judgment=judgment,
+                            )
+                            settlement = asdict(settlement_decision)
+                        except Exception as exc:
+                            logger.exception("A2A review-cycle settlement failed for job %s", job_identity.job_id)
+                            settlement = {"status": "ledger_hold", "reason": "settlement_error", "error": type(exc).__name__}
+                        raw["review_cycle_settlement"] = settlement
+                        if settlement.get("status") not in ("allow", "settled"):
+                            reason = settlement.get("reason") or settlement.get("status") or "invalid_decision"
+                            result = result.with_fields(
+                                handoff_action="needs_guidance", merge_ready=False,
+                                blockers=[*result.blockers, f"review_cycle_settlement:{reason}"],
+                            )
+                            raw.update(retryable=False, reconciliation_required=True)
+                    return result.with_fields(raw_payload=raw)
+
+                try:
+                    timeout = self._transport_timeout
+                    if type(timeout) is not int or timeout <= 0:
+                        raise PhaseBudgetError(PHASE_BUDGET_INVALID, "A2A transport timeout must be a positive integer")
+                    started_at = time.monotonic()
+                    if phase_budget is not None:
+                        clocks = plan_dispatch_clocks(
+                            phase_budget, model_seconds=timeout, headroom_seconds=int(row.post_turn_fetch_headroom_s),
+                            now=started_at,
+                        )
+                        timeout = min(timeout, clocks.remaining_seconds)
+                except PhaseBudgetError as exc:
+                    return settle_a2a(BackendResult(
+                        handoff_action="needs_guidance", merge_ready=False,
+                        summary=f"{self.backend_id} refused: {exc.reason}", details=exc.detail,
+                        blockers=[exc.reason], response_model=effective_model, reasoning_effort=selected_effort,
+                        raw_payload=_typed_payload({
+                            "failure_reason": exc.reason, "job_id": job_identity.job_id,
+                            "retryable": False, "a2a_fallback_allowed": False,
+                        }),
+                    ), outcome="dispatch_refused")
+
+                credential = API_KEY_CREDENTIAL if row.auth and row.auth.kind == "env_file" else OAUTH_SUBSCRIPTION_CREDENTIAL
+                if (
+                    self.backend_id == "codex-remote"
+                    and kwargs.get("a2a_credential") == API_KEY_CREDENTIAL
+                    and (a2a_router is not None or mode_env.get("WORKBAY_A2A_CREDENTIAL_MODE") == API_KEY_CREDENTIAL)
+                ):
+                    credential = API_KEY_CREDENTIAL
+                if a2a_router is None:
+                    a2a_router = A2ACanaryDispatchRouter.from_env(a2a_preparer, env=mode_env)
+                dispatch = CanaryDispatch(
+                    backend=self.backend_id,
+                    credential=credential,
+                    model=effective_model or row.allowed_model or "",
+                    lane_kind=str(kwargs.get("lane_kind") or ("review" if kwargs.get("review_kind") == "analysis" else "implement")),
+                )
+                a2a_result = self._execute_a2a(
+                    a2a_router, dispatch, full_prompt, schema, worktree_path,
+                    ledger=RemoteJobLedger(persisted_state_dir / "remote-jobs"),
+                    spec=_remote_job_spec(
+                        job_identity, backend_id=self.backend_id, branch=branch,
+                        argv=[A2A_REMOTE_ROUTE, self.backend_id], timeout=timeout, mode={"mode": "a2a"},
+                        extras={"transport": A2A_REMOTE_ROUTE},
+                    ),
+                    expected_identity=ExpectedA2AIdentity(
+                        job_id=job_identity.job_id, task_ref=job_identity.task_ref, lane_id=job_identity.lane_id,
+                        attempt=job_identity.attempt,
+                        subject_branch=kwargs.get("subject_branch") or cycle_receipt["identity"].get("subject_branch") or branch,
+                        role="astra-reviewer" if dispatch.lane_kind == "review" else "writer",
+                    ),
+                    deadline=started_at + timeout,
+                    reasoning_effort=selected_effort, writer_collector=kwargs.get("a2a_writer_collector", self._a2a_writer_collector),
+                    settle=settle_a2a,
+                )
+                if a2a_result is not None:
+                    task_id = a2a_result.raw_payload.get("a2a_task_id")
+                    if progress_callback is not None and task_id is not None:
+                        try:
+                            progress_callback("a2a_task_bound", task_id=task_id)
+                        except Exception:
+                            logger.warning("A2A task progress callback failed after collection")
+                    return a2a_result
         # Deployment context is inherited from the trusted process, never from
         # a caller-provided env mapping or an agent-spec env payload.
         run_env.pop("WORKBAY_HEURISTICS_CANON_ROOT", None)
@@ -10690,7 +11276,6 @@ class RemoteExecAdapter(BackendAdapter):
         # ledger and VM body bound at spawn time, and this clock bounds only the
         # model process via AgentSpec.lane_timeout_s (internal).
         model_clock_s = local_timeout
-        phase_budget = kwargs.get("remote_phase_budget")
         phase_budget_receipt: dict[str, Any] | None = None
         transport_binding_evidence: dict[str, Any] = {}
         preflight_authority: str | None = None
@@ -10715,9 +11300,61 @@ class RemoteExecAdapter(BackendAdapter):
                 transport_binding_evidence["preflight_source"] = evidence
 
         production_history = {"operation": None, "error": None, "head_sha": head_sha, "head_tree": head_tree}
+        sync_ledger = RemoteJobLedger(persisted_state_dir / "remote-jobs") if persisted_state_dir is not None else None
+        sync_job_id: str | None = None
+        sync_claim: dict[str, Any] | None = None
+        sync_rc: int | None = None
+        sync_submit_state: str | None = None
+        superseded_sync_claims: dict[str, dict[str, Any]] = {}
+
+        def _finalize_ssh_custody(stamped: BackendResult, *, host_authorized: bool) -> BackendResult:
+            if sync_ledger is None or (sync_job_id is None and not superseded_sync_claims):
+                return stamped
+            job_id = sync_job_id
+            raw = stamped.raw_payload or {}
+            try:
+                with sync_ledger.intent_lock_deadline(time.monotonic() + _JOB_CUSTODY_UPDATE_TIMEOUT):
+                    for job_id, claim in superseded_sync_claims.items():
+                        _complete_synchronous_ssh_intent(sync_ledger, job_id, claim, {
+                            "authorized": False, "rc": _RC_BOUND_EXPIRED, "handoff_action": "needs_guidance",
+                            "merge_ready": False, "failure_reason": "wall_clock_expired",
+                            "blockers": ["wall_clock_expired"], "summary": "Bound-expired attempt was superseded.",
+                        })
+                    if sync_job_id is None or (sync_claim is None and sync_rc != _RC_PATCH):
+                        return stamped
+                    job_id = sync_job_id
+                    rc = completed_rc if completed_rc is not None else sync_rc
+                    if sync_submit_state == "refused" and rc is not None:
+                        saved = sync_ledger.mark_submit_refused(job_id, rc)
+                        if saved.get("submit_state") not in {"refused", "admission_refused"}:
+                            raise RemoteJobLedgerError("submit_claim_taken")
+                    elif sync_submit_state == "ambiguous" or rc is None:
+                        saved = sync_ledger.mark_submit_ambiguous(job_id)
+                        if saved.get("submit_state") != "ambiguous":
+                            raise RemoteJobLedgerError("submit_claim_taken")
+                        stamped = replace(stamped, raw_payload={
+                            **raw, "job_id": job_id, "submit_state": "ambiguous",
+                            "reconciliation_required": True, "retryable": False,
+                        })
+                    else:
+                        _complete_synchronous_ssh_intent(sync_ledger, job_id, sync_claim, {
+                            "authorized": host_authorized,
+                            "rc": rc,
+                            "handoff_action": stamped.handoff_action,
+                            "merge_ready": bool(stamped.merge_ready and host_authorized),
+                            "failure_reason": raw.get("failure_reason") or (stamped.blockers[0] if stamped.blockers else None),
+                            "blockers": list(stamped.blockers),
+                            "summary": stamped.summary,
+                        })
+            except Exception as exc:
+                logger.warning("SSH custody update for job %s failed: %s", job_id, exc)
+                assert job_id is not None
+                return _remote_job_custody_hold(self.backend_id, job_id, None, reason="ssh_custody_update_failed")
+            return stamped
 
         def _envelope(
-            result: BackendResult, *, constructor_refusal: bool = False, predispatch_refusal: bool = False
+            result: BackendResult, *, constructor_refusal: bool = False, predispatch_refusal: bool = False,
+            host_validation_passed: bool | None = None,
         ) -> BackendResult:
             """Stamp phase timing, token usage, result location, and transport
             source on every return.
@@ -10744,7 +11381,7 @@ class RemoteExecAdapter(BackendAdapter):
                 # No spool or remote turn exists yet. Compose only initialized,
                 # in-memory metadata; do not read artifacts or fabricate usage.
                 raw = dict(result.raw_payload or {})
-                raw["remote_exec_mode"] = remote_exec_mode
+                raw.setdefault("remote_exec_mode", remote_exec_mode)
                 raw["review_cycle"] = cycle_decision
                 if not cycle_engine_owned:
                     raw["review_cycle_settlement"] = asdict(settle_actual(
@@ -10753,11 +11390,12 @@ class RemoteExecAdapter(BackendAdapter):
                     warnings = list(raw.get("warnings") or [])
                     warnings.append(dict(test_cmd_warning))
                     raw["warnings"] = warnings
-                return _attribute_refusal(
+                stamped = _attribute_refusal(
                     replace(result, raw_payload=raw),
                     backend_id=self.backend_id,
                     constructor_refusal=constructor_refusal,
                 )
+                return _finalize_ssh_custody(stamped, host_authorized=False)
             result = _attach_control_path_review(result, patch_file, worktree_path, lane_id=lane_id, env=run_env)
             try:
                 if production_history.get("gated"):
@@ -10912,6 +11550,7 @@ class RemoteExecAdapter(BackendAdapter):
                     },
                 )
                 if transport_binding_evidence.get("transport_cleanup") is not None:
+                    host_validation_passed = False
                     stamped = replace(
                         stamped,
                         handoff_action="needs_guidance",
@@ -10931,6 +11570,7 @@ class RemoteExecAdapter(BackendAdapter):
                 if isinstance(execution_proof, dict):
                     raw["execution_preflight"] = execution_proof
                     if execution_proof.get("status") != "PASS":
+                        host_validation_passed = False
                         reason = execution_proof.get("reason")
                         if not isinstance(reason, str) or not reason:
                             reason = "execution_preflight_unknown"
@@ -10965,6 +11605,7 @@ class RemoteExecAdapter(BackendAdapter):
                     raw["source_provenance_path"] = str(provenance_file)
                 stamped = replace(stamped, raw_payload=raw)
             elif stamped.merge_ready or stamped.changed_files:
+                host_validation_passed = False
                 # A started local transport is not proof that the remote
                 # sandbox reached materialization: admission, source-identity,
                 # SSH, and local-timeout failures can all precede the receipt.
@@ -11132,13 +11773,28 @@ class RemoteExecAdapter(BackendAdapter):
                 if provider_receipt is not None:
                     raw["retry_after_seconds"] = provider_receipt["retry_after_seconds"]
             stamped = replace(stamped, raw_payload=raw)
-            return _attribute_refusal(
+            stamped = _attribute_refusal(
                 stamped,
                 backend_id=self.backend_id,
                 completed_rc=completed_rc,
                 original_handoff_action=original_handoff_action,
                 constructor_refusal=constructor_refusal,
             )
+            attestation = raw.get("attestation")
+            host_authorized = (
+                (sync_rc != _RC_PATCH or (host_validation_passed is True and "invalid_handoff_action" not in stamped.blockers))
+                and host_validation_passed is not False
+                and not constructor_refusal
+                and not (isinstance(attestation, Mapping) and attestation.get("status") == "failed")
+                and not raw.get("control_path_quarantine")
+                and raw.get("failure_reason") not in (
+                    "production_history_unavailable", "salvage_read_error", "salvage_apply_read_error",
+                    "salvage_apply_failed", "salvage_staged_listing_failed", "control_path_quarantine",
+                )
+                and raw.get("salvage_patch_cause") not in ("salvage_read_error", "apply_failed", "apply_refused")
+                and "result_unparseable" not in stamped.blockers
+            )
+            return _finalize_ssh_custody(stamped, host_authorized=host_authorized)
 
         # Measure the complete final stdin before any spool, live preflight
         # probe or remote runner. An over-ceiling prompt cannot be delivered,
@@ -11927,38 +12583,29 @@ class RemoteExecAdapter(BackendAdapter):
                 )
             live_preflight_required = live_preflight_required and not native_boundary_authority
 
-            remote_job_identity_fields: tuple[str, str, str] | None = None
-            if remote_exec_mode == "detached":
-                raw_pass_id = kwargs.get("pass_id")
-                identity_values = (
-                    task_ref.strip() if isinstance(task_ref, str) else "",
-                    lane_id,
-                    raw_pass_id.strip() if isinstance(raw_pass_id, str) else "",
-                )
-                if not all(identity_values):
-                    return _envelope(
-                        BackendResult(
-                            handoff_action="needs_guidance",
-                            summary=f"{self.backend_id} refused detached mode without complete job identity",
-                            details=(
-                                "Detached remote execution requires non-empty task_ref, lane_id, and pass_id "
-                                "to derive a stable remote job id."
-                            ),
-                            merge_ready=False,
-                            blockers=["remote_job_identity_missing"],
-                            response_model=effective_model,
-                            reasoning_effort=applied_effort,
-                            raw_payload=_typed_payload(
-                                {
-                                    REFUSAL_CAUSE_KEY: POLICY_OR_CLASSIFIER_REFUSAL,
-                                    "failure_reason": "remote_job_identity_missing",
-                                    "remote_exec_mode": remote_exec_mode,
-                                }
-                            ),
+            if remote_exec_mode == "detached" and job_identity is None:
+                return _envelope(
+                    BackendResult(
+                        handoff_action="needs_guidance",
+                        summary=f"{self.backend_id} refused detached mode without complete job identity",
+                        details=(
+                            "Detached remote execution requires non-empty task_ref, lane_id, and pass_id "
+                            "to derive a stable remote job id."
                         ),
-                        constructor_refusal=True,
-                    )
-                remote_job_identity_fields = identity_values
+                        merge_ready=False,
+                        blockers=["remote_job_identity_missing"],
+                        response_model=effective_model,
+                        reasoning_effort=applied_effort,
+                        raw_payload=_typed_payload(
+                            {
+                                REFUSAL_CAUSE_KEY: POLICY_OR_CLASSIFIER_REFUSAL,
+                                "failure_reason": "remote_job_identity_missing",
+                                "remote_exec_mode": remote_exec_mode,
+                            }
+                        ),
+                    ),
+                    constructor_refusal=True,
+                )
             # Submit-only belongs to the pass engine, the one caller that
             # resumes a pending job. Only its explicit opt-in selects it;
             # orchestrator_root names the policy repository and the identity
@@ -11966,7 +12613,7 @@ class RemoteExecAdapter(BackendAdapter):
             # the protocol. Without the opt-in a detached turn collects.
             detached_pass_begin = (
                 remote_exec_mode == "detached"
-                and remote_job_identity_fields is not None
+                and job_identity is not None
                 and kwargs.get("detached_pass_begin") is True
                 and kwargs.get("orchestrator_root") is not None
             )
@@ -12375,44 +13022,41 @@ class RemoteExecAdapter(BackendAdapter):
                         source=admitted_source[0].data,
                     )
                 if native_parse_refusal is not None and phase_budget is not None:
-                    # A budgeted refusal re-checks the owned snapshot of the
-                    # admitted bytes, as the legacy probe did, and retains that
-                    # custody so settlement can join the refusal to it. A
-                    # parseable pass takes no extra snapshot.
-                    parse_source = {"transport_path": str(script), "transport_digest": transport.transport_digest}
-                    parse_transport = None
+                    # Keep the authenticated snapshot in preflight custody so
+                    # dispatch can borrow it after a timeout recovery and the
+                    # owner can report cleanup on either outcome.
+                    preflight_source = {"transport_path": str(script), "transport_digest": transport.transport_digest}
                     try:
-                        parse_transport = transport_owner.enter_context(
+                        preflight_transport = transport_owner.enter_context(
                             remote_job_runner._authenticated_transport(
-                                [str(script)], parse_source, admitted_source=admitted_source
+                                [str(script)], preflight_source, admitted_source=admitted_source
                             )
                         )
                         snapshot_allowance = min(5.0, phase_budget.remaining_seconds())
-                        native_parse_refusal = (
-                            _local_transport_parse_check(
-                                remote_job_runner._execution_command(parse_transport)[0],
+                        if snapshot_allowance > 0:
+                            snapshot_refusal = _local_transport_parse_check(
+                                remote_job_runner._execution_command(preflight_transport)[0],
                                 cwd=worktree_path,
                                 timeout=snapshot_allowance,
                                 started=parse_started,
                             )
-                            if snapshot_allowance > 0
-                            else None
-                        ) or native_parse_refusal
+                            if native_parse_refusal.reason == "timeout" or (
+                                snapshot_refusal is not None
+                                and snapshot_refusal.reason in {"script_unparseable", "local_exec_failed"}
+                            ):
+                                native_parse_refusal = snapshot_refusal
                     except remote_job_runner._TransportBindingRefused as exc:
-                        transport_binding_evidence["selected_source"] = dict(parse_source)
-                        if getattr(exc, "cleanup_diagnostic", None) is not None:
-                            transport_binding_evidence["transport_cleanup"] = dict(exc.cleanup_diagnostic)
+                        preflight_evidence: dict[str, Any] = {
+                            "selected_source": dict(preflight_source),
+                            "consumed_source": None,
+                        }
+                        cleanup_diagnostic = getattr(exc, "cleanup_diagnostic", None)
+                        if cleanup_diagnostic is not None:
+                            diagnostic = dict(cleanup_diagnostic)
+                            preflight_evidence["transport_cleanup"] = diagnostic
+                            transport_binding_evidence["transport_cleanup"] = diagnostic
+                        transport_binding_evidence["preflight_source"] = preflight_evidence
                         return _envelope(_source_binding_failure(str(exc)), constructor_refusal=True)
-                    finally:
-                        if parse_transport is not None:
-                            transport_binding_evidence["preflight_source"] = {
-                                "selected_source": dict(parse_source),
-                                "consumed_source": dict(parse_transport.receipt) if parse_transport.consumed else None,
-                            }
-                            if parse_transport.cleanup_diagnostic is not None:
-                                transport_binding_evidence["preflight_source"]["transport_cleanup"] = dict(
-                                    parse_transport.cleanup_diagnostic,
-                                )
                 if native_parse_refusal is not None:
                     return _envelope(
                         _native_transport_parse_refusal(
@@ -13092,15 +13736,11 @@ class RemoteExecAdapter(BackendAdapter):
                             if authenticate_transport or managed_remote_dispatch and detached_pass_begin
                             else None
                         )
-                        if remote_exec_mode == "detached":
-                            assert remote_job_identity_fields is not None
-                            task_identity, lane_identity, pass_identity = remote_job_identity_fields
-                            identity = RemoteJobIdentity(
-                                task_ref=task_identity,
-                                lane_id=lane_identity,
-                                pass_id=pass_identity,
-                                attempt=first_attempt + redispatch_attempts - 1,
-                            )
+                        identity = (
+                            replace(job_identity, attempt=job_identity.attempt + redispatch_attempts - 1)
+                            if job_identity is not None else None
+                        )
+                        if identity is not None:
                             run_env.update(identity.to_env())
                             if detached_pass_begin:
                                 detached_budget = phase_budget
@@ -13111,7 +13751,7 @@ class RemoteExecAdapter(BackendAdapter):
                                     timeout=local_timeout,
                                     backend_id=self.backend_id,
                                     branch=branch,
-                                    orchestrator_root=Path(kwargs["orchestrator_root"]),
+                                    orchestrator_root=mode_repo_root,
                                     identity=identity,
                                     remote_exec_selection=remote_exec_selection,
                                     managed_collection=managed_remote_dispatch,
@@ -13144,34 +13784,38 @@ class RemoteExecAdapter(BackendAdapter):
                                 if phase_budget is not None:
                                     local_timeout = _refresh_dispatch_clocks(command)
                                     command.deadline = time.monotonic() + local_timeout
-                                dispatch_started = True
-                                if remote_exec_mode == "detached":
-                                    if persisted_job is not None and persisted_job.get("stage") in {"intent", "submitted"}:
-                                        completed = remote_job_runner.resume_pending(
-                                            command,
-                                            cwd=str(worktree_path),
-                                            env=run_env,
-                                            timeout=local_timeout,
-                                        )
-                                        if (
-                                            completed.returncode == 0
-                                            and persisted_state_dir is not None
-                                            and persisted_job_id is not None
-                                        ):
-                                            ledger = RemoteJobLedger(persisted_state_dir / "remote-jobs")
-                                            ledger.mark_done(persisted_job_id, 0)
-                                            ledger.mark_completed(persisted_job_id)
-                                    else:
-                                        completed = remote_job_runner.run_detached(
-                                            command,
-                                            cwd=str(worktree_path),
-                                            env=run_env,
-                                            timeout=local_timeout,
-                                        )
-                                else:
-                                    completed = runner(
-                                        command, cwd=str(worktree_path), env=run_env, timeout=local_timeout
+                                resumed = False
+                                if identity is not None and sync_ledger is not None:
+                                    resumed = (
+                                        remote_exec_mode == "detached" and persisted_job is not None
+                                        and persisted_job_id == identity.job_id and persisted_job.get("stage") in {"intent", "submitted"}
                                     )
+                                    if not resumed:
+                                        deadline = getattr(command, "deadline", None) or time.monotonic() + local_timeout
+                                        claim = _claim_synchronous_ssh_intent(
+                                            sync_ledger,
+                                            _remote_job_spec(
+                                                identity, backend_id=self.backend_id, branch=branch, argv=list(command),
+                                                timeout=local_timeout, mode=remote_exec_selection,
+                                                extras={"transport": f"{remote_exec_mode}-ssh", "sync_custody": True},
+                                            ),
+                                            deadline=deadline,
+                                        )
+                                        if isinstance(claim, BackendResult):
+                                            return _envelope(claim, predispatch_refusal=True)
+                                        sync_claim = claim
+                                        if isinstance(command, remote_job_runner._AuthenticatedTransportCommand):
+                                            command.deadline = deadline
+                                    sync_job_id = identity.job_id
+                                ssh_runner = runner
+                                if remote_exec_mode == "detached":
+                                    ssh_runner = remote_job_runner.resume_pending if resumed else remote_job_runner.run_detached
+                                dispatch_started = True
+                                completed = ssh_runner(command, cwd=str(worktree_path), env=run_env, timeout=local_timeout)
+                                if sync_job_id is not None:
+                                    sync_rc = completed.returncode
+                                    if sync_claim is not None:
+                                        sync_submit_state = _synchronous_ssh_submit_state(completed)
                         finally:
                             if selected_source is not None and command is not None:
                                 transport_binding_evidence.update(
@@ -13250,6 +13894,8 @@ class RemoteExecAdapter(BackendAdapter):
                             constructor_refusal=not dispatch_started,
                         )
                     except subprocess.TimeoutExpired as exc:
+                        if sync_claim is not None:
+                            sync_submit_state = "ambiguous"
                         # Host timeout can interrupt fetch after the worker has finished.
                         # Probe only when the transport supplied its nonce contract;
                         # otherwise retain the established typed timeout handling.
@@ -13309,7 +13955,7 @@ class RemoteExecAdapter(BackendAdapter):
                                 result_file.write_text(rescue_probe["final_message"], encoding="utf-8")
                             completed.returncode = _RC_NO_CHANGES
                             break
-                    redispatch_decision = _consume_redispatch_marker(
+                    redispatch_decision = None if sync_submit_state == "ambiguous" else _consume_redispatch_marker(
                         _empty_salvage_redispatch_payload(
                             salvage_patch_cause=salvage_cause,
                             attempts=redispatch_attempts,
@@ -13439,6 +14085,9 @@ class RemoteExecAdapter(BackendAdapter):
                             )
                     if redispatch_decision != "retry":
                         break
+                    if sync_job_id is not None and sync_claim is not None:
+                        superseded_sync_claims[sync_job_id] = sync_claim
+                    sync_job_id = sync_claim = sync_rc = sync_submit_state = None
                     attempt_decision_ts = _int_unix_now()
                     _clear_remote_attempt_artifacts(
                         (
@@ -13708,7 +14357,7 @@ class RemoteExecAdapter(BackendAdapter):
                     self_verify_outcome=sv_outcome,
                 )
                 if contamination_refusal is not None:
-                    return _envelope(contamination_refusal)
+                    return _envelope(contamination_refusal, host_validation_passed=False)
                 if patch_touches_git_control_paths(patch_text, repo_root=worktree_path):
                     rate_payload["salvage_patch_cause"] = "apply_failed"
                     rate_payload["failure_reason"] = "control_path_quarantine"
@@ -14010,7 +14659,7 @@ class RemoteExecAdapter(BackendAdapter):
                     self_verify_outcome=sv_outcome,
                 )
                 if contamination_refusal is not None:
-                    return _envelope(contamination_refusal)
+                    return _envelope(contamination_refusal, host_validation_passed=False)
                 patch_files = _changed_files_from_patch(patch_file)
                 committed: list[str] = []
                 commit_succeeded = False
@@ -14208,7 +14857,7 @@ class RemoteExecAdapter(BackendAdapter):
                         self_verify_outcome=sv_outcome,
                     )
                     if contamination_refusal is not None:
-                        return _envelope(contamination_refusal)
+                        return _envelope(contamination_refusal, host_validation_passed=False)
                     # RES-13: clean apply is the fail-closed boundary; staged
                     # transport remains uncommitted for the checkpoint engine.
                     try:
@@ -14441,7 +15090,7 @@ class RemoteExecAdapter(BackendAdapter):
                         self_verify_outcome=sv_outcome,
                     )
                     if contamination_refusal is not None:
-                        return _envelope(contamination_refusal)
+                        return _envelope(contamination_refusal, host_validation_passed=False)
                     if patch_touches_git_control_paths(patch_text, repo_root=worktree_path):
                         return _envelope(
                             BackendResult(
@@ -15409,7 +16058,7 @@ class RemoteExecAdapter(BackendAdapter):
                 self_verify_outcome=sv_outcome,
             )
             if contamination_refusal is not None:
-                return _envelope(contamination_refusal)
+                return _envelope(contamination_refusal, host_validation_passed=False)
 
             # rc == 0 and clean: apply the returned patch locally + commit.
             # Quarantine is a typed blocker (same as exit 3/8 salvage), not an
@@ -15518,7 +16167,8 @@ class RemoteExecAdapter(BackendAdapter):
                     reasoning_effort=applied_effort or grok_result.reasoning_effort,
                     raw_payload=success_payload,
                     off_box_self_verify=off_box_sv,
-                )
+                ),
+                host_validation_passed=True,
             )
         finally:
             _close_transport_owner()

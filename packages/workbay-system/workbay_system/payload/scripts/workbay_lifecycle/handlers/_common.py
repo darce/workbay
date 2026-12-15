@@ -9,9 +9,11 @@ import math
 import os
 import shlex
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
+from contextlib import closing, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Literal, Sequence
@@ -100,62 +102,16 @@ def live_active_statuses() -> tuple[str, ...]:
 
 
 def snapshot_is_live(active: dict[str, Any]) -> bool:
-    """Return True when a CURRENT_TASK ``active`` block represents live work.
+    """Return True when a task projection represents live work.
 
-    Older snapshots did not always carry ``status``; treat those as live so
-    the ambiguity guard remains conservative. ``status=done`` (and any
-    other non-live label) is a stale projection.
+    A projection without ``status`` is treated as live so the ambiguity
+    guard remains conservative. ``status=done`` (and any other non-live
+    label) is not live work.
     """
     status = active.get("status")
     if not isinstance(status, str) or not status:
         return True
     return status in live_active_statuses()
-
-
-def snapshot_is_live_for_task(task_ref: str, workspace_root: Path) -> bool:
-    """Return True when the per-task projection for ``task_ref`` is live.
-
-    Reads ``<workspace_root>/.task-state/current/<task_ref>.json`` and
-    applies the same liveness vocabulary as :func:`snapshot_is_live`. Used
-    by readers that operate under the v2 ``workspace_ambiguous`` shape,
-    where ``CURRENT_TASK.json`` no longer carries a single ``active``
-    block — the per-task file is the source of truth for "is this
-    specific task still live work?".
-
-    Missing file or unreadable/malformed JSON yields ``False`` (fail-safe
-    non-live): the writer reaps the projection on ``archive``, so absence
-    is the canonical "not live" signal, and a one-tick non-live read on
-    transient corruption is preferable to raising into call sites that
-    have no degrade-with-warning surface for this file.
-
-    A projection without a ``status`` field is treated as live so the
-    helper inherits :func:`snapshot_is_live`'s conservative-fallback
-    semantic that the ambiguity guard relies on.
-
-    ``task_ref`` is expected to match the canonical handoff grammar
-    (``^[A-Z][A-Z0-9_-]+$``); a value containing path separators or
-    leading dots returns ``False`` without touching the filesystem so a
-    regression in upstream validation cannot turn this helper into a
-    disk-traversal surface.
-    """
-    if (
-        not task_ref
-        or task_ref.startswith(".")
-        or any(sep in task_ref for sep in ("/", "\\", "\x00"))
-    ):
-        return False
-    target = workspace_root / ".task-state" / "current" / f"{task_ref}.json"
-    try:
-        text = target.read_text(encoding="utf-8")
-    except OSError:
-        return False
-    try:
-        payload = json.loads(text)
-    except json.JSONDecodeError:
-        return False
-    if not isinstance(payload, dict):
-        return False
-    return snapshot_is_live(payload)
 
 
 @dataclass(frozen=True)
@@ -710,23 +666,20 @@ def local_live_handoff_row_exists(repo: Path, task_ref: str) -> bool | None:
     """Return whether ``task_ref`` has a live row in the canonical handoff DB.
 
     ``False`` when the DB is absent or the row is missing/archived;
-    ``None`` when sqlite is unreadable (caller may fall back to MCP).
+    ``None`` when the read fails (caller may fall back to MCP).
     """
-    workspace = resolver.canonical_workspace_root(repo) or repo
-    db_path = workspace / ".task-state" / "handoff.db"
-    if not db_path.is_file():
-        return False
-    statuses = live_active_statuses()
+    db_path = handoff_db_path(repo)
     try:
-        with sqlite3.connect(str(db_path)) as conn:
-            placeholders = ",".join(["?"] * len(statuses))
+        if not db_path.is_file():
+            return False
+        with closing(connect_handoff_db_readonly(db_path)) as conn:
             row = conn.execute(
                 f"SELECT 1 FROM handoff_state WHERE task_ref = ? "
-                f"AND status IN ({placeholders})",
-                (task_ref, *statuses),
+                f"AND {live_handoff_state_predicate()}",
+                (task_ref,),
             ).fetchone()
         return row is not None
-    except sqlite3.Error:
+    except (OSError, sqlite3.Error):
         return None
 
 
@@ -1353,30 +1306,21 @@ def _live_handoff_rows(repo: Path) -> list[dict[str, Any]]:
 
 
 def _live_task_refs(repo: Path) -> set[str]:
-    """Return the set of live task refs from the handoff registry.
+    """Read live registered refs for branch-name resolution.
 
-    Shells out to the canonical ``mcp-workbay-handoff handoff-rows
-    --status <LIVE_ACTIVE_STATUSES>`` CLI subcommand so the lookup runs
-    in the handoff package's own configured runtime — the only context
-    in which the SQLite DB path resolves. The previous in-process
-    ``list_handoff_rows`` import path returned an empty set in every
-    fresh lifecycle CLI process because ``configure_runtime`` had not
-    been called (internal).
-
-    ``status=done`` rows are excluded at the read boundary;
-    ``task_archives`` rows are already excluded by table semantics.
-
-    Returns an empty set on any failure (CLI missing, non-zero exit,
-    malformed JSON, timeout) so the resolver can degrade to the
-    no-context fallback (shortest-prefix) without crashing lifecycle
-    commands.
+    An absent or unreadable registry leaves the branch grammar as a fallback.
     """
-    refs: set[str] = set()
-    for row in _live_handoff_rows(repo):
-        ref = row.get("task_ref")
-        if isinstance(ref, str) and ref:
-            refs.add(ref)
-    return refs
+    db_path = handoff_db_path(repo)
+    try:
+        if not db_path.is_file():
+            return set()
+        with closing(connect_handoff_db_readonly(db_path)) as conn:
+            rows = conn.execute(
+                f"SELECT task_ref FROM handoff_state WHERE {live_handoff_state_predicate()}"
+            )
+            return {row[0] for row in rows if isinstance(row[0], str) and row[0]}
+    except (OSError, sqlite3.Error):
+        return set()
 
 
 def gather_git_facts(repo: Path) -> GitFacts:
@@ -1404,57 +1348,134 @@ def emit(receipt: dict[str, Any]) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Read-only handoff.db access
+#
+# Lifecycle readers query the canonical ``handoff.db`` directly with stdlib
+# ``sqlite3`` opened ``?mode=ro`` + ``PRAGMA query_only=ON``. No reader
+# consults a rendered projection file and no read spawns a handoff CLI.
+# ---------------------------------------------------------------------------
+
+HANDOFF_STATE_DIR_ENV = "WORKBAY_HANDOFF_STATE_DIR"
+HANDOFF_ACTIVE_TASK_ENV = "WORKBAY_HANDOFF_ACTIVE_TASK"
+LANE_ID_ENV = "WORKBAY_LANE_ID"
+HANDOFF_DB_FILENAME = "handoff.db"
+HANDOFF_DB_READ_TIMEOUT_SECONDS = 1.0
+WORKSPACE_SUMMARY_UNREADABLE = "workspace_summary_unreadable"
+
+
+def live_handoff_state_predicate(column: str = "status") -> str:
+    """Active-task ``WHERE`` terms for ``handoff_state``, as literal SQL.
+
+    Never bound parameters: SQLite only uses a partial index when it can prove
+    the query predicate implies the index predicate, and the ``handoff_state``
+    active-set indexes are declared ``WHERE status != 'done'``. Placeholders
+    would degrade the read to ``SCAN handoff_state``. The status list is
+    pinned to ``FALLBACK_ACTIVE_STATUSES`` by test.
+    """
+    return f"{column} != 'done' AND {column} IN ('in_progress', 'review', 'blocked')"
+
+
+# Mirrors ``idx_worktree_lanes_active_status`` (``WHERE status NOT IN ...``).
+_TERMINAL_LANE_STATUS_SQL = "('closed', 'closed_stale', 'merged')"
+
+
+def handoff_db_path(repo: Path) -> Path:
+    """Return the ``handoff.db`` the handoff runtime binds for ``repo``.
+
+    The primary worktree anchors relative ``WORKBAY_HANDOFF_STATE_DIR``
+    overrides and the default ``.task-state`` directory, matching the
+    handoff runtime's state layout.
+    """
+    override = os.environ.get(HANDOFF_STATE_DIR_ENV, "").strip()
+    state_dir = Path(override).expanduser() if override else Path(".task-state")
+    if not state_dir.is_absolute():
+        workspace = resolver.canonical_workspace_root(repo) or repo
+        state_dir = workspace / state_dir
+    return state_dir / HANDOFF_DB_FILENAME
+
+
+def connect_handoff_db_readonly(
+    db_path: Path, *, timeout: float = HANDOFF_DB_READ_TIMEOUT_SECONDS,
+) -> sqlite3.Connection:
+    """Open ``db_path`` strictly read-only; the caller owns ``close()``.
+
+    Callers can check for absence first to distinguish missing state from
+    a failed read. ``mode=ro`` prevents creation even if the file vanishes
+    between the presence check and the open.
+    """
+    conn = sqlite3.connect(
+        f"{db_path.resolve().as_uri()}?mode=ro",
+        uri=True,
+        timeout=timeout,
+    )
+    try:
+        conn.execute("PRAGMA query_only=ON")
+    except sqlite3.Error:
+        conn.close()
+        raise
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+# ---------------------------------------------------------------------------
 # Workspace-summary reader (internal)
 #
-# The live ``CURRENT_TASK.json`` writer emits ``schema_version: 2``
-# unconditionally (derive-on-read with explicit ``single`` /
-# ``workspace_ambiguous`` / ``none`` shapes). Every reader call goes
-# through this layer instead of branching on schema_version itself.
+# Every lifecycle reader derives the workspace summary through
+# :func:`derive_workspace_summary_view`, which reads live ``handoff_state``
+# rows directly and keeps the explicit ``single`` / ``workspace_ambiguous`` /
+# ``none`` / ``unreadable`` shapes instead of branching on table contents itself.
 # ---------------------------------------------------------------------------
 
 
-class WorkspaceSummaryParseError(ValueError):
-    """Raised when a CURRENT_TASK.json payload is malformed.
-
-    A half-written or corrupt file is operator-actionable (e.g. crash
-    mid-write); silently degrading to ``shape="none"`` would mask the
-    corruption and let a reader pretend there is no active task when
-    there is. Callers that genuinely want degrade-on-error semantics
-    must catch this explicitly.
-    """
-
-
 class WorkspaceSummaryRenderError(RuntimeError):
-    """Raised when render-handoff returns an explicit failure outcome."""
+    """Raised when the requested workspace summary cannot be used."""
+
+    code = "workspace_summary_render_error"
+    probe_error: str | None = None
+
+
+class WorkspaceSummaryUnreadableError(WorkspaceSummaryRenderError):
+    """Raised by a caller that requires a readable workspace summary."""
+
+    code = WORKSPACE_SUMMARY_UNREADABLE
+
+    def __init__(self, probe_error: str | None) -> None:
+        super().__init__(self.code)
+        self.probe_error = probe_error
 
 
 @dataclass(frozen=True)
 class WorkspaceSummaryView:
-    """Normalized view of a v2 workspace-summary payload.
+    """Normalized view of the live workspace summary.
 
     Field semantics:
 
-    - ``shape``: ``"single"``, ``"workspace_ambiguous"``, or ``"none"``.
-      Shape names match the v2 derive-on-read builder
-      (``_render_workspace_summary_from_per_task_files`` in
-      ``current_task_rendering.py``).
+    - ``shape``: ``"single"`` (exactly one live row), ``"workspace_ambiguous"``
+      (two or more live rows), ``"none"`` (no DB or no live row), or
+      ``"unreadable"`` (the database probe failed).
     - ``task_ref``: populated only when ``shape == "single"``.
-    - ``active``: the single-task payload when ``shape == "single"`` —
-      the ``task_projection_schema_version=1`` per-task projection.
-    - ``tasks``: populated only when ``shape == "workspace_ambiguous"``.
-      Empty list otherwise (never ``None`` — callers iterate it).
-    - ``resolved_task_ref`` / ``tiebreak_*``: resolution metadata from the
-      render envelope. These fields let lifecycle readers distinguish a
+    - ``active``: the single live task projection when ``shape == "single"``.
+    - ``tasks``: live task projections, sorted by ``task_ref``, populated only
+      when ``shape == "workspace_ambiguous"``. Empty list otherwise (never
+      ``None`` — callers iterate it).
+    - ``resolved_task_ref`` / ``tiebreak_*``: the Resolution Rule winner for
+      the caller's context. These fields let lifecycle readers distinguish a
       resolver-approved winner from an unresolved multi-task summary.
+    - ``probe_error``: diagnostic class and detail for an unreadable view.
     """
 
-    shape: str
+    shape: Literal["single", "workspace_ambiguous", "none", "unreadable"]
     task_ref: str | None
     active: dict[str, Any] | None
     tasks: list[dict[str, Any]]
     resolved_task_ref: str | None = None
     tiebreak_note: str | None = None
     tiebreak_candidates: tuple[str, ...] | None = None
+    probe_error: str | None = None
+
+    def require_readable(self) -> None:
+        if self.shape == "unreadable":
+            raise WorkspaceSummaryUnreadableError(self.probe_error)
 
 
 _NONE_VIEW = WorkspaceSummaryView(
@@ -1464,200 +1485,288 @@ _NONE_VIEW = WorkspaceSummaryView(
     tasks=[],
 )
 
-
-def _coerce_v2(payload: dict[str, Any]) -> WorkspaceSummaryView:
-    shape = payload.get("shape")
-    if shape == "none":
-        return WorkspaceSummaryView(
-            shape="none",
-            task_ref=None,
-            active=None,
-            tasks=[],
-        )
-    if shape == "single":
-        # internal: a v2 'single' shape requires a dict 'active'
-        # block AND a non-empty top-level 'task_ref' that matches
-        # active['task_ref']. Without this, readers (task_finish,
-        # shell_out) silently trust the top-level task_ref and resolve
-        # to a task with no active projection.
-        active = payload.get("active")
-        if not isinstance(active, dict):
-            raise WorkspaceSummaryParseError(
-                "v2 shape='single' requires a dict 'active' block"
-            )
-        task_ref = payload.get("task_ref")
-        if not isinstance(task_ref, str) or not task_ref:
-            raise WorkspaceSummaryParseError(
-                "v2 shape='single' requires a non-empty top-level 'task_ref'"
-            )
-        active_task_ref = active.get("task_ref")
-        if active_task_ref != task_ref:
-            raise WorkspaceSummaryParseError(
-                "v2 shape='single' requires top-level task_ref to match active.task_ref "
-                f"(top-level={task_ref!r}, active={active_task_ref!r})"
-            )
-        return WorkspaceSummaryView(
-            shape="single",
-            task_ref=task_ref,
-            active=active,
-            tasks=[],
-        )
-    if shape == "workspace_ambiguous":
-        # internal: 'tasks' is required and must be a list. A
-        # missing/non-list 'tasks' silently filtered to [] would make a
-        # malformed payload look like a clean ambiguity surface.
-        raw_tasks = payload.get("tasks")
-        if not isinstance(raw_tasks, list):
-            raise WorkspaceSummaryParseError(
-                "v2 shape='workspace_ambiguous' requires a list 'tasks' field"
-            )
-        tasks = [t for t in raw_tasks if isinstance(t, dict)]
-        return WorkspaceSummaryView(
-            shape="workspace_ambiguous",
-            task_ref=None,
-            active=None,
-            tasks=tasks,
-        )
-    raise WorkspaceSummaryParseError(f"Unknown v2 workspace-summary shape: {shape!r}")
+_TASK_PROJECTION_COLUMNS: tuple[str, ...] = (
+    "task_ref",
+    "status",
+    "objective",
+    "focus",
+    "target_branch",
+    "target_worktree_path",
+    "task_plan_path",
+    "revision",
+    "updated_at",
+)
 
 
-def derive_workspace_summary_view(repo: Path) -> WorkspaceSummaryView:
-    """Derive the workspace summary by shelling out to ``render-handoff``.
+@dataclass(frozen=True)
+class _TaskResolution:
+    task_ref: str | None
+    tiebreak_note: str | None = None
+    tiebreak_candidates: tuple[str, ...] | None = None
 
-    internal: closes the internal derive-on-read contract for
-    the four lifecycle handler readers (``task_start``, ``context``,
-    ``task_finish``, ``shell_out``). Instead of reading the on-disk
-    ``CURRENT_TASK.json``, each reader calls this helper, which invokes
-    ``mcp-workbay-handoff render-handoff --kind=current_task --no-write``
-    and parses the envelope's ``current_task_json`` field through
-    :func:`load_workspace_summary`.
 
-    The pure-read CLI path (locked by ``test_render_handoff_pure_read``)
-    guarantees no DB mutation and no file mtime change, so this helper
-    is safe to invoke from read-only and mutating handlers alike.
+def _optional_text(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    stripped = value.strip()
+    return stripped or None
 
-    Unavailable, unsuccessful, or malformed render output retains the
-    historical ``shape="none"`` fallback, but typed process failures fail
-    closed:
 
-    - CLI unavailable / timeout without a typed result: ``shape="none"``.
-    - Non-zero exit with a typed error: :class:`WorkspaceSummaryRenderError`.
-    - Envelope JSON malformed: ``shape="none"``.
-    - Envelope ``ok`` is not True after a zero exit: ``shape="none"``.
-    - ``current_task_json`` payload malformed or unknown schema:
-      ``shape="none"`` (the on-disk file reader silently swallowed
-      ``WorkspaceSummaryParseError`` at every reader site; the derived
-      path mirrors that contract).
-    """
+def _normalize_path_for_match(raw: str) -> str | None:
     try:
-        proc = run_handoff_subprocess(
-            repo,
-            handoff_command_argv(
-                repo, "render-handoff", "--kind=current_task", "--no-write"
-            ),
-            timeout=handoff_read_timeout(),
-        )
-    except ValueError as exc:
-        if getattr(exc, "code", None) not in ("native_runtime_unqualified", "native_runtime_unverified"):
-            raise
-        return _NONE_VIEW
-    try:
-        envelope = json.loads(proc.stdout)
-    except (ValueError, json.JSONDecodeError):
-        return _NONE_VIEW
-    if not isinstance(envelope, dict):
-        return _NONE_VIEW
-    data = envelope.get("data")
+        return os.path.normcase(str(Path(raw).expanduser().resolve()))
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _integration_ref(repo: Path) -> str:
+    """``origin/HEAD`` of the primary checkout with ``origin/`` stripped, else ``main``."""
+    primary = resolver.canonical_workspace_root(repo) or repo
+    proc = run_subprocess(
+        ["git", "-C", str(primary), "symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD"]
+    )
     if proc.returncode != 0:
-        error = data.get("error") if isinstance(data, dict) else None
-        if isinstance(error, str) and error.strip():
-            raise WorkspaceSummaryRenderError(error)
-        return _NONE_VIEW
-    if envelope.get("ok") is not True:
-        return _NONE_VIEW
-    if not isinstance(data, dict):
-        return _NONE_VIEW
-    current_task_json = data.get("current_task_json")
-    if not isinstance(current_task_json, str) or not current_task_json:
-        return _NONE_VIEW
-    try:
-        payload = json.loads(current_task_json)
-    except json.JSONDecodeError:
-        return _NONE_VIEW
-    if not isinstance(payload, dict):
-        return _NONE_VIEW
-    try:
-        view = load_workspace_summary(payload)
-    except WorkspaceSummaryParseError:
-        return _NONE_VIEW
-    resolved_task_ref = data.get("task_ref")
-    if not isinstance(resolved_task_ref, str) or not resolved_task_ref:
-        resolved_task_ref = None
-    tiebreak_note = data.get("tiebreak_note")
-    if not isinstance(tiebreak_note, str) or not tiebreak_note:
-        tiebreak_note = None
-    raw_candidates = data.get("tiebreak_candidates")
-    if isinstance(raw_candidates, (list, tuple)) and all(
-        isinstance(candidate, str) and candidate for candidate in raw_candidates
-    ):
-        tiebreak_candidates = tuple(raw_candidates)
-    else:
-        tiebreak_candidates = None
-    return WorkspaceSummaryView(
-        shape=view.shape,
-        task_ref=view.task_ref,
-        active=view.active,
-        tasks=view.tasks,
-        resolved_task_ref=resolved_task_ref,
-        tiebreak_note=tiebreak_note,
-        tiebreak_candidates=tiebreak_candidates,
+        return "main"
+    return (proc.stdout or "").strip().removeprefix("origin/") or "main"
+
+
+def _is_onmain_maint(task: dict[str, Any], integration_ref: str) -> bool:
+    """Resolver demotion filter: a ``MAINT-*`` pass whose target is the integration ref."""
+    if not str(task.get("task_ref") or "").startswith("MAINT-"):
+        return False
+    branch = _optional_text(task.get("target_branch"))
+    return branch in {"main", "master", integration_ref, f"origin/{integration_ref}"}
+
+
+def _tiebreak_resolution(chosen_ref: str, candidates: list[dict[str, Any]]) -> _TaskResolution:
+    refs = tuple(sorted(str(candidate.get("task_ref") or "") for candidate in candidates))
+    return _TaskResolution(
+        task_ref=chosen_ref,
+        tiebreak_note=(
+            f"ambiguous active task: chose {chosen_ref} (most recent); "
+            f"set {HANDOFF_ACTIVE_TASK_ENV} to pin; candidates: {', '.join(refs)}"
+        ),
+        tiebreak_candidates=refs,
     )
 
 
-def load_workspace_summary(
-    source: Path | dict[str, Any],
-) -> WorkspaceSummaryView:
-    """Load a workspace summary from a v2 ``CURRENT_TASK.json``.
+def _resolve_demoted_contention(
+    repo: Path, tasks: list[dict[str, Any]]
+) -> _TaskResolution | None:
+    """Demote on-main ``MAINT-*`` rows from contention without hiding them.
 
-    Inputs:
-
-    - ``Path``: read JSON from disk. A missing path returns the
-      ``shape="none"`` view (no active task is the same semantic as no
-      file). Corrupt JSON raises :class:`WorkspaceSummaryParseError`.
-    - ``dict``: an already-parsed payload (e.g. from a subprocess that
-      returned JSON over stdout).
-
-    Output: a :class:`WorkspaceSummaryView` whose ``shape`` field is
-    the canonical vocabulary. Anything other than
-    ``schema_version: 2`` (including the retired v1 shape) raises
-    :class:`WorkspaceSummaryParseError`.
+    One non-demoted row wins outright; two or more stay ambiguous (``None``).
+    When only demoted rows contend, the most recently updated one wins and the
+    choice is reported as a tiebreak, never silently [DATA-14].
     """
-    if isinstance(source, Path):
-        if not source.exists():
-            return _NONE_VIEW
-        try:
-            text = source.read_text(encoding="utf-8")
-        except OSError as exc:
-            raise WorkspaceSummaryParseError(f"Failed to read {source}: {exc}") from exc
-        try:
-            payload = json.loads(text)
-        except json.JSONDecodeError as exc:
-            raise WorkspaceSummaryParseError(
-                f"Malformed JSON in {source}: {exc}"
-            ) from exc
-    else:
-        payload = source
-
-    if not isinstance(payload, dict):
-        raise WorkspaceSummaryParseError(
-            f"Workspace summary payload must be a dict, got {type(payload).__name__}"
+    integration_ref = (
+        _integration_ref(repo)
+        if any(str(task.get("task_ref") or "").startswith("MAINT-") for task in tasks)
+        else "main"
+    )
+    onmain = [task for task in tasks if _is_onmain_maint(task, integration_ref)]
+    contention = [task for task in tasks if not _is_onmain_maint(task, integration_ref)]
+    if len(contention) == 1:
+        return _TaskResolution(task_ref=str(contention[0]["task_ref"]))
+    if contention:
+        return None
+    if len(onmain) == 1:
+        return _TaskResolution(task_ref=str(onmain[0]["task_ref"]))
+    if onmain:
+        chosen = max(
+            onmain,
+            key=lambda task: (str(task.get("updated_at") or ""), str(task.get("task_ref") or "")),
         )
+        return _tiebreak_resolution(str(chosen["task_ref"]), onmain)
+    return None
 
-    schema_version = payload.get("schema_version")
-    if schema_version == 2:
-        return _coerce_v2(payload)
-    raise WorkspaceSummaryParseError(
-        f"Unsupported workspace-summary schema_version: {schema_version!r}"
+
+def _lane_bound_task_ref(conn: sqlite3.Connection) -> str | None:
+    """Resolution Rule step 2: ``WORKBAY_LANE_ID`` bound to a non-terminal lane.
+
+    The lane's task must hold a live ``handoff_state`` row. An unknown or stale
+    lane id falls through to the later steps instead of failing.
+    """
+    lane_id = os.environ.get(LANE_ID_ENV, "").strip()
+    if not lane_id:
+        return None
+    try:
+        row = conn.execute(
+            "SELECT wl.task_ref FROM worktree_lanes wl "
+            "JOIN handoff_state hs ON hs.task_ref = wl.task_ref "
+            f"WHERE wl.lane_id = ? AND wl.status NOT IN {_TERMINAL_LANE_STATUS_SQL} "
+            f"AND {live_handoff_state_predicate('hs.status')} "
+            "ORDER BY wl.updated_at DESC, wl.id DESC LIMIT 1",
+            (lane_id,),
+        ).fetchone()
+    except sqlite3.OperationalError as exc:
+        if str(exc) == "no such table: worktree_lanes":
+            # Older databases may lack the orchestration-owned lane table.
+            return None
+        raise
+    if row is None:
+        return None
+    return _optional_text(row[0])
+
+
+def _pinned_task_ref(conn: sqlite3.Connection, live_refs: set[str]) -> str | None:
+    """Resolution Rule step 2.5: the ``WORKBAY_HANDOFF_ACTIVE_TASK`` pin.
+
+    A pin that names no live row fails closed with the handoff resolver's
+    diagnostic; it never degrades to an unpinned guess.
+    """
+    pinned = os.environ.get(HANDOFF_ACTIVE_TASK_ENV, "").strip()
+    if not pinned:
+        return None
+    if pinned in live_refs:
+        return pinned
+    row = conn.execute(
+        "SELECT status FROM handoff_state WHERE task_ref = ?", (pinned,)
+    ).fetchone()
+    if row is None:
+        raise WorkspaceSummaryRenderError(
+            f"{HANDOFF_ACTIVE_TASK_ENV}={pinned!r} does not match any handoff_state row"
+        )
+    raise WorkspaceSummaryRenderError(
+        f"{HANDOFF_ACTIVE_TASK_ENV}={pinned!r} is not a live active task "
+        f"(status={row[0]!r}; expected one of {', '.join(FALLBACK_ACTIVE_STATUSES)})"
+    )
+
+
+def _resolve_by_worktree_path(
+    repo: Path, tasks: list[dict[str, Any]]
+) -> _TaskResolution | None:
+    """Resolution Rule step 3: match ``target_worktree_path`` against cwd, then the workspace root.
+
+    Each tier prefers an exact match over an ancestor match; competing matches
+    at one tier go through on-main ``MAINT-*`` demotion and otherwise stay
+    ambiguous. With no path match, demotion runs over every live row.
+    """
+    paths = [str(resolver.canonical_workspace_root(repo) or repo)]
+    # The caller's directory may have been removed since the command began.
+    with suppress(FileNotFoundError):
+        paths.insert(0, os.getcwd())
+    tiers: list[str] = []
+    for raw in paths:
+        normalized = _normalize_path_for_match(raw)
+        if normalized is not None and normalized not in tiers:
+            tiers.append(normalized)
+    targets: list[tuple[dict[str, Any], str]] = []
+    for task in tasks:
+        raw_target = _optional_text(task.get("target_worktree_path"))
+        normalized_target = _normalize_path_for_match(raw_target) if raw_target else None
+        if normalized_target is not None:
+            targets.append((task, normalized_target))
+    for candidate in tiers:
+        exact = [task for task, target in targets if candidate == target]
+        prefix = [
+            task for task, target in targets if candidate != target and candidate.startswith(target + os.sep)
+        ]
+        for matches in (exact, prefix):
+            if len(matches) == 1:
+                return _TaskResolution(task_ref=str(matches[0]["task_ref"]))
+            if matches:
+                return _resolve_demoted_contention(repo, matches)
+    return _resolve_demoted_contention(repo, tasks)
+
+
+def _resolve_active_task(
+    conn: sqlite3.Connection, repo: Path, tasks: list[dict[str, Any]]
+) -> _TaskResolution:
+    """Client-side four-step Resolution Rule over one read-only snapshot.
+
+    Mirrors the handoff resolver used for implicit-task reads: lane binding,
+    operator pin, the unique live row, then worktree-path matching with
+    on-main ``MAINT-*`` demotion. Unresolved contention yields no winner and no
+    ``updated_at`` guess [DATA-14].
+    """
+    lane_bound = _lane_bound_task_ref(conn)
+    if lane_bound is not None:
+        return _TaskResolution(task_ref=lane_bound)
+    pinned = _pinned_task_ref(conn, {str(task["task_ref"]) for task in tasks})
+    if pinned is not None:
+        return _TaskResolution(task_ref=pinned)
+    if not tasks:
+        return _TaskResolution(task_ref=None)
+    if len(tasks) == 1:
+        return _TaskResolution(task_ref=str(tasks[0]["task_ref"]))
+    return _resolve_by_worktree_path(repo, tasks) or _TaskResolution(task_ref=None)
+
+
+def _unreadable_workspace_summary(exc: OSError | sqlite3.Error) -> WorkspaceSummaryView:
+    error_class = type(exc).__name__
+    if isinstance(exc, OSError):
+        error_kind = "os_error"
+        detail = exc.strerror or str(exc)
+    else:
+        error_kind = "sqlite_error"
+        detail = str(exc)
+    print(
+        f"workspace_summary: {error_kind} class={error_class} site=derive_workspace_summary_view",
+        file=sys.stderr,
+    )
+    return WorkspaceSummaryView(
+        shape="unreadable",
+        task_ref=None,
+        active=None,
+        tasks=[],
+        probe_error=f"{error_class}: {detail[:300]}",
+    )
+
+
+def derive_workspace_summary_view(repo: Path) -> WorkspaceSummaryView:
+    """Derive the workspace summary from live ``handoff_state`` rows.
+
+    Reads the canonical ``handoff.db`` (see :func:`handoff_db_path`) strictly
+    read-only over one snapshot: the live rows use the literal
+    :func:`live_handoff_state_predicate` so the read stays on the
+    active-set partial index, and ``worktree_lanes`` supplies the
+    ``WORKBAY_LANE_ID`` binding for ``resolved_task_ref``.
+
+    A missing database or an empty live set has ``shape="none"``. A failed
+    probe has ``shape="unreadable"`` and a diagnostic. An operator pin naming
+    no live row raises :class:`WorkspaceSummaryRenderError`.
+    """
+    db_path = handoff_db_path(repo)
+    try:
+        try:
+            mode = db_path.stat().st_mode
+        except FileNotFoundError:
+            return _NONE_VIEW
+        if not stat.S_ISREG(mode):
+            return _unreadable_workspace_summary(OSError("handoff.db path must be a regular file"))
+        with closing(connect_handoff_db_readonly(db_path)) as conn:
+            # One read transaction: the rows and their resolution share a snapshot.
+            conn.execute("BEGIN")
+            rows = conn.execute(
+                f"SELECT {', '.join(_TASK_PROJECTION_COLUMNS)} FROM handoff_state "
+                f"WHERE {live_handoff_state_predicate()} ORDER BY task_ref"
+            ).fetchall()
+            tasks = [{column: row[column] for column in _TASK_PROJECTION_COLUMNS} for row in rows]
+            resolution = _resolve_active_task(conn, repo, tasks)
+    except (OSError, sqlite3.Error) as exc:
+        return _unreadable_workspace_summary(exc)
+    if not tasks:
+        return _NONE_VIEW
+    if len(tasks) == 1:
+        only = tasks[0]
+        return WorkspaceSummaryView(
+            shape="single",
+            task_ref=str(only["task_ref"]),
+            active=only,
+            tasks=[],
+            resolved_task_ref=resolution.task_ref,
+            tiebreak_note=resolution.tiebreak_note,
+            tiebreak_candidates=resolution.tiebreak_candidates,
+        )
+    return WorkspaceSummaryView(
+        shape="workspace_ambiguous",
+        task_ref=None,
+        active=None,
+        tasks=tasks,
+        resolved_task_ref=resolution.task_ref,
+        tiebreak_note=resolution.tiebreak_note,
+        tiebreak_candidates=resolution.tiebreak_candidates,
     )
 
 
@@ -1824,13 +1933,26 @@ def maybe_auto_reap_stale_rows(command: str) -> None:
     repo = resolver.repo_root()
     if repo is None:
         return
-    stamp = repo / _AUTO_REAP_STAMP_REL
-    now = time.time()
+    # All linked worktrees reap the same handoff database. Share the
+    # daily claim, but keep the child's checkout and proof context intact.
+    primary = repo if (repo / ".git").is_dir() else resolver.canonical_workspace_root(repo)
+    if primary is None:
+        return
+    from handlers import project_events_replay as replay_mod  # noqa: PLC0415
+
+    stamp = primary / _AUTO_REAP_STAMP_REL
     try:
-        if stamp.exists() and now - stamp.stat().st_mtime < _AUTO_REAP_BACKOFF_SECONDS:
+        if stamp.exists() and time.time() - stamp.stat().st_mtime < _AUTO_REAP_BACKOFF_SECONDS:
             return
-        stamp.parent.mkdir(parents=True, exist_ok=True)
-        stamp.write_text(f"{int(now)}\n", encoding="utf-8")
+        # Only a cold or expired stamp needs exclusion. Recheck under the
+        # nonblocking claim so simultaneous commands cannot both launch.
+        with replay_mod._drain_lock(primary, lock_rel=_AUTO_REAP_STAMP_REL.with_suffix(".lock")) as acquired:
+            if not acquired:
+                return
+            now = time.time()
+            if stamp.exists() and now - stamp.stat().st_mtime < _AUTO_REAP_BACKOFF_SECONDS:
+                return
+            stamp.write_text(f"{int(now)}\n", encoding="utf-8")
     except OSError:
         return
     lifecycle_pkg = Path(__file__).resolve().parent.parent

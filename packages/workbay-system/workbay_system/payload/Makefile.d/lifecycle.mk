@@ -107,7 +107,7 @@ WORKBAY_ORPHAN_RECLAIM_CLI ?= $(WORKBAY_ORPHAN_RECLAIM_BIN) --workspace-root $(C
 .PHONY: task-start task-finish task-reap orphan-reclaim finalize-plan plan-done maint-start context slice-start slice-commit review-ready close-check \
         handoff-close-check merge-probe supersession-probe rescue-presence plan-review plan-analyze review-run \
         handoff-review-run status tasks doctor errors-report provision-env project-events-replay tasks-gc \
-        dashboard format sync-task-plan-checklist task-plan-checklist-audit plan-status \
+        format sync-task-plan-checklist task-plan-checklist-audit plan-status \
         task-plan-checklist-backfill wb
 
 # internal: every operator-facing target carries a `## …` doc
@@ -117,7 +117,7 @@ WORKBAY_ORPHAN_RECLAIM_CLI ?= $(WORKBAY_ORPHAN_RECLAIM_BIN) --workspace-root $(C
 # inline ``target: ## description ; @body`` form parses as a comment
 # that silently strips the recipe (`Nothing to be done for 'target'`).
 # Targets intentionally hidden from `make help` (project-events-replay,
-# tasks-gc, dashboard) keep the bare-recipe form and are justified
+# tasks-gc) keep the bare-recipe form and are justified
 # inline below so the omission is auditable.
 # Canonical workflow step order lives in docs/workbay/rules/development-workflow.md;
 # help strings stay number-free so make help cannot drift from the rule doc.
@@ -137,7 +137,7 @@ wb: ## Mnemonic lifecycle one-shot: VERB=<start|status|slice|close|gate|ship|sto
 
 task-start: ## Create the task feature branch + linked worktree: TASK=<ref> OBJECTIVE="..." [PLAN=<glob>] [MODE=worktree|here] [LIFECYCLE_ARGS=--json]
 	@WORKBAY_WORKTREE_BOOTSTRAP_CMD='$(LIFECYCLE_WORKTREE_BOOTSTRAP)' $(LIFECYCLE) task-start $(if $(TASK),--task '$(TASK)') $(if $(OBJECTIVE),--objective '$(OBJECTIVE)') $(if $(SLUG),--slug '$(SLUG)') $(if $(MODE),--mode '$(MODE)') $(if $(PLAN),--plan '$(PLAN)') $(if $(PLAN_REVISION),--plan-revision '$(PLAN_REVISION)') $(LIFECYCLE_ARGS)
-task-finish: ## Close task: status=done -> archive -> dashboard -> remove linked worktree -> delete merged branch: TASK=<ref> [LIFECYCLE_ARGS=--json]
+task-finish: ## Close task: status=done -> archive -> remove linked worktree -> delete merged branch: TASK=<ref> [LIFECYCLE_ARGS=--json]
 	@$(LIFECYCLE) task-finish $(if $(TASK),--task '$(TASK)') $(LIFECYCLE_ARGS)
 task-reap: ## Classify live handoff rows; REAP_ARGS=--apply closes closeable rows: [TASK=<ref>] [LIFECYCLE_ARGS=--json]
 	@$(LIFECYCLE) task-reap $(if $(TASK),--task '$(TASK)') $(REAP_ARGS) $(LIFECYCLE_ARGS)
@@ -198,10 +198,9 @@ status: ## Orient on the active task / control plane [LIFECYCLE_ARGS=--json]
 tasks: ## List active tasks and recommend the next safe step [LIFECYCLE_ARGS=--json]
 	@$(LIFECYCLE) tasks $(LIFECYCLE_ARGS)
 # doctor (internal): cold-start aggregator. Returns one
-# DoctorReceipt with env / mcp / branch / lifecycle / dashboard / hooks
-# facets so first-turn agents replace the make-context + DASHBOARD.txt
-# + raw-MCP three-call pattern with one structured payload.
-doctor: ## One-shot cold-start diagnostic: env / mcp / branch / lifecycle / dashboard / hooks
+# DoctorReceipt with env / mcp / branch / lifecycle / hooks
+# facets in one structured payload.
+doctor: ## One-shot cold-start diagnostic: env / mcp / branch / lifecycle / hooks
 	@$(LIFECYCLE) doctor $(LIFECYCLE_ARGS)
 # errors-report (internal): harvest the agent_errors ledger into
 # class-level clusters. No SOURCES reads the primary repo handoff.db;
@@ -227,15 +226,6 @@ project-events-replay: ; @$(LIFECYCLE) project-events-replay $(LIFECYCLE_ARGS)
 # Intentionally hidden from `make help` — janitor target, not an
 # operator entry point.
 tasks-gc:              ; @mcp-workbay-handoff archive --operation gc $(if $(APPLY),--apply)
-# dashboard (internal): deprecation alias. The dashboard
-# auto-regenerates on close_slice, explicit render_handoff(kind='dashboard'),
-# and resolve_review_findings when findings are fixed (internal) — not on
-# every handoff write.
-# Intentionally hidden from `make help` — no-op alias kept only for
-# muscle-memory; surfacing it would mislead operators into thinking
-# manual regen is required.
-dashboard:             ; @echo "dashboard auto-regenerates on close_slice, render_handoff(kind='dashboard'), and resolve_review_findings (when findings are fixed); this command is a no-op"
-
 # format: hoist-safe formatter entry point. The branch-lifecycle skill
 # tells operators to run "make format" after each slice (step 4); in
 # the monorepo source layout `make format-all` is defined at the root

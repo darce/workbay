@@ -38,15 +38,15 @@ The reviewer can be human or agentic. Agent reviewers must:
 
 - Never present a finding in chat unless it has a stable `finding_id` in MCP.
 - If discussed before recording, immediately record it and reference the `finding_id`.
-- Never write review findings into task plans, ADRs, or other planning docs. Use MCP handoff; generate `CURRENT_TASK.json` only as an explicit compatibility export.
+- Never write review findings into task plans, ADRs, or other planning docs. Use MCP handoff; `handoff.db` is the only findings store.
 
 ### Review Findings Placement (MANDATORY)
 
 Review findings live in `workbay-handoff-mcp`. Record with `review_findings(review={"operation":"record"|"batch_record", ...})`, read with `review_findings(review={"operation":"list"|"get"})`. **Pasting a finding list into a task plan, epic, ADR, or any other markdown document is forbidden** -- it duplicates the source of truth and escapes the pre-merge gate.
 
-Reference findings by ID (`see internal in handoff`), never by duplicating their bodies. `DASHBOARD.txt` is the operator-facing projection; `CURRENT_TASK.json` is an on-demand export for legacy consumers, not the review source of truth.
+Reference findings by ID (`see internal in handoff`), never by duplicating their bodies. `handoff.db`, read through MCP or the `mcp-workbay-handoff` CLI, is the review source of truth; WorkBay Fleet (`workbay fleet`) is the operator-facing view.
 
-**Finding status is DB-only.** Do not mirror status into task-plan checklists or success criteria — no `(BR-08 closed)` / `(BR-09 fixed)` / `(deferred)` trailers, and no checklist items whose completion is keyed to a finding ID. A Slice checklist describes the work being delivered; the live status of any finding for that Slice is queried via `review_findings(review={"operation":"list","status":"open","task_ref":"<task>"})` or read from `DASHBOARD.txt`. Mirroring status in markdown invariably drifts: a finding is reopened, re-classified, or fixed on another branch, and the checkbox silently lies. The pre-merge gate (`make handoff-close-check`) also only audits MCP-stored findings, so a "closed in the plan, still open in the DB" row blocks merge with no obvious cause.
+**Finding status is DB-only.** Do not mirror status into task-plan checklists or success criteria — no `(BR-08 closed)` / `(BR-09 fixed)` / `(deferred)` trailers, and no checklist items whose completion is keyed to a finding ID. A Slice checklist describes the work being delivered; the live status of any finding for that Slice is queried via `review_findings(review={"operation":"list","status":"open","task_ref":"<task>"})` or `get_review_findings_summary`. Mirroring status in markdown invariably drifts: a finding is reopened, re-classified, or fixed on another branch, and the checkbox silently lies. The pre-merge gate (`make handoff-close-check`) also only audits MCP-stored findings, so a "closed in the plan, still open in the DB" row blocks merge with no obvious cause.
 
 When implementation fixes an existing finding, use the commit-backed resolution path for only the explicit IDs whose fixes were individually verified on the exact current commit, instead of writing a substitute blocker or no-op test row. The CLI selector is `mcp-workbay-handoff review-findings --operation resolve --task-ref <task-ref> --resolve-finding-id <finding-id>`; the MCP selector is `review.finding_ids`. Prefer one ID per call with finding-specific notes and evidence (see Closing Findings). If the receipt reports `pending_uncommitted` or `blocked_by_context`, leave the finding open, surface that receipt, and do not record dummy evidence as a stand-in for disposition. Every new guard message that rejects a finding closure must name the sanctioned call shape in the invocable single-`review`-param form: `review_findings(review={"operation":"resolve", "task_ref":"<owner-task-ref>", "finding_ids":["<verified-finding-id>"], "resolution_notes":"<scope, fix, and provenance>", "verification_evidence":"<finding-specific proof and command/result at the verified current SHA>"})`; orphan or done-task rows use `review_findings(review={"operation":"disposition", ...})`.
 
@@ -380,12 +380,12 @@ Every finding **must** be recorded into MCP handoff for cross-agent visibility.
 
 ### Required Execution Surface
 
-Agents log findings through the handoff MCP server from the orchestrator root. Task plans may update checklist state, but review findings stay in MCP handoff and the dashboard projection.
+Agents log findings through the handoff MCP server from the orchestrator root. Task plans may update checklist state, but review findings stay in MCP handoff (`handoff.db`).
 
 Pattern:
 
 1. Review from orchestrator root worktree.
-2. Use repo-local MCP runtime with `--workspace-root`, `--state-dir`, `--current-task-path`, `--exports-dir`.
+2. Use repo-local MCP runtime with `--workspace-root`, `--state-dir`, `--exports-dir`.
 3. Record each finding with `review-record` before mentioning in chat.
 4. Verify with `review-list` or `review-summary`.
 5. Record final review decision with `decision`.
@@ -398,7 +398,6 @@ Example:
 mcp-workbay-handoff \
   --workspace-root /abs/path/to/repo \
   --state-dir /abs/path/to/repo/.task-state \
-  --current-task-path /abs/path/to/repo/CURRENT_TASK.json \
   --exports-dir /abs/path/to/repo/.task-state/exports \
   review-record \
   --session <review-session> \
@@ -451,11 +450,10 @@ Call `review-record` / `review_findings(review={"operation": "record", ...})` wi
 1. Call `review-summary` / `get_review_findings_summary` to confirm severity/status counts for the task.
 2. Use `review-list --status all` / `review_findings(review={"operation": "list", "status": "all"})` if you need full finding-by-finding verification.
 3. Call `record_event(event={"event_kind": "decision", ...})` summarizing the review (finding count by severity, session ID). **The verdict decision must cite the decision number of the artifact under review** (e.g., "review of decision #966") so the reviewed artifact and its review are bidirectionally linked in handoff search.
-4. Regenerate `DASHBOARD.txt` if your workflow needs a refreshed operator projection; render `CURRENT_TASK.json` only when a legacy consumer explicitly depends on that export.
-5. If this review creates actionable lane work, run `make handoff-dispatch TASK=<task-ref>` from the orchestrator root after logging findings.
-6. If the reviewed branch is ready to finish, run `make handoff-close-check TASK=<task-ref>` as the **local pre-ship merge-readiness gate** on the final verified candidate. Complete the branch lifecycle with `make wb VERB=ship TASK=<task-ref>` for pinned `--ff-only` integration and lifecycle-owned `done`, archive, and cleanup. Review and the local gate alone do not complete the lifecycle; ship does not invoke raw MCP close.
-7. After ship's receipt proves integration and cleanup complete, run the separate mandatory **raw strict post-ship gate** from the primary checkout: `integrity_check(payload={"kind":"close","task_ref":"<task-ref>","enforce":true,"require_fresh_tests":true,"current_commit_sha":"<receipt.integration_sha>"})`. Raw close requires the owner's live `done` row, fresh tests at that exact integration SHA, and satisfied closure obligations. If integration changes the SHA, record fresh tests and structured slice-complete evidence at that SHA; ancestry or tree equivalence is insufficient. Require `ok: true`, `data.ready_to_close: true`, and evaluated, unskipped gates. Report refusals without manually setting `done` or recreating state.
-8. End the response with the MCP write receipt (row ids from the tool responses).
+4. If this review creates actionable lane work, run `make handoff-dispatch TASK=<task-ref>` from the orchestrator root after logging findings.
+5. If the reviewed branch is ready to finish, run `make handoff-close-check TASK=<task-ref>` as the **local pre-ship merge-readiness gate** on the final verified candidate. Complete the branch lifecycle with `make wb VERB=ship TASK=<task-ref>` for pinned `--ff-only` integration and lifecycle-owned `done`, archive, and cleanup. Review and the local gate alone do not complete the lifecycle; ship does not invoke raw MCP close.
+6. After ship's receipt proves integration and cleanup complete, run the separate mandatory **raw strict post-ship gate** from the primary checkout: `integrity_check(payload={"kind":"close","task_ref":"<task-ref>","enforce":true,"require_fresh_tests":true,"current_commit_sha":"<receipt.integration_sha>"})`. Raw close requires the owner's live `done` row, fresh tests at that exact integration SHA, and satisfied closure obligations. If integration changes the SHA, record fresh tests and structured slice-complete evidence at that SHA; ancestry or tree equivalence is insufficient. Require `ok: true`, `data.ready_to_close: true`, and evaluated, unskipped gates. Report refusals without manually setting `done` or recreating state.
+7. End the response with the MCP write receipt (row ids from the tool responses).
 
 Do not use direct `sqlite3` shell queries for MCP handoff verification when these tools are available.
 Do not mention a finding in chat before it exists in MCP handoff with a stable `finding_id`.

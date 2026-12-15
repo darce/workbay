@@ -1,9 +1,7 @@
-"""internal: the `branch_isolation` contract splits into two
-intent-named surfaces.
+"""Tests for the two surfaces in the ``branch_isolation`` contract.
 
 - ``state_dirty_surfaces`` drives the post-merge ``check-main-clean``
-  tripwire (state files only — ``CURRENT_TASK.json``, ``DASHBOARD.txt``,
-  handoff DB files, archived task snapshots).
+  tripwire for the handoff database, SQLite sidecars, and archived task snapshots.
 - ``first_edit_protected_surfaces`` drives the PreToolUse file-mutation
   isolation hooks (planning artifacts under ``docs/<type>/**`` and
   package-local mirrors).
@@ -120,8 +118,8 @@ def test_loader_exposes_state_dirty_surfaces_non_empty() -> None:
     policy = load_branch_isolation_policy(REPO_ROOT)
     assert policy.state_dirty_surfaces, "state_dirty_surfaces must be non-empty"
     patterns = {surface.pattern for surface in policy.state_dirty_surfaces}
-    assert "CURRENT_TASK.json" in patterns
-    assert "DASHBOARD.txt" in patterns
+    assert {".task-state/handoff.db", "docs/tasks/archive/**"} <= patterns
+    assert {"CURRENT_TASK.json", "DASHBOARD.txt"}.isdisjoint(patterns)
 
 
 def test_loader_exposes_first_edit_protected_surfaces_non_empty() -> None:

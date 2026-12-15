@@ -188,6 +188,11 @@ def test_sibling_worktree_hijack_exits_nonzero(tmp_path: Path) -> None:
     hooks = primary / "scripts" / "hooks"
     hooks.mkdir(parents=True)
     shutil.copyfile(HOOKS_DIR / "_interp.py", hooks / "_interp.py")
+    # Model a source checkout so an installed tool interpreter cannot
+    # preempt the fixture's sibling-package probe.
+    twin = primary / "packages/workbay-system/workbay_system/payload/scripts/hooks/_interp.py"
+    twin.parent.mkdir(parents=True)
+    shutil.copyfile(hooks / "_interp.py", twin)
     hook = hooks / "hook_entry.py"
     hook.write_text(
         "from _interp import ensure_deps_interpreter\n"
@@ -196,6 +201,12 @@ def test_sibling_worktree_hijack_exits_nonzero(tmp_path: Path) -> None:
         "raise SystemExit(0)\n",
         encoding="utf-8",
     )
+    # Supply the hook's protocol dependency from its trusted checkout so the
+    # origin guard reaches the sibling package under test, independent of the
+    # host's editable workbay_protocol installation.
+    protocol = primary / "workbay_protocol"
+    protocol.mkdir()
+    (protocol / "__init__.py").write_text("\n", encoding="utf-8")
     (primary / "README").write_text("checkout-a\n", encoding="utf-8")
     git("add", ".", cwd=primary)
     git("-c", "user.email=hookq@example.com", "-c", "user.name=hookq", "commit", "-m", "init", cwd=primary)
@@ -206,10 +217,16 @@ def test_sibling_worktree_hijack_exits_nonzero(tmp_path: Path) -> None:
     package_dir.mkdir(parents=True)
     (package_dir / "__init__.py").write_text("VALUE = 'hijack'\n", encoding="utf-8")
     proc_env = os.environ.copy()
-    proc_env["PYTHONPATH"] = str(package_parent)
+    fixture_home = tmp_path / "isolated-home"
+    fixture_home.mkdir()
+    proc_env["HOME"] = str(fixture_home)
+    for name in ("WORKBAY_TOOL_PYTHON", "UV_TOOL_BIN_DIR", "XDG_BIN_HOME", "UV_TOOL_DIR", "XDG_DATA_HOME"):
+        proc_env[name] = ""
+    proc_env["PYTHONPATH"] = os.pathsep.join((str(primary), str(package_parent)))
     # cwd is the sibling on purpose: a cwd anchor would trust this origin.
     result = subprocess.run(
-        [sys.executable, str(hook)],
+        # Skip site startup so editable installs cannot precede the fixture on sys.path.
+        [sys.executable, "-S", str(hook)],
         cwd=str(sibling),
         env=proc_env,
         capture_output=True,

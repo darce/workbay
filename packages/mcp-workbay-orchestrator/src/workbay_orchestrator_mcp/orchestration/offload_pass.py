@@ -498,7 +498,7 @@ def normalize_lane_test_cmd(test_cmd: str | None) -> str | None:
     failure even though no suite ran.
 
     Producer search (OFFP-B-R1 / this repair lane): zero production
-    ``html.escape`` sites on the ``test_cmd`` path in this monorepo (control
+    ``html.escape`` sites on the ``test_cmd`` path in this repository (control
     probe: ``def normalize_lane_test_cmd`` and ``def run_offload_pass_engine``
     are found; ``html.escape`` hits are this docstring and synthetic test
     fixtures only). Visibility ends at the sandbox boundary — an external
@@ -1200,6 +1200,33 @@ def _merge_pass_state(
         payload["invocation_token"] = token
     if history:
         payload["superseded_invocations"] = history
+    result = payload.get("result")
+    cycle = previous.get("review_cycle")
+    # A synchronous terminal fallback may only have the publication error.
+    # Keep the running invocation's already-published reservation under the
+    # same pass lock. The historical reader still verifies receipt and ledger.
+    if (
+        payload.get("status") == "done"
+        and isinstance(result, dict)
+        and result.get("error") == _PUBLICATION_BUSY_REASON
+        and result.get("outcome") == "error"
+        and previous.get("status") == "running"
+        and previous.get("invocation_token") is not None
+        and all(previous.get(key) is None for key in
+                ("job_id", "attempt", "detached_checkpoint", "detached_collection", "custody_hold"))
+        and not any(key in previous for key in ("queue_intent", "queue_claim", "queue_intent_committed"))
+        and (previous.get("lane_spec") or {}).get("lane_kind") in ("implement", "review")
+        and previous.get("review_cycle_dispatch_id") == pass_id
+        and isinstance(cycle, dict)
+        and cycle.get("status") == "reserved"
+    ):
+        selection = previous.get("remote_exec_selection")
+        if selection is not None:
+            payload["remote_exec_selection"] = selection
+        if selection is None or (isinstance(selection, dict) and selection.get("mode") == "attached"):
+            for key in ("review_cycle_dispatch_id", "review_cycle_subject_branch", "review_cycle"):
+                if key in previous:
+                    payload.setdefault(key, previous[key])
     for key in (
         "started_at",
         "dispatch_id",
@@ -1344,6 +1371,14 @@ def _terminal_attempt_identity(record: dict) -> tuple:
     )
 
 
+_TERMINAL_ATTEMPT_REMAINDER_FIELDS = (
+    "uncommitted_remainder_present",
+    "uncommitted_remainder_bytes",
+    "uncommitted_remainder_path",
+    "uncommitted_remainder_read_error",
+)
+
+
 def _terminal_attempt_facts(state_dir: Path, record: dict, previous: dict | None) -> None:
     """Publish attempt facts from the host spool, ignoring any result-supplied claim."""
     result = record.get("result")
@@ -1380,12 +1415,7 @@ def _terminal_attempt_facts(state_dir: Path, record: dict, previous: dict | None
         if old.get("terminal_attempt_evidence_changed"):
             result["terminal_attempt_evidence_changed"] = True
         if old.get("uncommitted_remainder_present") or old.get("uncommitted_remainder_read_error"):
-            for key in (
-                "uncommitted_remainder_present",
-                "uncommitted_remainder_bytes",
-                "uncommitted_remainder_path",
-                "uncommitted_remainder_read_error",
-            ):
+            for key in _TERMINAL_ATTEMPT_REMAINDER_FIELDS:
                 if key in old:
                     result[key] = old[key]
     from . import review_cycle_dispatch as cycle
@@ -1430,21 +1460,34 @@ def _terminal_attempt_facts(state_dir: Path, record: dict, previous: dict | None
         return
 
 
-def _pass_record_bytes_match(path: Path, expected_sha256: str) -> bool:
-    """Exact-bytes CAS, read by the strict reader under the per-pass lock."""
-    from .invocation_disposition import DispositionHold, regular_bytes
-
-    try:
-        return hashlib.sha256(regular_bytes(path)).hexdigest() == expected_sha256
-    except (OSError, DispositionHold):
+def _engine_terminal_assessment_matches(published: Any, engine_result: dict[str, Any]) -> bool:
+    if not isinstance(published, dict):
         return False
+    expected = {**engine_result, "history_complete": None}
+    if (
+        published.get("work_status") == WORK_STATUS_UNCOMMITTED_SALVAGED
+        and published.get("uncommitted_remainder_present") is True
+        and isinstance(published.get("terminal_attempt_facts"), dict)
+    ):
+        expected["work_status"] = WORK_STATUS_UNCOMMITTED_SALVAGED
+    # The writer restamps these fields from the spool after the engine publishes.
+    actual = dict(published)
+    for key in ("terminal_attempt_facts", "terminal_attempt_evidence_changed", *_TERMINAL_ATTEMPT_REMAINDER_FIELDS):
+        actual.pop(key, None)
+        expected.pop(key, None)
+    return actual == expected
+
+
+def _has_custody_disposition_marker(record: Any) -> bool:
+    result = record.get("result") if isinstance(record, dict) else None
+    return isinstance(result, dict) and "custody_disposition" in result
 
 
 def _crashed_disposition_charge(record: Any) -> tuple[int, int] | None:
     """The (questions, rounds) floor a CustodyDisposition crashed-pass record charges.
 
-    Never below the conservative constants, whatever the marker claims, so a
-    reduced count on a disposed record is not silently trusted ([SECD-03]).
+    Reject invalid charge fields. Readers still apply the conservative floors
+    when the marker is present and authentication fails ([SECD-05]).
     """
     if not isinstance(record, dict) or record.get("status") != "abandoned":
         return None
@@ -1458,35 +1501,50 @@ def _crashed_disposition_charge(record: Any) -> tuple[int, int] | None:
     marker = result.get("custody_disposition") if isinstance(result, dict) else None
     if not isinstance(marker, dict) or marker.get("action") != ABANDON_CONSERVATIVE_CHARGE:
         return None
-    charge = marker.get("charge") if isinstance(marker.get("charge"), dict) else {}
+    charge = marker.get("charge")
+    if not isinstance(charge, dict):
+        return None
     questions, rounds = charge.get("producer_question_count"), charge.get("rounds")
-    return (
-        max(CONSERVATIVE_PRODUCER_QUESTION_CHARGE, int(questions) if _receipt_count_known(questions) else 0),
-        max(CONSERVATIVE_ROUND_CHARGE, int(rounds) if _receipt_count_known(rounds) else 0),
-    )
-
-
-def _custody_disposition_preserved(previous: Any, published: dict[str, Any]) -> bool:
-    """Terminal custody fence: a disposed crashed pass keeps its marker and charge."""
-    charge = _crashed_disposition_charge(previous)
-    if charge is None:
-        return True
-    result = published.get("result")
     if (
-        published.get("status") != "abandoned"
-        or not isinstance(result, dict)
-        or result.get("custody_disposition") != previous["result"]["custody_disposition"]
+        type(questions) is not int
+        or questions < CONSERVATIVE_PRODUCER_QUESTION_CHARGE
+        or type(rounds) is not int
+        or rounds < CONSERVATIVE_ROUND_CHARGE
     ):
+        return None
+    return questions, rounds
+
+
+def _custody_disposition_preserved(
+    previous: dict[str, Any] | None, published: dict[str, Any], *, previous_raw: bytes | None
+) -> bool:
+    """Bind the first marker to the locked record and preserve its charge thereafter."""
+    previous_marked = _has_custody_disposition_marker(previous)
+    if not previous_marked and not _has_custody_disposition_marker(published):
+        return True
+    charge = _crashed_disposition_charge(published)
+    if charge is None:
         return False
-    count = result.get("producer_question_count")
-    receipt = result.get("dispatch_receipt")
-    return (
-        type(count) is int
-        and count >= charge[0]
-        and isinstance(receipt, dict)
-        and _receipt_count_known(receipt.get("rounds"))
-        and int(receipt["rounds"]) >= charge[1]
-    )
+    from .custody_disposition import _crashed_marker_fields_valid, _effective_charge_holds, _encoded  # noqa: PLC0415
+
+    result = published["result"]
+    marker = result["custody_disposition"]
+    try:
+        encoded = _encoded(marker)
+        if previous_marked:
+            if encoded != _encoded(previous["result"]["custody_disposition"]):
+                return False
+        elif (
+            previous is None
+            or not isinstance(previous_raw, bytes)
+            or not _crashed_marker_fields_valid(marker)
+            or marker.get("prior_status") != previous.get("status")
+            or marker.get("record_sha256") != hashlib.sha256(previous_raw).hexdigest()
+        ):
+            return False
+    except (TypeError, ValueError, RecursionError):
+        return False
+    return _effective_charge_holds(result, {"producer_question_count": charge[0], "rounds": charge[1]})
 
 
 def _publish_pass_record(path: Path, record: dict[str, Any]) -> None:
@@ -1802,6 +1860,7 @@ def write_pass_state(
     per-pass lock (decoded records can compare equal for different bytes).
     A CustodyDisposition crashed-pass record is a terminal custody fence:
     no publication may drop its marker or lower its charge.
+    The first marker binds the prior status and exact bytes read under lock.
     """
     _completion_remaining()
     assert_no_write_lock_held("pass publication")
@@ -1836,12 +1895,14 @@ def write_pass_state(
                 if lease.borrowed:
                     raise LanePassPublicationRefused("lane_pass_publication_destructive_owner")
             with _pass_publication_lock(path, deadline=deadline):
-                previous_record = read_pass_state(state_dir, pass_id)
+                previous_record, previous_raw = _read_pass_state_with_raw(state_dir, pass_id)
                 if expected_record is not None and previous_record != expected_record:
                     return False
-                if expected_record_sha256 is not None and not _pass_record_bytes_match(path, expected_record_sha256):
+                if expected_record_sha256 is not None and (
+                    previous_raw is None or hashlib.sha256(previous_raw).hexdigest() != expected_record_sha256
+                ):
                     return False
-                if previous_record is not None:
+                if previous_raw is not None:
                     from .nonexecution_history import authenticated_publication_fence
 
                     # Bytes bound by committed exact-record custody (a reconciled
@@ -1859,7 +1920,7 @@ def write_pass_state(
                     ):
                         try:
                             if authenticated_publication_fence(
-                                Path(runtime_config.workspace_root), Path(state_dir), pass_id, path.read_bytes()
+                                Path(runtime_config.workspace_root), Path(state_dir), pass_id, previous_raw
                             ):
                                 return False
                         except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -1930,7 +1991,7 @@ def write_pass_state(
                     pass_id, payload, previous_record, invocation_token, hint, validated_completion, not path.exists()
                 )
                 published = _preflight_terminal_with_history(published, previous_record)
-                if not _custody_disposition_preserved(previous_record, published):
+                if not _custody_disposition_preserved(previous_record, published, previous_raw=previous_raw):
                     return False
                 if enqueue_intent is not None:
                     published["queue_intent"] = enqueue_intent
@@ -2020,6 +2081,13 @@ class PassStateUnreadable(RemoteCompletionDeferred):
 
 def read_pass_state(state_dir: Path, pass_id: str, *, strict: bool = False) -> dict[str, Any] | None:
     """Read the pass and its custody projection. Strict readers can distinguish absence from read doubt."""
+    payload, _ = _read_pass_state_with_raw(state_dir, pass_id, strict=strict)
+    return payload
+
+
+def _read_pass_state_with_raw(
+    state_dir: Path, pass_id: str, *, strict: bool = False
+) -> tuple[dict[str, Any] | None, bytes | None]:
     from .invocation_disposition import _custody_dir, _pass_path, administrative_view, read_record
 
     store = _pass_state_path(state_dir, pass_id).name
@@ -2028,7 +2096,7 @@ def read_pass_state(state_dir: Path, pass_id: str, *, strict: bool = False) -> d
         try:
             payload, raw = read_record(path)
         except FileNotFoundError:
-            return None
+            return None, None
         store = str(_custody_dir(state_dir, pass_id).relative_to(state_dir))
         view = administrative_view(state_dir, pass_id, payload, raw)
         if view is not None:
@@ -2041,8 +2109,8 @@ def read_pass_state(state_dir: Path, pass_id: str, *, strict: bool = False) -> d
     except (OSError, ValueError) as exc:
         if strict or _ACTIVE_COMPLETION_DEADLINE.get() is not None:
             raise PassStateUnreadable(pass_id, store, exc) from exc
-        return None
-    return payload
+        return None, None
+    return payload, raw
 
 
 def _backfill_detached_submit_pass_receipts(
@@ -8620,6 +8688,7 @@ def _matching_terminal_passes(
             continue
         from .nonexecution_history import authenticated_nonexecution
 
+        marked = _has_custody_disposition_marker(persisted)
         try:
             host_repo = Path(orchestrator_root) if orchestrator_root is not None else Path(state_dir).parent
             if (
@@ -8628,12 +8697,14 @@ def _matching_terminal_passes(
                     host_repo, Path(state_dir), pass_id, _pass_state_path(state_dir, pass_id).read_bytes()
                 )
                 and persisted.get("status") != "abandoned"
+                and not marked
             ):
                 continue
         except (OSError, ValueError, KeyError, TypeError):
             complete = False
             doubtful_pass_ids.add(pass_id)
-            continue
+            if not marked:
+                continue
         record_session = persisted.get("session")
         if record_session is not None and record_session != session:
             continue
@@ -8641,9 +8712,10 @@ def _matching_terminal_passes(
         if isinstance(result, dict) and "nonexecution_evidence_error" in result:
             complete = False
             doubtful_pass_ids.add(pass_id)
-            continue
+            if not marked:
+                continue
         status = persisted.get("status")
-        if status != "done":
+        if status != "done" and not marked:
             if isinstance(status, str) and status in _TERMINAL_NON_DONE_PASS_STATUSES:
                 if result is None or (
                     isinstance(result, dict) and not _PASS_HISTORY_RESULT_FIELDS.intersection(result)
@@ -8667,7 +8739,7 @@ def _matching_terminal_passes(
             doubtful_pass_ids.add(pass_id)
             continue
         completed_at = _history_timestamp(persisted.get("terminal_at"))
-        if status == "done":
+        if status == "done" and not marked:
             # History readers see the approved enrichment of a thin native receipt,
             # never a second copy of it (DATA-14); without one the thin record stays.
             persisted = _terminal_receipt_history_view(state_dir, pass_id, persisted)
@@ -8684,32 +8756,57 @@ def _matching_terminal_passes(
     )
 
 
-def _current_invocation_custody_rounds(
-    orchestrator_root: Path | None, state_dir: Path | None, pass_id: str
-) -> int | None:
-    """Rounds a committed CustodyDisposition current-invocation receipt charges (R2-14).
-
-    The receipt binds the pass's exact on-disk bytes (kept immutable by the
-    predecessor custody). Anything unproven, unreadable or tampered answers
-    ``None`` and the pass stays doubtful (fail closed, [SECD-05]).
-    """
+def _authenticated_terminal_custody_charge(
+    orchestrator_root: Path | None, state_dir: Path | None, pass_id: str, persisted: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Reopen attested custody before accepting a terminal disposition (SECD-05)."""
     if orchestrator_root is None or state_dir is None:
+        return None
+    marked = _has_custody_disposition_marker(persisted)
+    if not marked and not persisted.get("superseded_invocations"):
         return None
     from . import custody_disposition as disposition  # noqa: PLC0415
     from .invocation_disposition import DispositionHold, regular_bytes  # noqa: PLC0415
 
     try:
+        if marked:
+            if _crashed_disposition_charge(persisted) is None:
+                return None
+            marker = persisted["result"]["custody_disposition"]
+            applied = disposition._applied_crashed(
+                orchestrator_root,
+                pass_id,
+                persisted,
+                marker.get("record_sha256"),
+                marker.get("operator_attestation_sha256"),
+                state_dir=state_dir,
+            )
+            return marker["charge"] if applied is not None else None
+        # A predecessor's custody can require the current pass to stay byte-for-byte immutable.
         raw = regular_bytes(Path(state_dir) / f"offload-pass-{pass_id}.json")
-        charge = disposition.authenticated_current_invocation_charge(
+        return disposition.authenticated_current_invocation_charge(
             Path(orchestrator_root), Path(state_dir), pass_id, raw
         )
-    except (disposition.DispositionRefused, DispositionHold, OSError, ValueError, RuntimeError):
+    except (DispositionHold, OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         return None
-    if charge is None:
-        return None
-    rounds = charge.get("rounds")
-    known = int(rounds) if _receipt_count_known(rounds) else 0
-    return max(known, disposition.CONSERVATIVE_ROUND_CHARGE)
+
+
+def _has_retained_current_invocation_receipt(
+    orchestrator_root: Path | None, state_dir: Path | None, pass_id: str, persisted: dict[str, Any]
+) -> bool:
+    """Check for receipt custody tied to the current on-disk pass bytes."""
+    if orchestrator_root is None or state_dir is None or not persisted.get("superseded_invocations"):
+        return False
+    from . import custody_disposition as disposition
+    from .invocation_disposition import DispositionHold, regular_bytes
+
+    if not disposition._terminal_error_or_refusal(persisted):
+        return False
+    try:
+        raw = regular_bytes(_pass_state_path(state_dir, pass_id))
+        return disposition._has_retained_current_invocation_receipt(orchestrator_root, pass_id, persisted, raw)
+    except (DispositionHold, OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return True
 
 
 def _pass_admitted_token_budget(persisted: dict[str, Any]) -> int | None:
@@ -9135,7 +9232,9 @@ def _latest_accepted_output_boundary(records: list[tuple[float, str, dict[str, A
     accepted = [
         completed_at
         for completed_at, _pass_id, persisted in records
-        if isinstance(persisted.get("result"), dict) and persisted["result"].get("outcome") == "handoff_ready"
+        if isinstance(persisted.get("result"), dict)
+        and persisted["result"].get("outcome") == "handoff_ready"
+        and not _has_custody_disposition_marker(persisted)
     ]
     return max(accepted, default=None)
 
@@ -9419,6 +9518,27 @@ def _route_turn_count(routes: list[dict[str, Any]]) -> int | None:
     return None
 
 
+def _pass_history_facts(local: Any) -> tuple[dict[str, int], list[dict[str, Any]], bool] | None:
+    """Parse pass-local counters and check them against independent routes."""
+    routes = local.get("routing_history") if isinstance(local, dict) else None
+    if not isinstance(routes, list) or not all(isinstance(item, dict) for item in routes):
+        return None
+    counts = dict.fromkeys(_RECEIPT_COUNT_KEYS, 0)
+    complete = local.get("counts_complete", True) is True
+    for key in counts:
+        value = local.get(key)
+        if _receipt_count_known(value):
+            counts[key] = int(value)
+        else:
+            complete = False
+    route_turns = _route_turn_count(routes)
+    if routes and counts["turns"] != route_turns:
+        complete = False
+        if route_turns is not None:
+            counts["turns"] = route_turns
+    return counts, routes, complete
+
+
 def _receipt_counts(receipt: dict[str, Any]) -> tuple[dict[str, int], bool]:
     """Parse receipt counts in the legacy reader's order; report full success.
 
@@ -9501,9 +9621,10 @@ def _legacy_pass_local_facts(
     receipt: dict[str, Any],
     stored_counts: dict[str, int],
     *,
-    seed: _LegacySeed,
+    pass_id: str,
+    persisted: dict[str, Any],
+    escalation_rows: list[_EscalationReceiptRow] | None,
     earlier_receipts: list[tuple[str, dict[str, int], list[Any]]],
-    execution_uncertain: bool = False,
 ) -> tuple[dict[str, int], list[dict[str, Any]], bool] | None:
     """Recover one legacy snapshot's own facts against its producer's baseline.
 
@@ -9513,10 +9634,18 @@ def _legacy_pass_local_facts(
     fold) keeps their duplication.  Returns None when the snapshot does not fit
     that baseline.
     """
+    if escalation_rows is None:
+        return None
+    seed = _legacy_escalation_seed(
+        escalation_rows, pass_id=pass_id, started_at=_history_timestamp(persisted.get("started_at"))
+    )
+    if seed is None:
+        return None
     seed_counts, covered, seed_routes = seed
     included = [(counts, routes) for pass_id, counts, routes in earlier_receipts if pass_id not in covered]
-    raw_routes = receipt.get("routing_history")
-    routes = raw_routes if isinstance(raw_routes, list) else []
+    routes = receipt.get("routing_history")
+    if not isinstance(routes, list) or not all(isinstance(route, dict) for route in routes):
+        return None
     inherited = [*seed_routes, *(earlier_routes for _counts, earlier_routes in included)]
     own_routes = _routes_after_inherited_prefix(routes, inherited)
     if own_routes is None:
@@ -9525,6 +9654,18 @@ def _legacy_pass_local_facts(
             return None
         own_routes = []
     _counts, complete = _receipt_counts(receipt)
+    recorded_route_turns = _route_turn_count(routes)
+    if routes and (recorded_route_turns is None or recorded_route_turns > stored_counts["turns"]):
+        complete = False
+    progress = persisted.get("progress")
+    result = persisted["result"]
+    raw_tokens = result.get("tokens")
+    tokens = raw_tokens if isinstance(raw_tokens, dict) else {}
+    execution_uncertain = (
+        (isinstance(progress, dict) and progress.get("model_call_in_flight") is not None)
+        or _nonnegative_int(tokens.get("cumulative_total")) > 0
+        or result.get("model_dispatched") is True
+    )
     no_process = (
         not execution_uncertain
         and not routes
@@ -9550,6 +9691,92 @@ def _legacy_pass_local_facts(
         complete = False
         own_counts["turns"] = route_turns
     return own_counts, own_routes, complete
+
+
+def _backfilled_detached_submit(persisted: dict[str, Any]) -> bool:
+    result = persisted.get("result")
+    return (
+        isinstance(result, dict)
+        and result.get("outcome") == OffloadOutcome.REMOTE_JOB_PENDING.value
+        and result.get("token_accounting") == "observed"
+        and not _has_custody_disposition_marker(persisted)
+    )
+
+
+def _legacy_seed_rows(
+    records: list[tuple[float, str, dict[str, Any]]],
+    *,
+    task_ref: str,
+    lane_id: str,
+    session: str,
+    accepted_boundary: float | None,
+) -> list[_EscalationReceiptRow] | None:
+    try:
+        return _escalation_receipt_rows(
+            task_ref=task_ref,
+            lane_id=lane_id,
+            session=session,
+            accepted_boundary=accepted_boundary,
+            closed_pass_ids={
+                pass_id
+                for completed_at, pass_id, _ in records
+                if accepted_boundary is not None and completed_at <= accepted_boundary
+            },
+        )
+    except (OSError, RuntimeError, sqlite3.Error) as exc:
+        logger.warning("legacy receipt seeds unavailable for %s/%s: %s", task_ref, lane_id, exc)
+        return None
+
+
+def _is_raw_legacy_baseline_receipt(result: dict[str, Any]) -> bool:
+    return isinstance(result.get("dispatch_receipt"), dict) and isinstance(result.get("tokens"), dict)
+
+
+def _legacy_terminal_receipt_incomplete(repo: Path, state_dir: Path, pass_id: str, persisted: dict[str, Any]) -> bool:
+    """Assess attribution for one receipt against the same raw history as dispatch."""
+    task_ref, lane_id = persisted["task_ref"], persisted["lane_id"]
+    session = persisted.get("session") or f"{task_ref}-{lane_id}"
+    completed_at = _history_timestamp(persisted.get("terminal_at"))
+    if completed_at is None:
+        try:
+            completed_at = _pass_state_path(state_dir, pass_id).stat().st_mtime
+        except OSError:
+            return True
+    records = _matching_terminal_passes(
+        state_dir, task_ref=task_ref, lane_id=lane_id, session=session, current_pass_id=pass_id, orchestrator_root=repo
+    )
+    earlier = [record for record in records if record[:2] < (completed_at, pass_id)]
+    accepted_boundary = _latest_accepted_output_boundary(earlier)
+    escalation_rows = _legacy_seed_rows(
+        earlier,
+        task_ref=task_ref,
+        lane_id=lane_id,
+        session=session,
+        accepted_boundary=accepted_boundary,
+    )
+    earlier_receipts = []
+    for finished_at, previous_id, previous in earlier:
+        if (accepted_boundary is not None and finished_at <= accepted_boundary) or _backfilled_detached_submit(
+            previous
+        ):
+            continue
+        result = previous["result"]
+        if _is_raw_legacy_baseline_receipt(result):
+            receipt = result["dispatch_receipt"]
+            counts, _ = _receipt_counts(receipt)
+            routes = receipt.get("routing_history")
+            earlier_receipts.append((previous_id, counts, routes if isinstance(routes, list) else []))
+    receipt = persisted["result"]["dispatch_receipt"]
+    counts, _ = _receipt_counts(receipt)
+    own = _legacy_pass_local_facts(
+        receipt,
+        counts,
+        pass_id=pass_id,
+        persisted=persisted,
+        escalation_rows=escalation_rows,
+        earlier_receipts=earlier_receipts,
+    )
+    return own is None or not own[2]
 
 
 def _prior_terminal_receipt_history(
@@ -9775,6 +10002,14 @@ def _fold_terminal_receipt_records(
     state_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Fold an already selected source scan, including escalation coverage."""
+    from .custody_disposition import (  # noqa: PLC0415
+        CONSERVATIVE_ROUND_CHARGE,
+        _conservative_dispatch_receipt,
+        _legacy_cumulative,
+        _terminal_error_or_refusal,
+        _terminal_question_count_unknown,
+    )
+
     sources_complete = records.complete and not records.doubtful_pass_ids
     history: dict[str, Any] = {
         "turns": 0,
@@ -9792,25 +10027,18 @@ def _fold_terminal_receipt_records(
     }
     used_abandonment_ceiling = False
     accepted_boundary = _latest_accepted_output_boundary(records)
-    closed_pass_ids = {
-        pass_id
-        for completed_at, pass_id, _persisted in records
-        if accepted_boundary is not None and completed_at <= accepted_boundary
-    }
     # RAW receipt facts in completion order, as legacy producers summed them.
     # Excluded passes stay here: a later legacy snapshot may include them.
     earlier_receipts: list[tuple[str, dict[str, int], list[Any]]] = []
     escalation_rows_read = escalation_rows is not None
+    orchestrator_root = getattr(records, "orchestrator_root", None)
     for completed_at, pass_id, persisted in records:
         if accepted_boundary is not None and completed_at <= accepted_boundary:
             continue
         excluded = pass_id in excluded_pass_ids
         result = persisted.get("result")
-        if (
-            isinstance(result, dict)
-            and result.get("outcome") == OffloadOutcome.REMOTE_JOB_PENDING.value
-            and result.get("token_accounting") == "observed"
-        ):
+        marked = _has_custody_disposition_marker(persisted)
+        if _backfilled_detached_submit(persisted):
             # Backfilled submit receipts display the completion's usage. The
             # completion receipt is the accounting entry for the execution.
             continue
@@ -9823,30 +10051,36 @@ def _fold_terminal_receipt_records(
             continue
         receipt = result.get("dispatch_receipt")
         tokens = result.get("tokens")
+        raw_legacy_baseline = _is_raw_legacy_baseline_receipt(result)
         # A CustodyDisposition crashed-pass charge floors this pass's rounds.
-        disposed_charge = _crashed_disposition_charge(persisted)
-        disposed_rounds = disposed_charge[1] if disposed_charge is not None else 0
-        if not isinstance(receipt, dict) or not isinstance(tokens, dict):
-            custody_rounds = (
-                None
-                if excluded
-                else _current_invocation_custody_rounds(
-                    getattr(records, "orchestrator_root", None), state_dir, pass_id
-                )
-            )
-            if custody_rounds is not None:
-                # Counted once, conservatively; its usage stays unknown.
-                history["tokens_complete"] = False
-                history["pass_ids"].append(pass_id)
-                history["rounds"] += max(custody_rounds, disposed_rounds)
+        disposed_rounds = 0
+        if marked:
+            disposed_charge = _crashed_disposition_charge(persisted)
+            disposed_rounds = disposed_charge[1] if disposed_charge is not None else CONSERVATIVE_ROUND_CHARGE
+        custody_charge = None
+        if not raw_legacy_baseline:
+            if excluded:
                 continue
-            if not excluded:
-                history["history_counts_complete"] = False
-                history["doubtful_pass_ids"] = sorted({*history["doubtful_pass_ids"], pass_id})
-                history["tokens_complete"] = False
+            history["tokens_complete"] = False
+            custody_charge = _authenticated_terminal_custody_charge(orchestrator_root, state_dir, pass_id, persisted)
+            if not isinstance(receipt, dict) or custody_charge is None:
+                if custody_charge is None:
+                    # Missing token telemetry alone does not add a round to a known receipt.
+                    if (
+                        not isinstance(receipt, dict)
+                        or _terminal_error_or_refusal(persisted)
+                        or _terminal_question_count_unknown(persisted)
+                    ):
+                        disposed_rounds = max(disposed_rounds, CONSERVATIVE_ROUND_CHARGE)
+                    history["history_counts_complete"] = False
+                    history["doubtful_pass_ids"] = sorted({*history["doubtful_pass_ids"], pass_id})
+                else:
+                    disposed_rounds = max(disposed_rounds, custody_charge["rounds"])
                 history["pass_ids"].append(pass_id)
                 history["rounds"] += disposed_rounds
-            continue
+                continue
+            # The attested charge restores local receipt history with token usage still incomplete.
+            tokens = {}
         stored_counts, _counts_parsed = _receipt_counts(receipt)
         stored_routes = receipt.get("routing_history")
         stored = (pass_id, stored_counts, stored_routes if isinstance(stored_routes, list) else [])
@@ -9856,18 +10090,12 @@ def _fold_terminal_receipt_records(
         own: tuple[dict[str, int], list[dict[str, Any]], bool] | None = None
         if "pass_history" in receipt:
             local = receipt["pass_history"]
-            local_routes = local.get("routing_history") if isinstance(local, dict) else None
-            if (
-                isinstance(local, dict)
-                and isinstance(local_routes, list)
-                and all(isinstance(item, dict) for item in local_routes)
-            ):
-                counts_known = all(_receipt_count_known(local.get(key)) for key in _RECEIPT_COUNT_KEYS)
-                local_counts = {
-                    key: int(local[key]) if _receipt_count_known(local.get(key)) else 0 for key in _RECEIPT_COUNT_KEYS
-                }
-                local_complete = counts_known and local.get("counts_complete", True) is True
-                if counts_known and local.get("counts_complete") is False:
+            own = _pass_history_facts(local)
+            if own is not None:
+                local_counts, local_routes, local_complete = own
+                if local.get("counts_complete") is False and all(
+                    _receipt_count_known(local.get(key)) for key in _RECEIPT_COUNT_KEYS
+                ):
                     started_turns = _authenticated_interrupted_turn_count(
                         persisted,
                         result,
@@ -9882,13 +10110,7 @@ def _fold_terminal_receipt_records(
                         local_counts["turns"] = started_turns
                         local_complete = True
                         history["tokens_complete"] = False
-                route_turns = _route_turn_count(local_routes)
-                if local_routes and route_turns is not None and local_counts["turns"] != route_turns:
-                    local_complete = False
-                    local_counts["turns"] = route_turns
                 own = (local_counts, [dict(item) for item in local_routes], local_complete)
-            else:
-                history["tokens_complete"] = False
         elif "routing_history" not in receipt:
             # outcome_dispatch_receipt has always emitted routing_history. Sparse
             # abandoned-progress receipts are local, not cumulative snapshots.
@@ -9900,42 +10122,48 @@ def _fold_terminal_receipt_records(
         else:
             if not escalation_rows_read:
                 escalation_rows_read = True
-                try:
-                    escalation_rows = _escalation_receipt_rows(
-                        task_ref=task_ref,
-                        lane_id=lane_id,
-                        session=session,
-                        accepted_boundary=accepted_boundary,
-                        closed_pass_ids=closed_pass_ids,
-                    )
-                except (OSError, RuntimeError, sqlite3.Error) as exc:
-                    logger.warning("legacy receipt seeds unavailable for %s/%s: %s", task_ref, lane_id, exc)
-            seed = (
-                None
-                if escalation_rows is None
-                else _legacy_escalation_seed(
-                    escalation_rows, pass_id=pass_id, started_at=_history_timestamp(persisted.get("started_at"))
+                escalation_rows = _legacy_seed_rows(
+                    records, task_ref=task_ref, lane_id=lane_id, session=session, accepted_boundary=accepted_boundary
                 )
+            own = _legacy_pass_local_facts(
+                receipt,
+                stored_counts,
+                pass_id=pass_id,
+                persisted=persisted,
+                escalation_rows=escalation_rows,
+                earlier_receipts=earlier_receipts,
             )
-            if seed is not None:
-                progress = persisted.get("progress")
-                own = _legacy_pass_local_facts(
-                    receipt,
-                    stored_counts,
-                    seed=seed,
-                    earlier_receipts=earlier_receipts,
-                    execution_uncertain=(
-                        isinstance(progress, dict) and progress.get("model_call_in_flight") is not None
-                    )
-                    or _nonnegative_int(tokens.get("cumulative_total")) > 0,
-                )
-        if own is None or not own[2]:
-            # Unknown counts must not certify zero work. Keep supported routes,
-            # turns and token observations while refusing complete history.
-            history["history_counts_complete"] = False
+        reported_incomplete = result.get("history_complete") is False and _terminal_error_or_refusal(persisted)
+        if (
+            custody_charge is not None
+            or marked
+            or own is None
+            or not own[2]
+            or reported_incomplete
+            or _terminal_question_count_unknown(persisted)
+            or _has_retained_current_invocation_receipt(orchestrator_root, state_dir, pass_id, persisted)
+        ):
+            # Disposition can supply complete-looking counts. Require the retained
+            # receipt and attestation before letting those counts release the hold.
             history["tokens_complete"] = False
-            history["doubtful_pass_ids"] = sorted({*history["doubtful_pass_ids"], pass_id})
-        earlier_receipts.append(stored)
+            if custody_charge is None:
+                custody_charge = _authenticated_terminal_custody_charge(orchestrator_root, state_dir, pass_id, persisted)
+            if custody_charge is None:
+                disposed_rounds = max(disposed_rounds, CONSERVATIVE_ROUND_CHARGE)
+                history["history_counts_complete"] = False
+                history["doubtful_pass_ids"] = sorted({*history["doubtful_pass_ids"], pass_id})
+            else:
+                disposed_rounds = max(disposed_rounds, custody_charge["rounds"])
+                # Legacy raw baselines can omit earlier authenticated charges.
+                if not marked and (own is None or not own[2] or _legacy_cumulative(receipt)):
+                    # Fold the same local facts as a rewritten record while leaving the source bytes intact.
+                    normalized = _conservative_dispatch_receipt(receipt, custody_charge)
+                    if "pass_history" in normalized:
+                        own = _pass_history_facts(normalized["pass_history"])
+                    else:
+                        own = ({key: normalized.get(key, 0) for key in _RECEIPT_COUNT_KEYS}, [], True)
+        if raw_legacy_baseline:
+            earlier_receipts.append(stored)
         appended_routes: list[dict[str, Any]] = []
         if own is not None:
             own_counts, appended_routes, _counts_complete = own
@@ -10042,6 +10270,8 @@ def _persisted_producer_question_count(
     explicit redispatch reach the two-question escalation trigger.
     """
 
+    from .custody_disposition import CONSERVATIVE_PRODUCER_QUESTION_CHARGE, _terminal_question_count_unknown
+
     total = 0
     unknown_abandoned_pass_ids: list[str] = []
     records = _matching_terminal_passes(
@@ -10052,6 +10282,7 @@ def _persisted_producer_question_count(
         current_pass_id=current_pass_id,
         orchestrator_root=orchestrator_root,
     )
+    doubtful_pass_ids = set(records.doubtful_pass_ids)
     accepted_boundary = _latest_accepted_output_boundary(records)
     for completed_at, pass_id, persisted in records:
         if accepted_boundary is not None and completed_at <= accepted_boundary:
@@ -10061,26 +10292,35 @@ def _persisted_producer_question_count(
             continue
         # A CustodyDisposition crashed-pass charge is a floor the record's
         # own (possibly reduced) count can never lower.
-        disposed = _crashed_disposition_charge(persisted)
-        if disposed is not None:
-            total = max(total, disposed[0])
+        marked = _has_custody_disposition_marker(persisted)
+        unknown = _terminal_question_count_unknown(persisted)
+        if marked:
+            reported = _crashed_disposition_charge(persisted)
+            total = max(total, reported[0] if reported is not None else CONSERVATIVE_PRODUCER_QUESTION_CHARGE)
+        if marked or unknown or persisted.get("superseded_invocations"):
+            charge = _authenticated_terminal_custody_charge(orchestrator_root, state_dir, pass_id, persisted)
+            if charge is not None:
+                total = max(total, charge["producer_question_count"])
+            elif (
+                marked
+                or unknown
+                or _has_retained_current_invocation_receipt(orchestrator_root, state_dir, pass_id, persisted)
+            ):
+                total = max(total, CONSERVATIVE_PRODUCER_QUESTION_CHARGE)
+                doubtful_pass_ids.add(pass_id)
+                if unknown and not marked and persisted.get("status") == "abandoned":
+                    unknown_abandoned_pass_ids.append(pass_id)
+                if unknown:
+                    continue
         try:
             question_count = result.get("producer_question_count")
-            if (
-                disposed is None
-                and persisted.get("status") == "abandoned"
-                and (isinstance(question_count, bool) or not isinstance(question_count, int) or question_count < 0)
-                and result.get("question_count_escalation_emitted") is not True
-            ):
-                unknown_abandoned_pass_ids.append(pass_id)
-            else:
-                total = max(total, max(0, int(question_count or 0)))
+            total = max(total, max(0, int(question_count or 0)))
         except (TypeError, ValueError):
             continue
     return _HistoryCount(
         total,
-        complete=records.complete,
-        doubtful_pass_ids=records.doubtful_pass_ids,
+        complete=records.complete and not doubtful_pass_ids,
+        doubtful_pass_ids=tuple(sorted(doubtful_pass_ids)),
         abandoned_pass_ids=records.abandoned_pass_ids,
         unknown_abandoned_pass_ids=tuple(sorted(unknown_abandoned_pass_ids)),
     )
@@ -13662,7 +13902,6 @@ def run_offload_pass_engine(
             "lane_id": lane_id,
             "session": session,
             "terminal_at": terminal_at,
-            "result": result,
         }
         for key in ("job_id", "attempt"):
             if current_state.get(key) is not None:
@@ -13671,12 +13910,45 @@ def run_offload_pass_engine(
             # Keep the write-ahead marker visible after terminal publication so
             # receipt history can detect a call that never returned.
             terminal_state["progress"] = dict(progress_value)
-        if not write_pass_state(
-            resolved_state_dir,
-            resolved_pass_id,
-            terminal_state,
-            expected_invocation_token=publication_authority["invocation_token"],
-        ):
+
+        # The caller sees lineage doubt. The durable record distinguishes it
+        # from uncertainty in this pass, so each fold rechecks the original source.
+        inherited_history_only = False
+        if result.get("history_complete") is False:
+            receipt = result.get("dispatch_receipt")
+            local = _pass_history_facts(receipt.get("pass_history")) if isinstance(receipt, dict) else None
+            if local is not None and local[2]:
+                inherited_ceiling = (
+                    result.get("outcome") in _PREFLIGHT_HISTORY_OUTCOMES
+                    and persisted_escalation_history.get("history_counts_complete") is True
+                )
+                progress = progress_value if isinstance(progress_value, dict) else {}
+                pre_model_history_refusal = (
+                    result.get("failed_stage") == "history"
+                    and detached_completion_job_id is None
+                    and not pass_process_ran
+                    and not getattr(run_ctx, "current_process_ran", False)
+                    and not getattr(run_ctx, "cumulative_tokens", 0)
+                    and (progress_value is None or isinstance(progress_value, dict))
+                    and "model_call_in_flight" not in progress
+                    and progress.get("tokens_observed") is not True
+                    and progress.get("observed_tokens") in (None, 0)
+                    and not result.get("commit_landed")
+                    and not any(local[0].values())
+                    and not local[1]
+                )
+                inherited_history_only = inherited_ceiling or pre_model_history_refusal
+
+        def publish_terminal() -> bool:
+            stored_result = {**result, "history_complete": None} if inherited_history_only else result
+            return write_pass_state(
+                resolved_state_dir,
+                resolved_pass_id,
+                {**terminal_state, "result": stored_result},
+                expected_invocation_token=publication_authority["invocation_token"],
+            )
+
+        if not publish_terminal():
             return result
         if result.get("reason") == "abandoned_pass_question_count_unknown":
             unknown_pass_ids = result.get("abandoned_pass_question_count_unknown_pass_ids", ())
@@ -13752,12 +14024,7 @@ def run_offload_pass_engine(
         try:
             # Persist the spawn result too; the first terminal write remains
             # the ordering barrier observed by the detached sweep.
-            if not write_pass_state(
-                resolved_state_dir,
-                resolved_pass_id,
-                terminal_state,
-                expected_invocation_token=publication_authority["invocation_token"],
-            ):
+            if not publish_terminal():
                 return result
         except Exception as exc:  # noqa: BLE001 — telemetry failure cannot change pass outcome
             logger.warning(
@@ -13768,12 +14035,7 @@ def run_offload_pass_engine(
             )
         _attach_failure_prior_art(result)
         if "failure_prior_art" in result:
-            write_pass_state(
-                resolved_state_dir,
-                resolved_pass_id,
-                terminal_state,
-                expected_invocation_token=publication_authority["invocation_token"],
-            )
+            publish_terminal()
         return result
 
     def _execute_pass() -> dict[str, Any]:
@@ -14613,6 +14875,7 @@ def run_offload_pass_engine(
         history_counts_complete = (
             history_counts_complete and producer_question_count.complete and not unknown_question_pass_ids
         )
+        persisted_escalation_history["history_counts_complete"] = history_counts_complete
         persisted_escalation_history["history_complete"] = (
             persisted_escalation_history["history_complete"] and history_counts_complete
         )
@@ -17738,7 +18001,7 @@ def _complete_remote_pass_owned(
     persisted_selection_mapping = persisted_selection.to_mapping()
 
     def persist_terminal(
-        result: dict[str, Any], *, publish: bool = True, retain_custody: bool = False
+        result: dict[str, Any], *, publish: bool = True, retain_custody: bool = False, from_engine: bool = False
     ) -> dict[str, Any]:
         _completion_remaining()
         terminal = {
@@ -17769,6 +18032,22 @@ def _complete_remote_pass_owned(
         if publish:
             # ``publish=False`` finishes an already-published receipt whose approved
             # enrichment is bound to its exact bytes; those bytes are never rewritten.
+            stored_result = terminal
+            same_invocation = (
+                latest_pass_state.get("job_id") in (None, job_id)
+                and latest_pass_state.get("attempt") in (None, attempt)
+                and latest_pass_state.get("invocation_token") == pass_state.get("invocation_token")
+            )
+            if (
+                from_engine
+                and same_invocation
+                and result.get("history_complete") is False
+                and latest_pass_state.get("status") == "done"
+                and latest_pass_state.get("job_id") == job_id
+                and _engine_terminal_assessment_matches(latest_pass_state.get("result"), result)
+            ):
+                # Retain the engine's durable history assessment while adding collection metadata.
+                stored_result = {**terminal, "history_complete": None}
             terminal_pass_state = {
                 **latest_pass_state,
                 "status": "done",
@@ -17777,14 +18056,19 @@ def _complete_remote_pass_owned(
                 "job_id": job_id,
                 "attempt": attempt,
                 "remote_exec_selection": latest_pass_state.get("remote_exec_selection") or persisted_selection_mapping,
-                "result": terminal,
+                "result": stored_result,
                 **(
                     {"custody_hold": {**latest_pass_state["custody_hold"], "active": retain_custody}}
                     if isinstance(latest_pass_state.get("custody_hold"), dict)
                     else {}
                 ),
             }
-            if not write_pass_state(resolved_state_dir, pass_id, terminal_pass_state):
+            if (from_engine and not same_invocation) or not write_pass_state(
+                resolved_state_dir,
+                pass_id,
+                terminal_pass_state,
+                expected_record=latest_pass_state if from_engine else None,
+            ):
                 # A refused publication is still open custody. In particular,
                 # the reconciler must release, rather than finalize, its claim.
                 return {
@@ -18781,4 +19065,4 @@ def _complete_remote_pass_owned(
             "ceremony_status": "failed",
             "findings": [],
         }
-    return persist_terminal(result)
+    return persist_terminal(result, from_engine=True)

@@ -11,6 +11,7 @@ import re
 import stat
 import sys
 import uuid
+from collections.abc import Collection, Iterable
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
@@ -25,13 +26,32 @@ from workbay_bootstrap.harnesses import (
     PLUGIN_MARKETPLACE_NAME,
     PLUGIN_SELECTOR,
 )
+from workbay_bootstrap.permission_policy import (
+    CORE_MCP_SERVERS,
+    PermissionRule,
+    SemanticPermissionPolicy,
+    SemanticPermissionPolicyError,
+    compile_policy_to_claude_dict,
+    compile_rule_to_claude,
+    discover_permission_policy_fragments,
+    load_permission_policy,
+    merge_permission_policies,
+    parse_claude_rule_string,
+    validate_semantic_rule,
+)
 
 if TYPE_CHECKING:
     from workbay_protocol.bootstrap import PluginOverrideManifest
 
 CLAUDE_SETTINGS_LOCAL_PATH = Path(".claude") / "settings.local.json"
 CLAUDE_SETTINGS_HOOKS_PATH = Path(".claude") / "settings.hooks.json"
+# Legacy Claude-only policy location. The semantic ``schema: 2`` policy at
+# ``config/permissions/policy.json`` is preferred; ``permission_policy`` falls
+# back to this path for clones that predate it.
 CLAUDE_PERMISSIONS_POLICY_REL = Path("config/claude-permissions/policy.json")
+# Target-repo MCP registrations that opt optional/fragment server rules in.
+MCP_JSON_PATH = Path(".mcp.json")
+_CODEBASE_GRAPH_MCP = "codebase-graph-mcp"
 MANAGED_BY = "workbay-bootstrap"
 MANAGED_TOP_LEVEL_KEYS = frozenset(
     {
@@ -63,7 +83,9 @@ SHARED_CONSUMER_TOP_LEVEL_KEYS = frozenset(_SHARED_CONSUMER_VALUE_VALIDATORS)
 # Bootstrap validates/renders these independently of the strict plugin model.
 # Keep literal copies in the standalone generator and harness checker: the
 # overlay clone can run with an older installed workbay_protocol.
-BOOTSTRAP_SEPARATED_OVERRIDE_COMPONENTS = frozenset({"claude_permissions", "claude_settings_shared"})
+# ``permissions`` is the canonical harness-neutral component; ``claude_permissions``
+# remains its validated Claude-string alias.
+BOOTSTRAP_SEPARATED_OVERRIDE_COMPONENTS = frozenset({"permissions", "claude_permissions", "claude_settings_shared"})
 GENERATOR_SCRIPT = "scripts/generate_agent_workflows.py"
 PLUGIN_OVERRIDE_MANIFEST = "overrides.yaml"
 
@@ -82,6 +104,16 @@ class LoadedPluginOverrideManifest:
     @property
     def claude_permissions(self) -> dict[str, list[dict[str, Any]]]:
         return self.separated_components.get("claude_permissions", {"add": [], "remove": []})
+
+    @property
+    def permissions(self) -> dict[str, list[dict[str, Any]]]:
+        """The canonical ``components.permissions`` declaration, as validated.
+
+        ``add`` holds semantic ``schema: 2`` rule objects and/or Claude-string
+        rule objects; ``remove`` holds ``{"id", "why"}`` and/or ``{"rule", "why"}``
+        requests. Ids resolve against the policy at render time.
+        """
+        return self.separated_components.get("permissions", {"add": [], "remove": []})
 
     def to_payload(self) -> dict[str, Any]:
         if self.manifest is None:
@@ -150,7 +182,12 @@ def _validate_permission_rule(rule: Any, *, context: str) -> dict[str, Any]:
     why = rule.get("why")
     if not isinstance(name, str) or not name.strip():
         raise ValueError(f"{context}.rule must be a nonempty string")
-    if effect not in {"deny", "ask", "allow"}:
+    if name != name.strip():
+        # Claude matches rules verbatim: a padded deny never restricts, and a
+        # padded allow would slip past prefix-based validators.
+        raise ValueError(f"{context}.rule {name!r} must not have leading or trailing whitespace")
+    # Type first: a YAML list value (``effect: [allow]``) is unhashable.
+    if not isinstance(effect, str) or effect not in {"deny", "ask", "allow"}:
         raise ValueError(f"{context}.effect must be deny, ask, or allow")
     if not isinstance(canon, list) or not canon or any(not isinstance(cite, str) or not cite.strip() for cite in canon):
         raise ValueError(f"{context}.canon must be a nonempty list of citations")
@@ -166,29 +203,128 @@ def _validate_permission_rule(rule: Any, *, context: str) -> dict[str, Any]:
     }
 
 
-def _load_claude_permission_policy(clone: Path) -> dict[str, Any]:
-    try:
-        policy_path = _resolve_existing_in_clone(clone, CLAUDE_PERMISSIONS_POLICY_REL.as_posix())
-    except FileNotFoundError:
-        # Bootstrap's installed workbay-system package ships the same payload
-        # and covers clone fixtures or older consumer clones that predate this
-        # managed setting.
-        from workbay_system import data_root
+def _requested_mcp_servers(enabled_mcp_servers: Iterable[str]) -> frozenset[str]:
+    # A bare string would iterate as characters; a mapping (such as a resolved
+    # MCP server spec table) contributes its keys.
+    if isinstance(enabled_mcp_servers, (str, bytes)) or not isinstance(enabled_mcp_servers, Iterable):
+        raise TypeError(
+            f"enabled_mcp_servers must be a collection of MCP server names, not {type(enabled_mcp_servers).__name__}"
+        )
+    names = frozenset(enabled_mcp_servers)
+    if any(not isinstance(name, str) for name in names):
+        raise TypeError("enabled_mcp_servers entries must be strings")
+    return names
 
-        policy_path = data_root() / CLAUDE_PERMISSIONS_POLICY_REL
-    policy = json.loads(policy_path.read_text())
-    if not isinstance(policy, dict) or policy.get("schema") != 1:
-        raise ValueError(f"{policy_path} must use Claude permission schema 1")
-    rules = policy.get("rules")
-    if not isinstance(rules, list) or not rules:
-        raise ValueError(f"{policy_path} must contain a nonempty rules list")
-    validated = [
-        _validate_permission_rule(rule, context=f"{policy_path} rules[{index}]") for index, rule in enumerate(rules)
-    ]
-    names = [rule["rule"] for rule in validated]
-    if len(names) != len(set(names)):
-        raise ValueError(f"{policy_path} contains duplicate rule names")
-    return {"schema": 1, "rules": validated}
+
+def _resolve_permission_policy(
+    clone: Path,
+    enabled_mcp_servers: Iterable[str] | None,
+) -> tuple[SemanticPermissionPolicy, frozenset[str]]:
+    """Load the permission policy for ``clone`` and choose the MCP servers to project.
+
+    The loader prefers the semantic ``config/permissions/policy.json``
+    (``schema: 2``) and falls back to the legacy Claude ``schema: 1`` policy,
+    in the clone and then in the installed workbay-system payload.
+
+    ``None`` projects only :data:`CORE_MCP_SERVERS`, which is exactly the legacy
+    Claude baseline. Otherwise the core servers are always projected, plus each
+    requested server the policy governs. A requested server the base policy
+    does not govern opts in to installed ``workbay.permission_policies``
+    fragments. Server names are never hardcoded here: optional packages are
+    discovered through their entry points alone.
+
+    Installed fragments are consulted only when some requested server lies
+    outside the base policy; a core- or optional-only registration (and
+    ``None``) never runs entry-point providers. Whenever they are consulted,
+    every installed fragment is discovered and validated together against the
+    base policy exactly as
+    ``load_permission_policy(..., include_installed_fragments=True)`` does, so
+    a conflicting or unsafe fragment fails closed even when its own server is
+    not requested. Only fragments governing a requested server are merged
+    into the projection: a fragment's shell and file rules carry no server, so
+    merging every fragment would let an installed but unregistered package's
+    rules reach a repository that never opted in to it.
+
+    Every policy validation failure surfaces as :class:`ClaudePermissionError`.
+    """
+    try:
+        base = load_permission_policy(clone)
+        if enabled_mcp_servers is None:
+            return base, CORE_MCP_SERVERS
+        requested = _requested_mcp_servers(enabled_mcp_servers)
+        policy = base
+        if requested - base.mcp_servers():
+            fragments = discover_permission_policy_fragments()
+            # Validation only: every installed fragment must merge cleanly.
+            merge_permission_policies(base, fragments)
+            selected = [fragment for fragment in fragments if requested & fragment.mcp_servers()]
+            if selected:
+                policy = merge_permission_policies(base, selected)
+    except SemanticPermissionPolicyError as exc:
+        raise ClaudePermissionError(str(exc)) from exc
+    return policy, CORE_MCP_SERVERS | (requested & policy.mcp_servers())
+
+
+def _compile_claude_permission_policy(
+    policy: SemanticPermissionPolicy,
+    enabled_mcp_servers: frozenset[str],
+) -> dict[str, Any]:
+    try:
+        return compile_policy_to_claude_dict(policy, enabled_mcp_servers=enabled_mcp_servers)
+    except SemanticPermissionPolicyError as exc:
+        raise ClaudePermissionError(str(exc)) from exc
+
+
+def _load_claude_permission_policy(
+    clone: Path,
+    *,
+    enabled_mcp_servers: Collection[str] | None = None,
+) -> dict[str, Any]:
+    """Return the Claude ``schema: 1`` projection of the clone's permission policy.
+
+    See :func:`_resolve_permission_policy` for how ``enabled_mcp_servers``
+    selects the projected MCP servers.
+    """
+    policy, enabled = _resolve_permission_policy(clone, enabled_mcp_servers)
+    return _compile_claude_permission_policy(policy, enabled)
+
+
+def _read_json_object(path: Path) -> dict[str, Any] | None:
+    try:
+        if not path.is_file():
+            return None
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return document if isinstance(document, dict) else None
+
+
+def registered_mcp_servers(target: Path) -> frozenset[str]:
+    """Return the MCP server names the target repository registers.
+
+    Sources are the bootstrap ledger (``mcp_servers``, plus
+    ``codebase_graph_enabled: true``) and the project ``.mcp.json``
+    (``mcpServers`` keys). Unreadable or malformed files contribute nothing.
+    That is safe because a name only selects rules the trusted permission
+    policy already defines for that server: missing evidence falls back to
+    the core baseline.
+    """
+    from workbay_protocol import BOOTSTRAP_MANIFEST_NAME
+
+    names: set[str] = set()
+    ledger = _read_json_object(target / BOOTSTRAP_MANIFEST_NAME)
+    if ledger is not None:
+        declared = ledger.get("mcp_servers")
+        if isinstance(declared, (list, dict)):
+            names.update(name for name in declared if isinstance(name, str))
+        if ledger.get("codebase_graph_enabled") is True:
+            names.add(_CODEBASE_GRAPH_MCP)
+    mcp_json = _read_json_object(target / MCP_JSON_PATH)
+    if mcp_json is not None:
+        servers = mcp_json.get("mcpServers")
+        if isinstance(servers, dict):
+            names.update(name for name in servers if isinstance(name, str))
+    return frozenset(names)
 
 
 def _validate_claude_permission_overrides(
@@ -208,11 +344,12 @@ def _validate_claude_permission_overrides(
     if not isinstance(additions, list) or not isinstance(removals, list):
         raise ClaudePermissionError(f"{manifest_path} permission add and remove must be lists")
     validated_additions = [
-        _validate_permission_rule(item, context=f"{manifest_path} add[{index}]") for index, item in enumerate(additions)
+        _validate_claude_string_addition(item, context=f"{manifest_path} components.claude_permissions.add[{index}]")
+        for index, item in enumerate(additions)
     ]
     validated_removals: list[dict[str, Any]] = []
     for index, item in enumerate(removals):
-        context = f"{manifest_path} remove[{index}]"
+        context = f"{manifest_path} components.claude_permissions.remove[{index}]"
         if not isinstance(item, dict):
             raise ClaudePermissionError(f"{context} must be an object")
         name = item.get("rule")
@@ -228,6 +365,266 @@ def _validate_claude_permission_overrides(
     if len(removal_names) != len(set(removal_names)):
         raise ClaudePermissionError(f"{manifest_path} contains duplicate permission removals")
     return {"add": validated_additions, "remove": validated_removals}
+
+
+_MCP_RULE_PREFIX = "mcp__"
+_MCP_RULE_SEPARATOR = "__"
+_RULE_GLOB_CHARS = frozenset("*?[")
+
+
+def _broad_mcp_allow_problem(rule: str) -> str | None:
+    """Return why a Claude allow rule grants more than one MCP tool, if it does.
+
+    Claude reads ``mcp__<server>`` (no tool) as every tool of that server, and
+    glob characters in the server or tool widen the grant the same way.
+    """
+    if not rule.startswith(_MCP_RULE_PREFIX):
+        return None
+    server, separator, tool = rule[len(_MCP_RULE_PREFIX) :].partition(_MCP_RULE_SEPARATOR)
+    if not separator or not server or not tool:
+        return f"allow rule {rule!r} must name exactly one tool as mcp__<server>__<tool>"
+    if any(char in _RULE_GLOB_CHARS for char in rule):
+        return f"allow rule {rule!r} is an MCP wildcard; MCP allow rules must name exactly one tool"
+    return None
+
+
+# Fixed id for validation-only semantic parses, so a problem never depends on
+# the id a Claude rule string would derive.
+_ALLOW_CHECK_RULE_ID = "claude-allow-check"
+_ALLOW_CHECK_CANON = ("Effective Claude allow validation",)
+_ALLOW_CHECK_WHY = "Every effective Claude allow passes the semantic allow validators."
+# Claude tools whose allow rules the semantic policy expresses. A bare name
+# (``Bash``, ``Read``) grants every command or path, so it must parse too.
+_SEMANTIC_ALLOW_TOOL_RE = re.compile(r"(?:Bash|Read|Write|Edit)(?![A-Za-z0-9_])")
+
+
+def _semantic_allow_problem(
+    rule: str,
+    *,
+    canon: Iterable[str] = _ALLOW_CHECK_CANON,
+    why: str = _ALLOW_CHECK_WHY,
+) -> str | None:
+    """Return why the semantic policy refuses ``rule`` as an allow, if it does.
+
+    Runs :func:`permission_policy.parse_claude_rule_string`, so an allow gets
+    exactly the validators a ``schema: 2`` rule gets: no WorkBay action verb
+    (whole pattern or any leading-token prefix), no wildcard or ``VAR=value``
+    override outside registered query wildcards, file grants rooted under a
+    concrete repo directory with no ``..`` segment, one exact MCP tool, and
+    no unsupported Claude tool.
+    """
+    try:
+        parse_claude_rule_string(
+            rule,
+            effect="allow",
+            canon=tuple(canon),
+            why=why,
+            rule_id=_ALLOW_CHECK_RULE_ID,
+            context="allow",
+        )
+    except SemanticPermissionPolicyError as exc:
+        problem = (exc.problem or str(exc)).removeprefix(f"rule {_ALLOW_CHECK_RULE_ID!r}: ")
+        return f"allow rule {rule!r} violates the semantic permission policy: {problem}"
+    return None
+
+
+def _effective_allow_problem(rule: str) -> str | None:
+    """Return why an effective Claude allow rule is unsafe, if it is.
+
+    Applies to every allow the render emits, whether it comes from the
+    policy, an override addition, or the tracked document's carry-forward.
+    The rule may not carry surrounding whitespace, an MCP allow must name
+    exactly one tool, and every allow the semantic policy can express
+    (``Bash``/``Read``/``Write``/``Edit``, bare or with an argument) must pass
+    :func:`_semantic_allow_problem`. Allows for other Claude tools (such as
+    ``WebFetch(...)``) are outside the semantic policy and pass through.
+    """
+    if rule != rule.strip():
+        return f"allow rule {rule!r} must not have leading or trailing whitespace"
+    if rule.startswith(_MCP_RULE_PREFIX):
+        return _broad_mcp_allow_problem(rule)
+    if _SEMANTIC_ALLOW_TOOL_RE.match(rule):
+        return _semantic_allow_problem(rule)
+    return None
+
+
+def _validate_claude_string_addition(item: Any, *, context: str) -> dict[str, Any]:
+    """Validate one Claude-string rule added by ``permissions`` or ``claude_permissions``.
+
+    Both components share this path, so an addition is accepted or refused
+    identically wherever it is declared. Deny and ask rules keep full Claude
+    rule freedom. An allow must be a rule the semantic policy can express and
+    must pass its allow validators (see :func:`_semantic_allow_problem`); a
+    broad MCP grant is reported as such first.
+    """
+    try:
+        rule = _validate_permission_rule(item, context=context)
+    except ValueError as exc:
+        raise ClaudePermissionError(str(exc)) from exc
+    if rule["effect"] == "allow":
+        problem = _broad_mcp_allow_problem(rule["rule"]) or _semantic_allow_problem(
+            rule["rule"], canon=rule["canon"], why=rule["why"]
+        )
+        if problem is not None:
+            raise ClaudePermissionError(f"{context} {problem}")
+    return rule
+
+
+def _lower_semantic_rule(rule: PermissionRule) -> dict[str, Any]:
+    return {
+        "rule": compile_rule_to_claude(rule),
+        "effect": rule.effect,
+        "canon": list(rule.canon),
+        "why": rule.why,
+    }
+
+
+def _lower_permission_addition(item: dict[str, Any], *, context: str) -> dict[str, Any]:
+    """Lower one validated ``components.permissions`` addition to a Claude rule dict."""
+    if "kind" not in item:
+        return dict(item)
+    try:
+        return _lower_semantic_rule(validate_semantic_rule(item, context=context))
+    except SemanticPermissionPolicyError as exc:
+        raise ClaudePermissionError(str(exc)) from exc
+
+
+def _validate_permissions_component(
+    declared: Any,
+    *,
+    manifest_path: Path,
+) -> dict[str, list[dict[str, Any]]]:
+    """Validate canonical ``components.permissions``.
+
+    ``add`` takes semantic ``schema: 2`` rule objects (identified by ``kind``)
+    or Claude-string rule objects (``rule``/``effect``/``canon``/``why``). A
+    Claude-string allow passes the same semantic allow validators as a
+    semantic rule (see :func:`_validate_claude_string_addition`), exactly as
+    in the ``claude_permissions`` alias.
+    ``remove`` takes ``{"id", "why"}`` naming a semantic policy rule id or
+    ``{"rule", "why"}`` naming a compiled Claude rule string. The declared shape
+    is retained so the manifest round-trips; lowering happens at render time.
+    """
+    context = f"{manifest_path} components.permissions"
+    if not isinstance(declared, dict):
+        raise ClaudePermissionError(f"{context} must be a mapping")
+    unknown = set(declared) - {"add", "remove"}
+    if unknown:
+        raise ClaudePermissionError(f"{context} has unknown fields: {', '.join(sorted(map(str, unknown)))}")
+    additions = declared.get("add", [])
+    removals = declared.get("remove", [])
+    if not isinstance(additions, list) or not isinstance(removals, list):
+        raise ClaudePermissionError(f"{context} add and remove must be lists")
+
+    validated_additions: list[dict[str, Any]] = []
+    semantic_ids: set[str] = set()
+    for index, item in enumerate(additions):
+        item_context = f"{context}.add[{index}]"
+        if isinstance(item, dict) and "kind" in item:
+            try:
+                rule = validate_semantic_rule(item, context=item_context)
+            except SemanticPermissionPolicyError as exc:
+                raise ClaudePermissionError(str(exc)) from exc
+            if rule.id in semantic_ids:
+                raise ClaudePermissionError(f"{item_context} repeats rule id {rule.id!r}")
+            semantic_ids.add(rule.id)
+            # Keep the declared object (validated as exactly the rule fields)
+            # so rewriting overrides.yaml preserves the consumer's key order.
+            validated_additions.append(deepcopy(item))
+            continue
+        validated_additions.append(_validate_claude_string_addition(item, context=item_context))
+
+    validated_removals: list[dict[str, Any]] = []
+    for index, item in enumerate(removals):
+        item_context = f"{context}.remove[{index}]"
+        if not isinstance(item, dict):
+            raise ClaudePermissionError(f"{item_context} must be an object")
+        why = item.get("why")
+        if not isinstance(why, str) or not why.strip():
+            raise ClaudePermissionError(f"{item_context}.why is required to remove a policy rule")
+        keys = set(item) - {"why"}
+        if keys not in ({"id"}, {"rule"}):
+            raise ClaudePermissionError(f"{item_context} accepts exactly one of id or rule, plus why")
+        (key,) = keys
+        value = item[key]
+        if not isinstance(value, str) or not value.strip():
+            raise ClaudePermissionError(f"{item_context}.{key} must be a nonempty string")
+        validated_removals.append({key: value, "why": why})
+    removal_keys = [(key, value) for item in validated_removals for key, value in item.items() if key != "why"]
+    if len(removal_keys) != len(set(removal_keys)):
+        raise ClaudePermissionError(f"{manifest_path} components.permissions contains duplicate permission removals")
+    return {"add": validated_additions, "remove": validated_removals}
+
+
+def _reject_conflicting_permission_components(
+    canonical_rules: Iterable[str],
+    alias: dict[str, list[dict[str, Any]]],
+    *,
+    where: str,
+) -> None:
+    """Refuse a Claude rule declared by both ``permissions`` and ``claude_permissions``.
+
+    Each rule has one owning declaration, so an add cannot be cancelled,
+    duplicated, or re-scoped from the other component.
+    """
+    alias_rules = {item["rule"] for item in (*alias["add"], *alias["remove"])}
+    conflicts = sorted(set(canonical_rules) & alias_rules)
+    if conflicts:
+        raise ClaudePermissionError(
+            f"{where} components.permissions and components.claude_permissions both declare "
+            f"{', '.join(map(repr, conflicts))}; declare each rule in exactly one component"
+        )
+
+
+def _effective_permission_overrides(
+    loaded: LoadedPluginOverrideManifest,
+    policy: SemanticPermissionPolicy,
+    projected_rules: list[dict[str, Any]],
+) -> dict[str, list[dict[str, Any]]]:
+    """Merge canonical ``components.permissions`` into the ``claude_permissions`` alias shape.
+
+    Semantic additions lower to Claude rule dicts and ``id`` removals resolve
+    against the loaded policy. Removing a rule that the loaded policy defines
+    but this repository does not project (its MCP server is not registered)
+    is inert. Alias entries keep their position ahead of canonical ones, so a
+    consumer's existing alias render is unchanged by new canonical entries.
+    """
+    canonical = loaded.permissions
+    alias = loaded.claude_permissions
+    where = "overrides.yaml"
+    additions = [
+        _lower_permission_addition(item, context=f"{where} components.permissions.add[{index}]")
+        for index, item in enumerate(canonical["add"])
+    ]
+    rules_by_id = policy.by_id()
+    removals: list[dict[str, Any]] = []
+    for index, request in enumerate(canonical["remove"]):
+        if "id" in request:
+            rule = rules_by_id.get(request["id"])
+            if rule is None:
+                raise ClaudePermissionError(
+                    f"{where} components.permissions.remove[{index}] id {request['id']!r} is not a policy rule id"
+                )
+            name = compile_rule_to_claude(rule)
+        else:
+            name = request["rule"]
+        removals.append({"rule": name, "why": request["why"]})
+    removal_names = [item["rule"] for item in removals]
+    if len(removal_names) != len(set(removal_names)):
+        raise ClaudePermissionError(f"{where} components.permissions contains duplicate permission removals")
+    _reject_conflicting_permission_components(
+        (item["rule"] for item in (*additions, *removals)),
+        alias,
+        where=where,
+    )
+    loaded_names = {compile_rule_to_claude(rule) for rule in policy.rules}
+    projected_names = {rule["rule"] for rule in projected_rules}
+    effective_removals = [
+        item
+        for item in (*alias["remove"], *removals)
+        if item["rule"] in projected_names or item["rule"] not in loaded_names
+    ]
+    return {"add": [*alias["add"], *additions], "remove": effective_removals}
 
 
 def load_plugin_override_manifest(
@@ -247,9 +644,28 @@ def load_plugin_override_manifest(
     if not isinstance(components, dict):
         raise ValueError(f"{manifest_path} components must be a mapping")
     separated_components: dict[str, Any] = {}
+    if "permissions" in components:
+        separated_components["permissions"] = _validate_permissions_component(
+            components["permissions"], manifest_path=manifest_path
+        )
     if "claude_permissions" in components:
         separated_components["claude_permissions"] = _validate_claude_permission_overrides(
             components["claude_permissions"], manifest_path=manifest_path
+        )
+    if "permissions" in separated_components and "claude_permissions" in separated_components:
+        # Id removals resolve against the policy at render time; everything
+        # else is comparable now, so a conflicting manifest fails on load.
+        canonical = separated_components["permissions"]
+        _reject_conflicting_permission_components(
+            (
+                *(
+                    _lower_permission_addition(item, context=f"{manifest_path} components.permissions.add")["rule"]
+                    for item in canonical["add"]
+                ),
+                *(item["rule"] for item in canonical["remove"] if "rule" in item),
+            ),
+            separated_components["claude_permissions"],
+            where=str(manifest_path),
         )
     if "claude_settings_shared" in components:
         shared = components["claude_settings_shared"]
@@ -285,23 +701,34 @@ def _permission_pattern_shadows(allow_rule: str, restricted_rule: str) -> bool:
 
 
 def _validate_command_executing_allow_rules(allow_rules: list[str]) -> None:
+    """Refuse any unsafe effective allow rule, whatever its source.
+
+    Runs on the final allow list, so policy rules, override additions, and
+    allows carried over from the tracked document are all held to the same
+    bar: command wildcards and ``VAR=value`` overrides first (outside
+    registered WorkBay query wildcards), then :func:`_effective_allow_problem`
+    (WorkBay action verbs, file rooting, broad MCP grants, whitespace).
+    """
     from workbay_bootstrap.permission_audit import is_allowed_workbay_query_wildcard_rule
 
     for name in allow_rules:
-        if not name.startswith("Bash(") or not name.endswith(")"):
-            continue
-        command = name[len("Bash(") : -1]
-        tokens = command.split()
-        has_make_variable_override = any(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", token) for token in tokens)
-        # fnmatch honours *, ?, and bracket classes even inside shell quotes
-        # or after backslashes. Reject every class opener, including malformed
-        # classes and literal bracket escapes, to keep exact grants fail-closed.
-        if any(marker in command for marker in "*?[") or has_make_variable_override:
-            if not has_make_variable_override and is_allowed_workbay_query_wildcard_rule(name):
-                continue
-            raise ClaudePermissionError(
-                f"claude permission effective allow rule {name!r} admits a wildcard argument or command variable override"
-            )
+        if name.startswith("Bash(") and name.endswith(")"):
+            command = name[len("Bash(") : -1]
+            tokens = command.split()
+            has_make_variable_override = any(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", token) for token in tokens)
+            # fnmatch honours *, ?, and bracket classes even inside shell quotes
+            # or after backslashes. Reject every class opener, including malformed
+            # classes and literal bracket escapes, to keep exact grants fail-closed.
+            if (any(marker in command for marker in "*?[") or has_make_variable_override) and (
+                has_make_variable_override or not is_allowed_workbay_query_wildcard_rule(name)
+            ):
+                raise ClaudePermissionError(
+                    f"claude permission effective allow rule {name!r} admits a wildcard argument or command "
+                    "variable override"
+                )
+        problem = _effective_allow_problem(name)
+        if problem is not None:
+            raise ClaudePermissionError(f"claude permission effective {problem}")
 
 
 def _migrate_legacy_managed_allows(
@@ -331,7 +758,18 @@ def _render_claude_permissions(
     policy: dict[str, Any],
     existing_permissions: Any,
     overrides: dict[str, list[dict[str, Any]]],
+    *,
+    unprojected_rules: Collection[str] = frozenset(),
 ) -> tuple[dict[str, list[str]], dict[str, Any] | None]:
+    """Render the managed ``permissions`` subtree and its audit block.
+
+    ``policy`` is the projected Claude ``schema: 1`` payload. Allows carried
+    over from ``existing_permissions`` (the tracked document) never resurrect
+    a policy rule: an effectively removed rule and every rule named in
+    ``unprojected_rules`` (rules the loaded policy defines for MCP servers
+    this repository does not register) are dropped from the carry-forward,
+    including rules a legacy ``make`` wildcard would migrate to.
+    """
     policy_rules = policy["rules"]
     rules_by_name = {rule["rule"]: rule for rule in policy_rules}
     removed: list[dict[str, Any]] = []
@@ -373,7 +811,9 @@ def _render_claude_permissions(
             not isinstance(rule, str) or not rule.strip() for rule in tracked_allow
         ):
             raise ValueError("tracked Claude permissions.allow must be a list of rules")
-        tracked_allow, migrated = _migrate_legacy_managed_allows(tracked_allow, policy_rules)
+        tracked_allow, migrated = _migrate_legacy_managed_allows(tracked_allow, rules)
+        retired = removal_names | set(unprojected_rules)
+        tracked_allow = [rule for rule in tracked_allow if rule not in retired]
     else:
         migrated = []
     allow_candidates.extend(tracked_allow)
@@ -489,14 +929,27 @@ def managed_claude_settings_document(
     existing: dict[str, Any] | None,
     *,
     override_root: Path | None = None,
+    enabled_mcp_servers: Collection[str] | None = None,
 ) -> dict[str, Any]:
+    """Render the managed ``.claude/settings.json`` document.
+
+    ``enabled_mcp_servers`` names the MCP servers registered for the target
+    repository; ``None`` projects only the core servers (the legacy baseline).
+    See :func:`_resolve_permission_policy`.
+    """
     hooks = render_managed_hooks(clone, override_root=override_root)
-    permission_policy = _load_claude_permission_policy(clone)
+    policy, enabled = _resolve_permission_policy(clone, enabled_mcp_servers)
+    permission_policy = _compile_claude_permission_policy(policy, enabled)
     overrides = load_plugin_override_manifest(override_root)
-    permission_overrides = overrides.claude_permissions
+    permission_overrides = _effective_permission_overrides(overrides, policy, permission_policy["rules"])
     existing_permissions = existing.get("permissions") if isinstance(existing, dict) else None
+    # Shell and file rules always project, so these are exactly the MCP rules
+    # of loaded-but-unregistered servers (such as an unregistered graph server).
+    unprojected_rules = {compile_rule_to_claude(rule) for rule in policy.rules} - {
+        rule["rule"] for rule in permission_policy["rules"]
+    }
     permissions, permission_audit = _render_claude_permissions(
-        permission_policy, existing_permissions, permission_overrides
+        permission_policy, existing_permissions, permission_overrides, unprojected_rules=unprojected_rules
     )
     preserve_enabled = None
     preserve_marketplaces = None
@@ -880,7 +1333,9 @@ def _settings_directory(target: Path, parents: tuple[str, ...], names: tuple[str
                     current = os.stat(component, dir_fd=fds[index], follow_symlinks=False)
                     opened = os.fstat(fds[index + 1])
                 except FileNotFoundError as exc:
-                    raise SidecarSymlinkRefusalError(f"Refusing changed Claude settings parent: {component_path}") from exc
+                    raise SidecarSymlinkRefusalError(
+                        f"Refusing changed Claude settings parent: {component_path}"
+                    ) from exc
                 except OSError as exc:
                     raise OSError(exc.errno, exc.strerror, str(component_path)) from exc
                 if (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino):
@@ -1025,12 +1480,15 @@ def preflight_validate_claude_settings(
     clone: Path,
     *,
     override_root: Path | None,
+    enabled_mcp_servers: Collection[str] | None = None,
 ) -> None:
     """Validate ``managed_claude_settings_document()`` in memory before any writes.
 
     Fails atomically on ``ClaudePermissionError`` or malformed existing
     ``.claude/settings.json`` before the install plan materializes agent
     workflows, plugin trees, or ``.claude/`` directories ([SECD-05]).
+    ``enabled_mcp_servers`` defaults to :func:`registered_mcp_servers` of
+    ``target``, matching :func:`write_wholesale_claude_settings`.
     """
     if not claude_generator_available(clone):
         return
@@ -1041,7 +1499,8 @@ def preflight_validate_claude_settings(
         if not isinstance(doc, dict):
             raise ValueError(f"{CLAUDE_SETTINGS_PATH.name} must contain a JSON object")
         existing_project = doc
-    managed_claude_settings_document(clone, existing_project, override_root=override_root)
+    servers = registered_mcp_servers(target) if enabled_mcp_servers is None else enabled_mcp_servers
+    managed_claude_settings_document(clone, existing_project, override_root=override_root, enabled_mcp_servers=servers)
 
 
 def write_wholesale_claude_settings(
@@ -1050,7 +1509,18 @@ def write_wholesale_claude_settings(
     *,
     override_root: Path | None,
     write_json: Any,
+    enabled_mcp_servers: Collection[str] | None = None,
 ) -> list[dict[str, Any]]:
+    """Write the managed Claude settings for ``target``.
+
+    Optional MCP server rules (such as ``codebase-graph-mcp`` or a
+    fragment-contributed server) are projected for the servers the target
+    registers in its bootstrap ledger or ``.mcp.json``; pass
+    ``enabled_mcp_servers`` to supply the selection explicitly instead (for
+    example before an install has written those files). The core servers are
+    always projected.
+    """
+    servers = registered_mcp_servers(target) if enabled_mcp_servers is None else enabled_mcp_servers
     # Retain the callback API, but all settings IO uses the pinned directory.
     with _claude_directory(target) as directory:
 
@@ -1065,7 +1535,9 @@ def write_wholesale_claude_settings(
 
         existing_project = read_document(CLAUDE_SETTINGS_PATH.name)
         existing_local = read_document(CLAUDE_SETTINGS_LOCAL_PATH.name)
-        managed = managed_claude_settings_document(clone, existing_project, override_root=override_root)
+        managed = managed_claude_settings_document(
+            clone, existing_project, override_root=override_root, enabled_mcp_servers=servers
+        )
         local_doc = migrate_residual_claude_settings(existing_project, managed, existing_local)
         entries: list[dict[str, Any]] = [_write_claude_file(directory, CLAUDE_SETTINGS_PATH.name, managed)]
         if local_doc is not None:
