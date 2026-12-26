@@ -8,7 +8,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 usage() {
   cat <<'EOF'
 Usage:
-  scripts/worktree-lane create --orchestrator-root ROOT --lane-id LANE [--branch BRANCH] [--worktree-path PATH] [--title TITLE] [--objective TEXT] [--owner-agent AGENT] [--status STATUS] [--notes TEXT] [--jit|--no-worktree|--materialize|--eager] [--dry-run]
+  scripts/worktree-lane create --orchestrator-root ROOT --lane-id LANE [--branch BRANCH] [--base REF] [--worktree-path PATH] [--title TITLE] [--objective TEXT] [--owner-agent AGENT] [--status STATUS] [--notes TEXT] [--jit|--no-worktree|--materialize|--eager] [--dry-run]
   scripts/worktree-lane brief --orchestrator-root ROOT --task-ref TASK --lane-id LANE --branch BRANCH --worktree-path PATH [--title TITLE] [--objective TEXT] [--owned-path PATH]... [--required-doc DOC]... [--test-command CMD]... [--non-goal TEXT]... [--definition TEXT]
   scripts/worktree-lane status --orchestrator-root ROOT [--task-ref TASK] [--lane-id LANE] [--worktree-path PATH]
   scripts/worktree-lane close --orchestrator-root ROOT --task-ref TASK --lane-id LANE [--worktree-path PATH] [--branch BRANCH] [--force] [--dry-run]
@@ -19,6 +19,7 @@ Notes:
   - create --status planned defers the branch and worktree until dispatch
   - --jit/--no-worktree requires --status planned
   - --materialize/--eager creates the worktree immediately
+  - eager creation uses --base, the manifest base, or the live task target branch in that order
   - status and report are intended to run from the worker worktree
   - close is intended to run from the orchestrator root
   - shared MCP state always lives under the orchestrator root
@@ -612,6 +613,70 @@ for ref in refs:
 PY
 }
 
+create_lane_defaults() {
+  local orchestrator_root="$1"
+  local lane_id="$2"
+  local state
+  local db="$orchestrator_root/.task-state/handoff.db"
+  if [ ! -e "$db" ] && [ ! -L "$db" ]; then
+    printf '\nHEAD\n'
+    return
+  fi
+  state="$(run_handoff_mcp "$orchestrator_root" "$orchestrator_root" state --sections identity)" || return 1
+
+  printf '%s' "$state" | "${PYTHON_CMD[@]}" -c '
+import json
+import re
+import sys
+from pathlib import Path
+
+root, lane_id = sys.argv[1:]
+
+def read_defaults():
+    state = json.load(sys.stdin)
+    parent = state.get("data", state)["active"]
+    if parent is None:
+        raise ValueError("handoff has no active parent task")
+
+    task_ref = parent["task_ref"]
+    if not task_ref or Path(task_ref).name != task_ref or len(task_ref.splitlines()) != 1:
+        raise ValueError("invalid parent task_ref")
+    target = (parent.get("target_branch") or "").strip().removeprefix("refs/heads/")
+    manifest_path = Path(root) / "config/lane-orchestration" / f"{task_ref}.json"
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        if manifest_path.is_symlink():
+            raise
+        manifest = {}
+    lane = manifest.get("lanes", {}).get(lane_id, {})
+    if "base_sha" in lane or "base_sha" in manifest:
+        pin = lane.get("base_sha", manifest.get("base_sha"))
+        if not isinstance(pin, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", pin.strip()):
+            raise ValueError(f"invalid base_sha in {manifest_path}")
+        return task_ref, pin.strip()
+
+    integration = manifest.get("integration_branch", target or "")
+    if isinstance(integration, list) and len(integration) == 1:
+        integration = integration[0]
+    if not isinstance(integration, str):
+        raise ValueError(f"expected a single integration_branch in {manifest_path}")
+    integration = integration.strip().removeprefix("refs/heads/")
+    if not integration and "integration_branch" not in manifest:
+        return task_ref, "HEAD"
+    if not integration or integration == "HEAD" or integration.startswith("refs/"):
+        raise ValueError(f"invalid integration branch {integration!r} for {task_ref}")
+    return task_ref, f"refs/heads/{integration}"
+
+try:
+    task, base = read_defaults()
+except (AttributeError, KeyError, OSError, TypeError, ValueError) as exc:
+    sys.exit(f"worktree-lane: cannot determine creation base ref: {exc}")
+print(task)
+print(base)
+' "$orchestrator_root" "$lane_id"
+}
+
 close_tip_has_pin_and_bundle() {
   local orchestrator_root="$1"
   local tip="$2"
@@ -768,6 +833,8 @@ case "$subcommand" in
     orchestrator_root=""
     lane_id=""
     branch=""
+    base_ref=""
+    task_ref=""
     worktree_path=""
     title=""
     objective=""
@@ -783,6 +850,11 @@ case "$subcommand" in
         --orchestrator-root) orchestrator_root="$2"; shift 2 ;;
         --lane-id) lane_id="$2"; shift 2 ;;
         --branch) branch="$2"; shift 2 ;;
+        --base)
+          [ "$#" -gt 1 ] && [ -n "$2" ] || die "--base requires a ref"
+          base_ref="$2"
+          shift 2
+          ;;
         --worktree-path) worktree_path="$2"; shift 2 ;;
         --title) title="$2"; shift 2 ;;
         --objective) objective="$2"; shift 2 ;;
@@ -806,6 +878,7 @@ case "$subcommand" in
     defer_worktree=0
     if [ "$status" = planned ] && [ "$materialize" -eq 0 ]; then
       defer_worktree=1
+      [ -z "$base_ref" ] || die "--base requires eager creation. Declare the JIT base in the lane manifest or use --materialize."
     fi
     orchestrator_root="$(cd "$orchestrator_root" && pwd)"
     [ -n "$branch" ] || branch="codex/${lane_id}"
@@ -879,14 +952,28 @@ sys.exit([line for line in matches[0] if line.startswith(b"branch ")] != [expect
       fi
     fi
 
+    if [ "$defer_worktree" -eq 0 ] && [ "$has_worktree" -eq 0 ]; then
+      if [ -z "$base_ref" ]; then
+        defaults="$(create_lane_defaults "$orchestrator_root" "$lane_id")" || die "unable to resolve a lane base ref. Supply --base <ref> or correct the task manifest."
+        task_ref="${defaults%%$'\n'*}"
+        base_ref="${defaults#*$'\n'}"
+        if [[ "$base_ref" == refs/heads/* ]]; then
+          git -C "$orchestrator_root" check-ref-format "$base_ref" || die "invalid integration base ref: $base_ref"
+        fi
+      fi
+      resolved_base="$(git -C "$orchestrator_root" rev-parse --verify --end-of-options "${base_ref}^{commit}" 2>/dev/null)" ||
+        die "base ref '$base_ref' does not resolve to a commit. Supply --base <ref> or correct the task manifest."
+      base_ref="$resolved_base"
+    fi
+
     if [ "$dry_run" -eq 1 ]; then
       if [ "$defer_worktree" -eq 1 ]; then
         printf '[dry-run] deferring git worktree add %s -b %s (JIT materialization at dispatch)\n' "$worktree_path" "$branch"
       else
-        cat <<EOF
-[dry-run] git -C $orchestrator_root worktree add $worktree_path -b $branch
-[dry-run] workbay-bootstrap adopt-worktree --target $worktree_path
-EOF
+        if [ "$has_worktree" -eq 0 ]; then
+          printf '[dry-run] git -C %s worktree add -q -b %s %s %s\n' "$orchestrator_root" "$branch" "$worktree_path" "$base_ref"
+        fi
+        printf '[dry-run] workbay-bootstrap adopt-worktree --target %s\n' "$worktree_path"
       fi
       printf '[dry-run] mcp-workbay-orchestrator lane-upsert for lane %s using shared state at %s/.task-state\n' "$lane_id" "$orchestrator_root"
       exit 0
@@ -894,7 +981,7 @@ EOF
 
     if [ "$defer_worktree" -eq 0 ]; then
       if [ "$has_worktree" -eq 0 ]; then
-        git -C "$orchestrator_root" worktree add -q -b "$branch" "$worktree_path"
+        git -C "$orchestrator_root" worktree add -q -b "$branch" "$worktree_path" "$base_ref"
         provision_root_venv "$orchestrator_root" "$worktree_path"
       fi
       workspace_root="$worktree_path"
@@ -904,6 +991,9 @@ EOF
     fi
 
     create_args=(lane-upsert --lane-id "$lane_id" --worktree-path "$worktree_path" --branch "$branch" --owner-agent "$owner_agent" --status "$status")
+    if [ -n "$task_ref" ]; then
+      create_args+=(--task-ref "$task_ref")
+    fi
     if [ -n "$title" ]; then
       create_args+=(--title "$title")
     fi

@@ -34,6 +34,8 @@ LEGACY_ATTACHED_KINDS = frozenset({"attached", "attached_sandbox", "legacy_attac
 BEFORE_SEND_RECLAIMED = "before_send_reclaimed"
 BEFORE_SEND_OWNER_CLOSED = "before_send_owner_closed"
 _RECLAIM_LOCK_WAIT_SECONDS = 5.0
+REFUSED_SUBMIT_CONTRADICTED = "refused_submit_contradicted"
+COLLECTION_LOCK_REFUSAL_REASON = "remote_collection_lock_unavailable"
 UNIT_DEAD_NO_RECEIPT = "unit_dead_no_receipt"
 _LOSS_CAUSE_BY_STATE = {"lost": "vm_reported_lost", UNIT_DEAD_NO_RECEIPT: UNIT_DEAD_NO_RECEIPT}
 REMOTE_JOB_LOSS_STATES = frozenset(_LOSS_CAUSE_BY_STATE)
@@ -51,6 +53,35 @@ _INVALID_WAKE_SAMPLE_BYTES = 256
 # Consumed prefixes are rewritten out only above this size (RES-07).
 WAKE_COMPACT_THRESHOLD_BYTES = 64 * 1024
 _UNDECODABLE_WAKE_ERRORS = (ContractError, TypeError, ValueError, RecursionError, UnicodeDecodeError)
+_PREPARE_STDERR_SCAN_CHARS = 4096
+_PREPARE_DETAIL_MAX_CHARS = 300
+_PREPARE_ANSI_CSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_PREPARE_DIAGNOSTIC = re.compile(
+    r"^(?:remote_agent:\s*)?(?:"
+    r"(?P<companion>config_missing(?: +scripts/vm/(?:host_reservation\.py|workbay-lane-queue\.timer))?)"
+    r"|(?P<reason>boundary_(?:runtime_missing|runtime_version_mismatch|protocol_incompatible|pin_conflicts_lane_source)"
+    r"|production_history_unavailable|production_context_runtime_missing|remote gate host not configured)"
+    r")(?=$|[ :,.])"
+)
+
+
+def _native_prepare_diagnostic(stderr: str | None) -> str:
+    """Summarize known native diagnostics without quoting arbitrary child output."""
+    sample = _PREPARE_ANSI_CSI.sub("", (stderr or "")[:_PREPARE_STDERR_SCAN_CHARS])
+    companions: dict[str, None] = {}
+    reason = ""
+    for raw_line in sample.splitlines():
+        printable = "".join(ch if ch.isprintable() else " " for ch in raw_line)
+        line = " ".join(printable.split())
+        match = _PREPARE_DIAGNOSTIC.match(line)
+        if match is not None:
+            if companion := match["companion"]:
+                companions[companion] = None
+            else:
+                reason = match["reason"]
+    if companions:
+        return ", ".join(companions) + ". Run workbay adopt-worktree."
+    return reason or ("unrecognized stderr omitted" if sample.strip() else "")
 
 
 def _is_lock_deadline(value: object) -> TypeGuard[int | float]:
@@ -476,10 +507,15 @@ class RemoteJobLedger:
              "--job-id", spec.job_id, "--job-attempt", str(spec.attempt), *command[2:]],
             cwd=str(self.submit_cwd), env=env, timeout=budget,
         )
-        if prepared.returncode or not all(
-            (launch.directory / name).is_file() for name in ("body", "probe", "admission", "settings")
-        ):
-            raise RemoteJobLedgerError("submit_input_unreadable", detail="native_prepare_failed")
+        required = ("body", "probe", "admission", "settings")
+        missing = [] if prepared.returncode else [name for name in required if not (launch.directory / name).is_file()]
+        if prepared.returncode or missing:
+            detail = f"native_prepare_failed (rc={prepared.returncode})"
+            if diagnostic := _native_prepare_diagnostic(prepared.stderr):
+                detail += f": {diagnostic}"
+            if missing:
+                detail += f" (missing outputs: {', '.join(missing)})"
+            raise RemoteJobLedgerError("submit_input_unreadable", detail=detail[:_PREPARE_DETAIL_MAX_CHARS])
 
     def _verify_submit_digest(self, record, spec, inputs=None) -> None:
         original = record.get("submit_digest")
@@ -591,7 +627,54 @@ class RemoteJobLedger:
             submit_state=BEFORE_SEND_RECLAIMED,
             closure=lambda now: {"before_send_reclaim": {"reclaimed_by": reclaimer, "reclaimed_at": now}},
             deadline=deadline,
+            keep_refused=True,
         )
+
+    @staticmethod
+    def refused_without_unit(record: Mapping[str, object]) -> bool:
+        """True when a submit was durably refused before publication with no unit or active hold."""
+        if not isinstance(record, Mapping):
+            return False
+        hold = record.get("custody_hold")
+        hold_inactive = hold is None or (isinstance(hold, Mapping) and hold.get("active") is False)
+        return (
+            record.get("stage") in {"done", "completed"}
+            and record.get("submit_state") == "refused"
+            and record.get("unit") is None
+            and hold_inactive
+        )
+
+    @staticmethod
+    def refused_without_lock(record: Mapping[str, object]) -> bool:
+        """True when a refused submit never got its collection lock."""
+        return (
+            RemoteJobLedger.refused_without_unit(record)
+            and record.get("refusal_reason") == COLLECTION_LOCK_REFUSAL_REASON
+        )
+
+    @staticmethod
+    def _refused_submit_hold(record: Mapping[str, object], observed: Mapping[str, object]) -> dict:
+        spec = record.get("spec")
+        if not isinstance(spec, Mapping) or any(key not in spec for key in ("pass_id", "job_id", "attempt")):
+            raise RemoteJobLedgerError("invalid_ledger_record")
+        return {
+            "active": True,
+            "reason": REFUSED_SUBMIT_CONTRADICTED,
+            "pass_id": spec["pass_id"],
+            "job_id": spec["job_id"],
+            "attempt": spec["attempt"],
+            "observed": dict(observed),
+            "held_at": _utc_now(),
+        }
+
+    def hold_refused_submit(self, job_id: str, observed: Mapping[str, object]) -> dict:
+        """Persist the first owner- and attempt-bound custody hold for a contradicted refused submit."""
+
+        def update(record: dict) -> None:
+            if self.refused_without_unit(record):
+                record["custody_hold"] = self._refused_submit_hold(record, observed)
+
+        return self._update_job(job_id, update, deadline=time.monotonic() + _RECLAIM_LOCK_WAIT_SECONDS)
 
     @staticmethod
     def before_send_owner_closed(record: Mapping[str, object]) -> bool:
@@ -599,7 +682,13 @@ class RemoteJobLedger:
         return record.get("stage") == "completed" and record.get("submit_state") == BEFORE_SEND_OWNER_CLOSED
 
     def close_failed_before_send_intent(
-        self, job_id: str, *, pass_id: str, attempt: int, deadline: float | None = None
+        self,
+        job_id: str,
+        *,
+        pass_id: str,
+        attempt: int,
+        deadline: float | None = None,
+        refusal_reason: str | None = None,
     ) -> dict:
         """Close the owner's own unclaimed intent under ``.ledger.lock`` before its cleanup releases its lock.
 
@@ -613,9 +702,21 @@ class RemoteJobLedger:
         the close wins, a late claim_submit raises ``submit_claim_taken``. The
         record is terminal and never reopenable. Unlike a successor's reclaim,
         the owner's cleanup still releases its own lock after this close.
+        With ``refusal_reason``, the record stops at ``done`` / ``refused`` so
+        it stays open until its review round is settled.
         After a crash, a repeat returns the durable record. The lock wait is
         bounded (RES-02).
         """
+        if refusal_reason is not None:
+            return self._close_before_send_intent(
+                job_id,
+                pass_id=pass_id,
+                attempt=attempt,
+                stage="done",
+                submit_state="refused",
+                closure=lambda _now: {"refusal_reason": refusal_reason},
+                deadline=deadline,
+            )
         owner = {"pass_id": pass_id, "job_id": job_id, "attempt": attempt}
         return self._close_before_send_intent(
             job_id,
@@ -635,8 +736,10 @@ class RemoteJobLedger:
         submit_state: str,
         closure: Callable[[str], dict],
         deadline: float | None,
+        stage: str = "completed",
+        keep_refused: bool = False,
     ) -> dict:
-        """Check ``before_send`` and write one terminal closed record in a single ``.ledger.lock`` section."""
+        """Check ``before_send`` and write one closed record in a single ``.ledger.lock`` section."""
         self._validate_job_id(job_id)
         path = self._job_path(job_id)
         if deadline is None:
@@ -658,7 +761,20 @@ class RemoteJobLedger:
                 or legacy_attached_record(record)
             ):
                 raise RemoteJobLedgerError("job_id_conflict")
-            if record.get("stage") == "completed" and record.get("submit_state") == submit_state:
+            if (
+                record.get("stage") in {stage, "completed"}
+                and record.get("submit_state") == submit_state
+                and (
+                    stage != "done"
+                    or all(key in record and record[key] == value for key, value in closure(_utc_now()).items())
+                )
+            ):
+                return self._copy_record(record)
+            if keep_refused and self.refused_without_unit(record):
+                if "before_send_reclaim" not in record:
+                    now = _utc_now()
+                    record.update(updated_at=now, **closure(now))
+                    self._write_json_atomic(path, record)
                 return self._copy_record(record)
             # A claimed delivery, and an intent the other closer already
             # closed, both leave before_send. Neither may be closed again.
@@ -670,17 +786,17 @@ class RemoteJobLedger:
                 raise RemoteJobLedgerError("submit_claim_taken")
             now = _utc_now()
             record.update(
-                stage="completed",
+                stage=stage,
                 submit_state=submit_state,
                 done_at=now,
-                completed_at=now,
+                **({"completed_at": now} if stage == "completed" else {}),
                 updated_at=now,
                 **closure(now),
             )
             self._write_json_atomic(path, record)
             return self._copy_record(record)
 
-    def mark_submit_refused(self, job_id: str, rc: int) -> dict:
+    def mark_submit_refused(self, job_id: str, rc: int, *, refusal_reason: str | None = None) -> dict:
         """Close the first delivery only while its intent is still unacknowledged."""
 
         def update(record: dict) -> None:
@@ -710,6 +826,7 @@ class RemoteJobLedger:
                     done_at=_utc_now(),
                     rc=rc,
                     submit_state="admission_refused" if rc == 75 else "refused",
+                    **({"refusal_reason": refusal_reason} if refusal_reason is not None else {}),
                 )
 
         return self._update_job(job_id, update)
@@ -729,6 +846,11 @@ class RemoteJobLedger:
             raise RemoteJobLedgerError("invalid_unit")
 
         def update(record: dict) -> None:
+            if record.get("submit_state") == "refused" and record.get("unit") is None:
+                hold = record.get("custody_hold")
+                if hold is None or (isinstance(hold, Mapping) and hold.get("active") is False):
+                    record["custody_hold"] = self._refused_submit_hold(record, {"unit": unit})
+                return
             stage = record["stage"]
             if stage == "intent":
                 record["stage"] = "submitted"
@@ -743,7 +865,10 @@ class RemoteJobLedger:
             else:
                 raise RemoteJobLedgerError("invalid_transition")
 
-        return self._update_job(job_id, update)
+        record = self._update_job(job_id, update)
+        if record.get("unit") != unit:
+            raise RemoteJobLedgerError("remote_state_conflict", detail="unit_after_refused_submit")
+        return record
 
     def mark_done(
         self, job_id: str, rc: int, *, lost: bool | str = False, native_failure: dict | None = None,

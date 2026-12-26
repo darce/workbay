@@ -7,6 +7,7 @@ Readers never provision a receiver key. See remote-main-publication-v1.md.
 
 from __future__ import annotations
 
+import argparse
 import fcntl
 import hashlib
 import hmac
@@ -24,7 +25,8 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import contextmanager
+import weakref
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from select import PIPE_BUF
@@ -62,6 +64,11 @@ def digest(value):
     return hashlib.sha256(encoded(value)).hexdigest()
 
 
+def _git_pass_fds(repo):
+    # Git can survive the calling worker. Keep its shared lease until exit.
+    return (repo._lease.fd,) if isinstance(repo, _BorrowedObjects) else ()
+
+
 def git(repo, *args, input=None, transport=False, packet_trace=False):
     # Do not inherit worker-selected Git directories, config injection, or replace
     # objects. Transport uses the frozen URL, without a second global URL rewrite.
@@ -75,6 +82,7 @@ def git(repo, *args, input=None, transport=False, packet_trace=False):
         ["git", "-C", str(repo), *args],
         input=input,
         env=env,
+        pass_fds=_git_pass_fds(repo),
         check=True,
         capture_output=True,
         text=True,
@@ -82,13 +90,13 @@ def git(repo, *args, input=None, transport=False, packet_trace=False):
     ).stdout.strip()
 
 
-def bounded_probe(argv, env, *, input=None, timeout=30):
+def bounded_probe(argv, env, *, input=None, timeout=30, pass_fds=()):
     """Bound both packet diagnostics and stdout, including a stalled peer."""
     chunks = {"stdout": bytearray(), "stderr": bytearray()}
     deadline = time.monotonic() + timeout
     with subprocess.Popen(argv, env=env, stdin=subprocess.PIPE if input is not None else None,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          start_new_session=True) as process:
+                          start_new_session=True, pass_fds=pass_fds) as process:
         try:
             with selectors.DefaultSelector() as selector:
                 selector.register(process.stdout, selectors.EVENT_READ, "stdout")
@@ -158,9 +166,14 @@ def transport_git(repo, args, env, settings, *, input=None, packet_trace=False):
         argv = ["git", *options, *args]
         if packet_trace:
             env["GIT_TRACE_PACKET"] = "1"
-            return bounded_probe(argv, env)
+            # ls-remote needs only the empty transport shell. An orphaned
+            # namespace probe must not retain a dependency on prepared objects.
+            if args[0] == "ls-remote":
+                del env["GIT_OBJECT_DIRECTORY"]
+                return bounded_probe(argv, env)
+            return bounded_probe(argv, env, pass_fds=_git_pass_fds(repo))
         return subprocess.run(argv, input=input, env=env, check=True, capture_output=True,
-                              text=True, timeout=120).stdout.strip()
+                              text=True, timeout=120, pass_fds=_git_pass_fds(repo)).stdout.strip()
 
 
 def transport_settings(repo, url):
@@ -767,7 +780,8 @@ def origin_tag_ref_sha(repo, identity, ref, *, transport=None):
     return refs.get(ref)
 
 
-def resolve_updates(repo, objects, remote=None, refspecs=None, *, transport=None, _provider_verified=False):
+def resolve_updates(repo, objects, remote=None, refspecs=None, *, transport=None, _provider_verified=False,
+                    retired=None):
     """Resolve supported Git routes before deciding authority; fail closed on
     wildcard/matching/deletion/force/duplicate/ambiguous routes. No push here.
     All supported sources must identify the checked export HEAD.
@@ -792,7 +806,7 @@ def resolve_updates(repo, objects, remote=None, refspecs=None, *, transport=None
             refspecs = ["HEAD:" + dest]
     require(bool(refspecs), "empty_update_set")
     result = []
-    head = git(objects, "rev-parse", "HEAD^{commit}")
+    head = retired["head"] if retired else git(objects, "rev-parse", "HEAD^{commit}")
     for spec in refspecs:
         require(isinstance(spec, str) and spec and not any(c in spec for c in "+*^~?[]\\ \n\t"), "unsupported_refspec")
         require(spec.count(":") <= 1, "invalid_refspec")
@@ -801,14 +815,18 @@ def resolve_updates(repo, objects, remote=None, refspecs=None, *, transport=None
         if ":" not in spec and spec == "HEAD":
             # Git uses the attached source branch here; it does not create a
             # branch literally named HEAD. Detached shorthand is ambiguous.
-            dest = git(objects, "symbolic-ref", "--quiet", "HEAD")
+            dest = "refs/workbay/prepared" if retired else git(objects, "symbolic-ref", "--quiet", "HEAD")
         if not dest.startswith("refs/"):
             require("refs/tags/" + dest not in refs, "ambiguous_destination")
             dest = "refs/heads/" + dest
         require(dest.startswith(("refs/heads/", "refs/tags/")), "unsupported_destination")
         git(objects, "check-ref-format", dest)
         require(dest not in [u["destination"] for u in result], "duplicate_destination")
-        sha = git(objects, "rev-parse", "--verify", src + "^{commit}")
+        if retired:
+            require(src in retired["sources"], "only_checked_export_supported")
+            sha = head
+        else:
+            sha = git(objects, "rev-parse", "--verify", src + "^{commit}")
         require(sha == head, "only_checked_export_supported")
         result.append(dict(destination=dest, destination_kind="direct", new=sha, old=None))
     refs = remote_refs(
@@ -924,7 +942,45 @@ def validate_subject(subject, plan_id):
     )
 
 
+class _BorrowedObjects(type(Path())):
+    """Hold a shared flock for as long as a caller holds the returned path."""
+
+    def with_segments(self, *segments):
+        path = super().with_segments(*segments)
+        path._lease = self._lease
+        return path
+
+
+class _PlanLease:
+    def __init__(self, root):
+        self.fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        self.close = weakref.finalize(self, os.close, self.fd)
+        fcntl.flock(self.fd, fcntl.LOCK_SH)
+
+
+def _retirement_record(repo, root, plan_id):
+    try:
+        private_stat(root / ".retired", directory=True)
+    except FileNotFoundError:
+        return None
+    require(not os.path.lexists(root / "objects.git"), "prepared_store_replaced")
+    raw = private_bytes(root / ".retired" / "retirement.json")
+    record = validate_signature(json.loads(raw), receiver_key(repo), "retirement_authentication_failed")
+    require(record.get("schema") == "workbay/prepared-store-retirement@1" and record.get("plan_id") == plan_id,
+            "retirement_binding_mismatch")
+    return record
+
+
+def _require_completion(vault, plan_id, subject):
+    approval = validate_approval(vault, plan_id)
+    require(_approved_main_subject(vault, plan_id, approval) == subject, "retirement_subject_mismatch")
+    require(_read_completion(vault, plan_id, approval), "publication_completion_required")
+
+
 def load(repo, plan_id):
+    """Return the live subject and its leased path, or None for a retired store."""
+    require_plan_id(plan_id)
+    lease = _PlanLease(store(repo) / plan_id)
     subject, root = read_prepared_subject(repo, plan_id)
     validate_subject(subject, plan_id)
     if "reference_provider" in subject.get("transport", {}):
@@ -932,7 +988,17 @@ def load(repo, plan_id):
     # Local identities are checked after the provider's network wait too.
     require(subject["source"] == source_identity(repo), "source_changed_prepare_again")
     require(remote_identity(repo, subject["remote"]["requested"]) == subject["remote"], "remote_configuration_changed")
-    objects = root / "objects.git"
+    require(subject["gate"]["verdict"] == "pass", "install_receipt_required")
+    if _retirement_record(repo, root, plan_id) is not None:
+        _require_completion(common(repo), plan_id, subject)
+        return subject, None
+    objects = _BorrowedObjects(root / "objects.git")
+    objects._lease = lease
+    _validate_objects(objects, subject)
+    return subject, objects
+
+
+def _validate_objects(objects, subject):
     require(
         (objects / "config").read_text() == "[core]\n\tbare = true\n"
         and not (objects / "hooks").exists()
@@ -943,8 +1009,6 @@ def load(repo, plan_id):
         git(objects, "rev-parse", subject["prepared_commit"] + "^{tree}") == subject["prepared_tree"],
         "prepared_tree_mismatch",
     )
-    require(subject["gate"]["verdict"] == "pass", "install_receipt_required")
-    return subject, objects
 
 
 def receiver_key(repo):
@@ -1070,23 +1134,36 @@ def _pending_main_subject(vault, plan_id, approval):
 
 
 @contextmanager
-def _coordinate_completion(vault, plan_id, approval):
-    if _read_completion(vault, plan_id, approval):
-        yield True
-        return
+def _execution_lock(vault, plan_id, *, existing_only=False):
     directory = authority(vault) / "executions"
-    private_dir(directory)
+    if existing_only:
+        private_stat(directory, directory=True)
+    else:
+        private_dir(directory)
     # Keep the lock inode so all linked checkouts and retries share the fence.
-    fd = os.open(directory / (plan_id + ".lock"), os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    fd = os.open(directory / (plan_id + ".lock"), flags if existing_only else flags | os.O_CREAT, 0o600)
     try:
         info = os.fstat(fd)
         require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077,
                 "insecure_custody")
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        require(approval == validate_approval(vault, plan_id), "approval_changed_during_publication")
-        yield _read_completion(vault, plan_id, approval)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | (fcntl.LOCK_NB if existing_only else 0))
+        except BlockingIOError as exc:
+            raise PublicationHeld("prepared_store_in_use") from exc
+        yield
     finally:
         os.close(fd)
+
+
+@contextmanager
+def _coordinate_completion(vault, plan_id, approval):
+    if _read_completion(vault, plan_id, approval):
+        yield True
+        return
+    with _execution_lock(vault, plan_id):
+        require(approval == validate_approval(vault, plan_id), "approval_changed_during_publication")
+        yield _read_completion(vault, plan_id, approval)
 
 
 def _observe_and_complete(vault, plan_id, *, effect_source=None):
@@ -1154,6 +1231,139 @@ def reconcile(repo, plan_id):
     return _observe_and_complete(common(repo), plan_id)
 
 
+def _retry_sources(objects, head):
+    # Freeze named sources while Git can still disambiguate them (including
+    # peeled tags and short ref names). This only serves read-only retries.
+    names = {"@", "HEAD"}
+    for length in range(4, len(head) + 1):
+        names.add(head[:length])
+    for ref in git(objects, "for-each-ref", "--format=%(refname)").splitlines():
+        names.update((ref, ref.removeprefix("refs/"), ref.split("/", 2)[-1]))
+        if ref.startswith("refs/remotes/") and ref.endswith("/HEAD"):
+            names.add(ref[len("refs/remotes/"):-len("/HEAD")])
+    names.update(name for name in ("FETCH_HEAD", "ORIG_HEAD") if (objects / name).exists())
+    ordered = sorted(names)
+    revisions = "".join(name + "^{commit}\n" for name in ordered)
+    resolved = git(objects, "cat-file", "--batch-check=%(objectname)", input=revisions).splitlines()
+    return [name for name, sha in zip(ordered, resolved, strict=True) if sha == head]
+
+
+def _check_disposable_tree(child_fd, vault, root):
+    # fwalk and rmtree both anchor their descent to the opened plan directory.
+    # A mounted subtree (including a Linux bind mount) can contain live data.
+    mountinfo = Path("/proc/self/mountinfo")
+    if sys.platform.startswith("linux"):
+        for line in mountinfo.read_text().splitlines():
+            mount = re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), line.split()[4])
+            mount = Path(mount)
+            require(not (mount.is_relative_to(root) or
+                         (mount != vault and mount.is_relative_to(vault) and root.is_relative_to(mount))),
+                    "mounted_prepared_store")
+
+    def fail(error):
+        raise error
+
+    device = os.fstat(child_fd).st_dev
+    for path, directories, files, fd in os.fwalk(".", dir_fd=child_fd, onerror=fail):
+        if path == ".":
+            require(set(directories) <= {"branches", "info", "logs", "objects", "refs"}
+                    and set(files) <= {"HEAD", "config", "index", "description", "packed-refs", "shallow",
+                                       "COMMIT_EDITMSG", "FETCH_HEAD", "ORIG_HEAD", "retirement.json"},
+                    "unexpected_prepared_store_entry")
+        else:
+            require(not {"HEAD", "config"} <= set(files), "nested_git_repository")
+        for name in directories + files:
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            require(info.st_dev == device and info.st_uid == os.getuid()
+                    and (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)),
+                    "unsafe_prepared_store_entry")
+            require(name not in {".git", "commondir", "gitdir", "worktrees", "modules"}
+                    and not name.endswith(".lock"), "prepared_store_in_use")
+
+
+@contextmanager
+def _retirement_fence(vault, root):
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    with ExitStack() as stack:
+        fd = os.open(vault, flags)
+        stack.callback(os.close, fd)
+        vault_info = os.fstat(fd)
+        require(vault_info.st_uid == os.getuid() and not vault_info.st_mode & 0o022, "insecure_custody")
+        for name in root.relative_to(vault).parts:
+            fd = os.open(name, flags, dir_fd=fd)
+            stack.callback(os.close, fd)
+            info = os.fstat(fd)
+            require(info.st_dev == vault_info.st_dev, "mounted_prepared_store")
+            require(info.st_uid == os.getuid() and not info.st_mode & (0o022 if name == "workbay" else 0o077),
+                    "insecure_custody")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise PublicationHeld("prepared_store_in_use") from exc
+        yield fd
+
+
+def _claim_store(vault, plan_fd, child_fd, objects, subject, plan_id, identity):
+    head = subject["prepared_commit"]
+    _validate_objects(objects, subject)
+    require((objects / "HEAD").read_text() == "ref: refs/workbay/prepared\n"
+            and common(objects) == objects
+            and git(objects, "rev-parse", "HEAD") == head
+            and git(objects, "rev-parse", "refs/workbay/checked-export") == subject["export_commit"],
+            "unexpected_prepared_store")
+    record = dict(schema="workbay/prepared-store-retirement@1", plan_id=plan_id, identity=identity,
+                  head=head, sources=_retry_sources(objects, head))
+    # Commit the metadata inside the store first. Rename exposes the retry
+    # record and withdraws the object path in a single directory operation.
+    os.fchmod(child_fd, 0o700)
+    append(objects / "retirement.json", encoded(sign(record, receiver_key(vault))))
+    require(os.path.samestat(os.fstat(child_fd), objects.lstat()), "prepared_store_replaced")
+    os.rename("objects.git", ".retired", src_dir_fd=plan_fd, dst_dir_fd=plan_fd)
+
+
+def retire_completed(repo, plan_id):
+    """Explicit per-plan reclamation. Only the issuing vault's default store is disposable."""
+    require_plan_id(plan_id)
+    vault = common(repo)
+    root = authority(vault) / "prepared" / plan_id
+    require(store(repo) == root.parent, "retirement_requires_default_store")
+    require(shutil.rmtree.avoids_symlink_attacks, "safe_directory_removal_unavailable")
+    with _retirement_fence(vault, root) as fd, ExitStack() as stack:
+        raw = private_bytes(root / "plan.json")
+        subject = json.loads(raw)
+        require(encoded(subject) == raw, "plan_encoding_mismatch")
+        _require_completion(vault, plan_id, subject)
+        stack.enter_context(_execution_lock(vault, plan_id, existing_only=True))
+        record = _retirement_record(vault, root, plan_id)
+        objects = root / (".retired" if record else "objects.git")
+        receiver = subject["remote"]
+        if receiver["local_identity"] is not None:
+            destination = Path(receiver["push_url"].removeprefix("file://"))
+            require(not destination.resolve().is_relative_to(objects), "prepared_store_is_receiver")
+        child = os.open(objects.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+        stack.callback(os.close, child)
+        info = os.fstat(child)
+        require(info.st_dev == os.fstat(fd).st_dev and info.st_uid == os.getuid()
+                and not objects.is_mount(), "unsafe_prepared_store")
+        _check_disposable_tree(child, vault, objects)
+        identity = [info.st_dev, info.st_ino]
+        if record is None:
+            _claim_store(vault, fd, child, objects, subject, plan_id, identity)
+        else:
+            require(record["identity"] == identity and record["head"] == subject["prepared_commit"],
+                    "prepared_store_replaced")
+        # Also finish a predecessor's interrupted rename sync before unlinking.
+        os.fsync(fd)
+        names = set(os.listdir(child)) - {"retirement.json"}
+        for name in names:
+            if stat.S_ISDIR(os.stat(name, dir_fd=child, follow_symlinks=False).st_mode):
+                shutil.rmtree(name, dir_fd=child)
+            else:
+                os.unlink(name, dir_fd=child)
+        os.fsync(child)
+        return dict(status="retired" if names else "already_retired", plan_id=plan_id)
+
+
 def effect(repo, plan_id, *, remote=None, refspecs=None):
     """Shared effect API. No boolean, caller receipt, executor, or extra update
     can authorize a main push. Resolved plans always consume this boundary.
@@ -1162,8 +1372,13 @@ def effect(repo, plan_id, *, remote=None, refspecs=None):
     if remote is not None:
         require(remote_identity(repo, remote) == subject["remote"], "requested_tuple_changed")
     if refspecs is not None:
-        identity, updates = resolve_updates(repo, objects, remote or subject["remote"]["requested"], refspecs,
-                                            transport=subject.get("transport", {}))
+        options = {}
+        if objects is None:
+            record = _retirement_record(repo, store(repo) / plan_id, plan_id)
+            require(record and record["head"] == subject["prepared_commit"], "retirement_binding_mismatch")
+            options["retired"] = record
+        identity, updates = resolve_updates(repo, objects or repo, remote or subject["remote"]["requested"], refspecs,
+                                            transport=subject.get("transport", {}), **options)
         # The observed old values can now equal the approved new values on an
         # identical retry. They never replace the plan's bound preimage below.
         requested = [(u["destination"], u["new"]) for u in updates]
@@ -1178,7 +1393,8 @@ def effect(repo, plan_id, *, remote=None, refspecs=None):
 
 def _effect_updates(repo, plan_id, subject, objects, *, approval=None, complete=False):
     main = _publishes_main(subject)
-    current = observe_updates(objects, subject)
+    require(objects is not None or complete, "publication_completion_required")
+    current = observe_updates(objects or common(repo), subject)
     # CON-11: repeat source/endpoint/custody validation after the network wait.
     live_subject, _ = load(repo, plan_id)
     require(live_subject == subject, "plan_digest_mismatch")
@@ -1233,6 +1449,7 @@ def operator(repo, operation, plan_id=None):
         return dict(status="issuer_ready")
     require(operation == "approve", "unknown_operator_operation")
     subject, objects = load(repo, plan_id)
+    require(objects is not None, "publication_already_completed")
     key = receiver_key(repo)
     current = remote_refs(objects, subject["remote"], destinations=[u["destination"] for u in subject["updates"]],
                           transport=subject.get("transport", {}))
@@ -1264,3 +1481,18 @@ def operator(repo, operation, plan_id=None):
         append(path, encoded(sign(receipt, key)))
     _sync_custody_entries(custody, path.parent)
     return dict(status="approved", plan_id=plan_id)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(
+        description="Retire a completed plan's private Git object store in the current repository.",
+        epilog="Drain workers running older publication code before using cooperative store retirement.",
+    )
+    parser.add_argument("operation", choices=["retire-completed"])
+    parser.add_argument("--prepared", required=True, metavar="PLAN_ID")
+    args = parser.parse_args()
+    try:
+        print(json.dumps(retire_completed(Path.cwd(), args.prepared)))
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        print(json.dumps(dict(status="retirement_held", plan_id=args.prepared, reason=str(error))))
+        sys.exit(HELD)

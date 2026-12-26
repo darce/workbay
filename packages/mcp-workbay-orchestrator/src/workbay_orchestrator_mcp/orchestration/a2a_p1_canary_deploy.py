@@ -7,9 +7,10 @@ Every other dispatch, and every dispatch after a rollback, keeps detached SSH.
 - CanaryCohortPolicy is opt-in. Its default (enabled=False) admits nothing
   ([API-09] Don't change it, add it). An enabled cohort names explicit
   backend, model and lane-kind allowlists and a hard max_in_flight cap.
-- The AGY ToS red line is structural. A cohort naming agy-remote cannot be
-  built, and every dispatch passes check_egress_credential_route for the
-  egress gateway transport first ([SECD-01] State the protection model first).
+- The default egress gateway cohort excludes agy-remote and requires API keys.
+  ADR-010 Decision D4 allows an explicitly sealed official-binary cohort with
+  OAuth subscription credentials and matching binary pins ([SECD-01] State
+  the protection model first).
 - check_promotion verifies every Phase 0 prerequisite before promotion: the
   13/13 matrix receipt with Row 3's slot UID proof, the qualified Variant B
   benchmark or waiver report, active observed token telemetry and the release
@@ -77,7 +78,7 @@ import tempfile
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -87,11 +88,15 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey,
 
 from . import a2a_adversarial_matrix as matrix
 from . import a2a_phase0_benchmark as bench
+from . import a2a_phase0_launcher as launcher
 from .a2a_backend_adapter import (
     _BACKEND_NAME,
+    A2A_EGRESS_GATEWAY_TRANSPORT,
     AGY_REMOTE_BACKEND,
     API_KEY_CREDENTIAL,
     DETACHED_SSH_ROUTE,
+    OAUTH_SUBSCRIPTION_CREDENTIAL,
+    OFFICIAL_BINARY_TRANSPORT,
     A2ACanaryDecision,
     A2ACanaryPolicy,
     A2ARouteRefusal,
@@ -128,6 +133,8 @@ _SCHEMA = 1
 _LOCK_POLL_SECONDS = 0.002
 _MAX_FILE_BYTES = 1024 * 1024
 _MAX_RETAINED_COMPLETIONS = 256
+_MAX_RETAINED_FAILED_ATTEMPTS = 256
+_MAX_ATTEMPT_EVIDENCE_BYTES = 1024
 _MAX_INLINE_ATTEMPT_BYTES = 1024
 # Allow one bounded attempt and its completion metadata per reserved slot.
 _LEASE_HEADROOM_BYTES = _MAX_INLINE_ATTEMPT_BYTES + 1024
@@ -142,6 +149,10 @@ _SIGNATURE = re.compile(r"[A-Za-z0-9_-]{86}")
 _MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}")
 _LANE_KIND = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 _LEASE_FIELDS = frozenset({"lease_id", "backend", "pid", "boot_id", "acquired_at", "expires_at"})
+_ATTEMPT_EVIDENCE_DETAILS = frozenset({"a2a_task_id", "a2a_outcome", "reason"})
+_ATTEMPT_EVIDENCE_FIELDS = _ATTEMPT_EVIDENCE_DETAILS | {
+    "a2a_execution_transport", "egress_gateway_attested", "a2a_version_tuple_sha256", "a2a_lease_id",
+}
 _TOGGLE_FIELDS = frozenset({"schema_version", "rolled_back", "promotion", "rollback"})
 _KILLSWITCH_FIELDS = frozenset({"schema_version", "killswitch_id", "rolled_back", "rollback"})
 _JOURNAL_FIELDS = frozenset({"schema_version", "completed_runs", "rollback_episodes", "lease_cohorts"})
@@ -149,14 +160,13 @@ _JOURNAL_FIELDS = frozenset({"schema_version", "completed_runs", "rollback_episo
 _UNBOUND_JOURNAL_FIELDS = _JOURNAL_FIELDS - {"lease_cohorts"}
 _JOURNAL_UNVERIFIED = "canary_graduation_journal_unverified"
 _LEDGER_UNVERIFIED = "canary_ledger_unverified"
-_COHORT_FIELDS = frozenset({"backends", "models", "lane_kinds", "max_in_flight", "lease_ttl_seconds"})
+_REQUIRED_COHORT_FIELDS = frozenset({"backends", "models", "lane_kinds", "max_in_flight", "lease_ttl_seconds"})
+_COHORT_FIELDS = _REQUIRED_COHORT_FIELDS | {"execution_transport"}
 # Every way reading launcher-custody state can fail. Rollback records these as unverified, never raises them.
 _UNVERIFIED = (A2ARouteRefusal, OSError, ValueError, OverflowError, RecursionError)
 # A locked flip that could not complete. Rollback then publishes the kill-switch without the lock.
 _LOCK_FAILURES = frozenset({"canary_ledger_lock_timeout", "canary_ledger_unavailable", "canary_toggle_unavailable"})
-_POLICY_FIELDS = frozenset(
-    {"enabled", "backends", "models", "lane_kinds", "max_in_flight", "lease_ttl_seconds", "lock_timeout_seconds"}
-)
+_POLICY_FIELDS = _COHORT_FIELDS | {"enabled", "lock_timeout_seconds"}
 _SIGN_OFF_FIELDS = frozenset({"release_owner", "canary_owner", "drain_deadline_seconds", "rollback_trigger"})
 _TELEMETRY_FIELDS = frozenset({"token_telemetry", "tokens_observed", "version_tuple_sha256"})
 _EVIDENCE_FIELDS = frozenset({"matrix_report", "benchmark_report", "token_telemetry", "sign_off", "seal"})
@@ -277,12 +287,18 @@ class CanaryCohortPolicy:
     max_in_flight: int = 1
     lease_ttl_seconds: float = DEFAULT_LEASE_TTL_SECONDS
     lock_timeout_seconds: float = DEFAULT_LOCK_TIMEOUT_SECONDS
+    execution_transport: str = A2A_EGRESS_GATEWAY_TRANSPORT
 
     def __post_init__(self) -> None:
         if type(self.enabled) is not bool:
             raise ValueError("canary enabled must be a boolean")
+        if not isinstance(self.execution_transport, str) or self.execution_transport not in (
+            A2A_EGRESS_GATEWAY_TRANSPORT,
+            OFFICIAL_BINARY_TRANSPORT,
+        ):
+            raise ValueError("invalid canary execution transport")
         backends = _names(self.backends, _BACKEND_NAME, "backends")
-        if AGY_REMOTE_BACKEND in backends:
+        if self.execution_transport == A2A_EGRESS_GATEWAY_TRANSPORT and AGY_REMOTE_BACKEND in backends:
             # ADR-010 Decision D3 gate 6: agy OAuth traffic never enters the egress gateway.
             raise A2ARouteRefusal("agy_oauth_egress_gateway_forbidden")
         object.__setattr__(self, "backends", backends)
@@ -318,7 +334,7 @@ class CanaryCohortPolicy:
         """The adapter's cohort view. Only an enabled policy has one."""
         if not self.enabled:
             raise A2ARouteRefusal("canary_disabled")
-        return A2ACanaryPolicy(self.backends, self.max_in_flight)
+        return A2ACanaryPolicy(self.backends, self.max_in_flight, execution_transport=self.execution_transport)
 
     def cohort(self) -> dict[str, Any]:
         """The fields the release owner signs off on. Widening or relaxing any of them needs a new seal.
@@ -326,13 +342,17 @@ class CanaryCohortPolicy:
         The ledger enforces the sealed backends, max_in_flight and lease TTL
         recorded at promotion, not the caller's copy.
         """
-        return {
+        cohort: dict[str, Any] = {
             "backends": sorted(self.backends),
             "models": sorted(self.models),
             "lane_kinds": sorted(self.lane_kinds),
             "max_in_flight": self.max_in_flight,
             "lease_ttl_seconds": self.lease_ttl_seconds,
         }
+        # The default gateway representation preserves existing promotion seals.
+        if self.execution_transport == OFFICIAL_BINARY_TRANSPORT:
+            cohort["execution_transport"] = self.execution_transport
+        return cohort
 
     @property
     def cohort_sha256(self) -> str:
@@ -346,6 +366,8 @@ class CanaryDispatch:
     model: str
     lane_kind: str
     degraded: bool = False
+    binary_sha256: str | None = None
+    pinned_binary_sha256: str | None = None
 
 
 # --- Atomic admission ledger (NB5) ------------------------------------------------------------
@@ -470,7 +492,7 @@ def _publish_private_json(path: Path, payload: Mapping[str, Any]) -> None:
 def _lease_record(value: object) -> dict[str, Any]:
     if (
         not isinstance(value, dict)
-        or set(value) - {"unresolved", "promotion", "attempt"} != _LEASE_FIELDS
+        or set(value) - {"unresolved", "promotion", "attempt", "attempt_evidence"} != _LEASE_FIELDS
         or type(value.get("unresolved", False)) is not bool
         or not isinstance(value["lease_id"], str)
         or not _LEASE_ID.fullmatch(value["lease_id"])
@@ -487,11 +509,75 @@ def _lease_record(value: object) -> dict[str, Any]:
         if "promotion" not in value or value.get("unresolved") is not True:
             raise A2ARouteRefusal(_LEDGER_UNVERIFIED)
         value["attempt"] = _read_attempt_binding(value["attempt"])
+    if "attempt_evidence" in value:
+        _read_attempt_evidence(
+            value["attempt_evidence"], lease_id=value["lease_id"],
+            version_tuple_sha256=value.get("promotion", {}).get("version_tuple_sha256"),
+        )
     return value
 
 
 def _lease(record: Mapping[str, Any]) -> CanarySlotLease:
     return CanarySlotLease(record["lease_id"], record["backend"], record["pid"], record["expires_at"])
+
+
+def _transport_evidence(
+    lease_id: str, execution_transport: str, version_tuple_sha256: str | None = None,
+    *, egress_gateway_attested: bool | None = None,
+) -> dict[str, Any]:
+    """Record transport and attestation status. Pass True only for a verified gateway receipt."""
+    evidence: dict[str, Any] = {
+        "a2a_execution_transport": execution_transport,
+        "a2a_lease_id": lease_id,
+    }
+    if execution_transport == OFFICIAL_BINARY_TRANSPORT:
+        if egress_gateway_attested is True:
+            raise ValueError("official binary transport cannot carry gateway attestation")
+        evidence["egress_gateway_attested"] = False
+    elif execution_transport == A2A_EGRESS_GATEWAY_TRANSPORT and egress_gateway_attested is not None:
+        evidence["egress_gateway_attested"] = egress_gateway_attested
+    if version_tuple_sha256 is not None:
+        evidence["a2a_version_tuple_sha256"] = version_tuple_sha256
+    return evidence
+
+
+def _read_attempt_evidence(
+    value: object, *, lease_id: str | None = None, version_tuple_sha256: str | None = None,
+) -> dict[str, Any]:
+    if not isinstance(value, Mapping):
+        raise A2ARouteRefusal(_LEDGER_UNVERIFIED)
+    evidence = dict(value)
+    evidence_lease_id = evidence.get("a2a_lease_id")
+    transport = evidence.get("a2a_execution_transport")
+    attested = evidence.get("egress_gateway_attested")
+    digest = evidence.get("a2a_version_tuple_sha256")
+    if (
+        evidence.keys() - _ATTEMPT_EVIDENCE_FIELDS
+        or not isinstance(evidence_lease_id, str) or not _LEASE_ID.fullmatch(evidence_lease_id)
+        or not isinstance(transport, str)
+        or transport not in (A2A_EGRESS_GATEWAY_TRANSPORT, OFFICIAL_BINARY_TRANSPORT)
+        or (transport == OFFICIAL_BINARY_TRANSPORT and attested is not False)
+        or ("egress_gateway_attested" in evidence and type(attested) is not bool)
+        or not isinstance(digest, str) or not _SHA256.fullmatch(digest)
+        or (lease_id is not None and (evidence_lease_id != lease_id or digest != version_tuple_sha256))
+        or any(not _text(evidence[key]) for key in evidence.keys() & _ATTEMPT_EVIDENCE_DETAILS)
+        or len(_canonical(evidence)) > _MAX_ATTEMPT_EVIDENCE_BYTES
+    ):
+        raise A2ARouteRefusal(_LEDGER_UNVERIFIED)
+    return evidence
+
+
+def _merge_attempt_evidence(lease: Mapping[str, Any], update: Mapping[str, Any]) -> dict[str, Any]:
+    if not isinstance(update, Mapping):
+        raise A2ARouteRefusal(_LEDGER_UNVERIFIED)
+    existing = lease.get("attempt_evidence", {})
+    evidence = _read_attempt_evidence(
+        existing | dict(update), lease_id=lease["lease_id"],
+        version_tuple_sha256=lease.get("promotion", {}).get("version_tuple_sha256"),
+    )
+    if existing and evidence["a2a_execution_transport"] != existing["a2a_execution_transport"]:
+        raise A2ARouteRefusal(_LEDGER_UNVERIFIED)
+    return evidence
 
 
 def _sealed_cohort(payload: Mapping[str, Any]) -> CanaryCohortPolicy:
@@ -500,12 +586,12 @@ def _sealed_cohort(payload: Mapping[str, Any]) -> CanaryCohortPolicy:
     try:
         if (
             not isinstance(cohort, dict)
-            or set(cohort) != _COHORT_FIELDS
+            or not _REQUIRED_COHORT_FIELDS <= cohort.keys() <= _COHORT_FIELDS
             or payload.get("cohort_sha256") != _sha256(cohort)
         ):
             raise ValueError("sealed cohort does not match its digest")
         sealed = CanaryCohortPolicy.from_mapping({**cohort, "enabled": True})
-        if sealed.cohort() != cohort:
+        if sealed.cohort_sha256 != payload["cohort_sha256"]:
             raise ValueError("sealed cohort is not canonical")
     except (TypeError, ValueError, OverflowError, RecursionError) as exc:
         raise A2ARouteRefusal("canary_toggle_unverified") from exc
@@ -710,6 +796,7 @@ class _LedgerState:
     completions: dict[str, dict[str, Any]]
     promotion_generation: int = 0
     compacted_completion: dict[str, Any] | None = None
+    failed_attempts: list[dict[str, Any]] = field(default_factory=list)
 
     def compacted_runs(self, promotion: dict[str, Any] | None) -> int:
         summary = self.compacted_completion
@@ -937,6 +1024,7 @@ class CanaryAdmissionLedger:
             raise A2ARouteRefusal("canary_not_promoted")
         sealed = _promoted_cohort(toggle)
         binding = _promotion_identity(toggle)
+        # The verified cohort digest also binds which execution transport can reserve a slot.
         if sealed is None or binding.cohort_sha256 != self._cohort_sha256:
             raise A2ARouteRefusal("canary_cohort_not_promoted")
         return sealed, binding
@@ -949,7 +1037,7 @@ class CanaryAdmissionLedger:
         payload, _ = _read_private_json(self.ledger_path, _LEDGER_UNVERIFIED)
         if payload is None:
             return _LedgerState([], {})
-        optional = {"completed_executions", "compacted_completion", "promotion_generation"}
+        optional = {"completed_executions", "compacted_completion", "promotion_generation", "failed_attempts"}
         generation = payload.get("promotion_generation", 0)
         if (
             set(payload) - optional != {"schema_version", "leases"}
@@ -965,7 +1053,7 @@ class CanaryAdmissionLedger:
         for lease_id, item in completions.items():
             if (
                 not _LEASE_ID.fullmatch(lease_id) or not isinstance(item, dict)
-                or set(item) - {"sequence"} != {"promotion", "attempt", "terminal_evidence_sha256"}
+                or set(item) - {"sequence", "attempt_evidence"} != {"promotion", "attempt", "terminal_evidence_sha256"}
                 or not _valid_counter(item.get("sequence", 0))
                 or not isinstance(item["terminal_evidence_sha256"], str)
                 or not _SHA256.fullmatch(item["terminal_evidence_sha256"])
@@ -973,6 +1061,11 @@ class CanaryAdmissionLedger:
                 raise A2ARouteRefusal(_LEDGER_UNVERIFIED)
             item["promotion"] = _parse_promotion_identity(item["promotion"], _LEDGER_UNVERIFIED).execution_binding()
             item["attempt"] = _read_attempt_binding(item["attempt"])
+            if "attempt_evidence" in item:
+                _read_attempt_evidence(
+                    item["attempt_evidence"], lease_id=lease_id,
+                    version_tuple_sha256=item["promotion"]["version_tuple_sha256"],
+                )
             attempt = _attempt_key(item["attempt"])
             if attempt in attempts:
                 raise A2ARouteRefusal(_LEDGER_UNVERIFIED)
@@ -985,7 +1078,14 @@ class CanaryAdmissionLedger:
             ):
                 raise A2ARouteRefusal(_LEDGER_UNVERIFIED)
             summary["promotion"] = _parse_promotion_identity(summary["promotion"], _LEDGER_UNVERIFIED).execution_binding()
-        return _LedgerState(leases, completions, generation, summary)
+        failed_attempts = payload.get("failed_attempts", [])
+        if not isinstance(failed_attempts, list):
+            raise A2ARouteRefusal(_LEDGER_UNVERIFIED)
+        failed_attempts = [_read_attempt_evidence(item) for item in failed_attempts]
+        failed_ids = {item["a2a_lease_id"] for item in failed_attempts}
+        if len(failed_ids) != len(failed_attempts) or failed_ids.intersection(held_ids) or failed_ids.intersection(completions):
+            raise A2ARouteRefusal(_LEDGER_UNVERIFIED)
+        return _LedgerState(leases, completions, generation, summary, failed_attempts)
 
     def _leases(self) -> list[dict[str, Any]]:
         return self._ledger_state().leases
@@ -1064,8 +1164,23 @@ class CanaryAdmissionLedger:
             "schema_version": _SCHEMA, "leases": state.leases, "completed_executions": state.completions,
             "promotion_generation": state.promotion_generation, "compacted_completion": state.compacted_completion,
         }
-        if len(_canonical(data)) + 1 + headroom > _MAX_FILE_BYTES:
+        spare = _MAX_FILE_BYTES - (len(_canonical(data)) + 1 + headroom)
+        if spare < 0:
             raise A2ARouteRefusal("canary_ledger_capacity_exceeded")
+        if state.failed_attempts:
+            # Choose the newest records that fit without consuming reserved lease headroom.
+            spare -= len(b',"failed_attempts":[]')
+            retained = []
+            for evidence in reversed(state.failed_attempts[-_MAX_RETAINED_FAILED_ATTEMPTS:]):
+                size = len(_canonical(evidence))
+                if size > spare:
+                    break
+                retained.append(evidence)
+                spare -= size + 1  # Allow for the comma before the next record.
+            if not retained:
+                raise A2ARouteRefusal("canary_ledger_capacity_exceeded")
+            state.failed_attempts = retained[::-1]
+            data["failed_attempts"] = state.failed_attempts
         try:
             _replace_private_json(self.ledger_path, data, before_replace=before_replace)
         except OSError as exc:
@@ -1108,6 +1223,10 @@ class CanaryAdmissionLedger:
                 "expires_at": float(now + sealed.lease_ttl_seconds),
                 "promotion": binding.execution_binding(),
             }
+            if sealed.execution_transport == OFFICIAL_BINARY_TRANSPORT:
+                record["attempt_evidence"] = _transport_evidence(
+                    record["lease_id"], sealed.execution_transport, binding.version_tuple_sha256,
+                )
             self._compact_completions(state, binding)
             state.leases.append(record)
             self._store(
@@ -1157,20 +1276,27 @@ class CanaryAdmissionLedger:
             if any(_attempt_key(item["attempt"]) == key for item in state.completions.values()):
                 raise A2ARouteRefusal("canary_execution_already_credited")
             sequence = max((item.get("sequence", 0) for item in state.completions.values()), default=0) + 1
-            state.completions[lease_id] = {
+            completion = {
                 "promotion": binding,
                 "attempt": attempt,
                 "terminal_evidence_sha256": digest,
                 "sequence": sequence,
             }
+            if "attempt_evidence" in lease:
+                completion["attempt_evidence"] = _transport_evidence(
+                    lease_id, lease["attempt_evidence"]["a2a_execution_transport"], promotion.version_tuple_sha256,
+                ) | {"a2a_task_id": terminal_task.id, "a2a_outcome": "completed"}
+            state.completions[lease_id] = completion
             state.leases.remove(lease)
             self._compact_completions(state, promotion)
             self._store(state, before_replace=lambda: self._admission())
             return True
 
-    def release_failed_lease_id(self, lease_id: str, *, backend: str | None = None) -> bool:
-        """Release capacity after confirmed non-execution, terminal failure, or fencing."""
-        return self._release_lease_id(lease_id, backend=backend, reconciled=True)
+    def release_failed_lease_id(
+        self, lease_id: str, *, backend: str | None = None, attempt_evidence: Mapping[str, Any] | None = None,
+    ) -> bool:
+        """Release a reconciled lease and retain its failure evidence in the same write."""
+        return self._release_lease_id(lease_id, backend=backend, reconciled=True, attempt_evidence=attempt_evidence)
 
     def mark_lease_uncertain(
         self, lease: CanarySlotLease, *, expected_promotion: PromotionIdentity | None = None,
@@ -1218,20 +1344,41 @@ class CanaryAdmissionLedger:
             self._compact_completions(state, promotion)
             self._store(state, before_replace=lambda: self._require_no_pending_close(promotion))
 
-    def _release_lease_id(self, lease_id: str, *, backend: str | None, reconciled: bool) -> bool:
+    def record_attempt_failure(self, lease_id: str, *, attempt_evidence: Mapping[str, Any]) -> None:
+        """Record the known outcome of a held attempt for later reconciliation."""
+        with self.locked():
+            state = self._ledger_state()
+            for lease in state.leases:
+                if lease["lease_id"] == lease_id and lease.get("unresolved") is True:
+                    lease["attempt_evidence"] = _merge_attempt_evidence(lease, attempt_evidence)
+                    self._store(state)
+                    return
+        raise A2ARouteRefusal("canary_lease_unresolved_or_missing")
+
+    def _release_lease_id(
+        self, lease_id: str, *, backend: str | None, reconciled: bool, attempt_evidence: Mapping[str, Any] | None = None,
+    ) -> bool:
         if not isinstance(lease_id, str) or not _LEASE_ID.fullmatch(lease_id):
             raise A2ARouteRefusal("canary_load_unverified")
         with self.locked():
             state = self._ledger_state()
-            live = [lease for lease in state.leases if self._live(lease)]
-            kept = [
-                lease for lease in live
-                if not (
-                    lease["lease_id"] == lease_id and backend in (None, lease["backend"])
-                    and (reconciled or not lease.get("unresolved"))
-                )
-            ]
-            released = len(kept) != len(live)
+            kept = []
+            released = False
+            for lease in state.leases:
+                if not self._live(lease):
+                    continue
+                if (
+                    lease["lease_id"] != lease_id or backend not in (None, lease["backend"])
+                    or (lease.get("unresolved") and not reconciled)
+                ):
+                    kept.append(lease)
+                    continue
+                if reconciled and (attempt_evidence is not None or "attempt_evidence" in lease):
+                    evidence = _merge_attempt_evidence(lease, {} if attempt_evidence is None else attempt_evidence)
+                    evidence.setdefault("a2a_outcome", "released")
+                    evidence.setdefault("reason", "canary_failed_lease_released")
+                    state.failed_attempts.append(_read_attempt_evidence(evidence))
+                released = True
             if kept != state.leases:
                 state.leases = kept
                 with suppress(*_UNVERIFIED, KeyError, TypeError):
@@ -1240,6 +1387,17 @@ class CanaryAdmissionLedger:
                         self._compact_completions(state, _promotion_identity(toggle))
                 self._store(state)
         return released
+
+    def attempt_evidence(self, lease_id: str) -> dict[str, Any] | None:
+        """Read transport evidence for a held or retained attempt."""
+        with self.locked():
+            state = self._ledger_state()
+            for lease in state.leases:
+                if lease["lease_id"] == lease_id:
+                    return lease.get("attempt_evidence")
+            if lease_id in state.completions:
+                return state.completions[lease_id].get("attempt_evidence")
+            return next((item for item in state.failed_attempts if item["a2a_lease_id"] == lease_id), None)
 
     def live_leases(self) -> tuple[CanarySlotLease, ...]:
         """The leases that currently hold slots. Reads under the lock and changes nothing."""
@@ -1624,17 +1782,50 @@ class CanaryPromotionRefused(Phase0Refusal):
         self.failures = tuple(failures)
 
 
-def _matrix_failures(report: object) -> tuple[list[str], str | None]:
+def _manifest_matches_transport(manifest: object, digest: str | None, execution_transport: str) -> bool:
+    if execution_transport == A2A_EGRESS_GATEWAY_TRANSPORT:
+        if not isinstance(manifest, Mapping):
+            return True  # The matrix evaluator already requires an object.
+        if (
+            manifest.get("execution_mode") not in (None, launcher.EXECUTION_MODE_GATEWAY)
+            or manifest.get("schema_version") == 3
+            or manifest.get("schema") == 3
+        ):
+            return False
+        if "schema_version" not in manifest:
+            return True  # Legacy gateway matrix manifests still use the original matrix digest check.
+        mode = launcher.EXECUTION_MODE_GATEWAY
+    else:
+        if not isinstance(manifest, Mapping) or manifest.get("schema_version") != 3:
+            return False
+        mode = launcher.EXECUTION_MODE_OFFICIAL_BINARY
+    try:
+        parsed = launcher.VersionTupleManifest.from_json(_canonical(dict(manifest)), allowed_execution_modes=(mode,))
+    except (TypeError, ValueError, OverflowError, RecursionError):
+        return False
+    return parsed.execution_mode == mode and parsed.sha256 == digest
+
+
+def _matrix_failures(
+    report: object, *, execution_transport: str = A2A_EGRESS_GATEWAY_TRANSPORT,
+) -> tuple[list[str], str | None]:
     """Rebuild the matrix report and reuse its own 13/13 evaluator ([DATA-14])."""
     if not isinstance(report, Mapping) or not isinstance(report.get("rows"), list):
         return ["matrix_report_invalid"], None
     try:
         rows = tuple(matrix.ScenarioProofRecord(**{key: row[key] for key in _ROW_FIELDS}) for row in report["rows"])
         run = matrix.MatrixRunReport(report["version_tuple_sha256"], report["variant"], rows)
-        complete = run.all_passed
     except (KeyError, TypeError, AttributeError):
         return ["matrix_report_invalid"], None
     failures = []
+    first_artifact = rows[0].proof_artifact if rows else None
+    manifest = first_artifact.get("version_tuple_manifest") if isinstance(first_artifact, Mapping) else None
+    if not _manifest_matches_transport(manifest, run.version_tuple_sha256, execution_transport):
+        failures.append("matrix_manifest_transport_mismatch")
+    try:
+        complete = run.all_passed
+    except (TypeError, AttributeError, ValueError, OverflowError, RecursionError):
+        return [*failures, "matrix_report_invalid"], None
     if run.variant != "B":
         failures.append("matrix_not_variant_b")
     if not complete or len(rows) != SCENARIO_COUNT or report.get("all_passed") is not True:
@@ -1770,7 +1961,7 @@ def check_promotion(
 ) -> CanaryPromotionCheck:
     """Verify every Phase 0 prerequisite for promoting this cohort, listing each failure [RLSE-07]."""
     failures: list[str] = [] if policy.enabled else ["canary_disabled"]
-    matrix_failures, version_tuple = _matrix_failures(evidence.matrix_report)
+    matrix_failures, version_tuple = _matrix_failures(evidence.matrix_report, execution_transport=policy.execution_transport)
     failures += matrix_failures
     failures += _benchmark_failures(evidence.benchmark_report, version_tuple)
     failures += _telemetry_failures(evidence.token_telemetry, version_tuple)
@@ -1788,7 +1979,7 @@ def check_promotion(
             sign_off=evidence.sign_off,
         )
         digest = _sha256(payload)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError, RecursionError):
         payload, digest = {}, ""
         failures.append("promotion_evidence_unserializable")
     else:
@@ -1852,7 +2043,12 @@ class CanaryController:
             return fallback("canary_disabled")
         adapter_policy = self.policy.adapter_policy
         refusal = canary_policy_refusal(
-            adapter_policy, backend=dispatch.backend, credential=dispatch.credential, degraded=dispatch.degraded
+            adapter_policy,
+            backend=dispatch.backend,
+            credential=dispatch.credential,
+            degraded=dispatch.degraded,
+            binary_sha256=dispatch.binary_sha256,
+            pinned_binary_sha256=dispatch.pinned_binary_sha256,
         )
         if refusal is not None:
             return fallback(refusal)
@@ -1866,6 +2062,8 @@ class CanaryController:
             credential=dispatch.credential,
             slots=_OwnedSlots(self.ledger, owner_pid),
             degraded=dispatch.degraded,
+            binary_sha256=dispatch.binary_sha256,
+            pinned_binary_sha256=dispatch.pinned_binary_sha256,
         )
 
     def release(self, decision_or_lease: A2ACanaryDecision | CanarySlotLease) -> bool:
@@ -2113,7 +2311,17 @@ def _run_drill(root: Path, policy: CanaryCohortPolicy, drill_id: str) -> dict[st
     """Arm and clear the kill-switch in a scratch ledger, counting a2a admissions at each step."""
     controller = CanaryController(root, policy)
     ledger = controller.ledger
-    dispatch = CanaryDispatch(min(policy.backends), API_KEY_CREDENTIAL, min(policy.models), min(policy.lane_kinds))
+    official_binary = policy.execution_transport == OFFICIAL_BINARY_TRANSPORT
+    # The drill reserves scratch leases without starting a binary.
+    binary_pin = _sha256({"rollback_drill_binary": drill_id}) if official_binary else None
+    dispatch = CanaryDispatch(
+        min(policy.backends),
+        OAUTH_SUBSCRIPTION_CREDENTIAL if official_binary else API_KEY_CREDENTIAL,
+        min(policy.models),
+        min(policy.lane_kinds),
+        binary_sha256=binary_pin,
+        pinned_binary_sha256=binary_pin,
+    )
     payload = {
         "schema_version": _SCHEMA,
         "cohort": policy.cohort(),
@@ -2303,6 +2511,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     route = command("route", "admit one dispatch, reserving its slot, or name its detached SSH reason", config=True)
     route.add_argument("--backend", required=True)
     route.add_argument("--credential", default=API_KEY_CREDENTIAL)
+    route.add_argument("--binary-sha256", help="observed official binary SHA-256")
+    route.add_argument("--pinned-binary-sha256", help="pinned official binary SHA-256")
     route.add_argument("--model", required=True)
     route.add_argument("--lane-kind", required=True)
     route.add_argument("--degraded", action="store_true")
@@ -2327,7 +2537,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         if options.command == "route":
             controller = CanaryController(options.root, _load_policy(options.config))
             dispatch = CanaryDispatch(
-                options.backend, options.credential, options.model, options.lane_kind, options.degraded
+                options.backend,
+                options.credential,
+                options.model,
+                options.lane_kind,
+                options.degraded,
+                binary_sha256=options.binary_sha256,
+                pinned_binary_sha256=options.pinned_binary_sha256,
             )
             decision = controller.route(dispatch, owner_pid=options.owner_pid)
             _emit(asdict(decision) | {"uses_a2a": decision.uses_a2a})

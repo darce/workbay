@@ -88,6 +88,8 @@ from .invocation_disposition import _directory, _identity, regular_bytes
 from .lane_lifecycle_contracts import JOB_ID_RE
 from .remote_agent_root import resolve_remote_agent_root
 from .remote_job_ledger import (
+    COLLECTION_LOCK_REFUSAL_REASON,
+    REFUSED_SUBMIT_CONTRADICTED,
     RemoteCompletionDeferred,
     RemoteJobLedger,
     RemoteJobLedgerError,
@@ -144,6 +146,10 @@ class RemoteJobReconcileError(Exception):
     def __init__(self, reason: str) -> None:
         self.reason = reason
         super().__init__(reason)
+
+
+class CollectionLockNotAcquired(RemoteJobReconcileError):
+    """The worktree lock was unavailable and this job's own intent is durably closed."""
 
 
 class DetachedCollectionDisposition(StrEnum):
@@ -519,6 +525,7 @@ def _verified_failed_before_send(state_dir: Path, owner: CollectionLockOwner) ->
         and (
             (job.get("stage") == "intent" and job.get("submit_state") == "before_send")
             or RemoteJobLedger.before_send_reclaimed(job)
+            or RemoteJobLedger.refused_without_unit(job)
         )
         and _spec_identity(job) == (owner.job_id, owner.pass_id, owner.attempt)
         and not _legacy_attached(job)
@@ -652,16 +659,29 @@ def protect_detached_collection(state_dir: Path, worktree: Path, owner: Collecti
                 git_dir, parent = worktree_admin
                 if _recorded_worktree_admin(current) not in (None, git_dir):
                     raise RemoteJobReconcileError("collection_admin_unverified")
+                first_binding = current.get("collection_bound") is not True
                 _write_adoption_unlocked(
                     state_dir, **asdict(owner), now=_clock_now(None), applied=False, collection_admin=git_dir
                 )
                 try:
                     _publish_collection_lock(parent, owner)
                 except RemoteJobReconcileError as exc:
-                    foreign = exc.reason == LockReleaseStatus.FOREIGN_LOCK_OWNER
-                    if not foreign or not _reclaim_failed_before_send(state_dir, parent, owner):
-                        raise
-                    _publish_collection_lock(parent, owner)
+                    if exc.reason == LockReleaseStatus.FOREIGN_LOCK_OWNER:
+                        if _reclaim_failed_before_send(state_dir, parent, owner):
+                            _publish_collection_lock(parent, owner)
+                            return
+                        if (
+                            first_binding
+                            and _fence_before_send_intent(
+                                owner,
+                                RemoteJobLedger(state_dir / "remote-jobs").close_failed_before_send_intent,
+                                refusal_reason=COLLECTION_LOCK_REFUSAL_REASON,
+                            )
+                            is None
+                        ):
+                            _unbind_reclaimed_adoption(state_dir, owner)
+                            raise CollectionLockNotAcquired(exc.reason) from exc
+                    raise
 
 
 def reconcile_remote_jobs_at_startup(
@@ -928,7 +948,7 @@ def _ingest_report(
     record = _ingest_ledger_record(
         ledger, report, job_id=job_id, state_dir=state_dir, now=now, result=result, rewritten_ids=rewritten_ids
     )
-    if record is None:
+    if record is None or _hold_contradicted_refusal(ledger, report, record, job_id=job_id, result=result):
         return
     _ingest_known_report(
         report,
@@ -941,6 +961,38 @@ def _ingest_report(
         complete_pass=complete_pass,
         applied_ids=applied_ids,
     )
+
+
+def _hold_contradicted_refusal(
+    ledger: RemoteJobLedger,
+    report: Mapping[str, Any],
+    record: Mapping[str, Any],
+    *,
+    job_id: str,
+    result: dict[str, Any],
+) -> bool:
+    if report.get("state") in ("unknown", "unreachable"):
+        return False
+    hold = record.get("custody_hold")
+    already_held = (
+        record.get("submit_state") == "refused"
+        and isinstance(hold, Mapping)
+        and hold.get("active") is True
+        and hold.get("reason") == REFUSED_SUBMIT_CONTRADICTED
+    )
+    if not RemoteJobLedger.refused_without_unit(record) and not already_held:
+        return False
+    if RemoteJobLedger.refused_without_unit(record):
+        try:
+            ledger.hold_refused_submit(job_id, {"state": report.get("state"), "attempt": report.get("attempt")})
+        except (OSError, RemoteJobLedgerError, ValueError) as exc:
+            _refuse_ledger_read(result, report, job_id, exc)
+            return True
+    result["ok"] = False
+    identity = _spec_identity(record)
+    attempt = _presented_attempt(report, identity[2] if identity is not None else 0)
+    _refuse(result, job_id=job_id, attempt=attempt, reason=REFUSED_SUBMIT_CONTRADICTED)
+    return True
 
 
 def _ingest_job_id(report: object, result: dict[str, Any]) -> str | None:
@@ -1424,7 +1476,7 @@ def _cleanup_record(
     disposition: DetachedCollectionDisposition,
 ) -> dict[str, Any] | None:
     spec = _detached_terminal_spec(owner, state, job)
-    if spec is None:
+    if spec is None or RemoteJobLedger.refused_without_lock(job):
         return None
     commit = _dispatch_commit(state)
     worktree = state.get("worktree_path")

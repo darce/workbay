@@ -13,6 +13,7 @@ import shutil
 import stat
 import subprocess
 import tomllib
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
@@ -26,6 +27,10 @@ from workbay_protocol import (
     RUNTIME_ROOT_DIRNAME,
 )
 
+from workbay_bootstrap.explicit_review_projection import (
+    NATIVE_GROK_PROJECTION_KEY,
+    project_explicit_review_to_harnesses,
+)
 from workbay_bootstrap.state_machine_projection import project_registry_to_harnesses
 
 if TYPE_CHECKING:
@@ -76,6 +81,7 @@ CURSOR_SKILLS_ONLY_MARKER = ".native-skills-only"
 # the two surfaces cannot drift apart on case-sensitive filesystems (ARCH-13).
 CURSOR_SKILL_MD_NAMES = ("SKILL.md", "skill.md")
 GROK_PLUGIN_DEST = Path(".grok") / "plugins" / PLUGIN_NAME
+_GROK_PLUGIN_MANIFEST = Path(".grok-plugin") / "plugin.json"
 
 WORKBAY_SYSTEM_SUBDIR = "packages/workbay-system"
 WORKBAY_SYSTEM_PAYLOAD_SUBDIR = "packages/workbay-system/workbay_system/payload"
@@ -136,6 +142,20 @@ def state_machine_registry_harness_dirs(target: Path) -> dict[str, Path]:
     """Return the effective plugin directories, including Copilot for VS Code."""
     effective = plugin_tree_out(target, "effective")
     return {key: effective / key for key in ("claude", "codex", "cursor", "copilot", "grok", "agy")}
+
+
+def explicit_review_harness_dirs(target: Path, effective_dirs: Mapping[str, Path]) -> dict[str, Path]:
+    """Include the native Grok copy alongside the effective routing destinations."""
+    directories = dict(effective_dirs)
+    effective_grok = directories.get("grok")
+    native_grok = target / GROK_PLUGIN_DEST
+    if effective_grok is not None and (native_grok.is_symlink() or native_grok.is_dir()):
+        resolved = native_grok.resolve()
+        if not resolved.is_relative_to(target.resolve()) or (
+            resolved != effective_grok.resolve() and (resolved / _GROK_PLUGIN_MANIFEST).is_file()
+        ):
+            directories[NATIVE_GROK_PROJECTION_KEY] = native_grok
+    return directories
 
 
 def relative_plugin_tree_path(kind: str, harness: str) -> str:
@@ -731,6 +751,21 @@ def _contained_file_has_bytes(target: Path, dest_rel: str, expected: bytes) -> b
         return False
 
 
+def _project_harness_configs(
+    target: Path, *, remote_only: bool | None = None, expand_native_grok: bool = True
+) -> None:
+    harness_dirs = state_machine_registry_harness_dirs(target)
+    project_registry_to_harnesses(target, harness_dirs)
+    try:
+        project_explicit_review_to_harnesses(
+            target, harness_dirs, remote_only=remote_only, expand_native_grok=expand_native_grok
+        )
+    except ModuleNotFoundError as exc:
+        # The standalone bootstrap CLI can be installed without the orchestrator.
+        if exc.name != "workbay_orchestrator_mcp":
+            raise
+
+
 def write_plugin_pins(
     target: Path,
     override_root: Path | None = None,
@@ -739,17 +774,20 @@ def write_plugin_pins(
     include_agy_pin: bool = True,
     clone: Path | None = None,
     harnesses: tuple[str, ...] | None = None,
+    remote_only: bool | None = None,
 ) -> list[dict[str, str]]:
     from workbay_bootstrap.fsutil import deep_merge, write_json_file
 
-    project_registry_to_harnesses(target, state_machine_registry_harness_dirs(target))
+    selected = set(harnesses) if harnesses is not None else None
+    _project_harness_configs(
+        target, remote_only=remote_only, expand_native_grok=selected is None or "grok" in selected
+    )
     ctx = HarnessContext(
         target=target,
         clone=clone or target,
         override_root=override_root,
     )
     entries: list[dict[str, str]] = []
-    selected = set(harnesses) if harnesses is not None else None
     harness_keys = ("claude-code", "codex", "agy-cli") if include_agy_pin else ("claude-code", "codex")
     for key in harness_keys:
         if selected is not None and key not in selected:
@@ -1580,7 +1618,7 @@ def materialize_grok_plugin_symlink(
             "run plugin emission before materializing Grok surfaces"
         )
     if source_root.resolve().is_relative_to(target.resolve()):
-        project_registry_to_harnesses(target, state_machine_registry_harness_dirs(target))
+        _project_harness_configs(target)
     if dest_root.exists() and not dest_root.is_symlink():
         surface = {"path": GROK_PLUGIN_DEST.as_posix(), "source": "local"}
         config = {
@@ -1621,7 +1659,7 @@ def materialize_grok_plugin_symlink(
 def grok_dest_is_unmanaged_dir(target: Path) -> bool:
     dest_root = target / GROK_PLUGIN_DEST
     return (
-        dest_root.exists() and not dest_root.is_symlink() and not (dest_root / ".grok-plugin" / "plugin.json").is_file()
+        dest_root.exists() and not dest_root.is_symlink() and not (dest_root / _GROK_PLUGIN_MANIFEST).is_file()
     )
 
 

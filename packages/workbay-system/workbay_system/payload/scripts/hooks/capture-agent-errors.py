@@ -331,9 +331,9 @@ def main() -> int:
         return 0
 
     try:
-        from _protocol import validate_event  # type: ignore[import-not-found]
+        from _protocol import check_event  # type: ignore[import-not-found]
 
-        validate_event(data, expected="PostToolUse")
+        check_event(data, expected="PostToolUse")
     except ImportError:
         pass
 

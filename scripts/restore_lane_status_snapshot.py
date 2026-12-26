@@ -23,6 +23,14 @@ from workbay_orchestrator_mcp.lane_reaping import (
 )
 
 CLOSED_STALE = "closed_stale"
+# Every snapshot identity field the CAS UPDATE re-checks with NULL-safe ``IS``.
+_CAS_IDENTITY_FIELDS = tuple(sorted(set(STALE_DRAIN_SNAPSHOT_FIELDS) - {"id", "status", "cycle_epoch"}))
+# Column names come from the code constant above, never from snapshot input.
+_CAS_IDENTITY_SQL = "".join(f" AND {field} IS ?" for field in _CAS_IDENTITY_FIELDS)
+_CAS_RESTORE_SQL = (
+    "UPDATE worktree_lanes SET status = ?, updated_at = datetime('now') "  # noqa: S608
+    f"WHERE id = ? AND status = ? AND cycle_epoch = ?{_CAS_IDENTITY_SQL}"
+)
 
 
 def _refusal(conn: sqlite3.Connection, snapshot: dict, current: sqlite3.Row) -> str | None:
@@ -81,15 +89,24 @@ def _process(conn: sqlite3.Connection, want: dict[int, dict], *, apply: bool) ->
             reason = "illegal_transition"
         if reason is None and apply:
             _ensure_lane_status_transition_trigger(conn)
+            # [CON-05]: the guard lives in the UPDATE itself, so a writer that
+            # moved the row after the SELECT matches zero rows instead of
+            # being clobbered (closed_epoch is the cycle_epoch _refusal verified).
             try:
-                conn.execute(
-                    "UPDATE worktree_lanes SET status = ?, updated_at = datetime('now') WHERE id = ?",
-                    (target, lane_pk),
+                cur = conn.execute(
+                    _CAS_RESTORE_SQL,
+                    (
+                        target, lane_pk, CLOSED_STALE, snapshot["closed_epoch"],
+                        *(snapshot[field] for field in _CAS_IDENTITY_FIELDS),
+                    ),
                 )
             except sqlite3.IntegrityError as exc:
                 if "illegal_transition" not in str(exc):
                     raise
                 reason = "illegal_transition"
+            else:
+                if cur.rowcount != 1:
+                    reason = "lane_generation_changed"
         if reason is None:
             reverted += 1
             messages.append(f"lane {lane_pk}: {current} -> {target}")

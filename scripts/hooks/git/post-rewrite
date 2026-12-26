@@ -10,10 +10,22 @@ if [ -z "$REPO_ROOT" ]; then
     exit 0
 fi
 
-# Resolve guard scripts relative to this hook's own location (one level up from
-# the git/ hook dir), not $REPO_ROOT — works in nested-source / hoisted consumer
-# layouts where the git root is not the shared hook source (implementation note ask G).
-HOOK_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+# Resolve guard scripts relative to this hook's real location (one level up from
+# the git/ hook dir), not $REPO_ROOT — following symlinks with a bounded hop loop
+# (SECD-03) so consumer core.hooksPath symlink wrappers still find sibling guards
+# in both nested-source and hoisted consumer layouts (GH #77).
+_wb_self="$0"
+_wb_hops=0
+while [ -L "$_wb_self" ] && [ "$_wb_hops" -lt 40 ]; do
+    _wb_dir="$(CDPATH= cd -- "$(dirname -- "$_wb_self")" && pwd -P)"
+    _wb_link="$(readlink "$_wb_self")" || break
+    case "$_wb_link" in
+        /*) _wb_self="$_wb_link" ;;
+        *)  _wb_self="$_wb_dir/$_wb_link" ;;
+    esac
+    _wb_hops=$((_wb_hops + 1))
+done
+HOOK_DIR="$(CDPATH= cd -- "$(dirname -- "$_wb_self")" && pwd -P)"
 GUARD_DIR="$(dirname "$HOOK_DIR")"
 
 cat >/dev/null  # drain stdin so upstream doesn't block on pipe backpressure

@@ -18,6 +18,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, TextIO
 
+from workbay_handoff_mcp.enums import LIVE_LANE_STATUSES
+
 from .fleet_snapshot import build_snapshot
 
 ALT_SCREEN_ENTER = "\x1b[?1049h\x1b[?25l"
@@ -30,8 +32,11 @@ MIN_WIDTH = 40
 MAX_LANE_ROWS = 40
 MAX_BLOCKER_LINES = 10
 
-_ACTIVE_PASS_STATUSES = frozenset({"running", "pending", "dispatching", "in_progress"})
-_ACTIVE_LANE_STATUSES = frozenset({"active", "running", "in_progress", "blocked", "planned"})
+# Queued/admitted offload passes hold worker capacity just like running ones.
+_ACTIVE_PASS_STATUSES = frozenset({"submitted", "admitted", "running", "pending", "dispatching", "in_progress"})
+# Lane liveness is owned by the handoff enum SSOT; never re-list it here
+# (Canon [REF-09] derived-data drift, [NAME-05] clones get mischunked).
+_ACTIVE_LANE_STATUSES = LIVE_LANE_STATUSES
 
 
 def _positive_float(value: str) -> float:

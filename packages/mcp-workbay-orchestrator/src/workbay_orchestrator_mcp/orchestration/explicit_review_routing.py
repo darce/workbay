@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
+from types import MappingProxyType
 from typing import Any, Literal
 
 from workbay_protocol.reasoning_effort import CODEX_REASONING_EFFORTS
@@ -17,6 +18,7 @@ EFFORT_ORDER = CODEX_REASONING_EFFORTS
 EXPLICIT_GATE_ROUTE_FLOOR: dict[str, tuple[str, frozenset[str]]] = {
     "claude-fable-5-2": ("high", frozenset({"claude-remote"})),
     "gpt-6.2-astra": ("xhigh", frozenset({"codex-remote"})),
+    "gpt-6.3-astra": ("high", frozenset({"codex-remote"})),
     "claude-opus-5-5-high": ("high", frozenset({"agy-remote"})),
     "gemini-4-neon-xhigh": ("xhigh", frozenset({"agy-remote"})),
 }
@@ -34,7 +36,7 @@ def _trust_tier(mode: ReviewContextMode | None) -> ReviewTrustTier | None:
 
 def project_review_context_trust_map(backends: Mapping[str, BackendSpec] | None = None) -> dict[str, str]:
     """Project the trust tiers of backends with a declared delivery mode."""
-    registry = BACKENDS if backends is None else backends
+    registry = MappingProxyType(BACKENDS) if backends is None else backends
     return {
         name: tier for name, spec in sorted(registry.items()) if (tier := _trust_tier(spec.review_context)) is not None
     }
@@ -42,7 +44,7 @@ def project_review_context_trust_map(backends: Mapping[str, BackendSpec] | None 
 
 def project_review_context_payload_backends(backends: Mapping[str, BackendSpec] | None = None) -> frozenset[str]:
     """Identify the remotes that require a bounded, redacted review payload."""
-    registry = BACKENDS if backends is None else backends
+    registry = MappingProxyType(BACKENDS) if backends is None else backends
     return frozenset(name for name, spec in registry.items() if spec.review_context == "remote_payload")
 
 
@@ -115,7 +117,7 @@ def evaluate_explicit_review_route(
     A concrete gate request needs an exact route in the deployment's floor list
     or legacy singleton policy. Backend-only queries report transport eligibility.
     """
-    registry = BACKENDS if backends is None else backends
+    registry = MappingProxyType(BACKENDS) if backends is None else backends
     backend = backend.strip() if isinstance(backend, str) else ""
     spec = registry.get(backend) if backend else None
     delivery_mode = spec.review_context if spec is not None else None

@@ -760,6 +760,7 @@ def _execute_profile_all_generator_and_configs(
     del init_state_expected_remote_url  # init-state runs after gitonly (R13)
     from workbay_bootstrap.activation import write_plugin_activation
     from workbay_bootstrap.install import (
+        _EXPLICIT_LOCAL_OK,
         _append_config_entry,
         _materialize_cursor_plugin,
         _materialize_grok_plugin,
@@ -770,9 +771,16 @@ def _execute_profile_all_generator_and_configs(
     )
 
     selected_harnesses = set(plan.request.harnesses) if plan.request.harnesses is not None else None
-    _run_generator(target, clone, source.base_anchor, override_root)
+    if selected_harnesses is not None and "grok" not in selected_harnesses:
+        _run_generator(target, clone, source.base_anchor, override_root, skip_native_grok_routing=True)
+    else:
+        _run_generator(target, clone, source.base_anchor, override_root)
     if plugin_surfaces:
         _write_plugin_override_lock(override_root, source.base_anchor)
+        # The install manifest is finalized after pins and harness activation.
+        # Inherited modes still read the previous ledger.
+        mode = plan.request.execution_mode
+        remote_only = mode == "remote_only" if mode in {"remote_only", _EXPLICIT_LOCAL_OK} else None
         configs.extend(
             _write_plugin_pins(
                 target,
@@ -780,6 +788,7 @@ def _execute_profile_all_generator_and_configs(
                 include_codex_activation=False,
                 clone=clone,
                 harnesses=plan.request.harnesses,
+                remote_only=remote_only,
             )
         )
         if selected_harnesses is None or "cursor" in selected_harnesses:

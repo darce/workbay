@@ -1,4 +1,4 @@
-"""Route an opt-in API-key canary turn through the pinned Variant B peer.
+"""Route an opt-in canary turn over its sealed transport through the pinned Variant B peer.
 
 The ledger owns admission and completion credit. SSH fallback requires caller
 budget and resolved preparation custody, and stops when the adapter invokes send.
@@ -13,20 +13,25 @@ import math
 import os
 import time
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from inspect import signature
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, NoReturn, Protocol, Self, cast
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from .a2a_backend_adapter import (
+    _GATE_ROLES,
     _TERMINAL,
+    A2A_EGRESS_GATEWAY_TRANSPORT,
     A2A_REMOTE_ROUTE,
     AGY_REMOTE_BACKEND,
     API_KEY_CREDENTIAL,
     DETACHED_SSH_ROUTE,
+    OAUTH_SUBSCRIPTION_CREDENTIAL,
+    OFFICIAL_BINARY_TRANSPORT,
     A2AClient,
     A2APeerPin,
     A2ARemoteBackendAdapter,
@@ -45,6 +50,7 @@ from .a2a_p1_canary_deploy import (
     CanaryDispatch,
     PromotionIdentity,
     _load_policy,
+    _transport_evidence,
     _verified_execution_digest,
     load_trusted_keys,
 )
@@ -128,6 +134,7 @@ class PreparedA2AAttempt:
     envelope: A2ATaskEnvelope | None
     gate: GateVerification | None = None
     client_factory: Callable[[str, A2APeerPin], A2AClient] | None = field(default=None, repr=False, kw_only=True)
+    execution_transport: str = field(default=A2A_EGRESS_GATEWAY_TRANSPORT, kw_only=True)
 
 
 class A2AAttemptPreparer(Protocol):
@@ -184,6 +191,10 @@ class A2ADispatchUncertainOrFailed(RuntimeError):
         uncertain: bool,
         task_id: str | None = None,
         pre_send: bool = False,
+        execution_transport: str | None = None,
+        egress_gateway_attested: bool | None = None,
+        version_tuple_sha256: str | None = None,
+        attempt_evidence: Mapping[str, Any] | None = None,
     ) -> None:
         super().__init__(f"{reason} (canary lease {lease_id})" if lease_id else reason)
         self.reason = reason
@@ -191,6 +202,54 @@ class A2ADispatchUncertainOrFailed(RuntimeError):
         self.uncertain = uncertain
         self.task_id = task_id if isinstance(task_id, str) and task_id else None
         self.pre_send = bool(pre_send)
+        self.attempt_evidence: dict[str, Any] = {} if attempt_evidence is None else dict(attempt_evidence)
+        for key, value in (
+            ("a2a_execution_transport", execution_transport),
+            ("egress_gateway_attested", egress_gateway_attested),
+            ("a2a_version_tuple_sha256", version_tuple_sha256),
+        ):
+            if value is not None:
+                self.attempt_evidence[key] = value
+        self.execution_transport = self.attempt_evidence.get("a2a_execution_transport")
+        self.egress_gateway_attested = self.attempt_evidence.get("egress_gateway_attested")
+        self.version_tuple_sha256 = self.attempt_evidence.get("a2a_version_tuple_sha256")
+        if self.attempt_evidence:
+            if lease_id:
+                self.attempt_evidence.setdefault("a2a_lease_id", lease_id)
+            if self.task_id is not None:
+                self.attempt_evidence["a2a_task_id"] = self.task_id
+            self.attempt_evidence.setdefault("a2a_outcome", "uncertain" if uncertain else "failed")
+            self.attempt_evidence["reason"] = reason
+
+
+def _release_failed_lease(
+    ledger: CanaryAdmissionLedger, lease: CanarySlotLease, failure: A2ADispatchUncertainOrFailed,
+) -> bool:
+    # Gateway ledgers must remain readable by the v0.2.9 rollback reader.
+    if failure.execution_transport == OFFICIAL_BINARY_TRANSPORT and failure.version_tuple_sha256 is not None:
+        return ledger.release_failed_lease_id(lease.lease_id, backend=lease.backend, attempt_evidence=failure.attempt_evidence)
+    return ledger.release_failed_lease_id(lease.lease_id, backend=lease.backend)
+
+
+def _uncertain_dispatch_failure(
+    ledger: CanaryAdmissionLedger,
+    reason: str,
+    *,
+    lease_id: str,
+    task_id: str | None,
+    attempt_evidence: Mapping[str, Any],
+    pre_send: bool = False,
+) -> A2ADispatchUncertainOrFailed:
+    failure = A2ADispatchUncertainOrFailed(
+        reason, lease_id=lease_id, uncertain=True, task_id=task_id, pre_send=pre_send, attempt_evidence=attempt_evidence,
+    )
+    if failure.execution_transport != OFFICIAL_BINARY_TRANSPORT:
+        return failure
+    try:
+        ledger.record_attempt_failure(lease_id, attempt_evidence=failure.attempt_evidence)
+    except _CONFIG_ERRORS:
+        _LOG.warning("A2A could not record outcome metadata for held lease %s", lease_id)
+    return failure
 
 
 class _TrackedDispatchClient:
@@ -318,20 +377,27 @@ class A2ACanaryDispatchRouter:
         if timeout is not None and (not math.isfinite(timeout) or timeout <= 0):
             raise A2ARouteRefusal(_BUDGET_EXPIRED)
         deadline = clock() + timeout if timeout is not None else None
+        attempt_evidence: Mapping[str, Any] | None = None
 
         def fallback(reason: str, *, lease: CanarySlotLease | None = None) -> A2ADispatchOutcome:
             if deadline is not None and (reason == _BUDGET_EXPIRED or clock() >= deadline):
                 if lease is None:
                     raise A2ARouteRefusal(_BUDGET_EXPIRED) from None
                 raise A2ADispatchUncertainOrFailed(
-                    _BUDGET_EXPIRED, lease_id=lease.lease_id, uncertain=False, pre_send=True
+                    _BUDGET_EXPIRED, lease_id=lease.lease_id, uncertain=False, pre_send=True, attempt_evidence=attempt_evidence,
                 ) from None
             return A2ADispatchOutcome(DETACHED_SSH_ROUTE, reason, fallback_allowed=True)
 
         config = self._config
         if config is None:
             return fallback(self._disabled_reason)
-        if dispatch.backend == AGY_REMOTE_BACKEND or dispatch.credential != API_KEY_CREDENTIAL:
+        execution_transport = config.policy.execution_transport
+        if execution_transport == OFFICIAL_BINARY_TRANSPORT:
+            if dispatch.credential != OAUTH_SUBSCRIPTION_CREDENTIAL:
+                return fallback("official_binary_requires_oauth_subscription")
+            if expected_identity is not None and expected_identity.role in _GATE_ROLES:
+                return fallback("official_binary_gate_attestation_unsupported")
+        elif dispatch.backend == AGY_REMOTE_BACKEND or dispatch.credential != API_KEY_CREDENTIAL:
             return fallback("agy_oauth_egress_gateway_forbidden")
 
         # Constructing the client is a local syntax check before any ledger I/O.
@@ -356,9 +422,17 @@ class A2ACanaryDispatchRouter:
             promotion = ledger.mark_lease_uncertain(lease)
         except Exception as exc:
             reason = _reason(exc, "a2a_lease_mark_failed")
+            snapshot = _transport_evidence(lease.lease_id, execution_transport)
+            if execution_transport == OFFICIAL_BINARY_TRANSPORT:
+                with suppress(*_CONFIG_ERRORS):
+                    snapshot = ledger.attempt_evidence(lease.lease_id) or snapshot
+            attempt_evidence = MappingProxyType(snapshot)
+            failure = A2ADispatchUncertainOrFailed(
+                reason, lease_id=lease.lease_id, uncertain=False, pre_send=True, attempt_evidence=attempt_evidence,
+            )
             try:
                 # Before preparation, even a published hold can be released as unsent.
-                released = ledger.release_failed_lease_id(lease.lease_id, backend=lease.backend)
+                released = _release_failed_lease(ledger, lease, failure)
             except Exception as cleanup_exc:
                 release_failure = _reason(cleanup_exc, type(cleanup_exc).__name__)
             else:
@@ -369,9 +443,14 @@ class A2ACanaryDispatchRouter:
                 "A2A could not release unprepared lease %s after %s (%s)", lease.lease_id, reason, release_failure
             )
             raise A2ADispatchUncertainOrFailed(
-                "a2a_unprepared_lease_release_failed", lease_id=lease.lease_id, uncertain=False, pre_send=True
+                "a2a_unprepared_lease_release_failed", lease_id=lease.lease_id, uncertain=False, pre_send=True,
+                attempt_evidence=attempt_evidence,
             ) from None
 
+        # Gateway attestation requires a verified gateway receipt.
+        attempt_evidence = MappingProxyType(
+            _transport_evidence(lease.lease_id, execution_transport, promotion.version_tuple_sha256)
+        )
         if writer_collector is None:
             writer_collector = self._writer_collector
         require_writer_collection = require_writer_collection or self._require_writer_collection
@@ -380,6 +459,12 @@ class A2ACanaryDispatchRouter:
             if promotion.version_tuple_sha256 != config.pin.version_tuple_sha256:
                 raise A2ARouteRefusal("canary_promotion_tuple_mismatch")
             prepared = self._prepare(dispatch, lease, promotion, expected_identity)
+            if not isinstance(prepared.execution_transport, str) or prepared.execution_transport != execution_transport:
+                raise A2ARouteRefusal("a2a_prepared_transport_mismatch")
+            if execution_transport == OFFICIAL_BINARY_TRANSPORT and (
+                prepared.scope.role in _GATE_ROLES or prepared.gate is not None
+            ):
+                raise A2ARouteRefusal("official_binary_gate_attestation_unsupported")
             if expected_identity is not None and not _matches_identity(prepared, expected_identity):
                 raise A2ARouteRefusal("a2a_prepared_identity_mismatch")
             if (prepared.endpoint, prepared.pin) != (config.endpoint, config.pin):
@@ -407,6 +492,7 @@ class A2ACanaryDispatchRouter:
                     envelope=prepared.envelope,
                     gate=prepared.gate,
                     timeout=remaining,
+                    execution_transport=execution_transport,
                 )
                 result = adapter.execute(
                     prompt, schema, worktree_path, model=dispatch.model, reasoning_effort=reasoning_effort
@@ -431,25 +517,31 @@ class A2ACanaryDispatchRouter:
                 task_id = exc.task_id if compatible_lease else None
 
             if exc.uncertain:
-                raise A2ADispatchUncertainOrFailed(
+                raise _uncertain_dispatch_failure(
+                    ledger,
                     exc.reason,
                     lease_id=lease.lease_id,
-                    uncertain=True,
                     task_id=task_id,
                     pre_send=bool(exc.pre_send and not client.send_started),
+                    attempt_evidence=attempt_evidence,
                 ) from None
             if client.send_started:
-                self._fail_after_send(ledger, lease, prepared, client.last_task)
-            self._release_unsent(ledger, lease, prepared, task_id=task_id)
-            raise A2ADispatchUncertainOrFailed(
-                exc.reason, lease_id=exc.lease_id or lease.lease_id, uncertain=False, task_id=task_id, pre_send=True
-            ) from None
+                self._fail_after_send(ledger, lease, prepared, client.last_task, attempt_evidence=attempt_evidence)
+            failure = A2ADispatchUncertainOrFailed(
+                exc.reason, lease_id=exc.lease_id or lease.lease_id, uncertain=False, task_id=task_id, pre_send=True,
+                attempt_evidence=attempt_evidence,
+            )
+            self._release_unsent(ledger, lease, prepared, failure)
+            raise failure from None
         except Exception as exc:
             if client.send_started:
-                self._fail_after_send(ledger, lease, prepared, client.last_task)
-            self._release_unsent(ledger, lease, prepared)
-            reason = "a2a_prepare_failed" if prepared is None else "a2a_pre_send_failed"
-            return fallback(_reason(exc, reason), lease=lease)
+                self._fail_after_send(ledger, lease, prepared, client.last_task, attempt_evidence=attempt_evidence)
+            reason = _reason(exc, "a2a_prepare_failed" if prepared is None else "a2a_pre_send_failed")
+            failure = A2ADispatchUncertainOrFailed(
+                reason, lease_id=lease.lease_id, uncertain=False, pre_send=True, attempt_evidence=attempt_evidence,
+            )
+            self._release_unsent(ledger, lease, prepared, failure)
+            return fallback(reason, lease=lease)
 
         terminal = client.last_task
         try:
@@ -478,12 +570,12 @@ class A2ACanaryDispatchRouter:
             ):
                 raise A2ARouteRefusal("a2a_completed_lease_missing")
         except Exception as exc:
-            raise A2ADispatchUncertainOrFailed(
+            raise _uncertain_dispatch_failure(
+                ledger,
                 _reason(exc, "a2a_completion_credit_failed"),
                 lease_id=lease.lease_id,
-                uncertain=True,
                 task_id=None if terminal is None else terminal.id,
-                pre_send=False,
+                attempt_evidence=attempt_evidence,
             ) from None
         self._release_prepared(prepared, collected=True)
         return A2ADispatchOutcome(A2A_REMOTE_ROUTE, "a2a_completed", fallback_allowed=False, result=result)
@@ -537,11 +629,10 @@ class A2ACanaryDispatchRouter:
         ledger: CanaryAdmissionLedger,
         lease: CanarySlotLease,
         prepared: PreparedA2AAttempt | None,
-        *,
-        task_id: str | None = None,
+        failure: A2ADispatchUncertainOrFailed,
     ) -> None:
         try:
-            released = ledger.release_failed_lease_id(lease.lease_id, backend=lease.backend)
+            released = _release_failed_lease(ledger, lease, failure)
         except Exception as exc:
             release_failure = _reason(exc, type(exc).__name__)
         else:
@@ -552,7 +643,8 @@ class A2ACanaryDispatchRouter:
             self._release_prepared(prepared, collected=False)
         _LOG.warning("A2A could not release unsent lease %s (%s)", lease.lease_id, release_failure)
         raise A2ADispatchUncertainOrFailed(
-            "a2a_unsent_lease_release_failed", lease_id=lease.lease_id, uncertain=False, task_id=task_id, pre_send=True
+            "a2a_unsent_lease_release_failed", lease_id=lease.lease_id, uncertain=False, task_id=failure.task_id,
+            pre_send=True, attempt_evidence=failure.attempt_evidence,
         ) from None
 
     def _fail_after_send(
@@ -561,30 +653,34 @@ class A2ACanaryDispatchRouter:
         lease: CanarySlotLease,
         prepared: PreparedA2AAttempt | None,
         task: A2ATask | None,
+        *,
+        attempt_evidence: Mapping[str, Any],
     ) -> NoReturn:
         if task is None or task.state not in _TERMINAL or task.state == "completed":
-            raise A2ADispatchUncertainOrFailed(
+            raise _uncertain_dispatch_failure(
+                ledger,
                 "a2a_execution_uncertain",
                 lease_id=lease.lease_id,
-                uncertain=True,
                 task_id=None if task is None else task.id,
-                pre_send=False,
+                attempt_evidence=attempt_evidence,
             ) from None
+        failure = A2ADispatchUncertainOrFailed(
+            f"a2a_task_{task.state}", lease_id=lease.lease_id, uncertain=False, task_id=task.id, pre_send=False,
+            attempt_evidence={**attempt_evidence, "a2a_outcome": task.state},
+        )
         try:
-            if not ledger.release_failed_lease_id(lease.lease_id, backend=lease.backend):
+            if not _release_failed_lease(ledger, lease, failure):
                 raise A2ARouteRefusal("a2a_failed_lease_missing")
         except Exception as exc:
-            raise A2ADispatchUncertainOrFailed(
+            raise _uncertain_dispatch_failure(
+                ledger,
                 _reason(exc, "a2a_failed_lease_release_failed"),
                 lease_id=lease.lease_id,
-                uncertain=True,
                 task_id=task.id,
-                pre_send=False,
+                attempt_evidence=attempt_evidence,
             ) from None
         self._release_prepared(prepared, collected=False)
-        raise A2ADispatchUncertainOrFailed(
-            f"a2a_task_{task.state}", lease_id=lease.lease_id, uncertain=False, task_id=task.id, pre_send=False
-        ) from None
+        raise failure from None
 
     def _release_prepared(self, prepared: PreparedA2AAttempt | None, *, collected: bool) -> None:
         if prepared is None:

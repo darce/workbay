@@ -6,6 +6,9 @@ incoming source touches or owns::
 
     blocks(holder) := unlanded(tip, I) AND paths(merge-base(I, tip)..tip) ∩ incoming != {}
 
+Mutually proven generated review delivery is isolated from repository writes
+once the holder has stopped writing.
+
 Dispatch (``prepare``/``shell_reserve``), the hold preview
 (``subject_hold_diagnostics``/``retained_subject_resolution``) and the holder
 diagnostics formatter all loop over :func:`holder_blocks`. Stored release,
@@ -43,7 +46,7 @@ import threading
 import time
 import weakref
 from collections import OrderedDict
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
@@ -54,6 +57,9 @@ from typing import TYPE_CHECKING, Literal
 from workbay_handoff_mcp.enums import LIVE_LANE_STATUSES, TERMINAL_LANE_STATUSES
 from workbay_handoff_mcp.host_resources import has_at_most_8_gib
 
+from . import review_artifact_provenance
+from .review_artifact_provenance import TipOwnershipPartition
+
 if TYPE_CHECKING:
     from .review_cycle_hold_cache import ActiveLaneQuery, BoundedShaFactCache, HoldWalkPhaseTimer
 
@@ -61,6 +67,8 @@ BLOCKS = Literal[True, False, "unknown", "retry"]
 REASONS = (
     "self", "no_unlanded_commits", "no_child_work", "holder_tip_absent", "discarded", "paths_disjoint", "paths_overlap",
     "holder_tip_unreadable", "integration_unreadable", "snapshot_contended", "incoming_scope_unknown",
+    "generated_delivery_isolated", "unproven_review_artifact_provenance", "review_artifact_tampered",
+    "live_writer_review_overlap", "review_scope_evidence_unavailable",
 )
 INCOMING_SCOPE_UNKNOWN = "incoming_scope_unknown"
 #: Round-accounting outcomes of :func:`retained_subject_for` (decision 48657).
@@ -230,6 +238,7 @@ class TipFacts:
     #: branch is zero commits ahead and never contributed work of its own
     #: (``None``: not probed; only asked for an in-flight holder).
     mainline: bool | None = None
+    ownership_partition: TipOwnershipPartition | None = None
 
 
 @dataclass(frozen=True)
@@ -259,6 +268,7 @@ class Snapshot:
     archived_lanes: int = 0
     #: ``HoldWalkPhaseTimer.metrics()`` for this walk; telemetry, never a hold input.
     metrics: dict = field(default_factory=dict, compare=False)
+    incoming_partition: TipOwnershipPartition | None = None
 
 
 @dataclass(frozen=True)
@@ -320,6 +330,8 @@ class HolderBlock:
     integration_sha: str | None
     receipt_error: str | None = None
     next_action: str | None = None
+    missing_proof: str | None = None
+    unproven_review_overlap_paths: tuple[str, ...] = ()
 
     @property
     def holds(self) -> bool:
@@ -338,6 +350,10 @@ class HolderBlock:
             row["receipt_error"] = self.receipt_error
         if self.next_action is not None:
             row["next_action"] = self.next_action
+        if self.missing_proof is not None:
+            row["missing_proof"] = self.missing_proof
+        if self.unproven_review_overlap_paths:
+            row["unproven_review_overlap_paths"] = list(self.unproven_review_overlap_paths)
         return row
 
 
@@ -2376,6 +2392,11 @@ def _recheck_child_refs(
             if refs.get(branch) == tip and refs.get(parent) == candidate}
 
 
+def _has_review_delivery_path(paths: Iterable[str]) -> bool:
+    return any(review_artifact_provenance.review_delivery_root_and_name(path) is not None
+               or path in review_artifact_provenance.GENERATED_REVIEW_ROOTS for path in paths)
+
+
 @hold_walk_budget()
 def take_snapshot(repo: Path, incoming: Incoming, *, orchestrator_root: Path | None = None,
                   accelerate: bool = True, fact_cache: BoundedShaFactCache | None = None) -> Snapshot:
@@ -2395,6 +2416,7 @@ def take_snapshot(repo: Path, incoming: Incoming, *, orchestrator_root: Path | N
     probes, no fact cache. Both walks classify every holder they share
     identically. Each archived holder would classify as
     ``no_unlanded_commits`` on the reference walk (SECD-05, CAL-02).
+    Each review-bearing tip's ownership proof is read once for this snapshot.
     ``Snapshot.metrics`` carries the walk's phase timings (PERF-06).
     """
     from .review_cycle_hold_cache import HoldWalkPhaseTimer
@@ -2510,9 +2532,21 @@ def _walk(repo: Path, incoming: Incoming, orchestrator_root: Path | None, *, acc
                 break
     incoming_paths: tuple[str, ...] = ()
     incoming_unreadable = False
+    incoming_partition = None
     facts = {}
     released_sources: dict[str, str] = {}
     if integration is not None:
+        partitions: dict[str, TipOwnershipPartition] = {}
+
+        def partition_for(tip_sha: str, paths: tuple[str, ...]) -> TipOwnershipPartition | None:
+            if not _has_review_delivery_path(paths):
+                return None
+            if tip_sha not in partitions:
+                partitions[tip_sha] = review_artifact_provenance.partition_tip_ownership(
+                    repo, integration, tip_sha, changed_paths=paths, timeout_s=_remaining(_GIT_TIMEOUT_S),
+                )
+            return partitions[tip_sha]
+
         view = None
         if cache is not None:
             if "complete" not in memo:
@@ -2532,10 +2566,12 @@ def _walk(repo: Path, incoming: Incoming, orchestrator_root: Path | None, *, acc
                 changed = view.diff(repo, integration, incoming_tip)
             else:
                 changed = _changed(repo, integration, incoming_tip)
-        if changed is None:
-            incoming_unreadable = True
-        else:
-            incoming_paths = changed
+            if changed is None:
+                incoming_unreadable = True
+            else:
+                incoming_paths = changed
+                if incoming_tip is not None:
+                    incoming_partition = partition_for(incoming_tip, incoming_paths)
         with timer.phase("holders"):
             candidate_shas: set[str] = set()
             for _, receipt in receipts:
@@ -2727,6 +2763,10 @@ def _walk(repo: Path, incoming: Incoming, orchestrator_root: Path | None, *, acc
                         fact = replace(fact, superseded=True)
                     if fact.superseded or (fact.landed and tip_sha == observed == holder.terminal_tip):
                         released_sources[holder.branch] = tip_sha
+                    if fact.state == "ok" and fact.landed is False and not fact.superseded:
+                        partition = partition_for(fact.tip, fact.paths)
+                        if partition is not None:
+                            fact = replace(fact, ownership_partition=partition)
                     tips.append(fact)
                 facts[holder.key] = HolderFacts(live=live, tips=tuple(tips))
             if (incoming_tip is not None and incoming_tip != integration and not incoming_unreadable
@@ -2768,7 +2808,7 @@ def _walk(repo: Path, incoming: Incoming, orchestrator_root: Path | None, *, acc
     return Snapshot(incoming=incoming, integration_sha=integration, incoming_paths=incoming_paths,
                     incoming_unreadable=incoming_unreadable, holders=tuple(sorted(holders, key=lambda h: h.key)),
                     facts=facts, discarded=frozenset(discarded), own_receipts=tuple(own), lineage=lineage,
-                    archived_lanes=archived)
+                    archived_lanes=archived, incoming_partition=incoming_partition)
 
 
 # ---------------------------------------------------------------- the decision (pure)
@@ -2793,9 +2833,10 @@ def holder_blocks(snapshot: Snapshot, incoming: Incoming, holder: Holder) -> Hol
     """Pure decision for one holder against one incoming source."""
     facts = snapshot.facts.get(holder.key)
 
-    def result(blocks: BLOCKS, reason: str, *, tip: str | None = None, overlap: tuple[str, ...] = ()) -> HolderBlock:
-        next_action = None
-        if (reason == "paths_overlap" and facts is not None and tip == facts.live
+    def result(blocks: BLOCKS, reason: str, *, tip: str | None = None, overlap: tuple[str, ...] = (),
+               missing_proof: str | None = None, unproven_review_overlap_paths: tuple[str, ...] = (),
+               next_action: str | None = None) -> HolderBlock:
+        if (next_action is None and reason == "paths_overlap" and facts is not None and tip == facts.live
                 and (holder.task_ref, holder.lane_id) in incoming.supersedes):
             allow_main = ", allow_main=True" if incoming.integration_branch == "main" else ""
             next_action = (f"Preview manage_worktree_lane(operation='supersede', branch={holder.branch!r}, "
@@ -2805,7 +2846,8 @@ def holder_blocks(snapshot: Snapshot, incoming: Incoming, holder: Holder) -> Hol
                            holder_tip=tip, holder_lane=holder.lane_id, holder_task=holder.task_ref,
                            holder_branch=holder.branch or None, dispatch_id=holder.dispatch_id,
                            receipt=holder.receipt, subject=holder.subject, integration_sha=snapshot.integration_sha,
-                           receipt_error=holder.receipt_error, next_action=next_action)
+                           receipt_error=holder.receipt_error, next_action=next_action, missing_proof=missing_proof,
+                           unproven_review_overlap_paths=unproven_review_overlap_paths)
 
     if snapshot.contended:
         return result("retry", SNAPSHOT_CONTENDED)
@@ -2813,7 +2855,8 @@ def holder_blocks(snapshot: Snapshot, incoming: Incoming, holder: Holder) -> Hol
         return result("unknown", "holder_tip_unreadable")
     if _is_self(incoming, holder, subject_tips_ancestral=bool(facts and facts.subject_tips_ancestral)):
         return result(False, "self")
-    if snapshot.integration_sha is None:
+    integration = snapshot.integration_sha
+    if integration is None:
         return result("unknown", "integration_unreadable")
     if facts is None:
         return result("unknown", "holder_tip_unreadable")
@@ -2821,6 +2864,9 @@ def holder_blocks(snapshot: Snapshot, incoming: Incoming, holder: Holder) -> Hol
                     else set(snapshot.incoming_paths) | set(incoming.owned_roots))
     if facts.live == _UNREADABLE:
         return result("unknown", "holder_tip_unreadable")
+    # Only transport settlement can end an in-flight writer hold.
+    holder_live_writer = bool(holder.in_flight)
+    live_owned_roots = holder.owned_roots if holder_live_writer and holder.lane_status not in TERMINAL_LANE_STATUSES else ()
     outcomes = []
     for tip in facts.tips:
         if tip.state == _UNREADABLE:
@@ -2837,26 +2883,42 @@ def holder_blocks(snapshot: Snapshot, incoming: Incoming, holder: Holder) -> Hol
                                  for task, lane in holder.lane_identities):
             outcomes.append(("discarded", tip.tip, ()))
             continue
-        paths = set(tip.paths)
-        # A live lane may still write within its declared scope. Transport
-        # settlement and issuer identity remain independent of lane status.
-        if holder.in_flight and holder.lane_status in LIVE_LANE_STATUSES:
-            paths |= set(holder.owned_roots)
+        paths = set(tip.paths) | set(live_owned_roots)
         if incoming_set is None:
             # No proof, no declared roots (or an unreadable incoming diff): the
             # overlap cannot be decided, which holds and is never clear (HG01-F1).
             return result("unknown", INCOMING_SCOPE_UNKNOWN, tip=tip.tip, overlap=tuple(sorted(paths)))
         overlap = _overlap(paths, incoming_set)
-        if overlap:
-            if facts.unchanged_child_tip != tip.tip:
-                return result(True, "paths_overlap", tip=tip.tip, overlap=overlap)
-            outcomes.append(("no_child_work", tip.tip, ()))
+        if (tip.ownership_partition is not None or snapshot.incoming_partition is not None
+                or (overlap and _has_review_delivery_path(overlap))):
+            holder_part = tip.ownership_partition or TipOwnershipPartition(tip.tip, integration, tip.paths, (), ())
+            incoming_part = snapshot.incoming_partition or TipOwnershipPartition(
+                incoming.tip_ref, integration, snapshot.incoming_paths, (), (),
+            )
+            classification = review_artifact_provenance.classify_ownership_overlap(
+                holder_part, incoming_part, holder_live_writer=holder_live_writer,
+                holder_owned_roots=live_owned_roots, incoming_owned_roots=incoming.owned_roots,
+            )
+            if classification.blocks is False:
+                outcomes.append((classification.reason, tip.tip, ()))
+                continue
+            if classification.blocks == "unknown" or facts.unchanged_child_tip != tip.tip:
+                return result(classification.blocks, classification.reason, tip=tip.tip,
+                              overlap=classification.repository_overlap_paths,
+                              missing_proof=classification.missing_proof,
+                              unproven_review_overlap_paths=classification.unproven_review_overlap_paths,
+                              next_action=classification.next_action)
+        elif not overlap:
+            outcomes.append(("paths_disjoint", tip.tip, ()))
             continue
-        outcomes.append(("paths_disjoint", tip.tip, ()))
+        elif facts.unchanged_child_tip != tip.tip:
+            return result(True, "paths_overlap", tip=tip.tip, overlap=overlap)
+        outcomes.append(("no_child_work", tip.tip, ()))
     if not outcomes:
         return result(False, "holder_tip_absent", tip=None)
     # Name the live tip's outcome first, then the strongest last-known one.
-    order = ("paths_disjoint", "discarded", "no_unlanded_commits", "no_child_work", "holder_tip_absent")
+    order = ("generated_delivery_isolated", "paths_disjoint", "discarded", "no_unlanded_commits", "no_child_work",
+             "holder_tip_absent")
     live = next((item for item in outcomes if item[1] == facts.live), None)
     reason, tip, _ = live or min(outcomes, key=lambda item: order.index(item[0]))
     return result(False, reason, tip=tip)

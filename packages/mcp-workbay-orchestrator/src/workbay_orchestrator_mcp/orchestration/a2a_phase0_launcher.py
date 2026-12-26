@@ -26,7 +26,7 @@ import sys
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import InitVar, asdict, dataclass, field, replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from threading import Lock, RLock, Thread
 from typing import TypeVar
 from urllib.parse import urlsplit
@@ -43,9 +43,15 @@ WORKBAY_SLICE = "workbay.slice"
 # Typed Row 3 diagnostics, in reporting order.
 SLOT_UID_DIAGNOSTICS = ("launcher_uid_mismatch", "launcher_outside_workbay_slice", "slot_uid_not_isolated")
 
+EXECUTION_MODE_GATEWAY = "a2a_egress_gateway"
+EXECUTION_MODE_OFFICIAL_BINARY = "official_binary"
+_EXECUTION_MODES = frozenset({EXECUTION_MODE_GATEWAY, EXECUTION_MODE_OFFICIAL_BINARY})
+_BASE_REQUIRED_TOOLS = frozenset({"bwrap", "git"})
 _REQUIRED_TOOLS = frozenset({"bwrap", "git", "codex", "claude", "agy"})
 _OPTIONAL_TOOLS = frozenset({"docker", "docker-agent"})
+_TOOL_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 _VERSION_TUPLE_SCHEMA = 2
+_VERSION_TUPLE_SCHEMA_BYOS = 3
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 _MOUNTINFO = Path("/proc/self/mountinfo")
@@ -80,13 +86,55 @@ _GIT_ENV = {
     "GIT_OPTIONAL_LOCKS": "0",
     "GIT_TERMINAL_PROMPT": "0",
 }
-_SANDBOX_ENV = {
+_SANDBOX_BASE_ENV = {
     "HOME": "/home/workbay",
     "LC_ALL": "C.UTF-8",
     "PATH": "/usr/bin:/bin",
     "TMPDIR": "/tmp",
+}
+_SANDBOX_ENV = {
+    **_SANDBOX_BASE_ENV,
     "WORKBAY_GATEWAY_SOCKET": SANDBOX_GATEWAY_SOCKET,
 }
+_SANDBOX_CA_CERTS = "/etc/ssl/certs/ca-certificates.crt"
+_SANDBOX_TLS_ENV = dict.fromkeys(("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"), _SANDBOX_CA_CERTS)
+OFFICIAL_BINARY_ALLOWED_ENV_VARS = frozenset(
+    {
+        "CI",
+        "CLICOLOR",
+        "COLORTERM",
+        "DO_NOT_TRACK",
+        "FORCE_COLOR",
+        "LANG",
+        "NO_COLOR",
+        "TERM",
+        "TZ",
+        "XDG_CACHE_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+    }
+)
+_OFFICIAL_BINARY_XDG_ROOTS = (PurePosixPath(_SANDBOX_BASE_ENV["HOME"]), PurePosixPath(_SANDBOX_BASE_ENV["TMPDIR"]))
+_ENV_NAME = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
+_RESERVED_OFFICIAL_BINARY_ENV = frozenset(
+    {
+        *_SANDBOX_ENV,
+        *_SANDBOX_TLS_ENV,
+        "BASH_ENV",
+        "ENV",
+        "CDPATH",
+        "IFS",
+        "GLOBIGNORE",
+        "SHELLOPTS",
+        "PS4",
+        "NODE_OPTIONS",
+        "GCONV_PATH",
+        "LOCPATH",
+        "TMP",
+        "TEMP",
+    }
+)
 
 
 class Phase0Refusal(ValueError):
@@ -281,12 +329,31 @@ class ExecutablePin(ArtifactPin):
 
     def __post_init__(self) -> None:
         ArtifactPin.__post_init__(self)
-        if not isinstance(self.name, str) or self.name not in _REQUIRED_TOOLS | _OPTIONAL_TOOLS:
+        if not isinstance(self.name, str) or not _TOOL_NAME.fullmatch(self.name):
             raise Phase0Refusal("unsupported executable pin")
         if not isinstance(self.version, str) or not self.version.strip() or "\x00" in self.version:
             raise Phase0Refusal("missing observed version")
         if (self.name == "docker-agent" or self.expected_sha256 is not None) and self.expected_sha256 != self.sha256:
             raise Phase0Refusal("missing or mismatched expected executable checksum")
+
+
+def _require_execution_mode(execution_mode: str) -> None:
+    if not isinstance(execution_mode, str) or execution_mode not in _EXECUTION_MODES:
+        raise Phase0Refusal("unsupported execution mode")
+
+
+def _require_official_binary_tools(variant: str, names: Collection[str]) -> None:
+    if variant != "variant_b":
+        raise Phase0Refusal("official_binary requires variant_b")
+    if not _BASE_REQUIRED_TOOLS.issubset(names) or not all(
+        isinstance(name, str) and _TOOL_NAME.fullmatch(name) for name in names
+    ):
+        raise Phase0Refusal("missing or unknown executable pin")
+    pinned_names = set(names)
+    if _OPTIONAL_TOOLS & pinned_names:
+        raise Phase0Refusal("official_binary forbids optional Variant A tools")
+    if not pinned_names - _BASE_REQUIRED_TOOLS:
+        raise Phase0Refusal("official_binary requires at least one pinned agent executable")
 
 
 def _require_variant_pins(
@@ -295,6 +362,8 @@ def _require_variant_pins(
     a2a_sdk_version: str | None,
     executables: Collection[str],
     artifacts: Collection[str],
+    *,
+    execution_mode: str,
 ) -> None:
     if variant not in ("variant_a", "variant_b"):
         raise Phase0Refusal("unsupported A2A variant")
@@ -304,7 +373,7 @@ def _require_variant_pins(
         raise Phase0Refusal("missing or invalid A2A protocol version pin")
     if variant == "variant_a" and "docker-agent" not in executables:
         raise Phase0Refusal("variant_a requires a docker-agent executable pin")
-    if variant == "variant_b" and "a2a_sdk" not in artifacts:
+    if execution_mode == EXECUTION_MODE_GATEWAY and variant == "variant_b" and "a2a_sdk" not in artifacts:
         raise Phase0Refusal("variant_b requires an A2A SDK package pin")
     if "a2a_sdk" in artifacts:
         if not isinstance(a2a_sdk_version, str) or not a2a_sdk_version.strip() or "\x00" in a2a_sdk_version:
@@ -325,6 +394,7 @@ class VersionTupleManifest:
     executables: tuple[ExecutablePin, ...]
     artifacts: tuple[NamedArtifactPin, ...]
     a2a_sdk_version: str | None = None
+    execution_mode: str = EXECUTION_MODE_GATEWAY
 
     def __post_init__(self) -> None:
         if not isinstance(self.workbay_commit, str) or not _OID.fullmatch(self.workbay_commit):
@@ -342,28 +412,59 @@ class VersionTupleManifest:
             or not all(type(pin) is NamedArtifactPin for pin in self.artifacts)
         ):
             raise Phase0Refusal("invalid version tuple pins")
+        _require_execution_mode(self.execution_mode)
         names = [pin.name for pin in self.executables]
-        if not _REQUIRED_TOOLS.issubset(names) or names != sorted(set(names)):
+        if self.execution_mode == EXECUTION_MODE_OFFICIAL_BINARY:
+            _require_official_binary_tools(self.variant, names)
+        elif not _REQUIRED_TOOLS <= set(names) <= _REQUIRED_TOOLS | _OPTIONAL_TOOLS:
+            raise Phase0Refusal("missing or duplicate executable pin")
+        if names != sorted(set(names)):
             raise Phase0Refusal("missing or duplicate executable pin")
         artifact_names = [pin.name for pin in self.artifacts]
         if artifact_names != sorted(set(artifact_names)) or len({pin.realpath for pin in self.artifacts}) != len(
             artifact_names
         ):
             raise Phase0Refusal("duplicate or unordered artifact pin")
-        _require_variant_pins(self.variant, self.a2a_protocol_version, self.a2a_sdk_version, names, artifact_names)
+        _require_variant_pins(
+            self.variant,
+            self.a2a_protocol_version,
+            self.a2a_sdk_version,
+            names,
+            artifact_names,
+            execution_mode=self.execution_mode,
+        )
 
     def to_json(self) -> bytes:
-        return _json_bytes({"schema_version": _VERSION_TUPLE_SCHEMA, **asdict(self)})
+        payload = asdict(self)
+        if self.execution_mode == EXECUTION_MODE_GATEWAY:
+            del payload["execution_mode"]
+            return _json_bytes({"schema_version": _VERSION_TUPLE_SCHEMA, **payload})
+        return _json_bytes({"schema_version": _VERSION_TUPLE_SCHEMA_BYOS, **payload})
 
     @property
     def sha256(self) -> str:
         return hashlib.sha256(self.to_json()).hexdigest()
 
     @classmethod
-    def from_json(cls, serialized: bytes) -> VersionTupleManifest:
+    def from_json(
+        cls,
+        serialized: bytes,
+        *,
+        allowed_execution_modes: Collection[str] = (EXECUTION_MODE_GATEWAY,),
+    ) -> VersionTupleManifest:
+        """Decode a canonical version tuple for a caller-approved execution mode."""
+        if isinstance(allowed_execution_modes, (str, bytes)) or not isinstance(allowed_execution_modes, Collection):
+            raise Phase0Refusal("unsupported execution mode")
+        allowed = set()
+        for mode in allowed_execution_modes:
+            _require_execution_mode(mode)
+            allowed.add(mode)
+        if not allowed:
+            raise Phase0Refusal("unsupported execution mode")
+
         try:
-            payload = _check_fields(
-                json.loads(serialized),
+            payload = json.loads(serialized)
+            fields = (
                 "schema_version",
                 "workbay_commit",
                 "workbay_version",
@@ -376,9 +477,19 @@ class VersionTupleManifest:
                 "executables",
                 "artifacts",
             )
-            version = payload.pop("schema_version")
-            if type(version) is not int or version != _VERSION_TUPLE_SCHEMA:
-                raise Phase0Refusal("invalid version tuple schema")
+            version = payload.get("schema_version") if isinstance(payload, dict) else None
+            if type(version) is int and version == _VERSION_TUPLE_SCHEMA_BYOS:
+                _check_fields(payload, *fields, "execution_mode")
+                if payload["execution_mode"] != EXECUTION_MODE_OFFICIAL_BINARY:
+                    raise Phase0Refusal("unsupported execution mode for version tuple schema")
+            else:
+                _check_fields(payload, *fields)
+                if type(version) is not int or version != _VERSION_TUPLE_SCHEMA:
+                    raise Phase0Refusal("invalid version tuple schema")
+                payload["execution_mode"] = EXECUTION_MODE_GATEWAY
+            if payload["execution_mode"] not in allowed:
+                raise Phase0Refusal("execution mode not permitted by caller")
+            del payload["schema_version"]
             payload["runtime"] = ArtifactPin(**_check_fields(payload["runtime"], "realpath", "sha256"))
             payload["executables"] = tuple(
                 ExecutablePin(**_check_fields(pin, "name", "version", "realpath", "sha256", "expected_sha256"))
@@ -441,20 +552,28 @@ def build_version_tuple(
     artifacts: Mapping[str, str | Path],
     a2a_sdk_version: str | None = None,
     docker_agent_expected_sha256: str | None = None,
+    execution_mode: str = EXECUTION_MODE_GATEWAY,
 ) -> VersionTupleManifest:
     """Measure a provisioned runtime and its tools before freezing the tuple.
 
-    Supply the verified Canon release manifest as ``canon`` and the Variant B
-    SDK package as ``a2a_sdk``. Also pin launcher/gateway builds, CLI profiles,
-    and other dependencies outside the staged /usr. Variant A requires the
-    Docker Agent release checksum.
+    Supply the verified Canon release manifest as ``canon``. Variant B gateway
+    tuples also require the SDK package as ``a2a_sdk``. Pin any launcher builds,
+    CLI profiles, and other dependencies outside the staged /usr. Variant A
+    requires the Docker Agent release checksum.
     """
     names = set(executables)
-    if not _REQUIRED_TOOLS <= names <= _REQUIRED_TOOLS | _OPTIONAL_TOOLS:
+    _require_execution_mode(execution_mode)
+    if execution_mode == EXECUTION_MODE_OFFICIAL_BINARY:
+        _require_official_binary_tools(variant, names)
+        if docker_agent_expected_sha256 is not None:
+            raise Phase0Refusal("official_binary forbids a docker-agent checksum")
+    elif not _REQUIRED_TOOLS <= names <= _REQUIRED_TOOLS | _OPTIONAL_TOOLS:
         raise Phase0Refusal("missing or unknown executable pin")
     if not isinstance(artifacts, Mapping):
         raise Phase0Refusal("named artifact pins are required")
-    _require_variant_pins(variant, a2a_protocol_version, a2a_sdk_version, names, artifacts)
+    _require_variant_pins(
+        variant, a2a_protocol_version, a2a_sdk_version, names, artifacts, execution_mode=execution_mode
+    )
     if ("docker-agent" in names) != (docker_agent_expected_sha256 is not None):
         raise Phase0Refusal("docker-agent requires an independently sourced checksum")
     runtime = _mount_source(runtime_usr)
@@ -489,6 +608,7 @@ def build_version_tuple(
             for name, (path, digest) in measured.items()
         ),
         artifacts=tuple(artifact_pins),
+        execution_mode=execution_mode,
     )
 
 
@@ -498,12 +618,17 @@ def verify_version_tuple(
     expected_workbay_commit: str,
     expected_workbay_version: str,
     negotiated_a2a_protocol_version: str,
+    expected_execution_mode: str | None = None,
 ) -> str:
     """Check launcher-owned provenance and all pinned bytes before version probes.
 
     The expected WorkBay identity comes from trusted release provenance. The
     protocol version comes from the selected peers' negotiation.
     """
+    if expected_execution_mode is not None:
+        _require_execution_mode(expected_execution_mode)
+        if manifest.execution_mode != expected_execution_mode:
+            raise VersionTupleMismatch("execution_mode_mismatch")
     if manifest.workbay_commit != expected_workbay_commit:
         raise VersionTupleMismatch("workbay_commit_mismatch")
     if manifest.workbay_version != expected_workbay_version:
@@ -632,6 +757,21 @@ def verify_snapshot_tree(snapshot: Path, tree_oid: str) -> None:
         raise Phase0Refusal("review snapshot tree mismatch")
 
 
+def _workspace_mount_args(
+    work: Path, *, role: str, git: str, disabled_hooks: Path | None, tree_oid: str | None
+) -> tuple[str, ...]:
+    if role == "writer":
+        if disabled_hooks is None:
+            raise Phase0Refusal("writer requires disabled Git hooks")
+        metadata = validate_standalone_clone(work, git=git, disabled_hooks=disabled_hooks)
+        _tree_entries(work, protected=False, skip_root_git=True)
+        return ("--bind", str(work), "/workspace", "--ro-bind", str(metadata), "/workspace/.git")
+    if tree_oid is None:
+        raise Phase0Refusal("reviewer requires the admitted tree OID")
+    verify_snapshot_tree(work, tree_oid)
+    return ("--ro-bind", str(work), "/workspace")
+
+
 def build_bwrap_argv(
     manifest: VersionTupleManifest,
     *,
@@ -653,6 +793,8 @@ def build_bwrap_argv(
     profile, which disables auto-updates and configures any local egress shim.
     The process runner supplies the host identity and cgroup described above.
     """
+    if manifest.execution_mode != EXECUTION_MODE_GATEWAY:
+        raise Phase0Refusal("gateway sandbox requires an a2a_egress_gateway version tuple")
     if role not in {"writer", "reviewer", "astra-reviewer", "lint"} or mcp_allowlist:
         raise Phase0Refusal("unsupported sandbox role or nonempty MCP allowlist")
     if executable not in {"codex", "claude", "agy", "docker-agent"} or (
@@ -664,6 +806,7 @@ def build_bwrap_argv(
         expected_workbay_commit=expected_workbay_commit,
         expected_workbay_version=expected_workbay_version,
         negotiated_a2a_protocol_version=negotiated_a2a_protocol_version,
+        expected_execution_mode=EXECUTION_MODE_GATEWAY,
     )
     binaries = {pin.name: pin.realpath for pin in manifest.executables}
     if executable not in binaries:
@@ -682,18 +825,9 @@ def build_bwrap_argv(
         raise Phase0Refusal("sandbox mount sources overlap")
     if not stat.S_ISSOCK(gateway.lstat().st_mode):
         raise Phase0Refusal("gateway source is not a Unix socket")
-    work_mounts: tuple[str, ...]
-    if role == "writer":
-        if disabled_hooks is None:
-            raise Phase0Refusal("writer requires disabled Git hooks")
-        git = validate_standalone_clone(work, git=binaries["git"], disabled_hooks=disabled_hooks)
-        _tree_entries(work, protected=False, skip_root_git=True)
-        work_mounts = ("--bind", str(work), "/workspace", "--ro-bind", str(git), "/workspace/.git")
-    else:
-        if tree_oid is None:
-            raise Phase0Refusal("reviewer requires the admitted tree OID")
-        verify_snapshot_tree(work, tree_oid)
-        work_mounts = ("--ro-bind", str(work), "/workspace")
+    work_mounts = _workspace_mount_args(
+        work, role=role, git=binaries["git"], disabled_hooks=disabled_hooks, tree_oid=tree_oid
+    )
 
     environment = tuple(word for key, value in _SANDBOX_ENV.items() for word in ("--setenv", key, value))
     return (
@@ -744,6 +878,241 @@ def build_bwrap_argv(
         f"/usr/{child.relative_to(runtime).as_posix()}",
         *args,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class OfficialBinaryMount:
+    source: Path
+    target: str
+    read_only: bool = True
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.source, Path) or not self.source.is_absolute() or "\x00" in str(self.source):
+            raise Phase0Refusal("auth mount source must be an absolute Path")
+        if not isinstance(self.target, str) or "\x00" in self.target:
+            raise Phase0Refusal("invalid auth mount target")
+        target = PurePosixPath(self.target)
+        home = PurePosixPath("/home/workbay")
+        if (
+            target.as_posix() != self.target
+            or not target.is_relative_to(home)
+            or target == home
+            or "." in target.parts
+            or ".." in target.parts
+        ):
+            raise Phase0Refusal("auth mount target must be canonical and strictly under /home/workbay")
+        if type(self.read_only) is not bool:
+            raise Phase0Refusal("auth mount read_only must be a bool")
+
+
+def _require_disjoint_sources(source: Path, others: Sequence[Path]) -> None:
+    if any(source.is_relative_to(other) or other.is_relative_to(source) for other in others):
+        raise Phase0Refusal("sandbox mount sources overlap")
+
+
+def _reject_official_binary_host_data(path: Path) -> None:
+    if any(part.casefold() in {".git", ".ssh"} or _host_data_name(part) for part in path.parts):
+        raise Phase0Refusal("mount source is inside protected data")
+
+
+def _verify_official_binary_mount(
+    source: Path, others: Sequence[Path], *, read_only: bool, allow_directory: bool
+) -> None:
+    _reject_official_binary_host_data(source)
+    _require_disjoint_sources(source, others)
+    try:
+        info = source.lstat()
+    except OSError as exc:
+        raise Phase0Refusal("mount source inspection failed") from exc
+    if allow_directory and stat.S_ISDIR(info.st_mode):
+        entries = _tree_entries(source, protected=read_only, allow_symlinks=False)
+        if any(entry.name.casefold() == ".ssh" for entry in entries):
+            raise Phase0Refusal("SSH data in auth mount source")
+    elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise Phase0Refusal("shared inode or special file in mount source")
+    elif read_only:
+        _require_protected(info)
+
+
+def _official_binary_auth_args(auth_mounts: Sequence[OfficialBinaryMount], sources: Sequence[Path]) -> tuple[str, ...]:
+    if not isinstance(auth_mounts, Sequence) or isinstance(auth_mounts, (str, bytes)):
+        raise Phase0Refusal("auth mounts must be a sequence of OfficialBinaryMount")
+    mounts = tuple(auth_mounts)
+    if not all(isinstance(mount, OfficialBinaryMount) for mount in mounts):
+        raise Phase0Refusal("auth mounts must be a sequence of OfficialBinaryMount")
+    seen_sources = list(sources)
+    targets: list[PurePosixPath] = []
+    argv: list[str] = []
+    for mount in sorted(mounts, key=lambda mount: mount.target):
+        target = PurePosixPath(mount.target)
+        if any(target.is_relative_to(other) or other.is_relative_to(target) for other in targets):
+            raise Phase0Refusal("auth mount targets overlap")
+        source = _mount_source(mount.source)
+        _verify_official_binary_mount(source, seen_sources, read_only=mount.read_only, allow_directory=True)
+        seen_sources.append(source)
+        targets.append(target)
+        argv.extend(("--ro-bind" if mount.read_only else "--bind", str(source), mount.target))
+    return tuple(argv)
+
+
+def _official_binary_environment(env_vars: Mapping[str, str] | None, *, has_ca_certs: bool) -> tuple[str, ...]:
+    environment = dict(_SANDBOX_BASE_ENV)
+    if has_ca_certs:
+        environment.update(_SANDBOX_TLS_ENV)
+    if env_vars is not None:
+        if not isinstance(env_vars, Mapping):
+            raise Phase0Refusal("official_binary environment must be a mapping")
+        for key, value in env_vars.items():
+            if (
+                not isinstance(key, str)
+                or not _ENV_NAME.fullmatch(key)
+                or key in _RESERVED_OFFICIAL_BINARY_ENV
+                or key.startswith(("LD_", "PYTHON", "GIT_", "PERL5", "RUBY"))
+                or key.endswith("_API_KEY")
+                or key not in OFFICIAL_BINARY_ALLOWED_ENV_VARS
+            ):
+                raise Phase0Refusal("unsupported official_binary environment variable")
+            if not isinstance(value, str) or any(char in value for char in "\x00\r\n"):
+                raise Phase0Refusal("invalid official_binary environment value")
+            if key.startswith("XDG_"):
+                path = PurePosixPath(value)
+                if (
+                    path.as_posix() != value
+                    or ".." in path.parts
+                    or not any(root in path.parents for root in _OFFICIAL_BINARY_XDG_ROOTS)
+                ):
+                    raise Phase0Refusal(
+                        "official_binary XDG path must be canonical and strictly under /home/workbay or /tmp"
+                    )
+            environment[key] = value
+    return tuple(word for key, value in sorted(environment.items()) for word in ("--setenv", key, value))
+
+
+def build_official_binary_bwrap_argv(
+    manifest: VersionTupleManifest,
+    *,
+    expected_workbay_commit: str,
+    expected_workbay_version: str,
+    negotiated_a2a_protocol_version: str,
+    role: str,
+    workspace: Path,
+    executable: str,
+    args: Sequence[str] = (),
+    disabled_hooks: Path | None = None,
+    tree_oid: str | None = None,
+    auth_mounts: Sequence[OfficialBinaryMount] = (),
+    env_vars: Mapping[str, str] | None = None,
+    ca_certs_path: Path | None = None,
+    resolv_conf_path: Path | None = None,
+    mcp_allowlist: Sequence[str] = (),
+) -> tuple[str, ...]:
+    """Build a Variant B sandbox for an operator-pinned CLI under slot custody.
+
+    Native auth uses explicit mounts under a private home. The CLI shares the
+    launcher's network namespace for direct vendor HTTPS. The process runner
+    still supplies the host identity and cgroup described above.
+    """
+    if manifest.variant != "variant_b":
+        raise Phase0Refusal("official_binary requires variant_b")
+    if role not in ("writer", "reviewer", "astra-reviewer", "lint") or mcp_allowlist:
+        raise Phase0Refusal("unsupported sandbox role or nonempty MCP allowlist")
+    binaries = {pin.name: pin.realpath for pin in manifest.executables}
+    if (
+        not isinstance(executable, str)
+        or not _TOOL_NAME.fullmatch(executable)
+        or executable in _BASE_REQUIRED_TOOLS | _OPTIONAL_TOOLS
+        or executable not in binaries
+    ):
+        raise Phase0Refusal("official_binary requires a pinned agent executable")
+    if not isinstance(args, Sequence) or isinstance(args, (str, bytes)):
+        raise Phase0Refusal("official_binary arguments must be a sequence of strings")
+    child_args = tuple(args)
+    if any(not isinstance(arg, str) or "\x00" in arg for arg in child_args):
+        raise Phase0Refusal("invalid official_binary argument")
+    runtime = Path(manifest.runtime.realpath)
+    child = Path(binaries[executable])
+    if not child.is_relative_to(runtime):
+        raise Phase0Refusal("child executable is outside the pinned runtime")
+    verify_version_tuple(
+        manifest,
+        expected_workbay_commit=expected_workbay_commit,
+        expected_workbay_version=expected_workbay_version,
+        negotiated_a2a_protocol_version=negotiated_a2a_protocol_version,
+    )
+    work = _mount_source(workspace)
+    _require_disjoint_sources(work, (runtime,))
+    work_mounts = _workspace_mount_args(
+        work, role=role, git=binaries["git"], disabled_hooks=disabled_hooks, tree_oid=tree_oid
+    )
+
+    sources = [work, runtime]
+    etc_mounts: list[str] = []
+    for path, target in ((ca_certs_path, _SANDBOX_CA_CERTS), (resolv_conf_path, "/etc/resolv.conf")):
+        if path is None:
+            continue
+        try:
+            source = _readable_file(path, allow_alias=True)
+        except (OSError, TypeError) as exc:
+            raise Phase0Refusal("sandbox configuration file is unavailable") from exc
+        _reject_official_binary_host_data(Path(path))
+        _verify_official_binary_mount(source, sources, read_only=True, allow_directory=False)
+        sources.append(source)
+        etc_mounts.extend(("--ro-bind", str(source), target))
+
+    auth_mount_args = _official_binary_auth_args(auth_mounts, sources)
+    environment = _official_binary_environment(env_vars, has_ca_certs=ca_certs_path is not None)
+    argv = (
+        binaries["bwrap"],
+        "--unshare-user",
+        "--unshare-ipc",
+        "--unshare-pid",
+        "--unshare-uts",
+        "--unshare-cgroup",
+        "--disable-userns",
+        "--die-with-parent",
+        "--new-session",
+        "--cap-drop",
+        "ALL",
+        "--clearenv",
+        *environment,
+        "--ro-bind",
+        str(runtime),
+        "/usr",
+        "--symlink",
+        "usr/bin",
+        "/bin",
+        "--symlink",
+        "usr/lib",
+        "/lib",
+        "--symlink",
+        "usr/lib64",
+        "/lib64",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--perms",
+        "0700",
+        "--tmpfs",
+        "/home/workbay",
+        "--perms",
+        "0700",
+        "--tmpfs",
+        "/tmp",
+        *etc_mounts,
+        *work_mounts,
+        *auth_mount_args,
+        "--remount-ro",
+        "/",
+        "--chdir",
+        "/workspace",
+        "--",
+        f"/usr/{child.relative_to(runtime).as_posix()}",
+        *child_args,
+    )
+    if not {"--unshare-all", "--unshare-net", SANDBOX_GATEWAY_SOCKET, "WORKBAY_GATEWAY_SOCKET"}.isdisjoint(argv):
+        raise Phase0Refusal("official_binary argv contains a reserved sandbox token")
+    return argv
 
 
 @dataclass(frozen=True, slots=True)

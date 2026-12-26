@@ -13,12 +13,19 @@ import site
 import subprocess
 import sys
 import time
+import venv
 from pathlib import Path
 
 import pytest
 
 HOOKS_DIR = Path(__file__).resolve().parent
-REPO_ROOT = next(parent for parent in HOOKS_DIR.parents if (parent / "scripts" / "hooks" / "_interp.py").is_file())
+# The monorepo root, from either twin: the payload tree also carries
+# scripts/hooks/_interp.py, but only the repository root holds packages/.
+REPO_ROOT = next(
+    parent
+    for parent in HOOKS_DIR.parents
+    if (parent / "scripts" / "hooks" / "_interp.py").is_file() and (parent / "packages").is_dir()
+)
 
 
 def _load_interp():
@@ -79,8 +86,29 @@ def test_primary_checkout_package_origin_is_accepted(tmp_path: Path, monkeypatch
     # Keep this synthetic checkout as the explicit trust anchor for the fixture.
     monkeypatch.setattr(interp, "_hook_checkout_anchors", lambda: (str(primary),))
 
+    def unexpected_scan(name):
+        pytest.fail(f"an anchored checkout must not scan installed distributions for {name}")
+
+    monkeypatch.setattr(interp, "_read_direct_url", unexpected_scan)
+
     interp.assert_workbay_origins_trusted("workbay_origin_fixture")
     assert capsys.readouterr().err == ""
+
+
+def test_prefix_only_origin_still_checks_editable_metadata(tmp_path: Path, monkeypatch) -> None:
+    interp = _load_interp()
+    site_dir = tmp_path / "outside" / "site-packages"
+    site_dir.mkdir(parents=True)
+    origin = site_dir / "workbay_fixture.py"
+    origin.touch()
+    monkeypatch.setattr(interp, "_hook_checkout_anchors", lambda: (str(tmp_path / "repo"),))
+    monkeypatch.setattr(interp, "_prefix_site_packages", lambda: (str(site_dir),))
+    monkeypatch.setattr(interp, "_inprocess_origin", lambda name: str(origin))
+    monkeypatch.setattr(interp, "_read_direct_url", lambda name: '{"dir_info":{"editable":true}}')
+    with pytest.raises(ImportError, match="hook_package_origin_untrusted"):
+        interp.assert_workbay_origins_trusted("workbay_fixture")
+    monkeypatch.setattr(interp, "_read_direct_url", lambda name: None)
+    interp.assert_workbay_origins_trusted("workbay_fixture")
 
 
 def test_payload_interp_stays_identical_to_shared_hook_helper() -> None:
@@ -845,3 +873,456 @@ def test_origin_probe_nonzero_names_probe_failed(monkeypatch) -> None:
     with pytest.raises(ImportError, match="probe_failed") as caught:
         interp.assert_workbay_origins_trusted("workbay_protocol", interpreter="/tmp/hookq-other-python")
     assert "exit=3" in str(caught.value)
+
+
+class _FlagsWithIsolation:
+    """``sys.flags`` with ``isolated`` overridden, plus the ``-E`` and ``-s`` that ``-I`` implies."""
+
+    def __init__(self, isolated: bool) -> None:
+        self.isolated = int(isolated)
+        if isolated:
+            self.ignore_environment = 1
+            self.no_user_site = 1
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(sys.flags, name)
+
+
+class _SysWithIsolation:
+    """The real ``sys`` as one loaded module sees it, run under ``-I`` or not."""
+
+    def __init__(self, isolated: bool) -> None:
+        self.flags = _FlagsWithIsolation(isolated)
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(sys, name)
+
+
+class _Probed(Exception):
+    pass
+
+
+# Inputs a plain start honours and ``-I`` ignores, plus the re-exec sentinel.
+# Tests clear them all and set only the one they exercise.
+_SEARCH_PATH_ENV = (
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "PYTHONPLATLIBDIR",
+    "PYTHONEXECUTABLE",
+    "PYTHONUSERBASE",
+    "PYTHONNOUSERSITE",
+    "WORKBAY_HOOK_REEXEC",
+)
+
+
+def _clear_search_path_env(monkeypatch) -> None:
+    for name in _SEARCH_PATH_ENV:
+        monkeypatch.delenv(name, raising=False)
+
+
+def _hermetic_env(**values: str) -> dict[str, str]:
+    """The runner's environment without search-path inputs, plus ``values``."""
+    env = {name: value for name, value in os.environ.items() if name not in _SEARCH_PATH_ENV}
+    env.update(values)
+    return env
+
+
+def _fresh_venv(directory: Path, *, system_site_packages: bool = False) -> Path:
+    """A venv of the test's own, so a base-interpreter runner never skips [TEST-15]."""
+    venv.EnvBuilder(with_pip=False, symlinks=True, system_site_packages=system_site_packages).create(directory)
+    python = directory / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    assert python.exists(), python
+    return python
+
+
+@pytest.mark.parametrize(
+    ("process_isolated", "requested_isolated", "probed"),
+    [(False, False, False), (False, True, True), (True, True, False), (True, False, False)],
+    ids=[
+        "plain-process-plain-runtime",
+        "plain-process-isolated-runtime",
+        "isolated-process-isolated-runtime",
+        "isolated-process-plain-runtime",
+    ],
+)
+def test_origin_check_answers_in_process_unless_isolation_is_requested_without_it(
+    process_isolated: bool, requested_isolated: bool, probed: bool, monkeypatch
+) -> None:
+    """SECD-03: a process without ``-I`` never stands in for an isolated runtime.
+
+    A process under ``-I`` stands in for the plain runtime on its own venv:
+    the isolated wrapper answers for the plain handler it launches.
+    """
+    interp = _load_interp()
+    _clear_search_path_env(monkeypatch)
+    # A user site on this machine would make a plain start differ from -I; not under test here.
+    monkeypatch.setenv("PYTHONNOUSERSITE", "1")
+    monkeypatch.setattr(interp, "sys", _SysWithIsolation(process_isolated))
+    calls: list[tuple[str, bool]] = []
+
+    def probe(runtime: str, _names: set[str], _repo_root: str | None, **options: object):
+        calls.append((runtime, bool(options.get("isolated"))))
+        raise _Probed
+
+    monkeypatch.setattr(interp, "_probe_runtime_origins", probe)
+
+    assert interp._is_current_runtime(sys.executable, isolated=requested_isolated) is (not probed)
+    try:
+        interp.assert_workbay_origins_trusted(
+            "workbay_protocol", interpreter=sys.executable, isolated=requested_isolated
+        )
+    except _Probed:
+        pass
+    except ImportError:
+        # The in-process answer may refuse the origin; only the probe matters here.
+        pass
+    assert calls == ([(sys.executable, requested_isolated)] if probed else [])
+
+
+@pytest.mark.parametrize("name", ["PYTHONPATH", "PYTHONHOME", "PYTHONPLATLIBDIR"])
+def test_isolated_process_probes_a_plain_runtime_whose_environment_adds_search_paths(
+    name: str, tmp_path: Path, monkeypatch
+) -> None:
+    """R4-02: an input ``-I`` ignores and a plain start honours sends the plain request to the probe."""
+    interp = _load_interp()
+    _clear_search_path_env(monkeypatch)
+    # A user site on this machine would make a plain start differ from -I; not under test here.
+    monkeypatch.setenv("PYTHONNOUSERSITE", "1")
+    monkeypatch.setattr(interp, "sys", _SysWithIsolation(True))
+    assert interp._is_current_runtime(sys.executable)
+    monkeypatch.setenv(name, "")
+    assert interp._is_current_runtime(sys.executable), "an empty value counts as none"
+    monkeypatch.setenv(name, str(tmp_path / "elsewhere"))
+    assert not interp._is_current_runtime(sys.executable)
+    assert interp._is_current_runtime(sys.executable, isolated=True)
+    # A plain process already honours the same environment it hands a plain start.
+    monkeypatch.setattr(interp, "sys", _SysWithIsolation(False))
+    assert interp._is_current_runtime(sys.executable)
+
+
+def test_compared_environment_inputs_are_the_documented_ones() -> None:
+    interp = _load_interp()
+    expected = ("PYTHONPATH", "PYTHONHOME", "PYTHONPLATLIBDIR")
+    if sys.platform == "darwin":
+        expected += ("PYTHONEXECUTABLE",)
+    assert expected == interp._PLAIN_START_PATH_ENV
+
+
+_ISOLATION_DRIVER = """\
+import importlib.util
+import json
+import sys
+
+spec = importlib.util.spec_from_file_location("interp_isolation_driver", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = module
+spec.loader.exec_module(module)
+
+
+class Probed(Exception):
+    pass
+
+
+calls = []
+
+
+def probe(runtime, names, repo_root, **options):
+    calls.append(bool(options.get("isolated")))
+    raise Probed
+
+
+module._probe_runtime_origins = probe
+candidates = json.loads(sys.argv[2])
+candidates["own"] = sys.executable
+candidates["base"] = getattr(sys, "_base_executable", "")
+observed = {}
+for label, interpreter in candidates.items():
+    for isolated in (False, True):
+        del calls[:]
+        current = module._is_current_runtime(interpreter, isolated=isolated)
+        try:
+            module.assert_workbay_origins_trusted("workbay_protocol", interpreter=interpreter, isolated=isolated)
+        except Probed:
+            pass
+        except ImportError:
+            pass
+        observed[f"{label}:{'isolated' if isolated else 'plain'}"] = [current, list(calls)]
+print(json.dumps({"process_isolated": bool(sys.flags.isolated), "observed": observed}))
+"""
+
+
+def _run_isolation_driver(
+    process_flags: list[str],
+    tmp_path: Path,
+    *,
+    system_site_packages: bool = False,
+    env: dict[str, str] | None = None,
+) -> dict[str, list[object]]:
+    """Ask a real interpreter of a fresh venv, started with ``process_flags``, which runtimes it answers for."""
+    driver = tmp_path / "driver.py"
+    driver.write_text(_ISOLATION_DRIVER, encoding="utf-8")
+    venv_dir = tmp_path / "venv"
+    python = _fresh_venv(venv_dir, system_site_packages=system_site_packages)
+    # The same venv through another path, like macOS /tmp -> /private/tmp.
+    alias_venv = tmp_path / "alias-venv"
+    alias_venv.symlink_to(venv_dir, target_is_directory=True)
+    candidates = {
+        "alias": str(alias_venv / python.relative_to(venv_dir)),
+        "other": str(tmp_path / "other-venv" / "bin" / "python"),
+        "empty": "",
+    }
+    proc = subprocess.run(
+        [str(python), *process_flags, str(driver), str(HOOKS_DIR / "_interp.py"), json.dumps(candidates)],
+        cwd=tmp_path,
+        env=_hermetic_env() if env is None else env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    result = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert result["process_isolated"] is bool(process_flags)
+    return result["observed"]
+
+
+_NOT_CURRENT = {
+    "base:plain": [False, [False]],
+    "base:isolated": [False, [True]],
+    "other:plain": [False, [False]],
+    "other:isolated": [False, [True]],
+    # No interpreter named: nothing to probe, the caller's own runtime answers.
+    "empty:plain": [False, []],
+    "empty:isolated": [False, []],
+}
+
+
+_ISOLATED_ANSWERS_BOTH = {
+    "own:plain": [True, []],
+    "own:isolated": [True, []],
+    "alias:plain": [True, []],
+    "alias:isolated": [True, []],
+    **_NOT_CURRENT,
+}
+_ISOLATED_PROBES_PLAIN = {
+    "own:plain": [False, [False]],
+    "own:isolated": [True, []],
+    "alias:plain": [False, [False]],
+    "alias:isolated": [True, []],
+    **_NOT_CURRENT,
+}
+
+
+@pytest.mark.parametrize("pythonpath", [None, ""], ids=("unset", "empty"))
+def test_real_isolated_process_answers_for_its_own_plain_venv(pythonpath: str | None, tmp_path: Path) -> None:
+    """Under ``-I`` with no extra search path the wrapper answers for its own venv, plain or isolated."""
+    env = _hermetic_env() if pythonpath is None else _hermetic_env(PYTHONPATH=pythonpath)
+    assert _run_isolation_driver(["-I"], tmp_path, env=env) == _ISOLATED_ANSWERS_BOTH
+
+
+@pytest.mark.parametrize("name", ["PYTHONPATH", "PYTHONHOME", "PYTHONPLATLIBDIR"])
+def test_real_isolated_process_probes_its_own_plain_venv_when_the_environment_adds_search_paths(
+    name: str, tmp_path: Path
+) -> None:
+    """R4-02: ``-I`` ignores the input, a plain start honours it, so the plain runtime is probed."""
+    value = "lib64" if name == "PYTHONPLATLIBDIR" else str(tmp_path / "elsewhere")
+    assert _run_isolation_driver(["-I"], tmp_path, env=_hermetic_env(**{name: value})) == _ISOLATED_PROBES_PLAIN
+
+
+def _user_site(python: Path, env: dict[str, str]) -> Path:
+    proc = subprocess.run(
+        [str(python), "-c", "import site; print(site.getusersitepackages())"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+    return Path(proc.stdout.strip())
+
+
+@pytest.mark.parametrize(
+    ("system_site_packages", "user_site_exists", "no_user_site", "expected"),
+    [
+        (True, True, False, _ISOLATED_PROBES_PLAIN),
+        (True, False, False, _ISOLATED_ANSWERS_BOTH),
+        (True, True, True, _ISOLATED_ANSWERS_BOTH),
+        (False, True, False, _ISOLATED_ANSWERS_BOTH),
+    ],
+    ids=("user-site-added", "no-user-site-dir", "pythonnousersite", "venv-without-system-site"),
+)
+def test_real_isolated_process_probes_its_own_plain_venv_when_a_plain_start_adds_user_site(
+    system_site_packages: bool,
+    user_site_exists: bool,
+    no_user_site: bool,
+    expected: dict[str, list[object]],
+    tmp_path: Path,
+) -> None:
+    """``-I`` skips user site-packages; a plain start adds an existing one unless the venv or env disables it."""
+    env = _hermetic_env(PYTHONUSERBASE=str(tmp_path / "user-base"))
+    if no_user_site:
+        env["PYTHONNOUSERSITE"] = "1"
+    if user_site_exists:
+        probe_venv = _fresh_venv(tmp_path / "user-site-venv")
+        _user_site(probe_venv, env).mkdir(parents=True)
+    assert _run_isolation_driver(["-I"], tmp_path, system_site_packages=system_site_packages, env=env) == expected
+
+
+@pytest.mark.parametrize("pythonpath", [None, "elsewhere"], ids=("unset", "inherited"))
+def test_real_plain_process_never_answers_for_an_isolated_runtime(pythonpath: str | None, tmp_path: Path) -> None:
+    """Without ``-I`` an isolated request is probed, even at this process's own path.
+
+    A plain process already honours the ``PYTHONPATH`` it hands a plain start,
+    so it still answers for its own plain runtime.
+    """
+    env = _hermetic_env() if pythonpath is None else _hermetic_env(PYTHONPATH=str(tmp_path / pythonpath))
+    assert _run_isolation_driver([], tmp_path, env=env) == {
+        "own:plain": [True, []],
+        "own:isolated": [False, [True]],
+        "alias:plain": [True, []],
+        "alias:isolated": [False, [True]],
+        **_NOT_CURRENT,
+    }
+
+
+_FOREIGN_ORIGIN_DRIVER = """\
+import importlib.util
+import json
+import sys
+
+spec = importlib.util.spec_from_file_location("interp_foreign_origin", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = module
+spec.loader.exec_module(module)
+calls = []
+real_probe = module._probe_runtime_origins
+
+
+def probe(runtime, names, repo_root, **options):
+    calls.append([runtime, bool(options.get("isolated"))])
+    return real_probe(runtime, names, repo_root, **options)
+
+
+module._probe_runtime_origins = probe
+try:
+    module.assert_workbay_origins_trusted("workbay_coordforeign", interpreter=sys.executable)
+    outcome = "trusted"
+except module.HookDepsMissing:
+    outcome = "missing"
+except ImportError as exc:
+    outcome = str(exc)
+print(json.dumps({
+    "process_isolated": bool(sys.flags.isolated),
+    "executable": sys.executable,
+    "probes": calls,
+    "outcome": outcome,
+}))
+"""
+
+
+@pytest.mark.parametrize("pythonpath", ["foreign", None, ""], ids=("inherited", "unset", "empty"))
+def test_isolated_wrapper_never_answers_in_process_while_pythonpath_is_inherited(
+    pythonpath: str | None, tmp_path: Path
+) -> None:
+    """Negative control for R4-02 (red before the fix): the plain handler's foreign origin is refused loudly.
+
+    The ``-I`` wrapper asks about the plain handler on its own venv. With an
+    inherited ``PYTHONPATH`` holding a ``workbay_*`` package from another
+    checkout, only the plain probe can see it; an in-process answer would
+    report the package missing and print nothing.
+    """
+    python = _fresh_venv(tmp_path / "venv")
+    foreign = tmp_path / "other-checkout" / "src"
+    (foreign / "workbay_coordforeign").mkdir(parents=True)
+    (foreign / "workbay_coordforeign" / "__init__.py").write_text("", encoding="utf-8")
+    driver = tmp_path / "driver.py"
+    driver.write_text(_FOREIGN_ORIGIN_DRIVER, encoding="utf-8")
+    env = _hermetic_env()
+    if pythonpath is not None:
+        env["PYTHONPATH"] = str(foreign) if pythonpath else ""
+    proc = subprocess.run(
+        [str(python), "-I", str(driver), str(HOOKS_DIR / "_interp.py")],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    result = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert result["process_isolated"] is True
+    if pythonpath:
+        assert result["probes"] == [[result["executable"], False]]
+        assert result["outcome"].startswith("hook_package_origin_untrusted: workbay_coordforeign origin ")
+        assert "hook_package_origin_untrusted: package=workbay_coordforeign " in proc.stderr
+    else:
+        assert result["probes"] == []
+        assert result["outcome"] == "missing"
+        assert "hook_package_origin_untrusted" not in proc.stderr
+
+
+_ISOLATED_HOOK_DRIVER = """\
+import importlib.util
+import json
+import sys
+
+spec = importlib.util.spec_from_file_location("interp_isolated_hook", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = module
+spec.loader.exec_module(module)
+calls = []
+real_probe = module._probe_runtime_origins
+
+
+def probe(runtime, names, repo_root, **options):
+    calls.append([runtime, bool(options.get("isolated"))])
+    return real_probe(runtime, names, repo_root, **options)
+
+
+module._probe_runtime_origins = probe
+module.ensure_deps_interpreter()
+import workbay_isolated_hook_fixture  # noqa: E402,F401 -- the hook's own workbay import
+
+print(json.dumps({"process_isolated": bool(sys.flags.isolated), "executable": sys.executable, "probes": calls}))
+"""
+
+
+@pytest.mark.parametrize("pythonpath", [None, "elsewhere"], ids=("unset", "inherited"))
+def test_isolated_hook_on_its_own_venv_starts_no_plain_origin_probe(pythonpath: str | None, tmp_path: Path) -> None:
+    """A hook run with ``-I`` by its checkout's venv checks that venv in process.
+
+    With an inherited ``PYTHONPATH`` a plain start would search elsewhere, so
+    the plain runtime is probed instead (R4-02); the hook still runs.
+    """
+    venv_dir = tmp_path / "venv"
+    python = _fresh_venv(venv_dir)
+    # A non-editable install under the venv prefix: trusted in either check.
+    fixture = next(venv_dir.glob("lib/python*/site-packages")) / "workbay_isolated_hook_fixture"
+    fixture.mkdir()
+    (fixture / "__init__.py").write_text("", encoding="utf-8")
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    subprocess.run(["git", "init", "-q", str(checkout)], check=True, capture_output=True, timeout=15)
+    (checkout / ".venv").symlink_to(venv_dir, target_is_directory=True)
+    venv_python = checkout / ".venv" / python.relative_to(venv_dir)
+    driver = checkout / "scripts" / "hooks" / "isolated-hook.py"
+    driver.parent.mkdir(parents=True)
+    driver.write_text(_ISOLATED_HOOK_DRIVER, encoding="utf-8")
+    env = _hermetic_env()
+    if pythonpath is not None:
+        env["PYTHONPATH"] = str(tmp_path / pythonpath)
+    proc = subprocess.run(
+        [str(venv_python), "-I", str(driver), str(HOOKS_DIR / "_interp.py")],
+        cwd=checkout,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    result = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert result["process_isolated"] is True
+    assert os.path.abspath(result["executable"]) == os.path.abspath(venv_python)
+    assert result["probes"] == ([] if pythonpath is None else [[str(venv_python), False]])

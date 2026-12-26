@@ -18,6 +18,7 @@ from workbay_protocol.lane_terminal import LaneTerminalPayload, LaneTerminalPinn
 
 from . import lane_landing_proof
 from .coordination_declaration import ExecutionDomain, declaration_errors
+from .enums import LIVE_LANE_STATUSES, LaneStatus
 from .lane_close_evidence import TerminalPinConflictError, hold_terminal_pin, verify_direct_terminal_pin
 from .lane_notes import REGISTRY_CORRECTION_KEY, ReservedLaneNotesError, merge_lane_notes, notes_envelope
 from .lane_resource_producer import LaneResourceConflict, execute_lane_change, prepare_lane_binding, replay_receipt
@@ -30,6 +31,7 @@ from .lane_status_edges import (
 from .runtime import get_runtime_config
 from .shared_primitives import (
     CLOSEABLE_LANE_STATUSES,
+    LANE_STATUSES,  # noqa: F401 -- public re-export (lanes_recording.LANE_STATUSES)
     TERMINAL_LANE_STATUSES,
     _envelope,
     _normalize_optional_text,
@@ -55,13 +57,12 @@ if TYPE_CHECKING:
 _log = logging.getLogger(__name__)
 
 # closed_stale is the reaper terminal status (schema CHECK + reclaim scans);
-# operators open/update through LANE_STATUSES; close_lane stays closed|merged.
-LANE_STATUSES = frozenset(
-    {"planned", "active", "blocked", "review", "validated", "gated", "merged", "closed", "closed_stale"}
-)
+# operators open/update through LANE_STATUSES (re-exported from the
+# shared_primitives SSOT); close_lane stays closed|merged.
 # The public open/update schema can round-trip closed_stale rows. New
 # transitions into closed_stale require the reaper's stale observation.
-OPENABLE_LANE_STATUSES = frozenset({"planned", "active", "blocked", "review", "validated", "gated", "closed_stale"})
+# A plain set display: this names a status, it is not a closed_stale writer call.
+OPENABLE_LANE_STATUSES = LIVE_LANE_STATUSES | {LaneStatus.CLOSED_STALE.value}
 # SQL IN-list text for the lane terminal set, in sorted (process-stable) order.
 _TERMINAL_LANE_STATUS_SQL = ", ".join(f"'{status}'" for status in sorted(TERMINAL_LANE_STATUSES))
 

@@ -37,9 +37,25 @@ guards:
   re-enter this wrapper after a committed mutation.
 * ``review_findings`` — ``record`` / ``batch_record`` upsert on
   ``(task_ref, finding_id)``. ``gc_scratch`` / ``gc_stale`` apply within one
-  transaction, with scratch projection errors degraded after commit. Preview
-  requests and operations outside :data:`LOCK_RETRY_WRITE_OPERATIONS` execute
-  once.
+  transaction, with scratch projection errors degraded after commit.
+  ``resolve`` is **excluded** from whole-call retry in every form ([RES-01]):
+
+  1. it commits per finding with no single rollback boundary, so a lock error
+     on finding ``B`` escapes after finding ``A`` already committed;
+  2. explicit ``finding_ids`` replay rejects the already-closed IDs
+     (``Only open findings can be resolved``), inverting partial progress
+     into ``ok:false``;
+  3. ``all_open=true`` re-selects every currently open row on each invocation
+     without a pinned ``(finding_id, version)`` snapshot, so replay can
+     overwrite a concurrent reviewer reopen of ``A`` or apply the batch
+     disposition to a finding filed during backoff, and it returns only the
+     final attempt's ``results`` / ``affected_ids``;
+  4. an omitted ``task_ref`` is re-resolved on each invocation, so replay can
+     cross-write to a task registered for the worktree during backoff.
+
+  ``resolve`` therefore executes at most once and an escaping lock error
+  propagates to the caller. Preview requests and operations outside
+  :data:`LOCK_RETRY_WRITE_OPERATIONS` also execute once.
 * ``artifacts`` — only the operations listed in
   :data:`LOCK_RETRY_WRITE_OPERATIONS` (``record`` upserts on
   ``(task_ref, lane_id, source_kind, source_label)`` with stable
@@ -63,6 +79,7 @@ from __future__ import annotations
 import functools
 import inspect
 import logging
+import math
 import os
 import random
 import sqlite3
@@ -145,7 +162,14 @@ LOCK_RETRY_EXCLUDED_TOOLS: dict[str, str] = {
 # of that tool that may be whole-call retried.
 #
 # review_findings: record / batch_record are upserts keyed on
-# (task_ref, finding_id). GC applies have a single rollback boundary.
+# (task_ref, finding_id); GC applies have a single rollback boundary.
+# resolve is deliberately absent ([RES-01]): it commits per finding with no
+# rollback boundary; explicit finding_ids replay rejects already-closed IDs;
+# all_open replay re-selects currently open rows with no pinned
+# (finding_id, version) snapshot, so it can clobber a concurrent reopen, close
+# a finding filed during backoff, and report only the last attempt's results;
+# an omitted task_ref is re-resolved per invocation and can retarget a task
+# registered during backoff. resolve therefore runs at most once.
 #
 # artifacts: record is an upsert on
 # (task_ref, lane_id, source_kind, source_label). purge/search/get are not
@@ -329,17 +353,39 @@ def resolve_lock_retry_budget_seconds(
     > :data:`DEFAULT_LOCK_RETRY_BUDGET_SECONDS`. Non-positive/unparseable env
     values clamp to ``0.0`` / default respectively so a bad env cannot disable
     the bound unexpectedly for unparseable text.
+
+    Non-finite values ([RES-02]): an explicit ``inf`` / ``-inf`` / ``nan``
+    ``override`` raises :class:`ValueError` (caller bug; ``inf`` would make
+    the retry loop unbounded). The same values in the environment log a
+    warning and fall back to :data:`DEFAULT_LOCK_RETRY_BUDGET_SECONDS`, so
+    env ``inf`` can never unbound the loop and env ``nan`` can never silently
+    zero the budget via ``max(0.0, nan)``.
     """
     if override is not None:
-        return max(0.0, float(override))
+        val = float(override)
+        if not math.isfinite(val):
+            raise ValueError(f"budget_seconds must be finite, got {override!r}")
+        return max(0.0, val)
     source: Mapping[str, str] = os.environ if env is None else env
     raw = source.get(_ENV_LOCK_RETRY_SECONDS)
     if raw is None or str(raw).strip() == "":
         return DEFAULT_LOCK_RETRY_BUDGET_SECONDS
     try:
-        return max(0.0, float(raw))
+        val = float(raw)
     except (TypeError, ValueError):
         return DEFAULT_LOCK_RETRY_BUDGET_SECONDS
+    if not math.isfinite(val):
+        try:
+            _log.warning(
+                "%s=%r is not finite; using default lock-retry budget %.1fs",
+                _ENV_LOCK_RETRY_SECONDS,
+                raw,
+                DEFAULT_LOCK_RETRY_BUDGET_SECONDS,
+            )
+        except Exception:
+            pass
+        return DEFAULT_LOCK_RETRY_BUDGET_SECONDS
+    return max(0.0, val)
 
 
 def _read_registry_writers(db_path: Path | str) -> list[WriterRegistration]:
@@ -1225,7 +1271,10 @@ def call_is_lock_retryable(
     retryable under tool-name allowlist membership alone. Tools listed there
     are retryable only when the payload ``operation`` is a member of the
     allowlisted set. GC operations also require an explicit apply with dry_run
-    false or omitted. Unresolvable operations execute once.
+    false or omitted. ``review_findings`` ``resolve`` is never retryable in any
+    form (``finding_ids``, ``all_open``, omitted ``task_ref``) because it has
+    no whole-call rollback boundary or replay-stable selection ([RES-01]).
+    Unresolvable operations execute once.
     """
     allowed_ops = LOCK_RETRY_WRITE_OPERATIONS.get(tool)
     if allowed_ops is None:

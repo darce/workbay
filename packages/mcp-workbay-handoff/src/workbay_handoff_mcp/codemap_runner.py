@@ -47,6 +47,7 @@ from workbay_handoff_mcp.codemap_freshness_receipt import (
 )
 from workbay_handoff_mcp.codemap_lease import (
     RUNNER_TIMEOUT_SECONDS,
+    LeaseUnavailable,
     ReindexRequest,
     acquire_reindex_lease,
     read_reindex_requests,
@@ -298,16 +299,19 @@ def _finalize_result(
     result: ReindexRunResult,
     *,
     released: bool | None,
+    queue_unreadable: bool = False,
 ) -> ReindexRunResult:
     """Apply the finally-block release outcome onto the provisional result."""
     if released is None:
         return result
     if released is False:
         # Fenced out: report it. Queue must remain for the reclaiming holder.
+        # An unreadable queue is refused by release too; that is not a fence.
+        why = "unreadable queue left untouched" if queue_unreadable else "stale generation"
         return replace(
             result,
             status="fenced" if result.status == "ok" else result.status,
-            detail=(result.detail + "; " if result.detail else "") + "release rejected (stale generation)",
+            detail=(result.detail + "; " if result.detail else "") + f"release rejected ({why})",
             released=False,
         )
     return replace(result, released=True)
@@ -332,8 +336,12 @@ def _with_drain_detail(
 
 
 def eligible_reindex_requests(db_path: Path | str, *, repo_instance_id: str) -> list[ReindexRequest]:
-    """Pending requests that remain eligible after deterministic suppression."""
-    pending = read_reindex_requests(db_path, repo_instance_id=repo_instance_id)
+    """Pending requests that remain eligible after deterministic suppression.
+
+    Raises ``LeaseUnavailable`` for an unreadable queue: "nothing eligible"
+    must not stand in for "cannot tell" ([SECD-05]).
+    """
+    pending = read_reindex_requests(db_path, repo_instance_id=repo_instance_id, strict=True)
     if not pending:
         return []
     path = Path(db_path).parent / RECEIPT_NAME
@@ -495,6 +503,7 @@ def _run_reindex_attempt(
     # Non-ok outcomes pass consumed_shas=None so the queue is fully retained.
     consumed: list[str] | None = None
     watermark: int | None = None
+    queue_unreadable = False
 
     try:
         # Capture raw lock_fd *before* int() so a non-integral value still
@@ -510,7 +519,12 @@ def _run_reindex_attempt(
             generation=generation,
             detail="runner aborted before completion",
         )
-        pending = read_reindex_requests(db_path, repo_instance_id=repo_instance_id)
+        try:
+            pending = read_reindex_requests(db_path, repo_instance_id=repo_instance_id, strict=True)
+        except LeaseUnavailable:
+            # Unreadable is not empty ([SECD-05]); release leaves the row as is.
+            queue_unreadable = True
+            raise
         watermark = pending[-1].seq if pending else 0
         # Newest wins. The pre-acquire hint is diagnostic only.
         targets = list(dict.fromkeys(req.sha for req in reversed(pending) if req.sha))
@@ -543,7 +557,11 @@ def _run_reindex_attempt(
             status="failed",
             target_sha=provisional.target_sha or hint_sha,
             generation=generation,
-            detail=f"runner_error: {type(exc).__name__}: {exc}",
+            detail=(
+                "stored request queue cannot be read; queue left untouched"
+                if queue_unreadable
+                else f"runner_error: {type(exc).__name__}: {exc}"
+            ),
         )
         # Do not claim consumption when the attempt aborted mid-flight.
         consumed = None
@@ -572,7 +590,10 @@ def _run_reindex_attempt(
                 + f"release_failed: {type(exc).__name__}: {exc}",
             )
 
-    return replace(_finalize_result(provisional, released=released), request_watermark=watermark)
+    return replace(
+        _finalize_result(provisional, released=released, queue_unreadable=queue_unreadable),
+        request_watermark=watermark,
+    )
 
 
 def run_reindex_once(
@@ -652,7 +673,7 @@ def run_reindex_once(
             if not complete and last_ok is not None:
                 # Report retained requests after partial success, including
                 # suppressed work. Eligibility controls whether we retry.
-                remaining_count = len(read_reindex_requests(db_path, repo_instance_id=repo_instance_id))
+                remaining_count = len(read_reindex_requests(db_path, repo_instance_id=repo_instance_id, strict=True))
         except Exception as exc:  # noqa: BLE001 — a queue read failure is a typed outcome
             return replace(final, status="failed", detail=f"{final.detail}; queue read failed: {type(exc).__name__}: {exc}")
         if complete:

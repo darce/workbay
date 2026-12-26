@@ -94,8 +94,20 @@ def _projection_bytes(payload: Mapping[str, Any], key: str) -> bytes:
     return (json.dumps({**payload, "harness": key}, indent=2, sort_keys=True) + "\n").encode("utf-8")
 
 
+def _projection_current(path: Path, content: bytes) -> bool:
+    try:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o644 or info.st_size != len(content):
+            return False
+        return _read_regular_file(path) == content
+    except (OSError, ValueError):
+        return False
+
+
 def _write_projection(path: Path, content: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    if _projection_current(path, content):
+        return  # Identical regular 0644 file: keep its identity (idempotent rerun).
     fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
         with os.fdopen(fd, "wb") as stream:

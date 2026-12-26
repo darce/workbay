@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import bisect
 import fcntl
+import hashlib
 import json
 import logging
 import math
@@ -42,8 +43,11 @@ _INDEX_LOCK_RETRY_SECONDS = 0.025
 # Sweep only: legacy receipts with doubled routing_history reached 348 MB.
 # Bound one decode; retain only the small fields needed by sweep decisions.
 SWEEP_PASS_RECORD_MAX_BYTES = 1024 * 1024
-# Persisted sweep scan generation (cursor.json); other versions start afresh.
-_SWEEP_SCAN_STATE_VERSION = 3
+# Persisted sweep scan generation (cursor.json); pre-custody projections must start afresh.
+_SWEEP_SCAN_STATE_VERSION = 4
+# A reconciliation is a stat-free relisting plus reads of changed entries.
+# Bound repeated observations even under a continuously changing namespace.
+_SWEEP_RECONCILE_ROUNDS = 4
 # The small pass fields sweep decisions read. Native harvest validation binds
 # every producer identity field, including declared null dispatch/stream values.
 _SWEEP_PROJECTION_KEYS = (
@@ -104,6 +108,13 @@ class _LedgerSnapshot:
     ledger_end: tuple[int, int, int] | None = None
     # Number of complete JSONL rows parsed, including duplicate and doubt rows.
     rows: int = 0
+    # Complete rows whose publication cannot be attributed to a lane. Normal
+    # index readers may rebuild a corrupt ledger; a bounded authority read
+    # must not silently discard such a publication.
+    unattributed_rows: bool = False
+    # True when another reading can remove the snapshot's doubt (transient OS
+    # error or ledger change since boundary), False for lasting row damage.
+    retryable_doubt: bool = False
 
 
 class _PassReadDeadline(TimeoutError):
@@ -202,34 +213,45 @@ def _unique_ledger_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
 
 
 def _read_ledger(
-    path: Path, *, deadline: float | None = None, monotonic: Callable[[], float] = time.monotonic
+    path: Path, *, deadline: float | None = None, monotonic: Callable[[], float] = time.monotonic,
+    boundary: tuple[int, int, int] | None = None,
 ) -> _LedgerSnapshot:
-    """Read complete ledger lines; a torn final line is ignored."""
+    """Read complete ledger lines, optionally limited to an observed prefix."""
 
     try:
         with path.open("rb") as ledger:
             metadata = os.fstat(ledger.fileno())
+            if boundary is not None and (
+                (metadata.st_dev, metadata.st_ino) != boundary[:2] or metadata.st_size < boundary[2]
+            ):
+                return _LedgerSnapshot({}, True, unattributed_rows=True, retryable_doubt=True)
             if deadline is None:
-                data = ledger.read()
+                data = ledger.read() if boundary is None else ledger.read(boundary[2])
             else:
                 chunks = []
-                while True:
+                remaining = boundary[2] if boundary is not None else None
+                while remaining is None or remaining > 0:
                     if monotonic() >= deadline:
                         raise _PassReadDeadline
-                    chunk = ledger.readline(SWEEP_PASS_RECORD_MAX_BYTES + 1)
+                    limit = SWEEP_PASS_RECORD_MAX_BYTES + 1
+                    chunk = ledger.readline(limit if remaining is None else min(limit, remaining))
                     if not chunk:
                         break
                     if len(chunk) > SWEEP_PASS_RECORD_MAX_BYTES:
                         return _LedgerSnapshot({}, True, rewrite_blocked=True, unreadable=True)
                     chunks.append(chunk)
+                    if remaining is not None:
+                        remaining -= len(chunk)
                 data = b"".join(chunks)
     except _PassReadDeadline:
         raise
     except FileNotFoundError:
-        return _LedgerSnapshot({}, True)
+        return _LedgerSnapshot({}, True, unattributed_rows=boundary is not None, retryable_doubt=boundary is not None)
     except OSError:
-        return _LedgerSnapshot({}, True, rewrite_blocked=True, unreadable=True)
+        return _LedgerSnapshot({}, True, rewrite_blocked=True, unreadable=True, retryable_doubt=True)
 
+    if boundary is not None and len(data) != boundary[2]:
+        return _LedgerSnapshot({}, True, unattributed_rows=True, retryable_doubt=True)
     if data and not data.endswith(b"\n"):
         data = data[: data.rfind(b"\n") + 1]
     ledger_end = (metadata.st_dev, metadata.st_ino, len(data))
@@ -240,11 +262,13 @@ def _read_ledger(
     doubts: set[tuple[str, str, str, str]] = set()
     corrupt = False
     rewrite_blocked = False
+    unattributed_rows = False
     for position, raw_line in enumerate(data.splitlines()):
         if deadline is not None and monotonic() >= deadline:
             raise _PassReadDeadline
         if not raw_line:
             corrupt = True
+            unattributed_rows = True
             continue
         malformed_row = False
         try:
@@ -258,12 +282,15 @@ def _read_ledger(
                 row = json.loads(raw_line, object_pairs_hook=_unique_ledger_pairs)
             except _DuplicateLedgerKey:
                 rewrite_blocked = True
+                unattributed_rows = True
                 continue
             except (UnicodeError, ValueError):
+                unattributed_rows = True
                 if b'"d"' in raw_line:
                     rewrite_blocked = True
                 continue
             if not isinstance(row, dict) or "d" not in row:
+                unattributed_rows = True
                 continue
         pass_id = row.get("p")
         task_ref = row.get("t")
@@ -277,6 +304,7 @@ def _read_ledger(
             or not lane_id
         ):
             corrupt = True
+            unattributed_rows = True
             if "d" in row:
                 rewrite_blocked = True
             continue
@@ -306,6 +334,7 @@ def _read_ledger(
         publications=publications,
         ledger_end=ledger_end,
         rows=rows,
+        unattributed_rows=unattributed_rows,
     )
 
 
@@ -437,6 +466,64 @@ def _parse_ledger_line(raw_line: bytes) -> dict[str, str]:
     if position != len(text) or set(row) not in ({"p", "t", "l"}, {"p", "t", "l", "d"}):
         raise ValueError("invalid ledger object")
     return row
+
+
+def _bounded_ledger_changes(
+    path: Path, snapshot: _LedgerSnapshot, *, deadline: float, monotonic: Callable[[], float]
+) -> set[tuple[str, str, str]] | None:
+    """Attribute a stable append tail, including repeat publications of an id.
+
+    A replaced, truncated, torn or malformed ledger cannot prove which lanes
+    changed. Return unknown rather than treating the tail as empty.
+    """
+    try:
+        with path.open("rb") as ledger:
+            metadata = os.fstat(ledger.fileno())
+            offset = 0
+            if snapshot.ledger_end is not None:
+                device, inode, offset = snapshot.ledger_end
+                if (device, inode) != (metadata.st_dev, metadata.st_ino) or offset > metadata.st_size:
+                    return None
+            ledger.seek(offset)
+            changes: set[tuple[str, str, str]] = set()
+            for _round in range(_SWEEP_RECONCILE_ROUNDS):
+                if monotonic() >= deadline:
+                    raise _PassReadDeadline
+                while ledger.tell() < metadata.st_size:
+                    if monotonic() >= deadline:
+                        raise _PassReadDeadline
+                    position = ledger.tell()
+                    line = ledger.readline(min(SWEEP_PASS_RECORD_MAX_BYTES + 1, metadata.st_size - position))
+                    if not line.endswith(b"\n") or len(line) > SWEEP_PASS_RECORD_MAX_BYTES:
+                        return None
+                    row = _parse_ledger_line(line[:-1])
+                    pass_id, task, lane = row["p"], row["t"], row["l"]
+                    if not _valid_pass_id(pass_id) or not task or not lane:
+                        return None
+                    if "d" in row and row["d"] not in {"ledger_source_contradiction", "doubt_row_malformed"}:
+                        return None
+                    changes.add((pass_id, task, lane))
+                    previous = snapshot.entries.get(pass_id)
+                    if previous is not None:
+                        changes.add((pass_id, *previous))
+                current = path.stat()
+                if (current.st_dev, current.st_ino) != (metadata.st_dev, metadata.st_ino):
+                    return None
+                if current.st_size > metadata.st_size:
+                    metadata = current
+                    continue
+                if current.st_size != metadata.st_size or current.st_ctime_ns != metadata.st_ctime_ns:
+                    return None
+                return changes if ledger.tell() == metadata.st_size else None
+            return None
+    except FileNotFoundError:
+        # The caller saw a ledger at its final stat. Disappearance before the
+        # tail read is another unattributable source change.
+        return None
+    except _PassReadDeadline:
+        raise
+    except (ValueError, UnicodeError):
+        return None
 
 
 def _truncate_torn_suffix(descriptor: int) -> None:
@@ -1088,7 +1175,10 @@ class TaskLanePassRecordsReader:
         self._all_lanes_for = {task for task, lanes in lanes_by_task.items() if lanes is None}
         self._requested_lanes = {task: None if lanes is None else set(lanes) for task, lanes in lanes_by_task.items()}
         self._builders: dict[tuple[str, str], _LanePassRecordsBuilder] = {}
+        self._authority_records: dict[tuple[str, str], dict[str, list[int]]] = {}
+        self._authority_publications: dict[tuple[str, str], dict[str, tuple[int, int, int]]] = {}
         self._global_source_doubts: set[str] = set()
+        self._global_doubt_reasons: tuple[str, ...] = ()
         self._loaded = False
         self._load_error: Exception | None = None
         self._ledger_compaction_error: Exception | None = None
@@ -1101,10 +1191,22 @@ class TaskLanePassRecordsReader:
         self._ensure_loaded()
         builder = self._builders.get((task_ref, lane_id))
         if builder is None:
+            if self._global_doubt_reasons:
+                return LanePassRecords((), "unknown", sources_complete=False, doubt_reasons=self._global_doubt_reasons)
             if self.has_more:
                 return LanePassRecords((), "unknown", sources_complete=False, doubt_reasons=("budget_exhausted",))
             return LanePassRecords((), "ok")
         return self._freeze(builder)
+
+    def lane_authority(self, task_ref: str, lane_id: str) -> str | None:
+        """Bind a complete bounded observation to record and ledger publications."""
+        self._ensure_loaded()
+        pair = (task_ref, lane_id)
+        builder = self._builders.get(pair)
+        if self.deadline is None or builder is None or builder.status != "ok" or not builder.sources_complete:
+            return None
+        evidence = (self._authority_records.get(pair, {}), self._authority_publications.get(pair, {}))
+        return hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()
 
     def task_lane_pass_records(self, task_ref: str) -> dict[str, LanePassRecords]:
         self._ensure_loaded()
@@ -1132,11 +1234,14 @@ class TaskLanePassRecordsReader:
         pass_id: str | None = None,
         source_incomplete: bool = False,
         doubt_reason: str | None = None,
+        retryable: bool = False,
     ) -> None:
         builder = self._ensure_pair(*pair)
         builder.status = "unknown"
         if source_incomplete:
             builder.sources_complete = False
+            if self.deadline is not None and retryable:
+                self.has_more = True
         if pass_id is not None:
             builder.doubtful_pass_ids.add(pass_id)
         if doubt_reason is not None:
@@ -1147,12 +1252,14 @@ class TaskLanePassRecordsReader:
         *,
         source_incomplete: bool = False,
         doubt_reason: str | None = None,
+        retryable: bool = False,
     ) -> None:
         for pair in tuple(self._builders):
             self._mark_unknown(
                 pair,
                 source_incomplete=source_incomplete,
                 doubt_reason=doubt_reason,
+                retryable=retryable,
             )
 
     def _ensure_loaded(self) -> None:
@@ -1346,20 +1453,23 @@ class TaskLanePassRecordsReader:
         inode, stat identity and a small projection per record) with a cursor
         in that order, so equal budgets keep advancing instead of revisiting
         completed records. Targets are actionable only when no listed name is
-        left unvisited; any other stop makes *all* targets UNKNOWN, because an
-        unread source can belong to any lane (RES-21, Database Internals,
-        ch. 9). A new name or a changed directory-entry inode is unvisited
-        again; removed names drop out. The next ordinary sweep after a complete
+        left unvisited. Unattributable unread sources make all targets UNKNOWN
+        (RES-21, Database Internals, ch. 9). Concurrent publications whose
+        identity is known only invalidate the affected lanes. A new name or a
+        changed directory-entry inode is unvisited again; removed names drop
+        out. The next ordinary sweep after a complete
         generation starts a new one. Final authorization readers re-stat and
         re-read their target records from source. Evidence never replaces
         custody rows.
         """
         assert self.deadline is not None
         state_path = self.state_dir / _INDEX_DIRNAME / "sweep-cache" / "cursor.json"
-        global_reasons: set[str] = set()
-        incomplete_reasons: set[str] = set()
+        # reason -> whether another reading can remove it (combined with OR).
+        global_reasons: dict[str, bool] = {}
+        raced_names: set[str] = set()
         snapshot = _LedgerSnapshot({}, True)
         records: dict[str, dict[str, Any]] = {}
+        before_records: dict[str, dict[str, Any]] = {}
         listing: dict[str, int] = {}
         # Full, size-capped payloads read from source by an authorization reader.
         fresh: dict[str, dict[str, object]] = {}
@@ -1370,6 +1480,9 @@ class TaskLanePassRecordsReader:
         visits = 0
         verified = 0
         changed = False
+
+        def add_global_reason(reason: str, *, retryable: bool) -> None:
+            global_reasons[reason] = global_reasons.get(reason, False) or retryable
 
         def expired() -> None:
             if self._monotonic() >= self.deadline:
@@ -1458,7 +1571,7 @@ class TaskLanePassRecordsReader:
 
         def unvisited(name: str) -> bool:
             entry = records.get(name)
-            return entry is None or entry["gen"] != generation or entry["dino"] != listing[name]
+            return name in raced_names or entry is None or entry["gen"] != generation or entry["dino"] != listing[name]
 
         def is_target(pair: tuple[str, str] | None) -> bool:
             return pair is not None and self._is_target(*pair)
@@ -1476,6 +1589,8 @@ class TaskLanePassRecordsReader:
                 return {**evidence, "unknown": "pass_record_unreadable"}
             expired()
             evidence["stat"] = identity = signature(metadata)
+            if metadata.st_ino != listing[name]:
+                raced_names.add(name)
             if not stat.S_ISREG(metadata.st_mode):
                 return {**evidence, "unknown": "pass_record_unreadable"}
             if metadata.st_size > SWEEP_PASS_RECORD_MAX_BYTES:
@@ -1486,7 +1601,7 @@ class TaskLanePassRecordsReader:
             refresh_target = self._refresh and (
                 force_source or is_target(snapshot.entries.get(pass_id)) or is_target(previous_pair)
             )
-            if previous and previous_pair and previous.get("stat") == identity and not refresh_target:
+            if previous and previous_pair and previous.get("stat") == identity and not (refresh_target or force_source):
                 # Unchanged since an earlier visit: reuse its evidence without a read.
                 return {
                     **evidence,
@@ -1507,7 +1622,7 @@ class TaskLanePassRecordsReader:
             if read_identity != identity:
                 # Rewritten while being read: not evidence, visit it again.
                 self.skip_counts["pass_record_changed"] += 1
-                incomplete_reasons.add("pass_record_changed")
+                raced_names.add(name)
                 return None
             try:
                 payload = json.loads(raw)
@@ -1520,6 +1635,12 @@ class TaskLanePassRecordsReader:
             # No routing_history, reports, prompts or other large fields survive
             # a sweep decode. Default readers retain full payloads.
             projection = {key: payload[key] for key in _SWEEP_PROJECTION_KEYS if key in payload}
+            if "custody_hold" in payload:
+                hold = payload["custody_hold"]
+                active = hold.get("active") if isinstance(hold, dict) else None
+                # Retain the boolean and distinguish malformed from absent
+                # without caching the collection's potentially large diagnostics.
+                projection["custody_hold"] = {"active": active} if type(active) is bool else None
             result = payload.get("result")
             if isinstance(result, dict):
                 projection["result"] = {
@@ -1538,7 +1659,7 @@ class TaskLanePassRecordsReader:
             if reason:
                 self.skip_counts[reason] += 1
                 if previous is None:
-                    global_reasons.add(reason)
+                    add_global_reason(reason, retryable=False)
                 elif self._is_target(*previous):
                     self._mark_unknown(previous, pass_id=pass_id, source_incomplete=True, doubt_reason=reason)
                 return
@@ -1555,13 +1676,108 @@ class TaskLanePassRecordsReader:
             if self._is_target(*pair):
                 if self._refresh and name not in fresh:
                     self._mark_unknown(
-                        pair, pass_id=pass_id, source_incomplete=True, doubt_reason="pass_record_unreadable"
+                        pair,
+                        pass_id=pass_id,
+                        source_incomplete=True,
+                        doubt_reason="pass_record_unreadable",
+                        retryable=True,
                     )
                     return
                 # Final guards receive the full freshly read, size-capped
                 # payload. The projection is only a filtering optimization.
                 payload = fresh[name] if self._refresh else entry["payload"]
                 self._ensure_pair(*pair).records[pass_id] = LanePassRecord(pass_id, payload, entry["mtime"])
+                self._authority_records.setdefault(pair, {})[pass_id] = entry["stat"]
+
+        def mark_publication(pass_id: str, pairs: set[tuple[str, str]], reason: str) -> None:
+            if not pairs:
+                add_global_reason(reason, retryable=True)
+            affected = False
+            for pair in pairs:
+                if self._is_target(*pair):
+                    affected = True
+                    self._mark_unknown(
+                        pair, pass_id=pass_id, source_incomplete=True, doubt_reason=reason, retryable=True
+                    )
+            if affected or not pairs:
+                self.skip_counts[reason] += 1
+
+        def reconcile_listing(initial: dict[str, int], current: dict[str, int], *, first_listing_raced: bool) -> None:
+            """Attribute inserts, removes and replacements without trusting their evidence this pass."""
+            nonlocal changed
+            names = set(initial) | set(current)
+            if first_listing_raced:
+                names.update(before_records)
+            for name in sorted(names):
+                expired()
+                pass_id = name[len(_PASS_PREFIX) : -len(_PASS_SUFFIX)]
+                previous = records.get(name)
+                before = before_records.get(name)
+                # The listing already proves the directory entry is unchanged.
+                # Do not restat or reopen thousands of historical sources to
+                # attribute a small number of concurrent publications.
+                if name in current and initial.get(name) == current[name] and name not in raced_names:
+                    if not first_listing_raced:
+                        continue
+                    entry = previous
+                    # A cold observation of a prefix-indexed member with the
+                    # same source inode in both listings is sufficient. Any
+                    # publication after that prefix is accounted for by the
+                    # ledger tail (including duplicate membership rows). A
+                    # new, unindexed or contradictory member still needs doubt.
+                    if before is None and entry is not None and entry.get("stat") is not None:
+                        pair = pair_of(entry.get("payload"))
+                        if pair is not None and snapshot.entries.get(pass_id) == pair:
+                            continue
+                elif name in current:
+                    listing[name] = current[name]
+                    raced_names.discard(name)
+                    entry = observe(name)
+                    if entry is None:
+                        raced_names.add(name)
+                else:
+                    raced_names.discard(name)
+                    entry = None
+                # For a cached member, require its pre-sample source identity
+                # to agree across the first listing and reconciliation.
+                if (
+                    before is not None
+                    and previous is not None
+                    and entry is not None
+                    and name not in raced_names
+                    and before.get("stat") is not None
+                    and before["stat"] == previous.get("stat") == entry.get("stat")
+                    and before["dino"] == initial.get(name) == current.get(name)
+                ):
+                    continue
+                pairs = set()
+                for observed in (before, previous):
+                    pairs.update(evidence_doubts(observed))
+                    if observed is not None and (pair := pair_of(observed.get("payload"))) is not None:
+                        pairs.add(pair)
+                if (pair := snapshot.entries.get(pass_id)) is not None:
+                    pairs.add(pair)
+                if name in current:
+                    pair = pair_of(entry.get("payload")) if entry else None
+                    if pair is None:
+                        # Like the ordinary source reader, attribute a failed
+                        # read to the ledger's known identity when available.
+                        # A record without that membership can belong to any lane.
+                        if snapshot.entries.get(pass_id) is None:
+                            add_global_reason("pass_directory_changed", retryable=True)
+                        if entry is None:
+                            records.pop(name, None)
+                        else:
+                            records[name] = entry
+                    else:
+                        pairs.add(pair)
+                        assert entry is not None
+                        records[name] = entry
+                else:
+                    records.pop(name, None)
+                    listing.pop(name, None)
+                changed = True
+                mark_publication(pass_id, pairs, "pass_directory_changed")
 
         try:
             expired()
@@ -1576,17 +1792,46 @@ class TaskLanePassRecordsReader:
                 state_path.parent.mkdir(parents=True, exist_ok=True)
             except OSError:
                 self.skip_counts["pass_cache_unavailable"] += 1
+            # Preserve the prior identities before the first directory sample.
+            # Visits below can overwrite them with precisely the publications
+            # that reconciliation needs to distinguish from unchanged sources.
+            before_records = records.copy()
+            ledger_path = _ledger_path(self.state_dir)
+            # Sample the ledger boundary before the directory observation. A
+            # producer may already have published a file and append its row
+            # during this read, even before the first directory listing.
+            # Any row beyond the sampled prefix belongs to reconciliation.
+            try:
+                metadata = ledger_path.stat()
+                boundary = (metadata.st_dev, metadata.st_ino, metadata.st_size)
+            except FileNotFoundError:
+                boundary = None
+            except OSError:
+                boundary = None
+                add_global_reason("ledger_unreadable", retryable=True)
             directory_before = self.state_dir.stat()
-            snapshot = _read_ledger(_ledger_path(self.state_dir), deadline=self.deadline, monotonic=self._monotonic)
+            if boundary is not None:
+                snapshot = _read_ledger(
+                    ledger_path, deadline=self.deadline, monotonic=self._monotonic, boundary=boundary,
+                )
             self._seed_all_task_lanes(snapshot.entries)
             self._apply_doubts(snapshot.doubts)
+            for pass_id, pair in snapshot.entries.items():
+                if self._is_target(*pair) and pass_id in snapshot.publications:
+                    self._authority_publications.setdefault(pair, {})[pass_id] = snapshot.publications[pass_id]
             if snapshot.rewrite_blocked:
-                global_reasons.add("ledger_unreadable" if snapshot.unreadable else "doubt_row_malformed")
+                add_global_reason(
+                    "ledger_unreadable" if snapshot.unreadable else "doubt_row_malformed",
+                    retryable=snapshot.retryable_doubt,
+                )
+            if snapshot.unattributed_rows:
+                add_global_reason("ledger_changed", retryable=snapshot.retryable_doubt)
             listing, listing_unknown = _list_pass_names(
                 self.state_dir, deadline=self.deadline, monotonic=self._monotonic
             )
+            first_listing_raced = signature(directory_before) != signature(self.state_dir.stat())
             if listing_unknown:
-                global_reasons.add("pass_record_unreadable")
+                add_global_reason("pass_record_unreadable", retryable=True)
             if not listing_unknown:
                 records = {name: entry for name, entry in records.items() if name in listing}
             pending = sorted(name for name in listing if unvisited(name))
@@ -1597,7 +1842,9 @@ class TaskLanePassRecordsReader:
                 visits += 1
                 self.cursor = name
                 if entry is None:
-                    records.pop(name, None)
+                    # Keep the previous identity for attribution if the listed
+                    # source vanished or raced its read.
+                    raced_names.add(name)
                 else:
                     records[name] = entry
             if self._refresh:
@@ -1613,20 +1860,36 @@ class TaskLanePassRecordsReader:
                     verified += 1
                     changed = changed or entry != records.get(name)
                     if entry is None:
-                        records.pop(name, None)
+                        raced_names.add(name)
                     else:
                         records[name] = entry
             expired()
-            if any(unvisited(name) for name in listing) and not incomplete_reasons:
-                incomplete_reasons.add("pass_directory_changed")
-            if signature(directory_before) != signature(self.state_dir.stat()):
-                # Directory iteration is not a transaction. An insertion during
-                # this invocation must be visited before any absence is actionable.
-                incomplete_reasons.add("pass_directory_changed")
-            complete = not listing_unknown and not incomplete_reasons
-            if not complete:
-                self.has_more = True
-                global_reasons.update(incomplete_reasons)
+            directory_after = self.state_dir.stat()
+            if not listing_unknown and (signature(directory_before) != signature(directory_after) or raced_names):
+                # Reconcile only changed pass entries. Other activity in the
+                # state directory can overlap a long history scan without
+                # invalidating every lane. If it also overlaps reconciliation,
+                # take another bounded, cheap namespace observation.
+                for _round in range(_SWEEP_RECONCILE_ROUNDS):
+                    expired()
+                    current, current_unknown = _list_pass_names(
+                        self.state_dir, deadline=self.deadline, monotonic=self._monotonic
+                    )
+                    if current_unknown:
+                        listing_unknown = True
+                        add_global_reason("pass_record_unreadable", retryable=True)
+                        break
+                    reconcile_listing(dict(listing), current, first_listing_raced=first_listing_raced)
+                    first_listing_raced = False
+                    observed_after = self.state_dir.stat()
+                    if not raced_names and signature(directory_after) == signature(observed_after):
+                        break
+                    directory_after = observed_after
+                else:
+                    add_global_reason("pass_directory_changed", retryable=True)
+            complete = not listing_unknown and "pass_directory_changed" not in global_reasons and not any(unvisited(name) for name in listing)
+            if not complete and not listing_unknown:
+                add_global_reason("pass_directory_changed", retryable=True)
             for name in sorted(listing):
                 if name in records:
                     apply(name, records[name])
@@ -1638,23 +1901,44 @@ class TaskLanePassRecordsReader:
             # A ledger publication during the source scan is uncertainty, never
             # authority to act on an observation from before publication.
             try:
-                metadata = _ledger_path(self.state_dir).stat()
-                if snapshot.ledger_end != (metadata.st_dev, metadata.st_ino, metadata.st_size):
-                    global_reasons.add("ledger_changed")
+                metadata = ledger_path.stat()
+                final_boundary = (metadata.st_dev, metadata.st_ino, metadata.st_size)
+                if snapshot.ledger_end != final_boundary:
+                    changes = _bounded_ledger_changes(
+                        ledger_path, snapshot, deadline=self.deadline, monotonic=self._monotonic
+                    )
+                    if changes is None:
+                        # Same file and size as the initial boundary means a pre-existing torn or
+                        # oversized row; only a change since that sample is retryable.
+                        add_global_reason("ledger_changed", retryable=final_boundary != boundary)
+                    else:
+                        for pass_id, task, lane in sorted(changes):
+                            pairs = {(task, lane)}
+                            observed = records.get(f"{_PASS_PREFIX}{pass_id}{_PASS_SUFFIX}")
+                            if observed is not None and (pair := pair_of(observed.get("payload"))) is not None:
+                                pairs.add(pair)
+                            mark_publication(pass_id, pairs, "ledger_changed")
             except FileNotFoundError:
-                if snapshot.entries:
-                    global_reasons.add("ledger_changed")
+                if boundary is not None:
+                    add_global_reason("ledger_changed", retryable=True)
+            except _PassReadDeadline:
+                raise
             except OSError:
-                global_reasons.add("ledger_unreadable")
+                add_global_reason("ledger_unreadable", retryable=True)
         except _PassReadDeadline:
             complete = False
             self.has_more = True
             self.skip_counts["budget_exhausted"] += 1
-            global_reasons.add("budget_exhausted")
+            add_global_reason("budget_exhausted", retryable=True)
+        except OSError:
+            complete = False
+            add_global_reason("pass_record_unreadable", retryable=True)
         finally:
             # Publish state only after loading it and making progress: an
             # invocation that expired early must not erase earlier progress.
             if loaded and (visits or changed or (complete and not loaded_complete)):
+                for name in raced_names & records.keys():
+                    records[name] = {**records[name], "gen": 0}
                 save_state()
             self.scan_progress = {
                 "generation": generation,
@@ -1664,9 +1948,12 @@ class TaskLanePassRecordsReader:
                 "verified_this_run": verified,
                 "complete": complete,
             }
-        for reason in global_reasons:
-            self._mark_all_unknown(source_incomplete=True, doubt_reason=reason)
+        self._global_doubt_reasons = tuple(sorted(global_reasons))
+        for reason, retryable in global_reasons.items():
+            self._mark_all_unknown(source_incomplete=True, doubt_reason=reason, retryable=retryable)
             self.skip_counts[reason] = max(1, self.skip_counts[reason])
+        if any(global_reasons.values()):
+            self.has_more = True
 
     def _seed_explicit_lanes(self) -> None:
         # The set was cleared by the index fallback. Recreate the explicitly

@@ -318,7 +318,7 @@ def _triage_open_findings_for_archive(
 ) -> dict[str, object]:
     """Severity-aware archive gate (internal).
 
-    Replaces the former severity-blind ``_supersede_open_findings_for_archive``:
+    Replaced the former severity-blind supersede path (its shim is removed):
 
     - open HIGH → blocked-with-remedy (no writes when apply=True either)
     - open low/medium → when ``apply=True``, auto-migrate to the single dated
@@ -403,20 +403,6 @@ def _triage_open_findings_for_archive(
         "backlog_task_ref": backlog_task_ref,
         "tombstoned_findings": 0,
     }
-
-
-def _supersede_open_findings_for_archive(conn: sqlite3.Connection, task_ref: str) -> int:
-    """Deprecated compatibility shim — severity-aware triage, not blind supersede.
-
-    internal replaced severity-blind supersede. Callers that still
-    invoke this name get low/medium migration (apply=True). Open high findings
-    are left open (not superseded); callers that need the full gate should use
-    ``_triage_open_findings_for_archive`` and honour ``blocked``.
-    """
-    result = _triage_open_findings_for_archive(conn, task_ref, apply=True)
-    if result.get("blocked"):
-        return 0
-    return int(cast(int, result.get("migrated_findings") or 0))
 
 
 def _registration_id(row: dict, task_ref: str) -> int:

@@ -17,8 +17,13 @@ which is a file in linked worktrees) so it watches the real repo-root
 
 Mutations are attributed **per test** (``pytest_runtest_teardown``), not once per
 session, so an unmarked leak still fails even when a legitimately-marked test
-coexists in the same run. A test opts in to mutating live state with
-``@pytest.mark.live_state``. Unmarked mutations fail the session -- but only when
+coexists in the same run. The teardown hook is a wrapper around pytest's own
+teardown: the snapshot is taken only after the test's fixtures are finished, so
+a ``monkeypatch`` that replaced an ``os`` function is already undone, and a leak
+written by a fixture finalizer belongs to the test that owns the fixture (it was
+previously attributed to the next test). The check also runs when the teardown
+itself raised; that teardown error reaches pytest unchanged. A test opts in to
+mutating live state with ``@pytest.mark.live_state``. Unmarked mutations fail the session -- but only when
 no *other* live agent session is active (this repo routinely runs several
 concurrently); otherwise the mutation is reported as a non-failing warning.
 
@@ -37,6 +42,7 @@ import json
 import os
 import stat
 import sys
+from collections.abc import Generator
 from pathlib import Path
 from typing import TypeAlias
 
@@ -283,10 +289,18 @@ def pytest_sessionstart(session: pytest.Session) -> None:
     config._wb_last_snapshot = _wb_snapshot_live_state(config._wb_repo_root)  # type: ignore[attr-defined]
 
 
-def pytest_runtest_teardown(item: pytest.Item, nextitem: pytest.Item | None) -> None:
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_runtest_teardown(item: pytest.Item, nextitem: pytest.Item | None) -> Generator[None, None, None]:
+    if not _wb_guard_active(item.config):
+        return (yield)
+    try:
+        return (yield)
+    finally:
+        _wb_check_live_state_after_teardown(item)
+
+
+def _wb_check_live_state_after_teardown(item: pytest.Item) -> None:
     config = item.config
-    if not _wb_guard_active(config):
-        return
     repo = config._wb_repo_root  # type: ignore[attr-defined]
     before = getattr(config, "_wb_last_snapshot", {})
     after = _wb_snapshot_live_state(repo)

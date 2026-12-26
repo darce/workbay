@@ -30,6 +30,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import types
 from pathlib import Path, PurePosixPath
 from typing import Callable, NamedTuple
 
@@ -53,6 +54,7 @@ from workbay_protocol import (
     DOCS_MIRROR_DIR,
     HARNESS_CONTRACT_RELPATH,
     INSTRUCTIONS_RELPATH,
+    RUNTIME_ROOT_DIRNAME,
 )
 from workbay_protocol.bootstrap import (
     PluginEffectiveLock,
@@ -332,6 +334,11 @@ def _parse_args() -> argparse.Namespace:
         help="internal always-effective mode: emit plugin-lock.json with mode=passthrough "
         "entries for every component when composing an effective tree with no overrides. "
         "Requires --plugin-base-remote-sha; mutually exclusive with --plugin-overrides.",
+    )
+    parser.add_argument(
+        "--skip-native-grok-routing",
+        action="store_true",
+        help="Limit review routing writes to the effective plugin trees when building plugins.",
     )
     parser.add_argument(
         "--check-mcp-pins",
@@ -1488,6 +1495,25 @@ _HOOK_STAGE_KEYS: tuple[tuple[str, str], ...] = (
 # both runners already accept for it); the other stages stay flat.
 _NESTED_HOOK_STAGES = frozenset({"post_tool_use"})
 _DEFAULT_HOOK_TIMEOUT = 5
+# A closed PreToolUse guard killed by the harness refuses the tool call, so its
+# outer limit is a backstop for a stuck process, not the expected run time
+# (RES-02: still bounded, only raised). Every harness that renders it reads seconds.
+CLOSED_GUARD_MIN_TIMEOUT = 30
+
+
+def hook_timeout(item: dict, stage: str) -> int:
+    """Effective outer timeout in seconds for one contract hook entry.
+
+    A closed ``pre_tool_use`` guard gets ``max(declared, CLOSED_GUARD_MIN_TIMEOUT)``
+    (30 when omitted), so a contract from an older release that still says 5
+    renders 30 instead of stopping an update; every other entry keeps its
+    declared value or ``_DEFAULT_HOOK_TIMEOUT``.
+    """
+    closed_guard = stage == "pre_tool_use" and item.get("fail_mode") == "closed"
+    timeout = int(item.get("timeout", CLOSED_GUARD_MIN_TIMEOUT if closed_guard else _DEFAULT_HOOK_TIMEOUT))
+    if closed_guard:
+        return max(timeout, CLOSED_GUARD_MIN_TIMEOUT)
+    return timeout
 
 
 def _require_codex_optout(item: dict, stage: str) -> None:
@@ -1542,7 +1568,7 @@ def render_hook_command(item: dict, command_key: str) -> str | None:
     if (
         type(deadline) not in (int, float)
         or not math.isfinite(deadline)
-        or not 0 < deadline < item.get("timeout", _DEFAULT_HOOK_TIMEOUT)
+        or not 0 < deadline < hook_timeout(item, "pre_tool_use")
         or probe.get("expired_outcome") != "handoff_probe_deadline_exceeded"
     ):
         raise ValueError(f"invalid task_probe contract for hook {item.get('id')!r}")
@@ -1581,7 +1607,7 @@ def _render_hooks_config(
             handler: dict = {
                 "type": "command",
                 "command": _wrap_guard_command(command, fail_mode=item.get("fail_mode")),
-                "timeout": int(item.get("timeout", _DEFAULT_HOOK_TIMEOUT)),
+                "timeout": hook_timeout(item, stage),
             }
             if anchor_commands:
                 handler["command"] = _anchor_to_repo_root(handler["command"])
@@ -1675,7 +1701,7 @@ def render_claude_hooks_config(hooks_spec: dict) -> dict:
                         {
                             "type": "command",
                             "command": command,
-                            "timeout": int(item.get("timeout", _DEFAULT_HOOK_TIMEOUT)),
+                            "timeout": hook_timeout(item, stage),
                         }
                     ],
                 }
@@ -1724,7 +1750,7 @@ def render_cursor_hooks_config(hooks_spec: dict) -> dict:
             entry: dict = {
                 "type": "command",
                 "command": _wrap_guard_command(command, fail_mode=item.get("fail_mode")),
-                "timeout": int(item.get("timeout", _DEFAULT_HOOK_TIMEOUT)),
+                "timeout": hook_timeout(item, stage),
             }
             matcher = item.get("cursor_matcher", item.get("matcher"))
             if matcher is not None:
@@ -2194,7 +2220,7 @@ def _render_grok_plugin_hooks_json(harness_protocol: dict) -> str:
                     {
                         "type": "command",
                         "command": _wrap_guard_command(grok_command, fail_mode=row.get("fail_mode")),
-                        "timeout": int(row.get("timeout", _DEFAULT_HOOK_TIMEOUT)),
+                        "timeout": hook_timeout(row, "pre_tool_use"),
                     }
                 ],
             }
@@ -2231,6 +2257,9 @@ def _render_agy_plugin_hooks_json(harness_protocol: dict) -> str:
                     "unsupported_reason"
                 )
             continue
+        # agy's hooks.json has no timeout field; hooks/run.py enforces its own
+        # 30 s limit. Validate the contract value like every other harness.
+        hook_timeout(row, "pre_tool_use")
         matcher = row.get("agy_matcher", row.get("matcher", ""))
         pre_entries.append(
             {
@@ -3060,11 +3089,88 @@ def _expected_plugin_outputs(
     return outputs, audit_lines
 
 
+_EFFECTIVE_PLUGIN_ROOT = (RUNTIME_ROOT_DIRNAME, "generated", "plugins", f"{BRAND_SLUG}-system", "effective")
+# Copilot consumes the repository projections alongside its generated prompts.
+_PROJECTION_HARNESSES = (*(key for key, _ in _PLUGIN_HARNESSES), "copilot")
+_ROUTING_PROJECTION = Path("config/explicit_review_routing.projected.json")
+_REGISTRY_PROJECTION = Path("config/state_machine_registry.projected.json")
+
+
+def _effective_plugin_repo_root(plugin_out: Path) -> Path | None:
+    parts = plugin_out.absolute().parts
+    if parts[-len(_EFFECTIVE_PLUGIN_ROOT):] == _EFFECTIVE_PLUGIN_ROOT:
+        return Path(*parts[:-len(_EFFECTIVE_PLUGIN_ROOT)]).resolve()
+    return None
+
+
+def _projector_supports_native_grok_opt_out(projector: object) -> bool:
+    """Return True when the plain projector function declares keyword-only ``expand_native_grok``.
+
+    ``generate_agent_workflows.py`` is in the hook-reach control set, where
+    ``import inspect`` degrades fail-closed reach analysis. The shipped
+    ``workbay_bootstrap.explicit_review_projection.project_explicit_review_to_harnesses``
+    entry point is a plain module function whose newer releases declare a
+    keyword-only ``expand_native_grok`` parameter; all other callables fail
+    closed to the legacy two-argument call.
+    """
+    if not isinstance(projector, types.FunctionType):
+        return False
+    code = projector.__code__
+    pos_end = code.co_argcount
+    return "expand_native_grok" in code.co_varnames[pos_end : pos_end + code.co_kwonlyargcount]
+
+
+def _reconcile_explicit_review_plugin_outputs(
+    plugin_out: Path, repo_root: Path, *, check: bool, include_native_grok: bool = True
+) -> list[str]:
+    harness_dirs = {key: plugin_out / key for key in _PROJECTION_HARNESSES}
+    paths = {key: directory / _ROUTING_PROJECTION for key, directory in harness_dirs.items()}
+    native_grok = repo_root / ".grok/plugins" / _PLUGIN_NAME / _ROUTING_PROJECTION
+    try:
+        from workbay_bootstrap.explicit_review_projection import (
+            NATIVE_GROK_PROJECTION_KEY,
+            project_explicit_review_to_harnesses,
+            verify_explicit_review_projections,
+        )
+
+        if not check:
+            if not include_native_grok and _projector_supports_native_grok_opt_out(
+                project_explicit_review_to_harnesses
+            ):
+                project_explicit_review_to_harnesses(repo_root, harness_dirs, expand_native_grok=False)
+            else:
+                project_explicit_review_to_harnesses(repo_root, harness_dirs)
+            return []
+        report = verify_explicit_review_projections(repo_root, harness_dirs)
+    except ModuleNotFoundError as exc:
+        if exc.name in {"workbay_bootstrap", "workbay_bootstrap.explicit_review_projection", "workbay_orchestrator_mcp"} and not any(
+            path.is_symlink() or path.exists() for path in (*paths.values(), native_grok)
+        ):
+            return []
+        raise
+
+    paths[NATIVE_GROK_PROJECTION_KEY] = native_grok
+    return [
+        *[f"missing plugin tree file: {paths[key]}" for key in report["missing"]],
+        *[f"plugin tree drift: {paths[key]}" for key in report["drifted"]],
+    ]
+
+
 def _extra_plugin_tree_files(plugin_out: Path, outputs: dict[Path, str]) -> list[Path]:
     if not plugin_out.exists():
         return []
+    # Bootstrap owns the registry projection. Routing files use the shared
+    # projection writer/verifier above, including their no-follow file checks.
+    projections = (
+        {plugin_out / key / rel for key in _PROJECTION_HARNESSES for rel in (_ROUTING_PROJECTION, _REGISTRY_PROJECTION)}
+        if _effective_plugin_repo_root(plugin_out) is not None
+        else set()
+    )
     expected = {path.resolve() for path in outputs}
-    return sorted(path for path in plugin_out.rglob("*") if path.is_file() and path.resolve() not in expected)
+    return sorted(
+        path for path in plugin_out.rglob("*")
+        if path not in projections and path.is_file() and path.resolve() not in expected
+    )
 
 
 def _prune_plugin_tree(plugin_out: Path, outputs: dict[Path, str]) -> None:
@@ -3138,8 +3244,21 @@ def _run_plugin_mode(args: argparse.Namespace, package_root: Path, manifest: dic
             for entry in parsed_lock.get("components", [])
             if isinstance(entry, dict) and entry.get("status") == "merge_conflict"
         ]
+    failures: list[str] = []
+    repo_root = _effective_plugin_repo_root(args.plugin_out)
+    if repo_root is not None:
+        try:
+            failures = _reconcile_explicit_review_plugin_outputs(
+                args.plugin_out,
+                repo_root,
+                check=args.check,
+                include_native_grok=not args.skip_native_grok_routing,
+            )
+        except (ImportError, OSError, ValueError) as exc:
+            print(f"could not reconcile explicit review routing projections ({exc})", file=sys.stderr)
+            return 1
     if args.check:
-        failures = _check_plugin_outputs(args.plugin_out, outputs)
+        failures.extend(_check_plugin_outputs(args.plugin_out, outputs))
         if stale_components:
             print("Plugin override composition has stale overrides:", file=sys.stderr)
             for entry in stale_components:

@@ -114,6 +114,7 @@ ALLOWED_COMMANDS = [
     'make slice-commit TASK=FIX-THING-01 MSG="message"',
     'make task-start TASK=fix-thing-01 OBJECTIVE="objective"',
     "make task-reap REAP_ARGS=--apply",
+    "workbay lane reap --merged-only --task-ref internal --apply",
     "pytest -q",
     'echo "git commit is the thing you should not run"',
 ]
@@ -266,7 +267,14 @@ def test_remedy_names_the_matching_primitive() -> None:
     assert "task-start" in _run("git checkout -b feature/fix-thing-01").stderr
     for command in ("git branch -D feature/fix-thing-01", "git worktree remove ../repo-fix-thing-01"):
         delete_err = _run(command).stderr
-        for expected in ("task-finish", 'operation="land"', 'operation="retire"', "lane-reap", "operator"):
+        for expected in (
+            "task-finish",
+            'operation="land"',
+            'operation="retire"',
+            "workbay lane reap --merged-only --task-ref <task-ref> [--lane-id <lane-id>] [--apply]",
+            "lane-reap",
+            "operator",
+        ):
             assert expected in delete_err, (command, expected, delete_err)
 
 

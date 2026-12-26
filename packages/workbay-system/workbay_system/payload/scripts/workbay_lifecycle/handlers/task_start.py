@@ -817,6 +817,9 @@ def _emit_error(
     head: str = "",
     claimed_plan_id: str | None = None,
     probe_error: str | None = None,
+    base_ref: str | None = None,
+    base_sha: str | None = None,
+    message: str | None = None,
 ) -> int:
     receipt: dict[str, Any] = {
         "ok": False,
@@ -842,16 +845,125 @@ def _emit_error(
         receipt["safe_next_commands"] = safe_next_commands
     if probe_error is not None:
         receipt["probe_error"] = probe_error
+    if base_ref is not None:
+        receipt["base_ref"] = base_ref
+    if base_sha is not None:
+        receipt["base_sha"] = base_sha
+    if message is not None:
+        receipt["message"] = message
     _common.emit(receipt)
     return 2
 
 
-def _checkout_branch_here(repo: Path, branch: str) -> bool:
-    """Create+checkout ``branch`` in ``repo``. Returns True when created."""
-    proc = _common.run_subprocess(
-        ["git", "-C", str(repo), "checkout", "-q", "-b", branch]
-    )
+def _checkout_branch_here(
+    repo: Path, branch: str, start_point: str | None = None
+) -> bool:
+    """Create+checkout ``branch`` in ``repo``. Returns True when created.
+
+    ``start_point`` (a resolved commit id from ``--base``) makes the new
+    branch start there instead of at the current HEAD. Switching to another
+    tree then refuses rather than overwrite an ignored local file that the
+    target tree tracks (``--no-overwrite-ignore``).
+    """
+    argv = ["git", "-C", str(repo), "checkout", "-q", "-b", branch]
+    if start_point is not None:
+        argv[5:5] = ["--no-overwrite-ignore"]
+        argv.append(start_point)
+    proc = _common.run_subprocess(argv)
     return proc.returncode == 0
+
+
+_BASE_SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+_BASE_GIT_TIMEOUT_SECONDS = 30.0
+
+
+def _resolve_base_ref(repo: Path, base_ref: str) -> str | None:
+    """Resolve ``--base <ref>`` to a commit id in ``repo`` (issue #96).
+
+    ``repo`` is the checkout where the command was typed, so ``HEAD`` and
+    ``HEAD~1`` mean that checkout's commits, not the primary's. Returns
+    ``None`` when the ref is empty, starts with ``-`` (it would parse as a git
+    option, so it never reaches git), does not name a commit, or git does not
+    answer in time. The ``<ref>^{commit}`` form peels tags, and the ref
+    travels as one argv item.
+    """
+    if not base_ref or base_ref.startswith("-"):
+        return None
+    proc = _common.run_subprocess(
+        [
+            "git",
+            "-C",
+            str(repo),
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            f"{base_ref}^{{commit}}",
+        ],
+        timeout=_BASE_GIT_TIMEOUT_SECONDS,
+    )
+    if proc.returncode != 0:
+        return None
+    sha = (proc.stdout or "").strip()
+    return sha if _BASE_SHA_RE.match(sha) else None
+
+
+def _base_contained_in_branch(
+    primary: Path, base_sha: str, branch: str
+) -> tuple[bool | None, str]:
+    """Is ``base_sha`` the head of ``branch`` or an ancestor of it?
+
+    ``git merge-base --is-ancestor`` answers 0 (yes) or 1 (no). Any other
+    exit, or a timeout, is no answer: ``(None, <git message>)``.
+    """
+    proc = _common.run_subprocess(
+        [
+            "git",
+            "-C",
+            str(primary),
+            "merge-base",
+            "--is-ancestor",
+            base_sha,
+            f"refs/heads/{branch}",
+        ],
+        timeout=_BASE_GIT_TIMEOUT_SECONDS,
+    )
+    if proc.returncode == 0:
+        return True, ""
+    if proc.returncode == 1:
+        return False, ""
+    detail = (proc.stderr or proc.stdout or "").strip()
+    return None, detail or f"git merge-base exited {proc.returncode}"
+
+
+def _base_contains_plan(repo: Path, base_sha: str, plan_path: str) -> bool:
+    """True when the tree at ``base_sha`` holds ``plan_path`` at the selected content.
+
+    The selected content is the plan file in the invoking checkout (or its
+    ``HEAD`` blob when the file is absent there). Any git failure or timeout
+    answers False, so the caller refuses rather than start a lane without
+    its plan.
+    """
+    rel = plan_path.strip()
+    if not rel:
+        return False
+    if (repo / rel).is_file():
+        selected = _common.run_subprocess(
+            ["git", "-C", str(repo), "hash-object", "--", rel],
+            timeout=_BASE_GIT_TIMEOUT_SECONDS,
+        )
+    else:
+        selected = _common.run_subprocess(
+            ["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", f"HEAD:{rel}"],
+            timeout=_BASE_GIT_TIMEOUT_SECONDS,
+        )
+    pinned = _common.run_subprocess(
+        ["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", f"{base_sha}:{rel}"],
+        timeout=_BASE_GIT_TIMEOUT_SECONDS,
+    )
+    if selected.returncode != 0 or pinned.returncode != 0:
+        return False
+    selected_blob = (selected.stdout or "").strip()
+    return bool(selected_blob) and selected_blob == (pinned.stdout or "").strip()
 
 
 def _current_branch(repo: Path) -> str:
@@ -1245,21 +1357,28 @@ def _detect_real_conflict(
     return None
 
 
-def _create_linked_worktree(primary: Path, target: Path, branch: str) -> bool:
-    """Run ``git worktree add -b <branch> <target>`` from ``primary``."""
-    proc = _common.run_subprocess(
-        [
-            "git",
-            "-C",
-            str(primary),
-            "worktree",
-            "add",
-            "-q",
-            "-b",
-            branch,
-            str(target),
-        ]
-    )
+def _create_linked_worktree(
+    primary: Path, target: Path, branch: str, start_point: str | None = None
+) -> bool:
+    """Run ``git worktree add -b <branch> <target> [<start_point>]``.
+
+    ``start_point`` (a resolved commit id from ``--base``) makes the new
+    branch start there instead of at the primary checkout HEAD.
+    """
+    argv = [
+        "git",
+        "-C",
+        str(primary),
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        branch,
+        str(target),
+    ]
+    if start_point is not None:
+        argv.append(start_point)
+    proc = _common.run_subprocess(argv)
     return proc.returncode == 0
 
 
@@ -1757,12 +1876,24 @@ def run(argv: list[str]) -> int:
             "instead of refusing (T12)."
         ),
     )
+    parser.add_argument(
+        "--base",
+        dest="base",
+        default=None,
+        help=(
+            "Start the task branch at this ref (branch, tag or commit) "
+            "instead of the primary checkout HEAD (issue #96)."
+        ),
+    )
     parser.add_argument("--json", dest="emit_json", action="store_true", default=False)
     args = parser.parse_args(argv)
 
     task_ref = (args.task or "").strip().upper()
     if not task_ref:
         return _emit_error("task_ref_required")
+    # Every claim or retry command printed below carries the pinned commit id,
+    # so following it never drops the operator's base (issue #96).
+    base_arg = ""
 
     branch = resolver.format_branch_name(task_ref, slug=args.slug)
     if branch is None:
@@ -1771,6 +1902,25 @@ def run(argv: list[str]) -> int:
     repo = resolver.repo_root()
     if repo is None:
         return _emit_error("not_in_git_repo")
+
+    # Issue #96: ``--base <ref>`` resolves once, in the checkout where the
+    # command was typed (so ``HEAD`` means this checkout), before any write;
+    # an unresolvable (or option-shaped) ref leaves no branch, worktree or
+    # state row behind. Only the pinned commit id travels on to the primary.
+    # Without ``--base`` the branch starts at HEAD exactly as before and the
+    # receipt and printed commands gain nothing.
+    base_ref: str | None = args.base
+    base_sha: str | None = None
+    if base_ref is not None:
+        base_sha = _resolve_base_ref(repo, base_ref)
+        if base_sha is None:
+            return _emit_error(
+                "base_ref_unresolved",
+                task_ref=task_ref,
+                branch=branch,
+                base_ref=base_ref,
+            )
+        base_arg = f" BASE={base_sha}"
 
     # internal: ``--plan <glob>`` selects from possibly multiple
     # plan-revision files; lex-latest wins unless ``--plan-revision``
@@ -1844,7 +1994,9 @@ def run(argv: list[str]) -> int:
     ):
         remedy = (
             f"make task-start TASK={task_ref} "
-            'PLAN=docs/plans/<NNNN>-*.md OBJECTIVE="..."'
+            "PLAN=docs/plans/<NNNN>-*.md"
+            + base_arg
+            + ' OBJECTIVE="..."'
         )
         return _emit_error(
             "plan_id_unresolved_for_plan_backed_task",
@@ -1857,6 +2009,29 @@ def run(argv: list[str]) -> int:
                     "reason": "plan_id_unresolved_for_plan_backed_task",
                 }
             ],
+        )
+
+    # Issue #96: an explicit base must already hold the selected plan. The
+    # draft-baseline commit below lands on main, not on the pinned base, so a
+    # lane started there would lack its plan; refuse before the draft commit,
+    # the branch, the worktree and any projection. The base is never moved.
+    if (
+        base_sha is not None
+        and plan_path_for_gate is not None
+        and not _base_contains_plan(repo, base_sha, plan_path_for_gate)
+    ):
+        return _emit_error(
+            "base_ref_missing_plan",
+            task_ref=task_ref,
+            branch=branch,
+            plan_path=plan_path_for_gate,
+            base_ref=base_ref,
+            base_sha=base_sha,
+            message=(
+                f"base {base_ref!r} ({base_sha}) does not contain plan "
+                f"{plan_path_for_gate!r} at its selected content; commit the "
+                "plan first and use a base that contains it"
+            ),
         )
 
     # Track draft-baseline side-effect for the success receipt (T21).
@@ -1896,6 +2071,7 @@ def run(argv: list[str]) -> int:
                         "command": (
                             f"make task-start TASK={suggested_ref}"
                             + (f" PLAN={args.plan}" if args.plan else "")
+                            + base_arg
                             + ' OBJECTIVE="..."'
                         ),
                         "reason": "branch_grammar_invalid",
@@ -1905,6 +2081,7 @@ def run(argv: list[str]) -> int:
                             f"make task-start TASK={task_ref}"
                             + " LIFECYCLE_ARGS=--auto-suffix"
                             + (f" PLAN={args.plan}" if args.plan else "")
+                            + base_arg
                             + ' OBJECTIVE="..."'
                         ),
                         "reason": "branch_grammar_invalid_auto_suffix",
@@ -2087,21 +2264,57 @@ def run(argv: list[str]) -> int:
             conflict_category=conflict.category if conflict is not None else None,
         )
 
+    # Issue #96: the linked worktree a reuse would adopt (worktree pickup or
+    # MODE=claim) is looked up once; the same path is checked and adopted.
+    reuse_primary = resolver.canonical_workspace_root(repo) or repo
+    reuse_existing: Path | None = None
+    if mode in ("worktree", "claim"):
+        reuse_existing = _find_linked_worktree_for_branch(reuse_primary, branch)
+    claim_offered = (
+        conflict is not None
+        and conflict.kind == "claim_existing_worktree"
+        and mode != "claim"
+    )
+
+    # Issue #96: reusing an existing branch (linked worktree pickup, the
+    # MODE=claim offer or MODE=claim itself) with ``--base`` is allowed only
+    # when the base is already contained in that branch. Checked before any
+    # claim command is printed and before the draft-baseline commit, so a
+    # conflict changes nothing.
+    if base_sha is not None and (claim_offered or reuse_existing is not None):
+        contained, ancestry_error = _base_contained_in_branch(
+            reuse_primary, base_sha, branch
+        )
+        if contained is None:
+            return _emit_error(
+                "base_ref_unresolved",
+                task_ref=task_ref,
+                branch=branch,
+                base_ref=base_ref,
+                base_sha=base_sha,
+                message=ancestry_error,
+            )
+        if not contained:
+            return _emit_error(
+                "base_ref_conflict",
+                task_ref=task_ref,
+                branch=branch,
+                base_ref=base_ref,
+                base_sha=base_sha,
+            )
+
     # internal: claim recovery surface. A claimable (unowned)
     # existing worktree for the requested branch is recoverable, not a
     # refusal — MODE=worktree/here returns a zero-mutation receipt naming
     # the supported MODE=claim follow-up; MODE=claim falls through to the
     # binding dispatch below.
-    if (
-        conflict is not None
-        and conflict.kind == "claim_existing_worktree"
-        and mode != "claim"
-    ):
+    if claim_offered and conflict is not None:
         claim_command = f"make task-start TASK={task_ref} MODE=claim"
         if args.slug:
             claim_command += f" SLUG={args.slug}"
         if args.plan:
             claim_command += f" PLAN={args.plan}"
+        claim_command += base_arg
         existing_path = conflict.conflicting_path or ""
         claim_head = (
             resolver.head_sha(Path(existing_path)) or "" if existing_path else ""
@@ -2163,20 +2376,30 @@ def run(argv: list[str]) -> int:
     previous_branch = ""
     if mode == "here":
         previous_branch = _current_branch(repo)
-        if not _checkout_branch_here(repo, branch):
+        if not _checkout_branch_here(repo, branch, base_sha):
+            if base_sha is not None:
+                # Issue #96: e.g. an ignored local file the base tree tracks;
+                # git refused, so the branch and the file are as they were.
+                return _emit_error(
+                    "branch_checkout_failed",
+                    task_ref=task_ref,
+                    branch=branch,
+                    base_ref=base_ref,
+                    base_sha=base_sha,
+                )
             return _emit_error("branch_checkout_failed")
         worktree_path = repo
         head = resolver.head_sha(repo) or ""
     elif mode == "worktree":
-        primary = resolver.canonical_workspace_root(repo) or repo
-        existing = _find_linked_worktree_for_branch(primary, branch)
+        primary = reuse_primary
+        existing = reuse_existing
         if existing is not None:
             worktree_path = existing
             created_branch = False
             reused_worktree = True
         else:
             worktree_path = _derive_worktree_path(primary, task_ref, plan_id=plan_id)
-            if not _create_linked_worktree(primary, worktree_path, branch):
+            if not _create_linked_worktree(primary, worktree_path, branch, base_sha):
                 return _emit_error("worktree_create_failed")
         head = resolver.head_sha(worktree_path) or ""
     elif mode == "claim":
@@ -2185,8 +2408,8 @@ def run(argv: list[str]) -> int:
         # path. No branch/worktree creation — the worktree is adopted
         # as-is. Owned-by-other is re-checked here so MODE=claim is safe
         # even outside the workspace_ambiguous shape that pre-filters it.
-        primary = resolver.canonical_workspace_root(repo) or repo
-        existing = _find_linked_worktree_for_branch(primary, branch)
+        primary = reuse_primary
+        existing = reuse_existing
         if existing is None:
             return _emit_error(
                 "claim_no_existing_worktree",
@@ -2617,6 +2840,10 @@ def run(argv: list[str]) -> int:
             ),
         },
     }
+    # Issue #96: additive only when ``--base`` was given.
+    if base_ref is not None:
+        receipt["base_ref"] = base_ref
+        receipt["base_sha"] = base_sha
 
     if plan_graph is not None:
         receipt["plan_graph"] = plan_graph

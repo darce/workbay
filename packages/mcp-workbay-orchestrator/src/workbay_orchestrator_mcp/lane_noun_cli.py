@@ -6,6 +6,7 @@ Verbs:
   inspect       -> one bounded read of the registered lane's VM sandbox
   close         -> ``manage_worktree_lane(operation="close", ...)``
   reclaim-scan  -> ``lane_reclaim_scan.run_lane_reclaim_scan(...)``
+  reap          -> ``lane_safe_reap.run_lane_safe_reap(...)``
   plan-dag      -> ``wave_scheduler.plan_dag(...)``
   preflight     -> ``offload_pass_admission.preflight`` (read-only admission probe)
   submit        -> ``offload_pass_admission.submit`` (one CAS step on the receipt row)
@@ -42,10 +43,12 @@ from workbay_protocol.cli_contract import (
     ExitCode,
     JsonArgumentParser,
     _internal_envelope,
+    emit_json,
     exit_code_for,
     run_json_command,
 )
 from workbay_protocol.remote_probe import resolve_remote_gate_host
+from workbay_protocol.state_layout import resolve_state_layout
 
 from .orchestration import wave_scheduler
 from .orchestration.adapters._proc import terminate_process_group
@@ -62,6 +65,7 @@ _RUNTIME_IMPORTS = {
     "RuntimeConfig": ("workbay_handoff_mcp.config", "RuntimeConfig"),
     "bounded_handoff_read": ("workbay_handoff_mcp.shared_schema", "bounded_handoff_read"),
     "run_lane_reclaim_scan": (".lane_reclaim_scan", "run_lane_reclaim_scan"),
+    "run_lane_safe_reap": (".lane_safe_reap", "run_lane_safe_reap"),
     "manage_worktree_lane": (".lanes", "manage_worktree_lane"),
     "offload_pass_admission": (".orchestration.offload_pass_admission", None),
 }
@@ -89,6 +93,7 @@ class LaneVerbSpec:
     surface_class: SurfaceClass
     action_flags: tuple[str, ...] = ()
     description: str = ""
+    mediated_safe_prefix: tuple[str, ...] = ()
 
 
 # Exported table for the Wave 2 permission generator ([SECD-01], [ARCH-13]).
@@ -128,6 +133,13 @@ LANE_VERB_SPECS: Mapping[str, LaneVerbSpec] = MappingProxyType(
             surface_class="query",
             action_flags=("--lane-id",),
             description="Scan terminal on-disk lanes for reclaim candidates (read-only without --lane-id nudge).",
+        ),
+        "reap": LaneVerbSpec(
+            noun="lane",
+            verb="reap",
+            surface_class="action",
+            description="Preview or reap verified-merged lanes within one task.",
+            mediated_safe_prefix=("--merged-only",),
         ),
         "plan-dag": LaneVerbSpec(
             noun="lane",
@@ -364,6 +376,15 @@ def _build_parser() -> _SafeJsonArgumentParser:
         default=0,
         help="Skip N registry rows before evaluating this page (default: 0).",
     )
+
+    reap_p = subparsers.add_parser("reap", allow_abbrev=False, help=LANE_VERB_SPECS["reap"].description)
+    _add_common_flags(reap_p, suppress_defaults=True)
+    reap_p.add_argument("--merged-only", action="store_true", default=False, help="Require verified merge ancestry.")
+    reap_p.add_argument("--task-ref", type=str, default=None, help="Required task scope for the reap.")
+    reap_p.add_argument("--lane-id", type=str, default=None, help="Limit the reap to one lane within the task.")
+    reap_p.add_argument("--apply", action="store_true", default=False, help="Reap eligible lanes (default: dry run).")
+    reap_p.add_argument("--integration-ref", type=str, default="main", help="Integration ref to verify (default: main).")
+    reap_p.add_argument("--max-lanes", type=_positive_int_arg, default=50, help="Max lane rows to examine (default: 50).")
 
     plan_p = subparsers.add_parser(
         "plan-dag", prog=wave_scheduler._PLAN_SOURCE, allow_abbrev=False, help=LANE_VERB_SPECS["plan-dag"].description
@@ -818,6 +839,45 @@ def _run_plan_dag(args: argparse.Namespace) -> int:
     return int(code)
 
 
+def _cmd_reap(args: argparse.Namespace) -> int:
+    try:
+        workspace_root = args.workspace_root
+        # A supplied path can confirm the workspace registry. Reap always uses that registry and its locks.
+        if args.state_dir is not None or (args.merged_only and args.task_ref and args.task_ref.strip()):
+            config = _runtime_hook("RuntimeConfig").for_repo(workspace_root, exports_dir=args.exports_dir)
+            workspace_root = config.workspace_root
+            if args.state_dir is not None:
+                requested_state_dir = resolve_state_layout(workspace_root, state_dir=args.state_dir).state_dir.resolve()
+                if requested_state_dir != config.state_dir:
+                    emit_json(
+                        {
+                            "ok": False,
+                            "source": "workbay lane reap",
+                            "error": {
+                                "kind": "usage",
+                                "code": "state_dir_not_authoritative",
+                                "message": "--state-dir must resolve to the workspace's state directory.",
+                            },
+                        }
+                    )
+                    return int(ExitCode.USAGE)
+            _runtime_hook("api").configure_runtime(config)
+        execution = _runtime_hook("run_lane_safe_reap")(
+            workspace_root=workspace_root,
+            merged_only=args.merged_only,
+            task_ref=args.task_ref,
+            lane_id=args.lane_id,
+            apply=args.apply,
+            integration_ref=args.integration_ref,
+            max_lanes=args.max_lanes,
+        )
+        emit_json(execution.payload)
+        return int(execution.exit_code)
+    except Exception as exc:
+        emit_json(_internal_envelope(source="workbay lane reap", exc_type=type(exc).__name__))
+        return int(ExitCode.INTERNAL)
+
+
 def workbay_front_door(argv: Sequence[str] | None = None) -> int:
     """Entry point registered under ``[project.entry-points."workbay.commands"]`` as ``lane``."""
     args_list = list(sys.argv[1:] if argv is None else argv)
@@ -839,6 +899,8 @@ def workbay_front_door(argv: Sequence[str] | None = None) -> int:
 
     if args.verb == "plan-dag":
         return _run_plan_dag(args)
+    if args.verb == "reap":
+        return _cmd_reap(args)
     source = f"workbay lane {args.verb}"
     return run_json_command(lambda: _dispatch_verb(args), source=source)
 

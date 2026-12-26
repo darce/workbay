@@ -94,10 +94,14 @@ CONSERVATIVE_PRODUCER_QUESTION_CHARGE = 2
 # sessionless "submitted" acceptance (Decision #49503) and the admitted or
 # running pass (Finding #32578).
 _CRASHED_STATUSES = frozenset({"submitted", "admitted", "running"})
-# Terminal outcomes a preflight/refusal writer published without history facts
-# (Finding #32535 SSHG-HD-03, agent_error #2525, the live 0.3.66 deadlock #5)
-# and the historical wave ``run_pass_error`` terminal (R2-13).
-_INCOMPLETE_TERMINAL_OUTCOMES = frozenset({"error", "dispatch_refused", "run_pass_error"})
+# Terminal outcomes admitted to the conservative charge when their history is
+# incomplete: what a preflight/refusal writer published without history facts
+# (Finding #32535 SSHG-HD-03, agent_error #2525, the live 0.3.66 deadlock #5),
+# the historical wave ``run_pass_error`` terminal (R2-13) and transport failures
+# (Decision #56974: a pre-submit stage=intent failure can be lost). Membership
+# answers "may this be settled by a charge"; whether a missing question count
+# makes the pass doubtful is :func:`_terminal_question_count_unknown`.
+_INCOMPLETE_TERMINAL_OUTCOMES = frozenset({"error", "dispatch_refused", "run_pass_error", "transport_failure"})
 _SHA = re.compile(r"[0-9a-f]{64}")
 
 
@@ -723,10 +727,32 @@ def _terminal_error_or_refusal(state: dict) -> bool:
     return state.get("status") == "done" and isinstance(outcome, str) and outcome in _INCOMPLETE_TERMINAL_OUTCOMES
 
 
+def _history_verifies_interrupted_turn(state: dict) -> bool:
+    """A transport failure whose interrupted turn the history fold re-verifies.
+
+    The pass claims authenticated ``terminal_evidence`` and its pass-local
+    history is marked incomplete, so the fold counts it complete only when
+    ``offload_pass._authenticated_interrupted_turn_count`` re-authenticates the
+    evidence; a forged or broken claim stays doubtful there and is still
+    admitted to the conservative charge by :func:`_incomplete_terminal`.
+    """
+    result = state["result"]
+    evidence = result.get("terminal_evidence")
+    receipt = result.get("dispatch_receipt")
+    local = receipt.get("pass_history") if isinstance(receipt, dict) else None
+    return (
+        result.get("outcome") == "transport_failure"
+        and isinstance(evidence, dict)
+        and evidence.get("status") == "authenticated"
+        and isinstance(local, dict)
+        and local.get("counts_complete") is False
+    )
+
+
 def _terminal_question_count_unknown(state: dict) -> bool:
     """Question doubt that the terminal custody or legacy guidance path can settle."""
     if _terminal_error_or_refusal(state):
-        return _question_count_unknown(state)
+        return _question_count_unknown(state) and not _history_verifies_interrupted_turn(state)
     return (
         state.get("status") == "abandoned"
         and _question_count_unknown(state)

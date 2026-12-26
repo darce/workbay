@@ -429,7 +429,7 @@ PROBE_TRUST_SH
 
 # The mcp-workbay-orchestrator release this transport renders against. It must
 # equal packages/mcp-workbay-orchestrator/pyproject.toml at the same tag.
-_BOUNDARY_RUNTIME_VERSION=0.3.74
+_BOUNDARY_RUNTIME_VERSION=0.3.75
 # Wire-protocol major this transport speaks. A boundary runtime declares its own
 # as workbay_protocol.BOUNDARY_PROTOCOL_MAJOR (absent on older releases: 1).
 _BOUNDARY_PROTOCOL_MAJOR=1
@@ -770,7 +770,7 @@ _review_cycle_resolve_python() {
     fi
     _review_cycle_python_status=1
     if _host_workbay_resolve_python "$1" 'import workbay_orchestrator_mcp.orchestration.review_cycle_dispatch' import; then
-        _review_cycle_python=("${_host_workbay_python[@]}")
+        _review_cycle_python=(${_host_workbay_python[@]+"${_host_workbay_python[@]}"})
         _review_cycle_python_status=0
         return 0
     fi
@@ -1657,6 +1657,9 @@ if [ "$WORKBAY_REMOTE_AGENT_UNBOUNDED_CEILING_S" -lt 1 ]; then
     echo "remote_agent: WORKBAY_REMOTE_AGENT_UNBOUNDED_CEILING_S must be an integer >= 1 (0 cannot bound anything; refuse at admission, not exit 75)" >&2
     exit 2
 fi
+# Canonicalize the validated ceiling before forwarding it to the VM.
+_ceiling_zeros="${WORKBAY_REMOTE_AGENT_UNBOUNDED_CEILING_S%%[!0]*}"
+WORKBAY_REMOTE_AGENT_UNBOUNDED_CEILING_S="${WORKBAY_REMOTE_AGENT_UNBOUNDED_CEILING_S#"$_ceiling_zeros"}"
 
 fi
     ;;
@@ -7335,6 +7338,7 @@ _lane_terminate_deleted_pid_records() {
 }
 
 _lane_stop_processes() {
+    local _LANE_STOP_DEADLINE
     _lane_stop_deadline_remaining() {
         local _deadline _now
         _deadline="${_LANE_STOP_DEADLINE:-${_DISPATCH_SWEEP_DEADLINE:-${reap_deadline:-}}}"
@@ -11530,6 +11534,7 @@ try:
     except FileNotFoundError:
         raise SystemExit(0)
     from workbay_handoff_mcp.runtime import configure_runtime
+    from workbay_handoff_mcp.enums import TERMINAL_LANE_STATUSES
     from workbay_handoff_mcp.lanes_recording import list_lanes_by_branch
     from workbay_handoff_mcp.lane_completion_production import (
         ProductionRefusal, RefusalCode, get_lane_production_admission, get_lane_production_history,
@@ -11543,7 +11548,11 @@ except Exception as exc:
     raise SystemExit(78 if sys.argv[3] else 0)
 try:
     configure_runtime(config)
-    lanes = list_lanes_by_branch(sys.argv[1])["data"]["lanes"]
+    # The branch read keeps terminal history rows; a same-task replacement
+    # has one live lane beside closed predecessors. Only the terminal SSOT
+    # is dropped: a missing or unknown status stays and fails closed below.
+    lanes = [row for row in list_lanes_by_branch(sys.argv[1])["data"]["lanes"]
+             if row.get("status") not in TERMINAL_LANE_STATUSES]
     if not lanes:
         raise SystemExit(0)
     if len(lanes) != 1:
@@ -11602,10 +11611,21 @@ PRODUCTION_CONTEXT_PY
     # `exec </dev/null` above (implementation note).
     # implementation note S1: transport = push only (absolute integer Unix seconds).
     _transport_start_ts="$(date +%s)"
+    _source_push_rc=0
     GIT_SSH_COMMAND='ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=30 -o ServerAliveCountMax=4' \
-        git push --quiet --force "${REMOTE_HOST}:${REMOTE_DIR}" "${SOURCE_COMMIT}:refs/workbay/remote-agent/${LANE_KEY}-${DISPATCH_NONCE}" >&2
+        git push --quiet --force "${REMOTE_HOST}:${REMOTE_DIR}" "${SOURCE_COMMIT}:refs/workbay/remote-agent/${LANE_KEY}-${DISPATCH_NONCE}" >&2 \
+        || _source_push_rc=$?
     _transport_end_ts="$(date +%s)"
     _emit_host_phase transport "$_transport_start_ts" "$_transport_end_ts"
+    # A failed local push precedes every VM job publication: type it as a
+    # proven pre-publication refusal (exit 78) instead of git's bare status,
+    # which the adapter must otherwise treat as "maybe sent". git's stderr
+    # stays above this marker. _dispatch_staged stays 0 (nothing staged), and
+    # the EXIT trap releases the bind like every other pre-model refusal.
+    if [ "$_source_push_rc" -ne 0 ]; then
+        echo "remote_agent: source_push_failed publication=not_published git_rc=${_source_push_rc}" >&2
+        exit 78
+    fi
     # Arm EXIT cleanup at the FIRST remote state (the push). Waiting until after
     # both scps leaves the pushed ref (and possibly the first copy) stranded on
     # a mid-staging failure [RES-13].
@@ -11793,12 +11813,70 @@ PYPHASES
 # VM admission (RES-14 backpressure): re-check floor + lane cap at run start
 # (TOCTOU vs pre-dispatch probe). Exit 75 → adapter maps to admission_deferred.
 ${_admission_remote_sh}
+# Bound ladder (implementation note): cache probes need the deadline at dispatch start.
+# Select the process bound and derive lease expiry just before materialization.
+# Arms: wrapper | scope | ceiling | refuse-exit-7.
+resolve_agent_bound() {
+    local _bound_budget='${GROK_TIMEOUT}' _use_ceiling=0
+    if ! [ "\$_bound_budget" -gt 0 ] 2>/dev/null; then
+        _bound_budget='${WORKBAY_REMOTE_AGENT_UNBOUNDED_CEILING_S}'
+        _use_ceiling=1
+    fi
+    _BOUND_DEADLINE=\$(( _RP_START + 10#\$_bound_budget ))
+    [ "\${1:-}" != deadline-only ] || return 0
+
+    # Two independent capability probes — never combined (a host that supports
+    # MemoryMax but not RuntimeMaxSec must keep its cgroup on arm 1).
+    _SCOPE_OK=0
+    _SCOPE_SUPPORTS_RUNTIMEMAX=0
+    if systemd-run --quiet --user --scope -p MemoryMax=${MEM_MAX} true 2>/dev/null; then
+        _SCOPE_OK=1
+    fi
+    if systemd-run --quiet --user --scope -p RuntimeMaxSec=60 true 2>/dev/null; then
+        _SCOPE_SUPPORTS_RUNTIMEMAX=1
+    fi
+    _has_timeout=0
+    if command -v timeout >/dev/null 2>&1; then
+        _has_timeout=1
+    fi
+    if [ "\$_use_ceiling" -eq 0 ]; then
+        if [ "\$_has_timeout" -eq 1 ]; then
+            _BOUND_MODE=wrapper
+        elif [ "\$_SCOPE_SUPPORTS_RUNTIMEMAX" = 1 ]; then
+            _BOUND_MODE=scope
+        else
+            # Arm 4: no bound obtainable — refuse before lease/wipe [AGT-10].
+            echo "remote_agent: no process bound available — timeout(1) absent and RuntimeMaxSec unsupported — refusing unbounded dispatch" >&2
+            exit 7
+        fi
+    else
+        if [ "\$_SCOPE_SUPPORTS_RUNTIMEMAX" = 1 ]; then
+            _BOUND_MODE=ceiling
+        elif [ "\$_has_timeout" -eq 1 ]; then
+            # timeout=0 without RuntimeMaxSec: still bound via timeout(1) ceiling.
+            _BOUND_MODE=wrapper
+        else
+            # Arm 4: neither control present [AGT-10].
+            echo "remote_agent: no process bound available — timeout(1) absent and RuntimeMaxSec unsupported — refusing unbounded dispatch" >&2
+            exit 7
+        fi
+    fi
+    _now=\$(date +%s)
+    _margin=300
+    # Floor: max(deadline, now) + margin (preserved when residual already gone).
+    if [ "\$_BOUND_DEADLINE" -gt "\$_now" ]; then
+        _BOUND_LEASE_EXPIRY=\$(( \$_BOUND_DEADLINE + _margin ))
+    else
+        _BOUND_LEASE_EXPIRY=\$(( _now + _margin ))
+    fi
+}
 # RES-02 (S3): mark in-sandbox start so the setup + uv-sync time below can be
 # subtracted from grok's residual budget. The pre-dispatch GROK_TIMEOUT math ran
 # locally BEFORE this remote body, so it does not yet account for sandbox setup.
 # _RP_ENTRY (above) is the vm_span / remote_preamble clock; _RP_START remains the
 # residual-budget origin for grok (unchanged contract).
 _RP_START=\$(date +%s)
+resolve_agent_bound deadline-only
 SRC="\$HOME/${REMOTE_DIR}"
 case '${AGENT_ROOT}' in /*) ROOT='${AGENT_ROOT}' ;; *) ROOT="\$HOME/${AGENT_ROOT}" ;; esac
 SBX="\$ROOT/${LANE_KEY}"
@@ -13272,6 +13350,7 @@ if [ '${LANE_VENV_CAP}' -gt 0 ] 2>/dev/null; then
         _lane_lru_reap_candidate "\$_old"
     done || true
 fi
+unset _LANE_CACHE_REAP_DEADLINE
 # END LANE_VENV_LRU_REAPER
 _lane_write_live_lease() {
     _lane_lease_file="\$ROOT/.lane-live-${LANE_KEY}"
@@ -13357,57 +13436,7 @@ _snapshot_dirty_sandbox() {
     echo "remote_agent: warm sandbox dirty snapshot captured to \$_snapshot_path" >&2
     return 0
 }
-# Bound ladder (implementation note): resolve once before admission; lease + TW + RUNNER
-# all read the same deadline. Arms: wrapper | scope | ceiling | refuse-exit-7.
 # Whole-string helpers keep assembly under extractable functions [TEST-15].
-resolve_agent_bound() {
-    # Two independent capability probes — never combined (a host that supports
-    # MemoryMax but not RuntimeMaxSec must keep its cgroup on arm 1).
-    _SCOPE_OK=0
-    _SCOPE_SUPPORTS_RUNTIMEMAX=0
-    if systemd-run --quiet --user --scope -p MemoryMax=${MEM_MAX} true 2>/dev/null; then
-        _SCOPE_OK=1
-    fi
-    if systemd-run --quiet --user --scope -p RuntimeMaxSec=60 true 2>/dev/null; then
-        _SCOPE_SUPPORTS_RUNTIMEMAX=1
-    fi
-    _has_timeout=0
-    if command -v timeout >/dev/null 2>&1; then
-        _has_timeout=1
-    fi
-    if [ '${GROK_TIMEOUT}' -gt 0 ] 2>/dev/null; then
-        _BOUND_DEADLINE=\$(( _RP_START + ${GROK_TIMEOUT} ))
-        if [ "\$_has_timeout" -eq 1 ]; then
-            _BOUND_MODE=wrapper
-        elif [ "\$_SCOPE_SUPPORTS_RUNTIMEMAX" = 1 ]; then
-            _BOUND_MODE=scope
-        else
-            # Arm 4: no bound obtainable — refuse before lease/wipe [AGT-10].
-            echo "remote_agent: no process bound available — timeout(1) absent and RuntimeMaxSec unsupported — refusing unbounded dispatch" >&2
-            exit 7
-        fi
-    else
-        _BOUND_DEADLINE=\$(( _RP_START + ${WORKBAY_REMOTE_AGENT_UNBOUNDED_CEILING_S} ))
-        if [ "\$_SCOPE_SUPPORTS_RUNTIMEMAX" = 1 ]; then
-            _BOUND_MODE=ceiling
-        elif [ "\$_has_timeout" -eq 1 ]; then
-            # timeout=0 without RuntimeMaxSec: still bound via timeout(1) ceiling.
-            _BOUND_MODE=wrapper
-        else
-            # Arm 4: neither control present [AGT-10].
-            echo "remote_agent: no process bound available — timeout(1) absent and RuntimeMaxSec unsupported — refusing unbounded dispatch" >&2
-            exit 7
-        fi
-    fi
-    _now=\$(date +%s)
-    _margin=300
-    # Floor: max(deadline, now) + margin (preserved when residual already gone).
-    if [ "\$_BOUND_DEADLINE" -gt "\$_now" ]; then
-        _BOUND_LEASE_EXPIRY=\$(( \$_BOUND_DEADLINE + _margin ))
-    else
-        _BOUND_LEASE_EXPIRY=\$(( _now + _margin ))
-    fi
-}
 _agent_bound_runner() {
     # Entire RUNNER string — never a RuntimeMaxSec fragment alone [TEST-15].
     # _SCOPE_OK and _SCOPE_SUPPORTS_RUNTIMEMAX are independent probes: MemoryMax
@@ -13760,6 +13789,7 @@ if [ '${DISPATCH_TTL_SEC}' -gt 0 ] 2>/dev/null; then
                 if _remaining="\$(_dispatch_sweep_remaining)"; then
                     [ "\$_remaining" -lt "\$_poll" ] && _poll="\$_remaining"
                 else
+                    _LANE_STOP_REASON=stop_budget_exhausted
                     return 1
                 fi
             fi
@@ -13897,6 +13927,7 @@ if [ '${DISPATCH_TTL_SEC}' -gt 0 ] 2>/dev/null; then
         }
 
         _lane_stop_processes() {
+            local _LANE_STOP_DEADLINE
             _lane_stop_deadline_remaining() {
                 local _deadline _now
                 _deadline="\${_LANE_STOP_DEADLINE:-\${_DISPATCH_SWEEP_DEADLINE:-\${reap_deadline:-}}}"
@@ -15152,8 +15183,12 @@ if [ '${DISPATCH_TTL_SEC}' -gt 0 ] 2>/dev/null; then
             _pid_in_sandbox_live "\$_sd"
         }
         _dispatch_sweep_remaining() {
-            _deadline="\${_DISPATCH_SWEEP_DEADLINE:-}"
+            local _deadline="\${_DISPATCH_SWEEP_DEADLINE:-}" _body_deadline="\${1:-}" _current
             case "\$_deadline" in ''|*[!0-9]*) return 1 ;; esac
+            case "\$_body_deadline" in
+                ''|*[!0-9]*) ;;
+                *) [ "\$_body_deadline" -ge "\$_deadline" ] || _deadline="\$_body_deadline" ;;
+            esac
             _current="\$(date +%s)"
             [ "\$_current" -lt "\$_deadline" ] || return 1
             printf '%s' "\$(( _deadline - _current ))"
@@ -15728,6 +15763,9 @@ if [ '${DISPATCH_TTL_SEC}' -gt 0 ] 2>/dev/null; then
             _sweep_reaped=0
             _sweep_freed_kb=0
             _sweep_candidates=0
+            _sweep_discovery_scans=0
+            _sweep_final_scans=0
+            _sweep_shared_cache_early_holds=0
             _sweep_unit_probe_failed=0
             _sweep_budget_exhausted=0
             _sweep_first_unclassified_pid=
@@ -15863,6 +15901,16 @@ if [ '${DISPATCH_TTL_SEC}' -gt 0 ] 2>/dev/null; then
                         echo "remote_agent: \$_journal_outcome journal failed for \$_journal_key" >&2
                 fi
             }
+            _dispatch_sweep_has_shared_cache() {
+                local _sweep_cache="\$ROOT/.venv-lane-\$1" _probe_seconds
+                # Exit 2 distinguishes an exhausted budget from a cache miss.
+                _probe_seconds="\$(_dispatch_sweep_remaining "\${_BOUND_DEADLINE:-}")" || return 2
+                [ "\$_probe_seconds" -le 1 ] || _probe_seconds=1
+                # A shared regular file vetoes paired deletion. This bounded
+                # hint can only retain a lane. Misses still need the full checks.
+                [ -d "\$_sweep_cache" ] && [ ! -L "\$_sweep_cache" ] &&
+                    [ -n "\$(timeout "\$_probe_seconds" find "\$_sweep_cache" -xdev -type f -links +1 -print -quit 2>/dev/null)" ]
+            }
             _sweep_custody_global=8
             _sweep_owner_rc=0
             if [ "\${_lane_flock_available:-1}" -eq 0 ]; then
@@ -15928,6 +15976,7 @@ if [ '${DISPATCH_TTL_SEC}' -gt 0 ] 2>/dev/null; then
                 _sweep_cursor_file="\$ROOT/.reap-sweep-cursor"
                 _sweep_cursor=\$(sed -n '1p' "\$_sweep_cursor_file" 2>/dev/null || true)
                 _sweep_keys=()
+                _sweep_discovery_scans=\$(( _sweep_discovery_scans + 1 ))
                 if _snapshot_proc_cwds; then
                     _dispatch_sweep_capture_proc_unknowns
                     for _sd in "\$ROOT"/*/; do
@@ -16003,31 +16052,16 @@ if [ '${DISPATCH_TTL_SEC}' -gt 0 ] 2>/dev/null; then
                     _reap_mtime "\$_sd/.workbay-lane-sandbox" || { _lane_lock_release; _sweep_i=\$(( _sweep_i + 1 )); continue; }
                 fi
                 _age=\$(( \$(date +%s) - _mt ))
-                    if _lane_is_merged_marked "\$_sk"; then
-                        if ! _lane_stop_processes "\$_sk" "\$_sd"; then
-                            _probe_outcome=kept_process_survived
-                            _probe_reason=sandbox_merged
-                            if [ "\${_LANE_STOP_REASON:-}" = stop_budget_exhausted ]; then
-                                _probe_outcome=kept_process_cleanup_budget_exhausted
-                                _probe_reason=stop_budget_exhausted
-                            elif [ "\${_PROC_CWD_PROBE_REASON:-}" != live_pid ] && [ -n "\${_PROC_CWD_PROBE_REASON:-}" ]; then
-                                _probe_outcome=kept_proc_probe_unknown
-                                _probe_reason="proc_probe_unknown:\${_PROC_CWD_PROBE_REASON}"
-                            fi
-                            _dispatch_sweep_journal_candidate_probe "\$_sk" "\$_probe_outcome" "\$_probe_reason" "\$_age" "\$_sweep_ttl"
-                            _lane_lock_release
-                            _sweep_i=\$(( _sweep_i + 1 ))
-                            continue
-                    fi
-                    # CON-11: a pid can enter the sandbox after the pre-loop
-                    # snapshot (for example during systemctl stop). Re-probe
-                    # live immediately before unlink. Distinct from
-                    # kept_process_survived (a snapshot pid that outlived
-                    # TERM/KILL).
-                    if _pid_in_sandbox_live "\$_sd"; then
-                        _probe_outcome=kept_late_pid
+                if _lane_is_merged_marked "\$_sk"; then
+                    # A lane scope may still own processes with an external cwd.
+                    _PROC_CWD_PROBE_REASON=
+                    if ! _lane_stop_processes "\$_sk" "\$_sd"; then
+                        _probe_outcome=kept_process_survived
                         _probe_reason=sandbox_merged
-                        if [ -n "\${_PROC_CWD_PROBE_REASON:-}" ] && [ "\$_PROC_CWD_PROBE_REASON" != live_pid ]; then
+                        if [ "\${_LANE_STOP_REASON:-}" = stop_budget_exhausted ]; then
+                            _probe_outcome=kept_process_cleanup_budget_exhausted
+                            _probe_reason=stop_budget_exhausted
+                        elif [ "\${_PROC_CWD_PROBE_REASON:-}" != live_pid ] && [ -n "\${_PROC_CWD_PROBE_REASON:-}" ]; then
                             _probe_outcome=kept_proc_probe_unknown
                             _probe_reason="proc_probe_unknown:\${_PROC_CWD_PROBE_REASON}"
                         fi
@@ -16036,6 +16070,8 @@ if [ '${DISPATCH_TTL_SEC}' -gt 0 ] 2>/dev/null; then
                         _sweep_i=\$(( _sweep_i + 1 ))
                         continue
                     fi
+                    _late_pid_outcome=kept_late_pid
+                    _late_pid_reason=sandbox_merged
                 else
                     # A detached child can outlive both shell lock and lease.
                     # TTL-only path never terminates; it reports the skip.
@@ -16066,18 +16102,38 @@ if [ '${DISPATCH_TTL_SEC}' -gt 0 ] 2>/dev/null; then
                         _sweep_i=\$(( _sweep_i + 1 ))
                         continue
                     fi
-                    if _pid_in_sandbox_live "\$_sd"; then
-                        _probe_outcome=kept_live_pid
-                        _probe_reason=sandbox_ttl
-                        if [ -n "\${_PROC_CWD_PROBE_REASON:-}" ] && [ "\$_PROC_CWD_PROBE_REASON" != live_pid ]; then
-                            _probe_outcome=kept_proc_probe_unknown
-                            _probe_reason="proc_probe_unknown:\${_PROC_CWD_PROBE_REASON}"
-                        fi
-                        _dispatch_sweep_journal_candidate_probe "\$_sk" "\$_probe_outcome" "\$_probe_reason" "\$_age" "\$_sweep_ttl"
-                        _lane_lock_release
-                        _sweep_i=\$(( _sweep_i + 1 ))
-                        continue
+                    _late_pid_outcome=kept_live_pid
+                    _late_pid_reason=sandbox_ttl
+                fi
+                # TTL-only eligibility already checked the snapshot for unknown
+                # PIDs. After merged cleanup, re-probe unclassified rows first.
+                _cache_hold_detail=
+                if [ "\$_late_pid_reason" = sandbox_ttl ] || [ -z "\${_PROC_CWD_UNCLASSIFIED_ROWS:-}" ]; then
+                    if _dispatch_sweep_has_shared_cache "\$_sk"; then
+                        _cache_hold_detail=shared_cache_entry
+                        _sweep_shared_cache_early_holds=\$(( _sweep_shared_cache_early_holds + 1 ))
+                    elif [ "\$?" -eq 2 ]; then
+                        _cache_hold_detail=cache_probe_budget_exhausted
                     fi
+                fi
+                if [ -n "\$_cache_hold_detail" ]; then
+                    _lane_cache_hold "\$_sk" "\$_cache_hold_detail" sandbox_ttl_cache dispatch_ttl
+                    _lane_lock_release
+                    _sweep_i=\$(( _sweep_i + 1 ))
+                    continue
+                fi
+                # CON-11: a pid can enter the sandbox after discovery, even
+                # during systemctl stop. Re-probe before attempting deletion.
+                _sweep_final_scans=\$(( _sweep_final_scans + 1 ))
+                if _pid_in_sandbox_live "\$_sd"; then
+                    if [ -n "\${_PROC_CWD_PROBE_REASON:-}" ] && [ "\$_PROC_CWD_PROBE_REASON" != live_pid ]; then
+                        _late_pid_outcome=kept_proc_probe_unknown
+                        _late_pid_reason="proc_probe_unknown:\${_PROC_CWD_PROBE_REASON}"
+                    fi
+                    _dispatch_sweep_journal_candidate_probe "\$_sk" "\$_late_pid_outcome" "\$_late_pid_reason" "\$_age" "\$_sweep_ttl"
+                    _lane_lock_release
+                    _sweep_i=\$(( _sweep_i + 1 ))
+                    continue
                 fi
                 # Cache outcomes are accounted separately by the custody guard.
                 _before=\$(du -sb "\$_sd" 2>/dev/null | awk '{sum += \$1} END {print sum + 0}' || true)
@@ -16189,6 +16245,9 @@ if [ '${DISPATCH_TTL_SEC}' -gt 0 ] 2>/dev/null; then
                 rm -f "\$_sweep_cursor_file" "\$_sweep_cursor_file.tmp" 2>/dev/null || true
             fi
             _dispatch_sweep_write_receipt
+            printf 'remote_agent: dispatch sweep proc_scans discovery=%s final_destructive=%s shared_cache_early_holds=%s candidates=%s reaped=%s freed_kb=%s\n' \
+                "\$_sweep_discovery_scans" "\$_sweep_final_scans" "\$_sweep_shared_cache_early_holds" \
+                "\$_sweep_candidates" "\$_sweep_reaped" "\$_sweep_freed_kb" >&2
             fi
             # One stderr line per non-empty pass; never stdout (dispatch protocol).
             if [ "\$_reclaimed_sandboxes" -gt 0 ] || [ "\$_reclaimed_orphan_venvs" -gt 0 ]; then
@@ -16206,7 +16265,7 @@ if [ "\$_lane_flock_available" -eq 0 ]; then
     echo 'remote_agent: flock unavailable on the VM — reaper completed; refusing lane materialization' >&2
     exit 78
 fi
-# Bound ladder: resolve once before occupancy re-check so arm-4 exit 7 runs
+# Bound ladder: select process controls before occupancy re-check so arm-4 exit 7 runs
 # before _lane_write_live_lease and before rm -rf of this lane's sandbox.
 resolve_agent_bound
 _custody_source_ref='refs/workbay/remote-agent/${LANE_KEY}-${DISPATCH_NONCE}'
@@ -20594,7 +20653,7 @@ print(base64.b64encode(body).decode("ascii"))
         if [ "$GROK_TIMEOUT" -gt 0 ]; then
             JOB_RUNTIME_SEC=$(( GROK_TIMEOUT + 120 ))
         else
-            JOB_RUNTIME_SEC=$(( WORKBAY_REMOTE_AGENT_UNBOUNDED_CEILING_S + 120 ))
+            JOB_RUNTIME_SEC=$(( 10#$WORKBAY_REMOTE_AGENT_UNBOUNDED_CEILING_S + 120 ))
         fi
         _emit_host_instant submit_call_ts "$(date +%s)"
         _run_submit_rc=0

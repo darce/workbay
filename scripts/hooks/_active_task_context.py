@@ -161,7 +161,7 @@ _ACTIVE_TASK_PIN_ENV = "WORKBAY_HANDOFF_ACTIVE_TASK"
 # idx_handoff_state_active_status. Without it the planner falls back to a full
 # SCAN of handoff_state [PERF-08]. The IN list must equal _LIVE_ACTIVE_STATUSES.
 _ACTIVE_ROWS_SQL = (
-    "SELECT task_ref, status, target_branch, target_worktree_path, task_plan_path "
+    "SELECT task_ref, status, target_branch, target_worktree_path, task_plan_path, updated_at "
     "FROM handoff_state "
     "WHERE status != 'done' AND status IN ('in_progress', 'review', 'blocked')"
 )
@@ -215,6 +215,8 @@ class ActiveTaskContext:
     # Additive identity classification: only an explicit successful empty
     # identity response (package probe) or a verified zero-live-row handoff.db
     # read (DB fast path) establishes "none". All unproven cases stay unknown.
+    # The reminder's presence-only read can establish "registered" without
+    # resolving an individual task_ref.
     identity_state: Literal["registered", "none", "unknown"] = "unknown"
 
 
@@ -311,6 +313,8 @@ def _is_sqlite_lock_contention(exc: BaseException) -> bool:
 def _context_from_task_entry(
     entry: dict[str, Any],
     primary: str,
+    *,
+    resolution_note: str | None = None,
 ) -> ActiveTaskContext | None:
     """Build a context from a ``handoff_state`` row mapping.
 
@@ -337,7 +341,7 @@ def _context_from_task_entry(
         target_branch=(str(target_branch) if isinstance(target_branch, str) and target_branch else None),
         primary_worktree=primary,
         task_plan_path=(str(task_plan_path) if isinstance(task_plan_path, str) and task_plan_path else None),
-        resolution_note=None,
+        resolution_note=resolution_note,
         probe_error=None,
         identity_state="registered" if isinstance(task_ref, str) and task_ref else "unknown",
     )
@@ -394,33 +398,128 @@ def _read_live_rows(db_path: Path, lane_id: str) -> tuple[list[dict[str, Any]], 
     return live_rows, lane_task_refs
 
 
+def _normalize_optional_text(value: object) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _normalize_path_for_match(path: str) -> str | None:
+    # Match shared_primitives._normalize_path_for_match and skip the same
+    # unresolvable paths as its workspace resolver.
+    try:
+        return os.path.normcase(str(Path(path).expanduser().resolve()))
+    except (OSError, RuntimeError):
+        return None
+
+
+def _workspace_candidates(
+    live_rows: Sequence[dict[str, Any]], primary: str, *, workspace: str | None = None
+) -> Sequence[dict[str, Any]] | None:
+    """Use the first matched tier: workspace exact/prefix, then primary exact/prefix.
+
+    ``workspace`` is the caller's workspace (the drift guard passes the shell's
+    worktree). It is matched exactly first, then as a subdirectory of a row's
+    worktree. The hook process's own directory never takes part [SECD-03]:
+    a hook started in the primary checkout must not answer with the
+    primary's task for a command issued from a feature worktree, and a
+    workspace that matches no row must not borrow the row of whatever
+    directory the process happens to be in. When ``workspace`` is the
+    process directory, the tiers equal the package resolver's (cwd, then the
+    primary worktree). An unresolvable workspace cannot be matched, so the
+    caller falls through rather than guessing.
+    """
+    primary_path = _normalize_path_for_match(primary)
+    if primary_path is None:
+        # RuntimeConfig needs a canonical primary root to open the ledger.
+        return None
+    workspace_path = None
+    if workspace is not None:
+        workspace_path = _normalize_path_for_match(workspace)
+        if workspace_path is None:
+            return None
+    targets: dict[str, str | None] = {}
+    normalized_targets = []
+    for row in live_rows:
+        target = _normalize_optional_text(row["target_worktree_path"])
+        if not target:
+            continue
+        if target not in targets:
+            targets[target] = _normalize_path_for_match(target)
+        normalized = targets[target]
+        if normalized is not None:
+            normalized_targets.append((row, normalized))
+
+    for candidate in dict.fromkeys((workspace_path, primary_path)):
+        if candidate is None:
+            continue
+        exact = []
+        prefix = []
+        for row, target in normalized_targets:
+            if candidate == target:
+                exact.append(row)
+            elif candidate.startswith(target + os.sep):
+                prefix.append(row)
+        if exact or prefix:
+            return exact or prefix
+    return live_rows
+
+
+def _resolve_contention(
+    candidates: Sequence[dict[str, Any]], primary: str, *, accept_tiebreak: bool
+) -> ActiveTaskContext | None:
+    """Mirror the package's on-main MAINT demotion and hook tiebreak."""
+    contenders = []
+    needs_integration_ref = False
+    for row in candidates:
+        branch = _normalize_optional_text(row["target_branch"])
+        if row["task_ref"].startswith("MAINT-") and branch:
+            if branch not in {"main", "master"}:
+                # The package also recognizes its configured integration
+                # ref via Git. The ledger alone cannot classify this branch.
+                needs_integration_ref = True
+            continue
+        contenders.append(row)
+
+    # Two definite contenders already force ambiguity, regardless of Git.
+    if len(contenders) < 2:
+        if needs_integration_ref:
+            return None
+        if contenders:
+            return _context_from_task_entry(contenders[0], primary)
+
+    if not accept_tiebreak:
+        return None
+    if contenders:
+        if _ambiguity_fallback_disabled():
+            # Strict ambiguity needs the package's full diagnostic.
+            return None
+        chosen = max(candidates, key=lambda row: (_normalize_optional_text(row["updated_at"]), row["task_ref"]))
+    else:
+        # All candidates are on-main MAINT. The package resolves this even
+        # in strict mode and orders the stored timestamps without stripping.
+        chosen = max(candidates, key=lambda row: (str(row["updated_at"] or ""), row["task_ref"]))
+
+    refs = ", ".join(sorted(row["task_ref"] for row in candidates))
+    note = (
+        f"ambiguous active task: chose {chosen['task_ref']} (most recent); "
+        f"set WORKBAY_HANDOFF_ACTIVE_TASK to pin; candidates: {refs}"
+    )
+    return _context_from_task_entry(chosen, primary, resolution_note=note)
+
+
 def _select_live_row(
     live_rows: Sequence[dict[str, Any]],
     lane_task_refs: Sequence[str],
-    workspace_root: Path,
     primary: str,
+    *,
+    accept_tiebreak: bool,
+    workspace: str | None = None,
 ) -> ActiveTaskContext | None:
-    """Apply the hook resolution order to rows read from handoff.db.
+    """Mirror resolve_active_task_ref_ex for the hook's implicit task lookup.
 
-    Mirrors ``resolve_active_task_ref_ex`` / ``_resolve_workspace_handoff_row``
-    for every case it can answer without git or the handoff package, and
-    returns None (fall through to the authoritative probe) for the rest:
-
-    1. ``WORKBAY_LANE_ID``: the newest non-terminal lane whose task is live.
-       An unbound lane falls through to the next step, never hard-fails.
-    2. ``WORKBAY_HANDOFF_ACTIVE_TASK``: the pinned live row. A pin naming no
-       live row returns None so the authoritative probe classifies it.
-    3. No live rows: a verified clean negative, ``identity_state="none"``.
-    4. One live row: that row, wherever it points.
-    5. Several live rows: exact match on the git toplevel only. Callers pass
-       ``workspace_root`` as ``git rev-parse --show-toplevel`` (see
-       ``_workspace_root``); the unique row whose canonical
-       ``target_worktree_path`` equals that canonical toplevel answers. There
-       is no prefix / ancestor tier: a row whose target merely contains or sits
-       under the toplevel does not match here. No exact match, several exact
-       matches, or an uncanonicalizable root return None, and the authoritative
-       resolver (cwd tier, prefix tier, on-main MAINT demotion, tiebreak)
-       answers instead.
+    Order: lane binding, then the ``WORKBAY_HANDOFF_ACTIVE_TASK`` pin, then a
+    single live row, then the rows matching ``workspace`` (see
+    ``_workspace_candidates``). The package resolver anchors that last step on
+    the process directory; here it is anchored on the caller's workspace.
     """
     by_ref = {row["task_ref"]: row for row in live_rows if isinstance(row.get("task_ref"), str) and row["task_ref"]}
     for task_ref in lane_task_refs:
@@ -439,32 +538,31 @@ def _select_live_row(
         return _empty_context(primary, probe_error=None, identity_state="none")
     if len(live_rows) == 1:
         return _context_from_task_entry(live_rows[0], primary)
-
-    want = _canonical_target_worktree(str(workspace_root))
-    if want is None:
+    if len(by_ref) != len(live_rows):
         return None
-    matches: list[dict[str, Any]] = []
-    for row in live_rows:
-        target = row.get("target_worktree_path")
-        if not isinstance(target, str) or not target:
-            continue
-        # One unresolvable path (e.g. ``~nosuchuser``) must not abort the
-        # scan; _canonical_target_worktree answers None for it [CON-11].
-        if _canonical_target_worktree(target) == want:
-            matches.append(row)
-    if len(matches) == 1:
-        return _context_from_task_entry(matches[0], primary)
-    return None
+    candidates = _workspace_candidates(live_rows, primary, workspace=workspace)
+    if candidates is None:
+        return None
+    if len(candidates) == 1:
+        return _context_from_task_entry(candidates[0], primary)
+    return _resolve_contention(candidates, primary, accept_tiebreak=accept_tiebreak)
 
 
 def _try_load_active_task_from_db(
     workspace_root: Path,
+    *,
+    presence_only: bool = False,
+    accept_tiebreak: bool = False,
 ) -> ActiveTaskContext | None:
     """Answer from a read-only stdlib sqlite3 query, or None when it cannot.
 
     Hook fast path [PERF-08]: opens ``handoff.db`` with ``?mode=ro`` and
     ``PRAGMA query_only=ON`` and never imports the handoff package. Returns a
-    context only for a confident answer (see ``_select_live_row``). Returns
+    context only for a confident answer (see ``_select_live_row``). The main
+    guard only needs to know whether the ledger has any live rows, so a
+    presence-only probe skips lane, pin and workspace resolution. The bounded
+    drift probe accepts annotated tiebreaks, while the DB-only prompt advisory
+    requires a confident task to recommend a worktree. Returns
     None — fall through to the authoritative handoff probe — when the primary
     worktree is unresolvable, the database file is absent (it is never created
     here [DATA-14]), the file is unreadable / not bootstrapped / corrupt, the
@@ -494,10 +592,18 @@ def _try_load_active_task_from_db(
             return None
     except OSError:
         return None
-    lane_id = (os.environ.get(_LANE_ID_ENV) or "").strip()
+    lane_id = "" if presence_only else (os.environ.get(_LANE_ID_ENV) or "").strip()
     try:
         live_rows, lane_task_refs = _read_live_rows(db_path, lane_id)
-        return _select_live_row(live_rows, lane_task_refs, workspace_root, primary)
+        if presence_only:
+            return _empty_context(primary, identity_state="registered" if live_rows else "none")
+        return _select_live_row(
+            live_rows,
+            lane_task_refs,
+            primary,
+            accept_tiebreak=accept_tiebreak,
+            workspace=os.fspath(workspace_root),
+        )
     except sqlite3.Error as exc:
         if _is_sqlite_lock_contention(exc):
             # Fail fast: no fallback, no package import [NDM-02].
@@ -690,10 +796,16 @@ def _load_bounded_handoff(workspace_root: Path, deadline: float) -> ActiveTaskCo
         primary = _primary_workspace_root(workspace_root) or str(workspace_root)
         return _empty_context(primary, probe_error=probe_error)
 
+    # The package resolver tiers on its process directory, so the worker runs
+    # in the caller's workspace, not in this hook's directory [SECD-03]. A
+    # workspace that is not a directory cannot host it: the launch fails and
+    # the probe answers handoff_probe_failed rather than this hook's row.
+    workspace = os.path.abspath(workspace_root)
     separate_group = os.name == "posix"
     try:
         with subprocess.Popen(
-            [sys.executable, str(Path(__file__).resolve()), str(workspace_root)],
+            [sys.executable, str(Path(__file__).resolve()), workspace],
+            cwd=workspace,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -726,13 +838,49 @@ def _load_bounded_handoff(workspace_root: Path, deadline: float) -> ActiveTaskCo
     return failed_context("handoff_probe_failed")
 
 
-def _load_active_task(workspace_root: Path, *, edit_deadline: float | None = None) -> ActiveTaskContext:
+def _is_process_directory(workspace_root: Path) -> bool:
+    """True when ``workspace_root`` names this process's working directory."""
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        return False
+    here = _normalize_path_for_match(cwd)
+    return here is not None and here == _normalize_path_for_match(os.fspath(workspace_root))
+
+
+def _anchored_on_workspace(result: ActiveTaskContext, workspace_root: Path) -> ActiveTaskContext:
+    """Keep the in-process package's task choice from following this process's directory.
+
+    The package resolver breaks a workspace tie by the process directory
+    (``os.getcwd()``), not by the caller's workspace. When the two differ and
+    the read-only ledger can name the workspace's task (the same annotated
+    tiebreak the bounded form uses, whose worker runs in the workspace), that
+    answer replaces the package's, which may name the process directory's row
+    [SECD-03]. When they are the same directory, or the ledger cannot answer,
+    the package's answer stands unchanged.
+    """
+    if result.probe_error is not None or not result.task_ref or _is_process_directory(workspace_root):
+        return result
+    anchored = _try_load_active_task_from_db(workspace_root, accept_tiebreak=True)
+    if anchored is None or anchored.probe_error is not None or not anchored.task_ref:
+        return result
+    return anchored
+
+
+def _load_active_task(
+    workspace_root: Path, *, edit_deadline: float | None = None, presence_only: bool = False
+) -> ActiveTaskContext:
     # Read-only handoff.db query first; never import the package when it
     # answered — including a verified clean negative and the fail-fast
     # handoff_probe_locked token. None (no DB, unbootstrapped, ambiguous,
     # unexpected non-lock error) falls through to the authoritative probe
     # [PERF-08][NDM-02].
-    fast = _try_load_active_task_from_db(workspace_root)
+    if presence_only:
+        fast = _try_load_active_task_from_db(workspace_root, presence_only=True)
+    elif edit_deadline is not None:
+        fast = _try_load_active_task_from_db(workspace_root, accept_tiebreak=True)
+    else:
+        fast = _try_load_active_task_from_db(workspace_root)
     if fast is not None:
         return fast
 
@@ -745,6 +893,8 @@ def _load_active_task(workspace_root: Path, *, edit_deadline: float | None = Non
     started = time.monotonic()
     budget = _handoff_fallback_budget_s()
     result = _load_active_task_via_handoff(workspace_root)
+    if not presence_only:
+        result = _anchored_on_workspace(result, workspace_root)
     if (time.monotonic() - started) > budget:
         return _with_over_budget_probe_error(result)
     return result

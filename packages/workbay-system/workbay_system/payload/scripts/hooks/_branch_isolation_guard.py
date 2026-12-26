@@ -263,16 +263,201 @@ def normalize_path_token(path: str) -> str:
     return path.strip().strip("'\"")
 
 
+def _walk_protected_inodes(
+    base: Path, extensions: tuple[str, ...], inodes: set[tuple[int, int]]
+) -> None:
+    """Conservative fallback for a directory Git cannot enumerate."""
+    for dirpath, _dirnames, filenames in os.walk(base, followlinks=False):
+        for name in filenames:
+            if extensions and not name.endswith(extensions):
+                continue
+            try:
+                st = (Path(dirpath) / name).stat()
+            except OSError:
+                continue
+            inodes.add((st.st_dev, st.st_ino))
+
+
+def _path_has_exact_disk_spelling(root: Path, path: Path) -> bool:
+    """True when every component under ``root`` matches its parent listing."""
+    try:
+        rel = path.relative_to(root)
+    except ValueError:
+        return False
+    cur = root
+    for part in rel.parts:
+        try:
+            entries = os.listdir(cur)
+        except OSError:
+            return False
+        if part not in entries:
+            return False
+        cur = cur / part
+    return True
+
+
+def _symlink_ancestor_state(repo: Path, path: Path) -> bool | None:
+    """Return True for a confirmed symlink, False for none, None on error."""
+    try:
+        rel = path.relative_to(repo)
+    except ValueError:
+        return None
+    cur = repo
+    for part in rel.parts:
+        cur = cur / part
+        try:
+            mode = cur.lstat().st_mode
+        except OSError:
+            return None
+        if stat.S_ISLNK(mode):
+            return True
+    return False
+
+
+def _code_root_requires_walk(root: Path, base: Path) -> bool:
+    """Git cannot list through a symlink, case mismatch, or checkout above a code root."""
+    if (
+        _path_has_symlink_ancestor(root, base)
+        or ".." in base.relative_to(root).parts
+        or not _path_has_exact_disk_spelling(root, base)
+    ):
+        return True
+    for parent in base.parents:
+        if parent == root or not parent.is_relative_to(root):
+            break
+        try:
+            (parent / ".git").lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            return True
+        return True
+    return False
+
+
+def _git_inode_pathspecs(root: Path, bases: list[Path]) -> tuple[list[str], set[Path]]:
+    """Scope the listing to code roots and exact names of their ancestors."""
+    pathspecs = [f":(literal){base.relative_to(root).as_posix()}" for base in bases]
+    ancestors: set[Path] = set()
+    for base in bases:
+        for parent in base.parents:
+            if parent == root or not parent.is_relative_to(root):
+                break
+            if not any(parent.is_relative_to(other) for other in bases):
+                ancestors.add(parent)
+    # A gitlink above a code root can make the root's listing empty, even
+    # when files exist there and the gitlink has no local .git marker. Query
+    # only those ancestor names. A literal directory pathspec would match
+    # its descendants too; escaping the final character forces an exact
+    # glob match while retaining the literal prefix for Git's path pruning.
+    for parent in sorted(ancestors):
+        relative = parent.relative_to(root).as_posix()
+        pattern = re.sub(r"([\\*?\[])", r"\\\1", relative[:-1]) + "\\" + relative[-1]
+        pathspecs.append(":(glob)" + pattern)
+    return pathspecs, ancestors
+
+
+def _git_inode_candidates(
+    root: Path, bases: list[Path], extensions: tuple[str, ...]
+) -> tuple[set[Path], set[Path]] | None:
+    """Get protected file names and opaque directories from one Git listing.
+
+    Return None when the listing is not known to be complete. The stage
+    information identifies tracked gitlinks (mode 160000), and untracked
+    embedded checkouts have a trailing slash. Both require a local walk.
+    [SECD-05]
+    """
+    try:
+        # ls-files from a subdirectory of a checkout can succeed while
+        # consulting the wrong index and ignore rules. Verify the path base
+        # first, in bytes so whitespace in the top-level name is significant.
+        top = _run_git_degraded(
+            ["-C", str(root), "rev-parse", "--show-toplevel"],
+            timeout=2.0,
+            text=False,
+            clear_location=True,
+        )
+        if (
+            top is None or top.returncode != 0 or top.stderr
+            or top.stdout != os.fsencode(root) + b"\n"
+        ):
+            return None
+        pathspecs, ancestors = _git_inode_pathspecs(root, bases)
+        proc = _run_git_degraded(
+            ["-C", str(root), "ls-files", "-t", "--stage", "-z", "--cached",
+             "--others", "--exclude-standard", "--", *pathspecs],
+            text=False,
+            clear_location=True,
+        )
+        if (
+            proc is None or proc.returncode != 0 or proc.stderr
+            or not isinstance(proc.stdout, bytes)
+        ):
+            return None
+        if proc.stdout and not proc.stdout.endswith(b"\0"):
+            return None
+
+        files: set[Path] = set()
+        walks: set[Path] = set()
+        matched_bases: set[Path] = set()
+        for record in proc.stdout.split(b"\0")[:-1]:
+            if record.startswith(b"? "):
+                name = record[2:]
+                embedded = name.endswith(b"/")
+            else:
+                metadata, separator, name = record.partition(b"\t")
+                fields = metadata.split()
+                if not separator or len(fields) != 4 or fields[0] not in (b"H", b"S", b"M"):
+                    return None
+                if fields[1] not in (b"100644", b"100755", b"120000", b"160000"):
+                    return None
+                embedded = fields[1] == b"160000"
+            if embedded:
+                name = name.removesuffix(b"/")
+            if any(part in (b"", b".", b"..") for part in name.split(b"/")):
+                return None
+            path = root / os.fsdecode(name)
+            if path in ancestors:
+                if embedded:
+                    walks.update(base for base in bases if base.is_relative_to(path))
+                continue
+            owners = [base for base in bases if path.is_relative_to(base)]
+            if not owners:
+                return None
+            matched_bases.update(owners)
+            if embedded:
+                try:
+                    st = path.stat()
+                except (FileNotFoundError, NotADirectoryError):
+                    continue
+                if stat.S_ISDIR(st.st_mode):
+                    symlink = _symlink_ancestor_state(root, path)
+                    if symlink is None:
+                        return None
+                    if not symlink:
+                        walks.add(path)
+                    continue
+            if not extensions or path.name.endswith(extensions):
+                files.add(path)
+        for base in bases:
+            if base not in matched_bases:
+                walks.add(base)
+        return files, walks
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
 def collect_protected_inodes(
     repo_root: str | Path,
     policy: Any,
 ) -> frozenset[tuple[int, int]]:
     """Bounded ``(st_dev, st_ino)`` set for policy-protected files under ``repo_root``.
 
-    Walks ``code_roots`` for ``protected_extensions`` and stats
-    ``root_protected_files``. Used by the unrelativizable arm to catch
-    hardlink aliases of protected content that live outside the repo tree
-    (inode match without a samefile ancestor on the repo root). [SECD-05]
+    Stats tracked and non-ignored ``protected_extensions`` under ``code_roots``,
+    plus ``root_protected_files`` regardless of ignore rules. Falls back to
+    the full directory walk when Git cannot enumerate a root completely.
+    Used by the unrelativizable arm to catch hardlink aliases of protected
+    content that live outside the repo tree. [SECD-05]
     """
     inodes: set[tuple[int, int]] = set()
     try:
@@ -284,6 +469,8 @@ def collect_protected_inodes(
 
     extensions = tuple(getattr(policy, "protected_extensions", ()) or ())
     code_roots = tuple(getattr(policy, "code_roots", ()) or ())
+    bases: list[Path] = []
+    walks: set[Path] = set()
     for code_root in code_roots:
         rel = str(code_root).strip().strip("/")
         if not rel:
@@ -291,16 +478,31 @@ def collect_protected_inodes(
         base = root / rel
         if not base.is_dir():
             continue
-        for dirpath, _dirnames, filenames in os.walk(base, followlinks=False):
-            for name in filenames:
-                if extensions and not name.endswith(extensions):
-                    continue
-                path = Path(dirpath) / name
-                try:
-                    st = path.stat()
-                except OSError:
-                    continue
-                inodes.add((st.st_dev, st.st_ino))
+        if _code_root_requires_walk(root, base):
+            walks.add(base)
+        else:
+            bases.append(base)
+
+    if bases:
+        if _repo_has_second_mount(root):
+            walks.update(bases)
+        else:
+            candidates = _git_inode_candidates(root, bases, extensions)
+            if candidates is None:
+                walks.update(bases)
+            else:
+                files, opaque = candidates
+                walks.update(opaque)
+                for path in files:
+                    try:
+                        st = path.stat()
+                    except OSError:
+                        continue
+                    if not stat.S_ISDIR(st.st_mode):
+                        inodes.add((st.st_dev, st.st_ino))
+
+    for base in walks:
+        _walk_protected_inodes(base, extensions, inodes)
 
     for name in tuple(getattr(policy, "root_protected_files", ()) or ()):
         rel = str(name).strip().lstrip("/")
@@ -313,6 +515,221 @@ def collect_protected_inodes(
             continue
         inodes.add((st.st_dev, st.st_ino))
     return frozenset(inodes)
+
+
+def _decode_mountinfo_path(field: str) -> str:
+    """Undo the octal escapes ``/proc/self/mountinfo`` applies to paths."""
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), field)
+
+
+def _has_mount_below(root: Path) -> bool:
+    """True when a mount point lies strictly below ``root`` (Linux).
+
+    Raises ``OSError`` when the mount table cannot be read; the caller treats
+    that as could-not-determine. [SECD-05]
+    """
+    prefix = str(root).rstrip("/") + "/"
+    with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as fh:
+        for line in fh:
+            fields = line.split(" ")
+            if len(fields) < 5:
+                continue
+            if _decode_mountinfo_path(fields[4]).startswith(prefix):
+                return True
+    return False
+
+
+def _mountinfo_has_second_mount(root: Path, mount_id: int, mountinfo: str) -> bool:
+    """True when ``mountinfo`` shows a submount or overlapping mount for ``root``.
+
+    Walks conservatively when a mount point lies strictly below ``root``, when
+    another mount of the same ``major:minor`` has a root equal to, above, or
+    below ``root`` inside that filesystem, or when the repository's own mount
+    entry is missing or malformed. [SECD-05]
+    """
+    if not root.is_absolute():
+        return True
+    entries: list[tuple[str, Path]] = []
+    own: tuple[str, Path, Path] | None = None
+    for raw_line in mountinfo.split("\n"):
+        if not raw_line:
+            continue
+        fields = raw_line.split(" ")
+        if len(fields) < 5:
+            return True
+        try:
+            entry_id = int(fields[0])
+        except ValueError:
+            return True
+        dev = fields[2]
+        if ":" not in dev:
+            return True
+        fs_root = Path(_decode_mountinfo_path(fields[3]))
+        mount_point = Path(_decode_mountinfo_path(fields[4]))
+        if not mount_point.is_absolute():
+            return True
+        if mount_point != root and mount_point.is_relative_to(root):
+            return True
+        if entry_id == mount_id:
+            if own is not None:
+                return True
+            own = (dev, fs_root, mount_point)
+        else:
+            entries.append((dev, fs_root))
+    if own is None:
+        return True
+    own_dev, own_fs_root, own_mount_point = own
+    if not own_fs_root.is_absolute() or ".." in own_fs_root.parts:
+        return True
+    try:
+        rel = root.relative_to(own_mount_point)
+    except ValueError:
+        return True
+    repo_fs_path = own_fs_root / rel
+    for dev, fs_root in entries:
+        if dev != own_dev:
+            continue
+        if not fs_root.is_absolute() or ".." in fs_root.parts:
+            return True
+        if repo_fs_path.is_relative_to(fs_root) or fs_root.is_relative_to(repo_fs_path):
+            return True
+    return False
+
+
+def _repo_has_second_mount(root: Path) -> bool:
+    """True on Linux when ``root`` can be reached through another mount.
+
+    Returns True (walk all code roots) if the mount id or
+    ``/proc/self/mountinfo`` cannot be read or reconciled. [SECD-05]
+    """
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        root_st = os.stat(root)
+        mount_id = _mount_id(root, root_st)
+        if mount_id is None:
+            return True
+        with open(
+            "/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape"
+        ) as fh:
+            mountinfo = fh.read()
+    except (OSError, ValueError):
+        return True
+    return _mountinfo_has_second_mount(root, mount_id, mountinfo)
+
+
+def _mount_id(path: str | Path, expected: os.stat_result) -> int | None:
+    """Mount id of ``path`` from ``/proc/self/fdinfo`` of an ``O_PATH`` descriptor.
+
+    Returns None when the id cannot be read or when the opened object is not
+    the one ``expected`` describes (the path changed between calls).
+    """
+    fd = os.open(path, os.O_PATH | os.O_CLOEXEC)
+    try:
+        st = os.fstat(fd)
+        if (st.st_dev, st.st_ino) != (expected.st_dev, expected.st_ino):
+            return None
+        with open(f"/proc/self/fdinfo/{fd}", encoding="utf-8") as fh:
+            for line in fh:
+                key, _, value = line.partition(":")
+                if key.strip() == "mnt_id":
+                    return int(value.strip())
+    finally:
+        os.close(fd)
+    return None
+
+
+def _committed_symlink_may_resolve_to(root: Path, target: os.stat_result) -> bool:
+    """True when a symlink committed in ``root`` may resolve to ``target``.
+
+    Lists the index (``git ls-files -s``, mode ``120000``) instead of walking
+    the tree, and stats each link through its whole chain. A link whose
+    referent does not exist is skipped. Git missing, failing or timing out,
+    and any other stat error, is could-not-determine and returns True.
+    [SECD-05][DBG-10]
+    """
+    proc = _run_git_degraded(
+        ["-C", str(root), "ls-files", "-s", "-z"], timeout=2.0, text=False
+    )
+    if proc is None or proc.returncode != 0:
+        return True
+    wanted = (target.st_dev, target.st_ino)
+    for entry in proc.stdout.split(b"\0"):
+        if not entry.startswith(b"120000 "):
+            continue
+        _meta, sep, name = entry.partition(b"\t")
+        if not sep or not name:
+            return True
+        try:
+            link_st = os.stat(root / os.fsdecode(name))
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            return True
+        if (link_st.st_dev, link_st.st_ino) == wanted:
+            return True
+    return False
+
+
+def may_alias_protected_inode(path: str, repo_root: str | Path) -> bool:
+    """Cheap pre-check: can ``path`` be a second name for a protected file?
+
+    ``collect_protected_inodes`` can fall back to walking every code root,
+    which is too slow to run for every write outside the checkout. It stats
+    through symlinks, so a file outside the checkout is protected when it
+    has the inode of a protected name. A file gets such a second name in
+    three ways:
+
+    1. a hard link (``st_nlink > 1``);
+    2. a symlink committed in the repository whose chain ends at the file
+       (``Makefile -> /elsewhere/file``);
+    3. on Linux, another mount of the same filesystem (bind mount).
+
+    Return False only when none of the three is possible:
+
+    - the target does not exist, or is not a regular file (no git call);
+    - it has one link and no symlink in the repository index resolves to it,
+      on a platform other than Linux;
+    - on Linux, the same, and it lies on another device than the repository,
+      or on the same mount as the repository; in both cases only when no
+      mount point lies below the repository root (a protected file on such a
+      submount could be reached through another mount of it).
+
+    Every could-not-determine answer returns True so the caller keeps the
+    walk. [SECD-05][SECD-01][DBG-10]
+    """
+    token = normalize_path_token(path)
+    if not token:
+        return False
+    try:
+        target = os.path.expanduser(token)
+        try:
+            st = os.stat(target)
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        if st.st_nlink > 1:
+            return True
+        if not str(repo_root).strip():
+            return True
+        root = Path(str(repo_root)).expanduser().resolve(strict=False)
+        if _committed_symlink_may_resolve_to(root, st):
+            return True
+        if not sys.platform.startswith("linux"):
+            return False
+        root_st = os.stat(root)
+        if _has_mount_below(root):
+            return True
+        if st.st_dev != root_st.st_dev:
+            return False
+        target_mnt = _mount_id(target, st)
+        root_mnt = _mount_id(root, root_st)
+        if target_mnt is None or root_mnt is None:
+            return True
+        return target_mnt != root_mnt
+    except Exception:
+        return True
 
 
 def path_identifies_repo_root(
@@ -512,7 +929,11 @@ def check_file_edit(
             if token in seen:
                 continue
             seen.add(token)
-            if protected_inodes is None:
+            # Walk the code roots only when this target can be a second
+            # name for a protected file; the walk costs seconds. [DBG-10]
+            if protected_inodes is None and may_alias_protected_inode(
+                token, repo_root
+            ):
                 protected_inodes = collect_protected_inodes(repo_root, policy)
             if path_identifies_repo_root(
                 token, repo_root, protected_inodes=protected_inodes
@@ -724,6 +1145,7 @@ def _run_git_degraded(
     timeout: float | None = None,
     text: bool = True,
     input: bytes | str | None = None,
+    clear_location: bool = False,
 ) -> subprocess.CompletedProcess | None:
     """Run a guard git command; degrade loudly on timeout/OSError instead of crashing.
 
@@ -764,6 +1186,8 @@ def _run_git_degraded(
       before NUL-splitting / ``os.fsdecode``.
     * ``input`` feeds stdin for batched git commands without forking once per
       path.
+    * ``clear_location`` drops repository-local Git environment overrides for
+      probes that must consult the explicitly selected checkout.
     """
     if timeout is None:
         timeout = _guard_git_timeout_s()
@@ -772,6 +1196,23 @@ def _run_git_degraded(
     env["GIT_OPTIONAL_LOCKS"] = "0"
     for key in ("GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"):
         env.pop(key, None)
+    if clear_location:
+        # Git's repository-local environment (git rev-parse --local-env-vars)
+        # plus discovery and namespace overrides. Preserve the user's global
+        # exclude configuration while preventing another index or worktree
+        # from authorizing a smaller inode set.
+        for key in (
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_COUNT", "GIT_OBJECT_DIRECTORY", "GIT_DIR", "GIT_WORK_TREE",
+            "GIT_IMPLICIT_WORK_TREE", "GIT_GRAFT_FILE", "GIT_INDEX_FILE",
+            "GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE", "GIT_PREFIX",
+            "GIT_SHALLOW_FILE", "GIT_COMMON_DIR", "GIT_NAMESPACE",
+            "GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+        ):
+            env.pop(key, None)
+        for key in tuple(env):
+            if key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")):
+                env.pop(key)
     try:
         return subprocess.run(
             cmd,

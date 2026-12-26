@@ -18,7 +18,11 @@ This script collapses that into one command (`make release-bump-drifted`):
      exact `==` pins, and the anchor is bumped too (its shipped `[project]`
      table changed, so it would otherwise drift on the next check).
 
-It leaves the working tree dirty for the operator to review, fill in the CHANGELOG
+Use `python scripts/release_bump_drifted.py --json` for a read-only package
+audit. Exit zero means planning succeeded. Inspect checks for drift, anchor
+pins and current changelogs. Publication and full preflight stay separate.
+
+The default mutating command leaves the working tree dirty for the operator to review, fill in the CHANGELOG
 stubs (the `changelog-ready` preflight gate enforces this), and commit. Env-sync
 stays off (release_prepare default) so the coordinated bump never stalls.
 """
@@ -33,6 +37,7 @@ import sys
 import tomllib
 from datetime import date
 from pathlib import Path
+from typing import NamedTuple
 
 # Siblings in scripts/ (sys.path[0] when run as a script).
 import check_release_version_drift as drift_mod
@@ -77,7 +82,18 @@ class ReleasePlanningError(ValueError):
     """The floor graph cannot produce a safe release plan."""
 
 
+class _Cascade(NamedTuple):
+    ordered: list[str]
+    versions: dict[str, tuple[str, str]]
+    floors: dict[str, list[dict[str, str]]]
+
+
 def cascade_bumps(repo_root: Path, drifted: list[str]) -> list[str]:
+    """Public list projection of the planner used by both execution and audit."""
+    return _cascade(repo_root, drifted).ordered
+
+
+def _cascade(repo_root: Path, drifted: list[str]) -> _Cascade:
     """Order the floor-rewrite closure upstream first, including private packages.
 
     Required floors constrain preparation order. All dependency floor rewrites
@@ -94,9 +110,12 @@ def cascade_bumps(repo_root: Path, drifted: list[str]) -> list[str]:
     }
     required_edges = {name: [] for name in sources}
     rewrites = {name: [] for name in sources}
+    versions = {}
+    floors = {name: [] for name in sources}
     for package in manifest:
         name = package["name"]
         version = prepare_mod.compute_version(sources[name][0], "patch")
+        versions[name] = (sources[name][0], version)
         floor_prefix = rf'({re.escape(package["distribution"])}>=)(\d+\.\d+\.\d+)'
         required_floor = re.compile(rf"{floor_prefix},")
         # Use the same source match as release_prepare.update_dependency_floors.
@@ -104,8 +123,14 @@ def cascade_bumps(repo_root: Path, drifted: list[str]) -> list[str]:
         for dependent, (_, source) in sources.items():
             if any(required_floor.match(requirement.strip()) for requirement in required_dependencies[dependent]):
                 required_edges[name].append(dependent)
-            if dependent != name and any(match[2] != version for match in rewrite_floor.finditer(source)):
-                rewrites[name].append(dependent)
+            if dependent == name:
+                continue
+            for match in rewrite_floor.finditer(source):
+                if match[2] != version:
+                    rewrites[name].append(dependent)
+                    floors[name].append({
+                        "package": dependent, "dependency": name, "from": match[2], "to": version,
+                    })
 
     # Diagnose an actual cycle before computing even an empty bump plan.
     visited = set()
@@ -146,7 +171,40 @@ def cascade_bumps(repo_root: Path, drifted: list[str]) -> list[str]:
             if dependent not in planned:
                 planned.add(dependent)
                 pending.append(dependent)
-    return [name for name in order if name in planned]
+    return _Cascade([name for name in order if name in planned], versions, floors)
+
+
+def _audit(cascade: _Cascade, drifted: list[str], members: list[str], bump_anchor: bool) -> dict:
+    """Describe the exact prepare order, including non-published dependents."""
+    from dataclasses import asdict
+
+    import check_changelog_ready
+    import stack_pins
+
+    ordered = members + ([ANCHOR] if bump_anchor else [])
+    if set(drifted) - set(ordered) or set(ordered) - cascade.versions.keys():
+        raise ReleasePlanningError("manifest cannot resolve every proposed bump")
+    bumps = []
+    for name in ordered:
+        current, target = cascade.versions[name]
+        reason = "payload" if name in drifted else ("pins" if name == ANCHOR else "floor")
+        bumps.append({"package": name, "from": current, "to": target, "reason": reason})
+    pins_ok, pin_errors = stack_pins.check(REPO_ROOT)
+    changelogs = check_changelog_ready.check(REPO_ROOT)
+    return {
+        "schema": "workbay/release-bumps@1",
+        "versions": {key: pair[0] for key, pair in cascade.versions.items()},
+        "checks": {
+            "version_drift": {"passed": not drifted},
+            "anchor_pins": {"passed": pins_ok, "errors": [] if pins_ok else pin_errors},
+            "changelogs": {"passed": not changelogs, "errors": [asdict(item) for item in changelogs]},
+            "release_preflight": {"passed": None},
+        },
+        "drifted": drifted,
+        "bumps": bumps,
+        "floors": [floor for name in ordered for floor in cascade.floors[name]],
+        "sync_anchor_pins": bump_anchor,
+    }
 
 
 def ensure_clean_tree(repo_root: Path, allow_dirty: bool) -> None:
@@ -227,6 +285,9 @@ def main(argv: list[str] | None = None) -> int:
             "cannot be mixed with the coordinated bump."
         ),
     )
+    parser.add_argument(
+        "--json", action="store_true", help="Emit a read-only version and floor plan. Implies --dry-run."
+    )
     parser.add_argument("--date", dest="release_date", default=date.today().isoformat())
     args = parser.parse_args(argv)
 
@@ -236,11 +297,14 @@ def main(argv: list[str] | None = None) -> int:
     drifts = drift_mod.check(REPO_ROOT)
     drifted_names = drifted_names_or_fail(drifts)
     try:
-        cascaded_names = cascade_bumps(REPO_ROOT, drifted_names)
+        cascade = _cascade(REPO_ROOT, drifted_names)
+        members, bump_anchor = plan_bumps(cascade.ordered, cascade.ordered)
+        if args.json:
+            print(json.dumps(_audit(cascade, drifted_names, members, bump_anchor), sort_keys=True))
+            return 0
     except ReleasePlanningError as exc:
         print(f"release-bump-drifted: {exc}", file=sys.stderr)
         return 1
-    members, bump_anchor = plan_bumps(cascaded_names, cascaded_names)
 
     if not members and not bump_anchor:
         print("release-bump-drifted: no git-mirror package has drifted — nothing to bump.")

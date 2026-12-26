@@ -7,7 +7,9 @@ import fnmatch
 import importlib.util
 import json
 import os
+import posixpath
 import re
+import shlex
 import stat
 import sys
 import uuid
@@ -407,11 +409,11 @@ def _semantic_allow_problem(
     """Return why the semantic policy refuses ``rule`` as an allow, if it does.
 
     Runs :func:`permission_policy.parse_claude_rule_string`, so an allow gets
-    exactly the validators a ``schema: 2`` rule gets: no WorkBay action verb
-    (whole pattern or any leading-token prefix), no wildcard or ``VAR=value``
-    override outside registered query wildcards, file grants rooted under a
-    concrete repo directory with no ``..`` segment, one exact MCP tool, and
-    no unsupported Claude tool.
+    exactly the validators a ``schema: 2`` rule gets. WorkBay action grants
+    require registered mediated-safe prefixes. Shell wildcards require a
+    registered query or mediated-safe action, and ``VAR=value`` overrides are
+    refused. File grants must stay under a concrete repo directory with no
+    ``..`` segment, and MCP grants must name one exact tool.
     """
     try:
         parse_claude_rule_string(
@@ -705,11 +707,11 @@ def _validate_command_executing_allow_rules(allow_rules: list[str]) -> None:
 
     Runs on the final allow list, so policy rules, override additions, and
     allows carried over from the tracked document are all held to the same
-    bar: command wildcards and ``VAR=value`` overrides first (outside
-    registered WorkBay query wildcards), then :func:`_effective_allow_problem`
-    (WorkBay action verbs, file rooting, broad MCP grants, whitespace).
+    bar. Check command wildcards against registered WorkBay queries and
+    mediated-safe prefixes, refuse ``VAR=value`` overrides, then apply
+    :func:`_effective_allow_problem` to every allow.
     """
-    from workbay_bootstrap.permission_audit import is_allowed_workbay_query_wildcard_rule
+    from workbay_bootstrap.permission_audit import is_allowed_workbay_wildcard_rule
 
     for name in allow_rules:
         if name.startswith("Bash(") and name.endswith(")"):
@@ -719,8 +721,8 @@ def _validate_command_executing_allow_rules(allow_rules: list[str]) -> None:
             # fnmatch honours *, ?, and bracket classes even inside shell quotes
             # or after backslashes. Reject every class opener, including malformed
             # classes and literal bracket escapes, to keep exact grants fail-closed.
-            if (any(marker in command for marker in "*?[") or has_make_variable_override) and (
-                has_make_variable_override or not is_allowed_workbay_query_wildcard_rule(name)
+            if has_make_variable_override or (
+                any(marker in command for marker in "*?[") and not is_allowed_workbay_wildcard_rule(name)
             ):
                 raise ClaudePermissionError(
                     f"claude permission effective allow rule {name!r} admits a wildcard argument or command "
@@ -1044,24 +1046,331 @@ def normalize_hook_command_for_compare(command: str, *, target: Path) -> str:
     return command
 
 
-def _hook_entry_canonical_key(entry: dict[str, Any]) -> tuple[str, tuple[str, ...]]:
-    """Stable dedup key: (matcher, normalized hook commands). Ignores ``_managed_by``, timeout, etc."""
+# One hook item's dedup identity: ``("command", normalized command)`` for a
+# command hook, ``("payload", canonical JSON)`` for anything else.
+_HookItemKey = tuple[str, str]
+_HookEntryKey = tuple[str, tuple[_HookItemKey, ...]]
+
+
+def _hook_command_text(hook: object) -> str | None:
+    """The command string of a ``command`` hook item (``type`` omitted or ``"command"``), else ``None``."""
+    if not isinstance(hook, dict) or hook.get("type", "command") != "command":
+        return None
+    command = hook.get("command")
+    return command if isinstance(command, str) else None
+
+
+def _hook_item_canonical_key(hook: object) -> _HookItemKey:
+    """Stable dedup identity of one hook item.
+
+    A ``command`` hook is keyed by its normalized command (``timeout``,
+    ``_managed_by`` … are ignored, as before). Every other item — ``prompt`` /
+    ``agent`` hooks, a command hook without a string command, non-dict junk —
+    is keyed by its full canonical JSON payload, so two distinct non-command
+    hooks never collapse into one key and silently drop a user hook (Astra
+    A3), while byte-identical ones still deduplicate.
+    """
+    command = _hook_command_text(hook)
+    if command is not None:
+        # An interpreter word carrying the project-root prefix is the consumer's
+        # own executable; keep the prefix so it never keys equal to a released
+        # bare ``python3`` / ``bash`` spelling (SECD-05).
+        head = _PROJECT_DIR_TOKEN_RE.match(command, len(command) - len(command.lstrip()))
+        if head is not None and _GUARD_INTERPRETER_RE.fullmatch(head.group(1)):
+            return ("command", command[: head.end()] + _normalize_hook_command(command[head.end() :]))
+        return ("command", _normalize_hook_command(command))
+    return ("payload", json.dumps(hook, sort_keys=True, separators=(",", ":"), default=repr))
+
+
+def _hook_entry_canonical_key(entry: dict[str, Any]) -> _HookEntryKey:
+    """Stable dedup key: (matcher, per-item hook identities). Ignores entry metadata."""
     # ``or ""`` collapses None / missing / "" to one matcher so an explicit
     # ``matcher: null`` canonicalizes identically to an omitted/empty matcher.
     matcher = str(entry.get("matcher") or "")
     hooks = entry.get("hooks")
     if not isinstance(hooks, list):
         return (matcher, ())
-    return (
-        matcher,
-        tuple(_normalize_hook_command(str(hook.get("command", ""))) for hook in hooks if isinstance(hook, dict)),
-    )
+    return (matcher, tuple(_hook_item_canonical_key(hook) for hook in hooks))
+
+
+# --- managed guard identity (GH #73) ----------------------------------------
+#
+# ``_hook_entry_canonical_key`` compares full normalized command strings, so a
+# managed guard whose *launcher* changed between releases (``python3 x.py`` →
+# ``_launch_python.sh _run_guard.py --fail-mode=closed x.py || exit 2``) keys
+# differently from its predecessor. Residual migration then parked every
+# superseded managed copy in ``settings.local.json`` as a "user hook", running
+# each guard twice per tool call. The guard identity below strips only the
+# known launcher/wrapper grammar and is consulted ONLY to recognize whether a
+# residual/local entry re-registers a guard the managed render already owns.
+# Drift comparison (``normalize_hook_command_for_compare``) is unaffected.
+
+# Interpreters accepted as a launcher word. The interpreter never decides
+# identity; the managed paths below do. Only the bare word is accepted: every
+# release-emitted spelling (harness contract ``*_command`` fields, payload
+# ``settings.hooks.json``, ``configured_hooks._COMMAND``) uses bare
+# ``python3`` / ``bash``. A path-qualified executable (``tools/audit/bin/python3``,
+# ``/usr/bin/python3.12``, ``.venv/bin/python``) was written by the consumer and
+# may run something else entirely, so it is never collapsed (SECD-05: a kept
+# duplicate runs a guard twice; a wrong prune deletes a consumer hook).
+_GUARD_INTERPRETER_RE = re.compile(r"(?:python(?:3(?:\.[0-9]+)?)?|bash|sh)")
+# Characters that make a token shell syntax rather than a plain word: control
+# operators / redirections (``shlex`` punctuation), command substitution,
+# and any whitespace or control character surviving inside a quoted token.
+_GUARD_SHELL_META_CHARS = frozenset("();<>|&`")
+# The single supported trailing suffix, ``|| exit <digits>``, matched on the raw
+# command text so a quoted or escaped ``'||'`` argument never counts as it; the
+# text before it must still tokenize on its own (balanced quotes, no dangling
+# backslash), which proves the ``||`` sits outside any quoting.
+_GUARD_EXIT_SUFFIX_RE = re.compile(r"\|\|[ \t]*exit[ \t]+[0-9]+[ \t]*\Z")
+# Repo-relative directories that hold workbay-managed hook scripts. Only a
+# script directly inside one of these is a managed guard candidate; consumer
+# scripts elsewhere (``tools/``, ``bin/`` …) are never collapsed (Astra A1).
+_MANAGED_HOOK_DIRS: tuple[str, ...] = ("scripts/hooks", ".github/hooks")
+_GUARD_LAUNCHER_NAME = "_launch_python.sh"
+_GUARD_RUNNER_NAME = "_run_guard.py"
+# Exact managed wrapper paths (after project-dir / consumer-root stripping and
+# ``normpath``). A same-named wrapper at any other path is a consumer script.
+_MANAGED_GUARD_LAUNCHERS = frozenset(f"{d}/{_GUARD_LAUNCHER_NAME}" for d in _MANAGED_HOOK_DIRS)
+_MANAGED_GUARD_RUNNERS = frozenset(f"{d}/{_GUARD_RUNNER_NAME}" for d in _MANAGED_HOOK_DIRS)
+_GUARD_WRAPPER_SCRIPT_NAMES = frozenset({_GUARD_LAUNCHER_NAME, _GUARD_RUNNER_NAME})
+# The exact options ``scripts/hooks/_run_guard.py:main`` accepts. Any other
+# ``--flag`` (e.g. a consumer ``--audit``) makes the command unrecognized.
+# The two-token ``--fail-mode closed`` spelling is deliberately absent: the
+# runner parses ``--fail-mode`` by ``partition("=")`` and rejects it.
+_GUARD_RUNNER_FLAGS = frozenset({"--fail-mode=closed", "--fail-mode=open", "--policy-aware"})
+_GUARD_SCRIPT_SUFFIXES = (".py", ".sh")
+# Positional args after the guard script that do not change its identity:
+# none, or the legacy ``1`` marker carried by the shell guards.
+_GUARD_IGNORABLE_TRAILING_ARGS: frozenset[tuple[str, ...]] = frozenset({(), ("1",)})
+
+
+# Project-dir prefixes left on a shlex token when the variable alone was quoted
+# (``"$CLAUDE_PROJECT_DIR"/scripts/hooks/x.py``), which the string-level
+# ``_PROJECT_DIR_TOKEN_RE`` rewrite does not cover.
+_PROJECT_DIR_TOKEN_PREFIXES = ("$CLAUDE_PROJECT_DIR/", "${CLAUDE_PROJECT_DIR}/")
+
+
+def _managed_hook_path(token: str) -> str | None:
+    """``normpath(token)`` when it names a file directly inside a managed hook dir."""
+    for prefix in _PROJECT_DIR_TOKEN_PREFIXES:
+        if token.startswith(prefix):
+            token = token[len(prefix) :]
+            break
+    if not token or token.startswith("-"):
+        return None
+    path = posixpath.normpath(token)
+    if posixpath.dirname(path) not in _MANAGED_HOOK_DIRS:
+        return None
+    return path
+
+
+def _shell_words(text: str) -> list[str] | None:
+    """``shlex`` words of ``text`` with operators split out, or ``None`` if unparsable."""
+    lexer = shlex.shlex(text, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    try:
+        return list(lexer)
+    except ValueError:
+        return None
+
+
+def _guard_command_tokens(command: str) -> list[str] | None:
+    """Shell-aware tokens of a guard command, or ``None`` if it is not one simple command.
+
+    ``shlex`` with ``punctuation_chars`` splits shell control operators into
+    their own tokens even when glued to a word (``a.sh&&python3`` →
+    ``a.sh``, ``&&``, ``python3``); comments are not stripped. The one
+    supported ``|| exit <digits>`` suffix is removed from the raw ``command``
+    text, before ``_normalize_hook_command`` drops any quotes, and only when
+    the text before it parses on its own, so a quoted or escaped ``'||'`` is
+    never mistaken for it. Any remaining operator, redirection, command
+    substitution, newline or control character makes the command
+    compound/unrecognized (Astra A4).
+    """
+    if any(ch in command for ch in "\n\r\x00"):
+        return None
+    suffix = _GUARD_EXIT_SUFFIX_RE.search(command)
+    if suffix is not None:
+        command = command[: suffix.start()]
+        if _shell_words(command) is None:
+            return None
+    tokens = _shell_words(_normalize_hook_command(command))
+    if tokens is None:
+        return None
+    for token in tokens:
+        if (
+            not token
+            or "$(" in token
+            or any(ch in _GUARD_SHELL_META_CHARS or ch.isspace() or not ch.isprintable() for ch in token)
+        ):
+            return None
+    return tokens
+
+
+def hook_guard_script_identity(command: str) -> str | None:
+    """Return the repo-relative managed guard script a hook command runs, or ``None``.
+
+    Single canonical guard-recognition helper (shared with
+    ``coherence._duplicate_hook_guard_gate`` via
+    :func:`iter_hook_guard_registrations`). Recognizes exactly the managed
+    launcher grammar::
+
+        [interpreter] [LAUNCHER] [RUNNER [RUNNER_FLAG ...]] <GUARD> ["1"] [|| exit N]
+
+    after stripping ``$CLAUDE_PROJECT_DIR`` / ``{{consumer_root}}`` and applying
+    ``_HOOK_COMMAND_PATH_ALIASES``, where ``LAUNCHER`` / ``RUNNER`` are the
+    exact managed ``_launch_python.sh`` / ``_run_guard.py`` paths (a launcher
+    must be followed by the runner), ``RUNNER_FLAG`` is one of the options
+    ``_run_guard.py`` supports, and ``GUARD`` is a ``.py``/``.sh`` file directly
+    inside a managed hook directory. Anything else — a same-named wrapper at a
+    consumer path, an unsupported ``--flag``, extra arguments, shell chaining,
+    redirections, ``-c`` inline code, unparsable quoting, a path-qualified
+    interpreter, a quoted/escaped ``'||'`` — returns ``None`` so
+    the caller falls back to exact-command comparison and a user-authored hook
+    is never collapsed into a managed one by accident. Shell control operators
+    are rejected even when glued to adjacent words (``a.sh&&python3 …``,
+    ``a;python3 …``), and the interpreter must be a bare name.
+    """
+    tokens = _guard_command_tokens(_CONSUMER_ROOT_TOKEN_RE.sub("", command))
+    if tokens is None:
+        return None
+    index = 0
+    if index < len(tokens) and _GUARD_INTERPRETER_RE.fullmatch(tokens[index]):
+        # Ownership is decided from the word as written, before any project-root
+        # prefix is stripped: ``"$CLAUDE_PROJECT_DIR/python3"`` or
+        # ``{{consumer_root}}/bash`` is a consumer executable, not a released one.
+        raw_words = _shell_words(command)
+        if not raw_words or raw_words[0] != tokens[index]:
+            return None
+        index += 1
+    if index < len(tokens) and _managed_hook_path(tokens[index]) in _MANAGED_GUARD_LAUNCHERS:
+        index += 1
+        if index >= len(tokens) or _managed_hook_path(tokens[index]) not in _MANAGED_GUARD_RUNNERS:
+            return None
+    if index < len(tokens) and _managed_hook_path(tokens[index]) in _MANAGED_GUARD_RUNNERS:
+        index += 1
+        while index < len(tokens) and tokens[index] in _GUARD_RUNNER_FLAGS:
+            index += 1
+    if index >= len(tokens):
+        return None
+    script = _managed_hook_path(tokens[index])
+    if (
+        script is None
+        or not script.endswith(_GUARD_SCRIPT_SUFFIXES)
+        or posixpath.basename(script) in _GUARD_WRAPPER_SCRIPT_NAMES
+    ):
+        return None
+    if tuple(tokens[index + 1 :]) not in _GUARD_IGNORABLE_TRAILING_ARGS:
+        return None
+    return script
+
+
+# Per-stage index of what the managed render registers, one row per hook item:
+# exact ``(matcher, item key)`` identities (see ``_hook_item_canonical_key``)
+# and recognized ``(matcher, guard_script)`` registrations.
+_ManagedHookIndex = tuple[set[tuple[str, _HookItemKey]], set[tuple[str, str]]]
+
+
+def _managed_hook_index_by_stage(document: dict[str, Any] | None) -> dict[str, _ManagedHookIndex]:
+    index: dict[str, _ManagedHookIndex] = {}
+    hooks = document.get("hooks") if isinstance(document, dict) else None
+    if not isinstance(hooks, dict):
+        return index
+    for stage, entries in hooks.items():
+        if not isinstance(entries, list):
+            continue
+        exact, guards = index.setdefault(stage, (set(), set()))
+        for entry in entries:
+            if not isinstance(entry, dict) or not isinstance(entry.get("hooks"), list):
+                continue
+            matcher = str(entry.get("matcher") or "")
+            for hook in entry["hooks"]:
+                if not isinstance(hook, dict):
+                    continue
+                exact.add((matcher, _hook_item_canonical_key(hook)))
+                command = _hook_command_text(hook)
+                script = hook_guard_script_identity(command) if command is not None else None
+                if script is not None:
+                    guards.add((matcher, script))
+    return index
+
+
+def _hook_item_is_managed(matcher: str, hook: object, stage_index: _ManagedHookIndex) -> bool:
+    """True when the managed render registers this one hook item (exact or same guard)."""
+    if not isinstance(hook, dict):
+        return False
+    exact, guards = stage_index
+    if (matcher, _hook_item_canonical_key(hook)) in exact:
+        return True
+    command = _hook_command_text(hook)
+    if command is None:
+        return False
+    script = hook_guard_script_identity(command)
+    return script is not None and (matcher, script) in guards
+
+
+def _strip_managed_hooks(
+    entry: dict[str, Any],
+    stage_managed_keys: set[_HookEntryKey],
+    stage_index: _ManagedHookIndex,
+) -> dict[str, Any] | None:
+    """``entry`` minus the hook items the managed render already registers.
+
+    Each item in ``entry["hooks"]`` is judged individually (Astra A2): grouped
+    legacy guards are pruned even when the render registers them in separate
+    entries, and a mixed entry keeps its metadata (``matcher``, ``timeout`` …)
+    with only its non-managed items, in order. Returns ``None`` when nothing
+    user-authored remains, and ``entry`` itself when nothing was stripped.
+    """
+    if _hook_entry_canonical_key(entry) in stage_managed_keys:
+        return None
+    hooks = entry.get("hooks")
+    if not isinstance(hooks, list) or not hooks:
+        return entry
+    matcher = str(entry.get("matcher") or "")
+    remaining = [hook for hook in hooks if not _hook_item_is_managed(matcher, hook, stage_index)]
+    if len(remaining) == len(hooks):
+        return entry
+    if not remaining:
+        return None
+    stripped = dict(entry)
+    stripped["hooks"] = remaining
+    return stripped
+
+
+def iter_hook_guard_registrations(document: object) -> list[tuple[str, str, str]]:
+    """Every ``(stage, matcher, guard_script)`` a Claude settings document registers.
+
+    One row per ``command`` hook item recognized by
+    :func:`hook_guard_script_identity` (duplicates preserved, so callers can
+    count them). Unrecognized commands and non-command hooks (``prompt`` …)
+    are skipped — they are not comparable guard registrations.
+    """
+    rows: list[tuple[str, str, str]] = []
+    hooks = document.get("hooks") if isinstance(document, dict) else None
+    if not isinstance(hooks, dict):
+        return rows
+    for stage, entries in hooks.items():
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict) or not isinstance(entry.get("hooks"), list):
+                continue
+            matcher = str(entry.get("matcher") or "")
+            for hook in entry["hooks"]:
+                command = _hook_command_text(hook)
+                script = hook_guard_script_identity(command) if command is not None else None
+                if script is not None:
+                    rows.append((str(stage), matcher, script))
+    return rows
 
 
 def _canonical_keys_by_stage(
     document: dict[str, Any] | None,
-) -> dict[str, set[tuple[str, tuple[str, ...]]]]:
-    keys_by_stage: dict[str, set[tuple[str, tuple[str, ...]]]] = {}
+) -> dict[str, set[_HookEntryKey]]:
+    keys_by_stage: dict[str, set[_HookEntryKey]] = {}
     if not isinstance(document, dict):
         return keys_by_stage
     hooks = document.get("hooks")
@@ -1091,7 +1400,7 @@ def _migrate_residual_hooks(
     user hook whose matcher does not collide with a managed matcher (e.g. a
     ``PreToolUse:Read`` hook, or a whole stage the generator never emits such
     as ``Stop``). The managed subtree is the set-difference anchor: an entry
-    whose canonical key ``(matcher, tuple(hook commands))`` matches a managed
+    whose canonical key ``(matcher, per-item hook identities)`` matches a managed
     render entry is already present in the rewritten Project file and is
     dropped (not relocated), which also makes
     re-running ``pin_surfaces`` idempotent (a second pass reads back the
@@ -1099,6 +1408,7 @@ def _migrate_residual_hooks(
     never relocated to local, satisfying grok guardrail internalb).
     """
     managed_keys = _canonical_keys_by_stage(managed)
+    managed_index = _managed_hook_index_by_stage(managed)
     local_keys = _canonical_keys_by_stage(existing_local)
     migrated: dict[str, list[dict[str, Any]]] = {}
     hooks = existing.get("hooks")
@@ -1108,13 +1418,20 @@ def _migrate_residual_hooks(
         if not isinstance(entries, list):
             continue
         stage_managed_keys = managed_keys.get(stage, set())
+        stage_index = managed_index.get(stage, (set(), set()))
         stage_local_keys = local_keys.get(stage, set())
-        seen_in_stage: set[tuple[str, tuple[str, ...]]] = set()
-        for entry in entries:
-            if not isinstance(entry, dict):
+        seen_in_stage: set[_HookEntryKey] = set()
+        for raw_entry in entries:
+            if not isinstance(raw_entry, dict):
+                continue
+            # Superseded managed registrations (older launcher for a guard the
+            # managed render still owns) are dropped item by item, not
+            # relocated; user items in the same entry are kept (GH #73).
+            entry = _strip_managed_hooks(raw_entry, stage_managed_keys, stage_index)
+            if entry is None:
                 continue
             key = _hook_entry_canonical_key(entry)
-            if key in stage_managed_keys or key in stage_local_keys or key in seen_in_stage:
+            if key in stage_local_keys or key in seen_in_stage:
                 continue
             seen_in_stage.add(key)
             migrated.setdefault(stage, []).append(deepcopy(entry))
@@ -1158,12 +1475,18 @@ def _prune_local_hooks_against_managed(
     orphaned permanently. With normalized keys, a local entry whose canonical
     key matches a managed entry — or an exact within-stage duplicate — is pruned
     here, so the next ``pin_surfaces`` pass cleans the orphan instead of
-    accreting it. Non-managed residual hooks (keys absent from managed) are
-    preserved.
+    accreting it. A local entry running the same guard script under the same
+    ``(stage, matcher)`` through an older launcher (plain ``python3``, a prior
+    wrapper, a trailing legacy ``1``) is superseded by the managed copy and
+    pruned too (GH #73). Pruning is per hook item: a mixed entry loses only its
+    managed items and keeps its metadata and user items. Non-managed residual
+    hooks (custom scripts, consumer wrappers, other matchers/stages,
+    unrecognized command shapes) are preserved.
     """
     if not isinstance(existing_local, dict):
         return existing_local
     managed_keys = _canonical_keys_by_stage(managed)
+    managed_index = _managed_hook_index_by_stage(managed)
     pruned = deepcopy(existing_local)
     hooks = pruned.get("hooks")
     if not isinstance(hooks, dict):
@@ -1172,14 +1495,18 @@ def _prune_local_hooks_against_managed(
         if not isinstance(entries, list):
             continue
         stage_managed = managed_keys.get(stage, set())
-        seen_in_stage: set[tuple[str, tuple[str, ...]]] = set()
+        stage_index = managed_index.get(stage, (set(), set()))
+        seen_in_stage: set[_HookEntryKey] = set()
         kept: list[Any] = []
-        for entry in entries:
-            if not isinstance(entry, dict):
-                kept.append(entry)
+        for raw_entry in entries:
+            if not isinstance(raw_entry, dict):
+                kept.append(raw_entry)
+                continue
+            entry = _strip_managed_hooks(raw_entry, stage_managed, stage_index)
+            if entry is None:
                 continue
             key = _hook_entry_canonical_key(entry)
-            if key in stage_managed or key in seen_in_stage:
+            if key in seen_in_stage:
                 continue
             seen_in_stage.add(key)
             kept.append(entry)

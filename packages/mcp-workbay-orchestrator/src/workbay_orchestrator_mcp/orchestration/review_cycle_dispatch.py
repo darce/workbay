@@ -4092,6 +4092,13 @@ class SubjectResolution:
     #: ``_preceding_subject`` accept the replacement's own published review
     #: receipt; it never widens any other continuation.
     same_task_terminal_continuation: bool = False
+    #: True only for a held lineage refusal (``subject_lineage_mismatch``) of a
+    #: registered incoming lane without a pinned ``task_subject`` and without
+    #: active git holds (``ad93fb153`` parity). Diagnostic only: the result stays
+    #: ``held_missing_proof`` and is never charged ([SECD-05]).
+    unpinned_task_subject: bool = False
+    #: Remediation carried onto :class:`SubjectResolutionHeld` when set.
+    next_action: str | None = None
 
 
 class HolderLedgerUnavailable(ValueError):
@@ -4138,7 +4145,8 @@ class SubjectResolutionHeld(ValueError):
         self.subject = result.subject_branch
         self.cause = result.reason
         self.missing_proof = result.missing_proof
-        self.next_action = next(
+        self.unpinned_task_subject = result.unpinned_task_subject
+        self.next_action = result.next_action or next(
             (row["next_action"] for row in self.holding if row.get("next_action")),
             f"Run review_cycle_reconciliation preview for dispatch_id {self.holders[0]['dispatch_id']}."
             if self.holders else "Run review_cycle_reconciliation preview for a named holder dispatch.",
@@ -4334,7 +4342,14 @@ def subject_hold_report(repo: Path, branch: str, proof: dict | None = None, *,
 
 
 def _named_subject_holders(repo: Path, root: Path, rows: list[dict], error: ValueError | None = None) -> list[dict]:
-    """One named holder per hold row: dispatch, lane, tip and overlapping paths (S7)."""
+    """One named holder per hold row: dispatch, lane, tip and overlapping paths (S7).
+
+    ``task_ref``/``lane_id`` name only registry-verified holder ownership
+    (``unknown`` on lineage rows). The receipt's own issuer stamp, when the row
+    carries it as non-empty strings, is copied additively as
+    ``source_task_ref``/``source_lane_id`` and never substitutes for them
+    ([API-09], [SECD-05]).
+    """
     holders = []
     for row in rows:
         if not isinstance(row, dict):
@@ -4347,8 +4362,29 @@ def _named_subject_holders(repo: Path, root: Path, rows: list[dict], error: Valu
         for key in ("holder_tip", "overlap_paths", "blocks"):
             if key in row:
                 holder[key] = row[key]
+        for key in ("source_task_ref", "source_lane_id"):
+            value = row.get(key)
+            if isinstance(value, str) and value:
+                holder[key] = value
         holders.append(holder)
     return holders
+
+
+def _unpinned_subject_remediation(named: list[dict], persists: str) -> str:
+    """Upsert remediation for a registered incoming lane without a pinned task_subject.
+
+    Shared by ``subject_lineage_ambiguous`` and ``subject_lineage_mismatch`` so
+    both refusals stay consistent; reconciliation is only a post-pinning fallback.
+    """
+    fallback = (
+        f" If {persists} persists after pinning, run review_cycle_reconciliation preview for dispatch_id "
+        f"{named[0]['dispatch_id']}." if named else ""
+    )
+    return (
+        "No active git holds; incoming registered lane has no pinned task_subject. "
+        "Re-run manage_worktree_lane(operation='upsert') after ensuring the worktree/branch "
+        f"exists and manifest base_sha is on the integration branch.{fallback}"
+    )
 
 
 def retained_subject_resolution(repo: Path, branch: str, proof: dict | None = None, *,
@@ -4406,16 +4442,7 @@ def retained_subject_resolution(repo: Path, branch: str, proof: dict | None = No
         named = _named_subject_holders(repo, root, list(rows), error)
         if proof is None and bool(lineage.incoming_tasks):
             error.unpinned_task_subject = True
-            fallback = (
-                f" If ambiguity persists after pinning, run review_cycle_reconciliation preview for dispatch_id {named[0]['dispatch_id']}."
-                if named
-                else ""
-            )
-            error.next_action = (
-                "No active git holds; incoming registered lane has no pinned task_subject. "
-                "Re-run manage_worktree_lane(operation='upsert') after ensuring the worktree/branch "
-                f"exists and manifest base_sha is on the integration branch.{fallback}"
-            )
+            error.next_action = _unpinned_subject_remediation(named, "ambiguity")
         return SubjectResolution("held_missing_proof", None, rows, error.missing_proof, error, tuple(named),
                                  reason="subject_lineage_ambiguous")
     # Finding 31645: a registered incoming lane whose task differs from (or
@@ -4430,10 +4457,15 @@ def retained_subject_resolution(repo: Path, branch: str, proof: dict | None = No
         # A pinned same-task replacement of a terminal, settled source: typed so
         # its own later review receipts keep charging this account.
         return SubjectResolution("continuation_proven", lineage.subject, rows, same_task_terminal_continuation=True)
+    named = _named_subject_holders(repo, root, list(rows))
+    # ad93fb153 parity: no active git holds reach here, so an unpinned registered
+    # incoming lane is told to pin its task_subject. Still held, never charged.
+    unpinned = proof is None and bool(lineage.incoming_tasks)
     return SubjectResolution("held_missing_proof", None if (proof is None and foreign_task) else lineage.subject, rows,
                              "authenticated source-time task, scope and continuation proof",
-                             holders=tuple(_named_subject_holders(repo, root, list(rows))),
-                             reason="subject_lineage_mismatch")
+                             holders=tuple(named), reason="subject_lineage_mismatch",
+                             unpinned_task_subject=unpinned,
+                             next_action=_unpinned_subject_remediation(named, "mismatch") if unpinned else None)
 
 
 def _terminal_same_task_continuation(lineage, proof: dict | None, branch: str, holding: list) -> bool:

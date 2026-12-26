@@ -448,8 +448,19 @@ _EXIT_78_CAUSE_TOKENS: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 
+# remote_agent.sh prints this as its last line when the local source push
+# fails, before any SSH submit could publish a job (exit 78). Only a line that
+# STARTS with it is the producer's proof; quoted text inside another line is not.
+_SOURCE_PUSH_FAILED_RE = re.compile(
+    r"^remote_agent: source_push_failed publication=not_published git_rc=(?P<git_rc>[0-9]+)(?=\s|$)"
+)
+_SOURCE_PUSH_FAILED_REASON = "remote_source_push_failed"
+
+
 def _exit_78_line_cause(line: str) -> str | None:
     """Map one stderr line to its exit-78 producer cause, if it names one."""
+    if _SOURCE_PUSH_FAILED_RE.match(line.strip()):
+        return _SOURCE_PUSH_FAILED_REASON
     lowered = line.casefold()
     for cause, tokens in _EXIT_78_CAUSE_TOKENS:
         if any(token in lowered for token in tokens):
@@ -521,6 +532,25 @@ def _classify_exit_78_refusal(stderr_text: str) -> Exit78Refusal:
             "local remote-agent companion missing (config_missing)",
             f"remote_agent.sh config_missing (exit 78): {missing}. "
             "Run workbay adopt-worktree or repair the local remote-agent companions before re-dispatching.",
+        )
+    if cause == "remote_source_push_failed":
+        # git's own diagnostic precedes the marker (host phase stamps aside).
+        git_lines = [line for line in lines[:-1] if not line.startswith("remote_agent:")]
+        git_detail = _exit_78_diagnostic(git_lines[-1]) if git_lines else ""
+        match = _SOURCE_PUSH_FAILED_RE.match(lines[-1])
+        payload = dict(raw_payload or {})
+        payload["source_push_git_rc"] = int(match.group("git_rc")) if match else None
+        if git_detail:
+            payload["source_push_git_diagnostic"] = git_detail
+        return Exit78Refusal(
+            cause,
+            "local source push failed before publication",
+            f"remote_agent.sh source_push_failed (exit 78): {evidence}"
+            + (f"; git: {git_detail}" if git_detail else "")
+            + ". The local git push to the VM failed before any job was published, so nothing was sent. "
+            "If a git hook or a WorkBay overlay file is missing from the worktree, run "
+            "`workbay adopt-worktree`, then re-dispatch.",
+            payload,
         )
     if cause == "remote_flock_unavailable":
         return Exit78Refusal(
@@ -711,6 +741,49 @@ def _ledger_update_deferred_result(
     )
 
 
+_INTENT_NOT_RECORDED_REASON = "remote_job_intent_not_recorded"
+
+
+def _detached_not_sent_result(
+    backend_id: str,
+    identity: RemoteJobIdentity,
+    *,
+    summary: str,
+    blocker: str,
+    details: str,
+    reason: str,
+    raw_payload: Mapping[str, Any] | None = None,
+) -> BackendResult:
+    """A detached submit PROVEN never sent: an adapter-stamped pre-model stop.
+
+    Only three proofs reach here: a native pre-publication refusal under exit 78
+    (_is_proven_ssh_pre_publication_refusal) whose intent was closed refused,
+    a record_intent failure that left no ledger record for this job id, and a
+    CollectionLockNotAcquired refusal whose own before_send intent was durably
+    closed under .ledger.lock. Review-cycle settlement then classifies the pass
+    as an infra stop with no round charged. The top-level ``job_id`` key is
+    deliberately absent: the settlement reader treats a job identity as evidence
+    a job may have started [SECD-05]; the never-published id stays auditable as
+    ``unsent_job_id``.
+    """
+    payload: dict[str, Any] = {
+        **dict(raw_payload or {}),
+        "unsent_job_id": identity.job_id,
+        "attempt": identity.attempt,
+        "remote_exec_mode": "detached",
+        "publication": "not_published",
+    }
+    return _remote_unavailable_result(
+        summary=summary,
+        blocker=blocker,
+        details=details,
+        model=None,
+        effort=None,
+        raw_payload=payload,
+        pre_model_refusal_reason=reason,
+    )
+
+
 def _reconcile_existing_submission(
     backend_id: str, identity: RemoteJobIdentity, record: dict, details: str
 ) -> BackendResult:
@@ -869,6 +942,18 @@ def _is_a2a_job(record: Mapping[str, Any]) -> bool:
     return stamp == "a2a" or (isinstance(stamp, Mapping) and stamp.get("mode") == "a2a")
 
 
+def _a2a_transport_evidence(payload: Mapping[str, Any]) -> dict[str, Any]:
+    fields = ("a2a_execution_transport", "egress_gateway_attested")
+    evidence = {key: payload[key] for key in fields if payload.get(key) is not None}
+    original_digest = payload.get("version_tuple_sha256")
+    tuple_digest = payload.get("a2a_version_tuple_sha256") or original_digest
+    if isinstance(tuple_digest, str) and tuple_digest:
+        evidence["a2a_version_tuple_sha256"] = tuple_digest
+    if isinstance(original_digest, str) and original_digest:
+        evidence["version_tuple_sha256"] = original_digest
+    return evidence
+
+
 def _remote_job_custody_hold(
     backend_id: str, job_id: str, record: Mapping[str, Any] | None, *, reason: str = "remote_job_custody_retained",
     persisted_selection: RemoteExecSelection | None = None,
@@ -889,6 +974,7 @@ def _remote_job_custody_hold(
                 remote_exec_mode="a2a", transport="a2a-remote", a2a_lease_id=record.get("a2a_lease_id"),
                 a2a_task_id=record.get("a2a_task_id"), a2a_uncertain=record.get("uncertain"),
                 a2a_failure_reason=record.get("a2a_failure_reason"),
+                **_a2a_transport_evidence(record),
             )
     return BackendResult(
         handoff_action="needs_guidance",
@@ -997,7 +1083,10 @@ def _is_proven_ssh_pre_publication_refusal(rc: int, stderr_text: str) -> bool:
             native_stderr, re.MULTILINE,
         ) is not None
     if rc == _RC_HOST_UNCONFIGURED:
-        return "remote_agent: vm_linger_disabled" in native_stderr.splitlines()
+        lines = native_stderr.splitlines()
+        return "remote_agent: vm_linger_disabled" in lines or any(
+            _SOURCE_PUSH_FAILED_RE.match(line) for line in lines
+        )
     if rc == _RC_USAGE:
         return native_stderr.startswith(("remote_job_identity_missing ", "remote_job_invalid_command "))
     return rc == _RC_REVIEW_CYCLE_REFUSED
@@ -1533,6 +1622,37 @@ def _detached_begin_result(
             },
         )
     except Exception as exc:  # noqa: BLE001 — fail closed before remote mutation
+        # Nothing is sent before a recorded intent. Prove it from the ledger:
+        # only when no record exists for this job id is the stop "not sent";
+        # an existing (possibly delivered) record or an unreadable ledger keeps
+        # the charged error below [SECD-05].
+        try:
+            unrecorded = _lookup_persisted_job_record(state_dir, identity.job_id) is None
+        except _JOB_LEDGER_READ_ERRORS:
+            unrecorded = False
+        if unrecorded:
+            failure_detail = exc.reason if isinstance(exc, RemoteJobLedgerError) else type(exc).__name__
+            reason = (
+                exc.reason
+                if isinstance(exc, RemoteJobLedgerError) and exc.reason == "submit_input_unreadable"
+                else _INTENT_NOT_RECORDED_REASON
+            )
+            return _detached_not_sent_result(
+                backend_id,
+                identity,
+                summary=f"{backend_id} could not record detached job intent; nothing was sent",
+                blocker=(
+                    f"remote job intent not recorded ({failure_detail}): {_exit_78_diagnostic(str(exc))}. "
+                    "No job was submitted. If a WorkBay overlay or companion file is missing from the "
+                    "worktree, run `workbay adopt-worktree`, then re-dispatch."
+                ),
+                details=f"{type(exc).__name__}: {exc}",
+                reason=reason,
+                raw_payload={
+                    "remote_job_intent_error": failure_detail,
+                    "submit_state": "not_started",
+                },
+            )
         return BackendResult(
             handoff_action="needs_guidance",
             summary=f"{backend_id} could not record detached job intent",
@@ -1553,6 +1673,7 @@ def _detached_begin_result(
 
     if managed_collection:
         from ..remote_job_reconcile import (  # noqa: PLC0415
+            CollectionLockNotAcquired,
             CollectionLockOwner,
             RemoteJobReconcileError,
             protect_detached_collection,
@@ -1563,6 +1684,16 @@ def _detached_begin_result(
                 raise RemoteJobReconcileError("detached_recovery_binding_unverified")
             protect_detached_collection(
                 state_dir, Path(cwd), CollectionLockOwner(identity.pass_id, identity.job_id, identity.attempt)
+            )
+        except CollectionLockNotAcquired as exc:
+            return _detached_not_sent_result(
+                backend_id,
+                identity,
+                summary=f"{backend_id} could not protect detached collection ({exc.reason}); nothing was sent",
+                blocker=exc.reason,
+                details=str(exc),
+                reason="remote_collection_lock_unavailable",
+                raw_payload={"collection_lock_reason": exc.reason, "submit_state": "not_started"},
             )
         except (
             RemoteJobReconcileError, RemoteCompletionDeferred, OSError, RuntimeError, ValueError, subprocess.SubprocessError
@@ -1790,7 +1921,11 @@ def _detached_begin_result(
 
     try:
         with ledger.intent_lock_deadline(lock_deadline):
-            record = ledger.mark_submit_refused(identity.job_id, close_rc)
+            record = ledger.mark_submit_refused(
+                identity.job_id,
+                close_rc,
+                refusal_reason=exit_78.reason if exit_78 is not None else None,
+            )
             if record.get("submit_state") not in {"refused", "admission_refused"}:
                 return _reconcile_existing_submission(backend_id, identity, record, stderr)
     except LedgerLockTimeout as exc:
@@ -1846,6 +1981,25 @@ def _detached_begin_result(
         )
 
     detail = stderr or f"remote job submit exited {close_rc}"
+    if exit_78 is not None:
+        # Proven pre-publication refusal under exit 78, intent closed refused
+        # above: nothing was sent, so no review round may be charged.
+        not_sent = _detached_not_sent_result(
+            backend_id,
+            identity,
+            summary=f"{backend_id} detached job submit failed: {exit_78.summary}",
+            blocker=exit_78.blocker,
+            details=detail,
+            reason=exit_78.reason,
+            raw_payload={
+                **(exit_78.raw_payload or {}),
+                "remote_job_submit_refused": detail,
+                "submit_state": record.get("submit_state"),
+                **exit_78_payload,
+            },
+        )
+        # Keep the detached submit blocker contract: the generic token first.
+        return replace(not_sent, blockers=["remote_job_submit_failed", exit_78.blocker])
     return BackendResult(
         handoff_action="needs_guidance",
         summary=f"{backend_id} detached job submit failed"
@@ -1855,7 +2009,7 @@ def _detached_begin_result(
         raw_payload={
             "outcome": "error",
             "remote_job_submit_error": detail,
-            "job_id": identity.job_id,
+            ("unsent_job_id" if ledger.refused_without_unit(record) else "job_id"): identity.job_id,
             "attempt": identity.attempt,
             "remote_exec_mode": "detached",
             **exit_78_payload,
@@ -10422,6 +10576,116 @@ class RemoteExecAdapter(BackendAdapter):
             # transport bound. Unreachable for adapter-timeout rows.
             self._transport_timeout = int(getattr(self._shaping, "timeout", 300))
 
+    def _configure_a2a_dispatch(
+        self,
+        row: BackendSpec,
+        effective_model: str | None,
+        mode_env: Mapping[str, str],
+        a2a_router: A2ACanaryDispatchRouter | None,
+        kwargs: Mapping[str, Any],
+        *,
+        cycle_kind: str | None,
+    ) -> tuple[A2ACanaryDispatchRouter, CanaryDispatch, str] | None:
+        """Resolve the request before claiming a remote job intent."""
+        from ..a2a_backend_adapter import (
+            _GATE_ROLES,
+            A2A_EGRESS_GATEWAY_TRANSPORT,
+            AGY_REMOTE_BACKEND,
+            API_KEY_CREDENTIAL,
+            OAUTH_SUBSCRIPTION_CREDENTIAL,
+            OFFICIAL_BINARY_TRANSPORT,
+        )
+        from ..a2a_dispatch_router import A2ACanaryDispatchRouter
+        from ..a2a_p1_canary_deploy import CanaryDispatch
+
+        def log_fallback(reason: str) -> None:
+            logger.warning("A2A SSH fallback for %s: %s", self.backend_id, reason, extra={"a2a_reason": reason})
+
+        env_transport = mode_env.get("WORKBAY_A2A_EXECUTION_TRANSPORT")
+        if env_transport and env_transport not in (A2A_EGRESS_GATEWAY_TRANSPORT, OFFICIAL_BINARY_TRANSPORT):
+            log_fallback("a2a_execution_transport_invalid")
+            return None
+        a2a_preparer = kwargs.get("a2a_preparer", self._a2a_preparer)
+        injected_router = a2a_router is not None
+        if a2a_router is None:
+            if a2a_preparer is None:
+                log_fallback("a2a_preparer_unavailable")
+                return None
+            a2a_router = A2ACanaryDispatchRouter.from_env(a2a_preparer, env=mode_env)
+        policy = getattr(getattr(a2a_router, "_config", None), "policy", None)
+        configured_transport = getattr(policy, "execution_transport", None)
+        if env_transport and configured_transport and env_transport != configured_transport:
+            log_fallback("a2a_execution_transport_mismatch")
+            return None
+        execution_transport = configured_transport or env_transport or A2A_EGRESS_GATEWAY_TRANSPORT
+        if self.backend_id == AGY_REMOTE_BACKEND and execution_transport != OFFICIAL_BINARY_TRANSPORT:
+            log_fallback("agy_oauth_egress_gateway_forbidden")
+            return None
+
+        credential = API_KEY_CREDENTIAL if row.auth and row.auth.kind == "env_file" else OAUTH_SUBSCRIPTION_CREDENTIAL
+        explicit_api_key = kwargs.get("a2a_credential") == API_KEY_CREDENTIAL
+        env_api_key = mode_env.get("WORKBAY_A2A_CREDENTIAL_MODE") == API_KEY_CREDENTIAL
+        requested_lane = kwargs.get("lane_kind")
+        review_kind = kwargs.get("review_kind")
+        review_dispatch = review_kind == "analysis"
+        binary_sha256 = pinned_binary_sha256 = None
+        if execution_transport == OFFICIAL_BINARY_TRANSPORT:
+            review_dispatch = review_dispatch or review_kind == "gate" or cycle_kind in ("analysis", "gate")
+            if review_dispatch and "lane_kind" in kwargs and requested_lane != "review":
+                log_fallback("a2a_review_lane_conflict")
+                return None
+
+            # Claude carries its subscription OAuth token in an env file.
+            auth = row.auth
+            if auth and (auth.status_json_method_field, "oauth_token") in auth.status_json_requirements:
+                credential = OAUTH_SUBSCRIPTION_CREDENTIAL
+            if credential != OAUTH_SUBSCRIPTION_CREDENTIAL or explicit_api_key or env_api_key:
+                log_fallback("official_binary_requires_oauth_subscription")
+                return None
+
+            requested_binary = kwargs.get("a2a_binary_sha256")
+            requested_pin = kwargs.get("a2a_pinned_binary_sha256")
+            env_binary = mode_env.get("WORKBAY_A2A_BINARY_SHA256")
+            env_pin = mode_env.get("WORKBAY_A2A_PINNED_BINARY_SHA256")
+            if (
+                (requested_binary and env_binary and requested_binary != env_binary)
+                or (requested_pin and env_pin and requested_pin != env_pin)
+            ):
+                log_fallback("official_binary_not_pinned")
+                return None
+            binary_sha256 = requested_binary or env_binary or None
+            pinned_binary_sha256 = requested_pin or env_pin or None
+            if binary_sha256 is None and pinned_binary_sha256 is None:
+                from ..a2a_live_preparer import VariantBControlConfig
+
+                preparer = getattr(a2a_router, "_preparer", a2a_preparer)
+                config = getattr(preparer, "_config", None)
+                if isinstance(config, VariantBControlConfig) and config.execution_transport == OFFICIAL_BINARY_TRANSPORT:
+                    binary_sha256 = config.binary_sha256
+                    pinned_binary_sha256 = config.pinned_binary_sha256
+        elif (
+            execution_transport == A2A_EGRESS_GATEWAY_TRANSPORT
+            and self.backend_id == "codex-remote"
+            and explicit_api_key
+            and (injected_router or env_api_key)
+        ):
+            credential = API_KEY_CREDENTIAL
+
+        dispatch = CanaryDispatch(
+            backend=self.backend_id,
+            credential=credential,
+            model=effective_model or row.allowed_model or "",
+            lane_kind=str(requested_lane or ("review" if review_dispatch else "implement")),
+            binary_sha256=binary_sha256,
+            pinned_binary_sha256=pinned_binary_sha256,
+        )
+        gate_lane = dispatch.lane_kind == "review" or (
+            execution_transport == OFFICIAL_BINARY_TRANSPORT
+            and (dispatch.lane_kind == "gate" or dispatch.lane_kind in _GATE_ROLES)
+        )
+        role = "astra-reviewer" if gate_lane else "writer"
+        return a2a_router, dispatch, role
+
     def _execute_a2a(
         self,
         a2a_router: A2ACanaryDispatchRouter,
@@ -10439,7 +10703,12 @@ class RemoteExecAdapter(BackendAdapter):
         settle: Callable[..., BackendResult],
     ) -> BackendResult | None:
         """Dispatch after atomically claiming the same job record SSH uses."""
-        from ..a2a_backend_adapter import A2A_REMOTE_ROUTE, DETACHED_SSH_ROUTE, A2ARouteRefusal
+        from ..a2a_backend_adapter import (
+            A2A_REMOTE_ROUTE,
+            DETACHED_SSH_ROUTE,
+            OFFICIAL_BINARY_TRANSPORT,
+            A2ARouteRefusal,
+        )
         from ..a2a_dispatch_router import A2ADispatchConfig, A2ADispatchUncertainOrFailed
 
         job_id = spec.job_id
@@ -10506,10 +10775,10 @@ class RemoteExecAdapter(BackendAdapter):
             )
 
         collection = None
+        config = getattr(a2a_router, "_config", None)
         if writer_collector is None:
             writer_collector = getattr(a2a_router, "_writer_collector", None)
         if writer_collector is not None and expected_identity.role == "writer":
-            config = getattr(a2a_router, "_config", None)
             collection = _A2AWriterCollection(writer_collector, config if isinstance(config, A2ADispatchConfig) else None)
 
         remaining = deadline - time.monotonic()
@@ -10526,15 +10795,22 @@ class RemoteExecAdapter(BackendAdapter):
         except A2ADispatchUncertainOrFailed as exc:
             logger.error("A2A dispatch failed for %s: %s", self.backend_id, exc)
             lease_id, task_id = exc.lease_id, exc.task_id
+            # The exception normalizes transport fields from its attempt evidence.
+            transport_evidence = _a2a_transport_evidence({
+                "a2a_execution_transport": exc.execution_transport,
+                "egress_gateway_attested": exc.egress_gateway_attested,
+                "a2a_version_tuple_sha256": exc.version_tuple_sha256,
+            })
             if exc.pre_send is True and exc.uncertain is False:
                 reason = exc.reason
                 evidence = {
                     "outcome": "dispatch_refused", "a2a_uncertain": False,
                     "a2a_lease_id": lease_id, "a2a_task_id": task_id,
+                    **transport_evidence,
                 }
                 if reason == "a2a_budget_expired":
                     if not release_unsent():
-                        return custody_hold(claim)
+                        return custody_hold({**claim, **transport_evidence})
                     return settle(refusal(reason, str(exc), **evidence), outcome="dispatch_refused")
 
                 def keep_pre_send_hold(record: dict[str, Any]) -> None:
@@ -10543,6 +10819,7 @@ class RemoteExecAdapter(BackendAdapter):
                     record.update(
                         submit_state="pre_send_hold", pre_send=True, uncertain=False,
                         a2a_lease_id=lease_id, a2a_task_id=task_id, a2a_failure_reason=reason,
+                        **transport_evidence,
                     )
 
                 evidence.update(a2a_failure_reason=reason, reconciliation_required=True)
@@ -10555,7 +10832,7 @@ class RemoteExecAdapter(BackendAdapter):
                         outcome="dispatch_refused",
                     )
                 return settle(refusal(reason, str(exc), submit_state="pre_send_hold", **evidence), outcome="dispatch_refused")
-            result = refusal(exc.reason, str(exc), a2a_uncertain=exc.uncertain)
+            result = refusal(exc.reason, str(exc), a2a_uncertain=exc.uncertain, **transport_evidence)
         except A2ARouteRefusal as exc:
             if exc.reason == "a2a_budget_expired":
                 if release_unsent():
@@ -10570,18 +10847,28 @@ class RemoteExecAdapter(BackendAdapter):
         else:
             if outcome.fallback_allowed is True and outcome.route == DETACHED_SSH_ROUTE and outcome.result is None:
                 if outcome.reason == "a2a_writer_collector_required":
+                    hold_evidence = {}
+                    if getattr(getattr(config, "policy", None), "execution_transport", None) == OFFICIAL_BINARY_TRANSPORT:
+                        # The router matched the pin to the promotion before refusing the prepared attempt.
+                        hold_evidence = _a2a_transport_evidence({
+                            "a2a_execution_transport": OFFICIAL_BINARY_TRANSPORT,
+                            "egress_gateway_attested": False,
+                            "a2a_version_tuple_sha256": getattr(getattr(config, "pin", None), "version_tuple_sha256", None),
+                        })
+
                     def keep_unsent(record: dict[str, Any]) -> None:
                         _require_owned_intent(record, claim)
-                        record["submit_state"] = "before_send"
+                        record.update(submit_state="before_send", **hold_evidence)
 
                     try:
                         with ledger.intent_lock_deadline(time.monotonic() + _JOB_CUSTODY_UPDATE_TIMEOUT):
                             ledger._update_job(job_id, keep_unsent)
                     except _JOB_LEDGER_READ_ERRORS:
-                        return custody_hold(claim)
+                        return custody_hold({**claim, **hold_evidence})
                     return settle(refusal(
                         outcome.reason, "Configure a verified writer collector and reconcile the unsent intent.",
                         submit_state="before_send", a2a_uncertain=False, reconciliation_required=True,
+                        **hold_evidence,
                     ), outcome="dispatch_refused")
                 if not release_unsent():
                     return custody_hold(claim)
@@ -10594,7 +10881,10 @@ class RemoteExecAdapter(BackendAdapter):
                 lease_id = result.raw_payload.get("a2a_lease_id")
                 task_id = result.raw_payload.get("a2a_task_id")
                 if expected_identity.role == "writer" and (collection is None or collection.collected is None):
-                    result = refusal("a2a_writer_collection_failed", "Verified local writer artifacts are required.")
+                    result = refusal(
+                        "a2a_writer_collection_failed", "Verified local writer artifacts are required.",
+                        **_a2a_transport_evidence(result.raw_payload),
+                    )
                 else:
                     verified = True
                     if collection is not None and collection.collected is not None:
@@ -10605,8 +10895,9 @@ class RemoteExecAdapter(BackendAdapter):
         if collection is not None:
             lease_id = lease_id or collection.lease_id
             task_id = task_id or collection.task_id
+        transport_evidence = _a2a_transport_evidence(result.raw_payload)
         raw = {
-            **result.raw_payload, "job_id": job_id, "attempt": spec.attempt, "remote_exec_mode": "a2a",
+            **result.raw_payload, **transport_evidence, "job_id": job_id, "attempt": spec.attempt, "remote_exec_mode": "a2a",
             "transport": A2A_REMOTE_ROUTE, "a2a_task_id": task_id, "a2a_lease_id": lease_id,
             "a2a_fallback_allowed": False,
         }
@@ -10618,6 +10909,7 @@ class RemoteExecAdapter(BackendAdapter):
                 stage="submitted", submit_state="ambiguous" if uncertain else "submitted",
                 submitted_at=datetime.now(timezone.utc).isoformat(), transport=A2A_REMOTE_ROUTE,
                 a2a_lease_id=lease_id, a2a_task_id=task_id, uncertain=uncertain,
+                **transport_evidence,
             )
             if not verified:
                 record["a2a_failure_reason"] = raw.get("failure_reason")
@@ -11110,23 +11402,19 @@ class RemoteExecAdapter(BackendAdapter):
         # admission. record_intent arbitrates races with either SSH mode.
         a2a_router = kwargs.get("a2a_router", self._a2a_router)
         if (
-            self.backend_id != "agy-remote"
-            and persisted_job is None
+            persisted_job is None
             and job_identity is not None
             and persisted_state_dir is not None
             and (a2a_router is not None or mode_env.get("WORKBAY_A2A_CANARY_LEDGER_DIR"))
         ):
-            a2a_preparer = kwargs.get("a2a_preparer", self._a2a_preparer)
-            if a2a_router is None and a2a_preparer is None:
-                logger.warning(
-                    "A2A SSH fallback for %s: a2a_preparer_unavailable",
-                    self.backend_id,
-                    extra={"a2a_reason": "a2a_preparer_unavailable"},
-                )
-            else:
-                from ..a2a_backend_adapter import A2A_REMOTE_ROUTE, API_KEY_CREDENTIAL, OAUTH_SUBSCRIPTION_CREDENTIAL
-                from ..a2a_dispatch_router import A2ACanaryDispatchRouter, ExpectedA2AIdentity
-                from ..a2a_p1_canary_deploy import CanaryDispatch
+            a2a_settings = self._configure_a2a_dispatch(
+                row, effective_model, mode_env, a2a_router, kwargs, cycle_kind=cycle_receipt["identity"].get("kind"),
+            )
+            if a2a_settings is not None:
+                from ..a2a_backend_adapter import A2A_REMOTE_ROUTE
+                from ..a2a_dispatch_router import ExpectedA2AIdentity
+
+                a2a_router, dispatch, role = a2a_settings
 
                 def settle_a2a(result: BackendResult, *, outcome: str, judgment: bool = False) -> BackendResult:
                     raw = {**result.raw_payload, "review_cycle": cycle_decision}
@@ -11171,21 +11459,6 @@ class RemoteExecAdapter(BackendAdapter):
                         }),
                     ), outcome="dispatch_refused")
 
-                credential = API_KEY_CREDENTIAL if row.auth and row.auth.kind == "env_file" else OAUTH_SUBSCRIPTION_CREDENTIAL
-                if (
-                    self.backend_id == "codex-remote"
-                    and kwargs.get("a2a_credential") == API_KEY_CREDENTIAL
-                    and (a2a_router is not None or mode_env.get("WORKBAY_A2A_CREDENTIAL_MODE") == API_KEY_CREDENTIAL)
-                ):
-                    credential = API_KEY_CREDENTIAL
-                if a2a_router is None:
-                    a2a_router = A2ACanaryDispatchRouter.from_env(a2a_preparer, env=mode_env)
-                dispatch = CanaryDispatch(
-                    backend=self.backend_id,
-                    credential=credential,
-                    model=effective_model or row.allowed_model or "",
-                    lane_kind=str(kwargs.get("lane_kind") or ("review" if kwargs.get("review_kind") == "analysis" else "implement")),
-                )
                 a2a_result = self._execute_a2a(
                     a2a_router, dispatch, full_prompt, schema, worktree_path,
                     ledger=RemoteJobLedger(persisted_state_dir / "remote-jobs"),
@@ -11198,7 +11471,7 @@ class RemoteExecAdapter(BackendAdapter):
                         job_id=job_identity.job_id, task_ref=job_identity.task_ref, lane_id=job_identity.lane_id,
                         attempt=job_identity.attempt,
                         subject_branch=kwargs.get("subject_branch") or cycle_receipt["identity"].get("subject_branch") or branch,
-                        role="astra-reviewer" if dispatch.lane_kind == "review" else "writer",
+                        role=role,
                     ),
                     deadline=started_at + timeout,
                     reasoning_effort=selected_effort, writer_collector=kwargs.get("a2a_writer_collector", self._a2a_writer_collector),

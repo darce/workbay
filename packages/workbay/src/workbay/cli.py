@@ -187,6 +187,9 @@ def _collect_lane_verbs() -> dict[str, list[dict[str, object]]]:
         }
         if spec.action_flags:
             record["action_flags"] = list(spec.action_flags)
+        mediated_safe_prefix = getattr(spec, "mediated_safe_prefix", ())
+        if mediated_safe_prefix:
+            record["mediated_safe_prefix"] = list(mediated_safe_prefix)
         entries.append(record)
     return {"lane": entries}
 

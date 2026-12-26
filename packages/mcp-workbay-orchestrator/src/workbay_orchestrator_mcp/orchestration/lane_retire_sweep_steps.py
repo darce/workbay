@@ -15,6 +15,7 @@ from __future__ import annotations
 import functools
 import math
 from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -53,6 +54,7 @@ def _refuse_row(
     reason: str,
     *,
     detail: str | None = None,
+    error: str | None = None,
 ) -> None:
     inputs.deps._add_unactionable(
         lane_id=lane_id,
@@ -62,6 +64,7 @@ def _refuse_row(
         could_not_act=state.could_not_act,
         skip_counts=state.skip_counts,
         detail=detail,
+        error=error,
     )
 
 
@@ -228,8 +231,9 @@ def inventory_branches(inputs: SweepInputs, state: SweepState) -> dict[str, Any]
     remaining = inputs.scan_deadline - deps._monotonic()
     if remaining > 0:
         try:
-            state.branches = deps._branch_inventory(inputs.repo_root, timeout_s=remaining)
+            state.branches = deps._branch_inventory(inputs.repo_root, timeout_s=remaining, tips=state.branch_tips)
         except Exception as exc:  # noqa: BLE001 — branch-only recovery needs positive branch evidence
+            state.branch_tips.clear()
             if not (inputs.scan_reservation_enabled and deps._monotonic() >= inputs.scan_deadline):
                 add_error(inputs, state, f"branch_inventory_failed:{type(exc).__name__}:{exc}")
         state.phase_timings["branch_inventory_s"] = max(0.0, deps._monotonic() - phase_started)
@@ -331,23 +335,29 @@ def prepare_selection(inputs: SweepInputs, state: SweepState) -> float:
     return phase_started
 
 
-def latest_lane_pass_cached(inputs: SweepInputs, state: SweepState, task: str, lane: str) -> dict[str, Any] | None:
-    """Read a lane's latest pass through one lazily opened pass-record reader."""
+def pass_records_reader(inputs: SweepInputs, state: SweepState) -> Any:
+    """Share one bounded observation even for terminal-only sweeps."""
     if state.pass_records_reader is None:
-        from workbay_handoff_mcp.config import RuntimeConfig  # noqa: PLC0415
+        from workbay_handoff_mcp.runtime import get_runtime_config  # noqa: PLC0415
 
         from .offload_pass_index import TaskLanePassRecordsReader  # noqa: PLC0415
 
         state.pass_records_reader = TaskLanePassRecordsReader(
-            RuntimeConfig.for_repo(inputs.repo_root).state_dir,
+            get_runtime_config().state_dir,
             lanes_by_task=state.pass_lanes_by_task,
             deadline=inputs.scan_deadline,
             monotonic=inputs.deps._monotonic,
         )
-    result = inputs.deps._latest_lane_pass(inputs.repo_root, task, lane, state.pass_records_reader)
+    return state.pass_records_reader
+
+
+def latest_lane_pass_cached(inputs: SweepInputs, state: SweepState, task: str, lane: str) -> dict[str, Any] | None:
+    """Read a lane's latest pass through one lazily opened pass-record reader."""
+    reader = pass_records_reader(inputs, state)
+    result = inputs.deps._latest_lane_pass(inputs.repo_root, task, lane, reader)
     if isinstance(result, dict) and result.get("status") == "unknown":
         state.identity_evidence_unknown = True
-        indexed = state.pass_records_reader.lane_records(task, lane)
+        indexed = reader.lane_records(task, lane)
         for reason in indexed.doubt_reasons or ("pass_record_unreadable",):
             _refuse_row(inputs, state, lane, task, "unknown", str(reason))
     return result
@@ -359,12 +369,7 @@ def integration_branch_names(inputs: SweepInputs, state: SweepState, task: str) 
     if task not in state.manifest_cache:
         state.manifest_cache[task] = deps._read_task_manifest(inputs.repo_root, task)
     manifest = state.manifest_cache.get(task)
-    names: set[str] = set()
-    if isinstance(manifest, dict):
-        for key in ("integration_branch", "integration_ref", "target_branch"):
-            value = manifest.get(key)
-            if isinstance(value, str) and value.strip():
-                names.add(value.strip().removeprefix("refs/heads/"))
+    names = deps._manifest_protected_branches(manifest)
     try:
         refs, _source = deps._integration_refs_cached(inputs.repo_root, task, state.integration_refs_cache)
         names.update(str(ref).strip().removeprefix("refs/heads/") for ref in refs if str(ref).strip())
@@ -413,19 +418,18 @@ def filter_identities(inputs: SweepInputs, state: SweepState) -> None:
     Writes candidates, candidate maps, identity flags and refusals; all reads
     are bounded identity probes (pass records, Git facts, absorbed landing).
     """
-    tombstone_shared_cache: dict[str, tuple[SharedReads | None, str | None, str | None]] = {}
     for filter_index, row in enumerate(state.filter_rows):
         if _identity_filter_should_stop(inputs, state, filter_index):
             break
         state.identity_filter_timing["rows_visited"] += 1
-        _select_row(inputs, state, row, tombstone_shared_cache)
+        _select_row(inputs, state, row, state.tombstone_shared_cache)
 
 
 def keep_unknown_pass_candidates(inputs: SweepInputs, state: SweepState) -> None:
-    """A later interrupted load also revokes earlier candidate selections."""
-    reader = state.pass_records_reader
-    if reader is None:
+    """Revoke uncertain selections and keep lanes with any outstanding work."""
+    if not state.candidates:
         return
+    reader = pass_records_reader(inputs, state)
     known = []
     for candidate in state.candidates:
         row = candidate[0]
@@ -433,10 +437,33 @@ def keep_unknown_pass_candidates(inputs: SweepInputs, state: SweepState) -> None
         indexed = reader.lane_records(task, lane)
         if indexed.status == "unknown":
             state.identity_evidence_unknown = True
+            if "budget_exhausted" in indexed.doubt_reasons and (task, lane) not in state.no_work_candidates:
+                state.retirable_keys.add((task, lane))
             for reason in indexed.doubt_reasons or ("pass_record_unreadable",):
                 _refuse_row(inputs, state, lane, task, row.get("status"), reason)
-        else:
-            known.append(candidate)
+            continue
+        custody_refusal = inputs.deps._lane_custody_refusal(indexed)
+        if custody_refusal is not None:
+            _refuse_row(inputs, state, lane, task, row.get("status"), custody_refusal)
+            continue
+        # Review, no-work and work-complete retain their latest-pass rules.
+        # No newer completion may hide an older outstanding job.
+        key = (task, lane)
+        special = key in state.no_work_candidates or key in state.work_complete_candidates or row.get("lane_kind") == "review"
+        try:
+            latest = inputs.deps._latest_lane_pass_from_index(task, lane, indexed)
+            latest_id = latest.get("pass_id") if isinstance(latest, dict) else None
+            refusal = inputs.deps._lane_history_refusal(indexed, skip_pass_id=latest_id if special else None)
+            if refusal is None and not special:
+                refusal = inputs.deps._retire_pass_refusal(latest)
+        except Exception:  # noqa: BLE001 — unreadable history preserves only this lane
+            refusal = "retire_pass_authority_unknown"
+        if refusal is not None:
+            if refusal == "retire_pass_authority_unknown":
+                state.identity_evidence_unknown = True
+            _refuse_row(inputs, state, lane, task, row.get("status"), refusal)
+            continue
+        known.append(candidate)
     state.candidates = known
 
 
@@ -632,6 +659,11 @@ def _select_by_landing(
             _select_unlanded(inputs, state, row, status, path_exists, reason, tombstone_shared_cache)
             return
         state.absorbed[(str(row.get("task_ref")), str(row.get("lane_id")))] = str(landing)
+    elif state.pass_records_reader is None:
+        # Start the shared pass scan as soon as the first terminal candidate
+        # is found, while the identity-filter reservation is still available.
+        # Later candidates reuse this observation; the child rechecks it.
+        pass_records_reader(inputs, state).lane_records(str(row.get("task_ref")), str(row.get("lane_id")))
     state.candidates.append((row, str(row.get("worktree_path")), path_exists, landing))
 
 
@@ -845,8 +877,185 @@ def order_candidates(inputs: SweepInputs, state: SweepState) -> None:
     state.remaining_count = (
         state.tombstones_pending if state.tombstone_drain_budget_exhausted else 0
     ) + state.identity_filter_unvisited
-    for position, (candidate_row, *_candidate_context) in enumerate(state.candidates):
-        state.candidate_index_by_key.setdefault(_lane_key(candidate_row), position)
+    # Fingerprinted refusals are live state. Drop them in the same write when
+    # a complete scoped scan proves the lane is no longer a candidate.
+    if not state.lane_rows_failed:
+        selected = {_lane_key(item[0]) for item in state.candidates}
+        selection_complete = not (state.identity_filter_stopped or state.identity_evidence_unknown)
+        for key, entry in list(state.retry_entries.items()):
+            vanished = key not in state.retained_retry_keys or (selection_complete and key not in selected)
+            if (inputs.task_ref is None or key[0] == inputs.task_ref) and vanished and "fingerprint" in entry:
+                del state.retry_entries[key]
+                state.retry_state_pruned += 1
+
+
+def _screen_integration(inputs: SweepInputs, state: SweepState, task: str) -> tuple[str | None, str | None, bool]:
+    deps = inputs.deps
+    if task not in state.registered_refs:
+        deadline = min(inputs.scan_deadline, deps._monotonic() + deps._GIT_STATUS_TIMEOUT_S)
+        state.registered_refs[task] = deps._retire_integration_ref(inputs.repo_root, task, deadline=deadline)
+    ref, error = state.registered_refs[task]
+    if error == "integration_lookup_inconclusive":
+        return None, None, False
+    if ref is None or error is not None:
+        return ref, None, True
+    if ref not in state.integration_tips:
+        tip = state.branch_tips.get(ref.removeprefix("refs/heads/"))
+        remaining = inputs.scan_deadline - deps._monotonic()
+        if tip is not None:
+            state.integration_tips[ref] = tip, False
+        elif remaining > 0:
+            state.integration_tips[ref] = deps._retire_ref_tip(
+                inputs.repo_root, ref, timeout_s=min(deps._GIT_STATUS_TIMEOUT_S, remaining)
+            )
+        else:
+            return ref, None, False
+    tip, absent = state.integration_tips[ref]
+    return ref, tip, absent
+
+
+def _screen_evidence(inputs: SweepInputs, state: SweepState, item: Candidate) -> tuple[str | None, str | None, bool]:
+    row = item[0]
+    task, lane = key = _lane_key(row)
+    branch = str(row.get("branch") or "").removeprefix("refs/heads/")
+    tip = state.branch_tips.get(branch)
+    if tip is None or inputs.deps._monotonic() >= inputs.scan_deadline:
+        return None, None, False
+    ref, integration_tip, unresolved = _screen_integration(inputs, state, task)
+    owners = [owner for owner in state.live_branch_owners.get(branch, []) if _lane_key(owner) != key]
+    process_owners = []
+    if state.process_snapshot is not None:
+        cwd_paths, commands = state.process_snapshot
+        process_owners = sorted(
+            [path for path in cwd_paths if inputs.deps._path_is_within(path, item[1])]
+            + [command for command in commands if item[1] in command]
+        )
+    state.refusal_inputs[key] = {
+        "branch_tip": tip,
+        "integration_ref": ref,
+        "integration_tip": integration_tip,
+        "owners": owners,
+        "process_owners": process_owners,
+        "process_snapshot_available": state.process_snapshot is not None,
+        "owner_agent": str(row.get("owner_agent") or ""),
+        "lane_updated_at": str(row.get("updated_at") or ""),
+        "pass_authority": state.pass_records_reader.lane_authority(task, lane),
+    }
+    # An explicit discard can authorize worktree-only removal even when the
+    # normal unmerged branch-disposal rules refuse. Retain the hint in the
+    # refusal fingerprint so a newly recorded discard invalidates backoff.
+    if item[2] and row.get("status") in inputs.terminal_statuses and row.get("lane_kind") != "review":
+        state.refusal_inputs[key]["discard_hint"] = inputs.deps._retire_discard_hint(
+            task, lane, tip, deadline=min(inputs.scan_deadline, inputs.deps._monotonic() + inputs.deps._GIT_STATUS_TIMEOUT_S)
+        )
+    return ref, integration_tip, unresolved
+
+
+def _screen_refusal(
+    inputs: SweepInputs, state: SweepState, item: Candidate, ref: str | None, integration_tip: str | None, unresolved: bool
+) -> tuple[str | None, bool]:
+    """Return a proven refusal, or containment as an ordering hint only."""
+    row = item[0]
+    key = _lane_key(row)
+    facts = state.refusal_inputs[key]
+    branch = str(row.get("branch") or "").removeprefix("refs/heads/")
+    if key in state.no_work_candidates or key in state.work_complete_candidates or item[3] is not None:
+        return None, True
+    if row.get("lane_kind") == "review":
+        return None, True
+    if facts["owners"] or facts["process_owners"]:
+        return "refused_owned", False
+    if unresolved:
+        return "integration_ref_unresolved", False
+    if ref is None or integration_tip is None or ref.removeprefix("refs/heads/") == branch:
+        # A registered task target matching the lane has a landing-specific
+        # fallback in the actuator. Leave that resolution to it.
+        return None, False
+    deps = inputs.deps
+    remaining = inputs.scan_deadline - deps._monotonic()
+    if remaining <= 0:
+        return None, False
+    if integration_tip not in state.contained_tips:
+        state.contained_tips[integration_tip] = deps._retire_contained_tips(
+            inputs.repo_root, integration_tip, timeout_s=min(deps._GIT_STATUS_TIMEOUT_S, remaining)
+        )
+    contained = state.contained_tips[integration_tip]
+    if contained is None:
+        return None, False
+    tip = facts["branch_tip"]
+    if branch in contained:
+        # A different SHA means the branch moved since inventory; the query
+        # cannot prove an unmerged refusal for the observed tip.
+        return None, contained[branch] == tip
+    if "discard_hint" in facts and facts["discard_hint"] is not False:
+        return None, False
+    if deps._retire_unmerged_refusable(
+        inputs.repo_root,
+        row,
+        tip=tip,
+        integration_ref=ref,
+        integration_tip=integration_tip,
+        deadline=inputs.scan_deadline,
+        shared_cache=state.tombstone_shared_cache,
+    ):
+        return "refused_unmerged", False
+    return None, False
+
+
+def screen_candidates(inputs: SweepInputs, state: SweepState) -> None:
+    """Spend scan time on refusals and prioritize candidates with containment evidence."""
+    deps = inputs.deps
+    for row in state.rows:
+        if _lane_key(row) not in state.nonterminal:
+            continue
+        branch = str(row.get("branch") or "").removeprefix("refs/heads/")
+        if branch:
+            identity = {field: str(row.get(field) or "") for field in ("task_ref", "lane_id", "id", "owner_agent", "status", "updated_at")}
+            state.live_branch_owners.setdefault(branch, []).append(identity)
+    for owners in state.live_branch_owners.values():
+        owners.sort(key=_lane_key)
+    remaining = inputs.scan_deadline - deps._monotonic()
+    if state.branch_tips and state.candidates and remaining > 0 and not state.process_probed:
+        state.process_snapshot = deps._process_snapshot(timeout_s=remaining)
+        # A shortened attempt that cannot produce a snapshot leaves one
+        # ordinary probe for the admission phase's remaining pass budget.
+        state.process_probed = state.process_snapshot is not None or remaining >= 2 * deps._PROCESS_PROBE_TIMEOUT_S
+    kept: list[tuple[Candidate, bool]] = []
+    for item in state.candidates:
+        row = item[0]
+        key = _lane_key(row)
+        ref, integration_tip, unresolved = _screen_evidence(inputs, state, item)
+        facts = state.refusal_inputs.get(key)
+        if facts is None or inputs.budget_ceiling_reason is not None:
+            kept.append((item, not state.branch_tips))
+            continue
+        prior = state.retry_entries.get(key, {})
+        if (
+            key not in state.no_work_candidates
+            and prior.get("fingerprint")
+            and prior.get("retry_after", 0.0) > state.now_epoch
+            and not retry_inputs_changed(inputs, state, key, prior)
+        ):
+            retry_reason = "keep:retry_deferred" if key in state.work_complete_candidates else "retry_deferred"
+            _refuse_row(inputs, state, key[1], key[0], row.get("status"), retry_reason)
+            state.screened_count += 1
+            continue
+        reason, contained = _screen_refusal(inputs, state, item, ref, integration_tip, unresolved)
+        if reason is None:
+            kept.append((item, contained))
+            continue
+        _refuse_row(inputs, state, key[1], key[0], row.get("status"), reason)
+        state.outcome_counts[reason] += 1
+        state.screened_count += 1
+        defer_refused(inputs, state, key, state.candidate_states[key], reason=reason)
+    # A contained branch-only recovery can make progress before an unproven
+    # worktree. Preserve worktree-before-branch priority and fairness within
+    # each class of equally promising candidates.
+    kept.sort(key=lambda pair: (not pair[1], not pair[0][2]))
+    state.candidates = [item for item, _contained in kept]
+    state.retirable_keys.update(
+        _lane_key(item[0]) for item in state.candidates if _lane_key(item[0]) not in state.no_work_candidates
+    )
 
 
 # --- Admission and retry bookkeeping -----------------------------------------
@@ -857,13 +1066,24 @@ def retry_candidate_state_changed(retry_entry: dict[str, Any], candidate_state: 
     return isinstance(previous_state, dict) and previous_state != candidate_state
 
 
+def retry_inputs_changed(inputs: SweepInputs, state: SweepState, key: LaneKey, retry_entry: dict[str, Any]) -> bool:
+    if retry_candidate_state_changed(retry_entry, state.candidate_states[key]):
+        return True
+    facts = state.refusal_inputs.get(key)
+    return bool(
+        facts is not None
+        and retry_entry.get("fingerprint")
+        and retry_entry["fingerprint"] != inputs.deps._refusal_fingerprint(facts, str(retry_entry.get("reason") or ""))
+    )
+
+
 def retire_admission_exhausted(inputs: SweepInputs, remaining_s: float) -> bool:
     return remaining_s < inputs.allowance_s
 
 
 def record_unvisited(inputs: SweepInputs, state: SweepState, start_index: int, reason: str) -> None:
     """Refuse every candidate from ``start_index`` on with ``reason``."""
-    if start_index < len(state.candidates) and any(index < start_index for index in state.deferred_indices):
+    if start_index < len(state.candidates) and any(_lane_key(item[0]) in state.deferred_keys for item in state.candidates[:start_index]):
         state.cursor_advanced = True
     for pending_row, *_pending_context in state.candidates[start_index:]:
         pending_key = _lane_key(pending_row)
@@ -889,13 +1109,12 @@ def defer_refused(
     """Back off a refused candidate (apply only, once per candidate per pass)."""
     deps = inputs.deps
     # Keyed by the candidate, not the enclosing loop: keep_work_complete_candidate reaches here from other paths.
-    candidate_index = state.candidate_index_by_key[key]
-    if not inputs.apply or candidate_index in state.deferred_indices:
+    if not inputs.apply or key in state.deferred_keys:
         return
-    state.deferred_indices.add(candidate_index)
+    state.deferred_keys.add(key)
     prior = state.retry_entries.get(key, {})
     attempt_epoch = prior.get("attempted_at", deps.time.time())
-    if retry_candidate_state_changed(prior, candidate_state):
+    if retry_inputs_changed(inputs, state, key, prior):
         prior = {}
     # A streak is one refusal kind. A budget refusal says this pass ran out of time, not that the
     # lane failed, so it never joins a timeout streak. Alternating kinds therefore reset the streak.
@@ -922,6 +1141,8 @@ def defer_refused(
     }
     if reason is not None:
         state.retry_entries[key]["reason"] = reason
+    if key in state.refusal_inputs and reason is not None:
+        state.retry_entries[key]["fingerprint"] = deps._refusal_fingerprint(state.refusal_inputs[key], reason)
 
 
 def keep_work_complete_candidate(
@@ -934,7 +1155,9 @@ def keep_work_complete_candidate(
     if key in state.admitted_keys:
         # A pre-close refusal is an admitted non-timeout attempt. It
         # must yield its turn and interrupt any previous timeout streak.
-        defer_refused(inputs, state, key, state.candidate_states[key])
+        defer_refused(
+            inputs, state, key, state.candidate_states[key], reason=typed_reason if key in state.refusal_inputs else None
+        )
 
 
 def record_admitted_attempt(
@@ -947,7 +1170,7 @@ def record_admitted_attempt(
     last_attempt = max((entry.get("attempted_at", 0.0) for entry in state.retry_entries.values()), default=0.0)
     attempt_epoch = max(deps.time.time(), math.nextafter(last_attempt, math.inf))
     previous = state.retry_entries.get(key, {})
-    if retry_candidate_state_changed(previous, candidate_state):
+    if retry_inputs_changed(inputs, state, key, previous):
         previous = {}
     state.retry_entries[key] = {**previous, "attempted_at": attempt_epoch, "candidate_state": candidate_state}
     try:
@@ -978,9 +1201,10 @@ def emit_review_event(inputs: SweepInputs, state: SweepState, event: dict[str, A
 
 
 def _refuse(
-    inputs: SweepInputs, state: SweepState, turn: CandidateTurn, reason: str, *, detail: str | None = None
+    inputs: SweepInputs, state: SweepState, turn: CandidateTurn, reason: str, *,
+    detail: str | None = None, error: str | None = None,
 ) -> None:
-    _refuse_row(inputs, state, turn.lane_id, turn.row_task, turn.status, reason, detail=detail)
+    _refuse_row(inputs, state, turn.lane_id, turn.row_task, turn.status, reason, detail=detail, error=error)
 
 
 def _refuse_or_keep(
@@ -1098,7 +1322,7 @@ def gate_retry_backoff(inputs: SweepInputs, state: SweepState, turn: CandidateTu
     turn.candidate_state = state.candidate_states[turn.key]
     retry_entry = state.retry_entries.get(turn.key)
     if turn.no_work is None and retry_entry is not None and retry_entry.get("retry_after", 0.0) > state.now_epoch:
-        if retry_candidate_state_changed(retry_entry, turn.candidate_state):
+        if retry_inputs_changed(inputs, state, turn.key, retry_entry):
             # A verified Git/worktree transition means the refusal belongs
             # to an earlier physical state. Replay immediately so a crash
             # after worktree removal can finish deleting the branch.
@@ -1203,7 +1427,7 @@ def _restore_torn_under_fence(
 
 
 def gate_liveness(inputs: SweepInputs, state: SweepState, turn: CandidateTurn) -> Control:
-    """One process snapshot per pass, then process, worker-lock and session liveness."""
+    """Reuse a complete process snapshot, retrying an inconclusive short probe once."""
     deps = inputs.deps
     if not state.process_probed:
         remaining_s = inputs.budget_deadline - deps._monotonic()
@@ -1214,6 +1438,9 @@ def gate_liveness(inputs: SweepInputs, state: SweepState, turn: CandidateTurn) -
     if deps._monotonic() >= inputs.budget_deadline:
         return _stop_pass(inputs, state, turn)
     if state.process_snapshot is None:
+        state.has_more = True
+        state.remaining_count += 1
+        defer_refused(inputs, state, turn.key, state.candidate_states[turn.key], reason="liveness_unknown")
         return _refuse_or_keep(inputs, state, turn, "liveness_unknown", "liveness_unknown")
     if deps._has_live_process(turn.worktree_path, state.process_snapshot):
         return _refuse_or_keep(inputs, state, turn, "live_process", "live_process")
@@ -1328,6 +1555,9 @@ def release_no_work(inputs: SweepInputs, state: SweepState, turn: CandidateTurn)
         latest_pass = deps._latest_lane_pass(inputs.repo_root, turn.row_task, turn.lane_id)
     except Exception:  # noqa: BLE001 — latest-pass uncertainty preserves the lane
         latest_pass = None
+    if (custody_refusal := deps._retire_custody_refusal(latest_pass)) is not None:
+        _refuse(inputs, state, turn, custody_refusal)
+        return CONTINUE
     initial_pass = turn.no_work.get("pass_record")
     if not turn.no_work.get("recovery") and (
         not deps._no_work_terminal_pass(latest_pass)
@@ -1371,36 +1601,50 @@ def release_no_work(inputs: SweepInputs, state: SweepState, turn: CandidateTurn)
     return CONTINUE
 
 
-def _work_complete_pass_guard(inputs: SweepInputs, state: SweepState, turn: CandidateTurn) -> Control:
-    """Cached filter evidence cannot authorize a close after a new pass starts."""
+def _work_complete_pass_guard(inputs: SweepInputs, state: SweepState, turn: CandidateTurn, publication: ExitStack) -> Control:
+    """Keep the fresh lane publication lease alive through the close CAS."""
     deps = inputs.deps
     try:
-        # Read fresh at the final pass-state guard.
-        pass_record = deps._latest_lane_pass(inputs.repo_root, turn.row_task, turn.lane_id)
+        reader = deps._locked_lane_pass_reader(
+            inputs.repo_root, turn.row_task, turn.lane_id, inputs.budget_deadline, publication,
+        )
+        indexed = reader.lane_records(turn.row_task, turn.lane_id)
+        pass_record = deps._latest_lane_pass(inputs.repo_root, turn.row_task, turn.lane_id, reader)
     except Exception:  # noqa: BLE001 — pass-state uncertainty cannot authorize a close
         keep_work_complete_candidate(inputs, state, turn.row, "live_pass")
         return CONTINUE
-    if not isinstance(pass_record, dict):
-        return None
-    result_payload = pass_record.get("result")
-    raw_outcome = result_payload.get("outcome") if isinstance(result_payload, dict) else None
-    from workbay_orchestrator_mcp.orchestration.offload_pass import (  # noqa: PLC0415
-        PASS_OUTCOMES,
-    )
-    from workbay_orchestrator_mcp.orchestration.pass_terminality import (  # noqa: PLC0415
-        pass_outcome_is_terminal,
-    )
-
-    if pass_record.get("status") != "done":
-        keep_work_complete_candidate(inputs, state, turn.row, "live_pass")
+    latest_id = pass_record.get("pass_id") if isinstance(pass_record, dict) else None
+    history_refusal = deps._lane_history_refusal(indexed, skip_pass_id=latest_id)
+    if history_refusal is not None:
+        keep_work_complete_candidate(inputs, state, turn.row, history_refusal)
         return CONTINUE
-    if isinstance(raw_outcome, str) and raw_outcome in PASS_OUTCOMES and not pass_outcome_is_terminal(raw_outcome):
-        keep_work_complete_candidate(inputs, state, turn.row, "live_pass")
-        return CONTINUE
-    if not isinstance(raw_outcome, str) or raw_outcome not in PASS_OUTCOMES:
-        keep_work_complete_candidate(
-            inputs, state, turn.row, "unknown_pass_outcome", detail=deps._pass_outcome_detail(raw_outcome)
+    if isinstance(pass_record, dict):
+        if (custody_refusal := deps._retire_custody_refusal(pass_record)) is not None:
+            keep_work_complete_candidate(inputs, state, turn.row, custody_refusal)
+            return CONTINUE
+        result_payload = pass_record.get("result")
+        raw_outcome = result_payload.get("outcome") if isinstance(result_payload, dict) else None
+        from workbay_orchestrator_mcp.orchestration.offload_pass import (  # noqa: PLC0415
+            PASS_OUTCOMES,
         )
+        from workbay_orchestrator_mcp.orchestration.pass_terminality import (  # noqa: PLC0415
+            pass_outcome_is_terminal,
+        )
+
+        if pass_record.get("status") != "done":
+            keep_work_complete_candidate(inputs, state, turn.row, "live_pass")
+            return CONTINUE
+        if isinstance(raw_outcome, str) and raw_outcome in PASS_OUTCOMES and not pass_outcome_is_terminal(raw_outcome):
+            keep_work_complete_candidate(inputs, state, turn.row, "live_pass")
+            return CONTINUE
+        if not isinstance(raw_outcome, str) or raw_outcome not in PASS_OUTCOMES:
+            keep_work_complete_candidate(
+                inputs, state, turn.row, "unknown_pass_outcome", detail=deps._pass_outcome_detail(raw_outcome)
+            )
+            return CONTINUE
+    authority = reader.lane_authority(turn.row_task, turn.lane_id)
+    if authority is None or authority != state.pass_records_reader.lane_authority(turn.row_task, turn.lane_id):
+        keep_work_complete_candidate(inputs, state, turn.row, "retire_pass_changed")
         return CONTINUE
     return None
 
@@ -1470,10 +1714,15 @@ def _work_complete_disposition(
 
 def close_work_complete(inputs: SweepInputs, state: SweepState, turn: CandidateTurn) -> Control:
     """Close a work-complete row by CAS on its authorized tip (apply only)."""
-    deps = inputs.deps
     if turn.special is None:
         return None
-    control = _work_complete_pass_guard(inputs, state, turn)
+    with ExitStack() as publication:
+        return _close_work_complete_locked(inputs, state, turn, publication)
+
+
+def _close_work_complete_locked(inputs: SweepInputs, state: SweepState, turn: CandidateTurn, publication: ExitStack) -> Control:
+    deps = inputs.deps
+    control = _work_complete_pass_guard(inputs, state, turn, publication)
     if control is not None:
         return control
     decided = _work_complete_disposition(inputs, state, turn)
@@ -1539,7 +1788,7 @@ def close_absorbed(inputs: SweepInputs, state: SweepState, turn: CandidateTurn) 
         return CONTINUE
     try:
         close_started = deps._monotonic()
-        closed = deps._close_absorbed_lane(turn.row, turn.landing)
+        closed = deps._close_absorbed_lane(turn.row, turn.landing, inputs.repo_root, inputs.budget_deadline)
     except Exception as exc:  # noqa: BLE001 — leave the branch intact
         closed = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
     finally:
@@ -1547,8 +1796,18 @@ def close_absorbed(inputs: SweepInputs, state: SweepState, turn: CandidateTurn) 
     if isinstance(closed, dict) and closed.get("already_terminal") is True:
         return CONTINUE
     if not isinstance(closed, dict) or closed.get("ok") is not True:
-        _refuse(inputs, state, turn, "absorbed_skip:close_failed")
-        defer_refused(inputs, state, turn.key, turn.candidate_state)
+        close_reason = closed.get("reason") if isinstance(closed, dict) else None
+        reason = "absorbed_skip:close_failed"
+        if isinstance(close_reason, str) and close_reason in {
+            "retire_pass_authority_unknown", "live_pass", "unknown_pass_outcome", "custody_hold_active", "custody_hold_malformed",
+        }:
+            reason = close_reason
+            state.retirable_keys.discard(turn.key)
+        _refuse(inputs, state, turn, reason)
+        defer_refused(
+            inputs, state, turn.key, turn.candidate_state,
+            reason=reason if turn.key in state.refusal_inputs else None,
+        )
         return CONTINUE
     # Durable close precedes retire: a crash is recovered by the terminal sweep.
     turn.row["status"] = "closed"
@@ -1575,6 +1834,11 @@ def retire_candidate(inputs: SweepInputs, state: SweepState, turn: CandidateTurn
                     defer_refused(inputs, state, turn.key, turn.candidate_state, reason="budget_exhausted:pre_close")
                     return _stop_pass(inputs, state, turn, restore_cursor=False, blocked=True)
 
+                pass_authority = state.pass_records_reader.lane_authority(turn.row_task, turn.lane_id)
+                if pass_authority is None:
+                    _refuse(inputs, state, turn, "retire_pass_authority_unknown")
+                    defer_refused(inputs, state, turn.key, turn.candidate_state, reason="retire_pass_authority_unknown")
+                    return CONTINUE
                 retire_started = deps._monotonic()
                 result = deps._retire_lane_bounded(
                     lane_id=turn.lane_id,
@@ -1582,6 +1846,7 @@ def retire_candidate(inputs: SweepInputs, state: SweepState, turn: CandidateTurn
                     apply=inputs.apply,
                     remaining_s=remaining_s,
                     repo_root=inputs.repo_root,
+                    pass_authority=pass_authority,
                 )
                 elapsed = max(0.0, deps._monotonic() - retire_started)
                 state.retire_seconds += elapsed
@@ -1640,7 +1905,7 @@ def record_retire_result(
     """Account one actuator result: timing, instrument, release records, outcome and backoff."""
     deps = inputs.deps
     result_payload = result if isinstance(result, dict) else {}
-    detail = deps._result_detail(result_payload)
+    details = deps._result_detail(result_payload)
     phase_instrument = result_payload.get("phase_instrument", "missing")
     if not isinstance(phase_instrument, str) or phase_instrument not in {"ok", "missing", "malformed"}:
         phase_instrument = "malformed"
@@ -1663,23 +1928,25 @@ def record_retire_result(
             "phase_timings_s": retire_phase_timings,
             "phase_instrument": phase_instrument,
         }
-        if detail:
-            timing["detail"] = detail
+        timing.update(details)
         state.lane_timings.append(timing)
     _collect_retire_fence_release(inputs, state, turn, result_payload.get("fence_release"))
     if not isinstance(result, dict) or not isinstance(result.get("outcome"), str):
         state.outcome_counts["retire_malformed"] += 1
-        _refuse(inputs, state, turn, "retire_malformed", detail=detail)
+        _refuse(inputs, state, turn, "retire_malformed", **details)
         add_error(inputs, state, f"retire_result_malformed:{turn.row_task}:{turn.lane_id}")
-        defer_refused(inputs, state, turn.key, turn.candidate_state)
+        defer_refused(
+            inputs, state, turn.key, turn.candidate_state,
+            reason="retire_malformed" if turn.key in state.refusal_inputs else None,
+        )
         return
     if budget_truncated_timeout:
         state.outcome_counts["budget_exhausted"] += 1
-        _refuse(inputs, state, turn, "budget_exhausted", detail=detail)
+        _refuse(inputs, state, turn, "budget_exhausted", **details)
         timeout_phase = str(retire_phase_timings.get("timed_out_in") or "unknown")
         defer_refused(inputs, state, turn.key, turn.candidate_state, reason=f"budget_exhausted:{timeout_phase}")
         return
-    _account_retire_outcome(inputs, state, turn, result, detail, retire_phase_timings)
+    _account_retire_outcome(inputs, state, turn, result, details, retire_phase_timings)
 
 
 def _collect_retire_fence_release(inputs: SweepInputs, state: SweepState, turn: CandidateTurn, records: object) -> None:
@@ -1710,7 +1977,7 @@ def _account_retire_outcome(
     state: SweepState,
     turn: CandidateTurn,
     result: dict[str, Any],
-    detail: str | None,
+    details: dict[str, str],
     retire_phase_timings: dict[str, Any],
 ) -> None:
     outcome = str(result["outcome"])
@@ -1723,8 +1990,13 @@ def _account_retire_outcome(
         inputs.apply and turn.landing is not None and outcome not in {"retired", "already_retired"}
     )
     if failed:
-        _refuse(inputs, state, turn, outcome, detail=detail)
-        timeout_reason = None
+        _refuse(inputs, state, turn, outcome, **details)
+        if outcome.startswith("refused_") or outcome in {
+            "integration_ref_unresolved", "retire_pass_changed", "retire_pass_authority_unknown",
+            "live_pass", "unknown_pass_outcome", "custody_hold_active", "custody_hold_malformed",
+        }:
+            state.retirable_keys.discard(turn.key)
+        timeout_reason = outcome if turn.key in state.refusal_inputs else None
         if "timeout" in outcome:
             timeout_reason = f"retire_timeout:{retire_phase_timings.get('timed_out_in') or 'unknown'}"
         defer_refused(inputs, state, turn.key, turn.candidate_state, reason=timeout_reason)
@@ -1744,27 +2016,35 @@ def process_candidate(inputs: SweepInputs, state: SweepState, index: int, item: 
         return control
     control = gate_grace(inputs, state, turn)
     if control is not None:
+        state.retirable_keys.discard(turn.key)
         return control
     control = gate_retry_backoff(inputs, state, turn)
     if control is not None:
+        state.retirable_keys.discard(turn.key)
         return control
     control = gate_worktree_clean(inputs, state, turn)
     if control is not None:
+        if control == CONTINUE:
+            state.retirable_keys.discard(turn.key)
         return control
     control = gate_liveness(inputs, state, turn)
     if control is not None:
+        if control == CONTINUE:
+            state.retirable_keys.discard(turn.key)
         return control
     control = gate_admission(inputs, state, turn)
     if control is not None:
         return control
     control = close_review_lane(inputs, state, turn)
     if control is not None:
+        state.retirable_keys.discard(turn.key)
         return control
     control = release_no_work(inputs, state, turn)
     if control is not None:
         return control
     control = close_work_complete(inputs, state, turn)
     if control is not None:
+        state.retirable_keys.discard(turn.key)
         return control
     control = close_absorbed(inputs, state, turn)
     if control is not None:
@@ -1775,7 +2055,7 @@ def process_candidate(inputs: SweepInputs, state: SweepState, index: int, item: 
 # --- Reporting --------------------------------------------------------------
 
 
-def summarize_retry_deferrals(state: SweepState) -> tuple[int, float | None]:
+def summarize_retry_deferrals(inputs: SweepInputs, state: SweepState) -> tuple[int, float | None]:
     """Count candidates still deferred by backoff and the earliest retry time."""
     retry_deferred_count = 0
     next_retry_at: float | None = None
@@ -1783,7 +2063,7 @@ def summarize_retry_deferrals(state: SweepState) -> tuple[int, float | None]:
         candidate_state = state.candidate_states.get(retry_key)
         if candidate_state is None or retry_entry.get("retry_after", 0.0) <= state.now_epoch:
             continue
-        if retry_candidate_state_changed(retry_entry, candidate_state):
+        if retry_inputs_changed(inputs, state, retry_key, retry_entry):
             continue
         retry_deferred_count += 1
         retry_at = retry_entry.get("retry_after")
@@ -1901,7 +2181,7 @@ def build_summary(
         "outcome": _summary_outcome(state, retire_admission_starved, retry_deferred_count),
         "apply": bool(inputs.apply),
         "task_ref": inputs.task_ref,
-        "candidates": len(state.candidates),
+        "candidates": len(state.candidates) + state.screened_count,
         "attempted": state.attempted,
         "outcome_counts": dict(sorted(state.outcome_counts.items())),
         "phase_instrument_counts": dict(sorted(state.phase_instrument_counts.items())),
@@ -1941,12 +2221,17 @@ def build_summary(
     if state.global_identity_read.get("error") is not None:
         # Other tasks' retry history was kept without proof it is live, so the pass says so.
         summary["retry_identity_unknown"] = state.global_identity_read["error"]
+    if (inputs.apply or inputs.requested_apply) and state.retirable_keys and not state.retired_lane_ids:
+        summary["starved"] = {
+            "retirable": len(state.retirable_keys),
+            "reasons": {reason: count for reason, count in sorted(state.skip_counts.items()) if reason != "missing_worktree_and_branch"},
+        }
     return summary
 
 
 def report(inputs: SweepInputs, state: SweepState) -> dict[str, Any]:
     """Reporting phase: deferrals, persisted cursor, active-merged probe, summary."""
-    retry_deferred_count, next_retry_at = summarize_retry_deferrals(state)
+    retry_deferred_count, next_retry_at = summarize_retry_deferrals(inputs, state)
     persist_retry_cursor(inputs, state)
     active_but_merged, active_complete = probe_active_but_merged(inputs, state)
     return build_summary(

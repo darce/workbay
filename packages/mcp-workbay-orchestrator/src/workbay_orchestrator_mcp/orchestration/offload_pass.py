@@ -1169,7 +1169,7 @@ def _merge_pass_state(
     # never accepted as producer fields on a later invocation.
     payload.pop("administration", None)
     payload.pop("observed_execution", None)
-    for key in ("queue_intent", "queue_intent_committed", "queue_claim"):
+    for key in ("queue_intent", "queue_intent_committed", "queue_claim", "wave_submission"):
         payload.pop(key, None)
         if key in previous:
             payload[key] = previous[key]
@@ -1701,6 +1701,7 @@ _PREFLIGHT_RECORD_KEYS = frozenset(
         "completion_config",
         "queue_intent",
         "queue_intent_committed",
+        "wave_submission",
         "queue_claim",
     }
 )
@@ -1729,6 +1730,43 @@ def _zero_execution_tokens() -> dict[str, Any]:
 
 
 _DETACHED_PRE_MODEL_DEFER_REASONS = frozenset({"vm_admission_refused", "rescue_pending"})
+
+
+def _detached_refused_accounting(
+    job: Mapping[str, Any], pass_state: Mapping[str, Any], *, backend_id: str
+) -> dict[str, Any] | None:
+    """Zero-execution history for a detached submit refused before publication.
+
+    Only a ledger record verified by ``RemoteJobLedger.refused_without_unit``
+    qualifies. Any observed token usage, non-dict progress, or an unexplained
+    ``model_call_in_flight`` marker (wrong phase, missing timestamp, or started
+    after the job's ``intent_at``) returns ``None`` [SECD-05].
+    """
+    if not RemoteJobLedger.refused_without_unit(job):
+        return None
+    progress = pass_state.get("progress")
+    if progress is not None:
+        if not isinstance(progress, dict):
+            return None
+        observed = progress.get("observed_tokens")
+        if progress.get("tokens_observed") is True or (
+            observed is not None and (isinstance(observed, bool) or observed != 0)
+        ):
+            return None
+        in_flight = progress.get("model_call_in_flight")
+        if in_flight is not None:
+            if not isinstance(in_flight, dict) or in_flight.get("phase") != "execute":
+                return None
+            started_at = _history_timestamp(in_flight.get("started_at"))
+            intent_at = _history_timestamp(job.get("intent_at"))
+            if started_at is None or intent_at is None or started_at > intent_at:
+                return None
+    receipt = {**_zero_execution_receipt(), "backend_id": backend_id or None, "routing_effective": None}
+    return {
+        "dispatch_receipt": receipt,
+        "tokens": {**_zero_execution_tokens(), "cumulative_total": 0},
+        "model_dispatched": False,
+    }
 
 
 def _detached_pre_model_deferral_accounting(
@@ -1815,6 +1853,7 @@ def _preflight_terminal_with_history(
         return published
     if previous_record is not None and (
         previous_record.get("status") not in {*_PROCESS_OWNED_ACCEPTANCE_STATUSES, "running"}
+        or previous_record.get("wave_submission", True) is not True
         or previous_record.get("completion_config") is not None
         or previous_record.get("superseded_invocations")
         or not previous_record.keys() <= _PREFLIGHT_RECORD_KEYS | {"superseded_invocations"}
@@ -1849,6 +1888,8 @@ def write_pass_state(
     enqueue_intent: dict[str, Any] | None = None,
     queue_claim: str | None = None,
     abandonment_attempts: list[dict[str, Any]] | None = None,
+    wave_submission: bool = False,
+    require_lane_binding: bool = False,
 ) -> bool:
     """Publish one pass record under lane SH + per-pass EX (CON-11).
 
@@ -1977,12 +2018,14 @@ def write_pass_state(
                     # rebinding or index refresh for a consumed reservation.
                     return False
                 acceptance_owner = payload.get("acceptance_owner")
-                # A bare wave submission has no API invocation token or
-                # durable queue claim. Its executor lives in this process.
+                # Wave UUIDs are create-only. The process owns the acceptance
+                # even though each member now also has an invocation token.
+                if wave_submission and (previous_record is not None or invocation_token is None):
+                    return False
                 if (
                     previous_record is None
                     and enqueue_intent is None
-                    and invocation_token is None
+                    and (invocation_token is None or wave_submission)
                     and payload.get("status") == "submitted"
                     and payload.keys() == {"status", "task_ref", "lane_id"}
                 ):
@@ -1990,6 +2033,18 @@ def write_pass_state(
                 published = _merge_pass_state(
                     pass_id, payload, previous_record, invocation_token, hint, validated_completion, not path.exists()
                 )
+                if wave_submission:
+                    binding = published.get("lane_cycle_binding") or {}
+                    if require_lane_binding and not (
+                        binding.get("row_id")
+                        and binding.get("cycle_epoch") is not None
+                        and binding.get("worktree_path")
+                        and binding.get("branch")
+                        and binding.get("source_base_sha")
+                    ):
+                        # Never freeze an incomplete first binding into native history.
+                        return False
+                    published["wave_submission"] = True
                 published = _preflight_terminal_with_history(published, previous_record)
                 if not _custody_disposition_preserved(previous_record, published, previous_raw=previous_raw):
                     return False
@@ -2981,6 +3036,7 @@ def _stamp_detached_source_provenance(
     raw_payload["source_provenance"] = provenance
     if provenance.get("model_process_started") is not True:
         raw_payload["execution_failure"] = "model_process_not_started"
+
     return None
 
 
@@ -2997,7 +3053,6 @@ def _refuse_detached_result(result_payload: dict[str, Any], raw_payload: dict[st
     result_payload["blockers"] = blockers
 
 
-
 def _salvaged_detached_token_usage(
     paths: Mapping[str, Path], *, backend_id: Any, result_outcome: str
 ) -> dict[str, Any] | None:
@@ -3005,6 +3060,7 @@ def _salvaged_detached_token_usage(
 
     Never raises: a telemetry harvest must not cost the collection [AGT-10].
     """
+
     from workbay_orchestrator_mcp.orchestration.adapters import remote_exec  # noqa: PLC0415
 
     try:
@@ -3019,7 +3075,6 @@ def _salvaged_detached_token_usage(
     if usage is None:
         return None
     return {**usage, "result_outcome": result_outcome}
-
 
 
 def _record_refused_detached_spend(
@@ -8956,6 +9011,7 @@ def _unstarted_acceptance(record: dict[str, Any]) -> bool:
     # inputs. A queue claim, progress write or unknown field leaves history doubtful.
     return (
         record.get("status") in _PROCESS_OWNED_ACCEPTANCE_STATUSES
+        and record.get("wave_submission", True) is True
         and record.get("completion_config") is None
         and record.keys()
         <= {
@@ -8965,6 +9021,7 @@ def _unstarted_acceptance(record: dict[str, Any]) -> bool:
             "started_at",
             "session",
             "lane_cycle_binding",
+            "wave_submission",
             "invocation_token",
             "superseded_invocations",
             "completion_config",
@@ -13950,6 +14007,7 @@ def run_offload_pass_engine(
 
         if not publish_terminal():
             return result
+        _complete_start_without_lock(resolved_state_dir, run_ctx, result)
         if result.get("reason") == "abandoned_pass_question_count_unknown":
             unknown_pass_ids = result.get("abandoned_pass_question_count_unknown_pass_ids", ())
             if isinstance(unknown_pass_ids, (list, tuple)):
@@ -15291,6 +15349,7 @@ def run_offload_pass_engine(
                                 lane_id=lane_id,
                                 test_cmd=str(self_verify_result.get("command") or config.test_cmd),
                                 output_tail=str(self_verify_result.get("output_tail") or ""),
+                                self_verify_gate=_self_verify_gate_status(self_verify_result),
                             )
                             if _self_verify_is_inconclusive(self_verify_result):
                                 unrun_gate = True
@@ -15549,6 +15608,7 @@ def run_offload_pass_engine(
                         lane_id=lane_id,
                         test_cmd=str(self_verify_result.get("command") or config.test_cmd),
                         output_tail=str(self_verify_result.get("output_tail") or ""),
+                        self_verify_gate=_self_verify_gate_status(self_verify_result),
                     )
                     if _self_verify_is_inconclusive(self_verify_result):
                         outcome = "self_verify_inconclusive"
@@ -17742,8 +17802,13 @@ def _settle_detached_exit_reservation(
     collection: Mapping[str, Any],
     remainder: Mapping[str, Any],
     paths: Mapping[str, Path],
+    pre_model_proven: bool = False,
 ) -> dict[str, Any] | None:
     """Settle the begin phase's engine-owned reservation for a non-zero detached exit.
+
+    ``pre_model_proven`` is set only by a caller holding the exit-75 pre-model
+    proof (_detached_pre_model_deferral_accounting); without it the model-start
+    reading fails closed from the collected evidence.
 
     Returns the ``review_cycle`` terminal annotation, or None when this job has
     no engine-owned reservation to settle (a bare or shell-owned dispatch).
@@ -17752,7 +17817,121 @@ def _settle_detached_exit_reservation(
     ledger row. A replay of an already-settled exit is answered by the ledger's
     own idempotent ``replay`` (Canon v0.31.1 [RES-19], [DATA-14]).
     """
-    from .review_cycle_dispatch import _receipt_path, settle_actual  # noqa: PLC0415
+    return _settle_detached_engine_reservation(
+        worktree_path,
+        job_id,
+        model_started=False if pre_model_proven else _detached_exit_model_started(collection, remainder, paths),
+        refusal_reason=f"detached_exit_{vm_rc}",
+    )
+
+
+def _settlement_open(settlement: object) -> bool:
+    """True for a review-cycle settlement holding a retryable ledger_hold."""
+    return (
+        isinstance(settlement, dict)
+        and settlement.get("status") == "ledger_hold"
+        and settlement.get("reason") not in _DETACHED_EXIT_DETERMINISTIC_HOLDS
+    )
+
+
+def _typed_submit_refusal(reason: object) -> str | None:
+    """Return an allow-listed pre-model refusal reason, else None [SECD-05]."""
+    from . import pass_outcome_class  # noqa: PLC0415
+
+    if isinstance(reason, str) and reason in pass_outcome_class.REMOTE_PRE_MODEL_REFUSAL_REASONS:
+        return reason
+    return None
+
+
+def _complete_start_without_lock(state_dir: Path, run_ctx: Any, result: Mapping[str, Any]) -> None:
+    """Complete a settled refused start that holds no collection lock once its pass is durable."""
+    if run_ctx is None:
+        return
+    review_cycle = result.get("review_cycle")
+    settlement = review_cycle.get("settlement") if isinstance(review_cycle, Mapping) else None
+    if _settlement_open(settlement):
+        return
+    final = _safe_final_result(run_ctx)
+    raw_payload = final.get("raw_payload") if isinstance(final, Mapping) else None
+    unsent_job_id = raw_payload.get("unsent_job_id") if isinstance(raw_payload, Mapping) else None
+    if not isinstance(unsent_job_id, str) or not unsent_job_id:
+        return
+    ledger = RemoteJobLedger(Path(state_dir) / "remote-jobs")
+    try:
+        job = ledger.read_job(unsent_job_id)
+        if job.get("stage") == "done" and RemoteJobLedger.refused_without_lock(job):
+            ledger.mark_completed(unsent_job_id)
+    except (OSError, ValueError, RemoteJobLedgerError) as exc:
+        logger.warning(
+            "complete_start_without_lock_deferred job_id=%s error_type=%s",
+            unsent_job_id,
+            type(exc).__name__,
+        )
+
+
+def _settle_detached_refused_reservation(
+    worktree_path: Path, job_id: str, *, refusal_reason: str | None = None
+) -> dict[str, Any] | None:
+    """Settle a refused detached submit: native proof or typed refusal forgives, else charge."""
+    typed_reason = _typed_submit_refusal(refusal_reason)
+    return _settle_detached_engine_reservation(
+        worktree_path,
+        job_id,
+        model_started=False,
+        refusal_reason=typed_reason,
+        outcome="needs_guidance" if typed_reason is not None else "error",
+        accept_refusal_proof=True,
+    )
+
+
+def _settle_recorded_refusal(
+    worktree_path: Path,
+    job_id: str,
+    job: Mapping[str, Any],
+    recorded: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    """Repeat review-cycle settlement for an already-published refused submit [RES-19]."""
+    review_cycle = recorded.get("review_cycle")
+    observed = review_cycle.get("observed_execution") if isinstance(review_cycle, Mapping) else None
+    if isinstance(observed, (list, tuple)):
+        if job.get("submit_state") == "admission_refused":
+            observed_execution: object = [item for item in observed if item != "raw_model_or_job"]
+        else:
+            observed_execution = list(observed)
+    else:
+        observed_execution = observed
+    receipt = recorded.get("dispatch_receipt")
+    process_ran = isinstance(receipt, Mapping) and receipt.get("process_ran") is True
+    model_started = bool(observed_execution) or process_ran
+    return _settle_detached_engine_reservation(
+        worktree_path,
+        job_id,
+        model_started=model_started,
+        outcome=recorded["outcome"],
+        refusal_reason=recorded.get("reason"),
+        accept_refusal_proof=not model_started,
+    )
+
+
+def _settle_detached_engine_reservation(
+    worktree_path: Path,
+    job_id: str,
+    *,
+    model_started: bool,
+    refusal_reason: str | None,
+    outcome: str = "transport_failure",
+    accept_refusal_proof: bool = False,
+) -> dict[str, Any] | None:
+    """Settle this job's engine-owned begin reservation.
+
+    Shared by detached terminals that bypass the engine (a non-zero exit, a VM
+    admission deferral, a refused submit recovered after a crash). With
+    ``accept_refusal_proof``, verified native refusal evidence from
+    ``managed_refusal_evidence`` replaces ``outcome`` and ``refusal_reason``
+    and is returned as ``pre_dispatch_refusal``. Same return/raise contract as
+    _settle_detached_exit_reservation.
+    """
+    from .review_cycle_dispatch import _receipt_path, managed_refusal_evidence, settle_actual  # noqa: PLC0415
 
     path = _receipt_path(Path(worktree_path), job_id)
     try:
@@ -17773,14 +17952,20 @@ def _settle_detached_exit_reservation(
     ):
         # Not this engine's reservation: its own owner settles it.
         return None
+    pre_dispatch_refusal: dict[str, Any] | None = None
+    if accept_refusal_proof:
+        pre_dispatch_refusal = managed_refusal_evidence(Path(worktree_path), receipt)
+        if pre_dispatch_refusal is not None:
+            outcome = pre_dispatch_refusal["outcome"]
+            refusal_reason = pre_dispatch_refusal["reason"]
     settled = settle_actual(
         Path(worktree_path),
         identity,
-        outcome="transport_failure",
-        model_started=_detached_exit_model_started(collection, remainder, paths),
+        outcome=outcome,
+        model_started=model_started,
         judgment=False,
         commit_landed=False,
-        refusal_reason=f"detached_exit_{vm_rc}",
+        refusal_reason=refusal_reason,
     )
     if settled.status != "settled" and not (
         settled.status == "ledger_hold" and settled.reason in _DETACHED_EXIT_DETERMINISTIC_HOLDS
@@ -17788,7 +17973,11 @@ def _settle_detached_exit_reservation(
         raise ValueError(f"detached_exit_settlement_{settled.status}:{settled.reason}")
     # A deterministic refusal cannot change on retry: publish it on the terminal
     # result (as the attached engine does) instead of retaining custody for it.
-    return {"reservation": decision, "settlement": asdict(settled)}
+    return {
+        "reservation": decision,
+        "settlement": asdict(settled),
+        **({"pre_dispatch_refusal": pre_dispatch_refusal} if pre_dispatch_refusal is not None else {}),
+    }
 
 
 def _first_publication_terminal_history(
@@ -18000,8 +18189,30 @@ def _complete_remote_pass_owned(
         }
     persisted_selection_mapping = persisted_selection.to_mapping()
 
+    def refused_submit_hold(reason: str, detail: str, **extra: Any) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "terminal": False,
+            "status": "running",
+            "outcome": OffloadOutcome.REMOTE_JOB_PENDING.value,
+            "reason": reason,
+            "job_id": job_id,
+            "attempt": attempt,
+            "pass_id": pass_id,
+            "task_ref": task_ref,
+            "lane_id": lane_id,
+            "summary": detail,
+            "error": detail,
+            **extra,
+        }
+
     def persist_terminal(
-        result: dict[str, Any], *, publish: bool = True, retain_custody: bool = False, from_engine: bool = False
+        result: dict[str, Any],
+        *,
+        publish: bool = True,
+        retain_custody: bool = False,
+        from_engine: bool = False,
+        submit_explains_call: bool = False,
     ) -> dict[str, Any]:
         _completion_remaining()
         terminal = {
@@ -18017,6 +18228,11 @@ def _complete_remote_pass_owned(
             "remote_exec_selection": persisted_selection_mapping,
         }
         latest_pass_state = read_pass_state(resolved_state_dir, pass_id, strict=True) or pass_state
+        if submit_explains_call and latest_pass_state.get("progress") != pass_state.get("progress"):
+            return refused_submit_hold(
+                "detached_refused_submit_contradicted",
+                "Detached pass progress changed during refused-submit settlement.",
+            )
         if publish and "production_history" not in terminal and not is_review_gate:
             # A terminal that bypassed the engine (error, lost, deferred or exhausted
             # custody) must not drop the original open prepare; project it typed.
@@ -18048,8 +18264,12 @@ def _complete_remote_pass_owned(
             ):
                 # Retain the engine's durable history assessment while adding collection metadata.
                 stored_result = {**terminal, "history_complete": None}
+            cleared_progress: dict[str, Any] = {}
+            if submit_explains_call and isinstance(latest_pass_state.get("progress"), dict):
+                cleared_progress = {"progress": {**latest_pass_state["progress"], "model_call_in_flight": None}}
             terminal_pass_state = {
                 **latest_pass_state,
+                **cleared_progress,
                 "status": "done",
                 "task_ref": task_ref,
                 "lane_id": lane_id,
@@ -18067,7 +18287,7 @@ def _complete_remote_pass_owned(
                 resolved_state_dir,
                 pass_id,
                 terminal_pass_state,
-                expected_record=latest_pass_state if from_engine else None,
+                expected_record=latest_pass_state if (from_engine or submit_explains_call) else None,
             ):
                 # A refused publication is still open custody. In particular,
                 # the reconciler must release, rather than finalize, its claim.
@@ -18259,6 +18479,13 @@ def _complete_remote_pass_owned(
             }
         pass_state = reopened
         recorded_result = pass_state.get("result")
+    worktree_text = pass_state.get("worktree_path")
+    completion_config = pass_state.get("completion_config")
+    worktree_path = (
+        Path(worktree_text).expanduser().resolve() if isinstance(worktree_text, str) and worktree_text else root
+    )
+    worktree_missing = not isinstance(worktree_text, str) or not worktree_text or not worktree_path.is_dir()
+    observation_cwd = root if worktree_missing else worktree_path
     if (
         pass_state.get("status") == "done"
         and isinstance(recorded_result, dict)
@@ -18278,11 +18505,47 @@ def _complete_remote_pass_owned(
                     terminal, task_ref=task_ref, lane_id=lane_id, pass_id=pass_id, job_id=job_id
                 )
 
+            def settle_published_refusal(recorded: dict[str, Any]) -> dict[str, Any]:
+                if job.get("submit_state") not in {"refused", "admission_refused"} or job.get("unit") is not None:
+                    return view(persist_terminal(recorded))
+                job_hold = job.get("custody_hold")
+                if job_hold is not None and (not isinstance(job_hold, Mapping) or job_hold.get("active") is not False):
+                    return refused_submit_hold(
+                        "detached_refused_submit_contradicted",
+                        "Detached refused submit has an active custody hold and cannot be completed.",
+                    )
+                review_cycle = recorded.get("review_cycle")
+                settlement = review_cycle.get("settlement") if isinstance(review_cycle, Mapping) else None
+                if not _settlement_open(settlement):
+                    return view(persist_terminal(recorded))
+                try:
+                    settled = _settle_recorded_refusal(observation_cwd, job_id, job, recorded)
+                except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+                    return refused_submit_hold(
+                        "detached_collection_retryable",
+                        f"Detached refused submit settlement is pending ({type(exc).__name__}: {exc}).",
+                        settlement_hold="detached_refused_submit_settlement_hold",
+                    )
+                if settled is None:
+                    return refused_submit_hold(
+                        "detached_collection_retryable",
+                        "Detached refused submit settlement receipt is unavailable.",
+                        settlement_hold="detached_refused_submit_settlement_hold",
+                    )
+                updated = {**recorded, "review_cycle": {**review_cycle, **settled}}
+                proof = settled.get("pre_dispatch_refusal")
+                if isinstance(proof, dict):
+                    updated["worker_outcome"] = recorded.get("worker_outcome", recorded.get("outcome"))
+                    updated["outcome"] = proof["outcome"]
+                    updated["reason"] = proof["reason"]
+                    updated["pre_dispatch_refusal"] = proof
+                return view(persist_terminal(updated))
+
             if job.get("stage") == "completed":
                 return view(approved if approved is not None else recorded_result)
             if approved is not None:
                 return view(persist_terminal(approved, publish=False))
-            return view(persist_terminal(dict(recorded_result)))
+            return settle_published_refusal(dict(recorded_result))
     reharvest_open = _reharvest_open(pass_state, job_id)
     if job.get("stage") == "completed" and not reharvest_open and not resume_custody and not retry_terminal_rescue:
         return {
@@ -18302,13 +18565,6 @@ def _complete_remote_pass_owned(
             "findings": [],
         }
 
-    worktree_text = pass_state.get("worktree_path")
-    completion_config = pass_state.get("completion_config")
-    worktree_path = (
-        Path(worktree_text).expanduser().resolve() if isinstance(worktree_text, str) and worktree_text else root
-    )
-    worktree_missing = not isinstance(worktree_text, str) or not worktree_text or not worktree_path.is_dir()
-    observation_cwd = root if worktree_missing else worktree_path
     env = {**os.environ, **identity.to_env(), "WORKBAY_HANDOFF_STATE_DIR": str(resolved_state_dir)}
     pinned_base = completion_config.get("start_head_ref") if isinstance(completion_config, dict) else None
     pinned_tree = ""
@@ -18333,6 +18589,72 @@ def _complete_remote_pass_owned(
             "lane_id": lane_id,
             "summary": "Detached job recovery is waiting for its original transport identity.",
         }
+
+    reservation_linked = any(
+        pass_state.get(k) for k in ("review_cycle_dispatch_id", "review_cycle_subject_branch", "review_cycle")
+    )
+
+    def settle_reservation(settle: Callable[[], dict[str, Any] | None]) -> dict[str, Any] | None:
+        if not reservation_linked and not (observation_cwd / ".git").exists():
+            return None
+        settled = settle()
+        if reservation_linked and settled is None:
+            raise ValueError("detached_settlement_authority_missing")
+        return settled
+
+    def settle_refused(record: dict[str, Any]) -> dict[str, Any]:
+        accounting = _detached_refused_accounting(record, pass_state, backend_id=str(spec.get("backend") or ""))
+        if accounting is None:
+            return refused_submit_hold(
+                "detached_refused_submit_contradicted",
+                "Detached refused submit cannot be settled because ledger or pass evidence contradicts zero execution.",
+            )
+        typed = _typed_submit_refusal(record.get("refusal_reason"))
+        try:
+            settlement = settle_reservation(
+                lambda: _settle_detached_refused_reservation(observation_cwd, job_id, refusal_reason=typed)
+            )
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+            return refused_submit_hold(
+                "detached_collection_retryable",
+                f"Detached refused submit settlement is pending ({type(exc).__name__}: {exc}).",
+                settlement_hold="detached_refused_submit_settlement_hold",
+            )
+        proof = settlement.get("pre_dispatch_refusal") if isinstance(settlement, dict) else None
+        if isinstance(proof, dict):
+            outcome, reason = proof["outcome"], proof["reason"]
+            summary = f"Detached submit was refused before publication ({reason}); nothing ran."
+        elif typed is not None:
+            outcome, reason = "needs_guidance", typed
+            summary = f"Detached submit was refused before publication ({reason}); nothing ran."
+        else:
+            outcome, reason = "error", "error"
+            summary = (
+                f"Detached submit was refused before publication (rc={record.get('rc')}); "
+                "settled without native refusal proof."
+            )
+        return persist_terminal(
+            {
+                "ok": False,
+                "outcome": outcome,
+                "reason": reason,
+                "failed_stage": "execute",
+                "summary": summary,
+                "error": summary,
+                "commit_landed": False,
+                "work_status": "not_landed",
+                "ceremony_status": "not_attempted",
+                "findings": [],
+                "producer_question_count": 0,
+                **accounting,
+                **({"pre_dispatch_refusal": proof} if isinstance(proof, dict) else {}),
+                **({"review_cycle": settlement} if settlement is not None else {}),
+            },
+            submit_explains_call=True,
+        )
+
+    if stage == "done" and job.get("submit_state") == "refused" and not (reharvest_open or retry_terminal_rescue):
+        return settle_refused(job)
 
     if retry_terminal_rescue:
         fence = {"task_ref": task_ref, "lane_id": lane_id, "job_id": job_id, "attempt": attempt}
@@ -18613,6 +18935,31 @@ def _complete_remote_pass_owned(
         defer_reason = job.get("defer_reason")
         defer_reason = defer_reason or "vm_admission_refused"
         summary = admission_defer_summary(str(spec.get("backend") or "remote"), defer_reason)
+        # The begin reservation must not stay pending and hold the subject
+        # (job j4d9174ef531e0b0fb2b3). A proven pre-model deferral settles as an
+        # infra stop; without that proof the shared helper fails closed.
+        try:
+            deferral_settlement = settle_reservation(
+                lambda: _settle_detached_exit_reservation(
+                    worktree_path, job_id, vm_rc=vm_rc, collection={}, remainder={}, paths={},
+                    pre_model_proven=bool(pre_model_accounting),
+                )
+            )
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+            return {
+                "ok": True,
+                "terminal": False,
+                "status": "running",
+                "outcome": OffloadOutcome.REMOTE_JOB_PENDING.value,
+                "reason": "detached_collection_retryable",
+                "settlement_hold": "detached_exit_settlement_hold",
+                "job_id": job_id,
+                "attempt": attempt,
+                "pass_id": pass_id,
+                "task_ref": task_ref,
+                "lane_id": lane_id,
+                "summary": f"Detached deferral settlement is pending ({type(exc).__name__}: {exc}).",
+            }
         return persist_terminal(
             {
                 "ok": False,
@@ -18626,6 +18973,7 @@ def _complete_remote_pass_owned(
                 "ceremony_status": "not_attempted",
                 "findings": [],
                 **pre_model_accounting,
+                **({"review_cycle": deferral_settlement} if deferral_settlement is not None else {}),
             }
         )
 

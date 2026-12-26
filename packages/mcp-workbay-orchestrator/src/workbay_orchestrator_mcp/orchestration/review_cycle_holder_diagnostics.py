@@ -10,6 +10,13 @@ from copy import deepcopy
 from hashlib import sha256
 from typing import Any
 
+from .review_artifact_provenance import (
+    LIVE_WRITER_RECOVERY_ACTION,
+    REVIEW_PROOF_PREFIX,
+    REVIEW_PROOF_RECOVERY_ACTION,
+    REVIEW_SCOPE_RECOVERY_ACTION,
+)
+
 _IDENTITY_FIELDS = ("dispatch_id", "lane_id", "task_ref", "source_branch", "subject_branch", "receipt")
 _MAX_PAGE_SIZE = 50
 _CURSOR = re.compile(r"v1\.([0-9a-f]{64})\.([1-9][0-9]{0,18})")
@@ -19,9 +26,16 @@ _ACTIONS = {
     "missing_incoming_scope": "Provide the incoming task's authorized scope and rerun subject resolution.",
     "evidence_unavailable": "Check access to the recorded holder evidence and rerun subject resolution.",
 }
+_PROVENANCE_CODES = {
+    "unproven_review_artifact_provenance": "overlap",
+    "review_artifact_tampered": "overlap",
+    "live_writer_review_overlap": "overlap",
+    "review_scope_evidence_unavailable": "evidence_unavailable",
+}
 _CODE_ALIASES = {
     "holder_scope_overlap": "overlap",
     "incoming_scope_missing": "missing_incoming_scope",
+    "incoming_scope_unknown": "missing_incoming_scope",
     "holder_evidence_unavailable": "evidence_unavailable",
     "holder_custody_unavailable": "evidence_unavailable",
     "review_cycle_holder_release_ledger_unavailable": "evidence_unavailable",
@@ -29,6 +43,7 @@ _CODE_ALIASES = {
     "paths_overlap": "overlap",
     "holder_tip_unreadable": "evidence_unavailable",
     "integration_unreadable": "evidence_unavailable",
+    **_PROVENANCE_CODES,
 }
 #: Hold-walk phases timed by ``review_cycle_hold_cache.HoldWalkPhaseTimer``.
 PHASE_TIMING_PHASES = ("registry", "holders", "tombstone_index", "git_diff", "lineage")
@@ -46,8 +61,35 @@ def _blocker(row: Mapping[str, Any]) -> str:
         if isinstance(signal, str):
             blocker = _CODE_ALIASES.get(signal, signal)
             if blocker in _ACTIONS:
+                if signal in _PROVENANCE_CODES and blocker == "overlap" and row.get("blocks") == "unknown":
+                    return "evidence_unavailable"
                 return blocker
     return "unknown"
+
+
+def _next_action(row: Mapping[str, Any], blocker: str) -> str:
+    missing = row.get("missing_proof")
+    provenance = (
+        bool(row.get("unproven_review_overlap_paths"))
+        or (isinstance(missing, str) and missing.startswith(REVIEW_PROOF_PREFIX))
+        or any(isinstance(code, str) and code in _PROVENANCE_CODES for code in (row.get("holder_code"), row.get("reason")))
+    )
+    if not provenance:
+        return _ACTIONS[blocker]
+
+    action = row.get("next_action")
+    if not isinstance(action, str) or not action:
+        if row.get("blocks") == "unknown" or blocker == "evidence_unavailable":
+            action = REVIEW_SCOPE_RECOVERY_ACTION
+        elif "live_writer_review_overlap" in (row.get("holder_code"), row.get("reason")):
+            action = LIVE_WRITER_RECOVERY_ACTION
+        elif row.get("reason") == "paths_overlap":
+            action = _ACTIONS[blocker]
+        else:
+            action = REVIEW_PROOF_RECOVERY_ACTION
+    if isinstance(missing, str) and missing and missing not in action:
+        action = f"{action} Missing proof is {missing}."
+    return action
 
 
 def _phase_timings(metrics: Mapping[str, Any]) -> dict[str, float | int]:
@@ -134,7 +176,7 @@ def format_holder_diagnostics(
 
     end = min(offset + limit, total)
     holders = [
-        dict(deepcopy(dict(row)), blocker=blocker, next_action=_ACTIONS[blocker])
+        dict(deepcopy(dict(row)), blocker=blocker, next_action=_next_action(row, blocker))
         for _, _, blocker, row in ordered[offset:end]
     ]
     result = {

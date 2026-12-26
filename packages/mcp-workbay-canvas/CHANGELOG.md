@@ -3,6 +3,11 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.1.57] — 2026-12-25
+
+### Changed
+- Synchronized `mcp-workbay-handoff>=0.3.71` and `mcp-workbay-orchestrator>=0.3.75` floors for WorkBay `v0.2.10`.
+
 ## [0.1.56] — 2026-12-15
 
 ### Changed

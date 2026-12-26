@@ -20,6 +20,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Mapping
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
@@ -683,6 +684,43 @@ def _registered_lane_rows() -> list[dict[str, Any]]:
     return [dict(row) for row in rows if isinstance(row, Mapping)]
 
 
+def _archive_connection():
+    """A read-only connection to the handoff database that holds both lane partitions."""
+
+    from workbay_handoff_mcp.runtime import get_runtime_config
+    from workbay_handoff_mcp.shared_schema import connect_handoff_db
+
+    return connect_handoff_db(get_runtime_config().db_path, read_only=True, existing_only=True)
+
+
+def _registered_lane_present(task_ref: str, lane_id: str) -> bool | None:
+    """Whether either lane partition names this task and lane; None when unreadable.
+
+    A database without the archive table has no archived row.
+    """
+
+    from contextlib import closing
+
+    try:
+        from workbay_handoff_mcp.lane_archival import archive_table_exists
+
+        with closing(_archive_connection()) as conn:
+            # Keep the hot and archive reads, including table existence, on one
+            # snapshot across a concurrent archive or restore [CON-05].
+            conn.execute("BEGIN")
+            if conn.execute(
+                "SELECT 1 FROM worktree_lanes WHERE task_ref=? AND lane_id=? LIMIT 1", (task_ref, lane_id)
+            ).fetchone() is not None:
+                return True
+            if not archive_table_exists(conn):
+                return False
+            return conn.execute(
+                "SELECT 1 FROM worktree_lanes_archive WHERE task_ref=? AND lane_id=? LIMIT 1", (task_ref, lane_id)
+            ).fetchone() is not None
+    except Exception:
+        return None
+
+
 def _budgeted_remote_runner(root: Path, deadline: float):
     def run(script: str, *, timeout: float | None = None) -> Any:
         remaining = deadline - _monotonic()
@@ -835,6 +873,24 @@ def _remote_reap_result(
         return {"ok": True, "status": "complete", "reason": "local_backend"}
 
     from . import remote_sandbox_reap
+    from .branch_reclaim_delete import _DEFAULT_INTEGRATION_REF
+
+    integration_ref = identity["integration_ref"]
+    integration_branch = f"refs/heads/{integration_ref.removeprefix('refs/heads/')}"
+    # A current landed owner already proved the receipt in _cleanup_remote_owner_refusal.
+    # After archival that proof is missing, so a feature integration target must
+    # prove containment before the remote marker or reap [SECD-05].
+    if integration_branch != _DEFAULT_INTEGRATION_REF and not any(
+        row.get("task_ref") == task_ref
+        and row.get("lane_id") == lane_id
+        and row.get("status") in {"merged", "closed"}
+        for row in rows
+    ):
+        refusal = _retired_ancestry_refusal(
+            root, expected_tip, landing_commit, integration_ref, lane_branch=branch
+        )
+        if refusal is not None:
+            return {"ok": False, "status": "pending", "reason": f"cleanup_lane_owner_probe_failed:{refusal}"}
 
     remote_runner = _budgeted_remote_runner(root, deadline)
     marker = remote_sandbox_reap.write_merged_marker(
@@ -923,6 +979,21 @@ def _cleanup_age_seconds(intent: Mapping[str, Any], now_seconds: float) -> float
     return max(0.0, now_seconds - created_ns / 1_000_000_000)
 
 
+def _exact_ref_absent(root: Path, ref_name: str) -> bool:
+    """True only when Git proves the branch ref itself does not exist.
+
+    A ref whose object cannot be read is present, and a probe error is unknown.
+    """
+
+    from .branch_reclaim_delete import _ref_absence_refusal
+
+    ref = ref_name if ref_name.startswith("refs/heads/") else f"refs/heads/{ref_name}"
+    try:
+        return _ref_absence_refusal(root, ref) == ""
+    except Exception:
+        return False
+
+
 def _commit_for_ref(root: Path, ref_name: str, *, error_prefix: str) -> tuple[str | None, str | None]:
     from workbay_handoff_mcp.shared_write_context import assert_no_write_lock_held
 
@@ -948,8 +1019,56 @@ def _commit_for_ref(root: Path, ref_name: str, *, error_prefix: str) -> tuple[st
     return output, None
 
 
-def _retired_ancestry_refusal(root: Path, tip: object, landing: object, integration_ref: str) -> str | None:
-    """Prove full commit identities and tip <= landing <= the current integration tip."""
+def _landed_on_other_branch(root: Path, landing: str, *, excluded: set[str]) -> str | None:
+    """The tip of the repository's main integration branch, outside ``excluded``, if it contains ``landing``.
+
+    Only the main integration branch stays; a temporary review branch that also
+    contains the landing may be deleted later, so it is never a replacement.
+    """
+
+    from .branch_reclaim_delete import _DEFAULT_INTEGRATION_REF
+
+    if _DEFAULT_INTEGRATION_REF in excluded:
+        return None
+    try:
+        proc = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(root),
+                "for-each-ref",
+                "--contains",
+                landing,
+                "--format=%(refname)%00%(objectname)",
+                _DEFAULT_INTEGRATION_REF,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+            stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    for line in proc.stdout.splitlines():
+        ref, _, sha = line.partition("\0")
+        if ref == _DEFAULT_INTEGRATION_REF and _FULL_SHA.fullmatch(sha) is not None:
+            return sha
+    return None
+
+
+def _retired_ancestry_refusal(
+    root: Path, tip: object, landing: object, integration_ref: str, *, lane_branch: object = None
+) -> str | None:
+    """Prove full commit identities and tip <= landing <= the current integration tip.
+
+    A deleted integration branch (itself a landed feature branch) may be replaced
+    only by the repository's main integration branch when it contains the landing
+    commit and is not the lane's own branch; tip <= landing is still proven. The
+    integration ref must itself be proven absent, not merely unreadable.
+    """
 
     from workbay_handoff_mcp.git_merge import is_ancestor_in_repo
     from workbay_handoff_mcp.shared_write_context import assert_no_write_lock_held
@@ -963,6 +1082,15 @@ def _retired_ancestry_refusal(root: Path, tip: object, landing: object, integrat
     ):
         return "retirement_commit_invalid"
     integration, error = _commit_for_ref(root, integration_ref, error_prefix="integration_tip")
+    if error == "integration_tip_absent" and not _exact_ref_absent(root, integration_ref):
+        error = "integration_tip_probe_failed"
+    if error == "integration_tip_absent":
+        excluded = {f"refs/heads/{integration_ref.removeprefix('refs/heads/')}"}
+        if isinstance(lane_branch, str) and lane_branch.strip():
+            excluded.add(f"refs/heads/{lane_branch.strip().removeprefix('refs/heads/')}")
+        other = _landed_on_other_branch(root, landing, excluded=excluded)
+        if other is not None:
+            integration, error = other, None
     if error is not None or integration is None:
         return f"retirement_git_probe_failed:{error}"
     try:
@@ -989,6 +1117,143 @@ def _retired_ancestry_refusal(root: Path, tip: object, landing: object, integrat
     return None
 
 
+def _commits_proven_absent(root: Path, shas: tuple[str, ...]) -> bool | None:
+    """True only when a healthy, complete repository reports every object missing.
+
+    False when any object exists. None (unknown) when git errors, times out, or
+    the repository is shallow, partial, has a promisor remote or an unreadable
+    alternate, has no resolvable HEAD, or the probe reports any diagnostic
+    [SECD-05, RES-02].
+    """
+
+    from workbay_handoff_mcp.shared_write_context import assert_no_write_lock_held
+
+    assert_no_write_lock_held("subprocess")
+    if any(not isinstance(sha, str) or _FULL_SHA.fullmatch(sha) is None for sha in shas):
+        return None
+
+    env = {**os.environ, "GIT_NO_LAZY_FETCH": "1"}
+
+    def git(*args: str, stdin: str = "") -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["git", "-C", str(root), *args],
+            input=stdin,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+            env=env,
+        )
+
+    try:
+        health = git("rev-parse", "--is-shallow-repository", "--verify", "--quiet", "HEAD^{commit}")
+        state = health.stdout.split() if isinstance(health.stdout, str) else []
+        if health.returncode != 0 or len(state) != 2 or state[0] != "false" or _FULL_SHA.fullmatch(state[1]) is None:
+            return None
+        partial = git("config", "--get", "extensions.partialClone")
+        if partial.returncode != 1:
+            return None
+        # A promisor remote without extensions.partialClone still answers "missing".
+        promisor = git("config", "--get-regexp", r"^remote\..*\.promisor$")
+        if promisor.returncode != 1:
+            return None
+        if not _alternates_readable(git):
+            return None
+        listed = git("cat-file", "--batch-check", stdin="".join(f"{sha}\n" for sha in shas))
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    lines = listed.stdout.splitlines() if isinstance(listed.stdout, str) else []
+    if listed.returncode != 0 or len(lines) != len(shas) or (listed.stderr or "") != "":
+        return None
+    present = False
+    for sha, line in zip(shas, lines, strict=True):
+        fields = line.split()
+        if fields == [sha, "missing"]:
+            continue
+        if len(fields) != 3 or fields[0] != sha:
+            return None
+        present = True
+    return not present
+
+
+def _alternates_readable(git: Callable[..., subprocess.CompletedProcess[str]]) -> bool:
+    """Every alternate object store of the repository is a readable directory."""
+
+    located = git("rev-parse", "--path-format=absolute", "--git-path", "objects/info/alternates")
+    path_text = located.stdout.strip() if isinstance(located.stdout, str) else ""
+    if located.returncode != 0 or not path_text:
+        return False
+    alternates = Path(path_text)
+    try:
+        text = alternates.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return True
+    except (OSError, UnicodeDecodeError):
+        return False
+    objects = alternates.parent.parent
+    for line in text.splitlines():
+        entry = line.strip()
+        if not entry or entry.startswith("#"):
+            continue
+        if entry.startswith('"'):
+            return False
+        store = Path(entry) if os.path.isabs(entry) else objects / entry
+        try:
+            if not store.is_dir() or not os.access(store, os.R_OK | os.X_OK):
+                return False
+        except OSError:
+            return False
+    return True
+
+
+def _intent_names_nothing(repo: Path, intent: Mapping[str, Any]) -> bool:
+    """A local-pending record whose branch, worktree, registry row and both commits are proven absent."""
+
+    identity = intent["identity"]
+    snapshot = intent["lane_row"]
+    branch = snapshot.get("branch")
+    if isinstance(branch, str) and branch.strip():
+        _, branch_error = _commit_for_ref(repo, branch.strip(), error_prefix="predecessor_branch")
+        if branch_error != "predecessor_branch_absent" or not _exact_ref_absent(repo, branch.strip()):
+            return False
+    worktree = snapshot.get("worktree_path")
+    if isinstance(worktree, str) and worktree.strip():
+        try:
+            Path(worktree).expanduser().lstat()
+        except FileNotFoundError:
+            pass
+        except (OSError, RuntimeError, ValueError):
+            return False
+        else:
+            return False
+    from . import worktree_tombstone
+
+    try:
+        if worktree_tombstone.has_pending_landing_retirement(repo, intent):
+            return False
+    except Exception:
+        return False
+    # A row in either registry partition still names this landing [SECD-05].
+    if _registered_lane_present(identity["task_ref"], identity["lane_id"]) is not False:
+        return False
+    return _commits_proven_absent(repo, (identity["expected_tip"], identity["landing_commit"])) is True
+
+
+def _current_reclaim_fence_clear(identity: Mapping[str, Any]) -> bool | None:
+    """True only when this landing's current registry row exists and holds no reclaim fence."""
+
+    try:
+        rows = _registered_lane_rows()
+    except Exception:
+        return None
+    current = [
+        row for row in rows if row.get("task_ref") == identity["task_ref"] and row.get("lane_id") == identity["lane_id"]
+    ]
+    if not current or any("reclaim_fence" not in row for row in current):
+        return None
+    return all(row["reclaim_fence"] is None for row in current)
+
+
 def settle_retired_local_intent(root: Path | str, intent: Mapping[str, Any]) -> tuple[dict[str, Any], str | None, bool]:
     """Settle only freshly proven retirement; return the intent, refusal and contention.
 
@@ -1010,17 +1275,42 @@ def settle_retired_local_intent(root: Path | str, intent: Mapping[str, Any]) -> 
         )
         return refreshed, reason, contended
 
+    def unless_names_nothing(answer: str) -> tuple[dict[str, Any], str | None, bool]:
+        # A record that names nothing in this repository can never settle or
+        # replay: end both halves in one durable write. Unknown keeps ``answer``.
+        if not _intent_names_nothing(repo, intent):
+            return dict(intent), answer, False
+        reason = "cleanup_intent_commits_absent"
+        remote = (
+            {"remote_status": "refused", "remote_result": _remote_blocked_by_local_error("refused", reason)}
+            if intent.get("remote_status") == "pending"
+            else {}
+        )
+        refreshed, contended = _save_cleanup_replay(
+            root,
+            intent,
+            local_status="refused",
+            local_result={"ok": False, "status": "refused", "reason": reason},
+            last_error=reason,
+            next_attempt_at=None,
+            **remote,
+        )
+        return refreshed, reason, contended
+
     branch = snapshot.get("branch")
     if not isinstance(branch, str) or not branch.strip():
-        return dict(intent), "predecessor_branch_missing", False
+        return unless_names_nothing("predecessor_branch_missing")
     worktree = snapshot.get("worktree_path")
     if not isinstance(worktree, str) or not worktree.strip():
-        return dict(intent), "predecessor_worktree_path_missing", False
+        return unless_names_nothing("predecessor_worktree_path_missing")
     _, branch_error = _commit_for_ref(repo, branch, error_prefix="predecessor_branch")
     if branch_error != "predecessor_branch_absent":
         if branch_error is not None:
             return probe_failed(branch_error)
         return dict(intent), "predecessor_branch_present", False
+    if not _exact_ref_absent(repo, branch):
+        # The ref exists but its object cannot be read: not an absence [SECD-05].
+        return probe_failed("predecessor_branch_probe_failed:ref_unproven_absent")
     try:
         path = Path(worktree).expanduser()
         if path.exists() or path.is_symlink():
@@ -1029,9 +1319,14 @@ def settle_retired_local_intent(root: Path | str, intent: Mapping[str, Any]) -> 
         return probe_failed(f"predecessor_worktree_probe_failed:{type(exc).__name__}")
     from . import worktree_tombstone
 
+    # A removal record whose paths and branch are all proven gone has nothing
+    # left to remove; it is retired with this settlement, after the checks below.
+    vanished_tombstone = False
     try:
         if worktree_tombstone.has_pending_landing_retirement(repo, intent):
-            return dict(intent), "landing_tombstone_pending", False
+            if not worktree_tombstone.vanished_landing_retirement(repo, intent):
+                return dict(intent), "landing_tombstone_pending", False
+            vanished_tombstone = True
     except (CleanupIntentError, OSError, subprocess.TimeoutExpired, ValueError):
         return dict(intent), "tombstone_guard_unavailable", False
     try:
@@ -1047,7 +1342,7 @@ def settle_retired_local_intent(root: Path | str, intent: Mapping[str, Any]) -> 
         None,
     )
     if row is None:
-        return dict(intent), "predecessor_registry_row_missing", False
+        return unless_names_nothing("predecessor_registry_row_missing")
     if row.get("status") not in {"merged", "closed"}:
         return dict(intent), "cleanup_lane_owner_nonterminal", False
     refusal = _retired_ancestry_refusal(
@@ -1055,19 +1350,43 @@ def settle_retired_local_intent(root: Path | str, intent: Mapping[str, Any]) -> 
         identity["expected_tip"],
         identity["landing_commit"],
         identity["integration_ref"],
+        lane_branch=branch,
     )
     if refusal is not None:
         if "probe_failed" in refusal:
             return probe_failed(refusal)
         return dict(intent), refusal, False
-    refreshed, contended = _save_cleanup_replay(
-        root,
-        intent,
-        local_status="complete",
-        local_result={"ok": True, "status": "complete", "outcome": "skipped", "reason": "predecessor_already_retired"},
-        last_error=None,
-        next_attempt_at=None,
-    )
+    with ExitStack() as locks:
+        if vanished_tombstone:
+            from .. import lane_reaping
+
+            # Exclude new reclaim claims from the final row read through
+            # retirement. A worker may hold this lock before setting its fence.
+            lane_reaping._assert_no_reaper_write_lock(reason="fcntl.flock")
+            try:
+                _, held = lane_reaping._acquire_reclaim_fence_lock(
+                    lane_reaping._reclaim_fence_lock_path(identity["task_ref"], identity["lane_id"])
+                )
+            except Exception:
+                return dict(intent), "landing_tombstone_reclaim_fence_unproven", False
+            if held is None:
+                return dict(intent), "landing_tombstone_reclaim_fence_unproven", False
+            locks.callback(lane_reaping._close_reclaim_fence_lock, held.descriptor)
+            # A fenced or unreadable current row keeps the removal record [DATA-14].
+            if _current_reclaim_fence_clear(identity) is not True:
+                return dict(intent), "landing_tombstone_reclaim_fence_unproven", False
+            # A crash after removing the record leaves only ordinary settlement,
+            # which the next drain proves again from scratch.
+            if not worktree_tombstone.vanished_landing_retirement(repo, intent, retire=True):
+                return dict(intent), "landing_tombstone_pending", False
+        refreshed, contended = _save_cleanup_replay(
+            root,
+            intent,
+            local_status="complete",
+            local_result={"ok": True, "status": "complete", "outcome": "skipped", "reason": "predecessor_already_retired"},
+            last_error=None,
+            next_attempt_at=None,
+        )
     reason = None if refreshed.get("local_status") == "complete" else "predecessor_settlement_contended"
     return refreshed, reason, contended
 
@@ -1138,6 +1457,7 @@ def _cleanup_remote_owner_refusal(
                 tip,
                 landing,
                 identity["integration_ref"],
+                lane_branch=snapshot_branch,
             )
             if refusal is not None:
                 if (
@@ -1266,6 +1586,7 @@ def drain_pending_cleanup_intents(
         "still_pending": len(pending_records),
         "local_completed": 0,
         "settled_retired": 0,
+        "settlement_holds": [],
         "local_still_pending": sum(1 for item in pending_records if item.get("local_status") == "pending"),
         "skipped_not_due": 0,
         "skipped_budget": 0,
@@ -1292,10 +1613,20 @@ def drain_pending_cleanup_intents(
     def settle(intent: Mapping[str, Any]) -> None:
         if _monotonic() >= deadline:
             return
-        refreshed, _, contended = settle_retired_local_intent(root, intent)
+        refreshed, reason, contended = settle_retired_local_intent(root, intent)
         latest[str(intent["intent_id"])] = refreshed
         result["contended"] += int(contended)
         result["settled_retired"] += int(refreshed.get("local_status") == "complete")
+        # Report the current hold while preserving both cleanup journals.
+        if reason == "landing_tombstone_reclaim_fence_unproven":
+            result["settlement_holds"].append(
+                {
+                    "intent_id": intent["intent_id"],
+                    "task_ref": intent["identity"]["task_ref"],
+                    "lane": intent["identity"]["lane_id"],
+                    "reason": reason,
+                }
+            )
 
     for intent in pending_records:
         age_seconds = _cleanup_age_seconds(intent, now_seconds)

@@ -46,6 +46,10 @@ class VariantBControlConfig:
     digest, and validated envelope for the particular dispatch. Writer export
     defaults to the canary lease grant and binds the lane and attempt in the
     request digest. Supply the digest explicitly for additional launch inputs.
+
+    The gateway uses API-key credentials. Official binaries use OAuth
+    subscriptions and require matching observed and pinned SHA-256 digests
+    from the dispatch or this config. Gate attestations require the gateway.
     """
 
     control_socket: Path
@@ -63,6 +67,9 @@ class VariantBControlConfig:
     _: KW_ONLY
     backend: str | None = None
     credential: str = a2a.API_KEY_CREDENTIAL
+    execution_transport: str = a2a.A2A_EGRESS_GATEWAY_TRANSPORT
+    binary_sha256: str | None = None
+    pinned_binary_sha256: str | None = None
     native_lease: SlotLease | None = None
     repo: str | None = None
     launch_input_sha256: str | None = None
@@ -97,10 +104,33 @@ class VariantBControlConfig:
         for seconds in (self.attempt_ttl_seconds, self.control_timeout_seconds):
             if type(seconds) not in (int, float) or not 0 < seconds <= float_info.max:
                 raise A2ARouteRefusal("a2a_invalid_control_timeout")
-        if self.credential != a2a.API_KEY_CREDENTIAL or any(
-            value in _FORBIDDEN_BACKENDS for value in (self.backend, self.profile.model, self.profile.provider_model)
+        if not isinstance(self.execution_transport, str) or self.execution_transport not in (
+            a2a.A2A_EGRESS_GATEWAY_TRANSPORT,
+            a2a.OFFICIAL_BINARY_TRANSPORT,
         ):
-            raise A2ARouteRefusal("agy_oauth_egress_gateway_forbidden")
+            raise A2ARouteRefusal("a2a_invalid_control_transport")
+        if self.execution_transport == a2a.A2A_EGRESS_GATEWAY_TRANSPORT:
+            if self.credential != a2a.API_KEY_CREDENTIAL or any(
+                value in _FORBIDDEN_BACKENDS for value in (self.backend, self.profile.model, self.profile.provider_model)
+            ):
+                raise A2ARouteRefusal("agy_oauth_egress_gateway_forbidden")
+        else:
+            if self.credential != a2a.OAUTH_SUBSCRIPTION_CREDENTIAL:
+                raise A2ARouteRefusal("official_binary_requires_oauth_subscription")
+            if self.gate is not None:
+                raise A2ARouteRefusal("official_binary_gate_attestation_unsupported")
+            if not isinstance(self.backend, str) or not a2a._BACKEND_NAME.fullmatch(self.backend):
+                raise A2ARouteRefusal("a2a_invalid_control_backend")
+            if self.binary_sha256 is not None or self.pinned_binary_sha256 is not None:
+                a2a.check_egress_credential_route(
+                    a2a.EgressCredentialRoute(
+                        self.backend,
+                        self.credential,
+                        self.execution_transport,
+                        self.binary_sha256,
+                        self.pinned_binary_sha256,
+                    )
+                )
         git_pins = (self.base_commit, self.tree_oid, self.export_base)
         if any(value is not None and not _matches(value, cas._OID) for value in git_pins):
             raise A2ARouteRefusal("a2a_invalid_control_git_pin")
@@ -220,8 +250,12 @@ class VariantBControlPreparer:
         config = self._config
         if expected_identity is None:
             raise A2ARouteRefusal("a2a_expected_identity_required")
-        if dispatch.backend in _FORBIDDEN_BACKENDS or dispatch.credential != a2a.API_KEY_CREDENTIAL:
-            raise A2ARouteRefusal("agy_oauth_egress_gateway_forbidden")
+        official_binary = config.execution_transport == a2a.OFFICIAL_BINARY_TRANSPORT
+        if not official_binary:
+            if dispatch.backend in _FORBIDDEN_BACKENDS or dispatch.credential != a2a.API_KEY_CREDENTIAL:
+                raise A2ARouteRefusal("agy_oauth_egress_gateway_forbidden")
+        elif dispatch.credential != a2a.OAUTH_SUBSCRIPTION_CREDENTIAL:
+            raise A2ARouteRefusal("official_binary_requires_oauth_subscription")
         if (
             dispatch.backend != lease.backend
             or dispatch.backend != config.backend
@@ -229,6 +263,33 @@ class VariantBControlPreparer:
             or promotion.version_tuple_sha256 != config.pin.version_tuple_sha256
         ):
             raise A2ARouteRefusal("a2a_control_route_mismatch")
+        if official_binary:
+            dispatch_binary = getattr(dispatch, "binary_sha256", None)
+            dispatch_pinned = getattr(dispatch, "pinned_binary_sha256", None)
+            if (
+                dispatch_binary is not None
+                and config.binary_sha256 is not None
+                and dispatch_binary != config.binary_sha256
+            ) or (
+                dispatch_pinned is not None
+                and config.pinned_binary_sha256 is not None
+                and dispatch_pinned != config.pinned_binary_sha256
+            ):
+                raise A2ARouteRefusal("official_binary_pin_mismatch")
+            binary_sha256 = config.binary_sha256 if dispatch_binary is None else dispatch_binary
+            pinned_binary_sha256 = config.pinned_binary_sha256 if dispatch_pinned is None else dispatch_pinned
+            a2a.check_egress_credential_route(
+                a2a.EgressCredentialRoute(
+                    dispatch.backend,
+                    dispatch.credential,
+                    a2a.OFFICIAL_BINARY_TRANSPORT,
+                    binary_sha256,
+                    pinned_binary_sha256,
+                )
+            )
+            # The shared route check permits some unpinned routes. Canary preparation always requires a pin.
+            if binary_sha256 is None or pinned_binary_sha256 is None:
+                raise A2ARouteRefusal("official_binary_not_pinned")
 
         identity, native, envelope = expected_identity, config.native_lease, config.envelope
         if native is None or envelope is None or config.repo is None or config.launch_input_sha256 is None:
@@ -263,6 +324,8 @@ class VariantBControlPreparer:
             raise A2ARouteRefusal("a2a_prepared_attempt_expired")
 
         gate, route_sha256 = config.gate, config.profile.sha256
+        if official_binary and scope.role in a2a._GATE_ROLES:
+            raise A2ARouteRefusal("official_binary_gate_attestation_unsupported")
         if (scope.role in a2a._GATE_ROLES) != (gate is not None):
             raise A2ARouteRefusal("a2a_control_gate_binding_required")
         tree_oid, gate_base = config.tree_oid, None
@@ -293,6 +356,9 @@ class VariantBControlPreparer:
             canary_lease_id=lease.lease_id,
             canary_promotion=asdict(promotion),
         )
+        if official_binary:
+            wire["execution_transport"] = a2a.OFFICIAL_BINARY_TRANSPORT
+            wire["backend"] = config.backend
         export_digest = None
         export_base = config.export_base or config.base_commit
         if scope.role == "writer" and config.export_repo is not None and export_base is not None:
@@ -345,6 +411,9 @@ class VariantBControlPreparer:
 
             factory = self._slot_client_factory
             client_factory = None if factory is None else lambda endpoint, pin: factory(config.slot, endpoint, pin)
+            prepared_kwargs: dict[str, Any] = {"client_factory": client_factory}
+            if "execution_transport" in PreparedA2AAttempt.__dataclass_fields__:
+                prepared_kwargs["execution_transport"] = config.execution_transport
             return PreparedA2AAttempt(
                 scope,
                 bearer,
@@ -353,7 +422,7 @@ class VariantBControlPreparer:
                 config.profile,
                 envelope,
                 gate,
-                client_factory=client_factory,
+                **prepared_kwargs,
             )
 
     def _reconcile_ambiguous_prepare(self, plan: _ControlPlan, released_reason: str) -> NoReturn:

@@ -35,17 +35,12 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Callable
 
+from .statechart_conformance import _iter_guards, check_guard_shapes
+
 _CONTRACT = "docs/contracts/harness-checklist-v1.md"
 _SHA = re.compile(r"[0-9a-f]{40}\Z")
 _STATES = ("observed_pass", "observed_fail", "not_observed", "unknown", "no_observer")
 _PAUSES = {"pass_terminal", "before_lane_land", "close", "on_demand"}
-_COVERAGE = {
-    "inventory_predicates": 25,
-    "inventory_entries": 26,
-    "included_entries": 4,
-    "excluded_entries": 22,
-    "incomplete_observer_predicates": 20,
-}
 
 
 @dataclass(frozen=True)
@@ -159,6 +154,7 @@ class RegistryEntry:
     contract_row: str
     limit: str | None
     observer_name: str
+    inventory_fits: bool = False
 
     @property
     def observer(self) -> Callable[..., dict[str, Any]]:
@@ -170,6 +166,7 @@ class Exclusion:
     reason: str
     contract_row: str
     chart_locator: str
+    inventory_fits: bool = False
 
 
 # Owner names and anchors are contract data, not executable gate imports.
@@ -177,160 +174,196 @@ REGISTRY = MappingProxyType(
     {
         ("slice_gate_verdict", "findings_count"): RegistryEntry(
             ("plan_cursors._evaluate_clean_slice_gate",),
-            ("SG", "C:97"),
-            f"{_CONTRACT}:77",
+            ("SG", "C:102"),
+            f"{_CONTRACT}:80",
             "observer_partial",
             "_observe_slice",
+            inventory_fits=True,
         ),
         ("lane_tests_green", "test_exit_code"): RegistryEntry(
             ("lane_land.land", "lane_ready_set._content_gate_refusal", "landing_gate_policy.gate_report"),
-            ("L", "LP", "CG", "GR", "C:209"),
-            f"{_CONTRACT}:78",
+            ("L", "LP", "CG", "GR", "C:227"),
+            f"{_CONTRACT}:81",
             "observer_partial",
             "_observe_tests",
         ),
         ("lane_merged_to_task_branch", "commit_ancestry"): RegistryEntry(
             ("lane_land.land", "lane_land._find_natural_landing"),
-            ("L", "LR", "LC", "LP", "C:219"),
-            f"{_CONTRACT}:79",
-            None,
+            ("L", "LR", "LC", "LP", "VG", "C:238", "C:492"),
+            f"{_CONTRACT}:82",
+            "observer_partial",
             "_observe_ancestry",
         ),
         ("fresh_full_battery_qualified", "machine_observation"): RegistryEntry(
             ("validation_battery.run_battery",),
-            ("VB", "C:339"),
-            f"{_CONTRACT}:80",
+            ("VB", "C:448", "C:459", "C:470"),
+            f"{_CONTRACT}:83",
             "observer_over_budget",
             "_observe_battery",
         ),
     }
 )
 
-# The second class of lane_merged_to_task_branch remains excluded: ancestry
-# does not establish the gated edge's additional custody requirements.
+# Only explicitly classified guard pairs belong to the inventory. The gated
+# merge edge now shares the review edge's class and has a partial observer.
 EXCLUDED = MappingProxyType(
     {
         ("scope_accepted", "findings_count"): Exclusion(
             "`no_observer`: no evaluator ties scope admission to absence of blocking findings; slice counts are not scope admission.",
-            f"{_CONTRACT}:107",
-            "C:54",
+            f"{_CONTRACT}:112",
+            "C:55",
         ),
         ("feature_branch_created", "machine_observation"): Exclusion(
-            "`fits`, but provisioning is outside this gate surface. `_branch_exists_on_disk` at `O/orchestration/lane_provision.py:181` uses show-ref; a failed probe is not proven absence.",
-            f"{_CONTRACT}:108",
-            "C:64",
+            "`fits`, but provisioning is outside this gate surface. `_branch_exists_on_disk` at `O/orchestration/lane_provision.py:180` uses show-ref; a failed probe is not proven absence.",
+            f"{_CONTRACT}:113",
+            "C:66",
+            inventory_fits=True,
         ),
         ("slice_admitted", "commit_ancestry"): Exclusion(
-            "`fits`, but dispatch admission is outside this gate surface. `lane_dependency_satisfied` at `O/orchestration/orchestrator_lanes.py:3387` includes dependent-base and vacuous discharge alternatives.",
-            f"{_CONTRACT}:109",
-            "C:74",
+            "`fits`, but dispatch admission is outside this gate surface. `lane_dependency_satisfied` at `O/orchestration/orchestrator_lanes.py:3355` includes dependent-base and vacuous discharge alternatives.",
+            f"{_CONTRACT}:114",
+            "C:77",
+            inventory_fits=True,
         ),
         ("slice_work_ready_for_review", "test_exit_code"): Exclusion(
             "`no_observer`: slice-start runs one test, not the entire chart suite; lane-land accepts any passing row at tip, not the specified suite.",
-            f"{_CONTRACT}:110",
-            "C:84",
+            f"{_CONTRACT}:115",
+            "C:88",
         ),
         ("all_lanes_terminal", "machine_terminal_outcome"): Exclusion(
             "`no_observer`: no aggregate evaluator proves every lane terminal; review-ready is not child-terminal proof.",
-            f"{_CONTRACT}:111",
-            "C:112",
+            f"{_CONTRACT}:116",
+            "C:118",
         ),
         ("close_check_clean", "findings_count"): Exclusion(
             "`too_slow`: close-check calls review-ready, handoff augmentation, mergeability and subprocess probes; broader conditions and no verified-test write.",
-            f"{_CONTRACT}:112",
-            "C:127",
+            f"{_CONTRACT}:117",
+            "C:134",
         ),
         ("merge_landed_on_main", "commit_ancestry"): Exclusion(
             "`no_observer`: generic ancestry and lane receipts do not jointly prove task change, main merge/squash and recorded landed SHA.",
-            f"{_CONTRACT}:113",
-            "C:140",
+            f"{_CONTRACT}:118",
+            "C:148",
         ),
         ("upstream_landed_ancestry", "commit_ancestry"): Exclusion(
-            "`fits`, but dispatch dependency admission is outside this gate surface. `lane_dependency_satisfied` at `O/orchestration/orchestrator_lanes.py:3387` includes dependent-base and vacuous discharge alternatives.",
-            f"{_CONTRACT}:114",
-            "C:173",
+            "`fits`, but dispatch dependency admission is outside this gate surface. `lane_dependency_satisfied` at `O/orchestration/orchestrator_lanes.py:3355` includes dependent-base and vacuous discharge alternatives.",
+            f"{_CONTRACT}:119",
+            "C:188",
+            inventory_fits=True,
         ),
         ("collision_freedom", "machine_terminal_outcome"): Exclusion(
-            "`fits`, but manifest admission is outside this gate surface. `_validate_owned_path_collision_freedom` at `O/orchestration/lane_manifest.py:833` permits explicit conflict edges with distinct colours; not a live recheck.",
-            f"{_CONTRACT}:115",
-            "C:178",
+            "`fits`, but manifest admission is outside this gate surface. `_validate_owned_path_collision_freedom` at `O/orchestration/lane_manifest.py:836` permits explicit conflict edges with distinct colours; not a live recheck.",
+            f"{_CONTRACT}:120",
+            "C:193",
+            inventory_fits=True,
         ),
         ("lane_blocked_observation", "machine_observation"): Exclusion(
             "`no_observer`: no evaluator for the broad worker/preflight cause; lane status does not prove its cause.",
-            f"{_CONTRACT}:116",
-            "C:189",
+            f"{_CONTRACT}:121",
+            "C:205",
         ),
         ("blocker_cleared", "findings_count"): Exclusion(
             "`no_observer`: no evaluator binds resolved blocking findings to resumption; slice HIGH counts are narrower.",
-            f"{_CONTRACT}:117",
-            "C:199",
+            f"{_CONTRACT}:122",
+            "C:216",
         ),
         ("review_findings_reopen_work", "findings_count"): Exclusion(
             "`no_observer`: generic finding counts do not establish a decision to reopen work.",
-            f"{_CONTRACT}:118",
-            "C:229",
+            f"{_CONTRACT}:123",
+            "C:249",
         ),
         ("lane_vacuous_close", "machine_terminal_outcome"): Exclusion(
             "`no_observer`: dependency no-work discharge does not decide the planned-to-closed transition.",
-            f"{_CONTRACT}:119",
-            "C:239",
+            f"{_CONTRACT}:124",
+            "C:260",
         ),
         ("lane_abandoned", "machine_terminal_outcome"): Exclusion(
             "`no_observer`: no evaluator for an operator/policy decision to close a blocked lane.",
-            f"{_CONTRACT}:120",
-            "C:249",
+            f"{_CONTRACT}:125",
+            "C:271",
         ),
         ("lane_cancelled", "machine_terminal_outcome"): Exclusion(
-            "`no_observer`: no evaluator for cancellation with no landed commit.", f"{_CONTRACT}:121", "C:259"
+            "`no_observer`: no evaluator for cancellation with no landed commit.", f"{_CONTRACT}:126", "C:282"
         ),
         ("lane_review_rejected_close", "findings_count"): Exclusion(
-            "`no_observer`: no evaluator binds review rejection to lane closure.", f"{_CONTRACT}:122", "C:269"
+            "`no_observer`: no evaluator binds review rejection to lane closure.", f"{_CONTRACT}:127", "C:293"
         ),
         ("lane_proven_stale", "machine_terminal_outcome"): Exclusion(
-            "`no_observer`: stale-close handles only absent-branch cases, requires supplied liveness/process probes and mutates on CAS; not a complete observer of every stale reason.",
-            f"{_CONTRACT}:123",
-            "C:279",
+            "`no_observer`: `close_lane_stale` at `O/orchestration/lane_stale_close.py:391` handles only absent-branch cases, requires supplied liveness/process probes and mutates on CAS; `_close_blocked_lane_cas` at `O/lane_reaping.py:9448` is also a writer. Neither completely observes every stale reason.",
+            f"{_CONTRACT}:128",
+            "C:304, C:315, C:326, C:337",
         ),
         ("stale_lane_reopened", "machine_observation"): Exclusion(
-            "`no_observer`: update_lane is a writer, not a read-only evaluator of reopen cause.",
-            f"{_CONTRACT}:124",
-            "C:319",
+            "`no_observer`: `update_lane` at `H/lanes_recording.py:906` is a writer and does not supply a read-only evaluator of reopen cause.",
+            f"{_CONTRACT}:129",
+            "C:348",
         ),
         ("tip_moved_after_close", "machine_observation"): Exclusion(
-            "`no_observer`: reaper moved-row handling is an action path, not a complete independent observer.",
-            f"{_CONTRACT}:125",
-            "C:329",
+            "`no_observer`: `_reopen_moved_closed_row` at `O/lane_reaping.py:8869` handles tip movement through a writer path, without a complete independent observer.",
+            f"{_CONTRACT}:130",
+            "C:359, C:371",
+        ),
+        ("lane_materialization_released", "machine_observation"): Exclusion(
+            "`no_observer`: `release_no_work_lane_worktree` at `O/lane_reaping.py:6984` releases a generation-fenced no-work cycle. "
+            "`_restore_failed_rematerialization` at `O/orchestration/lane_worktree.py:1207` rolls back a claimed materialization. "
+            "`_apply_repair` at `O/orchestration/lane_census.py:2911` and `_census_reset_allowed` at `H/lanes_recording.py:273` bind idle/no-work census evidence to the expected lane generation. "
+            "V1 has no complete captured observer for these alternatives. An absent checkout or planned status alone is insufficient.",
+            f"{_CONTRACT}:131",
+            "C:384, C:397",
+        ),
+        ("lane_tip_contained_in_integration", "commit_ancestry"): Exclusion(
+            "`no_observer`: `_prepare_contained_landing` at `O/orchestration/lane_landing_drain.py:490` checks exact tip and containing commit on the integration ref, then writes a cleanup intent and closes the row. "
+            "`prove_lane_merge` at `H/lane_landing_proof.py:338` binds live/stored tips and integration registration for the close. "
+            "`verify_receipt` at `O/orchestration/landing_log.py:668` requires two parents with the lane tip as the second parent. "
+            "The separate producer-receipt path at `H/lane_landing_proof.py:393` supports squash landings. V1 has no complete captured observer for this distinct containment guard.",
+            f"{_CONTRACT}:132",
+            "C:410, C:423, C:436",
         ),
         ("strict_review_and_holds_satisfied", "machine_observation"): Exclusion(
-            "`too_slow`: finish_native may run the battery and publishes a milestone; review/gate/custody/findings checks are not a read-only snapshot call. Decision existence is shown separately as judgment.",
-            f"{_CONTRACT}:126",
-            "C:369",
-        ),
-        ("lane_merged_to_task_branch", "machine_observation"): Exclusion(
-            "`no_observer`: the gated edge also requires custody checks; the ancestry receipt alone is partial for this class.",
-            f"{_CONTRACT}:127",
-            "C:379",
+            "`too_slow`: `finish_native` at `O/orchestration/native_validation.py:645` may run the battery and publishes a milestone; review/gate/custody/findings checks are not a read-only snapshot call. Decision existence is shown separately as judgment.",
+            f"{_CONTRACT}:133",
+            "C:481",
         ),
         ("validation_invalidated", "machine_observation"): Exclusion(
-            "`no_observer`: policy registration mutates a milestone and does not evaluate all work/recovery/cancellation cases.",
-            f"{_CONTRACT}:128",
-            "C:389",
+            "`no_observer`: `register_policy` at `H/validation_lane.py:154` mutates a milestone and does not evaluate all work/recovery/cancellation cases.",
+            f"{_CONTRACT}:134",
+            "C:503, C:514, C:525, C:536, C:547, C:558, C:569, C:580, C:591, C:602",
         ),
     }
 )
 
 
-def _guards(transition: Mapping[str, Any]) -> list[dict[str, Any]]:
-    return transition.get("guards", [transition["guard"]] if "guard" in transition else [])
+def _coverage() -> dict[str, int]:
+    # The inventory budget rating is independent of v1 display eligibility.
+    classified: dict[tuple[str, str], RegistryEntry | Exclusion] = {**REGISTRY, **EXCLUDED}
+    return {
+        "inventory_predicates": len({predicate for predicate, _ in classified}),
+        "inventory_entries": len(classified),
+        "included_entries": len(REGISTRY),
+        "excluded_entries": len(EXCLUDED),
+        "incomplete_observer_predicates": len(
+            {predicate for (predicate, _), entry in classified.items() if not entry.inventory_fits}
+        ),
+    }
 
 
 def validate_registry(chart: Mapping[str, Any]) -> None:
     """Fail closed for new/unclassified guards, including a new evidence class."""
+    if not isinstance(chart, Mapping):
+        raise TypeError("chart must be an object")
+    for machine in ("outer", "child"):
+        transitions = chart[machine]["transitions"]
+        if not isinstance(transitions, list) or any(not isinstance(t, Mapping) for t in transitions):
+            raise TypeError("chart transitions must be a list of objects")
+    # The chart traversal omits invalid guard shapes. Refuse them before
+    # using its enumeration of the singular and plural guard fields.
+    if check_guard_shapes(chart):
+        raise TypeError("invalid chart guard shape")
     pairs = {
         (guard["predicate_id"], guard["evidence_class"])
         for machine in ("outer", "child")
         for transition in chart[machine]["transitions"]
-        for guard in _guards(transition)
+        for guard in _iter_guards(transition)
     }
     expected = set(REGISTRY) | set(EXCLUDED)
     if pairs != expected:
@@ -454,6 +487,13 @@ def _check(key: str, batch: Observations, subject: Subject, now: datetime, deadl
     }
     if item.status != "present":
         state, reason = statuses.get(item.status, ("unknown", "evidence_malformed"))
+        if (
+            key == "verified_test_at_tip"
+            and item.status == "absent"
+            and item.evidence.parameters.get("lane_scope") == "requested_lane_or_task"
+        ):
+            # Keep the limited query scope visible on a completed absence read.
+            check["evidence"] = _evidence(item.evidence, subject, "unknown", owner, test=False)
         return {**check, "state": state, "reason": reason}
     ev = item.evidence
     freshness, problem = _freshness(ev, subject, now, base_required=base_required)
@@ -564,6 +604,11 @@ def _observe_ancestry(batch: Observations, subject: Subject, now: datetime, dead
         for key in ("lane_identity", "integration_target", "verified_test_at_tip", "merge_tree", "landing_receipt")
     ]
     receipt = checks[-1]
+    # A verified landing receipt establishes the review-to-merged ancestry
+    # predicate. The gated edge also requires current native policy, review
+    # and custody evidence, for which v1 has no complete observer.
+    if subject.current_state != "review":
+        return _row_result("no_observer", "observer_partial", checks, receipt)
     return _row_result(receipt["state"], receipt["reason"], checks, receipt)
 
 
@@ -724,7 +769,7 @@ def build_checklist(
         "limits_hit": [],
         "counts": None,
         "excluded_exit_count": None,
-        "coverage": dict(_COVERAGE),
+        "coverage": _coverage(),
         "rows": [],
         "claims": [asdict(item) for item in claims],
         "judgments": [{**asdict(item), "pause": True} for item in judgments],
@@ -751,7 +796,7 @@ def build_checklist(
     for transition in chart[machine]["transitions"]:
         if transition["from"] != state:
             continue
-        for guard in _guards(transition):
+        for guard in _iter_guards(transition):
             pair = (guard["predicate_id"], guard["evidence_class"])
             if pair in REGISTRY:
                 selected.setdefault(pair, set()).add(transition["id"])

@@ -26,6 +26,7 @@ from pathlib import Path
 from _branch_isolation_guard import (
     PROTECTED_EDIT_BRANCHES,
     collect_protected_inodes,
+    may_alias_protected_inode,
     normalize_path_token,
     path_identifies_repo_root,
     resolve_path_branch,
@@ -677,7 +678,11 @@ def scan_bash_command(
                 # Still-unexpanded cwd token — cannot place it; refuse. [SEC-07]
                 blocked.append(token)
                 continue
-            if protected_inodes is None:
+            # Walk the code roots only when this target can be a second
+            # name for a protected file; the walk costs seconds. [DBG-10]
+            if protected_inodes is None and may_alias_protected_inode(
+                token, repo_root
+            ):
                 protected_inodes = collect_protected_inodes(repo_root, policy)
             if path_identifies_repo_root(
                 token, repo_root, protected_inodes=protected_inodes

@@ -6,7 +6,8 @@ bootstrap overlay is absent until it is adopted. ``adopt_worktree`` re-runs the
 the primary's clone or the installed ``workbay-system`` package payload as the
 source — reusing the battle-tested carve logic,
 foreign-file precedence, relative links to the source, and the lifecycle
-real-file hoist.
+real-file hoist. The remote transport and its VM companions are regular files
+because native submission admits the worktree's own copy.
 
 Isolation is safe-by-construction rather than via a runtime allow-list (decision
 ``adopt-drop-runtime-allowlist-for-materializer-scope-invariant``):
@@ -24,12 +25,17 @@ Isolation is safe-by-construction rather than via a runtime allow-list (decision
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import secrets
 import shutil
+import stat
 import subprocess
 import sys
 from collections.abc import Callable, Mapping
+from contextlib import ExitStack, suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -41,12 +47,19 @@ from typing import Any
 # materializer's surface enumeration + apply passes (shared so apply and
 # ``--check`` cannot desync); the private names below are install internals it
 # orchestrates.
+from workbay_bootstrap import hook_helpers as _file_io
 from workbay_bootstrap.activation import (
     AGY_PLUGINS_POINTER_PATH,
     agy_plugin_surface_problems,
     grok_plugin_surface_problems,
     materialize_grok_plugin_symlink,
     plugin_activation_row,
+)
+from workbay_bootstrap.external import run_external
+from workbay_bootstrap.explicit_review_projection import (
+    PROJECTED_EXPLICIT_REVIEW_RELPATH,
+    project_explicit_review_to_harnesses,
+    verify_explicit_review_projections,
 )
 from workbay_bootstrap.harnesses import (
     CURSOR_HOOKS_PATH,
@@ -70,17 +83,19 @@ from workbay_bootstrap.install import (
     _is_repointable_bootstrap_symlink,
     _leaking_overlay_entries,
     _materialize_cursor_plugin,
-    _materialize_surfaces,
+    _materialize_one_symlink,
     _manifest_source_kind,
     _package_source_root,
     _plugin_tree_out,
     _preflight_package_source,
+    _prepare_carved_parent,
     _prepare_generated_surfaces,
     _raw_symlink_target_path,
     _resolve_in_clone,
     _set_git_hooks_path,
     iter_expected_surface_targets,
 )
+from workbay_bootstrap.state_machine_projection import _path_present
 from workbay_bootstrap.worktree import (
     WorktreeError,
     is_linked_worktree,
@@ -90,6 +105,18 @@ from workbay_bootstrap.worktree import (
 
 _RUNTIME = RUNTIME_ROOT_DIRNAME  # ".workbay"
 _WORKBAY_CHILDREN = ("remote", "generated")
+_TRANSPORT_SCRIPT = "scripts/remote_agent.sh"
+_TRANSPORT_COPY_MODES = {
+    _TRANSPORT_SCRIPT: 0o755,
+    "scripts/vm/host_reservation.py": 0o644,
+    "scripts/vm/workbay-lane-queue.timer": 0o644,
+}
+_TRANSPORT_COPY_MAX_BYTES = 8 * 1024 * 1024
+# Private per-worktree record of the transport copies adopt published, so an
+# overlay upgrade can refresh an untouched previous copy (but never a local edit).
+_TRANSPORT_RECEIPT = "adopted-transport-digests.json"
+_TRANSPORT_RECEIPT_SCHEMA = 1
+_TRANSPORT_RECEIPT_MAX_BYTES = 64 * 1024
 
 
 class OverlayNotMaterializedError(WorktreeError):
@@ -171,19 +198,24 @@ def _ensure_relative_symlink(dest: Path, src: Path) -> None:
     dest.symlink_to(rel, target_is_directory=src.is_dir())
 
 
-def _tree_snapshot(root: Path, *, allow_symlinks: bool) -> dict[str, bytes] | None:
-    """Return relative-path -> bytes map for ``root``, or None if invalid/symlink."""
+def _agy_tree_snapshot(root: Path, *, allow_symlinks: bool) -> dict[str, bytes] | None:
+    """Snapshot the shared AGY files, excluding the worktree-local routing projection."""
     if not root.is_dir() or (not allow_symlinks and root.is_symlink()):
         return None
+    projection = root / PROJECTED_EXPLICIT_REVIEW_RELPATH
     files: dict[str, bytes] = {}
     for dirpath, dirnames, filenames in os.walk(root, followlinks=allow_symlinks):
         cur = Path(dirpath)
+        if cur == projection.parent and projection.name in dirnames:
+            dirnames.remove(projection.name)
         if not allow_symlinks:
             for dname in dirnames:
                 if (cur / dname).is_symlink():
                     return None
         for fname in filenames:
             fpath = cur / fname
+            if fpath == projection:
+                continue
             if not allow_symlinks and fpath.is_symlink():
                 return None
             rel = fpath.relative_to(root).as_posix()
@@ -195,9 +227,21 @@ def _tree_snapshot(root: Path, *, allow_symlinks: bool) -> dict[str, bytes] | No
 
 
 def _agy_trees_match(src: Path, dest: Path) -> bool:
-    src_snap = _tree_snapshot(src, allow_symlinks=True)
-    dest_snap = _tree_snapshot(dest, allow_symlinks=False)
+    src_snap = _agy_tree_snapshot(src, allow_symlinks=True)
+    dest_snap = _agy_tree_snapshot(dest, allow_symlinks=False)
     return src_snap is not None and dest_snap is not None and src_snap == dest_snap
+
+
+def _agy_routing_drifts(target: Path, src: Path, dest: Path) -> bool:
+    try:
+        return not verify_explicit_review_projections(target, {"agy": dest})["ok"]
+    except ModuleNotFoundError as exc:
+        # Bootstrap-only installs can have an AGY tree without a routing projection.
+        if exc.name != "workbay_orchestrator_mcp" or any(
+            _path_present(directory / PROJECTED_EXPLICIT_REVIEW_RELPATH) for directory in (src, dest)
+        ):
+            raise
+        return False
 
 
 def _materialize_generated_with_local_agy(target: Path, primary: Path) -> bool:
@@ -251,7 +295,11 @@ def _materialize_generated_with_local_agy(target: Path, primary: Path) -> bool:
             shutil.rmtree(dest_agy)
         else:
             dest_agy.unlink()
-    shutil.copytree(src_agy, dest_agy, symlinks=False)
+    projection = src_agy / PROJECTED_EXPLICIT_REVIEW_RELPATH
+    shutil.copytree(
+        src_agy, dest_agy, symlinks=False,
+        ignore=lambda directory, _names: (projection.name,) if Path(directory) == projection.parent else (),
+    )
     return True
 
 
@@ -295,9 +343,9 @@ def _generated_agy_tree_drifts(target: Path, primary: Path) -> bool:
         return True
     try:
         dest_agy.resolve().relative_to(target.resolve())
-    except (OSError, ValueError):
+        return not _agy_trees_match(src_agy, dest_agy) or _agy_routing_drifts(target, src_agy, dest_agy)
+    except (ImportError, OSError, ValueError):
         return True
-    return not _agy_trees_match(src_agy, dest_agy)
 
 
 def _hooks_path_value(target: Path) -> str:
@@ -593,14 +641,334 @@ def _link_drifts(
     return True  # absent
 
 
+def _read_transport_source(path: Path, *, executable: bool = False) -> bytes | None:
+    try:
+        with ExitStack() as descriptors:
+            parent = _file_io._keep(descriptors, _file_io._absolute_directory(path.parent))
+            data, info = _file_io._read_file(parent, path.name, limit=_TRANSPORT_COPY_MAX_BYTES)
+    except (OSError, _file_io._Refused):
+        return None  # An unsafe primary candidate never displaces the payload.
+    if executable and not info.st_mode & 0o111:
+        return None
+    return data or None
+
+
+def _transport_parent(
+    root_fd: int, relative: str, descriptors: ExitStack, *, create: bool,
+) -> int | None:
+    parent_fd = root_fd
+    for part in Path(relative).parts[:-1]:
+        if create:
+            with suppress(FileExistsError):
+                os.mkdir(part, dir_fd=parent_fd)
+        directory = _file_io._existing_directory(parent_fd, part, descriptors)
+        if directory is None:
+            if create:
+                raise OSError(f"directory disappeared during provisioning: {part}")
+            return None
+        parent_fd = directory
+    return parent_fd
+
+
+def _transport_stat(parent_fd: int, name: str) -> os.stat_result | None:
+    try:
+        return os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+
+
+def _transport_stamp(info: os.stat_result | None) -> tuple[int, ...] | None:
+    if info is None:
+        return None
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _write_transport_copy(
+    dest: Path, parent_fd: int, data: bytes, mode: int, previous: os.stat_result | None,
+) -> None:
+    def validate_parent() -> None:
+        with ExitStack() as descriptors:
+            current = _file_io._keep(descriptors, _file_io._absolute_directory(dest.parent))
+            if not os.path.samestat(os.fstat(current), os.fstat(parent_fd)):
+                raise OSError("parent changed during publication")
+
+    validate_parent()
+    temporary = f".{dest.name}.{secrets.token_hex(8)}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    descriptor = os.open(temporary, flags, 0o600, dir_fd=parent_fd)
+    staged: os.stat_result | None = None
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            staged = os.fstat(stream.fileno())
+            stream.write(data)
+            stream.flush()
+            os.fchmod(stream.fileno(), mode)
+            os.fsync(stream.fileno())
+            staged = os.fstat(stream.fileno())
+
+        validate_parent()
+        if _transport_stamp(_transport_stat(parent_fd, temporary)) != _transport_stamp(staged):
+            raise OSError("temporary copy changed before publication")
+        if _transport_stamp(_transport_stat(parent_fd, dest.name)) != _transport_stamp(previous):
+            raise OSError("destination changed before publication")
+        if previous is None:
+            # Atomic no-clobber publication if a local file appeared after inspection.
+            os.link(temporary, dest.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd, follow_symlinks=False)
+        else:
+            os.replace(temporary, dest.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        validate_parent()
+        published = _transport_stat(parent_fd, dest.name)
+        if published is None or not os.path.samestat(staged, published):
+            raise OSError("destination changed during publication")
+    finally:
+        remaining = _transport_stat(parent_fd, temporary)
+        if staged is not None and remaining is not None and os.path.samestat(staged, remaining):
+            with suppress(FileNotFoundError):
+                os.unlink(temporary, dir_fd=parent_fd)
+
+
+def _transport_digest(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _is_sha256_hex(value: object) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
+def _read_transport_receipt(root_fd: int) -> dict[str, str] | None:
+    """Prior-adoption digests: ``{}`` when absent, ``None`` when present but untrusted.
+
+    Either way ownership narrows back to byte-equality with the current sources,
+    so a damaged or foreign receipt can never clobber a local file.
+    """
+    try:
+        with ExitStack() as descriptors:
+            runtime_fd = _file_io._existing_directory(root_fd, _RUNTIME, descriptors)
+            if runtime_fd is None:
+                return {}
+            try:
+                raw, info = _file_io._read_file(runtime_fd, _TRANSPORT_RECEIPT, limit=_TRANSPORT_RECEIPT_MAX_BYTES)
+            except FileNotFoundError:
+                return {}
+        if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+            return None
+        document = json.loads(raw)
+    except (OSError, ValueError, _file_io._Refused):
+        return None
+    if not isinstance(document, dict) or document.get("schema") != _TRANSPORT_RECEIPT_SCHEMA:
+        return None
+    files = document.get("files")
+    if not isinstance(files, dict):
+        return None
+    return {
+        rel: digest for rel, digest in files.items()
+        if rel in _TRANSPORT_COPY_MODES and _is_sha256_hex(digest)
+    }
+
+
+def _write_transport_receipt(root_fd: int, files: Mapping[str, str]) -> None:
+    """Atomically publish the receipt as a private ``0600`` file under ``.workbay``."""
+    try:
+        runtime_info = os.stat(_RUNTIME, dir_fd=root_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        with suppress(FileExistsError):
+            os.mkdir(_RUNTIME, 0o755, dir_fd=root_fd)
+    else:
+        if not stat.S_ISDIR(runtime_info.st_mode):
+            return  # adopt heals a symlinked .workbay later; never write through it.
+    payload = json.dumps(
+        {"schema": _TRANSPORT_RECEIPT_SCHEMA, "files": dict(sorted(files.items()))}, indent=2,
+    ).encode() + b"\n"
+    with ExitStack() as descriptors:
+        runtime_fd = _file_io._existing_directory(root_fd, _RUNTIME, descriptors)
+        if runtime_fd is None:
+            raise OSError(f"{_RUNTIME} disappeared while recording transport ownership")
+        temporary = f".{_TRANSPORT_RECEIPT}.{secrets.token_hex(8)}.tmp"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+        descriptor = os.open(temporary, flags, 0o600, dir_fd=runtime_fd)
+        try:
+            with os.fdopen(descriptor, "wb") as stream:
+                os.fchmod(stream.fileno(), 0o600)
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, _TRANSPORT_RECEIPT, src_dir_fd=runtime_fd, dst_dir_fd=runtime_fd)
+        finally:
+            with suppress(FileNotFoundError):
+                os.unlink(temporary, dir_fd=runtime_fd)
+
+
+@dataclass(frozen=True)
+class _TransportCopyPlan:
+    include: bool
+    needs_copy: bool
+    is_local: bool
+    previous: os.stat_result | None
+
+
+def _local_transport_usable(parent_fd: int, name: str, info: os.stat_result, *, executable: bool) -> bool:
+    if not executable:
+        return True
+    # remote_exec runs the script via os.access(X_OK); a group/other bit alone
+    # (e.g. 0645) leaves the owner unable to execute it.
+    return bool(info.st_mode & stat.S_IXUSR) and os.access(name, os.X_OK, dir_fd=parent_fd)
+
+
+def _plan_transport_copy(
+    dest: Path,
+    parent_fd: int | None,
+    source: bytes | None,
+    payload: Path,
+    payload_data: bytes | None,
+    legacy_source: Path,
+    *,
+    tracked: bool,
+    executable: bool,
+    required: bool,
+    mode: int,
+    prior_digest: str | None = None,
+) -> _TransportCopyPlan:
+    if parent_fd is None or (info := _transport_stat(parent_fd, dest.name)) is None:
+        if source is None and not required and not _path_present(payload):
+            return _TransportCopyPlan(False, False, False, None)  # Older overlay refs can omit transport surfaces.
+        if source is None or tracked:
+            raise OSError("missing safe source or destination is tracked")
+        return _TransportCopyPlan(True, True, False, None)
+
+    if stat.S_ISLNK(info.st_mode):
+        # Match the previously materialized slot without following the link.
+        link = Path(os.path.abspath(dest.parent / os.readlink(dest.name, dir_fd=parent_fd)))
+        if tracked or payload_data is None or link not in (payload, legacy_source):
+            raise OSError("refusing to replace an unowned symlink")
+        return _TransportCopyPlan(True, True, False, info)
+
+    if source is None and not required and not _path_present(payload):
+        return _TransportCopyPlan(True, False, True, info)
+    if tracked and not required and stat.S_ISREG(info.st_mode):
+        return _TransportCopyPlan(True, False, True, info)  # Git owns the content and mode of a tracked file.
+    current, opened = _file_io._read_file(parent_fd, dest.name, limit=_TRANSPORT_COPY_MAX_BYTES)
+    if _transport_stamp(info) != _transport_stamp(opened):
+        raise OSError("destination changed during inspection")
+    # Only identifiable adopt copies can be refreshed: bytes equal to a current
+    # source, or to what the previous adoption recorded publishing. Tracked and
+    # divergent local files keep precedence even when the primary changes.
+    managed = current in (source, payload_data) or (
+        source is not None and prior_digest is not None and _transport_digest(current) == prior_digest
+    )
+    if not tracked and managed:
+        exact = current == source and stat.S_IMODE(info.st_mode) == mode
+        return _TransportCopyPlan(True, not exact, False, info)
+    if not current or not _local_transport_usable(parent_fd, dest.name, info, executable=executable):
+        raise OSError("unusable local transport file")
+    return _TransportCopyPlan(True, False, True, info)
+
+
+def _adopt_transport_surfaces(
+    target: Path, primary: Path, clone: Path, *, check: bool,
+) -> tuple[list[str], list[dict[str, str]]]:
+    """Plan copies and refusals once for both apply and the read-only drift check."""
+    drift: list[str] = []
+    surfaces: list[dict[str, str]] = []
+    clone_root = clone.resolve()
+    pending: list[tuple[Path, int, bytes, int, os.stat_result | None]] = []
+    requires_companions = False
+    try:
+        # Do not let an ambient GIT_INDEX_FILE authorize replacing a tracked path.
+        tracked = run_external(
+            ["git", "--no-optional-locks", "-C", str(target), "ls-files", "-z", "--", *_TRANSPORT_COPY_MODES],
+            call_class="git", capture_output=True, timeout_override=10,
+            env={name: value for name, value in os.environ.items() if not name.startswith("GIT_")},
+        )
+        tracked_paths = set(os.fsdecode(tracked.stdout).split("\0"))
+        with ExitStack() as descriptors:
+            root_fd = _file_io._keep(descriptors, _file_io._absolute_directory(target))
+            prior = _read_transport_receipt(root_fd)
+            owned: dict[str, str] = {}
+            for rel, mode in _TRANSPORT_COPY_MODES.items():
+                dest = target / rel
+                payload = _resolve_in_clone(clone_root, rel)
+                payload_data = _read_transport_source(payload)
+                executable = rel == _TRANSPORT_SCRIPT
+                source = _read_transport_source(primary / rel, executable=executable) or payload_data
+                if executable and source is not None:
+                    # Older transports predate the local companion check.
+                    requires_companions = b"config_missing scripts/vm/" in source
+                try:
+                    parent_fd = _transport_parent(root_fd, rel, descriptors, create=not check and source is not None)
+                except OSError as exc:
+                    if not check:
+                        raise WorktreeError(f"refusing remote transport parent for {rel}: {exc}") from exc
+                    drift.append(rel)
+                    continue
+
+                try:
+                    plan = _plan_transport_copy(
+                        dest, parent_fd, source, payload, payload_data, clone / payload.relative_to(clone_root),
+                        tracked=rel in tracked_paths, executable=executable,
+                        required=not executable and requires_companions,
+                        mode=mode, prior_digest=(prior or {}).get(rel),
+                    )
+                except (OSError, _file_io._Refused) as exc:
+                    if not check:
+                        raise WorktreeError(f"refusing remote transport {rel}: {exc}") from exc
+                    drift.append(rel)
+                    continue
+
+                if not plan.include:
+                    continue
+                if plan.needs_copy:
+                    drift.append(rel)
+                    if parent_fd is not None and source is not None:
+                        pending.append((dest, parent_fd, source, mode, plan.previous))
+                if not plan.is_local and source is not None:
+                    owned[rel] = _transport_digest(source)  # Apply leaves exactly these bytes.
+                surfaces.append({"path": rel, "source": "local" if plan.is_local else "shared"})
+
+            if not check:
+                # A fresh executable becomes visible only after its companions.
+                script = target / _TRANSPORT_SCRIPT
+                for dest, parent_fd, data, mode, previous in sorted(pending, key=lambda copy: copy[0] == script):
+                    _write_transport_copy(dest, parent_fd, data, mode, previous)
+                if prior is None or owned != prior:  # Also replaces an untrusted receipt.
+                    _write_transport_receipt(root_fd, owned)
+    except (OSError, subprocess.SubprocessError, _file_io._Refused) as exc:
+        if not check:
+            raise WorktreeError(f"could not synchronize remote transport in {target}: {exc}") from exc
+        drift = list(_TRANSPORT_COPY_MODES)
+    return drift, surfaces
+
+
+def _materialize_adopt_links(target: Path, clone: Path) -> list[dict[str, str]]:
+    """Apply the ordinary install link rules to adoption's non-transport surfaces."""
+    clone_resolved = clone.resolve()
+    prefix = str(clone_resolved) + os.sep
+    surfaces: list[dict[str, str]] = []
+    carved: dict[str, bool] = {}
+    for expected in iter_expected_surface_targets(target, clone):
+        if expected.rel in _TRANSPORT_COPY_MODES:
+            continue
+        parent = expected.carved_parent
+        if parent is not None:
+            if parent not in carved:
+                local = _prepare_carved_parent(parent, target / parent, clone_resolved, prefix)
+                carved[parent] = local is not None
+                if local is not None:
+                    surfaces.append(local)
+            if carved[parent]:
+                continue
+        surfaces.append(_materialize_one_symlink(
+            expected.rel, expected.remote_path, expected.target_path, clone_resolved, prefix,
+        ))
+    return surfaces
+
+
 def _compute_drift(target: Path, primary: Path, clone: Path) -> list[str]:
     """Report what an adopt would materialize, without writing anything.
 
-    Shares the materializer's exclusion sets and foreign-precedence rule so the
-    guard cannot desync from apply: carved-surface children are checked
-    individually, and foreign/local content is never reported as drift.
+    Shares apply's transport inspection and the install link exclusions.
+    Transport symlinks report drift even when their owner prevents replacement.
     """
-    drift: list[str] = []
+    drift, _ = _adopt_transport_surfaces(target, primary, clone, check=True)
     clone_resolved = clone.resolve()
     remote_subtree_prefix = str(clone_resolved) + os.sep
 
@@ -623,6 +991,8 @@ def _compute_drift(target: Path, primary: Path, clone: Path) -> list[str]:
     # per-child link — drifts iff it is missing or a stale bootstrap-owned link
     # (foreign/local content is never drift; see _link_drifts).
     for expected in iter_expected_surface_targets(target, clone):
+        if expected.rel in _TRANSPORT_COPY_MODES:
+            continue
         if _link_drifts(
             expected.target_path,
             expected.remote_path,
@@ -727,6 +1097,7 @@ def adopt_worktree(
         AgyMcpConfigRefusedError: the worktree's ``.agents/mcp_config.json``
             carrier was refused (symlink / containment escape), raised after
             the rest of the overlay is materialized.
+        WorktreeError: the worktree's local AGY routing could not be projected.
         McpVerificationFailedError: opted-in, strict MCP verification failed.
     """
     target = Path(target).resolve()
@@ -778,6 +1149,8 @@ def adopt_worktree(
             "surfaces": [],
         }
 
+    _, surfaces = _adopt_transport_surfaces(target, primary, clone, check=False)
+
     # Apply — order mirrors install() under profile=all + lifecycle.
     configs: list[dict[str, str]] = []
     has_agy = _primary_has_effective_agy(primary)
@@ -802,12 +1175,21 @@ def adopt_worktree(
                 "surfaces": [],
                 "configs": configs,
             }
+        from workbay_bootstrap.embedding_provision import _bootstrap_writer_lock
+
+        src_agy = _plugin_tree_out(primary, "effective") / "agy"
+        dest_agy = _plugin_tree_out(target, "effective") / "agy"
+        try:
+            with _bootstrap_writer_lock(target):
+                if _agy_routing_drifts(target, src_agy, dest_agy):
+                    project_explicit_review_to_harnesses(target, {"agy": dest_agy})
+        except (ImportError, OSError, ValueError) as exc:
+            raise WorktreeError(f"could not project AGY review routing in {target}: {exc}") from exc
     for child in _WORKBAY_CHILDREN:
         if child != "generated" or not has_agy:
             _materialize_workbay_child(target, primary, child)
 
-    surfaces: list[dict[str, str]] = []
-    surfaces.extend(_materialize_surfaces(target, clone))
+    surfaces.extend(_materialize_adopt_links(target, clone))
     surfaces.extend(_prepare_generated_surfaces(target, clone))
     surfaces.extend(_install_lifecycle_profile(target, clone))
     effective_grok = _plugin_tree_out(target, "effective") / "grok"

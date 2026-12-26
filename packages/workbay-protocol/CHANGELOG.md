@@ -3,6 +3,11 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.46] — 2026-12-25
+
+### Changed
+- Loaded the review exports on first use, so a hook that imports the package no longer loads them.
+
 ## [0.3.45] — 2026-12-15
 
 ### Changed

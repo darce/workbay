@@ -82,7 +82,7 @@ os.execv(setpriv, (setpriv, "--reuid", uid, "--regid", uid, "--clear-groups",
 class _Mount:
     id: int
     device: str
-    root: Path
+    root: Path | None
     target: Path
     options: frozenset[str]
     optional: tuple[str, ...]
@@ -107,10 +107,18 @@ class _Mount:
         modes = frozenset(options.split(","))
         if mount_id <= 0 or not re.fullmatch(r"[0-9]+:[0-9]+", device) or len(modes & {"ro", "rw"}) != 1:
             raise ValueError("invalid mount identity or access mode")
+        # Kernel namespace dentries can have a raw token for the mount root.
+        mount_root: Path | None
+        if filesystem == "nsfs" and not root.startswith("/"):
+            if not re.fullmatch(r"(?:cgroup|ipc|mnt|net|pid|time|user|uts):\[[0-9]+\]", root):
+                raise ValueError("invalid mount path")
+            mount_root = None
+        else:
+            mount_root = decode_path(root)
         return cls(
             mount_id,
             device,
-            decode_path(root),
+            mount_root,
             decode_path(target),
             modes,
             tuple(optional),
@@ -232,7 +240,7 @@ class SubprocessRunner:
                 key=lambda mount: len(mount.target.parts),
                 default=None,
             )
-            if covering is None or covering.filesystem != "cgroup2":
+            if covering is None or covering.filesystem != "cgroup2" or covering.root is None:
                 raise Phase0Refusal("attempt cgroup is outside cgroup v2")
             relative = covering.root / path.relative_to(covering.target)
             own = Path(Path("/proc/self/cgroup").read_text().strip().removeprefix("0::"))
@@ -380,20 +388,29 @@ class SubprocessRunner:
         with self._group(lease) as (group, identity):
             self._events(group, identity).require_empty()
             mount, mounts = self._capture_mount()
+            if mount.root is None:
+                raise Phase0Refusal("workspace capture mount is unavailable")
             if mount.id != lease.workspace_mount_id:
                 raise Phase0Refusal("workspace mount identity mismatch")
             if not mount.read_only:
                 self._remount(self._workspace)
                 mount, mounts = self._capture_mount()
+            capture_root = mount.root
+            if capture_root is None:
+                raise Phase0Refusal("workspace capture mount is unavailable")
             if mount.id != lease.workspace_mount_id or not mount.read_only:
                 raise Phase0Refusal("workspace read-only remount could not be observed")
-            # Mount roots are paths within the filesystem. A bind of a parent
-            # directory can still expose the entire capture at another target.
+            # A parent bind can expose the entire capture. An unknown root
+            # on a writable view of the same device also requires refusal.
             if any(
                 view.id != mount.id
                 and view.device == mount.device
                 and not view.read_only
-                and (view.root.is_relative_to(mount.root) or mount.root.is_relative_to(view.root))
+                and (
+                    view.root is None
+                    or view.root.is_relative_to(capture_root)
+                    or capture_root.is_relative_to(view.root)
+                )
                 for view in mounts
             ):
                 raise Phase0Refusal("a writable workspace bind view remains")

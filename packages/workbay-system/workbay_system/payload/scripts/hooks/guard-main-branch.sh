@@ -47,7 +47,8 @@ fi
 
 # Warning-only rollout: permitted main-branch edits still require a handoff task.
 # If none is active, print a maintenance-task reminder but do not block the edit.
-# Use the same deadline-bounded handoff fallback as guard-worktree-drift.
+# A ledger read answers task presence directly. If unavailable, use the same
+# deadline-bounded handoff fallback as guard-worktree-drift.
 if [ "${WORKBAY_SKIP_ACTIVE_TASK_PROBE:-0}" = "1" ]; then
   exit 0
 fi
@@ -67,7 +68,7 @@ sys.path.insert(0, sys.argv[1])
 try:
     from _active_task_context import _load_active_task
 
-    ctx = _load_active_task(Path(sys.argv[2]), edit_deadline=float(sys.argv[3]))
+    ctx = _load_active_task(Path(sys.argv[2]), edit_deadline=float(sys.argv[3]), presence_only=True)
 except Exception as e:
     # Bounded one-line reason; no stack trace on the hot path [OBS-01].
     sys.stderr.write("active-task probe failed: %s\n" % (e,))
@@ -76,8 +77,8 @@ except Exception as e:
 if ctx.probe_error:
     sys.stderr.write("active-task probe failed: %s\n" % (ctx.probe_error,))
     print("PROBE_ERROR")
-elif ctx.task_ref:
-    print(ctx.task_ref)
+elif ctx.task_ref or getattr(ctx, "identity_state", "unknown") == "registered":
+    print("ACTIVE")
 else:
     print("")
 PY

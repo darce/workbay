@@ -874,6 +874,8 @@ class _ProvisionPlan:
     conflict_delta: _ConflictDelta = field(default_factory=_ConflictDelta)
     registered: bool = False
     resuming: bool = False
+    # Superseding an unlanded predecessor: the branch starts here, base_sha is its merge-base with integration.
+    creation_sha: str | None = None
     row_exists: bool = False
     row_inserted_by_attempt: bool = False
     inserted_row_snapshot: Mapping[str, Any] | None = None
@@ -949,6 +951,42 @@ def _resolve_base_sha(root: Path, base_ref: str, run_git: Callable[..., Any]) ->
     return base_sha
 
 
+def _superseding_base(
+    root: Path, base_sha: str, manifest: Mapping[str, Any], run_git: Callable[..., Any]
+) -> str:
+    """The recorded base of a successor cut from ``base_sha``: itself on integration, else its one merge-base.
+
+    No merge-base, several merge-bases or a Git failure refuse with a typed reason; nothing is guessed.
+    """
+    from workbay_orchestrator_mcp.orchestration.review_ratchet import _manifest_integration
+
+    integration = f"refs/heads/{_manifest_integration(dict(manifest))}"
+    probe = _invoke_git(run_git, ["merge-base", "--is-ancestor", base_sha, integration], root=root,
+                        reason="superseding_base")
+    if probe.returncode == 0:
+        return base_sha
+    if probe.returncode != 1:
+        detail = (probe.stderr or probe.stdout or f"ancestry of {base_sha} on {integration} unknown").strip()
+        raise ProvisionRefused(reason="superseding_base_unresolvable", detail=detail)
+    merge_proc = _invoke_git(run_git, ["merge-base", "--all", base_sha, integration], root=root,
+                             reason="superseding_base")
+    bases = (merge_proc.stdout or "").split()
+    if merge_proc.returncode == 1 and not bases:
+        raise ProvisionRefused(
+            reason="superseding_base_no_merge_base", detail=f"{base_sha} shares no history with {integration}"
+        )
+    if merge_proc.returncode != 0:
+        detail = (merge_proc.stderr or merge_proc.stdout or "merge-base failed").strip()
+        raise ProvisionRefused(reason="superseding_base_unresolvable", detail=detail)
+    if len(bases) != 1:
+        raise ProvisionRefused(
+            reason="superseding_base_ambiguous", detail=f"{base_sha} has {len(bases)} merge-bases with {integration}"
+        )
+    if not re.fullmatch(r"[0-9a-f]{40}", bases[0]):
+        raise ProvisionRefused(reason="superseding_base_unresolvable", detail=f"merge-base {bases[0]!r} is not a SHA")
+    return bases[0]
+
+
 def _derive_review_subject(
     root: Path, base_ref: str, review_of: str | None, lane_kind: str, run_git: Callable[..., Any]
 ) -> dict[str, str] | None:
@@ -991,6 +1029,17 @@ def _build_plan(
     manifest_before = _load_manifest(manifest_file, validate=supersedes is None)
     run_git = deps.run_git or _run_git_default
     base_sha = _resolve_base_sha(root, base_ref, run_git)
+    creation_sha = None
+    if supersedes is not None and lane_kind == "implement":
+        recorded = _superseding_base(root, base_sha, manifest_before, run_git)
+        if recorded != base_sha:
+            if defer_worktree:
+                # A deferred checkout is created later from the manifest base_sha alone.
+                raise ProvisionRefused(
+                    reason="superseding_base_not_deferrable",
+                    detail=f"{base_ref} is not on integration; the successor branch must be created now",
+                )
+            creation_sha, base_sha = base_sha, recorded
     review_subject = _derive_review_subject(root, base_ref, review_of, lane_kind, run_git)
     entry = _prepare_entry(
         lane_spec=lane_spec,
@@ -1030,6 +1079,7 @@ def _build_plan(
         actions=actions,
         now=deps.now,
         defer_worktree=defer_worktree,
+        creation_sha=creation_sha,
     )
 
 
@@ -1545,13 +1595,20 @@ def _materialize_plan(plan: _ProvisionPlan, deps: ProvisionDeps, *, apply: bool)
     if materialize is None:
 
         def materialize(task_ref: str, lane_id: str, *, root: Path, apply: bool) -> Any:
+            manifest = plan.simulated_manifest or plan.manifest_before
+            if plan.creation_sha is not None:
+                # Create the branch at the predecessor commit; the manifest keeps the merge-base.
+                lanes = dict(manifest.get("lanes") or {})
+                if isinstance(lanes.get(lane_id), Mapping):
+                    lanes[lane_id] = {**lanes[lane_id], "base_sha": plan.creation_sha}
+                manifest = {**manifest, "lanes": lanes}
             return _default_materialize(
                 task_ref=task_ref,
                 lane_id=lane_id,
                 root=root,
                 apply=apply,
                 entry=plan.entry,
-                manifest=plan.simulated_manifest or plan.manifest_before,
+                manifest=manifest,
                 run_git=deps.run_git or _run_git_default,
             )
 

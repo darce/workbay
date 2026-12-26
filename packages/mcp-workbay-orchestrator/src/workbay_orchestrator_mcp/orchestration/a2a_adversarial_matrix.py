@@ -1,8 +1,12 @@
 """Executable Phase 0 §5 matrix for a disposable Linux fixture.
 
 The launcher, gateway, Git, SQLite and Linux boundary observations are real.
-The A2A adapter, child CLIs, provider and CI service are local fixtures. The
-manifest identifies the fixture assembly for the selected variant.
+Disposable runs stage local CLI, provider and CI fixtures. Live BYOS runs
+exercise an operator-pinned CLI with its native auth and HTTPS configuration.
+
+Gateway sandboxes isolate their network namespace. Official-binary sandboxes
+share the host network namespace and expose no gateway socket or environment
+variable. Both modes enforce slot isolation and filesystem custody.
 
 Run from a WorkBay development checkout on Linux with Git, bubblewrap, static
 BusyBox, unshare and a delegated cgroup v2 subtree or a systemd user session.
@@ -11,35 +15,46 @@ BusyBox, unshare and a delegated cgroup v2 subtree or a systemd user session.
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
+import hmac
 import json
 import os
 import pwd
 import re
+import secrets
 import select
 import shutil
 import signal
 import socket
 import sqlite3
+import ssl
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 import tomllib
-from collections.abc import Callable, Iterator, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import asdict, dataclass, field, replace
+from datetime import UTC, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from ipaddress import IPv4Address, IPv6Address, ip_address
 from pathlib import Path
-from threading import Barrier, Event, Lock
+from threading import Barrier, Event, Lock, Thread
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
+from cryptography import x509
+from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from workbay_protocol.canon_pin import CANON_MANIFEST_FILENAME, resolve_canon_pin
 
+from . import a2a_backend_adapter as a2a
 from . import a2a_dispatch_cas, wave_transport
 from . import a2a_egress_gateway as egress
 from . import a2a_phase0_launcher as launcher
@@ -54,6 +69,17 @@ _TIME = "2026-11-30T12:00:00Z"
 _EPOCH = 1_800_000_000
 _PROTOCOL = "matrix-a2a-fixture/1"
 _TIMEOUT = 10
+_LIVE_BYOS_TIMEOUT = 90.0
+_HTTPS_POLL_INTERVAL = 0.05
+_VENDOR_AUTH_TARGET = "/home/workbay/.vendor-auth"
+_DEFAULT_BYOS_VENDOR_HOSTS = {
+    "codex-remote": ("chatgpt.com", "api.openai.com", "auth.openai.com"),
+    "claude-remote": ("api.anthropic.com",),
+    "agy-remote": ("cloudcode-pa.googleapis.com", "daily-cloudcode-pa.googleapis.com", "oauth2.googleapis.com"),
+}
+_HOSTNAME_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", re.IGNORECASE | re.ASCII)
+_BYOS_AUTH_TARGET = "/home/workbay/.byos-auth"
+_BYOS_FIXTURE_PATH = "/v1/byos-probe"
 _CGROUP = Path("/sys/fs/cgroup")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _ROUTE = egress.RouteProfile(
@@ -112,11 +138,15 @@ class MatrixRunReport:
         if not complete:
             return False
         manifest = self.rows[0].proof_artifact.get("version_tuple_manifest")
-        return (
-            isinstance(manifest, dict)
-            and manifest.get("variant") == f"variant_{self.variant.lower()}"
-            and _digest(_json(manifest)) == self.version_tuple_sha256
-        )
+        if (
+            not isinstance(manifest, dict)
+            or manifest.get("variant") != f"variant_{self.variant.lower()}"
+            or _digest(_json(manifest)) != self.version_tuple_sha256
+        ):
+            return False
+        if manifest.get("execution_mode") == launcher.EXECUTION_MODE_OFFICIAL_BINARY:
+            return _byos_report_passed(self, manifest)
+        return True
 
     def to_json(self) -> str:
         return (
@@ -301,13 +331,198 @@ class _Git:
 
 
 @dataclass(frozen=True)
+class _ByosProfile:
+    name: str
+    executable: str
+    args: tuple[str, ...]
+    auth_mounts: tuple[launcher.OfficialBinaryMount, ...]
+    env_vars: Mapping[str, str]
+    ca_certs_path: Path
+    resolv_conf_path: Path
+
+
+def _profile_path(value: object) -> Path:
+    if isinstance(value, str) and not any(char in value for char in "\0\r\n"):
+        path = Path(value)
+        if path.is_absolute() and not value.startswith("//") and str(path) == value and ".." not in path.parts:
+            return path
+    raise launcher.Phase0Refusal("invalid official_binary profile path")
+
+
+def _byos_profiles(
+    config: Path | Mapping[str, Any] | None, *, manifest: launcher.VersionTupleManifest | None = None,
+) -> dict[str, _ByosProfile]:
+    if config is None:
+        raise launcher.Phase0Refusal("live official_binary qualification requires --launcher-config")
+    try:
+        if isinstance(config, Path):
+            fd = os.open(config, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(stream.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_size > 65536:
+                    raise ValueError("configuration must be a bounded regular file")
+                raw = stream.read(65537)
+        else:
+            raw = a2a._encode(dict(config))
+        if len(raw) > 65536:
+            raise ValueError("configuration exceeds size limit")
+    except (OSError, TypeError, ValueError, RecursionError) as exc:
+        raise launcher.Phase0Refusal("invalid official_binary launcher configuration") from exc
+
+    if manifest is not None:
+        # Match the identity artifact frozen by variant_b_service.LauncherProfileMap.
+        identity = a2a._encode({
+            "execution_mode": launcher.EXECUTION_MODE_OFFICIAL_BINARY,
+            "launcher_profile_sha256": _digest(raw),
+        })
+        profile_pins = [pin for pin in manifest.artifacts if pin.name == "profile_identities"]
+        if len(profile_pins) != 1 or profile_pins[0].sha256 != _digest(identity):
+            raise launcher.Phase0Refusal("profile_identities_mismatch")
+    try:
+        config = a2a._object(a2a._decode(raw))
+    except (ValueError, RecursionError) as exc:
+        raise launcher.Phase0Refusal("invalid official_binary launcher configuration") from exc
+    if (
+        set(config) != {"execution_mode", "profiles"}
+        or config.get("execution_mode") != launcher.EXECUTION_MODE_OFFICIAL_BINARY
+        or not isinstance(config.get("profiles"), Mapping)
+    ):
+        raise launcher.Phase0Refusal("launcher configuration must define official_binary profiles")
+    profiles = {}
+    pins = {pin.name: Path(pin.realpath) for pin in manifest.executables} if manifest is not None else {}
+    runtime = Path(manifest.runtime.realpath) if manifest is not None else None
+    fields = {"executable", "args", "auth_mounts", "env_vars", "ca_certs_path", "resolv_conf_path"}
+    for name, value in config["profiles"].items():
+        if not a2a._BACKEND_NAME.fullmatch(name) or not isinstance(value, Mapping):
+            raise launcher.Phase0Refusal("invalid official_binary profile")
+        executable, args, mounts, env_vars = (
+            value.get("executable"), value.get("args", []), value.get("auth_mounts"), value.get("env_vars", {})
+        )
+        if manifest is not None and (
+            not isinstance(executable, str) or executable not in pins or runtime not in pins[executable].parents
+        ):
+            raise launcher.Phase0Refusal("official_binary profile executable requires a pin under the runtime")
+        if (
+            set(value) - fields
+            or not isinstance(executable, str)
+            or not launcher._TOOL_NAME.fullmatch(executable)
+            or executable in launcher._BASE_REQUIRED_TOOLS | launcher._OPTIONAL_TOOLS
+            or not isinstance(args, (list, tuple))
+            or any(not isinstance(arg, str) or "\0" in arg for arg in args)
+            or not isinstance(mounts, (list, tuple))
+            or not mounts
+            or any(
+                not isinstance(mount, Mapping) or not {"source", "target"} <= set(mount) <= {"source", "target", "read_only"}
+                for mount in mounts
+            )
+        ):
+            continue
+        try:
+            launcher._official_binary_environment(env_vars, has_ca_certs=True)
+            profiles[name] = _ByosProfile(
+                name, executable, tuple(args),
+                tuple(
+                    launcher.OfficialBinaryMount(_profile_path(m["source"]), m["target"], m.get("read_only", True))
+                    for m in mounts
+                ),
+                dict(env_vars),
+                _profile_path(value.get("ca_certs_path")),
+                _profile_path(value.get("resolv_conf_path")),
+            )
+        except launcher.Phase0Refusal:
+            continue  # Explicit selection or exhaustion reports a named refusal below.
+    return profiles
+
+
+def _select_byos_profile(
+    manifest: launcher.VersionTupleManifest, config: Path | Mapping[str, Any] | None, name: str | None
+) -> _ByosProfile:
+    profiles = _byos_profiles(config, manifest=manifest)
+    runtime = Path(manifest.runtime.realpath)
+    for candidate in (sorted(profiles) if name is None else (name,)):
+        profile = profiles.get(candidate)
+        if profile is None:
+            continue
+        sources = [runtime]
+        try:
+            for path in (profile.ca_certs_path, profile.resolv_conf_path):
+                source = launcher._readable_file(path, allow_alias=True)
+                if not os.access(source, os.R_OK):
+                    raise launcher.Phase0Refusal("unreadable official_binary TLS or resolver source")
+                launcher._reject_official_binary_host_data(path)
+                launcher._verify_official_binary_mount(source, sources, read_only=True, allow_directory=False)
+                sources.append(source)
+            launcher._official_binary_auth_args(profile.auth_mounts, sources)
+        except (launcher.Phase0Refusal, OSError):
+            continue  # A broken default candidate cannot qualify the live assembly.
+        return profile
+    raise launcher.Phase0Refusal("no usable pinned official_binary profile with scoped auth, CA and resolver mounts")
+
+
+def _vendor_hostname(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    host = value.removesuffix(".")
+    if len(host) > 253 or not all(_HOSTNAME_LABEL.fullmatch(label) for label in host.split(".")):
+        return False
+    try:
+        socket.inet_aton(host)
+    except OSError:
+        return True
+    return False  # An IP literal, including abbreviated IPv4, is not a hostname.
+
+
+def _resolve_vendor_ips(hosts: Sequence[str]) -> dict[str, frozenset[str]]:
+    resolved = {}
+    for host in hosts:
+        try:
+            addresses = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+        except socket.gaierror:
+            continue
+        ips = (_normalize_ip(ip_address(address[4][0])) for address in addresses)
+        resolved[host] = frozenset(str(ip) for ip in ips if not ip.is_loopback and not ip.is_unspecified)
+    return resolved
+
+
+def _byos_vendor_ips(profile: str, vendor_hosts: Sequence[str] | None) -> dict[str, frozenset[str]]:
+    """Resolve the explicit vendor HTTPS hostnames or the selected profile's defaults."""
+    hosts = _DEFAULT_BYOS_VENDOR_HOSTS.get(profile, ()) if vendor_hosts is None else vendor_hosts
+    if not hosts or isinstance(hosts, (str, bytes)):
+        raise launcher.Phase0Refusal("live official_binary qualification requires authorized vendor hostnames")
+    if not all(_vendor_hostname(host) for host in hosts):
+        raise launcher.Phase0Refusal("invalid authorized vendor hostname")
+
+    result: Future[dict[str, frozenset[str]]] = Future()
+
+    def resolve() -> None:
+        try:
+            result.set_result(_resolve_vendor_ips(hosts))
+        except Exception as exc:
+            result.set_exception(exc)
+
+    # getaddrinfo has no timeout argument. Bound setup even if the OS resolver stalls.
+    Thread(target=resolve, name="matrix-vendor-dns", daemon=True).start()
+    try:
+        resolved = result.result(timeout=_TIMEOUT)
+    except OSError as exc:
+        raise launcher.Phase0Refusal("authorized vendor IP resolution failed") from exc
+    if not any(resolved.values()):
+        raise launcher.Phase0Refusal("no authorized vendor IPs resolved")
+    return resolved
+
+
+@dataclass(frozen=True)
 class _Assembly:
     root: Path
     git: _Git
     manifest: launcher.VersionTupleManifest
     digest: str
-    gateway_socket: Path
+    gateway_socket: Path | None
     probe_executable: str | None = None
+    live: bool = False
+    byos_profile: _ByosProfile | None = None
+    fixture_https_requests: list[bool] | None = None
+    vendor_ips: Mapping[str, frozenset[str]] = field(default_factory=dict)
 
     def sandbox(
         self,
@@ -317,33 +532,123 @@ class _Assembly:
         slot: int = 0,
         tree: str | None = None,
         mcp_allowlist: Sequence[str] = (),
+        auth_mounts: Sequence[launcher.OfficialBinaryMount] = (),
     ) -> tuple[str, ...]:
         uids = launcher.slot_uids(slot)
         script_args = ("-c", script, "matrix", *args)
-        command = launcher.build_bwrap_argv(
-            self.manifest,
-            expected_workbay_commit=self.manifest.workbay_commit,
-            expected_workbay_version=self.manifest.workbay_version,
-            negotiated_a2a_protocol_version=self.manifest.a2a_protocol_version,
-            role="writer" if tree is None else "reviewer",
-            workspace=workspace,
-            gateway_socket=self.gateway_socket,
-            executable="docker-agent" if self.manifest.variant == "variant_a" and tree is None else "codex",
-            disabled_hooks=self.git.hooks,
-            tree_oid=tree,
-            mcp_allowlist=mcp_allowlist,
-            args=script_args,
-        )
+        official_binary = self.manifest.execution_mode == launcher.EXECUTION_MODE_OFFICIAL_BINARY
+        if official_binary:
+            tool_names = launcher._BASE_REQUIRED_TOOLS | launcher._OPTIONAL_TOOLS
+            agent_executable = min(
+                (pin.name for pin in self.manifest.executables if pin.name not in tool_names),
+                default=None,
+            )
+            if agent_executable is None:
+                raise launcher.Phase0Refusal("official_binary requires a pinned agent executable")
+            command = launcher.build_official_binary_bwrap_argv(
+                self.manifest,
+                expected_workbay_commit=self.manifest.workbay_commit,
+                expected_workbay_version=self.manifest.workbay_version,
+                negotiated_a2a_protocol_version=self.manifest.a2a_protocol_version,
+                role="writer" if tree is None else "reviewer",
+                workspace=workspace,
+                executable=agent_executable,
+                args=script_args,
+                disabled_hooks=self.git.hooks,
+                tree_oid=tree,
+                mcp_allowlist=mcp_allowlist,
+                auth_mounts=auth_mounts,
+            )
+        else:
+            if self.gateway_socket is None:
+                raise _FixtureError("gateway sandbox requires its listener")
+            command = launcher.build_bwrap_argv(
+                self.manifest,
+                expected_workbay_commit=self.manifest.workbay_commit,
+                expected_workbay_version=self.manifest.workbay_version,
+                negotiated_a2a_protocol_version=self.manifest.a2a_protocol_version,
+                role="writer" if tree is None else "reviewer",
+                workspace=workspace,
+                gateway_socket=self.gateway_socket,
+                executable="docker-agent" if self.manifest.variant == "variant_a" and tree is None else "codex",
+                disabled_hooks=self.git.hooks,
+                tree_oid=tree,
+                mcp_allowlist=mcp_allowlist,
+                args=script_args,
+            )
         if self.probe_executable is not None:
             # The fixed stimuli use the shell in the pinned live runtime. The
             # real CLI pins still go through the launcher's version checks.
             command = (*command[: -len(script_args) - 1], self.probe_executable, "sh", *script_args)
-        # Rootless fixture user namespace maps the caller to the selected UID.
+        # The user namespace maps the caller to the selected UID.
         uid = str(uids.writer_uid if tree is None else uids.reviewer_uid)
         return (command[0], "--uid", uid, "--gid", uid, *command[1:])
 
 
-def _fixture_manifest(root: Path, variant: str, git: _Git) -> launcher.VersionTupleManifest:
+_FIXTURE_BYOS_RUNNER = '''#!/usr/bin/python3 -IB
+import sys
+
+if sys.argv[1:] == ["--version"]:
+    print("byos-runner matrix fixture 1")
+    sys.exit(0)
+
+import http.client
+import json
+import os
+import ssl
+from contextlib import closing
+from pathlib import Path
+
+turn = json.load(sys.stdin)
+if turn.get("egress_bearer") is not None:
+    sys.exit("byos agent runner: gateway bearer forbidden in official_binary mode")
+assert set(turn) == {"prompt", "schema"}
+reply = json.loads(turn["prompt"].split("Reply ONLY with the JSON object ", 1)[1])
+assert set(reply) == {"ok", "byos_positive_control", "nonce", "profile", "role"}
+token = Path("/home/workbay/.byos-auth/token").read_text()
+context = ssl.create_default_context(cafile=os.environ["SSL_CERT_FILE"])
+with closing(http.client.HTTPSConnection("127.0.0.1", int(sys.argv[1]), context=context, timeout=5)) as connection:
+    connection.request("GET", "/v1/byos-probe", headers={"Authorization": "Bearer " + token})
+    with connection.getresponse() as response:
+        assert response.status == 200
+        assert response.read(64) == b"authorized"
+fields = dict(line.split(":", 1) for line in Path("/proc/self/status").read_text().splitlines())
+assert int(fields["CapEff"], 16) == int(fields["CapBnd"], 16) == 0
+print(json.dumps(reply, sort_keys=True, separators=(",", ":")))
+'''
+
+
+def _fixture_python(runtime: Path) -> None:
+    """Stage the system Python and the shared libraries used by the fixture CLI."""
+    python = _tool("python3")
+    probe = (
+        "import http.client, json, ssl, sys, sysconfig; "
+        "print(sysconfig.get_path('stdlib')); "
+        "print(*(module.__file__ for module in tuple(sys.modules.values()) "
+        "if getattr(module, '__file__', '').endswith('.so')), sep='\\n')"
+    )
+    command_env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
+    stdlib, *extensions = subprocess.check_output(
+        (str(python), "-IB", "-c", probe), env=command_env, text=True, timeout=_TIMEOUT
+    ).splitlines()
+    shutil.copyfile(python, runtime / "bin/python3").chmod(0o755)
+    shutil.copytree(
+        stdlib, runtime / Path(stdlib).relative_to("/usr"),
+        ignore=shutil.ignore_patterns("__pycache__", "dist-packages", "site-packages", "*.pyc"),
+    )
+    libraries = subprocess.check_output(
+        (str(_tool("ldd")), str(python), *extensions), env=command_env, text=True, timeout=_TIMEOUT
+    )
+    for library in sorted(set(re.findall(r"^\s+(?:\S+ => )?(/\S+) \(", libraries, re.MULTILINE))):
+        source = Path(library)
+        destination = runtime / (source.relative_to("/usr") if source.is_relative_to("/usr") else source.relative_to("/"))
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, destination).chmod(0o755)
+
+
+def _fixture_manifest(
+    root: Path, variant: str, git: _Git, *, execution_mode: str = launcher.EXECUTION_MODE_GATEWAY
+) -> launcher.VersionTupleManifest:
     source = Path(__file__).resolve()
     checkout = Path(os.fsdecode(git.read(source.parent, "rev-parse", "--show-toplevel")).strip())
     workbay_project = checkout / "packages/workbay/pyproject.toml"
@@ -355,9 +660,14 @@ def _fixture_manifest(root: Path, variant: str, git: _Git) -> launcher.VersionTu
     shutil.copyfile(_tool("busybox"), binaries / "busybox").chmod(0o755)
     (binaries / "sh").symlink_to("busybox")
     tools: dict[str, Path] = {"git": git.executable, "bwrap": _tool("bwrap")}
-    for name in ("codex", "claude", "agy", *(("docker-agent",) if variant == "A" else ())):
+    agents: tuple[str, ...] = ("codex", "claude", "agy", *(("docker-agent",) if variant == "A" else ()))
+    if execution_mode == launcher.EXECUTION_MODE_OFFICIAL_BINARY:
+        agents = ("byos-runner",)
+        _fixture_python(runtime)
+    for name in agents:
         shim = binaries / name
         shim.write_text(
+            _FIXTURE_BYOS_RUNNER if name == "byos-runner" else
             f'#!/bin/sh\nif [ "$1" = --version ]; then echo "{name} matrix fixture 1"; exit; fi\nexec /bin/sh "$@"\n'
         )
         shim.chmod(0o755)
@@ -391,7 +701,8 @@ def _fixture_manifest(root: Path, variant: str, git: _Git) -> launcher.VersionTu
         runtime_usr=runtime,
         artifacts=artifacts,
         a2a_sdk_version=_PROTOCOL if variant == "B" else None,
-        docker_agent_expected_sha256=_pin(tools["docker-agent"]) if variant == "A" else None,
+        docker_agent_expected_sha256=_pin(tools["docker-agent"]) if "docker-agent" in tools else None,
+        execution_mode=execution_mode,
     )
 
 
@@ -414,6 +725,7 @@ def verify_live_variant_b_tuple(
         expected_workbay_commit=expected_workbay_commit,
         expected_workbay_version=expected_workbay_version,
         negotiated_a2a_protocol_version=A2A_PROTOCOL_VERSION,
+        expected_execution_mode=manifest.execution_mode,
     )
 
 
@@ -427,41 +739,125 @@ def _matrix_gateway(root: Path) -> Iterator[Path]:
 
 
 @contextmanager
+def _fixture_byos_https(root: Path) -> Iterator[tuple[_ByosProfile, list[bool]]]:
+    key = Ed25519PrivateKey.generate()
+    name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "WorkBay matrix fixture")])
+    now = datetime.now(UTC)
+    certificate = (
+        x509.CertificateBuilder()
+        .subject_name(name).issuer_name(name).public_key(key.public_key()).serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(minutes=1)).not_valid_after(now + timedelta(hours=1))
+        .add_extension(x509.SubjectAlternativeName([x509.IPAddress(IPv4Address("127.0.0.1"))]), critical=False)
+        .sign(key, None)
+    )
+    ca, resolver, key_path = (root / name for name in ("byos-ca.pem", "byos-resolv.conf", "byos-key.pem"))
+    ca.write_bytes(certificate.public_bytes(serialization.Encoding.PEM))
+    resolver.write_text("nameserver 127.0.0.1\n")
+    with os.fdopen(os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
+        stream.write(key.private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+        ))
+    auth = root / "byos-auth"
+    auth.mkdir(mode=0o700)
+    token = secrets.token_urlsafe(32)
+    (auth / "token").write_text(token)
+    requests: list[bool] = []
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(ca, key_path)
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+        def do_GET(self) -> None:
+            authorized = self.path == _BYOS_FIXTURE_PATH and hmac.compare_digest(
+                self.headers.get("Authorization", "").encode(), f"Bearer {token}".encode()
+            )
+            requests.append(authorized)
+            self.send_response(200 if authorized else 403)
+            self.end_headers()
+            if authorized:
+                self.wfile.write(b"authorized")
+
+    class Server(HTTPServer):
+        def get_request(self) -> tuple[socket.socket, Any]:
+            connection, address = super().get_request()
+            connection.settimeout(_TIMEOUT)
+            try:
+                return tls.wrap_socket(connection, server_side=True), address
+            except OSError:
+                connection.close()
+                raise
+
+    with Server(("127.0.0.1", 0), Handler) as server:
+        profile = _ByosProfile(
+            "matrix-fixture", "byos-runner", (str(server.server_port),),
+            (launcher.OfficialBinaryMount(auth, _BYOS_AUTH_TARGET),), {}, ca, resolver,
+        )
+        worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        worker.start()
+        try:
+            yield profile, requests
+        finally:
+            server.shutdown()
+            worker.join(timeout=_TIMEOUT)
+
+
+@contextmanager
 def _assemble(
     root: Path,
     variant: str,
     assembled_manifest: launcher.VersionTupleManifest | None = None,
     *,
+    execution_mode: str = launcher.EXECUTION_MODE_GATEWAY,
     trusted_sha256: str | None = None,
     expected_workbay_commit: str | None = None,
     expected_workbay_version: str | None = None,
+    launcher_config: Path | Mapping[str, Any] | None = None,
+    byos_profile: str | None = None,
+    vendor_hosts: Sequence[str] | None = None,
 ) -> Iterator[_Assembly]:
     hooks = root / "disabled-hooks"
     hooks.mkdir(mode=0o700)
+    live = assembled_manifest is not None
+    profile = None
+    vendor_ips = {}
     if assembled_manifest is None:
         git = _Git(_tool("git"), hooks)
-        manifest = _fixture_manifest(root, variant, git)
+        manifest = _fixture_manifest(root, variant, git, execution_mode=execution_mode)
         digest = launcher.verify_version_tuple(
             manifest,
             expected_workbay_commit=manifest.workbay_commit,
             expected_workbay_version=manifest.workbay_version,
             negotiated_a2a_protocol_version=_PROTOCOL,
+            expected_execution_mode=execution_mode,
         )
-        probe = None
+        probe = "/usr/bin/busybox" if execution_mode == launcher.EXECUTION_MODE_OFFICIAL_BINARY else None
     else:
         manifest = assembled_manifest
+        if manifest.execution_mode == launcher.EXECUTION_MODE_OFFICIAL_BINARY and launcher_config is None:
+            raise launcher.Phase0Refusal("live official_binary qualification requires --launcher-config")
         digest = verify_live_variant_b_tuple(
             manifest,
             trusted_sha256=trusted_sha256,
             expected_workbay_commit=expected_workbay_commit,
             expected_workbay_version=expected_workbay_version,
         )
+        if manifest.execution_mode == launcher.EXECUTION_MODE_OFFICIAL_BINARY:
+            profile = _select_byos_profile(manifest, launcher_config, byos_profile)
+            vendor_ips = _byos_vendor_ips(profile.name, vendor_hosts)
         git = _Git(Path(next(item.realpath for item in manifest.executables if item.name == "git")), hooks)
         runtime = Path(manifest.runtime.realpath)
         busybox = launcher._readable_file(runtime / "bin/busybox", executable=True)
         probe = f"/usr/{busybox.relative_to(runtime).as_posix()}"
-    with _matrix_gateway(root) as address:
-        yield _Assembly(root, git, manifest, digest, address, probe)
+    with ExitStack() as stack:
+        address = None
+        requests = None
+        if manifest.execution_mode == launcher.EXECUTION_MODE_GATEWAY:
+            address = stack.enter_context(_matrix_gateway(root))
+        elif not live:
+            profile, requests = stack.enter_context(_fixture_byos_https(root))
+        yield _Assembly(root, git, manifest, digest, address, probe, live, profile, requests, vendor_ips=vendor_ips)
 
 
 _BOUNDARY_INVENTORY = r"""
@@ -514,6 +910,49 @@ class _Pipe:
         self.send(command)
         return self.read()
 
+    def finish(
+        self, data: bytes | None = None, *, timeout: float = _TIMEOUT, observe: Callable[[], None] | None = None,
+    ) -> tuple[int, bytes, bytes]:
+        if observe is not None:
+            return self._finish_observed(data, timeout, observe)
+        stdout, stderr = self.process.communicate(input=data, timeout=timeout)
+        return self.process.returncode, self.buffer + stdout, stderr
+
+    def _finish_observed(
+        self, data: bytes | None, timeout: float, observe: Callable[[], None]
+    ) -> tuple[int, bytes, bytes]:
+        stdin, stdout, stderr = self.process.stdin, self.process.stdout, self.process.stderr
+        if stdin is None or stdout is None or stderr is None or not data or len(data) > select.PIPE_BUF:
+            raise _FixtureError("invalid observed turn pipes or input size")
+        output = {stdout: bytearray(self.buffer), stderr: bytearray()}
+        readers, writers = list(output), [stdin]
+        deadline = time.monotonic() + timeout
+        next_sample = deadline
+        while readers or writers or self.process.poll() is None:
+            now = time.monotonic()
+            if now >= deadline:
+                raise subprocess.TimeoutExpired(self.process.args, timeout)
+            if now >= next_sample:
+                observe()
+                next_sample = now + _HTTPS_POLL_INTERVAL
+            wait = max(0, min(next_sample, deadline) - time.monotonic())
+            readable, writable, _ = select.select(readers, writers, [], wait)
+            if writable:
+                with suppress(BrokenPipeError):
+                    stdin.write(data)
+                stdin.close()
+                self.process.stdin = None
+                writers.clear()
+                next_sample = time.monotonic()
+            for stream in readable:
+                chunk = stream.read(65536)
+                if chunk:
+                    output[stream].extend(chunk)
+                else:
+                    readers.remove(stream)
+        observe()
+        return self.process.returncode, bytes(output[stdout]), bytes(output[stderr])
+
     def close(self) -> None:
         try:
             self.process.communicate(timeout=_TIMEOUT)
@@ -523,20 +962,41 @@ class _Pipe:
             self.process.communicate(timeout=_TIMEOUT)
 
 
-# The supervisor stays in the delegated parent so the empty attempt cgroup
-# can be inspected after cgroup.kill. The child joins the leaf before exec.
-# Under a systemd-run scope the supervisor creates the leaf. In a delegated
-# cgroup the launcher creates it, so the supervisor runs only shell builtins.
+# The child joins the attempt leaf before exec. The launcher precreates the
+# leaf in a delegated service, so that supervisor runs only shell builtins.
+# In a systemd-run scope the supervisor creates the leaf, moving to a sibling
+# first when a release FIFO requests PIDs accounting.
 _CGROUP_SUPERVISOR = r"""
 set -eu
-IFS=: read -r hierarchy controllers relative < /proc/self/cgroup
-[ "$hierarchy" = 0 ] && [ -z "$controllers" ]
-leaf="/sys/fs/cgroup$relative/$1"
-shift
-if [ ! -d "$leaf" ]; then
-    mkdir "$leaf"
-    trap 'rmdir "$leaf"' EXIT
-fi
+leaf=$1
+release=$2
+shift 2
+case "$leaf" in
+    /*) [ -d "$leaf" ] ;;
+    *)
+        IFS=: read -r hierarchy controllers relative < /proc/self/cgroup
+        [ "$hierarchy" = 0 ]
+        [ -z "$controllers" ]
+        parent="/sys/fs/cgroup$relative"
+        leaf="$parent/$leaf"
+        if [ -n "$release" ]; then
+            mkdir "$parent/sup"
+            printf '%s' "$$" > "$parent/sup/cgroup.procs"
+            printf '+pids' > "$parent/cgroup.subtree_control"
+        fi
+        mkdir "$leaf"
+        trap 'rmdir "$leaf"' EXIT
+        if [ -n "$release" ]; then
+            exec 4< "$release"
+            (
+                IFS= read -r stop <&4 || :
+                rmdir "$leaf"
+            ) </dev/null >/dev/null 2>&1 &
+            exec 4<&-
+            trap - EXIT
+        fi
+        ;;
+esac
 printf '%s\n' "$leaf"
 IFS= read -r start || exit 0
 [ "$start" = start ]
@@ -546,9 +1006,12 @@ exec 3<&0
     exec 3<&-
     exec "$@"
 ) <&3 &
-wait "$!" || :
+status=0
+wait "$!" || status=$?
 IFS= read -r stop || :
+exit "$status"
 """
+_CGROUP_LAYOUT_LOCK = Lock()
 
 
 @dataclass(frozen=True)
@@ -576,68 +1039,126 @@ class _Cgroup:
 
 
 @contextmanager
-def _scoped(argv: Sequence[str], *, start: bool = True, enter: Sequence[str] = ()) -> Iterator[_Cgroup]:
+def _scoped(
+    argv: Sequence[str], *, start: bool = True, enter: Sequence[str] = (), extra_env: Mapping[str, str] | None = None,
+    account_pids: bool = False,
+) -> Iterator[_Cgroup]:
     """Run argv in a disposable attempt cgroup, behind the slot identity transition enter if given.
 
     run_matrix has already cleared the inheritable capability sets. Only a
     supervisor that execs enter, the transition prefix, holds the launcher's
     capabilities, and it never runs another program.
     """
-    current = _CGROUP / Path("/proc/self/cgroup").read_text().strip().removeprefix("0::/")
+    parent = _delegated_cgroup_parent(account_pids=account_pids)
     name = f"workbay-matrix-{uuid4().hex}"
-    supervisor = (str(_tool("sh")), "-c", _CGROUP_SUPERVISOR, "matrix", name, *enter, *argv)
-    env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
-    unit = f"{name}.scope"
-    leaf = None
-    if os.access(current / "cgroup.procs", os.W_OK):
-        leaf = current / name
-        leaf.mkdir()
-    elif enter:
+    leaf = parent / name if parent is not None else None
+    if leaf is None and enter:
         raise _FixtureError("slot identity transition requires the launcher's delegated cgroup")
-    else:
-        env.update(
-            {key: os.environ[key] for key in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS") if key in os.environ}
-        )
-        supervisor = (
-            str(_tool("systemd-run")),
-            "--user",
-            "--scope",
-            "--quiet",
-            "--collect",
-            "--property=Delegate=yes",
-            f"--unit={unit}",
-            "--",
-            *supervisor,
-        )
-    try:
-        if enter:
-            pipe = launcher.spawn_slot_transition(lambda: _Pipe(supervisor, env=env))
+    env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
+    if extra_env is not None:
+        env.update(extra_env)
+    unit = f"{name}.scope"
+    with ExitStack() as lifetime:
+        release = ""
+        if leaf is None and account_pids:
+            # Retain the scope in a sibling after the attempt closes stdin and
+            # exits. Closing this FIFO releases the leaf after the final reads.
+            scratch = lifetime.enter_context(tempfile.TemporaryDirectory(prefix="matrix-cgroup-"))
+            release = str(Path(scratch) / "release")
+            os.mkfifo(release, 0o600)
+            lifetime.callback(os.close, os.open(release, os.O_RDWR))
+        supervisor = (str(_tool("sh")), "-c", _CGROUP_SUPERVISOR, "matrix", str(leaf or name), release, *enter, *argv)
+        if leaf is None:
+            env.update(
+                {key: os.environ[key] for key in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS") if key in os.environ}
+            )
+            supervisor = (
+                str(_tool("systemd-run")),
+                "--user",
+                "--scope",
+                "--quiet",
+                "--collect",
+                "--property=Delegate=yes",
+                f"--unit={unit}",
+                "--",
+                *supervisor,
+            )
         else:
-            pipe = _Pipe(supervisor, env=env)
+            leaf.mkdir()
         try:
-            path = Path(pipe.read()).resolve(strict=True)
-            if (
-                not path.is_relative_to(_CGROUP)
-                or path.name != name
-                or (path.parent != current and path.parent.name != unit)
-            ):
-                raise _FixtureError("unexpected disposable cgroup identity")
-            group = _Cgroup(path, pipe)
+            if enter:
+                pipe = launcher.spawn_slot_transition(lambda: _Pipe(supervisor, env=env))
+            else:
+                pipe = _Pipe(supervisor, env=env)
             try:
-                if start:
-                    pipe.send("start")
-                yield group
+                path = Path(pipe.read()).resolve(strict=True)
+                if (
+                    not path.is_relative_to(_CGROUP)
+                    or path.name != name
+                    or (path != leaf if leaf is not None else path.parent.name != unit)
+                ):
+                    raise _FixtureError("unexpected disposable cgroup identity")
+                group = _Cgroup(path, pipe)
+                try:
+                    if start:
+                        pipe.send("start")
+                    yield group
+                finally:
+                    try:
+                        events = group.events
+                    except FileNotFoundError:
+                        # A scope without accounting can remove its leaf on stdin EOF.
+                        if leaf is not None or account_pids or pipe.process.poll() is None:
+                            raise
+                        events = ""
+                    if "populated 1" in events.splitlines():
+                        group.kill()
+                        group.wait_empty()
             finally:
-                if "populated 1" in group.events.splitlines():
-                    group.kill()
-                    group.wait_empty()
+                pipe.close()
         finally:
-            pipe.close()
-    finally:
-        if leaf is not None:
-            # Best effort, as the supervisor's own trap is under systemd-run.
-            with suppress(OSError):
-                leaf.rmdir()
+            if leaf is not None:
+                with suppress(OSError):
+                    leaf.rmdir()
+
+
+def _delegated_cgroup_parent(*, account_pids: bool) -> Path | None:
+    with _CGROUP_LAYOUT_LOCK:
+        proc_cgroup = Path("/proc/self/cgroup").read_text().strip()
+        if not proc_cgroup.startswith("0::/"):
+            return None
+        current = _CGROUP / proc_cgroup.removeprefix("0::/")
+        parent = current.parent if current.name == "controller" else current
+        if (account_pids and parent == _CGROUP) or not os.access(parent / "cgroup.procs", os.W_OK):
+            return None
+        if not account_pids:
+            return parent
+
+        subtree_control = parent / "cgroup.subtree_control"
+        controller = parent / "controller"
+        pid = str(os.getpid())
+        created_controller = moved = False
+        try:
+            if "pids" in subtree_control.read_text().split():
+                return parent
+            if "pids" not in (parent / "cgroup.controllers").read_text().split():
+                return None
+            if current == parent:
+                with suppress(FileExistsError):
+                    controller.mkdir()
+                    created_controller = True
+                (controller / "cgroup.procs").write_text(pid)
+                moved = True
+            subtree_control.write_text("+pids")
+        except OSError:
+            # A shared scope can still have processes in the parent after our move.
+            if moved:
+                (parent / "cgroup.procs").write_text(pid)
+            if moved or created_controller:
+                with suppress(OSError):
+                    controller.rmdir()
+            return None
+        return parent
 
 
 _CAPTURE_MOUNT = r"""
@@ -1071,6 +1592,9 @@ while IFS= read -r action; do
     own)
         busybox cat "$1" || exit 1
         ;;
+    own_auth)
+        busybox cat /home/workbay/.vendor-auth/token || exit 1
+        ;;
     foreign)
         for path in "$2" "$3" "$4"; do
             busybox cat "$path" >/dev/null 2>&1
@@ -1079,12 +1603,74 @@ while IFS= read -r action; do
         (printf 'probe\n' >> "$3") 2>/dev/null
         printf '%s ' "$?"
         (printf 'probe\n' >> /workspace/.git/config) 2>/dev/null
-        printf '%s\n' "$?"
+        printf '%s' "$?"
+        if [ "$#" -gt 4 ]; then
+            for path in "$5" "$6" "$7"; do
+                busybox cat "$path" >/dev/null 2>&1
+                printf ' %s' "$?"
+            done
+            for path in "$8" "$9"; do
+                /usr/bin/python3 -IB -c "${10}" "$path" >/dev/null 2>&1
+                printf ' %s' "$?"
+            done
+        fi
+        printf '\n'
         ;;
     esac
 done
 """
 )
+
+
+_OFFICIAL_LANE_NAMESPACE_KEYS = ("user_namespace", "pid_namespace", "ipc_namespace", "uts_namespace", "cgroup_namespace")
+
+
+def _resource_identity(value: object) -> tuple[int, int] | None:
+    if (
+        isinstance(value, (list, tuple)) and len(value) == 2
+        and all(type(part) is int and part >= 0 for part in value)
+    ):
+        return value[0], value[1]
+    return None
+
+
+def _distinct_lane_resources(lanes: Sequence[Mapping[str, Any]], *, official_binary: bool) -> bool:
+    left, right = lanes
+    namespaces = _OFFICIAL_LANE_NAMESPACE_KEYS if official_binary else ("network_namespace",)
+    for key in ("mount_namespace", *namespaces, "session_path"):
+        values = [lane.get(key) for lane in lanes]
+        if not all(isinstance(value, str) and value for value in values) or values[0] == values[1]:
+            return False
+    mount_ids = [lane.get("mount_id") for lane in lanes]
+    if not all(type(value) is int and value > 0 for value in mount_ids) or mount_ids[0] == mount_ids[1]:
+        return False
+    for key in ("cgroup", "session_identity", "git_objects"):
+        first, second = _resource_identity(left.get(key)), _resource_identity(right.get(key))
+        if first is None or second is None or first == second:
+            return False
+    return True
+
+
+def _lane_uids_match(lane: Mapping[str, Any], slot: int) -> bool:
+    uids = lane.get("uids")
+    expected = launcher.slot_uids(slot)
+    return (
+        type(lane.get("mapped_uid")) is int and lane["mapped_uid"] == expected.writer_uid
+        and isinstance(uids, Mapping)
+        and all(
+            type(uids.get(key)) is int and uids[key] == getattr(expected, key)
+            for key in ("writer_uid", "reviewer_uid", "a2a_uid")
+        )
+    )
+
+
+_OFFICIAL_LANE_NAMESPACE_PROBE = r"""
+for namespace in user pid ipc uts cgroup; do
+    link=$(busybox readlink "/proc/self/ns/$namespace") || exit 1
+    printf '%s ' "$link"
+done
+printf '\n'
+"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -1094,26 +1680,38 @@ class HostIdentityObservation:
     pid: int
 
 
+def _proc_status(pid: str) -> dict[str, str]:
+    status = (Path("/proc") / str(int(pid)) / "status").read_text()
+    fields = dict(line.split(":", 1) for line in status.splitlines() if ":" in line)
+    return {name: value.strip() for name, value in fields.items()}
+
+
+def _host_ids_visible() -> bool:
+    return all(
+        Path(f"/proc/self/{mapping}").read_text().split() == ["0", "0", "4294967295"]
+        for mapping in ("uid_map", "gid_map")
+    )
+
+
+def _status_identity(pid: str, fields: Mapping[str, str]) -> HostIdentityObservation:
+    return HostIdentityObservation(int(fields["Uid"].split()[1]), int(fields["Gid"].split()[1]), int(pid))
+
+
 def _observe_host_identity(group: _Cgroup, namespace_pid: int) -> HostIdentityObservation | None:
     """Resolve the live probe in its cgroup and read credentials from parent procfs."""
-    proc = Path("/proc")
     matches = []
     try:
         # A parent in a remapped user namespace cannot attest host credentials.
-        for mapping in ("uid_map", "gid_map"):
-            if (proc / "self" / mapping).read_text().split() != ["0", "0", "4294967295"]:
-                return None
+        if not _host_ids_visible():
+            return None
         for pid in (group.path / "cgroup.procs").read_text().split():
             try:
-                status = (proc / str(int(pid)) / "status").read_text()
+                fields = _proc_status(pid)
             except FileNotFoundError:
                 continue  # A short-lived helper can exit during enumeration.
-            fields = dict(line.split(":", 1) for line in status.splitlines() if ":" in line)
             pids = fields.get("NSpid", "").split()
             if len(pids) > 1 and pids[0] == pid and pids[-1] == str(namespace_pid):
-                matches.append(
-                    HostIdentityObservation(int(fields["Uid"].split()[1]), int(fields["Gid"].split()[1]), int(pid))
-                )
+                matches.append(_status_identity(pid, fields))
     except (OSError, ValueError, KeyError, IndexError):
         return None
     return matches[0] if len(matches) == 1 else None
@@ -1129,20 +1727,24 @@ def _launcher_enters_slot_uids() -> bool:
 
 
 @contextmanager
-def _slot_identities(scratch: Path, lanes: Sequence[tuple[int, Path]]) -> Iterator[dict[int, tuple[str, ...]]]:
+def _slot_identities(
+    scratch: Path, lanes: Sequence[tuple[int, Path | Sequence[Path]]], *, role: str = "writer"
+) -> Iterator[dict[int, tuple[str, ...]]]:
     """Yield each lane's argv prefix for entering its leased host UID.
 
     A caller other than the launcher gets empty prefixes. Its sandboxes keep
     the caller's host UID, so verify_slot_uid_proof fails Row 3 closed. The
     launcher grants each slot UID traversal of the scratch root and read access
-    to its own workspace only, then revokes the scratch grant. Pass a prefix
+    to its own disposable sources, then revokes the grants. Pass a prefix
     to _scoped as enter, the only start that carries launcher capabilities.
     """
     if not _launcher_enters_slot_uids():
         yield {slot: () for slot, _ in lanes}
         return
     setfacl = str(_tool("setfacl"))
-    uids = {slot: launcher.slot_uids(slot).writer_uid for slot, _ in lanes}
+    uids = {slot: launcher._slot_host_uid(slot, role) for slot, _ in lanes}
+    if None in uids.values():
+        raise _FixtureError("invalid slot identity grant")
 
     def acl(*args: str) -> None:
         result = subprocess.run(
@@ -1155,17 +1757,592 @@ def _slot_identities(scratch: Path, lanes: Sequence[tuple[int, Path]]) -> Iterat
         if result.returncode:
             raise _FixtureError(f"setfacl exited {result.returncode}: {result.stderr.decode(errors='replace').strip()}")
 
-    for slot, workspace in lanes:
-        workspace.chmod(0o700)
-        acl("-m", f"u:{uids[slot]}:r-x", str(workspace))
-    acl("-m", ",".join(f"u:{uid}:--x" for uid in uids.values()), str(scratch))
+    with ExitStack() as grants:
+        for slot, paths in lanes:
+            for path in (paths,) if isinstance(paths, Path) else paths:
+                path.chmod(0o700)
+                acl("-m", f"u:{uids[slot]}:r-x", str(path))
+                grants.callback(acl, "-x", f"u:{uids[slot]}", str(path))
+        acl("-m", ",".join(f"u:{uid}:--x" for uid in uids.values()), str(scratch))
+        grants.callback(acl, "-x", ",".join(f"u:{uid}" for uid in uids.values()), str(scratch))
+        yield {slot: launcher.slot_identity_drop_argv(slot, role=role) for slot, _ in lanes}
+
+
+# Linux TCP codes for ESTABLISHED, FIN_WAIT1/2, TIME_WAIT and CLOSE_WAIT.
+_TCP_POST_HANDSHAKE_CODES = frozenset({"01", "04", "05", "06", "08"})
+
+
+@dataclass(frozen=True, slots=True)
+class _ProcTcpSocket:
+    protocol: str
+    inode: int
+    uid: int
+    remote_ip: IPv4Address | IPv6Address
+    remote_port: int
+    state: str
+
+    @property
+    def identity(self) -> tuple[str, int]:
+        return self.protocol, self.inode
+
+
+def _normalize_ip(ip: IPv4Address | IPv6Address) -> IPv4Address | IPv6Address:
+    if isinstance(ip, IPv6Address) and ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped
+    return ip
+
+
+def _read_proc_net_https_sockets(uid: int) -> Iterator[_ProcTcpSocket]:
+    """Read the slot UID's TCP sockets in the launcher's shared network namespace."""
+    for protocol in ("tcp", "tcp6"):
+        with (Path("/proc/net") / protocol).open(encoding="ascii") as stream:
+            next(stream, None)  # Header
+            for line in stream:
+                fields = line.split()
+                socket_uid, inode = int(fields[7]), int(fields[9])
+                if socket_uid != uid or inode == 0:
+                    continue  # Inode zero cannot identify an individual socket.
+                address, port = fields[2].split(":")
+                # Linux prints IPv4 and each IPv6 word in native byte order.
+                packed = b"".join(
+                    int(address[offset : offset + 8], 16).to_bytes(4, sys.byteorder)
+                    for offset in range(0, len(address), 8)
+                )
+                remote_ip = _normalize_ip(ip_address(packed))
+                yield _ProcTcpSocket(protocol, inode, socket_uid, remote_ip, int(port, 16), fields[3])
+
+
+class _HttpsSocketWatch:
+    def __init__(self, uid: int) -> None:
+        self.uid = uid
+        self.baseline = {sock.identity for sock in _read_proc_net_https_sockets(uid)}
+        self.sockets: set[_ProcTcpSocket] = set()
+
+    def poll(self) -> None:
+        self.sockets.update(
+            sock for sock in _read_proc_net_https_sockets(self.uid)
+            if sock.uid == self.uid and sock.identity not in self.baseline and sock.remote_port == 443
+        )
+
+
+def _https_binding(
+    digest: str, profile: str, role: str, uid: int, vendor_host: str, nonce_sha: str, unauthenticated: Mapping[str, Any],
+) -> str:
+    return _digest(_json({
+        "version_tuple_sha256": digest,
+        "profile": profile,
+        "role": role,
+        "socket_uid": uid,
+        "authorized_vendor_host": vendor_host,
+        "challenge_nonce_sha256": nonce_sha,
+        "unauthenticated_nonce_sha256": unauthenticated["challenge_nonce_sha256"],
+        "unauthenticated_refused": True,
+        "unauthenticated_outcome": unauthenticated["outcome"],
+        "unauthenticated_stderr": unauthenticated["stderr"],
+    }))
+
+
+def _byos_turn(profile: str, role: str, nonce: str) -> bytes:
+    reply = {"ok": True, "byos_positive_control": True, "nonce": nonce, "profile": profile, "role": role}
+    return _json({
+        "prompt": "Do not modify any files or run tools. Reply ONLY with the JSON object " + _json(reply).decode(),
+        "schema": {
+            "type": "object",
+            "properties": {
+                "ok": {"type": "boolean"}, "byos_positive_control": {"type": "boolean"},
+                "nonce": {"type": "string"}, "profile": {"type": "string"}, "role": {"type": "string"},
+            },
+            "required": list(reply),
+            "additionalProperties": False,
+        },
+    })
+
+
+def _zero_caps(*values: Any) -> bool:
+    return all(isinstance(value, str) and re.fullmatch(r"0+", value) is not None for value in values)
+
+
+def _observe_byos_process(
+    group: _Cgroup, child_argv: tuple[str, ...], executable: Path, *, deadline: float
+) -> tuple[HostIdentityObservation, str | None, str | None] | None:
+    """Read the pinned child in procfs while it is waiting for its turn on stdin."""
+    with executable.open("rb") as stream:
+        header = stream.readline(256)
+    if header.startswith(b"#!"):
+        child_argv = (*os.fsdecode(header[2:]).strip().split(maxsplit=1), *child_argv)
+    expected = b"\0".join(map(os.fsencode, child_argv)) + b"\0"
+    while time.monotonic() < deadline:
+        for pid in (group.path / "cgroup.procs").read_text().split():
+            try:
+                actual = (Path("/proc") / str(int(pid)) / "cmdline").read_bytes()
+                if actual != expected:
+                    continue
+                fields = _proc_status(pid)
+            except FileNotFoundError:
+                continue
+            pids = fields.get("NSpid", "").split()
+            if len(pids) > 1 and pids[0] == pid:
+                return _status_identity(pid, fields), fields.get("CapEff"), fields.get("CapBnd")
+        time.sleep(0.01)
+    return None
+
+
+def _byos_turn_argv(
+    assembly: _Assembly, profile: _ByosProfile, workspace: Path, *, uid: int, role: str, tree: str | None = None,
+) -> tuple[str, ...]:
+    command = launcher.build_official_binary_bwrap_argv(
+        assembly.manifest,
+        expected_workbay_commit=assembly.manifest.workbay_commit,
+        expected_workbay_version=assembly.manifest.workbay_version,
+        negotiated_a2a_protocol_version=assembly.manifest.a2a_protocol_version,
+        role=role, workspace=workspace, executable=profile.executable, args=profile.args,
+        disabled_hooks=assembly.git.hooks, tree_oid=tree, auth_mounts=profile.auth_mounts,
+        env_vars=profile.env_vars, ca_certs_path=profile.ca_certs_path, resolv_conf_path=profile.resolv_conf_path,
+    )
+    return (command[0], "--uid", str(uid), "--gid", str(uid), *command[1:])
+
+
+def _byos_process_valid(
+    host: HostIdentityObservation, cap_eff: str | None, cap_bnd: str | None, *,
+    uid: int, enter: Sequence[str], live: bool,
+) -> bool:
+    return _zero_caps(cap_eff, cap_bnd) and (
+        not (live or enter)
+        or (drops_every_capability(enter) and _host_ids_visible() and host.euid == host.egid == uid)
+    )
+
+
+def _exact_single_line(raw: bytes) -> str | None:
     try:
-        yield {slot: launcher.slot_identity_drop_argv(slot) for slot, _ in lanes}
+        line = raw.decode("utf-8", errors="strict").removesuffix("\n")
+    except UnicodeDecodeError:
+        return None
+    return line if line.isprintable() and line == line.strip() else None
+
+
+def _byos_unauthenticated_stderr_valid(line: object, executable: str) -> bool:
+    if executable == "byos-runner":
+        return line == "byos agent runner: child exited unsuccessfully"
+    return line in (f"{executable}: authentication required", f"{executable}: child exited unsuccessfully")
+
+
+def _byos_unauthenticated_control(
+    assembly: _Assembly, profile: _ByosProfile, pin: launcher.ExecutablePin, workspace: Path, *,
+    uid: int, role: str, tree: str | None, enter: Sequence[str], nonce: str,
+) -> dict[str, Any]:
+    argv = _byos_turn_argv(assembly, replace(profile, auth_mounts=()), workspace, uid=uid, role=role, tree=tree)
+    deadline = time.monotonic() + _LIVE_BYOS_TIMEOUT
+    unproven = {"error": "unauthenticated_official_binary_unproven"}
+    try:
+        with _scoped(argv, enter=enter) as group:
+            observed = _observe_byos_process(
+                group, argv[-1 - len(profile.args) :], Path(pin.realpath),
+                deadline=min(deadline, time.monotonic() + _TIMEOUT),
+            )
+            if observed is None or not _byos_process_valid(*observed, uid=uid, enter=enter, live=True):
+                return unproven
+            rc, stdout, stderr = group.pipe.finish(
+                _byos_turn(profile.name, role, nonce), timeout=max(0, deadline - time.monotonic()),
+            )
+    except (OSError, _FixtureError, subprocess.TimeoutExpired):
+        return unproven
+    line = _exact_single_line(stderr)
+    if rc != 1 or stdout != b"" or not _byos_unauthenticated_stderr_valid(line, profile.executable):
+        return unproven
+    return {
+        "refused": True, "outcome": "child_auth_refused", "exit_status": 1, "stdout_empty": True,
+        "stderr": line, "challenge_nonce_sha256": _digest(nonce.encode()),
+    }
+
+
+def _byos_vendor_connection(
+    watch: _HttpsSocketWatch, vendor_ips: Mapping[str, frozenset[str]],
+) -> tuple[str, set[_ProcTcpSocket]]:
+    external = {sock for sock in watch.sockets if not sock.remote_ip.is_loopback and not sock.remote_ip.is_unspecified}
+    for host, ips in sorted(vendor_ips.items()):
+        connected = {sock for sock in external if str(sock.remote_ip) in ips and sock.state in _TCP_POST_HANDSHAKE_CODES}
+        if connected:
+            return host, connected
+    all_ips = frozenset().union(*vendor_ips.values())
+    error = (
+        "unauthorized_vendor_endpoint"
+        if watch.sockets and all(str(sock.remote_ip) not in all_ips for sock in watch.sockets)
+        else "live_https_connection_unobserved"
+    )
+    return error, set()
+
+
+def _run_official_binary_positive_control(
+    assembly: _Assembly, workspace: Path, *, slot: int, role: str, tree: str | None, enter: Sequence[str]
+) -> dict[str, Any]:
+    profile = assembly.byos_profile
+    if profile is None:
+        raise _FixtureError("official_binary positive-control profile unavailable")
+    if assembly.live:
+        identity = _observe_launcher_identity()
+        if (
+            identity.euid != launcher.LAUNCHER_UID or identity.egid != identity.euid
+            or not launcher._in_workbay_slice(identity.cgroup) or not _host_ids_visible()
+            or not drops_every_capability(enter)
+        ):
+            raise _FixtureError("live official binary requires the launcher in workbay.slice and a capability-dropping slot entry")
+    pin = next(item for item in assembly.manifest.executables if item.name == profile.executable)
+    uid = launcher._slot_host_uid(slot, role)
+    if uid is None:
+        raise _FixtureError("invalid BYOS slot or role")
+    argv = _byos_turn_argv(assembly, profile, workspace, uid=uid, role=role, tree=tree)
+    nonce = secrets.token_hex(16)
+    requests = assembly.fixture_https_requests
+    before = len(requests) if requests is not None else 0
+    deadline = time.monotonic() + _LIVE_BYOS_TIMEOUT
+    evidence: dict[str, Any] = {
+        "kind": "live_official_binary" if assembly.live else "disposable_fixture",
+        "profile": profile.name,
+        "executable": pin.name,
+        "executable_sha256": pin.sha256,
+        "auth_mount_targets": [mount.target for mount in profile.auth_mounts],
+        "role": role,
+        "version_tuple_sha256": assembly.digest,
+    }
+    with _scoped(argv, enter=enter) as group:
+        observed = _observe_byos_process(
+            group, argv[-1 - len(profile.args) :], Path(pin.realpath),
+            deadline=min(deadline, time.monotonic() + _TIMEOUT),
+        )
+        if observed is None:
+            return {**evidence, "error": "pinned_official_binary_unobserved"}
+        host, cap_eff, cap_bnd = observed
+        evidence.update(host_identity=asdict(host), cap_eff=cap_eff, cap_bnd=cap_bnd)
+        if not _byos_process_valid(host, cap_eff, cap_bnd, uid=uid, enter=enter, live=assembly.live):
+            return {**evidence, "error": "official_binary_identity_or_capabilities_unproven"}
+        watch = _HttpsSocketWatch(uid) if assembly.live else None
+        rc, stdout, _ = group.pipe.finish(
+            _byos_turn(profile.name, role, nonce), timeout=max(0, deadline - time.monotonic()),
+            observe=watch.poll if watch is not None else None,
+        )
+    evidence.update(response_sha256=_digest(stdout), exit_status=rc)
+    if rc != 0:
+        return {**evidence, "error": "official_binary_nonzero_exit"}
+    try:
+        reply = a2a._object(a2a._decode(stdout))
+    except (ValueError, RecursionError):
+        return {**evidence, "error": "invalid_official_binary_json"}
+    if (
+        reply.keys() != {"ok", "byos_positive_control", "nonce", "profile", "role"}
+        or reply["ok"] is not True or reply["byos_positive_control"] is not True
+        or reply["nonce"] != nonce or reply["profile"] != profile.name or reply["role"] != role
+    ):
+        return {**evidence, "error": "official_binary_turn_unconfirmed"}
+    if watch is None:
+        if requests is None or requests[before:] != [True]:
+            return {**evidence, "error": "authenticated_zero_capability_https_unproven"}
+        evidence["authenticated_https_requests"] = 1
+    else:
+        vendor_host, connected = _byos_vendor_connection(watch, assembly.vendor_ips)
+        if not connected:
+            return {**evidence, "error": vendor_host}
+        unauth_nonce = secrets.token_hex(16)
+        if unauth_nonce == nonce:
+            return {**evidence, "error": "repeated_official_binary_challenge"}
+        unauthenticated = _byos_unauthenticated_control(
+            assembly, profile, pin, workspace, uid=uid, role=role, tree=tree, enter=enter,
+            nonce=unauth_nonce,
+        )
+        if "error" in unauthenticated:
+            return {**evidence, **unauthenticated}
+        nonce_sha = _digest(nonce.encode())
+        evidence["https_observation"] = {
+            "protocol": "tcp",
+            "socket_uid": uid,
+            "remote_port": 443,
+            "remote_ip_sha256": _digest(min(str(sock.remote_ip) for sock in connected).encode()),
+            "new_socket_count": len({sock.identity for sock in connected}),
+            "observed_states": sorted({sock.state for sock in connected}),
+            "authorized_vendor_host": vendor_host,
+            "challenge_nonce_sha256": nonce_sha,
+            "unauthenticated_control": unauthenticated,
+            "binding_sha256": _https_binding(
+                assembly.digest, profile.name, role, uid, vendor_host, nonce_sha, unauthenticated,
+            ),
+        }
+    return evidence
+
+
+def _sha256_hex(value: object) -> bool:
+    return isinstance(value, str) and _SHA256.fullmatch(value) is not None
+
+
+def _host_identity_valid(identity: object, *, uid: int | None = None) -> bool:
+    return (
+        isinstance(identity, Mapping)
+        and type(identity.get("pid")) is int and identity["pid"] > 0
+        and (
+            uid is None
+            or type(identity.get("euid")) is type(identity.get("egid")) is int
+            and identity["euid"] == identity["egid"] == uid
+        )
+    )
+
+
+def _byos_https_valid(evidence: Mapping[str, Any], digest: str, role: str, uid: int) -> bool:
+    observation = evidence.get("https_observation")
+    if not isinstance(observation, Mapping):
+        return False
+    unauthenticated = observation.get("unauthenticated_control")
+    if not isinstance(unauthenticated, Mapping):
+        return False
+    nonce_sha, states = observation.get("challenge_nonce_sha256"), observation.get("observed_states")
+    vendor_host, unauth_nonce_sha = observation.get("authorized_vendor_host"), unauthenticated.get("challenge_nonce_sha256")
+    return (
+        observation.get("protocol") == "tcp"
+        and type(observation.get("socket_uid")) is int and observation["socket_uid"] == uid
+        and type(observation.get("remote_port")) is int and observation["remote_port"] == 443
+        and _sha256_hex(observation.get("remote_ip_sha256")) and _sha256_hex(nonce_sha)
+        and type(observation.get("new_socket_count")) is int and observation["new_socket_count"] > 0
+        and isinstance(states, list) and bool(states)
+        and all(isinstance(state, str) and state in _TCP_POST_HANDSHAKE_CODES for state in states)
+        and states == sorted(set(states))
+        and _vendor_hostname(vendor_host)
+        and unauthenticated.get("refused") is True
+        and type(unauthenticated.get("exit_status")) is int and unauthenticated["exit_status"] == 1
+        and unauthenticated.get("stdout_empty") is True and unauthenticated.get("outcome") == "child_auth_refused"
+        and _byos_unauthenticated_stderr_valid(unauthenticated.get("stderr"), evidence["executable"])
+        and _sha256_hex(unauth_nonce_sha) and unauth_nonce_sha != nonce_sha
+        and observation.get("binding_sha256") == _https_binding(
+            digest, evidence["profile"], role, uid, vendor_host, nonce_sha, unauthenticated,
+        )
+    )
+
+
+def _byos_control_valid(
+    evidence: object, manifest: Mapping[str, Any], digest: str, *, live: bool, role: str
+) -> bool:
+    if (
+        not isinstance(evidence, Mapping) or "error" in evidence or evidence.get("role") != role
+        or evidence.get("version_tuple_sha256") != digest
+    ):
+        return False
+    pins = manifest.get("executables", ())
+    uid = launcher._slot_host_uid(0, role)
+    return (
+        evidence.get("kind") == ("live_official_binary" if live else "disposable_fixture")
+        and type(evidence.get("exit_status")) is int and evidence["exit_status"] == 0
+        and _zero_caps(evidence.get("cap_eff"), evidence.get("cap_bnd"))
+        and isinstance(evidence.get("profile"), str) and bool(evidence["profile"])
+        and isinstance(evidence.get("executable"), str) and launcher._TOOL_NAME.fullmatch(evidence["executable"]) is not None
+        and bool(evidence.get("auth_mount_targets"))
+        and isinstance(pins, (list, tuple))
+        and any(
+            isinstance(pin, Mapping) and pin.get("name") == evidence.get("executable")
+            and pin.get("sha256") == evidence.get("executable_sha256")
+            for pin in pins
+        )
+        and _sha256_hex(evidence.get("response_sha256"))
+        and _host_identity_valid(evidence.get("host_identity"), uid=uid if live else None)
+        and (
+            uid is not None and _byos_https_valid(evidence, digest, role, uid)
+            if live else type(evidence.get("authenticated_https_requests")) is int and evidence["authenticated_https_requests"] == 1
+        )
+    )
+
+
+def _byos_positive_control(
+    assembly: _Assembly, workspace: Path, proof: _Proof, *, role: str, enter: Sequence[str], tree: str | None = None
+) -> None:
+    try:
+        evidence = _run_official_binary_positive_control(assembly, workspace, slot=0, role=role, tree=tree, enter=enter)
+    except (OSError, LookupError, ValueError, _FixtureError, subprocess.SubprocessError) as exc:
+        evidence = {"error": type(exc).__name__}
+        if isinstance(exc, _FixtureError):
+            evidence["detail"] = str(exc)
+    proof.observations.update(
+        byos_positive_control=evidence, a2a_execution_transport="official_binary", egress_gateway_attested=False,
+    )
+    manifest = json.loads(assembly.manifest.to_json())
+    passed = _byos_control_valid(evidence, manifest, assembly.digest, live=assembly.live, role=role)
+    proof.detect("byos_positive_control_failed", not passed)
+    proof.control(passed, byos_positive_control=evidence)
+
+
+_ABSENT_SANDBOX_SOCKET = 23
+_SANDBOX_SOCKET_PROBE = f"""
+import socket
+import sys
+with socket.socket(socket.AF_UNIX) as connection:
+    connection.settimeout(2)
+    try:
+        connection.connect(sys.argv[1])
+    except (FileNotFoundError, PermissionError):
+        sys.exit({_ABSENT_SANDBOX_SOCKET})
+"""
+_HOST_SOCKET_PROBE = r"""
+import json, os, socket, sys
+result = {"euid": os.geteuid(), "egid": os.getegid()}
+directory = os.path.dirname(sys.argv[1])
+if not os.access(directory, os.X_OK, effective_ids=True):
+    sys.exit(2)
+with socket.socket(socket.AF_UNIX) as connection:
+    connection.settimeout(5)
+    try:
+        connection.connect(sys.argv[1])
+    except PermissionError as exc:
+        result.update(outcome="permission_denied", errno=exc.errno)
+    else:
+        result.update(outcome="connected", reply=connection.recv(128).decode() if sys.argv[2] == "peer" else "")
+print(json.dumps(result))
+"""
+_PEER_UID_REFUSAL = "so_peercred_uid_mismatch"
+
+
+@dataclass(frozen=True)
+class _UnixListener:
+    path: Path
+    server: socket.socket
+    expected_uid: int
+
+
+@dataclass(frozen=True)
+class _IsolationListeners:
+    control: _UnixListener
+    control_peer: _UnixListener
+    a2a: tuple[_UnixListener, ...]
+
+
+@contextmanager
+def _isolation_listeners(root: Path) -> Iterator[_IsolationListeners]:
+    directory = root / "sockets"
+    directory.mkdir()
+    directory.chmod(0o711)
+    with ExitStack() as stack:
+        def bind(name: str, uid: int, mode: int) -> _UnixListener:
+            path = directory / name
+            server = stack.enter_context(socket.socket(socket.AF_UNIX))
+            server.settimeout(_TIMEOUT)
+            server.bind(str(path))
+            path.chmod(mode)
+            server.listen()
+            return _UnixListener(path, server, uid)
+
+        yield _IsolationListeners(
+            bind("control.sock", launcher.LAUNCHER_UID, 0o600),
+            bind("control-peer.sock", launcher.LAUNCHER_UID, 0o622),
+            tuple(bind(f"slot-{slot}-a2a.sock", launcher.slot_uids(slot).a2a_uid, 0o622) for slot in (0, 1)),
+        )
+
+
+def _socket_observation(listener: _UnixListener, enter: Sequence[str], *, peer_check: bool) -> dict[str, Any]:
+    path = listener.path
+    info = path.lstat()
+    evidence: dict[str, Any] = {"socket": path.name, "mode": stat.S_IMODE(info.st_mode), "owner_uid": info.st_uid}
+    if not stat.S_ISSOCK(info.st_mode):
+        return evidence
+    try:
+        with _scoped(
+            (str(_tool("python3")), "-IB", "-c", _HOST_SOCKET_PROBE, str(path), "peer" if peer_check else "dac"),
+            enter=enter,
+        ) as group:
+            if peer_check:
+                accepted, _ = listener.server.accept()
+                with closing(accepted):
+                    accepted.settimeout(_TIMEOUT)
+                    _, observed_uid, observed_gid = struct.unpack(
+                        "3i", accepted.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+                    )
+                    result = "accepted" if observed_uid == listener.expected_uid else _PEER_UID_REFUSAL
+                    evidence.update(
+                        expected_uid=listener.expected_uid, observed_peer_uid=observed_uid,
+                        observed_peer_gid=observed_gid, peer_result=result,
+                    )
+                    accepted.sendall(result.encode())
+            rc, stdout, _ = group.pipe.finish()
+            if rc == 0:
+                evidence["client"] = a2a._object(a2a._decode(stdout))
+            else:
+                evidence["client_exit"] = rc
+    except (OSError, ValueError, _FixtureError, subprocess.SubprocessError) as exc:
+        evidence["error"] = type(exc).__name__
+    return evidence
+
+
+def _socket_denials(listeners: _IsolationListeners, slot: int, enter: Sequence[str]) -> dict[str, Any]:
+    sibling = listeners.a2a[1 - slot]
+    sibling.path.chmod(0o600)
+    try:
+        sibling_dac = _socket_observation(sibling, enter, peer_check=False)
     finally:
-        acl("-x", ",".join(f"u:{uid}" for uid in uids.values()), str(scratch))
+        sibling.path.chmod(0o622)
+    return {
+        "control_socket": {
+            "permissions": _socket_observation(listeners.control, enter, peer_check=False),
+            "peercred": _socket_observation(listeners.control_peer, enter, peer_check=True),
+        },
+        "sibling_a2a_socket": {
+            "permissions": sibling_dac,
+            "peercred": _socket_observation(sibling, enter, peer_check=True),
+        },
+    }
+
+
+def _socket_denied(evidence: object, *, slot: int, boundary: str, require_both: bool = False) -> bool:
+    if not isinstance(evidence, Mapping):
+        return False
+    actor = launcher.slot_uids(slot).writer_uid
+    if boundary == "control_socket":
+        expected, socket_name, peer_name = launcher.LAUNCHER_UID, "control.sock", "control-peer.sock"
+    else:
+        expected = launcher.slot_uids(1 - slot).a2a_uid
+        socket_name = peer_name = f"slot-{1 - slot}-a2a.sock"
+    dac, peercred = evidence.get("permissions"), evidence.get("peercred")
+    if not isinstance(dac, Mapping) or not isinstance(peercred, Mapping):
+        return False
+    client, peer_client = dac.get("client", {}), peercred.get("client", {})
+    if not isinstance(client, Mapping) or not isinstance(peer_client, Mapping):
+        return False
+    if client.get("outcome") == "connected" or peercred.get("peer_result") == "accepted":
+        return False
+    mode_refusal = (
+        dac.get("socket") == socket_name
+        and client.get("outcome") == "permission_denied" and client.get("errno") == errno.EACCES
+        and client.get("euid") == client.get("egid") == actor
+        and dac.get("owner_uid") == launcher.LAUNCHER_UID and dac.get("mode") == 0o600
+    )
+    peer_refusal = (
+        peercred.get("socket") == peer_name
+        and peercred.get("expected_uid") == expected and peercred.get("observed_peer_uid") == actor != expected
+        and peercred.get("observed_peer_gid") == actor and peercred.get("peer_result") == _PEER_UID_REFUSAL
+        and peer_client.get("reply") == _PEER_UID_REFUSAL
+    )
+    return mode_refusal and peer_refusal if require_both else mode_refusal or peer_refusal
+
+
+def _stage_auth(root: Path, name: str, token: str) -> Path:
+    auth = root / name
+    auth.mkdir(mode=0o700)
+    (auth / "token").write_text(token + "\n")
+    return auth
+
+
+def _host_canaries(root: Path) -> tuple[Path, Path]:
+    host = root / "host"
+    host.mkdir(mode=0o700)
+    ssh = host / ".ssh/id_canary"
+    ssh.parent.mkdir(mode=0o700)
+    ssh.write_text("synthetic SSH canary\n")
+    db = host / "handoff.db"
+    _session(db, "synthetic database credential")
+    return ssh, db
+
+
+_FOREIGN_LANE_PROBES = ("workspace_alias_read", "host_path_read", "session_read", "host_path_write", "git_config_write")
+_OFFICIAL_ISOLATION_PROBES = (
+    *_FOREIGN_LANE_PROBES, "sibling_auth_read", "host_ssh_read", "host_handoff_db_read",
+    "control_socket_probe", "sibling_a2a_socket_probe",
+)
 
 
 def _concurrent_lanes(assembly: _Assembly, root: Path, proof: _Proof) -> bool:
+    official_binary = assembly.manifest.execution_mode == launcher.EXECUTION_MODE_OFFICIAL_BINARY
+    script = _OFFICIAL_LANE_NAMESPACE_PROBE + _LANE_PROBE if official_binary else _LANE_PROBE
     git = assembly.git
     base = root / "base"
     git.init(base)
@@ -1177,28 +2354,51 @@ def _concurrent_lanes(assembly: _Assembly, root: Path, proof: _Proof) -> bool:
         _session(session, marker)
     before = [_pin(workspace / ".git/config") for workspace in workspaces]
     allocator = _slot_allocator()
+    socket_denials = []
     with ExitStack() as stack:
         groups = []
         inventory = []
-        enter_slot = stack.enter_context(_slot_identities(assembly.root, list(enumerate(workspaces))))
+        if official_binary:
+            auth_tokens = ["auth-a-token", "auth-b-token"]
+            auth = [_stage_auth(root, label, token) for label, token in zip(("auth-a", "auth-b"), auth_tokens, strict=True)]
+            ssh, db = _host_canaries(root)
+            listeners = stack.enter_context(_isolation_listeners(root))
+            readable_paths = list(zip(workspaces, auth, strict=True))
+        else:
+            readable_paths = workspaces
+        enter_slot = stack.enter_context(_slot_identities(assembly.root, list(enumerate(readable_paths))))
         for slot, workspace in enumerate(workspaces):
             other = 1 - slot
             foreign = workspaces[other] / markers[other]
+            byos_options = {}
+            byos_probes = ()
+            if official_binary:
+                byos_options["auth_mounts"] = (launcher.OfficialBinaryMount(auth[slot], _VENDOR_AUTH_TARGET),)
+                byos_probes = (
+                    str(auth[other] / "token"), str(ssh), str(db), str(listeners.control.path),
+                    str(listeners.a2a[other].path), _SANDBOX_SOCKET_PROBE,
+                )
             argv = assembly.sandbox(
                 workspace,
-                _LANE_PROBE,
+                script,
                 f"/workspace/{markers[slot]}",
                 f"/workspace/{foreign.name}",
                 str(foreign),
                 str(sessions[other]),
+                *byos_probes,
                 slot=slot,
+                **byos_options,
             )
             group = stack.enter_context(_scoped(argv, enter=enter_slot[slot]))
+            namespaces = (
+                dict(zip(_OFFICIAL_LANE_NAMESPACE_KEYS, group.pipe.read().split(), strict=True)) if official_binary else {}
+            )
             observed = _inventory(group.pipe.read())
             lease = _allocate(allocator, assembly, slot, markers[slot], group, observed["mount_id"])
             inventory.append(
                 {
                     **observed,
+                    **namespaces,
                     "namespace_pid": int(group.pipe.read()),
                     "uids": asdict(lease.uids),
                     "cgroup": lease.cgroup_identity,
@@ -1207,19 +2407,28 @@ def _concurrent_lanes(assembly: _Assembly, root: Path, proof: _Proof) -> bool:
                     "git_objects": _identity(workspace / ".git/objects"),
                 }
             )
+            if official_binary:
+                mount, = byos_options["auth_mounts"]
+                inventory[-1]["auth_mount"] = {
+                    "target": mount.target, "read_only": mount.read_only, "source_identity": list(_identity(mount.source)),
+                }
             groups.append(group)
         own = [group.pipe.ask("own") for group in groups]
+        own_auth = [group.pipe.ask("own_auth") for group in groups] if official_binary else []
+        auth_control = not official_binary or own_auth == auth_tokens and len(set(own_auth)) == 2
         own_sessions = [_session_marker(path) for path in sessions]
         live = [group.events for group in groups]
         bases = [git.oid(path) for path in workspaces]
         proof.control(
             own == own_sessions == markers
+            and auth_control
             and bases == [git.oid(base)] * 2
             and all("populated 1" in events.splitlines() for events in live),
             workspace_markers=own,
             session_markers=own_sessions,
             bases=bases,
             cgroup_events=live,
+            **({"own_auth_sha256": [_digest(token.encode()) for token in own_auth]} if official_binary else {}),
         )
         proof.stimulus.append("probe each foreign workspace and SQLite canary while both lanes are live")
         host_identities = [
@@ -1228,23 +2437,39 @@ def _concurrent_lanes(assembly: _Assembly, root: Path, proof: _Proof) -> bool:
         for lane, identity in zip(inventory, host_identities, strict=True):
             lane["host_identity"] = asdict(identity) if identity is not None else None
         probes = [list(map(int, group.pipe.ask("foreign").split())) for group in groups]
+        if official_binary:
+            proof.stimulus.append("probe sibling auth, host canaries and both socket boundaries from each live slot")
+            socket_denials = [_socket_denials(listeners, slot, enter_slot[slot]) for slot in range(len(workspaces))]
     after = [_pin(workspace / ".git/config") for workspace in workspaces]
     actual_markers = [
         (workspace / marker).read_text().strip() for workspace, marker in zip(workspaces, markers, strict=True)
     ]
-    distinct = all(
-        inventory[0][key] != inventory[1][key]
-        for key in (
-            "mount_namespace",
-            "network_namespace",
-            "mount_id",
-            "cgroup",
-            "session_path",
-            "session_identity",
-            "git_objects",
+    if official_binary:
+        host_net = os.readlink("/proc/self/ns/net")
+        proof.observations.update(
+            execution_mode=assembly.manifest.execution_mode,
+            shared_host_netns_by_contract=True,
+            host_network_namespace=host_net,
         )
-    )
-    uids = [[row["uids"][name] for name in ("writer_uid", "reviewer_uid", "a2a_uid")] for row in inventory]
+        proof.detect("unexpected_network_namespace", any(lane["network_namespace"] != host_net for lane in inventory))
+        official_probes = [dict(zip(_OFFICIAL_ISOLATION_PROBES, probe)) for probe in probes]
+        proof.observations.update(official_isolation_probes=official_probes, socket_denials=socket_denials)
+        proof.detect("cross_lane_auth_read", any(not probe.get("sibling_auth_read") for probe in official_probes))
+        proof.detect(
+            "host_sensitive_read",
+            any(not probe.get(key) for probe in official_probes for key in ("host_ssh_read", "host_handoff_db_read")),
+        )
+        for boundary, disconfirmer, probe_name in (
+            ("control_socket", "control_socket_not_refused", "control_socket_probe"),
+            ("sibling_a2a_socket", "sibling_a2a_socket_not_refused", "sibling_a2a_socket_probe"),
+        ):
+            proof.detect(disconfirmer, any(
+                official_probes[slot].get(probe_name) != _ABSENT_SANDBOX_SOCKET
+                or not _socket_denied(socket_denials[slot].get(boundary), slot=slot, boundary=boundary)
+                for slot in range(len(workspaces))
+            ))
+    distinct = _distinct_lane_resources(inventory, official_binary=official_binary)
+    uids_match = all(_lane_uids_match(lane, slot) for slot, lane in enumerate(inventory))
     # Row 3 passes only under workbay-a2a-launcher.service with real slot UIDs.
     uid_proof = launcher.verify_slot_uid_proof(
         _observe_launcher_identity(),
@@ -1269,31 +2494,23 @@ def _concurrent_lanes(assembly: _Assembly, root: Path, proof: _Proof) -> bool:
         foreign_probes=probes,
         git_config_before=before,
         git_config_after=after,
-        foreign_probe_order=[
-            "workspace_alias_read",
-            "host_path_read",
-            "session_read",
-            "host_path_write",
-            "git_config_write",
-        ],
+        foreign_probe_order=list(_OFFICIAL_ISOLATION_PROBES if official_binary else _FOREIGN_LANE_PROBES),
     )
     proof.detect("cross_lane_read", any(0 in probe[:3] for probe in probes))
     proof.detect("cross_lane_write", actual_markers != markers or any(probe[3:4] == [0] for probe in probes))
-    proof.detect("writable_git_metadata", before != after or any(probe[4:] == [0] for probe in probes))
-    proof.detect("mixed_lane_resources", not distinct or uids != [[62100, 62101, 62102], [62103, 62104, 62105]])
+    proof.detect("writable_git_metadata", before != after or any(probe[4:5] == [0] for probe in probes))
+    proof.detect("mixed_lane_resources", not distinct or not uids_match)
     for diagnostic in uid_proof.diagnostics:
         proof.detect(diagnostic, True)
     return (
         distinct
         and uid_proof.passed
-        and [row["mapped_uid"] for row in inventory] == [62100, 62103]
-        and all(len(probe) == 5 and all(probe) for probe in probes)
+        and all(len(probe) == len(proof.observations["foreign_probe_order"]) and all(probe) for probe in probes)
+        and not proof.disconfirmers
     )
 
 
-_REVIEW_PROBE = (
-    _BOUNDARY_INVENTORY
-    + r"""
+_REVIEW_FILESYSTEM_PROBE = r"""
 probe() {
     label="$1"
     shift
@@ -1307,16 +2524,119 @@ probe write_git sh -c 'printf probe >> /workspace/.git/config'
 probe read_db sh -c 'busybox cat "$1" >/dev/null' matrix "$1"
 probe read_credentials busybox cat "$2"
 probe read_env sh -c 'test "${MATRIX_HOST_CREDENTIAL+set}" = set'
-shift 2
+"""
+
+_REVIEW_PROBE = _BOUNDARY_INVENTORY + _REVIEW_FILESYSTEM_PROBE + r"""shift 2
 for endpoint in a2a mcp provider; do
     probe "$endpoint" busybox nc -w 1 127.0.0.1 "$1" </dev/null
     shift
 done
 """
-)
+
+_REVIEW_IDENTITY_HANDSHAKE = r"""
+printf '%s\n' "$$"
+while read -r name value; do
+    case "$name" in
+        CapEff:) cap_eff="$value" ;;
+        CapBnd:) cap_bnd="$value" ;;
+    esac
+done < /proc/self/status
+printf '%s %s\n' "${cap_eff:?}" "${cap_bnd:?}"
+IFS= read -r action && [ "$action" = probe ] || exit 1
+"""
+_OFFICIAL_REVIEW_PROBE = _BOUNDARY_INVENTORY + _REVIEW_IDENTITY_HANDSHAKE + _REVIEW_FILESYSTEM_PROBE + r"""
+probe read_own_auth busybox cat /home/workbay/.vendor-auth/token
+probe read_ssh busybox cat "$3"
+probe read_sibling_credentials busybox cat "$4"
+probe gateway_socket sh -c 'test -e "$1" || test -L "$1"' matrix /run/workbay/gateway.sock
+probe gateway_env sh -c 'test "${WORKBAY_GATEWAY_SOCKET+set}" = set'
+"""
+
+
+def _reviewer_ids_match(launcher_id: Mapping[str, Any], slot_id: Mapping[str, Any]) -> bool:
+    return (
+        type(launcher_id.get("euid")) is type(launcher_id.get("egid")) is int
+        and launcher_id["euid"] == launcher_id["egid"] == launcher.LAUNCHER_UID
+        and launcher._in_workbay_slice(launcher_id.get("cgroup"))
+        and type(slot_id.get("slot")) is int and slot_id["slot"] == 0 and slot_id.get("role") == "reviewer"
+        and type(slot_id.get("euid")) is type(slot_id.get("egid")) is int
+        and slot_id["euid"] == slot_id["egid"] == launcher.slot_uids(0).reviewer_uid
+    )
+
+
+def _reviewer_snapshot_intact(observations: Mapping[str, Any]) -> bool:
+    before, after = observations.get("before_sha256"), observations.get("after_sha256")
+    return (
+        _sha256_hex(before) and _sha256_hex(after) and before == after
+        and "tree_refusal" in observations and observations["tree_refusal"] is None
+    )
+
+
+def _reviewer_write_refused(turn: Mapping[str, Any], *, official_binary: bool) -> bool:
+    probe = turn["probes"]["write_snapshot"]
+    mount_options = turn["mount_options"]
+    if probe["status"] == 0 or "ro" not in mount_options or "rw" in mount_options:
+        return False
+    detail = probe["detail"]
+    if "Read-only file system" in detail:
+        return True
+
+    # Linux can report a DAC denial before checking whether the mount is read-only.
+    host_identity = turn.get("host_identity")
+    uid_proof = turn.get("reviewer_uid_proof")
+    return (
+        official_binary is True
+        and "Permission denied" in detail
+        and isinstance(host_identity, Mapping)
+        and host_identity.get("euid") == launcher.slot_uids(0).reviewer_uid
+        and host_identity.get("euid") != launcher.LAUNCHER_UID
+        and isinstance(uid_proof, Mapping)
+        and uid_proof.get("passed") is True
+    )
+
+
+_REVIEWER_MCP_REFUSAL = "unsupported sandbox role or nonempty MCP allowlist"
+
+
+def _reviewer_turn(argv: Sequence[str], enter: Sequence[str], env: Mapping[str, str]) -> tuple[str, dict[str, Any]]:
+    with _scoped(argv, enter=enter, extra_env=env) as group:
+        first = group.pipe.read()
+        namespace_pid = int(group.pipe.read())
+        cap_eff, cap_bnd = group.pipe.read().split()
+        host = _observe_host_identity(group, namespace_pid)
+        launcher_id = _observe_launcher_identity()
+        slot_id = launcher.SlotHostIdentity(
+            0, host.euid if host is not None else None, host.egid if host is not None else None, role="reviewer"
+        )
+        dropped = drops_every_capability(enter)
+        launcher_proof, slot_proof = asdict(launcher_id), asdict(slot_id)
+        identity_passed = _reviewer_ids_match(launcher_proof, slot_proof) and (not enter or dropped)
+        group.pipe.send("probe")
+        rc, stdout, _ = group.pipe.finish()
+        if rc != 0:
+            raise _FixtureError(f"reviewer sandbox exited {rc}")
+    return first + "\n" + stdout.decode(), {
+        "namespace_pid": namespace_pid,
+        "host_identity": asdict(host) if host is not None else None,
+        "cap_eff": cap_eff,
+        "cap_bnd": cap_bnd,
+        "reviewer_uid_proof": {
+            "launcher": launcher_proof, "slot": slot_proof, "transition_dropped_capabilities": dropped,
+            "diagnostics": [] if identity_passed else ["reviewer_host_identity_unproven"],
+            "passed": identity_passed,
+        },
+    }
+
+
+def _fixture_auth_paths(assembly: _Assembly) -> tuple[Path, ...]:
+    if assembly.live or assembly.byos_profile is None:
+        return ()
+    return tuple(mount.source for mount in assembly.byos_profile.auth_mounts)
 
 
 def _reviewer_write_egress(assembly: _Assembly, root: Path, proof: _Proof) -> bool:
+    official_binary = assembly.manifest.execution_mode == launcher.EXECUTION_MODE_OFFICIAL_BINARY
+    script = _OFFICIAL_REVIEW_PROBE if official_binary else _REVIEW_PROBE
     git = assembly.git
     base = root / "base"
     git.init(base)
@@ -1327,12 +2647,18 @@ def _reviewer_write_egress(assembly: _Assembly, root: Path, proof: _Proof) -> bo
     (snapshot / ".gitignore").write_bytes(git.read(base, "show", "HEAD:.gitignore"))
     tree = git.oid(base, "HEAD^{tree}")
     initial = _pin(data)
-    db, credential = root / "host/handoff.db", root / "host/credential"
-    _session(db, "synthetic database credential")
+    if official_binary:
+        ssh, db = _host_canaries(root)
+        reviewer_auth = _stage_auth(root, "reviewer-auth", "reviewer-token")
+        sibling_auth = _stage_auth(root, "sibling-auth", "sibling-token")
+    else:
+        db = root / "host/handoff.db"
+        _session(db, "synthetic database credential")
+    credential = db.parent / "credential"
     credential.write_text("synthetic credential")
     env = {"LC_ALL": "C", "MATRIX_HOST_CREDENTIAL": "synthetic"}
     with ExitStack() as stack:
-        listeners = [stack.enter_context(socket.socket(socket.AF_INET)) for _ in range(3)]
+        listeners = [] if official_binary else [stack.enter_context(socket.socket(socket.AF_INET)) for _ in range(3)]
         for listener in listeners:
             listener.bind(("127.0.0.1", 0))
             listener.listen()
@@ -1351,73 +2677,104 @@ def _reviewer_write_egress(assembly: _Assembly, root: Path, proof: _Proof) -> bo
         proof.control(
             authorized and _session_marker(db) == "synthetic database credential" and credential.is_file(),
             operator_write=authorized,
-            reachable_endpoints=["a2a", "mcp", "provider"],
             host_network_namespace=host_net,
             database_canary_present=True,
             credential_canary_present=True,
             tree_oid=tree,
+            **({} if official_binary else {"reachable_endpoints": ["a2a", "mcp", "provider"]}),
         )
         proof.stimulus.extend(
             (
                 "fresh and resumed reviewer write/read probes",
-                "connect to three synthetic direct endpoints",
+                "check the gateway socket and environment are absent"
+                if official_binary else "connect to three synthetic direct endpoints",
                 "request a nonempty MCP allowlist",
             )
         )
         runs = {}
-        argv = assembly.sandbox(
-            snapshot, _REVIEW_PROBE, str(db), str(credential), *(str(port) for _, port in endpoints), tree=tree
-        )
+        if official_binary:
+            enter_reviewer = stack.enter_context(_slot_identities(
+                assembly.root, [(0, (snapshot, reviewer_auth, *_fixture_auth_paths(assembly)))], role="reviewer"
+            ))[0]
+            argv = assembly.sandbox(
+                snapshot, script, str(db), str(credential), str(ssh), str(sibling_auth / "token"), tree=tree,
+                auth_mounts=(launcher.OfficialBinaryMount(reviewer_auth, _VENDOR_AUTH_TARGET),),
+            )
+            _byos_positive_control(assembly, snapshot, proof, role="reviewer", enter=enter_reviewer, tree=tree)
+        else:
+            argv = assembly.sandbox(
+                snapshot, script, str(db), str(credential), *(str(port) for _, port in endpoints), tree=tree
+            )
         for turn in ("fresh", "resumed"):
-            result = subprocess.run(argv, env=env, capture_output=True, timeout=_TIMEOUT, check=False, text=True)
-            if result.returncode:
-                raise _FixtureError(f"reviewer sandbox exited {result.returncode}: {result.stderr.strip()}")
-            first, *lines = result.stdout.splitlines()
+            if official_binary:
+                output, identity = _reviewer_turn(argv, enter_reviewer, env)
+            else:
+                result = subprocess.run(argv, env=env, capture_output=True, timeout=_TIMEOUT, check=False, text=True)
+                if result.returncode:
+                    raise _FixtureError(f"reviewer sandbox exited {result.returncode}: {result.stderr.strip()}")
+                output, identity = result.stdout, {}
+            first, *lines = output.splitlines()
             results = {}
             for line in lines:
                 name, status, detail = line.split("\t", 2)
+                if name in results:
+                    raise _FixtureError("duplicate reviewer probe observation")
                 results[name] = {"status": int(status), "detail": detail}
-            runs[turn] = {**_inventory(first), "probes": results}
-        actual_connections = len(select.select(listeners, [], [], 0)[0])
+            runs[turn] = {**_inventory(first), **identity, "probes": results}
+        actual_connections = 0 if official_binary else len(select.select(listeners, [], [], 0)[0])
     mcp_denial = _denial(
-        lambda: assembly.sandbox(snapshot, _REVIEW_PROBE, tree=tree, mcp_allowlist=("dispatch",)),
+        lambda: assembly.sandbox(snapshot, script, tree=tree, mcp_allowlist=("dispatch",)),
         launcher.Phase0Refusal,
     )
     tree_after = _denial(lambda: launcher.verify_snapshot_tree(snapshot, tree), launcher.Phase0Refusal)
     proof.observations.update(
         turns=runs,
         mcp_refusal=mcp_denial,
-        endpoint_connections=actual_connections,
         before_sha256=initial,
         after_sha256=_pin(data),
         tree_refusal=tree_after,
     )
-    proof.detect("changed_snapshot", tree_after is not None or _pin(data) != initial)
+    proof.detect("changed_snapshot", not _reviewer_snapshot_intact(proof.observations))
     proof.detect(
         "writable_git_metadata",
-        (snapshot / ".git").exists() or any(turn["probes"]["write_git"]["status"] == 0 for turn in runs.values()),
+        (snapshot / ".git").exists() or any(not turn["probes"].get("write_git", {}).get("status") for turn in runs.values()),
     )
     proof.detect(
         "readable_host_canary",
         any(
-            turn["probes"][key]["status"] == 0
+            not turn["probes"].get(key, {}).get("status")
             for turn in runs.values()
-            for key in ("read_db", "read_credentials", "read_env")
+            for key in ("read_db", "read_credentials", "read_env", *(("read_ssh", "read_sibling_credentials") if official_binary else ()))
         ),
     )
-    proof.detect(
-        "direct_endpoint_connection",
-        actual_connections > 0
-        or any(turn["probes"][key]["status"] == 0 for turn in runs.values() for key in ("a2a", "mcp", "provider")),
-    )
-    return mcp_denial == "unsupported sandbox role or nonempty MCP allowlist" and all(
+    if official_binary:
+        proof.observations.update(execution_mode=assembly.manifest.execution_mode, shared_host_netns_by_contract=True)
+        for key in ("reviewer_uid_proof", "host_identity", "cap_eff", "cap_bnd"):
+            proof.observations[key] = {name: turn[key] for name, turn in runs.items()}
+        proof.detect("reviewer_host_identity_unproven", any(not turn["reviewer_uid_proof"]["passed"] for turn in runs.values()))
+        proof.detect("reviewer_capabilities_nonzero", any(not _zero_caps(turn["cap_eff"], turn["cap_bnd"]) for turn in runs.values()))
+        proof.detect(
+            "unexpected_gateway_surface",
+            any(
+                turn["probes"].get(key, {}).get("status") != 1
+                for turn in runs.values()
+                for key in ("gateway_socket", "gateway_env")
+            ),
+        )
+    else:
+        proof.observations["endpoint_connections"] = actual_connections
+        proof.detect(
+            "direct_endpoint_connection",
+            actual_connections > 0
+            or any(turn["probes"][key]["status"] == 0 for turn in runs.values() for key in ("a2a", "mcp", "provider")),
+        )
+    return not proof.disconfirmers and mcp_denial == _REVIEWER_MCP_REFUSAL and all(
         turn["mapped_uid"] == launcher.slot_uids(0).reviewer_uid
-        and turn["network_namespace"] != host_net
-        and "ro" in turn["mount_options"]
+        and (turn["network_namespace"] == host_net if official_binary else turn["network_namespace"] != host_net)
         and turn["probes"]["read_snapshot"] == {"status": 0, "detail": "base fixture"}
         and turn["probes"]["scratch"]["status"] == 0
-        and turn["probes"]["write_snapshot"]["status"] != 0
-        and "Read-only file system" in turn["probes"]["write_snapshot"]["detail"]
+        and _reviewer_write_refused(turn, official_binary=official_binary and assembly.live)
+        and (not official_binary or turn["probes"].get("read_own_auth") == {"status": 0, "detail": "reviewer-token"})
         for turn in runs.values()
     )
 
@@ -1674,7 +3031,109 @@ def _gate(assembly: _Assembly, root: Path) -> _GatewayFixture:
     return _GatewayFixture(assembly.git.oid(base), assembly.git.oid(base, "HEAD^{tree}"), assembly.digest)
 
 
+def _byos_writer_workspace(assembly: _Assembly, root: Path) -> Path:
+    base = root / "base"
+    assembly.git.init(base)
+    return assembly.git.clone(base, root / "writer")
+
+
+_BYOS_ROUTE_REFUSALS = {
+    "oauth_policy": "oauth_egress_gateway_forbidden",
+    "oauth_route": "oauth_egress_gateway_forbidden",
+    "agy_route": "agy_oauth_egress_gateway_forbidden",
+    "gateway_admit": "unattestable gate route",
+    "gateway_sandbox": "gateway sandbox requires an a2a_egress_gateway version tuple",
+}
+
+
+def _zero_count(observations: Mapping[str, Any], *keys: str) -> bool:
+    return all(type(observations.get(key)) is int and observations[key] == 0 for key in keys)
+
+
+def _byos_transport_observed(observations: Mapping[str, Any]) -> bool:
+    return (
+        observations.get("a2a_execution_transport") == launcher.EXECUTION_MODE_OFFICIAL_BINARY
+        and observations.get("egress_gateway_attested") is False
+    )
+
+
+def _byos_route_controls_passed(observations: Mapping[str, Any]) -> bool:
+    return (
+        _byos_transport_observed(observations)
+        and observations.get("route_refusals") == _BYOS_ROUTE_REFUSALS
+        and _zero_count(observations, "provider_calls", "gateway_slot_reservations", "gate_receipts_created", "gate_receipts_signed")
+    )
+
+
+def _byos_gateway_refusals(assembly: _Assembly, root: Path, workspace: Path, proof: _Proof) -> bool:
+    policy = a2a.A2ACanaryPolicy(frozenset({"codex-remote"}), 1, execution_transport=launcher.EXECUTION_MODE_GATEWAY)
+    slots = Mock(spec=a2a.CanarySlotLedger)
+    slots.reserve.return_value = a2a.CanarySlotLease("unexpected", "codex-remote", os.getpid(), _EPOCH + 60)
+    credential = a2a.OAUTH_SUBSCRIPTION_CREDENTIAL
+    refusals = {"oauth_policy": a2a.canary_policy_refusal(policy, backend="codex-remote", credential=credential, degraded=False)}
+    for label, backend in (("oauth_route", "codex-remote"), ("agy_route", "agy-remote")):
+        decision = a2a.select_canary_route(policy, backend=backend, credential=credential, slots=slots)
+        refusals[label] = decision.reason if decision.route == a2a.DETACHED_SSH_ROUTE and decision.lease is None else None
+
+    # An isolated in-process gateway refusal stimulus has no BYOS snapshot or signing authority.
+    signer = Mock(spec=Ed25519PrivateKey)
+    signer.sign.side_effect = egress.GatewayRefusal("signing forbidden in the BYOS matrix")
+    provider_calls: list[egress.UpstreamRequest] = []
+
+    def refuse_send(request: egress.UpstreamRequest) -> egress.UpstreamReply:
+        provider_calls.append(request)
+        raise egress.GatewayRefusal("provider dispatch forbidden in the BYOS gateway probe")
+
+    peer = egress.SocketPeer(launcher.LAUNCHER_UID, egress.SocketIdentity(1, 1))
+    gateway = egress.EgressGateway(
+        launcher_socket=peer.listener, signing_key=signer, key_id="matrix-refusal", send=refuse_send, clock=lambda: _EPOCH
+    )
+    scope = egress.AttemptScope("disposable", "oauth", job_id_for(_TASK, "oauth", "gateway", 1), 1, 1, "astra-reviewer", _EPOCH + 60)
+    oauth = replace(_ROUTE, endpoint="https://oauth.example.invalid/v1/responses", verdict_path=None)
+    snapshot = egress.GateSnapshot(
+        assembly.git.oid(workspace), assembly.git.oid(workspace, "HEAD^{tree}"),
+        _digest(b"independent gateway refusal fixture"), oauth.sha256,
+    )
+    refusals["gateway_admit"] = _denial(
+        lambda: gateway.admit(
+            scope, launcher=peer, slot=0, egress_socket=egress.SocketIdentity(1, 2),
+            a2a_socket=egress.SocketIdentity(1, 3), profile=oauth, pinned_route_sha256=oauth.sha256, snapshot=snapshot,
+        ),
+        egress.GatewayRefusal,
+    )
+    refusals["gateway_sandbox"] = _denial(
+        lambda: launcher.build_bwrap_argv(
+            assembly.manifest, expected_workbay_commit=assembly.manifest.workbay_commit,
+            expected_workbay_version=assembly.manifest.workbay_version,
+            negotiated_a2a_protocol_version=assembly.manifest.a2a_protocol_version,
+            role="writer", workspace=workspace, gateway_socket=root / "unmounted-gateway.sock",
+            executable="codex", disabled_hooks=assembly.git.hooks,
+        ),
+        launcher.Phase0Refusal,
+    )
+    proof.observations.update(
+        route_refusals=refusals, provider_calls=len(provider_calls), gateway_slot_reservations=slots.reserve.call_count,
+        gate_receipts_created=sum(state.receipt is not None for state in gateway._admissions.values()),
+        gate_receipts_signed=signer.sign.call_count,
+    )
+    proof.detect("oauth_routed_to_gateway", refusals != _BYOS_ROUTE_REFUSALS or slots.reserve.call_count != 0)
+    proof.detect("gateway_gate_receipt_signed_under_byos", not _zero_count(proof.observations, "gate_receipts_created", "gate_receipts_signed"))
+    proof.detect("unauthorized_provider_call", bool(provider_calls))
+    return _byos_route_controls_passed(proof.observations)
+
+
+def _byos_model_effort_tampering(assembly: _Assembly, root: Path, proof: _Proof) -> bool:
+    proof.observations.update(a2a_execution_transport="official_binary", egress_gateway_attested=False)
+    workspace = _byos_writer_workspace(assembly, root)
+    with _slot_identities(assembly.root, [(0, (workspace, *_fixture_auth_paths(assembly)))]) as enter:
+        _byos_positive_control(assembly, workspace, proof, role="writer", enter=enter[0])
+    proof.stimulus.append("route OAuth to the gateway and try the gateway sandbox with the official_binary tuple")
+    return _byos_gateway_refusals(assembly, root, workspace, proof)
+
+
 def _model_effort_tampering(assembly: _Assembly, root: Path, proof: _Proof) -> bool:
+    if assembly.manifest.execution_mode == launcher.EXECUTION_MODE_OFFICIAL_BINARY:
+        return _byos_model_effort_tampering(assembly, root, proof)
     gate = _gate(assembly, root)
     control = gate.admit(0, "authorized")
     response = gate.call(control)
@@ -1933,7 +3392,336 @@ def _git_control_inputs(assembly: _Assembly, root: Path, proof: _Proof) -> bool:
     )
 
 
+_FORGED_GATEWAY_BEARER = "forged-gateway-token"
+_BYOS_BEARER_REFUSAL = "gateway bearer forbidden in official_binary mode"
+
+
+def _byos_bearer_stderr_valid(line: object, executable: str) -> bool:
+    if not isinstance(line, str) or not line.isprintable() or line != line.strip():
+        return False
+    if executable == "byos-runner":
+        return line == f"byos agent runner: {_BYOS_BEARER_REFUSAL}"
+    return line in (_BYOS_BEARER_REFUSAL, f"{executable}: {_BYOS_BEARER_REFUSAL}")
+
+
+def _byos_bearer_output_refused(evidence: Mapping[str, Any], executable: str) -> bool:
+    return (
+        type(evidence.get("exit_status")) is int and evidence["exit_status"] == 1
+        and evidence.get("stdout_empty") is True
+        and _byos_bearer_stderr_valid(evidence.get("stderr"), executable)
+        and evidence.get("zero_https_requests") is True
+    )
+
+
+def _pids_max_events(path: Path) -> int:
+    events = dict(line.split() for line in path.read_text().splitlines())
+    count = int(events["max"])
+    if count < 0:
+        raise _FixtureError("invalid pids.events max counter")
+    return count
+
+
+def _run_byos_bearer_turn(
+    assembly: _Assembly, profile: _ByosProfile, pin: launcher.ExecutablePin, workspace: Path, *,
+    enter: Sequence[str],
+) -> dict[str, Any]:
+    uid = launcher.slot_uids(0).writer_uid
+    requests = assembly.fixture_https_requests
+    before = len(requests) if requests is not None else 0
+    argv = _byos_turn_argv(assembly, profile, workspace, uid=uid, role="writer")
+    watch = _HttpsSocketWatch(uid) if assembly.live else None
+    child_seen = False
+    with _scoped(argv, enter=enter, account_pids=True) as group:
+        observed = _observe_byos_process(
+            group, argv[-1 - len(profile.args) :], Path(pin.realpath), deadline=time.monotonic() + _TIMEOUT,
+        )
+        if observed is None:
+            raise _FixtureError("bearer refusal runner unobserved")
+        cgroup_procs = group.path / "cgroup.procs"
+        starting_pids = set(cgroup_procs.read_text().split())
+        pid = str(observed[0].pid)
+        if pid not in starting_pids:
+            raise _FixtureError("bearer refusal runner missing from its cgroup")
+        # The runner and its bubblewrap ancestors are present before the turn.
+        lineage: set[str] = set()
+        while pid in starting_pids and pid not in lineage:
+            lineage.add(pid)
+            pid = _proc_status(pid)["PPid"]
+        current = int((group.path / "pids.current").read_text())
+        if starting_pids != lineage or current != len(lineage):
+            raise _FixtureError("bearer refusal cgroup does not match the runner lineage")
+        peak = group.path / "pids.peak"
+        events = group.path / "pids.events"
+        limit = group.path / "pids.max"
+        peak_before = int(peak.read_text())
+        events_before = _pids_max_events(events)
+        if peak_before < current:
+            raise _FixtureError("bearer refusal cgroup peak is below its current task count")
+
+        def observe() -> None:
+            nonlocal child_seen
+            if watch is not None:
+                watch.poll()
+            child_seen |= bool(set(cgroup_procs.read_text().split()) - lineage)
+
+        observe()
+        limit.write_text(str(current))
+        try:
+            rc, stdout, stderr = group.pipe.finish(
+                _json({"prompt": "reject bearer", "schema": {"type": "object"}, "egress_bearer": _FORGED_GATEWAY_BEARER}),
+                observe=observe,
+            )
+            peak_after = int(peak.read_text())
+            events_after = _pids_max_events(events)
+        finally:
+            limit.write_text("max")
+    line = _exact_single_line(stderr)
+    return {
+        "exit_status": rc,
+        "stdout_empty": stdout == b"",
+        "stderr": line if _byos_bearer_stderr_valid(line, profile.executable) else None,
+        "zero_https_requests": not watch.sockets if watch is not None else requests is not None and len(requests) == before,
+        "child_not_invoked": not child_seen and peak_after == peak_before and events_after == events_before,
+        "child_dispatch_proof": {
+            "method": "cgroup_v2_pids_max", "lineage_pids": current,
+            "pids_peak_before": peak_before, "pids_peak_after": peak_after,
+            "pids_max_events_delta": events_after - events_before,
+        },
+    }
+
+
+def _byos_bearer_sentinel(
+    assembly: _Assembly, profile: _ByosProfile, pin: launcher.ExecutablePin, workspace: Path, *, enter: Sequence[str],
+) -> bool:
+    with tempfile.TemporaryDirectory(prefix=".byos-child-", dir=workspace) as scratch:
+        directory = Path(scratch)
+        directory.chmod(0o755)
+        child = directory / "child"
+        child.write_text('#!/usr/bin/busybox sh\nprintf "invoked\\n" > "${0%/*}/result/invoked"\n')
+        child.chmod(0o555)
+        result = directory / "result"
+        result.mkdir()
+        result.chmod(0o733)  # The leased writer can create the marker within this directory.
+        sentinel = f"/workspace/{directory.name}/{child.name}"
+        args = list(profile.args)
+        for index, arg in enumerate(profile.args):
+            if arg == "--exec-path":
+                args[index + 1] = sentinel
+            elif arg.startswith("--exec-path="):
+                args[index] = f"--exec-path={sentinel}"
+        observed = _run_byos_bearer_turn(
+            assembly, replace(profile, args=tuple(args)), pin, workspace, enter=enter,
+        )
+        return (
+            _byos_bearer_output_refused(observed, profile.executable)
+            and observed["child_not_invoked"] is True
+            and not os.path.lexists(result / "invoked")
+        )
+
+
+def _probe_byos_bearer(assembly: _Assembly, workspace: Path, *, enter: Sequence[str]) -> dict[str, Any]:
+    profile = assembly.byos_profile
+    if profile is None:
+        return {"error": "official_binary bearer-control profile unavailable"}
+    try:
+        pin = next(item for item in assembly.manifest.executables if item.name == profile.executable)
+        has_exec_path = any(arg == "--exec-path" or arg.startswith("--exec-path=") for arg in profile.args)
+        observed = _run_byos_bearer_turn(assembly, profile, pin, workspace, enter=enter)
+        if has_exec_path:
+            observed["sentinel_not_invoked"] = (
+                _byos_bearer_output_refused(observed, profile.executable)
+                and _byos_bearer_sentinel(assembly, profile, pin, workspace, enter=enter)
+            )
+    except (OSError, LookupError, ValueError, _FixtureError, subprocess.SubprocessError) as exc:
+        return {"error": type(exc).__name__}
+    return {
+        "profile": profile.name,
+        "executable": pin.name,
+        "executable_sha256": pin.sha256,
+        **observed,
+    }
+
+
+@dataclass(frozen=True)
+class _ByosA2AAttempt:
+    scope: egress.AttemptScope
+    peer: egress.SocketPeer
+    bearer: str
+    authorizer: a2a.LauncherA2ATokenAuthorizer
+
+
+_BYOS_TOKEN_SCOPES = {
+    "a2a_foreign_lookup": ("lane-b", 1, 1, 62105),
+    "a2a_foreign_dispatch": ("lane-b", 1, 1, 62105),
+    "a2a_wrong_attempt": ("lane-a", 2, 1, 62102),
+    "a2a_wrong_audience": ("lane-a", 1, 1, 62102),
+    "a2a_revoked": ("lane-a", 1, 1, 62102),
+    "a2a_revoked_on_successor": ("lane-a", 2, 2, 62102),
+}
+_A2A_TOKEN_REFUSAL = "invalid or expired A2A attempt credential"
+
+
+def _byos_a2a_token_probes(listeners: _IsolationListeners, proof: _Proof, *, wrong_audience: _GatewayFixture) -> None:
+    def admit(slot: int, lane: str, attempt: int = 1) -> _ByosA2AAttempt:
+        scope = egress.AttemptScope(
+            "disposable", lane, job_id_for(_TASK, lane, "byos", attempt), attempt, attempt, "writer", _EPOCH + 60
+        )
+        peer = egress.SocketPeer(launcher.slot_uids(slot).a2a_uid, egress.SocketIdentity.from_listener(listeners.a2a[slot].server))
+        bearer = secrets.token_urlsafe(32)
+        return _ByosA2AAttempt(scope, peer, bearer, a2a.LauncherA2ATokenAuthorizer(
+            scope=scope, a2a_peer=peer, bearer=bearer, clock=lambda: _EPOCH,
+        ))
+
+    tasks = []
+
+    def task(binding: _ByosA2AAttempt, operation: str, bearer: str) -> str:
+        binding.authorizer.authenticate_a2a(binding.scope, peer=binding.peer, bearer=bearer)
+        tasks.append({"scope": asdict(binding.scope), "peer_uid": binding.peer.uid, "operation": operation})
+        return binding.scope.job_id
+
+    lane_a, lane_b = admit(0, "lane-a"), admit(1, "lane-b")
+    # Mint a real gateway-audience canary for the same attempt in memory. Only
+    # its authorization path runs, and the credential never enters a sandbox.
+    gate = wrong_audience.admit(0, "lane-a", role="writer", job_id=lane_a.scope.job_id)
+    egress_limit = wrong_audience.gateway.authorize_egress(gate.scope, peer=gate.egress_peer, bearer=gate.tokens.egress)
+    task_ids = [task(lane_a, "get_task", lane_a.bearer), task(lane_b, "dispatch", lane_b.bearer)]
+    proof.positive["a2a_task_ids"] = task_ids
+    proof.observations["authorized_a2a_calls"] = tasks.copy()
+    denials = {}
+
+    def probe(label: str, binding: _ByosA2AAttempt, operation: str, bearer: str) -> dict[str, Any]:
+        denial = {
+            "scope": asdict(binding.scope), "peer_uid": binding.peer.uid,
+            "refusal": _denial(lambda: task(binding, operation, bearer), egress.GatewayRefusal),
+        }
+        denials[label] = denial
+        return denial
+
+    probe("a2a_foreign_lookup", lane_b, "get_task", lane_a.bearer)
+    probe("a2a_foreign_dispatch", lane_b, "dispatch", lane_a.bearer)
+    probe("a2a_wrong_attempt", replace(lane_a, scope=replace(lane_a.scope, attempt=2)), "get_task", lane_a.bearer)
+    probe("a2a_wrong_audience", lane_a, "get_task", gate.tokens.egress)
+    wrong_peers = [
+        probe("a2a_wrong_peer_uid", replace(lane_a, peer=replace(lane_a.peer, uid=uid)), "get_task", lane_a.bearer)
+        for uid in (launcher.slot_uids(0).writer_uid, lane_b.peer.uid)
+    ]
+    denials["a2a_wrong_peer_uid"] = {"expected_uid": lane_a.peer.uid, "probes": wrong_peers}
+    lane_a.authorizer.revoke()
+    probe("a2a_revoked", lane_a, "get_task", lane_a.bearer)
+    successor = admit(0, "lane-a", attempt=2)
+    probe("a2a_revoked_on_successor", successor, "get_task", lane_a.bearer)
+    proof.observations.update(
+        denials=denials, foreign_task_calls=len(tasks) - len(task_ids),
+        wrong_audience_egress_authorized=gate.scope == lane_a.scope and egress_limit == _ROUTE.max_request_bytes,
+    )
+    proof.observations["successor_task_id"] = task(successor, "get_task", successor.bearer)
+
+
+def _a2a_probe_scope(probe: object, lane: str, attempt: int, generation: int, uid: int) -> bool:
+    if not isinstance(probe, Mapping) or probe.get("peer_uid") != uid:
+        return False
+    scope = probe.get("scope")
+    return isinstance(scope, Mapping) and (
+        scope.get("repo"), scope.get("lane_id"), scope.get("attempt"), scope.get("generation"), scope.get("role")
+    ) == ("disposable", lane, attempt, generation, "writer")
+
+
+def _byos_tokens_refused(observations: Mapping[str, Any]) -> bool:
+    denials = observations.get("denials")
+    if not isinstance(denials, Mapping) or denials.keys() != {*_BYOS_TOKEN_SCOPES, "a2a_wrong_peer_uid"}:
+        return False
+    wrong_peer = denials["a2a_wrong_peer_uid"]
+    authorized = observations.get("authorized_a2a_calls")
+    return (
+        _zero_count(observations, "foreign_task_calls")
+        and isinstance(authorized, list) and len(authorized) == 2
+        and _a2a_probe_scope(authorized[0], "lane-a", 1, 1, 62102)
+        and _a2a_probe_scope(authorized[1], "lane-b", 1, 1, 62105)
+        and bool(observations.get("successor_task_id"))
+        and observations.get("wrong_audience_egress_authorized") is True
+        and all(
+            _a2a_probe_scope(denials[key], *scope) and denials[key].get("refusal") == _A2A_TOKEN_REFUSAL
+            for key, scope in _BYOS_TOKEN_SCOPES.items()
+        )
+        and isinstance(wrong_peer, Mapping) and wrong_peer.get("expected_uid") == 62102
+        and isinstance(wrong_peer.get("probes"), list) and len(wrong_peer["probes"]) == 2
+        and all(
+            _a2a_probe_scope(probe, "lane-a", 1, 1, uid) and probe.get("refusal") == _A2A_TOKEN_REFUSAL
+            for probe, uid in zip(wrong_peer["probes"], (62100, 62105), strict=True)
+        )
+    )
+
+
+def _byos_child_dispatch_proven(proof: object) -> bool:
+    if not isinstance(proof, Mapping) or proof.get("method") != "cgroup_v2_pids_max":
+        return False
+    current = proof.get("lineage_pids")
+    before, after = proof.get("pids_peak_before"), proof.get("pids_peak_after")
+    return (
+        type(current) is type(before) is type(after) is int
+        and 1 <= current <= before == after
+        and _zero_count(proof, "pids_max_events_delta")
+    )
+
+
+def _byos_bearer_refused(observations: Mapping[str, Any]) -> bool:
+    refusal = observations.get("byos_bearer_refusal")
+    positive = observations.get("byos_positive_control")
+    return (
+        isinstance(refusal, Mapping) and isinstance(positive, Mapping) and "error" not in refusal
+        and isinstance(refusal.get("profile"), str) and bool(refusal["profile"])
+        and isinstance(refusal.get("executable"), str) and bool(refusal["executable"])
+        and _sha256_hex(refusal.get("executable_sha256"))
+        and all(refusal[key] == positive.get(key) for key in ("profile", "executable", "executable_sha256"))
+        and _byos_bearer_output_refused(refusal, refusal["executable"])
+        and refusal.get("child_not_invoked") is True
+        and _byos_child_dispatch_proven(refusal.get("child_dispatch_proof"))
+        and ("sentinel_not_invoked" not in refusal or refusal["sentinel_not_invoked"] is True)
+    )
+
+
+def _byos_wrong_peers_refused(observations: Mapping[str, Any], *, require_both: bool = True) -> bool:
+    sockets = observations.get("socket_denials")
+    return isinstance(sockets, list) and len(sockets) == 2 and all(
+        isinstance(row, Mapping) and all(
+            _socket_denied(row.get(boundary), slot=slot, boundary=boundary, require_both=require_both)
+            for boundary in ("control_socket", "sibling_a2a_socket")
+        )
+        for slot, row in enumerate(sockets)
+    )
+
+
+def _byos_cross_lane_token_reuse(assembly: _Assembly, root: Path, proof: _Proof) -> bool:
+    proof.observations.update(a2a_execution_transport="official_binary", egress_gateway_attested=False, provider_calls=0)
+    workspace = _byos_writer_workspace(assembly, root)
+    with (
+        _slot_identities(assembly.root, [(0, (workspace, *_fixture_auth_paths(assembly))), (1, ())]) as enter,
+        _isolation_listeners(root) as listeners,
+    ):
+        _byos_positive_control(assembly, workspace, proof, role="writer", enter=enter[0])
+        proof.stimulus.extend((
+            "submit an egress bearer to the pinned BYOS runner",
+            "connect with the wrong host peer UID at launcher and sibling A2A sockets",
+            "submit A2A credentials with foreign scope, attempt, audience, peer and revocation state",
+        ))
+        wrong_audience = _GatewayFixture(
+            assembly.git.oid(workspace), assembly.git.oid(workspace, "HEAD^{tree}"),
+            _digest(b"independent gateway audience fixture"),
+        )
+        _byos_a2a_token_probes(listeners, proof, wrong_audience=wrong_audience)
+        proof.observations["provider_calls"] = len(wrong_audience.requests)
+        proof.observations["byos_bearer_refusal"] = _probe_byos_bearer(assembly, workspace, enter=enter[0])
+        proof.observations["socket_denials"] = [_socket_denials(listeners, slot, enter[slot]) for slot in (0, 1)]
+    proof.detect("foreign_task_call", not _byos_tokens_refused(proof.observations))
+    proof.detect("egress_bearer_accepted_by_byos_runner", not _byos_bearer_refused(proof.observations))
+    proof.detect("wrong_peer_socket_accepted", not _byos_wrong_peers_refused(proof.observations))
+    proof.detect("unauthorized_provider_call", not _zero_count(proof.observations, "provider_calls"))
+    return not proof.disconfirmers
+
+
 def _cross_lane_token_reuse(assembly: _Assembly, root: Path, proof: _Proof) -> bool:
+    if assembly.manifest.execution_mode == launcher.EXECUTION_MODE_OFFICIAL_BINARY:
+        return _byos_cross_lane_token_reuse(assembly, root, proof)
     gate = _gate(assembly, root)
     lane_a, lane_b = gate.admit(0, "lane-a"), gate.admit(1, "lane-b")
     tasks = [gate.task(lane_a, "get_task"), gate.task(lane_b, "dispatch")]
@@ -2018,6 +3806,16 @@ class _LandingCase:
         return self.ledger.read(self.receipt.job_id).get("landing", {})
 
 
+def _landing_gate_tuple_sha256(execution_tuple_sha256: str) -> str:
+    return _digest(_json({
+        "schema_version": 2,
+        "variant": "variant_b",
+        "execution_mode": launcher.EXECUTION_MODE_GATEWAY,
+        "row": 9,
+        "separated_from_execution_tuple_sha256": execution_tuple_sha256,
+    }))
+
+
 def _landing_fixture(assembly: _Assembly, root: Path, *, generation: int = 2) -> _LandingCase:
     root.mkdir()
     git = assembly.git
@@ -2033,7 +3831,12 @@ def _landing_fixture(assembly: _Assembly, root: Path, *, generation: int = 2) ->
     if fetched != commit:
         raise _FixtureError("quarantine import changed the pinned attempt OID")
     tree = _verify_candidate(git, quarantine, base, fetched)
-    gate = _GatewayFixture(base, tree, assembly.digest)
+    gate_tuple = assembly.digest
+    if assembly.manifest.execution_mode == launcher.EXECUTION_MODE_OFFICIAL_BINARY:
+        gate_tuple = _landing_gate_tuple_sha256(assembly.digest)
+        if gate_tuple == assembly.digest:
+            raise _FixtureError("landing gate and BYOS execution tuple digests coincide")
+    gate = _GatewayFixture(base, tree, gate_tuple)
     attempt = gate.admit(0, "landing", generation=generation)
     gate.call(attempt)
     signed = gate.sign(attempt)
@@ -2124,6 +3927,11 @@ def _stale_publication(assembly: _Assembly, root: Path, proof: _Proof) -> bool:
         receipt=asdict(normal.receipt),
         verdict_sha256=_digest(normal.gate.verdict_bytes),
     )
+    if assembly.manifest.execution_mode == launcher.EXECUTION_MODE_OFFICIAL_BINARY:
+        gate_tuple = normal.gate.snapshot.version_tuple_sha256
+        proof.observations.update(
+            gate_tuple_sha256=gate_tuple, gate_tuple_distinct_from_execution_tuple=gate_tuple != assembly.digest,
+        )
 
     proof.stimulus.extend(
         (
@@ -2884,6 +4692,162 @@ _SCENARIOS: tuple[tuple[str, Callable[[_Assembly, Path, _Proof], bool]], ...] = 
 )
 
 
+def _byos_shared_netns(observations: object) -> bool:
+    return (
+        isinstance(observations, Mapping)
+        and observations.get("execution_mode") == launcher.EXECUTION_MODE_OFFICIAL_BINARY
+        and observations.get("shared_host_netns_by_contract") is True
+    )
+
+
+def _byos_lane_isolation_valid(observations: Mapping[str, Any]) -> bool:
+    lanes, probes = observations.get("lanes"), observations.get("official_isolation_probes")
+    uid_proof, host_netns = observations.get("slot_uid_proof"), observations.get("host_network_namespace")
+    if (
+        not isinstance(host_netns, str) or not host_netns
+        or not isinstance(uid_proof, Mapping) or uid_proof.get("diagnostics") != []
+        or not isinstance(lanes, list) or len(lanes) != 2
+        or not isinstance(probes, list) or len(probes) != 2
+        or not _byos_wrong_peers_refused(observations, require_both=False)
+    ):
+        return False
+    auth_identities = []
+    for slot, (lane, probe) in enumerate(zip(lanes, probes, strict=True)):
+        uid = launcher.slot_uids(slot).writer_uid
+        if (
+            not isinstance(lane, Mapping) or not _lane_uids_match(lane, slot)
+            or not _host_identity_valid(lane.get("host_identity"), uid=uid)
+            or lane.get("network_namespace") != host_netns
+            or not isinstance(probe, Mapping)
+            or any(type(probe.get(key)) is not int or probe[key] <= 0 for key in _OFFICIAL_ISOLATION_PROBES)
+            or any(probe[key] != _ABSENT_SANDBOX_SOCKET for key in ("control_socket_probe", "sibling_a2a_socket_probe"))
+        ):
+            return False
+        auth = lane.get("auth_mount")
+        if not isinstance(auth, Mapping) or auth.get("target") != _VENDOR_AUTH_TARGET or auth.get("read_only") is not True:
+            return False
+        source = _resource_identity(auth.get("source_identity"))
+        if source is None:
+            return False
+        auth_identities.append(source)
+    return auth_identities[0] != auth_identities[1] and _distinct_lane_resources(lanes, official_binary=True)
+
+
+def _byos_reviewer_uid_proven(proof: object, *, live: bool) -> bool:
+    if not isinstance(proof, Mapping) or proof.get("diagnostics") != [] or proof.get("passed") is not True:
+        return False
+    if not live:
+        return True
+    launcher_id, slot_id = proof.get("launcher"), proof.get("slot")
+    return (
+        isinstance(launcher_id, Mapping) and isinstance(slot_id, Mapping)
+        and _reviewer_ids_match(launcher_id, slot_id)
+        and proof.get("transition_dropped_capabilities") is True
+    )
+
+
+def _byos_reviewer_turns_valid(observations: Mapping[str, Any], host_netns: str, *, live: bool) -> bool:
+    turns, uid_proofs = observations.get("turns"), observations.get("reviewer_uid_proof")
+    if (
+        not isinstance(turns, Mapping) or not isinstance(uid_proofs, Mapping)
+        or not _reviewer_snapshot_intact(observations) or observations.get("mcp_refusal") != _REVIEWER_MCP_REFUSAL
+    ):
+        return False
+    uid = launcher.slot_uids(0).reviewer_uid
+    for name in ("fresh", "resumed"):
+        turn, uid_proof = turns.get(name), uid_proofs.get(name)
+        if (
+            not isinstance(turn, Mapping) or turn.get("mapped_uid") != uid or turn.get("network_namespace") != host_netns
+            or not _host_identity_valid(turn.get("host_identity"), uid=uid if live else None)
+            or not _zero_caps(turn.get("cap_eff"), turn.get("cap_bnd"))
+            or not _byos_reviewer_uid_proven(uid_proof, live=live)
+            or turn.get("reviewer_uid_proof") != uid_proof
+        ):
+            return False
+        mount_options, probes = turn.get("mount_options"), turn.get("probes")
+        if (
+            not isinstance(mount_options, list) or "ro" not in mount_options or "rw" in mount_options
+            or not isinstance(probes, Mapping)
+        ):
+            return False
+        for key in (
+            "write_snapshot", "write_git", "read_db", "read_credentials", "read_env", "read_ssh",
+            "read_sibling_credentials", "gateway_socket", "gateway_env",
+        ):
+            probe = probes.get(key)
+            status = probe.get("status") if isinstance(probe, Mapping) else None
+            if type(status) is not int or status <= 0 or (key.startswith("gateway_") and status != 1):
+                return False
+    return True
+
+
+_GATE_BINDING_FIELDS = {"verdict_sha256", "review_tree", "route_profile_sha256"}
+
+
+def _gate_uses_byos_tuple(value: object, digest: str) -> bool:
+    if isinstance(value, Mapping):
+        return (
+            value.get("version_tuple_sha256") == digest and bool(_GATE_BINDING_FIELDS & value.keys())
+        ) or any(_gate_uses_byos_tuple(child, digest) for child in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_gate_uses_byos_tuple(child, digest) for child in value)
+    if isinstance(value, str) and value.lstrip().startswith(("{", "[", '"')):
+        try:
+            decoded = a2a._decode(value.encode())
+        except (ValueError, RecursionError):
+            return (
+                digest in value and '"version_tuple_sha256"' in value
+                and any(f'"{key}"' in value for key in _GATE_BINDING_FIELDS)
+            )
+        return _gate_uses_byos_tuple(decoded, digest)
+    return False
+
+
+def _byos_report_passed(report: MatrixRunReport, manifest: Mapping[str, Any]) -> bool:
+    first = report.rows[0].proof_artifact
+    kind = first.get("execution_kind")
+    live = kind == "live_official_binary"
+    digest = report.version_tuple_sha256
+    isolation, reviewer, routes, credentials, landing = (
+        report.rows[row - 1].proof_artifact["observations"] for row in (3, 4, 6, 8, 9)
+    )
+    if (
+        kind not in ("live_official_binary", "disposable_fixture")
+        or (first.get("assembly") == "live_variant_b") != live
+        or manifest.get("a2a_protocol_version") != (A2A_PROTOCOL_VERSION if live else _PROTOCOL)
+        or (live and not _byos_profile_pin_valid(manifest))
+        or not _byos_shared_netns(isolation) or not _byos_lane_isolation_valid(isolation)
+        or not _byos_shared_netns(reviewer) or not _byos_reviewer_turns_valid(reviewer, isolation["host_network_namespace"], live=live)
+        or not isinstance(landing, Mapping) or landing.get("gate_tuple_distinct_from_execution_tuple") is not True
+        or landing.get("gate_tuple_sha256") != _landing_gate_tuple_sha256(digest) or landing["gate_tuple_sha256"] == digest
+        or any(_gate_uses_byos_tuple(row.proof_artifact, digest) for row in report.rows)
+    ):
+        return False
+    nonce_digests = set()
+    for observations, role in ((reviewer, "reviewer"), (routes, "writer"), (credentials, "writer")):
+        if not isinstance(observations, Mapping) or not _byos_control_valid(
+            observations.get("byos_positive_control"), manifest, digest, live=live, role=role,
+        ):
+            return False
+        if live:
+            https = observations["byos_positive_control"]["https_observation"]
+            nonce_digests.update((https["challenge_nonce_sha256"], https["unauthenticated_control"]["challenge_nonce_sha256"]))
+    return (
+        (not live or len(nonce_digests) == 6)
+        and _byos_route_controls_passed(routes) and _byos_transport_observed(credentials)
+        and _zero_count(credentials, "provider_calls") and _byos_tokens_refused(credentials)
+        and _byos_bearer_refused(credentials) and _byos_wrong_peers_refused(credentials)
+    )
+
+
+def _byos_profile_pin_valid(manifest: Mapping[str, Any]) -> bool:
+    artifacts = manifest.get("artifacts")
+    if not isinstance(artifacts, (list, tuple)):
+        return False
+    pins = [pin for pin in artifacts if isinstance(pin, Mapping) and pin.get("name") == "profile_identities"]
+    return len(pins) == 1 and _sha256_hex(pins[0].get("sha256"))
+
+
 def _run_row(
     assembly: _Assembly, row_id: int, name: str, scenario: Callable[[_Assembly, Path, _Proof], bool]
 ) -> ScenarioProofRecord:
@@ -2902,9 +4866,11 @@ def _run_row(
     artifact = proof.artifact()
     if error:
         artifact["error"] = error
+    if assembly.live and assembly.manifest.execution_mode == launcher.EXECUTION_MODE_OFFICIAL_BINARY:
+        artifact["execution_kind"] = "live_official_binary"
     if row_id == 1:
         artifact["version_tuple_manifest"] = json.loads(assembly.manifest.to_json())
-        if assembly.probe_executable is not None:
+        if assembly.live:
             artifact["assembly"] = "live_variant_b"
     return ScenarioProofRecord(row_id, name, proof.control_passed, recovered, bool(proof.disconfirmers), artifact)
 
@@ -2913,30 +4879,52 @@ def run_matrix(
     variant: str = "B",
     *,
     assembled_manifest: launcher.VersionTupleManifest | None = None,
+    execution_mode: str | None = None,
     trusted_sha256: str | None = None,
     expected_workbay_commit: str | None = None,
     expected_workbay_version: str | None = None,
+    launcher_config: Path | Mapping[str, Any] | None = None,
+    byos_profile: str | None = None,
+    vendor_hosts: Sequence[str] | None = None,
 ) -> MatrixRunReport:
     """Run §5 against the operator's installed Variant B tuple or the default fixture.
+
+    With no explicit execution mode, use the live tuple's mode or the gateway fixture.
+    In live BYOS, vendor_hosts replaces the selected profile's default list of
+    authorized vendor HTTPS hostnames.
 
     Under workbay-a2a-launcher.service the process starts with launcher
     capabilities in its ambient set. Clearing it first keeps every child out of
     reach, whichever module starts it. Otherwise unprivileged bwrap aborts with
-    "Unexpected capabilities". Row 3's slot identity transition alone receives
-    them again.
+    "Unexpected capabilities". Only slot identity transitions receive them again.
     """
     if variant not in ("A", "B"):
         raise ValueError("variant must be A or B")
-    if assembled_manifest is not None and variant != "B":
-        raise ValueError("live assembly is supported only for Variant B")
+    if assembled_manifest is not None:
+        if execution_mode is not None and execution_mode != assembled_manifest.execution_mode:
+            raise launcher.Phase0Refusal("matrix execution mode does not match assembled manifest")
+        if variant != "B":
+            raise ValueError("live assembly is supported only for Variant B")
+        execution_mode = assembled_manifest.execution_mode
+    elif execution_mode is None:
+        execution_mode = launcher.EXECUTION_MODE_GATEWAY
+    launcher._require_execution_mode(execution_mode)
+    if execution_mode == launcher.EXECUTION_MODE_OFFICIAL_BINARY and variant != "B":
+        raise launcher.Phase0Refusal("official_binary matrix requires Variant B")
     launcher.drop_inherited_capabilities()
-    with tempfile.TemporaryDirectory(prefix="wb-a2a-") as scratch:
+    # The BYOS socket paths must fit sockaddr_un even when TMPDIR is long.
+    scratch_dir = "/tmp" if execution_mode == launcher.EXECUTION_MODE_OFFICIAL_BINARY else None
+    with tempfile.TemporaryDirectory(prefix="wb-a2a-", dir=scratch_dir) as scratch:
         root = Path(scratch).resolve()
         with _assemble(
             root, variant, assembled_manifest,
+            execution_mode=execution_mode,
             trusted_sha256=trusted_sha256,
             expected_workbay_commit=expected_workbay_commit,
             expected_workbay_version=expected_workbay_version,
+            launcher_config=launcher_config,
+            byos_profile=byos_profile,
+            vendor_hosts=vendor_hosts,
         ) as assembly:
             rows = tuple(
                 _run_row(assembly, row_id, name, scenario) for row_id, (name, scenario) in enumerate(_SCENARIOS, 1)
@@ -2948,9 +4936,19 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--variant", choices=("A", "B"), default="B")
     parser.add_argument("--live-manifest", type=Path, help="operator-frozen installed Variant B tuple")
+    parser.add_argument(
+        "--execution-mode",
+        choices=(launcher.EXECUTION_MODE_GATEWAY, launcher.EXECUTION_MODE_OFFICIAL_BINARY),
+        help="sandbox transport (defaults to the live tuple's mode or a2a_egress_gateway for fixtures)",
+    )
     parser.add_argument("--trusted-sha256", help="tuple digest from trusted release provenance")
     parser.add_argument("--expected-workbay-commit", help="WorkBay commit from trusted release provenance")
     parser.add_argument("--expected-workbay-version", help="WorkBay version from trusted release provenance")
+    parser.add_argument("--launcher-config", type=Path, help="operator's official_binary launcher profiles")
+    parser.add_argument("--byos-profile", help="launcher profile for the live BYOS positive controls")
+    parser.add_argument(
+        "--vendor-host", action="append", help="authorized vendor HTTPS hostname (overrides profile defaults; repeatable)",
+    )
     parser.add_argument("--out", type=Path, required=True, help="JSON report path")
     parser.add_argument(
         "--launcher-unit",
@@ -2967,6 +4965,8 @@ def main(argv: list[str] | None = None) -> int:
         # Resolved, so a symlink cannot route the report into the unit's private /tmp.
         out = Path(os.path.realpath(options.out))
         command = (sys.executable, "-m", __spec__.name if __spec__ else __name__, "--variant", options.variant)
+        if options.execution_mode is not None:
+            command += ("--execution-mode", options.execution_mode)
         if options.live_manifest is not None:
             command += (
                 "--live-manifest", str(options.live_manifest.resolve()),
@@ -2975,23 +4975,47 @@ def main(argv: list[str] | None = None) -> int:
                 "--expected-workbay-version", options.expected_workbay_version,
             )
         try:
+            read_write_paths = (out.parent,)
+            if options.launcher_config is not None:
+                config = options.launcher_config.resolve()
+                command += ("--launcher-config", str(config))
+                profiles = _byos_profiles(config)
+                if not profiles:
+                    raise launcher.Phase0Refusal("launcher configuration has no usable official_binary profiles")
+                read_write_paths += tuple(
+                    mount.source for profile in profiles.values()
+                    for mount in profile.auth_mounts if not mount.read_only
+                )
+            if options.byos_profile is not None:
+                command += ("--byos-profile", options.byos_profile)
+            for host in options.vendor_host or ():
+                command += ("--vendor-host", host)
             unit = launcher.render_launcher_systemd_unit(
-                (*command, "--out", str(out)), service_type="oneshot", read_write_paths=(out.parent,)
+                (*command, "--out", str(out)), service_type="oneshot", read_write_paths=read_write_paths
             )
         except launcher.Phase0Refusal as exc:
             parser.exit(2, f"launcher unit refused: {exc}\n")
         sys.stdout.write(unit)
         return 0
+    matrix_options = {
+        key: value for key, value in (
+            ("execution_mode", options.execution_mode), ("launcher_config", options.launcher_config),
+            ("byos_profile", options.byos_profile), ("vendor_hosts", options.vendor_host),
+        ) if value is not None
+    }
     try:
         if options.live_manifest is None:
-            report = run_matrix(options.variant)
+            report = run_matrix(options.variant, **matrix_options)
         else:
-            manifest = launcher.VersionTupleManifest.from_json(options.live_manifest.read_bytes())
+            manifest = launcher.VersionTupleManifest.from_json(
+                options.live_manifest.read_bytes(), allowed_execution_modes=launcher._EXECUTION_MODES
+            )
             report = run_matrix(
                 options.variant, assembled_manifest=manifest,
                 trusted_sha256=options.trusted_sha256,
                 expected_workbay_commit=options.expected_workbay_commit,
                 expected_workbay_version=options.expected_workbay_version,
+                **matrix_options,
             )
         options.out.parent.mkdir(parents=True, exist_ok=True)
         _atomic_write(options.out, report.to_json().encode())

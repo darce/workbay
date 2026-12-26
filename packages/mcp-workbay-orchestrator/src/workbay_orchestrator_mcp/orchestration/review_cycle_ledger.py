@@ -93,6 +93,7 @@ from typing import Callable, Iterable
 
 from workbay_orchestrator_mcp.orchestration.pass_outcome_class import PassOutcomeClass, classify_pass_outcome
 
+from .explicit_review_routing import EXPLICIT_GATE_ROUTE_FLOOR, meets_explicit_gate_floor
 from .review_cycle_grant_policy import select_usable_grant
 
 
@@ -373,28 +374,13 @@ def _canonical_effort(effort: object) -> bool:
     return isinstance(effort, str) and effort in CONCRETE_EFFORTS
 
 
-#: The approved merge-gate floor: model -> (minimum concrete effort, backends
-#: that execute it). A gate route meets the floor only on a listed backend at
-#: or above the minimum effort (Canon v0.31.1 ARCH-13: the gate role, not the
-#: file shape, decides admission). ``claude-opus-5-5-high`` is admitted only on
-#: ``agy-remote`` by policies that explicitly enable it. The committed policy
-#: still binds ``allowed_routes[0]`` for unrequested gates.
-GATE_ROUTE_FLOOR: dict[str, tuple[str, frozenset[str]]] = {
-    "claude-fable-5-2": ("high", frozenset({"claude-remote"})),
-    "gpt-6.2-astra": ("xhigh", frozenset({"codex-remote"})),
-    "gpt-6.3-astra": ("high", frozenset({"codex-remote"})),
-    "claude-opus-5-5-high": ("high", frozenset({"agy-remote"})),
-}
+#: The approved merge-gate floor shared with explicit review routing.
+GATE_ROUTE_FLOOR: dict[str, tuple[str, frozenset[str]]] = EXPLICIT_GATE_ROUTE_FLOOR
 
 
 def meets_gate_floor(route: dict) -> bool:
     """Whether a concrete route meets the approved merge-gate floor."""
-    from workbay_protocol.reasoning_effort import CODEX_REASONING_EFFORTS  # noqa: PLC0415
-
-    floor = GATE_ROUTE_FLOOR.get(route.get("model"))
-    if floor is None or route.get("backend") not in floor[1] or route.get("effort") not in CODEX_REASONING_EFFORTS:
-        return False
-    return CODEX_REASONING_EFFORTS.index(route["effort"]) >= CODEX_REASONING_EFFORTS.index(floor[0])
+    return meets_explicit_gate_floor(route)
 
 
 def _validated_gate_policy(policy: dict) -> None:

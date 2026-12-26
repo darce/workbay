@@ -3,6 +3,27 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.4.72] — 2026-12-25
+
+### Added
+- Added `make task-start BASE=<ref>`, which starts the task branch at a named branch, tag or commit instead of the current commit of the primary checkout.
+- Admitted the goals `review-stage`, `review-harvest`, `review-adjudicate`, `merge-gate` and `handoff-close-check`, with their documented arguments only, in the shell guard for remote-only testing.
+
+### Changed
+- Shortened the start of every hook that runs under the project's own `.venv` from about 173 to about 48 milliseconds.
+- Raised the outer time limit of the guard hooks that must not fail open from 5 to 30 seconds for Claude Code, Codex and VS Code.
+- Failed the close check when the state-machine audit finds composition errors.
+- Synchronized `remote_agent.sh` boundary runtime (`0.3.75`) with `mcp-workbay-orchestrator` and the `workbay-protocol>=0.3.46` floor for WorkBay `v0.2.10`.
+
+### Fixed
+- Stopped the write guards from walking ignored folders: they ask Git for the protected files and walk a folder only when Git cannot list it.
+- Repaired the hook launcher: it recognizes its warm cache again, gives a slow interpreter check 2 seconds instead of 1, and gives up after at most 4 seconds of hanging checks.
+- Answered the active-task check from one ledger read, without a second process.
+- Kept the host clean-up away from folders that contain a held checkout or lie inside one.
+- Continued the host clean-up with the other roots when one root is damaged or retired.
+- Ignored closed and merged lanes when `remote_agent.sh` looks up the lane of a branch, so a replacement lane on the same branch is found.
+- Left out processes of other users when the session heartbeat looks for live sessions.
+
 ## [0.4.71] — 2026-12-15
 
 ### Changed

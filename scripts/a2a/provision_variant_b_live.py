@@ -37,9 +37,25 @@ from workbay_orchestrator_mcp.orchestration import a2a_egress_gateway as egress
 from workbay_orchestrator_mcp.orchestration import a2a_phase0_launcher as launcher
 
 if __package__:
-    from .variant_b_service import _PROVIDERS, LaunchProfile, ProviderRoute, ServiceRefusal, _private_bytes
+    from .variant_b_service import (
+        _MAX_OFFICIAL_PROFILE,
+        _PROVIDERS,
+        LauncherProfileMap,
+        LaunchProfile,
+        ProviderRoute,
+        ServiceRefusal,
+        _private_bytes,
+    )
 else:
-    from variant_b_service import _PROVIDERS, LaunchProfile, ProviderRoute, ServiceRefusal, _private_bytes
+    from variant_b_service import (
+        _MAX_OFFICIAL_PROFILE,
+        _PROVIDERS,
+        LauncherProfileMap,
+        LaunchProfile,
+        ProviderRoute,
+        ServiceRefusal,
+        _private_bytes,
+    )
 
 INSTALLER = Path(__file__).with_name("install_a2a_systemd_units.sh")
 LIVE = Path("/etc/workbay")
@@ -72,33 +88,40 @@ class Parser(argparse.ArgumentParser):
 def _arguments(argv: list[str] | None) -> argparse.Namespace:
     parser = Parser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--json", action="store_true", help="Emit structured JSON (the default)")
+    modes = (launcher.EXECUTION_MODE_GATEWAY, launcher.EXECUTION_MODE_OFFICIAL_BINARY)
+    parser.add_argument("--execution-mode", choices=modes, default=launcher.EXECUTION_MODE_GATEWAY)
     commands = parser.add_subparsers(dest="command", required=True)
     descriptions = {
         "plan": "Measure a version tuple and show the live install commands",
         "stage": "Create a new private bundle for the operator",
-        "verify-stage": "Check a bundle against the trusted pin and render both units",
+        "verify-stage": "Check a bundle against the trusted pin and render its units",
     }
     for command, description in descriptions.items():
         sub = commands.add_parser(command, help=description, allow_abbrev=False)
         sub.add_argument("--json", action="store_true", help="Emit structured JSON (the default)")
+        sub.add_argument("--execution-mode", choices=modes, default=argparse.SUPPRESS)
         sub.add_argument("--stage-dir", required=command != "plan", help="Absolute path to the private bundle")
         sub.add_argument("--expected-workbay-commit", required=True)
         sub.add_argument("--expected-workbay-version", required=True)
         sub.add_argument("--python", default="/opt/workbay/.venv/bin/python", help="Canonical, non-symlink interpreter")
         sub.add_argument("--service-script", default="/opt/workbay/scripts/a2a/variant_b_service.py")
-        sub.add_argument("--api-key-file", default=str(LIVE / "a2a-provider-key"), help="Gateway-owned key file path")
-        sub.add_argument("--signing-key-file", default=str(LIVE / SIGNING), help="Live gateway signing key path")
-        sub.add_argument("--verify-public-keys-file", help="Live gateway verification map path")
+        sub.add_argument("--api-key-file", help="Gateway-owned key file path")
+        sub.add_argument("--signing-key-file", default=str(LIVE / SIGNING), help="Live Ed25519 signing key path")
+        sub.add_argument("--verify-public-keys-file", help="Live Ed25519 verification map path")
         sub.add_argument("--key-id", default="workbay-a2a-launcher")
         if command == "verify-stage":
             sub.add_argument("--trusted-version-tuple-sha256", required=True, help="Pin from trusted operator records")
         else:
-            for name in (*TOOLS, "runtime-usr", "canon-manifest", "a2a-sdk-artifact", "a2a-sdk-version"):
+            for name in ("bwrap", "git", "runtime-usr", "canon-manifest"):
                 sub.add_argument(f"--{name}", required=True)
+            for name in (*LAUNCHABLE, "a2a-sdk-artifact", "a2a-sdk-version"):
+                sub.add_argument(f"--{name}")
+            sub.add_argument("--agent-tool", metavar="NAME=PATH", action="append", help="Repeat for each official agent")
+            sub.add_argument("--profiles-file", help="Declarative official_binary launcher profiles JSON")
             sub.add_argument("--agy", help="Absolute AGY path for the required tuple provenance pin")
-            sub.add_argument("--backend", required=True, help=f"Choose from {', '.join(sorted(_PROVIDERS))}")
+            sub.add_argument("--backend", help=f"Choose from {', '.join(sorted(_PROVIDERS))}")
             for name in ("endpoint", "model", "effort"):
-                sub.add_argument(f"--{name}", required=True)
+                sub.add_argument(f"--{name}")
             sub.add_argument("--max-request-bytes", type=int)
             sub.add_argument("--max-response-bytes", type=int)
             sub.add_argument(
@@ -110,10 +133,39 @@ def _arguments(argv: list[str] | None) -> argparse.Namespace:
                     f"Indexes are unsigned decimal integers from 0 to {egress._MAX_SAFE_INT} with no leading zeros."
                 ),
             )
-            sub.add_argument("--executable", default="codex", help="Pinned launcher program, codex or claude")
-            sub.add_argument("--launch-arg", action="append", default=[], help="Repeat as --launch-arg=VALUE")
+            sub.add_argument("--executable", help="Pinned launcher program, codex or claude")
+            sub.add_argument("--launch-arg", action="append", help="Repeat as --launch-arg=VALUE")
             sub.add_argument("--generate-signing-key", action="store_true", help="Include a fresh Ed25519 key pair")
-    return parser.parse_args(argv)
+    options = parser.parse_args(argv)
+    _validate_mode_options(options, parser)
+    return options
+
+
+def _validate_mode_options(options: argparse.Namespace, parser: Parser) -> None:
+    gateway_only = (
+        *LAUNCHABLE, "agy", "backend", "endpoint", "model", "effort", "executable", "launch_arg", "verdict_path",
+        "max_request_bytes", "max_response_bytes",
+    )
+    measuring = options.command != "verify-stage"
+    if options.execution_mode == launcher.EXECUTION_MODE_OFFICIAL_BINARY:
+        if options.api_key_file is not None or any(getattr(options, name, None) is not None for name in gateway_only):
+            raise ServiceRefusal("gateway_options_forbidden_in_official_binary_mode")
+        if measuring and (not options.agent_tool or options.profiles_file is None):
+            parser.error("official_binary requires agent tools and profiles")
+        return
+
+    if options.api_key_file is None:
+        options.api_key_file = str(LIVE / "a2a-provider-key")
+    if measuring:
+        required = (*LAUNCHABLE, "a2a_sdk_artifact", "a2a_sdk_version", "backend", "endpoint", "model", "effort")
+        if any(getattr(options, name) is None for name in required):
+            parser.error("missing gateway options")
+        if options.agent_tool is not None or options.profiles_file is not None:
+            parser.error("official_binary options require official_binary mode")
+        if options.executable is None:
+            options.executable = "codex"
+        if options.launch_arg is None:
+            options.launch_arg = []
 
 
 def _forbid_agy(*values: object) -> None:
@@ -133,19 +185,22 @@ def _path(value: str | Path) -> Path:
 
 def _deployment(options: argparse.Namespace, generated_keys: bool) -> tuple[dict, dict]:
     launcher_uid, gateway_uid = launcher.LAUNCHER_UID, launcher.GATEWAY_UID
-    layout = {
-        "config": (LIVE / SERVICE, SERVICE, gateway_uid),
+    official_binary = options.execution_mode == launcher.EXECUTION_MODE_OFFICIAL_BINARY
+    signer_uid = launcher_uid if official_binary else gateway_uid
+    layout = {} if official_binary else {"config": (LIVE / SERVICE, SERVICE, gateway_uid)}
+    layout.update({
         "launcher-config": (LIVE / LAUNCHER, LAUNCHER, launcher_uid),
         "version-tuple-manifest": (LIVE / MANIFEST, MANIFEST, launcher_uid),
-        "signing-key-file": (options.signing_key_file, SIGNING if generated_keys else None, gateway_uid),
-        "api-key-file": (options.api_key_file, None, gateway_uid),
-    }
+        "signing-key-file": (options.signing_key_file, SIGNING if generated_keys else None, signer_uid),
+    })
+    if not official_binary:
+        layout["api-key-file"] = (options.api_key_file, None, gateway_uid)
     public_keys = options.verify_public_keys_file
     if public_keys is not None or generated_keys:
         layout["verify-public-keys-file"] = (
             LIVE / PUBLIC if public_keys is None else public_keys,
             PUBLIC if generated_keys else None,
-            gateway_uid,
+            signer_uid,
         )
     files = {
         str(_path(path)): {"staged_file": name, "uid": uid, "gid": uid, "mode": "0600"}
@@ -167,6 +222,8 @@ def _deployment(options: argparse.Namespace, generated_keys: bool) -> tuple[dict
         "expected-workbay-commit": options.expected_workbay_commit,
         "expected-workbay-version": options.expected_workbay_version,
     }
+    if official_binary:
+        flags["execution-mode"] = "official-binary"
     return flags, files
 
 
@@ -234,8 +291,13 @@ def _profile_identity_pin(
             "launcher_profile_sha256": hashlib.sha256(launch).hexdigest(),
         }
     )
-    path = _path(LIVE / PROFILE_IDENTITIES)
-    return launcher.NamedArtifactPin(str(path), hashlib.sha256(content).hexdigest(), "profile_identities"), content
+    return _identity_pin(content), content
+
+
+def _identity_pin(content: bytes) -> launcher.NamedArtifactPin:
+    return launcher.NamedArtifactPin(
+        str(_path(LIVE / PROFILE_IDENTITIES)), hashlib.sha256(content).hexdigest(), "profile_identities",
+    )
 
 
 def _require_inside_runtime(child: Path, runtime: Path) -> None:
@@ -262,15 +324,50 @@ def _build_tuple(
     )
 
 
-def _verify_tuple(manifest: launcher.VersionTupleManifest, options: argparse.Namespace, executable: str) -> None:
+def _build_official_tuple(
+    options: argparse.Namespace, runtime: Path, profiles: LauncherProfileMap,
+) -> launcher.VersionTupleManifest:
+    executables = {"bwrap": _path(options.bwrap), "git": _path(options.git)}
+    for entry in options.agent_tool:
+        name, separator, path = entry.partition("=")
+        if (
+            not separator or not launcher._TOOL_NAME.fullmatch(name)
+            or name in executables or name in launcher._OPTIONAL_TOOLS
+        ):
+            raise ServiceRefusal("invalid_agent_tool")
+        executables[name] = _path(path)
+    profiles.require_pinned(executables, runtime)
+    artifacts = {"canon": _path(options.canon_manifest)}
+    if options.a2a_sdk_artifact is not None:
+        artifacts["a2a_sdk"] = _path(options.a2a_sdk_artifact)
+    return launcher.build_version_tuple(
+        executables,
+        workbay_commit=options.expected_workbay_commit,
+        workbay_version=options.expected_workbay_version,
+        variant="variant_b",
+        a2a_protocol_version=a2a.A2A_PROTOCOL_VERSION,
+        runtime_usr=runtime,
+        artifacts=artifacts,
+        a2a_sdk_version=options.a2a_sdk_version,
+        execution_mode=launcher.EXECUTION_MODE_OFFICIAL_BINARY,
+    )
+
+
+def _verify_tuple(
+    manifest: launcher.VersionTupleManifest, options: argparse.Namespace, profile: LaunchProfile | LauncherProfileMap,
+) -> None:
     if manifest.variant != "variant_b":
         raise ServiceRefusal("variant_b_version_tuple_required")
-    _forbid_agy(*(pin.realpath for pin in manifest.executables if pin.name != AGY))
+    if isinstance(profile, LaunchProfile):
+        _forbid_agy(*(pin.realpath for pin in manifest.executables if pin.name != AGY))
     runtime = _path(manifest.runtime.realpath)
     executables = {pin.name: _path(pin.realpath) for pin in manifest.executables}
-    if executable not in executables:
-        raise ServiceRefusal("launcher_executable_requires_pin")
-    _require_inside_runtime(executables[executable], runtime)
+    if isinstance(profile, LauncherProfileMap):
+        profile.require_pinned(executables, runtime)
+    else:
+        if profile.executable not in executables:
+            raise ServiceRefusal("launcher_executable_requires_pin")
+        _require_inside_runtime(executables[profile.executable], runtime)
     for pin in manifest.artifacts:
         _path(pin.realpath)
     measured = launcher.verify_version_tuple(
@@ -278,6 +375,7 @@ def _verify_tuple(manifest: launcher.VersionTupleManifest, options: argparse.Nam
         expected_workbay_commit=options.expected_workbay_commit,
         expected_workbay_version=options.expected_workbay_version,
         negotiated_a2a_protocol_version=a2a.A2A_PROTOCOL_VERSION,
+        expected_execution_mode=options.execution_mode,
     )
     if measured != manifest.sha256:
         raise ServiceRefusal("version_tuple_digest_mismatch")
@@ -335,13 +433,22 @@ def _stage(directory: Path, payloads: dict[str, bytes], commands: dict, options:
         for name, content in payloads.items():
             _write_atomic(directory / name, content, mode=0o644 if name == PROFILE_IDENTITIES else 0o600)
             written.append(name)
-        LaunchProfile.load(directory / LAUNCHER)
+        official_binary = options.execution_mode == launcher.EXECUTION_MODE_OFFICIAL_BINARY
+        if official_binary:
+            LauncherProfileMap.from_json(_private_bytes(directory / LAUNCHER, _MAX_OFFICIAL_PROFILE))
+        else:
+            LaunchProfile.load(directory / LAUNCHER)
         if options.generate_signing_key:
             key = Ed25519PrivateKey.generate()
             _write_signing_key(directory / SIGNING, key)
             written.append(SIGNING)
             _write_atomic(directory / PUBLIC, a2a._encode(_public_map(options.key_id, key)))
             written.append(PUBLIC)
+            # An unprivileged operator stages private files under their own UID.
+            # The live file layout always requires the launcher UID for BYOS.
+            if official_binary and os.geteuid() == 0:
+                for name in (SIGNING, PUBLIC):
+                    os.chown(directory / name, launcher.LAUNCHER_UID, launcher.LAUNCHER_UID, follow_symlinks=False)
         # Publish the commands last so a partial write cannot pass verify-stage.
         _write_atomic(directory / COMMANDS, a2a._encode(commands))
         written.append(COMMANDS)
@@ -359,36 +466,48 @@ def _stage(directory: Path, payloads: dict[str, bytes], commands: dict, options:
         raise
 
 
-def _read_json(path: Path, limit: int = 65536) -> dict:
-    return a2a._object(a2a._decode(_private_bytes(path, limit)))
+def _read_json(path: Path, *, owner: tuple[int, int] | None = None) -> dict:
+    return a2a._object(a2a._decode(_private_bytes(path, 65536, owner=owner)))
 
 
 def _verify_stage(options: argparse.Namespace, directory: Path) -> dict:
     info = directory.lstat()
     if not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o700 or info.st_uid != os.geteuid():
         raise ServiceRefusal("unsafe_stage_directory")
-    service_bytes = _private_bytes(directory / SERVICE, 65536)
-    provider = a2a._object(a2a._decode(service_bytes))
-    _forbid_agy(provider.get("backend"), provider.get("executable"))
-    route = ProviderRoute.from_wire(provider).profile
     launch_path = directory / LAUNCHER
-    launch_bytes = _private_bytes(launch_path, 16384)
-    _forbid_agy(a2a._object(a2a._decode(launch_bytes)).get("executable"))
-    launch = LaunchProfile.load(launch_path)
-    if a2a._encode(asdict(launch)) != launch_bytes:
-        raise ServiceRefusal("profile_identities_mismatch")
+    official_binary = options.execution_mode == launcher.EXECUTION_MODE_OFFICIAL_BINARY
+    profile: LaunchProfile | LauncherProfileMap
+    if official_binary:
+        if os.path.lexists(directory / SERVICE):
+            raise ServiceRefusal("gateway_options_forbidden_in_official_binary_mode")
+        launch_bytes = _private_bytes(launch_path, _MAX_OFFICIAL_PROFILE)
+        profile = LauncherProfileMap.from_json(launch_bytes)
+        identity_pin = _identity_pin(profile.identity_bytes(launch_bytes))
+    else:
+        service_bytes = _private_bytes(directory / SERVICE, 65536)
+        provider = a2a._object(a2a._decode(service_bytes))
+        _forbid_agy(provider.get("backend"), provider.get("executable"))
+        route = ProviderRoute.from_wire(provider).profile
+        launch_bytes = _private_bytes(launch_path, 16384)
+        _forbid_agy(a2a._object(a2a._decode(launch_bytes)).get("executable"))
+        profile = LaunchProfile.load(launch_path)
+        if a2a._encode(asdict(profile)) != launch_bytes:
+            raise ServiceRefusal("profile_identities_mismatch")
+        identity_pin, _ = _profile_identity_pin(service_bytes, route, launch_bytes)
     generated_keys = os.path.lexists(directory / SIGNING) or os.path.lexists(directory / PUBLIC)
     if generated_keys:
-        key = load_pem_private_key(_private_bytes(directory / SIGNING, 16384), None)
-        if not isinstance(key, Ed25519PrivateKey) or _read_json(directory / PUBLIC) != _public_map(options.key_id, key):
+        owner = (launcher.LAUNCHER_UID, launcher.LAUNCHER_UID) if official_binary and os.geteuid() == 0 else None
+        key = load_pem_private_key(_private_bytes(directory / SIGNING, 16384, owner=owner), None)
+        if not isinstance(key, Ed25519PrivateKey) or _read_json(directory / PUBLIC, owner=owner) != _public_map(
+            options.key_id, key,
+        ):
             raise ServiceRefusal("invalid_staged_key_pair")
     flags, _ = _deployment(options, generated_keys)
     digest = options.trusted_version_tuple_sha256
     raw = _private_bytes(directory / MANIFEST, 65536)
     if hashlib.sha256(raw).hexdigest() != digest:
         raise ServiceRefusal("version_tuple_digest_mismatch")
-    manifest = launcher.VersionTupleManifest.from_json(raw)
-    identity_pin, _ = _profile_identity_pin(service_bytes, route, launch_bytes)
+    manifest = launcher.VersionTupleManifest.from_json(raw, allowed_execution_modes=(options.execution_mode,))
     if identity_pin not in manifest.artifacts:
         raise ServiceRefusal("profile_identities_mismatch")
     identity_path = directory / PROFILE_IDENTITIES
@@ -403,7 +522,7 @@ def _verify_stage(options: argparse.Namespace, directory: Path) -> dict:
             replace(pin, realpath=str(identity_path)) if pin == identity_pin else pin for pin in manifest.artifacts
         ),
     )
-    _verify_tuple(local_manifest, options, launch.executable)
+    _verify_tuple(local_manifest, options, profile)
     commands = _commands(flags, digest)
     if _read_json(directory / COMMANDS) != commands:
         raise ServiceRefusal("install_commands_mismatch")
@@ -417,20 +536,34 @@ def _verify_stage(options: argparse.Namespace, directory: Path) -> dict:
             timeout=10,
             env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
         )
-        rendered = {unit: (Path(target) / unit).read_text(encoding="utf-8") for unit in UNITS}
+        units = {launcher.LAUNCHER_SERVICE} if official_binary else UNITS.keys()
+        if {path.name for path in Path(target).iterdir()} != units:
+            raise ServiceRefusal("unexpected_rendered_units")
+        rendered = {unit: (Path(target) / unit).read_text(encoding="utf-8") for unit in units}
     return {"trusted_version_tuple_sha256": digest, "rendered_units": rendered}
+
+
+def _read_official_profile(path: Path) -> tuple[bytes, LauncherProfileMap]:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ServiceRefusal("invalid_launcher_profile")
+        raw = stream.read(_MAX_OFFICIAL_PROFILE + 1)
+    return raw, LauncherProfileMap.from_json(raw)
 
 
 def _run(options: argparse.Namespace) -> dict:
     verifying = options.command == "verify-stage"
-    tools = {} if verifying else {name: getattr(options, name) for name in TOOLS}
-    _forbid_agy(
-        options.python,
-        options.service_script,
-        getattr(options, "backend", None),
-        getattr(options, "executable", None),
-        *tools.values(),
-    )
+    official_binary = options.execution_mode == launcher.EXECUTION_MODE_OFFICIAL_BINARY
+    tools = {} if verifying or official_binary else {name: getattr(options, name) for name in TOOLS}
+    if not official_binary:
+        _forbid_agy(
+            options.python,
+            options.service_script,
+            getattr(options, "backend", None),
+            getattr(options, "executable", None),
+            *tools.values(),
+        )
     if not a2a._ID.fullmatch(options.key_id) or not options.key_id[0].isalnum():
         raise ServiceRefusal("invalid_key_id")
     if not launcher._OID.fullmatch(options.expected_workbay_commit):
@@ -445,20 +578,34 @@ def _run(options: argparse.Namespace) -> dict:
     runtime = _path(options.runtime_usr)
     if directory is not None and (directory.is_relative_to(runtime) or runtime.is_relative_to(directory)):
         raise ServiceRefusal("stage_dir_overlaps_runtime")
-    provider, launch_profile = _profiles(options)
-    service = {
-        "backend": provider.backend,
-        "credential_type": a2a.API_KEY_CREDENTIAL,
-        "profile": asdict(provider.profile),
-    }
-    launch = asdict(launch_profile)
-    service_bytes, launch_bytes = a2a._encode(service), a2a._encode(launch)
-    if len(launch_bytes) > 16384 or len(service_bytes) > 65536:
-        raise ServiceRefusal("profile_too_large")
+    service = {}
+    payloads = {}
+    provider = None
+    profile: LaunchProfile | LauncherProfileMap
+    if official_binary:
+        launch_bytes, profile = _read_official_profile(_path(options.profiles_file))
+    else:
+        provider, profile = _profiles(options)
+        service = {
+            "backend": provider.backend,
+            "credential_type": a2a.API_KEY_CREDENTIAL,
+            "profile": asdict(provider.profile),
+        }
+        service_bytes, launch_bytes = a2a._encode(service), a2a._encode(asdict(profile))
+        if len(launch_bytes) > 16384 or len(service_bytes) > 65536:
+            raise ServiceRefusal("profile_too_large")
+        payloads[SERVICE] = service_bytes
     flags, files = _deployment(options, options.generate_signing_key)
-    manifest = _build_tuple(options, tools, runtime, launch_profile.executable)
-    _verify_tuple(manifest, options, launch_profile.executable)
-    identity_pin, identities = _profile_identity_pin(service_bytes, provider.profile, launch_bytes)
+    manifest = (
+        _build_official_tuple(options, runtime, profile) if isinstance(profile, LauncherProfileMap)
+        else _build_tuple(options, tools, runtime, profile.executable)
+    )
+    _verify_tuple(manifest, options, profile)
+    if provider is None:
+        identities = LauncherProfileMap.identity_bytes(launch_bytes)
+        identity_pin = _identity_pin(identities)
+    else:
+        identity_pin, identities = _profile_identity_pin(service_bytes, provider.profile, launch_bytes)
     artifacts = tuple(sorted((*manifest.artifacts, identity_pin), key=lambda pin: pin.name))
     raw = replace(manifest, artifacts=artifacts).to_json()
     if len(raw) > 65536:
@@ -466,16 +613,16 @@ def _run(options: argparse.Namespace) -> dict:
     digest = hashlib.sha256(raw).hexdigest()
     commands = _commands(flags, digest)
     if options.command == "stage":
-        payloads = {MANIFEST: raw, SERVICE: service_bytes, LAUNCHER: launch_bytes, PROFILE_IDENTITIES: identities}
+        payloads.update({MANIFEST: raw, LAUNCHER: launch_bytes, PROFILE_IDENTITIES: identities})
         _stage(directory, payloads, commands, options)
     return {
         "stage_dir": options.stage_dir,
-        "provider_route": service,
-        "launcher_profile": launch,
+        **({"provider_route": service} if service else {}),
+        "launcher_profile": a2a._decode(launch_bytes),
         "version_tuple": json.loads(raw),
         "trusted_version_tuple_sha256": digest,
         "slice": launcher.WORKBAY_SLICE,
-        "service_uids": UNITS,
+        "service_uids": {launcher.LAUNCHER_SERVICE: launcher.LAUNCHER_UID} if official_binary else UNITS,
         "slot_count": launcher.SLOT_COUNT,
         "live_files": files,
         "install_commands": commands,

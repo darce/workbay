@@ -653,6 +653,12 @@ def _snapshot_has_writer(workspace_root: Path) -> bool:
     return False
 
 
+def _import_studio_launcher():
+    from workbay_canvas_mcp.cli import serve_fleet
+
+    return serve_fleet
+
+
 def _serve_fresh_fleet(argv: list[str], *, vm: bool, hours: float, census_days: float) -> int:
     from .fleet_launchd import STUDIO_INSTALL_REMEDY
 
@@ -660,9 +666,7 @@ def _serve_fresh_fleet(argv: list[str], *, vm: bool, hours: float, census_days: 
     # Studio starts an isolated collector process for each refresh.
     os.environ[_REFRESH_COLLECTION_ENV] = f"{int(vm)} {hours} {census_days}"
     try:
-        from workbay_canvas_mcp.cli import serve_fleet
-
-        return serve_fleet(argv)
+        return _import_studio_launcher()(argv)
     except ImportError:
         print(STUDIO_INSTALL_REMEDY, file=sys.stderr)
         return 2
@@ -689,6 +693,10 @@ def workbay_front_door(argv=None) -> int:
         from . import fleet_watch
 
         return fleet_watch.main(argv[1:])
+    if argv[:1] == ["oversee"]:
+        from . import state_machine_oversight
+
+        return state_machine_oversight.main(argv[1:])
     parser = argparse.ArgumentParser(
         prog="workbay fleet",
         description=(
@@ -752,7 +760,13 @@ def workbay_front_door(argv=None) -> int:
         if sys.platform == "darwin" and not finite and not args.serve:
             if _open_running_fleet(args.root, args.port, open_browser=open_browser, reuse=not collection_requested):
                 return 0
-            if _snapshot_has_writer(args.root):
+        if not finite:
+            try:
+                _import_studio_launcher()
+            except ImportError:
+                print(fleet_launchd.STUDIO_INSTALL_REMEDY, file=sys.stderr)
+                return 2
+            if sys.platform == "darwin" and not args.serve and _snapshot_has_writer(args.root):
                 print(
                     "workbay fleet: the snapshot writer is already active for this workspace. "
                     "Run `workbay fleet daemon status` for details.",

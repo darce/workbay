@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install or inspect the two WorkBay Variant B services on a provisioned host.
+# Install or inspect WorkBay Variant B services on a provisioned host.
 set -euo pipefail
 export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
 umask 077
@@ -15,6 +15,8 @@ readonly gateway_state=/var/lib/workbay-a2a-gateway
 readonly gateway_socket=$gateway_runtime/admin.sock
 
 mode=
+execution_mode=gateway
+declare -A supplied=()
 target_dir=
 python=/opt/workbay/.venv/bin/python
 service_script=/opt/workbay/scripts/a2a/variant_b_service.py
@@ -33,21 +35,24 @@ usage() {
     cat <<'EOF'
 Usage: install_a2a_systemd_units.sh (--check | --install | --uninstall | --render-only | --health-check) [options]
 
+  --execution-mode MODE               gateway (default) or official-binary
   --python PATH                       WorkBay virtualenv interpreter
   --service-script PATH               Installed variant_b_service.py
   --config PATH                       Gateway-owned JSON provider config
-  --launcher-config PATH              Optional launcher-owned JSON executable and args
+  --launcher-config PATH              Launcher-owned JSON, required in official-binary mode
   --version-tuple-manifest PATH       Frozen Variant B version tuple
-  --signing-key-file PATH              Gateway-owned Ed25519 key
-  --verify-public-keys-file PATH       Gateway-owned mode 0600 JSON map of retired key IDs to base64 raw Ed25519 public keys
+  --signing-key-file PATH              Ed25519 key owned by the signing service
+  --verify-public-keys-file PATH       Mode 0600 JSON map of key IDs to base64 raw Ed25519 public keys
   --api-key-file PATH                  Gateway-owned provider API key
   --key-id ID                          Ed25519 key identifier (up to 128 ASCII characters)
   --trusted-version-tuple-sha256 SHA   Independent tuple digest
   --expected-workbay-commit SHA        Full WorkBay commit for check and install
   --expected-workbay-version VERSION   WorkBay version for check and install
-  --target-dir PATH                    Write both named units here (render-only)
+  --target-dir PATH                    Write the selected units here (render-only)
 
-Each install drains the launcher before applying changes, then restarts the
+Official-binary installs, checks, and uninstalls manage the launcher unit.
+Collect pending attempts with their admitting mode before switching modes.
+Gateway install drains the launcher before applying changes, then restarts the
 gateway and launcher in that order. This also reloads changes to the contents
 of config and key files. Before draining, install checks that the proposed key
 configuration verifies every retained gateway seal. Use a new --key-id when
@@ -76,11 +81,13 @@ while (( $# )); do
             mode=$option
             ;;
         --help|-h) usage; exit 0 ;;
-        --python|--service-script|--config|--launcher-config|--version-tuple-manifest|--signing-key-file|\
+        --execution-mode|--python|--service-script|--config|--launcher-config|--version-tuple-manifest|--signing-key-file|\
         --verify-public-keys-file|--api-key-file|\
         --key-id|--trusted-version-tuple-sha256|--expected-workbay-commit|--expected-workbay-version|--target-dir)
             [[ $# -gt 0 && -n $1 && $1 != --* ]] || fail "missing value for $option"
+            supplied[$option]=1
             case $option in
+                --execution-mode) execution_mode=$1 ;;
                 --python) python=$1 ;;
                 --service-script) service_script=$1 ;;
                 --config) config=$1 ;;
@@ -110,15 +117,52 @@ done
 [[ -n $mode ]] || fail 'choose an action (see --help)'
 [[ -z $target_dir || $mode == --render-only ]] || fail '--target-dir requires --render-only'
 
+case $execution_mode in
+    gateway)
+        units=("$gateway_unit" "$launcher_unit")
+        stop_order=("$launcher_unit" "$gateway_unit")
+        service_uids=(62000 62001)
+        ;;
+    official-binary)
+        [[ -z ${supplied[--config]:-} && -z ${supplied[--api-key-file]:-} ]] ||
+            fail 'gateway options are forbidden in official-binary mode'
+        for option in --launcher-config --signing-key-file --version-tuple-manifest --key-id \
+            --trusted-version-tuple-sha256 --expected-workbay-commit --expected-workbay-version; do
+            [[ -n ${supplied[$option]:-} ]] || fail "$option is required in official-binary mode"
+        done
+        units=("$launcher_unit")
+        stop_order=("$launcher_unit")
+        service_uids=(62000)
+        if [[ $mode == --install ]]; then
+            printf '%s\n' \
+                'When switching from gateway mode, first run systemctl disable --now workbay-a2a-gateway.service.' \
+                'Phase 0 requires reserved host principal IDs 62000 (launcher) and 62001 (gateway).' >&2
+        fi
+        ;;
+    *) fail 'invalid execution mode' ;;
+esac
+
 # Interpolated values are literal systemd tokens.
-paths=("$python" "$service_script" "$config" "$manifest" "$signing_key" "$api_key")
-gateway_only=("$config" "$api_key" "$signing_key")
+paths=("$python" "$service_script" "$manifest" "$signing_key")
+gateway_only=()
+launcher_private=()
+if [[ $execution_mode == gateway ]]; then
+    gateway_only=("$config" "$api_key" "$signing_key")
+    paths+=("$config" "$api_key")
+else
+    launcher_private+=("$signing_key")
+fi
 if [[ -n $verify_public_keys_file ]]; then
     paths+=("$verify_public_keys_file")
-    gateway_only+=("$verify_public_keys_file")
+    if [[ $execution_mode == gateway ]]; then
+        gateway_only+=("$verify_public_keys_file")
+    else
+        launcher_private+=("$verify_public_keys_file")
+    fi
 fi
 if [[ -n $launcher_config ]]; then
     paths+=("$launcher_config")
+    launcher_private+=("$launcher_config")
 fi
 for path in "${paths[@]}"; do
     [[ $path =~ ^(/[a-zA-Z0-9_.+-]+)+$ && $path != */../* && $path != */.. && $path != */./* && $path != */. ]] ||
@@ -128,7 +172,11 @@ done
 [[ $key_id =~ ^[a-zA-Z0-9_.:-]{1,128}$ && ( -z $version || $version =~ ^[a-zA-Z0-9_.+-]+$ ) ]] ||
     fail 'invalid key ID or WorkBay version'
 
-pins=(--gateway-socket "$gateway_socket" --egress-dir "$gateway_runtime" --trusted-version-tuple-sha256 "$trusted_sha")
+if [[ $execution_mode == gateway ]]; then
+    pins=(--gateway-socket "$gateway_socket" --egress-dir "$gateway_runtime" --trusted-version-tuple-sha256 "$trusted_sha")
+else
+    pins=(--execution-mode official_binary --trusted-version-tuple-sha256 "$trusted_sha")
+fi
 launcher_args=(
     --role launcher
     --socket "$launcher_runtime/a2a.sock"
@@ -144,17 +192,24 @@ launcher_args=(
 if [[ -n $launcher_config ]]; then
     launcher_args+=(--launcher-config "$launcher_config")
 fi
-gateway_args=(
-    --role gateway
-    --state-dir "$gateway_state/private"
-    --config "$config"
-    --signing-key-file "$signing_key"
-    --api-key-file "$api_key"
-    --key-id "$key_id"
-    "${pins[@]}"
-)
-if [[ -n $verify_public_keys_file ]]; then
-    gateway_args+=(--verify-public-keys-file "$verify_public_keys_file")
+if [[ $execution_mode == gateway ]]; then
+    gateway_args=(
+        --role gateway
+        --state-dir "$gateway_state/private"
+        --config "$config"
+        --signing-key-file "$signing_key"
+        --api-key-file "$api_key"
+        --key-id "$key_id"
+        "${pins[@]}"
+    )
+    if [[ -n $verify_public_keys_file ]]; then
+        gateway_args+=(--verify-public-keys-file "$verify_public_keys_file")
+    fi
+else
+    launcher_args+=(--signing-key-file "$signing_key" --key-id "$key_id")
+    if [[ -n $verify_public_keys_file ]]; then
+        launcher_args+=(--verify-public-keys-file "$verify_public_keys_file")
+    fi
 fi
 
 render() {
@@ -162,7 +217,15 @@ render() {
     printf '%s\n[Unit]\n' "$marker"
     if [[ $unit == "$launcher_unit" ]]; then
         principal=workbay-a2a-62000
-        cat <<'EOF'
+        if [[ $execution_mode == official-binary ]]; then
+            cat <<'EOF'
+Description=WorkBay Variant B A2A launcher
+Requires=workbay.slice
+After=workbay.slice network-online.target
+Wants=network-online.target
+EOF
+        else
+            cat <<'EOF'
 Description=WorkBay Variant B A2A launcher
 Requires=workbay-a2a-gateway.service
 Requires=workbay.slice
@@ -170,6 +233,7 @@ After=workbay-a2a-gateway.service
 After=workbay.slice
 PartOf=workbay-a2a-gateway.service
 EOF
+        fi
     else
         principal=workbay-a2a-62001
         cat <<'EOF'
@@ -217,8 +281,10 @@ Delegate=yes
 # The launcher seals mounts and clears inherited capabilities from slot execs.
 CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_SETPCAP CAP_SYS_ADMIN
 AmbientCapabilities=CAP_SETUID CAP_SETGID CAP_SETPCAP CAP_SYS_ADMIN
-InaccessiblePaths=${gateway_only[*]} $gateway_state
 EOF
+        if [[ $execution_mode == gateway ]]; then
+            printf 'InaccessiblePaths=%s %s\n' "${gateway_only[*]}" "$gateway_state"
+        fi
         printf 'ExecStart=%s -IB "%s"' "$python" "$service_script"
         printf ' "%s"' "${launcher_args[@]}"
         cat <<'EOF'
@@ -246,6 +312,7 @@ temporary=
 verification_dir=
 snapshot_dir=
 cleanup() {
+    local unit
     if [[ -n $temporary ]]; then
         rm -f -- "$temporary"
     fi
@@ -254,7 +321,9 @@ cleanup() {
         rmdir -- "$snapshot_dir"
     fi
     if [[ -n $verification_dir ]]; then
-        rm -f -- "$verification_dir/$gateway_unit" "$verification_dir/$launcher_unit"
+        for unit in "${units[@]}"; do
+            rm -f -- "$verification_dir/$unit"
+        done
         rmdir -- "$verification_dir"
     fi
 }
@@ -271,13 +340,16 @@ place_unit() {
 
 if [[ $mode == --render-only ]]; then
     if [[ -z $target_dir ]]; then
-        render "$gateway_unit"
-        printf '\n'
+        if [[ $execution_mode == gateway ]]; then
+            render "$gateway_unit"
+            printf '\n'
+        fi
         render "$launcher_unit"
     else
         mkdir -p -- "$target_dir"
-        place_unit "$gateway_unit" "$target_dir/$gateway_unit"
-        place_unit "$launcher_unit" "$target_dir/$launcher_unit"
+        for unit in "${units[@]}"; do
+            place_unit "$unit" "$target_dir/$unit"
+        done
     fi
     exit 0
 fi
@@ -298,16 +370,23 @@ health_check() {
     fi
     local end=$((SECONDS + 15))
     while (( SECONDS < end )); do
-        if /usr/bin/timeout 1s systemctl is-active --quiet "$gateway_unit" &&
+        if { [[ $execution_mode == official-binary ]] || /usr/bin/timeout 1s systemctl is-active --quiet "$gateway_unit"; } &&
             /usr/bin/timeout 1s systemctl is-active --quiet "$launcher_unit" &&
             /usr/bin/timeout 2s "${principal[@]}" \
                 "$python" -IB "$service_script" --role launcher --health-check --require-execution --timeout 1 \
                 --status-file "$launcher_runtime/private/status.json" "${pins[@]}" >/dev/null; then
-            printf 'WorkBay A2A gateway and launcher are ready.\n'
+            if [[ $execution_mode == official-binary ]]; then
+                printf 'WorkBay A2A launcher is ready.\n'
+            else
+                printf 'WorkBay A2A gateway and launcher are ready.\n'
+            fi
             return
         fi
         sleep 0.25
     done
+    if [[ $execution_mode == official-binary ]]; then
+        fail 'launcher readiness did not validate before the deadline'
+    fi
     fail 'gateway and launcher readiness did not validate before the deadline'
 }
 
@@ -362,7 +441,7 @@ check_prerequisites() {
     local uid name entry resolved_user resolved_uid resolved_gid file
     [[ -n $trusted_sha && -n $commit && -n $version ]] || fail 'trusted SHA-256, WorkBay commit and version are required'
     [[ $(systemctl show --property=LoadState --value workbay.slice) == loaded ]] || fail 'workbay.slice is unavailable'
-    for uid in 62000 62001; do
+    for uid in "${service_uids[@]}"; do
         name=workbay-a2a-$uid
         entry=$(getent passwd "$uid") || fail "reserved UID $uid is unavailable"
         IFS=: read -r resolved_user _ resolved_uid resolved_gid _ <<< "$entry"
@@ -373,13 +452,17 @@ check_prerequisites() {
     for file in "${gateway_only[@]}"; do
         check_private_file "$file" 62001
     done
-    if [[ -n $launcher_config ]]; then
-        check_private_file "$launcher_config" 62000
-    fi
+    for file in "${launcher_private[@]}"; do
+        check_private_file "$file" 62000
+    done
     [[ -f $manifest && ! -L $manifest && $(sha256sum -- "$manifest" | cut -d ' ' -f 1) == "$trusted_sha" ]] ||
         fail 'version tuple does not match the trusted SHA-256'
-    [[ -x $python && -x /usr/bin/curl && -x /usr/bin/setfacl ]] ||
-        fail 'service interpreter, curl, or setfacl is unavailable'
+    if [[ $execution_mode == gateway ]]; then
+        [[ -x $python && -x /usr/bin/curl && -x /usr/bin/setfacl ]] ||
+            fail 'service interpreter, curl, or setfacl is unavailable'
+    else
+        [[ -x $python ]] || fail 'service interpreter is unavailable'
+    fi
     check_trusted_program "$python"
     check_trusted_program "$service_script"
 }
@@ -456,13 +539,19 @@ migrate_legacy_gateway_state() {
 
 if [[ $mode == --check ]]; then
     check_prerequisites
-    for unit in "$gateway_unit" "$launcher_unit"; do
+    unit_files=()
+    for unit in "${units[@]}"; do
         check_unit_owner "$unit"
         check_effective_unit "$unit"
         cmp -s -- "$unit_dir/$unit" <(render "$unit") || fail "$unit differs from the expected configuration"
+        unit_files+=("$unit_dir/$unit")
     done
-    systemd-analyze verify "$unit_dir/$gateway_unit" "$unit_dir/$launcher_unit"
-    check_key_rotation
+    systemd-analyze verify "${unit_files[@]}"
+    if [[ $execution_mode == gateway ]]; then
+        check_key_rotation
+    else
+        as_principal 62000 "$python" -IB "$service_script" --check-config "${launcher_args[@]}"
+    fi
     printf 'WorkBay A2A unit preflight passed.\n'
     exit 0
 fi
@@ -471,11 +560,12 @@ fi
 [[ ! -L /run/workbay-a2a-unit.lock ]] || fail 'installer lock must not be a symlink'
 exec {lock}>/run/workbay-a2a-unit.lock
 flock -x -w 10 "$lock" || fail 'another A2A unit operation holds the lock'
-check_unit_owner "$launcher_unit"
-check_unit_owner "$gateway_unit"
+for unit in "${stop_order[@]}"; do
+    check_unit_owner "$unit"
+done
 
 if [[ $mode == --uninstall ]]; then
-    for unit in "$launcher_unit" "$gateway_unit"; do
+    for unit in "${stop_order[@]}"; do
         if [[ -e $unit_dir/$unit ]]; then
             systemctl disable --now "$unit"
             [[ $(systemctl show --property=Result --value "$unit") == success ]] ||
@@ -488,21 +578,29 @@ if [[ $mode == --uninstall ]]; then
 fi
 
 check_prerequisites
-check_effective_unit "$launcher_unit"
-check_effective_unit "$gateway_unit"
-for file in "${gateway_only[@]}"; do
-    if as_principal 62000 /usr/bin/test -r "$file"; then
-        fail 'launcher account can read a gateway-only file'
-    fi
+for unit in "${stop_order[@]}"; do
+    check_effective_unit "$unit"
 done
-as_principal 62001 "$python" -IB "$service_script" --check-config "${gateway_args[@]}"
+if [[ $execution_mode == gateway ]]; then
+    for file in "${gateway_only[@]}"; do
+        if as_principal 62000 /usr/bin/test -r "$file"; then
+            fail 'launcher account can read a gateway-only file'
+        fi
+    done
+    as_principal 62001 "$python" -IB "$service_script" --check-config "${gateway_args[@]}"
+fi
 as_principal 62000 "$python" -IB "$service_script" --check-config "${launcher_args[@]}"
 
 verification_dir=$(mktemp -d)
-place_unit "$gateway_unit" "$verification_dir/$gateway_unit"
-place_unit "$launcher_unit" "$verification_dir/$launcher_unit"
-systemd-analyze verify "$verification_dir/$gateway_unit" "$verification_dir/$launcher_unit"
-preflight_key_rotation
+unit_files=()
+for unit in "${units[@]}"; do
+    place_unit "$unit" "$verification_dir/$unit"
+    unit_files+=("$verification_dir/$unit")
+done
+systemd-analyze verify "${unit_files[@]}"
+if [[ $execution_mode == gateway ]]; then
+    preflight_key_rotation
+fi
 
 # Reverse ordering keeps the gateway running until the launcher has fenced.
 if systemctl is-active --quiet "$launcher_unit"; then
@@ -510,17 +608,19 @@ if systemctl is-active --quiet "$launcher_unit"; then
     [[ $(systemctl show --property=Result --value "$launcher_unit") == success ]] ||
         fail 'launcher shutdown did not confirm custody'
 fi
-migrate_legacy_gateway_state
-# The running launcher could have sealed an additional result while draining.
-# Check the stopped launcher's final journal before restarting the gateway.
-check_key_rotation
-for unit in "$gateway_unit" "$launcher_unit"; do
+if [[ $execution_mode == gateway ]]; then
+    migrate_legacy_gateway_state
+    # The launcher could have sealed another result while draining.
+    check_key_rotation
+fi
+for unit in "${units[@]}"; do
     if ! cmp -s -- "$unit_dir/$unit" "$verification_dir/$unit"; then
         place_unit "$unit" "$unit_dir/$unit"
     fi
 done
 systemctl daemon-reload
-systemctl enable "$gateway_unit" "$launcher_unit"
-systemctl restart "$gateway_unit"
-systemctl restart "$launcher_unit"
+systemctl enable "${units[@]}"
+for unit in "${units[@]}"; do
+    systemctl restart "$unit"
+done
 health_check

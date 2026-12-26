@@ -95,6 +95,7 @@ if __name__ == "__main__":
 
 import datetime
 import fnmatch
+import glob
 import hashlib
 import importlib.util
 import ipaddress
@@ -199,6 +200,40 @@ _READ_ONLY_MAKE_VALUES = MappingProxyType({
     "LIFECYCLE_ARGS": r"(?:--json)?",
     "REAP_ARGS": r"",
 })
+# Shipped review gates (review-pipeline.mk) and the handoff merge-readiness
+# gate (lifecycle.mk), admitted by name with only their documented arguments.
+# Their recipes and handlers write (commits, review artifacts, receipts) and
+# run git and the review or lifecycle Python, but no test runner and no
+# caller-supplied command, so they are never read-only. Any other variable can
+# select another interpreter, root or runner, so it refuses the goal on the
+# command line, as a prefix assignment, or set earlier in the same command, and
+# so do -C, -I and a second goal that is not itself admitted by name.
+_REVIEW_MAKE_WORD = r"[A-Za-z0-9_./@+,:][A-Za-z0-9_./@+,:-]*"
+_REVIEW_MAKE_VALUES = MappingProxyType({
+    "SUBJECT": _REVIEW_MAKE_WORD,
+    "SLUG": _REVIEW_MAKE_WORD,
+    "REV": _REVIEW_MAKE_WORD,
+    "INTEGRATION": _REVIEW_MAKE_WORD,
+    "REV_WORKTREE": _REVIEW_MAKE_WORD,
+    "WORKTREE": _REVIEW_MAKE_WORD,
+    "DOC": _REVIEW_MAKE_WORD,
+    "PATCH": _REVIEW_MAKE_WORD,
+    "DOCS": rf"{_REVIEW_MAKE_WORD}(?: +{_REVIEW_MAKE_WORD})*",
+    "TASK": _READ_ONLY_MAKE_VALUES["TASK"],
+    "LIFECYCLE_ARGS": _READ_ONLY_MAKE_VALUES["LIFECYCLE_ARGS"],
+})
+_REVIEW_MAKE_ARGS = MappingProxyType({
+    "review-stage": {"SUBJECT", "SLUG", "REV", "INTEGRATION", "REV_WORKTREE"},
+    "review-harvest": {"WORKTREE", "DOC"},
+    "review-adjudicate": {"SUBJECT", "PATCH", "DOCS"},
+    "merge-gate": {"SUBJECT"},
+    "handoff-close-check": {"TASK", "LIFECYCLE_ARGS"},
+})
+# Earlier text that can set or export a variable, or source text that may.
+_REVIEW_MAKE_ENV_CHANGE = re.compile(
+    r"(?<![\w$.{/-])(?:export|declare|typeset|readonly|local|set|unset|source|eval|\.)(?=\s|$)"
+    r"|(?<![\w$.{/-])[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?="
+)
 # These lifecycle goals require a runtime recipe proof even when listed in
 # the tracked facade allowlist above. Keep the dry-run reap read-only.
 _METADATA_MAKE_ARGS = MappingProxyType({
@@ -226,8 +261,8 @@ _LIFECYCLE_PROBE_SHA256 = "d3377155858f89cc02d0fbdf18a3e262cab0ca173a2cb435bad53
 _MAKE_PAYLOAD = Path("packages/workbay-system/workbay_system/payload")
 _SHIPPED_MAKE_FRAGMENT_SHA256 = MappingProxyType({
     "lifecycle.mk": (
-        "7084c354e115243a06f4bdd8ebd8373c792acbd53bc5c9ae0f90da90c5bbc846",
-        "55c255348aeec5c128df5a7782ae66f1715bac65509589000d69f1033aa11f72",  # Wheel payload.
+        "75c98bff5c3c62b57918aa7c9822c5d0923228d9fcf44f5de8a8ea9ccafc9ad2",
+        "4b2335f2ba97d397fe06d51108c7944caefa12bb8bca92260034c0e8b5e5b3b7",  # Wheel payload.
     ),
     "review-pipeline.mk": ("c5851f29757c9fe17057e29aebf767957b2db07d3314ddecba49a8295aa6e6ff",),
     "update.mk": ("2c5469f66b2e6f9922a2cf400d878f51819711d791e7f602d0edb39ff6d3246f",),
@@ -2842,6 +2877,128 @@ def _make_prefix_preserves_context(tokens: list[str], command: list[str], assign
     )
 
 
+_MAKE_INCLUDE_LIMIT = 256
+
+
+def _review_goals_named_by_consumer(cwd: Path) -> frozenset[str]:
+    """Review goals named as a rule target in a makefile other than a pinned shipped fragment.
+
+    A textual scan from the implicit makefiles through their include lines, not a parse. Variable
+    and function references are masked, never expanded: a target they name names every goal, and
+    an include they name is followed through the files its text can glob from the checkout. A
+    line that only references may expand to a rule, as $(eval) may, so with either in use a goal
+    mentioned outside a recipe, comment or plain prerequisite list is named. An unreadable
+    makefile, a missing literal include, an include of only a reference, a load, a changed recipe
+    prefix or too many files names every goal.
+    """
+    goals = frozenset(_REVIEW_MAKE_ARGS)
+    pinned = {digest for digests in _SHIPPED_MAKE_FRAGMENT_SHA256.values() for digest in digests}
+    pending = [(cwd / name, False) for name in ("GNUmakefile", "makefile", "Makefile")]
+    seen: set[str] = set()
+    named: set[str] = set()
+    mentioned: set[str] = set()
+    expands = False
+    while pending:
+        path, required = pending.pop()
+        key = os.path.realpath(path)
+        if key in seen:
+            continue
+        seen.add(key)
+        if len(seen) > _MAKE_INCLUDE_LIMIT:
+            return goals
+        try:
+            data = Path(key).read_bytes()
+        except FileNotFoundError:
+            if required:
+                return goals
+            continue
+        except OSError:
+            return goals
+        if hashlib.sha256(data).hexdigest() in pinned:
+            continue
+        text = re.sub(r"\\\r?\n", " ", data.decode("utf-8", "surrogateescape"))
+        if ".RECIPEPREFIX" in text:
+            return goals
+        expands = expands or re.search(r"\$[({]eval[\s)}]", text) is not None
+        in_rule = False
+        defining = 0
+        for raw in text.splitlines():
+            if in_rule and raw.startswith("\t"):
+                continue
+            line = re.sub(r"(?<!\\)#.*", "", raw).replace("\0", "")
+            found = {goal for goal in goals if re.search(rf"(?<![\w./-]){goal}(?![\w./-])", line)}
+            # Mask each reference, innermost first, as one NUL character.
+            masked = re.sub(r"\$[^({]", "\0", line)
+            while True:
+                unmasked, masked = masked, re.sub(r"\$?\([^()]*\)|\$?\{[^{}]*\}", "\0", masked)
+                if masked == unmasked:
+                    break
+            words = masked.split()
+            while words and words[0] in {"export", "override", "private", "unexport"}:
+                words.pop(0)
+            if not words:
+                continue
+            if words[0] == "define":
+                defining += 1
+            elif words[0] == "endef" and defining:
+                defining -= 1
+                continue
+            if defining:
+                # A define body becomes rules only through an expansion, covered by its mentions.
+                in_rule = False
+                mentioned |= found
+                continue
+            if words[0] in {"ifeq", "ifneq", "ifdef", "ifndef", "else", "endif"}:
+                continue
+            in_rule = False
+            if words[0] in {"include", "-include", "sinclude"}:
+                for word in words[1:]:
+                    if "\0" not in word and not glob.has_magic(word):
+                        pending.append((cwd / word, True))
+                        continue
+                    if word.strip("\0/") == "":
+                        return goals
+                    patterns = {word.replace("\0", "*")}
+                    if word.startswith("\0/"):
+                        # $(ROOT)/path conventionally names the checkout that make runs in.
+                        patterns.add(word[1:].lstrip("/").replace("\0", "*"))
+                    for pattern in sorted(patterns):
+                        pending.extend(
+                            (Path(match), False) for match in sorted(glob.glob(os.path.join(glob.escape(str(cwd)), pattern)))
+                        )
+                continue
+            if words[0] in {"load", "-load"}:
+                # A loaded object can define rules.
+                return goals
+            if words[0] in {"vpath", "undefine"}:
+                continue
+            rest = re.sub(r"^\s*(?:(?:export|override|private|unexport)\s+)*", "", masked)
+            separator = re.search(r"[:=]", rest)
+            if separator is None:
+                # A line of references may expand to a rule.
+                expands = expands or "\0" in rest
+                mentioned |= found
+                continue
+            head, tail = rest[:separator.start()], rest[separator.start():]
+            if not tail.startswith(":") or tail.startswith((":=", "::=", ":::=")):
+                # An assigned value may be expanded as a rule.
+                mentioned |= found
+                continue
+            in_rule = True
+            if "\0" in tail:
+                mentioned |= found
+            if "\0" in head:
+                return goals
+            for target in head.split():
+                pattern = target.replace("%", "*") if "%" in target else None
+                named.update(
+                    goal for goal in goals if goal == target or (pattern and fnmatch.fnmatchcase(goal, pattern))
+                )
+    if expands:
+        named |= mentioned
+    return frozenset(named)
+
+
 def _classify_make_call(
     segment: _Segment, command: list[str], stdin_args: bool, clean: bool, via: str | None, scan: _Scan,
     *, prefix: tuple[str, ...] = (), assignments: dict[str, str] | None = None, context_known: bool = False,
@@ -2883,7 +3040,9 @@ def _classify_make_call(
         return refuse("make_makefile_unprovable", test_word[0])
     names = {goal: _make_goal_name(goal) for goal in argv.goals}
     metadata = set(names.values()) & _METADATA_MAKE_ARGS.keys()
-    if argv.dry_run and not metadata:
+    # A dry run still expands review recipes and runs their + lines and probes.
+    review_named = {goal for goal, name in names.items() if name in _REVIEW_MAKE_ARGS}
+    if argv.dry_run and not metadata and not review_named:
         # Preserves the existing dry-run controls, including check-hooks/test.
         # No alternate source, fed input or parse-time runner text is allowed.
         return True
@@ -2903,17 +3062,43 @@ def _classify_make_call(
         _READ_ONLY_MAKE_ENV.search(" ".join(prefix)) or scan.prior.matches(_READ_ONLY_MAKE_EXPORT)
     ):
         return refuse("make_makefile_unprovable", "make")
-    allowed_arguments = read_only | {
+    review = {
+        goal for goal in review_named if goal in _REVIEW_MAKE_ARGS
+        and _make_arguments_allowed(argv, {key: _REVIEW_MAKE_VALUES[key] for key in _REVIEW_MAKE_ARGS[goal]})
+    }
+    if review and (
+        argv.directories or argv.include_dirs or scan.make_cwd is None or assignments
+        or any(_ASSIGNMENT.fullmatch(word) for word in prefix) or scan.prior.matches(_REVIEW_MAKE_ENV_CHANGE)
+        or not context_known or _system_command(command[0]) not in {"make", "gmake"}
+        or scan.prior.matches(_MAKE_CONTEXT_CHANGE)
+        or any(
+            value and (
+                name in {"MAKEFILES", "MAKEFLAGS", "MFLAGS", "GNUMAKEFLAGS", "JUDGE_ROOT", "LIFECYCLE_RUNNER", "LIFECYCLE_PYTHON"}
+                or name.startswith(("_RP_", "REVIEW_PIPELINE_"))
+            )
+            for name, value in os.environ.items()
+        )
+        or any(
+            goal not in review and (name in metadata or goal not in _INERT_MAKE_GOALS | read_only)
+            for goal, name in names.items()
+        )
+    ):
+        return refuse(
+            "make_goal_not_allowlisted",
+            f"{min(review)}: review goals need a direct make call with only their documented arguments",
+        )
+    allowed_arguments = read_only | review | {
         goal for goal, name in names.items()
         if name in metadata and _make_arguments_allowed(argv, _METADATA_MAKE_ARGS[name])
     }
     blocked = [
         goal for goal, name in names.items() if name in _TEST_TARGETS
-        or ((name in metadata or goal in _READ_ONLY_MAKE_ARGS) and goal not in allowed_arguments)
+        or ((name in metadata or goal in _READ_ONLY_MAKE_ARGS or goal in review_named) and goal not in allowed_arguments)
     ]
     for goal in blocked:
         refuse("make_goal_not_allowlisted", goal)
-    admitted = _INERT_MAKE_GOALS | read_only
+    # A review goal that a consumer makefile also names may run other recipes; the proof decides it.
+    admitted = _INERT_MAKE_GOALS | read_only | (review - _review_goals_named_by_consumer(scan.make_cwd) if review else review)
     to_prove = [goal for goal, name in names.items() if name in metadata or goal not in admitted]
     if to_prove and not blocked:
         if _system_command(command[0]) not in {"make", "gmake"}:
@@ -3430,6 +3615,9 @@ def _blocked_message(targets: set[str]) -> str:
         "task-reap REAP_ARGS=--apply [TASK=<task-ref>].\n\n"
         f"Read-only make goals (documented read-only arguments, every other command read-only): "
         f"{', '.join(sorted(_READ_ONLY_MAKE_ARGS))}.\n\n"
+        "Review make goals (only their documented arguments, never read-only): "
+        + "; ".join(f"{goal} [{' '.join(sorted(_REVIEW_MAKE_ARGS[goal]))}]" for goal in sorted(_REVIEW_MAKE_ARGS))
+        + ".\n\n"
         "WorkBay monorepo only (from its root, with a configured remote gate):\n"
         f'  make check-remote TARGETS="{refused_targets}"\n'
         '  WORKBAY_REMOTE_GATE_ENV="WORKBAY_TEST_FILES=<files>" '

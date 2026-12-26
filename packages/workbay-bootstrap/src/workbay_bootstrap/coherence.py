@@ -45,6 +45,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
+from .claude_settings import iter_hook_guard_registrations
 from .harnesses import HARNESSES, PLUGIN_GENERATED_ROOT
 from .install import (
     BOOTSTRAP_MANIFEST_NAME,
@@ -201,6 +202,7 @@ def assess_hook_coherence(
                 )
             )
 
+    findings.extend(_duplicate_hook_guard_gate(target))
     findings.extend(_same_snapshot_gate(target, receipt, package_root))
     findings.extend(_stale_clone_gate(target, receipt))
     findings.extend(_hybrid_receipt_gate(target, receipt))
@@ -453,6 +455,75 @@ def _downgrade_unmanaged_unresolved(finding: CoherenceFinding) -> CoherenceFindi
         path=finding.path,
         detail=finding.detail + _UNMANAGED_UNRESOLVED_REMEDY,
     )
+
+
+# --- duplicate hook guard gate (GH #73) --------------------------------------
+
+_CLAUDE_SETTINGS_REL = ".claude/settings.json"
+_CLAUDE_SETTINGS_LOCAL_REL = ".claude/settings.local.json"
+
+
+def _read_claude_settings_document(path: Path) -> object:
+    """Parsed settings JSON, or ``None`` when absent/unreadable.
+
+    Unreadable/corrupt configs are already reported at error severity by the
+    resolve gate (``hook_command_unresolved``), so this gate does not double-
+    report them.
+    """
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def _duplicate_hook_guard_gate(target: Path) -> list[CoherenceFinding]:
+    """Flag a guard registered in both Claude settings files (or twice locally).
+
+    Claude Code merges ``settings.json`` and ``settings.local.json`` hooks, so a
+    guard registered for the same ``(stage, matcher, guard_script)`` in both —
+    regardless of launcher spelling — runs twice per matching tool call,
+    doubling hook latency and tripping per-hook timeouts on loaded hosts.
+
+    Recognition is delegated to the single canonical helper
+    ``claude_settings.hook_guard_script_identity`` (via
+    ``iter_hook_guard_registrations``), the same one update-time pruning uses:
+    only managed wrapper paths, supported ``_run_guard.py`` options and guard
+    scripts inside managed hook directories count, so consumer wrappers (e.g.
+    ``tools/_run_guard.py --audit ...``) are never reported as duplicates.
+    """
+    local = _read_claude_settings_document(target / _CLAUDE_SETTINGS_LOCAL_REL)
+    if local is None:
+        return []
+    project = _read_claude_settings_document(target / _CLAUDE_SETTINGS_REL)
+    project_registrations = set(iter_hook_guard_registrations(project))
+    local_counts: dict[tuple[str, str, str], int] = {}
+    for registration in iter_hook_guard_registrations(local):
+        local_counts[registration] = local_counts.get(registration, 0) + 1
+    findings: list[CoherenceFinding] = []
+    for (stage, matcher, script), count in local_counts.items():
+        in_project = (stage, matcher, script) in project_registrations
+        if not in_project and count < 2:
+            continue
+        where = (
+            f"in both {_CLAUDE_SETTINGS_REL} and {_CLAUDE_SETTINGS_LOCAL_REL}"
+            if in_project
+            else f"{count} times in {_CLAUDE_SETTINGS_LOCAL_REL}"
+        )
+        findings.append(
+            CoherenceFinding(
+                kind="duplicate_hook_guard",
+                severity="warning",
+                path=_CLAUDE_SETTINGS_LOCAL_REL,
+                detail=(
+                    f"{stage} hook guard {script!r} (matcher {matcher!r}) is registered {where}; "
+                    "Claude Code runs every copy, so each matching tool call pays the guard "
+                    "more than once and can hit hook timeouts. Run `workbay-bootstrap update` "
+                    "to prune superseded managed copies, or delete the duplicate entry from "
+                    f"{_CLAUDE_SETTINGS_LOCAL_REL}."
+                ),
+            )
+        )
+    return findings
 
 
 # --- resolve-every-script gate ---------------------------------------------

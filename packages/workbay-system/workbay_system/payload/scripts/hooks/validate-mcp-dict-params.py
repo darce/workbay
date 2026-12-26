@@ -82,9 +82,9 @@ def main() -> None:
 
     if isinstance(payload, dict):
         try:
-            from _protocol import validate_event  # type: ignore[import-not-found]
+            from _protocol import check_event  # type: ignore[import-not-found]
 
-            validate_event(payload, expected="PreToolUse")
+            check_event(payload, expected="PreToolUse")
         except ImportError:
             pass
 

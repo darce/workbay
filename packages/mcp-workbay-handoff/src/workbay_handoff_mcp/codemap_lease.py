@@ -48,7 +48,9 @@ RUNNER_TIMEOUT_SECONDS = 600
 
 _GIT_TIMEOUT_SECONDS = 5
 _CORRUPT_SHA_LOG_LIMIT = 200
+_CORRUPT_SHA_LOG_BYTE_LIMIT = (_CORRUPT_SHA_LOG_LIMIT + 1) * 4
 _MAX_REQUESTED_SHAS = 128
+_MAX_SQLITE_INT64 = (1 << 63) - 1
 _LOCK_DIR_NAME = ".codemap_reindex_locks"
 _SAFE_ID_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -125,37 +127,129 @@ def _next_generation(conn: sqlite3.Connection, repo_instance_id: str) -> int:
     return nxt
 
 
-def _warn_corrupt_requested_shas(repo_instance_id: str, raw: str) -> None:
-    truncated = raw if len(raw) <= _CORRUPT_SHA_LOG_LIMIT else raw[:_CORRUPT_SHA_LOG_LIMIT] + "..."
-    print(
-        "workbay_handoff_mcp.codemap_lease: corrupt requested_shas for "
-        f"repo_instance_id={repo_instance_id!r} raw={truncated!r}",
-        file=sys.stderr,
-    )
+def _warn_corrupt_requested_shas(repo_instance_id: str, raw: object) -> None:
+    if isinstance(raw, str):
+        truncated = (
+            raw if len(raw) <= _CORRUPT_SHA_LOG_LIMIT else raw[:_CORRUPT_SHA_LOG_LIMIT] + "..."
+        )
+    elif isinstance(raw, (bytes, bytearray, memoryview)):
+        raw_len = len(raw)
+        was_byte_truncated = raw_len > _CORRUPT_SHA_LOG_BYTE_LIMIT
+        sample = (
+            bytes(raw[:_CORRUPT_SHA_LOG_BYTE_LIMIT])
+            if isinstance(raw, memoryview)
+            else raw[:_CORRUPT_SHA_LOG_BYTE_LIMIT]
+        )
+        text = sample.decode("utf-8", errors="replace")
+        if len(text) > _CORRUPT_SHA_LOG_LIMIT:
+            truncated = text[:_CORRUPT_SHA_LOG_LIMIT] + "..."
+        elif was_byte_truncated:
+            truncated = text + "..."
+        else:
+            truncated = text
+    else:
+        text = repr(raw)
+        truncated = (
+            text if len(text) <= _CORRUPT_SHA_LOG_LIMIT else text[:_CORRUPT_SHA_LOG_LIMIT] + "..."
+        )
+    try:
+        print(
+            "workbay_handoff_mcp.codemap_lease: corrupt requested_shas for "
+            f"repo_instance_id={repo_instance_id!r} raw={truncated!r}",
+            file=sys.stderr,
+        )
+    except OSError:
+        pass
+
+
+def _emit_corrupt_warnings(warnings: Sequence[tuple[str, object]]) -> None:
+    for repo_instance_id, raw in warnings:
+        _warn_corrupt_requested_shas(repo_instance_id, raw)
+
+
+def _record_or_warn_corrupt(
+    repo_instance_id: str,
+    raw: object,
+    warnings_out: list[tuple[str, object]] | None,
+) -> None:
+    if warnings_out is not None:
+        warnings_out.append((repo_instance_id, raw))
+    else:
+        _warn_corrupt_requested_shas(repo_instance_id, raw)
+
+
+def _decode_requested_shas_column(sha_type: object, sha_blob: object) -> object:
+    """Decode ``(typeof(requested_shas), CAST(requested_shas AS BLOB))``.
+
+    Only genuine SQLite ``text`` values that decode strictly as UTF-8 become
+    ``str``; ``null`` stays ``None``; invalid-UTF-8 ``text`` and non-text
+    storage classes remain non-``str`` bytes so ``_parse_requested_shas`` fails
+    closed instead of raising ``sqlite3.OperationalError``.
+    """
+    if sha_type == "null" or sha_blob is None:
+        return None
+    if sha_type == "text":
+        if isinstance(sha_blob, (bytes, bytearray)):
+            try:
+                return sha_blob.decode("utf-8")
+            except UnicodeDecodeError:
+                return sha_blob
+        if isinstance(sha_blob, memoryview):
+            try:
+                return bytes(sha_blob).decode("utf-8")
+            except UnicodeDecodeError:
+                return sha_blob
+    return sha_blob
 
 
 def _parse_requested_shas(
-    raw: str | None,
+    raw: object,
     *,
     repo_instance_id: str = "?",
     fail_closed: bool = False,
+    warnings_out: list[tuple[str, object]] | None = None,
+    high_seq_out: list[int] | None = None,
 ) -> list[ReindexRequest] | None:
     """Parse the queue JSON.
 
+    An entry whose sha is blank names no work: it is skipped, the others keep
+    their positions and sequence numbers, and its number still counts toward
+    the highest stored sequence appended to ``high_seq_out``. The next write
+    drops it. Released versions stored such blanks.
+
     When ``fail_closed`` is False (read path), corrupt input yields ``[]`` after
-    a stderr warning. When True (release settlement), corrupt input yields
-    ``None`` so the caller leaves the row untouched ([AGT-10], ra_04).
+    recording/emitting a stderr warning. When True (mutation paths: release
+    settlement and request enqueue), corrupt input yields ``None`` so the caller
+    leaves the row untouched ([AGT-10], [SECD-05], ra_04).
+
+    Callers holding a SQLite writer lock pass ``warnings_out`` and flush via
+    ``_emit_corrupt_warnings`` only after the transaction and connection close
+    ([CON-18]).
     """
-    if not raw:
+    if raw is None or (isinstance(raw, str) and raw == ""):
+        if fail_closed:
+            _record_or_warn_corrupt(repo_instance_id, raw, warnings_out)
+            return None
         return []
     try:
+        if not isinstance(raw, str):
+            raise ValueError("expected JSON string")
         data = json.loads(raw)
         if not isinstance(data, list):
             raise ValueError("expected a queue")
         # A v1 queue was a list of bare SHAs. Its positions are stable until
         # the first write upgrades it, including when a runner has a snapshot.
         if all(isinstance(item, str) for item in data):
-            return [ReindexRequest(sha.strip().lower(), seq) for seq, sha in enumerate(data, 1)]
+            requests: list[ReindexRequest] = []
+            for seq, sha in enumerate(data, 1):
+                normalized = sha.strip().lower()
+                if seq >= _MAX_SQLITE_INT64:
+                    raise ValueError("sequence out of range")
+                if normalized:
+                    requests.append(ReindexRequest(normalized, seq))
+            if high_seq_out is not None:
+                high_seq_out.append(len(data))
+            return requests
         requests = []
         last_seq = 0
         for item in data:
@@ -165,13 +259,18 @@ def _parse_requested_shas(
                 or not isinstance(item[0], str)
                 or type(item[1]) is not int
                 or item[1] <= last_seq
+                or item[1] >= _MAX_SQLITE_INT64
             ):
                 raise ValueError("invalid queue entry")
             sha, last_seq = item
-            requests.append(ReindexRequest(sha.strip().lower(), last_seq))
+            normalized = sha.strip().lower()
+            if normalized:
+                requests.append(ReindexRequest(normalized, last_seq))
+        if high_seq_out is not None:
+            high_seq_out.append(last_seq)
         return requests
-    except (ValueError, RecursionError):
-        _warn_corrupt_requested_shas(repo_instance_id, raw)
+    except (TypeError, ValueError, RecursionError):
+        _record_or_warn_corrupt(repo_instance_id, raw, warnings_out)
         return None if fail_closed else []
 
 
@@ -182,6 +281,10 @@ def _next_request_seq(conn: sqlite3.Connection, repo_instance_id: str, queued_se
         (repo_instance_id,),
     ).fetchone()
     seq = max(queued_seq, int(row["last_seq"]) if row is not None else 0) + 1
+    if seq > _MAX_SQLITE_INT64:
+        raise LeaseUnavailable(
+            f"request sequence overflow for {repo_instance_id}; refusing to exceed SQLite int64"
+        )
     conn.execute(
         """
         INSERT INTO codemap_reindex_request_sequence (repo_instance_id, last_seq)
@@ -224,43 +327,62 @@ def _lock_file_path(
     return base / f"{safe}.lock"
 
 
-def _try_acquire_flock(lock_path: Path) -> int | None:
-    """Open ``lock_path`` and take LOCK_EX|LOCK_NB. Return fd, or None if held.
+def _safe_close_fd(fd: int) -> None:
+    try:
+        os.close(fd)
+    except OSError:
+        pass
 
-    Raises ``LeaseUnavailable`` when the lock file cannot be created/opened.
+
+def _acquire_flock_into(lock_path: Path, fd_box: list[int | None]) -> bool:
+    """Open ``lock_path`` into ``fd_box[0]`` and take LOCK_EX|LOCK_NB.
+
+    Caller must run inside a ``try / except BaseException`` that unwinds
+    ``fd_box[0]``. Storing the opened fd directly into ``fd_box[0]`` closes any
+    raw-fd return/transfer window between opening/flocking and the caller's
+    cleanup handler ([RES-02], [RES-20]).
+
+    Returns True if the exclusive lock was acquired, False if contended.
+    Raises ``LeaseUnavailable`` when the lock file cannot be opened or flocked.
     """
     try:
         lock_path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o644)
+        fd_box[0] = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o644)
     except OSError as exc:
         raise LeaseUnavailable(f"cannot open codemap reindex lock file {lock_path}: {exc}") from exc
+    fd = fd_box[0]
+    assert fd is not None
     try:
         # Barrier first: never flock-acquire while SQLite RESERVED is held.
         from .shared_write_context import acquire_flock  # noqa: PLC0415
 
         acquire_flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
-        os.close(fd)
-        return None
+        _safe_close_fd(fd)
+        fd_box[0] = None
+        return False
     except OSError as exc:
-        os.close(fd)
+        _safe_close_fd(fd)
+        fd_box[0] = None
         raise LeaseUnavailable(f"fcntl.flock failed on {lock_path}: {exc}") from exc
-    return fd
+    return True
 
 
-def _unlock_and_close(lock_fd: int | None) -> None:
+def _unlock_and_close(lock_fd: int | None, *, suppress_errors: bool = False) -> None:
     if lock_fd is None:
         return
     try:
-        from .shared_write_context import acquire_flock  # noqa: PLC0415
+        try:
+            from .shared_write_context import acquire_flock  # noqa: PLC0415
 
-        acquire_flock(lock_fd, fcntl.LOCK_UN)
-    except OSError:
-        pass
-    try:
-        os.close(lock_fd)
-    except OSError:
-        pass
+            acquire_flock(lock_fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        finally:
+            _safe_close_fd(lock_fd)
+    except BaseException:
+        if not suppress_errors:
+            raise
 
 
 def _grant_lease_row(
@@ -268,9 +390,13 @@ def _grant_lease_row(
     *,
     repo_instance_id: str,
     now_ts: float,
-    preserved_requested: str,
 ) -> int:
-    """Write the durable grant row; return the new generation."""
+    """Write the durable grant row; return the new generation.
+
+    On conflict, ``requested_shas`` is intentionally not updated so an existing
+    row preserves its exact SQLite storage class and raw bytes (including empty
+    TEXT, empty BLOB, non-empty BLOB, or invalid-UTF-8 TEXT).
+    """
     generation = _next_generation(conn, repo_instance_id)
     acquired_at = str(now_ts)
     # expires_at is a staleness annotation only — never used for mutual exclusion.
@@ -281,14 +407,13 @@ def _grant_lease_row(
         INSERT INTO codemap_reindex_lease (
             repo_instance_id, holder_pid, generation,
             acquired_at, expires_at, target_sha, requested_shas
-        ) VALUES (?, ?, ?, ?, ?, '', ?)
+        ) VALUES (?, ?, ?, ?, ?, '', '[]')
         ON CONFLICT(repo_instance_id) DO UPDATE SET
             holder_pid = excluded.holder_pid,
             generation = excluded.generation,
             acquired_at = excluded.acquired_at,
             expires_at = excluded.expires_at,
-            target_sha = excluded.target_sha,
-            requested_shas = excluded.requested_shas
+            target_sha = excluded.target_sha
         """,
         (
             repo_instance_id,
@@ -296,10 +421,35 @@ def _grant_lease_row(
             generation,
             acquired_at,
             expires_at,
-            preserved_requested,
         ),
     )
     return generation
+
+
+def _grant_lease_in_db(
+    db_path: Path | str,
+    *,
+    repo_instance_id: str,
+    now_ts: float,
+) -> int:
+    conn = _connect(db_path)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        generation = _grant_lease_row(
+            conn,
+            repo_instance_id=repo_instance_id,
+            now_ts=now_ts,
+        )
+        conn.execute("COMMIT")
+        return generation
+    except BaseException:
+        try:
+            conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        raise
+    finally:
+        conn.close()
 
 
 def acquire_reindex_lease(
@@ -320,46 +470,32 @@ def acquire_reindex_lease(
     """
     ts = float(time.time() if now_ts is None else now_ts)
     lock_path = _lock_file_path(db_path, repo_instance_id=repo_instance_id, lock_dir=lock_dir)
-    lock_fd = _try_acquire_flock(lock_path)
-    if lock_fd is None:
-        return None
+    fd_box: list[int | None] = [None]
 
-    # Release the flock if connect fails; otherwise the exclusive lock is
-    # stranded for the life of this process and later acquires return None.
+    # Single flat try/except BaseException scope from _acquire_flock_into
+    # through return ReindexLease(...) with no nested try blocks (avoiding
+    # CPython 3.12's uncovered inner-try NOP boundary): releases the flock on
+    # every non-return exit path including KeyboardInterrupt / CancelledError /
+    # SystemExit without any raw-fd transfer window ([RES-02], [RES-20]).
     try:
-        conn = _connect(db_path)
-    except BaseException:
-        _unlock_and_close(lock_fd)
-        raise
-
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        row = conn.execute(
-            "SELECT requested_shas FROM codemap_reindex_lease WHERE repo_instance_id = ?",
-            (repo_instance_id,),
-        ).fetchone()
-        preserved = str(row["requested_shas"] or "[]") if row is not None else "[]"
-        generation = _grant_lease_row(
-            conn,
+        if not _acquire_flock_into(lock_path, fd_box):
+            return None
+        lock_fd = fd_box[0]
+        if lock_fd is None:
+            return None
+        generation = _grant_lease_in_db(
+            db_path,
             repo_instance_id=repo_instance_id,
             now_ts=ts,
-            preserved_requested=preserved,
         )
-        conn.execute("COMMIT")
         return ReindexLease(
             generation=generation,
             repo_instance_id=repo_instance_id,
             lock_fd=lock_fd,
         )
-    except Exception:
-        try:
-            conn.execute("ROLLBACK")
-        except sqlite3.Error:
-            pass
-        _unlock_and_close(lock_fd)
+    except BaseException:
+        _unlock_and_close(fd_box[0], suppress_errors=True)
         raise
-    finally:
-        conn.close()
 
 
 def release_reindex_lease(
@@ -382,54 +518,67 @@ def release_reindex_lease(
     ``requested_shas`` is corrupt so settlement cannot silently drop the queue
     ([AGT-10]). Always closes/unlocks ``lock_fd`` when provided.
     """
+    corrupt_warnings: list[tuple[str, object]] = []
+    unwinding = False
     try:
-        conn = _connect(db_path)
         try:
-            conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute(
-                "SELECT generation, requested_shas FROM codemap_reindex_lease WHERE repo_instance_id = ?",
-                (repo_instance_id,),
-            ).fetchone()
-            if row is None or int(row["generation"]) != int(generation):
-                conn.execute("COMMIT")
-                return False
-            requested = _parse_requested_shas(
-                row["requested_shas"],
-                repo_instance_id=repo_instance_id,
-                fail_closed=True,
-            )
-            if requested is None:
-                # Corrupt queue — leave the row untouched; unlock still happens
-                # in finally so a stuck holder process does not wedge forever.
-                conn.execute("COMMIT")
-                return False
-            consumed = {sha.strip().lower() for sha in consumed_shas or ()}
-            remaining = [
-                req for req in requested
-                if req.sha not in consumed or (consumed_through is not None and req.seq > consumed_through)
-            ]
-            if not remaining:
-                conn.execute(
-                    "DELETE FROM codemap_reindex_lease WHERE repo_instance_id = ? AND generation = ?",
-                    (repo_instance_id, generation),
-                )
-            else:
-                conn.execute(
-                    _placeholder_update_sql(),
-                    (json.dumps(remaining), repo_instance_id, generation),
-                )
-            conn.execute("COMMIT")
-            return True
-        except Exception:
+            conn = _connect(db_path)
             try:
-                conn.execute("ROLLBACK")
-            except sqlite3.Error:
-                pass
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT generation, "
+                    "typeof(requested_shas) AS sha_type, "
+                    "CAST(requested_shas AS BLOB) AS sha_blob "
+                    "FROM codemap_reindex_lease WHERE repo_instance_id = ?",
+                    (repo_instance_id,),
+                ).fetchone()
+                if row is None or int(row["generation"]) != int(generation):
+                    conn.execute("COMMIT")
+                    return False
+                raw_requested = _decode_requested_shas_column(row["sha_type"], row["sha_blob"])
+                requested = _parse_requested_shas(
+                    raw_requested,
+                    repo_instance_id=repo_instance_id,
+                    fail_closed=True,
+                    warnings_out=corrupt_warnings,
+                )
+                if requested is None:
+                    # Corrupt queue — leave the row untouched; unlock still happens
+                    # in finally so a stuck holder process does not wedge forever.
+                    conn.execute("COMMIT")
+                    return False
+                consumed = {sha.strip().lower() for sha in consumed_shas or ()}
+                remaining = [
+                    req for req in requested
+                    if req.sha not in consumed or (consumed_through is not None and req.seq > consumed_through)
+                ]
+                if not remaining:
+                    conn.execute(
+                        "DELETE FROM codemap_reindex_lease WHERE repo_instance_id = ? AND generation = ?",
+                        (repo_instance_id, generation),
+                    )
+                else:
+                    conn.execute(
+                        _placeholder_update_sql(),
+                        (json.dumps(remaining), repo_instance_id, generation),
+                    )
+                conn.execute("COMMIT")
+                return True
+            except BaseException:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+            finally:
+                conn.close()
+        except BaseException:
+            unwinding = True
             raise
         finally:
-            conn.close()
+            _unlock_and_close(lock_fd, suppress_errors=unwinding)
     finally:
-        _unlock_and_close(lock_fd)
+        _emit_corrupt_warnings(corrupt_warnings)
 
 
 def request_reindex(
@@ -442,52 +591,78 @@ def request_reindex(
 
     Coalesces earlier requests for the same SHA. Works while another process
     holds the lease and uses ``BEGIN IMMEDIATE`` to serialize queue updates.
+    Raises ``LeaseUnavailable`` (and leaves the row untouched) when an existing
+    row has corrupt ``requested_shas`` ([SECD-05]). Raises ``ValueError`` for a
+    blank ``sha`` before the database is opened or the sequence moves ([DATA-14]).
     """
     sha = sha.strip().lower()
-    conn = _connect(db_path)
+    if not sha:
+        raise ValueError("request_reindex requires a non-blank sha")
+    corrupt_warnings: list[tuple[str, object]] = []
     try:
-        conn.execute("BEGIN IMMEDIATE")
-        row = conn.execute(
-            "SELECT requested_shas FROM codemap_reindex_lease WHERE repo_instance_id = ?",
-            (repo_instance_id,),
-        ).fetchone()
-        raw = row["requested_shas"] if row is not None else None
-        pending = _parse_requested_shas(raw, repo_instance_id=repo_instance_id) or []
-        seq = _next_request_seq(conn, repo_instance_id, pending[-1].seq if pending else 0)
-        pending = [request for request in pending if request.sha != sha]
-        pending.append(ReindexRequest(sha, seq))
-        # Keep the newest requests when arrivals outpace the singleton.
-        payload = json.dumps(pending[-_MAX_REQUESTED_SHAS:])
-        if row is None:
-            # Placeholder row: holder_pid=0 is never a live holder; the flock is
-            # the mutual-exclusion gate. generation=0 is not a real fencing token.
-            conn.execute(
-                """
-                INSERT INTO codemap_reindex_lease (
-                    repo_instance_id, holder_pid, generation,
-                    acquired_at, expires_at, target_sha, requested_shas
-                ) VALUES (?, 0, 0, '0', '0', '', ?)
-                """,
-                (repo_instance_id, payload),
-            )
-        else:
-            conn.execute(
-                """
-                UPDATE codemap_reindex_lease
-                SET requested_shas = ?
-                WHERE repo_instance_id = ?
-                """,
-                (payload, repo_instance_id),
-            )
-        conn.execute("COMMIT")
-    except Exception:
+        conn = _connect(db_path)
         try:
-            conn.execute("ROLLBACK")
-        except sqlite3.Error:
-            pass
-        raise
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT typeof(requested_shas) AS sha_type, "
+                "CAST(requested_shas AS BLOB) AS sha_blob "
+                "FROM codemap_reindex_lease WHERE repo_instance_id = ?",
+                (repo_instance_id,),
+            ).fetchone()
+            high_seq: list[int] = []
+            if row is None:
+                pending: list[ReindexRequest] = []
+            else:
+                raw_requested = _decode_requested_shas_column(row["sha_type"], row["sha_blob"])
+                parsed = _parse_requested_shas(
+                    raw_requested,
+                    repo_instance_id=repo_instance_id,
+                    fail_closed=True,
+                    warnings_out=corrupt_warnings,
+                    high_seq_out=high_seq,
+                )
+                if parsed is None:
+                    raise LeaseUnavailable(
+                        f"corrupt requested_shas for {repo_instance_id}; refusing to overwrite queue"
+                    )
+                pending = parsed
+            seq = _next_request_seq(conn, repo_instance_id, high_seq[-1] if high_seq else 0)
+            pending = [request for request in pending if request.sha != sha]
+            pending.append(ReindexRequest(sha, seq))
+            # Keep the newest requests when arrivals outpace the singleton.
+            payload = json.dumps(pending[-_MAX_REQUESTED_SHAS:])
+            if row is None:
+                # Placeholder row: holder_pid=0 is never a live holder; the flock is
+                # the mutual-exclusion gate. generation=0 is not a real fencing token.
+                conn.execute(
+                    """
+                    INSERT INTO codemap_reindex_lease (
+                        repo_instance_id, holder_pid, generation,
+                        acquired_at, expires_at, target_sha, requested_shas
+                    ) VALUES (?, 0, 0, '0', '0', '', ?)
+                    """,
+                    (repo_instance_id, payload),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE codemap_reindex_lease
+                    SET requested_shas = ?
+                    WHERE repo_instance_id = ?
+                    """,
+                    (payload, repo_instance_id),
+                )
+            conn.execute("COMMIT")
+        except BaseException:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
     finally:
-        conn.close()
+        _emit_corrupt_warnings(corrupt_warnings)
 
 
 def read_requested_shas(db_path: Path | str, *, repo_instance_id: str) -> list[str]:
@@ -495,20 +670,43 @@ def read_requested_shas(db_path: Path | str, *, repo_instance_id: str) -> list[s
     return [req.sha for req in read_reindex_requests(db_path, repo_instance_id=repo_instance_id)]
 
 
-def read_reindex_requests(db_path: Path | str, *, repo_instance_id: str) -> list[ReindexRequest]:
-    """Return one snapshot of the pending requests in sequence order."""
-    conn = _connect(db_path)
+def read_reindex_requests(
+    db_path: Path | str, *, repo_instance_id: str, strict: bool = False
+) -> list[ReindexRequest]:
+    """Return one snapshot of the pending requests in sequence order.
+
+    A corrupt queue reads as ``[]`` unless ``strict``; then it raises
+    ``LeaseUnavailable`` for exactly the rows release refuses to settle, so a
+    caller can tell "empty" from "unreadable" ([SECD-05]).
+    """
+    corrupt_warnings: list[tuple[str, object]] = []
     try:
-        row = conn.execute(
-            "SELECT requested_shas FROM codemap_reindex_lease WHERE repo_instance_id = ?",
-            (repo_instance_id,),
-        ).fetchone()
-        if row is None:
-            return []
-        parsed = _parse_requested_shas(row["requested_shas"], repo_instance_id=repo_instance_id)
-        return parsed if parsed is not None else []
+        conn = _connect(db_path)
+        try:
+            row = conn.execute(
+                "SELECT typeof(requested_shas) AS sha_type, "
+                "CAST(requested_shas AS BLOB) AS sha_blob "
+                "FROM codemap_reindex_lease WHERE repo_instance_id = ?",
+                (repo_instance_id,),
+            ).fetchone()
+            if row is None:
+                return []
+            raw_requested = _decode_requested_shas_column(row["sha_type"], row["sha_blob"])
+            parsed = _parse_requested_shas(
+                raw_requested,
+                repo_instance_id=repo_instance_id,
+                fail_closed=strict,
+                warnings_out=corrupt_warnings,
+            )
+            if parsed is None:
+                raise LeaseUnavailable(
+                    f"corrupt requested_shas for {repo_instance_id}; the stored request queue cannot be read"
+                )
+            return parsed
+        finally:
+            conn.close()
     finally:
-        conn.close()
+        _emit_corrupt_warnings(corrupt_warnings)
 
 
 def _resolve_git_path(repo_path: Path, arg: str) -> Path | None:
@@ -606,7 +804,7 @@ def resolve_repo_instance_id(db_path: Path | str, *, repo_path: Path | str) -> s
         )
         conn.execute("COMMIT")
         return repo_instance_id
-    except Exception:
+    except BaseException:
         try:
             conn.execute("ROLLBACK")
         except sqlite3.Error:

@@ -63,6 +63,14 @@ _MIN_POLICY_PYTHON = (3, 10)
 # re-exec and policy evaluation (Canon v0.26.2 RES-02 / RES-03, Release It!, ch. 5).
 _POLICY_INTERPRETER_BUDGET_SECONDS = 2.5
 _POLICY_VERDICT_SCHEMA_VERSION = 1
+# An ordinary Python handler's interpreter resolution (git anchors plus an
+# origin probe of a distinct venv) gets the same order of budget, never the
+# resolver's own 5s probe cap that equals the whole hook timeout (RES-07).
+_HANDLER_INTERPRETER_BUDGET_SECONDS = 2.0
+# Read by _launch_python.sh (LAUNCH_VERDICT_ENTRIES): signature/path line pairs.
+_LAUNCH_VERDICT_NAME = "launch-interpreter-v1"
+_LAUNCH_VERDICT_MAX_ENTRIES = 8
+_LAUNCH_VERDICT_MAX_BYTES = 64 * 1024
 
 
 def _policy_interpreter_key(candidate: str) -> dict | None:
@@ -153,14 +161,65 @@ def _write_interpreter_verdict(name: str, content: str) -> None:
                 pass
 
 
+def _read_launch_verdict_entries() -> list[tuple[str, str]]:
+    """(signature, interpreter) pairs from a private launch verdict, newest first."""
+    try:
+        path = _policy_verdict_directory() / _LAUNCH_VERDICT_NAME
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, encoding="utf-8", errors="surrogateescape") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600:
+                return []
+            lines = stream.read(_LAUNCH_VERDICT_MAX_BYTES).split("\n")
+    except (OSError, ValueError):
+        return []
+    # The final element follows the last newline: a partial line, never a pair.
+    pairs = [(lines[index], lines[index + 1]) for index in range(0, len(lines) - 2, 2)]
+    return [(signature, python) for signature, python in pairs if signature and os.path.isabs(python)]
+
+
+def _launch_cache_interpreter(candidate: str) -> str:
+    """The launcher's candidate when it is the executable that started, else "".
+
+    A direct symlink (``.venv/bin/python`` -> a uv or system binary) is the
+    same file as the running interpreter. A shim that delegates to another
+    binary (a shell wrapper, the macOS ``/usr/bin/python3`` stub) is not, so
+    it never gains a warm verdict. Without a candidate (an older launcher),
+    record ``sys.executable``, which such a shim never matches.
+    """
+    executable = sys.executable
+    if not candidate:
+        return executable if os.path.isabs(executable) else ""
+    if not os.path.isabs(candidate) or not os.path.isabs(executable):
+        return ""
+    try:
+        started = os.stat(candidate)
+        if not os.path.samestat(started, os.stat(executable)):
+            return ""
+        # Linux names the binary the kernel actually loaded, which an
+        # ``exec -a`` shim cannot spoof through argv[0].
+        if os.path.exists("/proc/self/exe") and not os.path.samestat(started, os.stat("/proc/self/exe")):
+            return ""
+    except OSError:
+        return ""
+    return candidate
+
+
 def _cache_launch_interpreter() -> None:
     signature = os.environ.pop("WORKBAY_RUN_GUARD_LAUNCH_SIGNATURE", "")
-    executable = sys.executable
+    candidate = os.environ.pop("WORKBAY_RUN_GUARD_LAUNCH_CANDIDATE", "")
     # Only the isolated guard that actually started can seed the launch cache.
-    # A shim that delegates to another interpreter records that interpreter's
-    # path and therefore cannot give the shim a warm verdict.
-    if signature and sys.flags.isolated and os.path.isabs(executable) and "\n" not in signature + executable:
-        _write_interpreter_verdict("launch-interpreter-v1", f"{signature}\n{executable}\n")
+    if not signature or not sys.flags.isolated:
+        return
+    interpreter = _launch_cache_interpreter(candidate)
+    if not interpreter or "\n" in signature + interpreter:
+        return
+    # One entry per interpreter, newest first, so checkouts and worktrees that
+    # alternate between their own venvs keep each other's verdicts warm.
+    entries = [(signature, interpreter)]
+    entries += [entry for entry in _read_launch_verdict_entries() if entry[1] != interpreter]
+    content = "".join(f"{sig}\n{python}\n" for sig, python in entries[:_LAUNCH_VERDICT_MAX_ENTRIES])
+    _write_interpreter_verdict(_LAUNCH_VERDICT_NAME, content)
 
 
 def _signal_launch_ready() -> bool:
@@ -668,7 +727,11 @@ def main(argv: list[str]) -> int:
         # Python handlers may import the workbay stack; spawn them under a
         # deps-bearing interpreter, not the (possibly deps-less) launch python3
         # (MAINT-postmerge-review REV-B-HOOK-INTERP-01).
-        cmd = [_deps_python(batch_worktree_probes=True), resolved, *handler_args]
+        cmd = [
+            _deps_python(batch_worktree_probes=True, budget_seconds=_HANDLER_INTERPRETER_BUDGET_SECONDS),
+            resolved,
+            *handler_args,
+        ]
 
     try:
         # stdin/stdout/stderr inherited: byte-transparent passthrough.

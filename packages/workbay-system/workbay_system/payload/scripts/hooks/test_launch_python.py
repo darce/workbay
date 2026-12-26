@@ -385,7 +385,7 @@ def test_launch_python_bounds_term_immune_candidate_and_reaps_descendant(
     stderr = ""
     try:
         try:
-            stdout, stderr = proc.communicate(timeout=3.5)
+            stdout, stderr = proc.communicate(timeout=4.5)
         except subprocess.TimeoutExpired:
             pytest.fail("launcher hung waiting on TERM-immune candidate (TERM-only probe then blocking wait)")
         assert proc.returncode == 0, stderr
@@ -421,6 +421,192 @@ def test_launch_python_bounds_term_immune_candidate_and_reaps_descendant(
         work_dir = Path(f"/tmp/wb-lp-{proc.pid}-0")
         if work_dir.is_dir():
             shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def _term_immune_shim(path: Path, pidfile: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "#!/bin/sh\n"
+        "trap '' TERM\n"
+        f'printf "%s\\n" "$$" > "{pidfile}"\n'
+        "command -p sleep 30 &\n"
+        f'printf "%s\\n" "$!" >> "{pidfile}"\n'
+        "while :; do command -p sleep 30; done\n",
+        encoding="utf-8",
+    )
+    _chmod_exec(path)
+
+
+def _recorded_pids(pidfile: Path) -> list[int]:
+    if not pidfile.is_file():
+        return []
+    return [int(line) for line in pidfile.read_text(encoding="utf-8").split() if line.strip()]
+
+
+def test_launch_python_shares_stall_budget_across_term_immune_candidates(tmp_path: Path) -> None:
+    """Two TERM-immune stalls leave the healthy fallback inside the 5s hook timeout."""
+    platform_py = Path("/usr/bin/python3")
+    if not (platform_py.is_file() and os.access(platform_py, os.X_OK)):
+        pytest.skip("verified explicit platform interpreter unavailable")
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    first_pids = tmp_path / "first.pids"
+    second_pids = tmp_path / "second.pids"
+    _term_immune_shim(workspace / ".venv" / "bin" / "python", first_pids)
+    second = tmp_path / "tool" / "bin" / "python"
+    _term_immune_shim(second, second_pids)
+
+    launcher = tmp_path / "_launch_python.sh"
+    shutil.copy2(LAUNCHER, launcher)
+    _chmod_exec(launcher)
+
+    env = os.environ.copy()
+    for variable in (
+        "CLAUDE_PROJECT_DIR",
+        "GROK_WORKSPACE_ROOT",
+        "PYENV_VERSION",
+        "VIRTUAL_ENV",
+        "UV_TOOL_DIR",
+        "UV_TOOL_BIN_DIR",
+        "XDG_BIN_HOME",
+        "XDG_DATA_HOME",
+    ):
+        env.pop(variable, None)
+    env["HOME"] = str(home)
+    env["PATH"] = "/usr/bin:/bin"
+    env["WORKBAY_TOOL_PYTHON"] = str(second)
+
+    started = time.monotonic()
+    proc = subprocess.Popen(
+        [str(launcher), "-c", "import sys; sys.stdout.write('ok')"],
+        cwd=workspace,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        try:
+            stdout, stderr = proc.communicate(timeout=8)
+        except subprocess.TimeoutExpired:
+            pytest.fail("launcher hung on consecutive TERM-immune candidates")
+        elapsed = time.monotonic() - started
+        assert proc.returncode == 0, stderr
+        assert stdout == "ok"
+        assert elapsed < 4.8, f"stalls exceeded the shared launch budget: {elapsed:.2f}s"
+        for pidfile in (first_pids, second_pids):
+            pids = _recorded_pids(pidfile)
+            assert len(pids) == 2, f"stalled candidate never started: {pidfile.name}"
+            for pid in pids:
+                assert not _pid_alive(pid), f"stalled candidate process {pid} still alive"
+        assert not list(Path("/tmp").glob(f"wb-lp-{proc.pid}-*")), "launcher work dir remained"
+    finally:
+        _reap_session(proc)
+        for pid in _recorded_pids(first_pids) + _recorded_pids(second_pids):
+            _force_reap_pid(pid)
+        for work_dir in Path("/tmp").glob(f"wb-lp-{proc.pid}-*"):
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def test_launch_python_caps_total_deadlines_across_many_stalled_candidates(tmp_path: Path) -> None:
+    """RES-02: the 1s minimum after the shared budget is spent stops at the cap.
+
+    Five TERM-immune uv tool candidates: without the cap each stall after the
+    budget earned another 1s, so the launcher slept 2s + 1s * 4 = 6s and
+    started every one of them. With it, three stalls (2s + 1s + 1s = 4s) end
+    the search, later candidates never start, and a fail-closed hook blocks.
+    """
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    tools = tmp_path / "uv-tools"
+    pidfiles = []
+    for index in range(5):
+        pidfile = tmp_path / f"stall-{index}.pids"
+        _term_immune_shim(tools / f"workbay-{index}" / "bin" / "python", pidfile)
+        pidfiles.append(pidfile)
+
+    launcher = tmp_path / "_launch_python.sh"
+    shutil.copy2(LAUNCHER, launcher)
+    _chmod_exec(launcher)
+
+    env = os.environ.copy()
+    for variable in (
+        "CLAUDE_PROJECT_DIR",
+        "GROK_WORKSPACE_ROOT",
+        "PYENV_VERSION",
+        "VIRTUAL_ENV",
+        "WORKBAY_TOOL_PYTHON",
+        "UV_TOOL_BIN_DIR",
+        "XDG_BIN_HOME",
+        "XDG_DATA_HOME",
+    ):
+        env.pop(variable, None)
+    env["HOME"] = str(home)
+    env["PATH"] = str(tmp_path / "empty-bin")
+    (tmp_path / "empty-bin").mkdir()
+    env["UV_TOOL_DIR"] = str(tools)
+
+    started = time.monotonic()
+    proc = subprocess.Popen(
+        [str(launcher), "--fail-mode=closed", "missing.py"],
+        cwd=workspace,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        try:
+            _stdout, stderr = proc.communicate(timeout=15)
+        except subprocess.TimeoutExpired:
+            pytest.fail("launcher hung on stalled candidates")
+        elapsed = time.monotonic() - started
+        started_candidates = [pidfile for pidfile in pidfiles if _recorded_pids(pidfile)]
+        assert len(started_candidates) == 3, f"cap admits three stalls: {[p.name for p in started_candidates]}"
+        assert elapsed < 5.5, f"candidate deadlines exceeded the cap: {elapsed:.2f}s"
+        assert proc.returncode == 2, stderr
+        assert "found no supported Python interpreter" in stderr
+        for pidfile in started_candidates:
+            for pid in _recorded_pids(pidfile):
+                assert not _pid_alive(pid), f"stalled candidate process {pid} still alive"
+    finally:
+        _reap_session(proc)
+        for pidfile in pidfiles:
+            for pid in _recorded_pids(pidfile):
+                _force_reap_pid(pid)
+        for work_dir in Path("/tmp").glob(f"wb-lp-{proc.pid}-*"):
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def _launcher_int(name: str) -> int:
+    for line in LAUNCHER.read_text(encoding="utf-8").splitlines():
+        if line.startswith(f"{name}="):
+            return int(line.split("=", 1)[1])
+    pytest.fail(f"{name} not assigned in launcher")
+
+
+def test_launch_python_probe_stall_budget_leaves_hook_timeout_headroom() -> None:
+    """RES-07: stateless probes get no TERM->KILL grace, and two consecutive
+    TERM-immune probe stalls sleep at most 3s, leaving ~2s of the 5s hook
+    timeout for ps snapshots, the healthy fallback and handler dispatch."""
+    probe = _launcher_int("PROBE_SECS")
+    grace = _launcher_int("GRACE_SECS")
+    budget = _launcher_int("LAUNCH_STALL_SECS")
+    assert probe >= 2, "cold macOS Python startup needs a >=2s probe deadline"
+    assert grace >= 1, "cached guard runs keep a graceful TERM->KILL window"
+    first = min(probe, budget)
+    second = max(1, min(probe, budget - first))
+    assert first + second <= 3, f"two probe stalls sleep {first + second}s"
+    text = LAUNCHER.read_text(encoding="utf-8")
+    assert '    _grace_secs=0\n    if [ "$_mode" = guard ]; then\n        _grace_secs=$GRACE_SECS\n' in text
+    assert 'if [ "$_grace_secs" -gt 0 ]; then' in text
 
 
 def test_launch_python_ignores_pythonpath_sitecustomize_before_guard(
@@ -559,8 +745,8 @@ _ARM_SPIN = (
     "            _arm_gap_i=$((_arm_gap_i + 1))\n"
     "        done\n"
 )
-_TIMER_ARM = '        command -p sleep "$PROBE_SECS" &\n        _timer=$!\n'
-_TIMER_ARM_DELAYED = '        command -p sleep "$PROBE_SECS" &\n' + _ARM_SPIN + "        _timer=$!\n"
+_TIMER_ARM = '        command -p sleep "$_probe_secs" &\n        _timer=$!\n'
+_TIMER_ARM_DELAYED = '        command -p sleep "$_probe_secs" &\n' + _ARM_SPIN + "        _timer=$!\n"
 
 
 def test_launch_python_reaps_timer_when_watchdog_arm_is_delayed(tmp_path: Path) -> None:

@@ -22,7 +22,7 @@
 # in implementation note.
 #
 # task-start arg bridge: TASK= and OBJECTIVE= (plus optional
-# SLUG=/MODE=/PLAN=/PLAN_REVISION=) Make variables translate into the
+# SLUG=/MODE=/BASE=/PLAN=/PLAN_REVISION=) Make variables translate into the
 # corresponding lifecycle CLI flags. PLAN= accepts a glob; lex-latest
 # `-rN.md` wins unless PLAN_REVISION= pins (internal).
 # Values are wrapped in single quotes for shell safety; values
@@ -135,8 +135,8 @@ wb: ## Mnemonic lifecycle one-shot: VERB=<start|status|slice|close|gate|ship|sto
 		$(if $(filter accept,$(VERB)),$(if $(DOC),$(DOC),$(if $(PLAN),$(PLAN))) $(if $(TASK),--task '$(TASK)')) \
 		$(WB_ARGS)
 
-task-start: ## Create the task feature branch + linked worktree: TASK=<ref> OBJECTIVE="..." [PLAN=<glob>] [MODE=worktree|here] [LIFECYCLE_ARGS=--json]
-	@WORKBAY_WORKTREE_BOOTSTRAP_CMD='$(LIFECYCLE_WORKTREE_BOOTSTRAP)' $(LIFECYCLE) task-start $(if $(TASK),--task '$(TASK)') $(if $(OBJECTIVE),--objective '$(OBJECTIVE)') $(if $(SLUG),--slug '$(SLUG)') $(if $(MODE),--mode '$(MODE)') $(if $(PLAN),--plan '$(PLAN)') $(if $(PLAN_REVISION),--plan-revision '$(PLAN_REVISION)') $(LIFECYCLE_ARGS)
+task-start: ## Create the task feature branch + linked worktree: TASK=<ref> OBJECTIVE="..." [PLAN=<glob>] [MODE=worktree|here] [BASE=<ref>] [LIFECYCLE_ARGS=--json]
+	@WORKBAY_WORKTREE_BOOTSTRAP_CMD='$(LIFECYCLE_WORKTREE_BOOTSTRAP)' $(LIFECYCLE) task-start $(if $(TASK),--task '$(TASK)') $(if $(OBJECTIVE),--objective '$(OBJECTIVE)') $(if $(SLUG),--slug '$(SLUG)') $(if $(MODE),--mode '$(MODE)') $(if $(BASE),--base '$(BASE)') $(if $(PLAN),--plan '$(PLAN)') $(if $(PLAN_REVISION),--plan-revision '$(PLAN_REVISION)') $(LIFECYCLE_ARGS)
 task-finish: ## Close task: status=done -> archive -> remove linked worktree -> delete merged branch: TASK=<ref> [LIFECYCLE_ARGS=--json]
 	@$(LIFECYCLE) task-finish $(if $(TASK),--task '$(TASK)') $(LIFECYCLE_ARGS)
 task-reap: ## Classify live handoff rows; REAP_ARGS=--apply closes closeable rows: [TASK=<ref>] [LIFECYCLE_ARGS=--json]

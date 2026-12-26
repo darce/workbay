@@ -5734,6 +5734,244 @@ def _release_orca_after_removal(worktree_path: str) -> None:
         _logger.warning("orca release failed path=%s: %s", worktree_path, type(exc).__name__)
 
 
+def _parse_discard_authorization(
+    discard_authorization: Mapping[str, Any],
+) -> tuple[str, str, list[list[str]]] | None:
+    """Validate and unpack a worktree-only discard authorization payload."""
+    if not isinstance(discard_authorization, Mapping):
+        return None
+    short_branch = discard_authorization.get("branch")
+    tip = discard_authorization.get("tip")
+    raw_roster = discard_authorization.get("roster")
+    if (
+        not isinstance(short_branch, str)
+        or not short_branch.strip()
+        or short_branch != short_branch.strip()
+        or short_branch.startswith("refs/")
+        or short_branch.startswith("-")
+    ):
+        return None
+    if not isinstance(tip, str) or re.fullmatch(r"[0-9a-f]{40}", tip) is None:
+        return None
+    if not isinstance(raw_roster, (list, tuple)) or not raw_roster:
+        return None
+    roster: list[list[str]] = []
+    for entry in raw_roster:
+        if not isinstance(entry, (list, tuple)) or len(entry) != 3:
+            return None
+        task_ref, lane_id, status = entry
+        if (
+            not isinstance(task_ref, str)
+            or not task_ref.strip()
+            or not isinstance(lane_id, str)
+            or not lane_id.strip()
+            or not isinstance(status, str)
+            or status not in TERMINAL_LANE_STATUSES
+        ):
+            return None
+        roster.append([task_ref, lane_id, status])
+    return short_branch, tip, roster
+
+
+@dataclass(frozen=True)
+class _DiscardCheckout:
+    """The one checkout a discard removal acts on, resolved once [ARCH-13]."""
+
+    path: str
+    admin_git_dir: str
+    st_dev: int
+    st_ino: int
+    # ``git worktree add`` writes the gitfile once; a recreated checkout gets a new
+    # one even when the filesystem reuses the directory's inode number.
+    gitfile: tuple[int, int]
+    ref: str
+    tip: str
+
+
+def _git_stdout(argv: list[str]) -> str | None:
+    proc = _run_reclaim_command(argv)
+    if proc is None or getattr(proc, "returncode", None) != 0:
+        return None
+    return _probe_command_stdout(proc)
+
+
+def _observe_discard_checkout(repo_root: Path | str, worktree_path: str) -> tuple[_DiscardCheckout | None, str]:
+    """Resolve a registered linked worktree of ``repo_root`` to its full identity.
+
+    A relative spelling is refused: Git reads it against the repository root, a
+    resolver against the process directory, so the two could name different checkouts.
+    """
+    raw = Path(str(worktree_path)).expanduser()
+    if not raw.is_absolute():
+        return None, "discard_checkout_changed:path_not_absolute"
+    try:
+        resolved = raw.resolve(strict=True)
+        info = os.stat(resolved)
+        gitfile = os.lstat(resolved / ".git")
+    except OSError:
+        return None, "discard_checkout_changed:worktree_missing"
+    listing = _git_stdout(["git", "-C", str(repo_root), "worktree", "list", "--porcelain", "-z"])
+    if listing is None:
+        return None, "discard_probe_failed:worktree_list"
+    linked = [
+        field.removeprefix("worktree ") for field in listing.split("\0") if field.startswith("worktree ")
+    ]
+    registered = [_shared_path_identity(entry) for entry in linked]
+    if str(resolved) not in registered[1:]:
+        return None, "discard_checkout_changed:not_linked_worktree"
+    observed, detail = _observe_registry_removal(resolved, verify_links=True)
+    if observed is None:
+        return None, f"discard_checkout_changed:{detail}"
+    return (
+        _DiscardCheckout(
+            path=str(resolved),
+            admin_git_dir=str(observed["admin_git_dir"]),
+            st_dev=info.st_dev,
+            st_ino=info.st_ino,
+            gitfile=(gitfile.st_ino, gitfile.st_ctime_ns),
+            ref=f"refs/heads/{observed['branch']}",
+            tip=str(observed["head_sha"]).lower(),
+        ),
+        "",
+    )
+
+
+def _discard_live_lane_refusal(checkout: _DiscardCheckout) -> str | None:
+    """A live lane that names this resolved path or this branch keeps the checkout."""
+    from workbay_handoff_mcp.lanes_recording import list_nonterminal_lanes_with_worktree_path  # noqa: PLC0415
+
+    try:
+        env = list_nonterminal_lanes_with_worktree_path()
+        lanes = env["data"]["lanes"] if env.get("ok") is True else None
+    except Exception as exc:  # noqa: BLE001 - an unreadable ledger never authorizes removal
+        return f"discard_probe_failed:live_lanes:{type(exc).__name__}"
+    if not isinstance(lanes, list):
+        return "discard_probe_failed:live_lanes"
+    branch = checkout.ref.removeprefix("refs/heads/")
+    for lane in lanes:
+        if _shared_path_identity(lane.get("worktree_path")) == checkout.path or lane.get("branch") in (
+            branch,
+            checkout.ref,
+        ):
+            return f"discard_live_lane:{lane.get('task_ref')}/{lane.get('lane_id')}"[:_RECLAIM_DETAIL_CAP]
+    return None
+
+
+def _discard_authority_refusal(
+    repo_root: Path | str, checkout: _DiscardCheckout, roster: list[list[str]]
+) -> tuple[str | None, str]:
+    """Re-read exact ref, symbolic HEAD, clean tree and the discard decision for ``checkout``."""
+    from .orchestration import lane_disposition  # noqa: PLC0415
+
+    shown = _git_stdout(["git", "-C", str(repo_root), "show-ref", "--verify", checkout.ref])
+    if shown is None:
+        return "not_removed", "discard_probe_failed:branch_ref_unavailable"
+    if shown.strip() != f"{checkout.tip} {checkout.ref}":
+        return "not_removed", "discard_tip_moved"
+    head = _git_stdout(["git", "-C", checkout.path, "symbolic-ref", "HEAD"])
+    if head is None or head.strip() != checkout.ref:
+        return "not_removed", "discard_checkout_changed:head"
+    status = _git_stdout(["git", "-C", checkout.path, "status", "--porcelain=v1", "-z", "--untracked-files=all"])
+    if status is None:
+        return "not_removed", "discard_probe_failed:status"
+    if status:
+        return "not_removed", "discard_checkout_dirty"
+    proven, evidence, probe_error = lane_disposition.verify_discard_authorization_snapshot(
+        checkout.ref.removeprefix("refs/heads/"), checkout.tip, expected_rows=roster, exact_short=True
+    )
+    if probe_error:
+        return "not_removed", f"discard_probe_failed:{probe_error}"
+    if not proven:
+        return "not_removed", f"discard_revoked:{evidence.get('reason') or 'unproven'}"
+    return None, ""
+
+
+def _remove_discarded_worktree(
+    repo_root: Path | str,
+    worktree_path: str,
+    discard_authorization: Mapping[str, Any],
+    *,
+    custody_lock_held: bool = False,
+    runner: Callable[[list[str]], object] | None = None,
+) -> tuple[str, str]:
+    """Remove the clean checkout of a lane discarded at its exact tip; never a branch.
+
+    The checkout is resolved once to one identity object. Under the custody lock
+    every fact is read against that object, it is observed again, and Git removes
+    the object's absolute path without ``--force``. This path never enters the
+    interrupted-removal recovery and records no removal intent.
+
+    Returns ``(outcome, detail)`` with outcome ``removed``, ``not_removed`` or
+    ``removed_authority_changed``.
+
+    Known limit [REF-25]: a reopen can commit between the last read and Git's
+    removal; no lock spans the handoff store. The checkout was clean and the
+    branch and all its commits stay, so a reopened lane can get a new checkout.
+    The facts are read again after Git returns; a change is reported as
+    ``removed_authority_changed`` and names the branch and tip.
+    """
+    parsed = _parse_discard_authorization(discard_authorization)
+    if parsed is None:
+        return "not_removed", "discard_revoked:invalid_authorization"
+    short_branch, tip, roster = parsed
+    checkout, refusal = _observe_discard_checkout(repo_root, worktree_path)
+    if checkout is None:
+        return "not_removed", refusal
+    if checkout.ref != f"refs/heads/{short_branch}":
+        return "not_removed", "discard_checkout_changed"
+    if checkout.tip != tip:
+        return "not_removed", "discard_tip_moved"
+    with ExitStack() as locks:
+        if not custody_lock_held:
+            try:
+                locks.enter_context(lanes_custody._branch_open_lock(_reap_lane_custody_timeout()))
+            except lanes_custody._LockBusy:
+                return "not_removed", f"discard_lock_held:{lanes_custody.LOCK_BUSY_KIND}"
+            except OSError as exc:
+                return "not_removed", f"discard_lock_unavailable:{type(exc).__name__}"
+        if live := _discard_live_lane_refusal(checkout):
+            return "not_removed", live
+        outcome, detail = _discard_authority_refusal(repo_root, checkout, roster)
+        if outcome is not None:
+            return outcome, detail
+        again, again_detail = _observe_discard_checkout(repo_root, checkout.path)
+        if again != checkout:
+            return "not_removed", again_detail or "discard_checkout_changed"
+        argv = ["git", "-C", str(repo_root), "worktree", "remove", checkout.path]
+        env = None
+        if runner is None:
+            env = os.environ.copy()
+            if _ACTIVE_RECLAIM_FENCE_LOCK_FDS.get():
+                fence_refusal = _precheck_fenced_mutation_custody(argv, env)
+            else:
+                fence_refusal, _ = _fenced_mutation_custody(argv, env)
+            if fence_refusal:
+                _logger.warning("reclaim_mutation_refused:%s: %s", fence_refusal, " ".join(argv)[:300])
+                return "not_removed", "git_worktree_remove_unavailable"
+        proc = _run_reclaim_command(argv, env=env) if runner is None else runner(argv)
+        if os.path.lexists(checkout.path):
+            text = str(getattr(proc, "stderr", "") or getattr(proc, "stdout", "") or "").strip()
+            return "not_removed", f"git_worktree_remove_failed:{text}"[:_RECLAIM_DETAIL_CAP]
+        _release_orca_after_removal(checkout.path)
+        shown = _git_stdout(["git", "-C", str(repo_root), "show-ref", "--verify", checkout.ref])
+        from .orchestration import lane_disposition  # noqa: PLC0415
+
+        proven, _evidence, probe_error = lane_disposition.verify_discard_authorization_snapshot(
+            short_branch, tip, expected_rows=roster, exact_short=True
+        )
+        if shown is None or shown.strip() != f"{tip} {checkout.ref}" or probe_error or not proven:
+            _logger.error(
+                "discard_authority_changed_during_remove path=%s branch=%s tip=%s: checkout removed; "
+                "recreate it with `git worktree add <path> %s` if the lane was reopened",
+                checkout.path,
+                short_branch,
+                tip,
+                short_branch,
+            )
+            return "removed_authority_changed", f"discard_authority_changed:branch={short_branch}:tip={tip}"
+        return "removed", ""
+
+
 def _remove_lane_worktree_unreleased(
     repo_root: Path | str,
     worktree_path: str,
@@ -5818,7 +6056,9 @@ def _remove_lane_worktree_unreleased(
     intent: dict[str, object] = {}
     if _REGISTRY_REMOVAL_INTENTS.get():
         intent_path, intent, intent_refusal = _record_registry_removal_intent(
-            repo_root, str(worktree_path), lane_id=lane_id
+            repo_root,
+            str(worktree_path),
+            lane_id=lane_id,
         )
         if intent_path is None:
             return (False, intent_refusal)
@@ -7745,10 +7985,24 @@ def _terminal_unmerged_disposition_allows_reclaim(
 
     The kind policy is ``terminal_dispose_authorized``, the same predicate the
     branch-delete gate applies, so a lane is never reclaimed here and refused there.
+    A discard authorizes only the worktree, never this branch-disposal path.
     """
+    allowed, discard_auth = _terminal_unmerged_disposition_allows_worktree_reclaim(
+        repo_root=repo_root, branch=branch, integration_ref=integration_ref
+    )
+    return allowed and discard_auth is None
+
+
+def _terminal_unmerged_disposition_allows_worktree_reclaim(
+    *,
+    repo_root: Path,
+    branch: object,
+    integration_ref: str,
+) -> tuple[bool, dict[str, Any] | None]:
+    """Authorize terminal unmerged worktree reclaim via branch-disposal or exact-tip discard."""
     normalized_branch = _normalize_optional_text(branch)
     if normalized_branch is None:
-        return False
+        return False, None
     try:
         from .orchestration import lane_disposition  # noqa: PLC0415
         from .orchestration.branch_reclaim_delete import terminal_dispose_authorized  # noqa: PLC0415
@@ -7762,9 +8016,14 @@ def _terminal_unmerged_disposition_allows_reclaim(
         # it must not trigger lane_disposition's LIVE rule.
         disposition = lane_disposition.decide(replace(snapshot, worktree_paths=()))
         authorized, _reason = terminal_dispose_authorized(disposition)
-        return authorized
+        if authorized:
+            return True, None
+        discard_auth, discard_error = lane_disposition.extract_discard_worktree_authorization(snapshot, disposition)
+        if discard_auth is not None and discard_error is None:
+            return True, discard_auth
+        return False, None
     except Exception:  # noqa: BLE001 — unknown evidence cannot authorize removal
-        return False
+        return False, None
 
 
 _CLOSED_LANE_STATUSES = frozenset({"closed", "closed_stale"})
@@ -8808,15 +9067,16 @@ def _reclaim_lane_worktree(
         and merged_detail == "worktree_head_not_merged"
         and _worktree_head_is_recorded_branch(path, branch) is True
     )
-    terminal_disposition_allows_reclaim = (
-        allow_terminal_unmerged_bundled
-        and terminal_unmerged_candidate
-        and _terminal_unmerged_disposition_allows_reclaim(
-            repo_root=root,
-            branch=branch,
-            integration_ref=integration_ref,
+    discard_auth: dict[str, Any] | None = None
+    terminal_disposition_allows_reclaim = False
+    if allow_terminal_unmerged_bundled and terminal_unmerged_candidate:
+        terminal_disposition_allows_reclaim, discard_auth = (
+            _terminal_unmerged_disposition_allows_worktree_reclaim(
+                repo_root=root,
+                branch=branch,
+                integration_ref=integration_ref,
+            )
         )
-    )
     unmerged_candidate = (
         allow_terminal_never_started and never_started_candidate
     ) or terminal_disposition_allows_reclaim
@@ -8832,7 +9092,7 @@ def _reclaim_lane_worktree(
         return ("refused_status_unknown", clean_detail)
     interrupted_removal_resumed = False
     if clean is False:
-        if normal_landing or not _is_interrupted_worktree_removal(root, path, branch):
+        if normal_landing or discard_auth is not None or not _is_interrupted_worktree_removal(root, path, branch):
             return _dirty_refusal_outcome(root, path, clean_detail)
         interrupted_removal_resumed = True
 
@@ -8911,6 +9171,8 @@ def _reclaim_lane_worktree(
         locked_row, locked_authority, locked_refusal = _durable_close_authority(task_ref=task_ref, lane_id=lane_id)
         if locked_refusal or locked_authority != authority:
             return (locked_refusal or "row_changed_after_close", "close authority changed before reclaim")
+        if discard_auth is not None and expected_tip is not None:
+            return ("refused_unmerged", "discard_worktree_close_authority_unsupported")
         if expected_tip is not None:
             tip_refusal = _branch_tip_refusal(repo_root=root, branch=branch, expected_tip=expected_tip)
             if tip_refusal == "tip_moved_after_close":
@@ -8939,7 +9201,12 @@ def _reclaim_lane_worktree(
                 )
                 if not row_terminal:
                     return ("refused_unmerged", merged_detail)
-                merged_detail = "never_started_terminal_row" if never_started_candidate else "terminal_unmerged_bundled"
+                if never_started_candidate:
+                    merged_detail = "never_started_terminal_row"
+                elif discard_auth is not None:
+                    merged_detail = "terminal_discarded_worktree"
+                else:
+                    merged_detail = "terminal_unmerged_bundled"
             detail = f"{merged_detail};{ignored_detail}"
             if interrupted_removal_resumed:
                 detail += ";interrupted_removal_resumed"
@@ -8955,7 +9222,7 @@ def _reclaim_lane_worktree(
             task_ref=task_ref,
             lane_id=lane_id,
             owner_probe=probe,
-            **({"require_clean": True} if normal_landing else {}),
+            **({"require_clean": True} if normal_landing or discard_auth is not None else {}),
         )
         if guard_outcome is not None:
             return (guard_outcome, guard_detail)
@@ -9028,19 +9295,21 @@ def _reclaim_lane_worktree(
                 )
                 if not row_terminal:
                     return ("refused_unmerged", "worktree_head_not_merged")
-                if not _terminal_unmerged_disposition_allows_reclaim(
+                allowed, locked_discard_auth = _terminal_unmerged_disposition_allows_worktree_reclaim(
                     repo_root=root,
                     branch=branch,
                     integration_ref=integration_ref,
-                ):
+                )
+                if not allowed:
                     return ("refused_unmerged", "worktree_head_not_merged")
-                merged_detail = "terminal_unmerged_bundled"
+                discard_auth = locked_discard_auth
+                merged_detail = "terminal_discarded_worktree" if discard_auth is not None else "terminal_unmerged_bundled"
             else:
                 return ("refused_unmerged", locked_detail)
         else:
             merged_detail = locked_detail
 
-        if terminal_registry_row:
+        if terminal_registry_row or discard_auth is not None:
             # Materialization takes the repository lock before registering its
             # lane. Direct upserts take the Handoff lock beside the database.
             repo_locked = locks.enter_context(
@@ -9069,6 +9338,21 @@ def _reclaim_lane_worktree(
         custody_refusal, custody_detail = _live_task_target_refusal(root, branch, path)
         if custody_refusal:
             return (custody_refusal, custody_detail)
+
+        if discard_auth is not None:
+            if expected_tip is not None or interrupted_removal_resumed:
+                return ("refused_unmerged", "discard_worktree_close_authority_unsupported")
+            discard_outcome, discard_detail = _remove_discarded_worktree(
+                root, path, discard_auth, custody_lock_held=True
+            )
+            if discard_outcome == "not_removed":
+                if discard_detail.startswith("discard_probe_failed"):
+                    return ("refused_merge_unknown", discard_detail)
+                if discard_detail.startswith("git_worktree_remove"):
+                    return ("remove_failed", discard_detail)
+                return ("refused_unmerged", discard_detail)
+            suffix = f";{discard_detail}" if discard_outcome == "removed_authority_changed" else ""
+            return ("reclaimed", f"{merged_detail};{ignored_detail}{suffix}")
 
         landing_removal: dict[str, str] = {}
         if normal_landing and trusted_landing is not None:

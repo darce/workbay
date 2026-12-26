@@ -19,8 +19,8 @@ Side-effect order of one pass (unchanged by the extraction)
        linked-worktree inventory, branch inventory; any budget stop returns a
        typed ``budget_exhausted`` summary;
     2. selection: first retry-state read (fairness order), identity filter
-       probes, one scan-cost write, grace expiry, second retry-state read and
-       candidate ordering;
+       probes, grace expiry, second retry-state read, refusal screening and
+       candidate ordering, one scan-cost write;
     3. admission and disposition, per candidate in order: limits, grace, retry
        backoff, Git status and torn-removal restore, liveness, admission fence
        probe and persisted attempt (apply), review close, no-work release,
@@ -82,6 +82,7 @@ class SweepInputs:
     scan_reservation_enabled: bool
     scan_deadline: float
     scan_exhausted_outcome: str = "budget_exhausted"
+    requested_apply: bool = False
 
 
 @dataclass
@@ -112,6 +113,7 @@ class SweepState:
     linked: dict[str, Any] = field(default_factory=dict)
     worktree_inventory_failed: bool = False
     branches: set[str] | None = None
+    branch_tips: dict[str, str] = field(default_factory=dict)
 
     # Selection units.
     candidates: list[Candidate] = field(default_factory=list)
@@ -129,6 +131,7 @@ class SweepState:
     scan_retry_entries: dict[LaneKey, dict[str, Any]] = field(default_factory=dict)
     pass_lanes_by_task: dict[str, set[str]] = field(default_factory=dict)
     pass_records_reader: Any | None = None
+    tombstone_shared_cache: dict[str, Any] = field(default_factory=dict)
     identity_filter_stopped: bool = False
     identity_filter_unvisited: int = 0
     # Unknown identity evidence (failed, timed out or unreadable) is not inspected absence.
@@ -144,7 +147,14 @@ class SweepState:
     cursor_priority: Any = None
     retry_entries: dict[LaneKey, dict[str, Any]] = field(default_factory=dict)
     retry_state_pruned: int = 0
-    candidate_index_by_key: dict[LaneKey, int] = field(default_factory=dict)
+    # Cheap current evidence for retry invalidation and refusal-only screening.
+    refusal_inputs: dict[LaneKey, dict[str, Any]] = field(default_factory=dict)
+    registered_refs: dict[str, tuple[str | None, str | None]] = field(default_factory=dict)
+    integration_tips: dict[str, tuple[str | None, bool]] = field(default_factory=dict)
+    contained_tips: dict[str, dict[str, str] | None] = field(default_factory=dict)
+    live_branch_owners: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    screened_count: int = 0
+    retirable_keys: set[LaneKey] = field(default_factory=set)
     outcome_counts: Counter[str] = field(default_factory=Counter)
     phase_instrument_counts: Counter[str] = field(default_factory=Counter)
     retired_lane_ids: list[str] = field(default_factory=list)
@@ -158,7 +168,7 @@ class SweepState:
     process_snapshot: tuple[list[str], list[str]] | None = None
     process_probed: bool = False
     retire_seconds: float = 0.0
-    deferred_indices: set[int] = field(default_factory=set)
+    deferred_keys: set[LaneKey] = field(default_factory=set)
     admitted_keys: set[LaneKey] = field(default_factory=set)
     cursor_advanced: bool = False
     absorbed_retired: int = 0

@@ -531,9 +531,35 @@ def _bsd_session_cwds(session_pid: int, deadline: float) -> Iterator[str | Path]
             continue
         except OSError:
             raise
+        if _bsd_member_has_other_uid(pid, deadline):
+            continue
         unreadable_member = True
     if unreadable_member:
         raise OSError("a signalable session member cwd could not be read")
+
+
+def _bsd_member_has_other_uid(pid: int, deadline: float) -> bool:
+    """Return True only when ps reports a decimal effective uid for ``pid`` other than ours.
+
+    A signalable member may still belong to another uid (macOS ``login`` runs with euid 0 and the user's real uid). Every unknown answer returns False so the caller keeps treating the member as unreadable.
+    """
+    timeout = _remaining_probe_time(deadline)
+    try:
+        proc = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "uid="],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if proc.returncode != 0:
+        return False
+    value = proc.stdout.strip()
+    if not (value.isascii() and value.isdecimal()):
+        return False
+    return int(value) != os.geteuid()
 
 
 def _default_cwd_probe(session_pid: int) -> Iterator[str | Path]:

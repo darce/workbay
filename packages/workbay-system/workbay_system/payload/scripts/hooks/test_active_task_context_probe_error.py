@@ -89,7 +89,7 @@ def test_import_failure_is_reported_as_a_probe_error(tmp_path, monkeypatch):
     """No handoff package -> could-not-determine, not "no active task"."""
     monkeypatch.setattr(atc, "_load_handoff_exports", lambda: None)
     monkeypatch.setattr(atc, "_primary_workspace_root", lambda root, *, timeout=5.0: str(root))
-    monkeypatch.setattr(atc, "_try_load_active_task_from_db", lambda _root: None)
+    monkeypatch.setattr(atc, "_try_load_active_task_from_db", lambda _root, **_kwargs: None)
 
     ctx = atc._load_active_task(tmp_path)
 
@@ -124,7 +124,7 @@ def test_raising_probe_is_reported_as_a_probe_error(tmp_path, monkeypatch):
         lambda: (_Runtime, lambda runtime: None, _boom, ValueError),
     )
     monkeypatch.setattr(atc, "_primary_workspace_root", lambda root, *, timeout=5.0: str(root))
-    monkeypatch.setattr(atc, "_try_load_active_task_from_db", lambda _root: None)
+    monkeypatch.setattr(atc, "_try_load_active_task_from_db", lambda _root, **_kwargs: None)
 
     ctx = atc._load_active_task(tmp_path)
 
@@ -161,7 +161,7 @@ def test_a_clean_negative_answer_carries_no_probe_error(tmp_path, monkeypatch):
         ),
     )
     monkeypatch.setattr(atc, "_primary_workspace_root", lambda root, *, timeout=5.0: str(root))
-    monkeypatch.setattr(atc, "_try_load_active_task_from_db", lambda _root: None)
+    monkeypatch.setattr(atc, "_try_load_active_task_from_db", lambda _root, **_kwargs: None)
 
     ctx = atc._load_active_task(tmp_path)
 
@@ -196,7 +196,7 @@ def test_a_resolved_task_carries_no_probe_error(tmp_path, monkeypatch):
         lambda: (_Runtime, lambda runtime: None, lambda **kwargs: payload, ValueError),
     )
     monkeypatch.setattr(atc, "_primary_workspace_root", lambda root, *, timeout=5.0: str(root))
-    monkeypatch.setattr(atc, "_try_load_active_task_from_db", lambda _root: None)
+    monkeypatch.setattr(atc, "_try_load_active_task_from_db", lambda _root, **_kwargs: None)
 
     ctx = atc._load_active_task(tmp_path)
 
@@ -232,7 +232,7 @@ def test_invalid_json_from_package_is_probe_error(tmp_path, monkeypatch):
         lambda: (_Runtime, lambda runtime: None, lambda **kwargs: "not-json", ValueError),
     )
     monkeypatch.setattr(atc, "_primary_workspace_root", lambda root, *, timeout=5.0: str(root))
-    monkeypatch.setattr(atc, "_try_load_active_task_from_db", lambda _root: None)
+    monkeypatch.setattr(atc, "_try_load_active_task_from_db", lambda _root, **_kwargs: None)
 
     ctx = atc._load_active_task(tmp_path)
 
@@ -261,7 +261,7 @@ def test_missing_active_object_is_probe_error(tmp_path, monkeypatch):
         ),
     )
     monkeypatch.setattr(atc, "_primary_workspace_root", lambda root, *, timeout=5.0: str(root))
-    monkeypatch.setattr(atc, "_try_load_active_task_from_db", lambda _root: None)
+    monkeypatch.setattr(atc, "_try_load_active_task_from_db", lambda _root, **_kwargs: None)
 
     ctx = atc._load_active_task(tmp_path)
 
@@ -370,7 +370,7 @@ def test_handoff_fallback_over_budget_sets_probe_error(tmp_path, monkeypatch):
 
     monkeypatch.setattr(atc, "_HANDOFF_FALLBACK_BUDGET_S", 0.01)
     monkeypatch.delenv(atc._HANDOFF_FALLBACK_BUDGET_ENV, raising=False)
-    monkeypatch.setattr(atc, "_try_load_active_task_from_db", lambda _root: None)
+    monkeypatch.setattr(atc, "_try_load_active_task_from_db", lambda _root, **_kwargs: None)
     monkeypatch.setattr(atc, "_primary_workspace_root", lambda root, *, timeout=5.0: str(root))
 
     payload = {
@@ -408,7 +408,7 @@ def test_handoff_fallback_within_budget_leaves_probe_error_none(tmp_path, monkey
 
     monkeypatch.setattr(atc, "_HANDOFF_FALLBACK_BUDGET_S", 5.0)
     monkeypatch.delenv(atc._HANDOFF_FALLBACK_BUDGET_ENV, raising=False)
-    monkeypatch.setattr(atc, "_try_load_active_task_from_db", lambda _root: None)
+    monkeypatch.setattr(atc, "_try_load_active_task_from_db", lambda _root, **_kwargs: None)
     monkeypatch.setattr(atc, "_primary_workspace_root", lambda root, *, timeout=5.0: str(root))
 
     payload = {

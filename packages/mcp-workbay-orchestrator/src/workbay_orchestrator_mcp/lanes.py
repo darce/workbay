@@ -13,14 +13,17 @@ import math
 import os
 import re
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
+from contextlib import ExitStack
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
-from typing import Annotated, Any, TypedDict
+from typing import Annotated, Any, TextIO, TypedDict
 
 from pydantic import Field
 from workbay_handoff_mcp.coordination_declaration import ExecutionDomain
@@ -5246,6 +5249,7 @@ def _retire_envelope(
     worktree_reclaim: str = "",
     worktree_reclaim_detail: str = "",
     branch_deleted: bool = False,
+    would_delete_branch: bool = False,
     dry_run: bool = True,
     error_kind: str | None = None,
     error: str | None = None,
@@ -5262,6 +5266,7 @@ def _retire_envelope(
         "worktree_reclaim": worktree_reclaim,
         "worktree_reclaim_detail": worktree_reclaim_detail,
         "branch_deleted": branch_deleted,
+        "would_delete_branch": would_delete_branch,
         "dry_run": dry_run,
     }
     if error_kind is not None:
@@ -5274,12 +5279,133 @@ def _retire_envelope(
     return _json_response(payload)
 
 
+def _strict_retire_git_env() -> dict[str, str]:
+    """Bind strict Git operations through -C and keep repository hook policy visible."""
+    from .orchestration.branch_reclaim_delete import _atomic_delete_env  # noqa: PLC0415
+
+    env = {
+        key: value
+        for key, value in _atomic_delete_env().items()
+        if not key.startswith(("GIT_CONFIG", "WORKBAY_AUTH_"))
+    }
+    env["GIT_NO_LAZY_FETCH"] = "1"
+    return env
+
+
+def _branch_attachment_after_reclaim(
+    root: Path,
+    branch_ref: str,
+    tip: str,
+    reclaim_path: Path,
+    *,
+    git: Callable[[list[str]], subprocess.CompletedProcess[str] | None],
+) -> str:
+    """Project away one checkout from the registry while retaining sequencer holds."""
+    from .orchestration.branch_reclaim_delete import (  # noqa: PLC0415
+        _SEQUENCER_BRANCH_FILES,
+        _SEQUENCER_COMMIT_FILES,
+        _read_sequencer_file,
+    )
+
+    listing = git(["git", "-C", str(root), "worktree", "list", "--porcelain", "-z"])
+    if listing is None or listing.returncode != 0 or not (listing.stdout or "").endswith("\0\0"):
+        return "worktree_registry_unavailable"
+    attached_paths = []
+    for record in listing.stdout.removesuffix("\0\0").split("\0\0"):
+        location, *fields = record.split("\0")
+        if not location.startswith("worktree /") or not fields:
+            return "worktree_registry_unavailable"
+        if f"branch {branch_ref}" in fields:
+            attached_paths.append(location.removeprefix("worktree "))
+    if attached_paths and attached_paths != [str(reclaim_path)]:
+        return "branch_checked_out"
+
+    common = git(["git", "-C", str(root), "rev-parse", "--path-format=absolute", "--git-common-dir"])
+    if common is None or common.returncode != 0 or not (common.stdout or "").startswith("/"):
+        return "git_common_dir_unavailable"
+    common_dir = Path(common.stdout.removesuffix("\n"))
+    admin_dirs = [common_dir]
+    try:
+        with os.scandir(common_dir / "worktrees") as entries:
+            admin_dirs.extend(Path(entry.path) for entry in entries if entry.is_dir(follow_symlinks=False))
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        return f"worktree_admin_unreadable:{type(exc).__name__}"
+    short = branch_ref.removeprefix("refs/heads/")
+    for admin in admin_dirs:
+        try:
+            for name in _SEQUENCER_BRANCH_FILES:
+                text = _read_sequencer_file(admin / name) or ""
+                lines = {line.strip() for line in text.splitlines()}
+                if branch_ref in lines or (name == "BISECT_START" and short in lines):
+                    return f"branch_sequencer_in_progress:{name}"
+            for name in _SEQUENCER_COMMIT_FILES:
+                text = _read_sequencer_file(admin / name) or ""
+                if tip in {line.strip().lower() for line in text.splitlines()}:
+                    return f"branch_sequencer_in_progress:{name}"
+        except OSError as exc:
+            return f"sequencer_state_unknown:{type(exc).__name__}"
+    return ""
+
+
+def _acquire_retire_worker_fence(lane_id: str) -> tuple[TextIO | None, str]:
+    """Take the reaper's worker flock without overwriting its previous receipt."""
+    from .lane_reaping import (  # noqa: PLC0415
+        _RECLAIM_DETAIL_CAP,
+        _assert_no_reaper_write_lock,
+        _lane_worker_lock_path,
+        try_acquire_worker_lock,
+    )
+
+    _assert_no_reaper_write_lock(reason="fcntl.flock")
+    path = _lane_worker_lock_path(lane_id)
+    if path is None:
+        return None, "worker_lock_path_unresolved"
+    try:
+        handle = try_acquire_worker_lock(path)
+    except OSError as exc:
+        return None, f"worker_lock_unavailable:{exc}"[:_RECLAIM_DETAIL_CAP]
+    return handle, "" if handle is not None else "worker_lock_held"
+
+
+def _retire_coordination_refusal(task_ref: str, lane_id: str, worker_fence: TextIO) -> str | None:
+    """Re-prove a declared owner while holding the worker fence and its original receipt."""
+    from workbay_handoff_mcp import coordination_declaration as coordination  # noqa: PLC0415
+
+    try:
+        with _get_db_connection() as conn:
+            found = conn.execute(
+                "SELECT * FROM worktree_lanes WHERE task_ref=? AND lane_id=?", (task_ref, lane_id)
+            ).fetchone()
+            if found is None:
+                return "coordination_registry_unknown"
+            row = dict(found)
+            if coordination.declaration(conn, row) is None:
+                return None
+            # Includes the immutable coordination_dispatch decision and observation coverage.
+            coordination.execution_absence(conn, row)
+            if any(row.get(key) is not None for key in coordination.ROUTING):
+                return "coordination_execution_routing_present"
+        worker_fence.seek(0)
+        payload = worker_fence.read().strip()
+        if payload:
+            record = json.loads(payload)
+            if not isinstance(record, dict) or record.get("claim") != "reaping" or record.get("released") is not True:
+                return "coordination_worker_history_present"
+        coordination.probe_execution_process(row)
+    except coordination.PROOF_ERRORS as exc:
+        return str(exc) or "coordination_proof_unknown"
+    return None
+
+
 def _retire_worktree_lane(
     *,
     lane_id: str | None,
     task_ref: str | None,
     apply: bool = False,
     delete_merged_branch: bool = False,
+    merged_only: bool = False,
     requested_integration_ref: str | None = None,
     landing_integration_ref: str | None = None,
     landing_repo_root: str | Path | None = None,
@@ -5295,19 +5421,38 @@ def _retire_worktree_lane(
     landing_lock_held: bool = False,
 ) -> dict:
     """Bundle, then reclaim one terminal lane worktree through the reaper helper."""
+    from workbay_handoff_mcp import lanes_custody  # noqa: PLC0415
+    from workbay_handoff_mcp.git_merge import is_ancestor_in_repo  # noqa: PLC0415
     from workbay_handoff_mcp.lanes_api import get_lane  # noqa: PLC0415
+    from workbay_handoff_mcp.runtime import RuntimeNotConfiguredError  # noqa: PLC0415
 
     from .lane_reaping import (  # noqa: PLC0415
-        _acquire_lane_worker_lock,
+        _branch_open_lock,
         _bundle_before_reap,
+        _generic_review_deferral,
+        _integration_binding_env,
+        _live_task_target_refusal,
         _probe_command_stdout,
+        _reap_lane_custody_timeout,
         _reclaim_lane_worktree,
         _ref_lock_busy_info,
         _release_lane_worker_lock,
         _run_reclaim_command,
+        _write_lock_claim_payload,
         recover_stale_ref_lock,
     )
-    from .orchestration.branch_reclaim_delete import fence_release_of  # noqa: PLC0415
+    from .orchestration import branch_reclaim_delete, lane_disposition  # noqa: PLC0415
+    from .orchestration.branch_reclaim_delete import (  # noqa: PLC0415
+        BranchDeleteResult,
+        CloseAuthorityBinding,
+        _write_sha_guard_hook,
+        bind_close_authority,
+        branch_attachment_refusal,
+        delete_authorized_branch,
+        fence_release_of,
+        merged_branch_delete_argv,
+        run_under_close_authority,
+    )
     from .orchestration.lane_postmerge import TERMINAL_STATUSES  # noqa: PLC0415
 
     # Preserve the existing domain seams, including caller/test overrides.
@@ -5317,16 +5462,11 @@ def _retire_worktree_lane(
     _probe_worktree_gone = getattr(domain, "_probe_worktree_gone")
     _reopen_moved_closed_row = getattr(domain, "_reopen_moved_closed_row")
 
-    if apply and task_ref and lane_id:
-        from workbay_handoff_mcp.coordination_declaration import pre_retire_refusal
-
-        refusal = pre_retire_refusal(task_ref, lane_id)
-        if refusal is not None:
-            return _json_response({"ok": False, "outcome": "coordination_retirement_held", "error": refusal})
-
     apply_flag = bool(apply)
     delete_branch = bool(delete_merged_branch)
     dry_run = not apply_flag
+    strict_env = _strict_retire_git_env() if merged_only else None
+    retire_git = _run_reclaim_command if strict_env is None else partial(_run_reclaim_command, env=strict_env)
     normalized_lane_id = _normalize_optional_text(lane_id)
     normalized_task_ref = _normalize_optional_text(task_ref)
     # Every fenced step that ran but left its fence unreleased, carried on every later envelope,
@@ -5410,6 +5550,15 @@ def _retire_worktree_lane(
             error_kind="lane_not_found",
             error=str(error),
         )
+
+    if apply_flag and not merged_only:
+        from workbay_handoff_mcp.coordination_declaration import pre_retire_refusal  # noqa: PLC0415
+
+        refusal = pre_retire_refusal(normalized_task_ref, normalized_lane_id)
+        if refusal is not None:
+            return envelope(
+                ok=False, outcome="coordination_retirement_held", error_kind="coordination_retirement_held", error=refusal
+            )
 
     status = str(lane.get("status") or "")
     # The shared schema-1 parser is the only validator: a malformed authority, including
@@ -5503,7 +5652,7 @@ def _retire_worktree_lane(
                 raise ValueError("repo_root_not_directory")
 
             def _git_common_dir(path: Path) -> Path:
-                common = _run_reclaim_command(
+                common = retire_git(
                     ["git", "-C", str(path), "rev-parse", "--path-format=absolute", "--git-common-dir"]
                 )
                 if common is None or common.returncode != 0 or not (common.stdout or "").strip():
@@ -5512,7 +5661,7 @@ def _retire_worktree_lane(
 
             if _git_common_dir(actual_root) != _git_common_dir(runtime_root):
                 raise ValueError("git_common_dir_mismatch")
-            top_level = _run_reclaim_command(["git", "-C", str(actual_root), "rev-parse", "--show-toplevel"])
+            top_level = retire_git(["git", "-C", str(actual_root), "rev-parse", "--show-toplevel"])
             if (
                 top_level is None
                 or top_level.returncode != 0
@@ -5531,7 +5680,7 @@ def _retire_worktree_lane(
             if registration_error is not None or registered_ref is None:
                 raise ValueError(registration_error or "integration_ref_not_task_registered")
             normalized_registered_ref = registered_ref.removeprefix("refs/heads/")
-            current_branch = _run_reclaim_command(
+            current_branch = retire_git(
                 ["git", "-C", str(actual_root), "symbolic-ref", "--quiet", "--short", "HEAD"]
             )
             if (
@@ -5540,7 +5689,7 @@ def _retire_worktree_lane(
                 or (current_branch.stdout or "").strip() != normalized_registered_ref
             ):
                 raise ValueError("landing_repo_root_not_integration_worktree")
-            integration_commit = _run_reclaim_command(
+            integration_commit = retire_git(
                 [
                     "git",
                     "-C",
@@ -5572,17 +5721,18 @@ def _retire_worktree_lane(
             **identity,
         )
 
+    branch_ref = f"refs/heads/{branch}"
+
     def _branch_present() -> bool | None:
         if not branch:
             return False
-        proc = _run_reclaim_command(
-            ["git", "-C", str(repo_root), "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"]
-        )
+        flags = ["--exists"] if merged_only else ["--verify", "--quiet"]
+        proc = retire_git(["git", "-C", str(repo_root), "show-ref", *flags, branch_ref])
         if proc is None:
             return None
         if proc.returncode == 0:
             return True
-        if proc.returncode == 1:
+        if proc.returncode == (2 if merged_only else 1):
             return False
         return None
 
@@ -5602,7 +5752,7 @@ def _retire_worktree_lane(
         # no explicit ref can use main only when the durable landing reaches it.
         durable_landing = _normalize_optional_text(lane.get("landing_commit_sha"))
         main_ancestry = (
-            _run_reclaim_command(
+            retire_git(
                 [
                     "git",
                     "-C",
@@ -5632,66 +5782,238 @@ def _retire_worktree_lane(
             )
         integration_ref = "refs/heads/main"
 
+    if merged_only and not integration_ref.startswith("refs/"):
+        integration_ref = f"refs/heads/{integration_ref}"
+
+    def _strict_merge_binding(*, bundled_sha: str | None = None) -> tuple[str, str] | str:
+        """Under the worker flock, bind the ancestry proof to exact refs and object IDs."""
+        refs = retire_git(
+            ["git", "-C", str(repo_root), "show-ref", "--verify", "--hash", "--", branch_ref, integration_ref]
+        )
+        shas = _probe_command_stdout(refs).splitlines()
+        if refs is None or refs.returncode != 0 or len(shas) != 2:
+            return "refused_merge_unknown"
+        tip, integration_oid = shas
+        if bundled_sha is not None and tip != bundled_sha:
+            return "tip_moved_after_bundle"
+        merged = is_ancestor_in_repo(repo_root, tip, integration_oid, runner=retire_git)
+        if merged is not True:
+            return "refused_unmerged" if merged is False else "refused_merge_unknown"
+        return tip, integration_oid
+
+    def _strict_git_environment_overridden() -> bool:
+        # The existing bundle, worktree and lock-recovery helpers inherit their Git environment.
+        # Refuse their use when it could differ from the repository-bound probes [SECD-05].
+        return strict_env is not None and any(
+            key.startswith("GIT_") and strict_env.get(key) != value for key, value in os.environ.items()
+        )
+
+    def _strict_reference_transaction_hook_state() -> str:
+        proc = retire_git(["git", "-C", str(repo_root), "rev-parse", "--git-path", "hooks/reference-transaction"])
+        located = _probe_command_stdout(proc).removesuffix("\n")
+        if proc is None or proc.returncode != 0 or not located:
+            return "unknown"
+        path = repo_root / located
+        try:
+            mode = path.stat().st_mode
+        except FileNotFoundError:
+            return "absent"
+        except (OSError, ValueError):
+            return "unknown"
+        return "present" if stat.S_ISREG(mode) and os.access(path, os.X_OK) else "absent"
+
+    def _retire_branch_binding(tip: str) -> CloseAuthorityBinding:
+        binding = bind_close_authority(
+            task_ref=normalized_task_ref,
+            lane_id=normalized_lane_id,
+            branch=branch_ref if merged_only else branch,
+            **({"tip": tip, "repo_root": repo_root, "integration_ref": integration_ref} if merged_only else {}),
+        )
+        if not binding.refusal and binding.authority != close_authority:
+            return CloseAuthorityBinding("row_changed_after_close")
+        return binding
+
+    def _close_branch_delete_plan(*, reclaim_path: Path | None = None) -> BranchDeleteResult:
+        assert expected_tip is not None
+        plan = delete_authorized_branch(
+            orchestrator_root=repo_root,
+            lane_id=normalized_lane_id,
+            branch=branch,
+            authorized_sha=expected_tip,
+            apply=not merged_only,
+            task_ref=normalized_task_ref,
+            integration_ref=integration_ref,
+            _lock_held=landing_lock_held,
+        )
+        if reclaim_path is None or (plan.reason, plan.detail) != ("live_proof_failed", "live:worktree_attached"):
+            return plan
+
+        # The monitor's other preflight guards passed. Replay its disposition
+        # checks with only the previewed checkout removed from the snapshot.
+        target = branch_reclaim_delete._parse_authorized_target(normalized_lane_id, branch, expected_tip)
+        if isinstance(target, BranchDeleteResult):
+            return target
+        observed = branch_reclaim_delete._decide(repo_root, target, integration_ref)
+        if isinstance(observed, BranchDeleteResult):
+            return observed
+        snapshot, _, _ = observed
+        paths = tuple(path for path in snapshot.worktree_paths if path != str(reclaim_path))
+        projected = replace(snapshot, worktree_paths=paths)
+        decision = lane_disposition.decide(projected)
+        if decision.branch_action != "delete_d":
+            return plan
+        token = lane_disposition.plan_token(projected, decision)
+        branch_reclaim_delete._attach_decision(target, decision=decision, token=token)
+        refusal = branch_reclaim_delete._apply_disposition_checks(
+            target, root=repo_root, snapshot=projected, decision=decision, token=token, expected_plan=None,
+        )
+        return refusal or branch_reclaim_delete._delete_result(target, deleted=False, reason="would_delete")
+
+    def _branch_delete_plan_outcome(plan: BranchDeleteResult) -> str:
+        if plan.deleted:
+            return "retired"
+        if plan.reason == "authorized_sha_changed":
+            return "tip_moved_after_close"
+        if merged_only and plan.reason == "would_delete":
+            return "" if plan.branch_action == "delete_d" else "refused_unmerged"
+        return plan.reason
+
+    def _strict_branch_refusal(
+        tip: str, *, binding: CloseAuthorityBinding | None = None, reclaim_path: Path | None = None
+    ) -> tuple[str, str]:
+        """Read the branch deletion guards under the worker flock on preview and apply."""
+        custody, detail = _live_task_target_refusal(repo_root, branch, exact_short=True)
+        if custody:
+            return custody, detail
+        hook_state = _strict_reference_transaction_hook_state()
+        if hook_state != "absent":
+            return f"refused_reference_transaction_hook_{hook_state}", ""
+        if _strict_git_environment_overridden():
+            return "refused_git_environment_unavailable", "ambient_git_overrides"
+        if binding is None:
+            binding = _retire_branch_binding(tip)
+        if binding.refusal:
+            return binding.refusal, ""
+        if binding.payload_branch_kept:
+            return "refused_review_stage", "payload_branch_kept"
+        if review_hold := _generic_review_deferral(repo_root, branch_ref, tip):
+            return "refused_review_stage", review_hold
+        assert strict_env is not None
+        attached = (
+            branch_attachment_refusal(repo_root, branch_ref, tip, env=strict_env)
+            if reclaim_path is None
+            else _branch_attachment_after_reclaim(repo_root, branch_ref, tip, reclaim_path, git=retire_git)
+        )
+        if attached:
+            return f"refused_{attached}", ""
+        return "", ""
+
     def _delete_merged_ref(
         *,
-        bundle_path: object,
-        bundle_tip_sha: object,
+        bundle_path: str,
+        bundle_tip_sha: str,
         worktree_reclaim: str,
         worktree_reclaim_detail: str,
         success_outcome: str,
     ) -> dict:
-        if expected_tip is not None:
-            authority_refusal = _check_close_authority()
-            if authority_refusal is not None:
-                return authority_refusal
-            from .orchestration.branch_reclaim_delete import delete_authorized_branch  # noqa: PLC0415
-
-            deleted = delete_authorized_branch(
-                orchestrator_root=repo_root,
-                lane_id=normalized_lane_id,
-                branch=branch,
-                authorized_sha=expected_tip,
-                apply=True,
-                task_ref=normalized_task_ref,
-                integration_ref=integration_ref,
-                _lock_held=landing_lock_held,
-            )
-            note_fence_release("branch_delete", deleted.fence_release)
-            reason = (
-                "retired"
-                if deleted.deleted
-                else "tip_moved_after_close"
-                if deleted.reason == "authorized_sha_changed"
-                else deleted.reason
-            )
-            return envelope(
-                ok=deleted.deleted,
-                outcome=reason,
-                error_kind=None if deleted.deleted else reason,
-                detail=deleted.detail,
+        with ExitStack() as locks:
+            if merged_only:
+                # Take the repository branch-open lock before Handoff custody, as the branch monitor does.
+                locked = locks.enter_context(_branch_open_lock(repo_root, held=landing_lock_held))
+                lock_detail = ""
+                if locked is not True:
+                    lock_detail = "landing_lock_unavailable" if locked is None else "mutation_lock_held"
+                else:
+                    try:
+                        if not lanes_custody.is_custody_lock_held():
+                            locks.enter_context(lanes_custody._branch_open_lock(_reap_lane_custody_timeout()))
+                    except lanes_custody._LockBusy:
+                        lock_detail = lanes_custody.LOCK_BUSY_KIND
+                    except (OSError, RuntimeNotConfiguredError):
+                        lock_detail = lanes_custody.LOCK_UNAVAILABLE_KIND
+                if lock_detail:
+                    return envelope(
+                        ok=False,
+                        outcome="refused_lock_held",
+                        detail=lock_detail,
+                        bundle_path=bundle_path,
+                        bundle_tip_sha=bundle_tip_sha,
+                        worktree_reclaim=worktree_reclaim,
+                        worktree_reclaim_detail=worktree_reclaim_detail,
+                        **identity,
+                    )
+            return _delete_merged_ref_locked(
                 bundle_path=bundle_path,
                 bundle_tip_sha=bundle_tip_sha,
                 worktree_reclaim=worktree_reclaim,
                 worktree_reclaim_detail=worktree_reclaim_detail,
-                branch_deleted=deleted.deleted,
-                **identity,
+                success_outcome=success_outcome,
             )
-        delete_argv = ["git", "-C", str(repo_root), "branch", "-d", branch]
-        from .orchestration.branch_reclaim_delete import (  # noqa: PLC0415
-            CloseAuthorityBinding,
-            bind_close_authority,
-            run_under_close_authority,
-        )
 
-        # No close authority was read for this row: bind what was observed and re-prove it
-        # immediately before each delete, refusing a row that gained authority or changed since.
-        binding = bind_close_authority(task_ref=normalized_task_ref, lane_id=normalized_lane_id, branch=branch)
-        if not binding.refusal and binding.authority is not None:
-            binding = CloseAuthorityBinding("row_changed_after_close")
+    def _delete_merged_ref_locked(
+        *,
+        bundle_path: str,
+        bundle_tip_sha: str,
+        worktree_reclaim: str,
+        worktree_reclaim_detail: str,
+        success_outcome: str,
+    ) -> dict:
+        if _strict_git_environment_overridden():
+            return envelope(
+                ok=False, outcome="refused_git_environment_unavailable", detail="ambient_git_overrides", **identity
+            )
+        if expected_tip is not None:
+            authority_refusal = _check_close_authority(handoff_lock_held=merged_only)
+            if authority_refusal is not None:
+                return authority_refusal
+            deleted = _close_branch_delete_plan()
+            # A close-authorized row still owes the branch monitor's policy checks.
+            # Strict apply uses only the guarded -d actuator below.
+            if reason := _branch_delete_plan_outcome(deleted):
+                note_fence_release("branch_delete", deleted.fence_release)
+                return envelope(
+                    ok=deleted.deleted,
+                    outcome=reason,
+                    error_kind=None if deleted.deleted else reason,
+                    detail=deleted.detail,
+                    bundle_path=bundle_path,
+                    bundle_tip_sha=bundle_tip_sha,
+                    worktree_reclaim=worktree_reclaim,
+                    worktree_reclaim_detail=worktree_reclaim_detail,
+                    branch_deleted=deleted.deleted,
+                    **identity,
+                )
+        binding = _retire_branch_binding(bundle_tip_sha)
+
+        def _delete() -> tuple[str, subprocess.CompletedProcess[str] | None]:
+            if strict_env is None:
+                return "", _run_reclaim_command(merged_branch_delete_argv(repo_root, branch))
+            proof = _strict_merge_binding(bundled_sha=bundle_tip_sha)
+            if isinstance(proof, str):
+                return proof, None
+            # branch -d has no expected-SHA argument and can consult the upstream.
+            # Re-prove bundle identity and integration ancestry in Git's prepared phase.
+            with tempfile.TemporaryDirectory(prefix="workbay-reclaim-hook-") as hook_dir:
+                _write_sha_guard_hook(Path(hook_dir))
+                if not os.access(Path(hook_dir) / "reference-transaction", os.X_OK):
+                    return "refused_reference_transaction_hook_unavailable", None
+                env = {
+                    **strict_env,
+                    "WORKBAY_AUTH_REF": branch_ref,
+                    "WORKBAY_AUTH_SHA": bundle_tip_sha,
+                    **_integration_binding_env((integration_ref, proof[1])),
+                }
+                # Re-read attachments under both deletion locks on every attempt.
+                refusal, _detail = _strict_branch_refusal(bundle_tip_sha, binding=binding)
+                if refusal:
+                    return refusal, None
+                return "", _run_reclaim_command(merged_branch_delete_argv(repo_root, branch, hooks_path=hook_dir), env=env)
 
         def _bound_delete() -> tuple[str, subprocess.CompletedProcess[str] | None]:
-            refusal, proc, _release = run_under_close_authority(binding, lambda: _run_reclaim_command(delete_argv))
-            return refusal, proc
+            refusal, result, release = run_under_close_authority(binding, _delete)
+            if merged_only:
+                note_fence_release("branch_delete", release)
+            return (refusal, None) if refusal or result is None else result
 
         refusal, proc = _bound_delete()
         if refusal:
@@ -5718,7 +6040,7 @@ def _retire_worktree_lane(
                 worktree_reclaim_detail=worktree_reclaim_detail,
                 **identity,
             )
-        if proc.returncode != 0:
+        if proc.returncode != 0 and not _strict_git_environment_overridden():
             lock_info = _ref_lock_busy_info(repo_root, proc.stderr or proc.stdout or "")
             if lock_info is not None:
                 lock_path = lock_info.get("lock_path")
@@ -5779,10 +6101,12 @@ def _retire_worktree_lane(
                 )
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout or "branch_delete_refused").strip()
+            proof = _strict_merge_binding(bundled_sha=bundle_tip_sha) if merged_only else None
+            outcome = proof if isinstance(proof, str) else "branch_delete_refused"
             return envelope(
                 ok=False,
-                outcome="branch_delete_refused",
-                error_kind="branch_delete_refused",
+                outcome=outcome,
+                error_kind=outcome,
                 error=detail,
                 lock_recovery=lock_recovery,
                 bundle_path=bundle_path,
@@ -5803,9 +6127,7 @@ def _retire_worktree_lane(
             **identity,
         )
 
-    held_lock = None
-
-    def _check_close_authority(*, check_tip: bool = True) -> dict | None:
+    def _check_close_authority(*, check_tip: bool = True, handoff_lock_held: bool = False) -> dict | None:
         if close_authority is None and expected_tip is None and expected_identity is None:
             return None
         try:
@@ -5827,7 +6149,7 @@ def _retire_worktree_lane(
             )
         if not check_tip or expected_tip is None:
             return None
-        current = _run_reclaim_command(
+        current = retire_git(
             [
                 "git",
                 "-C",
@@ -5844,14 +6166,33 @@ def _retire_worktree_lane(
             return None
         diagnostics = {}
         if close_authority is not None and apply_flag:
-            reopen_detail = _reopen_moved_closed_row(current_row)
+            reopen_detail = _reopen_moved_closed_row(
+                current_row, **({"handoff_lock_held": True} if handoff_lock_held else {})
+            )
             if reopen_detail:
                 diagnostics["detail"] = reopen_detail
         return envelope(
             ok=False, outcome="tip_moved_after_close", error_kind="tip_moved_after_close", **diagnostics, **identity
         )
 
+    def _preview_branch_delete_after_reclaim(tip: str, path: str) -> bool:
+        try:
+            reclaim_path = Path(path).resolve(strict=True)
+        except (OSError, RuntimeError, ValueError):
+            return False
+        if _strict_branch_refusal(tip, reclaim_path=reclaim_path)[0]:
+            return False
+        if expected_tip is None:
+            return True
+        if _check_close_authority() is not None:
+            return False
+        return not _branch_delete_plan_outcome(_close_branch_delete_plan(reclaim_path=reclaim_path))
+
     def _bundle_or_refuse(*, worktree_reclaim: str, worktree_reclaim_detail: str) -> dict | tuple[str, str]:
+        if _strict_git_environment_overridden():
+            return envelope(
+                ok=False, outcome="refused_git_environment_unavailable", detail="ambient_git_overrides", **identity
+            )
         refusal = _check_close_authority()
         if refusal is not None:
             return refusal
@@ -5910,7 +6251,7 @@ def _retire_worktree_lane(
                 **identity,
             )
 
-        current = _run_reclaim_command(
+        current = retire_git(
             ["git", "-C", str(repo_root), "rev-parse", "--verify", f"refs/heads/{branch}^{{commit}}"]
         )
         if current is None or current.returncode != 0:
@@ -6155,9 +6496,6 @@ def _retire_worktree_lane(
         )
 
     def _terminal_unmerged_delete_authorized() -> tuple[bool, str]:
-        from dataclasses import replace
-
-        from .orchestration import lane_disposition  # noqa: PLC0415
         from .orchestration.branch_reclaim_delete import (  # noqa: PLC0415
             _terminal_dispose_apply_values,
             _terminal_dispose_classification_enabled,
@@ -6179,7 +6517,19 @@ def _retire_worktree_lane(
             return (False, "terminal_dispose_apply_not_allowed")
         return (True, disposition.reason)
 
-    def _retire_locked() -> dict:
+    claim_written = False
+
+    def _retire_locked(worker_fence: TextIO) -> dict:
+        nonlocal claim_written
+        refusal = _retire_coordination_refusal(normalized_task_ref, normalized_lane_id, worker_fence)
+        if refusal is not None:
+            return envelope(
+                ok=False, outcome="coordination_retirement_held", error_kind="coordination_retirement_held",
+                error=refusal, **identity,
+            )
+        if apply_flag:
+            _write_lock_claim_payload(worker_fence, claim="reaping")
+            claim_written = True
         authority_refusal = _check_close_authority(check_tip=not (gone and not present))
         if authority_refusal is not None:
             return authority_refusal
@@ -6190,6 +6540,18 @@ def _retire_worktree_lane(
                 worktree_reclaim="skipped_no_worktree_path",
                 **identity,
             )
+        strict_tip = None
+        if merged_only:
+            proof = _strict_merge_binding()
+            if isinstance(proof, str):
+                return envelope(
+                    ok=False,
+                    outcome=proof,
+                    error_kind=proof,
+                    worktree_reclaim="skipped_no_worktree_path" if gone else proof,
+                    **identity,
+                )
+            strict_tip = proof[0]
         if gone and not delete_branch:
             return envelope(
                 ok=True,
@@ -6199,6 +6561,11 @@ def _retire_worktree_lane(
             )
 
         if not gone:
+            if _strict_git_environment_overridden():
+                reason, detail = "refused_git_environment_unavailable", "ambient_git_overrides"
+                if delete_branch and strict_tip is not None:
+                    reason, detail = _strict_branch_refusal(strict_tip)
+                return envelope(ok=False, outcome=reason, detail=detail, **identity)
             reclaim_outcome, reclaim_detail = _reclaim_lane_worktree(
                 worktree_path=recorded_path,
                 branch=branch,
@@ -6207,9 +6574,10 @@ def _retire_worktree_lane(
                 integration_ref=integration_ref,
                 task_ref=normalized_task_ref,
                 lane_id=normalized_lane_id,
+                # The reaper classifies never-started only after proving ancestry.
                 allow_terminal_never_started=True,
-                allow_terminal_unmerged_bundled=True,
-                trusted_landing=trusted_landing,
+                allow_terminal_unmerged_bundled=not merged_only,
+                trusted_landing=None if merged_only else trusted_landing,
                 held_lock=held_lock,
                 expected_tip=expected_tip,
                 # Forwarded only for the landing caller, so every other fake and caller keeps its call.
@@ -6226,7 +6594,9 @@ def _retire_worktree_lane(
                 )
             terminal_unmerged = reclaim_detail.startswith("terminal_unmerged_bundled;")
             if terminal_unmerged:
-                delete_authorized, delete_detail = _terminal_unmerged_delete_authorized()
+                delete_authorized, delete_detail = (
+                    (False, "worktree_head_not_merged") if merged_only else _terminal_unmerged_delete_authorized()
+                )
                 if not delete_authorized:
                     return envelope(
                         ok=False,
@@ -6237,12 +6607,19 @@ def _retire_worktree_lane(
                         worktree_reclaim_detail="worktree_head_not_merged",
                         **identity,
                     )
+            if merged_only and "interrupted_removal_resumed" in reclaim_detail:
+                return envelope(ok=False, outcome="refused_dirty", error_kind="refused_dirty", **identity)
             if not apply_flag:
+                would_delete = (
+                    delete_branch and strict_tip is not None and recorded_path is not None
+                    and _preview_branch_delete_after_reclaim(strict_tip, recorded_path)
+                )
                 return envelope(
                     ok=True,
                     outcome="would_retire",
                     worktree_reclaim=reclaim_outcome,
                     worktree_reclaim_detail=reclaim_detail,
+                    would_delete_branch=would_delete,
                     **identity,
                 )
             if terminal_unmerged:
@@ -6251,6 +6628,16 @@ def _retire_worktree_lane(
             if isinstance(bundled, dict):
                 return bundled
             bundle_path, bundled_sha = bundled
+            if merged_only and isinstance(proof := _strict_merge_binding(bundled_sha=bundled_sha), str):
+                return envelope(
+                    ok=False,
+                    outcome=proof,
+                    error_kind=proof,
+                    bundle_path=bundle_path,
+                    bundle_tip_sha=bundled_sha,
+                    worktree_reclaim=proof,
+                    **identity,
+                )
             reclaim_outcome, reclaim_detail = _reclaim_lane_worktree(
                 worktree_path=recorded_path,
                 branch=branch,
@@ -6260,13 +6647,15 @@ def _retire_worktree_lane(
                 task_ref=normalized_task_ref,
                 lane_id=normalized_lane_id,
                 allow_terminal_never_started=True,
-                allow_terminal_unmerged_bundled=True,
-                trusted_landing=trusted_landing,
+                allow_terminal_unmerged_bundled=not merged_only,
+                trusted_landing=None if merged_only else trusted_landing,
                 held_lock=held_lock,
-                expected_tip=expected_tip,
+                expected_tip=bundled_sha if merged_only else expected_tip,
                 # Forwarded only for the landing caller, so every other fake and caller keeps its call.
                 **({"landing_lock_held": True} if landing_lock_held else {}),
             )
+            if merged_only and expected_tip is None and reclaim_outcome == "tip_moved_after_close":
+                reclaim_outcome = "tip_moved_after_bundle"
             note_worktree_reclaim(reclaim_outcome, reclaim_detail, bundle_path, bundled_sha)
             if reclaim_outcome != "reclaimed":
                 return envelope(
@@ -6297,10 +6686,25 @@ def _retire_worktree_lane(
                 **identity,
             )
 
-        ancestry = _run_reclaim_command(
-            ["git", "-C", str(repo_root), "merge-base", "--is-ancestor", branch, integration_ref]
-        )
-        terminal_unmerged = ancestry is None or ancestry.returncode != 0
+        terminal_unmerged = False
+        if strict_tip is not None:
+            reason, detail = _strict_branch_refusal(strict_tip)
+            if not reason and expected_tip is not None:
+                plan = _close_branch_delete_plan()
+                reason, detail = _branch_delete_plan_outcome(plan), plan.detail
+            if reason:
+                return envelope(
+                    ok=False,
+                    outcome=reason,
+                    detail=detail,
+                    worktree_reclaim="skipped_no_worktree_path",
+                    **identity,
+                )
+        else:
+            ancestry = _run_reclaim_command(
+                ["git", "-C", str(repo_root), "merge-base", "--is-ancestor", branch, integration_ref]
+            )
+            terminal_unmerged = ancestry is None or ancestry.returncode != 0
         if terminal_unmerged:
             delete_authorized, delete_detail = _terminal_unmerged_delete_authorized()
             if not delete_authorized:
@@ -6319,6 +6723,7 @@ def _retire_worktree_lane(
                 ok=True,
                 outcome="would_retire",
                 worktree_reclaim="skipped_no_worktree_path",
+                would_delete_branch=delete_branch and strict_tip is not None,
                 **identity,
             )
         if terminal_unmerged:
@@ -6338,15 +6743,15 @@ def _retire_worktree_lane(
             success_outcome="retired",
         )
 
-    # The flock is non-reentrant: share this handle with the reclaim helper.
-    # Acquire before any bundle and retain it through pin, reclaim and delete.
-    held_lock, lock_detail = _acquire_lane_worker_lock(normalized_lane_id)
+    # Keep the original receipt until coordination is proved under the worker flock [CON-11].
+    # Share that same handle with the reclaim helper through pin, reclaim and delete.
+    held_lock, lock_detail = _acquire_retire_worker_fence(normalized_lane_id)
     if held_lock is None:
         return envelope(
             ok=False, outcome="refused_lock_held", error_kind="refused_lock_held", detail=lock_detail, **identity
         )
     try:
-        result = _retire_locked()
+        result = _retire_locked(held_lock)
         if close_authority is not None and result.get("outcome") == "tip_moved_after_close":
             # Reclaim and the branch CAS can detect a move after our pre-pin
             # check. Apply the same reopen/event policy to their refusals.
@@ -6355,7 +6760,10 @@ def _retire_worktree_lane(
                 result["detail"] = refusal["detail"]
         return result
     finally:
-        _release_lane_worker_lock(held_lock)
+        if claim_written:
+            _release_lane_worker_lock(held_lock)
+        else:
+            held_lock.close()
 
 
 def manage_worktree_lane(
@@ -6397,6 +6805,8 @@ def manage_worktree_lane(
     event_id: str | None = None,
     _expected_close_row: Mapping[str, object] | None = None,
     _integration_close_receipt: Mapping[str, object] | None = None,
+    *,
+    merged_only: bool = False,
 ) -> dict:
     """Discriminated wrapper for worktree lane upsert, close, list, retire, land, supersede and reopen operations."""
     valid_operations = {"close", "list", "update_routing", "upsert", "retire", "land", "supersede", "reopen"}
@@ -6475,6 +6885,7 @@ def manage_worktree_lane(
             task_ref=task_ref,
             apply=apply,
             delete_merged_branch=delete_merged_branch,
+            merged_only=merged_only,
             requested_integration_ref=integration_ref,
         )
     if operation == "land":

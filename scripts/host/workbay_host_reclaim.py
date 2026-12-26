@@ -120,6 +120,40 @@ def within(path, prefix):
     return path == prefix or prefix in path.parents
 
 
+def _path_forms(path, follow=False):
+    """Lexical and canonical spellings of path for overlap checks.
+
+    realpath reads link metadata only; nothing is opened or listed. The final
+    component is resolved only with follow=True (a held root's link target).
+    """
+    lexical = Path(os.path.normpath(os.path.abspath(os.fspath(path))))
+    forms = {lexical, Path(os.path.realpath(str(lexical.parent))) / lexical.name}
+    if follow:
+        forms.add(Path(os.path.realpath(str(lexical))))
+    return forms
+
+
+def root_overlap(paths, config):
+    """SECD-03: why deleting any of paths would reach another registered root.
+
+    A held root may sit at or below a candidate (nested, symlinked or a
+    symlink target), or above it; either way the recursive delete would cross
+    into the held subtree. root_too_broad roots hold scope, not contents, so
+    only nesting below the candidate counts for them. An eligible registered
+    root at or below a candidate is never deleted as payload either.
+    """
+    forms = set().union(*(_path_forms(p) for p in paths))
+    for row in config.get('held_roots', []):
+        above = row.get('reason') != 'root_too_broad'
+        for held in _path_forms(row['path'], follow=True):
+            if any(within(held, form) or above and within(form, held) for form in forms):
+                return 'hold_held_root_overlap'
+    for item in config.get('roots', []):
+        if any(within(root, form) for root in _path_forms(item, follow=True) for form in forms):
+            return 'hold_registered_root_overlap'
+    return None
+
+
 def real_directory(path):
     """Reject symlinks in every component, including ancestors of a root."""
     return path.is_absolute() and str(path) == os.path.realpath(str(path)) and stat.S_ISDIR(path.lstat().st_mode)
@@ -586,7 +620,7 @@ def _tombstone_remote_markers(parent, name, fd, identity, snapshot, deadline, mo
 
 
 def _task_state_effect(parent, name, fd, path, *, dry_run, lsof, deadline, monotonic, admit,
-                       own_fds=(), operation_fd=None, remote_exec=False):
+                       own_fds=(), operation_fd=None, remote_exec=False, overlap=None):
     info = os.fstat(fd)
     identity = _task_identity(info)
     is_dir = stat.S_ISDIR(info.st_mode)
@@ -614,6 +648,12 @@ def _task_state_effect(parent, name, fd, path, *, dry_run, lsof, deadline, monot
         for receipt in ('result.json', 'provenance.json'):
             if not stat.S_ISREG(_task_stat(parent, receipt).st_mode):
                 raise Refusal('unverified_record')
+    if overlap is not None:
+        # SECD-03 reference monitor at the delete itself: the caller rechecks
+        # held and registered roots against its snapshot and a fresh read.
+        reason = overlap(path, True)
+        if reason:
+            raise Refusal(reason)
     admit(size)
     if not dry_run:
         if is_dir:
@@ -649,7 +689,7 @@ def reclaim_plan_review_source(round_dir, operation_fd, *, lsof=command):
 
 
 def _sweep_task_candidate(root, directory, family, relative, *, cutoff, dry_run, lsof, monotonic,
-                          deadline, active, holds, lane_holds, admit):
+                          deadline, active, holds, lane_holds, admit, overlap=None):
     path = root / relative
     name = relative.name
     is_dir = family in ('plan_review_source', 'tmp', 'remote_exec')
@@ -661,6 +701,10 @@ def _sweep_task_candidate(root, directory, family, relative, *, cutoff, dry_run,
         initial = _task_stat(parent, name)
         if tombstone is None and initial.st_mtime_ns >= cutoff:
             return None
+        if overlap is not None:
+            reason = overlap(path, False)
+            if reason:
+                raise Refusal(reason)
         if not (stat.S_ISDIR(initial.st_mode) if is_dir else stat.S_ISREG(initial.st_mode) and initial.st_nlink == 1):
             raise Refusal('unsafe_entry')
         if initial.st_dev != os.fstat(directory).st_dev:
@@ -729,7 +773,8 @@ def _sweep_task_candidate(root, directory, family, relative, *, cutoff, dry_run,
                         raise Refusal('incomplete') from exc
         return _task_state_effect(parent, name, fd, path, dry_run=dry_run, lsof=lsof,
                                   deadline=deadline, monotonic=monotonic, admit=admit,
-                                  own_fds=inner_locks, operation_fd=operation_fd, remote_exec=family == 'remote_exec')
+                                  own_fds=inner_locks, operation_fd=operation_fd, remote_exec=family == 'remote_exec',
+                                  overlap=overlap)
 
 
 def _task_cursor_key(path):
@@ -739,8 +784,13 @@ def _task_cursor_key(path):
 
 def sweep_task_state(root, *, max_items=TASK_STATE_BATCH, ttl_seconds=TASK_STATE_TTL, dry_run=True,
                      active_locks=(), open_custody_holds=(), lsof=command, now=None, monotonic=time.monotonic,
-                     deadline=None, byte_cap=50 * GIB, after=None):
-    """Sweep only allowlisted namespaces with a per-tick inspection and deletion budget."""
+                     deadline=None, byte_cap=50 * GIB, after=None, overlap=None):
+    """Sweep only allowlisted namespaces with a per-tick inspection and deletion budget.
+
+    overlap(path, final) names why path must not be deleted (SECD-03 root
+    overlap) or returns None. It is asked once while planning each expired
+    candidate (final=False) and again immediately before its effect (final=True).
+    """
     root = Path(root).absolute()
     receipt = dict(**_task_state_summary(), families={}, next_cursor=after)
     active = {Path(path) for path in active_locks}
@@ -788,7 +838,7 @@ def sweep_task_state(root, *, max_items=TASK_STATE_BATCH, ttl_seconds=TASK_STATE
                         root, directory, family, relative,
                         cutoff=remote_cutoff if family == 'remote_exec' else cutoff, dry_run=dry_run, lsof=lsof,
                         monotonic=monotonic, deadline=deadline, active=active, holds=holds,
-                        lane_holds=lane_holds, admit=admit,
+                        lane_holds=lane_holds, admit=admit, overlap=overlap,
                     )
                 except Refusal as exc:
                     _record_task_skip(family_row, exc.kind)
@@ -834,6 +884,11 @@ def marker(path, release=False):
     return value
 
 
+def reclaim_status(hold, held_roots):
+    """'blocked' when the pass holds, 'partial' when some roots are held."""
+    return 'blocked' if hold else 'partial' if held_roots else 'ok'
+
+
 def applescript_string(value):
     return value.replace('\\', '\\\\').replace('"', '\\"').replace('\r', '\\r').replace('\n', '\\n')
 
@@ -857,8 +912,9 @@ class HostReclaimer:
                     warn_free_bytes=15 * GIB, critical_free_bytes=5 * GIB,
                     per_run_byte_cap=50 * GIB, release_grace_seconds=600, notify=True)
 
-    def validate_root(self, path):
-        """Validate an explicit, narrow, existing user-owned root without writing."""
+    @staticmethod
+    def _canonical_root(path):
+        """Syntactic root check only; it never touches the filesystem."""
         try:
             path = os.fspath(path)
         except TypeError:
@@ -866,7 +922,11 @@ class HostReclaimer:
         if (not isinstance(path, str) or not path or any(ord(c) < 32 or ord(c) == 127 for c in path)
                 or not Path(path).is_absolute() or path != str(Path(path)) or '..' in Path(path).parts):
             raise ValueError('root must be a canonical absolute directory path')
-        root = Path(path)
+        return Path(path)
+
+    def validate_root(self, path):
+        """Validate an explicit, narrow, existing user-owned root without writing."""
+        root = self._canonical_root(path)
         if (within(self.home.resolve(), root) or len(root.parts) <= 2 or
                 root.parent == Path('/Volumes') or os.path.ismount(root)):
             raise Refusal('root_too_broad')
@@ -876,6 +936,34 @@ class HostReclaimer:
         if info.st_uid != self.uid or info.st_mode & 0o022:
             raise Refusal('root_insecure')
         return str(root)
+
+    def _root_hold(self, path):
+        """Typed reason a registered root is ineligible this pass, or None.
+
+        Classification uses lstat/realpath metadata only: a symlinked root or
+        ancestor is never opened, listed or traversed.
+        """
+        try:
+            self.validate_root(path)
+            return None
+        except Refusal as exc:
+            return exc.kind  # root_too_broad, root_insecure
+        except (OSError, ValueError):
+            pass
+        root = Path(path)
+        try:
+            info = os.lstat(str(root))
+        except FileNotFoundError:
+            return 'root_missing'
+        except OSError:
+            return 'root_unreadable'
+        if stat.S_ISLNK(info.st_mode):
+            return 'symlink_root'
+        if os.path.realpath(str(root.parent)) != str(root.parent):
+            return 'symlink_ancestor'
+        if not stat.S_ISDIR(info.st_mode):
+            return 'root_not_directory'
+        return 'root_invalid'
 
     def _registration_parents(self, create=False):
         # Do not follow aliases or write through another user's configuration directory.
@@ -955,7 +1043,15 @@ class HostReclaimer:
         return dict(output, root=os.fspath(path))
 
     def config(self):
-        defaults = self.defaults()
+        """Return (config, hold). config['roots'] lists only roots eligible now.
+
+        Registration-level faults (file, schema, field types, malformed root
+        entries, thresholds) still hold globally. A root that is stale on disk
+        (symlink, symlinked ancestor, missing, too broad, insecure) is isolated
+        in config['held_roots'] with a typed reason; sibling roots stay eligible.
+        With no eligible root left, the whole pass holds (status 'blocked').
+        """
+        defaults = dict(self.defaults(), held_roots=[])
         try:
             data = regular_json(self.registration, secure_uid=self.uid)
         except FileNotFoundError:
@@ -965,13 +1061,19 @@ class HostReclaimer:
         except (OSError, ValueError):
             return defaults, 'registration_invalid'
         try:
-            return self._validated_config(data), None
+            config = self._validated_config(data, isolate_roots=True)
         except Refusal as exc:
             return defaults, exc.kind
         except (OSError, ValueError, TypeError):
             return defaults, 'registration_invalid'
+        held = config['held_roots']
+        if held and not config['roots']:
+            # Keep the pre-isolation hold codes for existing consumers.
+            reason = held[0]['reason']
+            return config, reason if reason in ('root_too_broad', 'root_insecure') else 'registration_invalid'
+        return config, None
 
-    def _validated_config(self, data):
+    def _validated_config(self, data, isolate_roots=False):
         defaults = self.defaults()
         if type(data.get('schema')) is not int or data['schema'] != 1:
             raise ValueError('schema must be 1')
@@ -983,7 +1085,20 @@ class HostReclaimer:
                                                            for p in config[key]):
                 raise ValueError('absolute path lists required')
         for item in config['roots']:
-            self.validate_root(item)
+            self._canonical_root(item)  # A malformed entry is a registration fault.
+        if isolate_roots:
+            roots, held = [], {}
+            for item in config['roots']:
+                reason = held[item]['reason'] if item in held else self._root_hold(item)
+                if reason is None:
+                    roots.append(item)
+                else:
+                    held.setdefault(item, dict(path=item, reason=reason))
+            config['roots'], config['held_roots'] = roots, list(held.values())
+        else:
+            # Registration writes stay strict: never enroll beside a stale root.
+            for item in config['roots']:
+                self.validate_root(item)
         for key in ('warn_free_bytes', 'critical_free_bytes', 'per_run_byte_cap', 'release_grace_seconds'):
             if type(config[key]) is not int or config[key] < 0:
                 raise ValueError('nonnegative integer required')
@@ -1120,6 +1235,7 @@ class HostReclaimer:
         return dict(schema='workbay/host-disk-pressure@1', observed_at=timestamp(self.clock()), level=level,
                     container_free_bytes=free, container_size_bytes=size, source=source, volumes=volumes,
                     physical_volumes=self._physical_volumes(config, primary),
+                    held_roots=list(config.get('held_roots', [])),
                     advisories=advisories, last_inventory=None, last_reclaim=None, errors=errors)
 
     def inventory(self, config=None, deadline_seconds=120, entry_cap=2000000):
@@ -1303,6 +1419,9 @@ class HostReclaimer:
 
     def verdict(self, path, root, config):
         try:
+            overlap = root_overlap([path], config)
+            if overlap:
+                return overlap
             if path.name == '.task-state':
                 return 'hold_task_state'
             info = self.lstat(path)
@@ -1350,7 +1469,9 @@ class HostReclaimer:
 
     def scan(self):
         config, hold = self.config()
-        return dict(hold=hold, entries=[] if hold else self.candidates(config))
+        held = config.get('held_roots', [])
+        return dict(hold=hold, entries=[] if hold else self.candidates(config), held_roots=held,
+                    partial_hold=bool(held) and not hold, status=reclaim_status(hold, held))
 
     def status(self):
         return dict(pressure=self.pressure(), reclaim=self.scan(),
@@ -1386,7 +1507,10 @@ class HostReclaimer:
             return None
 
     def reclaim(self, config, apply):
-        report = dict(entries=[], reclaimed_bytes=0, admitted_bytes=0, free_before_bytes=None, free_after_bytes=None)
+        held_roots = list(config.get('held_roots', []))
+        held_paths = {Path(row['path']) for row in held_roots}
+        report = dict(entries=[], reclaimed_bytes=0, admitted_bytes=0, free_before_bytes=None, free_after_bytes=None,
+                      held_roots=held_roots, partial_hold=bool(held_roots))
         if not apply:
             report['entries'] = self.candidates(config)
             return report
@@ -1413,7 +1537,8 @@ class HostReclaimer:
             root = original.parent
             if root not in [Path(p) for p in config['roots']] or not real_directory(root):
                 if recovery:
-                    report['entries'].append(dict(path=str(original), verdict='recover_failed', reason='root_unregistered'))
+                    report['entries'].append(dict(path=str(original), verdict='recover_failed',
+                                                  reason='root_held' if root in held_paths else 'root_unregistered'))
                 continue
             tomb = Path(record.get('tombstone', str(root / (TOMBSTONE + original.name + '-' + secrets.token_hex(8)))))
             if tomb.parent != root or not tomb.name.startswith(TOMBSTONE):
@@ -1423,6 +1548,12 @@ class HostReclaimer:
             if recovery and not os.path.lexists(str(path)):
                 pending.remove(record)
                 atomic_json(journal_path, journal)
+                continue
+            # SECD-03: a journaled original or tombstone must not hold a held root.
+            overlap = root_overlap([original, tomb], config)
+            if overlap:
+                report['entries'].append(dict(path=str(path), verdict='recover_failed', reason=overlap)
+                                         if recovery else dict(path=str(path), verdict=overlap))
                 continue
             row = dict(path=str(path), verdict=self.verdict(path, root, config))
             report['entries'].append(row)
@@ -1465,6 +1596,14 @@ class HostReclaimer:
                     raise Refusal(check)
                 retention_copy = marker(tomb / 'RETENTION.json')
                 release_copy = marker(tomb / 'RELEASE.json', release=True)
+                # Reference monitor at the delete itself: recheck overlap against
+                # the run snapshot and a fresh registration read.
+                fresh, fresh_hold = self.config()
+                if str(root) not in fresh['roots']:
+                    raise Refusal(fresh_hold or 'root_held')
+                overlap = root_overlap([original, tomb], config) or root_overlap([original, tomb], fresh)
+                if overlap:
+                    raise Refusal(overlap)
                 report['admitted_bytes'] += measured
                 row['free_before_bytes'] = self.free_bytes(root)
                 try:
@@ -1502,6 +1641,19 @@ class HostReclaimer:
         cursors = previous.get('cursors', {})
         summary['cursors'] = {root: cursors[root] for root in roots if root in cursors}
         deadline = self.monotonic() + TASK_STATE_SECONDS
+
+        def overlap(path, final, root):
+            # SECD-03: a held or registered root nested in (or around) a
+            # task-state candidate holds it, in dry-run and apply alike. The
+            # final check also rereads registration to catch mid-pass roots.
+            reason = root_overlap([path], config)
+            if reason or not final:
+                return reason
+            fresh, fresh_hold = self.config()
+            if root not in fresh['roots']:
+                return fresh_hold or 'root_held'
+            return root_overlap([path], fresh)
+
         for root in roots[start:] + roots[:start]:
             remaining = TASK_STATE_BATCH - summary['admitted']
             if not remaining or self.monotonic() >= deadline:
@@ -1510,6 +1662,7 @@ class HostReclaimer:
                 Path(root) / '.task-state', max_items=remaining, dry_run=not apply,
                 now=self.clock(), monotonic=self.monotonic, deadline=deadline, lsof=self.lsof,
                 byte_cap=byte_cap - summary['admitted_bytes'], after=cursors.get(root),
+                overlap=lambda path, final, root=root: overlap(path, final, root),
             )
             _add_task_state_summary(summary, result)
             for family, row in result['families'].items():
@@ -1556,7 +1709,8 @@ class HostReclaimer:
         receipt['last_inventory'] = previous.get('last_inventory')
         receipt['last_reclaim'] = previous.get('last_reclaim')
         report = dict(observed_at=receipt['observed_at'], trigger=trigger, apply=apply,
-                      status='ok', exit_code=0, level=receipt['level'])
+                      status='ok', exit_code=0, level=receipt['level'],
+                      held_roots=list(config.get('held_roots', [])))
         lock_fd = None
         try:
             if apply:
@@ -1593,6 +1747,11 @@ class HostReclaimer:
                     receipt['last_reclaim'] = dict(observed_at=receipt['observed_at'], **report['reclaim'])
                 if report['reclaim'].get('recover_failed'):
                     report['exit_code'] = 3
+                # Never report a clean 'ok' for a held or partially held pass.
+                report['status'] = reclaim_status(report['reclaim'].get('hold'), report['held_roots'])
+                report['reclaim']['held_roots'] = report['held_roots']
+                report['reclaim']['partial_hold'] = report['status'] == 'partial'
+                receipt['reclaim_status'] = report['status']
                 report['notification'] = self.notification(receipt, config)
         except (OSError, ValueError, Refusal) as exc:
             report.update(status='error', exit_code=2, error=str(exc))

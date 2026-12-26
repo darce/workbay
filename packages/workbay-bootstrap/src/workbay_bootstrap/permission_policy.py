@@ -27,14 +27,12 @@ repaired.
   whitespace.
 * MCP ``allow`` rules name exactly one tool. Shell and file ``allow`` rules are
   repo-local and may never be ``global_safe``.
-* Shell ``allow`` rules may not carry a ``VAR=value`` override or a ``*``,
-  ``?``, or ``[`` wildcard (registered ``workbay <noun> <verb> *`` query
-  wildcards excepted), and may never grant a WorkBay action verb, exact or not
-  (``workbay lane close``, ``workbay task set done``,
-  ``workbay handoff decision record x``). The ``permission_audit`` action
-  predicate is applied to the whole pattern and to every leading-token prefix
-  of it, so positional arguments after an action verb cannot hide the verb.
-  Exact query verbs such as ``workbay task state`` remain grantable.
+* Shell ``allow`` rules refuse ``VAR=value`` overrides. A wildcard must be a
+  single trailing ``*`` on a registered WorkBay query or an action with its
+  registered mediated-safe prefix. Exact WorkBay commands can grant queries
+  and actions with the required prefix immediately after the verb. Other
+  patterns are checked by ``permission_audit`` for WorkBay action grants in
+  the whole pattern and every leading-token prefix.
 * File patterns use ``/`` separators and contain no ``..`` segment. A file
   ``allow`` rule must also stay rooted under a concrete repo-relative
   directory: no filesystem-absolute ``//`` prefix, no ``~`` home anchor, no
@@ -208,6 +206,14 @@ def _is_registered_workbay_query_wildcard(command_pattern: str) -> bool:
 
 
 @functools.cache
+def _is_registered_workbay_mediated_safe_wildcard(command_pattern: str) -> bool:
+    """Memoize the audit predicate for registered mediated-safe wildcards."""
+    from workbay_bootstrap.permission_audit import is_allowed_workbay_mediated_safe_wildcard_rule
+
+    return is_allowed_workbay_mediated_safe_wildcard_rule(f"{_CLAUDE_SHELL_TOOL}({command_pattern})")
+
+
+@functools.cache
 def _workbay_action_reason(command_pattern: str) -> str | None:
     """Memoized ``permission_audit`` predicate: why ``command_pattern`` grants a WorkBay action.
 
@@ -254,13 +260,19 @@ def _require_pattern_text(value: object, *, name: str, where: str) -> str:
 def _workbay_action_allow_problem(command_pattern: str) -> str | None:
     """Return why an allow on ``command_pattern`` would grant a WorkBay action verb.
 
-    The audit predicate globs registered action verbs against the pattern, so
-    it flags ``workbay task set`` but not the exact ``workbay task set done``.
-    Evaluating the whole pattern and then every shorter leading-token prefix
-    closes that gap. The predicate only fires when a resolved executable's
-    basename is ``workbay``, so once a candidate's quote-stripped text no longer
-    contains ``workbay``, no shorter prefix can either.
+    Check a mediated-safe command as a whole because truncating it can remove
+    the mandatory prefix. For other patterns, check the whole command and each
+    shorter prefix. Once a candidate's quote-stripped text no longer contains
+    ``workbay``, no shorter prefix can contain it either.
     """
+    from workbay_bootstrap.permission_audit import is_allowed_workbay_mediated_safe_exact_rule
+
+    if "*" in command_pattern:
+        if _is_registered_workbay_mediated_safe_wildcard(command_pattern):
+            return None
+    elif is_allowed_workbay_mediated_safe_exact_rule(f"{_CLAUDE_SHELL_TOOL}({command_pattern})"):
+        return None
+
     tokens = command_pattern.split()
     prefixes = (" ".join(tokens[:end]) for end in range(len(tokens) - 1, 0, -1))
     for candidate in (command_pattern, *prefixes):
@@ -270,7 +282,7 @@ def _workbay_action_allow_problem(command_pattern: str) -> str | None:
         if reason is not None:
             return (
                 f"allow rule {command_pattern!r} grants a WorkBay action command ({reason}); "
-                "WorkBay action verbs may never be allowed, even exactly"
+                "WorkBay action allows require a registered mediated-safe prefix immediately after the verb"
             )
     return None
 
@@ -279,12 +291,13 @@ def _shell_allow_problem(command_pattern: str) -> str | None:
     tokens = command_pattern.split()
     if any(_COMMAND_VARIABLE_OVERRIDE_RE.fullmatch(token) for token in tokens):
         return f"allow rule {command_pattern!r} carries a VAR=value command or variable override"
-    if any(char in _SHELL_GLOB_CHARS for char in command_pattern) and not _is_registered_workbay_query_wildcard(
-        command_pattern
+    if any(char in _SHELL_GLOB_CHARS for char in command_pattern) and not (
+        _is_registered_workbay_query_wildcard(command_pattern)
+        or _is_registered_workbay_mediated_safe_wildcard(command_pattern)
     ):
         return (
             f"allow rule {command_pattern!r} contains a *, ?, or [ wildcard; only registered "
-            "'workbay <noun> <verb> *' query wildcards may be allowed"
+            "WorkBay query and mediated-safe prefix wildcards may be allowed"
         )
     return _workbay_action_allow_problem(command_pattern)
 

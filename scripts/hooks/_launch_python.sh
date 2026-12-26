@@ -2,8 +2,32 @@
 # Bounded interpreter fallback for hook launches (POSIX /bin/sh only).
 # Start the selected _run_guard.py with the original argv and standard streams.
 
-PROBE_SECS=1
+# A healthy venv Python can take 1.1-1.9s to start under macOS load; a 1s
+# deadline killed it, dropped its verdict and cascaded into 2s/candidate
+# fallbacks past the 5s hook timeout. GRACE (TERM->KILL) applies only to a
+# cached _mode=guard run; a stateless _mode=probe (-c throwaway) has no state
+# or locks to flush, so it is TERMed then KILLed with no grace sleep.
+PROBE_SECS=2
 GRACE_SECS=1
+# One stall budget shared by every sequential candidate, so stalls never
+# multiply past the 5s hook timeout: the first stall may spend its full
+# deadline (probe: PROBE = 2s; cached guard: PROBE+GRACE = 3s), later
+# candidates get what is left (TERM then KILL with no grace), at least 1s
+# each. Two TERM-immune probe stalls cost 2s + 1s = 3s of sleep, leaving ~2s
+# of the 5s hook timeout for ps snapshots, a healthy fallback and handler
+# dispatch under macOS load.
+LAUNCH_STALL_SECS=3
+# Hard cap on the sum of all candidate deadlines. The 1s minimum after the
+# shared budget is spent is granted only while the cap holds, so however many
+# candidates stall the launcher sleeps at most 4s before it gives up
+# (RES-02): two stalls still leave a healthy fallback its 1s, a third ends
+# the search and the hook fails in its declared mode.
+LAUNCH_STALL_CAP_SECS=4
+_stall_secs=0
+_budget_spent=
+# Signature/path pairs read from the launch verdict (_run_guard.py writes at
+# most _LAUNCH_VERDICT_MAX_ENTRIES, newest first, one per interpreter path).
+LAUNCH_VERDICT_ENTRIES=8
 # Finite yield cap for parent arm-wait. See _probe_viable comment.
 ARM_READY_YIELDS=4096
 
@@ -90,14 +114,17 @@ _remove_startup_work() {
     if [ -d "$_work/startup" ]; then
         command -p rmdir "$_work/startup" 2>/dev/null
     fi
-    command -p rm -f "$_work/live" "$_work/pid" "$_work/ps" "$_work/ready" "$_work/output" "$_work/startup"
+    command -p rm -f "$_work/live" "$_work/pid" "$_work/ps" "$_work/ready" "$_work/output" "$_work/startup" "$_work/timed_out"
     command -p rmdir "$_work" 2>/dev/null
 }
 
 # Bound isolated Python startup for probes and cached guard launches. Probes
 # use /dev/null as stdin. A cached guard inherits the hook payload and disarms
 # the startup deadline by signaling readiness before dispatching the handler.
-# After an expired deadline, TERM the candidate tree, then KILL after a grace.
+# After an expired deadline, TERM the candidate tree, then KILL (after a grace
+# only for guard mode; probes get none).
+# Deadline and grace come from the shared stall budget (LAUNCH_STALL_SECS); an
+# expiry marks timed_out so the parent charges it to that budget.
 #
 # Watchdog arm handshake: the child writes a ready token only after
 # `_timer=$!` and the TERM/HUP/INT trap are armed. The parent cancels
@@ -105,7 +132,7 @@ _remove_startup_work() {
 # yield loop (ARM_READY_YIELDS, 4096) of `command -p sleep 0` plus
 # ready-file and watchdog-liveness checks — not a multi-million
 # busy-spin (starves the watchdog) and not `sleep 1` (too coarse for
-# the 1s probe). 4096 yields is typically milliseconds on immediate
+# the probe deadline). 4096 yields is typically milliseconds on immediate
 # readiness and is large enough that a 200000-iteration arithmetic
 # gap in the watchdog (deterministic delayed-arm fixture) can
 # schedule without starving it. Cap or a dead watchdog uses a
@@ -116,6 +143,12 @@ _bounded_start() {
     _interp=$2
     shift 2
     _probe_output=
+    _rc=1
+    # Start nothing whose 1s minimum would pass the cap on total deadlines.
+    if [ $((_stall_secs + 1)) -gt "$LAUNCH_STALL_CAP_SECS" ]; then
+        _budget_spent=1
+        return 1
+    fi
     _launch_pid=$$
     _old_umask=$(umask)
     umask 077
@@ -153,6 +186,18 @@ _bounded_start() {
     fi
     printf '%s\n' "$_pid" > "$_work/pid"
 
+    _probe_secs=$PROBE_SECS
+    _grace_secs=0
+    if [ "$_mode" = guard ]; then
+        _grace_secs=$GRACE_SECS
+    fi
+    _stall_left=$((LAUNCH_STALL_SECS - _stall_secs))
+    if [ "$_stall_left" -lt $((_probe_secs + _grace_secs)) ]; then
+        _probe_secs=$_stall_left
+        [ "$_probe_secs" -ge 1 ] || _probe_secs=1
+        _grace_secs=0
+    fi
+
     (
         _timer=
         _reap_timer() {
@@ -164,23 +209,28 @@ _bounded_start() {
             exit 0
         }
         trap '_reap_timer' HUP INT TERM
-        command -p sleep "$PROBE_SECS" &
+        command -p sleep "$_probe_secs" &
         _timer=$!
         : > "$_work/ready" || exit 1
         wait "$_timer"
         _timer=
         if [ -f "$_work/live" ] && _claim_startup_timeout; then
+            : > "$_work/timed_out"
             _old=
             IFS= read -r _old < "$_work/pid" || _old=
             if _is_pid "$_old"; then
                 command -p ps -e -o pid= -o ppid= > "$_work/ps" 2>/dev/null || :
                 _tree=$(_descendant_list "$_old" "$$" "$_launch_pid" "$_work/ps")
                 set -- $_tree
-                command -p sleep "$GRACE_SECS" &
-                _timer=$!
-                _signal_list TERM "$@"
-                wait "$_timer"
-                _timer=
+                if [ "$_grace_secs" -gt 0 ]; then
+                    command -p sleep "$_grace_secs" &
+                    _timer=$!
+                    _signal_list TERM "$@"
+                    wait "$_timer"
+                    _timer=
+                else
+                    _signal_list TERM "$@"
+                fi
                 if [ -f "$_work/live" ]; then
                     command -p ps -e -o pid= -o ppid= > "$_work/ps" 2>/dev/null || :
                     _tree=$(_descendant_list "$_old" "$$" "$_launch_pid" "$_work/ps")
@@ -233,6 +283,9 @@ _bounded_start() {
     command -p rm -f "$_work/live"
     kill "$_wd" 2>/dev/null
     wait "$_wd" 2>/dev/null
+    if [ -f "$_work/timed_out" ]; then
+        _stall_secs=$((_stall_secs + _probe_secs + _grace_secs))
+    fi
     _started=1
     if [ "$_mode" = guard ]; then
         [ -f "$_work/startup" ] || _started=0
@@ -258,7 +311,7 @@ fi
 
 # The executable signature lets a cached interpreter start the guard directly
 # under the watchdog. Site startup can change independently of the binary.
-unset WORKBAY_RUN_GUARD_LAUNCH_SIGNATURE WORKBAY_RUN_GUARD_STARTUP_READY
+unset WORKBAY_RUN_GUARD_LAUNCH_SIGNATURE WORKBAY_RUN_GUARD_LAUNCH_CANDIDATE WORKBAY_RUN_GUARD_STARTUP_READY
 _launch_verdict=
 _probe_reply=
 _probe_code='raise SystemExit(0)'
@@ -301,9 +354,17 @@ _read_cached_launch() {
     } <<EOF
 $_stats
 EOF
+    # Each interpreter path appears at most once; its own entry decides.
+    _entry=0
     {
-        IFS= read -r _cached_signature && IFS= read -r _cached_python &&
-            [ "$_cached_signature" = "$_launch_signature" ] && [ "$_cached_python" = "$1" ]
+        while [ "$_entry" -lt "$LAUNCH_VERDICT_ENTRIES" ] &&
+            IFS= read -r _cached_signature && IFS= read -r _cached_python; do
+            _entry=$((_entry + 1))
+            [ "$_cached_python" = "$1" ] || continue
+            [ "$_cached_signature" = "$_launch_signature" ] && return 0
+            return 1
+        done
+        return 1
     } < "$_launch_verdict"
 }
 
@@ -326,8 +387,9 @@ _consider() {
         if _bounded_start guard "$_c" "$@"; then
             exit "$_rc"
         fi
+        # A spent cap never started the guard, so its verdict still stands.
         # A concurrent guard may have published a new selection meanwhile.
-        if _read_cached_launch "$_c"; then
+        if [ -z "$_budget_spent" ] && _read_cached_launch "$_c"; then
             command -p rm -f "$_launch_verdict"
         fi
         return 0
@@ -335,8 +397,11 @@ _consider() {
     if _probe_viable "$_c" -c "$_probe_code" && [ "$_probe_output" = "$_probe_reply" ]; then
         _chosen=$_c
         if [ -n "$_cacheable" ]; then
+            # The guard records this exact path only if it is the binary that
+            # started (a delegating shim never gains a warm verdict).
             WORKBAY_RUN_GUARD_LAUNCH_SIGNATURE=$(_launch_stat "$_c") || WORKBAY_RUN_GUARD_LAUNCH_SIGNATURE=
-            export WORKBAY_RUN_GUARD_LAUNCH_SIGNATURE
+            WORKBAY_RUN_GUARD_LAUNCH_CANDIDATE=$_c
+            export WORKBAY_RUN_GUARD_LAUNCH_SIGNATURE WORKBAY_RUN_GUARD_LAUNCH_CANDIDATE
         fi
     fi
 }

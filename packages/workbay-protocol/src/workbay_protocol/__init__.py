@@ -7,11 +7,13 @@ guarantee wire-level compatibility across out-of-process boundaries.
 
 from __future__ import annotations
 
+from importlib import import_module
+from types import ModuleType
+from typing import TYPE_CHECKING
+
 from . import branch_naming as branch_naming  # re-exported submodule
 from . import cli_contract as cli_contract  # re-exported submodule
 from . import release_store as release_store  # re-exported submodule
-from . import review_impact as review_impact  # re-exported submodule
-from . import threat_model as threat_model  # re-exported submodule
 from .bootstrap import BootstrapManifest, OverlayConfigEntry, OverlaySurface
 from .branch_naming import (
     TASK_REF_RE,
@@ -159,3 +161,21 @@ __all__ = [
     "runtime_root_path",
     "threat_model",
 ]
+
+# Hook payload parsing needs neither review policy nor its registry. Keep the
+# public modules discoverable without loading them on every tool invocation.
+if TYPE_CHECKING:
+    from . import review_impact as review_impact
+    from . import threat_model as threat_model
+
+_REVIEW_EXPORTS = frozenset({"review_impact", "threat_model"})
+
+
+def __getattr__(name: str) -> ModuleType:
+    if name in _REVIEW_EXPORTS:
+        return import_module(f".{name}", __name__)
+    raise AttributeError(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(globals().keys() | _REVIEW_EXPORTS)

@@ -533,6 +533,32 @@ local directory before running `install` (or `repair`). The bootstrap
 respects an existing real directory and records `source: "local"` in
 the manifest.
 
+### Combining consumer git hooks with WorkBay managed hooks
+
+If your repository needs its own git hooks (for example `pre-push` or
+`commit-msg`) alongside WorkBay's managed git hooks, point `core.hooksPath`
+at a consumer-owned directory (such as `scripts/consumer-hooks/git`) and
+**symlink** the five managed WorkBay hooks to `../../hooks/git/<hook>`
+instead of copying them:
+
+```bash
+mkdir -p scripts/consumer-hooks/git
+for hook in pre-commit post-merge post-commit post-rewrite post-checkout; do
+  ln -s "../../hooks/git/${hook}" "scripts/consumer-hooks/git/${hook}"
+done
+# Place your own consumer-owned hooks alongside the symlinks, e.g.:
+#   scripts/consumer-hooks/git/pre-push
+#   scripts/consumer-hooks/git/commit-msg
+git config core.hooksPath scripts/consumer-hooks/git
+```
+
+Each managed hook resolves symlinks in `$0` before locating its sibling guard
+scripts in `scripts/hooks/`, so symlinked hooks keep executing all WorkBay
+guards. Copying a managed hook into `scripts/consumer-hooks/git/` breaks
+guard discovery; `pre-commit` warns loudly on `stderr` when a guard script is
+missing, and `workbay doctor` flags any managed hook under `core.hooksPath`
+whose resolved directory cannot find its sibling guards.
+
 ## Optional `git plan-cat` alias
 
 `workbay-bootstrap` hoists `scripts/workbay/git-plan-cat.sh` as a

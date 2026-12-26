@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import fnmatch
+import inspect
 import os
 import re
 import subprocess
 import time
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import ExitStack
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -59,6 +62,7 @@ SEAMS = (
     "changed_paths",
     "main_diff",
     "review_artifacts",
+    "discard_decision",
 )
 
 
@@ -102,6 +106,8 @@ class Snapshot:
     work_complete_evidence: Mapping[str, Any] = field(default_factory=dict)
     review_artifacts_preserved: bool = False
     review_artifacts_evidence: Mapping[str, Any] = field(default_factory=dict)
+    discard_decision_proven: bool = False
+    discard_decision_evidence: Mapping[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -1437,6 +1443,432 @@ def _is_scratch(path: str, globs: tuple[str, ...]) -> bool:
     return any(fnmatch.fnmatchcase(normalized, pattern) for pattern in globs)
 
 
+_DECISION_TIMESTAMP_RE = re.compile(
+    r"^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})"
+    r"(?:\.(\d{1,6}))?(?:([Zz])|([+-])(\d{2}):?(\d{2}))?$"
+)
+
+
+def _parse_decision_timestamp(value: object) -> datetime | None:
+    """Parse a SQLite/ISO-8601 decision timestamp strictly to UTC.
+
+    Never delegates to ``datetime.fromisoformat()``, which normalizes invalid
+    offsets such as ``+00:75`` in Python 3.12 instead of rejecting them.
+    """
+    if not isinstance(value, str):
+        return None
+    raw = value.strip()
+    match = _DECISION_TIMESTAMP_RE.fullmatch(raw)
+    if match is None:
+        return None
+    year_s, month_s, day_s, hour_s, minute_s, second_s, frac_s, _z_s, sign_s, off_h_s, off_m_s = match.groups()
+    year = int(year_s)
+    month = int(month_s)
+    day = int(day_s)
+    hour = int(hour_s)
+    minute = int(minute_s)
+    second = int(second_s)
+    if not (0 <= hour <= 23 and 0 <= minute <= 59 and 0 <= second <= 59):
+        return None
+    microsecond = int(frac_s.ljust(6, "0")) if frac_s else 0
+    if sign_s is not None:
+        off_h = int(off_h_s)
+        off_m = int(off_m_s)
+        if not (0 <= off_h <= 23 and 0 <= off_m <= 59):
+            return None
+        delta = timedelta(hours=off_h, minutes=off_m)
+        tz = timezone(delta if sign_s == "+" else -delta)
+    else:
+        tz = timezone.utc
+    try:
+        return datetime(year, month, day, hour, minute, second, microsecond, tzinfo=tz).astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def _evaluate_discard_vs_reopen(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    expected_discard: str,
+    expected_reopen: str,
+) -> tuple[bool, dict[str, Any]]:
+    """Determine discard precedence strictly by parsed UTC timestamps, never by row ID."""
+    discards = [row for row in rows if row["decision"] == expected_discard]
+    reopens = [row for row in rows if row["decision"] == expected_reopen]
+    if not discards:
+        return False, {"reason": "missing_discard"}
+
+    parsed_discards: list[tuple[datetime, str]] = []
+    for row in discards:
+        raw_ts = row["created_at"]
+        parsed_ts = _parse_decision_timestamp(raw_ts)
+        if parsed_ts is None:
+            return False, {
+                "reason": "discard_timestamp_ambiguous",
+                "decision_id": expected_discard,
+                "discard_count": len(discards),
+                "reopen_count": len(reopens),
+                "invalid_created_at": raw_ts,
+            }
+        parsed_discards.append((parsed_ts, str(raw_ts)))
+    max_discard_ts, latest_discard_raw = max(parsed_discards, key=lambda item: item[0])
+
+    if not reopens:
+        return True, {
+            "decision_id": expected_discard,
+            "discard_count": len(discards),
+            "reopen_count": 0,
+            "latest_discard_created_at": latest_discard_raw,
+        }
+
+    parsed_reopens: list[tuple[datetime, str]] = []
+    for row in reopens:
+        raw_ts = row["created_at"]
+        parsed_ts = _parse_decision_timestamp(raw_ts)
+        if parsed_ts is None:
+            return False, {
+                "reason": "reopen_timestamp_ambiguous",
+                "decision_id": expected_discard,
+                "reopen_decision_id": expected_reopen,
+                "discard_count": len(discards),
+                "reopen_count": len(reopens),
+                "invalid_created_at": raw_ts,
+            }
+        parsed_reopens.append((parsed_ts, str(raw_ts)))
+    max_reopen_ts, latest_reopen_raw = max(parsed_reopens, key=lambda item: item[0])
+
+    evidence = {
+        "decision_id": expected_discard,
+        "reopen_decision_id": expected_reopen,
+        "discard_count": len(discards),
+        "reopen_count": len(reopens),
+        "latest_discard_created_at": latest_discard_raw,
+        "latest_reopen_created_at": latest_reopen_raw,
+    }
+    if max_discard_ts == max_reopen_ts:
+        return False, {"reason": "discard_reopen_same_timestamp_ambiguous", **evidence}
+    if max_discard_ts < max_reopen_ts:
+        return False, {"reason": "reopened_after_discard", **evidence}
+    return True, evidence
+
+
+def _recorded_close_refusal(row: Mapping[str, Any], tip: str, evidence: Mapping[str, Any]) -> str | None:
+    """Bind a proven discard to the lane row's own record of its current close.
+
+    A reopen records one decision key per (task, lane, tip) and a repeated key is
+    a no-op, so after discard, reopen, discard, reopen at one tip the stored reopen
+    time is the first one. The decisions alone cannot then show which close is
+    current. Once any reopen at this tip exists, the row itself must say the
+    current close is the discard: status ``closed`` (a stale close is another
+    reason) and no row change after the latest discard. Two discards that the
+    ledger cannot order are refused. Refusal is safe; a person can discard again.
+    """
+    recorded_tip = row["branch_tip_sha"]
+    if recorded_tip is not None and str(recorded_tip).lower() != tip:
+        return "lane_row_tip_mismatch"
+    reopened = int(evidence.get("reopen_count") or 0) > 0 or f"lane_reopened:{tip}" in str(row["notes"] or "")
+    if not reopened:
+        return None
+    if row["status"] != "closed":
+        return "closed_not_by_discard_after_reopen"
+    latest_discard = _parse_decision_timestamp(evidence.get("latest_discard_created_at"))
+    closed_at = _parse_decision_timestamp(row["updated_at"])
+    if latest_discard is None or closed_at is None:
+        return "discard_close_ambiguous_after_reopen"
+    if closed_at > latest_discard:
+        return "closed_not_by_discard_after_reopen"
+    return None
+
+
+def _normalize_discard_roster(
+    rows: Sequence[Any],
+    *,
+    require_terminal: bool = True,
+) -> list[tuple[str, str, str]] | None:
+    """Normalize a lane roster of dicts or 3-tuples to sorted ``(task_ref, lane_id, status)``."""
+    if not isinstance(rows, (list, tuple)) or not rows:
+        return None
+    normalized: list[tuple[str, str, str]] = []
+    for item in rows:
+        if isinstance(item, Mapping):
+            task_ref = item.get("task_ref")
+            lane_id = item.get("lane_id")
+            status = item.get("status")
+        elif isinstance(item, (list, tuple)) and len(item) == 3:
+            task_ref, lane_id, status = item
+        else:
+            return None
+        if (
+            not isinstance(task_ref, str)
+            or not task_ref.strip()
+            or not isinstance(lane_id, str)
+            or not lane_id.strip()
+            or not isinstance(status, str)
+            or not status.strip()
+        ):
+            return None
+        if require_terminal and status not in _TERMINAL_STATUSES:
+            return None
+        normalized.append((task_ref, lane_id, status))
+    normalized.sort()
+    return normalized
+
+
+def verify_discard_authorization_snapshot(
+    branch: str,
+    tip: str,
+    expected_rows: Sequence[Any] | None = None,
+    *,
+    conn: Any = None,
+    exact_short: bool = False,
+) -> tuple[bool, dict[str, Any], str | None]:
+    """Atomically verify terminal branch roster and exact-tip discard decisions in one WAL snapshot."""
+    if not isinstance(branch, str) or not branch.strip():
+        return False, {"reason": "invalid_branch", "branch": branch, "tip": tip}, None
+    short_branch = branch.strip() if exact_short else _normal_branch(branch)
+    if not short_branch:
+        return False, {"reason": "invalid_branch", "branch": branch, "tip": tip}, None
+    if short_branch.startswith("refs/heads/"):
+        return False, {"reason": "ambiguous_nested_branch_name", "branch": short_branch, "tip": tip}, None
+    if short_branch.startswith("refs/") or short_branch.startswith("-"):
+        return False, {"reason": "invalid_branch", "branch": short_branch, "tip": tip}, None
+    if not isinstance(tip, str) or not _is_sha40(tip):
+        return False, {"reason": "invalid_tip", "branch": short_branch, "tip": tip}, None
+
+    expected_roster: list[tuple[str, str, str]] | None = None
+    if expected_rows is not None:
+        expected_roster = _normalize_discard_roster(expected_rows, require_terminal=True)
+        if expected_roster is None:
+            return False, {"reason": "invalid_expected_roster", "branch": short_branch, "tip": tip}, None
+
+    from workbay_handoff_mcp.lane_landing_proof import discard_decision_id, reopen_decision_id  # noqa: PLC0415
+
+    try:
+        with ExitStack() as stack:
+            active_conn = conn if conn is not None else stack.enter_context(lane_reclaim._scan_read_connection())
+            started_tx = False
+            if not getattr(active_conn, "in_transaction", False):
+                active_conn.execute("BEGIN")
+                started_tx = True
+            try:
+                raw_lane_rows = active_conn.execute(
+                    "SELECT task_ref, lane_id, status, branch_tip_sha, notes, updated_at FROM worktree_lanes "
+                    "WHERE branch IN (?, ?) ORDER BY id",
+                    (short_branch, f"refs/heads/{short_branch}"),
+                ).fetchall()
+                if not raw_lane_rows:
+                    return False, {"reason": "no_lane_rows", "branch": short_branch, "tip": tip}, None
+                observed_roster: list[tuple[str, str, str]] = []
+                recorded: dict[tuple[str, str], Any] = {}
+                for row in raw_lane_rows:
+                    task_ref = row["task_ref"]
+                    lane_id = row["lane_id"]
+                    status = row["status"]
+                    if (
+                        not isinstance(task_ref, str)
+                        or not task_ref.strip()
+                        or not isinstance(lane_id, str)
+                        or not lane_id.strip()
+                        or not isinstance(status, str)
+                        or not status.strip()
+                    ):
+                        return False, {"reason": "invalid_lane_row", "branch": short_branch, "tip": tip}, None
+                    if status not in _TERMINAL_STATUSES:
+                        return (
+                            False,
+                            {"reason": "non_terminal_row", "branch": short_branch, "tip": tip, "status": status},
+                            None,
+                        )
+                    observed_roster.append((task_ref, lane_id, status))
+                    recorded[(task_ref, lane_id)] = row
+                observed_roster.sort()
+                if expected_roster is not None and observed_roster != expected_roster:
+                    return (
+                        False,
+                        {
+                            "reason": "roster_changed",
+                            "branch": short_branch,
+                            "tip": tip,
+                            "expected_roster": [list(item) for item in expected_roster],
+                            "observed_roster": [list(item) for item in observed_roster],
+                        },
+                        None,
+                    )
+
+                proven_decisions: list[dict[str, Any]] = []
+                for task_ref, lane_id in sorted({(task, lane) for task, lane, _ in observed_roster}):
+                    expected_discard = discard_decision_id(task_ref, lane_id, tip)
+                    expected_reopen = reopen_decision_id(task_ref, lane_id, tip)
+                    decision_rows = active_conn.execute(
+                        "SELECT id, task_ref, decision, created_at FROM decisions "
+                        "WHERE task_ref = ? AND decision IN (?, ?)",
+                        (task_ref, expected_discard, expected_reopen),
+                    ).fetchall()
+                    proven, eval_evidence = _evaluate_discard_vs_reopen(
+                        decision_rows,
+                        expected_discard=expected_discard,
+                        expected_reopen=expected_reopen,
+                    )
+                    if proven:
+                        refusal = _recorded_close_refusal(recorded[(task_ref, lane_id)], tip, eval_evidence)
+                        if refusal is not None:
+                            proven, eval_evidence = False, {"reason": refusal, **eval_evidence}
+                    if not proven:
+                        return (
+                            False,
+                            {
+                                "branch": short_branch,
+                                "tip": tip,
+                                "task_ref": task_ref,
+                                "lane_id": lane_id,
+                                **eval_evidence,
+                            },
+                            None,
+                        )
+                    proven_decisions.append({"task_ref": task_ref, "lane_id": lane_id, **eval_evidence})
+                return (
+                    True,
+                    {
+                        "branch": short_branch,
+                        "tip": tip,
+                        "roster": [list(item) for item in observed_roster],
+                        "decisions": proven_decisions,
+                    },
+                    None,
+                )
+            finally:
+                if started_tx:
+                    try:
+                        active_conn.execute("ROLLBACK")
+                    except Exception:  # noqa: BLE001 - best-effort cleanup of read-only snapshot tx
+                        pass
+    except Exception as exc:  # noqa: BLE001 - DB/runtime/OS failure fails closed
+        return (
+            False,
+            {"reason": "probe_failed", "branch": short_branch, "tip": tip, "detail": f"{type(exc).__name__}:{exc}"},
+            f"probe_failed:{type(exc).__name__}",
+        )
+
+
+def _validate_discard_evidence(
+    short_branch: str,
+    lane_rows: Sequence[Mapping[str, Any]],
+    tip: str | None,
+    evidence: Mapping[str, Any],
+) -> tuple[bool, dict[tuple[str, str], str]]:
+    """Validate complete-subject discard evidence (exact branch, tip, roster, and decision keys)."""
+    if (
+        not isinstance(short_branch, str)
+        or not short_branch.strip()
+        or short_branch != short_branch.strip()
+        or short_branch.startswith("refs/")
+        or short_branch.startswith("-")
+    ):
+        return False, {}
+    if not isinstance(tip, str) or not _is_sha40(tip):
+        return False, {}
+    expected_roster = _normalize_discard_roster(lane_rows, require_terminal=True)
+    if expected_roster is None:
+        return False, {}
+    if not isinstance(evidence, Mapping):
+        return False, {}
+    if evidence.get("branch") != short_branch or evidence.get("tip") != tip:
+        return False, {}
+    evidence_roster = _normalize_discard_roster(evidence.get("roster"), require_terminal=True)
+    if evidence_roster is None or evidence_roster != expected_roster:
+        return False, {}
+    raw_decisions = evidence.get("decisions")
+    if not isinstance(raw_decisions, (list, tuple)) or not raw_decisions:
+        return False, {}
+
+    from workbay_handoff_mcp.lane_landing_proof import discard_decision_id  # noqa: PLC0415
+
+    expected_identities = {(task_ref, lane_id) for task_ref, lane_id, _status in expected_roster}
+    proven_map: dict[tuple[str, str], str] = {}
+    for item in raw_decisions:
+        if not isinstance(item, Mapping):
+            return False, {}
+        task_ref = item.get("task_ref")
+        lane_id = item.get("lane_id")
+        decision_id = item.get("decision_id")
+        if (
+            not isinstance(task_ref, str)
+            or not task_ref.strip()
+            or not isinstance(lane_id, str)
+            or not lane_id.strip()
+            or not isinstance(decision_id, str)
+            or not decision_id.strip()
+        ):
+            return False, {}
+        key = (task_ref, lane_id)
+        if key in proven_map:
+            return False, {}
+        if decision_id != discard_decision_id(task_ref, lane_id, tip):
+            return False, {}
+        proven_map[key] = decision_id
+    if set(proven_map.keys()) != expected_identities:
+        return False, {}
+    return True, proven_map
+
+
+def _invoke_discard_lookup(
+    discard_lookup: Callable[..., Any],
+    branch: str,
+    tip: str,
+    lane_rows: tuple[dict[str, Any], ...],
+) -> tuple[Any, Any, Any]:
+    """Call an injected discard lookup while forwarding ``exact_short=True`` when accepted."""
+    try:
+        sig = inspect.signature(discard_lookup)
+        params = sig.parameters
+        has_varkw = any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values())
+    except (TypeError, ValueError):
+        params = {}
+        has_varkw = False
+    kwargs: dict[str, Any] = {}
+    if has_varkw or "exact_short" in params:
+        kwargs["exact_short"] = True
+    if has_varkw or "expected_rows" in params:
+        return discard_lookup(branch, tip, expected_rows=lane_rows, **kwargs)
+    return discard_lookup(branch, tip, lane_rows, **kwargs)
+
+
+def extract_discard_worktree_authorization(
+    snapshot: Snapshot,
+    decision: Disposition,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Return validated worktree-only discard authorization for a Rule 9 discard disposition."""
+    if (
+        decision.kind is not BranchDisposition.HELD_UNIQUE_WORK
+        or decision.branch_action != "keep"
+        or not decision.reason.startswith("discard_decision:")
+    ):
+        return None, None
+    raw_evidence = decision.evidence.get("discard_decision")
+    if not isinstance(raw_evidence, Mapping):
+        return None, "discard_authorization_invalid"
+    valid, proven_map = _validate_discard_evidence(
+        snapshot.branch,
+        snapshot.lane_rows,
+        snapshot.tip,
+        raw_evidence,
+    )
+    if not valid or decision.reason.removeprefix("discard_decision:") not in set(proven_map.values()):
+        return None, "discard_authorization_invalid"
+    roster = sorted(
+        [str(row["task_ref"]), str(row["lane_id"]), str(row["status"])]
+        for row in snapshot.lane_rows
+    )
+    return (
+        {
+            "branch": snapshot.branch,
+            "tip": snapshot.tip,
+            "roster": roster,
+        },
+        None,
+    )
+
+
 def collect_snapshot(
     repo: str | Path,
     branch: str,
@@ -1448,6 +1880,7 @@ def collect_snapshot(
     lanes_by_branch: Callable[..., object] | None = None,
     lane_lookup: Callable[[str, str], object] | None = None,
     gate_lookup: Callable[[int], object] | None = None,
+    discard_lookup: Callable[..., object] | None = None,
     timeout_s: float = _GIT_TIMEOUT_S,
 ) -> Snapshot:
     """Collect every available read for one branch under the scan read-only context."""
@@ -1673,7 +2106,8 @@ def collect_snapshot(
                 probes["main_diff"] = main_error
             else:
                 changed_off_main = tuple(sorted(set(changed_paths) & set(main_paths or ())))
-        return Snapshot(
+
+        snapshot = Snapshot(
             branch=normalized_branch,
             integration_ref=shared_reads.integration_ref,
             integration_tip=integration_tip,
@@ -1693,12 +2127,84 @@ def collect_snapshot(
             changed_paths=changed_paths,
             changed_off_main=changed_off_main,
             scratch_globs=scratch_globs,
-            probes=probes,
+            probes=dict(probes),
             review_archive_available=review_archive_available,
             work_complete_evidence=work_complete_evidence,
             review_artifacts_preserved=review_artifacts_preserved,
             review_artifacts_evidence=review_artifacts_evidence,
         )
+        discard_decision_proven = False
+        discard_decision_evidence: dict[str, Any] = {}
+        if (
+            lane_rows
+            and all(row.get("status") in _TERMINAL_STATUSES for row in lane_rows)
+            and tip is not None
+            and _is_sha40(tip)
+            and not probes
+            and not carrier.contained
+            and landing is None
+            and not lane_receipts
+            and not tombstone_groups
+            # Rules 0 to 8 answer first: a discard lookup error must not mask them.
+            and decide(replace(snapshot, worktree_paths=())).rule == 9
+        ):
+            from workbay_handoff_mcp.runtime import RuntimeNotConfiguredError  # noqa: PLC0415
+
+            try:
+                if discard_lookup is None:
+                    proven, evidence_raw, discard_error = verify_discard_authorization_snapshot(
+                        normalized_branch,
+                        tip,
+                        expected_rows=lane_rows,
+                        exact_short=True,
+                    )
+                else:
+                    proven, evidence_raw, discard_error = _invoke_discard_lookup(
+                        discard_lookup,
+                        normalized_branch,
+                        tip,
+                        lane_rows,
+                    )
+            except RuntimeNotConfiguredError:
+                if lanes_by_branch is None:
+                    probes["discard_decision"] = "probe_failed:RuntimeNotConfiguredError"
+            except Exception as exc:  # noqa: BLE001 - discard lookup error fails closed
+                probes["discard_decision"] = f"probe_failed:{type(exc).__name__}"
+            else:
+                if discard_error:
+                    if not (
+                        lanes_by_branch is not None and discard_error == "probe_failed:RuntimeNotConfiguredError"
+                    ):
+                        probes["discard_decision"] = str(discard_error)
+                elif not isinstance(proven, bool):
+                    probes["discard_decision"] = "probe_failed:invalid_discard_lookup_result"
+                else:
+                    evidence_map = dict(evidence_raw) if isinstance(evidence_raw, Mapping) else {}
+                    if proven is True:
+                        valid, _proven_map = _validate_discard_evidence(
+                            normalized_branch,
+                            lane_rows,
+                            tip,
+                            evidence_map,
+                        )
+                        if valid:
+                            discard_decision_proven = True
+                            discard_decision_evidence = evidence_map
+                        else:
+                            discard_decision_proven = False
+                            discard_decision_evidence = {}
+                            probes["discard_decision"] = "probe_failed:incomplete_discard_evidence"
+                    else:
+                        discard_decision_evidence = evidence_map
+
+        if probes != snapshot.probes or discard_decision_proven or discard_decision_evidence:
+            snapshot = replace(
+                snapshot,
+                probes=probes,
+                discard_decision_proven=discard_decision_proven,
+                discard_decision_evidence=discard_decision_evidence,
+            )
+        return snapshot
 
 
 def _receipt_evidence(verdict: ReceiptVerdict) -> dict[str, Any]:
@@ -1946,6 +2452,30 @@ def _no_product(snapshot: Snapshot) -> RuleMatch | None:
 
 
 def _unique_work(snapshot: Snapshot) -> RuleMatch:
+    if (
+        not snapshot.tombstone_groups
+        and not snapshot.carrier.contained
+        and not snapshot.lane_receipts
+        and snapshot.discard_decision_proven is True
+    ):
+        valid, proven_map = _validate_discard_evidence(
+            snapshot.branch,
+            snapshot.lane_rows,
+            snapshot.tip,
+            snapshot.discard_decision_evidence,
+        )
+        if valid and proven_map:
+            first_decision_id = proven_map[sorted(proven_map)[0]]
+            return _match(
+                BranchDisposition.HELD_UNIQUE_WORK,
+                f"discard_decision:{first_decision_id}",
+                f"not_landed:discarded:{snapshot.tip}",
+                "retire_worktree:keep_branch",
+                discard_decision=dict(snapshot.discard_decision_evidence),
+                review_artifacts=dict(snapshot.review_artifacts_evidence),
+                **_path_evidence("changed_paths", snapshot.changed_paths),
+                **_path_evidence("changed_off_main", snapshot.changed_off_main),
+            )
     return _match(
         BranchDisposition.HELD_UNIQUE_WORK,
         "unique_work_no_receipt",

@@ -35,6 +35,7 @@ from pydantic import (
     Field,
     StrictStr,
     TypeAdapter,
+    ValidationInfo,
     model_validator,
 )
 from workbay_protocol import BRAND_NAME, StructuredSummary, resolve_env_alias
@@ -59,6 +60,7 @@ from .api_contract_shared import (
 from .api_contract_shared import (
     dump_actor as _dump_actor,
 )
+from .canon_telemetry import _validate_counter as _validate_canon_counter
 from .compaction import (
     COMPACTION_HARNESS_CHOICES,
     COMPACTION_HARNESS_INPUT_CHOICES,
@@ -735,6 +737,38 @@ ValidateParam = Annotated[
 _VALIDATE_ADAPTER: TypeAdapter[DecisionIdValidate | WriteValidate] = TypeAdapter(ValidateParam)
 
 
+def _strict_nonnegative_observation(value: object, name: str) -> int | None:
+    """Validate an optional review-run observation (``wall_ms``/``new_findings``).
+
+    ``None`` means unobserved and stays NULL; zero is a real observation.
+    Delegates to the package's single strict counter check (ARCH-13), which
+    rejects bool, float, str, negative, and out-of-range SQLite integers
+    instead of coercing them.
+    """
+    if value is None:
+        return None
+    _validate_canon_counter(cast(int, value), name)
+    return cast(int, value)
+
+
+def _observation_before_validator(value: object, info: ValidationInfo) -> int | None:
+    return _strict_nonnegative_observation(value, info.field_name or "observation")
+
+
+ReviewRunObservationParam = Annotated[
+    Annotated[int, Field(ge=0)] | None,
+    BeforeValidator(_observation_before_validator),
+]
+ReviewRunWallMsParam = Annotated[
+    ReviewRunObservationParam,
+    Field(description="Optional measured review wall-clock milliseconds. Omit or null when unobserved."),
+]
+ReviewRunNewFindingsParam = Annotated[
+    ReviewRunObservationParam,
+    Field(description="Optional count of findings first raised by this run. Omit or null when unobserved."),
+]
+
+
 class ReviewRunsRecordOp(BaseModel):
     operation: Literal["record"]
     review_run_id: Annotated[str, Field(description="Globally unique review run identifier.")]
@@ -770,6 +804,8 @@ class ReviewRunsRecordOp(BaseModel):
     source_ref: Annotated[
         str | None, Field(description="Pin code source and require an authoritative pending planning-file freeze.")
     ] = None
+    wall_ms: ReviewRunWallMsParam = None
+    new_findings: ReviewRunNewFindingsParam = None
     max_review_rounds: Annotated[
         int,
         Field(
@@ -3048,7 +3084,21 @@ def record_review_run(
     cycle_n: int | None = None,
     parent_run_id: str | None = None,
     judge_pin_json: str | None = None,
+    wall_ms: ReviewRunWallMsParam = None,
+    new_findings: ReviewRunNewFindingsParam = None,
 ) -> dict:
+    observations: dict[str, int | None] = {}
+    for name, value in (("wall_ms", wall_ms), ("new_findings", new_findings)):
+        try:
+            observations[name] = _strict_nonnegative_observation(value, name)
+        except ValueError as exc:
+            return _envelope(
+                ok=False,
+                tool="record_review_run",
+                data={"error": str(exc)},
+                task_ref=task_ref,
+                entity="review_run",
+            )
     return _core_record_review_run(
         review_run_id=review_run_id,
         session=session,
@@ -3065,6 +3115,7 @@ def record_review_run(
         cycle_n=cycle_n,
         parent_run_id=parent_run_id,
         judge_pin_json=judge_pin_json,
+        **observations,
     )
 
 
@@ -3126,6 +3177,8 @@ def review_runs(
             cycle_n=review_payload.cycle_n,
             parent_run_id=review_payload.parent_run_id,
             judge_pin_json=review_payload.judge_pin_json,
+            wall_ms=review_payload.wall_ms,
+            new_findings=review_payload.new_findings,
         )
     if isinstance(review_payload, ReviewRunsCompleteOp):
         return _core_complete_review_run(

@@ -2262,6 +2262,38 @@ def _check_state_machine_registry_projections(*, repo_root: Path = REPO_ROOT) ->
     return errors
 
 
+def _check_explicit_review_routing_projections(*, repo_root: Path = REPO_ROOT) -> list[str]:
+    effective = repo_root / ".workbay/generated/plugins/workbay-system/effective"
+    has_projection = True
+    try:
+        # Standalone workbay-system consumers may run without a bootstrap tree.
+        # Once the tree exists, verify all harnesses even after total deletion.
+        if not effective.is_dir():
+            return []
+
+        from workbay_bootstrap.explicit_review_projection import (
+            PROJECTED_EXPLICIT_REVIEW_RELPATH,
+            verify_explicit_review_projections,
+        )
+        from workbay_bootstrap.harnesses import GROK_PLUGIN_DEST, state_machine_registry_harness_dirs
+
+        harness_dirs = state_machine_registry_harness_dirs(repo_root)
+        paths = [directory / PROJECTED_EXPLICIT_REVIEW_RELPATH for directory in harness_dirs.values()]
+        paths.append(repo_root / GROK_PLUGIN_DEST / PROJECTED_EXPLICIT_REVIEW_RELPATH)
+        has_projection = any(path.is_symlink() or path.exists() for path in paths)
+        report = verify_explicit_review_projections(repo_root, harness_dirs)
+    except (ImportError, OSError, ValueError) as exc:
+        if isinstance(exc, ModuleNotFoundError) and exc.name == "workbay_orchestrator_mcp" and not has_projection:
+            return []
+        return [f"could not verify explicit review routing projections ({exc})"]
+
+    return [
+        f"{status} explicit review routing projection for {key}"
+        for status in ("missing", "drifted")
+        for key in report[status]
+    ]
+
+
 def run_checks(
     contract: dict,
     *,
@@ -2281,6 +2313,7 @@ def run_checks(
     errors.extend(_check_compaction_contract(contract))
     errors.extend(_check_workspace_settings(repo_root=repo_root))
     errors.extend(_check_state_machine_registry_projections(repo_root=repo_root))
+    errors.extend(_check_explicit_review_routing_projections(repo_root=repo_root))
     errors.extend(_check_branch_isolation(contract, repo_root=repo_root, packages_root=packages_root))
     errors.extend(_check_worktree_drift(contract, repo_root=repo_root, packages_root=packages_root))
     if check_api_surface:

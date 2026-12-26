@@ -71,6 +71,13 @@ REMOTE_PRE_MODEL_REFUSAL_REASONS: frozenset[str] = frozenset({
     "remote_reservation_reader_unavailable",
     "remote_vm_linger_disabled",
     "remote_pre_model_refusal",
+    # exit 78: the local source push failed before any job publication
+    "remote_source_push_failed",
+    # detached submit: the job intent was never recorded, so nothing was sent
+    "remote_job_intent_not_recorded",
+    "submit_input_unreadable",
+    # detached submit: collection lock unavailable after closing own before_send intent
+    "remote_collection_lock_unavailable",
     # exit 7: boundary runtime verdicts
     "remote_boundary_runtime_version_mismatch",
     "remote_boundary_protocol_incompatible",

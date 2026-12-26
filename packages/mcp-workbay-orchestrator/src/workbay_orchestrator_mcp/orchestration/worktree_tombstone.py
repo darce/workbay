@@ -7,6 +7,8 @@ tombstone path. A later sweep can safely resume any interrupted intent.
 
 from __future__ import annotations
 
+import errno
+import fcntl
 import hashlib
 import json
 import os
@@ -26,6 +28,17 @@ from . import landing_cleanup
 _INTENT_RELATIVE = Path(".task-state/worktree-tombstones")
 _GIT_TIMEOUT_S = 5.0
 _SCHEMA = 1
+_CONTENT_POLICY_VERSION = 2
+_INTENT_STATE_FIELDS = {
+    "remove_started",
+    "blocked_reason",
+    "content_policy",
+    "content_detail",
+    "last_transient_reason",
+    "transient_attempt_count",
+    "next_eligible_at",
+    "reap_fence_release",
+}
 _PERMANENT_REASONS = {
     "tombstone_foreign_identity",
     "tombstone_foreign_content",
@@ -193,6 +206,8 @@ def _move_worktree(repo_root: Path, intent: dict[str, Any], *, timeout_s: float 
     if branch != intent.get("branch"):
         return False, "tombstone_foreign_identity"
     if head_sha != intent.get("head_sha"):
+        if "landing_intent_id" not in intent:
+            intent["content_detail"] = "modified: HEAD"
         return False, "tombstone_foreign_content"
     if admin_identity[0] != intent.get("admin_git_dir") or admin_identity[1] != intent.get("git_common_dir"):
         return False, "tombstone_foreign_identity"
@@ -224,12 +239,196 @@ def _read_porcelain(path: Path, *, timeout_s: float = _GIT_TIMEOUT_S) -> str | N
         ["status", "--porcelain", "--ignored", "--untracked-files=all"],
         timeout_s=timeout_s,
     )
-    if result is None or result.returncode != 0:
+    if result is None or result.returncode != 0 or result.stderr:
         return None
     return (result.stdout or "").rstrip("\n")
 
 
-def _ignored_content_reason(checkout: Path) -> str | None:
+def _non_landing_remove_started(intent: Mapping[str, Any]) -> bool:
+    if "landing_intent_id" in intent:
+        return False
+    if "remove_started" in intent:
+        return intent["remove_started"] is True
+    # Legacy removals recorded their timeout before the explicit redo marker existed.
+    reason = intent.get("last_transient_reason")
+    return isinstance(reason, str) and reason.startswith("git_worktree_remove_")
+
+
+def _open_ignore_parent(stack: ExitStack, checkout: Path, relative: Path) -> int | None:
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    parent_fd = os.open(checkout, flags)
+    stack.callback(os.close, parent_fd)
+    for part in relative.parts[:-1]:
+        try:
+            parent_fd = os.open(part, flags, dir_fd=parent_fd)
+        except OSError as exc:
+            if exc.errno in {errno.ENOENT, errno.ENOTDIR, errno.ELOOP}:
+                return None
+            raise
+        stack.callback(os.close, parent_fd)
+    return parent_fd
+
+
+def _ignore_git_bytes(
+    checkout: Path, args: list[str], *, deadline: float, stdin_bytes: bytes | None = None
+) -> bytes:
+    """Read Git plumbing without newline conversion or inherited mutation locks."""
+    from ..lane_reaping import _assert_no_reaper_write_lock, _registry_reap_remaining  # noqa: PLC0415
+
+    remaining = deadline - time.monotonic()
+    registry_remaining = _registry_reap_remaining()
+    if registry_remaining is not None:
+        remaining = min(remaining, registry_remaining)
+    if remaining <= 0:
+        raise TimeoutError("ignore restoration budget exhausted")
+    _assert_no_reaper_write_lock(reason="subprocess")
+    result = subprocess.run(
+        ["git", "-C", str(checkout), *args],
+        input=stdin_bytes,
+        capture_output=True,
+        text=False,
+        check=False,
+        timeout=remaining,
+    )
+    if result.returncode != 0 or result.stderr or not isinstance(result.stdout, bytes):
+        raise subprocess.SubprocessError("ignore restoration Git probe failed")
+    return result.stdout
+
+
+def _ignore_entry_at(parent_fd: int, name: str) -> os.stat_result | None:
+    try:
+        return os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+
+
+def _discard_ignore_restore_temp(parent_fd: int, name: str, data: bytes) -> bool:
+    """Remove only this intent's regular temporary file of verified restore bytes."""
+    entry = _ignore_entry_at(parent_fd, name)
+    if entry is None:
+        return True
+    if not stat.S_ISREG(entry.st_mode) or entry.st_size > len(data):
+        return False
+    if entry.st_nlink != 1:
+        final = _ignore_entry_at(parent_fd, ".gitignore")
+        if entry.st_nlink != 2 or final is None or not os.path.samestat(entry, final):
+            return False
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=parent_fd)
+    with os.fdopen(fd, "rb") as handle:
+        observed = os.fstat(handle.fileno())
+        if not stat.S_ISREG(observed.st_mode) or not os.path.samestat(entry, observed):
+            return False
+        # A crash can leave a prefix of the recorded blob in the temporary file.
+        if not data.startswith(handle.read(len(data) + 1)):
+            return False
+        current = _ignore_entry_at(parent_fd, name)
+        if current is None or not os.path.samestat(observed, current):
+            return False
+        if entry.st_nlink == 2:
+            # A replay after link but before directory fsync must persist the
+            # final name before discarding its temporary link.
+            os.fsync(parent_fd)
+        os.unlink(name, dir_fd=parent_fd)
+        os.fsync(parent_fd)
+    return True
+
+
+def _restore_deleted_ignore_rules(checkout: Path, *, intent: dict[str, Any], timeout_s: float) -> str | None:
+    """Restore only missing index ignore files in directories that survived removal."""
+
+    deadline = time.monotonic() + timeout_s
+    try:
+        index = _ignore_git_bytes(
+            checkout, ["ls-files", "-s", "-z", "--", ".gitignore", ":(glob)**/.gitignore"], deadline=deadline
+        )
+        if index and not index.endswith(b"\0"):
+            return "tombstone_ignore_restore_failed"
+
+        for record in index.split(b"\0"):
+            if not record:
+                continue
+            metadata, separator, entry = record.partition(b"\t")
+            fields = metadata.decode("ascii").split()
+            if not separator or len(fields) != 3:
+                return "tombstone_ignore_restore_failed"
+            mode, oid, stage = fields
+            relative = Path(os.fsdecode(entry))
+            if relative.is_absolute() or ".." in relative.parts or relative.name != ".gitignore":
+                return "tombstone_ignore_restore_failed"
+            if stage != "0" or mode not in {"100644", "100755"}:
+                continue
+            if re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", oid) is None:
+                return "tombstone_ignore_restore_failed"
+            # Each intent reserves one name per index blob in its surviving parent.
+            temporary = f".gitignore.workbay-restore-{intent['nonce']}-{oid}.tmp"
+            with ExitStack() as stack:
+                parent_fd = _open_ignore_parent(stack, checkout, relative)
+                if parent_fd is None:
+                    continue
+                if (
+                    _ignore_entry_at(parent_fd, relative.name) is not None
+                    and _ignore_entry_at(parent_fd, temporary) is None
+                ):
+                    # Git status below compares existing files to the index, including
+                    # already published ignore rules and any new writer's changes.
+                    continue
+
+            data = _ignore_git_bytes(checkout, ["cat-file", "blob", oid], deadline=deadline)
+            hashed = _ignore_git_bytes(
+                checkout, ["hash-object", "--stdin", "--no-filters"], deadline=deadline, stdin_bytes=data
+            )
+            if hashed.strip() != oid.encode("ascii"):
+                return "tombstone_ignore_restore_hash_mismatch"
+            if deadline - time.monotonic() <= 0:
+                return "tombstone_ignore_restore_timed_out"
+
+            # [SECD-01] The row fence must not grant its lock to a child that
+            # could outlive custody. The Git probes are read-only, and this
+            # in-process write finishes while the reclaimer holds custody.
+            # Rewalk after the blob read and never overwrite a writer's bytes.
+            with ExitStack() as stack:
+                parent_fd = _open_ignore_parent(stack, checkout, relative)
+                if parent_fd is None:
+                    continue
+                if not _discard_ignore_restore_temp(parent_fd, temporary, data):
+                    intent["content_detail"] = f"untracked: {relative.with_name(temporary)}"[:300]
+                    return "tombstone_foreign_content"
+                if _ignore_entry_at(parent_fd, relative.name) is not None:
+                    continue
+                fd = os.open(
+                    temporary,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    int(mode, 8) & 0o777,
+                    dir_fd=parent_fd,
+                )
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(data)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                    written = os.fstat(handle.fileno())
+                staged = _ignore_entry_at(parent_fd, temporary)
+                if staged is None or not os.path.samestat(staged, written) or staged.st_size != len(data):
+                    return "tombstone_ignore_restore_failed"
+                # Publish only complete bytes. A crash before or after the link
+                # leaves this intent's temporary name recoverable on replay.
+                try:
+                    os.link(
+                        temporary, relative.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd, follow_symlinks=False
+                    )
+                except FileExistsError:
+                    pass
+                os.fsync(parent_fd)
+                if not _discard_ignore_restore_temp(parent_fd, temporary, data):
+                    intent["content_detail"] = f"untracked: {relative.with_name(temporary)}"[:300]
+                    return "tombstone_foreign_content"
+    except (subprocess.TimeoutExpired, TimeoutError):
+        return "tombstone_ignore_restore_timed_out"
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return "tombstone_ignore_restore_failed"
+    return None
+
+
+def _ignored_content_reason(checkout: Path, *, intent: dict[str, Any] | None = None) -> str | None:
     try:
         from workbay_orchestrator_mcp.lane_reaping import (  # noqa: PLC0415
             _BOOTSTRAP_WRITER_LOCK_BUSY,
@@ -243,15 +442,21 @@ def _ignored_content_reason(checkout: Path) -> str | None:
     if ignored_ok is False:
         if ignored_detail in {_BOOTSTRAP_WRITER_LOCK_BUSY, _BOOTSTRAP_WRITER_LOCK_UNAVAILABLE}:
             return ignored_detail
+        if intent is not None:
+            # The classifier's first field samples at most three offending paths.
+            sample = ignored_detail.partition(";first:")[2].partition(";unique_roots_json:")[0]
+            intent["content_detail"] = (f"ignored-non-regenerable: {sample}" if sample else "ignored-non-regenerable")[:300]
         return "tombstone_foreign_content"
     if ignored_ok is not True:
         return "tombstone_guard_unavailable"
     return None
 
 
-def _foreign_content_reason(intent: dict[str, Any], tombstone: Path, *, timeout_s: float) -> str | None:
+def _foreign_content_reason(repo_root: Path, intent: dict[str, Any], tombstone: Path, *, timeout_s: float) -> str | None:
     if "landing_intent_id" in intent:
         return _landing_content_reason(intent, tombstone, timeout_s=timeout_s)
+    deadline = time.monotonic() + timeout_s
+    intent.pop("content_detail", None)
     branch = _git_text(tombstone, ["symbolic-ref", "--quiet", "--short", "HEAD"], timeout_s=timeout_s)
     head_sha = _git_text(tombstone, ["rev-parse", "--verify", "HEAD"], timeout_s=timeout_s)
     if branch is None or head_sha is None:
@@ -259,18 +464,37 @@ def _foreign_content_reason(intent: dict[str, Any], tombstone: Path, *, timeout_
     if branch != intent.get("branch"):
         return "tombstone_foreign_identity"
     if head_sha != intent.get("head_sha"):
+        intent["content_detail"] = "modified: HEAD"
         return "tombstone_foreign_content"
     admin_identity = _admin_identity(tombstone)
     if admin_identity is None:
         return "tombstone_guard_unavailable"
     if admin_identity[0] != intent.get("admin_git_dir") or admin_identity[1] != intent.get("git_common_dir"):
         return "tombstone_foreign_identity"
+    if tombstone == Path(intent["tombstone_path"]) and _non_landing_remove_started(intent):
+        from ..lane_reaping import _worktree_retirement_guard  # noqa: PLC0415
+        # The classifier and remove command take the writer guard themselves.
+        # Protect the restoration separately, before either can run.
+        with _worktree_retirement_guard(tombstone, expected_admin=Path(intent["admin_git_dir"])) as refusal:
+            if refusal:
+                if refusal == "tombstone_foreign_content":
+                    intent["content_detail"] = "ignored-non-regenerable: bootstrap writer staging"
+                return refusal
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return "tombstone_ignore_restore_timed_out"
+            if reason := _restore_deleted_ignore_rules(tombstone, intent=intent, timeout_s=remaining):
+                return reason
     status = _read_porcelain(tombstone, timeout_s=timeout_s)
     if status is None:
         return "tombstone_guard_unavailable"
-    if reason := _ignored_content_reason(tombstone):
+    if reason := _ignored_content_reason(tombstone, intent=intent):
         return reason
-    if any(line and not (line.startswith(" D ") or line.startswith("!! ")) for line in status.splitlines()):
+    offending = [line for line in status.splitlines() if line and not line.startswith((" D ", "!! "))]
+    if offending:
+        intent["content_detail"] = ", ".join(
+            f"{'untracked' if line.startswith('?? ') else 'modified'}: {line[3:]}" for line in offending[:3]
+        )[:300]
         return "tombstone_foreign_content"
     return None
 
@@ -378,6 +602,8 @@ def _live_process_reason(original: Path, tombstone: Path, *, timeout_s: float) -
 
 def _mark_blocked(path: Path, intent: dict[str, Any], reason: str, *, fence_release: str = "") -> None:
     updated = {**intent, "blocked_reason": reason}
+    if "landing_intent_id" not in intent and reason == "tombstone_foreign_content":
+        updated["content_policy"] = _CONTENT_POLICY_VERSION
     if fence_release in {"not_ours", "release_failed"}:
         updated["reap_fence_release"] = fence_release
     _write_intent(path, updated)
@@ -387,6 +613,14 @@ def _is_permanent_reason(reason: str) -> bool:
     return reason in _PERMANENT_REASONS
 
 
+def _content_block_needs_recheck(intent: Mapping[str, Any]) -> bool:
+    return (
+        "landing_intent_id" not in intent
+        and intent.get("blocked_reason") == "tombstone_foreign_content"
+        and intent.get("content_policy") != _CONTENT_POLICY_VERSION
+    )
+
+
 def _mark_transient(path: Path, intent: dict[str, Any], reason: str) -> None:
     """Persist retry diagnostics while keeping transient failures drainable."""
     previous = intent.get("transient_attempt_count", 0)
@@ -394,7 +628,19 @@ def _mark_transient(path: Path, intent: dict[str, Any], reason: str) -> None:
         previous = 0
     attempts = min(previous + 1, _TRANSIENT_ATTEMPT_LIMIT)
     delay_s = min(_TRANSIENT_BACKOFF_MAX_S, _TRANSIENT_BACKOFF_BASE_S * (2 ** (attempts - 1)))
-    updated = {key: value for key, value in intent.items() if key != "blocked_reason"}
+    updated = dict(intent)
+    blocked = intent.get("blocked_reason")
+    if (
+        "landing_intent_id" in intent
+        or not isinstance(blocked, str)
+        or not _is_permanent_reason(blocked)
+        or _content_block_needs_recheck(intent)
+    ):
+        updated.pop("blocked_reason", None)
+        updated.pop("content_detail", None)
+    if _non_landing_remove_started(intent):
+        # Preserve legacy redo evidence before replacing the last transient reason.
+        updated["remove_started"] = True
     updated.update(
         {
             "last_transient_reason": reason or "unknown_transient_probe_result",
@@ -718,6 +964,84 @@ def _delete_tombstone(
     return False, detail
 
 
+def _drain_non_landing(
+    repo_root: Path,
+    path: Path,
+    intent: dict[str, Any],
+    *,
+    deadline: float | None,
+    landing_lock_held: bool = False,
+    fence_releases: list[str],
+    replay: bool = False,
+) -> tuple[str, str]:
+    """Serialize non-landing journal replay, including the decision receipt."""
+    with ExitStack() as stack:
+        landing_refusal = ""
+        if not landing_lock_held:
+            try:
+                from .orchestrator_lanes import _landing_mutation_lock  # noqa: PLC0415
+
+                acquired = stack.enter_context(_landing_mutation_lock(repo_root))
+            except Exception:  # noqa: BLE001 — an unavailable fence cannot authorize deletion
+                acquired = None
+            if acquired is False:
+                landing_refusal = "tombstone_landing_lock_busy"
+            elif acquired is not True:
+                landing_refusal = "tombstone_guard_unavailable"
+
+        # [CON-11] Lock the journal independently of its replaceable JSON inode.
+        # Keep the lock outside the intent directory, which a successful drain
+        # may remove. All attempts take the landing lock before this lock and
+        # use a nonblocking flock, including when reporting a busy landing lock.
+        try:
+            journal_fd = os.open(
+                path.parent.with_suffix(".lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600
+            )
+            stack.callback(os.close, journal_fd)
+            if not stat.S_ISREG(os.fstat(journal_fd).st_mode):
+                return "pending", landing_refusal or "tombstone_intent_lock_unavailable"
+            fcntl.flock(journal_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return "pending", landing_refusal or "tombstone_intent_lock_busy"
+        except OSError:
+            return "pending", landing_refusal or "tombstone_intent_lock_unavailable"
+
+        try:
+            current = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return "pending", landing_refusal or "tombstone_intent_unavailable"
+        if landing_refusal:
+            # Record a busy receipt only if the journal is still exactly the
+            # one we observed. An active remover can publish remove_started
+            # and finish or crash without a competing stale write undoing it.
+            if current == intent:
+                _mark_transient(path, current, landing_refusal)
+            return "pending", landing_refusal
+        if not isinstance(current, dict) or {k: v for k, v in current.items() if k not in _INTENT_STATE_FIELDS} != {
+            k: v for k, v in intent.items() if k not in _INTENT_STATE_FIELDS
+        }:
+            return "pending", "tombstone_intent_changed"
+        intent.clear()
+        intent.update(current)
+        try:
+            state, reason = _drain_one(
+                repo_root, path, intent, deadline=deadline, landing_lock_held=True, fence_releases=fence_releases
+            )
+        except Exception as exc:  # noqa: BLE001 — retain intent after interrupted recovery
+            if not replay:
+                raise
+            state, reason = "pending", f"tombstone_drain_failed:{type(exc).__name__}"
+
+        # Keep remove_started, permanent refusals, retry diagnostics and intent
+        # removal in the same critical section as the re-read and actuator.
+        if state == "foreign" and _is_permanent_reason(reason):
+            release = fence_releases[-1] if _unreleased_fence_detail(fence_releases) else ""
+            _mark_blocked(path, intent, reason, fence_release=release)
+        elif state != "drained" and (not replay or reason != "budget_exhausted"):
+            _mark_transient(path, intent, reason)
+        return state, reason
+
+
 def _drain_one(
     repo_root: Path,
     path: Path,
@@ -790,6 +1114,19 @@ def _drain_one(
         stack.close()
 
 
+def _replay_review_hold(repo_root: Path, intent: Mapping[str, Any]) -> str:
+    """Recheck review custody of the recorded branch and both checkout names."""
+    from ..lane_reaping import _generic_review_deferral, _generic_review_worktree_deferral  # noqa: PLC0415
+
+    hold = _generic_review_deferral(repo_root, intent["branch"], intent.get("expected_tip", intent["head_sha"]))
+    if hold:
+        return hold
+    for key in ("original_worktree_path", "tombstone_path"):
+        if hold := _generic_review_worktree_deferral(repo_root, str(intent[key])):
+            return hold
+    return ""
+
+
 def _drain_one_locked(
     repo_root: Path,
     path: Path,
@@ -799,7 +1136,7 @@ def _drain_one_locked(
     fence_releases: list[str] | None = None,
 ) -> tuple[str, str]:
     blocked = intent.get("blocked_reason")
-    if isinstance(blocked, str) and _is_permanent_reason(blocked):
+    if isinstance(blocked, str) and _is_permanent_reason(blocked) and not _content_block_needs_recheck(intent):
         # This records an earlier effect, not a new attempt. A permanent refusal
         # remains visible on replay without retrying its actuator.
         release = intent.get("reap_fence_release")
@@ -831,10 +1168,9 @@ def _drain_one_locked(
             )
             if custody_refusal:
                 return False, custody_refusal
+            if review_hold := _replay_review_hold(repo_root, intent):
+                return False, review_hold
             if landing_removal:
-                review_hold = lane_reaping._generic_review_deferral(repo_root, intent["branch"], intent["expected_tip"])
-                if review_hold:
-                    return False, review_hold
                 # A session or another lane can claim the checkout between
                 # attempts. Keep the original path in the liveness check after move.
                 for checkout in dict.fromkeys((original, affected_path)):
@@ -927,7 +1263,12 @@ def _drain_one_locked(
         return "pending", "budget_exhausted"
     # The tip guard protects a path that still exists. With both paths gone, the
     # removal already completed; a missing ref must not strand the intent as blocked.
-    if original_exists or tombstone_exists:
+    # Non-landing tombstones get their checks below, after any move.
+    if original_exists or (landing_removal and tombstone_exists):
+        # Review edits are transient while custody is held. Check custody before
+        # inspecting the tip or content for a permanent refusal.
+        if not landing_removal and (review_hold := _replay_review_hold(repo_root, intent)):
+            return "pending", review_hold
         tip_refusal = check_expected_tip(remaining)
         if tip_refusal is not None:
             return tip_refusal
@@ -935,7 +1276,7 @@ def _drain_one_locked(
         owner = _live_process_reason(original, tombstone, timeout_s=remaining)
         if owner is not None:
             return ("foreign", owner) if _is_permanent_reason(owner) else ("pending", owner)
-        foreign = _foreign_content_reason(intent, original, timeout_s=remaining)
+        foreign = _foreign_content_reason(repo_root, intent, original, timeout_s=remaining)
         if foreign is not None:
             return ("foreign", foreign) if _is_permanent_reason(foreign) else ("pending", foreign)
         tip_refusal = check_expected_tip(remaining)
@@ -961,6 +1302,10 @@ def _drain_one_locked(
             remaining = min(_GIT_TIMEOUT_S, deadline - time.monotonic())
             if remaining <= 0:
                 return "pending", "budget_exhausted"
+        # Custody may have changed during the move. Recheck before any permanent
+        # tip or content refusal for the moved checkout.
+        if not landing_removal and (review_hold := _replay_review_hold(repo_root, intent)):
+            return "pending", review_hold
         tip_refusal = check_expected_tip(remaining)
         if tip_refusal is not None:
             return tip_refusal
@@ -969,18 +1314,48 @@ def _drain_one_locked(
         owner = _live_process_reason(original, tombstone, timeout_s=remaining)
         if owner is not None:
             return ("foreign", owner) if _is_permanent_reason(owner) else ("pending", owner)
-        foreign = _foreign_content_reason(intent, tombstone, timeout_s=remaining)
-        if foreign is not None:
-            return ("foreign", foreign) if _is_permanent_reason(foreign) else ("pending", foreign)
+        redo = _non_landing_remove_started(intent)
+        if not redo:
+            foreign = _foreign_content_reason(repo_root, intent, tombstone, timeout_s=remaining)
+            if foreign is not None:
+                return ("foreign", foreign) if _is_permanent_reason(foreign) else ("pending", foreign)
         tip_refusal = check_expected_tip(remaining)
         if tip_refusal is not None:
             return tip_refusal
 
         # The move already retired the original path. Only the linked branch
         # and the checkout at its verified tombstone path are affected here.
+        redo_refusal: tuple[str, str] | None = None
+
         def delete() -> tuple[bool, str]:
+            nonlocal redo_refusal
             if not landing_removal:
-                return _delete_tombstone(repo_root, intent, timeout_s=remaining)
+                delete_timeout = remaining
+                if redo:
+                    # Restoring an ignore file is itself a mutation. Run the redo
+                    # check under the same custody and row fence as the removal.
+                    if intent.get("remove_started") is not True:
+                        intent["remove_started"] = True
+                        _write_intent(path, intent)
+                    if deadline is not None:
+                        delete_timeout = min(_GIT_TIMEOUT_S, deadline - time.monotonic())
+                        if delete_timeout <= 0:
+                            return False, "budget_exhausted"
+                    foreign = _foreign_content_reason(repo_root, intent, tombstone, timeout_s=delete_timeout)
+                    if foreign is not None:
+                        redo_refusal = ("foreign" if _is_permanent_reason(foreign) else "pending", foreign)
+                        return False, foreign
+                    if tip_refusal := check_expected_tip(delete_timeout):
+                        redo_refusal = tip_refusal
+                        return False, tip_refusal[1]
+                    if deadline is not None:
+                        delete_timeout = min(_GIT_TIMEOUT_S, deadline - time.monotonic())
+                        if delete_timeout <= 0:
+                            return False, "budget_exhausted"
+                if intent.get("remove_started") is not True:
+                    intent["remove_started"] = True
+                    _write_intent(path, intent)
+                return _delete_tombstone(repo_root, intent, timeout_s=delete_timeout)
             from ..lane_reaping import _bootstrap_writer_reclaim_guard  # noqa: PLC0415
 
             with _bootstrap_writer_reclaim_guard(tombstone) as refusal:
@@ -991,6 +1366,8 @@ def _drain_one_locked(
         state, reason, removed = run_actuator(delete, affected_path=tombstone)
         if state:
             return state, reason
+        if redo_refusal is not None:
+            return redo_refusal
         deleted, detail = removed
         if not deleted and tombstone.exists():
             return ("foreign" if landing_removal and _is_permanent_reason(detail) else "pending"), detail
@@ -1234,10 +1611,71 @@ def has_pending_landing_retirement(root: Path, landing: Mapping[str, Any]) -> bo
     return bool(_landing_retirement_records(root, landing, _landing_intent_dir(root)))
 
 
+def _landing_record_matches(
+    root: Path, path: Path, intent: Mapping[str, Any], landing: Mapping[str, Any], directory: Path
+) -> bool:
+    """Whether one removal record is exactly this landing's own record."""
+    identity = landing["identity"]
+    row = landing["lane_row"]
+    return not (
+        intent.get("schema") != _SCHEMA
+        or not _valid_intent(root, path, dict(intent), current_common=str(directory.parents[1]))
+        or intent.get("task_ref") != identity["task_ref"]
+        or intent.get("lane_id") != identity["lane_id"]
+        or intent.get("expected_tip") != identity["expected_tip"]
+        or intent.get("head_sha") != identity["expected_tip"]
+        or intent.get("landing_commit") != identity["landing_commit"]
+        or intent.get("row_id") != row.get("id")
+        or intent.get("branch") != str(row.get("branch") or "").removeprefix("refs/heads/")
+        or intent.get("original_worktree_path") != _resolved_text(row.get("worktree_path"))
+    )
+
+
+def vanished_landing_retirement(root: Path, landing: Mapping[str, Any], *, retire: bool = False) -> bool:
+    """Whether this landing's removal records have nothing left to remove; ``retire`` drops them.
+
+    Every record must be this landing's own, and its original path, tombstone
+    path, linked admin entry, admin holder and branch must all be proven absent
+    (a symlink is present; a branch ref whose object cannot be read is present).
+    A record that still reports an unreleased reclaim fence is kept [AGT-10].
+    For ``retire`` the caller holds the lane's reclaim fence lock from its final
+    proof of a clear row through record removal. Any probe error or mismatch
+    answers False and changes nothing [SECD-05].
+    """
+    try:
+        directory = _landing_intent_dir(root)
+        matches = _landing_retirement_records(root, landing, directory)
+    except (landing_cleanup.CleanupIntentError, OSError, subprocess.TimeoutExpired, ValueError):
+        return False
+    if not matches:
+        return False
+    for path, intent in matches:
+        if not _landing_record_matches(root, path, intent, landing, directory):
+            return False
+        if intent.get("reap_fence_release") in ("not_ours", "release_failed"):
+            return False
+        holder = Path(str(intent["git_common_dir"])) / f".workbay-retire-{intent['nonce']}"
+        for entry in (intent["original_worktree_path"], intent["tombstone_path"], intent["admin_git_dir"], holder):
+            try:
+                if _entry_exists(Path(entry)):
+                    return False
+            except (OSError, ValueError):
+                return False
+        # The ref itself must be absent: a ref whose object cannot be read is present.
+        if not landing_cleanup._exact_ref_absent(root, str(intent["branch"])):
+            return False
+    if retire:
+        try:
+            for path, _intent in matches:
+                _remove_intent(path)
+        except OSError:
+            return False
+    return True
+
+
 def resume_landing_retirement(root: Path, landing: Mapping[str, Any], *, deadline: float | None) -> tuple[bool, str]:
     """Resume only the tombstone owned by this verified, locked landing replay."""
     identity = landing["identity"]
-    row = landing["lane_row"]
     try:
         directory = _landing_intent_dir(root)
         matches = _landing_retirement_records(root, landing, directory)
@@ -1248,18 +1686,7 @@ def resume_landing_retirement(root: Path, landing: Mapping[str, Any], *, deadlin
     if len(matches) != 1:
         return False, "tombstone_move_state_ambiguous"
     path, intent = matches[0]
-    if (
-        intent.get("schema") != _SCHEMA
-        or not _valid_intent(root, path, intent, current_common=str(directory.parents[1]))
-        or intent.get("task_ref") != identity["task_ref"]
-        or intent.get("lane_id") != identity["lane_id"]
-        or intent.get("expected_tip") != identity["expected_tip"]
-        or intent.get("head_sha") != identity["expected_tip"]
-        or intent.get("landing_commit") != identity["landing_commit"]
-        or intent.get("row_id") != row.get("id")
-        or intent.get("branch") != str(row.get("branch") or "").removeprefix("refs/heads/")
-        or intent.get("original_worktree_path") != _resolved_text(row.get("worktree_path"))
-    ):
+    if not _landing_record_matches(root, path, intent, landing, directory):
         return False, "tombstone_foreign_identity"
     from ..lane_reaping import _RECLAIM_BOOTSTRAP_INTEGRATION  # noqa: PLC0415
 
@@ -1276,7 +1703,9 @@ def _finish_retirement(
     root: Path, path: Path, intent: dict[str, Any], *, landing_lock_held: bool, deadline: float | None = None
 ) -> tuple[bool, str]:
     releases: list[str] = []
-    state, detail = _drain_one(
+    landing_removal = "landing_intent_id" in intent
+    drain = _drain_one if landing_removal else _drain_non_landing
+    state, detail = drain(
         root, path, intent, deadline=deadline, landing_lock_held=landing_lock_held, fence_releases=releases
     )
     if state == "drained":
@@ -1285,11 +1714,13 @@ def _finish_retirement(
         from .branch_reclaim_delete import FenceReleaseDetail  # noqa: PLC0415
 
         release = releases[-1] if _unreleased_fence_detail(releases) else ""
-        _mark_blocked(path, intent, detail, fence_release=release)
+        if landing_removal:
+            _mark_blocked(path, intent, detail, fence_release=release)
         if release:
             return False, FenceReleaseDetail(detail, release)
         return False, detail
-    _mark_transient(path, intent, detail)
+    if landing_removal:
+        _mark_transient(path, intent, detail)
     cause = detail or "tombstone_remove_incomplete"
     unreleased = _unreleased_fence_detail(releases)
     return False, f"{cause};{unreleased}" if unreleased else cause
@@ -1348,7 +1779,7 @@ def drain_intents(repo_root: Path | str, *, deadline: float | None = None) -> di
             continue
         releases: list[str] = []
         try:
-            state, reason = _drain_one(root, path, intent, deadline=deadline, fence_releases=releases)
+            state, reason = _drain_non_landing(root, path, intent, deadline=deadline, fence_releases=releases, replay=True)
         except Exception as exc:  # noqa: BLE001 — retain intent after any interrupted recovery step
             state, reason = "pending", f"tombstone_drain_failed:{type(exc).__name__}"
         unreleased = _unreleased_fence_detail(releases)
@@ -1376,17 +1807,18 @@ def drain_intents(repo_root: Path | str, *, deadline: float | None = None) -> di
         elif reason == "budget_exhausted":
             budget_exhausted = True
         elif state == "foreign" and _is_permanent_reason(reason):
-            _mark_blocked(path, intent, reason, fence_release=releases[-1] if unreleased else "")
+            detail = reason
+            if reason == "tombstone_foreign_content" and isinstance(intent.get("content_detail"), str):
+                detail = intent["content_detail"][:300]
             could_not_act.append(
                 {
                     "lane_id": str(intent.get("lane_id") or ""),
                     "task_ref": str(intent.get("task_ref") or ""),
                     "reason": reason,
-                    "detail": reason,
+                    "detail": detail,
                 }
             )
         else:
-            _mark_transient(path, intent, reason)
             could_not_act.append(
                 {
                     "lane_id": str(intent.get("lane_id") or ""),

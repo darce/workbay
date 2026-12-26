@@ -28,6 +28,7 @@ from fastmcp import FastMCP
 from pydantic import Field, StrictBool
 from workbay_handoff_mcp.bounded_call import BoundedCallDeadlineError, validate_timeout_seconds
 from workbay_handoff_mcp.coordination_declaration import ExecutionDomain
+from workbay_handoff_mcp.shared_primitives import LIVE_ACTIVE_STATUSES
 from workbay_protocol import BRAND_NAME, HARNESS_CONTRACT_RELPATH, INSTRUCTIONS_RELPATH
 
 from workbay_orchestrator_mcp import lanes as _lanes
@@ -60,6 +61,8 @@ from workbay_orchestrator_mcp.orchestration.token_estimate import (
 
 if TYPE_CHECKING:
     from workbay_handoff_mcp.config import RuntimeConfig
+
+    from workbay_orchestrator_mcp.orchestration.offload_preflight import IntegrationBranchWrite
 
 _logger = logging.getLogger(__name__)
 
@@ -654,7 +657,8 @@ def _bind_run_offload_pass_contract(fn: Callable[..., Any]) -> Callable[..., Any
 _MATERIALIZE_OFFLOAD_MANIFEST_DESCRIPTION = (
     "Write/patch lane-manifest backend/model/effort/speed pins. "
     "Effort pins must be concrete; auto/inherit resolve at execution. "
-    "preferred_speed=standard|fast is codex-remote only; an empty string clears it; null or omission preserves it."
+    "preferred_speed=standard|fast is codex-remote only; an empty string clears it; null or omission preserves it. "
+    "integration_branch pins the task's integration branch. Omission lets it inherit a live task's registered target."
 )
 
 
@@ -717,9 +721,10 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
     "await_offload_pass": (
         "Bounded continuation for one offload pass, implemented as a single-id join through await_offload_passes. "
         "Long-poll (pass_id, wait_seconds) for the persisted pass outcome and progress snapshot. If the wait window "
-        "expires while the pass is active, returns ok=true, terminal=false, outcome=still_running."
+        "expires while the pass is active, returns ok=true, terminal=false, outcome=still_running. "
+        "It can collect a finished detached remote job when at least one second of the wait remains; with 0 it only reads."
     ),
-    "await_offload_passes": "Multi-pass join over N offload pass ids: wait for terminal outcomes without coordinator O(N) hand-tracking. mode='all_complete' waits until every pass is terminal (or wait_seconds elapses); mode='first_failure' returns as soon as any pass terminally fails. Always returns a per-pass entry for every requested id (success, failure, empty_result, still_running, unknown). Partial failure does not sink siblings. wait_exhausted is always present so a deadline never silently looks like full completion.",
+    "await_offload_passes": "Multi-pass join over N offload pass ids: wait for terminal outcomes without coordinator O(N) hand-tracking. mode='all_complete' waits until every pass is terminal (or wait_seconds elapses); mode='first_failure' returns as soon as any pass terminally fails. Always returns a per-pass entry for every requested id (success, failure, empty_result, still_running, unknown). Partial failure does not sink siblings. wait_exhausted is always present so a deadline never silently looks like full completion. The join can collect a finished detached remote job whose pass record and job ledger bind the same delivery when at least one second of the wait remains; with 0 it only reads.",
     "dispatch_wave": (
         "Coordinator-side batch submission of COST_REMOTE (off-box) lanes through run_offload_pass: "
         "ready-frontier wave width, cost-class-branched admission (remote skips heavy-slot claim; gated "
@@ -1188,6 +1193,7 @@ def _worker_paths() -> dict[str, Path]:
     return {
         "workspace_root": config.workspace_root,
         "state_dir": state_dir,
+        "handoff_db_path": config.db_path,
         "log_dir": log_dir,
         "script_path": _orchestration_dir() / "worker_daemon.py",
     }
@@ -1206,7 +1212,12 @@ def _worker_lane_config(task_ref: str, lane_id: str) -> dict[str, Any]:
 
 
 def _resolve_lane_base_ref(
-    *, primary_repo: Path, task_ref: str, lane_id: str, lane_row: Mapping[str, Any] | None
+    *,
+    primary_repo: Path,
+    task_ref: str,
+    lane_id: str,
+    lane_row: Mapping[str, Any] | None,
+    allow_legacy_main: bool = True,
 ) -> str | None:
     """Resolve the creation base only for a planned lane."""
     if lane_row is None or lane_row.get("status") != "planned":
@@ -1216,6 +1227,8 @@ def _resolve_lane_base_ref(
         return None
     row_branch = row_branch.strip()
     lane_branch = row_branch.removeprefix("refs/heads/")
+    from workbay_orchestrator_mcp.orchestration import lane_postmerge  # noqa: PLC0415
+
     try:
         lane_manifest = _import_orchestration_module("lane_manifest")
         manifest = lane_manifest.load_manifest(task_ref, orchestrator_root=str(primary_repo))
@@ -1250,20 +1263,67 @@ def _resolve_lane_base_ref(
             pin = lane.get("base_sha", manifest.get("base_sha"))
             sha = pin.strip() if isinstance(pin, str) else ""
             return sha if re.fullmatch(r"[0-9a-fA-F]{40}", sha) and sha != lane_branch else None
-        integration_branch = manifest.get("integration_branch")
-        base = integration_branch.strip() if isinstance(integration_branch, str) else ""
-        return base if base and base.removeprefix("refs/heads/") != lane_branch else None
+        try:
+            task_manifest_path = lane_manifest.manifest_dir(orchestrator_root=str(primary_repo)) / f"{task_ref}.json"
+            branches = lane_postmerge._declared_integration_branches(manifest, path=task_manifest_path)
+        except (OSError, RuntimeError, ValueError, lane_postmerge.ManifestResolutionError) as exc:
+            _logger.warning("cannot resolve creation base task_ref=%s lane_id=%s: %s", task_ref, lane_id, exc)
+            return None
+        if len(branches) != 1:
+            return None
+        base = branches[0].removeprefix("refs/heads/")
+        return f"refs/heads/{base}" if base != lane_branch else None
 
     try:
         with core._get_db_connection() as conn:
-            target = conn.execute("SELECT target_branch FROM handoff_state WHERE task_ref = ?", (task_ref,)).fetchone()
+            parent = conn.execute(
+                "SELECT target_branch, status FROM handoff_state WHERE task_ref = ?", (task_ref,)
+            ).fetchone()
     except (OSError, RuntimeError, sqlite3.Error) as exc:
         _logger.warning("cannot read creation base task_ref=%s lane_id=%s: %s", task_ref, lane_id, exc)
         return None
-    target_branch = str(target[0] or "").strip() if target is not None else ""
-    if target_branch and target_branch.removeprefix("refs/heads/") != lane_branch:
-        return target_branch
-    return "main" if lane_branch != "main" else None
+    if parent is not None and parent["status"] not in LIVE_ACTIVE_STATUSES:
+        return None
+    target_branch = str(parent["target_branch"] or "").strip().removeprefix("refs/heads/") if parent is not None else ""
+    if target_branch and target_branch != lane_branch:
+        return f"refs/heads/{target_branch}" if lane_postmerge._is_valid_integration_branch_name(target_branch) else None
+    return "refs/heads/main" if allow_legacy_main and lane_branch != "main" else None
+
+
+def _planned_offload_base_ref(prepared: dict, lane_id: str) -> str | None:
+    primary = prepared["paths"]["workspace_root"]
+    base_ref = _resolve_lane_base_ref(
+        primary_repo=primary, task_ref=prepared["task_ref"], lane_id=lane_id, lane_row=prepared["lane_row"],
+        allow_legacy_main=False,
+    )
+    if base_ref is None:
+        return None
+    lane_worktree = _import_orchestration_module("lane_worktree")
+    try:
+        return base_ref if lane_worktree._resolve_base_commit(primary, base_ref) else None
+    except (OSError, subprocess.SubprocessError) as exc:
+        _logger.warning("cannot verify creation base task_ref=%s lane_id=%s: %s", prepared["task_ref"], lane_id, exc)
+        return None
+
+
+def _planned_offload_preview_fields(prepared: dict, lane_id: str) -> dict[str, str]:
+    base_ref = _planned_offload_base_ref(prepared, lane_id)
+    if base_ref is None:
+        return {}
+    lane_worktree = _import_orchestration_module("lane_worktree")
+    branch = prepared["lane_row"]["branch"].strip()
+    primary = prepared["paths"]["workspace_root"]
+    checkout = prepared["worktree_path"]
+    probe = lane_worktree.preview_lane_worktree(
+        primary_repo=primary, worktree_path=checkout, branch=branch, base_ref=base_ref, lane_id=lane_id
+    )
+    if not probe.ok:
+        return {}
+    return {
+        "planned_branch": branch,
+        "planned_worktree_path": str(checkout),
+        "planned_base_ref": f"refs/heads/{branch}" if lane_worktree._branch_resolves(primary, branch) else base_ref,
+    }
 
 
 def _execution_mode_policy_root(worktree_path: Path, primary_root: Path) -> Path:
@@ -4508,13 +4568,18 @@ def _run_offload_pass_impl(
         lane_worktree = _import_orchestration_module("lane_worktree")
         first_materialization = planned and not lane_worktree._is_git_worktree(worktree_path)
         report_unmaterialized = report_unmaterialized or first_materialization
-        base_ref = (
-            _resolve_lane_base_ref(
+        base_ref = None
+        if prepared_request is not None and not dry_run and not _offload_checkout_exists(worktree_path):
+            # The checkout or creation authority may have changed since admission released its lease.
+            base_ref = _planned_offload_base_ref(prepared, lane_id)
+            if base_ref is None:
+                return refuse_before_pass(
+                    "dispatch_refused", "refused_worktree_missing", reason="refused_worktree_missing"
+                )
+        elif first_materialization:
+            base_ref = _resolve_lane_base_ref(
                 primary_repo=paths["workspace_root"], task_ref=resolved_task_ref, lane_id=lane_id, lane_row=lane_row
             )
-            if first_materialization
-            else None
-        )
         if first_materialization and not dry_run:
             if base_ref is None:
                 return refuse_before_pass(
@@ -4836,17 +4901,23 @@ def _run_offload_preview(run_args: dict) -> dict:
     assert prepared is not None
     pass_id = str(run_args.get("pass_id") or uuid.uuid4()).strip()
     paths = prepared["paths"]
+    lane_id = run_args["lane_id"]
     planned = prepared["lane_row"].get("status") == "planned"
+    planned_checkout = {}
     try:
         with _offload_invocation_lease(paths["state_dir"], pass_id):
             with _offload_lane_admission(
-                paths["state_dir"], prepared["task_ref"], run_args["lane_id"], require_checkout=not planned
+                paths["state_dir"], prepared["task_ref"], lane_id, require_checkout=not planned
             ):
-                if planned:
-                    return _run_offload_pass_impl(**{**run_args, "pass_id": pass_id}, prepared_request=prepared)
-                refusal = _offload_policy_refusal(prepared, run_args["lane_id"], pass_id, dry_run=True)
+                refusal = _offload_policy_refusal(prepared, lane_id, pass_id, dry_run=True)
                 if refusal is not None:
                     return refusal
+                if planned:
+                    if not _offload_checkout_exists(prepared["worktree_path"]):
+                        planned_checkout = _planned_offload_preview_fields(prepared, lane_id)
+                        # A complete preview receipt binds to an existing checkout's HEAD and tree.
+                        raise _OffloadAdmissionRefused("refused_worktree_missing")
+                    return _run_offload_pass_impl(**{**run_args, "pass_id": pass_id}, prepared_request=prepared)
                 routing = prepared["routing"]
                 result = _import_orchestration_module("offload_pass").run_offload_pass_engine(
                     orchestrator_root=paths["workspace_root"],
@@ -4882,6 +4953,7 @@ def _run_offload_preview(run_args: dict) -> dict:
                 "pass_id": pass_id,
                 "model_dispatched": False,
                 **({"worktree_rematerialized": False} if planned else {}),
+                **planned_checkout,
             }
         )
 
@@ -4956,7 +5028,7 @@ def _refuse_foreign_invocation(offload_pass: Any, state_dir: Path, pass_id: str,
     state = offload_pass.read_pass_state(state_dir, pass_id)
     if not isinstance(state, dict):
         return
-    if "queue_intent" in state:
+    if "queue_intent" in state or state.get("wave_submission"):
         raise _OffloadAdmissionRefused("refused_pass_foreign_invocation")
     api_acceptance = bool(state.get("invocation_token"))
     if lease.borrowed:
@@ -4970,6 +5042,16 @@ def _refuse_foreign_invocation(offload_pass: Any, state_dir: Path, pass_id: str,
     elif state.get("status") == "done":
         return
     raise _OffloadAdmissionRefused("refused_pass_foreign_invocation")
+
+
+def _offload_checkout_exists(checkout: Path) -> bool:
+    return checkout.is_dir() and (checkout / ".git").exists()
+
+
+def _require_offload_checkout_or_creation_base(prepared: dict, lane_id: str) -> None:
+    # The implementation still resolves the base and validates custody at materialization.
+    if not _offload_checkout_exists(prepared["worktree_path"]) and _planned_offload_base_ref(prepared, lane_id) is None:
+        raise _OffloadAdmissionRefused("refused_worktree_missing")
 
 
 @contextlib.contextmanager
@@ -5014,7 +5096,7 @@ def _offload_lane_admission(state_dir: Path, task_ref: str | None, lane_id: str,
         if len(rows) != 1 or not rows[0]["worktree_path"] or not rows[0]["branch"]:
             raise _OffloadAdmissionRefused("refused_lane_unknown")
         checkout = Path(rows[0]["worktree_path"]).expanduser()
-        if require_checkout and (not checkout.is_dir() or not (checkout / ".git").exists()):
+        if require_checkout and not _offload_checkout_exists(checkout):
             raise _OffloadAdmissionRefused("refused_worktree_missing")
         yield resolved_task_ref
 
@@ -5045,9 +5127,7 @@ def _offload_request_admission(state_dir: Path, run_args: dict, invocation_lease
                 )
             response = _offload_policy_refusal(prepared, run_args["lane_id"], run_args["pass_id"])
             if response is None:
-                checkout = prepared["worktree_path"]
-                if not checkout.is_dir() or not (checkout / ".git").exists():
-                    raise _OffloadAdmissionRefused("refused_worktree_missing")
+                _require_offload_checkout_or_creation_base(prepared, run_args["lane_id"])
         yield prepared, response
 
 
@@ -5235,9 +5315,7 @@ def _run_offload_pass_background(
                             if prepared["pin_lookup_error"] is not None:
                                 response["pin_lookup_error"] = prepared["pin_lookup_error"]
                         else:
-                            checkout = prepared["worktree_path"]
-                            if not checkout.is_dir() or not (checkout / ".git").exists():
-                                raise _OffloadAdmissionRefused("refused_worktree_missing")
+                            _require_offload_checkout_or_creation_base(prepared, lane_id)
                             if queue_state is not None:
                                 inputs = queue_state["queue_intent"]["completion_inputs"]
                                 if offload_queue_intent.completion_inputs(prepared) != inputs:
@@ -5471,7 +5549,7 @@ def _observe_busy_queued_offload_pass(
         if accepted_identity is not None and identity != accepted_identity:
             return _offload_admission_failure(busy)
         accepted_identity = identity
-        result = _multipass_pass_entry(offload_pass, config.state_dir, pass_id, state, observe_only=True)
+        result = _multipass_pass_entry(offload_pass, config.state_dir, pass_id, state)
         if result.get("terminal") or deadline is None or (remaining := deadline - time.monotonic()) <= 0:
             break
         time.sleep(min(0.1, remaining))
@@ -5545,46 +5623,146 @@ def _submit_durable_offload_pass(run_args: dict, wait_window: float) -> dict:
         return core._json_response({"ok": False, "error": f"Could not submit offload pass: {exc}"})
 
 
-def _queued_remote_job_id(offload_pass: Any, state_dir: Path, pass_id: str, accepted: dict) -> str | None:
-    """Read the claimed invocation's transport binding after its submitter exits."""
+def _queued_remote_job_id(
+    offload_pass: Any, state_dir: Path, pass_id: str, accepted: dict, *, runtime_scope: dict | None = None
+) -> str | None:
+    """Read the transport binding under the caller's pass invocation lease.
+
+    With ``runtime_scope`` an ordinary (non-queued) detached submission also
+    binds, and a queued pass binds only when its authenticated queue intent
+    names that runtime: an unknown scope is not permission to collect (SECD-05).
+    """
+    from workbay_orchestrator_mcp.orchestration import offload_queue_intent  # noqa: PLC0415
+    from workbay_orchestrator_mcp.orchestration.lane_lifecycle_contracts import RemoteJobIdentity  # noqa: PLC0415
     from workbay_orchestrator_mcp.orchestration.remote_job_ledger import (  # noqa: PLC0415
+        BEFORE_SEND_OWNER_CLOSED,
+        BEFORE_SEND_RECLAIMED,
         RemoteJobLedger,
         RemoteJobLedgerError,
+        is_adapter_custody_job,
+        legacy_attached_record,
     )
 
     try:
-        with _offload_invocation_lease(state_dir, pass_id, timeout=0) as lease:
-            if lease.borrowed:
+        state = offload_pass.read_pass_state(state_dir, pass_id, strict=True) or {}
+        job_id, token = state.get("job_id"), state.get("invocation_token")
+        task_ref, lane_id, attempt = state.get("task_ref"), state.get("lane_id"), state.get("attempt")
+        if (
+            not isinstance(token, str)
+            or re.fullmatch(r"[0-9a-f]{32}", token) is None
+            or any(state.get(key) != accepted.get(key) for key in ("invocation_token", "task_ref", "lane_id"))
+            or not all(isinstance(value, str) and value for value in (job_id, task_ref, lane_id))
+            or type(attempt) is not int
+            or attempt < 0
+            or state.get("pass_id", pass_id) != pass_id
+            or state.get("administration")
+            or state.get("status") == "abandoned"
+            or RemoteJobIdentity(task_ref, lane_id, pass_id, attempt).job_id != job_id
+        ):
+            return None
+        if runtime_scope is None or "queue_intent" in state:
+            claim = state.get("queue_claim")
+            if not isinstance(claim, str) or re.fullmatch(r"[0-9a-f]{32}", claim) is None:
                 return None
-            state = offload_pass.read_pass_state(state_dir, pass_id, strict=True) or {}
-            job_id = state.get("job_id")
-            if (
-                not state.get("queue_claim")
-                or state.get("invocation_token") != accepted.get("invocation_token")
-                or not isinstance(job_id, str)
-                or not job_id
-            ):
+        if runtime_scope is not None and "queue_intent" in state:
+            intent = offload_queue_intent.read_intent(state, pass_id)
+            if state.get("queue_intent_committed") != intent["sha256"] or intent.get("runtime") != runtime_scope:
                 return None
-            recorded = state.get("result")
-            if state.get("status") == "done" and (
-                not isinstance(recorded, dict) or recorded.get("outcome") != "remote_job_pending"
-            ):
-                return None
-            # A job ID is allocated before the transport can send. The ledger
-            # must bind the same delivery and show that send was possible.
-            job = RemoteJobLedger(state_dir / "remote-jobs").read_job(job_id)
-            spec = job.get("spec")
-            if (
-                not isinstance(spec, dict)
-                or spec.get("pass_id") != pass_id
-                or any(spec.get(key) != state.get(key) for key in ("task_ref", "lane_id", "attempt"))
-                or job.get("stage") not in {"intent", "submitted", "done", "completed"}
-                or job.get("submit_state") == "before_send"
-            ):
-                return None
-            return job_id
-    except (_OffloadInvocationBusy, OSError, RemoteJobLedgerError):
+        elif runtime_scope is not None and state.get("orchestrator_root") != runtime_scope["workspace_root"]:
+            return None
+        identity = {"job_id": job_id, "pass_id": pass_id, "task_ref": task_ref, "lane_id": lane_id, "attempt": attempt}
+        recorded = state.get("result")
+        if state.get("status") == "done" and (
+            not isinstance(recorded, dict) or recorded.get("outcome") != "remote_job_pending"
+        ):
+            return None
+        if isinstance(recorded, dict) and any(
+            key in recorded and (type(recorded[key]) is not type(value) or recorded[key] != value)
+            for key, value in {**identity, "invocation_token": token}.items()
+        ):
+            return None
+        # The pass token fences the invocation, and its allocated identity
+        # must agree with the ledger. Native job specs omit the token. An
+        # explicitly contradicting stamp still invalidates the binding.
+        job = RemoteJobLedger(state_dir / "remote-jobs").read_job(job_id)
+        spec = job.get("spec")
+        mode = spec.get("remote_exec_mode") if isinstance(spec, dict) else None
+        if isinstance(mode, dict):
+            mode = mode.get("mode")
+        if (
+            not isinstance(spec, dict)
+            or any(type(spec.get(key)) is not type(value) or spec.get(key) != value for key, value in identity.items())
+            or spec.get("invocation_token", token) != token
+            or job.get("invocation_token", token) != token
+            or job.get("stage") not in ("intent", "submitted", "done", "completed")
+            or job.get("submit_state") in ("before_send", BEFORE_SEND_RECLAIMED, BEFORE_SEND_OWNER_CLOSED)
+            or is_adapter_custody_job(job)
+            or legacy_attached_record(job)
+            or mode == "attached"
+            or "plan_review_binding" in spec
+        ):
+            return None
+        return job_id
+    except (OSError, ValueError, TypeError, RecursionError, RemoteJobLedgerError):
         return None
+
+
+def _has_remote_work(entry: dict) -> bool:
+    progress = entry.get("progress")
+    return entry.get("outcome") == "remote_job_pending" or bool(isinstance(progress, dict) and progress.get("job_id"))
+
+
+def _complete_bound_remote_pass(
+    offload_pass: Any,
+    state_dir: Path,
+    orchestrator_root: Path,
+    pass_id: str,
+    accepted: dict,
+    deadline: float | None,
+    *,
+    runtime_scope: dict | None = None,
+    join_deadline: float | None = None,
+) -> dict | None:
+    """Drive native completion while the verified invocation cannot be superseded."""
+    from contextvars import copy_context  # noqa: PLC0415
+
+    if runtime_scope is not None:
+        # A foreign ordinary pass must not even create an invocation sidecar.
+        # Repeat the scope check under the lease before using the job binding.
+        hint = offload_pass.read_pass_state(state_dir, pass_id, strict=True)
+        if hint is None or (
+            "queue_intent" not in hint and hint.get("orchestrator_root") != runtime_scope["workspace_root"]
+        ):
+            return None
+    try:
+        lease = _offload_invocation_lease(state_dir, pass_id, timeout=0)
+    except (_OffloadInvocationBusy, OSError):
+        return None
+    # CON-11: keep the pass invocation fence from binding proof through collection.
+    # The native job lock then serializes collectors, in pass-before-job order.
+    with lease:
+        if lease.borrowed:
+            return None
+        job_id = _queued_remote_job_id(offload_pass, state_dir, pass_id, accepted, runtime_scope=runtime_scope)
+        now = time.monotonic()
+        if (
+            job_id is None
+            or (deadline is not None and now >= deadline)
+            or (join_deadline is not None and join_deadline - now < _MULTIPASS_COLLECT_MIN_REMAINING_SECONDS)
+        ):
+            return None
+        # Terminal reporting can configure its own runtime. Keep that context
+        # local to the collector so sibling snapshots retain their scope.
+        completion = copy_context().run(
+            offload_pass.complete_remote_pass,
+            job_id,
+            state_dir=state_dir,
+            orchestrator_root=orchestrator_root,
+            completion_deadline=deadline,
+        )
+    completion.setdefault("pass_id", pass_id)
+    completion.setdefault("failed", completion.get("outcome") in _MULTIPASS_TERMINAL_FAILURE_OUTCOMES)
+    return completion
 
 
 def _poll_queued_offload_retry(
@@ -5599,29 +5777,19 @@ def _poll_queued_offload_retry(
         result = _multipass_snapshot_one(offload_pass, state_dir, pass_id, accepted["task_ref"])
         if result.get("terminal"):
             break
-        has_remote_work = result.get("outcome") == "remote_job_pending" or result.get("progress", {}).get("job_id")
-        if has_remote_work and (deadline is None or time.monotonic() < deadline):
-            job_id = _queued_remote_job_id(offload_pass, state_dir, pass_id, accepted)
-            if job_id:
-                try:
-                    # Native completion serializes pollers and the reconciler on the job lock.
-                    completion = offload_pass.complete_remote_pass(
-                        job_id,
-                        state_dir=state_dir,
-                        orchestrator_root=config.workspace_root,
-                        completion_deadline=deadline,
-                    )
-                except offload_pass.CompletionDeadlineExceeded:
-                    pass
-                except RemoteJobReconcileError as exc:
-                    if exc.reason != "reconcile_lock_timeout":
-                        raise
-                else:
-                    completion.setdefault("pass_id", pass_id)
-                    completion.setdefault("failed", completion.get("outcome") in _MULTIPASS_TERMINAL_FAILURE_OUTCOMES)
-                    return _offload_poll_response(completion)
+        if _has_remote_work(result) and (deadline is None or time.monotonic() < deadline):
+            try:
+                completion = _complete_bound_remote_pass(
+                    offload_pass, state_dir, config.workspace_root, pass_id, accepted, deadline
+                )
+            except (offload_pass.CompletionDeadlineExceeded, RemoteJobReconcileError) as exc:
+                if isinstance(exc, RemoteJobReconcileError) and exc.reason != "reconcile_lock_timeout":
+                    raise
                 result = _multipass_snapshot_one(offload_pass, state_dir, pass_id, accepted["task_ref"])
                 break
+            else:
+                if completion is not None:
+                    return _offload_poll_response(completion)
         if deadline is None or (remaining := deadline - time.monotonic()) <= 0:
             break
         time.sleep(min(0.1, remaining))
@@ -5661,6 +5829,8 @@ def await_offload_pass(
     A still-running pass is a successful nonterminal poll result with
     ``ok=true`` and ``terminal=false``; terminal outcomes retain the single
     pass result shape.
+    Collection of a finished detached job requires at least one second of
+    remaining wait budget; zero only reads.
     """
     normalized_pass_id = str(pass_id or "").strip()
     if not normalized_pass_id:
@@ -5942,6 +6112,12 @@ def _multipass_terminal_failure_outcomes() -> frozenset[str]:
 
 # Eager snapshot used by the hot path; tests re-derive via the helper above.
 _MULTIPASS_TERMINAL_FAILURE_OUTCOMES = _multipass_terminal_failure_outcomes()
+# RES-02: a join drives the native collector at most once per pass at the start,
+# then at a doubling interval up to the cap, never once per 0.1 s poll.
+_MULTIPASS_COLLECT_INTERVAL_SECONDS = 1.0
+_MULTIPASS_COLLECT_MAX_INTERVAL_SECONDS = 30.0
+# RES-01: no remote call starts when less of the join deadline is left.
+_MULTIPASS_COLLECT_MIN_REMAINING_SECONDS = 1.0
 
 
 def assert_multipass_outcome_partition_total() -> None:
@@ -5989,6 +6165,7 @@ def _multipass_snapshot_one(
     task_ref: str | None,
     *,
     wake_queued: bool = False,
+    accepted: dict[str, dict] | None = None,
 ) -> dict[str, Any]:
     """Resolve one pass id to a join entry without waiting.
 
@@ -6035,6 +6212,12 @@ def _multipass_snapshot_one(
             "terminal": True,
             "failed": True,
         }
+    if accepted is not None:
+        # Pin the invocation from the same read that produced the join entry.
+        # A later replacement between snapshot and collection is not authority.
+        identity = {key: state.get(key) for key in ("invocation_token", "task_ref", "lane_id")}
+        if accepted.setdefault(normalized, identity) != identity:
+            accepted[normalized] = {}
     return _multipass_pass_entry(offload_pass, state_dir, normalized, state, wake_queued=wake_queued)
 
 
@@ -6045,7 +6228,6 @@ def _multipass_pass_entry(
     state: dict,
     *,
     wake_queued: bool = False,
-    observe_only: bool = False,
 ) -> dict:
     if state.get("status") in ("done", "abandoned"):
         result = state.get("result")
@@ -6082,19 +6264,27 @@ def _multipass_pass_entry(
             progress["queue_status"] = "remote_job_pending"
         else:
             progress["queue_status"] = "claimed"
-            if not observe_only:
-                try:
-                    with _offload_invocation_lease(state_dir, normalized, timeout=0) as lease:
-                        if not lease.borrowed:
-                            # An OS-released lease leaves the durable claim intact.
-                            current = offload_pass.read_pass_state(state_dir, normalized, strict=True)
-                            if current == state:
-                                progress["queue_status"] = "held"
-                                progress["queue_hold_reason"] = "offload_queue_execution_uncertain"
-                except _OffloadInvocationBusy:
-                    pass
-                except offload_pass.PassStateUnreadable as exc:
-                    return {**exc.hold(), "failed": False}
+            from workbay_orchestrator_mcp.orchestration.invocation_disposition import (  # noqa: PLC0415
+                DispositionHold,
+                _probe_lock,
+            )
+
+            # Observe the existing sidecar without creating a lease file. An
+            # OS-released invocation leaves its durable claim intact.
+            lock_path = state_dir / f".offload-pass-{normalized}.json.api-invocation.lifecycle.lock"
+            try:
+                with _probe_lock(lock_path) as (owner_state, _):
+                    released = owner_state in ("stopped", "absent") and (
+                        offload_pass.read_pass_state(state_dir, normalized, strict=True) == state
+                    )
+            except (OSError, DispositionHold):
+                pass
+            except offload_pass.PassStateUnreadable as exc:
+                return {**exc.hold(), "failed": False}
+            else:
+                if released:
+                    progress["queue_status"] = "held"
+                    progress["queue_hold_reason"] = "offload_queue_execution_uncertain"
     return {
         "pass_id": normalized,
         "outcome": "still_running",
@@ -6102,6 +6292,69 @@ def _multipass_pass_entry(
         "terminal": False,
         "failed": False,
     }
+
+
+def _multipass_collect_detached(
+    offload_pass: Any,
+    state_dir: Path,
+    orchestrator_root: Path,
+    runtime_scope: dict,
+    pass_id: str,
+    accepted: dict,
+    deadline: float,
+    join_deadline: float,
+) -> dict[str, str]:
+    """Give a proven detached binding one native completion attempt (GitHub #95).
+
+    The pass record and the job ledger own the result (DATA-14): the join only
+    drives the existing collector and the caller answers from a fresh snapshot
+    of the record. An unknown or contradicting binding is not permission to
+    collect (SECD-05); the entry stays as read. No collector error escapes the
+    join: it is returned as the reason the entry stays nonterminal.
+    """
+    from workbay_orchestrator_mcp.orchestration.remote_job_ledger import (  # noqa: PLC0415
+        RemoteCompletionDeferred,
+        RemoteJobLedgerError,
+    )
+    from workbay_orchestrator_mcp.orchestration.remote_job_reconcile import RemoteJobReconcileError  # noqa: PLC0415
+
+    if not accepted.get("invocation_token"):
+        return {}
+    try:
+        completion = _complete_bound_remote_pass(
+            offload_pass, state_dir, orchestrator_root, pass_id, accepted, deadline,
+            runtime_scope=runtime_scope, join_deadline=join_deadline,
+        )
+    except offload_pass.CompletionDeadlineExceeded:
+        return {}
+    except (RemoteJobReconcileError, RemoteJobLedgerError, RemoteCompletionDeferred) as exc:
+        return {} if exc.reason == "reconcile_lock_timeout" else {"collection_error": exc.reason}
+    except Exception as exc:  # noqa: BLE001 — one unreachable remote must not sink the join or its siblings
+        return {"collection_error": type(exc).__name__}
+    if completion is None:
+        return {}
+    if not isinstance(completion, dict):
+        return {"collection_error": "collector_result_invalid"}
+    if completion.get("terminal") is True:
+        # Only the record is authoritative; a terminal answer without its receipt is a discrepancy.
+        return {"collection_error": f"terminal_receipt_unpublished:{completion.get('outcome')}"}
+    if completion.get("status_error") is not None:
+        return {"collection_error": "status_error"}
+    reason = completion.get("reason")
+    if isinstance(reason, str) and reason:
+        return {"collection_error": reason}
+    # Native status timeouts and ambiguous replies can be nonterminal results
+    # with only a summary. Preserve that observation without classing a known
+    # running job as an error or treating this view as a persisted outcome.
+    summary = completion.get("summary")
+    return {"collection_status": summary} if isinstance(summary, str) and summary else {}
+
+
+def _multipass_note_collection_progress(entry: dict, observation: dict[str, str] | None) -> dict:
+    if observation and not entry.get("terminal"):
+        progress = entry.get("progress")
+        entry["progress"] = {**(progress if isinstance(progress, dict) else {}), **observation}
+    return entry
 
 
 def await_offload_passes(
@@ -6121,6 +6374,8 @@ def await_offload_passes(
         Outer bound on the join wait. When the deadline elapses before the mode
         condition is met, ``wait_exhausted`` is True and unfinished passes are
         reported as ``still_running`` (never silently dropped).
+        Collection of bound, finished detached jobs requires at least one
+        second of remaining wait budget; zero only reads.
     mode:
         ``all_complete`` — return when every pass is terminal (or wait exhausts).
         ``first_failure`` — return as soon as any pass terminally fails; siblings
@@ -6141,6 +6396,7 @@ def await_offload_passes(
         requested = list(pass_ids)
     if not requested:
         return core._json_response({"ok": False, "error": "pass_ids is required (one or more pass identifiers)."})
+    requested = [str(pid or "").strip() for pid in requested]
     normalized_mode = str(mode or "all_complete").strip().lower().replace("-", "_")
     if normalized_mode not in ("all_complete", "first_failure"):
         return core._json_response(
@@ -6149,16 +6405,35 @@ def await_offload_passes(
                 "error": "mode must be 'all_complete' or 'first_failure'.",
             }
         )
-    wait_seconds = max(0.0, float(wait_seconds))
+    try:
+        wait_seconds = float(wait_seconds)
+    except (TypeError, ValueError, OverflowError):
+        return core._json_response({"ok": False, "error": "wait_seconds must be a finite number."})
+    if not math.isfinite(wait_seconds):
+        return core._json_response({"ok": False, "error": "wait_seconds must be a finite number."})
+    wait_seconds = max(0.0, wait_seconds)
     paths = _worker_paths()
     offload_pass = _import_orchestration_module("offload_pass")
     state_dir = paths["state_dir"]
     deadline = time.monotonic() + wait_seconds
+    # wait_seconds=0 stays a local snapshot: no remote call and no write.
+    collect = wait_seconds > 0
+    runtime_scope: dict | None = None
+    accepted: dict[str, dict] = {}
+    schedule: dict[str, tuple[float, float]] = {}
+    collection_progress: dict[str, dict[str, str]] = {}
 
-    wake_queued = True
+    wake_queued = collect
     while True:
+        # Every judgement and every answer, exhausted included, reads all records afresh.
         entries = [
-            _multipass_snapshot_one(offload_pass, state_dir, pid, task_ref, wake_queued=wake_queued)
+            _multipass_note_collection_progress(
+                _multipass_snapshot_one(
+                    offload_pass, state_dir, pid, task_ref, wake_queued=wake_queued,
+                    accepted=accepted if collect else None,
+                ),
+                collection_progress.get(pid) if accepted.get(pid) else None,
+            )
             for pid in requested
         ]
         wake_queued = False
@@ -6186,7 +6461,50 @@ def await_offload_passes(
                     "passes": entries,
                 }
             )
-        if time.monotonic() >= deadline:
+        now = time.monotonic()
+        remaining = deadline - now
+        open_count = sum(1 for e in entries if not e.get("terminal"))
+        # Keep the first due time for every newly eligible pass across scans.
+        # A zero retry interval marks a pass with no collection attempt yet.
+        due = [
+            (schedule.setdefault(pid, (now, 0.0))[0], index, pid)
+            for index, (pid, entry) in enumerate(zip(requested, entries))
+            if not entry.get("terminal") and _has_remote_work(entry) and accepted.get(pid, {}).get("invocation_token")
+        ]
+        due = sorted(
+            (item for item in due if item[0] <= now),
+            key=lambda item: (schedule[item[2]][1] > 0.0, item[0], item[1]),
+        )
+        # RES-01: no remote call starts when less of the join deadline is left.
+        if collect and due and remaining >= _MULTIPASS_COLLECT_MIN_REMAINING_SECONDS:
+            if runtime_scope is None:
+                from workbay_orchestrator_mcp.orchestration import offload_queue_intent  # noqa: PLC0415
+
+                runtime_scope = offload_queue_intent.runtime_scope(get_runtime_config())
+            # PERF-11 objective: minimize the longest wait before an eligible pass
+            # gets its first collection attempt (max lateness). Untried passes
+            # precede retries; due time, then request order, break ties. Each call
+            # gets a share of the window, so one slow remote cannot starve its
+            # siblings (RES-03).
+            _, _, pid = due[0]
+            share = max(remaining / max(open_count, 1), _MULTIPASS_COLLECT_MIN_REMAINING_SECONDS)
+            collection_progress[pid] = _multipass_collect_detached(
+                offload_pass,
+                state_dir,
+                paths["workspace_root"],
+                runtime_scope,
+                pid,
+                accepted.get(pid, {}),
+                min(deadline, now + share),
+                deadline,
+            )
+            interval = min(
+                max(2 * schedule[pid][1], _MULTIPASS_COLLECT_INTERVAL_SECONDS),
+                _MULTIPASS_COLLECT_MAX_INTERVAL_SECONDS,
+            )
+            schedule[pid] = (time.monotonic() + interval, interval)
+            continue
+        if now >= deadline:
             return core._json_response(
                 {
                     "ok": True,
@@ -6199,7 +6517,7 @@ def await_offload_passes(
             )
         # Sub-second poll so first_failure can return promptly; single-pass await
         # keeps its coarser 1s cadence unchanged (P4).
-        time.sleep(min(0.1, max(0.05, deadline - time.monotonic())))
+        time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
 
 
 def _list_stale_waves(task_ref: str, state_dir: Path) -> list[dict[str, Any]]:
@@ -6529,6 +6847,7 @@ def dispatch_wave(
             state_dir=state_dir,
             active_probe=_active_probe,
             before_submit=_write_wave_open,
+            require_lane_binding=True,
             contract_reader=load_contract,
         )
     except Exception as exc:  # noqa: BLE001 — surface as structured error (incl. open-write)
@@ -6712,6 +7031,7 @@ def materialize_offload_lane_manifest(
             )
         ),
     ] = None,
+    integration_branch: str | None = None,
 ) -> dict:
     """Patch lane manifest reviewer backend/model/effort/speed/tier pins for offload lanes.
 
@@ -6727,10 +7047,46 @@ def materialize_offload_lane_manifest(
     pin under ``remote_only`` is a validation error naming ``remote_required``
     (never a silent substitution).
     """
+    from workbay_handoff_mcp.shared_schema import connect_handoff_db  # noqa: PLC0415
+
+    from workbay_orchestrator_mcp.orchestration import review_ratchet  # noqa: PLC0415
+    from workbay_orchestrator_mcp.orchestration.lane_manifest import ManifestBudgetExhausted  # noqa: PLC0415
+
     paths = _worker_paths()
     offload_preflight = _import_orchestration_module("offload_preflight")
     offload_profiles = _import_orchestration_module("offload_profiles")
     lane_manifest = _import_orchestration_module("lane_manifest")
+    explicit_integration = integration_branch is not None
+    lane_branch = review_ratchet._short_branch(branch)
+    db_path = paths.get("handoff_db_path")
+    if not explicit_integration and db_path is not None and os.path.lexists(db_path):
+        try:
+            with contextlib.closing(
+                connect_handoff_db(db_path, read_only=True, deadline=time.monotonic() + 0.5)
+            ) as conn:
+                parent = conn.execute(
+                    "SELECT target_branch, status FROM handoff_state WHERE task_ref = ?", (task_ref,)
+                ).fetchone()
+        except (OSError, RuntimeError, sqlite3.Error) as exc:
+            return core._json_response({"ok": False, "outcome": "integration_branch_lookup_failed", "error": str(exc)})
+        if parent is not None and parent["status"] in LIVE_ACTIVE_STATUSES:
+            target = review_ratchet._short_branch(parent["target_branch"])
+            if target and target != lane_branch:
+                integration_branch = parent["target_branch"]
+    selected_integration = review_ratchet._declared_integration({"integration_branch": integration_branch})
+    if integration_branch is not None and (
+        not selected_integration
+        or selected_integration.startswith("refs/")
+        or selected_integration == lane_branch
+    ):
+        return core._json_response(
+            {
+                "ok": False,
+                "outcome": "invalid_integration_branch",
+                "error": f"Expected an integration branch distinct from the lane branch: {integration_branch!r}",
+            }
+        )
+
     repo_root = Path(worktree_path).expanduser().resolve()
     try:
         existing_cfg = lane_manifest.get_lane_config(
@@ -6775,34 +7131,63 @@ def materialize_offload_lane_manifest(
         call_kwargs["preferred_speed"] = preferred_speed
     if preferred_tier is not None:
         call_kwargs["preferred_tier"] = preferred_tier
-    # Import the exception from the canonical package path: the bare-name module
-    # from _import_orchestration_module can be a distinct class object.
-    from workbay_orchestrator_mcp.orchestration.lane_manifest import ManifestBudgetExhausted  # noqa: PLC0415
-
+    integration_write: IntegrationBranchWrite = {}
+    if selected_integration is not None:
+        call_kwargs.update(
+            integration_branch=selected_integration,
+            overwrite_integration_branch=explicit_integration,
+            integration_write=integration_write,
+        )
     try:
         manifest_path = offload_preflight.materialize_offload_lane_manifest(**call_kwargs)
     except ManifestBudgetExhausted as exc:
-        # Typed budget refusal: the manifest is unchanged. Keep the reason and byte counts.
         return core._json_response({"ok": False, "error": str(exc), "outcome": exc.reason, **exc.as_dict()})
     except offload_preflight.OffloadPreflightError as exc:
         payload = {"ok": False, "error": str(exc)}
         if getattr(exc, "outcome", None):
             payload["outcome"] = exc.outcome
         return core._json_response(payload)
+    except (OSError, ValueError) as exc:
+        return core._json_response({"ok": False, "error": str(exc)})
     cfg = lane_manifest.get_lane_config(task_ref, lane_id, orchestrator_root=str(paths["workspace_root"])) or {}
-    return core._json_response(
-        {
-            "ok": True,
-            "task_ref": task_ref,
-            "lane_id": lane_id,
-            "manifest_path": str(manifest_path),
-            "preferred_backend": cfg.get("preferred_backend"),
-            "preferred_model": cfg.get("preferred_model"),
-            "preferred_reasoning_effort": cfg.get("preferred_reasoning_effort"),
-            "preferred_speed": cfg.get("preferred_speed"),
-            "preferred_tier": cfg.get("preferred_tier"),
-        }
-    )
+    payload = {
+        "ok": True,
+        "task_ref": task_ref,
+        "lane_id": lane_id,
+        "manifest_path": str(manifest_path),
+        "preferred_backend": cfg.get("preferred_backend"),
+        "preferred_model": cfg.get("preferred_model"),
+        "preferred_reasoning_effort": cfg.get("preferred_reasoning_effort"),
+        "preferred_speed": cfg.get("preferred_speed"),
+        "preferred_tier": cfg.get("preferred_tier"),
+    }
+    if selected_integration is not None:
+        payload["integration_branch"] = integration_write["branch"]
+        previous_integration = integration_write["previous_branch"]
+        if (
+            not explicit_integration
+            and integration_write["manifest_existed"]
+            and review_ratchet._short_branch(previous_integration) != selected_integration
+        ):
+            if previous_integration is None:
+                message = (
+                    f"Inherited integration_branch {selected_integration!r} for task {task_ref!r}. "
+                    "Its manifest had no declaration."
+                )
+            else:
+                message = (
+                    f"Task {task_ref!r} targets {selected_integration!r} and its manifest declares "
+                    f"{previous_integration!r}. Pass integration_branch explicitly to correct the manifest before dispatch."
+                )
+            warning = {
+                "kind": "integration_branch_mismatch",
+                "target_branch": selected_integration,
+                "manifest_integration_branch": previous_integration,
+                "message": message,
+            }
+            _logger.warning("%s: %s", warning["kind"], message)
+            payload["warnings"] = [warning]
+    return core._json_response(payload)
 
 
 def materialize_offload_manifest(
@@ -6832,6 +7217,7 @@ def materialize_offload_manifest(
             )
         ),
     ] = None,
+    integration_branch: str | None = None,
 ) -> dict:
     """Write or patch routing pins in an offload lane manifest."""
     return materialize_offload_lane_manifest(
@@ -6844,6 +7230,7 @@ def materialize_offload_manifest(
         preferred_reasoning_effort=preferred_reasoning_effort,
         preferred_speed=preferred_speed,
         preferred_tier=preferred_tier,
+        **({"integration_branch": integration_branch} if integration_branch is not None else {}),
     )
 
 

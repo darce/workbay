@@ -17,6 +17,7 @@ import base64
 import hashlib
 import json
 import logging
+import math
 import os
 import pwd
 import re
@@ -939,29 +940,669 @@ def _subject_ref(branch: object) -> str | None:
     return _canonical_branch_ref(branch.removeprefix("refs/heads/"))[0]
 
 
+def _valid_provider_error_value(value, *, depth: int) -> bool:
+    if value is None or isinstance(value, bool):
+        return True
+    if isinstance(value, int):
+        return True
+    if isinstance(value, float):
+        return math.isfinite(value)
+    if isinstance(value, str):
+        return True
+    if depth >= 4:
+        return False
+    if isinstance(value, list):
+        return all(_valid_provider_error_value(item, depth=depth + 1) for item in value)
+    if isinstance(value, dict):
+        return bool(value) and all(
+            isinstance(key, str) and bool(key) and _valid_provider_error_value(item, depth=depth + 1)
+            for key, item in value.items()
+        )
+    return False
+
+
+def _valid_provider_error_code(value) -> bool:
+    """Validate historical string or structured Codex provider error_code diagnostics."""
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return bool(value)
+    if isinstance(value, dict):
+        return _valid_provider_error_value(value, depth=0)
+    return False
+
+
+def _valid_unjudged_gate_evidence(
+    evidence: object, dispatch_id: object, *, pass_id: str | None = None
+) -> bool:
+    """Validate ``workbay/attached-unjudged-gate@1`` evidence emitted by ``_attached_unjudged``."""
+    from .review_cycle_ledger import _SHA256
+
+    if not isinstance(evidence, dict) or not isinstance(dispatch_id, str) or not dispatch_id:
+        return False
+    expected_keys = {
+        "schema",
+        "dispatch_id",
+        "invocation_token",
+        "managed_identity",
+        "transfer_token_sha256",
+        "pass_sha256",
+        "receipt_sha256",
+        "stream_sha256",
+        "spec_sha256",
+    }
+    if evidence.keys() != expected_keys or evidence.get("schema") != "workbay/attached-unjudged-gate@1":
+        return False
+    if evidence.get("dispatch_id") != dispatch_id:
+        return False
+    inv_token = evidence.get("invocation_token")
+    if not isinstance(inv_token, str) or re.fullmatch(r"[0-9a-f]{32}", inv_token) is None:
+        return False
+    managed = evidence.get("managed_identity")
+    if (
+        not isinstance(managed, dict)
+        or managed.keys() != {"task_ref", "lane_id", "pass_id", "worktree_path"}
+        or not all(isinstance(managed[key], str) and managed[key] for key in managed)
+        or re.fullmatch(r"[A-Za-z0-9_.-]+", managed["pass_id"]) is None
+        or (pass_id is not None and managed["pass_id"] == pass_id)
+    ):
+        return False
+    return all(
+        isinstance(evidence.get(key), str) and _SHA256.fullmatch(evidence[key]) is not None
+        for key in ("transfer_token_sha256", "pass_sha256", "receipt_sha256", "stream_sha256", "spec_sha256")
+    )
+
+
+def _valid_abandoned_gate_evidence(evidence: object) -> bool:
+    """Validate ``workbay/gate-abandoned-no-verdict@1`` evidence emitted by ``_unharvested_gate``."""
+    from workbay_handoff_mcp.enums import TERMINAL_LANE_STATUSES
+
+    from .offload_pass import _TERMINAL_NON_DONE_PASS_STATUSES
+    from .review_cycle_ledger import _SHA256
+    from .review_cycle_terminal_recovery import _GATE_ABANDON_SCHEMA
+
+    if (
+        not isinstance(evidence, dict)
+        or evidence.keys() != {"schema", "receipt_sha256", "pass_evidence"}
+        or evidence.get("schema") != _GATE_ABANDON_SCHEMA
+        or not isinstance(evidence.get("receipt_sha256"), str)
+        or _SHA256.fullmatch(evidence["receipt_sha256"]) is None
+    ):
+        return False
+    pass_ev = evidence.get("pass_evidence")
+    if not isinstance(pass_ev, dict):
+        return False
+    lane = pass_ev.get("issuing_lane")
+    if not isinstance(lane, dict):
+        return False
+    base_lane_keys = {"id", "identity_seq", "task_ref", "lane_id", "branch", "worktree_path"}
+    id_seq = lane.get("identity_seq")
+    base_lane_ok = (
+        type(lane.get("id")) is int
+        and lane["id"] > 0
+        and (id_seq is None or (type(id_seq) is int and id_seq >= 0))
+        and all(
+            isinstance(lane.get(key), str) and lane[key]
+            for key in ("task_ref", "lane_id", "branch", "worktree_path")
+        )
+    )
+    if not base_lane_ok:
+        return False
+    state = pass_ev.get("state")
+    if state == "terminal":
+        status = pass_ev.get("status")
+        return (
+            pass_ev.keys() == {"state", "status", "sha256", "issuing_lane"}
+            and lane.keys() == base_lane_keys
+            and isinstance(status, str)
+            and (status == "done" or status in _TERMINAL_NON_DONE_PASS_STATUSES)
+            and isinstance(pass_ev.get("sha256"), str)
+            and _SHA256.fullmatch(pass_ev["sha256"]) is not None
+        )
+    if state == "absent":
+        lane_status = lane.get("status")
+        return (
+            pass_ev.keys() == {"state", "issuing_lane"}
+            and lane.keys() == (base_lane_keys | {"status", "cycle_epoch"})
+            and isinstance(lane_status, str)
+            and lane_status in TERMINAL_LANE_STATUSES
+            and type(lane.get("cycle_epoch")) is int
+            and lane["cycle_epoch"] >= 0
+        )
+    return False
+
+
+def _valid_ledger_settlement_row(row: dict, sequence: int, *, pass_id: str | None = None) -> bool:
+    """Verify one reserved ledger row's terminal settlement matches a shipped producer.
+
+    Covers ReviewCycleLedger.settle, import_legacy_sources, settle_unjudged,
+    and review_cycle_terminal_recovery (terminal/source/stranded/gate_abandon).
+    """
+    from .pass_outcome_class import PassOutcomeClass
+    from .review_cycle_ledger import KINDS, LEGACY_PRODUCER, _legacy_order
+
+    kind = row.get("kind")
+    if row.get("decision") != "reserved" or not isinstance(kind, str) or kind not in KINDS:
+        return False
+    settled = row.get("settled_sequence")
+    completion = row.get("completion")
+    if type(settled) is not int or not 0 < settled <= sequence or not isinstance(completion, dict):
+        return False
+    if "legacy_source" in row:
+        legacy = row["legacy_source"]
+        record = legacy.get("record") if isinstance(legacy, dict) else None
+        return (
+            kind == "implement"
+            and row.get("settlement_status") == "settled"
+            and row.get("outcome_class") == PassOutcomeClass.VERDICT.value
+            and "provider_refusal" not in row
+            and "round_charged" not in row
+            and isinstance(legacy, dict)
+            and legacy.get("producer") == LEGACY_PRODUCER
+            and _legacy_order(record, row.get("subject_branch")) is not None
+            and record["dispatch_id"] == row.get("dispatch_id")
+            and (pass_id is None or record["pass_id"] != pass_id)
+            and completion
+            == {
+                "outcome": record["outcome"],
+                "refusal_reason": record.get("refusal_reason"),
+                "blocking_ids": [],
+                "blocking_fingerprints": [],
+            }
+        )
+    if _settled_review_row(
+        row,
+        sequence,
+        allow_gate_evidence=(kind == "gate"),
+        check_chronology=False,
+    ):
+        return True
+    if (
+        kind != "gate"
+        or row.get("settlement_status") != "settled"
+        or row.get("outcome_class") != PassOutcomeClass.VERDICT.value
+        or "provider_refusal" in row
+        or "round_charged" in row
+    ):
+        return False
+    base_unjudged = (
+        completion.get("refusal_reason") is None
+        and completion.get("blocking_ids") == []
+        and completion.get("blocking_fingerprints") == []
+        and completion.get("judgment") == "incomplete"
+        and completion.get("usage") == "UNKNOWN"
+    )
+    if not base_unjudged:
+        return False
+    unjudged_keys = {
+        "outcome", "refusal_reason", "blocking_ids", "blocking_fingerprints", "judgment", "usage", "evidence",
+    }
+    if completion.keys() == unjudged_keys and completion.get("outcome") == "review_incomplete":
+        return _valid_unjudged_gate_evidence(completion.get("evidence"), row.get("dispatch_id"), pass_id=pass_id)
+    return (
+        completion.keys() == (unjudged_keys | {"merge_approval"})
+        and completion.get("outcome") == "gate_abandoned_no_verdict"
+        and completion.get("merge_approval") is False
+        and _valid_abandoned_gate_evidence(completion.get("evidence"))
+    )
+
+
+def _valid_ledger_chronology(data: dict | None, *, pass_id: str | None = None) -> bool:
+    """Verify ledger-wide settlement chronology and every judged gate status in one pass.
+
+    Phase 1 validates every row's structural terminal/pending state, every holder release,
+    every correction, and exact bijection across sequences 1..sequence.
+    Phase 2 replays events in ascending sequence order per subject (matching
+    ReviewCycleLedger.settle), enforcing ``settlement_status == ("cycle_budget_stop" if
+    repeated else "settled")`` on every judged gate across every subject without recursion
+    (ARCH-13 / SECD-03 / SECD-05).
+    """
+    from collections import defaultdict
+
+    from .pass_outcome_class import PassOutcomeClass
+    from .review_cycle_ledger import _gate_overlap, _valid_correction, _valid_holder_release
+
+    if not isinstance(data, dict) or not isinstance(data.get("rows"), dict):
+        return False
+    rows = data["rows"]
+    sequence = data.get("sequence")
+    if type(sequence) is not int or sequence < 0:
+        return False
+
+    # Phase 1: structural validation of every row, release, and correction + exact sequence bijection.
+    events_by_seq: dict[int, tuple[str, dict]] = {}
+    for other_id, other in rows.items():
+        if not isinstance(other, dict) or not isinstance(other_id, str) or other.get("dispatch_id") != other_id:
+            return False
+        has_settlement = (
+            other.get("settled_sequence") is not None
+            or other.get("completion") is not None
+            or other.get("settlement_status") is not None
+        )
+        if other.get("decision") != "reserved":
+            if has_settlement or other.get("outcome_class") != PassOutcomeClass.PENDING.value:
+                return False
+            continue
+        if not has_settlement:
+            if other.get("outcome_class") != PassOutcomeClass.PENDING.value:
+                return False
+            continue
+        if not _valid_ledger_settlement_row(other, sequence, pass_id=pass_id):
+            return False
+        other_seq = other["settled_sequence"]
+        if other_seq in events_by_seq:
+            return False
+        events_by_seq[other_seq] = ("row", other)
+
+    if "holder_releases" in data:
+        releases = data["holder_releases"]
+        if not isinstance(releases, list):
+            return False
+        prev_rel = 0
+        released_ids: set[str] = set()
+        for rel in releases:
+            if not _valid_holder_release(rel, data) or released_ids.intersection(rel["dispatch_ids"]):
+                return False
+            rel_seq = rel["recorded_sequence"]
+            if not prev_rel < rel_seq <= sequence or rel_seq in events_by_seq:
+                return False
+            events_by_seq[rel_seq] = ("release", rel)
+            released_ids.update(rel["dispatch_ids"])
+            prev_rel = rel_seq
+
+    if "corrections" in data:
+        corrections = data["corrections"]
+        if not isinstance(corrections, list):
+            return False
+        prev_corr = 0
+        seen_corr_targets: set[str] = set()
+        for event in corrections:
+            if not isinstance(event, dict):
+                return False
+            rec_seq = event.get("recorded_sequence")
+            target_id = event.get("dispatch_id")
+            if (
+                type(rec_seq) is not int
+                or not prev_corr < rec_seq <= sequence
+                or rec_seq in events_by_seq
+                or not isinstance(target_id, str)
+                or target_id in seen_corr_targets
+                or target_id not in rows
+                or not _valid_correction(event, rows[target_id])
+            ):
+                return False
+            target_settled = rows[target_id].get("settled_sequence")
+            if type(target_settled) is not int or not 0 < target_settled < rec_seq:
+                return False
+            events_by_seq[rec_seq] = ("correction", event)
+            seen_corr_targets.add(target_id)
+            prev_corr = rec_seq
+
+    if len(events_by_seq) != sequence:
+        return False
+
+    # Phase 2: single-pass chronological replay across all subjects in sequence order.
+    active_fixes: dict[str, set[str]] = defaultdict(set)
+    last_gate: dict[str, tuple[dict, int]] = {}
+    for seq in range(1, sequence + 1):
+        event_kind, item = events_by_seq[seq]
+        if event_kind == "correction":
+            active_fixes[item["subject_branch"]].discard(item["dispatch_id"])
+            continue
+        if event_kind != "row" or item["outcome_class"] != PassOutcomeClass.VERDICT.value:
+            continue
+        subj = item["subject_branch"]
+        if item["kind"] == "implement":
+            active_fixes[subj].add(item["dispatch_id"])
+        elif (
+            item["kind"] == "gate"
+            and "provider_refusal" not in item
+            and item["completion"].get("judgment") != "incomplete"
+        ):
+            fix_count = len(active_fixes[subj])
+            previous = last_gate.get(subj)
+            repeated = (
+                previous is not None
+                and fix_count > previous[1]
+                and _gate_overlap(previous[0], item["completion"])[0] > 0
+            )
+            expected_status = "cycle_budget_stop" if repeated else "settled"
+            if item["settlement_status"] != expected_status:
+                return False
+            last_gate[subj] = (item["completion"], fix_count)
+    return True
+
+
+def _settled_review_row(
+    row,
+    sequence,
+    *,
+    allow_gate_evidence: bool = False,
+    expected_reviewed_head: str | None = None,
+    data: dict | None = None,
+    check_chronology: bool = True,
+    pass_id: str | None = None,
+) -> bool:
+    from .pass_outcome_class import PassOutcomeClass, classify_pass_outcome
+    from .review_cycle_ledger import _GIT_ID, PROVIDER_REFUSAL_FREE_ATTEMPTS
+
+    settlement_status = row.get("settlement_status")
+    allowed_statuses = ("settled", "cycle_budget_stop") if allow_gate_evidence else ("settled",)
+    settled = row.get("settled_sequence")
+    completion = row.get("completion")
+    # The ledger tracks settlement and issuance order with independent counters.
+    if (
+        not isinstance(settlement_status, str)
+        or settlement_status not in allowed_statuses
+        or type(sequence) is not int
+        or type(settled) is not int
+        or not 0 < settled <= sequence
+        or not isinstance(completion, dict)
+    ):
+        return False
+
+    required = {"outcome", "refusal_reason", "blocking_ids", "blocking_fingerprints"}
+    gate_fp_keys = (
+        "in_remediation_hunk_fingerprints",
+        "escape_hatch_fingerprints",
+        "unanchored_fingerprints",
+    )
+    optional = {"legacy_blocking_fingerprints"}
+    if allow_gate_evidence:
+        optional |= set(gate_fp_keys) | {"reviewed_head"}
+    if completion.keys() - optional != required:
+        return False
+    outcome, refusal_reason = completion["outcome"], completion["refusal_reason"]
+    if not isinstance(outcome, str) or not outcome or (
+        refusal_reason is not None and (not isinstance(refusal_reason, str) or not refusal_reason)
+    ):
+        return False
+    blocking_ids, fingerprints = completion["blocking_ids"], completion["blocking_fingerprints"]
+    if bool(blocking_ids) != bool(fingerprints) or not all(
+        isinstance(values, list) and all(isinstance(value, str) and value for value in values)
+        for values in (blocking_ids, fingerprints)
+    ):
+        return False
+    if "legacy_blocking_fingerprints" in completion:
+        legacy = completion["legacy_blocking_fingerprints"]
+        # The ledger deduplicates the two fingerprint lists independently.
+        if (
+            not isinstance(legacy, list)
+            or bool(legacy) != bool(fingerprints)
+            or not all(isinstance(value, str) and value for value in legacy)
+        ):
+            return False
+    if allow_gate_evidence:
+        blocking_set = set(fingerprints)
+        for key in gate_fp_keys:
+            if key not in completion:
+                continue
+            values = completion[key]
+            if (
+                not isinstance(values, list)
+                or not values
+                or not all(isinstance(value, str) and value in blocking_set for value in values)
+                or values != sorted(set(values))
+            ):
+                return False
+        if "reviewed_head" in completion:
+            reviewed_head = completion["reviewed_head"]
+            if (
+                not isinstance(reviewed_head, str)
+                or _GIT_ID.fullmatch(reviewed_head) is None
+                or (expected_reviewed_head is not None and reviewed_head != expected_reviewed_head)
+            ):
+                return False
+        elif outcome == "completed" and expected_reviewed_head is not None:
+            return False
+
+    # The ledger persists a charged error when the proven provider refusal bound is exhausted.
+    if "provider_refusal" in row:
+        provider = row["provider_refusal"]
+        if not isinstance(provider, dict) or provider.keys() != {
+            "attempt", "free_attempts", "free_remaining", "bound_exhausted", "retry_after_seconds",
+            "message", "stream_sha256", "http_status", "error_code", "request_id", "note",
+        }:
+            return False
+        attempt = provider["attempt"]
+        free_attempts = provider["free_attempts"]
+        if (
+            type(attempt) is not int or attempt < 1
+            or type(free_attempts) is not int or free_attempts != PROVIDER_REFUSAL_FREE_ATTEMPTS
+        ):
+            return False
+
+        free_remaining = provider["free_remaining"]
+        exhausted = provider["bound_exhausted"]
+        retry_after = provider["retry_after_seconds"]
+        # The delay reaches its cap at attempt four. Bound the exponent before computing it.
+        expected_retry_after = min(120 * 2 ** min(attempt - 1, 3), 900)
+        if (
+            type(free_remaining) is not int or free_remaining != max(0, free_attempts - attempt)
+            or exhausted is not (attempt > free_attempts)
+            or row.get("round_charged") is not exhausted
+            or type(retry_after) is not int or retry_after != expected_retry_after
+        ):
+            return False
+
+        stream_sha256 = provider["stream_sha256"]
+        http_status = provider["http_status"]
+        request_id = provider["request_id"]
+        if (
+            not all(isinstance(value, str) and value for value in (provider["message"], provider["note"]))
+            or not isinstance(stream_sha256, str)
+            or re.fullmatch("[0-9a-f]{64}", stream_sha256) is None
+            or (http_status is not None and (type(http_status) is not int or not 100 <= http_status <= 599))
+            or not _valid_provider_error_code(provider["error_code"])
+            or (request_id is not None and (not isinstance(request_id, str) or not request_id))
+        ):
+            return False
+        expected = ("error", None) if exhausted else ("dispatch_refused", "provider_model_refused")
+        if (outcome, refusal_reason) != expected:
+            return False
+    elif refusal_reason == "provider_model_refused" or "round_charged" in row:
+        return False
+
+    # Attribution requires a terminal outcome even when a refusal reason overrides its class.
+    classification = classify_pass_outcome(outcome, refusal_reason=refusal_reason)
+    if (
+        classification is PassOutcomeClass.PENDING
+        or classify_pass_outcome(outcome) is PassOutcomeClass.PENDING
+        or row.get("outcome_class") != classification.value
+    ):
+        return False
+    if settlement_status == "cycle_budget_stop":
+        # ReviewCycleLedger.settle emits cycle_budget_stop solely for repeated-blocker gate verdicts
+        # after an intervening fix pass.
+        if not (
+            row.get("kind") == "gate"
+            and "provider_refusal" not in row
+            and bool(blocking_ids)
+            and classification is PassOutcomeClass.VERDICT
+        ):
+            return False
+    if check_chronology and (allow_gate_evidence or settlement_status == "cycle_budget_stop"):
+        if data is None or not _valid_ledger_chronology(data, pass_id=pass_id):
+            return False
+    return True
+
+
+def _attributed_shell_review(
+    receipt, row, data, ref, *, check_chronology: bool = True, pass_id: str | None = None
+) -> bool:
+    """Attribute a settled raw-shell gate/analysis review on the same subject.
+
+    Raw shell reviews (``shell_reserve`` without an engine transfer token) stamp
+    ``settlement_owner="shell"`` and never carry ``managed_identity``. Only
+    settled ``transport_started`` ``gate`` or ``analysis`` reviews with
+    authenticated source/scope metadata (and, whenever an exit-7 or non-provider
+    ``dispatch_refused`` observation is present, an authoritative
+    ``execution_preflight`` refusal proof matching the terminal infra_stop row)
+    qualify here; ``implement``, unsettled rows, and engine/adapter/caller
+    receipts without ``managed_identity`` stay fail-closed (SECD-05).
+    """
+    from .pass_outcome_class import PassOutcomeClass
+    from .review_cycle_dispatch import _native_pre_model_reason
+    from .review_cycle_ledger import _GIT_ID
+    from .transport_ref import is_transport_ref
+
+    sequence = data.get("sequence")
+    if (
+        receipt is None
+        or receipt.get("settlement_owner") != "shell"
+        or not isinstance(row.get("kind"), str)
+        or row["kind"] not in ("gate", "analysis")
+        or receipt.get("state") != "transport_started"
+        or any(
+            key in receipt
+            for key in (
+                "managed_identity",
+                "managed_source",
+                "adapter_pre_dispatch_refusal",
+            )
+        )
+    ):
+        return False
+    source_branch = receipt.get("source_branch")
+    source_head = receipt.get("source_head")
+    source_tree = receipt.get("source_tree")
+    if (
+        _subject_ref(source_branch) is None
+        or not isinstance(source_head, str)
+        or _GIT_ID.fullmatch(source_head) is None
+        or not isinstance(source_tree, str)
+        or _GIT_ID.fullmatch(source_tree) is None
+    ):
+        return False
+    if "native_dispatch" in receipt:
+        native = receipt["native_dispatch"]
+        if not isinstance(native, dict) or set(native) != {"dispatch_nonce", "dispatch_ref"}:
+            return False
+        nonce, dispatch_ref = native["dispatch_nonce"], native["dispatch_ref"]
+        if (
+            not isinstance(nonce, str)
+            or re.fullmatch(r"[0-9]+-[0-9a-f]{16}", nonce) is None
+            or not isinstance(dispatch_ref, str)
+            or not is_transport_ref(dispatch_ref, nonce)
+        ):
+            return False
+    native_completion = receipt.get("native_completion")
+    completion = row.get("completion")
+    requires_preflight_proof = (
+        "native_pre_model_refusal" in receipt
+        or (
+            isinstance(native_completion, dict)
+            and native_completion.get("rc") == "7"
+            and native_completion.get("outcome") == "dispatch_refused"
+        )
+        or (
+            isinstance(completion, dict)
+            and completion.get("outcome") == "dispatch_refused"
+            and "provider_refusal" not in row
+        )
+    )
+    if requires_preflight_proof:
+        proof = receipt.get("native_pre_model_refusal")
+        if (
+            not isinstance(proof, dict)
+            or proof.get("phase") != "execution_preflight"
+            or _native_pre_model_reason(receipt, proof) != "native_execution_preflight_refused"
+            or row.get("settlement_status") != "settled"
+            or row.get("outcome_class") != PassOutcomeClass.INFRA_STOP.value
+            or "provider_refusal" in row
+            or completion
+            != {
+                "outcome": "dispatch_refused",
+                "refusal_reason": None,
+                "blocking_ids": [],
+                "blocking_fingerprints": [],
+            }
+        ):
+            return False
+    if row.get("kind") == "gate":
+        scope = receipt.get("source_review_scope")
+        expected_scope_keys = {
+            "schema_version",
+            "task_ref",
+            "lane_id",
+            "source_branch",
+            "review_cycle_subject_branch",
+            "integration_branch",
+            "base_sha",
+            "tip_sha",
+            "source_tree",
+        }
+        if (
+            not isinstance(scope, dict)
+            or set(scope) != expected_scope_keys
+            or type(scope.get("schema_version")) is not int
+            or scope["schema_version"] != 1
+            or not all(
+                isinstance(scope.get(key), str) and scope[key].strip()
+                for key in ("task_ref", "lane_id", "integration_branch")
+            )
+            or not isinstance(scope.get("base_sha"), str)
+            or _GIT_ID.fullmatch(scope["base_sha"]) is None
+            or _subject_ref(scope.get("review_cycle_subject_branch")) != ref
+            or scope.get("source_branch") != source_branch
+            or scope.get("tip_sha") != source_head
+            or scope.get("source_tree") != source_tree
+        ):
+            return False
+        return _settled_review_row(
+            row,
+            sequence,
+            allow_gate_evidence=True,
+            expected_reviewed_head=source_head,
+            data=data,
+            check_chronology=check_chronology,
+            pass_id=pass_id,
+        )
+    return "source_review_scope" not in receipt and _settled_review_row(
+        row, sequence, data=data, check_chronology=False, pass_id=pass_id
+    )
+
+
 def _require_attributed_reservations(data, dispatches, pass_id, reason, *, subject_refs):
+    from .pass_outcome_class import PassOutcomeClass
     from .review_cycle_ledger import KINDS, LEGACY_PRODUCER, _legacy_order
 
     rows = data["rows"]
     _require(dispatches.keys() <= rows.keys(), reason)
+    shell_gate_attributed = False
     for dispatch_id, row in rows.items():
         branch = row.get("subject_branch")
         ref = _subject_ref(branch)
+        kind = row.get("kind")
         _require(
             dispatch_id
             and dispatch_id != pass_id
             and row.get("dispatch_id") == dispatch_id
             and ref is not None
-            and row.get("kind") in KINDS
+            and isinstance(kind, str)
+            and kind in KINDS
             and row.get("activated_at") == data["activated_at"],
             reason,
         )
+        # Attached-unjudged gate evidence embeds managed_identity.pass_id even when
+        # the separate dispatch receipt is absent; exclude the candidate pass unconditionally.
+        completion = row.get("completion")
+        if isinstance(completion, dict):
+            ev = completion.get("evidence")
+            ev_managed = ev.get("managed_identity") if isinstance(ev, dict) else None
+            if isinstance(ev_managed, dict):
+                _require(ev_managed.get("pass_id") != pass_id, reason)
         receipt = dispatches.get(dispatch_id)
         legacy = row.get("legacy_source")
-        if row.get("decision") != "reserved":
+        decision_val = row.get("decision")
+        if decision_val != "reserved":
             _require(
-                row.get("decision") in ("approval_required", "ledger_hold", "cycle_budget_stop", "review_budget_exhausted")
+                isinstance(decision_val, str)
+                and decision_val in ("approval_required", "ledger_hold", "cycle_budget_stop", "review_budget_exhausted")
                 and row.get("completion") is None
+                and row.get("settled_sequence") is None
+                and row.get("settlement_status") is None
+                and row.get("outcome_class") == PassOutcomeClass.PENDING.value
                 and legacy is None
                 and receipt is None,
                 reason,
@@ -981,9 +1622,19 @@ def _require_attributed_reservations(data, dispatches, pass_id, reason, *, subje
             continue
 
         # The engine can commit a reservation before publishing its pass binding.
-        # That gap is ambiguous for every subject this pass could have charged.
+        # That gap is ambiguous for every subject this pass could have charged,
+        # except a settled raw-shell gate/analysis review which never carries
+        # managed_identity.
         if ref in subject_refs:
-            _require(receipt is not None and "managed_identity" in receipt, reason)
+            if receipt is None:
+                raise NonexecutionHold(reason)
+            if "managed_identity" not in receipt:
+                _require(
+                    _attributed_shell_review(receipt, row, data, ref, check_chronology=False, pass_id=pass_id),
+                    reason,
+                )
+                if kind == "gate":
+                    shell_gate_attributed = True
         if receipt is None:
             continue
 
@@ -992,10 +1643,23 @@ def _require_attributed_reservations(data, dispatches, pass_id, reason, *, subje
         identity_keys = ("dispatch_id", "subject_branch", "kind")
         stable_keys = (*identity_keys, "decision", "activated_at", "issued_sequence")
         token = receipt.get("token")
+        # Only attribute completed, unrelated caller-settled analysis here.
+        # This is read-only and grants no authority to settle or dispatch.
+        unrelated_analysis = (
+            receipt.get("settlement_owner") == "caller"
+            and kind == "analysis"
+            and ref not in subject_refs
+            and receipt.get("state") == "prepared"
+            and set(receipt) == {"decision", "identity", "settlement_owner", "state", "threat_model_pin", "token"}
+            and _settled_review_row(row, data.get("sequence"), check_chronology=False, pass_id=pass_id)
+        )
+        state_val = receipt.get("state")
+        owner_val = receipt.get("settlement_owner")
         _require(
             receipt["identity"] == {key: row[key] for key in identity_keys}
-            and receipt.get("state") in ("prepared", "transport_started")
-            and receipt.get("settlement_owner") in ("engine", "adapter", "shell")
+            and isinstance(state_val, str)
+            and state_val in ("prepared", "transport_started")
+            and (unrelated_analysis or (isinstance(owner_val, str) and owner_val in ("engine", "adapter", "shell")))
             and isinstance(token, str)
             and re.fullmatch("[0-9a-f]{48}", token)
             and isinstance(reserved, dict)
@@ -1004,10 +1668,16 @@ def _require_attributed_reservations(data, dispatches, pass_id, reason, *, subje
             == _encoded({key: row[key] for key in stable_keys if key in row}),
             reason,
         )
+    if shell_gate_attributed:
+        _require(_valid_ledger_chronology(data, pass_id=pass_id), reason)
 
 
 def _require_no_host_execution_artifacts(repo, state_dir, pass_id, reason, *, subject_branch=None):
-    """A host reservation, dispatch or job disconfirms pass-level recovery."""
+    """A host reservation, dispatch or job disconfirms pass-level recovery.
+
+    Returns a digest of every record validated here. Producers only add records
+    and fields, so two equal digests mean no record changed between the reads.
+    """
     from .lane_lifecycle_contracts import job_id_for
     from .remote_job_ledger import RemoteJobLedgerError, plan_review_failure
     from .review_cycle_dispatch import trusted_policy
@@ -1019,6 +1689,7 @@ def _require_no_host_execution_artifacts(repo, state_dir, pass_id, reason, *, su
     host = authority(repo)
     dispatches = {}
     dispatch_locks = set()
+    jobs = {}
     for name, dispatch in _host_json_records(host / "review_cycle_dispatch", reason, include_locks=True):
         if dispatch is None:
             dispatch_locks.add(name)
@@ -1118,6 +1789,10 @@ def _require_no_host_execution_artifacts(repo, state_dir, pass_id, reason, *, su
             plan_review_failure(job)
         except (RemoteJobLedgerError, KeyError, TypeError) as exc:
             raise NonexecutionHold("nonexecution_identity_conflict") from exc
+        jobs[name] = job
+
+    def revision(ledger_raw):
+        return _sha(_encoded([dispatches, sorted(dispatch_locks), jobs, ledger_raw and _sha(ledger_raw)]))
 
     # Prepare can commit the reservation before publishing the dispatch receipt.
     # Durable producer locks distinguish that interrupted state from fresh absence.
@@ -1127,7 +1802,7 @@ def _require_no_host_execution_artifacts(repo, state_dir, pass_id, reason, *, su
             not dispatches and not dispatch_locks and not _entry_exists(ledger.with_name(ledger.name + ".lock")),
             reason,
         )
-        return
+        return revision(None)
     ledger_raw = _history_ledger_bytes(ledger, reason)
     try:
         data = _decode_history_ledger(
@@ -1136,6 +1811,7 @@ def _require_no_host_execution_artifacts(repo, state_dir, pass_id, reason, *, su
     except (DispositionHold, _Hold, RecursionError) as exc:
         raise NonexecutionHold(reason) from exc
     _require_attributed_reservations(data, dispatches, pass_id, reason, subject_refs=subject_refs)
+    return revision(ledger_raw)
 
 
 def _validate_superseded_invocations(prior, pass_id, current_token, reason):
@@ -1233,11 +1909,173 @@ def _legacy_attestation_bytes(repo, identity, expected_sha256=None):
         raise NonexecutionHold(str(exc)) from exc
 
 
-def _attestation_subject(repo, state_dir, pass_id, state, raw, constructor):
+def _sealed_wave_source(repo, state_dir, state, worktree, head, sealed_branch):
+    """Corroborate a committed recovery whose lane worktree has been retired.
+
+    The branch was observed when the operator signed, and only the protected
+    recovery receipt still names it. Retained registration history and the
+    immutable Git objects must agree with it independently. Every other identity
+    field is rebuilt from the pass record, so a receipt never proves itself.
+    New attestations never reach this: they need the live worktree.
+
+    Returns the source tree and the registry revision that proved it. The
+    identity counter only grows: every insert and every path or branch change
+    advances it, and the lane's epoch advances on every status change. Two
+    equal revisions therefore mean ownership held at every moment between them,
+    even against a change that was undone.
+    """
+    from workbay_handoff_mcp import RuntimeConfig
+    from workbay_handoff_mcp.enums import TERMINAL_LANE_STATUSES
+    from workbay_handoff_mcp.import_export import registration_history
+    from workbay_handoff_mcp.lanes_recording import _lanes_naming_branch, _normalize_branch_lookup_name
+    from workbay_handoff_mcp.shared_schema import connect_handoff_db
+
+    reason = "nonexecution_sealed_source_unproven"
+    # The registry's own spelling rule: heads, remotes and short names agree.
+    branch_name = _normalize_branch_lookup_name(sealed_branch)
+    try:
+        config = RuntimeConfig.for_repo(repo)
+        _require(config.state_dir.resolve(strict=True) == state_dir.resolve(strict=True), reason)
+        if branch_name is None:
+            raise NonexecutionHold(reason)
+        # A record without a task would read every task's registrations.
+        owner = (state["task_ref"], state["lane_id"])
+        _require(all(isinstance(value, str) and value for value in owner), reason)
+        # One read transaction: history and every task's current rows are the
+        # same committed state, so a lane cannot move between the two reads.
+        with closing(connect_handoff_db(config.db_path, read_only=True)) as conn:
+            conn.execute("BEGIN")
+            history = registration_history(conn, state["task_ref"])
+            current = _lanes_naming_branch(conn, branch_name)
+            counter = conn.execute("SELECT value FROM worktree_lanes_identity_seq_counter WHERE id = 1").fetchone()
+        _require(counter is not None, reason)
+        # Any other registration of this lane or branch leaves ownership open.
+        rows = [
+            row
+            for row in history
+            if row["lane_id"] == state["lane_id"] or _normalize_branch_lookup_name(row["branch"]) == branch_name
+        ]
+        _require(len(rows) == 1, reason)
+        row = rows[0]
+        _require(
+            (row["task_ref"], row["lane_id"], row["branch"]) == (*owner, sealed_branch)
+            and row["status"] in TERMINAL_LANE_STATUSES
+            and Path(row["worktree_path"]).resolve() == Path(worktree),
+            reason,
+        )
+        # No other task may name the branch, even through a registry correction.
+        _require([item["id"] for item in current] == ([] if row.get("_archived") else [row["id"]]), reason)
+        commit = _subject_probe(
+            repo, "--no-replace-objects", "rev-parse", "--verify", f"{head}^{{commit}}", check=True
+        ).stdout.strip()
+        _require(commit == head, reason)
+    except NonexecutionHold:
+        raise
+    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, subprocess.SubprocessError) as exc:
+        raise NonexecutionHold(reason) from exc
+    return _constructor_source_tree(repo, head, None), (row["id"], row.get("cycle_epoch"), counter[0])
+
+
+def _wave_source_retired(worktree):
+    """True only for a proven absence; live validation reports anything else."""
+    if not (isinstance(worktree, str) and "\0" not in worktree and Path(worktree).is_absolute()):
+        return False
+    try:
+        return not _entry_exists(Path(worktree))
+    except OSError:
+        return False
+
+
+def _unbound_wave_subject(repo, state_dir, pass_id, state, raw, *, sealed_branch=None):
+    """Candidate for independent operator evidence only, never proof by itself.
+
+    ``sealed_branch`` comes only from a committed recovery receipt. It is used
+    only when the lane worktree no longer exists; a present path stays live-only.
+    """
+    reason = _ENGINE_REFUSAL_UNPROVEN
+    result = state["result"]
+    frozen = state.get("lane_cycle_binding")
+    request = result.get("completion_config")
+    refusal = result.get("review_cycle_refusal")
+    _require(
+        set(state) == {"status", "task_ref", "lane_id", "started_at", "lane_cycle_binding", "result"}
+        and state["status"] == "done"
+        and isinstance(state["started_at"], str)
+        and isinstance(frozen, dict)
+        and frozen.get("v") == 1
+        and all(k in frozen and frozen[k] is None for k in (
+            "row_id", "cycle_epoch", "source_base_sha", "branch", "worktree_path"
+        ))
+        and all(state[k] == frozen.get(k) == result.get(k) for k in ("task_ref", "lane_id"))
+        and isinstance(request, dict)
+        and request.get("pass_id") == result.get("pass_id") == pass_id
+        and request.get("dry_run") is False
+        and result.get("outcome") == "dispatch_refused"
+        and result.get("reason") == "dispatch_retry"
+        and result.get("error") == "review_cycle_subject_hold_timeout"
+        and result.get("commit_landed") is False
+        and result.get("branch") is None
+        and result.get("resolved_model") is None
+        and isinstance(refusal, dict)
+        and refusal.get("status") == result["reason"]
+        and refusal.get("reason") == result["error"]
+        and isinstance(refusal.get("row"), dict)
+        and refusal["row"].get("retryable") is True,
+        reason,
+    )
+    _require_no_execution(state, result, request)
+    _private(state_dir, directory=True)
+    _private(_pass_path(state_dir, pass_id))
+    worktree = result.get("worktree_path")
+    sealed = sealed_branch is not None and _wave_source_retired(worktree)
+    branch = sealed_branch
+    if not sealed:
+        _constructor_source(repo, state_dir, worktree)
+        branch = _git(Path(worktree), "symbolic-ref", "--short", "HEAD")
+        # Verify today's checkout for scoping only. Preserve the missing
+        # historical cursor and token in the identity the operator must sign.
+        _binding(repo, state["task_ref"], state["lane_id"], branch, worktree)
+    head = request.get("start_head_ref")
+    _require(isinstance(head, str) and re.fullmatch("[0-9a-f]{40}", head), reason)
+    if sealed:
+        proof = _sealed_wave_source(repo, state_dir, state, worktree, head, branch)
+    else:
+        _require(_git(repo, "rev-parse", head + "^{commit}") == head, reason)
+    evidence = _require_no_host_execution_artifacts(repo, state_dir, pass_id, reason, subject_branch=branch)
+    if sealed:
+        # Path, registry and host evidence share no transaction, and a path has no
+        # revision. Each validation therefore runs on both sides of one path check
+        # and reports a revision of everything it read: unchanged, they make all
+        # three facts true at that moment. Unrelated registrations or dispatches
+        # also hold; the caller may ask again.
+        mismatch = "nonexecution_constructor_source_mismatch"
+        _require(_wave_source_retired(worktree), mismatch)
+        _require(_sealed_wave_source(repo, state_dir, state, worktree, head, branch) == proof, mismatch)
+        _require(
+            _require_no_host_execution_artifacts(repo, state_dir, pass_id, reason, subject_branch=branch) == evidence,
+            mismatch,
+        )
+    _require(regular_bytes(_pass_path(state_dir, pass_id)) == raw, "nonexecution_record_changed")
+    return dict(
+        repository=str(authority(repo)), pass_id=pass_id, task_ref=state["task_ref"], lane_id=state["lane_id"],
+        candidate_branch=branch, worktree_path=worktree, invocation_token=None, source_head=head,
+        source_tree=proof[0] if sealed else _git(repo, "rev-parse", head + "^{tree}"), binding=frozen, completion_config=request,
+        started_at=state["started_at"],
+    ), "pre_model_refusal"
+
+
+def _attestation_subject(repo, state_dir, pass_id, state, raw, constructor, *, sealed_branch=None):
     if constructor is None and _legacy_superseded_candidate(state):
         return _legacy_superseded_subject(repo, state_dir, pass_id, state, raw)
     if constructor is None:
         _require_clear_disposition(state_dir, pass_id, state, raw)
+        result = state.get("result")
+        if (
+            isinstance(result, dict)
+            and result.get("nonexecution_evidence_error") == "nonexecution_constructor_source_mismatch"
+            and result.get("error") == "review_cycle_subject_hold_timeout"
+        ):
+            return _unbound_wave_subject(repo, state_dir, pass_id, state, raw, sealed_branch=sealed_branch)
     prior = state.get("superseded_invocations", [])
     if constructor is not None:
         _require(prior, "nonexecution_already_authenticated")
@@ -1370,7 +2208,12 @@ def _authenticated_recovery(repo, state_dir, pass_id, state, raw, paths):
     custody = _json(custody_raw)
     _require(custody.get("record_sha256") == _sha(raw), "nonexecution_custody_mismatch")
     constructor = _authenticated_constructor(repo, state_dir, pass_id, state, raw)
-    identity, classification = _attestation_subject(repo, state_dir, pass_id, state, raw, constructor)
+    # A hint only: the rebuilt identity and the exact receipt bytes are compared below.
+    sealed = custody.get("identity")
+    identity, classification = _attestation_subject(
+        repo, state_dir, pass_id, state, raw, constructor,
+        sealed_branch=sealed.get("candidate_branch") if isinstance(sealed, dict) else None,
+    )
     if classification == LEGACY_SUPERSEDED_ABANDONABLE:
         attestation = _legacy_attestation_bytes(repo, identity, expected_sha256=custody.get("attestation_sha256"))
     else:
@@ -1626,7 +2469,7 @@ def _authenticated_constructor(repo, state_dir, pass_id, state, raw, *, scan_aut
         "superseded_invocations",
     }
     if v2:
-        allowed_state_keys |= {"queue_intent", "queue_intent_committed", "queue_claim"}
+        allowed_state_keys |= {"queue_intent", "queue_intent_committed", "queue_claim", "wave_submission"}
     _require(
         proof["schema"] in {"workbay/offload-nonexecution@1", "workbay/offload-nonexecution@2"}
         and proof["producer"] == "engine_before_admission"
@@ -1637,6 +2480,7 @@ def _authenticated_constructor(repo, state_dir, pass_id, state, raw, *, scan_aut
         and result.get("model_dispatched") is False
         and result.get("execution_admitted") is False
         and state.get("status") == "done"
+        and ("wave_submission" not in state or state["wave_submission"] is True)
         and not set(state) - allowed_state_keys,
         "nonexecution_constructor_identity_mismatch",
     )
@@ -1664,10 +2508,24 @@ def _authenticated_constructor(repo, state_dir, pass_id, state, raw, *, scan_aut
     _validate_superseded_invocations(
         superseded, pass_id, identity["invocation_token"], "nonexecution_constructor_history_unproven"
     )
+    # Old wave submissions had no token. Only the v2 host seal over the
+    # entire single-attempt record can distinguish these from missing data.
+    # Never infer a source, mint a token, or accept an unsealed retry.
+    token = identity["invocation_token"]
+    legacy_wave = (
+        v2
+        and token is None
+        and set(state) == {"status", "task_ref", "lane_id", "started_at", "lane_cycle_binding", "result"}
+        and isinstance(state["started_at"], str)
+        and actual.get("outcome") == "dispatch_refused"
+        and (
+            (actual.get("reason") == "dispatch_retry" and actual.get("error") == "review_cycle_subject_hold_timeout")
+            or (actual.get("reason") == "ledger_hold" and _is_pre_admission_refusal(actual))
+        )
+    )
     _require(
         isinstance(identity["request"], dict)
-        and isinstance(identity["invocation_token"], str)
-        and re.fullmatch("[0-9a-f]{32}", identity["invocation_token"])
+        and (legacy_wave or isinstance(token, str) and re.fullmatch("[0-9a-f]{32}", token))
         and _encoded(identity["request"]) == _encoded(actual.get("completion_config"))
         and identity["request"].get("pass_id") == pass_id,
         "nonexecution_constructor_request_mismatch",
@@ -1729,7 +2587,7 @@ def _authenticated_constructor(repo, state_dir, pass_id, state, raw, *, scan_aut
         "nonexecution_constructor_source_mismatch",
     )
     _require_clear_disposition(state_dir, pass_id, state, raw)
-    if pre_admission_refusal_without_base:
+    if pre_admission_refusal_without_base or legacy_wave:
         _require_no_host_execution_artifacts(
             repo, state_dir, pass_id, _ENGINE_REFUSAL_UNPROVEN, subject_branch=identity["branch"]
         )

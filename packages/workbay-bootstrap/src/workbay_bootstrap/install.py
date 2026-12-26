@@ -3975,6 +3975,8 @@ def _run_generator(
     remote_sha: str,
     override_root: Path | None = None,
     with_codebase_graph: bool | None = None,
+    *,
+    skip_native_grok_routing: bool = False,
 ) -> None:
     """Invoke the agent-workflow generator against the target.
 
@@ -3982,7 +3984,8 @@ def _run_generator(
     clone. Writes per-agent surfaces into the target via the
     generator's ``--target`` convenience flag.
     Plugin emission uses the install's MCP selection unless a caller supplies
-    ``with_codebase_graph`` explicitly.
+    ``with_codebase_graph`` explicitly. Install plans can set
+    ``skip_native_grok_routing`` for harness selections that exclude Grok.
     """
     resolved_target = target.resolve()
     if with_codebase_graph is None:
@@ -4052,7 +4055,12 @@ def _run_generator(
         effective_plugin_cmd.extend(["--plugin-overrides", str(override_root)])
     else:
         effective_plugin_cmd.append("--plugin-passthrough-lock")
-    run_external(effective_plugin_cmd, call_class="generator", check=True, cwd=str(clone))
+    skip_native_grok_flag = "--skip-native-grok-routing"
+    if skip_native_grok_routing and _generator_supports_flag(generator_script, skip_native_grok_flag):
+        effective_plugin_cmd.append(skip_native_grok_flag)
+    # Preserve the caller's base for relative WORKBAY_REVIEW_CYCLE_ROUTES paths,
+    # which the in-process pin writer will read again.
+    run_external(effective_plugin_cmd, call_class="generator", check=True)
 
 
 def _prune_retired_lifecycle_hoists(target: Path) -> None:

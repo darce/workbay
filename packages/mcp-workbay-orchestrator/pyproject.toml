@@ -4,15 +4,15 @@ build-backend = "hatchling.build"
 
 [project]
 name = "mcp-workbay-orchestrator"
-version = "0.3.74"
+version = "0.3.75"
 description = "MCP server for orchestration, lane management, worker daemons, and turn metrics."
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "fastmcp>=3.4,<4",
-    "mcp-workbay-handoff>=0.3.70,<0.4.0",
-    "workbay-protocol>=0.3.45,<0.4.0",
-    "workbay-system>=0.4.71,<0.5.0",
+    "mcp-workbay-handoff>=0.3.71,<0.4.0",
+    "workbay-protocol>=0.3.46,<0.4.0",
+    "workbay-system>=0.4.72,<0.5.0",
 ]
 
 [project.scripts]

@@ -19,7 +19,9 @@ from __future__ import annotations
 import argparse
 import ctypes
 import fcntl
+import hashlib
 import json
+import logging
 import math
 import multiprocessing
 import os
@@ -27,6 +29,7 @@ import queue
 import re
 import signal
 import sqlite3
+import stat
 import subprocess
 import sys
 import threading
@@ -34,8 +37,9 @@ import time
 import uuid
 from collections import Counter
 from collections.abc import Callable
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
+from multiprocessing.reduction import DupFd
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TextIO
 from unittest.mock import patch
@@ -65,8 +69,12 @@ def _orphan_budget_floor_s() -> float:
 
 
 _MODULE = "workbay_orchestrator_mcp.orchestration.lane_retire_sweep"
+logger = logging.getLogger(__name__)
 _LOCK_RELATIVE = Path(".task-state/locks/lane-retire-sweep.lock")
 _LAUNCH_LOCK_RELATIVE = Path(".task-state/locks/lane-retire-sweep-launch.lock")
+# Wake publication has its own fence. A competing sweep launcher must not
+# prevent a pressure-deferred scope from recording its future work.
+_WAKE_LOCK_RELATIVE = Path(".task-state/locks/lane-retire-sweep-wake.lock")
 _RECEIPT_RELATIVE = Path(".task-state/lane-retire-sweep.jsonl")
 _RETRY_STATE_RELATIVE = Path(".task-state/lane-retire-sweep-state.json")
 _SCAN_COST_RELATIVE = Path(".task-state/lane-retire-scan-cost.json")
@@ -163,6 +171,7 @@ _DEFAULT_LANDING_QUIESCENCE_WAIT_S = 300.0
 _DEFAULT_SWEEP_WAKE_MAX_DELAY_S = 3600.0
 _DEFAULT_SWEEP_WAKE_MAX_IDLE_CHAIN = 6
 _SWEEP_WAKE_MIN_DELAY_S = 30.0
+_PRESSURE_DEFERRALS = frozenset({"memory_pressure", "pressure_unknown"})
 _SWEEP_WAKE_POLL_S = 30.0
 _LANDING_QUIESCENCE_POLL_S = 0.25
 _GIT_STATUS_TIMEOUT_S = 5.0
@@ -217,6 +226,7 @@ _RETIRE_PHASE_TIMING_MAX_S = 24 * 60 * 60.0
 _RETIRE_PROGRESS_PATH: Path | None = None
 _RETIRE_PROGRESS_ERROR: str | None = None
 _RETIRE_RUNTIME_ELAPSED_S = 0.0
+_RETIRE_OWNER = threading.local()
 
 
 class _BudgetExhausted(RuntimeError):
@@ -568,7 +578,7 @@ def _process_snapshot(*, timeout_s: float = _PROCESS_PROBE_TIMEOUT_S) -> tuple[l
         pass
     try:
         ps = subprocess.run(
-            ["ps", "-axo", "pid=,command="],
+            ["ps", "-axo", "pid=,ppid=,stat=,command="],
             capture_output=True,
             text=True,
             check=False,
@@ -581,7 +591,22 @@ def _process_snapshot(*, timeout_s: float = _PROCESS_PROBE_TIMEOUT_S) -> tuple[l
     if lsof.returncode != 0 or ps.returncode != 0:
         return None
     cwd_paths = [line[1:].removesuffix(" (deleted)") for line in lsof.stdout.splitlines() if line.startswith("n")]
-    command_lines = [line.strip() for line in ps.stdout.splitlines() if line.strip()]
+    # The caller (and its launch chain) may name the checkout as a command
+    # argument. Exclude those argv matches, retaining cwd evidence and every
+    # other process, including children. Resolve the chain in this same ps
+    # snapshot rather than issuing a probe for each ancestor.
+    from workbay_orchestrator_mcp.lane_reaping import _ps_caller_ancestry  # noqa: PLC0415
+
+    ancestors = _ps_caller_ancestry(ps.stdout, pid=os.getpid())
+    command_lines = []
+    for line in ps.stdout.splitlines():
+        fields = line.split(maxsplit=3)
+        if not fields:
+            continue
+        if len(fields) < 3 or not all(field.isdecimal() for field in fields[:2]):
+            return None
+        if int(fields[0]) not in ancestors and len(fields) == 4:
+            command_lines.append(f"{fields[0]} {fields[3]}")
     return cwd_paths, command_lines
 
 
@@ -617,7 +642,8 @@ def _parse_timestamp(value: object) -> datetime | None:
 
 
 def _retire_lane(
-    *, lane_id: str | None, task_ref: str | None, apply: bool, delete_merged_branch: bool
+    *, lane_id: str | None, task_ref: str | None, apply: bool, delete_merged_branch: bool,
+    landing_lock_held: bool = False,
 ) -> dict[str, Any]:
     from workbay_orchestrator_mcp.lanes import _retire_worktree_lane  # noqa: PLC0415
 
@@ -626,6 +652,7 @@ def _retire_lane(
         task_ref=task_ref,
         apply=apply,
         delete_merged_branch=delete_merged_branch,
+        **({"landing_lock_held": True} if landing_lock_held else {}),
     )
 
 
@@ -909,6 +936,130 @@ def _no_work_terminal_pass(pass_record: object) -> bool:
     from .pass_terminality import pass_outcome_is_terminal  # noqa: PLC0415
 
     return isinstance(outcome, str) and outcome in PASS_OUTCOMES and pass_outcome_is_terminal(outcome)
+
+
+def _retire_custody_refusal(pass_record: object) -> str | None:
+    """Only an absent hold or an explicit boolean false permits retirement."""
+    if not isinstance(pass_record, dict) or "custody_hold" not in pass_record:
+        return None
+    hold = pass_record["custody_hold"]
+    if not isinstance(hold, dict) or type(hold.get("active")) is not bool:
+        return "custody_hold_malformed"
+    return "custody_hold_active" if hold["active"] else None
+
+
+def _lane_custody_refusal(indexed: Any) -> str | None:
+    """A newer terminal pass cannot release a still-held older collection."""
+    for record in indexed.records:
+        if (refusal := _retire_custody_refusal(record.payload)) is not None:
+            return refusal
+    return None
+
+
+def _retire_pass_refusal(pass_record: object) -> str | None:
+    """A complete empty history permits legacy retirement; live work does not."""
+    if pass_record is None:
+        return None
+    if not isinstance(pass_record, dict):
+        return "retire_pass_authority_unknown"
+    if (custody_refusal := _retire_custody_refusal(pass_record)) is not None:
+        return custody_refusal
+    status = pass_record.get("status")
+    if status == "unknown":
+        return "retire_pass_authority_unknown"
+    from .offload_pass import (  # noqa: PLC0415
+        _TERMINAL_NON_DONE_PASS_STATUSES,
+        PASS_OUTCOMES,
+        _terminal_pass_terminal_at,
+    )
+    from .pass_terminality import pass_outcome_is_terminal  # noqa: PLC0415
+    result = pass_record.get("result")
+    outcome = result.get("outcome") if isinstance(result, dict) else None
+    if status != "done":
+        if (
+            isinstance(status, str)
+            and status in _TERMINAL_NON_DONE_PASS_STATUSES
+            and _terminal_pass_terminal_at(pass_record) is not None
+            and isinstance(outcome, str)
+            and (outcome in PASS_OUTCOMES or outcome in _TERMINAL_NON_DONE_PASS_STATUSES)
+            and pass_outcome_is_terminal(outcome)
+        ):
+            return None
+        return "live_pass"
+    if _no_work_terminal_pass(pass_record):
+        return None
+    return "live_pass" if isinstance(outcome, str) and outcome in PASS_OUTCOMES else "unknown_pass_outcome"
+
+
+def _lane_history_refusal(indexed: Any, *, skip_pass_id: str | None = None) -> str | None:
+    """Require complete, terminal history, including older outstanding jobs.
+
+    Review and work-complete close have additional rules for their latest
+    pass. They may delegate that pass's terminality check, but never custody.
+    """
+    if (custody_refusal := _lane_custody_refusal(indexed)) is not None:
+        return custody_refusal
+    if indexed.status != "ok" or not indexed.sources_complete:
+        return "retire_pass_authority_unknown"
+    for record in indexed.records:
+        if skip_pass_id is not None and record.pass_id == skip_pass_id:
+            continue
+        if (refusal := _retire_pass_refusal(record.payload)) is not None:
+            return refusal
+    return None
+
+
+def _locked_lane_pass_reader(
+    repo_root: Path, task_ref: str, lane_id: str, deadline: float, resources: ExitStack, *,
+    inherit_mutation: bool = False, preview: bool = False,
+) -> Any:
+    """Acquire the publisher's existing lane fence and observe fresh history.
+
+    The caller keeps ``resources`` open through its durable close or mutation.
+    No pass-index lock or SQLite write transaction spans the operation.
+    """
+    from workbay_handoff_mcp.runtime import RuntimeNotConfiguredError, get_runtime_config  # noqa: PLC0415
+
+    from .lane_publication_fence import lane_publication_lease  # noqa: PLC0415
+    from .offload_pass_index import TaskLanePassRecordsReader, record_sweep_pass_progress  # noqa: PLC0415
+
+    try:
+        config = get_runtime_config()
+    except RuntimeNotConfiguredError:
+        if not preview:
+            raise
+        config = None
+    if config is None or Path(config.workspace_root).resolve() != repo_root.resolve():
+        if not preview:
+            raise ValueError("retire runtime belongs to another repository")
+        # A read-only review preview can be requested for a repo outside the
+        # configured runtime. Its pass store was always resolved from that repo.
+        from workbay_handoff_mcp.config import RuntimeConfig  # noqa: PLC0415
+
+        config = RuntimeConfig.for_repo(repo_root)
+    state_dir = config.state_dir
+    lease_deadline = time.monotonic() + max(0.0, deadline - _monotonic())
+    lease = resources.enter_context(
+        lane_publication_lease(state_dir, task_ref, lane_id, exclusive=True, deadline=lease_deadline)
+    )
+    if inherit_mutation:
+        from workbay_orchestrator_mcp.lane_reaping import _inherit_reclaim_lock  # noqa: PLC0415
+
+        # LifecycleLease closes its fd without LOCK_UN. The existing Git
+        # mutation owner passes these descriptors through exec, retaining
+        # exclusion even if the isolated Python child is killed on timeout.
+        if lease.borrowed or lease._fd is None:
+            raise ValueError("retire publication fence descriptor unavailable")
+        resources.enter_context(_inherit_reclaim_lock(lease._fd))
+    reader = TaskLanePassRecordsReader(
+        state_dir, lanes_by_task={task_ref: [lane_id]}, deadline=deadline, monotonic=_monotonic, refresh=True,
+    )
+    reader.lane_records(task_ref, lane_id)
+    record_sweep_pass_progress({
+        "skip_counts": dict(reader.skip_counts), "has_more": reader.has_more,
+        "cursor": reader.cursor, "scan_progress": reader.scan_progress,
+    })
+    return reader
 
 
 def _pass_outcome_detail(outcome: object) -> str:
@@ -1322,18 +1473,32 @@ def retire_preserved_review_lane(
     branch = str(row.get("branch") or "").removeprefix("refs/heads/")
     worktree = str(row.get("worktree_path") or "")
     try:
-        with _retire_owner_lock(repo_root) as acquired:
+        with _retire_owner_lock(repo_root) as acquired, ExitStack() as publication:
             if acquired is not True:
                 return keep("retire_owner_active")
             if remaining() <= 0:
                 return keep("deadline_exceeded")
-            pass_record = (
-                latest_pass_lookup(task_ref, lane_id)
-                if latest_pass_lookup is not None
-                else _latest_lane_pass(repo_root, task_ref, lane_id)
-            )
+            try:
+                reader = _locked_lane_pass_reader(repo_root, task_ref, lane_id, deadline, publication, preview=not apply)
+                indexed = reader.lane_records(task_ref, lane_id)
+                durable_latest = _latest_lane_pass(repo_root, task_ref, lane_id, reader)
+            except Exception as exc:  # noqa: BLE001 — an incomplete authority cannot close a review
+                return keep("latest_pass_not_terminal", pass_status="unknown", error=type(exc).__name__)
+            latest_id = durable_latest.get("pass_id") if isinstance(durable_latest, dict) else None
+            history_refusal = _lane_history_refusal(indexed, skip_pass_id=latest_id)
+            if history_refusal is not None:
+                if history_refusal == "retire_pass_authority_unknown":
+                    return keep("latest_pass_not_terminal", pass_id=None, pass_status="unknown")
+                return keep(history_refusal)
+            pass_record = durable_latest
+            if latest_pass_lookup is not None:
+                observed = latest_pass_lookup(task_ref, lane_id)
+                if observed != durable_latest:
+                    return keep("latest_pass_not_terminal", pass_status="unknown")
             if remaining() <= 0:
                 return keep("deadline_exceeded")
+            if (custody_refusal := _retire_custody_refusal(pass_record)) is not None:
+                return keep(custody_refusal)
             if status in lane_disposition._TERMINAL_STATUSES and worktree and not Path(worktree).exists():
                 timeout_s = probe_timeout()
                 if timeout_s is None:
@@ -1622,6 +1787,11 @@ def retire_preserved_review_lane(
                 status = "closed"
             result = {"ok": True, "status": status, "reason": reason_code, "evidence": evidence}
             if retire:
+                # The bounded child acquires the same EX lease itself. Release
+                # only after the durable close, and bind the child to this
+                # observation so a publication in the handoff gap is refused.
+                pass_authority = reader.lane_authority(task_ref, lane_id)
+                publication.close()
                 remaining_s_now = remaining()
                 if remaining_s_now <= 0:
                     return keep("deadline_exceeded", evidence=evidence)
@@ -1631,6 +1801,7 @@ def retire_preserved_review_lane(
                     lane_id=lane_id,
                     apply=True,
                     remaining_s=remaining_s_now,
+                    pass_authority=pass_authority,
                 )
                 result["retire"] = retired
                 if retired.get("ok") is not True:
@@ -1723,11 +1894,24 @@ def _integration_refs_cached(
     return cache[task_ref]
 
 
-def _branch_inventory(repo_root: Path, *, timeout_s: float = _GIT_STATUS_TIMEOUT_S) -> set[str]:
+def _manifest_protected_branches(manifest: dict[str, Any] | None) -> set[str]:
+    """Protect every declared integration name, including multi-ref manifests."""
+    names: set[str] = set()
+    if isinstance(manifest, dict):
+        for key in ("integration_branch", "integration_ref", "target_branch"):
+            raw = manifest.get(key)
+            values = raw if key == "integration_branch" and isinstance(raw, list) else [raw]
+            names.update(value.strip().removeprefix("refs/heads/") for value in values if isinstance(value, str) and value.strip())
+    return names
+
+
+def _branch_inventory(
+    repo_root: Path, *, timeout_s: float = _GIT_STATUS_TIMEOUT_S, tips: dict[str, str] | None = None
+) -> set[str]:
     """Read the local branch namespace once for a sweep."""
     try:
         proc = subprocess.run(
-            ["git", "-C", str(repo_root), "for-each-ref", "--format=%(refname:short)", "refs/heads"],
+            ["git", "-C", str(repo_root), "for-each-ref", "--format=%(refname)%00%(objectname)", "refs/heads"],
             capture_output=True,
             text=True,
             check=False,
@@ -1737,7 +1921,211 @@ def _branch_inventory(repo_root: Path, *, timeout_s: float = _GIT_STATUS_TIMEOUT
         raise RuntimeError(f"branch_inventory_failed:{type(exc).__name__}:{exc}") from exc
     if proc.returncode != 0:
         raise RuntimeError(f"branch_inventory_failed:{(proc.stderr or proc.stdout).strip()}")
-    return {line.strip().removeprefix("refs/heads/") for line in proc.stdout.splitlines() if line.strip()}
+    branches: set[str] = set()
+    for line in proc.stdout.splitlines():
+        ref, separator, raw_tip = line.partition("\0")
+        tip = _full_commit_sha(raw_tip)
+        if not separator or not ref.startswith("refs/heads/") or tip is None:
+            raise RuntimeError("branch_inventory_failed:malformed_ref")
+        name = ref.removeprefix("refs/heads/")
+        branches.add(name)
+        if tips is not None:
+            tips[name] = tip
+    return branches
+
+
+def _retire_integration_ref(
+    repo_root: Path, task_ref: str, *, deadline: float, config: Any | None = None,
+) -> tuple[str | None, str | None]:
+    """Resolve the registered integration target for screening within its deadline.
+
+    The actuator independently resolves this target under the retirement fence.
+    Reuse the manifest path and branch validators, but give the handoff read
+    and each manifest ref verification only the unspent screening time.
+    """
+    from workbay_handoff_mcp.runtime import get_runtime_config  # noqa: PLC0415
+    from workbay_handoff_mcp.shared_schema import bounded_handoff_read  # noqa: PLC0415
+
+    from ..lanes_support import _normalize_optional_text  # noqa: PLC0415
+    from .lane_postmerge import _declared_integration_branches, _locate_task_manifest  # noqa: PLC0415
+
+    try:
+        remaining = deadline - _monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        # The sweep resolves and configures its primary repository before
+        # starting its budget. Never redo Git common-dir discovery here.
+        config = config if config is not None else get_runtime_config()
+        if Path(config.workspace_root).resolve() != repo_root.resolve():
+            return None, "integration_lookup_inconclusive"
+        remaining = deadline - _monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        target = bounded_handoff_read(
+            config.db_path,
+            lambda conn: conn.execute("SELECT target_branch FROM handoff_state WHERE task_ref=?", (task_ref,)).fetchone(),
+            deadline=time.monotonic() + remaining,
+        )
+        if _monotonic() >= deadline:
+            raise TimeoutError
+        declared = _normalize_optional_text(target[0]) if target is not None else None
+        if declared is not None:
+            return declared, None
+        path = _locate_task_manifest(task_ref, repo=repo_root, orchestrator_root=None)
+        refs: list[str] = []
+        if path is not None:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return None, "task_integration_ref_unresolved:manifest_invalid"
+            for ref in _declared_integration_branches(raw, path=path):
+                remaining = deadline - _monotonic()
+                if remaining <= 0:
+                    raise TimeoutError
+                branch_ref = ref if ref.startswith("refs/heads/") else f"refs/heads/{ref}"
+                tip, absent = _retire_ref_tip(repo_root, branch_ref, timeout_s=min(_GIT_STATUS_TIMEOUT_S, remaining))
+                if tip is None:
+                    if absent:
+                        return None, "task_integration_ref_unresolved:manifest_ref_missing"
+                    raise TimeoutError
+                refs.append(branch_ref)
+        if _monotonic() >= deadline:
+            raise TimeoutError
+        return (refs[0] if refs else "main"), None
+    except TimeoutError:
+        return None, "integration_lookup_inconclusive"
+    except Exception as exc:  # noqa: BLE001 — unreadable task evidence never proves a target
+        return None, f"task_integration_ref_unresolved:{type(exc).__name__}"
+
+
+def _retire_ref_tip(repo_root: Path, ref: str, *, timeout_s: float) -> tuple[str | None, bool]:
+    """Return a ref tip and whether its absence was positively observed."""
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout_s,
+        )
+    except (OSError, subprocess.TimeoutExpired, UnicodeError):
+        return None, False
+    return (_full_commit_sha(result.stdout.strip()) if result.returncode == 0 else None, result.returncode == 1)
+
+
+def _retire_contained_tips(repo_root: Path, integration_tip: str, *, timeout_s: float) -> dict[str, str] | None:
+    """One bounded containment query per integration tip, shared by all candidates."""
+    try:
+        result = subprocess.run(
+            [
+                "git", "--no-replace-objects", "-C", str(repo_root), "for-each-ref",
+                f"--merged={integration_tip}", "--format=%(refname)%00%(objectname)", "refs/heads",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout_s,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    contained = {}
+    for line in result.stdout.splitlines():
+        ref, separator, raw_tip = line.partition("\0")
+        tip = _full_commit_sha(raw_tip)
+        if not separator or not ref.startswith("refs/heads/") or tip is None:
+            return None
+        contained[ref.removeprefix("refs/heads/")] = tip
+    return contained
+
+
+def _retire_unmerged_refusable(
+    repo_root: Path,
+    row: dict[str, Any],
+    *,
+    tip: str,
+    integration_ref: str,
+    integration_tip: str,
+    deadline: float,
+    shared_cache: dict[str, tuple[SharedReads | None, str | None, str | None]],
+) -> bool:
+    """Prove an ordinary unmerged refusal without preempting armed dispositions."""
+    from . import branch_reclaim_delete, lane_disposition  # noqa: PLC0415
+
+    if row.get("lane_kind") == "review" or "close_authority" in str(row.get("notes") or ""):
+        return False
+    armed = branch_reclaim_delete._terminal_dispose_apply_values()
+    if not branch_reclaim_delete._terminal_dispose_classification_enabled() or not armed:
+        return True
+    if armed & {"content_landed", "superseded_by_sibling"}:
+        return False
+    base = _full_commit_sha(row.get("branch_tip_sha"))
+    if "review_persisted" in armed and base is not None and base != tip:
+        # The recorded base might be preserved by another ref, allowing a
+        # review-artifact-only discard even when the branch is not on main.
+        return False
+    branch = str(row.get("branch") or "").removeprefix("refs/heads/")
+    named, error, _detail = _tombstone_admission(
+        repo_root, branch=branch, integration_ref=integration_ref, deadline=deadline, shared_cache=shared_cache
+    )
+    if error or named:
+        return False
+    shared = shared_cache.get(integration_ref, (None, None, None))[0]
+    if shared is None or shared.integration_tip != integration_tip:
+        return False
+    policy = shared.policy if shared is not None else None
+    scratch_globs = tuple(policy.scratch_globs) if policy is not None else ()
+    remaining = deadline - _monotonic()
+    if remaining <= 0:
+        return False
+    try:
+        result = subprocess.run(
+            [
+                "git", "--no-replace-objects", "-C", str(repo_root), "diff", "--no-ext-diff", "--no-textconv",
+                "--name-only", "--no-renames", "-z", f"{integration_tip}...{tip}", "--",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=min(_GIT_STATUS_TIMEOUT_S, remaining),
+        )
+    except (OSError, subprocess.TimeoutExpired, UnicodeError):
+        return False
+    return result.returncode == 0 and any(
+        path and not lane_disposition._is_scratch(path, scratch_globs) and not lane_disposition._is_review_doc_path(path)
+        for path in result.stdout.split("\0")
+    )
+
+
+def _retire_discard_hint(task_ref: str, lane_id: str, tip: str | None, *, deadline: float) -> bool | None:
+    """Find possible explicit-discard work cheaply; this never authorizes a removal."""
+    from workbay_handoff_mcp.lane_landing_proof import discard_decision_id  # noqa: PLC0415
+    from workbay_handoff_mcp.runtime import get_runtime_config  # noqa: PLC0415
+    from workbay_handoff_mcp.shared_schema import bounded_handoff_read  # noqa: PLC0415
+
+    remaining = deadline - _monotonic()
+    if remaining <= 0:
+        return None
+    decision = discard_decision_id(task_ref, lane_id, tip or "")
+
+    def read(conn: sqlite3.Connection) -> bool:
+        if tip is not None:
+            row = conn.execute("SELECT 1 FROM decisions WHERE task_ref=? AND decision=? LIMIT 1", (task_ref, decision)).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT 1 FROM decisions WHERE task_ref=? AND substr(decision, 1, ?)=? LIMIT 1",
+                (task_ref, len(decision), decision),
+            ).fetchone()
+        return row is not None
+
+    try:
+        return bounded_handoff_read(get_runtime_config().db_path, read, deadline=time.monotonic() + remaining)
+    except Exception:  # noqa: BLE001 — an unavailable hint cannot prove an ordinary refusal
+        return None
+
+
+def _refusal_fingerprint(evidence: dict[str, Any], outcome: str) -> str:
+    return hashlib.sha256(json.dumps([evidence, outcome], sort_keys=True).encode()).hexdigest()
 
 
 def _worktree_path_exists(path: str) -> bool | None:
@@ -1985,6 +2373,58 @@ def _write_retire_phase_progress(phases: dict[str, Any], running: str | None, st
             _RETIRE_PROGRESS_ERROR = "retire_phase_progress_unavailable"
 
 
+class _RetireLockFd:
+    """Transfer a locked file description using the multiprocessing spawn FD list."""
+
+    def __init__(self, descriptor: Any) -> None:
+        self._descriptor = descriptor
+
+    def __reduce__(self):
+        # DupFd runs during Process.start's pickling, so the descriptor is
+        # inherited at spawn. No parent-side resource sharer must survive go,
+        # and a failed spawn cannot leave a registered duplicate holding it.
+        return type(self), (DupFd(self._descriptor),)
+
+    def detach(self) -> int:
+        if isinstance(self._descriptor, int):
+            return os.dup(self._descriptor)
+        descriptor = self._descriptor.detach()
+        if type(descriptor) is not int:
+            raise ValueError("invalid inherited landing lock descriptor")
+        return descriptor
+
+
+@contextmanager
+def _inherited_retire_owner_lock(repo_root: Path, lock: _RetireLockFd | None):
+    from workbay_orchestrator_mcp.lane_reaping import (  # noqa: PLC0415
+        _close_reclaim_fence_lock,
+        _git_common_dir,
+        _inherit_reclaim_lock,
+    )
+
+    with ExitStack() as resources:
+        descriptor: int | None = None
+        verified = False
+        if lock is not None:
+            try:
+                descriptor = lock.detach()
+                resources.callback(_close_reclaim_fence_lock, descriptor)
+                common_dir = _git_common_dir(repo_root)
+                if common_dir is not None:
+                    lock_path = common_dir / "workbay-landing.lock"
+                    opened = os.fstat(descriptor)
+                    if stat.S_ISREG(opened.st_mode) and os.path.samestat(opened, lock_path.stat()):
+                        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        verified = os.path.samestat(opened, lock_path.stat())
+            except Exception:  # noqa: BLE001 — no mutation without a verified landing fence
+                verified = False
+        if verified and descriptor is not None:
+            # Git mutations inherit the same description if they outlive
+            # this child. Every holder closes its own fd, never LOCK_UN.
+            resources.enter_context(_inherit_reclaim_lock(descriptor))
+        yield verified
+
+
 def _retire_child_operation(
     repo_root: str,
     lane_id: str,
@@ -1992,7 +2432,9 @@ def _retire_child_operation(
     apply: bool,
     landing_lock_held: bool = False,
     *,
+    landing_lock: _RetireLockFd | None = None,
     pass_read_deadline: float | None = None,
+    pass_authority: str | None = None,
 ) -> dict[str, Any]:
     """Run retirement with per-phase timings; runtime is configured before go."""
     operation_started = _monotonic()
@@ -2063,8 +2505,7 @@ def _retire_child_operation(
 
     def timed_authorized_delete(*args: Any, **kwargs: Any) -> Any:
         if landing_lock_held:
-            # The parent sweep owns lane_land's fence for the whole bounded
-            # child operation, so pass the helper's existing capability on.
+            # The child owns lane_land's fence for the bounded operation.
             kwargs["_lock_held"] = True
         return timed_call("branch_deletion_s", delete_authorized_branch, *args, **kwargs)
 
@@ -2075,6 +2516,10 @@ def _retire_child_operation(
         # helper. Observe that command without changing its authorization.
         if isinstance(argv, (list, tuple)) and len(argv) > 4 and argv[3] == "branch" and argv[4] in {"-d", "-D"}:
             return timed_call("branch_deletion_s", reclaim_command, argv, *args, **kwargs)
+        if isinstance(argv, (list, tuple)) and len(argv) > 4 and argv[3] == "worktree" and argv[4] == "remove":
+            # Explicit discard uses its own checked Git removal instead of
+            # the tombstone wrapper. Measure the actual command there too.
+            return timed_call("worktree_removal_s", reclaim_command, argv, *args, **kwargs)
         return reclaim_command(argv, *args, **kwargs)
 
     def wrap_phase(key: str, function: Any) -> Any:
@@ -2085,12 +2530,68 @@ def _retire_child_operation(
 
     pass_read_progress: dict[str, Any] = {}
     with ExitStack() as patches:
+        if landing_lock_held and not patches.enter_context(_inherited_retire_owner_lock(Path(repo_root), landing_lock)):
+            switch_phase(None)
+            return {
+                "ok": False, "outcome": "refused_landing_lock_unverified",
+                "phase_timings_s": _bounded_phase_timings(phase_timings),
+            }
         if pass_read_deadline is not None:
             from .offload_pass_index import sweep_pass_read_budget  # noqa: PLC0415
 
             patches.enter_context(
                 sweep_pass_read_budget(deadline=pass_read_deadline, monotonic=_monotonic, progress=pass_read_progress)
             )
+        if pass_authority is not None or pass_read_deadline is not None:
+            deadline = pass_read_deadline if pass_read_deadline is not None else _monotonic() + _GIT_STATUS_TIMEOUT_S
+            if not landing_lock_held:
+                try:
+                    landing_lock_held = patches.enter_context(_retire_owner_lock(Path(repo_root))) is True
+                except Exception:  # noqa: BLE001 — unverified landing fence cannot authorize retirement
+                    landing_lock_held = False
+                if not landing_lock_held:
+                    switch_phase(None)
+                    return {
+                        "ok": False, "outcome": "refused_lock_held",
+                        "phase_timings_s": _bounded_phase_timings(phase_timings),
+                    }
+            # The producer holds the shared side through both the record and
+            # ledger publication. Hold the exclusive side from the fresh read
+            # through retire, under the parent's landing fence. The actuator's
+            # worker flock is nonblocking, so an existing worker can still exit.
+            custody_refusal = None
+            try:
+                reader = _locked_lane_pass_reader(
+                    Path(repo_root), task_ref, lane_id, deadline, patches, inherit_mutation=apply,
+                )
+                current_authority = reader.lane_authority(task_ref, lane_id)
+                indexed = reader.lane_records(task_ref, lane_id)
+                custody_refusal = _lane_custody_refusal(indexed)
+                refusal = custody_refusal or _lane_history_refusal(indexed)
+                if refusal is None:
+                    latest = _latest_lane_pass_from_index(task_ref, lane_id, indexed)
+                    refusal = _retire_pass_refusal(latest)
+                pass_read_progress.update(
+                    skip_counts=dict(reader.skip_counts),
+                    has_more=reader.has_more,
+                    cursor=reader.cursor,
+                    scan_progress=reader.scan_progress,
+                )
+            except Exception:  # noqa: BLE001 — an unavailable authority or lease preserves the lane
+                current_authority = None
+                refusal = custody_refusal or "retire_pass_authority_unknown"
+            if custody_refusal is None and (
+                current_authority is None or (pass_authority is not None and current_authority != pass_authority)
+            ):
+                refusal = "retire_pass_authority_unknown" if current_authority is None else "retire_pass_changed"
+            if refusal is not None:
+                switch_phase(None)
+                return {
+                    "ok": False,
+                    "outcome": refusal,
+                    "phase_timings_s": _bounded_phase_timings(phase_timings),
+                    "pass_read_progress": pass_read_progress,
+                }
         patches.enter_context(patch.object(lane_reaping, "_bundle_before_reap", timed_bundle))
         patches.enter_context(patch.object(lane_reaping, "_remove_lane_worktree", timed_remove))
         patches.enter_context(patch.object(branch_reclaim_delete, "delete_authorized_branch", timed_authorized_delete))
@@ -2105,11 +2606,25 @@ def _retire_child_operation(
             (lane_reclaim, "_session_live", "owner_probe_s"),
         ):
             patches.enter_context(patch.object(module, name, wrap_phase(key, getattr(module, name))))
+        delete_branch = True
+        if apply and pass_read_deadline is not None and _retire_discard_hint(
+            task_ref, lane_id, None, deadline=min(pass_read_deadline, _monotonic() + _GIT_STATUS_TIMEOUT_S),
+        ) is not False:
+            # The lower-level actuator already distinguishes exact-tip
+            # worktree-only discard from a bundled branch disposal. Ask its
+            # native preview while the landing and publication fences are
+            # held, then keep the original branch for that discard route.
+            preview = _retire_lane(
+                lane_id=lane_id, task_ref=task_ref, apply=False, delete_merged_branch=True,
+                **({"landing_lock_held": True} if landing_lock_held else {}),
+            )
+            delete_branch = not str(preview.get("worktree_reclaim_detail") or "").startswith("terminal_discarded_worktree;")
         result = _retire_lane(
             lane_id=lane_id,
             task_ref=task_ref,
             apply=apply,
-            delete_merged_branch=True,
+            delete_merged_branch=delete_branch,
+            **({"landing_lock_held": True} if landing_lock_held else {}),
         )
     switch_phase(None)
     if isinstance(result, dict) and "tombstone_foreign_content" in removal_details:
@@ -2732,7 +3247,7 @@ def _stop_unverified_child(process: Any) -> None:
 
 
 def _retire_lane_bounded(
-    *, lane_id: str, task_ref: str, apply: bool, remaining_s: float, repo_root: Path
+    *, lane_id: str, task_ref: str, apply: bool, remaining_s: float, repo_root: Path, pass_authority: str | None = None
 ) -> dict[str, Any]:
     if remaining_s <= 0:
         return {"ok": False, "outcome": "budget_exhausted", "child_started": False, "phase_instrument": "missing"}
@@ -2754,11 +3269,20 @@ def _retire_lane_bounded(
         # Preserve the existing allocation when the full cap already fits.
         startup_allowance_s = min(_CHILD_STARTUP_ALLOWANCE_S, _RETIRE_EXPECTED_CHILD_STARTUP_S, operation_timeout_s / 2)
         operation_timeout_s -= startup_allowance_s
+    owner_held = getattr(_RETIRE_OWNER, "identity", None) == (os.getpid(), repo_root.resolve())
+    descriptor = getattr(_RETIRE_OWNER, "descriptor", None) if owner_held else None
     result = _run_isolated_operation(
         repo_root=repo_root,
         operation=_retire_child_operation,
-        operation_args=(str(repo_root.resolve()), lane_id, task_ref, apply, True),
-        operation_kwargs={"pass_read_deadline": _monotonic() + remaining_s},
+        operation_args=(
+            str(repo_root.resolve()), lane_id, task_ref, apply,
+            owner_held,
+        ),
+        operation_kwargs={
+            "pass_read_deadline": _monotonic() + remaining_s,
+            **({"landing_lock": _RetireLockFd(descriptor)} if descriptor is not None else {}),
+            **({"pass_authority": pass_authority} if pass_authority is not None else {}),
+        },
         timeout_s=operation_timeout_s,
         startup_allowance_s=startup_allowance_s,
     )
@@ -2770,11 +3294,29 @@ def _retire_lane_bounded(
     return {**result, "effective_timeout_s": operation_timeout_s}
 
 
+@contextmanager
 def _retire_owner_lock(repo_root: Path):
     """Return lane_land's existing nonblocking mutation fence for a retire."""
+    from workbay_orchestrator_mcp.lane_reaping import _ACTIVE_RECLAIM_FENCE_LOCK_FDS  # noqa: PLC0415
+
     from . import orchestrator_lanes  # noqa: PLC0415
 
-    return orchestrator_lanes._landing_mutation_lock(repo_root)
+    identity = (os.getpid(), repo_root.resolve())
+    inherited = _ACTIVE_RECLAIM_FENCE_LOCK_FDS.get()
+    with orchestrator_lanes._landing_mutation_lock(repo_root, inherit_for_reclaim=True) as acquired:
+        previous = getattr(_RETIRE_OWNER, "identity", None)
+        previous_descriptor = getattr(_RETIRE_OWNER, "descriptor", None)
+        if acquired is True:
+            descriptors = _ACTIVE_RECLAIM_FENCE_LOCK_FDS.get()
+            _RETIRE_OWNER.identity = identity
+            _RETIRE_OWNER.descriptor = (
+                descriptors[-1] if len(descriptors) == len(inherited) + 1 and descriptors[:-1] == inherited else None
+            )
+        try:
+            yield acquired
+        finally:
+            _RETIRE_OWNER.identity = previous
+            _RETIRE_OWNER.descriptor = previous_descriptor
 
 
 def _await_landing_quiescence(repo_root: Path, *, timeout_s: float) -> tuple[bool, float]:
@@ -2863,6 +3405,11 @@ def _resolve_pass_budget_s(requested_s: float, *, scan_estimate_s: float) -> tup
     estimate = float(scan_estimate_s)
     if not math.isfinite(requested) or requested < 0 or not math.isfinite(estimate) or estimate < 0:
         raise ValueError("pass budget and scan estimate must be finite and non-negative")
+    # Preserve the default's scan headroom after a fast measured scan. The
+    # next pass still needs time to screen candidates and check live owners
+    # before committing a full retire allowance.
+    if requested == _DEFAULT_SWEEP_BUDGET_S:
+        estimate = max(estimate, requested)
     required = estimate + _retire_admission_allowance_s()
     reason = f"budget_ceiling_exceeded:{required:g}/{_MAX_PASS_BUDGET_S:g}" if required > _MAX_PASS_BUDGET_S else None
     return min(max(requested, required), _MAX_PASS_BUDGET_S), reason
@@ -3151,17 +3698,31 @@ def _tombstone_admission(
     return named, None, None
 
 
-def _close_absorbed_lane(row: dict[str, Any], landing: str) -> dict[str, Any]:
+def _close_absorbed_lane(row: dict[str, Any], landing: str, repo_root: Path, deadline: float) -> dict[str, Any]:
     from workbay_orchestrator_mcp.lanes import manage_worktree_lane
 
-    return manage_worktree_lane(
-        operation="close",
-        task_ref=str(row["task_ref"]),
-        lane_id=str(row["lane_id"]),
-        landing_commit_sha=landing,
-        notes="Superseded by a terminal dependent lane; branch absorbed into integration.",
-        _expected_close_row=row,
-    )
+    task_ref, lane_id = str(row["task_ref"]), str(row["lane_id"])
+    with ExitStack() as publication:
+        try:
+            reader = _locked_lane_pass_reader(repo_root, task_ref, lane_id, deadline, publication)
+            indexed = reader.lane_records(task_ref, lane_id)
+            refusal = _lane_history_refusal(indexed) or _retire_pass_refusal(
+                _latest_lane_pass_from_index(task_ref, lane_id, indexed)
+            )
+        except Exception:  # noqa: BLE001 — a missing pass authority preserves the row
+            refusal = "retire_pass_authority_unknown"
+        if refusal is not None:
+            return {"ok": False, "reason": refusal}
+        if _monotonic() >= deadline:
+            return {"ok": False, "reason": "deadline_exceeded"}
+        return manage_worktree_lane(
+            operation="close",
+            task_ref=task_ref,
+            lane_id=lane_id,
+            landing_commit_sha=landing,
+            notes="Superseded by a terminal dependent lane; branch absorbed into integration.",
+            _expected_close_row=row,
+        )
 
 
 def _count_active_but_merged(
@@ -3350,6 +3911,8 @@ def _load_retry_state(
             }
             if isinstance(item.get("reason"), str):
                 entry["reason"] = item["reason"]
+            if isinstance(item.get("fingerprint"), str) and re.fullmatch(r"[0-9a-f]{64}", item["fingerprint"]):
+                entry["fingerprint"] = item["fingerprint"]
             candidate_state = item.get("candidate_state")
             branch_exists = candidate_state.get("branch_exists") if isinstance(candidate_state, dict) else None
             if (
@@ -3422,6 +3985,8 @@ def _save_retry_state(
             refusal["candidate_state"] = candidate_state
         if isinstance(value.get("reason"), str):
             refusal["reason"] = value["reason"]
+        if isinstance(value.get("fingerprint"), str):
+            refusal["fingerprint"] = value["fingerprint"]
         refusals.append(refusal)
     cursor_value: dict[str, Any] | None = None
     if cursor is not None:
@@ -3594,6 +4159,29 @@ def _write_receipt(repo_root: Path, summary: dict[str, Any]) -> None:
         handle.write(line.encode("utf-8"))
         handle.flush()
         os.fsync(handle.fileno())
+    messages: list[str] = []
+    terminal_reason = summary.get("terminal_reason")
+    wake = summary.get("wake")
+    if not terminal_reason and isinstance(wake, dict):
+        terminal_reason = wake.get("terminal_reason")
+    if terminal_reason:
+        messages.append(f"retire sweep wake_chain_exhausted task={summary.get('task_ref') or 'all'} reason={terminal_reason}")
+    starved = summary.get("starved")
+    if isinstance(starved, dict):
+        messages.append(
+            f"retire sweep {summary.get('outcome')} task={summary.get('task_ref') or 'all'} "
+            f"retirable={starved.get('retirable')} reasons={json.dumps(starved.get('reasons', {}), sort_keys=True)}"
+        )
+    for message in messages:
+        logger.error("%s", message)
+        # The launcher may be called from a hook whose stderr is unrelated to
+        # the sweep log. Keep the processing-path failure in the durable log.
+        try:
+            _rotate_sweep_log(repo_root)
+            with (repo_root / _LOG_RELATIVE).open("a", encoding="utf-8") as output:
+                output.write(f"{_utc_now_iso()} ERROR {message}\n")
+        except OSError:
+            logger.exception("could not write retire sweep starvation log")
 
 
 def _journal_review_event(repo_root: Path, event: dict[str, Any]) -> None:
@@ -3628,9 +4216,14 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
-def _result_detail(payload: dict[str, Any]) -> str | None:
-    value = payload.get("detail") or payload.get("error")
-    return str(value)[:300] if value is not None and str(value) else None
+def _result_detail(payload: dict[str, Any]) -> dict[str, str]:
+    reclaim_detail = payload.get("worktree_reclaim_detail")
+    error = payload.get("error")
+    value = reclaim_detail or payload.get("detail") or error
+    details = {"detail": str(value)[:300]} if value is not None and str(value) else {}
+    if reclaim_detail and error is not None and str(error):
+        details["error"] = str(error)[:300]
+    return details
 
 
 def _add_unactionable(
@@ -3642,12 +4235,15 @@ def _add_unactionable(
     could_not_act: list[dict[str, Any]],
     skip_counts: Counter[str],
     detail: str | None = None,
+    error: str | None = None,
 ) -> None:
     lane = str(lane_id or "")
     task = str(task_ref or "")
     row = {"lane_id": lane, "task_ref": task, "status": str(status or ""), "reason": reason}
     if detail:
         row["detail"] = detail[:300]
+    if error:
+        row["error"] = error[:300]
     if len(could_not_act) < _DETAIL_CAP:
         could_not_act.append(row)
     skip_counts[reason] += 1
@@ -3741,6 +4337,7 @@ def _sweep_locked(
     budget_ceiling_reason: str | None = None,
     scan_progress: dict[str, Any] | None = None,
     scan_ceiling_limited: bool = False,
+    requested_apply: bool = False,
 ) -> dict[str, Any]:
     """Coordinate one retire pass under the sweep lock.
 
@@ -3785,6 +4382,7 @@ def _sweep_locked(
         allowance_s=allowance_s,
         scan_reservation_enabled=scan_reservation_enabled,
         scan_deadline=deadline - allowance_s if scan_reservation_enabled else deadline,
+        requested_apply=requested_apply,
     )
 
     # 1. Scan: any budget stop returns its typed summary.
@@ -3803,9 +4401,10 @@ def _sweep_locked(
     identity_started = steps.prepare_selection(inputs, state)
     steps.filter_identities(inputs, state)
     steps.keep_unknown_pass_candidates(inputs, state)
-    steps.record_scan_cost(inputs, state, identity_started)
     steps.compute_next_grace_expiry(inputs, state)
     steps.order_candidates(inputs, state)
+    steps.screen_candidates(inputs, state)
+    steps.record_scan_cost(inputs, state, identity_started)
 
     # 3. Admission and disposition, one candidate at a time.
     for index, item in enumerate(state.candidates):
@@ -4024,6 +4623,7 @@ def sweep(
                 budget_ceiling_reason=budget_ceiling_reason,
                 scan_progress=scan_progress,
                 scan_ceiling_limited=scan_ceiling_limited,
+                requested_apply=bool(apply),
             )
         except Exception as exc:  # noqa: BLE001 — top-level instrument containment
             summary = {
@@ -4123,6 +4723,12 @@ def sweep(
             )
             if summary.get("outcome") == "completed":
                 summary["outcome"] = "budget_exhausted" if summary["skip_counts"].get("budget_exhausted") else "bounded"
+        if apply and budget_ceiling_reason is None and summary.get("pass_load_progress") is not None and summary.get("has_more"):
+            # Incomplete pass evidence must leave a durable wake deadline even
+            # when no lane was admitted (and thus no refusal backoff exists).
+            retry_at = time.time() + _SWEEP_WAKE_MIN_DELAY_S
+            prior_retry = summary.get("next_retry_at")
+            summary["next_retry_at"] = min(retry_at, prior_retry) if isinstance(prior_retry, (int, float)) else retry_at
         summary["apply"] = bool(apply)
         annotate_budget(summary)
         summary["budget_below_retire_allowance"] = budget_below_retire_allowance
@@ -4194,6 +4800,7 @@ def spawn_background_sweep(
         if ceiling_reason is not None:
             # A ceiling verdict forbids the child: a scan-only child cannot admit a retire.
             result = _budget_ceiling_refusal(task_ref=task_ref, budget_s=budget_s, reason=ceiling_reason)
+            result.update(_deferred_sweep_receipt(root, task_ref=task_ref, reason=ceiling_reason, result=result))
         else:
             result = _spawn_detached_sweep(
                 root,
@@ -4205,6 +4812,31 @@ def spawn_background_sweep(
                 _wake_idle_chain=_wake_idle_chain,
                 _wake_generation=_wake_generation,
             )
+            if result.get("outcome") in _PRESSURE_DEFERRALS:
+                reason = str(result["outcome"])
+                # A launching waker owns its generation and rearms it after
+                # releasing that marker. A direct hook has no such owner.
+                if _wake_generation is None and _continuation_count == 0:
+                    idle_chain = min(max(1, _sweep_wake_max_idle_chain()), max(0, _wake_idle_chain or 0) + 1)
+                    try:
+                        wake = schedule_sweep_wake(
+                            root,
+                            wake_at=time.time() + _pressure_retry_delay(idle_chain),
+                            task_ref=task_ref,
+                            max_lanes=max_lanes,
+                            budget_s=budget_s,
+                            await_landing_quiescence_s=await_landing_quiescence_s,
+                            idle_chain=idle_chain,
+                        )
+                    except Exception as exc:  # noqa: BLE001 — retain the pressure deferral verdict
+                        wake = {"ok": False, "outcome": "wake_rearm_failed", "error": f"{type(exc).__name__}: {exc}"[:300]}
+                    result["wake"] = wake
+                    if wake.get("ok") is not True:
+                        result["error"] = str(wake.get("error") or wake.get("outcome") or "wake_rearm_failed")[:300]
+                        logger.error("could not rearm retire sweep after %s: %s", reason, result["error"])
+                else:
+                    result["wake"] = {"outcome": "rearm_pending", "reason": reason}
+                result.update(_deferred_sweep_receipt(root, task_ref=task_ref, reason=reason, result=result))
     except Exception as exc:  # noqa: BLE001 — a hook must never fail the merge
         result = {"ok": False, "outcome": "spawn_failed", "error": f"{type(exc).__name__}: {exc}"}
     if scan_error is not None:
@@ -4230,6 +4862,7 @@ def _spawn_detached_sweep(
         if error == "already_running":
             return {"ok": True, "outcome": "already_running"}
         return {"ok": False, "outcome": "spawn_failed", "error": str(error)}
+    wake_lock: TextIO | None = None
     try:
         if _wake_generation is not None:
             current_wake = _wake_marker(root)
@@ -4260,11 +4893,15 @@ def _spawn_detached_sweep(
 
         # host_resources.probe_host documents probe failures as degraded warn.
         # Preserve fail-closed admission and make missing measurement explicit.
-        snapshot = probe_host(workspace_root=root)
-        pressure = snapshot.pressure
-        if snapshot.probe_error or pressure not in {"normal", "warn", "critical"}:
+        try:
+            snapshot = probe_host(workspace_root=root)
+            pressure = snapshot.pressure
+            probe_error = snapshot.probe_error
+        except Exception:  # noqa: BLE001 — an unknown pressure measurement defers launch
+            pressure, probe_error = "unknown", True
+        if probe_error or pressure not in {"normal", "warn", "critical"}:
             reason = "pressure_unknown"
-        elif pressure in {"warn", "critical"}:
+        elif pressure == "critical":
             reason = "memory_pressure"
         else:
             reason = None
@@ -4276,6 +4913,19 @@ def _spawn_detached_sweep(
                 "skip_counts": {reason: 1},
                 "could_not_act": [{"lane_id": None, "task_ref": task_ref, "reason": reason}],
             }
+
+        if _wake_generation is not None:
+            # A waker must still own the generation when it actually launches.
+            # Lock order is launch then wake; the wake scheduler can publish
+            # under the wake lock alone if another sweep holds the launch lock.
+            wake_lock, wake_error = _try_acquire_file_lock(root, _WAKE_LOCK_RELATIVE)
+            if wake_lock is None:
+                if wake_error == "already_running":
+                    return {"ok": True, "outcome": "already_running"}
+                return {"ok": False, "outcome": "spawn_failed", "error": str(wake_error)}
+            current_wake = _wake_marker(root)
+            if current_wake is None or current_wake.get("generation") != _wake_generation:
+                return {"ok": True, "outcome": "wake_superseded"}
 
         _rotate_sweep_log(root)
         log_path = root / _LOG_RELATIVE
@@ -4344,6 +4994,8 @@ def _spawn_detached_sweep(
             )
         return {"ok": True, "outcome": "started", "pid": pid, "resolved_budget_s": budget_s}
     finally:
+        if wake_lock is not None:
+            _release_lock(wake_lock)
         _release_lock(launch_lock)
 
 
@@ -4365,6 +5017,192 @@ def _sweep_wake_max_idle_chain() -> int:
     except (TypeError, ValueError):
         value = _DEFAULT_SWEEP_WAKE_MAX_IDLE_CHAIN
     return max(0, value)
+
+
+def _pressure_retry_delay(idle_chain: int) -> float:
+    return min(_sweep_wake_max_delay_s(), _SWEEP_WAKE_MIN_DELAY_S * 2 ** min(max(0, idle_chain - 1), 16))
+
+
+def _retirable_candidate_count(root: Path, task_ref: str | None) -> tuple[int | None, int]:
+    """Count terminal resources and positively screened, ordinary retire candidates.
+
+    Under pressure this is a bounded diagnostic, not a retirement authority.
+    The confirmed count is a lower bound: retain uncertain or special-case
+    lanes for the full sweep. An incomplete resource census has an unknown
+    resource count, rather than claiming the queue is empty.
+    """
+    from workbay_handoff_mcp.config import RuntimeConfig  # noqa: PLC0415
+    from workbay_handoff_mcp.shared_schema import connect_handoff_db  # noqa: PLC0415
+
+    from .lane_postmerge import (  # noqa: PLC0415
+        TERMINAL_STATUSES,
+        _declared_integration_branches,
+        _locate_task_manifest,
+    )
+    from .lane_reclaim import _session_live  # noqa: PLC0415
+    from .offload_pass_index import TaskLanePassRecordsReader  # noqa: PLC0415
+    from .worker_lock import lock_is_held  # noqa: PLC0415
+
+    deadline = _monotonic() + _GIT_STATUS_TIMEOUT_S
+    terminal_count: int | None = None
+    confirmed = 0
+    try:
+        # All callers have already resolved the primary repository.
+        config = RuntimeConfig.for_workspace(root)
+        remaining = deadline - _monotonic()
+        if remaining <= 0:
+            return None, 0
+        linked = _list_linked_worktrees(root, timeout_s=remaining)
+        remaining = deadline - _monotonic()
+        if remaining <= 0:
+            return None, 0
+        tips: dict[str, str] = {}
+        branches = _branch_inventory(root, timeout_s=remaining, tips=tips)
+        remaining = deadline - _monotonic()
+        if remaining <= 0:
+            return None, 0
+        conn = connect_handoff_db(config.db_path, read_only=True, deadline=time.monotonic() + remaining)
+        resources: list[tuple[dict[str, Any], str | None, str]] = []
+        owned_branches: set[str] = set()
+        owned_paths: set[str] = set()
+        try:
+            root_path = str(root.resolve())
+            root_branch = str(linked.get(root_path, {}).get("branch") or "").removeprefix("refs/heads/")
+            for row in conn.execute(
+                "SELECT task_ref, lane_id, status, lane_kind, worktree_path, branch, branch_tip_sha, "
+                "notes, updated_at, reclaim_fence FROM worktree_lanes"
+            ):
+                if _monotonic() >= deadline:
+                    return None, 0
+                branch = str(row["branch"] or "").strip().removeprefix("refs/heads/")
+                resolved = _resolved_path(row["worktree_path"], relative_to=root)
+                if row["status"] not in TERMINAL_STATUSES:
+                    owned_branches.add(branch)
+                    if resolved is not None:
+                        owned_paths.add(resolved)
+                    continue
+                if task_ref is not None and row["task_ref"] != task_ref:
+                    continue
+                if resolved == root_path or branch == root_branch:
+                    continue
+                if branch in branches or (resolved is not None and resolved in linked):
+                    resources.append((dict(row), resolved, branch))
+            terminal_count = len(resources)
+            if not resources or _monotonic() >= deadline:
+                return terminal_count, 0
+            # A task can own the branch or checkout even without a live lane
+            # row. Keep every registered target in this conservative census.
+            for branch_value, path in conn.execute("SELECT target_branch, target_worktree_path FROM handoff_state"):
+                if _monotonic() >= deadline:
+                    return terminal_count, 0
+                owned_branches.add(str(branch_value or "").strip().removeprefix("refs/heads/"))
+                resolved = _resolved_path(path, relative_to=root)
+                if resolved is not None:
+                    owned_paths.add(resolved)
+        finally:
+            conn.close()
+
+        now = time.time()
+        _, _, retries, _ = _load_retry_state(root, now_epoch=now)
+        eligible = []
+        lanes_by_task: dict[str, set[str]] = {}
+        for row, path, branch in resources:
+            if _monotonic() >= deadline:
+                return terminal_count, confirmed
+            task, lane = str(row["task_ref"]), str(row["lane_id"])
+            tip = tips.get(branch)
+            notes = str(row["notes"] or "")
+            stamp = _parse_timestamp(row["updated_at"])
+            if (
+                not task or not lane or path is None or tip is None
+                or branch in owned_branches or path in owned_paths
+                or row["lane_kind"] == "review" or row["reclaim_fence"]
+                or "branch kept: review_payload_only_over_preserved_base" in notes
+                or "close_authority" in notes
+                or (row["branch_tip_sha"] is not None and row["branch_tip_sha"] != tip)
+                or stamp is None or stamp.timestamp() > now
+                or retries.get((task, lane), {}).get("retry_after", 0) > now
+            ):
+                continue
+            path_exists = _worktree_path_exists(path)
+            attached = {p for p, entry in linked.items() if entry.get("branch") == f"refs/heads/{branch}"}
+            if path_exists is None or attached != ({path} if path_exists else set()):
+                continue
+            eligible.append((task, lane, path, branch, tip, path_exists))
+            lanes_by_task.setdefault(task, set()).add(lane)
+        if not eligible or _monotonic() >= deadline:
+            return terminal_count, confirmed
+        processes = _process_snapshot(timeout_s=deadline - _monotonic())
+        if processes is None or _monotonic() >= deadline:
+            return terminal_count, confirmed
+        reader = TaskLanePassRecordsReader(
+            config.state_dir, lanes_by_task=lanes_by_task, deadline=deadline, monotonic=_monotonic, refresh=True,
+        )
+        registered: dict[str, tuple[str | None, str | None]] = {}
+        contained: dict[str, dict[str, str] | None] = {}
+        protected: dict[str, set[str] | None] = {}
+        for task, lane, path, branch, tip, path_exists in eligible:
+            if _monotonic() >= deadline:
+                break
+            if task not in protected:
+                try:
+                    manifest_path = _locate_task_manifest(task, repo=root, orchestrator_root=None)
+                    manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path else {}
+                    if not isinstance(manifest, dict):
+                        raise ValueError("invalid task manifest")
+                    names = _manifest_protected_branches(manifest)
+                    if manifest_path is None or not _declared_integration_branches(manifest, path=manifest_path):
+                        names.add("main")
+                    protected[task] = names
+                except Exception:  # noqa: BLE001 — unknown protection cannot confirm eligibility
+                    protected[task] = None
+            if protected[task] is None or branch in protected[task]:
+                continue
+            if _has_live_process(path, processes) or lock_is_held(root / ".task-state" / f"worker-{lane}.lock"):
+                continue
+            if _session_live(orchestrator_root=root, worktree=Path(path)) is not False:
+                continue
+            if task not in registered:
+                registered[task] = _retire_integration_ref(root, task, deadline=deadline, config=config)
+            ref, error = registered[task]
+            ref_name = ref.removeprefix("refs/heads/") if ref else None
+            integration_tip = tips.get(ref_name) if ref_name is not None else None
+            remaining = deadline - _monotonic()
+            if error or integration_tip is None or ref_name == branch or remaining <= 0:
+                continue
+            if integration_tip not in contained:
+                contained[integration_tip] = _retire_contained_tips(root, integration_tip, timeout_s=remaining)
+            if (contained[integration_tip] or {}).get(branch) != tip:
+                continue
+            remaining = deadline - _monotonic()
+            if remaining <= 0 or (path_exists and _git_status(path, timeout_s=remaining) != ""):
+                continue
+            pass_record = _latest_lane_pass(root, task, lane, reader)
+            if _retire_pass_refusal(pass_record) is not None or _lane_history_refusal(reader.lane_records(task, lane)) is not None:
+                continue
+            if reader.lane_authority(task, lane) is not None and _monotonic() < deadline:
+                confirmed += 1
+    except Exception:  # noqa: BLE001 — pressure deferral must preserve unknown census evidence
+        pass
+    return terminal_count, confirmed
+
+
+def _deferred_sweep_receipt(
+    root: Path, *, task_ref: str | None, reason: str, result: dict[str, Any]
+) -> dict[str, Any]:
+    resources, confirmed = _retirable_candidate_count(root, task_ref)
+    receipt = {
+        **result, "apply": True, "task_ref": task_ref, "attempted": 0, "retired_lane_ids": [],
+        "terminal_resource_count": resources, "confirmed_eligible_count": confirmed, "retirable": confirmed,
+    }
+    if confirmed > 0:
+        receipt["starved"] = {"retirable": confirmed, "reasons": {reason: 1}}
+    try:
+        _write_receipt(root, receipt)
+    except OSError as exc:
+        logger.error("retire sweep %s retirable=%s receipt_write_failed: %s", reason, confirmed, type(exc).__name__)
+        receipt["receipt_error"] = type(exc).__name__
+    return receipt
 
 
 def _wake_marker(root: Path) -> dict[str, Any] | None:
@@ -4402,6 +5240,7 @@ def _clear_wake_marker(
     generation: int,
     idle_chain: int = 0,
     scope: str = "all",
+    terminal_reason: str | None = None,
 ) -> None:
     """Leave an inactive, consumed generation tombstone."""
     task_ref = None if scope == "all" else scope
@@ -4418,12 +5257,13 @@ def _clear_wake_marker(
             "scope_read": True,
             "scope_complete": False,
             "idle_chain": max(0, idle_chain),
+            **({"terminal_reason": terminal_reason} if terminal_reason is not None else {}),
         },
     )
 
 
 def _close_finished_wake_marker(root: Path, marker: dict[str, Any], *, scope_complete: bool) -> None:
-    """Persist a launched waker as consumed; the caller holds the launch lock."""
+    """Persist a launched waker as consumed; the caller holds the wake lock."""
     marker["wake_at"] = None
     marker["scope_complete"] = bool(scope_complete)
     for field in (
@@ -4454,13 +5294,13 @@ def _finish_wake_launch(
 ) -> dict[str, Any]:
     """Release a launching waker or replace it with its persisted successor."""
     deadline = _monotonic() + _CHILD_HANDSHAKE_TIMEOUT_S
-    launch_lock: TextIO | None = None
-    while launch_lock is None:
-        launch_lock, error = _try_acquire_file_lock(root, _LAUNCH_LOCK_RELATIVE)
-        if launch_lock is not None:
+    wake_lock: TextIO | None = None
+    while wake_lock is None:
+        wake_lock, error = _try_acquire_file_lock(root, _WAKE_LOCK_RELATIVE)
+        if wake_lock is not None:
             break
         if error != "already_running" or _monotonic() >= deadline:
-            return {"ok": False, "outcome": "wake_lock_failed", "error": str(error or "launch_lock_failed")[:300]}
+            return {"ok": False, "outcome": "wake_lock_failed", "error": str(error or "wake_lock_failed")[:300]}
         time.sleep(min(0.05, max(0.0, deadline - _monotonic())))
 
     try:
@@ -4509,7 +5349,7 @@ def _finish_wake_launch(
                 ):
                     # A failed first marker write leaves this waker's live
                     # launching generation in place. Release it under the
-                    # launch lock so the retry cannot deduplicate against the
+                    # wake lock so the retry cannot deduplicate against the
                     # process that is about to exit.
                     try:
                         _clear_wake_marker(
@@ -4562,11 +5402,11 @@ def _finish_wake_launch(
                     "retry": retry,
                 }
 
-            # The bounded rearm takes the same launch lock through the public
+            # The bounded rearm takes the same wake lock through the public
             # scheduler, so release this lock before asking it to preserve the
             # broadened scope in a new generation.
-            _release_lock(launch_lock)
-            launch_lock = None
+            _release_lock(wake_lock)
+            wake_lock = None
             retry = _rearm_sweep_wake(
                 root,
                 generation=failed_generation,
@@ -4589,8 +5429,8 @@ def _finish_wake_launch(
         _close_finished_wake_marker(root, marker, scope_complete=scope_complete)
         return {"ok": True, "outcome": "scope_complete" if scope_complete else "launch_finished"}
     finally:
-        if launch_lock is not None:
-            _release_lock(launch_lock)
+        if wake_lock is not None:
+            _release_lock(wake_lock)
 
 
 def _schedule_sweep_wake_locked(
@@ -4604,9 +5444,21 @@ def _schedule_sweep_wake_locked(
     idle_chain: int,
     expected_generation: int | None = None,
     release_launching_generation: int | None = None,
+    terminal_reason: str | None = None,
     diagnostics: dict[str, str],
 ) -> dict[str, Any]:
     """Callers merge ``diagnostics`` into every result, including an exception they contain."""
+    if terminal_reason is not None:
+        previous = _wake_marker(root)
+        if expected_generation is not None and (previous is None or previous.get("generation") != expected_generation):
+            return {"ok": True, "outcome": "wake_superseded"}
+        # Preserve the chain's terminal cause before attempting to arm its
+        # recovery, even if admission or child launch subsequently fails.
+        if previous is None:
+            _clear_wake_marker(root, generation=0, idle_chain=idle_chain, scope=task_ref or "all", terminal_reason=terminal_reason)
+        else:
+            previous["terminal_reason"] = terminal_reason
+            _atomic_json_replace(root / _WAKE_MARKER_RELATIVE, previous)
     scan_estimate_s, _scan_source, scan_error = _scan_estimate(root, task_ref)
     if scan_error is not None:
         # Scheduling proceeds on the bootstrap estimate. Record the unreadable history before any
@@ -4626,6 +5478,7 @@ def _schedule_sweep_wake_locked(
         idle_chain=idle_chain,
         expected_generation=expected_generation,
         release_launching_generation=release_launching_generation,
+        terminal_reason=terminal_reason,
     )
 
 
@@ -4640,6 +5493,7 @@ def _schedule_sweep_wake_resolved(
     idle_chain: int,
     expected_generation: int | None = None,
     release_launching_generation: int | None = None,
+    terminal_reason: str | None = None,
 ) -> dict[str, Any]:
     previous = _wake_marker(root)
     previous_generation = previous.get("generation", 0) if previous is not None else 0
@@ -4726,7 +5580,7 @@ def _schedule_sweep_wake_resolved(
                         "generation": previous.get("generation"),
                     }
 
-                # Before launching, the waker records scope_read under this same
+                # Before launching, the waker records scope_read under the wake
                 # lock. A live marker without that state is still pending, so
                 # broadening it reaches the waker. A consumed marker takes the
                 # launching path above or gets a new generation after completion.
@@ -4778,6 +5632,7 @@ def _schedule_sweep_wake_resolved(
         "scope_read": False,
         "scope_complete": False,
         "idle_chain": max(0, idle_chain),
+        **({"terminal_reason": terminal_reason} if terminal_reason is not None else {}),
     }
     _atomic_json_replace(root / _WAKE_MARKER_RELATIVE, marker)
 
@@ -4841,6 +5696,7 @@ def _schedule_sweep_wake_resolved(
                 generation=generation,
                 idle_chain=idle_chain,
                 scope=marker["scope"],
+                terminal_reason=terminal_reason,
             )
         return {
             "ok": False,
@@ -4859,20 +5715,37 @@ def schedule_sweep_wake(
     await_landing_quiescence_s: float = _DEFAULT_LANDING_QUIESCENCE_WAIT_S,
     idle_chain: int = 0,
     _expected_generation: int | None = None,
+    _terminal_reason: str | None = None,
 ) -> dict[str, Any]:
     """Schedule one fenced, deduplicated delayed sweep wake."""
     if os.environ.get("WORKBAY_POST_MERGE_RETIRE_SWEEP") == "0":
         return {"ok": True, "outcome": "not_needed", "reason": "opt_out"}
     diagnostics: dict[str, str] = {}
+    launch_attempt: dict[str, Any] = {}
     try:
         requested_wake_at = float(wake_at)
         if not math.isfinite(requested_wake_at):
             raise ValueError("wake_at must be finite")
         root = _configure_runtime(Path(repo_root).expanduser().resolve())
         launch_lock, error = _try_acquire_file_lock(root, _LAUNCH_LOCK_RELATIVE)
-        if launch_lock is None:
+        if launch_lock is None and error != "already_running":
             return {"ok": False, "outcome": "spawn_failed", "error": str(error or "launch_lock_failed")[:300]}
+        if launch_lock is None:
+            # A launch in flight does not prove that it covers this scope.
+            # Record the contention and publish the deferred wake anyway:
+            # every marker writer and the generation check at actual launch
+            # share the wake lock, independently of the sweep launcher.
+            launch_attempt["launch_attempt"] = {"ok": False, "outcome": "spawn_failed", "error": "already_running"}
+        wake_lock: TextIO | None = None
         try:
+            deadline = _monotonic() + _CHILD_HANDSHAKE_TIMEOUT_S
+            while wake_lock is None:
+                wake_lock, error = _try_acquire_file_lock(root, _WAKE_LOCK_RELATIVE)
+                if wake_lock is not None:
+                    break
+                if error != "already_running" or _monotonic() >= deadline:
+                    return {"ok": False, "outcome": "spawn_failed", "error": str(error or "wake_lock_failed")[:300], **launch_attempt}
+                time.sleep(min(0.05, max(0.0, deadline - _monotonic())))
             outcome = _schedule_sweep_wake_locked(
                 root,
                 requested_wake_at=requested_wake_at,
@@ -4882,15 +5755,20 @@ def schedule_sweep_wake(
                 await_landing_quiescence_s=await_landing_quiescence_s,
                 idle_chain=idle_chain,
                 expected_generation=_expected_generation,
+                terminal_reason=_terminal_reason,
                 diagnostics=diagnostics,
             )
         finally:
-            _release_lock(launch_lock)
+            if wake_lock is not None:
+                _release_lock(wake_lock)
+            if launch_lock is not None:
+                _release_lock(launch_lock)
         outcome.update(diagnostics)
+        outcome.update(launch_attempt)
         return outcome
     except Exception as exc:  # noqa: BLE001 — scheduling errors are typed in the receipt
         # The diagnostic is read before the failing write, so it survives this typed error.
-        return {"ok": False, "outcome": "spawn_failed", "error": f"{type(exc).__name__}: {exc}"[:300], **diagnostics}
+        return {"ok": False, "outcome": "spawn_failed", "error": f"{type(exc).__name__}: {exc}"[:300], **diagnostics, **launch_attempt}
 
 
 def _wake_finish_failure_result(
@@ -4948,16 +5826,16 @@ def _run_sweep_waker(
         time.sleep(min(_SWEEP_WAKE_POLL_S, remaining))
 
     lock_deadline = _monotonic() + _CHILD_HANDSHAKE_TIMEOUT_S
-    launch_lock: TextIO | None = None
-    while launch_lock is None:
+    wake_lock: TextIO | None = None
+    while wake_lock is None:
         marker = _wake_marker(root)
         if marker is None or marker.get("generation") != generation:
             return {"ok": True, "outcome": "wake_superseded"}
-        launch_lock, error = _try_acquire_file_lock(root, _LAUNCH_LOCK_RELATIVE)
-        if launch_lock is not None:
+        wake_lock, error = _try_acquire_file_lock(root, _WAKE_LOCK_RELATIVE)
+        if wake_lock is not None:
             break
         if error != "already_running" or _monotonic() >= lock_deadline:
-            return {"ok": False, "outcome": "wake_lock_failed", "error": str(error or "launch_lock_failed")[:300]}
+            return {"ok": False, "outcome": "wake_lock_failed", "error": str(error or "wake_lock_failed")[:300]}
         time.sleep(min(0.05, max(0.0, lock_deadline - _monotonic())))
 
     try:
@@ -5008,7 +5886,7 @@ def _run_sweep_waker(
         marker["state"] = "launching"
         _atomic_json_replace(root / _WAKE_MARKER_RELATIVE, marker)
     finally:
-        _release_lock(launch_lock)
+        _release_lock(wake_lock)
 
     try:
         result = spawn_background_sweep(
@@ -5205,39 +6083,49 @@ def _rearm_sweep_wake(
     idle_chain: int,
     reason: str,
 ) -> dict[str, Any]:
-    """Queue a bounded retry for this wake unless its idle chain is exhausted."""
+    """Queue a bounded retry, retaining pressure deferrals at capped backoff."""
     next_idle_chain = max(0, idle_chain) + 1
-    if next_idle_chain >= _sweep_wake_max_idle_chain():
-        return {
-            "ok": True,
-            "outcome": "wake_chain_exhausted",
-            "reason": reason,
-            "idle_chain": next_idle_chain,
-        }
+    pressure_deferral = reason in _PRESSURE_DEFERRALS
+    exhausted = not pressure_deferral and next_idle_chain >= _sweep_wake_max_idle_chain()
+    if pressure_deferral or exhausted:
+        next_idle_chain = min(max(1, _sweep_wake_max_idle_chain()), next_idle_chain)
+
+    delay = _sweep_wake_max_delay_s() if exhausted else (
+        _pressure_retry_delay(next_idle_chain) if pressure_deferral else _SWEEP_WAKE_MIN_DELAY_S
+    )
 
     try:
         wake = schedule_sweep_wake(
             root,
-            wake_at=time.time() + _SWEEP_WAKE_MIN_DELAY_S,
+            wake_at=time.time() + delay,
             task_ref=task_ref,
             max_lanes=max_lanes,
             budget_s=budget_s,
             await_landing_quiescence_s=await_landing_quiescence_s,
             idle_chain=next_idle_chain,
             _expected_generation=generation,
+            **({"_terminal_reason": reason} if exhausted else {}),
         )
     except Exception as exc:  # noqa: BLE001 — the detached waker must report and contain retry failures
-        return {
+        wake = {
             "ok": False,
-            "outcome": "wake_rearm_failed",
-            "rearm_reason": reason,
+            "outcome": "spawn_failed",
             "error": f"{type(exc).__name__}: {exc}"[:300],
-            "idle_chain": next_idle_chain,
         }
 
     outcome = wake.get("outcome")
     if outcome == "wake_superseded":
         return {"ok": True, "outcome": "wake_superseded", "rearm_reason": reason}
+    if exhausted:
+        result = {
+            "ok": False,
+            "outcome": "wake_chain_exhausted",
+            "reason": reason,
+            "terminal_reason": reason,
+            "idle_chain": next_idle_chain,
+            "wake": wake,
+        }
+        return _deferred_sweep_receipt(root, task_ref=task_ref, reason=reason, result=result)
     if outcome == "not_needed":
         return {"ok": True, "outcome": "disabled", "rearm_reason": reason}
     if outcome not in {"scheduled", "wake_already_scheduled", "wake_scope_broadened"}:
@@ -5425,8 +6313,16 @@ def _main(argv: list[str] | None = None) -> int:
             )
             if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
         ]
+        pressure_reason = (summary.get("continuation") or {}).get("outcome")
+        if pressure_reason not in _PRESSURE_DEFERRALS:
+            pressure_reason = summary.get("outcome")
+        pressure_deferral = pressure_reason in _PRESSURE_DEFERRALS
         if ceiling_exceeded:
             wake_deadlines.clear()
+        elif pressure_deferral:
+            wake_deadlines = [
+                (str(pressure_reason), time.time() + _pressure_retry_delay((args.wake_idle_chain or 0) + 1))
+            ]
         elif (
             summary.get("outcome") == "retire_admission_starved"
             and summary.get("resolved_budget_s", launch_budget_s) < _MAX_PASS_BUDGET_S
@@ -5436,7 +6332,7 @@ def _main(argv: list[str] | None = None) -> int:
             not wake_deadlines
             and not ceiling_exceeded
             and summary.get("outcome") != "retire_admission_starved"
-            and (summary.get("has_more") is True or summary.get("outcome") == "budget_exhausted")
+            and (summary.get("has_more") is True or summary.get("outcome") == "budget_exhausted" or summary.get("starved"))
         ):
             wake_deadlines.append(("immediate", time.time() + _SWEEP_WAKE_MIN_DELAY_S))
         if wake_deadlines and wake_owner != "live_sweep_covering":
@@ -5449,13 +6345,34 @@ def _main(argv: list[str] | None = None) -> int:
             idle_chain = 0
             if args.wake_idle_chain is not None:
                 idle_chain = 0 if _summary_made_progress(summary) else args.wake_idle_chain + 1
-                if idle_chain >= _sweep_wake_max_idle_chain():
+                if pressure_deferral:
+                    idle_chain = min(max(1, _sweep_wake_max_idle_chain()), idle_chain)
+                elif idle_chain >= _sweep_wake_max_idle_chain():
+                    idle_chain = min(max(1, _sweep_wake_max_idle_chain()), idle_chain)
+                    wake_at = time.time() + _sweep_wake_max_delay_s()
                     summary["wake"] = {
                         "outcome": "wake_chain_exhausted",
+                        "reason": wake_reason,
+                        "terminal_reason": wake_reason,
                         "wake_at": wake_at,
                         "idle_chain": idle_chain,
                         "owner": wake_owner,
                     }
+                    if "starved" not in summary:
+                        resources, confirmed = _retirable_candidate_count(root, args.task_ref)
+                        summary.update(terminal_resource_count=resources, confirmed_eligible_count=confirmed)
+                        if confirmed > 0 and not summary.get("retired_lane_ids"):
+                            summary["starved"] = {"retirable": confirmed, "reasons": {"wake_chain_exhausted": 1, wake_reason: 1}}
+                    try:
+                        recovery = schedule_sweep_wake(
+                            root, wake_at=wake_at, task_ref=args.task_ref, max_lanes=args.max_lanes,
+                            budget_s=args.budget_s, await_landing_quiescence_s=args.await_landing_quiescence_s,
+                            idle_chain=idle_chain, _terminal_reason=wake_reason,
+                        )
+                    except Exception as exc:  # noqa: BLE001 — keep the terminal verdict if recovery launch fails
+                        recovery = {"ok": False, "outcome": "spawn_failed", "error": f"{type(exc).__name__}: {exc}"[:300]}
+                    summary["wake"]["recovery"] = recovery
+                    summary["ok"] = False
             if summary["wake"]["outcome"] != "wake_chain_exhausted":
                 scheduler_scan_error: object = None
                 try:

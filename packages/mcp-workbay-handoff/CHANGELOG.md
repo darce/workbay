@@ -3,6 +3,19 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.71] — 2026-12-25
+
+### Added
+- Accepted optional `wall_ms` and `new_findings` values when a review run is recorded, and left them empty when they are not given.
+
+### Changed
+- Synchronized `mcp-workbay-orchestrator>=0.3.75` and `workbay-protocol>=0.3.46` floors for WorkBay `v0.2.10`.
+
+### Fixed
+- Used the default of 120 seconds, with a warning, when `WORKBAY_HANDOFF_LOCK_RETRY_SECONDS` is set to `inf` or `nan`, so the wait for a locked database always ends.
+- Refused to restore a snapshot row that changed after it was read.
+- Refused blank requests in the queue for code-index updates, reported an unreadable queue as failed, and always released the lock of the queue.
+
 ## [0.3.70] — 2026-12-15
 
 ### Changed

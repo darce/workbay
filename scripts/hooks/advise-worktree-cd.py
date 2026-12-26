@@ -168,17 +168,17 @@ def main() -> int:
     if event_name is None:
         # Unrecognized event shape — emit the wire-shape warning and exit.
         try:
-            from _protocol import validate_event  # type: ignore[import-not-found]
+            from _protocol import check_event  # type: ignore[import-not-found]
 
-            validate_event(payload, expected="SessionStart")
+            check_event(payload, expected="SessionStart")
         except ImportError:
             pass
         return 0
 
     try:
-        from _protocol import validate_event  # type: ignore[import-not-found]
+        from _protocol import check_event  # type: ignore[import-not-found]
 
-        validate_event(payload, expected=event_name)
+        check_event(payload, expected=event_name)
     except ImportError:
         pass
 

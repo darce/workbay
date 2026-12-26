@@ -1313,6 +1313,7 @@ def coordinate_wave(
     state_dir: Path | None = None,
     active_probe: Callable[[str], bool] | None = None,
     before_submit: Callable[[Mapping[str, Any]], None] | None = None,
+    require_lane_binding: bool = False,
     sleep: Callable[[float], None] | None = None,
     contract_reader: Callable[[str, str], ContractRecord] | None = None,
 ) -> dict[str, Any]:
@@ -1626,6 +1627,8 @@ def coordinate_wave(
     for spec in specs:
         task_ref_for_spec = lane_owner.get(spec.lane_id, primary_ref)
         pass_ids[(task_ref_for_spec, spec.lane_id)] = str(uuid.uuid4())
+
+    invocation_tokens = {pid: uuid.uuid4().hex for pid in pass_ids.values()}
 
     def _pass_id_for(spec: LaneSpec) -> str:
         task_ref_for_spec = lane_owner.get(spec.lane_id, primary_ref)
@@ -2109,6 +2112,15 @@ def coordinate_wave(
                     else:
                         # Own the invocation until run_pass returns, not merely until engine done.
                         with pass_invocation_lease(Path(state_dir), pass_id):
+                            from .offload_pass import read_pass_state
+
+                            current = read_pass_state(Path(state_dir), pass_id)
+                            if (
+                                not current
+                                or current.get("invocation_token") != invocation_tokens[pass_id]
+                                or current.get("status") != "submitted"
+                            ):
+                                raise RuntimeError("wave_invocation_lost")
                             runner_result.append(run_context.run(_invoke_run_pass))
                 except BaseException as exc:  # noqa: BLE001 — mirror bounded_call semantics
                     runner_error.append(exc)
@@ -2196,14 +2208,36 @@ def coordinate_wave(
             }
         )
 
-    def _write_background_state(pass_id: str, payload: dict[str, Any]) -> None:
+    def _write_background_state(pass_id: str, payload: dict[str, Any]) -> bool:
         if state_dir is None:
-            return
+            return not require_lane_binding
         from workbay_orchestrator_mcp.orchestration.offload_pass import (  # noqa: PLC0415
             write_pass_state,
         )
 
-        write_pass_state(Path(state_dir), pass_id, payload)
+        token = invocation_tokens[pass_id]
+        if payload["status"] == "submitted":
+            if not write_pass_state(
+                Path(state_dir),
+                pass_id,
+                payload,
+                invocation_token=token,
+                wave_submission=True,
+                require_lane_binding=require_lane_binding,
+            ):
+                refused.append(
+                    {
+                        **payload,
+                        "pass_id": pass_id,
+                        "status": "refused",
+                        "reason": "wave_acceptance_unavailable",
+                        "error": "No fresh pass identity or authoritative lane binding. Retry with a new wave.",
+                    }
+                )
+                return False
+        else:
+            write_pass_state(Path(state_dir), pass_id, payload, expected_invocation_token=token)
+        return True
 
     def _terminalize_background_entry(entry: dict[str, Any]) -> None:
         """Persist a pass result once its actual run_pass invocation has ended."""
@@ -2227,8 +2261,11 @@ def coordinate_wave(
             except (LifecycleLeaseTimeout, LifecycleOwnershipError):
                 logger.warning("wave terminalization of %s proceeds without the invocation lease", pass_id)
             current = read_pass_state(Path(state_dir), pass_id)
-            # Wave receipts carry no invocation token; one belongs to a newer API acceptance.
-            if isinstance(current, dict) and (current.get("status") == "done" or current.get("invocation_token")):
+            if (
+                not current
+                or current.get("status") == "done"
+                or current.get("invocation_token") != invocation_tokens[pass_id]
+            ):
                 return
             _publish_background_terminal(entry, pass_id)
 
@@ -2387,14 +2424,15 @@ def coordinate_wave(
             lane_task_ref = lane_owner.get(s.lane_id, primary_ref)
             # Admission receipt must exist before returning so a same-tick
             # await_offload_passes call never sees unknown_pass.
-            _write_background_state(
+            if not _write_background_state(
                 pass_id,
                 {
                     "status": "submitted",
                     "task_ref": lane_task_ref,
                     "lane_id": s.lane_id,
                 },
-            )
+            ):
+                continue
             try:
                 dispatch_context = contextvars.copy_context()
                 if _requires_live_sandbox_preflight(s):
@@ -2470,14 +2508,15 @@ def coordinate_wave(
             # Context across submits — a Context cannot be entered concurrently.
             assert pool is not None
             pass_id = _pass_id_for(s)
-            _write_background_state(
+            if not _write_background_state(
                 pass_id,
                 {
                     "status": "submitted",
                     "task_ref": lane_owner.get(s.lane_id, primary_ref),
                     "lane_id": s.lane_id,
                 },
-            )
+            ):
+                continue
             future = pool.submit(contextvars.copy_context().run, _run_one, s)
             future.add_done_callback(lambda completed, spec=s: _future_completed(completed, spec))
             futures[future] = s

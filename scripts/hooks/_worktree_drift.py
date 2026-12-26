@@ -604,9 +604,9 @@ def main(edit_deadline: float = 1.0) -> int:
         return 0
 
     try:
-        from _protocol import validate_event  # type: ignore[import-not-found]
+        from _protocol import check_event  # type: ignore[import-not-found]
 
-        validate_event(payload, expected="PreToolUse")
+        check_event(payload, expected="PreToolUse")
     except ImportError:
         pass
 

@@ -47,14 +47,14 @@ _LAUNCHER_EXEC = 'exec "$_chosen" -I "$@"'
 # Each delimiter starts the next section. The digest covers the exact bytes
 # leading up to that delimiter, including the preceding newline.
 _LAUNCHER_SUPERVISED_SECTIONS = (
-    (b"_claim_startup_timeout() {\n", "c537f9d5ee9c130b1a4e391084e15f5f9448d387900f41d5834cc57551841496"),
+    (b"_claim_startup_timeout() {\n", "cb8f74ea7c48fe33208cadacdfe78d6459da4c6bddc248d62d078eddc40dceaf"),
     (b"_remove_startup_work() {\n", "2adabe978922125dca55ecaeb21cf5754cf18c64eb479f6f80edf4bbe46c7e05"),
-    (b"_bounded_start() {\n", "e5a834a14ac265d174e20709233bb9e8e0931ccf7488ae0c4f79a4916dafcaa0"),
-    (b"_probe_viable() {\n", "c008b3dc837ad22fa15cdc867075b30b75588fa86f358d49d47cb799a4d3439d"),
-    (b"_launch_stat() {\n", "4d9b40fc9d1975061a24596570ee90e6ed13e95398fcab1743b5da6fd0d92c90"),
+    (b"_bounded_start() {\n", "853d001d8c71122fc5a934cfa456342c7a070d440f3ce7001a171cb6714206be"),
+    (b"_probe_viable() {\n", "15a103d1eee41eec0b8f42a7e4f7b483a204beda5d3e2e3bf25a7ade56fa5997"),
+    (b"_launch_stat() {\n", "74b491f0cf76b14bf3849694f30fe11c0b3fd73667275981cdddf5967b650735"),
     (b"_read_cached_launch() {\n", "0889151bddb442061fc55a6ce7c06ec293443971c004febde1bf9552abd4e39f"),
-    (b"_consider() {\n", "8f0f5b2e25dc4a922036794151cb207e5b6e7f25de6902dd4201a55ea1d8390a"),
-    (b"_consider_workbay_shebang() {\n", "6973378dd5f0ee6f4b4ef1f520312f453a522faa5ad04307ebcdc0c1f8ee7f12"),
+    (b"_consider() {\n", "a4866885435ae5d9d6e3bb2f0efb07e8b9b5979b9438e8a5c22455f88a5aa19d"),
+    (b"_consider_workbay_shebang() {\n", "7a145680698e81100555db604f059c2073e285409fed08cc28e5f6b70339c368"),
     (
         b"# Isolated interpreter options precede the original argv (guard path first).\n",
         "bcc591a27fbe09160c8975e38283a6b3118fe884ad54aae96629933dc463e57a",
@@ -858,7 +858,10 @@ def _paths_in_command(
                 if option not in {"--event", "--tools"}:
                     break
                 handler_index += 1 if equals else 2
-            if handler_index < len(args) and (handler := _resolve_agy_run_hook_arg(args[handler_index], root)) is not None:
+            if (
+                handler_index < len(args)
+                and (handler := _resolve_agy_run_hook_arg(args[handler_index], root)) is not None
+            ):
                 paths.setdefault(handler, set()).add(handler_context)
                 if handler_index > 0 and not (root / handler).is_file():
                     raise ValueError("hook_config_invalid")
@@ -1085,7 +1088,8 @@ def _launcher_script_argument(
         # The generated Codex command can also reset cwd to the owning Git root.
         workspace_root_cwd = cwd in (None, ".", str(root)) and (
             config.is_relative_to(root / ".github/hooks")
-            or config == root / ".codex/hooks.json" and (root / ".git").exists()
+            or config == root / ".codex/hooks.json"
+            and (root / ".git").exists()
         )
         cwd_at_root = workspace_root_cwd or cwd is None and command.startswith(root_cd)
         command = command.removeprefix(root_cd).removeprefix(fallback_cd)
@@ -1499,6 +1503,7 @@ def _shell_targets(
         "printf",
         "pwd",
         "read",
+        "readlink",
         "rm",
         "rmdir",
         "sleep",
@@ -1991,7 +1996,9 @@ def _shell_targets(
             if not isinstance(entry, str):
                 fail(shell_file, line_number)
             module, _, member = entry.strip().partition(":")
-            if not all(part.isidentifier() and not keyword.iskeyword(part) for part in (module + "." + member).split(".")):
+            if not all(
+                part.isidentifier() and not keyword.iskeyword(part) for part in (module + "." + member).split(".")
+            ):
                 fail(shell_file, line_number)
             if console_calls is not None:
                 console_calls[shell_file, venv_program] = _ConsoleScript(manifest, module, member)
@@ -2080,6 +2087,7 @@ def _shell_targets(
             "mktemp",
             "ps",
             "read",
+            "readlink",
             "rm",
             "rmdir",
             "sleep",
@@ -2990,7 +2998,9 @@ def _remote_cli_guard_sibling_targets(
         return None
     directory = (root / _REMOTE_CLI_GUARD).parent
     targets = {directory / filename for filename in _REMOTE_CLI_GUARD_SIBLINGS}
-    if all(target.is_file() and not target.is_symlink() and _relative_path(root, target) is not None for target in targets):
+    if all(
+        target.is_file() and not target.is_symlink() and _relative_path(root, target) is not None for target in targets
+    ):
         return targets
     return None
 
@@ -5055,7 +5065,10 @@ def _build_result(
                     requested.setdefault(script.module, set()).add(_MemberCall(script.member))
                 for launch in launches:
                     console_context = replace(
-                        console, clear_env=launch.clear_env, env_changes=launch.env_changes, console_module=script.module
+                        console,
+                        clear_env=launch.clear_env,
+                        env_changes=launch.env_changes,
+                        console_module=script.module,
                     )
                     imports = probes.setdefault(console_context, {})
                     for name, members in requested.items():

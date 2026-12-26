@@ -364,6 +364,12 @@ def _probe_state_machine_audit(repo: Path, base: str) -> _StateMachineAuditProbe
                 continue
         new_blocking.append(finding)
 
+    # Composition failures are independent of the legacy finding baseline.
+    # Older audit reports omit these optional collections.
+    composition_error_count = len(getattr(report, "composition_errors", None) or ())
+    uncomposed_coupling_count = len(getattr(report, "uncomposed_couplings", None) or ())
+    composition_failed = bool(composition_error_count or uncomposed_coupling_count)
+    has_blockers = bool(new_blocking) or composition_failed
     coverage_complete = (
         report.coverage_complete
         and report.status != "incomplete_coverage"
@@ -371,13 +377,15 @@ def _probe_state_machine_audit(repo: Path, base: str) -> _StateMachineAuditProbe
         and not report.failed_paths
     )
     summary: dict[str, str | int | bool] = {
-        "status": "fail" if new_blocking else "pass" if coverage_complete else "incomplete_coverage",
+        "status": "fail" if has_blockers else "pass" if coverage_complete else "incomplete_coverage",
         "scanned_file_count": len(report.scanned_files),
         "undeclared_count": len(report.undeclared_findings),
         "escalation_count": len(report.escalation_findings),
         "finding_count": len(report.findings),
         "preexisting_count": preexisting_count,
         "new_count": len(new_blocking),
+        "composition_error_count": composition_error_count,
+        "uncomposed_coupling_count": uncomposed_coupling_count,
         "coverage_complete": coverage_complete,
         "eligible_count": len(report.eligible_paths),
         "analyzed_count": len(report.analyzed_paths),
@@ -394,13 +402,13 @@ def _probe_state_machine_audit(repo: Path, base: str) -> _StateMachineAuditProbe
         if gaps:
             examples = ", ".join(f"{gap.path} ({gap.reason})" for gap in gaps[:3])
             coverage_warning += f"{examples}. "
-        if not new_blocking:
+        if not has_blockers:
             return _StateMachineAuditProbe(
                 summary,
                 reason="state_machine_audit_incomplete_coverage",
                 warning=f"{coverage_warning}{_AUDIT_COMMANDS}",
             )
-    if not new_blocking:
+    if not has_blockers:
         if preexisting_count:
             noun = "finding" if preexisting_count == 1 else "findings"
             return _StateMachineAuditProbe(
@@ -415,19 +423,27 @@ def _probe_state_machine_audit(repo: Path, base: str) -> _StateMachineAuditProbe
         if any(finding.kind != "missing_tla_spec" for finding in new_blocking)
         else "state_machine_audit_failed"
     )
-    locations = []
-    for finding in new_blocking[:3]:
-        if finding.kind == "undeclared_state_machine":
-            locations.append(f"{finding.path}:{finding.line} ({finding.symbol})")
-        elif finding.kind == "tla_escalation_required":
-            locations.append(f"{finding.path or finding.machine_id} (TLA+ escalation required)")
-        else:
-            locations.append(f"{finding.path} ({finding.machine_id}, missing TLA+ spec)")
-    count = f"{len(new_blocking)} {'finding' if len(new_blocking) == 1 else 'findings'}"
+    warning = ""
+    if new_blocking:
+        locations = []
+        for finding in new_blocking[:3]:
+            if finding.kind == "undeclared_state_machine":
+                locations.append(f"{finding.path}:{finding.line} ({finding.symbol})")
+            elif finding.kind == "tla_escalation_required":
+                locations.append(f"{finding.path or finding.machine_id} (TLA+ escalation required)")
+            else:
+                locations.append(f"{finding.path} ({finding.machine_id}, missing TLA+ spec)")
+        count = f"{len(new_blocking)} {'finding' if len(new_blocking) == 1 else 'findings'}"
+        warning = f"State-machine audit found {count}. {', '.join(locations)}. "
+    if composition_failed:
+        warning += (
+            "State-machine composition audit failed "
+            f"(composition errors={composition_error_count}, uncomposed couplings={uncomposed_coupling_count}). "
+        )
     return _StateMachineAuditProbe(
         summary,
         reason=reason,
-        warning=f"State-machine audit found {count}. {', '.join(locations)}. {coverage_warning}{_AUDIT_COMMANDS}",
+        warning=f"{warning}{coverage_warning}{_AUDIT_COMMANDS}",
     )
 
 

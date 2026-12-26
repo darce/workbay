@@ -20,6 +20,7 @@ import errno
 import fcntl
 import grp
 import hashlib
+import hmac
 import http.client
 import json
 import math
@@ -28,9 +29,11 @@ import pwd
 import re
 import socket
 import stat
+import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
+from functools import partial
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
@@ -40,6 +43,7 @@ from uuid import uuid4
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
+from . import a2a_phase0_launcher as _launcher_module
 from .a2a_egress_gateway import (
     AttemptScope,
     CallEvidence,
@@ -91,7 +95,7 @@ _RESULT_FIELDS = frozenset(
 )
 # A conservative subset of git check-ref-format for bare branch names.
 _BRANCH_COMPONENT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*")
-_BACKEND_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+_BACKEND_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 _MAX_BRIEF_CHARS = 32_000
 _MAX_OWNED_PATHS = 128
 _MAX_PATH_CHARS = 1024
@@ -434,34 +438,45 @@ class EgressCredentialRoute:
 
 
 def check_egress_credential_route(route: EgressCredentialRoute) -> EgressCredentialRoute:
-    """Enforce ADR-010 Decision D3's AGY ToS red line before any routing.
+    """Enforce ADR-010's provider credential boundary before routing.
 
-    a2a_egress_gateway serves only API-key-backed provider endpoints, such as
-    claude-api-remote or codex-remote on an OpenAI API key. Antigravity (agy)
-    OAuth subscription traffic never passes through the gateway. agy runs only
-    as the official binary, which must match its pinned digest. Canon v0.31.1
+    The gateway serves API-key-backed provider endpoints. Official binaries
+    use OAuth subscriptions. Antigravity always requires a matching binary
+    pin, and every official binary requires one for canary admission. Canon v0.31.1
     [SECD-01] State the protection model first (Security Engineering, ch. 1).
     """
     if (
         not isinstance(route.backend, str)
         or not _BACKEND_NAME.fullmatch(route.backend)
-        or not isinstance(route.credential, str)
-        or route.credential not in {API_KEY_CREDENTIAL, OAUTH_SUBSCRIPTION_CREDENTIAL}
         or not isinstance(route.transport, str)
         or route.transport not in {A2A_EGRESS_GATEWAY_TRANSPORT, OFFICIAL_BINARY_TRANSPORT}
     ):
         raise A2ARouteRefusal("egress_route_invalid")
     if route.transport == A2A_EGRESS_GATEWAY_TRANSPORT:
+        if not isinstance(route.credential, str) or route.credential not in {
+            API_KEY_CREDENTIAL,
+            OAUTH_SUBSCRIPTION_CREDENTIAL,
+        }:
+            raise A2ARouteRefusal("egress_route_invalid")
         if route.backend == AGY_REMOTE_BACKEND:
             raise A2ARouteRefusal("agy_oauth_egress_gateway_forbidden")
         if route.credential != API_KEY_CREDENTIAL:
             raise A2ARouteRefusal("oauth_egress_gateway_forbidden")
-    elif route.backend == AGY_REMOTE_BACKEND and (
-        not isinstance(route.binary_sha256, str)
-        or not _SHA256.fullmatch(route.binary_sha256)
-        or route.binary_sha256 != route.pinned_binary_sha256
-    ):
-        raise A2ARouteRefusal("agy_binary_not_official")
+        return route
+
+    if not isinstance(route.credential, str) or route.credential != OAUTH_SUBSCRIPTION_CREDENTIAL:
+        raise A2ARouteRefusal("official_binary_requires_oauth_subscription")
+    observed, pinned = route.binary_sha256, route.pinned_binary_sha256
+    if route.backend == AGY_REMOTE_BACKEND or observed is not None or pinned is not None:
+        if (
+            not isinstance(observed, str)
+            or not isinstance(pinned, str)
+            or not _SHA256.fullmatch(observed)
+            or not _SHA256.fullmatch(pinned)
+            or observed != pinned
+        ):
+            reason = "agy_binary_not_official" if route.backend == AGY_REMOTE_BACKEND else "official_binary_not_pinned"
+            raise A2ARouteRefusal(reason)
     return route
 
 
@@ -471,15 +486,18 @@ class A2ACanaryPolicy:
 
     canary_allowed_backends: frozenset[str]
     canary_max_concurrency: int
+    execution_transport: str = A2A_EGRESS_GATEWAY_TRANSPORT
 
     def __post_init__(self) -> None:
         backends = self.canary_allowed_backends
-        if isinstance(backends, str) or not isinstance(backends, (frozenset, set, tuple, list)) or not backends:
+        if not isinstance(backends, (frozenset, set, tuple, list)) or not backends:
             raise ValueError("A2A canary requires a nonempty backend cohort")
         cohort = frozenset(backends)
         if any(not isinstance(backend, str) or not _BACKEND_NAME.fullmatch(backend) for backend in cohort):
             raise ValueError("invalid A2A canary backend")
-        if AGY_REMOTE_BACKEND in cohort:
+        if self.execution_transport not in (A2A_EGRESS_GATEWAY_TRANSPORT, OFFICIAL_BINARY_TRANSPORT):
+            raise ValueError("invalid A2A canary execution transport")
+        if self.execution_transport == A2A_EGRESS_GATEWAY_TRANSPORT and AGY_REMOTE_BACKEND in cohort:
             raise A2ARouteRefusal("agy_oauth_egress_gateway_forbidden")
         if type(self.canary_max_concurrency) is not int or not 0 < self.canary_max_concurrency <= SLOT_COUNT:
             raise ValueError(f"A2A canary concurrency must be between 1 and {SLOT_COUNT} slots")
@@ -526,21 +544,45 @@ class A2ACanaryDecision:
         return self.route == A2A_REMOTE_ROUTE
 
 
-def canary_policy_refusal(policy: A2ACanaryPolicy, *, backend: str, credential: str, degraded: bool) -> str | None:
+def canary_policy_refusal(
+    policy: A2ACanaryPolicy,
+    *,
+    backend: str,
+    credential: str,
+    degraded: bool,
+    binary_sha256: str | None = None,
+    pinned_binary_sha256: str | None = None,
+) -> str | None:
     """Name the first static cohort rule a dispatch breaks, or None. Reserves nothing."""
     if degraded is not False:
         return "a2a_degraded"
     try:
-        check_egress_credential_route(EgressCredentialRoute(backend, credential, A2A_EGRESS_GATEWAY_TRANSPORT))
+        check_egress_credential_route(
+            EgressCredentialRoute(backend, credential, policy.execution_transport, binary_sha256, pinned_binary_sha256)
+        )
     except A2ARouteRefusal as refusal:
         return refusal.reason
+    # Standalone route validation allows non-AGY callers to omit both pins.
+    if (
+        policy.execution_transport == OFFICIAL_BINARY_TRANSPORT
+        and binary_sha256 is None
+        and pinned_binary_sha256 is None
+    ):
+        return "official_binary_not_pinned"
     if backend not in policy.canary_allowed_backends:
         return "backend_outside_canary_cohort"
     return None
 
 
 def select_canary_route(
-    policy: A2ACanaryPolicy, *, backend: str, credential: str, slots: CanarySlotLedger, degraded: bool = False
+    policy: A2ACanaryPolicy,
+    *,
+    backend: str,
+    credential: str,
+    slots: CanarySlotLedger,
+    degraded: bool = False,
+    binary_sha256: str | None = None,
+    pinned_binary_sha256: str | None = None,
 ) -> A2ACanaryDecision:
     """Admit a dispatch to a2a-remote only inside the bounded, healthy canary.
 
@@ -556,7 +598,14 @@ def select_canary_route(
     def fallback(reason: str) -> A2ACanaryDecision:
         return A2ACanaryDecision(backend, DETACHED_SSH_ROUTE, reason)
 
-    refusal = canary_policy_refusal(policy, backend=backend, credential=credential, degraded=degraded)
+    refusal = canary_policy_refusal(
+        policy,
+        backend=backend,
+        credential=credential,
+        degraded=degraded,
+        binary_sha256=binary_sha256,
+        pinned_binary_sha256=pinned_binary_sha256,
+    )
     if refusal is not None:
         return fallback(refusal)
     try:
@@ -627,15 +676,59 @@ class SandboxPlan:
     expected_workbay_commit: str
     expected_workbay_version: str
     workspace: Path
-    gateway_socket: Path
+    gateway_socket: Path | None
     executable: str
     args: tuple[str, ...] = ()
     disabled_hooks: Path | None = None
     tree_oid: str | None = None
+    transport: str = A2A_EGRESS_GATEWAY_TRANSPORT
+    auth_mounts: tuple[Any, ...] = ()
+    env_vars: tuple[tuple[str, str], ...] | Mapping[str, str] = ()
+    ca_certs_path: Path | None = None
+    resolv_conf_path: Path | None = None
+    argv_builder: Callable[..., tuple[str, ...]] | None = None
+
+    def __post_init__(self) -> None:
+        if self.transport not in (A2A_EGRESS_GATEWAY_TRANSPORT, OFFICIAL_BINARY_TRANSPORT):
+            raise Phase0Refusal("unsupported sandbox transport")
+        if not isinstance(self.auth_mounts, (tuple, list)):
+            raise Phase0Refusal("sandbox auth mounts must be a tuple or list")
+        pairs = tuple(self.env_vars.items()) if isinstance(self.env_vars, Mapping) else self.env_vars
+        if not isinstance(pairs, (tuple, list)):
+            raise Phase0Refusal("invalid sandbox environment variables")
+        env: dict[str, str] = {}
+        for pair in pairs:
+            if (
+                not isinstance(pair, tuple)
+                or len(pair) != 2
+                or not isinstance(pair[0], str)
+                or not isinstance(pair[1], str)
+                or pair[0] in env
+            ):
+                raise Phase0Refusal("invalid sandbox environment variable entry")
+            key, value = pair
+            env[key] = value
+        if self.transport == A2A_EGRESS_GATEWAY_TRANSPORT:
+            if (
+                not isinstance(self.gateway_socket, Path)
+                or self.auth_mounts
+                or env
+                or self.ca_certs_path is not None
+                or self.resolv_conf_path is not None
+                or self.argv_builder is not None
+            ):
+                raise Phase0Refusal("gateway sandbox requires a socket and gateway-only options")
+        elif self.gateway_socket is not None:
+            raise A2ARouteRefusal("official_binary_egress_gateway_forbidden")
+        object.__setattr__(self, "auth_mounts", tuple(self.auth_mounts))
+        object.__setattr__(self, "env_vars", tuple(sorted(env.items())))
 
 
 class Phase0TaskLauncher:
-    """Connect the transport to a prepared Variant B lease and the gateway."""
+    """Connect the transport to a prepared Variant B lease.
+
+    Official binary revocation bindings must be idempotent across cancellation and replay.
+    """
 
     def __init__(
         self,
@@ -645,9 +738,10 @@ class Phase0TaskLauncher:
         plan: SandboxPlan,
         allocator: SlotAllocator,
         lease: SlotLease,
-        gateway: EgressGateway,
-        launcher_peer: SocketPeer,
+        gateway: EgressGateway | None = None,
+        launcher_peer: SocketPeer | None = None,
         runtime: LauncherRuntime,
+        revoke_hook: Callable[[], None] | None = None,
     ) -> None:
         if (
             plan.manifest.variant != "variant_b"
@@ -657,9 +751,26 @@ class Phase0TaskLauncher:
             or not _SHA256.fullmatch(launch_input_sha256)
         ):
             raise Phase0Refusal("A2A launch must match its admitted Variant B lease and pins")
-        if plan.executable == "agy":
-            # The sandbox's only egress is the gateway socket. agy would need its OAuth there.
-            raise A2ARouteRefusal("agy_oauth_egress_gateway_forbidden")
+        if plan.transport == A2A_EGRESS_GATEWAY_TRANSPORT:
+            if gateway is None or launcher_peer is None or revoke_hook is not None:
+                raise Phase0Refusal(
+                    "gateway sandbox requires a gateway and launcher peer with gateway-owned revocation"
+                )
+            if plan.executable == "agy":
+                # The sandbox's only egress is the gateway socket. agy would need its OAuth there.
+                raise A2ARouteRefusal("agy_oauth_egress_gateway_forbidden")
+        else:
+            if gateway is not None:
+                raise A2ARouteRefusal("official_binary_egress_gateway_forbidden")
+            if scope.role in _GATE_ROLES:
+                raise A2ARouteRefusal("official_binary_gate_attestation_unsupported")
+            if not any(
+                pin.name == plan.executable and isinstance(pin.sha256, str) and _SHA256.fullmatch(pin.sha256)
+                for pin in plan.manifest.executables
+            ):
+                raise Phase0Refusal("official_binary executable lacks a version tuple pin")
+            if not callable(revoke_hook):
+                raise Phase0Refusal("official_binary requires a revocation binding")
         self._scope = scope
         self._launch_input_sha256 = launch_input_sha256
         self._plan = plan
@@ -668,6 +779,8 @@ class Phase0TaskLauncher:
         self._gateway = gateway
         self._launcher_peer = launcher_peer
         self._runtime = runtime
+        self._revoke_hook = revoke_hook
+        self.reconcile_revocation()
 
     @property
     def version_tuple_sha256(self) -> str:
@@ -698,19 +811,43 @@ class Phase0TaskLauncher:
                 authorize()
                 return recorded
             plan = self._plan
-            argv = build_bwrap_argv(
-                plan.manifest,
-                expected_workbay_commit=plan.expected_workbay_commit,
-                expected_workbay_version=plan.expected_workbay_version,
-                negotiated_a2a_protocol_version=A2A_PROTOCOL_VERSION,
-                role=scope.role,
-                workspace=plan.workspace,
-                gateway_socket=plan.gateway_socket,
-                executable=plan.executable,
-                args=plan.args,
-                disabled_hooks=plan.disabled_hooks,
-                tree_oid=plan.tree_oid,
-            )
+            if plan.transport == A2A_EGRESS_GATEWAY_TRANSPORT:
+                assert plan.gateway_socket is not None
+                argv = build_bwrap_argv(
+                    plan.manifest,
+                    expected_workbay_commit=plan.expected_workbay_commit,
+                    expected_workbay_version=plan.expected_workbay_version,
+                    negotiated_a2a_protocol_version=A2A_PROTOCOL_VERSION,
+                    role=scope.role,
+                    workspace=plan.workspace,
+                    gateway_socket=plan.gateway_socket,
+                    executable=plan.executable,
+                    args=plan.args,
+                    disabled_hooks=plan.disabled_hooks,
+                    tree_oid=plan.tree_oid,
+                )
+            else:
+                builder = plan.argv_builder or getattr(_launcher_module, "build_official_binary_bwrap_argv", None)
+                if builder is None:
+                    raise Phase0Refusal("official_binary argv builder is unavailable")
+                argv = builder(
+                    plan.manifest,
+                    expected_workbay_commit=plan.expected_workbay_commit,
+                    expected_workbay_version=plan.expected_workbay_version,
+                    negotiated_a2a_protocol_version=A2A_PROTOCOL_VERSION,
+                    role=scope.role,
+                    workspace=plan.workspace,
+                    executable=plan.executable,
+                    args=plan.args,
+                    disabled_hooks=plan.disabled_hooks,
+                    tree_oid=plan.tree_oid,
+                    auth_mounts=plan.auth_mounts,
+                    env_vars=dict(plan.env_vars),
+                    ca_certs_path=plan.ca_certs_path,
+                    resolv_conf_path=plan.resolv_conf_path,
+                )
+                if not isinstance(argv, tuple) or not argv or not all(isinstance(arg, str) for arg in argv):
+                    raise Phase0Refusal("invalid official_binary argv")
             uids = self._lease.uids
             uid = uids.writer_uid if scope.role == "writer" else uids.reviewer_uid
             authorize()
@@ -735,18 +872,46 @@ class Phase0TaskLauncher:
             self._runtime.journal_cancellation(task, self._lease)
             return self._finish_cancellation()
 
+    def reconcile_revocation(self) -> None:
+        """Restore revocation from durable task and slot state."""
+        revoke = self._revoke_hook
+        if self._plan.transport != OFFICIAL_BINARY_TRANSPORT or revoke is None:
+            return
+        with self._allocator.custody(self._lease):
+            recorded = self.recorded_task(self._scope)
+            try:
+                # Probe admission under custody without starting a child.
+                self._allocator.start(self._lease, lambda: None)
+            except Phase0Refusal:
+                admission_closed_or_gone = True
+            else:
+                admission_closed_or_gone = False
+            if (recorded is not None and recorded.state == "canceled") or admission_closed_or_gone:
+                revoke()
+
     def recover_pending(self) -> A2ATask | None:
         """Resume a task transition previously authorized by the launcher."""
-        return self._runtime.recover_pending(self._scope, self._lease, cancel=self._finish_cancellation)
+        recovered = self._runtime.recover_pending(self._scope, self._lease, cancel=self._finish_cancellation)
+        self.reconcile_revocation()
+        return recovered
 
     def _finish_cancellation(self) -> A2ATask:
         scope, lease = self._scope, self._lease
+        revoke = self._revoke_hook
+        if self._gateway is not None:
+            assert self._launcher_peer is not None
+            revoke = partial(self._gateway.revoke, scope, launcher=self._launcher_peer)
+        elif revoke is None:
+            raise Phase0Refusal("official_binary requires a revocation binding")
         receipt = self._allocator.fence(
             lease,
-            revoke=lambda: self._gateway.revoke(scope, launcher=self._launcher_peer),
+            revoke=revoke,
             kill_and_wait=lambda: self._runtime.kill_and_wait(lease),
             remove_writable_views=lambda: self._runtime.remove_writable_views(lease),
         )
+        if self._gateway is None:
+            # A cached receipt can bypass the fence callback on replay.
+            revoke()
         return self._runtime.record_cancellation(scope, receipt)
 
 
@@ -791,17 +956,27 @@ def build_variant_b_runtime(
     plan: SandboxPlan,
     allocator: SlotAllocator,
     lease: SlotLease,
-    gateway: EgressGateway,
-    launcher_peer: SocketPeer,
+    gateway: EgressGateway | None = None,
+    launcher_peer: SocketPeer | None = None,
     runtime_state_path: Path,
     cgroup_path: Path,
     egress_bearer: str | None = None,
     gate_snapshot: GateSnapshot | None = None,
     runner: SandboxRunner | None = None,
+    revoke_hook: Callable[[], None] | None = None,
 ) -> Phase0TaskLauncher:
-    """Wire the concrete runtime to a prepared cgroup, slot and gateway admission."""
+    """Wire the concrete runtime to a prepared cgroup and slot for the plan's transport."""
     from .a2a_phase0_runtime import SubprocessRunner, VariantBLauncherRuntime
 
+    if plan.transport == OFFICIAL_BINARY_TRANSPORT:
+        if gateway is not None or egress_bearer is not None:
+            raise A2ARouteRefusal("official_binary_egress_gateway_forbidden")
+        if gate_snapshot is not None or scope.role in _GATE_ROLES:
+            raise A2ARouteRefusal("official_binary_gate_attestation_unsupported")
+        if not callable(revoke_hook):
+            raise Phase0Refusal("official_binary requires a revocation binding")
+    elif gateway is None or launcher_peer is None or revoke_hook is not None:
+        raise Phase0Refusal("gateway sandbox requires a gateway and launcher peer with gateway-owned revocation")
     if lease.generation != scope.generation or not lease.lease_token:
         raise Phase0Refusal("Variant B runtime requires the current attempt generation and lease token")
     if gate_snapshot is not None and (
@@ -812,7 +987,7 @@ def build_variant_b_runtime(
         raise Phase0Refusal("Variant B gate requires a pinned snapshot")
 
     def attest(verdict: bytes, request_id: str) -> GateProof | None:
-        assert gate_snapshot is not None
+        assert gate_snapshot is not None and gateway is not None and launcher_peer is not None
         snapshot = gate_snapshot
 
         def recover_seal() -> SignedGateAttestation | None:
@@ -849,9 +1024,53 @@ def build_variant_b_runtime(
         gateway=gateway,
         launcher_peer=launcher_peer,
         runtime=runtime,
+        revoke_hook=revoke_hook,
     )
     launcher.recover_pending()
     return launcher
+
+
+class LauncherA2ATokenAuthorizer:
+    """Bind a launcher-owned A2A bearer digest to one attempt and socket peer."""
+
+    __slots__ = ("_scope", "_a2a_peer", "_clock", "_digest", "_revoked", "_lock")
+
+    def __init__(
+        self,
+        *,
+        scope: AttemptScope,
+        a2a_peer: SocketPeer,
+        bearer: str,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        if not isinstance(bearer, str) or not _BEARER.fullmatch(bearer):
+            raise Phase0Refusal("invalid A2A bearer token")
+        self._digest = hashlib.sha256(bearer.encode("ascii")).digest()
+        self._scope = scope
+        self._a2a_peer = a2a_peer
+        self._clock = clock
+        self._revoked = False
+        self._lock = threading.Lock()
+
+    def __call__(self, scope: AttemptScope, peer: SocketPeer, bearer: str) -> None:
+        self.authenticate_a2a(scope, peer=peer, bearer=bearer)
+
+    def authenticate_a2a(self, scope: AttemptScope, *, peer: SocketPeer, bearer: str) -> None:
+        with self._lock:
+            if (
+                self._revoked
+                or scope != self._scope
+                or peer != self._a2a_peer
+                or self._clock() >= self._scope.expires_at
+                or not isinstance(bearer, str)
+                or not _BEARER.fullmatch(bearer)
+                or not hmac.compare_digest(hashlib.sha256(bearer.encode("ascii")).digest(), self._digest)
+            ):
+                raise GatewayRefusal("invalid or expired A2A attempt credential")
+
+    def revoke(self) -> None:
+        with self._lock:
+            self._revoked = True
 
 
 class A2ATaskService:
@@ -867,11 +1086,14 @@ class A2ATaskService:
         pin: A2APeerPin,
         scope: AttemptScope,
         launcher: TaskLauncher,
-        gateway: EgressGateway,
+        gateway: EgressGateway | None = None,
+        authorize_a2a: Callable[[AttemptScope, SocketPeer, str], None] | None = None,
         a2a_peer: SocketPeer,
         authorize_recovery: Callable[[AttemptScope, str, str], bool],
         clock: Callable[[], float] = time.time,
     ) -> None:
+        if (gateway is None) == (authorize_a2a is None):
+            raise Phase0Refusal("A2ATaskService requires exactly one of gateway or authorize_a2a")
         if pin.a2a_protocol_version != A2A_PROTOCOL_VERSION:
             raise A2ATransportError("unsupported server A2A protocol version")
         if pin.version_tuple_sha256 != launcher.version_tuple_sha256:
@@ -880,6 +1102,7 @@ class A2ATaskService:
         self.scope = scope
         self._launcher = launcher
         self._gateway = gateway
+        self._authorize_a2a = authorize_a2a
         self._a2a_peer = a2a_peer
         self._authorize_recovery = authorize_recovery
         self._clock = clock
@@ -932,7 +1155,11 @@ class A2ATaskService:
         def authorize_live() -> None:
             if self._clock() >= scope.expires_at:
                 raise A2AAuthorizationExpired("expired attempt")
-            self._gateway.authenticate_a2a(scope, peer=peer, bearer=bearer)
+            if self._gateway is not None:
+                self._gateway.authenticate_a2a(scope, peer=peer, bearer=bearer)
+            else:
+                assert self._authorize_a2a is not None
+                self._authorize_a2a(scope, peer, bearer)
 
         # [SEC-01] Validate at every trust boundary (The Developer's Playbook
         # for LLM Security, ch. 3). Recovery checks coordinator authority and
@@ -1360,6 +1587,7 @@ class A2ARemoteBackendAdapter(BackendAdapter):
         timeout: float | None = None,
         poll_interval: float = 0.2,
         envelope: A2ATaskEnvelope | None = None,
+        execution_transport: str = A2A_EGRESS_GATEWAY_TRANSPORT,
     ) -> None:
         if not math.isfinite(poll_interval) or poll_interval <= 0:
             raise ValueError("A2A polling requires a positive interval")
@@ -1367,6 +1595,10 @@ class A2ARemoteBackendAdapter(BackendAdapter):
             raise ValueError("A2A task envelope differs from the admitted lane")
         if timeout is not None and (not math.isfinite(timeout) or timeout <= 0):
             raise ValueError("A2A execution requires a positive timeout")
+        if execution_transport not in (A2A_EGRESS_GATEWAY_TRANSPORT, OFFICIAL_BINARY_TRANSPORT):
+            raise ValueError("invalid A2A execution transport")
+        if execution_transport == OFFICIAL_BINARY_TRANSPORT and (scope.role in _GATE_ROLES or gate is not None):
+            raise A2ARouteRefusal("official_binary_gate_attestation_unsupported")
         if scope.role in _GATE_ROLES and (
             gate is None or gate.snapshot.version_tuple_sha256 != client.pin.version_tuple_sha256
         ):
@@ -1379,6 +1611,7 @@ class A2ARemoteBackendAdapter(BackendAdapter):
         self._timeout = timeout
         self._poll_interval = poll_interval
         self._envelope = envelope
+        self._execution_transport = execution_transport
 
     def resolve_reasoning_effort(
         self,
@@ -1438,6 +1671,9 @@ class A2ARemoteBackendAdapter(BackendAdapter):
             "a2a_task_id": task.id,
             "version_tuple_sha256": self._client.pin.version_tuple_sha256,
         }
+        if self._execution_transport == OFFICIAL_BINARY_TRANSPORT:
+            evidence["a2a_execution_transport"] = OFFICIAL_BINARY_TRANSPORT
+            evidence["egress_gateway_attested"] = False
         if self._envelope is not None:
             evidence["a2a_task_envelope_sha256"] = self._envelope.sha256
         if task.result is not None:

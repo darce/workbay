@@ -116,9 +116,9 @@ def main() -> int:
     # drift surfaces. The helper falls back to no-op when the protocol
     # package is not installed.
     try:
-        from _protocol import validate_event  # type: ignore[import-not-found]
+        from _protocol import check_event  # type: ignore[import-not-found]
 
-        validate_event(data, expected="PostToolUse")
+        check_event(data, expected="PostToolUse")
     except ImportError:
         pass
 

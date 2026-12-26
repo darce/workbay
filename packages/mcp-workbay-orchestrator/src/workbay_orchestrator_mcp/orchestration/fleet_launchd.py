@@ -24,6 +24,8 @@ if TYPE_CHECKING:
 
 LABEL = "com.workbay.fleetd"
 DEFAULT_PORT = 8765
+# Seconds launchd waits between respawns; triples its 10-second default to damp crash loops.
+DEFAULT_THROTTLE_INTERVAL = 30
 STUDIO_INSTALL_REMEDY = (
     "workbay fleet --serve needs Studio; from a checkout run: bash scripts/install-workbay-studio.sh <checkout>\n"
     "Or run: make dogfood DOGFOOD_SOURCE=worktree DOGFOOD_STUDIO=1"
@@ -188,6 +190,7 @@ def render_launchd_plist(workspace_root: str | Path, port: int, workbay_bin: str
         "WorkingDirectory": str(workspace),
         "RunAtLoad": True,
         "KeepAlive": True,
+        "ThrottleInterval": DEFAULT_THROTTLE_INTERVAL,
         "StandardOutPath": str(stdout),
         "StandardErrorPath": str(stderr),
     }
@@ -481,7 +484,12 @@ def _managed_startup(job: dict) -> bool:
 
 
 def _managed_lifecycle(job: dict) -> bool:
-    return job.get("RunAtLoad") is True and job.get("KeepAlive") is True
+    # Plists installed before ThrottleInterval was rendered remain managed.
+    throttle = job.get("ThrottleInterval")
+    return (
+        job.get("RunAtLoad") is True and job.get("KeepAlive") is True
+        and ("ThrottleInterval" not in job or (type(throttle) is int and throttle > 0))
+    )
 
 
 def _read_plist_metadata(data: bytes | None) -> tuple[int | None, str | None, str | None]:
@@ -518,6 +526,25 @@ def _loaded_environment(live: str, indentation: str) -> dict[str, str] | None:
     return environment
 
 
+def _single_launchctl_int(live: str, pattern: str) -> int | None:
+    values = set(re.findall(pattern, live, re.MULTILINE))
+    return int(values.pop()) if len(values) == 1 else None
+
+
+def _loaded_exit_evidence(live: str) -> dict:
+    """Report launchd's run count and last exit code so a respawn loop is visible in status."""
+    run_count = _single_launchctl_int(live, r"^[ \t]*runs[ \t]*=[ \t]*([0-9]{1,10})[ \t]*\r?$")
+    # Before the first exit launchctl prints "(never exited)", which yields None.
+    last_exit_code = _single_launchctl_int(live, r"^[ \t]*last exit code[ \t]*=[ \t]*(-?[0-9]{1,10})[ \t]*\r?$")
+    return {
+        "loaded_runs": run_count,
+        "loaded_last_exit_code": last_exit_code,
+        "crash_loop_suspected": (
+            last_exit_code is not None and last_exit_code != 0 and (run_count is None or run_count >= 1)
+        ),
+    }
+
+
 def _loaded_identity(live: str, job: dict) -> dict:
     """Verify the loaded job against the plist using positive launchctl evidence."""
     arguments = re.search(
@@ -546,6 +573,7 @@ def _loaded_identity(live: str, job: dict) -> dict:
         "loaded_executable": executable,
         "config_matches_loaded": matches,
         "loaded_identity_state": ("match" if matches else "mismatch") if complete else "unknown",
+        **_loaded_exit_evidence(live),
     }
     if args is None or root is None or executable is None or program is None:
         return identity

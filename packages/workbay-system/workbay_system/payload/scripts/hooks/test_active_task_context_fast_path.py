@@ -42,9 +42,13 @@ import hashlib
 import importlib
 import importlib.util
 import json
+import os
 import re
 import sqlite3
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from pathlib import Path
 
 import pytest
@@ -221,8 +225,8 @@ def _seed_db(
         )
         if lanes:
             conn.executemany(
-                "INSERT INTO worktree_lanes (task_ref, lane_id, status, updated_at) "
-                "VALUES (:task_ref, :lane_id, :status, :updated_at)",
+                "INSERT INTO worktree_lanes (task_ref, lane_id, status, updated_at, worktree_path, branch) "
+                "VALUES (:task_ref, :lane_id, :status, :updated_at, '', '')",
                 list(lanes),
             )
         conn.commit()
@@ -440,10 +444,11 @@ def test_unresolvable_primary_falls_through_not_clean_negative(atc, monkeypatch,
     assert ctx.probe_error is not None, "could-not-determine must carry a probe_error"
 
 
-def test_many_live_rows_without_worktree_match_fall_through(atc, primary, monkeypatch):
-    """Several live rows, none naming this worktree: not a confident answer."""
+def test_strict_many_live_rows_without_worktree_match_fall_through(atc, primary, monkeypatch):
     here = primary.parent / "unknown-worktree"
     here.mkdir()
+    monkeypatch.chdir(here)
+    monkeypatch.setenv("WORKBAY_GUARD_AMBIGUITY_FALLBACK", "0")
     _seed_db(primary, [_row("internal", "/elsewhere/repo-a"), _row("internal", "/elsewhere/repo-b")])
     _without_handoff_package(monkeypatch, atc)
 
@@ -453,8 +458,9 @@ def test_many_live_rows_without_worktree_match_fall_through(atc, primary, monkey
     assert ctx.probe_error == "handoff_unavailable"
 
 
-def test_two_live_rows_for_one_worktree_fall_through(atc, primary):
-    """Same-worktree contention needs on-main MAINT demotion / tiebreak."""
+def test_strict_rows_for_one_worktree_fall_through(atc, primary, monkeypatch):
+    monkeypatch.chdir(primary)
+    monkeypatch.setenv("WORKBAY_GUARD_AMBIGUITY_FALLBACK", "0")
     _seed_db(primary, [_row("TASK-A", primary), _row("TASK-B", primary)])
 
     assert atc._try_load_active_task_from_db(primary) is None
@@ -758,10 +764,11 @@ def test_single_live_row_answers_for_any_worktree(atc, primary, status):
     assert want_target != str(mismatched.resolve(strict=False)), "drift needs a distinct target to deny"
 
 
-def test_matching_worktree_wins_among_many_live_rows(atc, primary):
+def test_matching_worktree_wins_among_many_live_rows(atc, primary, monkeypatch):
     """Several live rows: the row naming this worktree resolves, unambiguously."""
     here = primary.parent / "repo-wb-hook-latency-01"
     here.mkdir()
+    monkeypatch.chdir(here)
     _seed_db(
         primary,
         [
@@ -785,6 +792,7 @@ def test_matching_worktree_wins_among_many_live_rows(atc, primary):
 def test_worktree_match_is_independent_of_ambiguity_kill_switch(atc, primary, monkeypatch):
     here = primary.parent / "feature"
     here.mkdir()
+    monkeypatch.chdir(here)
     _seed_db(primary, [_row("internal", here), _row("internal", "/elsewhere/other")])
     monkeypatch.setenv("WORKBAY_GUARD_AMBIGUITY_FALLBACK", "0")
 
@@ -795,7 +803,7 @@ def test_worktree_match_is_independent_of_ambiguity_kill_switch(atc, primary, mo
     assert ctx.resolution_note is None
 
 
-def test_worktree_match_canonicalizes_stored_path(atc, primary):
+def test_worktree_match_canonicalizes_stored_path(atc, primary, monkeypatch):
     """Canonicalization happens in Python (symlinks, ``..``), not in SQL."""
     real = primary.parent / "real-worktree"
     real.mkdir()
@@ -809,8 +817,12 @@ def test_worktree_match_canonicalizes_stored_path(atc, primary):
         ],
     )
 
+    other = primary.parent / "other-worktree"
+    other.mkdir()
+    monkeypatch.chdir(real)
     via_symlink = atc._try_load_active_task_from_db(real)
-    via_dotdot = atc._try_load_active_task_from_db(primary.parent / "other-worktree")
+    monkeypatch.chdir(other)
+    via_dotdot = atc._try_load_active_task_from_db(other)
 
     assert via_symlink is not None
     assert via_symlink.task_ref == "internal"
@@ -846,6 +858,323 @@ def test_canonical_target_worktree_expanduser_runtime_error_returns_none(atc, mo
     monkeypatch.setattr(Path, "expanduser", _raise_expanduser)
     assert atc._canonical_target_worktree("~/anything") is None
     assert atc._canonical_target_worktree("~nosuchuser/path") is None
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["exact", "prefix", "main-maint", "all-maint", "tiebreak", "no-match", "strict", "pinned", "lane"],
+)
+def test_ledger_selection_matches_package_hook_resolver(atc, primary, monkeypatch, case):
+    """Check the actual package probe and forbid it on the bounded fast path.
+
+    The package resolver anchors its workspace tier on the process directory,
+    so the parity holds where the supplied workspace is that directory. The
+    fast path anchors on the supplied workspace alone (see
+    ``test_supplied_workspace_not_process_directory_selects_the_row``).
+    """
+    schema = pytest.importorskip("workbay_handoff_mcp.shared_schema")
+    write_context = pytest.importorskip("workbay_handoff_mcp.shared_write_context")
+    monkeypatch.setenv("WORKBAY_HANDOFF_EMBEDDINGS_DISABLED", "1")
+    here = primary.parent / "feature"
+    nested = here / "src"
+    nested.mkdir(parents=True)
+    cwd = nested if case == "prefix" else here
+    if case in {"main-maint", "all-maint", "tiebreak", "strict", "pinned", "lane"}:
+        cwd = primary
+    monkeypatch.chdir(cwd)
+
+    primary_row = _row("internal", primary, status="review", updated_at="2026-12-09")
+    feature_row = _row("internal", f" {here} ", status="review")
+    maint_row = _row("internal", primary, branch=" main ", status="review", updated_at="2026-12-15")
+    # NB: ambiguous candidates use stripped timestamps. Equal timestamps
+    # then choose the lexicographically greatest task_ref.
+    same_a = _row("TASK-A", primary, status="review", updated_at=" 2026-12-07 ")
+    same_b = _row("TASK-B", primary, status="review", updated_at="2026-12-07")
+    other = _row("TASK-NEWER", here, status="review", updated_at="2026-12-31")
+    choices = {
+        "exact": ([primary_row, feature_row], "internal", False),
+        "prefix": ([primary_row, feature_row], "internal", False),
+        "main-maint": ([maint_row, primary_row], "internal", False),
+        "all-maint": ([maint_row, _row("internal", primary, branch="master")], "internal", True),
+        "tiebreak": ([same_a, same_b, other], "TASK-B", True),
+        "no-match": (
+            [_row("TASK-OTHER", "/elsewhere", status="review"), _row("TASK-NEWER", None, status="review")],
+            "TASK-OTHER",
+            True,
+        ),
+        "strict": ([same_a, same_b], None, False),
+        "pinned": ([same_a, same_b, other], "TASK-NEWER", False),
+        "lane": ([same_a, same_b, other], "TASK-A", False),
+    }
+    rows, expected_ref, expect_note = choices[case]
+    lanes = []
+    if case in {"strict", "all-maint"}:
+        monkeypatch.setenv("WORKBAY_GUARD_AMBIGUITY_FALLBACK", " Off ")
+    if case in {"pinned", "lane"}:
+        monkeypatch.setenv("WORKBAY_HANDOFF_ACTIVE_TASK", " TASK-NEWER ")
+    if case == "lane":
+        monkeypatch.setenv("WORKBAY_LANE_ID", " my-lane ")
+        lanes = [
+            _lane("TASK-A", "my-lane"),
+            _lane("TASK-B", "my-lane", status="merged", updated_at="2026-12-31"),
+        ]
+    _seed_db(primary, rows, lanes, schema=schema.HANDOFF_SCHEMA_SQL)
+
+    if expected_ref is None:
+        with pytest.raises(write_context.AmbiguousWorkspaceContextError):
+            copy_context().run(atc._load_active_task_via_handoff, primary)
+        assert atc._try_load_active_task_from_db(cwd, accept_tiebreak=True) is None
+        return
+    authoritative = copy_context().run(atc._load_active_task_via_handoff, primary)
+    assert authoritative.task_ref == expected_ref
+    assert authoritative.identity_state == "registered"
+    assert (authoritative.resolution_note is not None) == expect_note
+    if expect_note:
+        assert atc._try_load_active_task_from_db(cwd) is None, "the DB-only advisory needs a confident task"
+    _forbid_fallback(monkeypatch, atc)
+
+    fast = atc._load_active_task(cwd, edit_deadline=1.0)
+
+    assert fast == authoritative
+
+
+# --- Supplied workspace, not the process directory [SECD-03] -------------------------
+
+
+def _workspace_entry_forms(atc, workspace):
+    """Every entry the guards use, keyed by name; the package fallback is forbidden."""
+    return {
+        "fast-path": atc._try_load_active_task_from_db(workspace),
+        "unbounded": atc._load_active_task(workspace),
+        "edit-deadline": atc._load_active_task(workspace, edit_deadline=1.0),
+    }
+
+
+def _primary_and_feature(primary):
+    feature = primary.parent / "feature"
+    (feature / "src").mkdir(parents=True)
+    return feature
+
+
+@pytest.mark.parametrize("direction", ["process-in-primary", "process-in-feature"])
+def test_supplied_workspace_not_process_directory_selects_the_row(atc, primary, monkeypatch, direction):
+    """The caller's workspace picks the row; the hook's own directory cannot substitute one.
+
+    A hook process started in the primary checkout used to answer with the
+    primary's task for a command from the feature worktree, so a write from
+    that shell into the primary checkout was allowed instead of blocked.
+    """
+    feature = _primary_and_feature(primary)
+    # The process directory's row is the newest, so neither recency nor the
+    # process directory may decide.
+    _seed_db(
+        primary,
+        [
+            _row(
+                "internal",
+                primary,
+                updated_at="2026-12-09 00:00:00" if direction == "process-in-feature" else "2026-12-31 00:00:00",
+            ),
+            _row(
+                "internal",
+                feature,
+                updated_at="2026-12-31 00:00:00" if direction == "process-in-feature" else "2026-12-09 00:00:00",
+            ),
+        ],
+    )
+    _forbid_fallback(monkeypatch, atc)
+    if direction == "process-in-primary":
+        monkeypatch.chdir(primary)
+        workspace, expected = feature, "internal"
+    else:
+        monkeypatch.chdir(feature)
+        workspace, expected = primary, "internal"
+
+    for form, ctx in _workspace_entry_forms(atc, workspace).items():
+        assert ctx is not None, form
+        assert ctx.task_ref == expected, f"{form}: the process directory chose {ctx.task_ref}"
+        assert ctx.resolution_note is None, form
+
+
+def test_subdirectory_workspace_resolves_its_containing_worktree(atc, primary, monkeypatch):
+    feature = _primary_and_feature(primary)
+    _seed_db(
+        primary,
+        [_row("internal", primary, updated_at="2026-12-31 00:00:00"), _row("internal", feature)],
+    )
+    _forbid_fallback(monkeypatch, atc)
+    monkeypatch.chdir(primary)
+
+    for form, ctx in _workspace_entry_forms(atc, feature / "src").items():
+        assert ctx is not None, form
+        assert ctx.task_ref == "internal", form
+
+
+def test_unregistered_workspace_does_not_borrow_the_process_directory_row(atc, primary, monkeypatch):
+    """A workspace that matches no row gets the answer it gets as the process directory."""
+    feature = _primary_and_feature(primary)
+    unregistered = primary.parent / "unregistered"
+    unregistered.mkdir()
+    _seed_db(
+        primary,
+        [
+            _row("internal", feature, updated_at="2026-12-01 00:00:00"),
+            _row("internal", "/elsewhere/repo", updated_at="2026-12-31 00:00:00"),
+        ],
+    )
+    _forbid_fallback(monkeypatch, atc)
+
+    monkeypatch.chdir(unregistered)
+    at_home = atc._try_load_active_task_from_db(unregistered, accept_tiebreak=True)
+    monkeypatch.chdir(feature)
+    borrowed = atc._try_load_active_task_from_db(unregistered, accept_tiebreak=True)
+
+    assert atc._try_load_active_task_from_db(unregistered) is None, "no confident row for this workspace"
+    assert borrowed == at_home
+    assert borrowed is not None and borrowed.task_ref == "internal", "the annotated tiebreak, not the cwd row"
+    assert borrowed.resolution_note is not None
+    assert atc._load_active_task(unregistered, edit_deadline=1.0) == at_home
+
+
+def test_answer_is_stable_when_the_process_directory_changes_between_reads(atc, primary, monkeypatch):
+    feature = _primary_and_feature(primary)
+    _seed_db(primary, [_row("internal", primary), _row("internal", feature)])
+    _forbid_fallback(monkeypatch, atc)
+
+    for workspace in (primary, feature, feature / "src"):
+        monkeypatch.chdir(primary)
+        first = _workspace_entry_forms(atc, workspace)
+        monkeypatch.chdir(feature)
+        second = _workspace_entry_forms(atc, workspace)
+        assert first == second, f"workspace={workspace}"
+
+
+def test_concurrent_callers_for_different_workspaces(atc, primary, monkeypatch):
+    """Three callers at once, while another thread keeps moving the process directory."""
+    feature = _primary_and_feature(primary)
+    other = primary.parent / "other"
+    other.mkdir()
+    _seed_db(primary, [_row("internal", primary), _row("internal", feature), _row("internal", other)])
+    _forbid_fallback(monkeypatch, atc)
+    monkeypatch.chdir(primary)
+    expected = {primary: "internal", feature: "internal", other: "internal"}
+    stop = threading.Event()
+    barrier = threading.Barrier(len(expected) + 1)
+
+    def wander() -> None:
+        barrier.wait(timeout=10)
+        directories = (primary, feature, other)
+        index = 0
+        while not stop.is_set():
+            os.chdir(directories[index % len(directories)])
+            index += 1
+
+    def resolve(workspace: Path) -> list[str | None]:
+        barrier.wait(timeout=10)
+        answers = []
+        for _ in range(25):
+            for form, ctx in _workspace_entry_forms(atc, workspace).items():
+                answers.append(f"{form}:{None if ctx is None else ctx.task_ref}")
+        return answers
+
+    wanderer = threading.Thread(target=wander, daemon=True)
+    wanderer.start()
+    try:
+        with ThreadPoolExecutor(max_workers=len(expected)) as pool:
+            results = {workspace: pool.submit(resolve, workspace) for workspace in expected}
+            answers = {workspace: future.result(timeout=60) for workspace, future in results.items()}
+    finally:
+        stop.set()
+        wanderer.join(timeout=10)
+
+    for workspace, ref in expected.items():
+        assert set(answers[workspace]) == {f"{form}:{ref}" for form in ("fast-path", "unbounded", "edit-deadline")}
+
+
+def test_in_process_package_answer_cannot_follow_the_process_directory(atc, primary, monkeypatch):
+    """The unbounded fallback: the package breaks a workspace tie by ``os.getcwd()``.
+
+    Two live rows share the feature worktree, so the unbounded fast path
+    defers to the package. Run from the primary checkout, the package names
+    the primary's row; the workspace-anchored tiebreak must replace it.
+    """
+    feature = _primary_and_feature(primary)
+    _seed_db(
+        primary,
+        [
+            _row("internal", primary, updated_at="2026-12-31 00:00:00"),
+            _row("internal", feature, updated_at="2026-12-01 00:00:00"),
+            _row("internal", feature, updated_at="2026-12-02 00:00:00"),
+        ],
+    )
+    cwd_answer = atc.ActiveTaskContext(
+        task_ref="internal",
+        target_worktree=str(primary),
+        target_branch="feature/wb-primary",
+        primary_worktree=str(primary),
+        identity_state="registered",
+    )
+    monkeypatch.setattr(atc, "_load_active_task_via_handoff", lambda _root: cwd_answer)
+
+    monkeypatch.chdir(primary)
+    assert atc._try_load_active_task_from_db(feature) is None, "the unbounded fast path must defer"
+    ctx = atc._load_active_task(feature)
+    assert ctx.task_ref == "internal"
+    assert ctx.resolution_note is not None
+    assert ctx == atc._load_active_task(feature, edit_deadline=1.0)
+
+    # Where the workspace is the process directory the package answer stands.
+    monkeypatch.chdir(feature)
+    assert atc._load_active_task(feature) is cwd_answer
+
+
+def test_bounded_worker_runs_in_the_supplied_workspace(atc, primary, monkeypatch):
+    """The cold worker's package resolver tiers on its own cwd, so that is the workspace."""
+    feature = _primary_and_feature(primary)
+    monkeypatch.chdir(primary)
+    seen = {}
+
+    class _Worker:
+        pid = 0
+        returncode = 0
+
+        def __init__(self, argv, **kwargs):
+            seen["argv"] = argv
+            seen["cwd"] = kwargs.get("cwd")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def communicate(self, timeout=None):
+            seen["timeout"] = timeout
+            return json.dumps(
+                {
+                    "context": {
+                        "task_ref": None,
+                        "target_worktree": None,
+                        "target_branch": None,
+                        "primary_worktree": str(primary),
+                    }
+                }
+            ), None
+
+    monkeypatch.setattr(atc.subprocess, "Popen", _Worker)
+
+    atc._load_bounded_handoff(feature / "src", 0.5)
+
+    assert seen["cwd"] == str(feature / "src")
+    assert seen["argv"][-1] == str(feature / "src")
+    assert seen["timeout"] == 0.5
+
+
+def test_maint_demotion_that_depends_on_git_falls_through(atc, primary, monkeypatch):
+    monkeypatch.chdir(primary)
+    _seed_db(primary, [_row("internal", primary, branch="origin/trunk"), _row("internal", primary)])
+
+    assert atc._try_load_active_task_from_db(primary, accept_tiebreak=True) is None
 
 
 # --- Env-bound identity ---------------------------------------------------------------
@@ -915,6 +1244,7 @@ def test_lane_binding_takes_newest_lane_with_a_live_task(atc, primary, monkeypat
 def test_terminal_lane_does_not_bind(atc, primary, monkeypatch, lane_status):
     here = primary.parent / "feature"
     here.mkdir()
+    monkeypatch.chdir(here)
     _seed_db(
         primary,
         [_row("internal", here), _row("internal", "/elsewhere/lane")],
@@ -1041,7 +1371,7 @@ def test_fixture_schema_matches_package_partial_indexes(monkeypatch):
 # which a fail-closed guard turns into a block. _worktree_identity.py is the
 # fast path's import closure: a SyntaxError there escapes the ImportError
 # guard in _primary_workspace_root.
-_PY39_FLOOR_SOURCES = ("_active_task_context.py", "advise-worktree-cd.py", "_worktree_identity.py")
+_PY39_FLOOR_SOURCES = ("_active_task_context.py", "advise-worktree-cd.py", "_worktree_identity.py", "_protocol.py")
 
 # Grammar the 3.9 parser lacks. ast.parse(feature_version=...) is documented as
 # best-effort, so these node types are also rejected directly.
@@ -1114,6 +1444,8 @@ def _annotation_node_ids(tree: ast.AST) -> set[int]:
 def _is_union_operand(node: ast.expr) -> bool:
     if isinstance(node, ast.Constant) and node.value is None:
         return True
+    if isinstance(node, ast.Subscript):
+        return isinstance(node.value, ast.Name) and node.value.id in _UNION_OPERAND_NAMES
     return isinstance(node, ast.Name) and node.id in _UNION_OPERAND_NAMES
 
 
@@ -1192,6 +1524,10 @@ _PY39_FLOOR_BREAKERS = {
     "generic-def": "def first[T](items: list[T]) -> T:\n    return items[0]\n",
     "runtime-union-isinstance": "ok = isinstance(value, str | None)\n",
     "runtime-union-alias": "MaybeText = None | str\n",
+    "runtime-subscript-union-alias": (
+        "from __future__ import annotations\n"
+        "_FieldSpec = tuple[type[Any] | tuple[type[Any], ...], bool]\n"
+    ),
     "annotation-union-without-future": "def f(x: str | None) -> None:\n    pass\n",
     "bisect-key": "import bisect\nbisect.bisect_left(rows, 3, key=len)\n",
     "dataclass-slots": "from dataclasses import dataclass\n@dataclass(frozen=True, slots=True)\nclass C:\n    x: int\n",
@@ -1213,6 +1549,10 @@ _PY39_FLOOR_SAFE = {
     "integer-or": "flags = left | right\n",
     "removeprefix": "name = 'abc'.removeprefix('a')\n",
     "parenthesized-with": "with (open(a) as b, open(c) as d):\n    pass\n",
+    "quoted-subscript-union-alias": (
+        "from __future__ import annotations\n"
+        '_FieldSpec = tuple["type[Any] | tuple[type[Any], ...]", bool]\n'
+    ),
 }
 
 

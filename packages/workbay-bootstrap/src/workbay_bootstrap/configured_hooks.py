@@ -41,7 +41,12 @@ _IMPORTS = {
     "_protocol.py": ("_interp.py",),
     "_run_guard.py": (),
     "_shell_tool_payload.py": (),
-    "_worktree_drift.py": ("_active_task_context.py", "_bash_isolation_guard.py", "_harness_protocol.py", "_protocol.py"),
+    "_worktree_drift.py": (
+        "_active_task_context.py",
+        "_bash_isolation_guard.py",
+        "_harness_protocol.py",
+        "_protocol.py",
+    ),
     "_worktree_identity.py": (),
     "ace-detect.py": (),
     "advise-worktree-cd.py": ("_active_task_context.py", "_protocol.py"),
@@ -50,7 +55,13 @@ _IMPORTS = {
     "filter-test-output.py": ("_protocol.py",),
     "guard-agent-remote-only-implementation.py": (),
     "guard-bash-lifecycle-primitives.py": ("_active_task_context.py",),
-    "guard-bash-main-branch.py": ("_bash_isolation_guard.py", "_harness_protocol.py", "_interp.py", "_protocol.py", "_worktree_identity.py"),
+    "guard-bash-main-branch.py": (
+        "_bash_isolation_guard.py",
+        "_harness_protocol.py",
+        "_interp.py",
+        "_protocol.py",
+        "_worktree_identity.py",
+    ),
     "guard-bash-remote-agent-cli.py": (),
     "guard-bash-remote-gate-routing.py": (),
     "guard-codemap-first.py": (),
@@ -74,40 +85,40 @@ _IMPORTS = {
 # build scrubs internal references from comments and docstrings, so docstring
 # text is elided while its slot stays. All other constants are fingerprinted.
 _PYTHON_AST = {
-    '_active_task_context.py': 'bbc40c67077b2184ff8c06760fed91f8d7b0e21d8016a197e72b139ab9c74104',
-    '_agy_hook_adapter.py': '2337f192b1ac655642f2ab9b983723cdb513637aaa975f1afa33dfffae6bb133',
-    '_bash_isolation_guard.py': '2f73dbad2c2ada560e17361cd454c8a3ae397d7565a561bc37fabb527271f282',
-    '_branch_isolation_guard.py': 'fb7e89facfaa071e55fd1b3b2d68fc14f918d530eee4c9eadb82e3170cf98e8d',
-    '_guard_main_branch_inline.py': '078d97a2de9c1253e2b99823508d2fb5543c54d2210dd8ed596230d36fd29015',
-    '_harness_protocol.py': '24d768090bcfd01cc53686591a396222ba18c2271d7f28f2637d3388c60264bf',
-    '_hook_failure_sink.py': '3365ce251ba017b15ec00ec51b7e08b38ceaf53a6f901b3e025f270b8676d827',
-    '_interp.py': 'c91f8151371c6ea7bda91674e25413862c41ee09e87ce956eb0df03eccf7ba93',
-    '_make_goal_closure.py': 'cadd991ea860fbcc68e1fe91446210f140dd69318712467dd2418671268ac910',
-    '_protocol.py': 'e7a18c1a2c4de3484311b5a79df4d6b6b0752b42fb6f18148fab22bd4eb3ab48',
-    '_run_guard.py': '94c579a48f32f9dee7babd2146e5a92b3e8b7eddff0457dbf56344e740cd294b',
-    '_shell_tool_payload.py': '42c67883b3c399f2e80a31316d604d5828ef20882f0a011788d2ec3ba87a4cf3',
-    '_worktree_drift.py': 'a54252bbd433d1372f423810f55052aa24199a886f2fc1d94729b2e46da0026f',
-    '_worktree_identity.py': '2e536f49d0420e04bb3affdde6088ee0e52860b3b1f4d8add2ecb5316edd9213',
-    'ace-detect.py': 'd3b9372d53cf3bb290f1941ba7ceddd51456c68743277cc42a0b5495f3df8ad2',
-    'advise-worktree-cd.py': '1e6e5fd95098177ec719e2040918792dce6bd2987e4b78601a1bb209fdd9651e',
-    'capture-agent-errors.py': '293996ba7540ee975f4d2afa07c2ac5ca7bb417d0be48f4ab0f67964c6f2854e',
-    'coherence-self-check.py': '520a67347b0073e937080d091e16655bb774703f9d1eeda1cb30699cccde410e',
-    'filter-test-output.py': 'bef3247c0fe0179eb3c401b322e86f2564ae1c0c33c16fe180e6b136c7b7ca93',
-    'guard-agent-remote-only-implementation.py': '463385c499199e6e464f6247f1e9c4b4d0c747292f55dc21363422e5347a34f3',
-    'guard-bash-lifecycle-primitives.py': 'dad0dc83852961c98367545d54b8b6bb26003da9cd80a89a1c89ffea06b1011a',
-    'guard-bash-main-branch.py': '5234e8aeaa33f954a1c61a17aea34f2bb7597588100adbdd824fa832d87b7b97',
-    'guard-bash-remote-agent-cli.py': '104846d93b411e81e19e6a3679bc9c2c17680600866a604502d4fd2e8a077da7',
-    'guard-bash-remote-gate-routing.py': 'b898eb7a83e5dedca161fc833446952ea72294dd79470b4993e3e933eba1af50',
-    'guard-codemap-first.py': '9d9ed4b56eb5c7b05f60bc4baca6ff024dcacdb59e110b6f5c0d69840f3dd893',
-    'guard-generated-render-write.py': '8fc1e326afe2e373b7b97f7533e29c1cc1732aafd6fc9c255157d4c24cbfcd73',
-    'guard-network-sourced-authority.py': '2f79fb43efe929517a41cbc415d8442c35b8346b42d66d0fdf1d88d7aad2449c',
-    'guard-rationale-size.py': 'b1338f9a429e852349ac9ded156fa94d9cb497ee389615efbba74544405a98ef',
-    'guard-review-finding-resolve.py': '541613007c91b8e24164e4d5ae59b89cf4707f9c67a8d1ca03278a96b1f5f3c7',
-    'guard-task-plan-findings.py': '9d4cad0c17faf0a987a6603f43fef5e53a6e91e54c5bdbcc544dce153a25c747',
-    'record-file-touch.py': '545ffa63bd7c127f655755e3c65b1aaa202d56409586813e640d92de708fbfea',
-    'resolve_handoff_src.py': '467cc14de9d05020be3159a173da67810f1b917a064893d6c23363731c372662',
-    'slim-handoff-response.py': '203538bbb4244627ac4fc5173aaf86ca925e99f558f112d3c68acbe3865ff11c',
-    'validate-mcp-dict-params.py': '1aa50037255a703dcc323cabd71733fff0d3b1a9d1bda04dd85e41f42918f934',
+    "_active_task_context.py": "5d18efc853e66186a0faeea00fa252bbfa08084550ea17c082564e3627b14c7e",
+    "_agy_hook_adapter.py": "2337f192b1ac655642f2ab9b983723cdb513637aaa975f1afa33dfffae6bb133",
+    "_bash_isolation_guard.py": "3e95e9c283e65da69502493f5d3aed5a9ca4b925539aeb75d664c1f5f886caa0",
+    "_branch_isolation_guard.py": "4eae677cc52e4836453dcceacc53383df00a2e423e129da370e50c7c0f95e0c4",
+    "_guard_main_branch_inline.py": "078d97a2de9c1253e2b99823508d2fb5543c54d2210dd8ed596230d36fd29015",
+    "_harness_protocol.py": "24d768090bcfd01cc53686591a396222ba18c2271d7f28f2637d3388c60264bf",
+    "_hook_failure_sink.py": "3365ce251ba017b15ec00ec51b7e08b38ceaf53a6f901b3e025f270b8676d827",
+    "_interp.py": "4401731a29d21dc889722af547a4137d1340a6c83ff3399b78aedc6375b1d5f3",
+    "_make_goal_closure.py": "cadd991ea860fbcc68e1fe91446210f140dd69318712467dd2418671268ac910",
+    "_protocol.py": "126352024362dc2d37e266f0b73637b4809450aba66a67a95b98e482efa18529",
+    "_run_guard.py": "b985c8c5d9c6db91436f5641d2166197bde7cf9197b121696de4b46888a89ebb",
+    "_shell_tool_payload.py": "42c67883b3c399f2e80a31316d604d5828ef20882f0a011788d2ec3ba87a4cf3",
+    "_worktree_drift.py": "fff795d837af6bfb233ee7be3699cafa6debf8a4302bedea48f811e8610dd117",
+    "_worktree_identity.py": "2e536f49d0420e04bb3affdde6088ee0e52860b3b1f4d8add2ecb5316edd9213",
+    "ace-detect.py": "d3b9372d53cf3bb290f1941ba7ceddd51456c68743277cc42a0b5495f3df8ad2",
+    "advise-worktree-cd.py": "3b6d5aa602ed9f587f6485c04f0bfa2f8ca6319dba78df7618930026e8e8f5f7",
+    "capture-agent-errors.py": "e2f5a3072e79aba902385afbaf93acd23e1d5116be7eaa059275507dbdec25c1",
+    "coherence-self-check.py": "520a67347b0073e937080d091e16655bb774703f9d1eeda1cb30699cccde410e",
+    "filter-test-output.py": "a2603ce08d2606fcbda9bef579a399683395416f0b89fc908b602d122e74a2f0",
+    "guard-agent-remote-only-implementation.py": "463385c499199e6e464f6247f1e9c4b4d0c747292f55dc21363422e5347a34f3",
+    "guard-bash-lifecycle-primitives.py": "dd911923323c7e7d643cbfe90d572a34aeb4d3146a306a1e14019920abcd3140",
+    "guard-bash-main-branch.py": "fb381721dae97d9b2f2b10515483c56f469a516cc3139dd905b131b74726f130",
+    "guard-bash-remote-agent-cli.py": "104846d93b411e81e19e6a3679bc9c2c17680600866a604502d4fd2e8a077da7",
+    "guard-bash-remote-gate-routing.py": "fc87f708569249c9cecf55d674d48be5c46b23386899af6917caaf967bc4ff67",
+    "guard-codemap-first.py": "9d9ed4b56eb5c7b05f60bc4baca6ff024dcacdb59e110b6f5c0d69840f3dd893",
+    "guard-generated-render-write.py": "71c88cf3b5e0373472890f8f6e7e382a6f1e1aff818442313d2ebf0b2ac0d2c8",
+    "guard-network-sourced-authority.py": "cdf526605afe080d6e64c1ba406bcf2742e6f6015786937d79c5662a8c709153",
+    "guard-rationale-size.py": "a5ac3bf5bc03003631487f5217fe2f7e38a65bd94cd6f78430d391acdcf44762",
+    "guard-review-finding-resolve.py": "2806d0fb30da8ab67624aa4311cb5bedd215586339cd14500866b43b8c1387c1",
+    "guard-task-plan-findings.py": "ffa6ee95abd87182ba142605789eb966aa9e3e92c593f8ce1e1b92c12b596e31",
+    "record-file-touch.py": "503ad04defcf6f14b24a9d81a9c53d32384c7ef56e633a874a31cec3dddd56fc",
+    "resolve_handoff_src.py": "467cc14de9d05020be3159a173da67810f1b917a064893d6c23363731c372662",
+    "slim-handoff-response.py": "baa84f9a4960dafee61a5afd128ab7a8de97484b9a147e65156ba9c20fde2d25",
+    "validate-mcp-dict-params.py": "f65d922755b064046b51d9131e876e6b9f35219f212a958dbe011cf3e26debb9",
 }
 
 _PATH_DEPS = {
@@ -118,7 +129,9 @@ _PATH_DEPS = {
     "guard-bash-lifecycle-primitives.py": ("_shell_tool_payload.py", "_harness_protocol.py"),
     "guard-bash-main-branch.py": ("_shell_tool_payload.py",),
     "guard-bash-remote-agent-cli.py": (
-        "_agy_hook_adapter.py", "_remote_agent_clis.json", "_shell_tool_payload.py",
+        "_agy_hook_adapter.py",
+        "_remote_agent_clis.json",
+        "_shell_tool_payload.py",
     ),
     "guard-bash-remote-gate-routing.py": ("_make_goal_closure.py", "_shell_tool_payload.py"),
     "guard-codemap-first.py": ("_shell_tool_payload.py",),
@@ -126,9 +139,9 @@ _PATH_DEPS = {
     "guard-worktree-drift.sh": ("_resolve_repo_root.sh", "_worktree_drift.py"),
 }
 _SHELL_DIGESTS = {
-    "_launch_python.sh": "4d7452aa93d6a84e082bf05c522203ccb5f456dd826f6dd331bc5399cd532b19",
+    "_launch_python.sh": "686ed0477dff01954320a4e08d37e20e0b6847c26246debe6253021cc5398459",
     "_resolve_repo_root.sh": "d5a5c8005f59fc3137515a908fceac340b18f70e42ff3ac32b13afdcf0421cde",
-    "guard-main-branch.sh": "0c6c610ce3410a196745df88e54f7f92d261af57c6b210c81654ca385134979d",
+    "guard-main-branch.sh": "ccf2387d2d079e77c8904e9da5cd8e8a4e7766b80f8e30b05ea340447d39f5ef",
     "guard-worktree-drift.sh": "6df4312d69dda7df0a4263151e55c8e9f21e617737884aef2bfc540087e0303f",
 }
 _DATA_DIGESTS = {
@@ -137,26 +150,38 @@ _DATA_DIGESTS = {
 _TASK_PROBE_GUARDS = frozenset({"guard-main-branch.sh", "guard-worktree-drift.sh"})
 _CLOSED_GUARDS = _TASK_PROBE_GUARDS | {
     "guard-agent-remote-only-implementation.py",
-    "guard-bash-lifecycle-primitives.py", "guard-bash-main-branch.py",
+    "guard-bash-lifecycle-primitives.py",
+    "guard-bash-main-branch.py",
     "guard-bash-remote-agent-cli.py",
-    "guard-bash-remote-gate-routing.py", "guard-codemap-first.py",
+    "guard-bash-remote-gate-routing.py",
+    "guard-codemap-first.py",
     "guard-generated-render-write.py",
-    "guard-network-sourced-authority.py", "guard-rationale-size.py",
-    "guard-review-finding-resolve.py", "guard-task-plan-findings.py",
+    "guard-network-sourced-authority.py",
+    "guard-rationale-size.py",
+    "guard-review-finding-resolve.py",
+    "guard-task-plan-findings.py",
     "validate-mcp-dict-params.py",
 }
 _ENTRYPOINTS = _CLOSED_GUARDS | {
-    "ace-detect.py", "advise-worktree-cd.py", "capture-agent-errors.py", "coherence-self-check.py",
-    "ensure-agent-surfaces.sh", "filter-test-output.py", "record-file-touch.py", "slim-handoff-response.py",
+    "ace-detect.py",
+    "advise-worktree-cd.py",
+    "capture-agent-errors.py",
+    "coherence-self-check.py",
+    "ensure-agent-surfaces.sh",
+    "filter-test-output.py",
+    "record-file-touch.py",
+    "slim-handoff-response.py",
 }
 _EXTERNAL = {"workbay_protocol": "workbay-protocol", "workbay_handoff_mcp": "mcp-workbay-handoff", "yaml": "PyYAML"}
 _CONFIG_NAMES = ("settings.json", "settings.local.json")
 _ANCHOR = '"$CLAUDE_PROJECT_DIR/scripts/hooks/'
 _COMMAND = re.compile(r'(bash|python3) "\$CLAUDE_PROJECT_DIR/scripts/hooks/([A-Za-z0-9_-]+\.(?:sh|py))"')
 _WRAPPED_PREFIX = _ANCHOR + '_launch_python.sh" ' + _ANCHOR + '_run_guard.py" --fail-mode=closed '
-_LEGACY_WRAPPED = _WRAPPED_PREFIX + '--policy-aware ' + _ANCHOR + 'guard-codemap-first.py"'
+_LEGACY_WRAPPED = _WRAPPED_PREFIX + "--policy-aware " + _ANCHOR + 'guard-codemap-first.py"'
 _WRAPPED = re.compile(
-    re.escape(_WRAPPED_PREFIX) + r'(--policy-aware )?' + re.escape(_ANCHOR)
+    re.escape(_WRAPPED_PREFIX)
+    + r"(--policy-aware )?"
+    + re.escape(_ANCHOR)
     + r'([A-Za-z0-9_-]+\.(?:sh|py))"( [0-9]+(?:\.[0-9]+)?(?:e[+-][0-9]+)?)? \|\| exit 2'
 )
 
@@ -205,13 +230,19 @@ def _commands(data: bytes, path: str) -> set[str]:
         raise _Refused(f"config_invalid: expected object with hooks object: {path}")
     selected = set()
     for event, bindings in config.get("hooks", {}).items():
-        if event not in {"PreToolUse", "PostToolUse", "SessionStart", "UserPromptSubmit", "Stop"} or not isinstance(bindings, list):
+        if event not in {"PreToolUse", "PostToolUse", "SessionStart", "UserPromptSubmit", "Stop"} or not isinstance(
+            bindings, list
+        ):
             raise _Refused(f"config_invalid: unsupported hook event/shape: {path}: {event}")
         for binding in bindings:
             if not isinstance(binding, dict) or not isinstance(binding.get("hooks"), list):
                 raise _Refused(f"config_invalid: expected hook binding: {path}: {event}")
             for hook in binding["hooks"]:
-                if not isinstance(hook, dict) or hook.get("type") != "command" or not isinstance(hook.get("command"), str):
+                if (
+                    not isinstance(hook, dict)
+                    or hook.get("type") != "command"
+                    or not isinstance(hook.get("command"), str)
+                ):
                     raise _Refused(f"config_command: only bounded native command hooks are supported: {path}: {event}")
                 command = hook["command"]
                 if (name := _wrapped_handler(command)) is not None:
@@ -221,9 +252,7 @@ def _commands(data: bytes, path: str) -> set[str]:
                 if match is None:
                     raise _Refused(f"config_command: unsupported command syntax: {path}: {event}")
                 interpreter, name = match.groups()
-                if name not in _ENTRYPOINTS or (
-                    interpreter != ("bash" if name.endswith(".sh") else "python3")
-                ):
+                if name not in _ENTRYPOINTS or (interpreter != ("bash" if name.endswith(".sh") else "python3")):
                     raise _Refused(f"config_command: unknown native command/path: {name}")
                 selected.add(name)
     return selected
@@ -272,7 +301,11 @@ def _executable_ast(tree: ast.Module) -> str:
     for node in ast.walk(tree):
         if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and node.body:
             first = node.body[0]
-            if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
+            if (
+                isinstance(first, ast.Expr)
+                and isinstance(first.value, ast.Constant)
+                and isinstance(first.value.value, str)
+            ):
                 first.value.value = ""
     return _digest(ast.dump(tree, include_attributes=False).encode())
 
@@ -280,7 +313,9 @@ def _executable_ast(tree: ast.Module) -> str:
 def _validate_python(name: str, data: bytes) -> set[str]:
     tree = ast.parse(data, filename=name)
     if _executable_ast(tree) != _PYTHON_AST[name]:
-        raise _Refused(f"source_catalog: native Python syntax changed; audit imports/path/subprocess dependencies before extending catalogue: {name}")
+        raise _Refused(
+            f"source_catalog: native Python syntax changed; audit imports/path/subprocess dependencies before extending catalogue: {name}"
+        )
     # The fingerprint bounds all dynamic loaders, their globals, inline programs
     # and subprocess paths. AST import parsing verifies the catalogue edges,
     # including imports nested in functions and optional try/except blocks.
@@ -343,14 +378,14 @@ def _shell_commands(name: str, text: str):
         return _Refused(f"source_shell: unsupported shell construct ({what}): {name}")
 
     def dollar(i):
-        follow = text[i + 1:i + 2]
+        follow = text[i + 1 : i + 2]
         if follow == "(":
-            return text[i:(end := parse(i + 2, nested=True))], end
+            return text[i : (end := parse(i + 2, nested=True))], end
         if follow == "{":
             end = text.find("}", i + 2)
-            if end < 0 or any(token in text[i + 2:end] for token in ("$(", "`", "{")):
+            if end < 0 or any(token in text[i + 2 : end] for token in ("$(", "`", "{")):
                 raise unsupported("parameter expansion")
-            return text[i:end + 1], end + 1
+            return text[i : end + 1], end + 1
         if follow in ("'", '"'):
             raise unsupported("dollar quoting")
         match = _SHELL_VARIABLE.match(text, i)
@@ -367,7 +402,7 @@ def _shell_commands(name: str, text: str):
             if char == "$":
                 piece, i = dollar(i)
             else:
-                piece, i = (text[i + 1:i + 2], i + 2) if char == "\\" else (char, i + 1)
+                piece, i = (text[i + 1 : i + 2], i + 2) if char == "\\" else (char, i + 1)
             parts.append(piece)
         raise unsupported("unterminated quote")
 
@@ -389,15 +424,15 @@ def _shell_commands(name: str, text: str):
         while i < len(text):
             char = text[i]
             if char == "\\":
-                if text[i + 1:i + 2] != "\n":
-                    word = (word or "") + text[i + 1:i + 2]
+                if text[i + 1 : i + 2] != "\n":
+                    word = (word or "") + text[i + 1 : i + 2]
                 i += 2
             elif char == "'":
                 end = text.find("'", i + 1)
                 if end < 0:
                     raise unsupported("unterminated quote")
-                word, i = (word or "") + text[i + 1:end], end + 1
-            elif char in "\"$":
+                word, i = (word or "") + text[i + 1 : end], end + 1
+            elif char in '"$':
                 piece, i = double(i + 1) if char == '"' else dollar(i)
                 word = (word or "") + piece
             elif char == "`":
@@ -409,7 +444,7 @@ def _shell_commands(name: str, text: str):
                 end_word()
                 i += 1
             elif char in "<>" or text.startswith("&>", i):
-                if text.startswith("<<", i) or text[i + 1:i + 2] == "(":
+                if text.startswith("<<", i) or text[i + 1 : i + 2] == "(":
                     raise unsupported("here-document or process substitution")
                 if word is not None and word.isdigit():
                     word = None
@@ -506,7 +541,12 @@ def _validate_shell(name: str, data: bytes) -> None:
             continue
         if command == "function" and args[:1] and args[0] in _SHELL_DATA | {"git"}:
             raise refused
-        if command.startswith("$") or "/" in command or _SHELL_PATH.search(command) or _SHELL_LOADERS.fullmatch(command):
+        if (
+            command.startswith("$")
+            or "/" in command
+            or _SHELL_PATH.search(command)
+            or _SHELL_LOADERS.fullmatch(command)
+        ):
             raise refused
         if not any(names_path(word) for word in prefix + args):
             continue
@@ -529,9 +569,25 @@ def _runtime_requirements(distributions: set[str]) -> list[dict[str, object]]:
         try:
             distribution = metadata.distribution(name)
         except metadata.PackageNotFoundError:
-            result.append({"distribution": name, "version": None, "requires_dist": [], "provenance": "metadata_unavailable", "qualified": False})
+            result.append(
+                {
+                    "distribution": name,
+                    "version": None,
+                    "requires_dist": [],
+                    "provenance": "metadata_unavailable",
+                    "qualified": False,
+                }
+            )
         else:
-            result.append({"distribution": name, "version": distribution.version, "requires_dist": sorted(distribution.requires or []), "provenance": "installed_distribution_metadata", "qualified": False})
+            result.append(
+                {
+                    "distribution": name,
+                    "version": distribution.version,
+                    "requires_dist": sorted(distribution.requires or []),
+                    "provenance": "installed_distribution_metadata",
+                    "qualified": False,
+                }
+            )
     return result
 
 
@@ -595,8 +651,9 @@ def _recheck_sources(loaded) -> None:
 def _repair_hook_mode(hooks: int, name: str, data: bytes, info: os.stat_result, mode: int) -> None:
     # A replacement confines the new mode to the target's directory entry.
     temporary = f".{name}.{secrets.token_hex(8)}.tmp"
-    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
-                         0o600, dir_fd=hooks)
+    descriptor = os.open(
+        temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=hooks
+    )
     try:
         with os.fdopen(descriptor, "wb") as stream:
             stream.write(data)
@@ -623,8 +680,14 @@ def provision_configured_hooks(*, target: Path, check: bool = False) -> dict[str
     """
     target = Path(target)
     source = {
-        "kind": "package", "package": "workbay-system", "version": None, "root": None,
-        "files": {}, "catalog": "native-configured-hooks@2", "runtime_qualified": False, "runtime_requirements": [],
+        "kind": "package",
+        "package": "workbay-system",
+        "version": None,
+        "root": None,
+        "files": {},
+        "catalog": "native-configured-hooks@2",
+        "runtime_qualified": False,
+        "runtime_requirements": [],
         "runtime_limits": [
             "File readiness only; consumer Python versions, dependency versions/origins, hook execution, and harness/model readiness are not qualified.",
             "Python executable syntax and shell dependency surfaces are version-gated by a finite catalogue; changed native code requires a deliberate closure audit and catalogue update.",
@@ -633,8 +696,15 @@ def provision_configured_hooks(*, target: Path, check: bool = False) -> dict[str
             "SessionStart consumer-safety qualification is external; this provisioner never runs generators or creates plugin manifests.",
         ],
     }
-    receipt = {"ok": False, "status": "refused", "target": str(target.absolute()), "source": source,
-               "config": [], "files": [], "reason": None}
+    receipt = {
+        "ok": False,
+        "status": "refused",
+        "target": str(target.absolute()),
+        "source": source,
+        "config": [],
+        "files": [],
+        "reason": None,
+    }
     created, directories = [], []
     hooks = None
     with ExitStack() as stack:
@@ -642,8 +712,11 @@ def provision_configured_hooks(*, target: Path, check: bool = False) -> dict[str
             root = fs._keep(stack, fs._absolute_directory(target))
             fs._git_root(target)
             config_dir, snapshots, selected = _config_snapshot(root, stack)
-            receipt["config"] = [{"path": f".claude/{name}", "sha256": _digest(value[0])}
-                                 for name, value in snapshots.items() if value is not None]
+            receipt["config"] = [
+                {"path": f".claude/{name}", "sha256": _digest(value[0])}
+                for name, value in snapshots.items()
+                if value is not None
+            ]
             loaded = _load_sources(selected, source, stack)
             sources, modes = loaded[4], loaded[6]
             # Python handlers run through Python regardless of their payload mode.
@@ -661,9 +734,13 @@ def provision_configured_hooks(*, target: Path, check: bool = False) -> dict[str
             stable()
             if check:
                 missing = any(entry["action"] != "identical" for entry in files)
-                receipt.update(ok=not missing, status="missing" if missing else "ready",
-                               reason="hooks_missing: apply provision-configured-hooks to install files or restore execute bits"
-                               if missing else None)
+                receipt.update(
+                    ok=not missing,
+                    status="missing" if missing else "ready",
+                    reason="hooks_missing: apply provision-configured-hooks to install files or restore execute bits"
+                    if missing
+                    else None,
+                )
                 return receipt
             if not files:
                 receipt.update(ok=True, status="ready")
@@ -691,8 +768,9 @@ def provision_configured_hooks(*, target: Path, check: bool = False) -> dict[str
                         else:
                             entry["action"] = "identical"
                     continue
-                descriptor = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
-                                     modes[name], dir_fd=hooks)
+                descriptor = os.open(
+                    name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, modes[name], dir_fd=hooks
+                )
                 written = bytearray()
                 created.append((name, fs._identity(os.fstat(descriptor)), written))
                 try:
@@ -701,10 +779,10 @@ def provision_configured_hooks(*, target: Path, check: bool = False) -> dict[str
                     os.fchmod(descriptor, modes[name])
                     data = sources[name]
                     while len(written) < len(data):
-                        count = os.write(descriptor, data[len(written):])
+                        count = os.write(descriptor, data[len(written) :])
                         if count <= 0:
                             raise OSError("short configured-hook write")
-                        written.extend(data[len(written):len(written) + count])
+                        written.extend(data[len(written) : len(written) + count])
                 finally:
                     os.close(descriptor)
                 entry["action"] = "created"

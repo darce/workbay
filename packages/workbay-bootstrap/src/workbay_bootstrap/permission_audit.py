@@ -177,12 +177,16 @@ _FALLBACK_WORKBAY_ACTION_VERBS: tuple[tuple[str, str], ...] = (
     ("handoff", "decision record"),
     ("lane", "close"),
     ("lane", "collect"),
+    ("lane", "reap"),
     ("lane", "submit"),
     ("task", "next"),
     ("task", "set"),
 )
 _FALLBACK_WORKBAY_ACTION_FLAGS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("lane", "reclaim-scan", ("--lane-id",)),
+)
+_FALLBACK_WORKBAY_MEDIATED_SAFE_VERBS: frozenset[tuple[str, str, tuple[str, ...]]] = frozenset(
+    {("lane", "reap", ("--merged-only",))}
 )
 # Bootstrap subcommands reached through ``workbay <name>`` that
 # ``workbay.cli.collect_commands_manifest`` deliberately omits, so this table is
@@ -213,7 +217,9 @@ _FALLBACK_WORKBAY_QUERY_VERBS: frozenset[tuple[str, str]] = frozenset(
     }
 )
 _WORKBAY_VERB_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+_WORKBAY_MEDIATED_PREFIX_TOKEN_RE = re.compile(r"^--[a-z0-9][a-z0-9-]*$")
 _WORKBAY_QUERY_FORBIDDEN_CHARS = frozenset("?[]=;&|$`<>()\n\r'\"\\")
+_WORKBAY_MEDIATED_FORBIDDEN_CHARS = _WORKBAY_QUERY_FORBIDDEN_CHARS | frozenset("{}!#~")
 
 # Longest first so ``python3`` and ``.venv/bin/python`` win over ``python``.
 _BROAD_TOOLS = (
@@ -1421,7 +1427,7 @@ def _workbay_action_surfaces() -> _ActionSurfaces:
                     if isinstance(flag, str) and flag.strip():
                         flag_set.add(flag.strip())
     except Exception:
-        pass
+        action_verbs.update((noun, verb) for noun, verb, _ in _FALLBACK_WORKBAY_MEDIATED_SAFE_VERBS)
     return (
         tuple(sorted(action_verbs)),
         tuple((noun, verb, tuple(sorted(flags))) for (noun, verb), flags in sorted(action_flags.items())),
@@ -1478,7 +1484,13 @@ def _workbay_action_grant_reason(rule: str) -> str | None:
     body = _bash_body(rule)
     if body is None or _WORKBAY_EXECUTABLE not in re.sub(r"[\\'\"]", "", body):
         return None
-    return _body_action_reason(body, _workbay_action_surfaces(), depth=0)
+    surfaces = _workbay_action_surfaces()
+    # Only the original body can qualify. Resolving wrappers, shell segments,
+    # or quoted tokens would discard information the exception depends on.
+    mediated_action = _workbay_mediated_safe_action(body)
+    if mediated_action is not None:
+        return _workbay_arguments_reason(body.split()[1:], surfaces, mediated_action=mediated_action)
+    return _body_action_reason(body, surfaces, depth=0)
 
 
 def _names_workbay(text: str) -> bool:
@@ -1881,7 +1893,9 @@ def _command_tokens_match(command: Sequence[str], tokens: Sequence[str]) -> bool
     return False
 
 
-def _workbay_arguments_reason(arguments: list[str], surfaces: _ActionSurfaces) -> str | None:
+def _workbay_arguments_reason(
+    arguments: list[str], surfaces: _ActionSurfaces, *, mediated_action: tuple[str, str] | None = None
+) -> str | None:
     """Return why ``workbay <arguments>`` reaches a registered action verb or action flag."""
     action_verbs, conditional_flags, covered_flags = surfaces
     norm_args = _normalize_workbay_args(arguments)
@@ -1890,6 +1904,8 @@ def _workbay_arguments_reason(arguments: list[str], surfaces: _ActionSurfaces) -
     patterns = {" ".join([_WORKBAY_EXECUTABLE, *tokens]) for tokens in (norm_args, stripped_args, positional)}
 
     for noun, verb in action_verbs:
+        if (noun, verb) == mediated_action:
+            continue
         command = [noun] if verb == "*" else [noun, *verb.split()]
         label = " ".join([_WORKBAY_EXECUTABLE, *command])
         tails = ("", " action", " action --flag") if verb == "*" else ("", " --flag")
@@ -1968,6 +1984,88 @@ def is_allowed_workbay_query_wildcard_rule(rule: str) -> bool:
     if (noun, verb) not in _workbay_query_surfaces():
         return False
     return _workbay_action_grant_reason(rule) is None
+
+
+def _workbay_mediated_safe_surfaces() -> frozenset[tuple[str, str, tuple[str, ...]]]:
+    """Read the registered prefixes for WorkBay action verbs."""
+    try:
+        from workbay.cli import collect_commands_manifest
+    except Exception:
+        return _FALLBACK_WORKBAY_MEDIATED_SAFE_VERBS
+
+    try:
+        surfaces: set[tuple[str, str, tuple[str, ...]]] = set()
+        for entry in collect_commands_manifest():
+            if not isinstance(entry, Mapping) or entry.get("surface_class") != "action":
+                continue
+            noun, verb, prefix = entry.get("noun"), entry.get("verb"), entry.get("mediated_safe_prefix")
+            if not isinstance(noun, str) or not isinstance(verb, str):
+                continue
+            if (
+                isinstance(prefix, (list, tuple))
+                and prefix
+                and all(
+                    isinstance(token, str) and _WORKBAY_MEDIATED_PREFIX_TOKEN_RE.fullmatch(token) for token in prefix
+                )
+            ):
+                surfaces.add((noun, verb, tuple(prefix)))
+        return frozenset(surfaces)
+    except Exception:
+        return frozenset()
+
+
+def _workbay_mediated_safe_action(body: str) -> tuple[str, str] | None:
+    """Identify the one action given its registered prefix in a plain command body."""
+    tokens = body.split()
+    if len(tokens) < 4 or tokens[0] != _WORKBAY_EXECUTABLE or "--" not in body:
+        return None
+    if any(char in _WORKBAY_MEDIATED_FORBIDDEN_CHARS or (char.isspace() and char not in " \t") for char in body):
+        return None
+    wildcard = "*" in body
+    if wildcard and (tokens[-1] != "*" or sum(1 for token in tokens if "*" in token) != 1):
+        return None
+    arguments = tokens[1:-1] if wildcard else tokens[1:]
+
+    for noun, verb, prefix in _workbay_mediated_safe_surfaces():
+        verb_tokens = [noun, *verb.split()]
+        command = [*verb_tokens, *prefix]
+        command_arguments = arguments if wildcard else arguments[: len(command)]
+        if command_arguments != command:
+            continue
+        if (
+            prefix
+            and all(_WORKBAY_VERB_TOKEN_RE.fullmatch(token) for token in verb_tokens)
+            and all(_WORKBAY_MEDIATED_PREFIX_TOKEN_RE.fullmatch(token) for token in prefix)
+        ):
+            return noun, verb
+    return None
+
+
+def is_allowed_workbay_mediated_safe_wildcard_rule(rule: str) -> bool:
+    """Allow a trailing wildcard immediately after a registered action's safety prefix."""
+    body = _bash_body(rule)
+    return (
+        body is not None
+        and "*" in body
+        and _workbay_mediated_safe_action(body) is not None
+        and _workbay_action_grant_reason(rule) is None
+    )
+
+
+def is_allowed_workbay_mediated_safe_exact_rule(rule: str) -> bool:
+    """Allow a literal command that begins with a registered action's safety prefix."""
+    body = _bash_body(rule)
+    return (
+        body is not None
+        and "*" not in body
+        and _workbay_mediated_safe_action(body) is not None
+        and _workbay_action_grant_reason(rule) is None
+    )
+
+
+def is_allowed_workbay_wildcard_rule(rule: str) -> bool:
+    """Allow a registered query wildcard or a wildcard scoped by a mediated-safe prefix."""
+    return is_allowed_workbay_query_wildcard_rule(rule) or is_allowed_workbay_mediated_safe_wildcard_rule(rule)
 
 
 def _is_fixed_cap_env(key: str) -> bool:

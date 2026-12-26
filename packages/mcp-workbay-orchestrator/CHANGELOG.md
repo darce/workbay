@@ -3,6 +3,43 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.75] — 2026-12-25
+
+### Added
+- Added `workbay lane reap --merged-only --task-ref <task>`, which lists the merged lanes of one task and removes their checkouts only when `--apply` is given.
+- Added the read-only command `workbay fleet oversee`, which compares lane, pass, remote-job and review records and names who must act on each contradiction, and how.
+- Added the `official_binary` mode to the A2A canary, which runs an official vendor binary that the host provides; the gateway stays the default.
+
+### Changed
+- Collected finished detached remote jobs in `await_offload_passes` when `wait_seconds` is above 0, as `await_offload_pass` already did.
+- Kept the integration branch of a task in its lane manifests, and started planned lanes from it.
+- Reported a self-verify run that could not start as unavailable, not as a failed test.
+- Allowed a pending round to be settled before its branch lands when its start was refused before any model ran; the round still counts.
+- Raised the wait between restarts of the fleet service from 10 to 30 seconds, which takes effect after `workbay fleet daemon install` is run again.
+- Showed the number of runs, the last exit code and a likely restart loop in `workbay fleet daemon status`.
+- Synchronized `workbay-system>=0.4.72`, `mcp-workbay-handoff>=0.3.71` and `workbay-protocol>=0.3.46` floors and `remote_agent.sh` boundary runtime `0.3.75` for WorkBay `v0.2.10`.
+
+### Fixed
+- Kept the clean-up sweep away from lanes that a pass, a review or a landing still holds, and checked this again just before a checkout is removed.
+- Stopped repeated refusals and damaged records from waking the sweep again and again.
+- Finished an interrupted checkout removal later, but kept the folder when it holds files that Git does not know.
+- Closed clean-up records whose branch or checkout is already gone.
+- Removed the checkout of a discarded lane only with proof that it is still the same checkout.
+- Stopped review files that WorkBay writes into a checkout from holding other lanes, once Git proves their origin.
+- Finished a landing whose merge hook had already closed the lane, and found the lane manifest when the landing runs in a linked worktree.
+- Allowed a pass that failed in transport before it was submitted to be settled.
+- Removed the abandoned database copies of the fleet service within a fixed time.
+- Checked for WorkBay Studio before `workbay fleet --serve` collects any data, so a missing Studio no longer costs a full collection at every restart.
+- Named the exact repair step when a review receipt of another lane holds a lane without pinned paths.
+- Released the lock of a review start that was refused or interrupted before it reached the build host, so later starts of the same lane are not refused.
+
+### Known limits
+- A gate review started with `remote_agent.sh` that ends without a result keeps further gate reviews of its branch refused, also with an approved round.
+- The sweep does not see a hold that appears while it releases a lane without work, or while it resumes an interrupted removal.
+- `make lane-land` can ask for the full threat-model audit when the branch is behind its integration branch, so merge the integration branch into it first.
+- The first dispatch of a lane without owned paths is refused with `incoming_scope_unknown`, so give the owned paths with the first dispatch.
+- On a machine without WorkBay Studio, the fleet service ends at every start and is started again every 30 seconds until Studio is installed or `workbay fleet daemon uninstall` is run.
+
 ## [0.3.74] — 2026-12-15
 
 ### Changed

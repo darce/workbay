@@ -866,6 +866,106 @@ def _stranded_path(repo: Path, dispatch_id: str) -> Path:
     return cycle.authority(repo) / "review_cycle_stranded_settlement" / (_digest(dispatch_id.encode()) + ".json")
 
 
+def _pass_identity(state: dict, held: SimpleNamespace, dispatch_id: str) -> bool:
+    """The native pass record belongs to this reservation (the stranded identity checks)."""
+    managed = held.managed
+    return (
+        all(state.get(k) == managed[k] for k in ("task_ref", "lane_id", "worktree_path"))
+        and state.get("review_cycle_dispatch_id") == dispatch_id
+        and state.get("review_cycle_subject_branch") == held.row["subject_branch"]
+        and state.get("review_cycle") == held.decision
+        and state.get("orchestrator_root") == str(held.primary)
+    )
+
+
+# Work a pass can leave behind; any of them present (in the record or its result) is not "no model ran".
+_REFUSED_WORK_KEYS = (
+    "changed_files",
+    "checkpoint_commits",
+    "patch",
+    "patch_path",
+    "patch_bytes",
+    "uncommitted_remainder_present",
+    "uncommitted_remainder_bytes",
+    "uncommitted_remainder_path",
+    "uncommitted_remainder_read_error",
+)
+_MODEL_STARTED_KEYS = ("model_started", "model_process_started")
+
+
+def _model_started_anywhere(value: object) -> bool:
+    if isinstance(value, dict):
+        return any(
+            (key in _MODEL_STARTED_KEYS and item is not False and item is not None) or _model_started_anywhere(item)
+            for key, item in value.items()
+        )
+    if isinstance(value, list):
+        return any(_model_started_anywhere(item) for item in value)
+    return False
+
+
+def _refused_before_model(repo: Path, held: SimpleNamespace, dispatch_id: str) -> dict | None:
+    """Positive proof, from the pass record alone, that the pass was refused before any model ran.
+
+    The only alternative to an on-main source head (SECD-05, ARCH-13): the
+    reservation's own terminal pass record (DATA-14: it owns what happened),
+    whose result is terminal, admission_deferred, model_dispatched False,
+    commit_landed False, of this job/pass/task/lane, with zero turns and zero
+    observed tokens, no started model and no left-behind work; and the source
+    branch still containing the source head, so no lost work is covered up.
+    Anything missing, unreadable or contradictory answers None.
+    """
+    from .offload_pass import _terminal_pass_terminal_at
+
+    managed, source = held.managed, held.source
+    pass_path = held.runtime.state_dir / f"offload-pass-{held.pass_id}.json"
+    try:
+        if not pass_path.exists() and not pass_path.is_symlink():
+            return None
+        state, pass_sha = _read(pass_path, held.runtime.state_dir)
+        result = state.get("result")
+        receipt = result.get("dispatch_receipt") if isinstance(result, dict) else None
+        job_id = state.get("job_id")
+        if not (
+            _pass_identity(state, held, dispatch_id)
+            and _terminal_pass_terminal_at(state) is not None
+            and isinstance(result, dict)
+            and isinstance(receipt, dict)
+            and result.get("terminal") is True
+            and result.get("model_dispatched") is False
+            and result.get("commit_landed") is False
+            and result.get("outcome") == "admission_deferred"
+            and isinstance(job_id, str)
+            and bool(job_id)
+            and result.get("job_id") == job_id
+            and result.get("pass_id") == held.pass_id
+            and state.get("pass_id", held.pass_id) == held.pass_id
+            and result.get("task_ref") == state.get("task_ref") == managed["task_ref"]
+            and result.get("lane_id") == state.get("lane_id") == managed["lane_id"]
+            and type(receipt.get("turns")) is int
+            and receipt["turns"] == 0
+            and type(receipt.get("observed_tokens")) is int
+            and receipt["observed_tokens"] == 0
+            and not _model_started_anywhere(state)
+            and not any(bool(record.get(key)) for record in (state, result) for key in _REFUSED_WORK_KEYS)
+        ):
+            return None
+        branch = ratchet._commit(repo, "refs/heads/" + source["branch"])
+        if branch is None or cycle._ancestry(repo, source["head_sha"], branch) != "ancestor":
+            return None
+    except (EvidenceHold, _Hold, OSError, ValueError, KeyError, TypeError, AttributeError,
+            subprocess.SubprocessError, ratchet.RatchetRefused):
+        return None
+    return dict(
+        pass_sha256=pass_sha,
+        job_id=job_id,
+        outcome="admission_deferred",
+        reason=result.get("reason"),
+        terminal_at=state.get("terminal_at"),
+        source_branch=source["branch"],
+    )
+
+
 def _stranded(repo: Path, data: dict, dispatch_id: str) -> SimpleNamespace:
     """Death proof for an engine-owned reservation whose own pass can no longer settle it.
 
@@ -903,10 +1003,13 @@ def _stranded(repo: Path, data: dict, dispatch_id: str) -> SimpleNamespace:
         "original native managed identity and source commit/tree/branch",
     )
     main = ratchet._commit(repo, "refs/heads/main")
+    on_main = main is not None and cycle._ancestry(repo, source["head_sha"], main) == "ancestor"
+    refused = None if on_main or main is None else _refused_before_model(repo, held, dispatch_id)
     _require(
-        main is not None and cycle._ancestry(repo, source["head_sha"], main) == "ancestor",
+        on_main or refused is not None,
         "stranded_source_not_on_main",
-        "reservation source head an ancestor of refs/heads/main",
+        "reservation source head an ancestor of refs/heads/main, or a terminal pass record whose own result "
+        "proves no model ran and a source branch that still contains the head",
     )
     row_ids, epoch = set(), None
     if "source_issuer" in receipt:
@@ -924,11 +1027,7 @@ def _stranded(repo: Path, data: dict, dispatch_id: str) -> SimpleNamespace:
         state, pass_sha = _read(pass_path, held.runtime.state_dir)
         binding = state.get("lane_cycle_binding")
         _require(
-            all(state.get(k) == managed[k] for k in ("task_ref", "lane_id", "worktree_path"))
-            and state.get("review_cycle_dispatch_id") == dispatch_id
-            and state.get("review_cycle_subject_branch") == row["subject_branch"]
-            and state.get("review_cycle") == held.decision
-            and state.get("orchestrator_root") == str(held.primary),
+            _pass_identity(state, held, dispatch_id),
             "pass_identity_mismatch",
             "native pass record of this reservation",
         )
@@ -988,6 +1087,15 @@ def _stranded(repo: Path, data: dict, dispatch_id: str) -> SimpleNamespace:
             "existing_settlement",
             "pending reservation or its own charged stranded settlement",
         )
+    if refused is not None:
+        # Off main only by the refused-before-model alternative: the unlanded
+        # source commits stay held by git; this settles only the reservation.
+        _require(
+            pass_evidence.get("sha256") == refused["pass_sha256"],
+            "stranded_source_not_on_main",
+            "one unchanged terminal pass record for the refused-before-model proof",
+        )
+        pass_evidence = dict(pass_evidence, refused_before_model=refused)
     proof = dict(
         schema=_STRANDED_SCHEMA,
         dispatch_id=dispatch_id,

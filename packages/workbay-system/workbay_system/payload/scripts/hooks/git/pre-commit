@@ -8,31 +8,50 @@
 # Installed via the bootstrap installer, which sets core.hooksPath to
 # scripts/hooks/git per implementation note.
 
+# Resolve guard scripts relative to this hook's real location (one level up from
+# the git/ hook dir), not $REPO_ROOT — following symlinks with a bounded hop loop
+# (SECD-03) so consumer core.hooksPath symlink wrappers still find sibling guards
+# in both nested-source and hoisted consumer layouts (GH #77).
+_wb_self="$0"
+_wb_hops=0
+while [ -L "$_wb_self" ] && [ "$_wb_hops" -lt 40 ]; do
+    _wb_dir="$(CDPATH= cd -- "$(dirname -- "$_wb_self")" && pwd -P)"
+    _wb_link="$(readlink "$_wb_self")" || break
+    case "$_wb_link" in
+        /*) _wb_self="$_wb_link" ;;
+        *)  _wb_self="$_wb_dir/$_wb_link" ;;
+    esac
+    _wb_hops=$((_wb_hops + 1))
+done
+HOOK_DIR="$(CDPATH= cd -- "$(dirname -- "$_wb_self")" && pwd -P)"
+GUARD_DIR="$(dirname "$HOOK_DIR")"
+
 REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null)"
 if [ -z "$REPO_ROOT" ]; then
     exit 0
 fi
 
-# Resolve guard scripts relative to this hook's own location (one level up from
-# the git/ hook dir), not $REPO_ROOT — works in nested-source / hoisted consumer
-# layouts where the git root is not the shared hook source (implementation note ask G).
-HOOK_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-GUARD_DIR="$(dirname "$HOOK_DIR")"
-
 # Commit-time root-branch backstop. Fail-OPEN if the
 # script is missing (overlay drift / partial install) so a vanished check never
 # hard-blocks every commit in every worktree; only its own exit 1 blocks.
+# Degrade loudly on stderr (AGT-10) rather than skipping silently.
 if [ -f "$HOOK_DIR/check_root_branch.py" ]; then
     python3 "$HOOK_DIR/check_root_branch.py" || exit $?
+else
+    printf 'workbay pre-commit warning: missing guard %s (resolved HOOK_DIR=%s, GUARD_DIR=%s); skipping\n' "$HOOK_DIR/check_root_branch.py" "$HOOK_DIR" "$GUARD_DIR" >&2
 fi
 
 if [ -f "$GUARD_DIR/check_branch_naming.py" ]; then
     python3 "$GUARD_DIR/check_branch_naming.py" --trigger pre-commit || exit $?
+else
+    printf 'workbay pre-commit warning: missing guard %s (resolved GUARD_DIR=%s); skipping\n' "$GUARD_DIR/check_branch_naming.py" "$GUARD_DIR" >&2
 fi
 
 # Refuse checklist glyph edits on archived plans (main).
 if [ -f "$GUARD_DIR/guard_archived_plan_checklist.py" ]; then
     python3 "$GUARD_DIR/guard_archived_plan_checklist.py" || exit $?
+else
+    printf 'workbay pre-commit warning: missing guard %s (resolved GUARD_DIR=%s); skipping\n' "$GUARD_DIR/guard_archived_plan_checklist.py" "$GUARD_DIR" >&2
 fi
 
 cd "$REPO_ROOT" || exit 0

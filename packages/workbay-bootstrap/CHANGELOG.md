@@ -3,6 +3,23 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.4.67] — 2026-12-25
+
+### Added
+- Accepted a permission rule with a wildcard only for a command that `workbay commands --json` lists with a fixed safe prefix (`mediated_safe_prefix`), at first `workbay lane reap --merged-only`.
+
+### Changed
+- Wrote `remote_agent.sh` and its companion files as regular files during adoption, and refreshed only copies that were not edited when WorkBay is upgraded.
+- Repaired the file modes of `remote_agent.sh` and its companion files during an upgrade.
+- Left unchanged projected files in place during a repair.
+- Synchronized `workbay-system>=0.4.72` and `workbay-protocol>=0.3.46` floors for WorkBay `v0.2.10`.
+
+### Fixed
+- Recognized WorkBay guard hooks under their older launcher spelling, so an upgrade removes the second registration and keeps the hooks of the consumer repository.
+- Reported guard hooks that are registered twice in the coherence check.
+- Followed symbolic links to the managed Git hooks, so all their guards run.
+- Checked `core.hooksPath` in `workbay-bootstrap doctor`.
+
 ## [0.4.66] — 2026-12-15
 
 ### Changed

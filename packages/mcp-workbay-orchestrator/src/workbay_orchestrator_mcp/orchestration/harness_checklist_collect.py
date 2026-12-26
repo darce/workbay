@@ -122,7 +122,14 @@ def _read_receipt(root, runtime, subject, lane, deadline):
     """
     from . import landing_log
 
-    scan = landing_log.scan_first_parent(root, main_ref=subject.integration_ref, timeout_s=_remaining(deadline))
+    # Bind both receipt probes to the captured commit. The integration ref
+    # name is scope metadata and can move between capture, scan and verification.
+    base_sha = subject.base_sha
+    if not isinstance(base_sha, str) or not _SHA.fullmatch(base_sha):
+        raise ValueError("receipt base must be a full commit SHA")
+    if _ref(root, deadline, base_sha) != base_sha:
+        raise ValueError("receipt base must name a commit object")
+    scan = landing_log.scan_first_parent(root, main_ref=base_sha, timeout_s=_remaining(deadline))
     if not scan.complete:
         if scan.error == "scan_timeout":
             raise TimeoutError("receipt scan incomplete")
@@ -152,7 +159,7 @@ def _read_receipt(root, runtime, subject, lane, deadline):
         verdict = landing_log.verify_receipt(
             root,
             commit,
-            main_ref=subject.integration_ref,
+            main_ref=base_sha,
             lane_lookup=lambda task, lane_id: (
                 {"ok": True, "lane": lane} if (task, lane_id) == (subject.task_ref, subject.lane_id) else {"ok": False}
             ),
@@ -238,11 +245,20 @@ def _capture(root, task_ref, lane_id, deadline, publish):
         return bounded_handoff_read(runtime.db_path, reader, deadline=deadline)
 
     def test_at_tip():
+        # LP searches the entire task at the tip. Limit the display to the
+        # requested lane and task-scoped rows. Preserve this scope on absence.
+        parameters = {
+            "lane_scope": "requested_lane_or_task",
+            "requested_lane_id": lane_id,
+            "requested_tip_sha": tip,
+            "limit": 1,
+        }
+
         def read(conn):
             # Prefer the existing gate's passing exact-tip record, retaining a
             # previous measurement when none matches so STALE stays visible.
             row = conn.execute(
-                "SELECT * FROM verified_tests WHERE task_ref = ? AND lane_id IS ? "
+                "SELECT * FROM verified_tests WHERE task_ref = ? AND (lane_id IS ? OR lane_id IS NULL) "
                 "ORDER BY (commit_sha = ?) DESC, passed DESC, verified_at DESC, id DESC LIMIT 1",
                 (task_ref, lane_id, tip),
             ).fetchone()
@@ -250,17 +266,22 @@ def _capture(root, task_ref, lane_id, deadline, publish):
 
         row = db_read(read)
         if row is None:
-            return Observation("verified_test_at_tip", "absent", evidence())
+            return Observation(
+                "verified_test_at_tip",
+                "absent",
+                evidence(sha=None, base_sha=None, observed_at=None, parameters=parameters),
+            )
         return Observation(
             "verified_test_at_tip",
             "present",
             evidence(
+                lane_id=row["lane_id"],
                 sha=row.get("commit_sha"),
                 base_sha=None,
                 command=row["command"],
                 observed_at=_utc(row.get("verified_at")),
                 verified_test_id=row["id"],
-                parameters={"passed": bool(row["passed"]), "limit": 1, "requested_tip_sha": tip},
+                parameters={**parameters, "passed": bool(row["passed"])},
             ),
             {"passed": bool(row["passed"])},
         )

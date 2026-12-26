@@ -54,6 +54,12 @@ endif
 ifneq ($(wildcard $(PACKAGE_ROOT)/../workbay-bootstrap/src),)
 LOCAL_PYTHONPATH := $(LOCAL_PYTHONPATH):$(PACKAGE_ROOT)/../workbay-bootstrap/src
 endif
+ifneq ($(wildcard $(PACKAGE_ROOT)/../workbay-canon-lint/src),)
+LOCAL_PYTHONPATH := $(LOCAL_PYTHONPATH):$(PACKAGE_ROOT)/../workbay-canon-lint/src
+endif
+ifneq ($(wildcard $(PACKAGE_ROOT)/../workbay/src),)
+LOCAL_PYTHONPATH := $(LOCAL_PYTHONPATH):$(PACKAGE_ROOT)/../workbay/src
+endif
 ifneq ($(PYTHONPATH),)
 LOCAL_PYTHONPATH := $(LOCAL_PYTHONPATH):$(PYTHONPATH)
 endif
@@ -94,8 +100,10 @@ format-handoff:
 mypy-handoff:
 	@PYTHONPATH="$(LOCAL_PYTHONPATH)" "$(PYTHON)" -m mypy $(MYPY_TARGETS)
 
+# workbay-canon-lint is installed (not just on PYTHONPATH) because `workbay canon`
+# is discovered via its `workbay.commands` entry point, which needs dist metadata.
 ensure-handoff-env: ## Provision/refresh the dedicated uv-managed handoff test env from src (sync-on-run; no-op fast when warm)
-	@UV_PROJECT_ENVIRONMENT=$(HANDOFF_ENV) uv sync --package mcp-workbay-handoff --extra test --extra dev --frozen
+	@UV_PROJECT_ENVIRONMENT=$(HANDOFF_ENV) uv sync --package mcp-workbay-handoff --package workbay-canon-lint --extra test --extra dev --frozen
 
 test-handoff: ensure-handoff-env
 	@$(REPO_ROOT)/scripts/assert_gate_interpreter.sh "$(HANDOFF_PYTHON)" "check-handoff"

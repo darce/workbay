@@ -5,6 +5,10 @@ The gateway owns the provider profile, credentials, signing key, and egress
 listeners. Its admin socket admits requests from the launcher UID. A model
 socket accepts the admitted writer or reviewer UID and model-call bearer.
 The launcher independently configures the pinned executable and its arguments.
+In official_binary mode the launcher owns the A2A bearer and signing key.
+It mounts the selected profile's native auth into the pinned agent sandbox.
+The agent uses the host network for vendor access. Gate roles require the
+gateway transport.
 
 The coordinator reserves a slot, then POSTs a PreparedAttempt to /prepare on
 the launcher's private control.sock. The grant is for the slot's A2A service
@@ -13,7 +17,7 @@ including across expiry and restart. Repeating /prepare for a recovered,
 uncollected plan returns a fresh read-only grant and the recorded task ID.
 For a completed writer with export bindings, POST the same plan to /export
 before /release. The launcher fences the slot and publishes the committed
-result with a gateway-signed export. An uncollected export can be retried while
+result with an authority-signed export. An uncollected export can be retried while
 its original fenced slot is in custody. POST to /release after collection to
 acknowledge collection and leave the slot available for reaping. For a task
 consumed by a pre-split daemon, replay its original plan against the preserved
@@ -54,6 +58,7 @@ from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from queue import Empty, Queue
+from types import MappingProxyType
 from typing import Any, cast
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
@@ -75,6 +80,9 @@ _EXPORT_SIGNATURE = re.compile(rf"[0-9a-f]{{{_EXPORT_SIGNATURE_LENGTH}}}")
 _ATTEMPT_BINDING_FIELDS = (
     "canary_lease_id", "canary_promotion", "export_repo", "export_base", "export_request_digest", "export_grant",
 )
+_ATTEMPT_TRANSPORT_FIELDS = ("execution_transport", "backend")
+_OFFICIAL_BINARY_BACKEND_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
+_MAX_OFFICIAL_PROFILE = 65536
 _STATUS_FIELDS = {"endpoint", "server_id", "version_tuple_sha256", "pid", "state", "started_at", "active_attempts"}
 _PROVIDERS = {
     "codex-remote": {"https://api.openai.com/v1/responses", "https://api.openai.com/v1/chat/completions"},
@@ -185,6 +193,14 @@ def _execution_claims(
     }
 
 
+def _execution_receipt(
+    key: Ed25519PrivateKey, key_id: str, scope: egress.AttemptScope, digest: str, tuple_digest: str,
+) -> dict[str, Any]:
+    receipt = _execution_claims(scope, digest, tuple_digest, key_id)
+    signature = key.sign(EXECUTION_DOMAIN + a2a._encode(receipt))
+    return {**receipt, "signature": base64.urlsafe_b64encode(signature).decode("ascii")}
+
+
 def _completed_response_fits(
     task: a2a.A2ATask, tuple_digest: str, key_id: str, *, canary_bound: bool = False, additional_bytes: int = 0,
 ) -> bool:
@@ -211,8 +227,8 @@ class ServiceConfig:
     trusted_version_tuple_sha256: str
     expected_workbay_commit: str
     expected_workbay_version: str
-    gateway_socket: Path
-    egress_dir: Path
+    gateway_socket: Path | None
+    egress_dir: Path | None
     state_dir: Path
     status_file: Path
     launcher_config_file: Path | None = None
@@ -223,6 +239,10 @@ class ServiceConfig:
     host: str = "127.0.0.1"
     timeout: float = 5.0
     drain_timeout_seconds: float = 30.0
+    execution_mode: str = launcher.EXECUTION_MODE_GATEWAY
+    signing_key_file: Path | None = None
+    verify_public_keys_file: Path | None = None
+    key_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -279,11 +299,109 @@ class LaunchProfile:
         return cls(executable, tuple(args))
 
 
+def _profile_path(value: object) -> Path:
+    if not isinstance(value, str) or any(char in value for char in "\0\r\n"):
+        raise ServiceRefusal("invalid_launcher_profile")
+    path = Path(value)
+    if not path.is_absolute() or str(path) != value or value.startswith("//") or ".." in path.parts:
+        raise ServiceRefusal("invalid_launcher_profile")
+    return path
+
+
+def _profile_mount(value: object) -> launcher.OfficialBinaryMount:
+    if not isinstance(value, dict) or not {"source", "target"} <= value.keys() <= {"source", "target", "read_only"}:
+        raise ServiceRefusal("invalid_launcher_profile")
+    source = _profile_path(value["source"])
+    try:
+        return launcher.OfficialBinaryMount(source, value["target"], read_only=value.get("read_only", True))
+    except ValueError:
+        raise ServiceRefusal("invalid_launcher_profile") from None
+
+
+@dataclass(frozen=True, slots=True)
+class OfficialBinaryProfile:
+    executable: str
+    args: tuple[str, ...]
+    auth_mounts: tuple[launcher.OfficialBinaryMount, ...]
+    env_vars: Mapping[str, str]
+    ca_certs_path: Path | None
+    resolv_conf_path: Path | None
+
+    @classmethod
+    def from_wire(cls, value: object) -> OfficialBinaryProfile:
+        fields = {"executable", "args", "auth_mounts", "env_vars", "ca_certs_path", "resolv_conf_path"}
+        if not isinstance(value, dict) or not value.keys() <= fields:
+            raise ServiceRefusal("invalid_launcher_profile")
+        executable = value.get("executable")
+        args = value.get("args", [])
+        mounts = value.get("auth_mounts", [])
+        env_vars = value.get("env_vars", {})
+        if (
+            not egress._matches(executable, launcher._TOOL_NAME)
+            or executable in launcher._BASE_REQUIRED_TOOLS | launcher._OPTIONAL_TOOLS
+            or not isinstance(args, list)
+            or any(not isinstance(arg, str) or "\0" in arg for arg in args)
+            or not isinstance(mounts, list)
+        ):
+            raise ServiceRefusal("invalid_launcher_profile")
+        try:
+            # Also apply the sandbox's XDG path restrictions at provision time.
+            launcher._official_binary_environment(a2a._object(env_vars), has_ca_certs="ca_certs_path" in value)
+        except ValueError:
+            raise ServiceRefusal("invalid_launcher_profile") from None
+        auth_mounts = tuple(_profile_mount(mount) for mount in mounts)
+        ca_certs = _profile_path(value["ca_certs_path"]) if "ca_certs_path" in value else None
+        resolv_conf = _profile_path(value["resolv_conf_path"]) if "resolv_conf_path" in value else None
+        return cls(executable, tuple(args), auth_mounts, MappingProxyType(env_vars), ca_certs, resolv_conf)
+
+    def mount_sources(self) -> tuple[Path, ...]:
+        return tuple(mount.source for mount in self.auth_mounts) + tuple(
+            path for path in (self.ca_certs_path, self.resolv_conf_path) if path is not None
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class LauncherProfileMap:
+    profiles: Mapping[str, OfficialBinaryProfile]
+
+    @classmethod
+    def from_json(cls, raw: bytes) -> LauncherProfileMap:
+        if len(raw) > _MAX_OFFICIAL_PROFILE:
+            raise ServiceRefusal("invalid_launcher_profile")
+        try:
+            config = a2a._object(a2a._decode(raw))
+        except (ValueError, RecursionError):
+            raise ServiceRefusal("invalid_launcher_profile") from None
+        if config.keys() != {"execution_mode", "profiles"} or (
+            config["execution_mode"] != launcher.EXECUTION_MODE_OFFICIAL_BINARY
+        ):
+            raise ServiceRefusal("invalid_launcher_profile")
+        profiles = config["profiles"]
+        if not isinstance(profiles, dict) or not profiles or not all(
+            _OFFICIAL_BINARY_BACKEND_NAME.fullmatch(name) for name in profiles
+        ):
+            raise ServiceRefusal("invalid_launcher_profile")
+        return cls(MappingProxyType({name: OfficialBinaryProfile.from_wire(value) for name, value in profiles.items()}))
+
+    @staticmethod
+    def identity_bytes(raw: bytes) -> bytes:
+        return a2a._encode({
+            "execution_mode": launcher.EXECUTION_MODE_OFFICIAL_BINARY,
+            "launcher_profile_sha256": hashlib.sha256(raw).hexdigest(),
+        })
+
+    def require_pinned(self, executables: Mapping[str, Path], runtime_path: Path) -> None:
+        for profile in self.profiles.values():
+            path = executables.get(profile.executable)
+            if path is None or runtime_path not in path.parents:
+                raise ServiceRefusal("invalid_launcher_profile")
+
+
 @dataclass(frozen=True, slots=True)
 class VerifiedConfig:
     manifest: launcher.VersionTupleManifest
     pin: a2a.A2APeerPin
-    launch: LaunchProfile
+    launch: LaunchProfile | LauncherProfileMap
 
 
 @dataclass(frozen=True, slots=True)
@@ -306,6 +424,21 @@ def _require_principal(owner: tuple[int, int]) -> None:
 
 
 def _verify(config: ServiceConfig) -> VerifiedConfig:
+    official_binary = config.execution_mode == launcher.EXECUTION_MODE_OFFICIAL_BINARY
+    if official_binary:
+        if config.gateway_socket is not None or config.egress_dir is not None:
+            raise ServiceRefusal("gateway_options_forbidden_in_official_binary_mode")
+        if config.launcher_config_file is None or config.signing_key_file is None or config.key_id is None:
+            raise ServiceRefusal("missing_launcher_configuration")
+        if not egress._matches(config.key_id, a2a._ID):
+            raise ServiceRefusal("invalid_key_id")
+    elif config.execution_mode == launcher.EXECUTION_MODE_GATEWAY:
+        if any(value is not None for value in (config.signing_key_file, config.verify_public_keys_file, config.key_id)):
+            raise ServiceRefusal("gateway_options_forbidden_for_launcher")
+        if config.gateway_socket is None or config.egress_dir is None:
+            raise ServiceRefusal("missing_launcher_configuration")
+    else:
+        raise ServiceRefusal("invalid_execution_mode")
     if config.host != "127.0.0.1":
         raise ServiceRefusal("non_loopback_bind_forbidden")
     if (config.socket_path is None) == (config.port is None) or (
@@ -327,7 +460,10 @@ def _verify(config: ServiceConfig) -> VerifiedConfig:
         raw = stream.read(65537)
     if len(raw) > 65536 or hashlib.sha256(raw).hexdigest() != config.trusted_version_tuple_sha256:
         raise ServiceRefusal("version_tuple_digest_mismatch")
-    manifest = launcher.VersionTupleManifest.from_json(raw)
+    manifest = (
+        launcher.VersionTupleManifest.from_json(raw, allowed_execution_modes=(launcher.EXECUTION_MODE_OFFICIAL_BINARY,))
+        if official_binary else launcher.VersionTupleManifest.from_json(raw)
+    )
     if manifest.variant != "variant_b":
         raise ServiceRefusal("variant_b_version_tuple_required")
     digest = launcher.verify_version_tuple(
@@ -335,23 +471,44 @@ def _verify(config: ServiceConfig) -> VerifiedConfig:
         expected_workbay_commit=config.expected_workbay_commit,
         expected_workbay_version=config.expected_workbay_version,
         negotiated_a2a_protocol_version=config.a2a_protocol_version,
+        expected_execution_mode=launcher.EXECUTION_MODE_OFFICIAL_BINARY if official_binary else None,
     )
     if digest != config.trusted_version_tuple_sha256:
         raise ServiceRefusal("version_tuple_digest_mismatch")
     pin = a2a.A2APeerPin(config.server_id, digest, config.a2a_protocol_version)
+    if official_binary:
+        profile_bytes = _private_bytes(cast(Path, config.launcher_config_file), _MAX_OFFICIAL_PROFILE)
+        profiles = LauncherProfileMap.from_json(profile_bytes)
+        runtime_path = Path(manifest.runtime.realpath)
+        profiles.require_pinned({program.name: Path(program.realpath) for program in manifest.executables}, runtime_path)
+        identity_sha256 = hashlib.sha256(profiles.identity_bytes(profile_bytes)).hexdigest()
+        profile_pins = [pin for pin in manifest.artifacts if pin.name == "profile_identities"]
+        if len(profile_pins) != 1 or profile_pins[0].sha256 != identity_sha256:
+            raise ServiceRefusal("profile_identities_mismatch")
+        _require_private_signer(cast(Path, config.signing_key_file), profiles, runtime_path)
+        return VerifiedConfig(manifest, pin, profiles)
     profile = LaunchProfile.load(config.launcher_config_file)
     if profile.executable not in {program.name for program in manifest.executables}:
         raise ServiceRefusal("launcher_executable_requires_pin")
     return VerifiedConfig(manifest, pin, profile)
 
 
+def _require_private_signer(key_path: Path, profiles: LauncherProfileMap, runtime_path: Path) -> None:
+    key_path = key_path.resolve()
+    # The pinned runtime and every profile mount are visible to the child.
+    sources = (path.resolve() for profile in profiles.profiles.values() for path in profile.mount_sources())
+    for source in (runtime_path, *sources):
+        if key_path.is_relative_to(source) or source.is_relative_to(key_path):
+            raise ServiceRefusal("signing_key_overlaps_sandbox_mount")
+
+
 def _verification_keys(
-    config: GatewayConfig, key: Ed25519PrivateKey, owner: tuple[int, int],
+    key_id: str, path: Path | None, key: Ed25519PrivateKey, owner: tuple[int, int],
 ) -> dict[str, Ed25519PublicKey]:
     active = key.public_key()
-    if config.verify_public_keys_file is None:
-        return {config.key_id: active}
-    raw = _private_bytes(config.verify_public_keys_file, 65536, owner=owner)
+    if path is None:
+        return {key_id: active}
+    raw = _private_bytes(path, 65536, owner=owner)
     try:
         keys = {
             key_id: Ed25519PublicKey.from_public_bytes(base64.b64decode(encoded, validate=True))
@@ -361,10 +518,22 @@ def _verification_keys(
         raise ServiceRefusal("invalid_gateway_verification_keys") from None
     if any(not a2a._ID.fullmatch(key_id) for key_id in keys):
         raise ServiceRefusal("invalid_gateway_verification_keys")
-    prior = keys.get(config.key_id)
+    prior = keys.get(key_id)
     if prior is not None and prior.public_bytes_raw() != active.public_bytes_raw():
         raise ServiceRefusal("gateway_verification_key_id_conflict")
-    return keys | {config.key_id: active}
+    return keys | {key_id: active}
+
+
+def _signing_key(path: Path, owner: tuple[int, int]) -> Ed25519PrivateKey:
+    key_bytes = _private_bytes(path, 16384, owner=owner)
+    key = (
+        Ed25519PrivateKey.from_private_bytes(key_bytes)
+        if len(key_bytes) == 32
+        else load_pem_private_key(key_bytes, None)
+    )
+    if not isinstance(key, Ed25519PrivateKey):
+        raise ServiceRefusal("ed25519_signing_key_required")
+    return key
 
 
 def _verify_gateway(
@@ -375,18 +544,11 @@ def _verify_gateway(
     if not _SHA256.fullmatch(config.trusted_version_tuple_sha256) or not a2a._ID.fullmatch(config.key_id):
         raise ServiceRefusal("invalid_gateway_pins")
     route = ProviderRoute.from_wire(a2a._decode(_private_bytes(config.config_file, 65536, owner=owner)))
-    key_bytes = _private_bytes(config.signing_key_file, 16384, owner=owner)
-    key = (
-        Ed25519PrivateKey.from_private_bytes(key_bytes)
-        if len(key_bytes) == 32
-        else load_pem_private_key(key_bytes, None)
-    )
-    if not isinstance(key, Ed25519PrivateKey):
-        raise ServiceRefusal("ed25519_signing_key_required")
+    key = _signing_key(config.signing_key_file, owner)
     api_key = _private_bytes(config.api_key_file, 4097, owner=owner).removesuffix(b"\n")
     if not _TOKEN.fullmatch(api_key):
         raise ServiceRefusal("invalid_api_key_file")
-    return route, key, api_key, _verification_keys(config, key, owner)
+    return route, key, api_key, _verification_keys(config.key_id, config.verify_public_keys_file, key, owner)
 
 
 def _verify_stored_receipt(
@@ -528,6 +690,25 @@ def _canary_binding(lease_id: object, promotion: object) -> tuple[str, _CanaryPr
         raise ServiceRefusal("invalid_canary_binding") from None
 
 
+def _canary_execution_proof(
+    key: Ed25519PrivateKey, key_id: str, task: a2a.A2ATask, promotion: _CanaryPromotion, lease_id: str,
+) -> dict[str, str]:
+    if task.result is None or _CANARY_EXECUTION_PROOF in task.result or not a2a._ID.fullmatch(key_id):
+        raise ServiceRefusal("invalid_canary_execution_result")
+    # The promotion nonce identifies the plan. The verifier binds the full terminal task.
+    payload = a2a._encode({
+        "key_id": key_id,
+        "promotion_id": promotion.promotion_id,
+        "version_tuple_sha256": promotion.version_tuple_sha256,
+        "cohort_sha256": promotion.cohort_sha256,
+        "promotion_generation": promotion.promotion_generation,
+        "lease_id": lease_id,
+        "terminal_sha256": hashlib.sha256(a2a._encode(task.to_wire())).hexdigest(),
+    })
+    signature = key.sign(b"workbay.a2a.p1.canary.execution.v1\n" + payload)
+    return {"key_id": key_id, "signature": egress._base64url(signature)}
+
+
 @dataclass(frozen=True, slots=True)
 class PreparedAttempt:
     scope: egress.AttemptScope
@@ -545,9 +726,20 @@ class PreparedAttempt:
     export_base: str | None = None
     export_request_digest: str | None = None
     export_grant: str | None = None
+    execution_transport: str | None = None
+    backend: str | None = None
     _require_export_reply: InitVar[bool] = field(default=True, kw_only=True)
 
     def __post_init__(self, _require_export_reply: bool) -> None:
+        if self.execution_transport == a2a.OFFICIAL_BINARY_TRANSPORT:
+            if (
+                not egress._matches(self.backend, _OFFICIAL_BINARY_BACKEND_NAME)
+                or self.gate_base is not None
+                or self.scope.role in a2a._GATE_ROLES
+            ):
+                raise ServiceRefusal("invalid_prepared_attempt")
+        elif self.execution_transport not in (None, a2a.A2A_EGRESS_GATEWAY_TRANSPORT) or self.backend is not None:
+            raise ServiceRefusal("invalid_prepared_attempt")
         grant = self.export_grant
         if grant is not None and (not isinstance(grant, str) or not grant.strip() or not grant.isprintable()):
             raise ServiceRefusal("invalid_export_grant")
@@ -585,8 +777,11 @@ class PreparedAttempt:
             binding["export_repo"] = os.fspath(self.export_repo)
         return binding
 
+    def _transport_wire(self) -> dict[str, str]:
+        return {name: value for name in _ATTEMPT_TRANSPORT_FIELDS if (value := getattr(self, name)) is not None}
+
     def to_wire(self) -> dict[str, Any]:
-        return self.to_legacy_wire() | self._binding_wire()
+        return self.to_legacy_wire() | self._binding_wire() | self._transport_wire()
 
     @classmethod
     def from_wire(cls, value: object, *, require_export_reply: bool = True) -> PreparedAttempt:
@@ -1253,7 +1448,7 @@ def _gateway_path(root: Path, slot: int) -> Path:
 
 @dataclass(frozen=True, slots=True)
 class _AttemptExport:
-    """The gateway's attempt export wire fields."""
+    """The signed attempt export wire fields."""
 
     repo: str
     job_id: str
@@ -1263,6 +1458,24 @@ class _AttemptExport:
     result_commit: str
     request_digest: str
     signature: str = field(repr=False)
+
+    @classmethod
+    def unsigned(cls, scope: egress.AttemptScope, grant: str, base: str, commit: str, digest: str) -> _AttemptExport:
+        if (
+            scope.role != "writer"
+            or not all(isinstance(value, str) and value for value in (scope.repo, grant))
+            or not egress._matches(scope.job_id, egress.JOB_ID_RE)
+            or not egress._safe_int(scope.generation)
+            or not egress._matches(base, egress._OID)
+            or not egress._matches(commit, egress._OID)
+            or len(base) != len(commit)
+            or not egress._matches(digest, _SHA256)
+        ):
+            raise egress.GatewayRefusal("invalid_attempt_export_binding")
+        return cls(scope.repo, scope.job_id, grant, scope.generation, base, commit, digest, "")
+
+    def sign(self, key: Ed25519PrivateKey) -> _AttemptExport:
+        return replace(self, signature=key.sign(self.signed_bytes()).hex())
 
     @property
     def ref(self) -> str:
@@ -1504,9 +1717,7 @@ class GatewayDaemon:
         admission = self.gateway.signing_admission(scope, deadline)
         if admission.snapshot is not None and admission.snapshot.version_tuple_sha256 != tuple_digest:
             raise egress.GatewayRefusal("execution_tuple_binding_mismatch")
-        receipt = _execution_claims(scope, digest, tuple_digest, self.config.key_id)
-        signature = self._key.sign(EXECUTION_DOMAIN + a2a._encode(receipt))
-        return {**receipt, "signature": base64.urlsafe_b64encode(signature).decode("ascii")}
+        return _execution_receipt(self._key, self.config.key_id, scope, digest, tuple_digest)
 
     def _attest_canary_execution(self, args: dict[str, Any], deadline: float) -> dict[str, Any]:
         raw = a2a._object(args["task"])
@@ -1522,41 +1733,13 @@ class GatewayDaemon:
         if promotion.version_tuple_sha256 != tuple_digest:
             raise egress.GatewayRefusal("canary_promotion_tuple_mismatch")
         self.gateway.signing_admission(scope, deadline)
-        key_id = self.config.key_id
-        if task.result is None or _CANARY_EXECUTION_PROOF in task.result or not a2a._ID.fullmatch(key_id):
-            raise ServiceRefusal("invalid_canary_execution_result")
-        # The canary verifier uses the full terminal task and the promotion's
-        # execution binding. The publication nonce only identifies the plan.
-        payload = a2a._encode({
-            "key_id": key_id,
-            "promotion_id": promotion.promotion_id,
-            "version_tuple_sha256": promotion.version_tuple_sha256,
-            "cohort_sha256": promotion.cohort_sha256,
-            "promotion_generation": promotion.promotion_generation,
-            "lease_id": lease_id,
-            "terminal_sha256": hashlib.sha256(a2a._encode(task.to_wire())).hexdigest(),
-        })
-        signature = self._key.sign(b"workbay.a2a.p1.canary.execution.v1\n" + payload)
-        return {"proof": {"key_id": key_id, "signature": egress._base64url(signature)}}
+        return {"proof": _canary_execution_proof(self._key, self.config.key_id, task, promotion, lease_id)}
 
     def _sign_attempt_export(self, scope: egress.AttemptScope, args: dict[str, Any], deadline: float) -> dict[str, Any]:
-        grant, base, commit, digest = args["grant"], args["base"], args["result_commit"], args["request_digest"]
-        if (
-            scope.role != "writer"
-            or not all(isinstance(value, str) and value for value in (scope.repo, grant))
-            or not egress._matches(scope.job_id, egress.JOB_ID_RE)
-            or not egress._safe_int(scope.generation)
-            or not egress._matches(base, egress._OID)
-            or not egress._matches(commit, egress._OID)
-            or len(base) != len(commit)
-            or not egress._matches(digest, _SHA256)
-        ):
-            raise egress.GatewayRefusal("invalid_attempt_export_binding")
+        export = _AttemptExport.unsigned(scope, args["grant"], args["base"], args["result_commit"], args["request_digest"])
         if not self.gateway.signing_admission(scope, deadline).revoked:
             raise egress.GatewayRefusal("attempt_export_requires_revocation")
-        export = _AttemptExport(scope.repo, scope.job_id, grant, scope.generation, base, commit, digest, "")
-        signature = self._key.sign(export.signed_bytes()).hex()
-        return {"export": asdict(replace(export, signature=signature))}
+        return {"export": asdict(export.sign(self._key))}
 
     def request_stop(self) -> None:
         self._stop.set()
@@ -1749,13 +1932,93 @@ class GatewayControlPort:
         return self._call("retain", deadline=deadline, scopes=[asdict(scope) for scope in scopes])["purged"]
 
 
+class LocalOfficialBinaryAuthority:
+    """Issue live A2A grants and sign results under UID 62000.
+
+    The launcher verifies task, tuple, and export custody in its attempt journal
+    before requesting signatures through this in-process port.
+    """
+
+    def __init__(self, config: ServiceConfig, owner: tuple[int, int], *, clock: Callable[[], float]) -> None:
+        _require_principal(owner)
+        if config.signing_key_file is None or config.key_id is None:
+            raise ServiceRefusal("missing_launcher_configuration")
+        self._key = _signing_key(config.signing_key_file, owner)
+        self.key_id = config.key_id
+        self.public_keys = MappingProxyType(_verification_keys(self.key_id, config.verify_public_keys_file, self._key, owner))
+        self._clock = clock
+        self._authorizers: dict[egress.AttemptScope, a2a.LauncherA2ATokenAuthorizer] = {}
+        self._lock = threading.Lock()
+
+    def issue(
+        self, scope: egress.AttemptScope, peer: egress.SocketPeer, *, deadline: float,
+    ) -> tuple[str, a2a.LauncherA2ATokenAuthorizer]:
+        _remaining(deadline)
+        if scope.role in a2a._GATE_ROLES:
+            raise ServiceRefusal("official_binary_gate_attestation_unsupported")
+        bearer = secrets.token_urlsafe(32)
+        authorizer = a2a.LauncherA2ATokenAuthorizer(scope=scope, a2a_peer=peer, bearer=bearer, clock=self._clock)
+        with self._lock:
+            if scope in self._authorizers or self._clock() >= scope.expires_at:
+                raise ServiceRefusal("invalid_official_binary_admission")
+            self._authorizers[scope] = authorizer
+        return bearer, authorizer
+
+    def revoke(self, scope: egress.AttemptScope, *, deadline: float | None = None) -> None:
+        # Live grants exist only in this process. The attempt journal prevents
+        # reissuance on restart, and slot reconciliation completes the fence.
+        if deadline is not None:
+            _remaining(deadline)
+        with self._lock:
+            authorizer = self._authorizers.pop(scope, None)
+            if authorizer is not None:
+                authorizer.revoke()
+
+    def attest_execution(
+        self, scope: egress.AttemptScope, digest: str, tuple_digest: str, *, deadline: float,
+    ) -> dict[str, Any]:
+        _remaining(deadline)
+        if scope.role in a2a._GATE_ROLES:
+            raise ServiceRefusal("official_binary_gate_attestation_unsupported")
+        if not all(egress._matches(value, _SHA256) for value in (digest, tuple_digest)):
+            raise ServiceRefusal("invalid_execution_digest")
+        return _execution_receipt(self._key, self.key_id, scope, digest, tuple_digest)
+
+    def attest_canary_execution(
+        self, task: a2a.A2ATask, *, promotion: _CanaryPromotion, lease_id: str, deadline: float,
+        admission_tuple_digest: str,
+    ) -> dict[str, str]:
+        _remaining(deadline)
+        if task.state != "completed" or task.scope.role != "writer":
+            raise ServiceRefusal("invalid_canary_execution")
+        if promotion.version_tuple_sha256 != admission_tuple_digest:
+            raise ServiceRefusal("canary_promotion_tuple_mismatch")
+        return _canary_execution_proof(self._key, self.key_id, task, promotion, lease_id)
+
+    def sign_attempt_export(
+        self, scope: egress.AttemptScope, *, grant: str, base: str, result_commit: str, request_digest: str,
+        deadline: float,
+    ) -> _AttemptExport:
+        _remaining(deadline)
+        export = _AttemptExport.unsigned(scope, grant, base, result_commit, request_digest)
+        with self._lock:
+            if scope in self._authorizers:
+                raise ServiceRefusal("attempt_export_requires_revocation")
+        return export.sign(self._key)
+
+    def sign_gate(self, *_args: Any, **_kwargs: Any) -> None:
+        raise ServiceRefusal("official_binary_gate_attestation_unsupported")
+
+    recover_gate = preview_gate = sign_gate
+
+
 class _ResponseBoundRuntime(runtime.VariantBLauncherRuntime):
     """Apply the deployed response budget under the runtime's slot custody."""
 
     def __init__(
-        self, *, scope: egress.AttemptScope, snapshot: egress.GateSnapshot | None, gateway: GatewayControlPort,
-        peer: egress.SocketPeer, execution_key_id: str, runtime_state_path: Path, allocator: launcher.SlotAllocator,
-        runner: runtime.SandboxRunner, lease: launcher.SlotLease, canary_bound: bool,
+        self, *, scope: egress.AttemptScope, snapshot: egress.GateSnapshot | None, gateway: GatewayControlPort | None,
+        peer: egress.SocketPeer | None, execution_key_id: str, runtime_state_path: Path,
+        allocator: launcher.SlotAllocator, runner: runtime.SandboxRunner, lease: launcher.SlotLease, canary_bound: bool,
     ) -> None:
         if lease.generation != scope.generation or not lease.lease_token:
             raise ServiceRefusal("runtime_requires_current_attempt_lease")
@@ -1771,6 +2034,8 @@ class _ResponseBoundRuntime(runtime.VariantBLauncherRuntime):
         )
 
     def _attest_gate(self, verdict: bytes, request_id: str) -> a2a.GateProof | None:
+        if self._gateway is None:
+            raise ServiceRefusal("official_binary_gate_attestation_unsupported")
         parameters = {
             "launcher": self._peer, "snapshot": self._snapshot, "verdict": verdict, "verdict_request_id": request_id,
         }
@@ -1785,7 +2050,7 @@ class _ResponseBoundRuntime(runtime.VariantBLauncherRuntime):
 
     def _journal_intent(self, task: a2a.A2ATask, lease: launcher.SlotLease, intent: bytes) -> None:
         if intent != runtime._CANCEL_INTENT:
-            if self._snapshot is None:
+            if self._snapshot is None or self._gateway is None:
                 raise ServiceRefusal("gate_snapshot_required")
             packet = a2a._object(a2a._decode(intent))
             verdict_b64 = packet["verdict"]
@@ -1855,6 +2120,7 @@ class _AdmittedAttempt:
     runner: runtime.SandboxRunner
     bearer: str | None = field(repr=False)
     recovery_bearer: str | None = field(repr=False)
+    authorizer: a2a.LauncherA2ATokenAuthorizer | None = field(default=None, repr=False)
 
     def recorded_task(self) -> a2a.A2ATask | None:
         return self.launcher.recorded_task(self.plan.scope)
@@ -1908,12 +2174,20 @@ class _StoredAttempt:
 
     @classmethod
     def from_row(cls, row: tuple[Any, ...], *, for_quarantine: bool = False) -> _StoredAttempt:
-        plan, lease, version_tuple, recovery, released, collected, binding, canary, execution, export = row[:10]
+        plan, lease, version_tuple, recovery, released, collected, binding, canary, execution, export, transport = row[:11]
         wire = _journal_object(plan)
         if binding is not None:
             fields = _journal_object(binding)
             if fields.keys() - set(_ATTEMPT_BINDING_FIELDS):
                 raise ServiceRefusal("invalid_persisted_attempt_binding")
+            wire = wire | fields
+        if transport is not None:
+            try:
+                fields = _journal_object(transport)
+            except (TypeError, ValueError, RecursionError):
+                raise ServiceRefusal("invalid_persisted_attempt_transport") from None
+            if fields.keys() - set(_ATTEMPT_TRANSPORT_FIELDS):
+                raise ServiceRefusal("invalid_persisted_attempt_transport")
             wire = wire | fields
         return cls(
             PreparedAttempt._from_persisted_wire(wire, for_quarantine=for_quarantine),
@@ -1925,8 +2199,9 @@ class _AttemptIndex:
     """Index recovery credentials alongside the runtime's single task journal."""
 
     _SELECT = """SELECT plan, lease_sha256, version_tuple_sha256, recovery_sha256, released, collected,
-        binding_json, canary_proof_json, execution_attestation_json, export_receipt_json, p.repo, p.job_id
-        FROM a2a_prepared_plans p LEFT JOIN a2a_attempt_bindings b USING (repo, job_id)"""
+        binding_json, canary_proof_json, execution_attestation_json, export_receipt_json, transport_json, p.repo, p.job_id
+        FROM a2a_prepared_plans p LEFT JOIN a2a_attempt_bindings b USING (repo, job_id)
+        LEFT JOIN a2a_attempt_transports t USING (repo, job_id)"""
 
     def __init__(self, path: Path, timeout: float) -> None:
         self.path = path
@@ -1960,16 +2235,29 @@ class _AttemptIndex:
                 export_receipt_json TEXT,
                 PRIMARY KEY (repo, job_id)
             )""")
+            db.execute("""CREATE TABLE IF NOT EXISTS a2a_attempt_transports (
+                repo TEXT NOT NULL,
+                job_id TEXT NOT NULL,
+                transport_json TEXT NOT NULL,
+                PRIMARY KEY (repo, job_id)
+            )""")
             self._migrate_bindings(db, deadline)
 
     @staticmethod
     def _migrate_bindings(db: sqlite3.Connection, deadline: float) -> None:
-        # A rolled-back daemon can retire a plan without seeing its binding.
+        # A rolled-back daemon can retire a plan without seeing its companion rows.
         db.execute("""DELETE FROM a2a_attempt_bindings
             WHERE NOT EXISTS (
                 SELECT 1 FROM a2a_prepared_plans p
                 WHERE p.repo = a2a_attempt_bindings.repo
                   AND p.job_id = a2a_attempt_bindings.job_id
+                  AND p.plan IS NOT NULL
+            )""")
+        db.execute("""DELETE FROM a2a_attempt_transports
+            WHERE NOT EXISTS (
+                SELECT 1 FROM a2a_prepared_plans p
+                WHERE p.repo = a2a_attempt_transports.repo
+                  AND p.job_id = a2a_attempt_transports.job_id
                   AND p.plan IS NOT NULL
             )""")
         # The pre-cutover service wrote extension fields inline. Move them as
@@ -1991,6 +2279,24 @@ class _AttemptIndex:
                 db.execute(
                     "UPDATE a2a_prepared_plans SET plan = ? WHERE repo = ? AND job_id = ?",
                     (a2a._encode(plan), repo, job_id),
+                )
+        # Earlier BYOS candidates wrote these fields to the legacy binding.
+        rows = db.execute(
+            "SELECT repo, job_id, binding_json FROM a2a_attempt_bindings WHERE instr(binding_json, ?) OR instr(binding_json, ?)",
+            ('"execution_transport"', '"backend"'),
+        )
+        for repo, job_id, packet in rows:
+            _remaining(deadline)
+            binding = _journal_object(packet)
+            transport = {name: binding.pop(name) for name in _ATTEMPT_TRANSPORT_FIELDS if name in binding}
+            if transport:
+                db.execute(
+                    "INSERT INTO a2a_attempt_transports (repo, job_id, transport_json) VALUES (?, ?, ?)",
+                    (repo, job_id, a2a._encode(transport).decode("ascii")),
+                )
+                db.execute(
+                    "UPDATE a2a_attempt_bindings SET binding_json = ? WHERE repo = ? AND job_id = ?",
+                    (a2a._encode(binding).decode("ascii"), repo, job_id),
                 )
 
     @staticmethod
@@ -2052,6 +2358,11 @@ class _AttemptIndex:
                 db.execute(
                     "INSERT INTO a2a_attempt_bindings (repo, job_id, binding_json) VALUES (?, ?, ?)",
                     (*binding, a2a._encode(optional).decode("ascii")),
+                )
+            if transport := plan._transport_wire():
+                db.execute(
+                    "INSERT INTO a2a_attempt_transports (repo, job_id, transport_json) VALUES (?, ?, ?)",
+                    (*binding, a2a._encode(transport).decode("ascii")),
                 )
 
     def record_canary_proof(
@@ -2120,6 +2431,7 @@ class _AttemptIndex:
             if update.rowcount != 1:
                 raise ServiceRefusal("invalid_plan_quarantine_binding_mismatch")
             db.execute("DELETE FROM a2a_attempt_bindings WHERE repo = ? AND job_id = ?", self._binding(scope))
+            db.execute("DELETE FROM a2a_attempt_transports WHERE repo = ? AND job_id = ?", self._binding(scope))
 
     def task(self, entry: _StoredAttempt, deadline: float) -> a2a.A2ATask | None:
         with _database(self.path, deadline) as db:
@@ -2146,12 +2458,13 @@ class _AttemptIndex:
             raise ServiceRefusal("recorded_task_lease_mismatch")
         return a2a.A2ATask.from_wire(a2a._decode(row[0]), scope, None)
 
-    def retention_batch(self, now: float, deadline: float) -> list[_StoredAttempt]:
+    def retention_batch(self, now: float, deadline: float, *, official_binary: bool) -> list[_StoredAttempt]:
         with _database(self.path, deadline) as db:
             rows = db.execute(
                 self._SELECT + """ WHERE collected = 1 AND plan IS NOT NULL AND expires_at <= ?
+                AND coalesce(json_extract(transport_json, '$.execution_transport') = ?, 0) = ?
                 ORDER BY scan_at, expires_at LIMIT ?""",
-                (now, _RETENTION_BATCH),
+                (now, a2a.OFFICIAL_BINARY_TRANSPORT, official_binary, _RETENTION_BATCH),
             ).fetchall()
         return [_StoredAttempt.from_row(row) for row in rows]
 
@@ -2191,6 +2504,7 @@ class _AttemptIndex:
                 bindings,
             )
             db.executemany("DELETE FROM a2a_attempt_bindings WHERE repo = ? AND job_id = ?", bindings)
+            db.executemany("DELETE FROM a2a_attempt_transports WHERE repo = ? AND job_id = ?", bindings)
 
 
 @dataclass(frozen=True, slots=True)
@@ -2211,7 +2525,7 @@ class _RecoveryTask:
             and hmac.compare_digest(_bearer_digest(bearer), self.bearer_sha256)
         )
 
-    def authenticate_a2a(self, scope: egress.AttemptScope, *, peer: egress.SocketPeer, bearer: str) -> None:
+    def authenticate_a2a(self, scope: egress.AttemptScope, peer: egress.SocketPeer, bearer: str) -> None:
         if peer != self.peer or not self.authorize(scope, self.task.id, bearer):
             raise PeerRefusal("recovery_credential_refused")
 
@@ -2236,7 +2550,7 @@ class VariantBService:
     ) -> None:
         self.config, self._owner = config, owner
         self._runner_factory, self._allocator_factory, self._clock = runner_factory, allocator_factory, clock
-        self._gateway = gateway if gateway is not None else GatewayControlPort(config.gateway_socket, config.timeout)
+        self._gateway = gateway
         self._stop_at: float | None = None
         self._internal_failure_reason: str | None = None
         self._done = threading.Event()
@@ -2270,6 +2584,8 @@ class VariantBService:
         reserved = {
             cfg.version_tuple_manifest,
             cfg.launcher_config_file,
+            cfg.signing_key_file,
+            cfg.verify_public_keys_file,
             cfg.gateway_socket,
             root / "control.sock",
             cfg.socket_path,
@@ -2280,6 +2596,8 @@ class VariantBService:
             _private_bytes(cfg.status_file, 16384)
 
     def _describe_gateway(self) -> tuple[str, egress.SocketPeer, str]:
+        if self._gateway is None:
+            raise ServiceRefusal("gateway_control_unavailable")
         description = self._gateway.describe()
         if description["version_tuple_sha256"] != self.pin.version_tuple_sha256:
             raise ServiceRefusal("gateway_version_tuple_mismatch")
@@ -2305,6 +2623,9 @@ class VariantBService:
             raise ServiceRefusal("service_instance_already_used")
         _require_principal(self._owner)
         cfg = self.config
+        official_binary = cfg.execution_mode == launcher.EXECUTION_MODE_OFFICIAL_BINARY
+        if official_binary and self._gateway is not None:
+            raise ServiceRefusal("gateway_options_forbidden_in_official_binary_mode")
         self._verified = _verify(cfg)
         if self._stop_at is not None:
             raise ServiceRefusal("startup_interrupted")
@@ -2314,7 +2635,17 @@ class VariantBService:
         self._lock_fd = os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW)
         try:
             fcntl.flock(self._lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            self._route_sha256, self._launcher_peer, self._execution_key_id = self._describe_gateway()
+            self._authority: GatewayControlPort | LocalOfficialBinaryAuthority
+            self._launcher_peer: egress.SocketPeer | None
+            if official_binary:
+                self._authority = LocalOfficialBinaryAuthority(cfg, self._owner, clock=self._clock)
+                self._execution_key_id = self._authority.key_id
+                self._launcher_peer = None
+            else:
+                if self._gateway is None:
+                    self._gateway = GatewayControlPort(cast(Path, cfg.gateway_socket), cfg.timeout)
+                self._authority = self._gateway
+                self._route_sha256, self._launcher_peer, self._execution_key_id = self._describe_gateway()
             self._allocator = self._allocator_factory(state_path=cfg.state_dir / "slots.db")
             self._attempts = _AttemptIndex(cfg.state_dir / "runtime.db", cfg.timeout)
             self._reconcile(time.monotonic() + cfg.drain_timeout_seconds)
@@ -2398,6 +2729,7 @@ class VariantBService:
         entry = self._attempts.find(scope, deadline)
         if entry is None or peer.uid != launcher.slot_uids(entry.plan.slot).a2a_uid:
             raise PeerRefusal("a2a_slot_peer_refused")
+        self._require_execution_transport(entry.plan)
         attempt = self._attempt
         recovery = a2a._BEARER.fullmatch(bearer) is not None and hmac.compare_digest(
             _bearer_digest(bearer), entry.recovery_sha256
@@ -2415,7 +2747,9 @@ class VariantBService:
                 if state is None or state.receipt is None or _lease_digest(state.lease) != entry.lease_sha256:
                     raise PeerRefusal("attempt_recovery_unavailable")
             read_only = _RecoveryTask(task, self.pin.version_tuple_sha256, peer, entry.recovery_sha256)
-            task_service = self._task_service(scope, peer, read_only, read_only, read_only.authorize)
+            task_service = self._task_service(
+                scope, peer, read_only, None, read_only.authorize, authorize_a2a=read_only.authenticate_a2a,
+            )
         else:
             if entry.released or attempt is None or attempt.plan != entry.plan:
                 raise PeerRefusal("no_live_attempt")
@@ -2425,6 +2759,7 @@ class VariantBService:
                 _AdmissionGate(attempt.launcher, self._require_accepting),
                 self._gateway,
                 lambda *_: False,
+                authorize_a2a=attempt.authorizer,
             )
         task = task_service.invoke(method, params, bearer, peer=peer)
         if task.state != "completed":
@@ -2439,14 +2774,14 @@ class VariantBService:
             result[_CANARY_EXECUTION_PROOF] = _journal_object(entry.canary_proof_json)
             return replace(task, result=result)
         digest = hashlib.sha256(a2a._encode(result)).hexdigest()
-        result[EXECUTION_ATTESTATION] = self._gateway.attest_execution(
+        result[EXECUTION_ATTESTATION] = self._authority.attest_execution(
             task.scope, digest, entry.version_tuple_sha256, deadline=deadline,
         )
         if task.scope.role == "writer" and (
             binding := _canary_binding(entry.plan.canary_lease_id, entry.plan.canary_promotion)
         ) is not None:
             lease_id, promotion = binding
-            proof = self._gateway.attest_canary_execution(
+            proof = self._authority.attest_canary_execution(
                 replace(task, result=result), promotion=promotion, lease_id=lease_id,
                 admission_tuple_digest=entry.version_tuple_sha256, deadline=deadline,
             )
@@ -2462,14 +2797,17 @@ class VariantBService:
         scope: egress.AttemptScope,
         peer: egress.SocketPeer,
         task_launcher: a2a.TaskLauncher,
-        gateway: GatewayControlPort | _RecoveryTask,
+        gateway: GatewayControlPort | None,
         authorize_recovery: Callable[[egress.AttemptScope, str, str], bool],
+        *,
+        authorize_a2a: Callable[[egress.AttemptScope, egress.SocketPeer, str], None] | None = None,
     ) -> a2a.A2ATaskService:
         return a2a.A2ATaskService(
             pin=self.pin,
             scope=scope,
             launcher=task_launcher,
-            gateway=cast(egress.EgressGateway, gateway),
+            gateway=cast(egress.EgressGateway | None, gateway),
+            authorize_a2a=authorize_a2a,
             a2a_peer=peer,
             authorize_recovery=authorize_recovery,
             clock=self._clock,
@@ -2497,9 +2835,17 @@ class VariantBService:
         if scope.expires_at <= self._clock():
             raise ServiceRefusal("attempt_expired")
 
+    def _require_execution_transport(self, plan: PreparedAttempt) -> None:
+        if (plan.execution_transport == a2a.OFFICIAL_BINARY_TRANSPORT) != (
+            self.config.execution_mode == launcher.EXECUTION_MODE_OFFICIAL_BINARY
+        ):
+            raise ServiceRefusal("attempt_execution_transport_mismatch")
+
     def prepare(self, plan: PreparedAttempt, *, deadline: float | None = None) -> dict[str, str]:
+        self._require_accepting()
+        self._require_execution_transport(plan)
         deadline = self._deadline(deadline)
-        with self._admission(deadline), _slot_until(self._allocator, plan.slot, deadline):
+        with self._admission(deadline):
             entry = self._attempts.find(plan.scope, deadline)
             binding = _canary_binding(plan.canary_lease_id, plan.canary_promotion)
             tuple_digest = self.pin.version_tuple_sha256 if entry is None else entry.version_tuple_sha256
@@ -2514,39 +2860,47 @@ class VariantBService:
                     task is not None and (task.state in a2a._TERMINAL or self._clock() >= plan.scope.expires_at)
                 ):
                     return self._recovery_grant(entry, task, deadline)
+
+            profile_map = self._verified.launch
+            backend_missing = isinstance(profile_map, LauncherProfileMap) and plan.backend not in profile_map.profiles
+            if entry is None and backend_missing:
+                raise ServiceRefusal("unknown_launcher_backend")
             if self._attempt is not None and self._attempt.plan != plan:
                 raise ServiceRefusal("another_scope_owns_the_listener")
-            state = _slot_state(self._allocator, plan.slot, deadline)
-            if state is None or (state.lease.attempt_id, state.lease.generation) != (
-                plan.scope.job_id,
-                plan.scope.generation,
-            ):
-                raise ServiceRefusal("attempt_requires_current_slot_lease")
-            lease = state.lease
-            with self._allocator.custody(lease):
-                if entry is None:
-                    previous = self._attempts.previously_consumed(plan, lease, deadline)
-                    if previous is not None:
-                        return self._adopt_recorded(plan, state, previous, deadline)
-                elif entry.lease_sha256 != _lease_digest(lease):
-                    raise ServiceRefusal("stale_prepared_lease")
-                elif task is not None and state.receipt is not None:
-                    return self._recovery_grant(entry, task, deadline)
-                if state.admission_closed or state.receipt is not None or state.reaping:
-                    raise ServiceRefusal("slot_admission_closed")
-                if lease.version_tuple_sha256 != self.pin.version_tuple_sha256:
-                    raise ServiceRefusal("slot_version_tuple_mismatch")
-                if not _SHA256.fullmatch(plan.launch_input_sha256):
-                    raise ServiceRefusal("invalid_prepared_attempt")
-                self._require_unexpired(plan.scope)
-                attempt = self._attempt
-                if attempt is None:
-                    if entry is not None:
-                        raise ServiceRefusal("attempt_reconciliation_required")
-                    attempt = self._prepare(plan, lease, deadline)
-                elif not attempt.lease.same_custody(lease):
-                    raise ServiceRefusal("stale_prepared_lease")
-                return {"endpoint": self.endpoint, "bearer": attempt.bearer, "recovery_bearer": attempt.recovery_bearer}
+            with _slot_until(self._allocator, plan.slot, deadline):
+                state = _slot_state(self._allocator, plan.slot, deadline)
+                if state is None or (state.lease.attempt_id, state.lease.generation) != (
+                    plan.scope.job_id,
+                    plan.scope.generation,
+                ):
+                    raise ServiceRefusal("attempt_requires_current_slot_lease")
+                lease = state.lease
+                with self._allocator.custody(lease):
+                    if entry is None:
+                        previous = self._attempts.previously_consumed(plan, lease, deadline)
+                        if previous is not None:
+                            return self._adopt_recorded(plan, state, previous, deadline)
+                    elif entry.lease_sha256 != _lease_digest(lease):
+                        raise ServiceRefusal("stale_prepared_lease")
+                    elif task is not None and state.receipt is not None:
+                        return self._recovery_grant(entry, task, deadline)
+                    if backend_missing:
+                        raise ServiceRefusal("unknown_launcher_backend")
+                    if state.admission_closed or state.receipt is not None or state.reaping:
+                        raise ServiceRefusal("slot_admission_closed")
+                    if lease.version_tuple_sha256 != self.pin.version_tuple_sha256:
+                        raise ServiceRefusal("slot_version_tuple_mismatch")
+                    if not _SHA256.fullmatch(plan.launch_input_sha256):
+                        raise ServiceRefusal("invalid_prepared_attempt")
+                    self._require_unexpired(plan.scope)
+                    attempt = self._attempt
+                    if attempt is None:
+                        if entry is not None:
+                            raise ServiceRefusal("attempt_reconciliation_required")
+                        attempt = self._prepare(plan, lease, deadline)
+                    elif not attempt.lease.same_custody(lease):
+                        raise ServiceRefusal("stale_prepared_lease")
+                    return {"endpoint": self.endpoint, "bearer": attempt.bearer, "recovery_bearer": attempt.recovery_bearer}
 
     def _recovery_grant(self, entry: _StoredAttempt, task: a2a.A2ATask | None, deadline: float) -> dict[str, str]:
         if entry.collected or task is None:
@@ -2558,7 +2912,7 @@ class VariantBService:
     def _adopt_recorded(
         self, plan: PreparedAttempt, state: launcher._SlotState, task: a2a.A2ATask, deadline: float
     ) -> dict[str, str]:
-        if plan._binding_wire():
+        if self._gateway is None or plan._binding_wire() or plan._transport_wire():
             raise ServiceRefusal("legacy_attempt_has_no_prepared_binding")
         lease = state.lease
         fenced_task = state.receipt is not None and task.state in a2a._TERMINAL
@@ -2581,23 +2935,31 @@ class VariantBService:
     def _prepare(self, plan: PreparedAttempt, lease: launcher.SlotLease, deadline: float) -> _AdmittedAttempt:
         if self._public_identity is None:
             raise ServiceRefusal("unix_a2a_listener_required")
-        if plan.route_profile_sha256 != self._route_sha256:
+        if self._gateway is not None and plan.route_profile_sha256 != self._route_sha256:
             raise ServiceRefusal("route_profile_pin_mismatch")
         plan.validate_native_paths()
+        key_path = self.config.signing_key_file
+        if key_path is not None and key_path.is_relative_to(plan.workspace):
+            raise ServiceRefusal("signing_key_overlaps_sandbox_mount")
         snapshot = self._snapshot(plan, lease.version_tuple_sha256)
         recovery_bearer = secrets.token_urlsafe(32)
         self._attempts.reserve(plan, lease, recovery_bearer, deadline)
         try:
             self._require_accepting()
-            tokens = self._gateway.admit(
-                plan.scope,
-                slot=plan.slot,
-                a2a_socket=self._public_identity,
-                route_sha256=plan.route_profile_sha256,
-                snapshot=snapshot,
-                deadline=deadline,
-            )
-            attempt = self._build_attempt(plan, lease, tokens.egress, tokens.a2a, recovery_bearer)
+            if isinstance(self._authority, LocalOfficialBinaryAuthority):
+                peer = egress.SocketPeer(lease.uids.a2a_uid, self._public_identity)
+                bearer, authorizer = self._authority.issue(plan.scope, peer, deadline=deadline)
+                attempt = self._build_attempt(plan, lease, None, bearer, recovery_bearer, authorizer=authorizer)
+            else:
+                tokens = self._authority.admit(
+                    plan.scope,
+                    slot=plan.slot,
+                    a2a_socket=self._public_identity,
+                    route_sha256=plan.route_profile_sha256,
+                    snapshot=snapshot,
+                    deadline=deadline,
+                )
+                attempt = self._build_attempt(plan, lease, tokens.egress, tokens.a2a, recovery_bearer)
             self._require_accepting()
             _remaining(deadline)
             self._require_unexpired(plan.scope)
@@ -2606,7 +2968,7 @@ class VariantBService:
             # Admission may have committed even if the reply was lost. The
             # durable intent survives and shutdown reconciles under the same lease.
             self._fail("attempt_publication_failed")
-            self._gateway.revoke(plan.scope, deadline=time.monotonic() + min(1, self.config.timeout))
+            self._authority.revoke(plan.scope, deadline=time.monotonic() + min(1, self.config.timeout))
             raise
         return attempt
 
@@ -2617,21 +2979,61 @@ class VariantBService:
         egress_bearer: str | None = None,
         a2a_bearer: str | None = None,
         recovery_bearer: str | None = None,
+        *,
+        authorizer: a2a.LauncherA2ATokenAuthorizer | None = None,
     ) -> _AdmittedAttempt:
         cfg = self.config
-        sandbox = a2a.SandboxPlan(
-            self._verified.manifest,
-            cfg.expected_workbay_commit,
-            cfg.expected_workbay_version,
-            plan.workspace,
-            _gateway_path(cfg.egress_dir, plan.slot),
-            self._verified.launch.executable,
-            self._verified.launch.args,
-            plan.disabled_hooks,
-            plan.tree_oid,
+        launch_profile = self._verified.launch
+        sandbox_inputs = (
+            self._verified.manifest, cfg.expected_workbay_commit, cfg.expected_workbay_version, plan.workspace,
         )
+        revoke_hook = None
+        if isinstance(launch_profile, LauncherProfileMap):
+            official_profile = launch_profile.profiles.get(plan.backend or "")
+            if official_profile is None:
+                raise ServiceRefusal("unknown_launcher_backend")
+            sandbox = a2a.SandboxPlan(
+                *sandbox_inputs, None, official_profile.executable, official_profile.args, plan.disabled_hooks,
+                plan.tree_oid, transport=a2a.OFFICIAL_BINARY_TRANSPORT, auth_mounts=official_profile.auth_mounts,
+                env_vars=official_profile.env_vars, ca_certs_path=official_profile.ca_certs_path,
+                resolv_conf_path=official_profile.resolv_conf_path,
+            )
+
+            def revoke_official_binary() -> None:
+                try:
+                    self._authority.revoke(plan.scope)
+                finally:
+                    if authorizer is not None:
+                        authorizer.revoke()
+
+            revoke_hook = revoke_official_binary
+        else:
+            sandbox = a2a.SandboxPlan(
+                *sandbox_inputs, _gateway_path(cast(Path, cfg.egress_dir), plan.slot), launch_profile.executable,
+                launch_profile.args, plan.disabled_hooks, plan.tree_oid,
+            )
         runner = self._attempt_runner(plan, egress_bearer)
-        task_runtime = _ResponseBoundRuntime(
+        task_launcher = a2a.Phase0TaskLauncher(
+            scope=plan.scope,
+            launch_input_sha256=plan.launch_input_sha256,
+            plan=sandbox,
+            allocator=self._allocator,
+            lease=lease,
+            gateway=cast(egress.EgressGateway | None, self._gateway),
+            launcher_peer=self._launcher_peer,
+            runtime=self._attempt_runtime(plan, lease, runner),
+            revoke_hook=revoke_hook,
+        )
+        task_launcher.recover_pending()
+        return _AdmittedAttempt(plan, lease, task_launcher, runner, a2a_bearer, recovery_bearer, authorizer)
+
+    def _attempt_runner(self, plan: PreparedAttempt, bearer: str | None = None) -> runtime.SandboxRunner:
+        return self._runner_factory(plan, bearer, min(4.0, self.config.drain_timeout_seconds / 4))
+
+    def _attempt_runtime(
+        self, plan: PreparedAttempt, lease: launcher.SlotLease, runner: runtime.SandboxRunner,
+    ) -> _ResponseBoundRuntime:
+        return _ResponseBoundRuntime(
             scope=plan.scope,
             snapshot=self._snapshot(plan, lease.version_tuple_sha256),
             gateway=self._gateway,
@@ -2643,27 +3045,13 @@ class VariantBService:
             lease=lease,
             canary_bound=plan.canary_lease_id is not None and plan.scope.role == "writer",
         )
-        task_launcher = a2a.Phase0TaskLauncher(
-            scope=plan.scope,
-            launch_input_sha256=plan.launch_input_sha256,
-            plan=sandbox,
-            allocator=self._allocator,
-            lease=lease,
-            gateway=cast(egress.EgressGateway, self._gateway),
-            launcher_peer=self._launcher_peer,
-            runtime=task_runtime,
-        )
-        task_launcher.recover_pending()
-        return _AdmittedAttempt(plan, lease, task_launcher, runner, a2a_bearer, recovery_bearer)
-
-    def _attempt_runner(self, plan: PreparedAttempt, bearer: str | None = None) -> runtime.SandboxRunner:
-        return self._runner_factory(plan, bearer, min(4.0, self.config.drain_timeout_seconds / 4))
 
     def _reconcile(self, deadline: float) -> dict[str, Any]:
         entry = self._attempts.open_attempt(deadline)
         if entry is None:
             return {"fenced": 0, "canceled": 0}
         plan = entry.plan
+        self._require_execution_transport(plan)
         with _slot_until(self._allocator, plan.slot, deadline):
             task = self._attempts.task(entry, deadline)
             if task is None:
@@ -2672,31 +3060,61 @@ class VariantBService:
                 except ServiceRefusal:
                     # Retire the invalid reservation and revoke its tokens.
                     # Only the allocator's normal fencing path can clear custody.
-                    self._gateway.revoke(plan.scope, deadline=deadline)
+                    self._authority.revoke(plan.scope, deadline=deadline)
                     self._attempts.quarantine_unconsumed(entry, deadline)
                     return {"fenced": 0, "canceled": 0}
             state = _slot_state(self._allocator, plan.slot, deadline)
             if state is None or _lease_digest(state.lease) != entry.lease_sha256:
                 raise ServiceRefusal("reconciliation_lease_unconfirmed")
             with self._allocator.custody(state.lease):
-                # Clear model-call authority before resuming a persisted seal
+                # Clear live credentials before resuming a persisted seal
                 # or cancellation. Reconciliation never calls admit or submit.
-                self._gateway.revoke(plan.scope, deadline=deadline)
+                self._authority.revoke(plan.scope, deadline=deadline)
                 if task is not None and task.state in a2a._TERMINAL:
                     # A terminal task needs the old lease for fencing. It
                     # requires no launch adapter bound to the current tuple.
                     fence = state.receipt or self._fence_slot(plan.scope, state.lease, self._attempt_runner(plan), deadline)
                     return self._finish_recorded(plan.scope, task, fence, collected=False, deadline=deadline)
+                if self._gateway is None:
+                    return self._reconcile_official_attempt(plan, state.lease, deadline)
                 attempt = self._build_attempt(plan, state.lease)
-                result = self._finish_attempt(attempt, collected=False, deadline=deadline)
-        return result
+                return self._finish_attempt(attempt, collected=False, deadline=deadline)
+
+    def _reconcile_official_attempt(
+        self, plan: PreparedAttempt, lease: launcher.SlotLease, deadline: float,
+    ) -> dict[str, Any]:
+        # Startup holds slot custody. The journal and fence use the admitting lease
+        # even if the current profile map and version tuple have since changed.
+        scope = plan.scope
+        try:
+            runner = self._attempt_runner(plan)
+            task_runtime = self._attempt_runtime(plan, lease, runner)
+
+            def finish_cancellation() -> a2a.A2ATask:
+                receipt = self._fence_slot(scope, lease, runner, deadline)
+                self._authority.revoke(scope, deadline=deadline)
+                return task_runtime.record_cancellation(scope, receipt)
+
+            task_runtime.recover_pending(scope, lease, cancel=finish_cancellation)
+            recorded = task_runtime.recorded_task(scope)
+            if recorded is not None and recorded.state in a2a._ACTIVE:
+                task_runtime.journal_cancellation(recorded, lease)
+                recorded = finish_cancellation()
+
+            state = _slot_state(self._allocator, plan.slot, deadline)
+            if state is None or not state.lease.same_custody(lease):
+                raise ServiceRefusal("attempt_fence_lease_mismatch")
+            fence = state.receipt or self._fence_slot(scope, lease, runner, deadline)
+        except (launcher.Phase0Refusal, egress.GatewayRefusal, sqlite3.Error, OSError) as error:
+            raise ServiceRefusal("attempt_reconciliation_unconfirmed") from error
+        return self._finish_recorded(scope, recorded, fence, collected=False, deadline=deadline)
 
     def _fence_slot(
         self, scope: egress.AttemptScope, lease: launcher.SlotLease, runner: runtime.SandboxRunner, deadline: float,
     ) -> launcher.CgroupFenceReceipt:
         return self._allocator.fence(
             lease,
-            revoke=lambda: self._gateway.revoke(scope, deadline=deadline),
+            revoke=lambda: self._authority.revoke(scope, deadline=deadline),
             kill_and_wait=lambda: runner.kill_and_wait(lease),
             remove_writable_views=lambda: runner.remove_writable_views(lease),
         )
@@ -2707,18 +3125,24 @@ class VariantBService:
             state = _slot_state(self._allocator, lease.uids.slot, deadline)
             if state is None or not state.lease.same_custody(lease):
                 raise ServiceRefusal("attempt_fence_lease_mismatch")
-            if state.receipt is not None:
+            receipt = state.receipt
+            if receipt is not None:
                 # A kernel fence is lease-bound, while credential revocation
                 # is scope-bound. Confirm it even when the kernel receipt exists.
-                self._gateway.revoke(scope, deadline=deadline)
+                self._authority.revoke(scope, deadline=deadline)
             task_failure = None
             try:
                 task = attempt.recorded_task()
                 if task is not None and task.state in a2a._ACTIVE:
                     attempt.launcher.cancel(scope, task.id, authorize=lambda: None)
+                    # Cancellation may have already fenced this lease.
+                    state = _slot_state(self._allocator, lease.uids.slot, deadline)
+                    if state is None or not state.lease.same_custody(lease):
+                        raise ServiceRefusal("attempt_fence_lease_mismatch")
+                    receipt = state.receipt
             except (launcher.Phase0Refusal, egress.GatewayRefusal, sqlite3.Error, OSError) as error:
                 task_failure = error
-            receipt = state.receipt or self._fence_slot(scope, lease, attempt.runner, deadline)
+            receipt = receipt or self._fence_slot(scope, lease, attempt.runner, deadline)
             if task_failure is not None:
                 raise ServiceRefusal("attempt_reconciliation_unconfirmed") from task_failure
             return receipt
@@ -2740,6 +3164,7 @@ class VariantBService:
         }
 
     def export(self, plan: PreparedAttempt, *, deadline: float | None = None) -> dict[str, Any]:
+        self._require_execution_transport(plan)
         deadline = self._deadline(deadline)
         repo, base, digest = plan.export_repo, plan.export_base, plan.export_request_digest
         with self._admission(deadline), _slot_until(self._allocator, plan.slot, deadline):
@@ -2764,7 +3189,7 @@ class VariantBService:
                     raise ServiceRefusal("attempt_export_requires_current_fence")
                 fence = self._fence(attempt, deadline)
             elif entry.export_receipt_json is None:
-                self._gateway.revoke(plan.scope, deadline=deadline)
+                self._authority.revoke(plan.scope, deadline=deadline)
             return self._allocator.export(
                 state.lease, fence, lambda: self._publish_export(entry, repo, base, digest, deadline),
             )
@@ -2814,7 +3239,7 @@ class VariantBService:
                 raise ServiceRefusal("attempt_export_invalid_commit")
         _export_git(repo, "merge-base", "--is-ancestor", base, head, deadline=deadline)
         if export is None:
-            export = self._gateway.sign_attempt_export(
+            export = self._authority.sign_attempt_export(
                 plan.scope, grant=grant, base=base, result_commit=head, request_digest=digest, deadline=deadline,
             )
             export.require_binding(plan.scope, grant, base, digest)
@@ -2829,6 +3254,7 @@ class VariantBService:
         return export.control_reply(os.fspath(repo))
 
     def release(self, plan: PreparedAttempt, *, deadline: float | None = None) -> dict[str, str]:
+        self._require_execution_transport(plan)
         deadline = self._deadline(deadline)
         with self._admission(deadline), _slot_until(self._allocator, plan.slot, deadline):
             entry = self._attempts.find(plan.scope, deadline)
@@ -2842,14 +3268,14 @@ class VariantBService:
                 return {"fence_sha256": result["fence_sha256"]}
             if not entry.released or state.receipt is None:
                 raise ServiceRefusal("attempt_release_requires_fence")
-            self._gateway.revoke(plan.scope, deadline=deadline)
+            self._authority.revoke(plan.scope, deadline=deadline)
             self._attempts.release(plan.scope, collected=True, deadline=deadline)
             return {"fence_sha256": state.receipt.receipt_sha256}
 
     def _retain(self, deadline: float) -> None:
         now = self._clock()
         candidates = []
-        for entry in self._attempts.retention_batch(now, deadline):
+        for entry in self._attempts.retention_batch(now, deadline, official_binary=self._gateway is None):
             plan = entry.plan
             try:
                 with _slot_until(self._allocator, plan.slot, min(deadline, time.monotonic() + _POLL)):
@@ -2860,7 +3286,8 @@ class VariantBService:
                         candidates.append(plan.scope)
             except TimeoutError:
                 continue
-        self._gateway.retain(candidates, deadline)
+        if self._gateway is not None:
+            self._gateway.retain(candidates, deadline)
         self._attempts.tombstone(candidates, deadline)
 
     def _publish(self, **updates: Any) -> None:
@@ -2880,7 +3307,7 @@ class VariantBService:
                 active = int(task is not None and task.state in a2a._ACTIVE)
                 self._publish(active_attempts=active)
                 now = time.monotonic()
-                if now >= next_probe:
+                if self._gateway is not None and now >= next_probe:
                     self._check_gateway()
                     next_probe = now + min(self.config.timeout, 2)
                 if now >= next_retention:
@@ -3043,6 +3470,11 @@ def health_check(
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--role", choices=("gateway", "launcher"), default="launcher")
+    parser.add_argument(
+        "--execution-mode",
+        choices=(launcher.EXECUTION_MODE_GATEWAY, launcher.EXECUTION_MODE_OFFICIAL_BINARY),
+        default=launcher.EXECUTION_MODE_GATEWAY,
+    )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--health-check", action="store_true")
     mode.add_argument("--check-config", action="store_true")
@@ -3073,25 +3505,38 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _check_launcher_options(options: dict[str, Any]) -> None:
+    if options["execution_mode"] == launcher.EXECUTION_MODE_OFFICIAL_BINARY:
+        gateway_options = ("gateway_socket", "egress_dir", "config_file", "api_key_file")
+        if any(options[name] is not None for name in gateway_options):
+            raise ServiceRefusal("gateway_options_forbidden_in_official_binary_mode")
+    else:
+        private = ("config_file", "signing_key_file", "verify_public_keys_file", "key_id", "api_key_file")
+        if any(options[name] is not None for name in private):
+            raise ServiceRefusal("gateway_options_forbidden_for_launcher")
+
+
 def _service_config(options: dict[str, Any]) -> ServiceConfig:
+    _check_launcher_options(options)
     required = (
         "version_tuple_manifest",
         "expected_workbay_commit",
         "expected_workbay_version",
-        "gateway_socket",
-        "egress_dir",
         "status_file",
         "state_dir",
     )
-    private = ("config_file", "signing_key_file", "verify_public_keys_file", "key_id", "api_key_file")
-    if any(options[name] is not None for name in private):
-        raise ServiceRefusal("gateway_options_forbidden_for_launcher")
+    if options["execution_mode"] == launcher.EXECUTION_MODE_OFFICIAL_BINARY:
+        required += ("launcher_config_file", "signing_key_file", "key_id")
+    else:
+        required += ("gateway_socket", "egress_dir")
     if any(options[name] is None for name in required):
         raise ServiceRefusal("missing_launcher_configuration")
-    return ServiceConfig(**{key: value for key, value in options.items() if key not in private})
+    return ServiceConfig(**{key: value for key, value in options.items() if key not in {"config_file", "api_key_file"}})
 
 
 def _gateway_config(options: dict[str, Any]) -> GatewayConfig:
+    if options["execution_mode"] != launcher.EXECUTION_MODE_GATEWAY:
+        raise ServiceRefusal("gateway_requires_gateway_execution_mode")
     required = (
         "gateway_socket",
         "egress_dir",
@@ -3133,9 +3578,7 @@ def _serve(daemon: GatewayDaemon | VariantBService) -> dict[str, Any]:
 def _check_health(role: str, options: dict[str, Any], *, require_execution: bool) -> dict[str, Any]:
     if role != "launcher" or options["status_file"] is None:
         raise ServiceRefusal("launcher_status_required")
-    private = ("config_file", "signing_key_file", "verify_public_keys_file", "key_id", "api_key_file")
-    if any(options[name] is not None for name in private):
-        raise ServiceRefusal("gateway_options_forbidden_for_launcher")
+    _check_launcher_options(options)
     return health_check(
         options["status_file"],
         options["trusted_version_tuple_sha256"],
@@ -3174,8 +3617,11 @@ def main(argv: list[str] | None = None) -> int:
             config = _service_config(options)
             launcher.drop_inherited_capabilities()
             if verify_only:
-                _require_principal((launcher.LAUNCHER_UID, launcher.LAUNCHER_UID))
+                owner = (launcher.LAUNCHER_UID, launcher.LAUNCHER_UID)
+                _require_principal(owner)
                 verified = _verify(config)
+                if config.execution_mode == launcher.EXECUTION_MODE_OFFICIAL_BINARY:
+                    LocalOfficialBinaryAuthority(config, owner, clock=time.time)
                 receipt = {"ok": True, "version_tuple_sha256": verified.pin.version_tuple_sha256}
             else:
                 receipt = _serve(VariantBService(config))

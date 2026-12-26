@@ -46,6 +46,12 @@ from workbay_bootstrap._mcp_pins import DEFAULT_MCP_SERVERS, MCP_REGISTRATION
 from workbay_bootstrap.embedding_backfill_doctor import (
     _doctor_embedding_backfill_gap,
 )
+from workbay_bootstrap.explicit_review_projection import (
+    NATIVE_GROK_PROJECTION_KEY,
+    PROJECTED_EXPLICIT_REVIEW_RELPATH,
+    project_explicit_review_to_harnesses,
+    verify_explicit_review_projections,
+)
 from workbay_bootstrap.harnesses import (
     AGY_PLUGINS_POINTER_PATH,
     CURSOR_COMMANDS_DEST,
@@ -55,6 +61,7 @@ from workbay_bootstrap.harnesses import (
     agy_activation_receipt,
     agy_plugin_surface_problems,
     cursor_native_surface_problems,
+    explicit_review_harness_dirs,
     plugin_activation_row,
     state_machine_registry_harness_dirs,
     write_plugin_activation,
@@ -2724,6 +2731,7 @@ def doctor(
         plugin_overrides=plugin_overrides,
         include_embedding_state=include_embedding_state,
     )
+    findings.extend(_doctor_git_hooks_path_guards(Path(target).resolve()))
     if include_embedding_state:
         resolved = Path(target).resolve()
         findings.append(_doctor_host_footprint(resolved))
@@ -2931,6 +2939,8 @@ def _doctor_findings(
       ``materialize_cursor_plugin``.
     - ``state_machine_registry_projection_drift`` — the effective plugin trees
       have a missing, invalid, or stale registry projection.
+    - ``explicit_review_routing_projection_drift`` — a locally managed effective
+      plugin tree or native Grok copy has a missing, invalid, or stale projection.
     - ``tracked_overlay_boundary`` — a consumer path crosses the declared
       tracked-vs-overlay boundary (duplicate tracked skill, or a self-host
       source path that would be silently gitignored).
@@ -2987,6 +2997,7 @@ def _doctor_findings(
     findings.extend(_doctor_mcp_launcher_version_skew(target))
     if _plugin_tree_out(target, "effective").is_dir():
         findings.extend(_doctor_state_machine_registry_projections(target))
+        findings.extend(_doctor_explicit_review_routing_projections(target))
 
     # Worktree short-circuit (M4): a bare linked worktree lacks the whole overlay,
     # so the marker/clone/surface checks below would emit a missing_clone +
@@ -6249,6 +6260,79 @@ def _doctor_state_machine_registry_projections(target: Path) -> list[Finding]:
     return findings
 
 
+_EXPLICIT_REVIEW_PROJECTION_DRIFT = "explicit_review_routing_projection_drift"
+
+
+def _doctor_explicit_review_routing_projections(target: Path) -> list[Finding]:
+    kind = _EXPLICIT_REVIEW_PROJECTION_DRIFT
+    effective = _plugin_tree_out(target, "effective")
+    effective_dirs = state_machine_registry_harness_dirs(target)
+    has_projection = True
+    try:
+        harness_dirs = explicit_review_harness_dirs(target, effective_dirs)
+        paths = {key: directory / PROJECTED_EXPLICIT_REVIEW_RELPATH for key, directory in harness_dirs.items()}
+        has_projection = any(
+            path.parent.is_symlink() or path.is_symlink() or path.exists()
+            for key, path in paths.items()
+            if harness_dirs[key].resolve().is_relative_to(target)
+        )
+        if (
+            not has_projection
+            and not (effective / "plugin-lock.json").exists()
+            and not all(directory.is_dir() for directory in effective_dirs.values())
+        ):
+            return []
+        report = verify_explicit_review_projections(target, harness_dirs)
+    except (ImportError, OSError, ValueError) as exc:
+        # Standalone bootstrap installs emit projections only with the optional orchestrator.
+        if (
+            isinstance(exc, ModuleNotFoundError)
+            and exc.name == "workbay_orchestrator_mcp"
+            and not has_projection
+        ):
+            return []
+        return [{
+            "kind": kind,
+            "path": effective.relative_to(target).as_posix(),
+            "detail": f"Could not verify explicit review routing ({exc})",
+        }]
+
+    return [
+        {
+            "kind": kind,
+            "path": paths[key].relative_to(target).as_posix(),
+            "detail": (
+                f"Explicit review routing projection for "
+                f"{'the native Grok copy' if key == NATIVE_GROK_PROJECTION_KEY else key} is {status}"
+            ),
+        }
+        for status in ("missing", "drifted")
+        for key in report[status]
+    ]
+
+
+def _repair_explicit_review_routing_projections(
+    target: Path, repaired: list[Finding], skipped: list[Finding], *, initial_findings: Iterable[Finding] = ()
+) -> None:
+    from workbay_bootstrap.embedding_provision import _bootstrap_writer_lock
+
+    observed = {
+        finding["path"]: finding
+        for finding in initial_findings
+        if finding["kind"] == _EXPLICIT_REVIEW_PROJECTION_DRIFT
+    }
+    remaining = _doctor_explicit_review_routing_projections(target)
+    observed.update((finding["path"], finding) for finding in remaining)
+    if remaining:
+        try:
+            with _bootstrap_writer_lock(target):
+                project_explicit_review_to_harnesses(target, state_machine_registry_harness_dirs(target))
+        except (ImportError, OSError, ValueError) as exc:
+            skipped.extend({**finding, "message": str(exc)} for finding in observed.values())
+            return
+    repaired.extend(observed.values())
+
+
 def _doctor_plugin_generated_surfaces(
     target: Path,
     clone: Path,
@@ -6310,7 +6394,7 @@ def _doctor_plugin_generated_surfaces(
             proc = run_external(
                 cmd,
                 call_class="generator",
-                cwd=str(clone),
+                cwd=None if surface == effective_surface else str(clone),
                 capture_output=True,
                 text=True,
                 check=False,
@@ -6339,14 +6423,16 @@ def _plugin_check_without_registry_projections(target: Path, stderr: str) -> str
     if not found:
         return stderr
 
-    # The generator prints file mismatches after this header. The registry
-    # verifier owns these exact paths on the effective surface.
-    owned_extras = {
-        f"- unexpected plugin tree file: {directory / PROJECTED_REGISTRY_RELPATH}"
+    # The generator prints file mismatches after this header. The projection
+    # verifiers own these exact paths on the effective surface.
+    owned_projection_lines = {
+        f"- {problem}: {directory / relative}"
         for directory in state_machine_registry_harness_dirs(target).values()
+        for relative in (PROJECTED_REGISTRY_RELPATH, PROJECTED_EXPLICIT_REVIEW_RELPATH)
+        for problem in ("unexpected plugin tree file", "missing plugin tree file", "plugin tree drift")
     }
     lines = detail.splitlines()
-    remaining = [line for line in lines if line.strip() not in owned_extras]
+    remaining = [line for line in lines if line.strip() not in owned_projection_lines]
     if remaining == lines:
         return stderr
     if not any(line.strip() for line in remaining):
@@ -6423,6 +6509,114 @@ def _doctor_plugin_pin_targets(target: Path, override_root: Path | None) -> list
         if actual != expected:
             findings.append({"kind": "pin_target_drift", "path": CODEX_MARKETPLACE_PATH.as_posix()})
 
+    return findings
+
+
+_MANAGED_GIT_HOOK_GUARDS: dict[str, tuple[tuple[str, str], ...]] = {
+    "pre-commit": (
+        ("hook_dir", "check_root_branch.py"),
+        ("guard_dir", "check_branch_naming.py"),
+        ("guard_dir", "guard_archived_plan_checklist.py"),
+    ),
+    "post-merge": (
+        ("guard_dir", "_post_merge_reap_tasks.py"),
+        ("guard_dir", "_post_merge_venv_rederive.py"),
+        ("guard_dir", "check_main_clean.py"),
+    ),
+    "post-commit": (
+        ("guard_dir", "_post_commit_refresh_sha.py"),
+        ("guard_dir", "check_main_clean.py"),
+    ),
+    "post-rewrite": (("guard_dir", "check_main_clean.py"),),
+    "post-checkout": (
+        ("guard_dir", "check_main_clean.py"),
+        ("guard_dir", "check_branch_naming.py"),
+        ("guard_dir", "check_root_on_main.py"),
+    ),
+}
+
+
+def _doctor_git_hooks_path_guards(target: Path) -> list[Finding]:
+    """Verify managed git hooks under ``core.hooksPath`` can resolve sibling guards (GH #77, AGT-10).
+
+    Reads ``git config --get core.hooksPath`` for ``target``. When set and any
+    of the five managed WorkBay git hooks (``pre-commit``, ``post-merge``,
+    ``post-commit``, ``post-rewrite``, ``post-checkout``) exists there as a
+    regular file or symlink, resolves its real target directory and verifies the
+    sibling guard scripts are present. Emits a ``warning`` finding when a hook
+    is a broken/cyclic symlink or its resolved directory lacks expected guards.
+    """
+    from workbay_bootstrap.external import ExternalCallTimeout, run_external
+
+    resolved_target = Path(target).resolve()
+    try:
+        proc = run_external(
+            ["git", "-C", str(resolved_target), "config", "--get", "core.hooksPath"],
+            call_class="git",
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+    except (FileNotFoundError, OSError, subprocess.TimeoutExpired, ExternalCallTimeout):
+        return []
+    if proc.returncode != 0:
+        return []
+    raw_hooks_path = (proc.stdout or "").strip()
+    if not raw_hooks_path:
+        return []
+
+    hooks_path_obj = Path(os.path.expanduser(raw_hooks_path))
+    hooks_dir = hooks_path_obj if hooks_path_obj.is_absolute() else (resolved_target / hooks_path_obj)
+    if not hooks_dir.is_dir():
+        return []
+
+    findings: list[Finding] = []
+    for hook_name, expected_guards in _MANAGED_GIT_HOOK_GUARDS.items():
+        hook_path = hooks_dir / hook_name
+        if not hook_path.is_symlink() and not hook_path.is_file():
+            continue
+        try:
+            display_path = hook_path.relative_to(resolved_target).as_posix()
+        except ValueError:
+            display_path = str(hook_path)
+        try:
+            resolved_hook = hook_path.resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            findings.append(
+                {
+                    "kind": "git_hooks_path_guards_missing",
+                    "severity": "warning",
+                    "path": display_path,
+                    "message": (
+                        f"core.hooksPath ({raw_hooks_path}) managed hook {hook_name!r} "
+                        f"cannot be resolved ({exc}); WorkBay git guards will not run. "
+                        f"Symlink {display_path} to scripts/hooks/git/{hook_name}."
+                    ),
+                }
+            )
+            continue
+
+        resolved_hook_dir = resolved_hook.parent
+        resolved_guard_dir = resolved_hook_dir.parent
+        missing: list[str] = []
+        for base, filename in expected_guards:
+            candidate = (resolved_hook_dir if base == "hook_dir" else resolved_guard_dir) / filename
+            if not candidate.is_file():
+                missing.append(filename)
+        if missing:
+            findings.append(
+                {
+                    "kind": "git_hooks_path_guards_missing",
+                    "severity": "warning",
+                    "path": display_path,
+                    "message": (
+                        f"core.hooksPath ({raw_hooks_path}) managed hook {hook_name!r} "
+                        f"resolves to {resolved_hook_dir}, whose guard directory {resolved_guard_dir} "
+                        f"is missing sibling guard script(s): {', '.join(missing)}. "
+                        f"Symlink {display_path} to scripts/hooks/git/{hook_name} instead of copying it."
+                    ),
+                }
+            )
     return findings
 
 
@@ -8248,6 +8442,7 @@ def repair(
                 selfhost_repaired.append(finding)
             elif activation["action"] != "unchanged":
                 selfhost_skipped.append(_skipped_agy_repair(finding, activation))
+        _repair_explicit_review_routing_projections(target, selfhost_repaired, selfhost_skipped)
         return _finish_repair(target, no_embeddings=no_embeddings, repaired=selfhost_repaired, skipped=selfhost_skipped)
 
     manifest = _load_manifest(target, check_schema=True)
@@ -8356,6 +8551,9 @@ def repair(
             "embeddings_policy_projection_unreadable",
         }:
             # Finish handles these after the other repairs and provisioning.
+            continue
+
+        if kind == _EXPLICIT_REVIEW_PROJECTION_DRIFT:
             continue
 
         if kind == "agy_plugin_drift":
@@ -8705,6 +8903,9 @@ def repair(
             repaired.extend(agy_findings)
         else:
             skipped.extend(_skipped_agy_repair(finding, activation) for finding in agy_findings)
+
+    # Activation repair can refresh the linked worktree's effective AGY tree.
+    _repair_explicit_review_routing_projections(target, repaired, skipped, initial_findings=findings)
 
     # Refresh git hooks path defensively when we touched anything.
     if repaired and (target / ".git").exists():

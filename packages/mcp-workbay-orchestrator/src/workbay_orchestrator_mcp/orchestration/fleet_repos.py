@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import itertools
 import json
 import math
@@ -18,7 +19,7 @@ from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from queue import Empty, SimpleQueue
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, gettempdir
 from urllib.parse import quote
 
 from workbay_handoff_mcp.shared_schema import bounded_handoff_read
@@ -39,6 +40,27 @@ _DB_NAME = "handoff.db"
 _SIBLING_WORKER_SLOTS = threading.BoundedSemaphore(_MAX_SIBLING_WORKERS)
 # The bounded handoff reader has a single worker slot. Copies can run in parallel.
 _SCRATCH_QUERY_LOCK = threading.Lock()
+# Each copy holds an flock on its owner file. The file appears only once locked.
+_SCRATCH_PREFIX = "workbay-fleet-read-"
+_SCRATCH_OWNER = ".owner"
+# Only directories holding nothing but these regular files are removed. Owner file last.
+_SCRATCH_FILES = (
+    _DB_NAME,
+    _DB_NAME + "-wal",
+    _DB_NAME + "-shm",
+    _DB_NAME + "-journal",
+    _SCRATCH_OWNER + ".new",
+    _SCRATCH_OWNER,
+)
+# Copies without an owner file (older releases) are removed past this age.
+_UNOWNED_SCRATCH_SECONDS = 3600.0
+_SCRATCH_SWEEP_LIMIT = 8
+_SCRATCH_SWEEP_TRIES = 32
+# The sweep has its own budget and runs only when the read has ample time left.
+_SCRATCH_SWEEP_SECONDS = 0.05
+_SCRATCH_SWEEP_RESERVE = 1.0
+# Root identity and the number of kept copies the next sweep passes over first.
+_scratch_sweep_cursor = (None, 0)
 # True for families accepted by the frozen v1 decoder's model enum.
 _MODEL_FAMILIES = {
     "sol": True,
@@ -289,10 +311,135 @@ def _read_immutable_sibling(fd, db_path, version, read, deadline):
         return result
 
 
+def _scratch_tag(info):
+    return f"{info.st_dev}:{info.st_ino}".encode()
+
+
+def _remove_scratch(root_fd, name, deadline):
+    """Remove one abandoned copy of ours, proven by its free owner lock or by age."""
+    info = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+        return False
+    directory = os.open(name, _DIR_FLAGS, dir_fd=root_fd)
+    owner = None
+    try:
+        if not os.path.samestat(info, os.fstat(directory)):
+            return False
+        try:
+            # A separate open file description, so a live copy in this process also conflicts.
+            owner = os.open(_SCRATCH_OWNER, _FILE_FLAGS, dir_fd=directory)
+        except FileNotFoundError:
+            if time.time() - info.st_mtime < _UNOWNED_SCRATCH_SECONDS:
+                return False
+        else:
+            if not stat.S_ISREG(os.fstat(owner).st_mode):
+                return False
+            try:
+                fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+            # A copied owner file names the original directory.
+            if os.read(owner, 64) != _scratch_tag(info):
+                return False
+        names = set()
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if entry.name not in _SCRATCH_FILES or not entry.is_file(follow_symlinks=False):
+                    return False
+                names.add(entry.name)
+        for entry in (name for name in _SCRATCH_FILES if name in names):
+            if time.monotonic() >= deadline:
+                return False
+            with suppress(FileNotFoundError):
+                os.unlink(entry, dir_fd=directory)
+        if not os.path.samestat(info, os.stat(name, dir_fd=root_fd, follow_symlinks=False)):
+            return False
+        os.rmdir(name, dir_fd=root_fd)
+        return True
+    finally:
+        if owner is not None:
+            os.close(owner)
+        os.close(directory)
+
+
+def _sweep_scratch(root, deadline):
+    """Best effort: never raises, stops at the deadline and after bounded counts.
+
+    Each call resumes after the copies the previous call kept, so copies that
+    can never be removed do not hide the ones after them.
+    """
+    global _scratch_sweep_cursor
+    removed = tried = passed = 0
+    try:
+        root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError:
+        return
+    try:
+        root_info = os.fstat(root_fd)
+        identity = root_info.st_dev, root_info.st_ino
+        skip = _scratch_sweep_cursor[1] if _scratch_sweep_cursor[0] == identity else 0
+        _scratch_sweep_cursor = identity, skip
+        with os.scandir(root_fd) as entries:
+            for entry in entries:
+                if removed >= _SCRATCH_SWEEP_LIMIT or tried >= _SCRATCH_SWEEP_TRIES or time.monotonic() >= deadline:
+                    _scratch_sweep_cursor = identity, max(skip, passed)
+                    return
+                if not entry.name.startswith(_SCRATCH_PREFIX):
+                    continue
+                if passed < skip:
+                    passed += 1
+                    continue
+                tried += 1
+                try:
+                    gone = _remove_scratch(root_fd, entry.name, deadline)
+                except Exception:
+                    gone = False
+                removed += gone
+                passed += not gone
+        _scratch_sweep_cursor = identity, 0
+    except Exception:
+        return
+    finally:
+        os.close(root_fd)
+
+
+def _own_scratch(scratch):
+    """Lock a new owner file, then publish it, so a visible owner is always held."""
+    pending = os.path.join(scratch, _SCRATCH_OWNER + ".new")
+    try:
+        owner = os.open(pending, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    except OSError:
+        return None
+    try:
+        fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.write(owner, _scratch_tag(os.stat(scratch, follow_symlinks=False)))
+        os.rename(pending, os.path.join(scratch, _SCRATCH_OWNER))
+    except OSError:
+        os.close(owner)
+        return None
+    return owner
+
+
+@contextmanager
+def _scratch_directory(deadline):
+    root = gettempdir()
+    now = time.monotonic()
+    if deadline - now >= _SCRATCH_SWEEP_RESERVE:
+        _sweep_scratch(root, now + _SCRATCH_SWEEP_SECONDS)
+    owner = None
+    try:
+        with TemporaryDirectory(prefix=_SCRATCH_PREFIX, dir=root) as scratch:
+            owner = _own_scratch(scratch)
+            yield Path(scratch)
+    finally:
+        # Released only after the directory is gone.
+        if owner is not None:
+            os.close(owner)
+
+
 def _read_sibling_copy(fd, version, read, deadline):
     # A WAL-aware SQLite connection can modify shared memory even in mode=ro.
-    with TemporaryDirectory(prefix="workbay-fleet-read-") as scratch:
-        target = Path(scratch)
+    with _scratch_directory(deadline) as target:
         for name, info in version.items():
             with _regular_file(fd, name) as source, (target / name).open("wb") as output:
                 if info != _file_version(os.fstat(source.fileno())):

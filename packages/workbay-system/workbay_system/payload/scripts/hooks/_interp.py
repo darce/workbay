@@ -968,6 +968,112 @@ def _origin_from_runtime_spec(spec: object) -> tuple[str, str | None]:
     return origin, direct_url if isinstance(direct_url, str) else None
 
 
+# Environment inputs a plain start honours and ``-E`` (implied by ``-I``)
+# ignores, each able to add or move an import search path: ``PYTHONPATH`` adds
+# entries, ``PYTHONHOME`` moves the prefix and its site-packages,
+# ``PYTHONPLATLIBDIR`` renames the library directory under the prefix, and
+# ``PYTHONEXECUTABLE`` (macOS only) changes the executable the prefix and venv
+# are found from. Unset or empty counts as none.
+_PLAIN_START_PATH_ENV = ("PYTHONPATH", "PYTHONHOME", "PYTHONPLATLIBDIR") + (
+    ("PYTHONEXECUTABLE",) if sys.platform == "darwin" else ()
+)
+
+
+def _plain_start_adds_user_site() -> bool:
+    """True when a plain start of this runtime would put an existing user site-packages on ``sys.path``.
+
+    Mirrors ``site``: ``PYTHONNOUSERSITE``, a uid or gid that differs from the
+    effective one, and a venv whose ``pyvenv.cfg`` does not set
+    ``include-system-site-packages = true`` each disable it. ``PYTHONUSERBASE``
+    moves it. An unreadable ``pyvenv.cfg`` counts as enabling it.
+    """
+    if os.environ.get("PYTHONNOUSERSITE"):
+        return False
+    if hasattr(os, "getuid") and hasattr(os, "geteuid") and os.geteuid() != os.getuid():
+        return False
+    if hasattr(os, "getgid") and hasattr(os, "getegid") and os.getegid() != os.getgid():
+        return False
+    if sys.prefix != sys.base_prefix:
+        system_site = "true"
+        try:
+            with open(os.path.join(sys.prefix, "pyvenv.cfg"), encoding="utf-8") as config:
+                for line in config:
+                    key, sep, value = line.partition("=")
+                    if sep and key.strip().lower() == "include-system-site-packages":
+                        system_site = value.strip().lower()
+        except (OSError, UnicodeError):
+            system_site = "true"
+        if system_site != "true":
+            return False
+    try:
+        user_site = site.getusersitepackages()
+    except Exception:  # noqa: BLE001 -- an unknown user site may hold anything
+        return True
+    return bool(user_site) and os.path.isdir(user_site)
+
+
+def _plain_start_searches_elsewhere() -> bool:
+    """True when a plain start of this runtime could import from a path this process cannot.
+
+    Compared, without starting a process: each of ``_PLAIN_START_PATH_ENV``
+    when this process ignores the environment (``-E`` or ``-I``), and the user
+    site-packages directory when this process skips it (``-s`` or ``-I``).
+    """
+    if sys.flags.ignore_environment and any(os.environ.get(name) for name in _PLAIN_START_PATH_ENV):
+        return True
+    return bool(sys.flags.no_user_site) and _plain_start_adds_user_site()
+
+
+def _is_current_runtime(interpreter: str | None, *, isolated: bool = False) -> bool:
+    """True when ``interpreter`` starts this process's own runtime.
+
+    Abspath equality, or this same venv reached through another path (a
+    symlinked checkout such as macOS ``/tmp`` -> ``/private/tmp``): the same
+    executable file whose venv directory is this process's ``sys.prefix``.
+    A venv and its base interpreter share a binary but not a prefix, so they
+    never compare equal; neither do two base installs. Such an interpreter
+    resolves packages from this prefix's site-packages, as the abspath case
+    does, so the in-process origin check stands in for the probe subprocess
+    without a second interpreter startup inside the 5s hook timeout.
+
+    ``isolated`` asks what the runtime resolves under ``-I``. A process that
+    was not itself started with ``-I`` may import from ``PYTHONPATH``, the
+    working directory or user site-packages, which the isolated runtime
+    cannot, so it never answers for an isolated request, even at its own path
+    [SECD-03]. A plain request is answered in process only when a plain start
+    would resolve packages from the same places as this process: when this
+    process ignores the environment (``-E``, implied by ``-I``) a non-empty
+    ``PYTHONPATH``, ``PYTHONHOME``, ``PYTHONPLATLIBDIR`` or (macOS)
+    ``PYTHONEXECUTABLE`` differs, and when it skips user site-packages (``-s``,
+    implied by ``-I``) an existing user site directory that a plain start
+    would add differs (``PYTHONNOUSERSITE``, ``PYTHONUSERBASE``, the venv's
+    ``include-system-site-packages`` and a setuid uid or gid decide that).
+    With any difference the plain runtime is probed in its own environment.
+    The handler script's own directory, which a plain start puts first on
+    ``sys.path``, is not compared; the plain probe does not see it either.
+    """
+    if not interpreter:
+        return False
+    if isolated and not sys.flags.isolated:
+        return False
+    if not isolated and _plain_start_searches_elsewhere():
+        return False
+    path = os.path.abspath(interpreter)
+    if path == os.path.abspath(sys.executable):
+        return True
+    if sys.prefix == sys.base_prefix or not sys.executable:
+        return False
+    venv_dir = os.path.dirname(os.path.dirname(path))
+    try:
+        return (
+            os.path.isfile(os.path.join(venv_dir, "pyvenv.cfg"))
+            and os.path.samefile(venv_dir, sys.prefix)
+            and os.path.samefile(path, sys.executable)
+        )
+    except (OSError, ValueError):
+        return False
+
+
 def _inprocess_origin(name: str) -> str:
     try:
         spec = importlib.util.find_spec(name)
@@ -998,13 +1104,20 @@ def assert_workbay_origins_trusted(
     distinct from an origin that resolved outside the anchor. A package that
     does not resolve is never checked against a root: once every resolved
     package is trusted, ``HookDepsMissing`` names the missing ones.
-    ``isolated`` probes an external runtime with ``-I``.
+    ``isolated`` probes an external runtime with ``-I``. A process without
+    ``-I`` never answers in process for an isolated runtime, even at its own
+    path. A process answers in process for a plain runtime on its own venv
+    only when a plain start would search the same paths it does (see
+    ``_is_current_runtime`` for the inputs compared): an isolated wrapper with
+    an inherited non-empty ``PYTHONPATH``, for example, probes the plain
+    runtime, so an origin only that path supplies is checked and a rejected
+    one prints ``hook_package_origin_untrusted``.
     """
     names = set(package_names) if package_names else _current_hook_import_names(repo_root)
     names = {name.split(".", 1)[0] for name in names if name.startswith("workbay_")}
     if not names:
         return
-    external_runtime = bool(interpreter and os.path.abspath(interpreter) != os.path.abspath(sys.executable))
+    external_runtime = bool(interpreter) and not _is_current_runtime(interpreter, isolated=isolated)
     runtime_packages: dict[str, object] | None = None
     site_packages = _prefix_site_packages()
     if external_runtime:
@@ -1045,10 +1158,14 @@ def assert_workbay_origins_trusted(
         if origin == _UNRESOLVED_ORIGIN:
             missing.append(name)
             continue
+        # Checkout trust is independent of installation metadata. Only the
+        # interpreter-prefix exception needs an editable-install check.
+        if _origin_under_trust_roots(origin, anchors, (), editable=True):
+            continue
         if runtime_packages is None:
             direct_url = _read_direct_url(name)
         editable = _direct_url_is_editable(direct_url)
-        if _origin_under_trust_roots(origin, anchors, site_packages, editable=editable):
+        if _origin_under_trust_roots(origin, (), site_packages, editable=editable):
             continue
         if not anchors:
             _emit_origin_failure("hook_origin_anchor_unavailable", f"package={name} origin={origin}")
@@ -1207,22 +1324,28 @@ def resolve_deps_python(repo_root: str | None = None, *, primary_root: str | Non
 
 
 def resolve_env_alias(canonical: str, default: str | None = None) -> str | None:
-    """Resolve a canonical ``WORKBAY_*`` env var.
+    """Resolve a canonical ``WORKBAY_*`` env var without importing ``workbay_protocol``.
 
-    Delegates to ``workbay_protocol.resolve_env_alias`` when the stack is
-    importable (the re-exec hooks), and falls back to a stdlib-only equivalent so
-    a bare ``python3`` hook (pre-re-exec, no stack) still resolves the variable.
-    Blank / whitespace-only values are treated as unset, matching the canonical
-    resolver.
+    Delegates to ``workbay_protocol.resolve_env_alias`` only when
+    ``workbay_protocol`` is already loaded in ``sys.modules`` and exposes
+    ``resolve_env_alias``. Never triggers an import of ``workbay_protocol``.
+    Otherwise applies the same stdlib rule: strip the value, treat a blank or
+    whitespace-only value as unset, else return ``default``.
     """
-    try:
-        from workbay_protocol import resolve_env_alias as _canonical
-    except Exception:  # noqa: BLE001 -- bare python3 / partial stack: stdlib fallback
-        value = os.environ.get(canonical)
-        if value is not None and value.strip():
-            return value.strip()
-        return default
-    return _canonical(canonical, default=default)
+    if "workbay_protocol" in sys.modules and sys.modules["workbay_protocol"] is not None:
+        try:
+            from workbay_protocol import resolve_env_alias as _canonical
+        except ImportError:
+            pass
+        else:
+            if callable(_canonical):
+                return _canonical(canonical, default=default)
+    value = os.environ.get(canonical)
+    if value is not None:
+        stripped = value.strip()
+        if stripped:
+            return stripped
+    return default
 
 
 def ensure_deps_interpreter(

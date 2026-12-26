@@ -3208,8 +3208,28 @@ def _record_self_verify_blocker(
     lane_id: str,
     test_cmd: str,
     output_tail: str,
+    self_verify_gate: str | None = None,
 ) -> None:
-    """Best-effort typed blocker for worker self-verify gate failures."""
+    """Best-effort typed blocker for worker self-verify gate failures.
+
+    ``self_verify_gate`` is the caller's ``offload_pass._self_verify_gate_status``
+    verdict. Only ``unrun`` (no suite ran, e.g. a missing off-box capture) is
+    labelled "verification unavailable"; anything else, including an omitted
+    gate and mixed evidence the classifier vetoed to ``red``, keeps the red
+    label (fail-safe). The blocker ID and attribution are identical in both arms.
+    """
+    tail = _tail_text(output_tail, 500)
+    if self_verify_gate == "unrun":
+        description = (
+            f"Worker self-verify unavailable for lane '{lane_id}' on `{test_cmd}` "
+            f"(self_verify_gate=unrun: verification did not run, not a red test); "
+            f"no green commit recorded. Output tail: {tail}"
+        )
+    else:
+        description = (
+            f"Worker self-verify failed for lane '{lane_id}' on `{test_cmd}`; "
+            f"no green commit recorded. Output tail: {tail}"
+        )
     try:
         from workbay_handoff_mcp import api  # noqa: PLC0415
         from workbay_handoff_mcp.config import RuntimeConfig  # noqa: PLC0415
@@ -3219,10 +3239,7 @@ def _record_self_verify_blocker(
         api.report_blocker(
             operation="add",
             blocker_id=f"self_verify_failed_{lane_id}",
-            description=(
-                f"Worker self-verify failed for lane '{lane_id}' on `{test_cmd}`; "
-                f"no green commit recorded. Output tail: {_tail_text(output_tail, 500)}"
-            ),
+            description=description,
             task_ref=task_ref,
             lane_id=lane_id,
         )
@@ -3361,9 +3378,13 @@ def _consume_off_box_self_verify(ctx: WorkerRunContext, test_cmd: str) -> dict[s
     tail = str(captured.get("output_tail") or "")
     # Include the outcome in the human-facing tail so an operator can tell
     # "your tests failed" from "I could not find an interpreter" (harness_error).
+    # The prefix gets its own line: the shared classifier in offload_pass anchors
+    # red evidence (``FAILED <nodeid>``) at line start, so a same-line prefix
+    # would hide it and let quoted shell text promote a red suite to unrun
+    # (internal / [ARCH-13]).
     if stamped_outcome is not None:
         if tail:
-            tail = f"self_verify_outcome={stamped_outcome}: {tail}"
+            tail = f"self_verify_outcome={stamped_outcome}\n{tail}"
         else:
             tail = f"self_verify_outcome={stamped_outcome}"
     out: dict[str, Any] = {
@@ -6473,14 +6494,17 @@ def _checkpoint_touched_paths(run_ctx: WorkerRunContext, touched: dict[Path, lis
 def _daemon_checkpoint_verification_allows(run_ctx: WorkerRunContext, stop_reason: str) -> bool:
     """Gate checkpoints, preserving red work only for registry salvage reasons."""
     from workbay_orchestrator_mcp.orchestration.offload_pass import (  # noqa: PLC0415
-        _self_verify_is_inconclusive,
+        _self_verify_gate_status,
     )
 
     config = run_ctx.config
     if config.dry_run or (not config.test_cmd and not run_ctx.row_read_note):
         return True
     verification = _self_verify_phase(run_ctx)
-    if verification.get("passed") or _self_verify_is_inconclusive(verification):
+    # Classify once via the shared offload_pass classifier; ``unrun`` is exactly
+    # "not passed/skipped and inconclusive", so no second predicate is needed.
+    gate = _self_verify_gate_status(verification)
+    if verification.get("passed") or gate == "unrun":
         return True
     _record_self_verify_blocker(
         orchestrator_root=config.orchestrator_root,
@@ -6488,6 +6512,7 @@ def _daemon_checkpoint_verification_allows(run_ctx: WorkerRunContext, stop_reaso
         lane_id=config.lane_id,
         test_cmd=str(verification.get("command") or config.test_cmd),
         output_tail=str(verification.get("output_tail") or ""),
+        self_verify_gate=gate,
     )
     if stop_reason in _SALVAGE_STOP_REASONS or stop_reason == DAEMON_EXIT_WITH_WORK:
         return True

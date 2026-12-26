@@ -26,6 +26,8 @@ from workbay_protocol.review_paths import REVIEW_SCRATCH_ROOTS
 
 _HEX40 = re.compile(r"^[0-9a-f]{40}$")
 _HEX32 = re.compile(r"^[0-9a-f]{32}$")
+# lane_reaping._live_task_target_refusal detail: a live task still owns the lane's checkout/branch.
+_LIVE_TASK_REFUSAL = re.compile(r"\b(live_task_target_(?:branch|worktree)):([A-Za-z0-9][A-Za-z0-9._-]*)")
 _LANDING_INCARNATION_FIELDS = ("id", "identity_seq", "cycle_epoch", "task_ref", "lane_id", "branch", "worktree_path")
 _LANDING_OBSERVATION_FIELDS = (
     *_LANDING_INCARNATION_FIELDS,
@@ -112,6 +114,8 @@ def _envelope(
     lock_holder: dict[str, object] | None = None,
     include_lock_holder: bool = False,
     lock_holder_reason: str | None = None,
+    live_task_ref: str | None = None,
+    live_task_reason: str | None = None,
 ) -> dict[str, object]:
     """Build a land response with a stable marker shape.
 
@@ -125,6 +129,15 @@ def _envelope(
             next_action = detail or next_action
     if outcome in {"landed", "already_landed"} and projection_pending:
         next_action = "re-run to heal the projection"
+    if pending and live_task_ref:
+        # AGT-10: retire was refused because a live task still owns this lane's
+        # branch/worktree; a bare re-run cannot clear that, so name the owner.
+        owned = "worktree" if live_task_reason == "live_task_target_worktree" else "branch"
+        next_action = (
+            f"live task {live_task_ref} still targets this lane's {owned} "
+            f"({live_task_reason or 'live_task_target_branch'}); close or retarget task {live_task_ref}, "
+            "then re-run with the same run_id to finish cleanup"
+        )
     response = {
         "ok": outcome in _SUCCESS and not pending,
         "outcome": outcome,
@@ -167,6 +180,9 @@ def _envelope(
     if include_lock_holder:
         response["lock_holder"] = lock_holder
         response["lock_holder_reason"] = lock_holder_reason
+    if live_task_ref:
+        response["live_task_ref"] = live_task_ref
+        response["live_task_reason"] = live_task_reason
     return response
 
 
@@ -892,9 +908,32 @@ def _project(
 
     def terminal(row: Mapping[str, object], observed: Mapping[str, object]) -> dict[str, object]:
         if any(type(observed[key]) is not int for key in ("id", "identity_seq", "cycle_epoch")) or any(
-            row.get(key) != observed[key] for key in _LANDING_INCARNATION_FIELDS
+            row.get(key) != observed[key] for key in _LANDING_INCARNATION_FIELDS if key != "cycle_epoch"
         ):
             return {"pending": True, "reason": "lane_status_conflict"}
+        live_epoch = row.get("cycle_epoch")
+        if type(live_epoch) is not int:
+            return {"pending": True, "reason": "lane_status_conflict"}
+        if live_epoch != observed["cycle_epoch"]:
+            # GH #74: the post-merge MERGECLOSE binder may close this exact
+            # incarnation as merged and advance its epoch before projection runs.
+            # Accept that only for this landing's own close (same incarnation,
+            # exact tip and landing commit, epoch moved forward); anything else
+            # stays a conflict [SECD-03][ARCH-13].
+            if not (
+                live_epoch > observed["cycle_epoch"]
+                and row.get("status") == "merged"
+                and row.get("landing_commit_sha") == landing_commit
+                and row.get("branch_tip_sha") == expected_tip
+            ):
+                return {"pending": True, "reason": "lane_status_conflict"}
+            return {
+                "pending": False,
+                "reason": "already_terminal",
+                "already_terminal": True,
+                "status": "merged",
+                "closed_cycle_epoch": live_epoch,
+            }
         return {
             "pending": not (
                 row.get("status") == "merged"
@@ -999,6 +1038,51 @@ def _project(
         return {"pending": True, "reason": type(exc).__name__}
 
 
+def _linked_worktree_manifest_root(root: Path, task_ref: str) -> Path | None:
+    """Return the primary checkout's manifest directory for a linked worktree lacking the manifest.
+
+    ``config/lane-orchestration/<TASK>.json`` is gitignored, so a linked
+    worktree (e.g. on a feature integration branch) usually has no copy. Only
+    then, and only when no explicit manifest directory is configured, resolve
+    it against the primary worktree (``--git-common-dir`` parent). Both the
+    directory and the manifest file must resolve inside the primary checkout
+    (symlinks included); any probe fault keeps the default lookup [SECD-03].
+    """
+    from . import lane_manifest
+
+    if not task_ref or "/" in task_ref or "\\" in task_ref or task_ref in {".", ".."}:
+        return None
+    try:
+        root = Path(root).expanduser().resolve()
+        if lane_manifest.MANIFEST_DIR != lane_manifest.DEFAULT_MANIFEST_DIR:
+            return None
+        local_dir = (root / "config" / "lane-orchestration").resolve()
+        if os.path.lexists(local_dir / f"{task_ref}.json"):
+            return None
+        probe = _tm_git(root, "rev-parse", "--path-format=absolute", "--git-common-dir", "--git-dir")
+        lines = probe.stdout.splitlines()
+        if probe.returncode != 0 or len(lines) != 2 or not all(line.strip() for line in lines):
+            return None
+        common_dir = Path(lines[0]).resolve()
+        if common_dir == Path(lines[1]).resolve() or common_dir.name != ".git":
+            return None  # primary checkout (nothing to fall back to) or a bare/separate git dir
+        primary = common_dir.parent
+        if primary == root:
+            return None
+        candidate_dir = (primary / "config" / "lane-orchestration").resolve()
+        candidate = (candidate_dir / f"{task_ref}.json").resolve()
+        if (
+            not candidate_dir.is_relative_to(primary)
+            or not candidate.is_relative_to(primary)
+            or not candidate.is_file()
+        ):
+            return None
+        return candidate_dir
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        logging.getLogger(__name__).debug("linked-worktree manifest fallback unavailable", exc_info=True)
+        return None
+
+
 def _registered_integration_ref(
     *,
     root: Path,
@@ -1008,7 +1092,11 @@ def _registered_integration_ref(
 ) -> tuple[str | None, str | None]:
     try:
         from .. import lanes  # noqa: PLC0415
-        from .lane_postmerge import _read_manifest_integration_branch  # noqa: PLC0415
+        from .lane_postmerge import (  # noqa: PLC0415
+            ManifestResolutionError,
+            _declared_integration_branches,
+            _read_manifest_integration_branch,
+        )
 
         declared, lookup_error = lanes._handoff_target_branch(task_ref)
         if lookup_error is not None:
@@ -1017,12 +1105,23 @@ def _registered_integration_ref(
         if manifest_root is not None:
             from . import lane_manifest
 
-            manifest = lane_manifest.load_manifest(task_ref, manifest_dir=Path(manifest_root))
+            manifest_dir = Path(manifest_root)
+            manifest_path = manifest_dir / f"{task_ref}.json"
+            try:
+                manifest = lane_manifest.load_manifest(task_ref, manifest_dir=manifest_dir)
+            except RuntimeError as exc:
+                if str(exc).startswith("lane manifest integration_branch "):
+                    return None, "manifest_integration_ref_invalid"
+                raise
             if manifest.get("task_ref") != task_ref:
                 return None, "manifest_task_ref_mismatch"
-            external_branch = manifest.get("integration_branch")
-            if external_branch is not None and not isinstance(external_branch, str):
+            try:
+                external_branches = _declared_integration_branches(manifest, path=manifest_path)
+            except ManifestResolutionError:
                 return None, "manifest_integration_ref_invalid"
+            if len(external_branches) > 1:
+                return None, "manifest_integration_ref_invalid"
+            external_branch = external_branches[0] if external_branches else None
         if declared is None:
             declared = external_branch
         if declared is None:
@@ -1266,6 +1365,9 @@ def _retire_refusal_detail(data: dict[str, object], outcome: str) -> tuple[str, 
         outcome,
     )
     fields = _retire_release_fields(data)
+    live_task = _live_task_refusal([detail, *data.values()])
+    if live_task is not None:
+        fields["live_task_reason"], fields["live_task_ref"] = live_task
     suffix_parts = []
     error_kind = data.get("error_kind")
     if isinstance(error_kind, str) and error_kind.strip():
@@ -1291,6 +1393,14 @@ def _retire_refusal_detail(data: dict[str, object], outcome: str) -> tuple[str, 
     return f"{detail[:detail_limit]}; {suffix}"[:300], fields
 
 
+def _live_task_refusal(values: object) -> tuple[str, str] | None:
+    """Return ``(reason, task_ref)`` when a retire refusal names a live owning task."""
+    for value in values if isinstance(values, (list, tuple)) else (values,):
+        if isinstance(value, str) and (match := _LIVE_TASK_REFUSAL.search(value)):
+            return match.group(1), match.group(2)
+    return None
+
+
 def _retire_envelope_fields(cleanup_result: object) -> dict[str, object]:
     if not isinstance(cleanup_result, dict):
         return {}
@@ -1300,6 +1410,11 @@ def _retire_envelope_fields(cleanup_result: object) -> dict[str, object]:
     detail = cleanup_result.get("retire_detail")
     if isinstance(detail, str):
         fields["retire_detail"] = detail
+    live_ref, live_reason = cleanup_result.get("live_task_ref"), cleanup_result.get("live_task_reason")
+    if isinstance(live_ref, str) and isinstance(live_reason, str):
+        fields["live_task_ref"], fields["live_task_reason"] = live_ref, live_reason
+    elif (live_task := _live_task_refusal([detail, cleanup_result.get("detail")])) is not None:
+        fields["live_task_reason"], fields["live_task_ref"] = live_task
     error_kind = cleanup_result.get("error_kind")
     if isinstance(error_kind, str):
         fields["error_kind"] = error_kind
@@ -4272,6 +4387,19 @@ def land(
     landing_lock_wait_seconds: float | None = None,
 ) -> dict:
     """Drain durable cleanup obligations, then land one lane."""
+
+    if manifest_root is None and isinstance(task_ref, str):
+        try:
+            if orchestrator_root is not None:
+                manifest_probe_root = Path(orchestrator_root).expanduser().resolve()
+            else:
+                from .. import lanes
+
+                manifest_probe_root = Path(lanes._workspace_root()).expanduser().resolve()
+        except Exception:  # noqa: BLE001 — _land_once reports an unavailable root
+            manifest_probe_root = None
+        if manifest_probe_root is not None:
+            manifest_root = _linked_worktree_manifest_root(manifest_probe_root, task_ref.strip())
 
     cleanup_drain: dict[str, object] | None = None
     if _drain_cleanup:

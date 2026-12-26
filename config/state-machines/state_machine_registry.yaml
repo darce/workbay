@@ -1029,6 +1029,16 @@
       "exempt_reason": "Reports invalid or missing measurements in a recorded host series."
     },
     {
+      "id": "discard_worktree_removal_outcomes",
+      "kind": "explicit_table",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/lane_reaping.py"
+      ],
+      "states": ["not_removed", "removed", "removed_authority_changed"],
+      "symbols": ["_remove_discarded_worktree.return[0]"],
+      "verification_tier": "unit_only"
+    },
+    {
       "id": "dispatch_circuit_breaker",
       "kind": "explicit_table",
       "authority_paths": [
@@ -1249,17 +1259,16 @@
         "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/fleet_watch.py"
       ],
       "states": [
-        "active",
-        "blocked",
+        "admitted",
         "dispatching",
         "in_progress",
         "pending",
-        "planned",
-        "running"
+        "running",
+        "submitted"
       ],
-      "symbols": ["_ACTIVE_LANE_STATUSES", "_ACTIVE_PASS_STATUSES"],
+      "symbols": ["_ACTIVE_PASS_STATUSES"],
       "verification_tier": "unit_only",
-      "exempt_reason": "Selects observed pass and lane rows relevant to the activity report."
+      "exempt_reason": "Selects observed pass rows relevant to the activity report."
     },
     {
       "id": "flock_receipt_lane_results",
@@ -1637,6 +1646,17 @@
       "symbols": ["_SCAN_COST_PHASES"],
       "verification_tier": "unit_only",
       "exempt_reason": "Names timing fields collected during the retire sweep."
+    },
+    {
+      "id": "lane_retire_screen_refusals",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/lane_retire_sweep_steps.py"
+      ],
+      "states": ["integration_ref_unresolved", "refused_owned", "refused_unmerged"],
+      "symbols": ["_screen_refusal.return[0]"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Names the refusal that the retire sweep's read-only screening already proved for one candidate."
     },
     {
       "id": "lane_row_status_operations",
@@ -2218,6 +2238,24 @@
       "states": ["complete_unfetched", "nothing", "partial", "salvage_unknown"],
       "symbols": ["_SNAPSHOT_RECORD_STATES", "_snapshot_retained_attempt.state"],
       "verification_tier": "unit_only"
+    },
+    {
+      "id": "review_artifact_provenance_status",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/review_artifact_provenance.py"
+      ],
+      "states": [
+        "unproven_git_error",
+        "unproven_lineage_mismatch",
+        "unproven_mixed_commit",
+        "unproven_non_regular_mode",
+        "unproven_tampered_payload",
+        "unproven_user_authored"
+      ],
+      "symbols": ["_ProofStatus"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Fail-closed classification vocabulary for review artifact provenance verification, not a mutable lifecycle state machine."
     },
     {
       "id": "review_finding_hook_status_filters",

@@ -40,6 +40,7 @@ import time
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from functools import cache
 from pathlib import Path
 from typing import Any, Iterator, Mapping
 
@@ -99,6 +100,16 @@ _REVIEW_SUBJECT_PATHSPEC = (
     ".",
     *(f":(exclude){root}/{name}" for root in REVIEW_SCRATCH_ROOTS for name in REVIEW_CONTEXT_ARTIFACTS),
 )
+_REVIEW_GIT_OPTIONS = ("--no-replace-objects", "--no-pager", "-c", f"core.attributesFile={os.devnull}")
+_REVIEW_DIFF_OPTIONS = (
+    "--no-color",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-renames",
+    "--no-relative",
+    "--ignore-submodules=none",
+)
+_REVIEW_LOG_OPTIONS = ("--no-notes", "--no-show-signature")
 
 # The backend registry's explicit context modes govern both projections.
 REVIEW_CONTEXT_BACKEND_TRUST: dict[str, str] = project_review_context_trust_map()
@@ -389,6 +400,63 @@ def review_subject_tip_pin(lane_row: Mapping[str, Any]) -> str | None:
     return None
 
 
+def _review_git_environment() -> dict[str, str]:
+    """Use repository Git settings for publication and proof."""
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_") and key != "COLUMNS"}
+    env.update(
+        GIT_ALLOW_PROTOCOL="",
+        GIT_NO_LAZY_FETCH="1",
+        GIT_TERMINAL_PROMPT="0",
+        GIT_OPTIONAL_LOCKS="0",
+        GIT_GRAFT_FILE=os.devnull,
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_ATTR_NOSYSTEM="1",
+        LC_ALL="C",
+    )
+    return env
+
+
+@cache
+def _supports_attr_source() -> bool:
+    """Probe the option parser without looking up a ref."""
+    evidence = "Git support for selecting a committed attribute source"
+    try:
+        result = subprocess.run(  # noqa: S603 - fixed Git argv, without a shell
+            ["git", "--attr-source=HEAD", "--version"],
+            env=_review_git_environment(),
+            capture_output=True,
+            timeout=2,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ReviewContextPayloadRefusal(
+            "review_subject_unresolvable", f"{evidence} ({type(exc).__name__})"
+        ) from exc
+    if result.returncode in {0, 129}:
+        return result.returncode == 0
+    raise ReviewContextPayloadRefusal(
+        "review_subject_unresolvable", f"{evidence} (Git exited {result.returncode})"
+    )
+
+
+def _review_git_attribute_options(gitdir: Path, source_tip: str) -> tuple[str, ...]:
+    # Bare mode keeps old Git off the mutable worktree and retains info/attributes.
+    options = (f"--git-dir={gitdir}", "-c", "core.bare=true")
+    if _supports_attr_source():
+        options += (f"--attr-source={source_tip}",)
+    return options
+
+
+def _non_eol_review_paths(attributes: bytes) -> set[str]:
+    fields = attributes.split(b"\0")[:-1]
+    return {
+        os.fsdecode(path)
+        for path, name in zip(fields[::3], fields[1::3], strict=True)
+        if name in {b"filter", b"ident", b"working-tree-encoding"}
+    }
+
+
 def _git_bytes(
     args: list[str],
     *,
@@ -399,9 +467,9 @@ def _git_bytes(
 ) -> bytes:
     try:
         completed = subprocess.run(  # noqa: S603
-            ["git", *args],
+            ["git", *_REVIEW_GIT_OPTIONS, *args],
             cwd=str(cwd),
-            env=env,
+            env=_review_git_environment() if env is None else env,
             input=input,
             capture_output=True,
             check=True,
@@ -418,6 +486,19 @@ def _git_bytes(
             f"review context git command failed ({' '.join(args[:2])}): {detail}",
         ) from exc
     return completed.stdout
+
+
+def _review_filter_overrides(repository: Path) -> list[str]:
+    # Status may rehash product files using their working-tree attributes.
+    raw = _git_bytes(["config", "--null", "--name-only", "--list"], cwd=repository)
+    options = []
+    for key in sorted(set(raw.split(b"\0"))):
+        if not key.startswith(b"filter."):
+            continue
+        field = key.rsplit(b".", 1)[-1]
+        if field in {b"clean", b"smudge", b"process", b"required"}:
+            options.extend(("-c", f"{os.fsdecode(key)}={'false' if field == b'required' else ''}"))
+    return options
 
 
 def _resolve_review_commit(repo: Path, ref: str, label: str) -> str:
@@ -632,8 +713,12 @@ def _check_review_location(target: Path, repo_fd: int, parent_fd: int, target_fd
         raise ReviewContextPayloadRefusal("review_metadata_conflict", "review directory disappeared") from exc
 
 
-def _review_tree_matches(repository: Path, revision: str, artifacts: Mapping[str, bytes]) -> bool:
-    entries = _git_bytes(["ls-tree", "-r", "-z", revision, "--", REVIEW_CONTEXT_DIRNAME], cwd=repository).split(b"\0")
+def _review_tree_matches(
+    gitdir: Path, revision: str, artifacts: Mapping[str, bytes], attribute_options: tuple[str, ...]
+) -> bool:
+    entries = _git_bytes(
+        [*attribute_options, "ls-tree", "-r", "-z", revision, "--", REVIEW_CONTEXT_DIRNAME], cwd=gitdir
+    ).split(b"\0")
     object_ids: dict[str, bytes] = {}
     for entry in filter(None, entries):
         metadata, name = entry.split(b"\t", 1)
@@ -642,11 +727,13 @@ def _review_tree_matches(repository: Path, revision: str, artifacts: Mapping[str
         object_ids[os.fsdecode(name).removeprefix(f"{REVIEW_CONTEXT_DIRNAME}/")] = metadata.split(b" ", 2)[2]
     if set(object_ids) != set(artifacts):
         return False
-    # Hash the captured bytes with Git's path-specific clean/EOL conversion.
+    # Use the same repository-owned conversion as initial publication.
     return all(
         object_ids[name]
         == _git_bytes(
-            ["hash-object", "--stdin", f"--path={REVIEW_CONTEXT_DIRNAME}/{name}"], cwd=repository, input=content
+            [*attribute_options, "hash-object", "--stdin", f"--path={REVIEW_CONTEXT_DIRNAME}/{name}"],
+            cwd=gitdir,
+            input=content,
         ).strip()
         for name, content in artifacts.items()
     )
@@ -708,7 +795,14 @@ def _review_metadata_path(path: bytes) -> bool:
 
 
 def _prepare_review_commit(
-    repository: Path, expected_head: str, artifacts: Mapping[str, bytes], index: Path, real_env: dict[str, str]
+    repository: Path,
+    expected_head: str,
+    artifacts: Mapping[str, bytes],
+    index: Path,
+    real_env: dict[str, str],
+    *,
+    gitdir: Path,
+    attribute_options: tuple[str, ...],
 ) -> str:
     """Seed the private index from HEAD and insert only the scanned artifact bytes."""
     private_env = {**real_env, "GIT_INDEX_FILE": str(index)}
@@ -716,7 +810,9 @@ def _prepare_review_commit(
     entries = bytearray()
     for name, content in artifacts.items():
         path = f"{REVIEW_CONTEXT_DIRNAME}/{name}"
-        oid = _git_bytes(["hash-object", "-w", "--stdin", f"--path={path}"], cwd=repository, input=content)
+        oid = _git_bytes(
+            [*attribute_options, "hash-object", "-w", "--stdin", f"--path={path}"], cwd=gitdir, input=content
+        )
         entries.extend(b"100644 " + oid.strip() + b"\t" + path.encode() + b"\0")
     _git_bytes(["update-index", "-z", "--index-info"], cwd=repository, env=private_env, input=bytes(entries))
     tree = _git_bytes(["write-tree"], cwd=repository, env=private_env).decode("ascii").strip()
@@ -824,10 +920,16 @@ def _build_review_context_payload(
         )
     merge_base = merge_bases[0]
     revision_range = f"{merge_base}..{tip_sha}"
+    gitdir = Path(os.fsdecode(_git_bytes(["rev-parse", "--absolute-git-dir"], cwd=repository).removesuffix(b"\n")))
+    filter_overrides = _review_filter_overrides(repository)
+    attribute_options = (*_review_git_attribute_options(gitdir, tip_sha), *filter_overrides)
 
     expected_head = _resolve_review_commit(repository, "HEAD", "publication HEAD")
     branch = _git_bytes(["symbolic-ref", "--quiet", "HEAD"], cwd=repository).decode("ascii").strip()
-    status = _git_bytes(["status", "--porcelain=v1", "-z", "--untracked-files=all"], cwd=repository)
+    status = _git_bytes(
+        ["-c", "core.fsmonitor=false", *filter_overrides, "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        cwd=repository,
+    )
     records = iter(status.split(b"\0"))
     for entry in records:
         if not entry:
@@ -848,30 +950,19 @@ def _build_review_context_payload(
             "review_worktree_dirty", "review context requires product changes to be staged before publication"
         )
 
-    names_raw = _git_bytes(
-        ["diff", "--name-only", "--no-renames", "-z", revision_range, *_REVIEW_SUBJECT_PATHSPEC],
-        cwd=repository,
-    )
+    def render_diff(*options: str) -> bytes:
+        return _git_bytes(
+            [*attribute_options, "diff", *_REVIEW_DIFF_OPTIONS, *options, revision_range, *_REVIEW_SUBJECT_PATHSPEC],
+            cwd=gitdir,
+        )
+
+    names_raw = render_diff("--name-only", "-z")
     changed_paths = tuple(item.decode("utf-8", errors="surrogateescape") for item in names_raw.split(b"\0") if item)
-    diff_raw = _git_bytes(
-        [
-            "diff",
-            "--binary",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-renames",
-            revision_range,
-            *_REVIEW_SUBJECT_PATHSPEC,
-        ],
-        cwd=repository,
-    )
+    diff_raw = render_diff("--binary")
     # Scope verification is deliberately a second Git measurement, not a
     # caller-provided assertion.  It fails closed if the complete range changes
     # while the payload is being assembled.
-    verified_names_raw = _git_bytes(
-        ["diff", "--name-only", "--no-renames", "-z", revision_range, *_REVIEW_SUBJECT_PATHSPEC],
-        cwd=repository,
-    )
+    verified_names_raw = render_diff("--name-only", "-z")
     if verified_names_raw != names_raw:
         raise ReviewContextPayloadRefusal(
             "review_subject_changed",
@@ -880,12 +971,10 @@ def _build_review_context_payload(
 
     diff_text = diff_raw.decode("utf-8", errors="replace")
     diff_text = re.sub(r"(?m)^index [0-9a-f]+\.\.[0-9a-f]+(?: [0-7]{6})?\n", "", diff_text)
-    commits = _git_bytes(["log", "--abbrev=12", "--format=%h %s", revision_range], cwd=repository).decode(
-        "utf-8", errors="replace"
-    )
-    diffstat = _git_bytes(
-        ["diff", "--stat", "--no-renames", revision_range, *_REVIEW_SUBJECT_PATHSPEC], cwd=repository
+    commits = _git_bytes(
+        ["log", *_REVIEW_LOG_OPTIONS, "--abbrev=12", "--format=%h %s", revision_range], cwd=repository
     ).decode("utf-8", errors="replace")
+    diffstat = render_diff("--stat").decode("utf-8", errors="replace")
     context = (
         "# Orchestrator review context\n\n"
         f"- Base ref: `{base}` (`{base_sha}`)\n"
@@ -896,7 +985,6 @@ def _build_review_context_payload(
         f"- Resolved backend trust tier: `{trust_tier}`\n"
     )
 
-    gitdir = Path(_git_bytes(["rev-parse", "--absolute-git-dir"], cwd=repository).decode().strip())
     with tempfile.TemporaryDirectory(prefix="review-context-", dir=gitdir) as tmp:
         staged = Path(tmp) / REVIEW_CONTEXT_DIRNAME
         staged.mkdir(parents=True)
@@ -911,6 +999,15 @@ def _build_review_context_payload(
             raise ReviewContextPayloadRefusal(
                 "payload_too_large",
                 f"review context is {payload_bytes} bytes, above the {max_bytes}-byte cap; refusing without truncation",
+            )
+        attributes = _git_bytes(
+            [*attribute_options, "check-attr", "-z", "--all", "--", *(f"{REVIEW_CONTEXT_DIRNAME}/{n}" for n in artifacts)],
+            cwd=gitdir,
+        )
+        if unsupported := _non_eol_review_paths(attributes):
+            raise ReviewContextPayloadRefusal(
+                "review_metadata_conflict",
+                f"governed review artifact {min(unsupported)} has attributes outside the EOL conversion policy",
             )
         for name, content in artifacts.items():
             (staged / name).write_bytes(content)
@@ -947,7 +1044,7 @@ def _build_review_context_payload(
             if (
                 not _review_artifacts_match(target_fd, artifacts)
                 or _payload_commit_parent(repository, expected_head) is None
-                or not _review_tree_matches(repository, expected_head, artifacts)
+                or not _review_tree_matches(gitdir, expected_head, artifacts, attribute_options)
             ):
                 raise ReviewContextPayloadRefusal(
                     "review_metadata_conflict", f"existing {target} differs from the governed payload"
@@ -958,8 +1055,7 @@ def _build_review_context_payload(
             payload_commit = expected_head
         else:
             published = publication_attempted = False
-            real_env = dict(os.environ)
-            real_env.pop("GIT_INDEX_FILE", None)
+            real_env = _review_git_environment()
             installed: dict[str, bytes] = {}
             try:
                 for name, content in artifacts.items():
@@ -974,7 +1070,8 @@ def _build_review_context_payload(
                         installed[name] = content
                         stream.write(content)
                 payload_commit = _prepare_review_commit(
-                    repository, expected_head, artifacts, Path(tmp) / "index", real_env
+                    repository, expected_head, artifacts, Path(tmp) / "index", real_env,
+                    gitdir=gitdir, attribute_options=attribute_options,
                 )
                 with _locked_review_index(gitdir) as locked_index:
                     locked_env = {**real_env, "GIT_INDEX_FILE": str(locked_index)}

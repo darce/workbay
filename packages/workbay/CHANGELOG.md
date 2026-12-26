@@ -3,6 +3,14 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.129] — 2026-12-25
+
+### Added
+- Listed `mediated_safe_prefix` in `workbay commands --json` for commands that may be allowed with a fixed prefix.
+
+### Changed
+- Synchronized final WorkBay `v0.2.10` stack anchor pins (`workbay-protocol==0.3.46`, `mcp-workbay-handoff==0.3.71`, `mcp-workbay-orchestrator==0.3.75`, `workbay-bootstrap==0.4.67`, `workbay-system==0.4.72`).
+
 ## [0.3.128] — 2026-12-15
 
 ### Changed

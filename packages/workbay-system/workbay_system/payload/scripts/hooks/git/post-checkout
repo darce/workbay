@@ -12,14 +12,24 @@ if [ -z "$REPO_ROOT" ]; then
     exit 0
 fi
 
-# Resolve guard scripts relative to this hook's own location, not $REPO_ROOT.
+# Resolve guard scripts relative to this hook's real location, not $REPO_ROOT.
 # The guards live at scripts/hooks/<name>.py — one level up from this hook's
 # scripts/hooks/git/ directory — so $GUARD_DIR is correct in both the monorepo
 # source layout (packages/workbay-system/scripts/hooks/...) and the hoisted
-# consumer layout (<root>/scripts/hooks/...), regardless of where
-# core.hooksPath points or what $REPO_ROOT resolves to. Resolving via $REPO_ROOT
-# silently missed in the nested source layout.
-HOOK_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+# consumer layout (<root>/scripts/hooks/...), including when reached through a
+# consumer core.hooksPath symlink wrapper (bounded hop loop, SECD-03, GH #77).
+_wb_self="$0"
+_wb_hops=0
+while [ -L "$_wb_self" ] && [ "$_wb_hops" -lt 40 ]; do
+    _wb_dir="$(CDPATH= cd -- "$(dirname -- "$_wb_self")" && pwd -P)"
+    _wb_link="$(readlink "$_wb_self")" || break
+    case "$_wb_link" in
+        /*) _wb_self="$_wb_link" ;;
+        *)  _wb_self="$_wb_dir/$_wb_link" ;;
+    esac
+    _wb_hops=$((_wb_hops + 1))
+done
+HOOK_DIR="$(CDPATH= cd -- "$(dirname -- "$_wb_self")" && pwd -P)"
 GUARD_DIR="$(dirname "$HOOK_DIR")"
 
 python3 "$GUARD_DIR/check_main_clean.py" --trigger post-checkout || true

@@ -16,7 +16,9 @@ import os
 import sqlite3
 import subprocess
 import time
+from collections.abc import Mapping
 from contextlib import closing
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, TypedDict, cast
@@ -1923,6 +1925,12 @@ def _apply_routing_quad_to_pin(
             target[key] = value
 
 
+class IntegrationBranchWrite(TypedDict, total=False):
+    branch: str | list[str] | None
+    previous_branch: str | list[str] | None
+    manifest_existed: bool
+
+
 def materialize_offload_lane_manifest(
     *,
     orchestrator_root: Path,
@@ -1935,6 +1943,9 @@ def materialize_offload_lane_manifest(
     preferred_reasoning_effort: str | None = None,
     preferred_speed: str | None = None,
     preferred_tier: str | None = None,
+    integration_branch: str | None = None,
+    overwrite_integration_branch: bool = False,
+    integration_write: IntegrationBranchWrite | None = None,
 ) -> Path:
     """Write/patch the lane manifest so review_runner reads the selected backend.
 
@@ -1944,6 +1955,11 @@ def materialize_offload_lane_manifest(
     ``auto|inherit`` are resolved by
     ``_env.resolve_auto_reasoning_effort`` at execution and would be rejected by
     lane-manifest validation if pinned.
+
+    A supplied integration branch fills a missing declaration in the same
+    transaction as the lane pins. ``overwrite_integration_branch`` replaces
+    an existing declaration. ``integration_write`` receives the prior and
+    published declarations from that transaction on success.
     """
     import subprocess  # noqa: PLC0415
 
@@ -1987,9 +2003,8 @@ def materialize_offload_lane_manifest(
         raise
     except (ImportError, OSError, RuntimeError, TypeError, ValueError) as exc:
         raise OffloadPreflightError(f"routing_refused: lane list failed: {exc}", outcome="routing_refused") from exc
-    manifest_existed_before = manifest_path.exists()
     manifest_routing: dict[str, Any] = {}
-    if manifest_existed_before:
+    if manifest_path.exists():
         try:
             current_manifest = load_manifest(task_ref, manifest_dir=manifest_path.parent)
             manifest_lanes = current_manifest.get("lanes")
@@ -2037,7 +2052,9 @@ def materialize_offload_lane_manifest(
             outcome=DISPATCH_REFUSED_OUTCOME,
         )
     if not effective_backend.strip():
-        effective_backend, backend_error = resolve_offload_backend_for_execution_mode(None, repo_root=resolved_worktree)
+        effective_backend, backend_error = resolve_offload_backend_for_execution_mode(
+            None, repo_root=_offload_execution_mode_root(resolved_worktree)
+        )
         if backend_error is not None:
             raise OffloadPreflightError(backend_error, outcome="remote_required")
     branch = branch.strip()
@@ -2171,8 +2188,25 @@ def materialize_offload_lane_manifest(
     except OSError:
         base_sha = None
 
+    manifest_existed = False
+    previous_integration_branch = None
+    manifest_before_integration: dict[str, Any] | None = None
+
+    def _pin_integration(manifest: dict[str, Any]) -> None:
+        nonlocal previous_integration_branch
+        previous_integration_branch = manifest.get("integration_branch")
+        if integration_branch is not None:
+            if overwrite_integration_branch:
+                manifest["integration_branch"] = integration_branch
+            else:
+                manifest.setdefault("integration_branch", integration_branch)
+
     def _apply_pin(manifest: dict) -> None:
-        nonlocal routing_snapshot, routing_quad_to_sync
+        nonlocal manifest_existed, manifest_before_integration, routing_snapshot, routing_quad_to_sync
+        manifest_existed = True
+        if integration_branch is not None and row_routing and caller_quad is not None:
+            # A failed route mirror must undo the task-wide pin and the lane update together.
+            manifest_before_integration = copy.deepcopy(manifest)
         lanes = manifest.setdefault("lanes", {})
         if not isinstance(lanes, dict):
             raise OffloadPreflightError(f"lane manifest lanes must be an object: {manifest_path}")
@@ -2269,6 +2303,7 @@ def materialize_offload_lane_manifest(
                 existing_base_sha = target_lane.get("base_sha")
                 if not (isinstance(existing_base_sha, str) and existing_base_sha.strip()):
                     target_lane["base_sha"] = base_sha
+        _pin_integration(manifest)
 
     def _create_fresh() -> dict[str, Any]:
         nonlocal routing_quad_to_sync, routing_snapshot
@@ -2311,11 +2346,12 @@ def materialize_offload_lane_manifest(
             lanes = manifest.get("lanes")
             if isinstance(lanes, dict) and isinstance(lanes.get(lane_id), dict):
                 lanes[lane_id]["base_sha"] = base_sha
+        _pin_integration(manifest)
         return manifest
 
     try:
         # Exists-check and create share one flock with the update path.
-        create_or_update_manifest(manifest_path, create_fn=_create_fresh, mutate_fn=_apply_pin)
+        written_manifest = create_or_update_manifest(manifest_path, create_fn=_create_fresh, mutate_fn=_apply_pin)
     except lane_manifest_module.ManifestBudgetExhausted:
         # Keep the typed reason and counts for both dispatch materialize routes.
         raise
@@ -2344,7 +2380,11 @@ def materialize_offload_lane_manifest(
 
         if not isinstance(result, dict) or result.get("ok") is not True:
 
-            def _restore_routing(manifest: dict) -> None:
+            def _restore_pins(manifest: dict) -> None:
+                if manifest_before_integration is not None:
+                    manifest.clear()
+                    manifest.update(manifest_before_integration)
+                    return
                 lanes = manifest.get("lanes")
                 lane = lanes.get(lane_id) if isinstance(lanes, dict) else None
                 if not isinstance(lane, dict):
@@ -2357,10 +2397,15 @@ def materialize_offload_lane_manifest(
 
             compensation_error = ""
             try:
-                if manifest_existed_before:
-                    atomic_update_manifest(manifest_path, _restore_routing)
-                else:
-                    manifest_path.unlink(missing_ok=True)
+                with lane_manifest_module.manifest_write_lock(manifest_path):
+                    if manifest_path.exists():
+                        current = load_manifest(task_ref, manifest_dir=manifest_path.parent)
+                        if current != written_manifest:
+                            raise OffloadPreflightError("manifest changed before routing compensation")
+                        if manifest_existed:
+                            atomic_update_manifest(manifest_path, _restore_pins)
+                        else:
+                            manifest_path.unlink()
             except Exception as exc:  # noqa: BLE001 -- include any failed compensating write in the refusal
                 compensation_error = f"; manifest compensation failed: {exc}"
             detail = result.get("error") if isinstance(result, dict) else repr(result)
@@ -2377,6 +2422,12 @@ def materialize_offload_lane_manifest(
         branch=branch,
         row=row_routing,
     )
+    if integration_write is not None:
+        integration_write.update(
+            branch=written_manifest.get("integration_branch"),
+            previous_branch=previous_integration_branch,
+            manifest_existed=manifest_existed,
+        )
     return manifest_path
 
 
@@ -2586,7 +2637,7 @@ def _validate_existing_offload_manifest(
     if stored_pin is not None and str(stored_pin).strip():
         _, stale_pin_error = resolve_offload_backend_for_execution_mode(
             stored_pin,
-            repo_root=wt,
+            repo_root=_offload_execution_mode_root(wt),
         )
     if stale_pin_error is not None:
         return {
@@ -2744,7 +2795,7 @@ def _materialize_missing_offload_manifest(
 
     backend, remote_required_error = resolve_offload_backend_for_execution_mode(
         preferred_backend,
-        repo_root=wt,
+        repo_root=_offload_execution_mode_root(wt),
     )
     if remote_required_error is not None:
         return {
@@ -4301,6 +4352,203 @@ def persist_transport_capability_receipt(
     return capability_receipt_id
 
 
+def resolve_explicit_review_worktree_root(directory: Path) -> Path:
+    """Use dispatch's worktree boundary, with a fallback for standalone installs."""
+    from workbay_orchestrator_mcp.orchestration.review_cycle_dispatch import _execution_mode_root
+
+    directory = directory.expanduser().resolve()
+    # Bootstrap can plan for a target that has yet to be created.
+    existing = next(path for path in (directory, *directory.parents) if path.is_dir())
+    root, refusal = _execution_mode_root(existing)
+    if root is not None:
+        return root
+    for path in (existing, *existing.parents):
+        marker = path / ".git"
+        if not os.path.lexists(marker):
+            continue
+        # An empty placeholder directory does not identify a checkout.
+        if not marker.is_symlink() and marker.is_dir():
+            with os.scandir(marker) as entries:
+                if next(entries, None) is None:
+                    continue
+        raise ValueError(refusal)
+    return directory
+
+
+def _offload_execution_mode_root(worktree: Path | str) -> Path:
+    try:
+        return resolve_explicit_review_worktree_root(Path(worktree))
+    except (OSError, ValueError, RecursionError, subprocess.SubprocessError) as exc:
+        raise OffloadPreflightError(f"could not resolve execution mode root for {worktree}: {exc}") from exc
+
+
+EXPLICIT_REVIEW_MAIN_REF = "refs/heads/main"
+
+
+def _repository_route_source(repo_root: Path) -> tuple[str, bytes] | None:
+    from workbay_orchestrator_mcp.orchestration import review_cycle_dispatch as dispatch
+
+    # Reuse dispatch's Git and file readers while retaining the source locator for projection.
+    checkout_roots = [repo_root]
+    if repo_root.is_dir():
+        git_dir = dispatch._subject_probe(repo_root, "rev-parse", "--git-dir")
+        if git_dir.returncode == 0:
+            main = dispatch._subject_probe(repo_root, "show-ref", "--verify", "--quiet", EXPLICIT_REVIEW_MAIN_REF)
+            if main.returncode != 1:
+                main.check_returncode()
+                commit = dispatch._git(repo_root, "show-ref", "--verify", "--hash", EXPLICIT_REVIEW_MAIN_REF)
+                for relative in dispatch.REVIEW_CYCLE_ROUTE_FILES:
+                    entry = dispatch._git(repo_root, "ls-tree", "--full-tree", commit, "--", relative)
+                    if entry:
+                        mode, _, blob = entry.split("\t", 1)[0].split()
+                        if mode not in {"100644", "100755"}:
+                            raise ValueError(f"committed review cycle route file must be regular: {relative}")
+                        raw = dispatch._subject_probe(repo_root, "cat-file", "blob", blob, check=True, text_mode=False)
+                        return f"{EXPLICIT_REVIEW_MAIN_REF}:{relative}", raw.stdout
+
+            common_dir = dispatch.authority(repo_root).parent
+            if Path(dispatch._git(repo_root, "rev-parse", "--absolute-git-dir")) != common_dir:
+                worktree = dispatch._subject_probe(
+                    repo_root, f"--git-dir={common_dir}", "config", "--local", "--get", "core.worktree"
+                )
+                if worktree.returncode != 1:
+                    worktree.check_returncode()
+                    candidate = common_dir / worktree.stdout.removesuffix("\n")
+                    checkout = dispatch._subject_probe(candidate, "rev-parse", "--show-toplevel", "--absolute-git-dir")
+                    suffix = f"\n{common_dir}\n"
+                    if checkout.returncode == 0 and checkout.stdout.endswith(suffix):
+                        checkout_roots.insert(0, Path(checkout.stdout.removesuffix(suffix)))
+        elif os.path.lexists(repo_root / ".git"):
+            # A broken Git checkout must not fall back to its mutable files.
+            git_dir.check_returncode()
+
+    for checkout_root in checkout_roots:
+        for relative in dispatch.REVIEW_CYCLE_ROUTE_FILES:
+            path = checkout_root / relative
+            raw = dispatch._read_checkout_review_cycle_routes(path)
+            if raw is not None:
+                return Path(os.path.relpath(path, repo_root)).as_posix(), raw
+    return None
+
+
+def _explicit_review_gate_policy(configured: dict[str, Any]) -> dict[str, Any] | None:
+    """Validate the configured routes before reading the explicit gate policy."""
+    from workbay_orchestrator_mcp.orchestration.explicit_review_routing import meets_explicit_gate_floor
+    from workbay_orchestrator_mcp.orchestration.review_cycle_ledger import (
+        KINDS,
+        ReviewCycleRoutesError,
+        _validated_route_policy,
+        _validated_thresholds,
+    )
+
+    if set(configured) - {"routes", "approval_thresholds"}:
+        raise ReviewCycleRoutesError("review_cycle_routes_invalid_config")
+    if "approval_thresholds" in configured:
+        _validated_thresholds(configured["approval_thresholds"])
+    routes = configured.get("routes", {})
+    if not isinstance(routes, dict) or set(routes) - KINDS:
+        raise ReviewCycleRoutesError("review_cycle_routes_invalid_kinds")
+    for entry in routes.values():
+        if isinstance(entry, dict) and "mode" in entry and not isinstance(entry["mode"], str):
+            raise ReviewCycleRoutesError("review_cycle_routes_invalid_route")
+        _validated_route_policy(entry)
+
+    gate = routes.get("gate")
+    if gate is None:
+        return None
+    if "mode" not in gate:
+        candidates = [gate]
+    elif gate["mode"] == "floor":
+        candidates = gate["allowed_routes"]
+        if "default" in gate:
+            candidates = [*candidates, gate["default"]]
+    else:
+        raise ReviewCycleRoutesError("review_cycle_routes_gate_elastic_refused")
+    # Explicit review admits its own model floor, including the opt-in Gemini route.
+    if not all(meets_explicit_gate_floor(route) for route in candidates):
+        raise ReviewCycleRoutesError("review_cycle_routes_gate_below_floor")
+    return gate
+
+
+def load_authoritative_explicit_review_routes(
+    repo_root: Path,
+) -> tuple[str | None, bytes | None, dict[str, Any] | None]:
+    """Load the source and validated policy for preflight and harness projection."""
+    from workbay_orchestrator_mcp.orchestration.review_cycle_dispatch import _read_optional_review_cycle_routes
+
+    configured_env = os.environ.get("WORKBAY_REVIEW_CYCLE_ROUTES")
+    if configured_env is not None:
+        if not configured_env.strip():
+            raise ValueError("review_cycle_routes_unavailable")
+        path = Path(configured_env)
+        raw = _read_optional_review_cycle_routes(path)
+        if raw is None:
+            raise ValueError(f"missing review-cycle routes in {configured_env}")
+        source = str(path)
+    else:
+        try:
+            selected = _repository_route_source(repo_root)
+        except subprocess.SubprocessError as exc:
+            raise ValueError("review_cycle_routes_unavailable") from exc
+        if selected is None:
+            return None, None, None
+        source, raw = selected
+
+    message = f"invalid review-cycle routes in {source}"
+    try:
+        configured = json.loads(raw)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(message) from exc
+    if not isinstance(configured, dict) or "routes" not in configured:
+        raise ValueError(message)
+    try:
+        gate_policy = _explicit_review_gate_policy(configured)
+    except ValueError as exc:
+        raise ValueError(message) from exc
+    return source, raw, gate_policy
+
+
+def evaluate_explicit_review_preflight(
+    *,
+    orchestrator_root: Path,
+    backend: str,
+    model: str | None = None,
+    effort: str | None = None,
+    execution_mode: str | None = None,
+    gate_policy: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Report explicit review admission for the requested route."""
+    from workbay_protocol.bootstrap import load_execution_mode
+
+    from workbay_orchestrator_mcp.orchestration import explicit_review_routing, review_cycle_dispatch
+
+    refusal = None
+    try:
+        if execution_mode is None or gate_policy is None:
+            orchestrator_root = resolve_explicit_review_worktree_root(orchestrator_root)
+        if execution_mode is None:
+            execution_mode = load_execution_mode(orchestrator_root)
+    except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
+        refusal = review_cycle_dispatch.EXECUTION_MODE_ROOT_UNAVAILABLE
+
+    if gate_policy is None and refusal is None:
+        try:
+            _, _, gate_policy = load_authoritative_explicit_review_routes(orchestrator_root)
+        except (OSError, ValueError, RecursionError):
+            refusal = "review_cycle_routes_unavailable"
+
+    decision = explicit_review_routing.evaluate_explicit_review_route(
+        backend=backend,
+        model=model,
+        effort=effort,
+        gate_policy=gate_policy,
+        remote_only=execution_mode == "remote_only",
+    )
+    if refusal is not None:
+        decision = replace(decision, eligible=False, rejection_reason=refusal)
+    return decision.as_dict()
+
+
 def offload_preflight(
     *,
     orchestrator_root: Path,
@@ -4414,6 +4662,7 @@ def offload_preflight(
     from workbay_protocol.bootstrap import load_execution_mode  # noqa: PLC0415
 
     resolved_worktree = worktree_path.expanduser().resolve()
+    manifest_root = _offload_execution_mode_root(resolved_worktree)
     from workbay_orchestrator_mcp.orchestration.backend_registry import (  # noqa: PLC0415
         cost_class_for_backend,
     )
@@ -4423,10 +4672,10 @@ def offload_preflight(
         cost_class=cost_class_for_backend(profile.agent),
         staging_root=orchestrator_root / ".task-state",
     )
-    execution_mode = load_execution_mode(resolved_worktree)
+    execution_mode = load_execution_mode(manifest_root)
     _, remote_required_error = resolve_offload_backend_for_execution_mode(
         profile.agent,
-        repo_root=resolved_worktree,
+        repo_root=manifest_root,
     )
     is_remote_agent = profile.agent in REMOTE_OFFLOAD_BACKENDS
     if remote_required_error is not None:
@@ -4440,6 +4689,13 @@ def offload_preflight(
             "execution_mode": execution_mode,
             "execution_location": execution_location(profile.agent, admitted_remote=derive_remote_offload_backends()),
             "remote_probe_state": "not_applicable",
+            "explicit_review_routing": evaluate_explicit_review_preflight(
+                orchestrator_root=orchestrator_root,
+                backend=profile.agent,
+                model=model,
+                effort=reasoning_effort,
+                execution_mode=execution_mode,
+            ),
             "orchestrator_root": str(orchestrator_root.expanduser().resolve()),
             "worktree_path": str(resolved_worktree),
         }
@@ -5301,6 +5557,13 @@ def offload_preflight(
         "execution_mode": execution_mode,
         "execution_location": execution_location(profile.agent, admitted_remote=derive_remote_offload_backends()),
         "remote_probe_state": remote_probe_state,
+        "explicit_review_routing": evaluate_explicit_review_preflight(
+            orchestrator_root=orchestrator_root,
+            backend=profile.agent,
+            model=selected_model,
+            effort=normalized_effort,
+            execution_mode=execution_mode,
+        ),
         # implementation note S4: None for backends without a key-info spend bound.
         "spend_bound": spend_bound,
         # Which transport this lane would run ("worktree" | "primary" |

@@ -33,6 +33,7 @@ the fallback assertions while retiring the guard.
 
 from __future__ import annotations
 
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -102,9 +103,7 @@ def _drifting_payload(primary: Path) -> dict[str, object]:
     (primary / "docs" / "scopes").mkdir(parents=True, exist_ok=True)
     return {
         "toolName": "Edit",
-        "toolInput": {
-            "file_path": str(primary / "docs" / "scopes" / "would-be-drift.md")
-        },
+        "toolInput": {"file_path": str(primary / "docs" / "scopes" / "would-be-drift.md")},
     }
 
 
@@ -131,13 +130,9 @@ def test_ambiguous_resolution_falls_back_instead_of_blocking(tmp_path: Path) -> 
         resolution_note=NOTE,
     )
 
-    decision = evaluate_payload(
-        _drifting_payload(primary), workspace_root=primary, active_task=context
-    )
+    decision = evaluate_payload(_drifting_payload(primary), workspace_root=primary, active_task=context)
 
-    assert decision is not None, (
-        "the ambiguity valve must report a decision, not fall silent"
-    )
+    assert decision is not None, "the ambiguity valve must report a decision, not fall silent"
     assert decision.outcome == "fallback", (
         "drift was adjudicated against a guessed task row; a mis-picked row "
         f"blocks edits belonging to another task. got outcome={decision.outcome!r}"
@@ -167,17 +162,13 @@ def test_ambiguity_note_does_not_exempt_the_root_worktree_guard(tmp_path: Path) 
         resolution_note=NOTE,
     )
 
-    decision = evaluate_payload(
-        _drifting_payload(primary), workspace_root=primary, active_task=context
-    )
+    decision = evaluate_payload(_drifting_payload(primary), workspace_root=primary, active_task=context)
 
     assert decision is not None and decision.outcome == "block", (
         "an ambiguity note exempted the root-worktree-on-non-main guard; got "
         f"{decision.outcome if decision else None!r}"
     )
-    assert "RootWorktreeNotOnMainError" in (decision.reason or ""), (
-        f"blocked for the wrong reason: {decision.reason!r}"
-    )
+    assert "RootWorktreeNotOnMainError" in (decision.reason or ""), f"blocked for the wrong reason: {decision.reason!r}"
 
 
 def test_ambiguity_note_does_not_exempt_the_probe_error_gate(tmp_path: Path) -> None:
@@ -197,9 +188,7 @@ def test_ambiguity_note_does_not_exempt_the_probe_error_gate(tmp_path: Path) -> 
         probe_error="handoff_probe_exploded",
     )
 
-    decision = evaluate_payload(
-        _drifting_payload(primary), workspace_root=primary, active_task=context
-    )
+    decision = evaluate_payload(_drifting_payload(primary), workspace_root=primary, active_task=context)
 
     assert decision is not None and decision.outcome == "block", (
         "an ambiguity note downgraded a non-allowlisted probe_error from block; "
@@ -222,9 +211,7 @@ def test_handoff_probe_locked_allows_edit(tmp_path: Path) -> None:
         probe_error="handoff_probe_locked",
     )
 
-    decision = evaluate_payload(
-        _drifting_payload(primary), workspace_root=primary, active_task=context
-    )
+    decision = evaluate_payload(_drifting_payload(primary), workspace_root=primary, active_task=context)
 
     assert decision is None, (
         "handoff_probe_locked must be allowlisted so a busy DB does not "
@@ -249,9 +236,7 @@ def test_handoff_probe_ambiguous_allows_edit(tmp_path: Path) -> None:
         resolution_note="Ambiguous active task: multiple live rows",
     )
 
-    decision = evaluate_payload(
-        _drifting_payload(primary), workspace_root=primary, active_task=context
-    )
+    decision = evaluate_payload(_drifting_payload(primary), workspace_root=primary, active_task=context)
 
     assert decision is None, (
         "handoff_probe_ambiguous must be allowlisted; got "
@@ -281,18 +266,13 @@ def test_unrecognised_probe_error_still_blocks(tmp_path: Path) -> None:
     (feature_root / "docs" / "scopes").mkdir(parents=True, exist_ok=True)
     payload = {
         "toolName": "Edit",
-        "toolInput": {
-            "file_path": str(feature_root / "docs" / "scopes" / "in-target.md")
-        },
+        "toolInput": {"file_path": str(feature_root / "docs" / "scopes" / "in-target.md")},
     }
 
-    decision = evaluate_payload(
-        payload, workspace_root=primary, active_task=context
-    )
+    decision = evaluate_payload(payload, workspace_root=primary, active_task=context)
 
     assert decision is not None and decision.outcome == "block", (
-        "unrecognised probe_error must still block (no blanket allow); got "
-        f"{decision.outcome if decision else None!r}"
+        f"unrecognised probe_error must still block (no blanket allow); got {decision.outcome if decision else None!r}"
     )
     assert unknown in (decision.reason or ""), (
         "block reason must name the non-allowlisted token so the probe_error "
@@ -301,18 +281,14 @@ def test_unrecognised_probe_error_still_blocks(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("value", ["0", "false", "off", "no", "FALSE", " Off "])
-def test_kill_switch_disables_the_valve(
-    monkeypatch: pytest.MonkeyPatch, value: str
-) -> None:
+def test_kill_switch_disables_the_valve(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
     """The operator switch that forces fail-closed resolution."""
     monkeypatch.setenv("WORKBAY_GUARD_AMBIGUITY_FALLBACK", value)
     assert atc._ambiguity_fallback_disabled() is True
 
 
 @pytest.mark.parametrize("value", ["1", "true", "on", ""])
-def test_kill_switch_left_on_keeps_the_valve(
-    monkeypatch: pytest.MonkeyPatch, value: str
-) -> None:
+def test_kill_switch_left_on_keeps_the_valve(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
     """Control: only the explicit off-tokens disable it, so the default stands."""
     monkeypatch.setenv("WORKBAY_GUARD_AMBIGUITY_FALLBACK", value)
     assert atc._ambiguity_fallback_disabled() is False
@@ -333,9 +309,7 @@ def test_without_a_resolution_note_drift_still_blocks(tmp_path: Path) -> None:
         primary_worktree=str(primary),
     )
 
-    decision = evaluate_payload(
-        _drifting_payload(primary), workspace_root=primary, active_task=context
-    )
+    decision = evaluate_payload(_drifting_payload(primary), workspace_root=primary, active_task=context)
 
     assert decision is not None and decision.outcome == "block", (
         f"unambiguous drift stopped blocking; got {decision.outcome if decision else None!r}"
@@ -363,3 +337,83 @@ def test_edit_into_the_target_worktree_is_still_allowed(tmp_path: Path) -> None:
     )
 
     assert decision is None, f"an in-target edit was not allowed: {decision!r}"
+
+
+_LEDGER_SCHEMA = """
+CREATE TABLE handoff_state (
+    task_ref TEXT PRIMARY KEY,
+    objective TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL,
+    target_branch TEXT,
+    target_worktree_path TEXT,
+    task_plan_path TEXT,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE worktree_lanes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_ref TEXT NOT NULL,
+    lane_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+"""
+
+
+def _seed_ledger(primary: Path, rows: list[tuple[str, str, Path, str]]) -> None:
+    state = primary / ".task-state"
+    state.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(state / "handoff.db")
+    try:
+        conn.executescript(_LEDGER_SCHEMA)
+        conn.executemany(
+            "INSERT INTO handoff_state (task_ref, status, target_branch, target_worktree_path, updated_at) "
+            "VALUES (?, 'in_progress', ?, ?, ?)",
+            [(ref, branch, str(worktree), updated) for ref, branch, worktree, updated in rows],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("edit_deadline", [1.0, None], ids=["edit-deadline", "unbounded"])
+@pytest.mark.parametrize("process_dir", ["primary", "feature"])
+def test_feature_shell_write_into_primary_blocks_wherever_the_hook_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, process_dir: str, edit_deadline: float | None
+) -> None:
+    """SECD-03 end to end: the shell's worktree, not the hook's directory, picks the task.
+
+    A hook process whose own directory was the primary checkout resolved the
+    primary's task for a Bash command issued from the feature worktree, so a
+    write from that shell into the primary checkout was allowed.
+    """
+    primary, feature = _make_two_worktrees(tmp_path)
+    for name in (
+        "ALT_ALLOW_WORKTREE_DRIFT",
+        "WORKBAY_HANDOFF_STATE_DIR",
+        "WORKBAY_LANE_ID",
+        "WORKBAY_HANDOFF_ACTIVE_TASK",
+        "WORKBAY_GUARD_AMBIGUITY_FALLBACK",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    _seed_ledger(
+        primary,
+        [
+            ("internal", "main", primary, "2026-12-31 00:00:00"),
+            ("internal", "feature/ambiguity-drift", feature, "2026-12-01 00:00:00"),
+        ],
+    )
+
+    def no_package_probe(*_args: object) -> None:
+        pytest.fail("the read-only ledger answers; the package probe must not run")
+
+    monkeypatch.setattr(atc, "_load_active_task_via_handoff", no_package_probe)
+    monkeypatch.setattr(atc, "_load_bounded_handoff", no_package_probe)
+    monkeypatch.chdir(primary if process_dir == "primary" else feature)
+    payload = {"tool_name": "Bash", "tool_input": {"command": f"sed -i 's/seed/drift/' {primary / 'README.md'}"}}
+
+    decision = evaluate_payload(payload, workspace_root=feature, edit_deadline=edit_deadline)
+
+    assert decision is not None and decision.outcome == "block", (
+        f"a write from the feature shell into the primary checkout must block; got {decision!r}"
+    )
+    assert decision.task_ref == "internal"

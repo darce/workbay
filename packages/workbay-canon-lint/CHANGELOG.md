@@ -3,6 +3,11 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.1.18] — 2026-12-25
+
+### Changed
+- Synchronized `workbay-protocol>=0.3.46` dependency floor for WorkBay `v0.2.10`.
+
 ## [0.1.17] — 2026-12-15
 
 ### Changed

@@ -236,9 +236,12 @@ _UNREGISTERED_COMMIT_REMEDY = _remedy(
     _COMMIT_REASON,
 )
 _WORKTREE_ADD_REMEDY = _remedy(
-    "make task-start TASK='<task-ref>' OBJECTIVE='<objective>'",
+    "make task-start TASK='<task-ref>' OBJECTIVE='<objective>' for a new task from main.\n"
+    "  For an offload lane, use run_offload_pass to materialize a planned lane at dispatch, "
+    "or worktree-lane create --base <ref> to create it from the task integration base.",
     "Raw `git worktree add` skips branch-grammar validation and leaves the "
-    "worktree with no provisioned .venv (no editable installs).",
+    "worktree with no provisioned .venv (no editable installs). "
+    "Repeating raw `git worktree add` will be refused again.",
 )
 _BRANCH_CREATE_REMEDY = _remedy(
     "make task-start TASK='<task-ref>' OBJECTIVE='<objective>'",
@@ -246,6 +249,8 @@ _BRANCH_CREATE_REMEDY = _remedy(
     "branch is only refused later, on the remote push, with no artifacts.",
 )
 _BRANCH_DELETE_REMEDY = _remedy(
+    "For verified-merged lanes, preview the task-scoped reap. Add --apply to reap eligible lanes.\n"
+    "workbay lane reap --merged-only --task-ref <task-ref> [--lane-id <lane-id>] [--apply]\n"
     "make task-finish TASK='<task-ref>'\n"
     "For one lane: land it if it has not landed (land retires it in the same call): "
     'manage_worktree_lane(operation="land", task_ref=<task-ref>, lane_id=<lane-id>, '
@@ -257,6 +262,8 @@ _BRANCH_DELETE_REMEDY = _remedy(
     "Raw branch deletion strands the lane row from its ref; they must be reconciled together.",
 )
 _WORKTREE_REMOVE_REMEDY = _remedy(
+    "For verified-merged lanes, preview the task-scoped reap. Add --apply to reap eligible lanes.\n"
+    "workbay lane reap --merged-only --task-ref <task-ref> [--lane-id <lane-id>] [--apply]\n"
     "make task-finish TASK='<task-ref>'\n"
     "For one lane: land it if it has not landed (land retires it in the same call): "
     'manage_worktree_lane(operation="land", task_ref=<task-ref>, lane_id=<lane-id>, '
@@ -458,6 +465,9 @@ def _anonymous_target_violation(ref: str) -> str | None:
     )
 
 
+_MAIN_MERGE_REFS = frozenset({"main", "refs/heads/main"})
+
+
 def _gated_subject(ref: str) -> str | None:
     """Resolve a merge target to the gated subject branch it lands, or None.
 
@@ -465,8 +475,15 @@ def _gated_subject(ref: str) -> str | None:
     `refs/remotes/origin/feature/x`) name the subject directly; an opaque
     target (raw sha, FETCH_HEAD, tag) is gated when it resolves to the tip of
     a local feature branch — the merge lands that subject regardless of how
-    the ref was spelled.
+    the ref was spelled. A target spelled exactly ``main`` or
+    ``refs/heads/main`` is ungated when it resolves to the same commit as
+    ``refs/heads/main`` (an empty feature branch sitting on ``main`` does not
+    turn merging ``main`` into an unreviewed feature merge).
     """
+    if ref in _MAIN_MERGE_REFS:
+        main_sha = _rev_parse_commit("refs/heads/main")
+        if main_sha and _rev_parse_commit(ref) == main_sha:
+            return None
     norm = ref
     for prefix in ("refs/heads/", "refs/remotes/"):
         if norm.startswith(prefix):
