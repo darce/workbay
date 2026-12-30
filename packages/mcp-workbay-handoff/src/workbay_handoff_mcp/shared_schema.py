@@ -10,6 +10,21 @@ Ownership:
   orchestration code but did not relocate the DDL):
   worktree_lanes, worker_reports, lane_messages, plan_cursors, turn_metrics, lane_prep_metrics.
     TODO(internal-followon): Move orchestration-owned DDL to mcp-workbay-orchestrator bootstrap.
+
+State-owner write gate (internal):
+- ``_get_db_connection`` arms ``_TrackedConnection`` with ``RuntimeConfig.state_dir``
+  after opening the database. Once per writing transaction, while the connection
+  holds RESERVED and is in a transaction, ``state_owner.check_owner`` runs in
+  Python and rolls back on refusal.
+- Armed connections deny mutations of ``main.state_owner`` in the SQLite
+  authorizer, return :class:`_TrackedCursor` from ``execute`` / ``executemany`` /
+  ``executescript``, and restrict ``cursor(factory)`` to ``_TrackedCursor`` results.
+- Not covered in this lane (closed by a follow-on lane before the move):
+  ``sqlite3.Cursor(conn)`` or ``sqlite3.Connection.execute(conn, ...)`` called
+  on purpose, replacing the authorizer, ``PRAGMA writable_schema``, statements
+  in autocommit mode and DDL outside a transaction, a whole transaction inside
+  one ``executescript`` (with its own ``COMMIT``), connections opened directly
+  instead of through ``_get_db_connection``, and schema migration at open.
 """
 
 from __future__ import annotations
@@ -5448,6 +5463,69 @@ _WRITE_LOCK_AUTHORIZER_ACTIONS: frozenset[int] = frozenset(
 # possible for those only (internal).
 _WRITE_LOCK_PRAGMAS: frozenset[str] = frozenset({"user_version"})
 
+# Authorizer action codes refused on armed connections when targeting
+# main.state_owner (case-insensitive; [SECD-05]). Direct actions pass the
+# object name in arg1 and schema in dbname; ALTER TABLE passes schema in arg1
+# and table in arg2; trigger and index actions pass the object name in arg1,
+# target table in arg2, and schema in dbname.
+_STATE_OWNER_DIRECT_WRITE_ACTIONS: frozenset[int] = frozenset(
+    {
+        sqlite3.SQLITE_INSERT,
+        sqlite3.SQLITE_UPDATE,
+        sqlite3.SQLITE_DELETE,
+        sqlite3.SQLITE_CREATE_TABLE,
+        sqlite3.SQLITE_CREATE_VIEW,
+        sqlite3.SQLITE_CREATE_VTABLE,
+        sqlite3.SQLITE_DROP_TABLE,
+        sqlite3.SQLITE_DROP_VIEW,
+        sqlite3.SQLITE_DROP_VTABLE,
+    }
+)
+_STATE_OWNER_TRIGGER_ACTIONS: frozenset[int] = frozenset(
+    {
+        sqlite3.SQLITE_CREATE_TRIGGER,
+        sqlite3.SQLITE_DROP_TRIGGER,
+    }
+)
+_STATE_OWNER_INDEX_ACTIONS: frozenset[int] = frozenset(
+    {
+        sqlite3.SQLITE_CREATE_INDEX,
+        sqlite3.SQLITE_DROP_INDEX,
+    }
+)
+
+
+def _is_main_schema(value: object) -> bool:
+    return isinstance(value, str) and value.lower() == "main"
+
+
+def _is_state_owner_object(value: object) -> bool:
+    return isinstance(value, str) and value.lower() == "state_owner"
+
+
+def _authorizer_denies_state_owner_change(
+    action: object,
+    arg1: object,
+    arg2: object,
+    dbname: object,
+) -> bool:
+    """Return True when an armed authorizer must deny a change to main.state_owner.
+
+    Runs outside the write-lock tracker try block and must itself never raise
+    ([SECD-05]).
+    """
+    if not isinstance(action, int):
+        return False
+    if action in _STATE_OWNER_DIRECT_WRITE_ACTIONS:
+        return _is_main_schema(dbname) and _is_state_owner_object(arg1)
+    if action == sqlite3.SQLITE_ALTER_TABLE:
+        return _is_main_schema(arg1) and _is_state_owner_object(arg2)
+    if action in _STATE_OWNER_TRIGGER_ACTIONS or action in _STATE_OWNER_INDEX_ACTIONS:
+        return _is_main_schema(dbname) and (
+            _is_state_owner_object(arg2) or _is_state_owner_object(arg1)
+        )
+    return False
+
 
 def _strip_leading_sql_comments(sql: str) -> str:
     """Remove leading line and block comments so BEGIN prefix checks see the verb."""
@@ -5511,31 +5589,178 @@ def _begin_takes_write_lock(sql: str) -> bool:
     return rest.startswith("IMMEDIATE") or rest.startswith("EXCLUSIVE")
 
 
+def _is_begin_statement(sql: str) -> bool:
+    """True when *sql* starts with a top-level BEGIN keyword (after comments)."""
+    text = _strip_leading_sql_comments(sql)
+    if not text:
+        return False
+    upper = text.upper()
+    if not upper.startswith("BEGIN"):
+        return False
+    return len(upper) == 5 or not (upper[5].isalnum() or upper[5] == "_")
+
+
+def _split_sql_statements(sql_script: str) -> list[str]:
+    """Split *sql_script* into top-level SQLite statements.
+
+    Respects SQL string/identifier quotes, line/block comments, and
+    ``CREATE [TEMP|TEMPORARY] TRIGGER ... BEGIN ... END;`` blocks so semicolons
+    inside literals, comments, or trigger bodies do not split statements.
+    """
+    statements: list[str] = []
+    n = len(sql_script)
+    i = 0
+    stmt_start = 0
+    leading_words: list[str] = []
+    in_trigger = False
+    in_trigger_body = False
+    case_depth = 0
+
+    while i < n:
+        ch = sql_script[i]
+        if ch.isspace():
+            i += 1
+            continue
+        if ch == "-" and i + 1 < n and sql_script[i + 1] == "-":
+            newline = sql_script.find("\n", i + 2)
+            i = n if newline < 0 else newline + 1
+            continue
+        if ch == "/" and i + 1 < n and sql_script[i + 1] == "*":
+            end = sql_script.find("*/", i + 2)
+            i = n if end < 0 else end + 2
+            continue
+        if ch in ("'", '"', "`"):
+            quote = ch
+            i += 1
+            while i < n:
+                if sql_script[i] == quote:
+                    if i + 1 < n and sql_script[i + 1] == quote:
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "[":
+            end = sql_script.find("]", i + 1)
+            i = n if end < 0 else end + 1
+            continue
+        if ch == ";":
+            if not in_trigger_body:
+                stmt = sql_script[stmt_start:i].strip()
+                if stmt:
+                    statements.append(stmt)
+                stmt_start = i + 1
+                leading_words.clear()
+                in_trigger = False
+                in_trigger_body = False
+                case_depth = 0
+            i += 1
+            continue
+        if ch.isalpha() or ch == "_":
+            start = i
+            i += 1
+            while i < n and (sql_script[i].isalnum() or sql_script[i] == "_"):
+                i += 1
+            word = sql_script[start:i].upper()
+            if len(leading_words) < 3:
+                leading_words.append(word)
+                if (len(leading_words) == 2 and leading_words[0] == "CREATE" and leading_words[1] == "TRIGGER") or (
+                    len(leading_words) == 3
+                    and leading_words[0] == "CREATE"
+                    and leading_words[1] in ("TEMP", "TEMPORARY")
+                    and leading_words[2] == "TRIGGER"
+                ):
+                    in_trigger = True
+            if in_trigger:
+                if not in_trigger_body and word == "BEGIN":
+                    in_trigger_body = True
+                    case_depth = 0
+                elif in_trigger_body:
+                    if word == "CASE":
+                        case_depth += 1
+                    elif word == "END":
+                        if case_depth > 0:
+                            case_depth -= 1
+                        else:
+                            in_trigger_body = False
+                            in_trigger = False
+            continue
+        i += 1
+
+    tail = sql_script[stmt_start:].strip()
+    if tail:
+        statements.append(tail)
+    return statements
+
+
 class _TrackedCursor(sqlite3.Cursor):
     """Cursor that feeds write-lock bookkeeping back to its connection."""
 
     def execute(self, sql, parameters=()):
-        result = super().execute(sql, parameters)
         conn = self.connection
-        if isinstance(conn, _TrackedConnection):
-            conn._note_begin_write_lock(sql)
-            conn._sync_write_lock_after_statement()
+        tracked = conn if isinstance(conn, _TrackedConnection) else None
+        prev_holds = False
+        if tracked is not None:
+            tracked._note_thread_owner()
+            tracked._before_statement_owner_check()
+            prev_holds = tracked._holds_write_lock
+        try:
+            result = super().execute(sql, parameters)
+        except BaseException as exc:
+            if tracked is not None:
+                if not prev_holds and getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_AUTH:
+                    tracked._set_holds_write_lock(False)
+                tracked._sync_write_lock_after_error(exc)
+            raise
+        if tracked is not None:
+            tracked._note_begin_write_lock(sql)
+            tracked._sync_write_lock_after_statement()
         return result
 
     def executemany(self, sql, parameters):
-        result = super().executemany(sql, parameters)
         conn = self.connection
-        if isinstance(conn, _TrackedConnection):
-            conn._note_begin_write_lock(sql)
-            conn._sync_write_lock_after_statement()
+        tracked = conn if isinstance(conn, _TrackedConnection) else None
+        prev_holds = False
+        if tracked is not None:
+            tracked._note_thread_owner()
+            tracked._before_statement_owner_check()
+            prev_holds = tracked._holds_write_lock
+        try:
+            result = super().executemany(sql, parameters)
+        except BaseException as exc:
+            if tracked is not None:
+                if not prev_holds and getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_AUTH:
+                    tracked._set_holds_write_lock(False)
+                tracked._sync_write_lock_after_error(exc)
+            raise
+        if tracked is not None:
+            tracked._note_begin_write_lock(sql)
+            tracked._sync_write_lock_after_statement()
         return result
 
     def executescript(self, sql_script):
-        result = super().executescript(sql_script)
         conn = self.connection
-        if isinstance(conn, _TrackedConnection):
-            conn._note_begin_write_lock_script(sql_script)
-            conn._sync_write_lock_after_statement()
+        tracked = conn if isinstance(conn, _TrackedConnection) else None
+        prev_script = None
+        if tracked is not None:
+            tracked._note_thread_owner()
+            tracked._before_statement_owner_check()
+            prev_script = tracked._begin_executescript_boundary()
+        try:
+            result = super().executescript(sql_script)
+        except BaseException as exc:
+            if tracked is not None:
+                open_begin_index = tracked._end_executescript_boundary(prev_script)
+                if tracked._safe_in_transaction():
+                    tracked._note_begin_write_lock_script(sql_script, open_begin_index)
+                tracked._sync_write_lock_after_error(exc)
+            raise
+        if tracked is not None:
+            open_begin_index = tracked._end_executescript_boundary(prev_script)
+            if tracked.in_transaction:
+                tracked._note_begin_write_lock_script(sql_script, open_begin_index)
+            tracked._sync_write_lock_after_statement()
         return result
 
 
@@ -5566,8 +5791,26 @@ class _TrackedConnection(sqlite3.Connection):
     [RES-01], [DATA-16]). ``holds_write_lock`` also requires
     ``in_transaction`` so autocommit and SAVEPOINT RELEASE clear the
     reported value without Python hooks (internal, internal).
-    This tracker is a signal, never a gate ([RES-01], [RES-02], [OBS-08]):
-    the authorizer always permits.
+    Write-lock tracking itself is a signal, never a gate ([RES-01], [RES-02],
+    [OBS-08]): on an unarmed connection the authorizer always returns
+    ``SQLITE_OK``, and lock-tracking failures or unknown action codes never
+    deny.
+
+    On an armed connection — armed only by :func:`_get_db_connection` with
+    the runtime config's ``state_dir`` after open — the authorizer refuses
+    (``SQLITE_DENY``) every change of ``state_owner`` in the ``main`` schema
+    (case-insensitive: DML, DDL, ``ALTER TABLE``, triggers, and indexes)
+    while continuing to allow reads and ``temp``/attached objects of the same
+    name. ``execute``, ``executemany``, and ``executescript`` run through
+    :meth:`cursor` and return that :class:`_TrackedCursor`, and
+    ``cursor(factory)`` rejects factories whose result is not a
+    :class:`_TrackedCursor` with ``TypeError``. The state-owner check is a
+    separate gate in Python that runs after a statement — including when a
+    statement ends with an exception while a writing transaction remains
+    open — and before the next statement, ``executescript`` implicit commit,
+    or ``commit()`` if an unverified write transaction is pending. On refusal
+    or check error it rolls back the transaction, resets the tracker's state,
+    and raises ([CON-11], [SECD-05]).
 
     Every instance is also registered in the process-level weak set used by
     :func:`process_holds_write_lock` so chokepoints without a ``conn`` can
@@ -5591,13 +5834,100 @@ class _TrackedConnection(sqlite3.Connection):
         # :meth:`_set_holds_write_lock` after init (finding 14268).
         self._holds_write_lock = False
         self._write_lock_started_at: float | None = None
+        # Separate Python-level state-owner gate, armed only by _get_db_connection.
+        self._owner_state_dir: Path | None = None
+        self._owner_checked_in_txn = False
+        # Active executescript transaction-boundary tracking (CON-11).
+        self._in_executescript = False
+        self._script_begin_count = 0
+        self._script_open_begin_index: int | None = None
         # Last-user ownership for thread-scoped barrier scans (see class doc).
         self._owner_thread_id = threading.get_ident()
         # Authorizer covers every statement on this connection (including
-        # bootstrap). Failures and unknown codes must not deny.
+        # bootstrap). Unarmed connections always return SQLITE_OK; lock-tracking
+        # failures and unknown codes never deny.
         self.set_authorizer(self._write_lock_authorizer)
         with _live_tracked_connections_lock:
             _live_tracked_connections.add(self)
+
+    def _arm_state_owner_gate(self, state_dir: str | os.PathLike[str]) -> None:
+        """Arm the Python-level state-owner write gate for this connection."""
+        self._owner_state_dir = Path(state_dir)
+        self._owner_checked_in_txn = False
+
+    def _safe_in_transaction(self) -> bool:
+        try:
+            return bool(self.in_transaction)
+        except sqlite3.ProgrammingError:
+            return False
+
+    def _reset_transaction_tracking(self) -> None:
+        self._set_holds_write_lock(False)
+        self._owner_checked_in_txn = False
+
+    def _begin_executescript_boundary(self) -> tuple[bool, int, int | None]:
+        prev = (
+            self._in_executescript,
+            self._script_begin_count,
+            self._script_open_begin_index,
+        )
+        self._in_executescript = True
+        self._script_begin_count = 0
+        self._script_open_begin_index = None
+        return prev
+
+    def _end_executescript_boundary(self, prev: tuple[bool, int, int | None] | None) -> int | None:
+        open_begin_index = self._script_open_begin_index
+        if prev is not None:
+            self._in_executescript, self._script_begin_count, self._script_open_begin_index = prev
+        else:
+            self._in_executescript = False
+            self._script_begin_count = 0
+            self._script_open_begin_index = None
+        return open_begin_index
+
+    def _enforce_state_owner(self) -> None:
+        """Enforce state ownership once per writing transaction ([CON-11]).
+
+        Runs only when armed, holding RESERVED, and inside an open
+        transaction. Rolls back and resets tracker state on refusal or any
+        error inside the check so a caller that swallows the exception and
+        commits writes nothing.
+        """
+        state_dir = self._owner_state_dir
+        if state_dir is None or self._owner_checked_in_txn:
+            return
+        if not self._holds_write_lock or not self.in_transaction:
+            return
+        try:
+            from .state_owner import check_owner
+
+            check_owner(self, state_dir)
+        except BaseException:
+            try:
+                if self._safe_in_transaction():
+                    super().rollback()
+            finally:
+                self._reset_transaction_tracking()
+            raise
+        self._owner_checked_in_txn = True
+
+    def _before_statement_owner_check(self) -> None:
+        """Check pending unverified write transactions before the next statement."""
+        if not self.in_transaction:
+            self._owner_checked_in_txn = False
+            return
+        self._enforce_state_owner()
+
+    def _sync_write_lock_after_error(self, exc: BaseException) -> None:
+        """Enforce ownership if a failing statement left a write transaction open ([SECD-05])."""
+        if not self._safe_in_transaction():
+            self._reset_transaction_tracking()
+            return
+        try:
+            self._enforce_state_owner()
+        except BaseException as check_exc:
+            raise check_exc from exc
 
     def _set_holds_write_lock(self, value: bool) -> None:
         """Single owner for RESERVED-flag transitions and window timing.
@@ -5649,7 +5979,25 @@ class _TrackedConnection(sqlite3.Connection):
         dbname: str | None,
         source: str | None,
     ) -> int:
+        if self._owner_state_dir is not None and _authorizer_denies_state_owner_change(
+            action, arg1, arg2, dbname
+        ):
+            return sqlite3.SQLITE_DENY
         try:
+            # Inside executescript, SQLite commits any prior legacy transaction
+            # before running the script and may end/start transactions within
+            # the script itself. When a new transaction opens while no
+            # transaction is open, end the prior transaction's lock, timing,
+            # and ownership-check bookkeeping so post-script state reflects
+            # only what the script itself left open ([CON-11]).
+            if self._in_executescript and not self.in_transaction:
+                if action == sqlite3.SQLITE_TRANSACTION and arg1 == "BEGIN":
+                    self._reset_transaction_tracking()
+                    self._script_begin_count += 1
+                    self._script_open_begin_index = self._script_begin_count
+                elif action == sqlite3.SQLITE_SAVEPOINT and arg1 == "BEGIN":
+                    self._reset_transaction_tracking()
+                    self._script_open_begin_index = None
             # Only main-file writes set the flag. Schema resolution is
             # action-code specific via :func:`_authorizer_target_schema`.
             # Unqualified pragmas report schema None (treated as main);
@@ -5679,10 +6027,16 @@ class _TrackedConnection(sqlite3.Connection):
         if _begin_takes_write_lock(sql):
             self._set_holds_write_lock(True)
 
-    def _note_begin_write_lock_script(self, sql_script: str) -> None:
-        for part in sql_script.split(";"):
-            if part.strip():
-                self._note_begin_write_lock(part)
+    def _note_begin_write_lock_script(
+        self,
+        sql_script: str,
+        open_begin_index: int | None = None,
+    ) -> None:
+        if not isinstance(sql_script, str) or open_begin_index is None:
+            return
+        begin_stmts = [stmt for stmt in _split_sql_statements(sql_script) if _is_begin_statement(stmt)]
+        if 1 <= open_begin_index <= len(begin_stmts):
+            self._note_begin_write_lock(begin_stmts[open_begin_index - 1])
 
     def _sync_write_lock_after_statement(self) -> None:
         # Dual release mechanism (internal): clears the tracked flag
@@ -5692,28 +6046,60 @@ class _TrackedConnection(sqlite3.Connection):
         # sync never ran. Keep both; removing either alone leaves the
         # remaining pins green and the redundancy invisible.
         if not self.in_transaction:
-            self._set_holds_write_lock(False)
+            self._reset_transaction_tracking()
+            return
+        self._enforce_state_owner()
 
     def execute(self, sql, parameters=()):
         self._note_thread_owner()
+        self._before_statement_owner_check()
         self._refresh_deadline_timeout()
-        result = super().execute(sql, parameters)
+        cur = self.cursor()
+        prev_holds = self._holds_write_lock
+        try:
+            result = sqlite3.Cursor.execute(cur, sql, parameters)
+        except BaseException as exc:
+            if not prev_holds and getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_AUTH:
+                self._set_holds_write_lock(False)
+            self._sync_write_lock_after_error(exc)
+            raise
         self._note_begin_write_lock(sql)
         self._sync_write_lock_after_statement()
         return result
 
     def executemany(self, sql, parameters):
         self._note_thread_owner()
+        self._before_statement_owner_check()
         self._refresh_deadline_timeout()
-        result = super().executemany(sql, parameters)
+        cur = self.cursor()
+        prev_holds = self._holds_write_lock
+        try:
+            result = sqlite3.Cursor.executemany(cur, sql, parameters)
+        except BaseException as exc:
+            if not prev_holds and getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_AUTH:
+                self._set_holds_write_lock(False)
+            self._sync_write_lock_after_error(exc)
+            raise
         self._note_begin_write_lock(sql)
         self._sync_write_lock_after_statement()
         return result
 
     def executescript(self, sql_script):
         self._note_thread_owner()
-        result = super().executescript(sql_script)
-        self._note_begin_write_lock_script(sql_script)
+        self._before_statement_owner_check()
+        cur = self.cursor()
+        prev_script = self._begin_executescript_boundary()
+        try:
+            result = sqlite3.Cursor.executescript(cur, sql_script)
+        except BaseException as exc:
+            open_begin_index = self._end_executescript_boundary(prev_script)
+            if self._safe_in_transaction():
+                self._note_begin_write_lock_script(sql_script, open_begin_index)
+            self._sync_write_lock_after_error(exc)
+            raise
+        open_begin_index = self._end_executescript_boundary(prev_script)
+        if self.in_transaction:
+            self._note_begin_write_lock_script(sql_script, open_begin_index)
         # sqlite3.executescript issues COMMIT around the script; clear when
         # no transaction remains so the flag matches post-script state.
         self._sync_write_lock_after_statement()
@@ -5732,18 +6118,50 @@ class _TrackedConnection(sqlite3.Connection):
 
     def commit(self) -> None:
         self._note_thread_owner()
-        super().commit()
-        self._set_holds_write_lock(False)
+        self._enforce_state_owner()
+        try:
+            super().commit()
+        except BaseException:
+            if not self._safe_in_transaction():
+                self._reset_transaction_tracking()
+            raise
+        self._reset_transaction_tracking()
 
     def rollback(self) -> None:
         self._note_thread_owner()
         super().rollback()
-        self._set_holds_write_lock(False)
+        self._reset_transaction_tracking()
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if exc_type is None and exc_val is None and exc_tb is None:
+            try:
+                self.commit()
+            except BaseException:
+                try:
+                    if self._safe_in_transaction():
+                        self.rollback()
+                    else:
+                        self._reset_transaction_tracking()
+                except BaseException:
+                    self._reset_transaction_tracking()
+                raise
+        else:
+            self.rollback()
+        return False
 
     def cursor(self, factory=None):
         if factory is None:
             factory = _TrackedCursor
-        return super().cursor(factory)
+        cur = super().cursor(factory)
+        if self._owner_state_dir is not None and not isinstance(cur, _TrackedCursor):
+            try:
+                cur.close()
+            except Exception:  # noqa: BLE001 — cleanup must not mask TypeError
+                pass
+            raise TypeError(
+                f"armed _TrackedConnection.cursor() requires a _TrackedCursor factory, got {type(cur).__name__}"
+            )
+        return cur
 
 
 def holds_write_lock(conn: sqlite3.Connection) -> bool:
@@ -7226,13 +7644,16 @@ def _get_db_connection(
     # would still violate [CON-18], which is why registration precedes BEGIN.
     from .db_writer_liveness import db_writer_heartbeat
 
-    db_path = get_runtime_config().db_path
+    config = get_runtime_config()
+    db_path = config.db_path
     if existing_only:
         # Exact authority callers have already selected an existing database.
         # Opening it cannot create a replacement or run bootstrap migrations.
         conn = connect_handoff_db(db_path, deadline=deadline, existing_only=True)
     else:
         conn = _open_db_connection() if deadline is None else _open_db_connection(deadline=deadline)
+    if isinstance(conn, _TrackedConnection):
+        conn._arm_state_owner_gate(config.state_dir)
     label = "handoff_db_connection begin_immediate=1" if begin_immediate else "handoff_db_connection"
     try:
         if existing_only:

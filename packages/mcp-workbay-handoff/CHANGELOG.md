@@ -3,6 +3,17 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.72] — 2026-12-30
+
+### Added
+- Added an owner mark for the database, so that only one host can write the state of a repository after the state has been moved to another host.
+
+### Changed
+- Reused the finished count of stored embeddings while nothing changed, and decoded stored vectors in small portions, so searches need less time and memory.
+- Kept the answer for a checkout with several active tasks short enough to be shown whole, with the names of the tasks in it.
+- Added a worked example and the possible next action to the refusals of review findings that were given wrong fields or a wrong commit, and named the required fields in the descriptions of the writing tools.
+- Synchronized `mcp-workbay-orchestrator>=0.3.76` and `workbay-protocol>=0.3.46` floors for WorkBay `v0.2.11`.
+
 ## [0.3.71] — 2026-12-25
 
 ### Added

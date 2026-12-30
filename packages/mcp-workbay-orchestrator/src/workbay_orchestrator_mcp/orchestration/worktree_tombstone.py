@@ -20,6 +20,7 @@ import time
 import uuid
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -48,6 +49,8 @@ _PERMANENT_REASONS = {
 _TRANSIENT_ATTEMPT_LIMIT = 16
 _TRANSIENT_BACKOFF_BASE_S = 1.0
 _TRANSIENT_BACKOFF_MAX_S = 300.0
+# Why the active replay may not touch a checkout; empty when its pass check allowed it.
+_REPLAY_PASS_REFUSAL: ContextVar[str] = ContextVar("replay_pass_refusal", default="")
 
 
 def _fsync_directory(directory: Path) -> None:
@@ -964,6 +967,57 @@ def _delete_tombstone(
     return False, detail
 
 
+def _permanently_blocked(intent: Mapping[str, Any]) -> bool:
+    """Whether replay only reports this intent's recorded permanent refusal."""
+    blocked = intent.get("blocked_reason")
+    return isinstance(blocked, str) and _is_permanent_reason(blocked) and not _content_block_needs_recheck(intent)
+
+
+def _replay_needs_pass_check(intent: Mapping[str, Any]) -> bool:
+    """Whether replaying this intent could still move or remove a checkout."""
+    if _permanently_blocked(intent):
+        return False
+    try:
+        return any(_entry_exists(Path(str(intent[key]))) for key in ("original_worktree_path", "tombstone_path"))
+    except (OSError, ValueError):
+        return True
+
+
+def _replay_pass_refusal(
+    repo_root: Path, intent: Mapping[str, Any], resources: ExitStack, *, deadline: float | None
+) -> str:
+    """Take the lane's publication lease into ``resources`` and judge its complete pass history.
+
+    Returns ``""`` only when that history, read under the lease, permits removal. The order of the
+    checks is that of a fresh retirement (``lane_retire_sweep._retire_child_operation``). Evidence
+    that cannot be read is a refusal [SECD-05].
+    """
+    remaining = _GIT_TIMEOUT_S if deadline is None else min(_GIT_TIMEOUT_S, deadline - time.monotonic())
+    if remaining <= 0:
+        return "budget_exhausted"
+    custody_refusal = None
+    try:
+        from . import lane_retire_sweep as sweep  # noqa: PLC0415
+
+        task_ref, lane_id = str(intent["task_ref"]), str(intent["lane_id"])
+        reader = sweep._locked_lane_pass_reader(
+            repo_root, task_ref, lane_id, sweep._monotonic() + remaining, resources, inherit_mutation=True
+        )
+        authority = reader.lane_authority(task_ref, lane_id)
+        indexed = reader.lane_records(task_ref, lane_id)
+        custody_refusal = sweep._lane_custody_refusal(indexed)
+        refusal = custody_refusal or sweep._lane_history_refusal(indexed)
+        if refusal is None:
+            refusal = sweep._retire_pass_refusal(sweep._latest_lane_pass_from_index(task_ref, lane_id, indexed))
+        if custody_refusal is None and authority is None:
+            refusal = "retire_pass_authority_unknown"
+    except Exception:  # noqa: BLE001 — an unavailable lease, runtime or history preserves the checkout
+        refusal = custody_refusal or "retire_pass_authority_unknown"
+    if refusal == "retire_pass_authority_unknown" and deadline is not None and time.monotonic() >= deadline:
+        return "budget_exhausted"
+    return refusal or ""
+
+
 def _drain_non_landing(
     repo_root: Path,
     path: Path,
@@ -988,6 +1042,18 @@ def _drain_non_landing(
                 landing_refusal = "tombstone_landing_lock_busy"
             elif acquired is not True:
                 landing_refusal = "tombstone_guard_unavailable"
+
+        # [CON-11] A replay reads the lane's passes under their exclusive publication
+        # lease and keeps it to the end, so no hold can be published before the removal.
+        # Lock order: landing lock, publication lease, journal lock, worker locks.
+        # A direct retirement already runs under its caller's lease.
+        pass_refusal = ""
+        if replay and not landing_refusal:
+            pass_refusal = (
+                _replay_pass_refusal(repo_root, intent, stack, deadline=deadline)
+                if _replay_needs_pass_check(intent)
+                else "retire_pass_authority_unknown"
+            )
 
         # [CON-11] Lock the journal independently of its replaceable JSON inode.
         # Keep the lock outside the intent directory, which a successful drain
@@ -1021,6 +1087,13 @@ def _drain_non_landing(
             k: v for k, v in intent.items() if k not in _INTENT_STATE_FIELDS
         }:
             return "pending", "tombstone_intent_changed"
+        if pass_refusal and _replay_needs_pass_check(current):
+            if current == intent and pass_refusal != "budget_exhausted":
+                _mark_transient(path, current, pass_refusal)
+            return "pending", pass_refusal
+        # Without a pass check, replay may only finish bookkeeping. _drain_one_locked
+        # refuses if a checkout appears at either path before its own probe.
+        stack.callback(_REPLAY_PASS_REFUSAL.reset, _REPLAY_PASS_REFUSAL.set(pass_refusal))
         intent.clear()
         intent.update(current)
         try:
@@ -1135,14 +1208,13 @@ def _drain_one_locked(
     deadline: float | None,
     fence_releases: list[str] | None = None,
 ) -> tuple[str, str]:
-    blocked = intent.get("blocked_reason")
-    if isinstance(blocked, str) and _is_permanent_reason(blocked) and not _content_block_needs_recheck(intent):
+    if _permanently_blocked(intent):
         # This records an earlier effect, not a new attempt. A permanent refusal
         # remains visible on replay without retrying its actuator.
         release = intent.get("reap_fence_release")
         if release in ("not_ours", "release_failed") and fence_releases is not None:
             fence_releases.append(release)
-        return "foreign", blocked
+        return "foreign", intent["blocked_reason"]
     if "close_authority" in intent and not isinstance(intent["close_authority"], dict):
         return "foreign", "tombstone_foreign_identity"
 
@@ -1256,6 +1328,8 @@ def _drain_one_locked(
         return "foreign", "tombstone_foreign_identity"
     original_exists = original.exists()
     tombstone_exists = tombstone.exists()
+    if (original_exists or tombstone_exists) and (pass_refusal := _REPLAY_PASS_REFUSAL.get()):
+        return "pending", pass_refusal
     if original_exists and tombstone_exists:
         return "pending", "tombstone_move_state_ambiguous"
     remaining = _GIT_TIMEOUT_S if deadline is None else min(_GIT_TIMEOUT_S, deadline - time.monotonic())

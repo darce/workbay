@@ -13,19 +13,23 @@ import json
 import math
 import os
 import re
+import selectors
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
 import time
 from collections.abc import Mapping
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
 from workbay_orchestrator_mcp.orchestration.grok_lane_config import resolve_commit_author_identity
+from workbay_orchestrator_mcp.orchestration.wave_scheduler import diff_in_scope, owns_path
 
 _SCHEMA_VERSION = 1
 _IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -51,6 +55,18 @@ _SLICE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.slice$")
 _CPU_WEIGHT_RE = re.compile(r"^[0-9]+$")
 _MEMORY_HIGH_PCT_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?%$")
 _MEMORY_HIGH_SIZE_RE = re.compile(r"^[1-9][0-9]*[KMGT]?$")
+_FAILURE_CATEGORIES = frozenset(
+    {
+        "authentication_error",
+        "unknown_config_field",
+        "configuration_error",
+        "schema_error",
+        "rate_limit",
+        "backend_failed",
+        "stage_io_error",
+        "invalid_backend_verdict",
+    }
+)
 _REASONS = {
     "budget_exhausted",
     "command_failed",
@@ -63,6 +79,7 @@ _REASONS = {
     "test_mutated_tree",
     "invalid_verdict",
     "untracked_files",
+    "out_of_scope",
     "dirty_worktree",
     "invalid_job_state",
     "worker_exception",
@@ -114,7 +131,7 @@ def _safe_identifier(value: object, field: str) -> str:
     return value
 
 
-def _normalise_plan(raw: object, lane_id: str) -> LanePlan:
+def _normalise_plan(raw: object, lane_id: str, *, paths: object = ()) -> LanePlan:
     if not isinstance(raw, Mapping):
         raise ExecutorError("execution_lane_missing")
     expected = {"backend", "model", "effort", "speed", "commands", "timeout_s"}
@@ -129,6 +146,9 @@ def _normalise_plan(raw: object, lane_id: str) -> LanePlan:
         if not isinstance(value, str) or not value.strip() or len(value) > 256:
             raise ExecutorError(f"invalid_execution_{key}")
         values[key] = value.strip()
+
+    if values["backend"] in {"codex", "codex-remote"} and values["speed"] not in {"fast", "standard"}:
+        raise ExecutorError("invalid_execution_speed")
 
     raw_commands = raw.get("commands")
     if not isinstance(raw_commands, Mapping) or set(raw_commands) != set(_STAGES):
@@ -152,7 +172,10 @@ def _normalise_plan(raw: object, lane_id: str) -> LanePlan:
     if not math.isfinite(timeout_s) or timeout_s <= 0 or timeout_s > _MAX_TIMEOUT_S:
         raise ExecutorError("invalid_execution_timeout")
 
+    if not isinstance(paths, (tuple, list)) or any(not isinstance(path, str) or not path for path in paths):
+        raise ExecutorError("invalid_execution_paths")
     normalized = {
+        "paths": sorted(set(paths)),
         "backend": values["backend"],
         "model": values["model"],
         "effort": values["effort"],
@@ -237,13 +260,21 @@ def resolve_wave_slice_properties(env: Mapping[str, str] | None = None) -> dict[
     }
 
 
-def _git(repo: Path, *args: str, timeout: float = 15.0, deadline: float | None = None) -> str:
+def _git(
+    repo: Path,
+    *args: str,
+    timeout: float = 15.0,
+    deadline: float | None = None,
+    strict: bool = False,
+    input_data: bytes | None = None,
+) -> str:
     if deadline is not None:
         timeout = min(timeout, _remaining(deadline))
     try:
         result = subprocess.run(
             ["git", "-C", str(repo), *args],
-            stdin=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL if input_data is None else None,
+            input=input_data,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             timeout=timeout,
@@ -256,8 +287,10 @@ def _git(repo: Path, *args: str, timeout: float = 15.0, deadline: float | None =
         raise ExecutorError("git_command_failed") from exc
     except OSError as exc:
         raise ExecutorError("git_command_failed") from exc
-    if result.returncode != 0:
+    if result.returncode != 0 or (strict and result.stderr):
         raise ExecutorError("git_command_failed")
+    if "-z" in args:
+        return os.fsdecode(result.stdout)
     return result.stdout.decode("utf-8", errors="strict").strip()
 
 
@@ -356,6 +389,25 @@ def _atomic_json(path: Path, value: Mapping[str, Any]) -> None:
             temp.unlink()
         except FileNotFoundError:
             pass
+
+
+def _failure_category(path: Path, code: int) -> str | None:
+    """Accept only bounded, regular launcher receipts matching this exit."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return None
+            raw = stream.read(513)
+        if len(raw) > 512:
+            return None
+        data = json.loads(raw)
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(data, dict) or type(data.get("exit_code")) is not int or data["exit_code"] != code:
+        return None
+    reason = data.get("reason")
+    return reason if isinstance(reason, str) and reason in _FAILURE_CATEGORIES else None
 
 
 def _read_json(path: Path, *, max_bytes: int = _MAX_SPEC_BYTES) -> dict[str, Any]:
@@ -491,10 +543,16 @@ class LaneExecutor:
         raw_lanes = raw_execution.get("lanes")
         if not isinstance(raw_lanes, Mapping) or not raw_lanes or len(raw_lanes) > 256:
             raise ExecutorError("execution_lanes_required")
+        lanes = spec.get("lanes", {})
+        if not isinstance(lanes, Mapping):
+            raise ExecutorError("invalid_execution_paths")
         plans: dict[str, LanePlan] = {}
         for raw_lane_id, raw_plan in raw_lanes.items():
             lane_id = _safe_identifier(raw_lane_id, "lane_id")
-            plans[lane_id] = _normalise_plan(raw_plan, lane_id)
+            lane = lanes.get(lane_id, {})
+            if not isinstance(lane, Mapping):
+                raise ExecutorError("invalid_execution_paths")
+            plans[lane_id] = _normalise_plan(raw_plan, lane_id, paths=lane.get("paths", ()))
         self.plans = MappingProxyType(plans)
         self.state_root = self.git_dir / "workbay-waveexecutor" / "waves" / self.wave
         _mkdir(self.state_root)
@@ -566,8 +624,62 @@ class LaneExecutor:
     def _mark_lost(self, job_dir: Path, state: dict[str, Any], reason: str) -> str:
         return _update_state(job_dir / "state.json", status="lost", terminal_reason=reason, finished_at=time.time())
 
+    supports_lost_collection = True
+
     def collect(self, job: dict[str, Any]) -> dict[str, Any]:
-        return _collect_job(self, job)
+        return _collect_with_salvage(self, job)
+
+    def release_checkouts(self) -> dict[str, str]:
+        """Discard only clean clones whose work is pinned in the wave repository."""
+        outcomes = {}
+        for job_dir in self.jobs_root.iterdir():
+            try:
+                if not stat.S_ISDIR(job_dir.lstat().st_mode):
+                    outcomes[job_dir.name] = "kept"
+                    continue
+                checkout = job_dir / "checkout"
+                releasing = job_dir / ".checkout.releasing"
+                if not (_present(checkout) or _present(releasing)):
+                    continue
+                outcomes[job_dir.name] = "kept"
+                deadline = time.monotonic() + 5
+                with _FileLock(job_dir / "worker.lock", deadline=deadline):
+                    if _present(releasing):
+                        _remove_releasing(releasing)
+                    if _present(checkout):
+                        if not self._can_release(job_dir, deadline) or _present(releasing):
+                            continue
+                        checkout.rename(releasing)
+                        _fsync_dir(job_dir)
+                        _remove_releasing(releasing)
+                    if not (_present(checkout) or _present(releasing)):
+                        outcomes[job_dir.name] = "released"
+            except Exception:
+                outcomes[job_dir.name] = "kept"
+        return outcomes
+
+    def _can_release(self, job_dir: Path, deadline: float) -> bool:
+        checkout = job_dir / "checkout"
+        if (
+            not stat.S_ISDIR(checkout.lstat().st_mode)
+            or not stat.S_ISDIR((checkout / ".git").lstat().st_mode)
+            or not stat.S_ISREG((job_dir / "state.json").lstat().st_mode)
+        ):
+            return False
+        job = self._public_job(_read_json(job_dir / "state.json"))
+        if job["job_id"] != job_dir.name:
+            return False
+        state, _ = self._load_job(job)
+        if state["status"] != "done":
+            return False
+        if state.get("job_unit"):
+            while _unit_state(state["job_unit"], _remaining(deadline)) not in {"inactive", "failed"}:
+                time.sleep(min(0.1, _remaining(deadline)))
+        if not _pinned_receipt(self, state):
+            return False
+        tip = state["candidate_tip"]
+        _git(self.repo, "--no-replace-objects", "rev-list", "--objects", f"{state['base_sha']}..{tip}", strict=True)
+        return _plain_clone(self.repo, checkout, tip, state["base_sha"])
 
     def gate(self, repo: str | os.PathLike[str], lane_id: str, tip: str) -> dict[str, Any]:
         return _validate_gate_evidence(self, repo, lane_id, tip)
@@ -689,6 +801,16 @@ def _submit_job(executor: LaneExecutor, wave: str, lane_id: str, attempt: int) -
         if job_dir.exists():
             raise ExecutorError("orphaned_job_intent")
         base_sha = _base_for_wave(executor.repo, executor.wave, executor.object_length, deadline=admission_deadline)
+        # Shared clones borrow this history even if the wave branch is reset.
+        _git(
+            executor.repo,
+            "-c",
+            "core.fsync=reference",
+            "update-ref",
+            f"refs/workbay/checkout-bases/{base_sha}",
+            base_sha,
+            deadline=admission_deadline,
+        )
         branch = f"lane/{safe_lane_id}"
         checkout = job_dir / "checkout"
         state: dict[str, Any] = {
@@ -862,22 +984,26 @@ def _job_status(executor: LaneExecutor, job: dict[str, Any]) -> str:
     if latest.get("job_unit"):
         # Type=exec acknowledges env(1); Python may not have published its
         # process identity yet. The manager owns that startup interval.
-        try:
-            active = subprocess.run(
-                ["systemctl", "--user", "show", latest["job_unit"], "--property=ActiveState", "--value"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-                env=_clean_env(),
-                check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise ExecutorError("systemd_job_status_unavailable") from exc
-        if active.returncode:
-            raise ExecutorError("systemd_job_status_unavailable")
-        if active.stdout.strip() in {"active", "activating", "reloading"}:
+        if _unit_state(latest["job_unit"], 5) in {"active", "activating", "reloading"}:
             return "running"
     return executor._mark_lost(job_dir, latest, "worker_identity_missing")
+
+
+def _unit_state(unit: str, timeout: float) -> str:
+    try:
+        active = subprocess.run(
+            ["systemctl", "--user", "show", unit, "--property=ActiveState", "--value"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=_clean_env(),
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ExecutorError("systemd_job_status_unavailable") from exc
+    if active.returncode:
+        raise ExecutorError("systemd_job_status_unavailable")
+    return active.stdout.strip()
 
 
 def _fetch_candidate(repo: Path, checkout: Path, tip: str, *, timeout_s: float = 30) -> str:
@@ -897,9 +1023,17 @@ def _fetch_candidate(repo: Path, checkout: Path, tip: str, *, timeout_s: float =
         }
         with subprocess.Popen(
             [
-                "git", "-C", str(repo),
-                "-c", "fetch.unpackLimit=1", "-c", "transfer.unpackLimit=1",
-                "fetch", "--no-tags", str(checkout), tip,
+                "git",
+                "-C",
+                str(repo),
+                "-c",
+                "fetch.unpackLimit=1",
+                "-c",
+                "transfer.unpackLimit=1",
+                "fetch",
+                "--no-tags",
+                str(checkout),
+                tip,
             ],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
@@ -931,16 +1065,213 @@ def _fetch_candidate(repo: Path, checkout: Path, tip: str, *, timeout_s: float =
             for pack in packs:
                 # Git readers discover a pack by its index, so install it last.
                 for suffix in (".pack", ".rev", ".idx"):
+                    if suffix == ".idx":
+                        _fsync_dir(destination)
                     source = pack.with_suffix(suffix)
                     target = destination / source.name
-                    if source.exists() and not target.exists():
+                    existing = target.exists()
+                    if suffix == ".rev" and not existing and not source.exists():
+                        continue
+                    with (target if existing else source).open("rb") as stream:
+                        os.fsync(stream.fileno())
+                    if not existing:
                         os.replace(source, target)
+            _fsync_dir(destination)
         return "ok"
     except (OSError, ExecutorError):
         return "local_fetch_failed"
     finally:
         if scratch is not None:
             shutil.rmtree(scratch, ignore_errors=True)
+
+
+def _readable_git_entries(path: Path, *, optional: bool = True) -> bool:
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        # A repository can have no reflogs or only packed refs.
+        return optional
+    if stat.S_ISDIR(mode):
+        return all(_readable_git_entries(child, optional=False) for child in path.iterdir())
+    return stat.S_ISREG(mode) and os.access(path, os.R_OK)
+
+
+def _present(path: Path) -> bool:
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _remove_releasing(path: Path) -> None:
+    if not stat.S_ISDIR(path.lstat().st_mode):
+        raise ExecutorError("invalid_release_directory")
+    # fwalk opens real directories without following symlinks, including ignored ones.
+    for _, _, _, fd in os.fwalk(path, follow_symlinks=False):
+        mode = os.fstat(fd).st_mode
+        if mode & stat.S_IRWXU != stat.S_IRWXU:
+            os.fchmod(fd, stat.S_IMODE(mode) | stat.S_IRWXU)
+    shutil.rmtree(path)
+
+
+def _nested_git(path: Path, root: Path) -> bool:
+    with os.scandir(path) as entries:
+        for entry in entries:
+            if entry.name == ".git" and path != root:
+                return True
+            if entry.is_dir(follow_symlinks=False) and _nested_git(Path(entry.path), root):
+                return True
+    return False
+
+
+def _plain_clone(repo: Path, checkout: Path, tip: str, base: str) -> bool:
+    git_dir = checkout / ".git"
+    allowed = {
+        "HEAD",
+        "config",
+        "description",
+        "index",
+        "packed-refs",
+        "COMMIT_EDITMSG",
+        "refs",
+        "logs",
+        "objects",
+        "hooks",
+        "info",
+        "branches",
+    }
+    if any(entry.name not in allowed for entry in git_dir.iterdir()):
+        return False
+    if _gitdir(checkout) != git_dir or _nested_git(checkout, checkout):
+        return False
+    if _head(checkout) != tip or _status(checkout, strict=True):
+        return False
+    files = _git(checkout, "ls-files", "-v", "-z", strict=True)
+    if any(not item.startswith("H ") for item in files.split("\0") if item):
+        return False
+    # Git can silently skip unreadable loose refs or reflogs.
+    if not all(_readable_git_entries(git_dir / name) for name in ("refs", "logs")):
+        return False
+    refs = ("--no-replace-objects", "for-each-ref", "--format=%(objecttype) %(refname) %(objectname)")
+    noncommits = {line for line in _git(checkout, *refs, strict=True).split("\n") if not line.startswith("commit ")}
+    if noncommits and not noncommits.issubset(_git(repo, *refs, strict=True).split("\n")):
+        return False
+    # A reset can leave the only copy of a commit in a reflog.
+    extra = _git(
+        checkout,
+        "--no-replace-objects",
+        "rev-list",
+        "--all",
+        "--reflog",
+        "--not",
+        tip,
+        base,
+        strict=True,
+    )
+    return not extra or not _git(
+        repo,
+        "--no-replace-objects",
+        "rev-list",
+        "--stdin",
+        "--not",
+        "--all",
+        input_data=(extra + "\n").encode("ascii"),
+        strict=True,
+    )
+
+
+def _collection_ref(state: Mapping[str, Any]) -> str:
+    return f"refs/workbay-lanes/{state['wave']}/{state['lane_id']}/{state['job_id']}"
+
+
+def _pinned_receipt(executor: LaneExecutor, state: Mapping[str, Any]) -> bool:
+    receipt = state.get("collected")
+    tip = state.get("candidate_tip")
+    ref = _collection_ref(state)
+    if (
+        not _full_oid(tip, executor.object_length)
+        or not isinstance(state.get("pipeline_ok"), bool)
+        or not isinstance(receipt, dict)
+        or receipt.get("tip") != tip
+        or receipt.get("local_ref") != ref
+        or receipt.get("branch") != state["branch"]
+        or receipt.get("plan_digest") != state["plan_digest"]
+        or not _full_oid(state.get("tree"), executor.object_length)
+        or receipt.get("tree") != state.get("tree")
+        or receipt.get("pipeline_ok") is not state.get("pipeline_ok")
+    ):
+        return False
+    try:
+        repo = executor.repo
+        direct = _git(
+            repo,
+            "--no-replace-objects",
+            "for-each-ref",
+            "--format=%(refname) %(objecttype) %(objectname):%(symref)",
+            ref,
+            strict=True,
+        )
+        if direct != f"{ref} commit {tip}:":
+            return False
+        if _git(repo, "--no-replace-objects", "rev-parse", "--verify", f"{tip}^{{tree}}", strict=True) != state["tree"]:
+            return False
+        _git(repo, "--no-replace-objects", "merge-base", "--is-ancestor", state["base_sha"], tip, strict=True)
+        return True
+    except ExecutorError:
+        return False
+
+
+def _collection_detail(state: Mapping[str, Any]) -> str:
+    if state.get("pipeline_ok") is True:
+        return "ok"
+    detail = str(state.get("terminal_reason") or "pipeline_failed")
+    if detail == "implement_failed":
+        stage = state["stages"].get("implement", {})
+        code = stage.get("exit_code")
+        category = stage.get("category")
+        if type(code) is int and code:
+            label = f"{category} " if isinstance(category, str) and category in _FAILURE_CATEGORIES else ""
+            detail = f"implement_failed: {label}exit_{code}"
+    return detail
+
+
+def _collect_with_salvage(executor: LaneExecutor, job: dict[str, Any]) -> dict[str, Any]:
+    result = _collect_job(executor, job)
+    if result["ok"]:
+        return result
+    try:
+        from . import wave_salvage
+
+        state, directory = executor._load_job(job)
+        if state["status"] not in {"done", "lost"}:
+            return result
+        # A broken pin after successful collection and release is a receipt
+        # validation failure. There is no longer a job checkout to save.
+        receipt = state.get("collected")
+        if (
+            isinstance(receipt, dict)
+            and receipt.get("pipeline_ok") is True
+            and not _present(directory / "checkout")
+        ):
+            return result
+        try:
+            with ExitStack() as locks:
+                wave_salvage._lock(locks, directory / "state.lock")
+                wave_salvage._lock(locks, directory / "worker.lock")
+                state, _ = executor._load_job(job)
+                if state["status"] not in {"done", "lost"}:
+                    return result
+                save = wave_salvage.salvage_job(executor.repo, executor.wave, state["job_id"])
+        except wave_salvage.SalvageRefused as exc:
+            save = {"state": "refused", "reason": exc.reason}
+        fields = {key: save[key] for key in ("state", "ref", "tip", "reason") if save.get(key) is not None}
+        if "state" not in fields or not all(isinstance(value, str) and value for value in fields.values()):
+            raise ValueError("invalid salvage result")
+        result["salvage"] = fields
+    except Exception:
+        result["salvage"] = {"state": "refused", "reason": "salvage_error"}
+    return result
 
 
 def _collect_job(executor: LaneExecutor, job: dict[str, Any]) -> dict[str, Any]:
@@ -955,7 +1286,7 @@ def _collect_job(executor: LaneExecutor, job: dict[str, Any]) -> dict[str, Any]:
             **_evidence_fields(state),
         }
     # status() may update process evidence; reload the durable terminal row.
-    state = _read_json(job_dir / "state.json")
+    state, job_dir = executor._load_job(job)
     tip = state.get("candidate_tip")
     result = {
         "ok": False,
@@ -966,28 +1297,42 @@ def _collect_job(executor: LaneExecutor, job: dict[str, Any]) -> dict[str, Any]:
     checkout = job_dir / "checkout"
     if isinstance(tip, str) and _full_oid(tip, executor.object_length) and checkout.is_dir():
         branch_ref = f"refs/heads/{state['branch']}"
-        checkout_branch = _git(checkout, "rev-parse", "--verify", f"{branch_ref}^{{commit}}")
+        try:
+            checkout_branch = _git(checkout, "rev-parse", "--verify", f"{branch_ref}^{{commit}}")
+        except ExecutorError:
+            if state.get("pipeline_ok") is not True:
+                return {**result, "detail": str(state.get("terminal_reason") or "candidate_ref_missing")}
+            return {**result, "detail": "candidate_ref_mismatch"}
         if checkout_branch != tip:
             return {**result, "detail": "candidate_ref_mismatch"}
         fetch = _fetch_candidate(executor.repo, checkout, tip)
         if fetch != "ok":
             return {**result, "detail": fetch}
-        fetched = _git(executor.repo, "rev-parse", "--verify", f"{tip}^{{commit}}")
+        try:
+            fetched = _git(executor.repo, "rev-parse", "--verify", f"{tip}^{{commit}}")
+        except ExecutorError:
+            return {**result, "detail": "fetched_tip_mismatch"}
         if fetched != tip:
             return {**result, "detail": "fetched_tip_mismatch"}
-        ancestry = subprocess.run(
-            ["git", "-C", str(executor.repo), "merge-base", "--is-ancestor", state["base_sha"], tip],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=15,
-            check=False,
-            env={**_clean_env(), "GIT_OPTIONAL_LOCKS": "0"},
-        )
+        try:
+            ancestry = subprocess.run(
+                ["git", "-C", str(executor.repo), "merge-base", "--is-ancestor", state["base_sha"], tip],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=15,
+                check=False,
+                env={**_clean_env(), "GIT_OPTIONAL_LOCKS": "0"},
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            return {**result, "detail": "candidate_ancestry_check_failed"}
         if ancestry.returncode != 0:
             return {**result, "detail": "candidate_not_based_on_wave"}
-        local_ref = f"refs/workbay-lanes/{state['wave']}/{state['lane_id']}/{state['job_id']}"
-        _git(executor.repo, "update-ref", local_ref, tip)
+        local_ref = _collection_ref(state)
+        try:
+            _git(executor.repo, "-c", "core.fsync=reference", "update-ref", local_ref, tip)
+        except ExecutorError:
+            return {**result, "detail": "local_ref_update_failed"}
         collected = {
             "tip": tip,
             "branch": state["branch"],
@@ -998,9 +1343,11 @@ def _collect_job(executor: LaneExecutor, job: dict[str, Any]) -> dict[str, Any]:
             "collected_at": time.time(),
         }
         _update_state(job_dir / "state.json", collected=collected)
-        detail = "ok" if state.get("pipeline_ok") is True else str(state.get("terminal_reason") or "pipeline_failed")
-        return {**result, "ok": state.get("pipeline_ok") is True, "detail": detail}
-    return {**result, "detail": str(state.get("terminal_reason") or "candidate_missing")}
+    elif checkout.is_symlink() or checkout.exists() or not _pinned_receipt(executor, state):
+        if state.get("collected") is not None:
+            return {**result, "detail": "candidate_missing"}
+        return {**result, "detail": str(state.get("terminal_reason") or "candidate_missing")}
+    return {**result, "ok": state.get("pipeline_ok") is True, "detail": _collection_detail(state)}
 
 
 def _validate_gate_evidence(
@@ -1042,7 +1389,7 @@ def _validate_gate_evidence(
                 continue
             if collected.get("plan_digest") != state["plan_digest"] or collected.get("tree") != state.get("tree"):
                 continue
-            expected_ref = f"refs/workbay-lanes/{state['wave']}/{state['lane_id']}/{state['job_id']}"
+            expected_ref = _collection_ref(state)
             if collected.get("branch") != state["branch"] or collected.get("local_ref") != expected_ref:
                 continue
             stages = state.get("stages")
@@ -1089,6 +1436,7 @@ def _validate_gate_evidence(
                 env=_clean_env(),
             )
             if ancestry.returncode == 0:
+                _check_diff(gate_repo, set(state["plan"]["paths"]), state["base_sha"], tip)
                 if tip == state["base_sha"] and not _plan.allow_noop:
                     return {"ok": False, "detail": "no_change"}
                 return {"ok": True, "reason": "exact_tip_receipt"}
@@ -1193,6 +1541,20 @@ def _evidence_fields(result: Mapping[str, Any]) -> dict[str, Any]:
     return {"evidence": evidence} if evidence else {}
 
 
+def _trim_verdict_text(record: object, key: str, limit: int) -> None:
+    if not isinstance(record, dict):
+        return
+    text = record.get(key)
+    if isinstance(text, str) and len(text) > limit:
+        # Reject invalid Unicode even in the part that would be discarded.
+        try:
+            text.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ExecutorError("invalid_verdict") from exc
+        marker = "... [truncated]"
+        record[key] = text[: limit - len(marker)] + marker
+
+
 def _read_verdict(path: Path, state: Mapping[str, Any], stage: str) -> dict[str, Any]:
     try:
         receipt = _read_json(path, max_bytes=_MAX_RESULT_BYTES)
@@ -1210,14 +1572,21 @@ def _read_verdict(path: Path, state: Mapping[str, Any], stage: str) -> dict[str,
         raise ExecutorError("invalid_verdict")
     if "findings" in receipt:
         findings = receipt["findings"]
-        if (
-            not isinstance(findings, list)
-            or len(findings) > _MAX_VERDICT_FINDINGS
-            or any(not _valid_finding(finding) for finding in findings)
-        ):
+        if not isinstance(findings, list) or len(findings) > _MAX_VERDICT_FINDINGS:
             raise ExecutorError("invalid_verdict")
-    if "test_summary" in receipt and not _valid_test_summary(receipt["test_summary"]):
-        raise ExecutorError("invalid_verdict")
+        for finding in findings:
+            _trim_verdict_text(finding, "description", 512)
+            _trim_verdict_text(finding, "fix", 512)
+            if not _valid_finding(finding):
+                raise ExecutorError("invalid_verdict")
+        if stage == "review" and any(finding["severity"] == "high" for finding in findings):
+            receipt["ok"] = False
+    if "test_summary" in receipt:
+        summary = receipt["test_summary"]
+        _trim_verdict_text(summary, "command", 256)
+        _trim_verdict_text(summary, "summary", 512)
+        if not _valid_test_summary(summary):
+            raise ExecutorError("invalid_verdict")
     return receipt
 
 
@@ -1225,18 +1594,51 @@ def _tree(repo: Path, *, deadline: float | None = None) -> str:
     return _git(repo, "rev-parse", "--verify", "HEAD^{tree}", deadline=deadline)
 
 
-def _status(repo: Path, *, deadline: float | None = None) -> tuple[str, ...]:
-    raw = _git(repo, "status", "--porcelain=v1", "--untracked-files=all", deadline=deadline)
+def _status(repo: Path, *, deadline: float | None = None, strict: bool = False) -> tuple[str, ...]:
+    raw = _git(
+        repo,
+        "status",
+        "--porcelain=v1",
+        "--untracked-files=all",
+        "--ignore-submodules=none",
+        deadline=deadline,
+        strict=strict,
+    )
     return tuple(line for line in raw.splitlines() if line)
 
 
+def _check_diff(repo: Path, allowed: set[str], *revisions: str, deadline: float | None = None) -> None:
+    # Disable rename detection to check both the removed and added paths.
+    raw = _git(repo, "diff", "--no-renames", "--raw", "-z", *revisions, "--", deadline=deadline)
+    if not diff_in_scope(raw, allowed):
+        raise ExecutorError("out_of_scope")
+
+
 def _commit_tracked_changes(repo: Path, state: dict[str, Any], *, deadline: float) -> str:
-    rows = _status(repo, deadline=deadline)
-    untracked = [row for row in rows if row.startswith("??")]
-    if untracked:
-        raise ExecutorError("untracked_files")
-    if rows:
+    allowed = set(state["plan"]["paths"])
+    base = state["base_sha"]
+    # Check each layer separately so a worktree revert cannot mask a staged
+    # edit, or an index revert hide an already committed change.
+    _check_diff(repo, allowed, base, "HEAD", deadline=deadline)
+    _check_diff(repo, allowed, "--cached", deadline=deadline)
+    _check_diff(repo, allowed, deadline=deadline)
+    raw = _git(repo, "ls-files", "--others", "--exclude-standard", "-z", deadline=deadline)
+    untracked = [path for path in raw.split("\0") if path]
+    for path in untracked:
+        candidate = repo / path
+        if not any(owns_path(pattern, path) for pattern in allowed):
+            raise ExecutorError("out_of_scope")
+        if (
+            any((repo / parent).is_symlink() for parent in Path(path).parents)
+            or candidate.is_symlink()
+            or not candidate.is_file()
+        ):
+            raise ExecutorError("untracked_files")
+    if _status(repo, deadline=deadline):
+        if untracked:
+            _git(repo, "--literal-pathspecs", "add", "--", *untracked, deadline=deadline)
         _git(repo, "add", "-u", deadline=deadline)
+        _check_diff(repo, allowed, "--cached", deadline=deadline)
         try:
             staged = subprocess.run(
                 ["git", "-C", str(repo), "diff", "--cached", "--quiet"],
@@ -1280,6 +1682,7 @@ def _commit_tracked_changes(repo: Path, state: dict[str, Any], *, deadline: floa
     if _status(repo, deadline=deadline):
         raise ExecutorError("dirty_worktree")
     tip = _head(repo, deadline=deadline)
+    _check_diff(repo, allowed, base, tip, deadline=deadline)
     state["candidate_tip"] = tip
     state["tree"] = _tree(repo, deadline=deadline)
     return tip
@@ -1312,25 +1715,119 @@ def _run_command(
     try:
         return process.wait(timeout=remaining), False
     except subprocess.TimeoutExpired:
-        start = _proc_start_identity(process.pid)
-        if start is not None and _proc_start_identity(process.pid) == start:
+        _terminate_command_group(process)
+        return 124, True
+
+
+def _terminate_command_group(process: subprocess.Popen[bytes]) -> None:
+    start = _proc_start_identity(process.pid)
+    if start is not None and _proc_start_identity(process.pid) == start:
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        # Keep the exited group leader unreaped during the grace period so
+        # its PID cannot be recycled before the second identity check.
+        time.sleep(0.25)
+        if _proc_start_identity(process.pid) == start:
             try:
-                os.killpg(process.pid, signal.SIGTERM)
+                os.killpg(process.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-            # Keep the exited group leader unreaped during the grace period so
-            # its PID cannot be recycled before the second identity check.
-            time.sleep(0.25)
-            if _proc_start_identity(process.pid) == start:
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+        try:
+            process.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def _run_command_tail(
+    argv: tuple[str, ...],
+    *,
+    cwd: Path,
+    env: Mapping[str, str],
+    deadline: float,
+    max_capture_bytes: int = 4096,
+) -> tuple[int, bool, bytes]:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return 124, True, b""
+    try:
+        process = subprocess.Popen(
+            list(argv),
+            cwd=cwd,
+            env=dict(env),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            close_fds=True,
+            start_new_session=True,
+        )
+    except OSError:
+        return 127, False, b""
+
+    buf = bytearray()
+    assert process.stdout is not None
+    with process.stdout, selectors.DefaultSelector() as selector:
+        fd = process.stdout.fileno()
+        os.set_blocking(fd, False)
+        selector.register(fd, selectors.EVENT_READ)
+        while (remaining := deadline - time.monotonic()) > 0:
+            if not selector.select(timeout=min(0.05, remaining)):
+                # A descendant may still hold the pipe after the leader exits.
+                if process.poll() is not None:
+                    return process.returncode, False, bytes(buf)
+                continue
             try:
-                process.wait(timeout=1.0)
-            except subprocess.TimeoutExpired:
-                pass
-        return 124, True
+                chunk = os.read(fd, 4096)
+            except BlockingIOError:
+                continue
+            if not chunk:
+                break
+            if max_capture_bytes > 0:
+                buf.extend(chunk)
+                if len(buf) > max_capture_bytes:
+                    del buf[:-max_capture_bytes]
+        try:
+            return process.wait(timeout=max(0.0, deadline - time.monotonic())), False, bytes(buf)
+        except subprocess.TimeoutExpired:
+            _terminate_command_group(process)
+            return 124, True, bytes(buf)
+
+
+def _sanitize_output_tail(raw: bytes, *, checkout: Path, state_dir: Path, max_bytes: int = 512) -> str:
+    if max_bytes <= 0:
+        return ""
+    tail = raw.decode("utf-8", errors="replace")
+    tail = re.sub(
+        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)",
+        "[REDACTED]",
+        tail,
+        flags=re.DOTALL,
+    )
+    tail = re.sub(r"(?i)\b(?:Bearer|Basic)\s+[^\s'\",;]+", "[REDACTED]", tail)
+    tail = re.sub(r"([A-Za-z][A-Za-z0-9+.-]*://)[^\s/?#'\"\\]+@", r"\1[REDACTED]@", tail)
+    tail = re.sub(
+        r"(?i)['\"]?((?:\w+[_-])?(?:api[_-]?key|access[_-]?key|secret(?:[_-]?key)?|token|password|passwd|authorization|cookie))"
+        r"['\"]?\s*[:=]\s*(?:"
+        r'"(?:\\[^\r\n]|[^"\\\r\n]|\\(?=[\r\n]|\Z))*(?:"|\Z|(?=[\r\n]))'
+        r"|'(?:\\[^\r\n]|[^'\\\r\n]|\\(?=[\r\n]|\Z))*(?:'|\Z|(?=[\r\n]))"
+        r"|[^\s'\",;]+)",
+        r"\1=[REDACTED]",
+        tail,
+    )
+    tail = re.sub(
+        r"sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{8,}|xox[baprs]-[A-Za-z0-9-]{8,}|AKIA[0-9A-Z]{16}",
+        "[REDACTED]",
+        tail,
+    )
+    for path, label in ((checkout, "<checkout>"), (state_dir, "<state>")):
+        tail = tail.replace(str(path), label).replace(str(path.resolve()), label)
+    home = os.path.expanduser("~")
+    if home and home != "/":
+        tail = tail.replace(home, "<home>")
+    tail = re.sub(r"/(?:Users|home)/[^/\s]+", "<home>", tail)
+    tail = "".join(c if c.isprintable() or c in "\n\t" else " " for c in tail).strip()
+    return tail.encode("utf-8")[-max_bytes:].decode("utf-8", errors="ignore").strip()
 
 
 def _update_state(path: Path, **changes: Any) -> str:
@@ -1361,6 +1858,7 @@ def _set_state(state_path: Path, state: dict[str, Any], **changes: Any) -> None:
 
 def _stage_env(state: Mapping[str, Any], result_path: Path, stage: str, plan: Mapping[str, Any]) -> dict[str, str]:
     env = _clean_env()
+    env.pop("WORKBAY_WAVE_REVIEW_FINDINGS", None)
     env.update(
         {
             "WORKBAY_WAVE_RESULT_PATH": str(result_path),
@@ -1385,6 +1883,7 @@ def _run_worker(repo_arg: str, wave: str, job_id: str, plan_digest: str) -> int:
     job_dir = git_dir / "workbay-waveexecutor" / "waves" / wave / "jobs" / job_id
     state_path = job_dir / "state.json"
     lock = _FileLock(job_dir / "worker.lock")
+    checkout_ready = False
     try:
         state = _read_json(state_path)
         if state.get("job_id") != job_id or state.get("wave") != wave or state.get("plan_digest") != plan_digest:
@@ -1406,11 +1905,11 @@ def _run_worker(repo_arg: str, wave: str, job_id: str, plan_digest: str) -> int:
         checkout = job_dir / "checkout"
         try:
             clone = subprocess.run(
-                ["git", "clone", "--no-hardlinks", "--no-checkout", str(repo), str(checkout)],
+                ["git", "clone", "--shared", "--no-checkout", "--no-tags", str(repo), str(checkout)],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                timeout=min(30.0, _remaining(deadline)),
+                timeout=min(120.0, _remaining(deadline)),
                 check=False,
                 env=_clean_env(),
             )
@@ -1421,14 +1920,19 @@ def _run_worker(repo_arg: str, wave: str, job_id: str, plan_digest: str) -> int:
         _git(checkout, "remote", "remove", "origin", deadline=deadline)
         if _git(checkout, "remote", deadline=deadline):
             raise ExecutorError("clone_remotes_present")
-        _git(checkout, "checkout", "--detach", state["base_sha"], deadline=deadline)
-        _git(checkout, "switch", "-c", state["branch"], deadline=deadline)
+        _git(checkout, "checkout", "--detach", state["base_sha"], timeout=120.0, deadline=deadline)
+        # Removing origin leaves the local branch created from the source HEAD.
+        for ref in _git(checkout, "for-each-ref", "--format=%(refname)", deadline=deadline).splitlines():
+            _git(checkout, "update-ref", "-d", ref, deadline=deadline)
+        _git(checkout, "switch", "-c", state["branch"], timeout=120.0, deadline=deadline)
+        checkout_ready = True
         author_name, author_email = resolve_commit_author_identity("Workbay Wave Executor", "wave-executor@localhost")
         _git(checkout, "config", "user.name", author_name, deadline=deadline)
         _git(checkout, "config", "user.email", author_email, deadline=deadline)
         _git(checkout, "config", "core.hooksPath", os.devnull, deadline=deadline)
-        # Output is discarded instead of persisted, making log retention
-        # exactly zero bytes while keeping verdict files separately bounded.
+        # Implement/review/fix send stdout and stderr to /dev/null (zero bytes retained).
+        # Tests stream into a bounded in-memory buffer without disk or tmpfs logs.
+        # Only failures retain a redacted output_tail of at most 512 bytes.
         log_fd = os.open(os.devnull, os.O_WRONLY)
         stage_number = 0
         test_results: list[dict[str, Any]] = []
@@ -1449,20 +1953,22 @@ def _run_worker(repo_arg: str, wave: str, job_id: str, plan_digest: str) -> int:
                 nonlocal stage_number
                 stage_number += 1
                 result_path = job_dir / f"result-{stage}.json"
-                try:
-                    result_path.unlink()
-                except FileNotFoundError:
-                    pass
+                error_path = result_path.with_name(result_path.name + ".error.json")
+                result_path.unlink(missing_ok=True)
+                error_path.unlink(missing_ok=True)
                 _remaining(deadline)
                 started = time.time()
                 stage_receipt = {"stage": stage, "started_at": started, "attempt": stage_number}
                 state["current_stage"] = stage
                 state.setdefault("stage_attempts", []).append(stage_receipt)
                 _write_worker_state(state_path, state)
+                stage_env = _stage_env(state, result_path, stage, plan)
+                if stage == "fix":
+                    stage_env["WORKBAY_WAVE_REVIEW_FINDINGS"] = _canonical(review_findings)
                 rc, timed_out = _run_command(
                     tuple(plan["commands"][stage]),
                     cwd=checkout,
-                    env=_stage_env(state, result_path, stage, plan),
+                    env=stage_env,
                     log_fd=log_fd,
                     deadline=deadline,
                 )
@@ -1488,6 +1994,17 @@ def _run_worker(repo_arg: str, wave: str, job_id: str, plan_digest: str) -> int:
                     state.setdefault("stages", {}).setdefault("reviews", []).append(receipt)
                 else:
                     state.setdefault("stages", {})[stage] = receipt
+                if timed_out:
+                    receipt["failure_reason"] = "budget_exhausted"
+                elif rc != 0:
+                    receipt["failure_reason"] = "command_failed"
+                    category = _failure_category(error_path, rc)
+                    if category:
+                        receipt["category"] = category
+                elif verdict is None:
+                    receipt["failure_reason"] = "invalid_verdict"
+                elif verdict["ok"] is False:
+                    receipt["failure_reason"] = "negative_verdict"
                 if rc == 0 and verdict is not None:
                     if stage == "review":
                         review_findings.extend(verdict.get("findings", []))
@@ -1497,8 +2014,10 @@ def _run_worker(repo_arg: str, wave: str, job_id: str, plan_digest: str) -> int:
                 _write_worker_state(state_path, state)
                 if timed_out:
                     raise ExecutorError("budget_exhausted", status_code=429)
-                if rc != 0 or verdict is None:
-                    raise ExecutorError("invalid_verdict" if verdict is None else "command_failed")
+                if rc != 0:
+                    raise ExecutorError("command_failed")
+                if verdict is None:
+                    raise ExecutorError("invalid_verdict")
                 return verdict, rc, False
 
             try:
@@ -1511,7 +2030,7 @@ def _run_worker(repo_arg: str, wave: str, job_id: str, plan_digest: str) -> int:
                 try:
                     _commit_tracked_changes(checkout, state, deadline=deadline)
                 except ExecutorError as content_exc:
-                    if content_exc.reason == "untracked_files":
+                    if content_exc.reason in {"out_of_scope", "untracked_files", "budget_exhausted"}:
                         raise
                 raise ExecutorError("implement_failed") from exc
             tip = _commit_tracked_changes(checkout, state, deadline=deadline)
@@ -1560,13 +2079,15 @@ def _run_worker(repo_arg: str, wave: str, job_id: str, plan_digest: str) -> int:
             state["stage_attempts"].append({"stage": "test", "started_at": test_started, "attempt": stage_number + 1})
             _write_worker_state(state_path, state)
             test_cmd = tuple(plan["commands"]["test"])
-            test_rc, test_timeout = _run_command(
+            test_rc, test_timeout, raw_tail = _run_command_tail(
                 test_cmd,
                 cwd=checkout,
                 env=_stage_env(state, result_path, "test", plan),
-                log_fd=log_fd,
                 deadline=deadline,
             )
+            output_tail = ""
+            if test_rc != 0:
+                output_tail = _sanitize_output_tail(raw_tail, checkout=checkout, state_dir=job_dir)
             test_finished = time.time()
             # Retain the executor-observed result ahead of reported summaries.
             test_results.insert(
@@ -1588,6 +2109,8 @@ def _run_worker(repo_arg: str, wave: str, job_id: str, plan_digest: str) -> int:
                 "started_at": test_started,
                 "finished_at": test_finished,
             }
+            if output_tail:
+                state["stages"]["test"]["output_tail"] = output_tail
             state["candidate_tip"] = tip
             state["tree"] = tree
             _write_worker_state(state_path, state)
@@ -1613,7 +2136,7 @@ def _run_worker(repo_arg: str, wave: str, job_id: str, plan_digest: str) -> int:
         try:
             state = _read_json(state_path)
             checkout = job_dir / "checkout"
-            if checkout.is_dir():
+            if checkout_ready and checkout.is_dir():
                 try:
                     state["candidate_tip"] = _head(checkout)
                     state["tree"] = _tree(checkout)

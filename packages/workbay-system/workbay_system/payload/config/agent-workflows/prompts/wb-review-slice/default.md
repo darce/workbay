@@ -43,6 +43,12 @@ passes at the candidate tip, reject an empty patch or a diff with no test-file
 change, and record a finding when the reviewer family is not independent from
 the producer family.
 
+## Sandbox & Read Budget
+
+Remote review sandboxes may be **history-stripped**. When Git history is absent,
+use the supplied diff and checked-out files. Enforce a **read-budget ceiling**
+by reading only changed files and directly referenced contracts.
+
 ## Your scope
 
 - **Your task_ref**: `{{reviewer_task_ref}}` — the coordinator has already
@@ -92,6 +98,8 @@ Related context for the slice under review (slice-anchored, bounded):
    `review_findings(operation="list")`.
 
 ## What NOT to do
+
+- Do not write or copy finding bodies into Markdown (`.md`) files. Record every finding only via `review_findings`.
 
 - Do not write findings under the coordinator `task_ref`. The coordinator
   merges reviewer findings via `review_findings(operation="merge",

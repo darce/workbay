@@ -21,7 +21,15 @@ Author: `{{MODEL_IDENTITY}}`
 
 ## Required Tests
 
+Pass the explicit workspace Python interpreter (`.venv/bin/python`) in `--test-cmd`.
+
 {{TEST_COMMANDS}}
+
+## Forbidden Moves
+
+- Do not edit outside Owned Paths or weaken tests.
+- Do not return `handoff_action: "needs_guidance"` on turn 0 (first turn) before reading the brief and owned files.
+- Always return a structured JSON handoff with `handoff_action`.
 
 ## Non-Goals
 

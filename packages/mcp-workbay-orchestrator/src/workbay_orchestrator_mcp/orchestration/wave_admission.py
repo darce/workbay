@@ -3,15 +3,24 @@
 When a pending submission omits a PID, anonymous-memory, or disk cost, admission
 uses the candidate lane's measured cost for that field as a conservative
 estimate and records the estimate in ``AdmissionDecision.details``.
+
+The host record alone tracks starts. It is open without a valid recent
+claim. A gauge-admitted supervisor moves it to settling by replacing it
+under lock. Monotonic time reopens it after the window without a write.
+Contenders treat a busy lock as settling and retry on a later poll.
 """
 
 from __future__ import annotations
 
+import fcntl
+import json
 import math
 import os
 import re
 import shutil
 import subprocess
+import tempfile
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -481,10 +490,90 @@ def lane_cost(repo: Path) -> dict[str, int | None]:
     }
 
 
+def _record_path() -> Path:
+    override = os.environ.get("WORKBAY_WAVE_ADMISSION_RECORD")
+    if override:
+        return Path(override)
+    uid = os.getuid()
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    folder = Path(runtime) if runtime else Path(f"/run/user/{uid}")
+    if not runtime and not folder.is_dir():
+        folder = Path(tempfile.gettempdir()) / f"workbay-{uid}"
+        folder.mkdir(mode=0o700, exist_ok=True)
+        info = folder.lstat()
+        if info.st_uid != uid or info.st_mode & 0o077:
+            raise PermissionError("Admission folder is not private")
+    return folder / "workbay-wave-admission.json"
+
+
+def _last_start(path: Path, boot_id: str | None) -> float | None:
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError, RecursionError):
+        return None
+    if (
+        not isinstance(record, dict)
+        or type(record.get("schema_version")) is not int
+        or record["schema_version"] != 1
+        or record.get("boot_id") != boot_id
+        or not isinstance(record.get("wave"), str)
+        or not isinstance(record.get("lane_id"), str)
+    ):
+        return None
+    start = record.get("start_monotonic")
+    return start if isinstance(start, float) and math.isfinite(start) and start >= 0 else None
+
+
+def _claim_start(wave: str, lane_id: str, window: float) -> bool:
+    path = _record_path()
+    if not path.name or path.is_dir():
+        raise IsADirectoryError(path)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # The lock inode must survive atomic replacement of the record.
+    with path.with_name(path.name + ".lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        boot_id = _read_text(Path("/proc/sys/kernel/random/boot_id"))
+        previous = _last_start(path, boot_id)
+        now = time.monotonic()
+        if previous is not None and 0 <= now - previous < window:
+            return False
+        record = {
+            "schema_version": 1,
+            "start_monotonic": now,
+            "boot_id": boot_id,
+            "wave": wave,
+            "lane_id": lane_id,
+        }
+        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as temp:
+            try:
+                json.dump(record, temp)
+                temp.flush()
+                os.replace(temp.name, path)
+            finally:
+                Path(temp.name).unlink(missing_ok=True)
+        return True
+
+
 def measured(repo: Path) -> Callable[[str, str, int], AdmissionDecision]:
     """Build a supervisor admission callback reading live gauges for each lane."""
 
-    def check(_wave: str, _lane_id: str, pending: int) -> AdmissionDecision:
-        return decide(read_gauges(repo), pending, lane_cost(repo))
+    def check(wave: str, lane_id: str, pending: int) -> AdmissionDecision:
+        decision = decide(read_gauges(repo), pending, lane_cost(repo))
+        if not decision.admitted:
+            return decision
+        window = _env_number("WORKBAY_WAVE_ADMISSION_SETTLE_S", 60)
+        if window is None:
+            return AdmissionDecision(False, "vm_admission_unmeasured:vm_admission_settle", decision.details)
+        if window == 0:
+            return decision
+        try:
+            if not _claim_start(wave, lane_id, window):
+                return AdmissionDecision(False, "vm_admission_settling", decision.details)
+        except OSError:
+            return AdmissionDecision(True, decision.reason, {**decision.details, "vm_admission_record": "unavailable"})
+        return decision
 
     return check

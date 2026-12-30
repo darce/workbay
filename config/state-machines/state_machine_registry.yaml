@@ -337,9 +337,57 @@
         "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/wave_cli.py",
         "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/wave_transport.py"
       ],
-      "states": ["pending", "queued", "running", "done", "lost", "collected", "gated", "integrated", "failed", "parked"],
+      "states": ["pending", "queued", "starting", "running", "done", "lost", "unknown", "collected", "gated", "integrated", "failed", "parked"],
       "tla_spec": "docs/specs/tla/WaveSupervisorLifecycle.tla",
       "verification_tier": "tla_check"
+    },
+    {
+      "id": "wave_job_custody",
+      "kind": "crash_boundary",
+      "authority_paths": ["packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/wave_salvage.py"],
+      "states": ["absent", "no_checkout", "would_save", "saved", "nothing_to_save", "prepared", "deleting", "retired", "would_retire", "refused"],
+      "symbols": ["salvage_job", "_save", "_plan", "_delete", "_run", "retire_wave"],
+      "tla_spec": "docs/specs/tla/WaveJobCustody.tla",
+      "verification_tier": "tla_check"
+    },
+    {
+      "id": "wave_checkout_release",
+      "kind": "crash_boundary",
+      "authority_paths": ["packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/wave_executor.py"],
+      "states": ["kept", "released"],
+      "symbols": ["LaneExecutor.release_checkouts", "LaneExecutor._can_release", "_remove_releasing", ".checkout.releasing"],
+      "tla_spec": "docs/specs/tla/WaveJobCustody.tla",
+      "verification_tier": "tla_check"
+    },
+    {
+      "id": "review_dispatch_inventory",
+      "kind": "exempt",
+      "authority_paths": ["packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/review_dispatch_custody.py"],
+      "states": ["finished", "not_reserved", "pending"],
+      "symbols": ["_inventory.state"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "The inventory classifies existing ledger rows for this scan. It does not write or transition dispatch state."
+    },
+    {
+      "id": "state_reclaimer_handoff_preservation",
+      "kind": "exempt",
+      "authority_paths": ["packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/state_reclaimer_n3.py"],
+      "states": ["dormancy_deadline_exceeded", "handoff", "handoff_content_refused", "handoff_failed", "handoff_permanently_invalid", "handoff_quarantine_failed", "handoff_rejected", "orphaned", "poll_error_ceiling", "submitting"],
+      "symbols": ["_PRESERVE_HANDOFF_STATES"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "The reclaimer reads existing worker states to block reclamation. This membership filter stores no state of its own."
+    },
+    {
+      "id": "share_worktree_files",
+      "kind": "exempt",
+      "authority_paths": [
+        "scripts/hooks/share_worktree_files.py",
+        "packages/workbay-system/workbay_system/payload/scripts/hooks/share_worktree_files.py"
+      ],
+      "states": ["fatal", "shared", "skipped", "timed_out"],
+      "symbols": ["_share_one_file.return[0]"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "The return value classifies a single file sharing attempt for the caller. Neither hook persists the outcome or transitions it."
     },
     {
       "id": "a2a_dispatch_admission",
@@ -439,6 +487,299 @@
       ],
       "states": ["subject", "in", "pattern", "body"],
       "verification_tier": "unit_only"
+    },
+    {
+      "id": "state_owner_error_reasons",
+      "kind": "exempt",
+      "authority_paths": ["packages/mcp-workbay-handoff/src/workbay_handoff_mcp/state_owner.py"],
+      "states": [
+        "state_owned_elsewhere", "state_owner_identity_missing", "state_owner_identity_invalid",
+        "state_owner_mark_invalid", "state_owner_conflict", "state_owner_not_durable"
+      ],
+      "symbols": ["STATE_OWNER_ERROR_REASONS"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "This allowlist validates error reason codes for ownership checks. It stores no lifecycle state."
+    },
+    {
+      "id": "embedding_query_mode",
+      "kind": "exempt",
+      "authority_paths": ["packages/mcp-workbay-handoff/src/workbay_handoff_mcp/embeddings/retrieval.py"],
+      "states": ["finding_id", "task_ref", "text"],
+      "symbols": ["QueryMode"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "The mode selects a query input type for one retrieval request."
+    },
+    {
+      "id": "embedding_retrieval_result",
+      "kind": "exempt",
+      "authority_paths": ["packages/mcp-workbay-handoff/src/workbay_handoff_mcp/embeddings/retrieval.py"],
+      "states": ["model_mismatch", "no_results_above_threshold", "ok_with_results", "provider_unavailable", "store_empty"],
+      "symbols": ["RetrievalStatus"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Each lookup reports a result from the current index and provider without transitioning a stored status."
+    },
+    {
+      "id": "handoff_action_status",
+      "kind": "explicit_table",
+      "authority_paths": ["packages/mcp-workbay-handoff/src/workbay_handoff_mcp/enums.py"],
+      "states": ["pending", "done", "skipped"],
+      "symbols": ["ActionStatus"],
+      "verification_tier": "unit_only"
+    },
+    {
+      "id": "handoff_finding_status",
+      "kind": "explicit_table",
+      "authority_paths": ["packages/mcp-workbay-handoff/src/workbay_handoff_mcp/enums.py"],
+      "states": ["open", "fixed", "wontfix", "deferred", "resolved_on_branch", "integrated", "superseded"],
+      "symbols": ["FindingStatus"],
+      "verification_tier": "unit_only"
+    },
+    {
+      "id": "handoff_review_mode",
+      "kind": "exempt",
+      "authority_paths": ["packages/mcp-workbay-handoff/src/workbay_handoff_mcp/enums.py"],
+      "states": ["branch", "planning", "release_audit"],
+      "symbols": ["ReviewMode"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "The mode selects the scope of a review."
+    },
+    {
+      "id": "lane_worker_report_status",
+      "kind": "explicit_table",
+      "authority_paths": ["packages/mcp-workbay-handoff/src/workbay_handoff_mcp/enums.py", "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/lanes.py"],
+      "states": ["submitted", "acknowledged", "superseded"],
+      "symbols": ["ReportStatus", "REPORT_STATUSES"],
+      "verification_tier": "unit_only"
+    },
+    {
+      "id": "lane_message_status",
+      "kind": "explicit_table",
+      "authority_paths": ["packages/mcp-workbay-handoff/src/workbay_handoff_mcp/enums.py", "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/lanes.py"],
+      "states": ["open", "acknowledged", "closed"],
+      "symbols": ["MessageStatus", "MESSAGE_STATUSES"],
+      "verification_tier": "unit_only"
+    },
+    {
+      "id": "handoff_plan_cursor",
+      "kind": "explicit_table",
+      "authority_paths": ["packages/mcp-workbay-handoff/src/workbay_handoff_mcp/enums.py"],
+      "states": ["dispatched", "completed", "skipped", "escalated", "expired"],
+      "symbols": ["PlanCursorState"],
+      "verification_tier": "unit_only"
+    },
+    {
+      "id": "lane_queue_status_columns",
+      "kind": "exempt",
+      "authority_paths": ["packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/lanes.py"],
+      "states": ["status"],
+      "symbols": ["worker_reports.status", "lane_messages.status", "drain_terminal_lane_queues.status"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "These updates identify the status column of the report and message queues. Their values are declared separately."
+    },
+    {
+      "id": "dispatch_default_tree_modes",
+      "kind": "exempt",
+      "authority_paths": ["packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/a2a_dispatch_cas.py"],
+      "states": ["040000", "100644", "120000"],
+      "symbols": ["_DEFAULT_TREE_MODES"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "These are Git tree entry mode bits allowed by the default policy."
+    },
+    {
+      "id": "dispatch_reconciliation_results",
+      "kind": "exempt",
+      "authority_paths": ["packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/a2a_dispatch_cas.py"],
+      "states": ["held", "recovered", "fresh_attempt", "settled", "retry", "pending", "repaired", "unchanged", "quarantined"],
+      "symbols": ["state", "repair.state"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "The scanner groups the state fields of AttemptReconciliation, LandingOutcome and PluginRepairResult. Each describes the result of one operation."
+    },
+    {
+      "id": "egress_review_verdicts",
+      "kind": "exempt",
+      "authority_paths": ["packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/a2a_egress_gateway.py"],
+      "states": ["pass", "pass_with_findings", "conditional_pass", "fail"],
+      "symbols": ["_VERDICTS"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "The gateway validates the verdict vocabulary of incoming reviews."
+    },
+    {
+      "id": "offload_failure_stage_labels",
+      "kind": "exempt",
+      "authority_paths": ["packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/offload_pass.py"],
+      "states": ["attestation", "execute", "handoff", "history", "review", "self_verify"],
+      "symbols": ["FAILED_STAGES"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "These labels identify the source of a pass failure for reporting."
+    },
+    {
+      "id": "offload_gate_nonpass_filter",
+      "kind": "exempt",
+      "authority_paths": ["packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/offload_pass.py"],
+      "states": ["failed", "skipped", "system_error", "timed_out", "unknown"],
+      "symbols": ["_POST_REVIEW_GATE_NON_PASS_STATUSES"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "These gate results are inputs to the post-review failure classifier."
+    },
+    {
+      "id": "offload_gate_outcome",
+      "kind": "exempt",
+      "authority_paths": ["packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/offload_pass.py"],
+      "states": ["needs_guidance", "verification_failed", "verification_harness_error", "verification_skipped"],
+      "symbols": ["_post_review_gate_outcome.return[0]"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "The classifier maps a gate failure to a reason for the caller."
+    },
+    {
+      "id": "offload_review_parse_result",
+      "kind": "exempt",
+      "authority_paths": ["packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/offload_pass.py"],
+      "states": ["no_marker", "no_valid_findings", "ok", "unparseable_block"],
+      "symbols": ["_parse_findings_from_text.return[0]", "_parse_review_payload_from_text.return[0]", "_harvest_review_findings_once.status"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "These results describe parsing a single review carrier and guide fallback selection."
+    },
+    {
+      "id": "offload_token_accounting_source",
+      "kind": "exempt",
+      "authority_paths": ["packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/offload_pass.py"],
+      "states": ["ceiling", "observed", "unknown"],
+      "symbols": ["_abandoned_pass_token_accounting.return[0]"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "These labels describe the basis of a token estimate for an abandoned pass."
+    },
+    {
+      "id": "offload_settlement_phase",
+      "kind": "explicit_table",
+      "authority_paths": ["packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/offload_pass.py"],
+      "states": ["converged", "escalated", "executing", "paused_by_operator"],
+      "symbols": ["_execute_pass.settled.state.phase"],
+      "verification_tier": "unit_only"
+    },
+    {
+      "id": "offload_job_stage",
+      "kind": "explicit_table",
+      "authority_paths": ["packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/offload_pass.py"],
+      "states": ["intent", "submitted", "done", "completed", "dead_letter"],
+      "symbols": ["run_offload_pass_engine.stage"],
+      "verification_tier": "unit_only"
+    },
+    {
+      "id": "review_subject_lineage",
+      "kind": "exempt",
+      "authority_paths": ["packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/review_cycle_holds.py"],
+      "states": ["ambiguous", "incoming", "retained", "unknown"],
+      "symbols": ["LINEAGE_STATUSES", "status"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Lineage classifies the incoming subject against retained history for round accounting."
+    },
+    {
+      "id": "review_subject_probe",
+      "kind": "exempt",
+      "authority_paths": ["packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/review_cycle_holds.py"],
+      "states": ["absent", "ok", "unreadable"],
+      "symbols": ["state"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "The probe reports whether the subject tip could be read."
+    },
+    {
+      "id": "wave_push_result",
+      "kind": "exempt",
+      "authority_paths": ["packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/wave_transport.py"],
+      "states": ["already_pushed", "push_failed", "pushed"],
+      "symbols": ["push.state"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Publication checks and the Git push exit code determine the result of one push request."
+    },
+    {
+      "id": "convergence_review_verdict",
+      "kind": "exempt",
+      "authority_paths": ["packages/workbay-protocol/src/workbay_protocol/convergence.py"],
+      "states": ["fail", "pass", "pass_with_findings"],
+      "symbols": ["ReviewVerdict"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "This type describes the outcome of a single review."
+    },
+    {
+      "id": "convergence_tip_disposition",
+      "kind": "explicit_table",
+      "authority_paths": ["packages/workbay-protocol/src/workbay_protocol/convergence.py"],
+      "states": ["unknown", "undisposed", "integrated", "rejected_with_named_evidence"],
+      "symbols": ["TipDispositionKind"],
+      "verification_tier": "unit_only"
+    },
+    {
+      "id": "convergence_invocation_mode",
+      "kind": "exempt",
+      "authority_paths": ["packages/workbay-protocol/src/workbay_protocol/convergence.py"],
+      "states": ["degraded", "onnx_query", "stored_vector_query"],
+      "symbols": ["InvocationMode"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "The mode identifies which query implementation was used for an invocation."
+    },
+    {
+      "id": "convergence_remote_cleanup",
+      "kind": "explicit_table",
+      "authority_paths": ["packages/workbay-protocol/src/workbay_protocol/convergence.py"],
+      "states": ["not_applicable", "required", "verified", "failed"],
+      "symbols": ["RemoteCleanupStatus"],
+      "verification_tier": "unit_only"
+    },
+    {
+      "id": "ship_transaction_stage",
+      "kind": "explicit_table",
+      "authority_paths": ["packages/workbay-protocol/src/workbay_protocol/convergence.py"],
+      "states": ["preflight", "merge", "integration_verify", "mark_done", "close_lanes", "archive", "remove_worktree", "delete_branch", "local_reap", "remote_reap_verify", "render", "complete"],
+      "symbols": ["ShipStage"],
+      "verification_tier": "unit_only"
+    },
+    {
+      "id": "supersession_retirement_phase",
+      "kind": "explicit_table",
+      "authority_paths": ["packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/supersession_retirement.py"],
+      "states": ["prepared", "cutover", "detached", "deleting_branch", "completed", "pending"],
+      "symbols": ["_PHASES", "_RetirementState", "settle_supersession.record['phase']"],
+      "verification_tier": "unit_only"
+    },
+    {
+      "id": "custody_crashed_status_filter",
+      "kind": "exempt",
+      "authority_paths": ["packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/custody_disposition.py"],
+      "states": ["submitted", "admitted", "running"],
+      "symbols": ["_CRASHED_STATUSES"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "These prior job statuses filter crash recovery eligibility. The disposition record has its own lifecycle."
+    },
+    {
+      "id": "wave_compiler_command_keys",
+      "kind": "exempt",
+      "authority_paths": ["packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/wave_compiler.py"],
+      "states": ["implement", "review", "fix"],
+      "symbols": ["_STAGES"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "The compiler selects launcher commands by these keys and supplies the test command separately."
+    },
+    {
+      "id": "wave_executor_command_keys",
+      "kind": "exempt",
+      "authority_paths": ["packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/wave_executor.py"],
+      "states": ["implement", "review", "fix", "test"],
+      "symbols": ["_STAGES"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "The executor validates and serializes these command map keys independently of job status."
+    },
+    {
+      "id": "lane_status_column",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-handoff/src/workbay_handoff_mcp/lanes_recording.py",
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/lane_provision.py",
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/lane_worktree.py"
+      ],
+      "states": ["status"],
+      "symbols": ["worktree_lanes.status"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "The SQL scanner reports the status column name for lane writes. The lane lifecycle declares the actual values."
     },
     {
       "id": "custody_disposition",
@@ -625,12 +966,14 @@
       "id": "control_path_release",
       "kind": "crash_boundary",
       "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/held_patch_gate.py",
         "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/adapters/control_path_oneshot.py",
         "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/adapters/control_path_release.py",
         "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/adapters/remote_exec.py"
       ],
       "states": ["none", "quarantined", "released_trusted", "released_clean", "refused"],
       "symbols": [
+        "held_patch_refusal", "_matches", "_patches", "_blobs", "_record", "_read", "_raw", "_git", "_accept", "main",
         "_apply_and_commit", "_store_control_path_quarantine", "OneShotResult", "load_quarantine",
         "release_quarantined", "_VERDICT_KEYS", "evaluate_verdict", "ReleaseResult", "release", "release_if_clean",
         "_classify_clean_release", "_policy_recheck", "_BranchCasResult", "_branch_cas", "_apply_release",
@@ -643,6 +986,7 @@
       "id": "handoff_task_lifecycle",
       "kind": "crash_boundary",
       "authority_paths": [
+        "packages/mcp-workbay-handoff/src/workbay_handoff_mcp/enums.py",
         "packages/mcp-workbay-handoff/src/workbay_handoff_mcp/handoff_state.py",
         "packages/mcp-workbay-handoff/src/workbay_handoff_mcp/import_export.py",
         "packages/workbay-protocol/src/workbay_protocol/handoff.py"
@@ -2694,6 +3038,39 @@
       "states": ["drained", "foreign", "pending"],
       "symbols": ["_drain_one_locked.return[0]"],
       "verification_tier": "unit_only"
+    },
+    {
+      "id": "no_work_release_probe",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/lane_reaping.py"
+      ],
+      "states": ["refused_cycle_mismatch", "refused_own_commits", "refused_registry_unavailable", "refused_worktree_missing"],
+      "symbols": ["probe.return[0]"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Names the refusal that one read of a lane without work already proved. The probe writes nothing; the fence that follows it owns the transition."
+    },
+    {
+      "id": "blocked_lane_branch_tip",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/lane_reaping.py"
+      ],
+      "states": ["missing", "present", "unreadable"],
+      "symbols": ["_blocked_lane_branch_tip.return[0]"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Classifies one read of a local branch reference for the blocked-lane check. It stores no state."
+    },
+    {
+      "id": "lane_next_step_projection",
+      "kind": "exempt",
+      "authority_paths": [
+        "packages/mcp-workbay-orchestrator/src/workbay_orchestrator_mcp/orchestration/lane_next_step.py"
+      ],
+      "states": ["done", "empty", "intent", "known", "omitted", "stale", "submitted", "unavailable"],
+      "symbols": ["FACT_STATES", "_decide_round.holds_fact.state", "next_step.job_fact.state", "next_step.stage", "next_step.review_fact.state", "next_step.gate_fact.state"],
+      "verification_tier": "unit_only",
+      "exempt_reason": "Describes how fresh each fact of a read-only projection is and reads the job stage that the remote job ledger owns. The projection stores and changes no lane state."
     }
   ],
   "exempt_paths": ["docs/**", "packages/*/tests/**", "scripts/tests/**", "tests/**"]

@@ -1498,15 +1498,15 @@ _DEFAULT_HOOK_TIMEOUT = 5
 # A closed PreToolUse guard killed by the harness refuses the tool call, so its
 # outer limit is a backstop for a stuck process, not the expected run time
 # (RES-02: still bounded, only raised). Every harness that renders it reads seconds.
-CLOSED_GUARD_MIN_TIMEOUT = 30
+CLOSED_GUARD_MIN_TIMEOUT = 45
 
 
 def hook_timeout(item: dict, stage: str) -> int:
     """Effective outer timeout in seconds for one contract hook entry.
 
     A closed ``pre_tool_use`` guard gets ``max(declared, CLOSED_GUARD_MIN_TIMEOUT)``
-    (30 when omitted), so a contract from an older release that still says 5
-    renders 30 instead of stopping an update; every other entry keeps its
+    (45 when omitted), so a contract from an older release that still says 5
+    renders 45 instead of stopping an update; every other entry keeps its
     declared value or ``_DEFAULT_HOOK_TIMEOUT``.
     """
     closed_guard = stage == "pre_tool_use" and item.get("fail_mode") == "closed"
@@ -2258,7 +2258,7 @@ def _render_agy_plugin_hooks_json(harness_protocol: dict) -> str:
                 )
             continue
         # agy's hooks.json has no timeout field; hooks/run.py enforces its own
-        # 30 s limit. Validate the contract value like every other harness.
+        # 45 s limit. Validate the contract value like every other harness.
         hook_timeout(row, "pre_tool_use")
         matcher = row.get("agy_matcher", row.get("matcher", ""))
         pre_entries.append(

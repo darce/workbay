@@ -47,6 +47,7 @@ import shlex
 import subprocess
 import tarfile
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -115,6 +116,9 @@ _EVIDENCE_TRUNCATED_RE = re.compile(r"^EVIDENCE_TRUNCATED remaining=(?P<remainin
 
 SSH_TIMEOUT_S = 30.0
 GIT_TIMEOUT_S = 5.0
+HISTORY_WALK_TIMEOUT_S = 90.0
+_ANCESTRY_TIMEOUT = "host ancestry question timed out"
+_HISTORY_TIMEOUT = "host history walk timed out"
 REMOTE_LIST_TIMEOUT_PER_SANDBOX_S = 2.0
 REMOTE_LIST_TIMEOUT_MAX_S = 900.0
 
@@ -144,21 +148,27 @@ DEFAULT_IDLE_SECONDS = 21_600
 class _ReapDeadlineExhausted(TimeoutError):
     """The caller has no time left to start the next operation."""
 
+    held: SandboxVerdict | None = None
 
-def _reap_remaining(deadline: float) -> float:
+
+def _reap_remaining(deadline: float, *, held: SandboxVerdict | None = None) -> float:
     remaining = deadline - time.monotonic()
     if remaining < 1.0:
-        raise _ReapDeadlineExhausted("remote sandbox reap deadline exhausted")
+        exhausted = _ReapDeadlineExhausted("remote sandbox reap deadline exhausted")
+        exhausted.held = held
+        raise exhausted
     return remaining
 
 
-def _git_timeout(deadline: float | None) -> float:
+def _git_timeout(deadline: float | None, limit: float | None = None) -> float:
+    if limit is None:
+        limit = GIT_TIMEOUT_S
     if deadline is None:
-        return GIT_TIMEOUT_S
+        return limit
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise _ReapDeadlineExhausted("remote sandbox reap deadline exhausted")
-    return min(GIT_TIMEOUT_S, remaining)
+    return min(limit, remaining)
 
 LANE_OCCUPANT_LIVE_FUNCTION = """_lane_occupant_live() {
   _lk="${1:-}"
@@ -399,7 +409,26 @@ def _run_reap_probe_batch(ssh_runner: SshRunner, requests: Sequence[str], *, dea
     return replies
 
 
+_page_history = threading.local()
+
+
 def _classify_reap_page(
+    items: Sequence[_ListedSandbox],
+    classify: Callable[[_ListedSandbox, SshRunner], SandboxVerdict],
+    *,
+    ssh_runner: SshRunner,
+    deadline: float,
+) -> list[SandboxVerdict]:
+    # Keep proof across probe replays, but never across pages or threads.
+    previous = getattr(_page_history, "walked", None)
+    _page_history.walked = {}
+    try:
+        return _classify_page_probes(items, classify, ssh_runner=ssh_runner, deadline=deadline)
+    finally:
+        _page_history.walked = previous
+
+
+def _classify_page_probes(
     items: Sequence[_ListedSandbox],
     classify: Callable[[_ListedSandbox, SshRunner], SandboxVerdict],
     *,
@@ -425,7 +454,11 @@ def _classify_reap_page(
         for index, item in pending:
             _reap_remaining(deadline)
             try:
-                verdicts[index] = classify(item, reply_to_probe)
+                verdict = classify(item, reply_to_probe)
+                verdicts[index] = verdict
+                # Preserve the specific hold if this probe consumed the run budget.
+                if verdict.kind == KIND_SANDBOX_UNHARVESTED:
+                    _reap_remaining(deadline, held=verdict)
             except _ReapProbePending as exc:
                 requests[exc.args[0]] = None
                 retry.append((index, item))
@@ -562,6 +595,7 @@ def reap_remote_sandboxes(
     except _ReapDeadlineExhausted as exc:
         return RemoteSandboxReapReport(
             dry_run=False, probe_error=str(exc), partial=True, next_cursor=cursor or "",
+            verdicts=[exc.held] if exc.held is not None else [],
             partial_reason="deadline_exhausted",
         )
     if deadline is not None and deadline - time.monotonic() < 1.0 and report.probe_error:
@@ -1829,11 +1863,14 @@ def _classify(
             )
         else:
             host_tip, _entries, error = _host_branch_blobs(repo, row.branch or "", deadline=deadline)
-            preserved = (
+            ancestry = (
                 error is None and item.tip_sha is not None
-                and _tip_is_ancestor(repo, item.tip_sha, host_tip or "", deadline=deadline)
+                and _ancestry(repo, item.tip_sha, host_tip or "", deadline=deadline)
             )
-            detail = error or "remote tip is not preserved on the local lane branch"
+            preserved = ancestry is True
+            detail = error or (
+                _ANCESTRY_TIMEOUT if ancestry is None else "remote tip is not preserved on the local lane branch"
+            )
         if not preserved:
             return SandboxVerdict(
                 item.key,
@@ -2064,16 +2101,24 @@ def _host_branch_blobs(
     return tip, {path: entries[path] for path in paths}, None
 
 
-def _run_local_git(repo: Path, *args: str, deadline: float | None = None) -> tuple[str, str | None]:
+class _GitTimeout(str):
+    """Keep the local Git error string contract without parsing stderr."""
+
+
+def _run_local_git(
+    repo: Path, *args: str, deadline: float | None = None, limit: float | None = None
+) -> tuple[str, str | None]:
     try:
         proc = subprocess.run(
             ["git", "-C", str(repo), *args],
             capture_output=True,
             check=False,
-            timeout=_git_timeout(deadline),
+            timeout=_git_timeout(deadline, limit),
             stdin=subprocess.DEVNULL,
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except (subprocess.TimeoutExpired, _ReapDeadlineExhausted) as exc:
+        return "", _GitTimeout(str(exc))
+    except OSError as exc:
         return "", str(exc)
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout).decode("utf-8", "replace").strip()
@@ -2202,10 +2247,13 @@ def _mapped_transition_preserved(
     if re.fullmatch(r"[0-9a-f]{40}", host_tip) is None:
         return False, "delta_host_tip_unverified"
     # Preserve the existing host completeness and provenance authentication.
-    if not proof.translated_source_commit or not _mapped_history_preserved(
-        repo, replace(proof, tree=delta.base_tree), host_tip, deadline=deadline
-    ):
+    if not proof.translated_source_commit:
         return False, "delta_base_unpreserved"
+    preserved, detail = _mapped_history_result(
+        repo, replace(proof, tree=delta.base_tree), host_tip, deadline=deadline, failure="delta_base_unpreserved"
+    )
+    if not preserved:
+        return False, detail
     resulting = dict(entries)
     for path, entry in delta.worktree.items():
         if entry[2] == "-":
@@ -2275,9 +2323,7 @@ def _mapped_product_custody(
     """
     if proof.delta:
         return _mapped_transition_preserved(repo, entries, proof, transition_tip or host_tip, deadline=deadline)
-    if _mapped_history_preserved(repo, proof, host_tip, deadline=deadline):
-        return True, "mapped_history_preserved"
-    return False, "mapped reachable_history or synthetic-base translation is unpreserved"
+    return _mapped_history_result(repo, proof, host_tip, deadline=deadline)
 
 
 def _parse_ls_tree(tree: str) -> tuple[TreeEntries, str | None]:
@@ -2383,6 +2429,11 @@ def _row_text(row: Mapping[str, Any] | Any, key: str) -> str | None:
 
 
 def _tip_is_ancestor(repo: Path, tip_sha: str, branch: str, *, deadline: float | None = None) -> bool:
+    return _ancestry(repo, tip_sha, branch, deadline=deadline) is True
+
+
+def _ancestry(repo: Path, tip_sha: str, branch: str, *, deadline: float | None = None) -> bool | None:
+    """None means the question timed out."""
     if not _SHA_RE.fullmatch(tip_sha):
         return False
     if not branch or branch.startswith("-") or ".." in branch or "\n" in branch:
@@ -2399,7 +2450,9 @@ def _tip_is_ancestor(repo: Path, tip_sha: str, branch: str, *, deadline: float |
             stdin=subprocess.DEVNULL,
             env=env,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except (subprocess.TimeoutExpired, _ReapDeadlineExhausted):
+        return None
+    except OSError:
         return False
     return proc.returncode == 0
 
@@ -2407,6 +2460,13 @@ def _tip_is_ancestor(repo: Path, tip_sha: str, branch: str, *, deadline: float |
 def _mapped_history_preserved(
     repo: Path, proof: _RowlessProof, host_tip: str, *, deadline: float | None = None
 ) -> bool:
+    return _mapped_history_result(repo, proof, host_tip, deadline=deadline)[0]
+
+
+def _mapped_history_result(
+    repo: Path, proof: _RowlessProof, host_tip: str, *, deadline: float | None,
+    failure: str = "mapped reachable_history or synthetic-base translation is unpreserved",
+) -> tuple[bool, str]:
     """Authenticate exact ancestry or the unchanged parentless native base.
 
     The remote guard permits translation only for HEAD == sandbox_base_commit;
@@ -2417,26 +2477,35 @@ def _mapped_history_preserved(
     # when the remote HEAD object happens to be present there.
     shallow, error = _run_local_git(repo, "rev-parse", "--is-shallow-repository", deadline=deadline)
     if error is not None or shallow.strip() != "false":
-        return False
+        return False, failure
     grafts, error = _run_local_git(
         repo, "rev-parse", "--path-format=absolute", "--git-path", "info/grafts", deadline=deadline
     )
     if error is not None or not grafts.strip() or os.path.lexists(grafts.strip()):
-        return False
+        return False, failure
     source = proof.translated_source_commit or proof.tip
-    if not _tip_is_ancestor(repo, source, host_tip, deadline=deadline):
-        return False
-    _objects, error = _run_local_git(
-        repo, "--no-replace-objects", "rev-list", "--objects", "--missing=error", "--quiet", source, "--",
-        deadline=deadline,
-    )
-    if error is not None:
-        return False
+    ancestry = _ancestry(repo, source, host_tip, deadline=deadline)
+    if not ancestry:
+        return False, _ANCESTRY_TIMEOUT if ancestry is None else failure
+
+    page = getattr(_page_history, "walked", None)
+    walked = page.setdefault(repo.absolute(), set()) if page is not None else set()
+    if source not in walked:
+        exclusions = ["--not", *sorted(walked)] if walked else []
+        _objects, error = _run_local_git(
+            repo, "--no-replace-objects", "rev-list", "--objects", "--missing=error", "--quiet",
+            source, *exclusions, "--", deadline=deadline, limit=HISTORY_WALK_TIMEOUT_S,
+        )
+        if error is not None:
+            return False, _HISTORY_TIMEOUT if isinstance(error, _GitTimeout) else failure
+        walked.add(source)
     tree, error = _run_local_git(
         repo, "--no-replace-objects", "rev-parse", "--verify", "--end-of-options", f"{source}^{{tree}}",
         deadline=deadline,
     )
-    return error is None and tree.strip() == proof.tree
+    if error is not None or tree.strip() != proof.tree:
+        return False, failure
+    return True, "mapped_history_preserved"
 
 
 def _remote_lane_product_preserved(
@@ -2464,7 +2533,10 @@ def _remote_lane_product_preserved(
         return False, "host landing ancestry evidence is unavailable"
     if item.tip_sha is None:
         return False, "remote sandbox tip is unavailable"
-    if not _tip_is_ancestor(repo, expected_tip, landing_commit or "", deadline=deadline):
+    ancestry = _ancestry(repo, expected_tip, landing_commit or "", deadline=deadline)
+    if ancestry is None:
+        return False, _ANCESTRY_TIMEOUT
+    if not ancestry:
         return False, "registered host lane tip is not preserved in the landing history"
     if item.tip_sha == expected_tip:
         return True, "exact remote commit is preserved in host landing history"

@@ -140,7 +140,10 @@ from workbay_orchestrator_mcp.orchestration.lane_publication_fence import (
     LanePassPublicationRefused,
     lane_publication_lease,
 )
-from workbay_orchestrator_mcp.orchestration.offload_pass_index import lane_pass_records, record_pass_id
+from workbay_orchestrator_mcp.orchestration.offload_pass_index import (
+    lane_pass_records,
+    record_pass_id,
+)
 from workbay_orchestrator_mcp.orchestration.offload_preflight import (
     TOKEN_BUDGET_BELOW_FLOOR_PREFIX,
     OffloadPreflightError,
@@ -1812,6 +1815,13 @@ def _detached_pre_model_deferral_accounting(
         or job.get("defer_reason") not in _DETACHED_PRE_MODEL_DEFER_REASONS
     ):
         return None
+    return _detached_pre_model_accounting(pass_state, backend_id=backend_id)
+
+
+def _detached_pre_model_accounting(
+    pass_state: Mapping[str, Any], *, backend_id: str
+) -> dict[str, Any] | None:
+    """A proven pre-model end counts as zero only if progress agrees."""
     progress = pass_state.get("progress")
     if progress is not None:
         if not isinstance(progress, dict):
@@ -1937,6 +1947,21 @@ def write_pass_state(
                     raise LanePassPublicationRefused("lane_pass_publication_destructive_owner")
             with _pass_publication_lock(path, deadline=deadline):
                 previous_record, previous_raw = _read_pass_state_with_raw(state_dir, pass_id)
+                if (
+                    expected_record is None
+                    and previous_record is not None
+                    and previous_record.get("status") == "done"
+                    and invocation_token in (None, previous_record.get("invocation_token"))
+                    and isinstance(previous_record.get("result"), dict)
+                    and previous_record["result"].get("reason") == "remote_job_never_sent"
+                    # A late progress write copies the result even as it reopens the pass.
+                    and (
+                        payload.get("status") != "done"
+                        or not isinstance(payload.get("result"), dict)
+                        or payload["result"].get("reason") != "remote_job_never_sent"
+                    )
+                ):
+                    return False
                 if expected_record is not None and previous_record != expected_record:
                     return False
                 if expected_record_sha256 is not None and (
@@ -2168,6 +2193,30 @@ def _read_pass_state_with_raw(
     return payload, raw
 
 
+# Allow for clock steps and coarse filesystem timestamps around submission.
+_DETACHED_SUBMIT_MTIME_MARGIN_SECONDS = 24 * 60 * 60
+
+
+def _detached_submit_pass_ids(state_dir: Path, job_created_at: object) -> Iterable[str]:
+    created = _history_timestamp(job_created_at)
+    cutoff = created - _DETACHED_SUBMIT_MTIME_MARGIN_SECONDS if created is not None else None
+    if created is not None and created > time.time():
+        cutoff = None
+
+    # A pass can only name the job after submission. Lane index rows can be stale.
+    with os.scandir(state_dir) as entries:
+        for entry in entries:
+            if not entry.name.startswith("offload-pass-") or not entry.name.endswith(".json"):
+                continue
+            if cutoff is not None:
+                try:
+                    if entry.stat(follow_symlinks=False).st_mtime < cutoff:
+                        continue
+                except OSError:
+                    pass  # Let the strict read decide when metadata is unavailable.
+            yield entry.name.removeprefix("offload-pass-").removesuffix(".json")
+
+
 def _backfill_detached_submit_pass_receipts(
     *,
     state_dir: Path,
@@ -2177,6 +2226,7 @@ def _backfill_detached_submit_pass_receipts(
     dispatch_receipt: dict[str, Any] | None,
     observed_tokens: int,
     served_model: str | None,
+    job_created_at: object = None,
 ) -> int:
     """Project completed job usage onto earlier submit receipts for that job."""
     if not job_id or observed_tokens <= 0:
@@ -2187,8 +2237,7 @@ def _backfill_detached_submit_pass_receipts(
 
     updated = 0
     try:
-        for path in state_dir.glob("offload-pass-*.json"):
-            pass_id = path.name.removeprefix("offload-pass-").removesuffix(".json")
+        for pass_id in _detached_submit_pass_ids(state_dir, job_created_at):
             if pass_id == current_pass_id:
                 continue
             try:
@@ -2335,7 +2384,7 @@ class _PassAuthorityChanged(RuntimeError):
 
 def _worktree_dirty(worktree_path: Path) -> bool:
     result = subprocess.run(
-        ["git", "-C", str(worktree_path), "status", "--porcelain"],
+        ["git", "--no-optional-locks", "-C", str(worktree_path), "status", "--porcelain"],
         capture_output=True,
         text=True,
         check=False,
@@ -4068,6 +4117,11 @@ def _maybe_reclassify_ceremony_failed(
 
 
 _GIT_EVIDENCE_PROBE_MAX_SECONDS = 20.0
+_PRODUCT_TREE_PROBE_MAX_SECONDS = 120.0
+_ACTIVE_GIT_PROBE_MAX_SECONDS: ContextVar[float | None] = ContextVar(
+    "active_git_probe_max_seconds",
+    default=None,
+)
 
 
 class _GitEvidenceProbeTimeout(TimeoutError):
@@ -4075,7 +4129,9 @@ class _GitEvidenceProbeTimeout(TimeoutError):
 
 
 def _bounded_git_probe_deadline(deadline: float | None) -> float:
-    bounded = time.monotonic() + _GIT_EVIDENCE_PROBE_MAX_SECONDS
+    active_max = _ACTIVE_GIT_PROBE_MAX_SECONDS.get()
+    cap = _GIT_EVIDENCE_PROBE_MAX_SECONDS if active_max is None else active_max
+    bounded = time.monotonic() + cap
     if deadline is not None:
         bounded = min(bounded, deadline)
     return bounded
@@ -4124,13 +4180,15 @@ def _run_git_evidence_probe(
     if timeout <= 0:
         raise _GitEvidenceProbeTimeout("Git evidence probe deadline elapsed")
     command = ["git", "-C", str(worktree_path), *args]
+    probe_env = dict(os.environ if env is None else env)
+    probe_env["GIT_OPTIONAL_LOCKS"] = "0"
     try:
         proc = subprocess.Popen(
             command,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            env=env,
+            env=probe_env,
             start_new_session=(os.name == "posix"),
         )
     except OSError:
@@ -4518,9 +4576,9 @@ def _worktree_tree_sha(worktree_path: Path, *, deadline: float | None = None) ->
     directories from a previous failed cleanup, up to a fixed bound. Only an
     unlocked owner lease proves abandonment; legacy directories are unknown.
     """
-    probe_deadline = _bounded_git_probe_deadline(deadline)
     temp_root = Path(tempfile.gettempdir())
     temp_dir, owner_lease = _allocate_offload_test_tree(temp_root)
+    probe_limit_token = None
     try:
         reclaimed = 0
         try:
@@ -4561,6 +4619,8 @@ def _worktree_tree_sha(worktree_path: Path, *, deadline: float | None = None) ->
                 continue
             if _reclaim_offload_test_tree(entry):
                 reclaimed += 1
+        probe_limit_token = _ACTIVE_GIT_PROBE_MAX_SECONDS.set(_PRODUCT_TREE_PROBE_MAX_SECONDS)
+        probe_deadline = _bounded_git_probe_deadline(deadline)
         env = dict(os.environ)
         private_index = temp_dir / "index"
         env["GIT_INDEX_FILE"] = str(private_index)
@@ -4696,6 +4756,8 @@ def _worktree_tree_sha(worktree_path: Path, *, deadline: float | None = None) ->
             return None
         return tree_sha or None
     finally:
+        if probe_limit_token is not None:
+            _ACTIVE_GIT_PROBE_MAX_SECONDS.reset(probe_limit_token)
         try:
             _release_offload_test_tree(temp_dir, event="offload_test_tree_cleanup_failed")
         finally:
@@ -8674,9 +8736,66 @@ def _approved_terminal_receipt_view(state_dir: Path, pass_id: str, job_id: Any, 
         return None
 
 
-def _terminal_receipt_history_view(state_dir: Path, pass_id: str, persisted: dict[str, Any]) -> dict[str, Any]:
-    """The same validated view ``complete_remote_pass`` serves, for history folds."""
-    view = _approved_terminal_receipt_view(state_dir, pass_id, persisted.get("job_id"), persisted.get("result"))
+def _settled_preflight_history(repo: Path, pass_id: str, persisted: dict[str, Any]) -> dict[str, Any] | None:
+    """Reconstruct only a thin exit-7 result from committed, lock-free evidence."""
+    result = persisted["result"]
+    job_id = persisted.get("job_id")
+    refusal = result.get("pre_dispatch_refusal")
+    if (
+        result.get("outcome") != "dispatch_refused"
+        or not isinstance(job_id, str)
+        or result.get("job_id") != job_id
+        or result.get("model_dispatched", False) is not False
+        or any(key in result for key in ("dispatch_receipt", "tokens", "producer_question_count"))
+        or not isinstance(refusal, dict)
+        or refusal.get("outcome") != result["outcome"]
+        or refusal.get("phase") != "execution_preflight"
+    ):
+        return None
+    from .offload_pass_recovery import read_dispatch_receipt
+    from .review_cycle_dispatch import _native_pre_model_reason, reserved_row
+
+    _, receipt, _ = read_dispatch_receipt(repo, job_id)
+    identity = receipt["identity"]
+    managed = receipt["managed_identity"]
+    proof = receipt["native_pre_model_refusal"]
+    reason = _native_pre_model_reason(receipt, proof)
+    if (
+        receipt["settlement_owner"] != "engine"
+        or identity["dispatch_id"] != job_id
+        or managed["task_ref"] != persisted["task_ref"]
+        or managed["lane_id"] != persisted["lane_id"]
+        or managed["pass_id"] != pass_id
+        or proof["phase"] != "execution_preflight"
+        or reason is None
+        or reason != result["reason"]
+        or reason != refusal["reason"]
+        or hashlib.sha256(json.dumps(proof, sort_keys=True).encode()).hexdigest() != refusal["proof_sha256"]
+    ):
+        return None
+    row = reserved_row(repo, identity)
+    if (
+        row["settlement_status"] != "settled"
+        or row["completion"]["outcome"] != "dispatch_refused"
+        or row["completion"]["refusal_reason"] != reason
+    ):
+        return None
+    # Native validation binds the executed backend even after remote job cleanup.
+    accounting = _detached_pre_model_accounting(persisted, backend_id=receipt["executed_route"]["backend"])
+    return {**result, **accounting, "producer_question_count": 0} if accounting else None
+
+
+def _terminal_receipt_history_view(
+    state_dir: Path, pass_id: str, persisted: dict[str, Any], *, repo: Path
+) -> dict[str, Any]:
+    """Prefer approved repairs, then verified preflight history, without rewriting either."""
+    try:
+        view = _approved_terminal_receipt_view(state_dir, pass_id, persisted.get("job_id"), persisted.get("result"))
+        if view is None:
+            view = _settled_preflight_history(repo, pass_id, persisted)
+    except Exception:
+        # Any unavailable or malformed evidence leaves the original history doubtful.
+        return persisted
     return persisted if view is None else {**persisted, "result": view}
 
 
@@ -8795,9 +8914,8 @@ def _matching_terminal_passes(
             continue
         completed_at = _history_timestamp(persisted.get("terminal_at"))
         if status == "done" and not marked:
-            # History readers see the approved enrichment of a thin native receipt,
-            # never a second copy of it (DATA-14); without one the thin record stays.
-            persisted = _terminal_receipt_history_view(state_dir, pass_id, persisted)
+            # Derive history in memory only, preserving the original bytes (DATA-14).
+            persisted = _terminal_receipt_history_view(state_dir, pass_id, persisted, repo=host_repo)
         records.append((completed_at if completed_at is not None else mtime, pass_id, persisted))
         if status == "abandoned":
             abandoned_pass_ids.add(pass_id)
@@ -12875,6 +12993,19 @@ def run_offload_pass_engine(
     )
 
     pre_mode_state_dir = Path(state_dir) if state_dir is not None else Path(orchestrator_root) / ".task-state"
+    if not dry_run:
+        try:
+            from . import state_reclaimer_n3
+
+            tick = state_reclaimer_n3.maintenance_tick(
+                Path(orchestrator_root).absolute(),
+                pre_mode_state_dir.absolute(),
+                active_locks=[f"worker-{lane_id}.lock"],
+            )
+            if tick.get("reason") in ("failed", "unavailable"):
+                logger.warning("State retention tick unavailable: %s", tick["reason"])
+        except Exception:
+            logger.exception("State retention tick failed")
     existing_pass_for_mode: dict[str, Any] | None = None
     if pass_id is not None or detached_completion_job_id is not None:
         try:
@@ -14020,6 +14151,7 @@ def run_offload_pass_engine(
             )
             _backfill_detached_submit_pass_receipts(
                 state_dir=resolved_state_dir,
+                job_created_at=detached_completion_record.get("created_at") if detached_completion_record else None,
                 job_id=detached_completion_job_id,
                 current_pass_id=resolved_pass_id,
                 tokens_payload=result["tokens"],
@@ -17304,6 +17436,83 @@ TERMINAL_QUEUE_DRAIN_LIMIT = 128
 # hour from the first hold, whichever comes first. Explicit resume retains the job.
 DETACHED_COLLECTION_MAX_ATTEMPTS = 8
 DETACHED_COLLECTION_MAX_AGE_SECONDS = 3600
+COLLECTION_INDEX_LOCK_WAIT_SECONDS = 20.0
+_COLLECTION_INDEX_LOCK_POLL_SECONDS = 0.2
+
+
+def _wait_for_lane_index_lock(worktree_path: Path) -> str | None:
+    """Wait boundedly for a lane checkout's git index.lock to clear without touching it.
+
+    Returns ``None`` when the lock is absent, or a diagnostic error string for a
+    retryable custody hold when the lock stays or cannot be read.
+    """
+    remaining = _completion_remaining()
+    wait_deadline = time.monotonic() + max(0.0, min(float(COLLECTION_INDEX_LOCK_WAIT_SECONDS), remaining))
+    probe_deadline = _bounded_git_probe_deadline(_ACTIVE_COMPLETION_DEADLINE.get())
+    probe_env = dict(os.environ)
+    probe_env.pop("GIT_INDEX_FILE", None)
+    try:
+        result = _run_git_evidence_probe(
+            worktree_path,
+            "rev-parse",
+            "--git-path",
+            "index.lock",
+            deadline=probe_deadline,
+            env=probe_env,
+        )
+    except _GitEvidenceProbeTimeout as exc:
+        return (
+            f"could not inspect lane index lock for {worktree_path}: "
+            f"git rev-parse timed out ({exc}); lock was not removed"
+        )
+    except OSError as exc:
+        return (
+            f"could not inspect lane index lock for {worktree_path}: "
+            f"{type(exc).__name__}: {exc}; lock was not removed"
+        )
+    if result is None:
+        return (
+            f"could not inspect lane index lock for {worktree_path}: "
+            "git rev-parse probe unavailable (OSError); lock was not removed"
+        )
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip() or "no stderr"
+        return (
+            f"could not inspect lane index lock for {worktree_path}: "
+            f"git rev-parse --git-path index.lock failed (rc={result.returncode}: {detail}); "
+            "lock was not removed"
+        )
+    raw_path = (result.stdout or "").strip()
+    if not raw_path:
+        return (
+            f"could not inspect lane index lock for {worktree_path}: "
+            "git rev-parse --git-path index.lock returned an empty path; lock was not removed"
+        )
+    parsed = Path(raw_path)
+    lock_path = Path(os.path.normpath(parsed if parsed.is_absolute() else worktree_path / parsed))
+
+    while True:
+        try:
+            lock_stat = os.lstat(lock_path)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            return (
+                f"could not read lane index lock state at {lock_path}: "
+                f"{type(exc).__name__}: {exc}; lock was not removed"
+            )
+        now = time.monotonic()
+        remaining_wait = wait_deadline - now
+        completion_deadline = _ACTIVE_COMPLETION_DEADLINE.get()
+        if completion_deadline is not None:
+            remaining_wait = min(remaining_wait, completion_deadline - now)
+        if remaining_wait <= 0:
+            age_seconds = max(0.0, time.time() - lock_stat.st_mtime)
+            return (
+                f"lane index lock is still present at {lock_path} "
+                f"(age {age_seconds:.1f}s); lock was not removed"
+            )
+        time.sleep(min(_COLLECTION_INDEX_LOCK_POLL_SECONDS, remaining_wait))
 
 
 class _DetachedArtifactPersistenceError(OSError):
@@ -17312,6 +17521,21 @@ class _DetachedArtifactPersistenceError(OSError):
 
 class _DetachedCollectionUnavailable(Exception):
     """A failed execution has not supplied authentic artifacts yet."""
+
+
+def _needs_preflight_collection(worktree_path: Path, job_id: str) -> bool:
+    """Only the native collector can add missing proof to an engine receipt."""
+    from .review_cycle_dispatch import _receipt_path  # noqa: PLC0415
+
+    try:
+        receipt = json.loads(_receipt_path(worktree_path, job_id).read_bytes())
+    except (OSError, ValueError):
+        return False
+    return (
+        isinstance(receipt, dict)
+        and receipt.get("settlement_owner") == "engine"
+        and "native_pre_model_refusal" not in receipt
+    )
 
 
 def _detached_collection_manifest(paths: dict[str, Path]) -> dict[str, Any]:
@@ -18213,6 +18437,7 @@ def _complete_remote_pass_owned(
         retain_custody: bool = False,
         from_engine: bool = False,
         submit_explains_call: bool = False,
+        settled_preflight: bool = False,
     ) -> dict[str, Any]:
         _completion_remaining()
         terminal = {
@@ -18228,6 +18453,10 @@ def _complete_remote_pass_owned(
             "remote_exec_selection": persisted_selection_mapping,
         }
         latest_pass_state = read_pass_state(resolved_state_dir, pass_id, strict=True) or pass_state
+        if settled_preflight:
+            accounting = _detached_pre_model_accounting(latest_pass_state, backend_id=str(spec.get("backend") or ""))
+            if accounting:
+                terminal.update(accounting, producer_question_count=0)
         if submit_explains_call and latest_pass_state.get("progress") != pass_state.get("progress"):
             return refused_submit_hold(
                 "detached_refused_submit_contradicted",
@@ -18732,6 +18961,82 @@ def _complete_remote_pass_owned(
     timeout_value = spec.get("bound_seconds")
     timeout = float(timeout_value) if isinstance(timeout_value, int) and not isinstance(timeout_value, bool) else 60.0
     timeout = max(1.0, min(timeout, 300.0))
+
+    def fence_unsent() -> str | None:
+        from .adapters import remote_exec  # noqa: PLC0415
+
+        binding = spec.get("recovery_transport")
+        if not isinstance(binding, dict):
+            return None
+        try:
+            route = remote_exec.detached_recovery_route(root, env, timeout=min(5.0, _completion_remaining()))
+            if not route or binding.get("route") != route:
+                return None
+            script = remote_exec.resolve_transport(worktree_path, primary_repo=root).path
+            answer = remote_job_runner._run_child(
+                [str(script), "fence-unsent", "--job-id", job_id],
+                cwd=str(observation_cwd),
+                env={**env, **route},
+                timeout=min(timeout, 30.0, _completion_remaining()),
+            )
+            if answer.returncode != 0:
+                return None
+            row = remote_job_runner._status_payload(answer, identity)
+        except (OSError, ValueError, RecursionError, subprocess.SubprocessError, remote_exec.TransportMissingError):
+            return None
+        if row is None or type(row.get("schema_version")) is not int or row["schema_version"] != 1:
+            return None
+        return row["state"]
+
+    def check_never_sent(row: dict[str, Any] | None) -> dict[str, Any] | None:
+        if rebound or row is None:
+            return None
+        done = row["state"] == "done"
+        if done:
+            if (
+                row.get("rc") != 75
+                or row.get("attempt") is not None
+                or not isinstance(spec.get("recovery_transport"), dict)
+            ):
+                return None
+        elif row["state"] != "unknown" or row.get("observer_error") != "job_record_unavailable":
+            return None
+        if not ledger.never_sent_question_allowed(job, seen_done=done):
+            return None
+        if _detached_refused_accounting(
+            {**job, "stage": "done", "submit_state": "refused", "rc": 75},
+            pass_state,
+            backend_id=str(spec.get("backend") or ""),
+        ) is None:
+            return None
+        answer = fence_unsent()
+        if answer == "exists":
+            return None
+        if answer != "never_sent":
+            if stage == "done":
+                return transport_hold("detached_collection_retryable")
+            return pending_status()
+        _completion_remaining()
+        try:
+            refused = ledger.mark_never_sent(job_id, pass_id=pass_id, attempt=attempt)
+        except (OSError, RemoteJobLedgerError):
+            return transport_hold("detached_collection_retryable")
+        return settle_refused(refused)
+
+    def pending_status() -> dict[str, Any]:
+        return {
+            "ok": True,
+            "terminal": False,
+            "status": "running",
+            "outcome": OffloadOutcome.REMOTE_JOB_PENDING.value,
+            "job_id": job_id,
+            "attempt": attempt,
+            "pass_id": pass_id,
+            "task_ref": task_ref,
+            "lane_id": lane_id,
+            "summary": "Detached job status is unknown; ask again.",
+        }
+
     if stage == "done" or reharvest_open or resume_custody:
         vm_rc = job.get("rc")
     else:
@@ -18782,19 +19087,11 @@ def _complete_remote_pass_owned(
             or status_row["state"] == "lost"
         ):
             return transport_hold("detached_recovery_job_unverified")
+        resolution = check_never_sent(status_row)
+        if resolution is not None:
+            return resolution
         if status_row is None or (status_row.get("observer_error") is not None and status_row["state"] != "done"):
-            return {
-                "ok": True,
-                "terminal": False,
-                "status": "running",
-                "outcome": OffloadOutcome.REMOTE_JOB_PENDING.value,
-                "job_id": job_id,
-                "attempt": attempt,
-                "pass_id": pass_id,
-                "task_ref": task_ref,
-                "lane_id": lane_id,
-                "summary": "Detached job status is unknown; ask again.",
-            }
+            return pending_status()
         remote_state = status_row.get("state")
         if isinstance(remote_state, str) and remote_state in remote_job_ledger.REMOTE_JOB_LOSS_STATES:
             _completion_remaining()
@@ -18875,6 +19172,9 @@ def _complete_remote_pass_owned(
                 "reason": "detached_artifact_persistence_retryable",
                 "rescue_status": "rescue_pending",
             }
+        resolution = check_never_sent(row)
+        if resolution is not None:
+            return resolution
         _completion_remaining()
         job = mark_native_done(row, vm_rc)
         if job.get("supervisor_failure") is True:
@@ -19074,7 +19374,7 @@ def _complete_remote_pass_owned(
     review_gate_success_rc = vm_rc in (0, 4) and _detached_rc4_review_exempt(
         lane_kind, lane_kind_confirmed, is_review_gate=is_review_gate
     )
-    if not retained and not reharvest_open:
+    if not reharvest_open and (not retained or (vm_rc == 7 and _needs_preflight_collection(worktree_path, job_id))):
         # collect propagates the VM exit status, so a failed execution's receive
         # uses fresh destinations. Old artifacts can never certify a failed fetch.
         try:
@@ -19171,7 +19471,8 @@ def _complete_remote_pass_owned(
                     )
                 try:
                     provenance: dict[str, Any] = {}
-                    if vm_rc != 0 and not review_gate_success_rc:
+                    # A retry may add protected proof, never replace the first collection.
+                    if not retained and vm_rc != 0 and not review_gate_success_rc:
                         _detached_collection_manifest(receive_paths)
                         if "patch" not in receive_paths or not receive_paths["patch"].is_file():
                             raise _DetachedCollectionUnavailable("detached_patch_unavailable")
@@ -19215,9 +19516,11 @@ def _complete_remote_pass_owned(
                                     staged.unlink(missing_ok=True)
                             else:
                                 target.unlink(missing_ok=True)
-                    collection = {"job_id": job_id, "artifacts": _detached_collection_manifest(paths), **provenance}
-                    latest = read_pass_state(resolved_state_dir, pass_id, strict=True) or pass_state
-                    write_pass_state(resolved_state_dir, pass_id, {**latest, "detached_collection": collection})
+                    if not retained:
+                        collection = {"job_id": job_id, "artifacts": _detached_collection_manifest(paths), **provenance}
+                        latest = read_pass_state(resolved_state_dir, pass_id, strict=True) or pass_state
+                        write_pass_state(resolved_state_dir, pass_id, {**latest, "detached_collection": collection})
+                    receive_directory = None
                     receive_cleanup.callback(shutil.rmtree, temporary)
                 except _DetachedCollectionUnavailable as exc:
                     return custody_hold(
@@ -19249,6 +19552,8 @@ def _complete_remote_pass_owned(
 
         try:
             receipt = json.loads(_receipt_path(worktree_path, job_id).read_bytes())
+            if not isinstance(receipt, dict):
+                raise ValueError("detached_preflight_proof_unknown")
             refusal = managed_refusal_evidence(worktree_path, receipt)
             execution = (receipt.get("native_pre_model_refusal") or {}).get("execution")
             if (
@@ -19282,7 +19587,8 @@ def _complete_remote_pass_owned(
                 "findings": [],
                 "pre_dispatch_refusal": refusal,
                 "review_cycle": {"reservation": receipt["decision"], "settlement": asdict(settled)},
-            }
+            },
+            settled_preflight=True,
         )
     implement_rc4_typed_handoff = (
         vm_rc == 4
@@ -19325,6 +19631,11 @@ def _complete_remote_pass_owned(
                 completion_config=completion_config,
             )
         )
+
+    if not is_review_gate and not (lane_kind_confirmed and lane_kind == "review"):
+        index_lock_error = _wait_for_lane_index_lock(worktree_path)
+        if index_lock_error is not None:
+            return custody_hold("detached_collection_retryable", error=f"lane_index_locked: {index_lock_error}")
 
     if resume_custody:
         latest = read_pass_state(resolved_state_dir, pass_id, strict=True) or pass_state

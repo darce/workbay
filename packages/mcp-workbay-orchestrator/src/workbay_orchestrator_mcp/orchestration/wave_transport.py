@@ -21,7 +21,16 @@ from . import wave_journal, wave_scheduler
 from .grok_lane_config import resolve_commit_author_identity
 from .wave_supervisor import _InvalidOperatorWidthBound, _operator_width_bound
 
-_GIT_TIMEOUT_SECONDS = 15
+_GIT_TIMEOUT_SECONDS = 300
+_PUSH_TIMEOUT_SECONDS = 180  # Includes the synchronous pre-push hook.
+_MAX_PUSH_DETAIL = 2000
+_TERMINAL_ESCAPE = re.compile(
+    r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]"  # CSI
+    r"|(?:\x1b\]|\x9d)[^\r\n]*?(?:\x07|\x1b\\|\x9c)"  # OSC
+    r"|(?P<open_osc>\x1b\]|\x9d)[^\r\n]*"  # No terminator on this line.
+    r"|\x1b[ -/]*[0-~]"
+)
+_URL_USERINFO = re.compile(r"""://[^\s"']*""")
 _MAX_SPEC_BYTES = 1024 * 1024
 _DEFAULT_UNIT_WIDTH = 4
 _DEFAULT_UNIT_ATTEMPT_BUDGET = 2
@@ -60,6 +69,7 @@ def _run_git(
     *args: str,
     input_data: bytes | None = None,
     env: dict[str, str] | None = None,
+    timeout: int = _GIT_TIMEOUT_SECONDS,
 ) -> subprocess.CompletedProcess[bytes]:
     try:
         return subprocess.run(
@@ -67,7 +77,7 @@ def _run_git(
             input=input_data,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            timeout=_GIT_TIMEOUT_SECONDS,
+            timeout=timeout,
             check=False,
             env=env,
         )
@@ -134,18 +144,25 @@ def _make_inputs_commit(repo: str | os.PathLike[str], wave: str, raw: bytes) -> 
     return commit.decode("ascii").strip()
 
 
-def _remote_oid(repo: str | os.PathLike[str], remote: str, ref: str) -> str | None:
+def _publication_state(
+    repo: str | os.PathLike[str], remote: str, inputs_ref: str, inputs_oid: str, base_ref: str, base_oid: str
+) -> str | None:
+    """Read both refs in one advertisement. Only an absent pair permits creation."""
     try:
-        result = _run_git(repo, "ls-remote", "--refs", "--", remote, ref)
-    except _GitError as exc:
-        raise _GitError("remote_unreachable", exc.stderr) from exc
-    if result.returncode != 0:
-        raise _GitError("remote_unreachable", result.stderr.decode("utf-8", errors="replace").strip())
-    for line in result.stdout.decode("utf-8", errors="replace").splitlines():
-        fields = line.split()
-        if len(fields) == 2 and fields[1] == ref:
-            return fields[0]
-    return None
+        output = _checked_git(repo, "ls-remote", "--refs", "--", remote, inputs_ref, base_ref)
+    except _GitError:
+        return "remote_unreachable"
+    refs = {}
+    for line in output.decode("utf-8", errors="replace").splitlines():
+        oid, _, ref = line.partition("\t")
+        refs[ref] = oid
+    if inputs_ref in refs and refs[inputs_ref] != inputs_oid:
+        return "wave_inputs_conflict"
+    if base_ref in refs and refs[base_ref] != base_oid:
+        return "wave_base_conflict"
+    if inputs_ref in refs:
+        return "already_pushed" if base_ref in refs else "wave_base_missing"
+    return "wave_inputs_missing" if base_ref in refs else None
 
 
 def _save_local_refs(repo: str | os.PathLike[str], wave: str, inputs_oid: str, base_oid: str) -> None:
@@ -153,6 +170,33 @@ def _save_local_refs(repo: str | os.PathLike[str], wave: str, inputs_oid: str, b
         f"start\nupdate {_input_ref(wave)} {inputs_oid}\nupdate {_base_ref(wave)} {base_oid}\nprepare\ncommit\n"
     ).encode("ascii")
     _checked_git(repo, "update-ref", "--stdin", input_data=commands)
+
+
+def _mask_userinfo(match: re.Match[str]) -> str:
+    # Consume the whole token once, even when it contains many :// and no @.
+    _, separator, host = match.group().rpartition("@")
+    return "://***@" + host if separator else match.group()
+
+
+def _push_detail(stderr: bytes) -> str:
+    # Preserve unmatched OSC openers so we can discard even the text before them.
+    # Removing just the suffix could hide the @ needed to redact a password.
+    text = _TERMINAL_ESCAPE.sub(r"\g<open_osc>", stderr.decode("utf-8", errors="replace"))
+    refusals = []
+    in_block = False
+    for line in text.split("\n"):
+        if "\x1b]" in line or "\x9d" in line:
+            in_block = False
+            continue
+        in_block = line.startswith("BLOCKED: ") or (in_block and line.startswith(" "))
+        if in_block:
+            refusals.append("".join(char for char in line if char.isprintable()))
+    text = "\n".join(refusals).rstrip()
+    # Redact before truncating, since the cutoff may fall inside a password.
+    text = _URL_USERINFO.sub(_mask_userinfo, text)
+    if len(text) > _MAX_PUSH_DETAIL:
+        return text[: _MAX_PUSH_DETAIL - 1] + "…"
+    return text
 
 
 def push(
@@ -188,61 +232,49 @@ def push(
             return {"ok": False, "reason": "pinned_base_mismatch", "wave": wave}
         inputs_oid = _make_inputs_commit(repo, wave, raw)
         inputs_ref = _input_ref(wave)
-        remote_oid = _remote_oid(repo, remote, inputs_ref)
     except _GitError as exc:
-        reason = "remote_unreachable" if exc.reason == "remote_unreachable" else exc.reason
-        return {"ok": False, "reason": reason, "wave": wave}
-
-    if remote_oid is not None and remote_oid != inputs_oid:
-        return {"ok": False, "reason": "wave_inputs_conflict", "wave": wave}
-
-    if remote_oid == inputs_oid:
-        try:
-            published_base = _remote_oid(repo, remote, f"refs/heads/wave-base/{wave}")
-            if published_base is not None:
-                _save_local_refs(repo, wave, inputs_oid, published_base)
-        except _GitError as exc:
-            reason = "remote_unreachable" if exc.reason == "remote_unreachable" else "local_ref_failed"
-            return {"ok": False, "reason": reason, "wave": wave}
-        return {"ok": True, "reason": "already_pushed", "wave": wave}
+        return {"ok": False, "reason": exc.reason, "wave": wave}
 
     base_destination = f"refs/heads/wave-base/{wave}"
-    try:
-        result = _run_git(
-            repo,
-            "push",
-            "--atomic",
-            "--porcelain",
-            f"--force-with-lease={base_destination}:",
-            "--",
-            remote,
-            f"{base_oid}:{base_destination}",
-            f"{inputs_oid}:{inputs_ref}",
-        )
-    except _GitError:
-        return {"ok": False, "reason": "remote_unreachable", "wave": wave}
-    if result.returncode != 0:
-        try:
-            after = _remote_oid(repo, remote, inputs_ref)
-        except _GitError:
-            return {"ok": False, "reason": "remote_unreachable", "wave": wave}
-        if after == inputs_oid:
-            try:
-                published_base = _remote_oid(repo, remote, base_destination)
-                if published_base is not None:
-                    _save_local_refs(repo, wave, inputs_oid, published_base)
-            except _GitError:
-                return {"ok": False, "reason": "local_ref_failed", "wave": wave, "published": True}
-            return {"ok": True, "reason": "already_pushed", "wave": wave}
-        if after is not None:
-            return {"ok": False, "reason": "wave_inputs_conflict", "wave": wave}
-        return {"ok": False, "reason": "push_failed", "wave": wave}
 
+    def publication_state() -> str | None:
+        return _publication_state(repo, remote, inputs_ref, inputs_oid, base_destination, base_oid)
+
+    state = publication_state()
+    if state is None:
+        try:
+            result = _run_git(
+                repo,
+                "push",
+                "--atomic",
+                "--porcelain",
+                f"--force-with-lease={base_destination}:",
+                f"--force-with-lease={inputs_ref}:",
+                "--",
+                remote,
+                f"{base_oid}:{base_destination}",
+                f"{inputs_oid}:{inputs_ref}",
+                timeout=_PUSH_TIMEOUT_SECONDS,
+            )
+        except _GitError as exc:
+            if exc.reason != "git_timeout":
+                return {"ok": False, "reason": "remote_unreachable", "wave": wave}
+            # The server may have committed both refs before the response was lost.
+            state = publication_state() or "git_timeout"
+        else:
+            state = "pushed" if result.returncode == 0 else publication_state() or "push_failed"
+            if state == "push_failed" and (detail := _push_detail(result.stderr)):
+                return {"ok": False, "reason": state, "wave": wave, "detail": detail}
+
+    if state not in {"pushed", "already_pushed"}:
+        return {"ok": False, "reason": state, "wave": wave}
     try:
         _save_local_refs(repo, wave, inputs_oid, base_oid)
     except _GitError:
         return {"ok": False, "reason": "local_ref_failed", "wave": wave, "published": True}
-    return {"ok": True, "reason": "pushed", "wave": wave, "inputs": inputs_oid, "base": base_oid}
+    if state == "already_pushed":
+        return {"ok": True, "reason": state, "wave": wave}
+    return {"ok": True, "reason": state, "wave": wave, "inputs": inputs_oid, "base": base_oid}
 
 
 def pull(
@@ -299,6 +331,8 @@ def _fold_lane_states(events: list[dict[str, Any]]) -> tuple[dict[str, str], dic
         if not isinstance(fields, dict):
             continue
         if kind == "lane.gated" and fields.get("ok") is not True:
+            continue
+        if kind == "lane.collected" and fields.get("lost") is True:
             continue
         lane_id = fields.get("lane_id", fields.get("lane"))
         if not isinstance(lane_id, str) or not lane_id:

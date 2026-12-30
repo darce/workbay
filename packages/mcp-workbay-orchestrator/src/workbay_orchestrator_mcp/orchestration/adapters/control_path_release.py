@@ -24,6 +24,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Literal, Mapping
 
+from .. import landing_log
 from . import control_path_review_policy as review_policy
 from .git_control_paths import QuarantineVerdict, classify_patch_reach
 
@@ -1129,7 +1130,16 @@ def _apply_release(
             "reviewer_backend": authority.reviewer["backend"],
             "review_policy": authority.review_policy,
         }
-        message = f"Release trusted-reviewed patch {patch_hash[:12]}"
+        try:
+            trailers = landing_log.format_control_path_release_trailers(
+                lane_id=lane,
+                patch_sha256=patch_hash,
+                verdict_digest=authority.verdict_digest,
+                reviewer_lane=authority.reviewer["lane"],
+            )
+        except ValueError as exc:
+            return _release_refusal(f"release_trailers_invalid:{exc}")
+        message = f"Release trusted-reviewed patch {patch_hash[:12]}\n\n" + "\n".join(trailers)
         author_name, author_email = "Workbay trusted review", "trusted-review@workbay.invalid"
     else:
         patch_hash = hashlib.sha256(patch_bytes).hexdigest()

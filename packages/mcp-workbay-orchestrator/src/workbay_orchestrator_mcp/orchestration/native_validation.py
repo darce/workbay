@@ -475,6 +475,8 @@ def run_native(config: Any, *, deadline: float | None = None, attempt_id: str | 
         env.update(
             PYTHONPATH=os.pathsep.join(roots),
             PYTHONDONTWRITEBYTECODE="1",
+            WORKBAY_TEST_CPU_WAIT_S="0",
+            WORKBAY_TEST_BYTECODE_CACHE="0",
             PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
             TMPDIR=str(root),
         )

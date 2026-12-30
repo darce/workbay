@@ -48,7 +48,7 @@ from workbay_orchestrator_mcp.orchestration.lane_escalation import EscalationSki
 from workbay_orchestrator_mcp.orchestration.lane_manifest import get_lane_config
 
 if TYPE_CHECKING:
-    from workbay_handoff_mcp.core import ReviewFindingDetails, WriteActor
+    from workbay_handoff_mcp.core import ReviewFindingDetails
     from workbay_handoff_mcp.enums import ReviewKind, ReviewScopeSource
     from workbay_handoff_mcp.review_findings import BatchFindingItem
 
@@ -2147,7 +2147,9 @@ def _record_findings(
                if row is not None else {}),
         }
 
-    actor: WriteActor = {}
+    from workbay_orchestrator_mcp.orchestration.review_ratchet import review_source_actor
+
+    actor = review_source_actor()
     if lane_id:
         actor["lane_id"] = lane_id
 

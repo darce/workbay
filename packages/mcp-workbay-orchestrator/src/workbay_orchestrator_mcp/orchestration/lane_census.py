@@ -109,6 +109,7 @@ CENSUS_WINDOW_FILENAME_PREFIX = "lane-census-window-"
 REMOTE_SANDBOX_REAP_LOCK_FILENAME = ".remote-sandbox-reap.lock"
 REMOTE_SANDBOX_REAP_STAMP_FILENAME = "remote-sandbox-reap.json"
 REAP_ERROR_CAP = 512
+PROOF_REFUSAL_REASON_CAP = 160
 REAP_LIST_CAP = 50
 REMOTE_REAP_HOLDS_LIMIT = 50
 REMOTE_REAP_RECEIPT_MAX_BYTES = 32 * 1024
@@ -595,6 +596,11 @@ def _fit_reap_receipt(summary: Mapping[str, Any], limit: int) -> str:
     return json.dumps(receipt, separators=(",", ":"), sort_keys=True)
 
 
+def _proof_refusal(kind: str, reason: str) -> dict[str, str]:
+    """Explain on one bounded line why the host built no source proof."""
+    return {"kind": kind, "reason": " ".join(reason.split())[:PROOF_REFUSAL_REASON_CAP].rstrip() or kind}
+
+
 def _standalone_reap_page_proofs(
     workspace: Path,
     rows: Sequence[Mapping[str, Any]],
@@ -605,6 +611,7 @@ def _standalone_reap_page_proofs(
     idle_seconds: int,
     deadline: float,
     probe_refusals: dict[str, tuple[str, tuple[str, ...]]] | None,
+    proof_refusals: dict[str, dict[str, str]],
 ) -> dict[str, Any]:
     from . import remote_sandbox_reap as native
 
@@ -613,12 +620,15 @@ def _standalone_reap_page_proofs(
     )
     if error is not None:
         logger.warning("standalone reap page listing failed: %s", _cap_reap_error(error))
+        proof_refusals.update((key, _proof_refusal(native.KIND_PROBE_FAILED, error)) for key in keys)
         return {}
     indexed = {key: [] for key in keys}
     for row, key in native._index_rows(rows, task_ref=""):
         if key in indexed:
             indexed[key].append((row, key))
     items = [item for item in listed if isinstance(item, native._ListedSandbox) and item.key in indexed]
+    for key in indexed.keys() - {item.key for item in items}:
+        proof_refusals[key] = _proof_refusal(native.KIND_PROBE_FAILED, "sandbox_not_listed")
     proofs: dict[str, native._RowlessProof] = {}
 
     def classify(item: native._ListedSandbox, probe: native.SshRunner) -> native.SandboxVerdict:
@@ -636,6 +646,7 @@ def _standalone_reap_page_proofs(
     for verdict in native._classify_reap_page(items, classify, ssh_runner=ssh_runner, deadline=deadline):
         if verdict.kind != native.KIND_SANDBOX_HARVESTED:
             proofs.pop(verdict.sandbox_key, None)
+            proof_refusals[verdict.sandbox_key] = _proof_refusal(verdict.kind, verdict.reason)
             if probe_refusals is not None and verdict.probe_refusal is not None:
                 probe_refusals[verdict.sandbox_key] = verdict.probe_refusal
     return proofs
@@ -651,18 +662,26 @@ def _standalone_reap_custody_script(
     timeout: float = REMOTE_REAP_TIMEOUT_S,
     deadline: float | None = None,
     probe_refusals: dict[str, tuple[str, tuple[str, ...]]] | None = None,
+    proof_refusals: dict[str, dict[str, str]] | None = None,
 ) -> str:
     """Carry the native per-key proof and its unchanged locked checks to the sweep.
 
     Each authorized key in this page still needs the native source proof. A
-    key left unproved has no case below and is held by the sweep.
+    key left unproved has no case below and is held by the sweep;
+    ``proof_refusals`` receives the host's explanation for it.
     """
     from . import remote_sandbox_reap as native
 
     expires = time.monotonic() + timeout if deadline is None else deadline
     sandbox_root = native._resolve_sandbox_root(None)
     proofs = {}
-    if keys and sandbox_root is not None:
+    if proof_refusals is None:
+        proof_refusals = {}
+    if sandbox_root is None:
+        proof_refusals.update(
+            (key, _proof_refusal(native.KIND_PROBE_FAILED, "sandbox_root_unresolved")) for key in keys
+        )
+    elif keys:
         try:
             proofs = _standalone_reap_page_proofs(
                 workspace,
@@ -673,6 +692,7 @@ def _standalone_reap_custody_script(
                 idle_seconds=idle_seconds,
                 deadline=expires,
                 probe_refusals=probe_refusals,
+                proof_refusals=proof_refusals,
             )
         except _ReapDeadlineExhausted:
             raise
@@ -680,6 +700,9 @@ def _standalone_reap_custody_script(
             logger.warning("standalone reap proofs not built: %s", _cap_reap_error(exc))
             if probe_refusals is not None:
                 probe_refusals.clear()
+            # A key already known to be unlisted keeps that nearer cause.
+            for key in keys:
+                proof_refusals.setdefault(key, _proof_refusal(native.KIND_PROBE_FAILED, str(exc)))
     cases = []
     release_cases = []
     for key in keys:
@@ -789,6 +812,8 @@ def run_remote_sandbox_reap(
     - ``present_terminal_key_count`` -- terminal keys the page's custody read
       authorized among present sandboxes (equal to
       ``present_authorized_key_count``; named for the reverse-join scope).
+    - ``summary.holds[].proof_refusal`` -- ``{"kind", "reason"}``: why the host
+      built no source proof for a ``missing_source_proof:_proven_tree`` hold.
     """
     from . import remote_sandbox_reap as native
 
@@ -829,6 +854,7 @@ def run_remote_sandbox_reap(
     eligible = frozenset(eligible_keys) if eligible_keys is not None else None
     continuation: dict[str, Any] = {}
     probe_refusals: dict[str, tuple[str, tuple[str, ...]]] = {}
+    proof_refusals: dict[str, dict[str, str]] = {}
     def list_inventory(sandbox_root: str) -> tuple[set[str], Any]:
         try:
             inventory, error = native._list_remote_sandboxes(
@@ -929,6 +955,7 @@ def run_remote_sandbox_reap(
                     idle_seconds=max(0, int(idle_seconds if idle_seconds is not None else 21_600)),
                     deadline=deadline,
                     probe_refusals=probe_refusals,
+                    proof_refusals=proof_refusals,
                 ),
                 encoding="utf-8",
             )
@@ -1021,11 +1048,15 @@ def run_remote_sandbox_reap(
             # Preserve future reason strings and additional hold details exactly;
             # the parser must not turn a newer enum value into receipt failure.
             for hold in holds:
+                if hold["reason"] != "missing_source_proof:_proven_tree":
+                    continue
                 refusal = probe_refusals.get(hold["key"])
-                if hold["reason"] == "missing_source_proof:_proven_tree" and refusal is not None:
+                if refusal is not None:
                     hold["reason"], paths = refusal
                     if paths:
                         hold["offending_paths"] = list(paths)
+                elif hold["key"] in proof_refusals:
+                    hold["proof_refusal"] = proof_refusals[hold["key"]]
             summary["holds"] = holds
         if "holds_truncated" in raw_summary:
             holds_truncated = raw_summary["holds_truncated"]

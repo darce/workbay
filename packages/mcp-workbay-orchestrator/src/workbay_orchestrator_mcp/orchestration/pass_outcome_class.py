@@ -78,6 +78,7 @@ REMOTE_PRE_MODEL_REFUSAL_REASONS: frozenset[str] = frozenset({
     "submit_input_unreadable",
     # detached submit: collection lock unavailable after closing own before_send intent
     "remote_collection_lock_unavailable",
+    "remote_job_never_sent",
     # exit 7: boundary runtime verdicts
     "remote_boundary_runtime_version_mismatch",
     "remote_boundary_protocol_incompatible",

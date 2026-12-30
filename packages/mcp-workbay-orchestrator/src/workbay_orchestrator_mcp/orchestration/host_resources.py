@@ -17,12 +17,15 @@ gate and elastic width derivation. Design constraints:
 from __future__ import annotations
 
 import glob
+import hashlib
 import json
 import logging
 import math
 import os
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field, replace
@@ -1743,6 +1746,118 @@ def _stock_pass_state_projection(text: str) -> object:
     return projected
 
 
+_STOCK_PASS_CACHE_VERSION = 3
+_STOCK_PASS_CACHE_NAME = "stock-pass-states.json"
+_STOCK_PASS_CACHE_SETTLE_NS = 2_000_000_000
+_STOCK_PASS_CACHE_MAX_BYTES = 32 * 1024 * 1024
+
+
+def _stock_pass_state(payload: Mapping[str, object]) -> dict[str, object]:
+    state = {key: payload[key] for key in ("task_ref", "lane_id", "status") if key in payload}
+    result = payload.get("result")
+    if isinstance(result, dict):
+        state["result"] = {"outcome": result["outcome"]} if "outcome" in result else {}
+    return state
+
+
+def _cacheable_stock_state(state: object) -> bool:
+    if type(state) is not dict or state.keys() - {"task_ref", "lane_id", "status", "result"}:
+        return False
+    result = state.get("result", {})
+    if type(result) is not dict or result.keys() - {"outcome"}:
+        return False
+    values = (state.get("task_ref"), state.get("lane_id"), state.get("status", ""), result.get("outcome", ""))
+    return all(type(value) is str and len(value) <= 512 for value in values) and bool(
+        state["task_ref"].strip() and state["lane_id"].strip()
+    )
+
+
+def _stock_pass_cache_digest(version: int, rows: dict) -> str:
+    payload = {"version": version, "rows": rows}
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _read_stock_pass_cache(path: Path) -> dict:
+    try:
+        # Admission holds the lock during this scan. Never wait for a FIFO writer.
+        flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        fd = os.open(path, flags)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > _STOCK_PASS_CACHE_MAX_BYTES:
+                return {}
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                cache = json.loads(stream.read(info.st_size).decode("utf-8"))
+        finally:
+            os.close(fd)
+        if not isinstance(cache, dict):
+            return {}
+        version = cache.get("version")
+        if type(version) is not int or version != _STOCK_PASS_CACHE_VERSION:
+            return {}
+        rows = cache.get("rows")
+        if not isinstance(rows, dict) or cache.get("sha256") != _stock_pass_cache_digest(version, rows):
+            return {}
+        return rows
+    except (OSError, ValueError, RecursionError):
+        return {}
+
+
+def _write_stock_pass_cache(path: Path, rows: dict) -> None:
+    version = _STOCK_PASS_CACHE_VERSION
+    cache = {"version": version, "sha256": _stock_pass_cache_digest(version, rows), "rows": rows}
+    data = json.dumps(cache, separators=(",", ":")).encode("utf-8")
+    if len(data) > _STOCK_PASS_CACHE_MAX_BYTES:
+        return
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="wb", dir=path.parent, delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(data)
+        os.replace(temporary, path)
+    except OSError:
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _settled_pass_identity(info: os.stat_result, settled_by: int) -> list[int] | None:
+    if max(info.st_mtime_ns, info.st_ctime_ns) > settled_by:
+        return None
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+
+def _read_stock_pass_record(path: Path, settled_by: int) -> tuple[str, list[int] | None]:
+    # The directory may have changed since the cache lookup. Bind the text and
+    # both metadata samples to the same open file, following record symlinks.
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode):
+            raise OSError("nonregular pass record")
+        identity = _settled_pass_identity(before, settled_by)
+        with open(fd, encoding="utf-8", closefd=False) as stream:
+            text = stream.read()
+        if identity != _settled_pass_identity(os.fstat(fd), settled_by):
+            identity = None
+        return text, identity
+    finally:
+        os.close(fd)
+
+
+def _stock_pass_cache_hit(row: object, identity: list[int]) -> bool:
+    return (
+        isinstance(row, list)
+        and len(row) == 2
+        and row[0] == identity
+        and all(type(value) is int for value in row[0])
+        and _cacheable_stock_state(row[1])
+    )
+
+
 def _try_pass_states_for_stock(workspace_root: Path) -> object:
     """Read durable raw offload-pass states used to identify actual starts.
 
@@ -1751,8 +1866,12 @@ def _try_pass_states_for_stock(workspace_root: Path) -> object:
     retain the raw outcome and publish ``running`` before worker execution, so
     a crash before report submission remains positive start evidence.
 
+    Filesystem ctime catches a same-size rewrite with restored mtime.
+    The settle time covers coarse timestamp resolution. The digest detects cache
+    damage but cannot protect against a user who can write the records themselves.
+
     Only task/lane identity, status and result.outcome are needed by stock.
-    Filter during decoding as well as before retention: receipts can contain
+    The full scan filters during decoding as well as before retention: receipts can contain
     millions of routing-history objects that must never become a full tree of
     dicts. Empty filtered objects share one sentinel; lists and the input text
     are transient for a single file.
@@ -1762,23 +1881,42 @@ def _try_pass_states_for_stock(workspace_root: Path) -> object:
 
     runtime = RuntimeConfig.for_repo(Path(workspace_root))
     handoff_api.configure_runtime(runtime)
+    settled_by = time.time_ns() - _STOCK_PASS_CACHE_SETTLE_NS
+    cache_path = runtime.state_dir / _STOCK_PASS_CACHE_NAME
+    cached = _read_stock_pass_cache(cache_path)
+    rows = {}
+    changed = False
     try:
         paths = sorted(runtime.state_dir.glob("offload-pass-*.json"))
         states = []
         for path in paths:
-            payload = _stock_pass_state_projection(path.read_text(encoding="utf-8"))
+            info = path.stat()
+            if not stat.S_ISREG(info.st_mode):
+                return None
+            identity = _settled_pass_identity(info, settled_by)
+            row = cached.get(path.name)
+            if identity is not None and _stock_pass_cache_hit(row, identity):
+                rows[path.name] = row
+                states.append(row[1])
+                continue
+
+            text, identity = _read_stock_pass_record(path, settled_by)
+            payload = _stock_pass_state_projection(text)
+            del text
             if not isinstance(payload, dict):
                 return None
             if not str(payload.get("task_ref") or "").strip():
                 return None
             if not str(payload.get("lane_id") or "").strip():
                 return None
-            state = {key: payload[key] for key in ("task_ref", "lane_id", "status") if key in payload}
-            result = payload.get("result")
-            if isinstance(result, dict):
-                state["result"] = {"outcome": result["outcome"]} if "outcome" in result else {}
+            state = _stock_pass_state(payload)
+            del payload
             states.append(state)
-            del payload, result
+            if identity is not None and _cacheable_stock_state(state):
+                rows[path.name] = [identity, state]
+                changed = True
+        if changed or len(rows) != len(cached):
+            _write_stock_pass_cache(cache_path, rows)
         return states
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         # Doubt means no planned row may be excluded from admission stock.

@@ -1242,6 +1242,10 @@ class HolderReleaseWalk:
 def reconcile(request: dict, *, repo: Path | None = None) -> LedgerDecision:
     """Typed public seam; preview is read-only and apply reauthenticates under CAS."""
     try:
+        if isinstance(request, dict) and request.get("operation") in ("shell_defer_preview", "shell_defer_apply"):
+            from .review_cycle_shell_defer import recover
+
+            return recover(request, repo=Path(repo or Path.cwd()).resolve())
         if isinstance(request, dict) and request.get("operation") == "holder_release":
             allowed = {"operation", "dispatch_id", "dispatch_ids", "expected_receipt_sha256s", "operator_decision_id"}
             _require(not set(request) - allowed and isinstance(request.get("dispatch_ids"), list)

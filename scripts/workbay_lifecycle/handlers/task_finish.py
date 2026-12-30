@@ -104,7 +104,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable
-from contextlib import closing
+from contextlib import closing, suppress
 from pathlib import Path
 from typing import Any
 
@@ -278,9 +278,19 @@ def _read_handoff_identity(repo: Path, task_ref: str) -> dict[str, Any]:
                     "target_branch": columns.get("target_branch") or "",
                     "target_worktree_path": columns.get("target_worktree_path") or "",
                     "status": columns.get("status") or "",
-                    "revision": revision if isinstance(revision, int) else None,
+                    "revision": revision if type(revision) is int else None,
                     "source": "live",
                 }
+                if archived:
+                    result.update(
+                        archived_snapshot_present=True,
+                        archived_status=str(archived.get("status") or ""),
+                        archived_revision=archived.get("revision"),
+                        archived_task_ref=str(archived.get("task_ref") or ""),
+                        archived_snapshot_corrupt=bool(archived.get("snapshot_corrupt")),
+                        archived_target_branch=str(archived.get("target_branch") or ""),
+                        archived_target_worktree_path=str(archived.get("target_worktree_path") or ""),
+                    )
                 # A restored live generation cannot hide prior supersession.
                 if "task_supersession" in archived:
                     result["task_supersession"] = archived["task_supersession"]
@@ -552,6 +562,9 @@ def _read_archived_identity(conn: sqlite3.Connection, task_ref: str) -> dict[str
     result: dict[str, Any] = {
         "target_branch": str(target_branch),
         "target_worktree_path": str(target_worktree_path),
+        "status": str(active.get("status") or ""),
+        "revision": active.get("revision") if type(active.get("revision")) is int else None,
+        "task_ref": str(active.get("task_ref") or ""),
     }
     if snapshot_corrupt:
         result["snapshot_corrupt"] = True
@@ -1189,7 +1202,49 @@ def _has_live_process_in(
     return False, None
 
 
-def _worktree_dirty_nonregenerable(worktree: Path) -> tuple[bool, str | None]:
+def _is_hollow_worktree(worktree: Path) -> bool:
+    """Confirm every indexed path is gone and only regenerable artifacts remain."""
+
+    def raise_walk_error(error: OSError) -> None:
+        raise error
+
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(worktree), "ls-files", "-z"],
+            capture_output=True,
+            timeout=_PLAN_DIFF_TIMEOUT_S,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout.endswith(b"\0"):
+            return False
+        tracked = proc.stdout.decode().split("\0")[:-1]
+        if not tracked:
+            return False
+        for name in tracked:
+            path = Path(name)
+            if not path.parts or path.is_absolute() or ".." in path.parts or path.as_posix() != name:
+                return False
+            candidate = worktree / path
+            if candidate.exists() or candidate.is_symlink():
+                return False
+
+        # Include ignored files and directory symlinks that Git status can omit.
+        for root, dirs, files in os.walk(worktree, onerror=raise_walk_error, followlinks=False):
+            directory = Path(root)
+            if directory == worktree:
+                dirs[:] = [name for name in dirs if name != ".git"]
+                files[:] = [name for name in files if name != ".git"]
+            # All files (including symlinks) need checking, plus links listed as dirs.
+            files.extend(name for name in dirs if os.path.islink(directory / name))
+            for name in files:
+                if not _path_is_regenerable((directory / name).relative_to(worktree).as_posix()):
+                    return False
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
+        return False
+    return True
+
+
+def _worktree_dirty_nonregenerable(worktree: Path, *, allow_hollow_merged: bool = False) -> tuple[bool, str | None]:
     """True when ``git status --porcelain`` shows non-regenerable dirty paths."""
     proc = _common.run_subprocess(
         ["git", "-C", str(worktree), "status", "--porcelain", "--untracked-files=all"],
@@ -1197,6 +1252,7 @@ def _worktree_dirty_nonregenerable(worktree: Path) -> tuple[bool, str | None]:
     )
     if proc.returncode != 0:
         return True, "git_status_failed"
+    deleted_paths: list[str] = []
     for line in (proc.stdout or "").splitlines():
         if len(line) < 4 or line[2] != " ":
             path_part = line[3:].strip() if len(line) > 3 else line.strip()
@@ -1207,6 +1263,9 @@ def _worktree_dirty_nonregenerable(worktree: Path) -> tuple[bool, str | None]:
             path_part = path_part.split(" -> ", 1)[1].strip()
         if _path_is_regenerable(path_part):
             continue
+        if allow_hollow_merged and status_code == " D":
+            deleted_paths.append(path_part)
+            continue
         if (
             _is_plan_document(path_part)
             and status_code in (" M", "M ", "MM")
@@ -1214,6 +1273,8 @@ def _worktree_dirty_nonregenerable(worktree: Path) -> tuple[bool, str | None]:
         ):
             continue
         return True, f"dirty:{path_part}"
+    if deleted_paths and not _is_hollow_worktree(worktree):
+        return True, f"dirty:{deleted_paths[0]}"
     return False, None
 
 
@@ -1240,6 +1301,7 @@ def _worktree_is_active(
     exclude_session_id: str = "",
     live_process_probe: Callable[[Path], tuple[bool, str | None]] | None = None,
     dirty_probe: Callable[[Path], tuple[bool, str | None]] | None = None,
+    allow_hollow_merged: bool = False,
     heartbeat_probe: Callable[[Path, Path, str], tuple[bool, str | None]] | None = None,
 ) -> tuple[bool, str | None]:
     """Return ``(active, reason)`` from OS/filesystem signals only."""
@@ -1251,14 +1313,13 @@ def _worktree_is_active(
         if hb_active:
             return True, hb_reason
     live = live_process_probe or (lambda wt: _has_live_process_in(wt, exclude_pid=pid))
-    dirty = dirty_probe or _worktree_dirty_nonregenerable
     live_active, live_reason = live(target)
     if live_active:
         return True, live_reason
-    dirty_active, dirty_reason = dirty(target)
-    if dirty_active:
-        return True, dirty_reason
-    return False, None
+    if dirty_probe is None:
+        return _worktree_dirty_nonregenerable(target, allow_hollow_merged=allow_hollow_merged)
+    dirty_active, dirty_reason = dirty_probe(target)
+    return (True, dirty_reason) if dirty_active else (False, None)
 
 
 def _branch_is_merged(primary: Path, branch: str) -> bool:
@@ -1765,6 +1826,7 @@ def _remove_worktree(
     active, active_reason = _worktree_is_active(
         target,
         primary=primary,
+        allow_hollow_merged=True,
         self_pid=self_pid if self_pid is not None else os.getpid(),
         exclude_session_id=exclude_session_id,
     )
@@ -2837,7 +2899,9 @@ def _finish_attached_supersession(
             )
         ):
             return hold("supersession_archive_selection_mismatch")
-        proof, detail = _supersession_handoff(repo, selection, db_identity, "resume", generation=proof["task_generation"])
+        proof, detail = _supersession_handoff(
+            repo, selection, db_identity, "resume", generation=proof["task_generation"]
+        )
     else:
         branch, path = identity["target_branch"], identity["target_worktree_path"]
         release = _release_target_branches(primary)
@@ -2865,7 +2929,9 @@ def _finish_attached_supersession(
         state, detail = retire_superseded_checkout(primary, proof=proof)
         if state != "prepared":
             return hold(detail)
-        proof, detail = _supersession_handoff(repo, selection, db_identity, "archive", generation=proof["task_generation"])
+        proof, detail = _supersession_handoff(
+            repo, selection, db_identity, "archive", generation=proof["task_generation"]
+        )
         if proof is not None:
             identity = {**identity, "source": "archived", "task_supersession": proof}
 
@@ -2975,7 +3041,11 @@ def _run(argv: list[str]) -> int:
         task_ref, candidates = _resolve_task_ref(repo, task_ref)
     except _TaskRefUnreadableError as exc:
         return _refuse_unreadable_handoff_identity(
-            task_ref, [], exc.probe_error, command="task-finish", warnings=warnings,
+            task_ref,
+            [],
+            exc.probe_error,
+            command="task-finish",
+            warnings=warnings,
         )
     if len(candidates) > 1:
         _common.emit(
@@ -3100,6 +3170,17 @@ def _run(argv: list[str]) -> int:
     # live-but-active rows must keep the normal set-done path.
     already_terminal = identity.get("source") == "archived"
     live_done = identity.get("source") == "live" and identity.get("status") == "done"
+    live_done_archived = (
+        live_done
+        and bool(identity.get("archived_snapshot_present"))
+        and not bool(identity.get("archived_snapshot_corrupt"))
+        and type(identity.get("revision")) is int
+        and identity.get("archived_revision") == identity.get("revision")
+        and identity.get("archived_status") == "done"
+        and identity.get("archived_task_ref") == task_ref
+        and identity.get("archived_target_branch") == identity.get("target_branch")
+        and identity.get("archived_target_worktree_path") == identity.get("target_worktree_path")
+    )
 
     integration_ref = (
         verify_target_branch
@@ -3111,7 +3192,7 @@ def _run(argv: list[str]) -> int:
 
     # Completion must be guarded BEFORE status/archive; a later teardown
     # refusal cannot restore an active task after its live row was removed.
-    if not already_terminal:
+    if not (already_terminal or live_done_archived):
         hold = "task identity unavailable"
         if identity.get("source") == "live":
             try:
@@ -3236,7 +3317,9 @@ def _run(argv: list[str]) -> int:
         warnings.append(f"checklist_sync_failed: {warning_text}")
 
     archived_now = False
-    if not already_terminal:
+    if live_done_archived:
+        events.append("skipped_already_archived")
+    elif not already_terminal:
         archive_ok, archive_err = _archive(repo, task_ref)
         if not archive_ok:
             _common.emit(
@@ -3266,7 +3349,7 @@ def _run(argv: list[str]) -> int:
     # path it exists for. Scoped to THIS finishing task; best-effort; never breaks.
     if handoff_runtime_status != _HANDOFF_RUNTIME_CONFIGURED:
         warnings.append(f"archived_orphan_reap_degraded: runtime={handoff_runtime_status}")
-    elif archived_now or already_terminal:
+    elif archived_now or already_terminal or live_done_archived:
         try:
             from workbay_orchestrator_mcp.lanes import (  # noqa: PLC0415
                 reap_task_archived_orphan_lanes,
@@ -3346,11 +3429,7 @@ def _run(argv: list[str]) -> int:
             branch=target_branch,
             integration_ref=integration_ref,
         )
-        if (
-            refusal
-            and already_terminal
-            and refusal.split(":", 1)[0] in _PLANNING_BASIS_ABSENT_CODES
-        ):
+        if refusal and already_terminal and refusal.split(":", 1)[0] in _PLANNING_BASIS_ABSENT_CODES:
             # A re-run of an archived task skipped the early explicit proof, so
             # planning custody applies only when the accepted-planning proof is
             # the completion basis. Otherwise keep the regular guarded path
@@ -3429,6 +3508,10 @@ def _run(argv: list[str]) -> int:
                 }
             )
             return 2
+
+    # The running handler and its policy may belong to the worktree we remove.
+    with suppress(OSError, ImportError, AttributeError):
+        _common._native_runtime_policy(fallback_root=primary, prefer_fallback=True)
 
     worktree_status, worktree_err = _remove_worktree(
         primary,

@@ -207,9 +207,18 @@ class AmbiguousWorkspaceContextError(UnresolvedTaskContextError):
     follow-up.
     """
 
-    def __init__(self, message: str, candidates: list[dict] | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        candidates: list[dict] | None = None,
+        *,
+        total_candidates: int | None = None,
+        candidates_omitted: int = 0,
+    ) -> None:
         super().__init__(message)
-        self.candidates: list[dict] = list(candidates or [])
+        self.candidates = list(candidates or [])
+        self.total_candidates = len(self.candidates) if total_candidates is None else int(total_candidates)
+        self.candidates_omitted = int(candidates_omitted)
 
 
 def _commit_sha_validation_enabled() -> bool:
@@ -1287,6 +1296,20 @@ def _resolve_write_actor(
     # Bypassed under WORKBAY_HANDOFF_SKIP_SHA_VALIDATION (both test conftests).
     explicit_commit = _validate_and_expand_commit_sha(explicit_commit)
     explicit_lane = _normalize_optional_text(actor.get("lane_id")) if actor else None
+    writer = explicit_identity or explicit_agent
+    if writer and explicit_branch and explicit_commit:
+        return ResolvedWriteContext(
+            agent=writer,
+            harness=normalize_actor_harness(writer),
+            branch=explicit_branch,
+            commit_sha=explicit_commit,
+            lane_id=explicit_lane,
+            model=explicit_model,
+            model_label=explicit_model_label,
+            reasoning_level=explicit_reasoning_level,
+            branch_explicit=True,
+            commit_explicit=True,
+        )
     # internal: split the formerly-fused agent default into two rungs. The
     # caller's self-declared identity is the agent-dimension analogue of "caller
     # cwd HEAD" (which already outranks the row for branch/commit below), so it

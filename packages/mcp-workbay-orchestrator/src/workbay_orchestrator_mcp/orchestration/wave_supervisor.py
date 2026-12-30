@@ -29,6 +29,15 @@ from workbay_orchestrator_mcp.orchestration import wave_admission, wave_journal,
 
 _GIT_TIMEOUT_SECONDS = 15
 _FULL_SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+_JOURNAL_SALVAGE_FIELDS: dict[str, dict[str, re.Pattern[str]]] = {
+    "nothing_to_save": {},
+    "no_checkout": {},
+    "refused": {"reason": re.compile(r"[a-z_]{1,64}")},
+    "saved": {
+        "ref": re.compile(r"refs/workbay/salvage/[A-Za-z0-9._/-]{1,220}"),
+        "tip": _FULL_SHA_RE,
+    },
+}
 _INTEGRATE_MESSAGE = "wave {wave}: integrate {lane_id}"
 _MAX_SPEC_BYTES = 1024 * 1024
 _DEFAULT_WIDTH = 4
@@ -71,7 +80,7 @@ _REPLAY_REQUIRED_FIELDS: dict[str, dict[str, type]] = {
 _REPLAY_OPTIONAL_FIELDS: dict[str, dict[str, type]] = {
     "lane.submitted": {"admission": dict},
     "lane.admission_deferred": {"admission": dict},
-    "lane.collected": {"evidence": dict},
+    "lane.collected": {"evidence": dict, "salvage": dict, "lost": bool},
     "lane.gated": {"probe": int, "evidence": dict},
     "lane.failed": {"detail": str},
     "lane.parked": {"detail": str, "blocker": str, "attempt": int, "ok": bool, "tip": str},
@@ -193,9 +202,15 @@ def replay(repo: str | os.PathLike[str], wave: str) -> dict[str, dict[str, Any]]
             )
             state["gate_probes"] = 0
             state.pop("admission_deferred_reason", None)
+            state.pop("salvage", None)
         elif event.kind == "lane.admission_deferred":
             state["admission_deferred_reason"] = fields["reason"]
         elif event.kind == "lane.collected":
+            if "salvage" in fields:
+                state["salvage"] = fields["salvage"]
+            if fields.get("lost"):
+                # Resume the retry/park decision if interrupted after saving.
+                continue
             state.update(
                 state="collected",
                 ok=fields.get("ok"),
@@ -330,13 +345,34 @@ def step(ctx: SupervisorContext) -> list[SupervisorEvent]:
             continue
         if status == "lost":
             attempt = int(lane_state.get("attempt", 0))
+            # Older adapters only support collect for completed jobs.
+            if "salvage" not in lane_state and getattr(ctx.executor, "supports_lost_collection", False):
+                result = ctx.executor.collect(job)
+                if salvage := _journal_salvage(result):
+                    fields = {
+                        "lane_id": lane_id,
+                        "attempt": attempt,
+                        "lost": True,
+                        "ok": result["ok"],
+                        "branch": result["branch"],
+                        "tip": result["tip"] if _is_full_object_id(result["tip"], len(base_sha)) else base_sha,
+                        "detail": _journal_detail(result.get("detail")),
+                        "salvage": salvage,
+                    }
+                    new_events.append(_emit(ctx, wave, "lane.collected", fields))
+                    lane_state = replay(ctx.repo, wave)[lane_id]
             if attempt >= ctx.attempt_budget:
                 new_events.append(
                     _emit(
                         ctx,
                         wave,
                         "lane.parked",
-                        {"lane_id": lane_id, "reason": "attempt_budget_exhausted", "attempt": attempt},
+                        {
+                            "lane_id": lane_id,
+                            "reason": "attempt_budget_exhausted",
+                            "attempt": attempt,
+                            **_parked_detail(lane_state),
+                        },
                     )
                 )
             else:
@@ -389,13 +425,26 @@ def step(ctx: SupervisorContext) -> list[SupervisorEvent]:
         try:
             tip = _pin_commit(ctx.repo, tip)
         except _SupervisorError as exc:
-            new_events.append(_emit(ctx, wave, "lane.parked", {"lane_id": lane_id, "reason": exc.reason}))
+            new_events.append(
+                _emit(
+                    ctx,
+                    wave,
+                    "lane.parked",
+                    {
+                        "lane_id": lane_id,
+                        "reason": exc.reason,
+                        **_parked_detail(result),
+                    },
+                )
+            )
             states = replay(ctx.repo, wave)
             continue
         collected = {"lane_id": lane_id, "attempt": lane_state.get("attempt"), "ok": result["ok"]}
         collected["branch"] = branch
         collected["tip"] = tip
-        collected["detail"] = detail if isinstance(detail, str) else ""
+        collected["detail"] = _journal_detail(detail)
+        if salvage := _journal_salvage(result):
+            collected["salvage"] = salvage
         collected.update(_journal_evidence_fields(result))
         new_events.append(_emit(ctx, wave, "lane.collected", collected))
         if ctx.should_stop():
@@ -479,7 +528,7 @@ def step(ctx: SupervisorContext) -> list[SupervisorEvent]:
             continue
         lane_state = states.get(lane_id, {})
         try:
-            wave_tip = _integrate(ctx.repo, wave, base_sha, lane_id, lane_state["tip"])
+            wave_tip = _integrate(ctx.repo, wave, base_sha, lane_id, lane_state["tip"], spec.lanes[lane_id].paths)
         except _SupervisorError as exc:
             if exc.reason == "integration_conflict":
                 new_events.append(
@@ -525,9 +574,22 @@ def run(ctx: SupervisorContext, *, max_rounds: int, poll_s: float, clock: Clock)
         events.extend(round_events)
         if any(event.kind == "wave.refused" for event in round_events):
             break
-        if _terminal(ctx):
-            break
         if ctx.should_stop():
+            break
+        terminal = _terminal(ctx)
+        if terminal is None:
+            break
+        if terminal:
+            try:
+                release = getattr(ctx.executor, "release_checkouts", None)
+                if release is not None:
+                    outcomes = release()
+                    kept = [job for job, outcome in outcomes.items() if outcome == "kept"]
+                    if kept:
+                        print("Kept wave checkouts:", *kept, file=sys.stderr)
+            except Exception as exc:
+                # Cleanup must never change the durable wave outcome.
+                print("Wave checkout cleanup failed:", type(exc).__name__, file=sys.stderr)
             break
         if round_index + 1 < max_rounds:
             clock.sleep(poll_s)
@@ -686,6 +748,30 @@ def _admission_fields(decision: wave_admission.AdmissionDecision | None) -> dict
     return {"admission": admission}
 
 
+def _journal_detail(detail: object) -> str:
+    """Never persist arbitrary executor stderr or prompt text in collection events."""
+    if not isinstance(detail, str) or not detail:
+        return ""
+    if detail in {
+        "ok",
+        "failed",
+        "no change",
+        "candidate_missing",
+        "candidate_ref_mismatch",
+        "local_fetch_failed",
+        "local_fetch_timeout",
+        "fetched_tip_mismatch",
+        "candidate_not_based_on_wave",
+    }:
+        return detail
+    from workbay_orchestrator_mcp.orchestration.wave_executor import _FAILURE_CATEGORIES, _REASONS
+
+    failure = re.fullmatch(r"implement_failed: (?:([a-z_]+) )?exit_-?[0-9]{1,3}", detail)
+    if failure and (failure[1] is None or failure[1] in _FAILURE_CATEGORIES):
+        return detail
+    return detail if detail in _REASONS else "detail_withheld"
+
+
 def _journal_evidence_fields(result: Mapping[str, Any]) -> dict[str, Any]:
     evidence = result.get("evidence")
     if not isinstance(evidence, Mapping) or not evidence:
@@ -816,6 +902,34 @@ def _is_commit_ahead(repo: str | os.PathLike[str], base: str, tip: str) -> bool:
     raise _SupervisorError("content_ancestry_check_failed")
 
 
+def _journal_salvage(result: Mapping[str, Any]) -> dict[str, str]:
+    save = result.get("salvage")
+    if not isinstance(save, dict):
+        return {}
+    state = save.get("state")
+    if not isinstance(state, str):
+        return {}
+    fields = _JOURNAL_SALVAGE_FIELDS.get(state)
+    if fields is None:
+        return {}
+    record = {"state": state}
+    for name, pattern in fields.items():
+        value = save.get(name)
+        if not isinstance(value, str) or not pattern.fullmatch(value):
+            return {}
+        record[name] = value
+    return record
+
+
+def _parked_detail(state: Mapping[str, Any], detail: str = "") -> dict[str, str]:
+    salvage = _journal_salvage(state)
+    if salvage.get("state") == "refused":
+        return {"detail": f"{detail} salvage refused: {salvage['reason']}".strip()}
+    if ref := salvage.get("ref"):
+        return {"detail": f"{detail} {ref}".strip()}
+    return {"detail": detail} if detail else {}
+
+
 def _revalidate_collected(
     ctx: SupervisorContext,
     wave: str,
@@ -829,16 +943,22 @@ def _revalidate_collected(
     try:
         ahead = _is_commit_ahead(ctx.repo, base_sha, tip)
     except _SupervisorError as exc:
-        return _emit(ctx, wave, "lane.parked", {"lane_id": lane_id, "reason": exc.reason})
+        return _emit(ctx, wave, "lane.parked", {"lane_id": lane_id, "reason": exc.reason, **_parked_detail(lane_state)})
     if (ok and not ahead) or (not ok and ahead):
         return _emit(
             ctx,
             wave,
             "lane.parked",
-            {"lane_id": lane_id, "reason": "ok_content_disagree", "ok": ok, "tip": tip},
+            {
+                "lane_id": lane_id,
+                "reason": "ok_content_disagree",
+                "ok": ok,
+                "tip": tip,
+                **_parked_detail(lane_state, _journal_detail(lane_state.get("detail"))),
+            },
         )
     if not ok:
-        detail = lane_state.get("detail", "")
+        detail = _journal_detail(lane_state.get("detail"))
         return _emit(
             ctx,
             wave,
@@ -883,7 +1003,9 @@ def _is_commit_ancestor_or_equal(repo: str | os.PathLike[str], ancestor: str, de
     raise _SupervisorError("integration_proof_failed")
 
 
-def _integrate(repo: str | os.PathLike[str], wave: str, base: str, lane_id: str, lane_tip: str) -> str:
+def _integrate(
+    repo: str | os.PathLike[str], wave: str, base: str, lane_id: str, lane_tip: str, paths: tuple[str, ...]
+) -> str:
     ref = f"refs/heads/wave/{wave}"
     _ensure_wave_ref(repo, ref, base)
     old_tip = _ref_tip(repo, ref)
@@ -908,6 +1030,14 @@ def _integrate(repo: str | os.PathLike[str], wave: str, base: str, lane_id: str,
     tree = merge.stdout.decode("ascii", errors="replace").splitlines()[0].strip()
     if not _FULL_SHA_RE.fullmatch(tree):
         raise _SupervisorError("merge_tree_invalid_result")
+
+    # Recheck the effective delta against the current wave, including
+    # resumed gated jobs and candidates returned by injected executors.
+    delta = _git(repo, "diff", "--no-renames", "--raw", "-z", old_tip, tree, "--")
+    if delta.returncode:
+        raise _SupervisorError("scope_check_failed")
+    if not wave_scheduler.diff_in_scope(os.fsdecode(delta.stdout), set(paths)):
+        raise _SupervisorError("out_of_scope")
 
     message = _INTEGRATE_MESSAGE.format(wave=wave, lane_id=lane_id)
     current_tree = _git(repo, "rev-parse", f"{old_tip}^{{tree}}")
@@ -1048,12 +1178,13 @@ def _load_spec_file(path: str | os.PathLike[str]) -> dict[str, Any]:
     return document
 
 
-def _terminal(ctx: SupervisorContext) -> bool:
+def _terminal(ctx: SupervisorContext) -> bool | None:
+    """Return None for a refusal, including a refusal replayed on restart."""
     wave, spec, _base, refusal = _prepare(ctx)
     if refusal is not None or wave is None or spec is None:
-        return refusal is not None
+        return None
     if any(event.kind == "wave.refused" for event in wave_journal.read(ctx.repo, wave)):
-        return True
+        return None
     states = replay(ctx.repo, wave)
     terminal = {"integrated", "failed", "parked"}
     return all(states.get(lane_id, {}).get("state") in terminal for lane_id in spec.lanes)

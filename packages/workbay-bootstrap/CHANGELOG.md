@@ -3,6 +3,15 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.4.68] — 2026-12-30
+
+### Added
+- Added an optional connection to a code map on the build host (`workbay_bootstrap.remote_cbm`), which never builds an index on the local computer and refreshes the map after new commits on `main` when its setting `auto_refresh` is switched on.
+
+### Changed
+- Recognized the raised time limits and the current launch line of the guard hooks as released settings during an upgrade.
+- Synchronized `workbay-system>=0.4.73` and `workbay-protocol>=0.3.46` floors for WorkBay `v0.2.11`.
+
 ## [0.4.67] — 2026-12-25
 
 ### Added

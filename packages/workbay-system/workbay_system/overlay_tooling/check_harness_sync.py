@@ -1897,7 +1897,7 @@ def _check_branch_isolation(
                 env=env,
                 packages_root=packages_root,
             )
-            if output is None or output["hookSpecificOutput"]["permissionDecision"] != "block":
+            if output is None or output["hookSpecificOutput"]["permissionDecision"] != "deny":
                 errors.append(f"branch_isolation: VS Code guard did not block code_root `{root}`")
 
             shell_code, _, shell_stderr = _run_shell_hook(
@@ -1925,7 +1925,7 @@ def _check_branch_isolation(
                 env=env,
                 packages_root=packages_root,
             )
-            if output is None or output["hookSpecificOutput"]["permissionDecision"] != "block":
+            if output is None or output["hookSpecificOutput"]["permissionDecision"] != "deny":
                 errors.append(f"branch_isolation: VS Code guard did not block root protected file `{root_file}`")
 
             shell_code, _, shell_stderr = _run_shell_hook(
@@ -1946,7 +1946,7 @@ def _check_branch_isolation(
             env=env,
             packages_root=packages_root,
         )
-        if output is None or output["hookSpecificOutput"]["permissionDecision"] != "block":
+        if output is None or output["hookSpecificOutput"]["permissionDecision"] != "deny":
             errors.append("branch_isolation: VS Code guard did not block protected planning docs on main")
 
         shell_code, _, shell_stderr = _run_shell_hook(
@@ -2017,7 +2017,7 @@ def _check_branch_isolation(
             env=env,
             packages_root=packages_root,
         )
-        if output is None or output["hookSpecificOutput"]["permissionDecision"] != "block":
+        if output is None or output["hookSpecificOutput"]["permissionDecision"] != "deny":
             errors.append("branch_isolation: VS Code guard did not block when harness-protocol.yaml was missing")
         elif "HarnessContractMissingError" not in output["hookSpecificOutput"]["permissionDecisionReason"]:
             errors.append("branch_isolation: VS Code guard missing named HarnessContractMissingError reason")
@@ -2113,7 +2113,7 @@ def _check_worktree_drift(
             env=env,
             packages_root=packages_root,
         )
-        if output is None or output["hookSpecificOutput"]["permissionDecision"] != "block":
+        if output is None or output["hookSpecificOutput"]["permissionDecision"] != "deny":
             errors.append(
                 "worktree_drift: drift hook did not block a main-worktree code edit "
                 f"(exit={code}, stderr={stderr.strip()!r}, output={output!r})"

@@ -18,6 +18,7 @@ from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
+DEFAULT_WRITER_TIMEOUT = 900
 DF = "df -B1 --output=avail /"
 STATUS = "python3 -I ~/.local/lib/workbay/workbay_vm_reclaim.py status --json"
 START = "systemctl --user start workbay-vm-reclaim.service"
@@ -49,6 +50,9 @@ def run_step(runner, step, argv, *, timeout=120, cwd=None, writer_receipt=False)
             return result.stdout
     if result.returncode != 0:
         detail = (result.stderr or result.stdout or "no diagnostic").strip()
+        if writer_receipt and result.returncode == 2 and "unrecognized arguments: --timeout-seconds" in detail:
+            raise StepFailure(step, "the installed orchestrator is too old and must be updated.",
+                              next_command="update mcp-workbay-orchestrator and retry")
         raise StepFailure(step, f"exit {result.returncode}: {detail}")
     return result.stdout
 
@@ -138,13 +142,20 @@ def human(value):
         size /= 1024
 
 
+def _orchestrator(workspace):
+    name = "mcp-workbay-orchestrator"
+    program = workspace / ".venv" / "bin" / name
+    return str(program) if program.is_file() and os.access(program, os.X_OK) else name
+
+
 def _writer_selection(task_ref, owner_task_ref, limit, cursor):
     return [arg for flag, value in (("--task-ref", task_ref), ("--owner-task-ref", owner_task_ref),
                                     ("--limit", limit), ("--cursor", cursor))
             if value is not None for arg in (flag, str(value))]
 
 
-def verdict(workspace, apply, runner, task_ref=None, *, owner_task_ref=None, limit=None, cursor=None):
+def verdict(workspace, apply, runner, task_ref=None, *, owner_task_ref=None, limit=None, cursor=None,
+            writer_timeout_seconds=DEFAULT_WRITER_TIMEOUT):
     started_at = datetime.now(timezone.utc)
     host = resolve_host(workspace, runner=runner)
     # Keep the configured host a single destination, never an SSH option.
@@ -152,11 +163,12 @@ def verdict(workspace, apply, runner, task_ref=None, *, owner_task_ref=None, lim
         raise StepFailure("host-config", "invalid SSH host")
     ssh = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=30",
            "-o", "ServerAliveCountMax=4", host]
-    argv = ["mcp-workbay-orchestrator", "--workspace-root", str(workspace), "remote-sandbox-reap", "--json"]
+    argv = [_orchestrator(workspace), "--workspace-root", str(workspace), "remote-sandbox-reap", "--json"]
+    argv.extend(["--timeout-seconds", str(writer_timeout_seconds).removesuffix(".0")])
     if apply:
         argv.append("--apply")
     argv.extend(_writer_selection(task_ref, owner_task_ref, limit, cursor))
-    writer = json_object(run_step(runner, "writer", argv, timeout=180, cwd=workspace,
+    writer = json_object(run_step(runner, "writer", argv, timeout=writer_timeout_seconds + 60, cwd=workspace,
                                   writer_receipt=True), "writer")
     if writer.get("ok") is not True:
         detail = str(writer.get("error") or "writer did not report ok")
@@ -251,23 +263,40 @@ def main(argv=None, *, runner=None):
     parser.add_argument("--task-ref", help="task that owns the writer decision receipt (make vm-reap TASK=<ref>)")
     parser.add_argument("--owner-task-ref", help="limit sandbox selection to this owner task")
     parser.add_argument("--limit", type=int, help="maximum sandboxes per page")
+    parser.add_argument("--writer-timeout-seconds", type=float, default=DEFAULT_WRITER_TIMEOUT,
+                        help="writer budget in seconds (default: %(default)s, maximum: 3000)")
     parser.add_argument("--cursor", help="resume with the previous page's next_cursor")
     parser.add_argument("--json", action="store_true", help="print one JSON object including the original step receipts")
     args = parser.parse_args(argv)
+    if not 0 < args.writer_timeout_seconds <= 3000:
+        parser.error("--writer-timeout-seconds must be positive and at most 3000")
     if args.limit is not None and args.limit < 1:
         parser.error("--limit must be positive")
     apply = args.apply or os.environ.get("APPLY") == "1"
     try:
-        result = verdict(args.workspace_root.resolve(), apply, runner or subprocess.run, args.task_ref,
-                         owner_task_ref=args.owner_task_ref, limit=args.limit, cursor=args.cursor)
+        workspace = args.workspace_root.resolve()
+        result = verdict(workspace, apply, runner or subprocess.run, args.task_ref,
+                         owner_task_ref=args.owner_task_ref, limit=args.limit, cursor=args.cursor,
+                         writer_timeout_seconds=args.writer_timeout_seconds)
     except StepFailure as exc:
         next_command = exc.next_command or f"make vm-reap TASK={shlex.quote(args.task_ref) if args.task_ref else '<task-ref>'}"
         if args.json:
             print(json.dumps({"ok": False, "step": exc.step, "error": str(exc), "next": next_command}))
         print(f"vm-reap failed step={exc} next={next_command}", file=sys.stderr)
         return 2
-    page = f" partial=true next_cursor={shlex.quote(result['next_cursor'] or '')}" if result["partial"] else ""
-    if "host_idle_retention" not in result:
+    page = ""
+    if result["partial"]:
+        reason = result.get("partial_reason") or "unknown"
+        page = (f" partial=true next_cursor={shlex.quote(result['next_cursor'] or '')}"
+                f" partial_reason={shlex.quote(str(reason))}")
+    if result["partial"] and "summary" not in result["writer"]:
+        if not result["next_cursor"] or result["next_cursor"] == args.cursor:
+            hint = "check the writer deadline and retry with --writer-timeout-seconds 3000"
+            result.update(ok=False, step="writer", error="nothing was judged", next=hint)
+            print(f"vm-reap mode={result['mode']}{page} nothing was judged next={hint}", file=sys.stderr)
+            if args.json:
+                print(json.dumps(result, sort_keys=True))
+            return 2
         if args.json:
             print(json.dumps(result, sort_keys=True))
         else:
@@ -286,7 +315,7 @@ def main(argv=None, *, runner=None):
     if rc:
         # Dry-run writer output names the held keys, reasons and owners without
         # starting the service. Keep the selected workspace and task explicit.
-        inspect = ["mcp-workbay-orchestrator", "--workspace-root", result["workspace_root"],
+        inspect = [_orchestrator(workspace), "--workspace-root", result["workspace_root"],
                    "remote-sandbox-reap", "--json"]
         inspect.extend(_writer_selection(args.task_ref, args.owner_task_ref, args.limit, args.cursor))
         result["next"] = shlex.join(inspect)

@@ -3,6 +3,11 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.47] — 2026-12-30
+
+### Changed
+- Synchronized the package version with the WorkBay `v0.2.11` public release tag.
+
 ## [0.3.46] — 2026-12-25
 
 ### Changed

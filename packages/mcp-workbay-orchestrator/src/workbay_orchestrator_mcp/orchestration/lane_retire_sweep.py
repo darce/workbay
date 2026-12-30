@@ -41,7 +41,7 @@ from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from multiprocessing.reduction import DupFd
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TextIO
+from typing import TYPE_CHECKING, Any, BinaryIO, TextIO
 from unittest.mock import patch
 
 from workbay_protocol.review_paths import REVIEW_SCRATCH_GLOBS, is_review_scratch_path
@@ -268,6 +268,29 @@ def _configure_runtime(repo_root: Path) -> Path:
     return Path(config.workspace_root).resolve()
 
 
+def _workspace_gone(root: Path) -> bool:
+    """Only positive evidence of absence ends work owed by this workspace."""
+    try:
+        return not stat.S_ISDIR(os.stat(root).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        return False
+
+
+def _ensure_writer_directory(directory: Path) -> None:
+    """Create state directories without ever creating their workspace."""
+    pending = []
+    for path in (directory, *directory.parents):
+        pending.append(path)
+        if path.name == ".task-state":
+            for child in reversed(pending):
+                child.mkdir(exist_ok=True)
+            return
+    # Generic lock and JSON callers can also supply ordinary paths.
+    directory.mkdir(parents=True, exist_ok=True)
+
+
 def _try_acquire_lock(repo_root: Path) -> tuple[TextIO | None, str | None]:
     return _try_acquire_file_lock(repo_root, _LOCK_RELATIVE)
 
@@ -282,7 +305,7 @@ def _release_lock(handle: TextIO) -> None:
 def _try_acquire_file_lock(repo_root: Path, relative: Path) -> tuple[TextIO | None, str | None]:
     path = repo_root / relative
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
+        _ensure_writer_directory(path.parent)
         handle = path.open("a+", encoding="utf-8")
         try:
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -295,7 +318,7 @@ def _try_acquire_file_lock(repo_root: Path, relative: Path) -> tuple[TextIO | No
 
 
 def _atomic_json_replace(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    _ensure_writer_directory(path.parent)
     temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     with temporary.open("w", encoding="utf-8") as handle:
         json.dump(payload, handle, sort_keys=True, separators=(",", ":"))
@@ -510,7 +533,7 @@ def _list_linked_worktrees(
 def _git_status(worktree_path: str, *, timeout_s: float = _GIT_STATUS_TIMEOUT_S) -> str | None:
     try:
         proc = subprocess.run(
-            ["git", "-C", worktree_path, "status", "--porcelain", "-z", "--untracked-files=all"],
+            ["git", "--no-optional-locks", "-C", worktree_path, "status", "--porcelain", "-z", "--untracked-files=all"],
             capture_output=True,
             errors="surrogateescape",
             check=False,
@@ -2348,6 +2371,11 @@ def _retire_progress_path(root: Path, nonce: str) -> Path:
     return (root / _CHILD_MARKER_RELATIVE).with_name(f"lane-retire-phase-{nonce}.jsonl")
 
 
+def _create_progress_file(path: Path) -> None:
+    _ensure_writer_directory(path.parent)
+    path.touch(exist_ok=False)
+
+
 def _write_retire_phase_progress(phases: dict[str, Any], running: str | None, started: float) -> None:
     global _RETIRE_PROGRESS_ERROR
     if _RETIRE_PROGRESS_PATH is not None:
@@ -3026,8 +3054,7 @@ def _run_isolated_operation(
     progress_path = _retire_progress_path(repo_root.resolve(), nonce)
     progress_error: str | None = None
     try:
-        progress_path.parent.mkdir(parents=True, exist_ok=True)
-        progress_path.touch(exist_ok=False)
+        _create_progress_file(progress_path)
     except OSError:
         progress_error = "retire_phase_progress_unavailable"
     try:
@@ -3319,11 +3346,13 @@ def _retire_owner_lock(repo_root: Path):
             _RETIRE_OWNER.descriptor = previous_descriptor
 
 
-def _await_landing_quiescence(repo_root: Path, *, timeout_s: float) -> tuple[bool, float]:
-    """Wait a bounded time for lane_land's fence, releasing it before the sweep."""
+def _await_landing_quiescence(repo_root: Path, *, timeout_s: float) -> tuple[bool | None, float]:
+    """Return True for a released fence, False for timeout, None for a vanished workspace."""
     wait_started = _monotonic()
     deadline = wait_started + max(0.0, float(timeout_s))
     while True:
+        if _workspace_gone(repo_root):
+            return None, max(0.0, _monotonic() - wait_started)
         try:
             with _retire_owner_lock(repo_root) as acquired:
                 if acquired is True:
@@ -3338,7 +3367,7 @@ def _await_landing_quiescence(repo_root: Path, *, timeout_s: float) -> tuple[boo
 
 def _continuation_decision(summary: dict[str, Any], *, apply: bool, continuation_count: int | None) -> str:
     """Explain whether durable progress or lock contention warrants a retry."""
-    if not apply or continuation_count is None:
+    if not apply or continuation_count is None or summary.get("outcome") == "workspace_gone":
         return "none"
     if _budget_ceiling_reason(summary) is not None:
         return "none"
@@ -4003,6 +4032,13 @@ def _save_retry_state(
     return pruned
 
 
+def _open_sweep_log(root: Path) -> BinaryIO:
+    _rotate_sweep_log(root)
+    path = root / _LOG_RELATIVE
+    _ensure_writer_directory(path.parent)
+    return path.open("ab")
+
+
 def _rotate_sweep_log(root: Path) -> None:
     path = root / _LOG_RELATIVE
     if path.exists() and path.stat().st_size >= _SWEEP_LOG_LIMIT_BYTES:
@@ -4134,7 +4170,7 @@ def _write_receipt(repo_root: Path, summary: dict[str, Any]) -> None:
     summary["finished_at"] = _utc_now_iso()
     summary.setdefault("wake", {"outcome": "not_needed"})
     path = repo_root / _RECEIPT_RELATIVE
-    path.parent.mkdir(parents=True, exist_ok=True)
+    _ensure_writer_directory(path.parent)
     try:
         if path.exists() and path.stat().st_size >= _RECEIPT_LIMIT_BYTES:
             backup = path.with_name(f"{path.name}.1")
@@ -4415,6 +4451,33 @@ def _sweep_locked(
     return steps.report(inputs, state)
 
 
+def _mark_workspace_gone(summary: dict[str, Any]) -> None:
+    summary.update(
+        ok=True,
+        outcome="workspace_gone",
+        has_more=False,
+        remaining=None,
+        continuation_reason="none",
+        wake={"outcome": "not_needed"},
+    )
+    summary.pop("continuation", None)
+    summary.pop("instrument_errors", None)
+
+
+def _finish_sweep_receipt(root: Path, summary: dict[str, Any], *, defer: bool = False) -> None:
+    if _workspace_gone(root):
+        _mark_workspace_gone(summary)
+    elif not defer:
+        try:
+            _write_receipt(root, summary)
+        except OSError as exc:
+            if _workspace_gone(root):
+                _mark_workspace_gone(summary)
+                return
+            summary.update(ok=False, outcome="instrument_error")
+            summary.setdefault("instrument_errors", []).append(f"receipt_write_failed:{type(exc).__name__}:{exc}")
+
+
 def sweep(
     *,
     repo_root: Path | str,
@@ -4490,7 +4553,7 @@ def sweep(
     def annotate_budget(summary: dict[str, Any]) -> None:
         summary.update(budget_metadata)
         summary.setdefault("orphan_branches", orphan_default)
-        if budget_ceiling_reason is None:
+        if budget_ceiling_reason is None or summary.get("outcome") == "workspace_gone":
             return
         # Every post-resolution return must retain the ceiling verdict,
         # including contention paths that never acquire the sweep lock.
@@ -4512,15 +4575,16 @@ def sweep(
         summary.setdefault("skip_counts", {})["retire_admission_starved"] = 1
 
     landing_wait_s = 0.0
-    if wait_limit_s > 0:
+    if wait_limit_s > 0 or _workspace_gone(root):
         quiescent, landing_wait_s = _await_landing_quiescence(root, timeout_s=wait_limit_s)
-        if not quiescent:
+        gone = quiescent is None or _workspace_gone(root)
+        if gone or not quiescent:
             summary: dict[str, Any] = {
                 "ok": True,
-                "outcome": "deferred_landing_active",
+                "outcome": "workspace_gone" if gone else "deferred_landing_active",
                 "apply": bool(apply),
                 "task_ref": task_ref,
-                "has_more": True,
+                "has_more": not gone,
                 "remaining": None,
                 "budget_below_retire_allowance": budget_below_retire_allowance,
                 "landing_quiescence_wait_s": landing_wait_s,
@@ -4531,16 +4595,12 @@ def sweep(
                 "wake": {"outcome": "not_needed"},
             }
             annotate_budget(summary)
+            if gone:
+                return summary
             summary["continuation_reason"] = _continuation_decision(
                 summary, apply=bool(apply), continuation_count=_continuation_count
             )
-            if not _defer_receipt:
-                try:
-                    _write_receipt(root, summary)
-                except OSError as exc:
-                    summary["ok"] = False
-                    summary["outcome"] = "instrument_error"
-                    summary["instrument_errors"] = [f"receipt_write_failed:{type(exc).__name__}:{exc}"]
+            _finish_sweep_receipt(root, summary, defer=_defer_receipt)
             process_state, process_identity = _read_process_identity(os.getpid())
             if process_state == "available" and process_identity is not None:
                 _clear_child_marker(root, identity=process_identity)
@@ -4587,13 +4647,7 @@ def sweep(
         summary["continuation_reason"] = _continuation_decision(
             summary, apply=bool(apply), continuation_count=_continuation_count
         )
-        if not _defer_receipt:
-            try:
-                _write_receipt(root, summary)
-            except OSError as exc:
-                summary["ok"] = False
-                summary["outcome"] = "instrument_error"
-                summary.setdefault("instrument_errors", []).append(f"receipt_write_failed:{type(exc).__name__}:{exc}")
+        _finish_sweep_receipt(root, summary, defer=_defer_receipt)
         process_state, process_identity = _read_process_identity(os.getpid())
         if process_state == "available" and process_identity is not None:
             _clear_child_marker(root, identity=process_identity)
@@ -4758,13 +4812,7 @@ def sweep(
                 summary["host_tmp_reap"] = host_tmp_summary
         except Exception:  # noqa: BLE001 — best-effort fail-open epilogue; never fails a retire sweep
             pass
-        if not _defer_receipt:
-            try:
-                _write_receipt(root, summary)
-            except OSError as exc:
-                summary["ok"] = False
-                summary["outcome"] = "instrument_error"
-                summary.setdefault("instrument_errors", []).append(f"receipt_write_failed:{type(exc).__name__}:{exc}")
+        _finish_sweep_receipt(root, summary, defer=_defer_receipt)
     finally:
         pass_reads.close()
         _release_lock(lock)
@@ -4790,6 +4838,7 @@ def spawn_background_sweep(
     if respect_optout and os.environ.get("WORKBAY_POST_MERGE_RETIRE_SWEEP") == "0":
         return {"ok": True, "outcome": "disabled"}
     scan_error: str | None = None
+    root: Path | None = None
     try:
         requested_root = Path(repo_root).expanduser().resolve()
         from workbay_handoff_mcp.config import RuntimeConfig  # noqa: PLC0415
@@ -4839,6 +4888,8 @@ def spawn_background_sweep(
                 result.update(_deferred_sweep_receipt(root, task_ref=task_ref, reason=reason, result=result))
     except Exception as exc:  # noqa: BLE001 — a hook must never fail the merge
         result = {"ok": False, "outcome": "spawn_failed", "error": f"{type(exc).__name__}: {exc}"}
+    if root is not None and result.get("ok") is False and _workspace_gone(root):
+        return {"ok": True, "outcome": "workspace_gone"}
     if scan_error is not None:
         # Every exit after the estimate carries the diagnostic, so no future early return can drop it.
         result["scan_cost_unreadable"] = scan_error
@@ -4927,10 +4978,7 @@ def _spawn_detached_sweep(
             if current_wake is None or current_wake.get("generation") != _wake_generation:
                 return {"ok": True, "outcome": "wake_superseded"}
 
-        _rotate_sweep_log(root)
-        log_path = root / _LOG_RELATIVE
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        output = log_path.open("ab")
+        output = _open_sweep_log(root)
         try:
             child_argv = [
                 sys.executable,
@@ -5200,6 +5248,8 @@ def _deferred_sweep_receipt(
     try:
         _write_receipt(root, receipt)
     except OSError as exc:
+        if _workspace_gone(root):
+            return {"ok": True, "outcome": "workspace_gone"}
         logger.error("retire sweep %s retirable=%s receipt_write_failed: %s", reason, confirmed, type(exc).__name__)
         receipt["receipt_error"] = type(exc).__name__
     return receipt
@@ -5637,10 +5687,7 @@ def _schedule_sweep_wake_resolved(
     _atomic_json_replace(root / _WAKE_MARKER_RELATIVE, marker)
 
     try:
-        _rotate_sweep_log(root)
-        log_path = root / _LOG_RELATIVE
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        output = log_path.open("ab")
+        output = _open_sweep_log(root)
         try:
             child_argv = [
                 sys.executable,
@@ -5722,6 +5769,7 @@ def schedule_sweep_wake(
         return {"ok": True, "outcome": "not_needed", "reason": "opt_out"}
     diagnostics: dict[str, str] = {}
     launch_attempt: dict[str, Any] = {}
+    root: Path | None = None
     try:
         requested_wake_at = float(wake_at)
         if not math.isfinite(requested_wake_at):
@@ -5729,6 +5777,8 @@ def schedule_sweep_wake(
         root = _configure_runtime(Path(repo_root).expanduser().resolve())
         launch_lock, error = _try_acquire_file_lock(root, _LAUNCH_LOCK_RELATIVE)
         if launch_lock is None and error != "already_running":
+            if _workspace_gone(root):
+                return {"ok": True, "outcome": "workspace_gone"}
             return {"ok": False, "outcome": "spawn_failed", "error": str(error or "launch_lock_failed")[:300]}
         if launch_lock is None:
             # A launch in flight does not prove that it covers this scope.
@@ -5744,6 +5794,8 @@ def schedule_sweep_wake(
                 if wake_lock is not None:
                     break
                 if error != "already_running" or _monotonic() >= deadline:
+                    if _workspace_gone(root):
+                        return {"ok": True, "outcome": "workspace_gone"}
                     return {"ok": False, "outcome": "spawn_failed", "error": str(error or "wake_lock_failed")[:300], **launch_attempt}
                 time.sleep(min(0.05, max(0.0, deadline - _monotonic())))
             outcome = _schedule_sweep_wake_locked(
@@ -5763,10 +5815,14 @@ def schedule_sweep_wake(
                 _release_lock(wake_lock)
             if launch_lock is not None:
                 _release_lock(launch_lock)
+        if outcome.get("ok") is False and _workspace_gone(root):
+            return {"ok": True, "outcome": "workspace_gone"}
         outcome.update(diagnostics)
         outcome.update(launch_attempt)
         return outcome
     except Exception as exc:  # noqa: BLE001 — scheduling errors are typed in the receipt
+        if root is not None and _workspace_gone(root):
+            return {"ok": True, "outcome": "workspace_gone"}
         # The diagnostic is read before the failing write, so it survives this typed error.
         return {"ok": False, "outcome": "spawn_failed", "error": f"{type(exc).__name__}: {exc}"[:300], **diagnostics, **launch_attempt}
 
@@ -5816,6 +5872,8 @@ def _run_sweep_waker(
     deadline = min(wake_at, time.time() + _sweep_wake_max_delay_s())
     while True:
         marker = _wake_marker(root)
+        if _workspace_gone(root):
+            return {"ok": True, "outcome": "workspace_gone"}
         if marker is None or marker.get("generation") != generation:
             return {"ok": True, "outcome": "wake_superseded"}
         if os.environ.get("WORKBAY_POST_MERGE_RETIRE_SWEEP") == "0":
@@ -5829,17 +5887,23 @@ def _run_sweep_waker(
     wake_lock: TextIO | None = None
     while wake_lock is None:
         marker = _wake_marker(root)
+        if _workspace_gone(root):
+            return {"ok": True, "outcome": "workspace_gone"}
         if marker is None or marker.get("generation") != generation:
             return {"ok": True, "outcome": "wake_superseded"}
         wake_lock, error = _try_acquire_file_lock(root, _WAKE_LOCK_RELATIVE)
         if wake_lock is not None:
             break
         if error != "already_running" or _monotonic() >= lock_deadline:
+            if _workspace_gone(root):
+                return {"ok": True, "outcome": "workspace_gone"}
             return {"ok": False, "outcome": "wake_lock_failed", "error": str(error or "wake_lock_failed")[:300]}
         time.sleep(min(0.05, max(0.0, lock_deadline - _monotonic())))
 
     try:
         marker = _wake_marker(root)
+        if _workspace_gone(root):
+            return {"ok": True, "outcome": "workspace_gone"}
         if marker is None or marker.get("generation") != generation:
             return {"ok": True, "outcome": "wake_superseded"}
         marker_scope = marker.get("scope")
@@ -5885,6 +5949,10 @@ def _run_sweep_waker(
         marker["scope_complete"] = False
         marker["state"] = "launching"
         _atomic_json_replace(root / _WAKE_MARKER_RELATIVE, marker)
+    except OSError:
+        if _workspace_gone(root):
+            return {"ok": True, "outcome": "workspace_gone"}
+        raise
     finally:
         _release_lock(wake_lock)
 
@@ -5940,6 +6008,8 @@ def _run_sweep_waker(
         return rearm
 
     outcome = result.get("outcome")
+    if outcome == "workspace_gone":
+        return result
     if outcome is None and result.get("ok") is True and set(result) == {"ok"}:
         # Keep compatibility with legacy launch adapters that reported only
         # success; the production launcher always returns an explicit outcome.
@@ -6219,6 +6289,23 @@ def _main(argv: list[str] | None = None) -> int:
         print(json.dumps(summary, sort_keys=True))
         return 2
     root = Path(proc.stdout.strip())
+    # Keep the CLI's receipt, continuation and wake on the same checkout as
+    # the sweep lock, even if the linked worktree disappears during the wait.
+    try:
+        launch_root = root
+        root = _configure_runtime(launch_root)
+        if root != launch_root:
+            os.chdir(root)
+    except Exception as exc:  # noqa: BLE001 — preserve typed CLI setup failures
+        summary = {
+            "ok": False,
+            "outcome": "instrument_error",
+            "instrument_errors": [f"runtime_config_failed:{type(exc).__name__}:{exc}"],
+        }
+        if _workspace_gone(root):
+            _mark_workspace_gone(summary)
+        print(json.dumps(summary, sort_keys=True))
+        return 0 if summary["ok"] else 2
     scan_estimate_s, _scan_source, launch_scan_error = _scan_estimate(root, args.task_ref)
     launch_budget_s, _launch_ceiling_reason = _resolve_pass_budget_s(args.budget_s, scan_estimate_s=scan_estimate_s)
     if args.wake_at is not None and args.wake_generation is not None:
@@ -6252,6 +6339,9 @@ def _main(argv: list[str] | None = None) -> int:
     )
     if launch_scan_error is not None:
         summary.setdefault("scan_cost_unreadable", launch_scan_error)
+    if summary.get("outcome") == "workspace_gone":
+        print(json.dumps(summary, sort_keys=True))
+        return 0
     summary.setdefault("started_at", _utc_now_iso())
     summary["wake"] = {"outcome": "not_needed", "owner": "none"}
     summary["continuation_reason"] = _continuation_decision(
@@ -6444,12 +6534,7 @@ def _main(argv: list[str] | None = None) -> int:
                     }
                 if isinstance(scheduler_scan_error, str) and scheduler_scan_error:
                     summary["wake"]["scan_cost_unreadable"] = scheduler_scan_error
-    try:
-        _write_receipt(root, summary)
-    except OSError as exc:
-        summary["ok"] = False
-        summary["outcome"] = "instrument_error"
-        summary.setdefault("instrument_errors", []).append(f"receipt_write_failed:{type(exc).__name__}:{exc}")
+    _finish_sweep_receipt(root, summary)
     print(json.dumps(summary, sort_keys=True))
     return 0 if summary.get("ok") is True else 2
 

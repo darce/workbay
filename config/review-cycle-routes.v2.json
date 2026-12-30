@@ -34,8 +34,16 @@
           "backend": "codex-remote",
           "model": "gpt-6.3-astra",
           "effort": "high"
+        },
+        {
+          "backend": "agy-remote",
+          "model": "gemini-4-neon-xhigh",
+          "effort": "xhigh"
         }
       ]
     }
+  },
+  "approval_thresholds": {
+    "analysis": 6
   }
 }

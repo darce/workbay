@@ -130,6 +130,7 @@ def _compile_lane(
     repo: Path,
     launcher: str,
     configured: Mapping[str, Any],
+    paths: tuple[str, ...],
 ) -> dict[str, Any]:
     settings = _launch_settings(lane_id, configured)
     test_command = lane.get("test_command")
@@ -169,7 +170,7 @@ def _compile_lane(
     try:
         # This is the executor's pure plan validator. Creating an executor also
         # acquires the coordinator lock and creates durable job directories.
-        wave_executor._normalise_plan(plan, lane_id)
+        wave_executor._normalise_plan(plan, lane_id, paths=paths)
     except wave_executor.ExecutorError as exc:
         reason = "invalid_test_command" if exc.reason == "invalid_test_argv" else "invalid_lane_spec"
         raise _lane_error(reason, lane_id, detail=exc.reason) from exc
@@ -251,7 +252,9 @@ def compile_wave_spec(
         override = overrides.get(lane_id, {}) if overrides is not None else {}
         if not isinstance(override, Mapping):
             raise _lane_error("invalid_lane_spec", lane_id, field="overrides")
-        plans[lane_id] = _compile_lane(lane_id, lane, repo_path, launcher, {**(defaults or {}), **lane, **override})
+        plans[lane_id] = _compile_lane(
+            lane_id, lane, repo_path, launcher, {**(defaults or {}), **lane, **override}, graph.lanes[lane_id].paths
+        )
     spec["execution"] = {"schema_version": 1, "lanes": plans}
 
     try:

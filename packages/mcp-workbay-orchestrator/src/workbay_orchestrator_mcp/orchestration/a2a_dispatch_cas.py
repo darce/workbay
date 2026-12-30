@@ -59,6 +59,8 @@ from .lane_lifecycle_contracts import JOB_ID_RE, job_id_for
 from .remote_job_ledger import RemoteJobLedger, RemoteJobLedgerError, _fsync_directory, _mkdir_durable
 from .remote_job_reconcile import RemoteJobReconcileError, _locked
 
+# These Git commands run while a publication or slot lock is held.
+_LOCAL_GIT_TIMEOUT_SECONDS = 15
 _OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _TARGET_REF = re.compile(r"refs/heads/.+")
@@ -248,6 +250,7 @@ class _Git:
             *args,
             env=env,
             input_data=input_data,
+            timeout=_LOCAL_GIT_TIMEOUT_SECONDS,
         )
 
     def checked(self, repo: Path, *args: str, input_data: bytes | None = None) -> bytes:

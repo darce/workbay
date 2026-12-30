@@ -16,7 +16,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -794,6 +794,101 @@ def _resolve_commit_ref_for_absent_branch(orchestrator_root: Path, ref: object) 
     return resolved, "resolved"
 
 
+def _lookup_wave_projection_landed_revision(
+    orchestrator_root: Path, *, task_ref: str, lane_id: str, integration_tip: str
+) -> str | None:
+    """Verify a projected VM lane and its supervisor integration decision against Git."""
+    from workbay_handoff_mcp.lanes_api import get_lane  # noqa: PLC0415
+    from workbay_handoff_mcp.runtime import RuntimeNotConfiguredError, get_runtime_config  # noqa: PLC0415
+
+    parts = lane_id.split(":", 2)
+    if len(parts) != 3 or parts[0] != "wave" or not parts[1].strip() or not parts[2].strip():
+        return None
+    wave_id, slug = parts[1].strip(), parts[2].strip()
+    try:
+        env = get_lane(lane_id=lane_id, task_ref=task_ref)
+    except Exception as exc:  # noqa: BLE001 — failed lane reads are unknown
+        raise _AbsentBranchEvidenceReadFailed() from exc
+    if env is None:
+        return None
+    if not isinstance(env, dict) or env.get("ok") is not True or not isinstance(env.get("data"), dict):
+        raise _AbsentBranchEvidenceReadFailed()
+    row = env["data"].get("lane")
+    if row is None:
+        return None
+    if not isinstance(row, dict):
+        raise _AbsentBranchEvidenceReadFailed()
+
+    if not row.get("worktree_path"):
+        return None
+    path_key = hashlib.sha256(lane_id.encode("utf-8")).hexdigest()
+    projection = Path("workbay-wave-projections") / path_key
+    try:
+        root = orchestrator_root.resolve()
+        path = Path(row["worktree_path"]).resolve()
+        if path != root / ".git" / projection:
+            if not (root / ".git").is_file():
+                return None
+            common = _git_stdout(root, "rev-parse", "--git-common-dir")
+            if not common:
+                raise _AbsentBranchEvidenceReadFailed()
+            if path != (root / common).resolve() / projection:
+                return None
+    except (OSError, RuntimeError) as exc:
+        raise _AbsentBranchEvidenceReadFailed() from exc
+    except (TypeError, ValueError):
+        return None
+
+    try:
+        notes = json.loads(row.get("notes") or "")
+    except (TypeError, ValueError) as exc:
+        raise _AbsentBranchEvidenceReadFailed("absent_branch_receipt_unverified") from exc
+    marker = notes.get("wave_projection") if isinstance(notes, dict) else None
+    if (
+        not isinstance(marker, str)
+        or notes.get("wave_branch") != f"wave/{wave_id}"
+        or not marker.startswith(f"wave-proj:{wave_id}:")
+        or not marker.endswith(f":lane:{lane_id}")
+    ):
+        raise _AbsentBranchEvidenceReadFailed("absent_branch_receipt_unverified")
+    raw_tip = row.get("branch_tip_sha")
+    if raw_tip is None or (isinstance(raw_tip, str) and not raw_tip.strip()):
+        return None
+    branch_tip = _coerce_full_commit_sha(raw_tip)
+    if branch_tip is None:
+        raise _AbsentBranchEvidenceReadFailed("absent_branch_receipt_unverified")
+
+    try:
+        db_path = Path(get_runtime_config().db_path)
+        if not db_path.is_file():
+            raise _AbsentBranchEvidenceReadFailed()
+        uri = f"{db_path.resolve().as_uri()}?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as conn:
+            conn.execute("PRAGMA query_only = ON")
+            conn.row_factory = sqlite3.Row
+            decision = conn.execute(
+                """SELECT lane_id, commit_sha FROM decisions
+                   WHERE task_ref = ? AND decision = ?
+                   ORDER BY created_at DESC, id DESC LIMIT 1""",
+                (task_ref, f"wave_lane_integrated_{wave_id}_{slug}"),
+            ).fetchone()
+    except (RuntimeNotConfiguredError, sqlite3.Error, OSError) as exc:
+        raise _AbsentBranchEvidenceReadFailed() from exc
+    if decision is None:
+        return None
+    wave_tip = _coerce_full_commit_sha(decision["commit_sha"])
+    if str(decision["lane_id"] or "").strip() != lane_id or wave_tip is None:
+        raise _AbsentBranchEvidenceReadFailed("absent_branch_receipt_unverified")
+
+    tip_anc = _git_is_ancestor(orchestrator_root, branch_tip, integration_tip)
+    wave_anc = _git_is_ancestor(orchestrator_root, wave_tip, integration_tip)
+    if "timeout" in (tip_anc, wave_anc):
+        raise _AbsentBranchEvidenceReadFailed()
+    if tip_anc is True and wave_anc is True:
+        return wave_tip
+    raise _AbsentBranchEvidenceReadFailed("absent_branch_receipt_not_contained")
+
+
 def _lookup_integration_receipt_landed_revision(
     orchestrator_root: Path,
     *,
@@ -855,6 +950,10 @@ def _lookup_integration_receipt_landed_revision(
     try:
         raw = receipt_path.read_text(encoding="utf-8")
     except FileNotFoundError:
+        if isinstance(lane_id, str) and lane_id.startswith("wave:"):
+            return _lookup_wave_projection_landed_revision(
+                orchestrator_root, task_ref=task_ref, lane_id=lane_id, integration_tip=integration_tip
+            )
         return None
     except (OSError, UnicodeError) as exc:
         raise _AbsentBranchEvidenceReadFailed() from exc
@@ -2741,6 +2840,19 @@ def record_reclaim_candidate(
     False when the write cannot be trusted. Never raises — mirrors
     ``record_lane_landing``.
     """
+    item = _reclaim_decision(task_ref, lane_id, verdict, log, _branch_verdict)
+    if item is None:
+        return False
+    try:
+        from workbay_handoff_mcp import record_decision  # noqa: PLC0415
+
+        raw = record_decision(**item)
+    except Exception as exc:
+        return _reclaim_record_failure(log, item["task_ref"], item["actor"]["lane_id"], exc)
+    return _reclaim_receipt(item, raw, log)
+
+
+def _reclaim_decision(task_ref: str, lane_id: str, verdict: Any, log: Any, branch: bool) -> dict | None:
     # Match latest_reclaim_candidate's strip normalisation so the writer and
     # reader compose the same decision id (PLAN0181-S2WSTRIP-01) [CON-05][OBS-12].
     # Refusals must log: callers ignore the False return (PLAN0181-S2RECFALSE-01)
@@ -2756,7 +2868,7 @@ def record_reclaim_candidate(
             lane=lane_id,
             reason="non_string",
         )
-        return False
+        return None
     task_ref = task_ref.strip()
     lane_id = lane_id.strip()
     if not task_ref or not lane_id:
@@ -2768,22 +2880,21 @@ def record_reclaim_candidate(
             lane=lane_id,
             reason="empty_after_strip",
         )
-        return False
+        return None
 
     try:
-        from workbay_handoff_mcp import record_decision  # noqa: PLC0415
         from workbay_handoff_mcp.lanes_recording import (  # noqa: PLC0415
             branch_reclaim_candidate_decision_id,
             reclaim_candidate_decision_id,
         )
 
         rationale = _reclaim_candidate_rationale(verdict)
-        decision_id_builder = branch_reclaim_candidate_decision_id if _branch_verdict else reclaim_candidate_decision_id
+        decision_id_builder = branch_reclaim_candidate_decision_id if branch else reclaim_candidate_decision_id
         decision_id = decision_id_builder(task_ref=task_ref, lane_id=lane_id)
         # One stable session per lane lets conflict updates refresh the
         # rationale in place while preserving the original created_at.
-        session = f"lane-{'branch-' if _branch_verdict else ''}reclaim-{lane_id}"
-        raw = record_decision(
+        session = f"lane-{'branch-' if branch else ''}reclaim-{lane_id}"
+        return dict(
             session=session,
             decision=decision_id,
             rationale=rationale,
@@ -2795,13 +2906,13 @@ def record_reclaim_candidate(
             decision_origin="system",
             refresh_rationale_on_conflict=True,
         )
-        if isinstance(raw, str):
-            raw = json.loads(raw)
-        payload = _require_dict_payload(
-            raw,
-            source=f"record_decision(lane_reclaim_candidate:{lane_id})",
-        )
-    except WorktreeNotFoundError as exc:
+    except Exception as exc:
+        _reclaim_record_failure(log, task_ref, lane_id, exc)
+        return None
+
+
+def _reclaim_record_failure(log: Any, task_ref: str, lane_id: str, exc: Exception) -> bool:
+    if isinstance(exc, WorktreeNotFoundError):
         _safe_log(
             log,
             "ERROR",
@@ -2812,7 +2923,7 @@ def record_reclaim_candidate(
             target_branch=exc.target_branch,
         )
         return False
-    except Exception as exc:  # noqa: BLE001 — never raise out of the scan cycle
+    else:
         # Defensive log: a broken log callable must not convert a handled
         # ledger failure into an escaping exception [RLSE-05]
         # (PLAN0181-S2LOGRAISE-01 / S2LOGRAISETWIN-01). Capture a traceback
@@ -2835,6 +2946,24 @@ def record_reclaim_candidate(
             error_type=type(exc).__name__,
             traceback_tail=tb_tail,
         )
+        return False
+
+
+def _reclaim_receipt(item: dict, raw: Any, log: Any, *, batch: bool = False) -> bool:
+    lane_id = item["actor"]["lane_id"]
+    task_ref = item["task_ref"]
+    try:
+        if isinstance(raw, str):
+            raw = json.loads(raw)
+        payload = _require_dict_payload(
+            raw,
+            source=f"record_decision(lane_reclaim_candidate:{lane_id})",
+        )
+    except Exception as exc:
+        return _reclaim_record_failure(log, task_ref, lane_id, exc)
+    data = payload.get("data")
+    if batch and not payload.get("ok") and isinstance(data, dict) and data.get("error_type"):
+        _safe_log(log, "ERROR", "lane_reclaim_candidate_record_failed", lane=lane_id, task_ref=task_ref, **data)
         return False
 
     mutation = m if isinstance((m := payload.get("mutation")), dict) else {}
@@ -2881,6 +3010,23 @@ def record_reclaim_candidate(
             task_ref=task_ref,
         )
     return True
+
+
+def record_reclaim_candidates(chunk: Sequence[Any], *, write_chunk: Any, logs: Sequence[Any]) -> list[bool]:
+    """Submit both verdict families in order, retaining each lane's log sink."""
+    results = [False] * len(chunk)
+    items = []
+    indices = []
+    for index, pending in enumerate(chunk):
+        item = _reclaim_decision(pending.task_ref, pending.lane_id, pending.verdict, logs[index], pending.branch)
+        if item is not None:
+            indices.append(index)
+            items.append(item)
+    if items:
+        receipts = write_chunk(items)
+        for index, item, receipt in zip(indices, items, receipts, strict=True):
+            results[index] = _reclaim_receipt(item, receipt, logs[index], batch=True)
+    return results
 
 
 def record_branch_reclaim_candidate(

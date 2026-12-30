@@ -90,6 +90,9 @@ branch_isolation:
     - .ts
   root_protected_files:
     - Makefile
+  first_edit_protected_surfaces:
+    - pattern: "docs/assessments/**"
+      reason: "Planning"
   permitted_main_surfaces:
     - pattern: "docs/tasks/**/*.md"
       reason: "Task plans"
@@ -224,7 +227,39 @@ def test_hook_emits_block_json_for_create_file_on_main(tmp_path: Path) -> None:
     exit_code, output = _run_hook(payload, cwd=str(repo))
     assert exit_code == 0
     assert output is not None
-    assert output["hookSpecificOutput"]["permissionDecision"] == "block"
+    assert output["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert "apps/web/api/main.py" in output["hookSpecificOutput"]["permissionDecisionReason"]
+
+
+def test_hook_denies_with_reason_when_protected_paths_are_dirty(tmp_path: Path) -> None:
+    repo = _write_fixture_repo(tmp_path)
+    dirty = repo / "packages" / "demo" / "worker.py"
+    dirty.parent.mkdir(parents=True)
+    dirty.write_text("print('dirty main')\n", encoding="utf-8")
+    # README.md is neither protected nor a permitted surface, so only the
+    # dirty-path check can refuse it.
+    payload = {"toolName": "create_file", "toolInput": {"filePath": str(repo / "README.md")}}
+    exit_code, output = _run_hook(payload, cwd=str(repo))
+    assert exit_code == 0
+    assert output is not None
+    decision = output["hookSpecificOutput"]
+    assert decision["permissionDecision"] == "deny"
+    assert "already dirty on the main branch" in decision["permissionDecisionReason"]
+    assert "packages/demo/" in decision["permissionDecisionReason"]
+    (record,) = (repo / ".task-state" / "branch_isolation_guard.jsonl").read_text(encoding="utf-8").splitlines()
+    assert json.loads(record)["outcome"] == "dirty_protected_main_paths"
+
+
+def test_hook_denies_with_reason_when_contract_is_missing(tmp_path: Path) -> None:
+    repo = _write_fixture_repo(tmp_path)
+    (repo / "docs" / "workbay" / "contracts" / "harness-protocol.yaml").unlink()
+    payload = {"toolName": "create_file", "toolInput": {"filePath": str(repo / "README.md")}}
+    exit_code, output = _run_hook(payload, cwd=str(repo))
+    assert exit_code == 0
+    assert output is not None
+    decision = output["hookSpecificOutput"]
+    assert decision["permissionDecision"] == "deny"
+    assert "HarnessContractMissingError" in decision["permissionDecisionReason"]
 
 
 def test_hook_allows_doc_create_on_clean_main(tmp_path: Path) -> None:
@@ -313,7 +348,7 @@ def test_hook_blocks_when_dirty_probe_degraded_with_permitted_candidate(
 
     output = json.loads(capsys.readouterr().out)
     decision = output["hookSpecificOutput"]
-    assert decision["permissionDecision"] == "block", (
+    assert decision["permissionDecision"] == "deny", (
         "degraded probe must BLOCK (ARM C), not allow via permitted carve-out; "
         f"got {decision!r}"
     )
@@ -396,7 +431,7 @@ def test_hook_blocks_on_non_conforming_branch(tmp_path: Path) -> None:
     assert exit_code == 0
     assert output is not None
     decision = output["hookSpecificOutput"]
-    assert decision["permissionDecision"] == "block"
+    assert decision["permissionDecision"] == "deny"
     reason = decision["permissionDecisionReason"]
     assert "Branch name does not match" in reason
     assert "feature/bad-name" in reason
@@ -416,7 +451,7 @@ def test_hook_blocks_on_other_prefix(tmp_path: Path) -> None:
     exit_code, output = _run_hook(payload, cwd=str(repo))
     assert exit_code == 0
     assert output is not None
-    assert output["hookSpecificOutput"]["permissionDecision"] == "block"
+    assert output["hookSpecificOutput"]["permissionDecision"] == "deny"
     assert "fix/foo" in output["hookSpecificOutput"]["permissionDecisionReason"]
 
 

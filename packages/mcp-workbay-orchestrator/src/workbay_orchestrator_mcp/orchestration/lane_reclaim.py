@@ -26,14 +26,16 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import subprocess
 import sys
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from itertools import batched
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -44,6 +46,7 @@ from workbay_handoff_mcp import (
 from workbay_handoff_mcp import (
     latest_lane_landing as _handoff_latest_lane_landing,
 )
+from workbay_handoff_mcp.decisions import SYSTEM_DECISION_CHUNK_SIZE, system_decision_writer
 from workbay_handoff_mcp.lanes_api import get_lane as _handoff_get_lane
 from workbay_handoff_mcp.runtime import RuntimeNotConfiguredError
 from workbay_handoff_mcp.shared_primitives import LIVE_ACTIVE_STATUSES
@@ -61,6 +64,7 @@ from workbay_orchestrator_mcp.orchestration.orchestrator_lanes import (
     _safe_log,
     record_branch_reclaim_candidate,
     record_reclaim_candidate,
+    record_reclaim_candidates,
 )
 
 # Seams re-exported into this module namespace so tests can
@@ -182,7 +186,9 @@ _SCAN_BUDGET_ENV = "WORKBAY_RECLAIM_SCAN_BUDGET_S"
 _SCAN_GIT_TIMEOUT_ENV = "WORKBAY_RECLAIM_SCAN_GIT_TIMEOUT"
 _SCAN_BUDGET_DEFAULT_SEC = 300.0
 _SCAN_GIT_TIMEOUT_DEFAULT_SEC = 10.0
-_SCAN_WRITE_CHUNK_SIZE = 50
+_SCAN_WRITE_CHUNK_SIZE = SYSTEM_DECISION_CHUNK_SIZE
+_SINGLE_WORKTREE_RECORDER = record_reclaim_candidate
+_SINGLE_BRANCH_RECORDER = record_branch_reclaim_candidate
 
 
 def _scan_budget_seconds() -> float:
@@ -555,7 +561,7 @@ def _worktree_status(worktree: Path | str) -> str | None:
     ``_git_stdout``, which maps both failure and empty-success to ``None``.
     """
     result = subprocess.run(
-        ["git", "-C", str(worktree), "status", "--porcelain"],
+        ["git", "--no-optional-locks", "-C", str(worktree), "status", "--porcelain"],
         capture_output=True,
         text=True,
         check=False,
@@ -760,6 +766,17 @@ def _collect_todo_shas(todo_path: Path, cwd: Path | str, tips: set[str]) -> str 
     return None
 
 
+def _path_kind(path: Path, *, follow_symlinks: bool = True) -> int | None:
+    """Only a missing entry or non-directory ancestor proves absence.
+
+    Path.is_* suppresses all OSErrors on Python 3.14, including EACCES.
+    """
+    try:
+        return stat.S_IFMT(os.stat(path, follow_symlinks=follow_symlinks).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
 def _collect_rebase_and_sequencer_tips(worktree: Path | str, tips: set[str]) -> str | None:
     """Add rebase-merge/rebase-apply heads and sequencer todo SHAs.
 
@@ -777,16 +794,16 @@ def _collect_rebase_and_sequencer_tips(worktree: Path | str, tips: set[str]) -> 
     if not git_dir_raw:
         return "absolute_git_dir"
     git_dir = Path(git_dir_raw)
-    if not git_dir.is_dir():
+    if _path_kind(git_dir) != stat.S_IFDIR:
         return "absolute_git_dir"
 
     for dirname in ("rebase-merge", "rebase-apply"):
         rebase_dir = git_dir / dirname
-        if not rebase_dir.is_dir():
+        if _path_kind(rebase_dir) != stat.S_IFDIR:
             continue
         for name in _REBASE_HEAD_FILES:
             path = rebase_dir / name
-            if not path.is_file():
+            if _path_kind(path) != stat.S_IFREG:
                 continue
             try:
                 raw = path.read_text(encoding="utf-8", errors="replace").strip()
@@ -801,13 +818,13 @@ def _collect_rebase_and_sequencer_tips(worktree: Path | str, tips: set[str]) -> 
                 if resolved is not None:
                     tips.add(resolved)
         todo = rebase_dir / "git-rebase-todo"
-        if todo.is_file():
+        if _path_kind(todo) == stat.S_IFREG:
             todo_err = _collect_todo_shas(todo, worktree, tips)
             if todo_err is not None:
                 return todo_err
 
     sequencer_todo = git_dir / "sequencer" / "todo"
-    if sequencer_todo.is_file():
+    if _path_kind(sequencer_todo) == stat.S_IFREG:
         todo_err = _collect_todo_shas(sequencer_todo, worktree, tips)
         if todo_err is not None:
             return todo_err
@@ -891,7 +908,7 @@ def _unaccounted_orphans(
             tips=tuple(sorted(tip_set)),
         )
     git_dir = Path(git_dir_raw)
-    if not git_dir.is_dir():
+    if _path_kind(git_dir) != stat.S_IFDIR:
         return _scan_fail(
             "absolute_git_dir",
             abs_git_proc.stderr or abs_git_proc.stdout or "absolute-git-dir unreadable",
@@ -900,7 +917,7 @@ def _unaccounted_orphans(
 
     for pointer in ("CHERRY_PICK_HEAD", "MERGE_HEAD", "REVERT_HEAD", "ORIG_HEAD"):
         # ORIG_HEAD is unconditional when present; no reflog-ordinal scoping.
-        if not (git_dir / pointer).is_file():
+        if _path_kind(git_dir / pointer) != stat.S_IFREG:
             continue
         ptr = _git_run(worktree, "rev-parse", pointer)
         if ptr.returncode != 0:
@@ -1063,7 +1080,7 @@ def _load_session_heartbeat(lifecycle_dir: Path) -> ModuleType:
         heartbeat_mod_name = f"_workbay_lane_reclaim_session_heartbeat_{path_digest}"
 
         resolver_module: ModuleType | None = None
-        if resolver_path.is_file():
+        if _path_kind(resolver_path) == stat.S_IFREG:
             resolver_spec = importlib.util.spec_from_file_location(resolver_mod_name, resolver_path)
             if resolver_spec is None or resolver_spec.loader is None:
                 raise ImportError(f"cannot load resolver from {resolver_path}")
@@ -1790,13 +1807,16 @@ def _paths_equal(
         return str(a) == str(b)
 
 
+def _worktree_entry(path: Path) -> str:
+    """Inspect the entry itself, including dangling links, without hiding stat failures."""
+    kind = _path_kind(path, follow_symlinks=False)
+    if kind is None:
+        return "absent"
+    return "target" if kind in (stat.S_IFDIR, stat.S_IFLNK) else "other"
+
+
 def _worktree_path_absent(path: Path) -> bool:
-    """Distinguish a gone directory entry from a symlink, file, or unreadable path."""
-    try:
-        path.lstat()
-    except (FileNotFoundError, NotADirectoryError):
-        return True
-    return False
+    return _worktree_entry(path) == "absent"
 
 
 def _live_task_target_for_worktree(root: Path, resolved: Path) -> str | None:
@@ -2051,7 +2071,7 @@ def lane_worktree_reclaimable(
         try:
             resolved = worktree.resolve()
             observed["worktree_resolved"] = str(resolved)
-            if not worktree.exists():
+            if _path_kind(worktree) is None:
                 path_ok = False
                 path_notes.append("path_missing")
             if _paths_equal(resolved, root, orchestrator_root=root):
@@ -2511,6 +2531,7 @@ def _lane_row_is_reclaim_scan_target(
     lane: dict[str, Any],
     *,
     orchestrator_root: Path | str,
+    entry: str | None = None,
 ) -> tuple[str, str] | None:
     """Return ``(lane_id, worktree_path)`` when the row is terminal and on-disk.
 
@@ -2520,8 +2541,7 @@ def _lane_row_is_reclaim_scan_target(
     Relative ``worktree_path`` values are resolved against ``orchestrator_root``
     so the check is independent of process CWD. A real directory and a symlink
     (including a dangling one left by partial cleanup) are both scan targets;
-    a plain file is not. ``Path.is_symlink`` is lstat-based so it sees broken
-    links that ``is_dir`` (which stats through) cannot (PLAN0181-S2LEXISTS-01).
+    a plain file is not (PLAN0181-S2LEXISTS-01).
     """
     status = lane.get("status")
     if status not in _TERMINAL_STATUSES:
@@ -2531,7 +2551,7 @@ def _lane_row_is_reclaim_scan_target(
         return None
     path = _resolve_lane_worktree_path(orchestrator_root, worktree_path_raw)
     # Directory OR symlink: dangling links are reclaimable disk nodes; plain files are not.
-    if not (path.is_dir() or path.is_symlink()):
+    if (entry or _worktree_entry(path)) != "target":
         return None
     lane_id = str(lane.get("lane_id") or "").strip()
     if not lane_id:
@@ -2558,6 +2578,7 @@ def _classify_branch_scan_state(
     lane: dict[str, Any],
     *,
     orchestrator_root: Path | str,
+    entry: str | None = None,
     checked_out_by_branch: dict[str, list[str]] | None,
 ) -> str:
     """Name the (worktree, checkout) pair, or a named unclassifiable token."""
@@ -2570,7 +2591,7 @@ def _classify_branch_scan_state(
     else:
         path = _resolve_lane_worktree_path(orchestrator_root, worktree_path_raw)
         try:
-            present = path.is_dir() or path.is_symlink()
+            present = (entry or _worktree_entry(path)) == "target"
         except OSError:
             worktree_state = "unreadable"
         else:
@@ -2606,6 +2627,27 @@ _SCAN_CURSOR_DIRNAME = ".workbay"
 _SCAN_CURSOR_PREFIX = "reclaim-scan-cursor"
 
 
+@dataclass
+class _ScanReader:
+    connection: sqlite3.Connection | None = None
+
+
+_SCAN_READER: ContextVar[_ScanReader | None] = ContextVar("scan_reader", default=None)
+
+
+@contextmanager
+def _scan_reader_scope():
+    """Reuse a lazy read-only handle, without holding a snapshot across pages."""
+    reader = _ScanReader()
+    token = _SCAN_READER.set(reader)
+    try:
+        yield
+    finally:
+        _SCAN_READER.reset(token)
+        if reader.connection is not None:
+            reader.connection.close()
+
+
 # The scan is a read-mostly maintenance operation. ``lanes_api.list_lanes``
 # routes through the handoff writer/bootstrap connection, which is safe for a
 # normal API call but lets a large registry walk participate in RESERVED-lock
@@ -2618,6 +2660,12 @@ def _scan_read_connection():
     from workbay_handoff_mcp.runtime import get_runtime_config  # noqa: PLC0415
     from workbay_handoff_mcp.shared_schema import connect_handoff_db  # noqa: PLC0415
 
+    reader = _SCAN_READER.get()
+    if reader is not None:
+        if reader.connection is None:
+            reader.connection = connect_handoff_db(get_runtime_config().db_path, read_only=True)
+        yield reader.connection
+        return
     conn = connect_handoff_db(get_runtime_config().db_path, read_only=True)
     try:
         yield conn
@@ -2733,7 +2781,7 @@ def list_lanes(
     This is intentionally a local read seam rather than a change to the
     handoff package: the write-set for this lane owns the reclaim scanner, and
     the existing module-level ``list_lanes`` patch point remains compatible.
-    The connection is opened ``mode=ro`` and is closed before the next page.
+    Pages share a ``mode=ro`` connection during a scan, without a read transaction across calls.
     """
     if all_tasks and task_ref is not None:
         return {
@@ -2838,6 +2886,24 @@ class _PendingScanWrite:
     verdict: Any
     branch: bool
     candidate: ReclaimCandidate | None = None
+    error_type: str | None = None
+
+    def record_log(self, log: Any):
+        def emit(level: str, event: str, **fields: Any) -> None:
+            if level == "ERROR" and event.endswith("record_failed") and self.error_type is None:
+                error_type = fields.get("error_type")
+                if isinstance(error_type, str) and error_type:
+                    self.error_type = error_type
+                if not self.branch and self.candidate is not None and self.verdict.reason == "worktree_absent":
+                    fields.update(
+                        reason=self.verdict.reason,
+                        worktree_path=self.candidate.worktree_path,
+                        reclaimable=False,
+                        recorded=False,
+                    )
+            _safe_log(log, level, event, **fields)
+
+        return emit
 
 
 def _scan_candidate_payload(rationale: Any) -> dict[str, Any]:
@@ -2852,7 +2918,7 @@ def _scan_candidate_payload(rationale: Any) -> dict[str, Any]:
 
 
 def _scan_stored_verdicts(rows: list[Any], *, task_ref: str | None, log: Any) -> dict[tuple[str, str, bool], dict]:
-    """Read both decision families in one read-only query per lane chunk.
+    """Read both decision families in bounded, task-indexed queries.
 
     Match the latest-candidate readers' identity and newest-wins ordering.
     Missing, malformed, or unreadable evidence only disables the optimization.
@@ -2875,22 +2941,25 @@ def _scan_stored_verdicts(rows: list[Any], *, task_ref: str | None, log: Any) ->
     if not identities:
         return {}
     try:
-        with _scan_read_connection() as conn:
-            placeholders = ",".join("?" for _ in identities)
-            stored = conn.execute(
-                f"SELECT task_ref, lane_id, decision, rationale FROM decisions WHERE decision IN ({placeholders}) "
-                "ORDER BY created_at DESC, id DESC",
-                tuple(decision for _, decision in identities),
-            ).fetchall()
         result = {}
         seen = set()
-        for row in stored:
-            key = identities.get((row["task_ref"], row["decision"]))
-            if key is None or key in seen:
-                continue
-            seen.add(key)
-            if str(row["lane_id"] or "").strip() == key[1]:
-                result[key] = _scan_candidate_payload(row["rationale"])
+        with _scan_read_connection() as conn:
+            # Two binds per exact pair keep each query within 500 parameters.
+            for batch_pairs in batched(identities, 250):
+                placeholders = ", ".join("(?, ?)" for _ in batch_pairs)
+                stored = conn.execute(
+                    "SELECT task_ref, lane_id, decision, rationale FROM decisions "
+                    f"WHERE (task_ref, decision) IN (VALUES {placeholders}) "
+                    "ORDER BY created_at DESC, id DESC",
+                    tuple(value for pair in batch_pairs for value in pair),
+                )
+                for row in stored:
+                    key = identities.get((row["task_ref"], row["decision"]))
+                    if key is None or key in seen:
+                        continue
+                    seen.add(key)
+                    if str(row["lane_id"] or "").strip() == key[1]:
+                        result[key] = _scan_candidate_payload(row["rationale"])
         return result
     except Exception as exc:  # noqa: BLE001 — a cache read cannot suppress a write
         _safe_log(log, "WARNING", "lane_reclaim_scan_stored_verdicts_unavailable", error=str(exc))
@@ -3086,6 +3155,7 @@ def _normalize_scan_git_timeout(verdict: ReclaimVerdict | None) -> ReclaimVerdic
     return verdict
 
 
+@_scan_reader_scope()
 def scan_terminal_lanes(
     *,
     orchestrator_root: Path | str,
@@ -3349,18 +3419,18 @@ def scan_terminal_lanes(
         # remaining terminal lane [AGT-10][RLSE-05][PLAN0181-S2STATRAISE-01].
         state_counted = False
         try:
-            worktree_target = _lane_row_is_reclaim_scan_target(raw_lane, orchestrator_root=root)
+            # Both verdicts must describe the same directory entry.
+            entry = None
+            if raw_lane.get("status") in _TERMINAL_STATUSES and raw_lane.get("worktree_path"):
+                entry = _worktree_entry(_resolve_lane_worktree_path(root, worktree_path))
+            worktree_target = _lane_row_is_reclaim_scan_target(raw_lane, orchestrator_root=root, entry=entry)
             state_pair = _classify_branch_scan_state(
                 raw_lane,
                 orchestrator_root=root,
                 checked_out_by_branch=checked_out_by_branch,
+                entry=entry,
             )
-            worktree_absent = (
-                worktree_target is None
-                and state_pair.startswith("absent+")
-                and bool(worktree_path.strip())
-                and _worktree_path_absent(_resolve_lane_worktree_path(root, worktree_path))
-            )
+            worktree_absent = entry == "absent" and bool(worktree_path.strip())
             examined_count += 1
             state_counted = True
             emit_progress(examined_count, len(lanes))
@@ -3450,6 +3520,26 @@ def scan_terminal_lanes(
                                 "worktree_list_unreadable": True,
                             },
                         )
+                    elif (
+                        lane_branch_reclaimable is _LANE_BRANCH_RECLAIMABLE_IMPL
+                        and branch_refs is not None
+                        and isinstance(raw_lane.get("branch"), str)
+                        and named_branch
+                        and _lane_refname(named_branch) not in branch_refs
+                    ):
+                        # Match C1/C2 exactly so the stored observed digest remains stable.
+                        branch_verdict = _refuse(
+                            "branch_missing",
+                            {
+                                "task_ref": row_task_ref,
+                                "lane_id": lane_id,
+                                "orchestrator_root": str(root),
+                                "integration_ref": "main",
+                                "status": raw_lane.get("status"),
+                                "branch": named_branch,
+                                "branch_rev_parse_returncode": 1,
+                            },
+                        )
                     else:
                         with _scan_read_pass():
                             branch_verdict = lane_branch_reclaimable(**branch_kwargs)
@@ -3487,15 +3577,12 @@ def scan_terminal_lanes(
                     },
                 )
             _count_failed_seam(failed_seams, branch_verdict)
+            branch_write = None
             if branch_target is not None and branch_verdict is not None:
-                queue_write(
-                    _PendingScanWrite(
-                        task_ref=row_task_ref,
-                        lane_id=lane_id,
-                        verdict=branch_verdict,
-                        branch=True,
-                    )
+                branch_write = _PendingScanWrite(
+                    task_ref=row_task_ref, lane_id=lane_id, verdict=branch_verdict, branch=True
                 )
+                queue_write(branch_write)
             # Call through the module namespace so tests can patch these seams.
             # Pass the already-paged universe so each candidate does not
             # re-page list_lanes (PLAN0181-S2GATE-SCAN-NPLUS1-01) [RES-12].
@@ -3609,110 +3696,86 @@ def scan_terminal_lanes(
                     candidate=candidate,
                 )
             )
-        # The branch write was queued before the candidate existed; attach the
-        # result object now so the post-read flush can report its outcome.
-        for pending in reversed(pending_writes):
-            if (
-                pending.branch
-                and pending.candidate is None
-                and pending.task_ref == row_task_ref
-                and pending.lane_id == lane_id
-            ):
-                pending.candidate = candidate
-                break
+        if branch_write is not None:
+            branch_write.candidate = candidate
 
     if budget_expired():
         budget_hit = True
 
-    # All ledger writes happen after the read/evaluation pass. Each recorder
-    # owns one short transaction; chunking keeps this maintenance path from
-    # creating a single long RESERVED window [DBG-06][OBS-08].
+    # Replaced single recorders retain their per-item budget and call contract.
+    batch = (
+        record_reclaim_candidate is _SINGLE_WORKTREE_RECORDER
+        and record_branch_reclaim_candidate is _SINGLE_BRANCH_RECORDER
+    )
+    chunk_size = _SCAN_WRITE_CHUNK_SIZE if batch else 1
     writes_attempted = 0
-    for chunk_start in range(0, len(pending_writes), _SCAN_WRITE_CHUNK_SIZE):
-        if budget_hit:
-            break
-        chunk = pending_writes[chunk_start : chunk_start + _SCAN_WRITE_CHUNK_SIZE]
-        for pending in chunk:
-            if budget_expired():
+    chunk_failed = False
+    with ExitStack() as stack:
+        writer = None
+        for chunk_start in range(0, len(pending_writes), chunk_size):
+            if budget_hit or budget_expired():
                 budget_hit = True
                 break
-            writes_attempted += 1
-            recorded = False
-            write_error_type: str | None = None
-            candidate = pending.candidate
-
-            def _record_log(level: str, event: str, **fields: Any) -> None:
-                nonlocal write_error_type
-                # Recorders may catch the exception and return False. Retain
-                # their first typed failure as well as exceptions raised here.
-                if level == "ERROR" and event.endswith("record_failed") and write_error_type is None:
-                    error_type = fields.get("error_type")
-                    if isinstance(error_type, str) and error_type:
-                        write_error_type = error_type
-                    # Keep the absent checkout visible in the CLI's degraded diagnostics.
-                    if not pending.branch and candidate is not None and pending.verdict.reason == "worktree_absent":
-                        fields.update(
-                            reason=pending.verdict.reason,
-                            worktree_path=candidate.worktree_path,
-                            reclaimable=False,
-                            recorded=False,
-                        )
-                _safe_log(log, level, event, **fields)
-
+            chunk = pending_writes[chunk_start : chunk_start + chunk_size]
+            logs = [pending.record_log(log) for pending in chunk]
             try:
-                if pending.branch:
-                    recorded = bool(
-                        record_branch_reclaim_candidate(
-                            task_ref=pending.task_ref,
-                            lane_id=pending.lane_id,
-                            verdict=pending.verdict,
-                            log=_record_log,
-                        )
-                    )
+                if batch:
+                    if writer is None:
+                        writer = stack.enter_context(system_decision_writer())
+                    outcomes = record_reclaim_candidates(chunk, write_chunk=writer, logs=logs)
                 else:
-                    recorded = bool(
-                        record_reclaim_candidate(
-                            task_ref=pending.task_ref,
-                            lane_id=pending.lane_id,
-                            verdict=pending.verdict,
-                            log=_record_log,
+                    pending = chunk[0]
+                    kwargs = dict(
+                        task_ref=pending.task_ref, lane_id=pending.lane_id, verdict=pending.verdict, log=logs[0]
+                    )
+                    if pending.branch:
+                        outcome = record_branch_reclaim_candidate(**kwargs)
+                    else:
+                        outcome = record_reclaim_candidate(**kwargs)
+                    outcomes = [bool(outcome)]
+            except Exception as exc:  # noqa: BLE001 — no receipt from a failed transaction is durable
+                chunk_failed = batch
+                outcomes = [False] * len(chunk)
+                for pending, sink in zip(chunk, logs, strict=True):
+                    _safe_log(
+                        sink,
+                        "ERROR",
+                        "lane_branch_reclaim_scan_record_failed"
+                        if pending.branch
+                        else "lane_reclaim_scan_record_failed",
+                        lane=pending.lane_id,
+                        task_ref=pending.task_ref,
+                        error=str(exc),
+                        error_type=(
+                            WorktreeNotFoundError.__name__
+                            if isinstance(exc, WorktreeNotFoundError)
+                            else type(exc).__name__
+                        ),
+                    )
+            writes_attempted += len(chunk)
+            for pending, recorded in zip(chunk, outcomes, strict=True):
+                candidate = pending.candidate
+                write_error_type = pending.error_type
+                if pending.branch:
+                    if candidate is not None:
+                        candidate.branch_recorded = recorded
+                    if not recorded:
+                        branch_unrecorded_lanes.append(pending.lane_id)
+                        branch_unrecorded_reasons.append(
+                            f"{pending.lane_id}:{write_error_type}" if write_error_type else pending.lane_id
                         )
-                    )
-            except Exception as write_exc:  # noqa: BLE001 — one write must not abort a batch
-                _safe_log(
-                    _record_log,
-                    "ERROR",
-                    ("lane_branch_reclaim_scan_record_failed" if pending.branch else "lane_reclaim_scan_record_failed"),
-                    lane=pending.lane_id,
-                    task_ref=pending.task_ref,
-                    error=str(write_exc),
-                    error_type=(
-                        WorktreeNotFoundError.__name__
-                        if isinstance(write_exc, WorktreeNotFoundError)
-                        else type(write_exc).__name__
-                    ),
-                )
-                recorded = False
-            if pending.branch:
-                if candidate is not None:
-                    candidate.branch_recorded = recorded
-                if not recorded:
-                    branch_unrecorded_lanes.append(pending.lane_id)
-                    branch_unrecorded_reasons.append(
-                        f"{pending.lane_id}:{write_error_type}" if write_error_type else pending.lane_id
-                    )
-            else:
-                if candidate is not None:
-                    candidate.recorded = recorded
-                if not recorded:
-                    # A gone lane path can also be the task's missing authoring
-                    # checkout. Its negative verdict still stands in the report.
-                    if (
-                        pending.verdict.reason == "worktree_absent"
-                        and write_error_type == WorktreeNotFoundError.__name__
-                    ):
-                        continue
-                    unrecorded_lanes.append(pending.lane_id)
+                else:
+                    if candidate is not None:
+                        candidate.recorded = recorded
+                    if not recorded:
+                        # A gone lane path can also be the task's missing authoring
+                        # checkout. Its negative verdict still stands in the report.
+                        if (
+                            pending.verdict.reason == "worktree_absent"
+                            and write_error_type == WorktreeNotFoundError.__name__
+                        ):
+                            continue
+                        unrecorded_lanes.append(pending.lane_id)
 
     # Evaluated but unflushed rows are explicitly unrecorded and must be
     # evaluated again. Retaining the incoming cursor below also covers a
@@ -3760,7 +3823,7 @@ def scan_terminal_lanes(
     # PLAN0181-S2GATE3-KEYSET-EQUALCOUNT-CHURN-01).
     truncated = bool(getattr(lanes, "truncated", False))
     next_after_id = getattr(lanes, "next_after_id", None)
-    if budget_hit:
+    if budget_hit or chunk_failed:
         # Do not persist the listing cursor: it can point past writes that
         # never landed. Replaying this prefix is safe and skips durable noops.
         scan_complete = False
@@ -3850,6 +3913,8 @@ def scan_terminal_lanes(
         # report complete success [REV2-FIX-REAPSEED-04 F1] [RLSE-05].
         scan_complete = False
         refusal_reason = "branch_unrecorded:" + ",".join(branch_unrecorded_reasons)
+    elif chunk_failed:
+        refusal_reason = "write_chunk_failed"
     elif failed_seams:
         scan_complete = False
         refusal_reason = "failed_seams:" + ",".join(

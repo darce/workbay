@@ -102,13 +102,12 @@ PASS_MEASURE_BUDGET_SECONDS = 900
 # left of it. The dependency census also checks it between bounded local probes.
 STATUS_MEASURE_TIMEOUT_SECONDS = 20
 STATUS_MEASURE_BUDGET_SECONDS = 30
-# Native discovery visits fixed slots and one level of named workspace
-# containers, never repository/runtime trees. These limits cover those probes;
-# exhaustion holds, never an empty proof authorizing reclamation. At a modeled
-# loaded cost of 0.25 ms/probe, the independent 131072-probe cap costs 32.768 s;
-# 60 s leaves scheduling headroom. Status uses its own scan deadline instead.
+# The base probe cap covers up to 64 lane venvs, then scales proportionally
+# with live and staged venv names directly under the sandbox root. Exhausting
+# either the probe cap or the 60 s timeout (status uses its scan deadline) holds reclamation.
 CENSUS_TIMEOUT_SECONDS = 60
 CENSUS_MAX_PROBES = 131072
+CENSUS_VENVS_PER_CAP = 64
 CENSUS_MAX_LINKS = 40
 SOURCE_PATHS = ("repo", "source", "src")
 # Native producers: lane kits use sibling repo/venv; remote_gate and the
@@ -536,6 +535,7 @@ class DependencyCensus:
         self.deadline = None
         self.scan_deadline = deadline
         self.probes = 0
+        self.probe_cap = CENSUS_MAX_PROBES
         self.consumer_path = self.probe_path = Path("/")
         self.phase = "census"
         self.observations = None
@@ -550,6 +550,7 @@ class DependencyCensus:
         self.components = {}
         self.entry_types = {}
         self.excluded_opaque = []
+        self.ended_processes = 0
         self.resolved_absent = False
 
     def start(self):
@@ -562,7 +563,7 @@ class DependencyCensus:
             return None
         finished = self.finished if self.finished is not None else time.monotonic()
         return {"probes": self.probes, "elapsed_seconds": round(max(0, finished - self.started), 6),
-                "cap_hit": self.cap_hit}
+                "cap_hit": self.cap_hit, "probe_cap": self.probe_cap}
 
     def locate(self, path, phase):
         self.probe_path, self.phase = path, phase
@@ -581,7 +582,7 @@ class DependencyCensus:
             self.cap_hit = "scan_deadline"
             raise ScanDeadline
         self.probes += 1
-        if self.probes > CENSUS_MAX_PROBES:
+        if self.probes > self.probe_cap:
             self.cap_hit = "probes"
         elif now >= self.deadline:
             self.cap_hit = "time"
@@ -1213,7 +1214,11 @@ class DependencyCensus:
                     self.observations.append((child, targets, error))
                 self.consumer_path = parent
             if self.sandbox_root is not None:
-                for child in self.children(self.sandbox_root):
+                # Count before inspecting any one cache so readdir order cannot set the budget.
+                children = tuple(self.children(self.sandbox_root))
+                venvs = sum(child.name.startswith((VENV_PREFIX, CACHE_RECHECK_PREFIX)) for child in children)
+                self.probe_cap = max(CENSUS_MAX_PROBES, CENSUS_MAX_PROBES * venvs // CENSUS_VENVS_PER_CAP)
+                for child in children:
                     self.consumer_path = child
                     targets, error = set(), None
                     try:
@@ -2306,63 +2311,174 @@ def excluded_opaque_task(process, census):
         return None
 
 
-def lane_live(paths, census, ignored_fds=()):
-    """Owned reference facets hold unless an opaque task meets contract v1.2."""
-    def referenced(value):
-        if not value.startswith("/"):
-            return False
-        return any(inside(Path(value.removesuffix(" (deleted)")), path) for path in paths)
+def process_stat(path):
+    # comm may contain spaces, newlines and ')'. Fields after it start at 3.
+    fields = read_regular(path / "stat").rpartition(b") ")[2].split()
+    if len(fields) < 20 or not fields[19].isdigit():
+        raise ValueError("invalid process stat")
+    return fields[0], int(fields[19])
 
+
+def process_identity(process, census):
+    census.check()
+    info = process.stat()
+    start = None
+    if info.st_uid == os.geteuid():
+        try:
+            _, start = process_stat(process)
+        except (FileNotFoundError, PermissionError):
+            # A partial proc view can still supply readable references.
+            process.stat()
+    return info.st_uid, info.st_ino, start
+
+
+def all_tasks_ended(process, census):
+    """A zombie leader can still have live siblings sharing the sandbox."""
+    tasks = process / "task"
+    census.enumerations.pop(tasks, None)
+    seen = False
+    ended = True
+    try:
+        for task in census.children(tasks):
+            if not task.name.isdigit() or process_stat(task)[0] not in (b"Z", b"X"):
+                ended = False
+            seen = True
+    except (CensusLimit, ScanDeadline):
+        raise
+    except (OSError, ValueError):
+        return False
+    return seen and ended
+
+
+class VanishedProcessLink(ProcessLookupError):
+    """Link ESRCH means the process vanished, but maps can return ESRCH with live siblings."""
+
+
+def read_process_link(path):
+    try:
+        return os.readlink(path)
+    except ProcessLookupError as exc:
+        raise VanishedProcessLink from exc
+
+
+def process_references(process, census, ignored_fds, identity):
+    missing = 0
+    for slot in ("cwd", "exe"):
+        census.locate(process / slot, "read_process_link")
+        census.check()
+        try:
+            yield read_process_link(process / slot)
+        except FileNotFoundError:
+            missing += 1
+    fds = process / "fd"
+    census.enumerations.pop(fds, None)
+    saw_fd = False
+    for fd in census.children(fds):
+        saw_fd = True
+        if process.name == str(os.getpid()) and fd.name in ignored_fds:
+            continue
+        try:
+            yield read_process_link(fd)
+        except FileNotFoundError:
+            continue
+    census.locate(process / "maps", "read_process_maps")
+    census.check()
+    for line in read_regular(process / "maps").decode("utf-8").splitlines():
+        census.check()
+        fields = line.split(None, 5)
+        if len(fields) == 6:
+            yield re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), fields[5])
+    if missing == 2 and (identity[2] is not None or not saw_fd):
+        # Some kernels expose empty fd/maps after the leader exits.
+        census.locate(process, "missing_process_links")
+        raise PermissionError(errno.EACCES, "missing cwd and exe")
+
+
+def process_holders(census, ignored_fds, match, *, first=False):
+    """Match one lane or collect all scratch names from the same procfs sweep."""
+    holders = {}
+    remaining = 2.0
     try:
         for process in census.children(Path("/proc")):
             if not process.name.isdigit():
                 continue
-            owned = None
-            try:
-                census.check()
-                owned = process.stat().st_uid == os.geteuid()
-                for slot in ("cwd", "exe"):
-                    census.check()
+            borrower = f"pid:{process.name}"
+            previous = None
+            while True:
+                owned = None
+                matches = set()
+                try:
+                    identity = process_identity(process, census)
+                    owned = identity[0] == os.geteuid()
+                    if identity != previous:
+                        previous = identity
+                        retry_until = None
                     try:
-                        if referenced(os.readlink(process / slot)):
-                            return {"reason": "process_reference_inside", "borrower": f"pid:{process.name}"}
-                    except FileNotFoundError:
-                        # Zombie processes have no cwd/exe; disappearing PIDs are idle.
+                        for value in process_references(process, census, ignored_fds, identity):
+                            key = match(value.removesuffix(" (deleted)"))
+                            if key:
+                                matches.add(key)
+                                if first:
+                                    break
+                    except VanishedProcessLink:
+                        break
+                    except (PermissionError, FileNotFoundError, ProcessLookupError) as exc:
+                        if not owned:
+                            raise
+                        if isinstance(exc, PermissionError) and exc.errno not in (errno.EACCES, errno.EPERM):
+                            raise
+                        diagnostic = census.diagnostic(exc)
+                        ended = all_tasks_ended(process, census)
+                        excluded = None
+                        if not ended and isinstance(exc, PermissionError):
+                            excluded = excluded_opaque_task(process, census)
+                        if process_identity(process, census) != identity:
+                            continue
+                        if ended:
+                            census.ended_processes += 1
+                            break
+                        if excluded:
+                            census.excluded_opaque.append(excluded)
+                            # The exemption covers unreadable facets only.
+                            for key in matches:
+                                holders.setdefault(key, borrower)
+                            break
+                        now = time.monotonic()
+                        if retry_until is None:
+                            retry_until = min(now + 1.0, census.deadline)
+                        delay = min(0.025, retry_until - now, remaining)
+                        if delay <= 0:
+                            return None, {"reason": "process_census_unknown", "borrower": borrower,
+                                          "dependency_error": diagnostic}
+                        time.sleep(delay)
+                        remaining -= time.monotonic() - now
                         continue
-                for fd in census.children(process / "fd"):
-                    if process.name == str(os.getpid()) and fd.name in ignored_fds:
+                    if process_identity(process, census) != identity:
                         continue
-                    try:
-                        if referenced(os.readlink(fd)):
-                            return {"reason": "process_reference_inside", "borrower": f"pid:{process.name}"}
-                    except FileNotFoundError:
-                        continue
-                census.locate(process / "maps", "read_process_maps")
-                census.check()
-                for line in read_regular(process / "maps").decode("utf-8").splitlines():
-                    census.check()
-                    fields = line.split(None, 5)
-                    if len(fields) == 6:
-                        value = re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), fields[5])
-                        if referenced(value):
-                            return {"reason": "process_reference_inside", "borrower": f"pid:{process.name}"}
-            except (FileNotFoundError, ProcessLookupError):
-                continue
-            except (CensusLimit, ScanDeadline):
-                raise
-            except (OSError, ValueError, RuntimeError) as exc:
-                if owned is False:
-                    continue
-                if owned and isinstance(exc, OSError) and exc.errno in {errno.EACCES, errno.EPERM}:
-                    excluded = excluded_opaque_task(process, census)
-                    if excluded:
-                        census.excluded_opaque.append(excluded)
-                        continue
-                return {"reason": "process_census_unknown", "borrower": f"pid:{process.name}",
-                        "dependency_error": census.diagnostic(exc)}
+                except (FileNotFoundError, ProcessLookupError):
+                    break
+                except (CensusLimit, ScanDeadline):
+                    raise
+                except (OSError, ValueError, RuntimeError) as exc:
+                    if owned is not False:
+                        return None, {"reason": "process_census_unknown", "borrower": borrower,
+                                      "dependency_error": census.diagnostic(exc)}
+                if first and matches:
+                    return None, {"reason": "process_reference_inside", "borrower": borrower}
+                for key in matches:
+                    holders.setdefault(key, borrower)
+                break
     except (OSError, ValueError, RuntimeError, ScanDeadline) as exc:
-        return {"reason": "process_census_unknown", "dependency_error": census.diagnostic(exc)}
-    return None
+        return None, {"reason": "process_census_unknown", "dependency_error": census.diagnostic(exc)}
+    return holders, None
+
+
+def lane_live(paths, census, ignored_fds=()):
+    def referenced(value):
+        return value.startswith("/") and any(inside(Path(value), path) for path in paths)
+
+    _, live = process_holders(census, ignored_fds, referenced, first=True)
+    return live
 
 
 def idle_lock(path, stack, apply, *, directory=False, create=False):
@@ -2541,16 +2657,10 @@ def idle_tree_size(directory, identity, cutoff, host, deadline):
 
 def idle_live(directory, deadline, ignored_fds, host):
     if sys.platform.startswith("linux"):
-        # Processes can briefly deny procfs access during exec. Require a
-        # complete observation, with bounded retries for this transient state.
-        for _ in range(3):
-            census = DependencyCensus(deadline)
-            census.start()
-            live = lane_live([directory], census, ignored_fds)
-            if (not live or live.get("dependency_error", {}).get("error_type") != "PermissionError"
-                    or time.monotonic() >= deadline):
-                break
-        return live
+        # The shared sweep retries only the opaque PID within one wait budget.
+        census = DependencyCensus(deadline)
+        census.start()
+        return lane_live([directory], census, ignored_fds)
     if host and sys.platform == "darwin":
         if inside(Path.cwd(), directory):
             return {"reason": "process_reference_inside"}
@@ -2600,7 +2710,7 @@ def idle_retention(roots, category_for, *, apply=False, limit=10, deadline=None,
                    idle_seconds=IDLE_SECONDS, extra_scratch_protected_roots=()):
     """Inventory and reclaim local legacy scratch using the same checks in both modes."""
     deadline = deadline if deadline is not None else time.monotonic() + CENSUS_TIMEOUT_SECONDS
-    cutoff = time.time() - idle_seconds
+    now = time.time()
     result = {"idle_seconds": idle_seconds, "categories": {}, "entries": [], "errors": []}
     for root in roots:
         try:
@@ -2635,6 +2745,7 @@ def idle_retention(roots, category_for, *, apply=False, limit=10, deadline=None,
                 "candidate_count": 0, "candidate_bytes": 0, "reclaimed_count": 0, "reclaimed_bytes": 0,
             })
             orphan = category == "orphan_venv"
+            cutoff = now - (min(idle_seconds, IDLE_SECONDS) if orphan else idle_seconds)
             extra = category == "vm_extra_scratch"
             lane_key = directory.name.removeprefix(VENV_PREFIX).partition(".tmp.")[0] if orphan else directory.name
             fenced = orphan or root == sandbox_root
@@ -3063,60 +3174,14 @@ def tmp_scratch_holders(tmp_root, census, ignored_fds=()):
     sweep classifies every candidate; a delete still rechecks its own tree afresh.
     """
     prefix = f"{tmp_root}/"
-    holders = {}
 
-    def note(value, pid):
-        value = value.removesuffix(" (deleted)")
+    def scratch_name(value):
         if value.startswith(prefix):
-            name = value[len(prefix):].split("/", 1)[0]
-            if name:
-                holders.setdefault(name, f"pid:{pid}")
+            return value[len(prefix):].split("/", 1)[0]
+        return None
 
-    try:
-        for process in census.children(Path("/proc")):
-            if not process.name.isdigit():
-                continue
-            owned = None
-            try:
-                census.check()
-                owned = process.stat().st_uid == os.geteuid()
-                for slot in ("cwd", "exe"):
-                    census.check()
-                    try:
-                        note(os.readlink(process / slot), process.name)
-                    except FileNotFoundError:
-                        continue
-                for fd in census.children(process / "fd"):
-                    if process.name == str(os.getpid()) and fd.name in ignored_fds:
-                        continue
-                    try:
-                        note(os.readlink(fd), process.name)
-                    except FileNotFoundError:
-                        continue
-                census.locate(process / "maps", "read_process_maps")
-                census.check()
-                for line in read_regular(process / "maps").decode("utf-8").splitlines():
-                    census.check()
-                    fields = line.split(None, 5)
-                    if len(fields) == 6:
-                        note(re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), fields[5]),
-                             process.name)
-            except (FileNotFoundError, ProcessLookupError):
-                continue
-            except (CensusLimit, ScanDeadline):
-                raise
-            except (OSError, ValueError, RuntimeError) as exc:
-                if owned is False:
-                    continue
-                if owned and isinstance(exc, OSError) and exc.errno in {errno.EACCES, errno.EPERM}:
-                    excluded = excluded_opaque_task(process, census)
-                    if excluded:
-                        census.excluded_opaque.append(excluded)
-                        continue
-                return None, census.diagnostic(exc)
-    except (OSError, ValueError, RuntimeError, ScanDeadline) as exc:
-        return None, census.diagnostic(exc)
-    return holders, None
+    holders, live = process_holders(census, ignored_fds, scratch_name)
+    return holders, live["dependency_error"] if live else None
 
 
 def tmp_scratch_lock(dfd, stack, *, acquire):
@@ -3408,6 +3473,30 @@ class TmpScratchPass:
         return receipt
 
 
+def tmp_scratch_scan_names(root_fd):
+    """Prioritize recovery and named scratch before directories that might carry a marker."""
+    tombstones, runs, others = [], [], []
+    with os.scandir(root_fd) as entries:
+        for entry in entries:
+            name = entry.name
+            if name.startswith(TMP_SCRATCH_NEVER):
+                continue
+            if TMP_SCRATCH_TOMBSTONE.fullmatch(name):
+                tombstones.append(name)
+            elif name.startswith(TMP_SCRATCH_PREFIX):
+                runs.append(name)
+            else:
+                try:
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    pass  # Unknown type: leave the decision to TmpScratchPass.entry.
+                others.append(name)
+    return sorted(tombstones) + sorted(runs) + sorted(others)
+
+
 def reclaim_ephemeral_tmp_scratch(tmp_root=TMP_SCRATCH_ROOT, active_units=None, current_uid=None, apply=False,
                                   deadline=None, *, limit=10, unmarked_stale_hours=DEFAULT_UNMARKED_STALE_HOURS,
                                   marked_idle_seconds=TMP_SCRATCH_MARKED_IDLE_SECONDS,
@@ -3446,7 +3535,7 @@ def reclaim_ephemeral_tmp_scratch(tmp_root=TMP_SCRATCH_ROOT, active_units=None, 
         scan = TmpScratchPass(resolved, root_fd, uid, units, apply=apply, limit=limit, deadline=deadline,
                               unmarked_idle=unmarked_stale_hours * 3600, marked_idle=marked_idle_seconds,
                               fixed_units=None if active_units is None else units)
-        names = sorted(os.listdir(root_fd))
+        names = tmp_scratch_scan_names(root_fd)
         if len(names) > max_scan:
             scan.degraded.add("scan_truncated")
             names = names[:max_scan]
@@ -3797,13 +3886,15 @@ def lane_assess(record, root, jobs_root, deadline=None, assessment=None):
                                    "borrower": ", ".join(sorted(borrowers))}
         live = lane_live(paths, census)
         if live:
-            return "hold_live", {**live, "excluded_opaque": census.excluded_opaque}
+            return "hold_live", {**live, "excluded_opaque": census.excluded_opaque,
+                                 "ended_processes": census.ended_processes}
         return None
     finally:
         if assessment is not None:
-            assessment.update(excluded_opaque=census.excluded_opaque, probes=census.probes,
+            assessment.update(excluded_opaque=census.excluded_opaque, ended_processes=census.ended_processes,
+                              probes=census.probes,
                               dependency_probes=census.probes if dependency_probes is None else dependency_probes,
-                              cap_hit=census.cap_hit)
+                              cap_hit=census.cap_hit, probe_cap=census.probe_cap)
 
 
 def lane_pending_release_paths(*, completing_intent=None, deadline=None):
@@ -4106,7 +4197,8 @@ def lane_sandboxes(root, jobs_root, summary, *, read_only=False, deadline=None, 
     pending_census_hold = None
     for record_path in records:
         key = record_path.stem
-        assessment = {"key": key, "excluded_opaque": [], "probes": 0, "dependency_probes": 0, "cap_hit": None}
+        assessment = {"key": key, "excluded_opaque": [], "ended_processes": 0,
+                      "probes": 0, "dependency_probes": 0, "cap_hit": None}
         summary["lane_sandbox_assessments"].append(assessment)
         try:
             if read_only and deadline is not None and time.monotonic() >= deadline:
@@ -4212,6 +4304,7 @@ def lane_sandboxes(root, jobs_root, summary, *, read_only=False, deadline=None, 
                         "lane_release_proof": record,
                         "source_identity": [identity.st_dev, identity.st_ino],
                         "excluded_opaque": assessment["excluded_opaque"],
+                        "ended_processes": assessment["ended_processes"],
                     }
                     if measurement_error:
                         receipt["measurement_error"] = measurement_error
@@ -5416,7 +5509,8 @@ def main(argv=None):
     )
     for command in (scan_parser, status_parser, apply_parser):
         command.add_argument("--unmarked-stale-hours", type=positive, default=DEFAULT_UNMARKED_STALE_HOURS,
-                             help="minimum age of unmarked VM scratch and its contents (default 48 hours)")
+                             help="minimum age of unmarked VM scratch and its contents (default 48 hours); "
+                                  "orphan lane venvs use the shorter of this age and 6 hours")
         command.add_argument("--extra-scratch-glob", action="append", type=extra_scratch_glob, default=[],
                              help="optional WorkBay scratch path to scan, such as '~/workbay-closeout-authority.*'; "
                              "quote wildcards and repeat for multiple paths")

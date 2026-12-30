@@ -807,37 +807,53 @@ def _raise_ambiguous(
         else "Ambiguous active task for workspace path"
     )
     candidates: list[dict[str, object]] = []
-    classifications: list[str] = []
-    closeable_refs: list[str] = []
     # One integration ref for the classification and the plan-done hint, so
     # reaper_reason and the hint agree on membership and remedy.
     integration_ref = _resolved_integration_ref()
     plan_done_commands: dict[str, str] = {}
-    for idx, row in enumerate(rows):
+    total_candidates = len(rows)
+    for row in rows[:_CLASSIFY_CAP]:
+        objective = _normalize_optional_text(row["objective"])
+        if total_candidates > _CLASSIFY_CAP and objective and len(objective) > 100:
+            objective = objective[:97] + "..."
         ref = str(row["task_ref"])
         candidate: dict[str, object] = {
             "task_ref": ref,
             "target_branch": _normalize_optional_text(row["target_branch"]),
             "target_worktree_path": _normalize_optional_text(row["target_worktree_path"]),
-            "objective": _normalize_optional_text(row["objective"]),
+            "objective": objective,
             "status": _normalize_optional_text(row["status"]),
             "updated_at": _normalize_optional_text(row["updated_at"]),
         }
         if is_onmain_row(row["target_branch"], integration_ref=integration_ref):
             # Only rows plan-done actually closes, with a validated ref, get
             # a command; never interpolate an unvalidated task_ref ([SEC-02]).
-            # Past the cap the lane gate stays Git-free and fails closed.
-            command, _remedy, _open = onmain_row_remedy(conn, row, sql_only_lanes=idx >= _CLASSIFY_CAP)
+            command, _remedy, _open = onmain_row_remedy(conn, row, sql_only_lanes=False)
             if command is not None:
                 plan_done_commands[ref] = command
-        if idx < _CLASSIFY_CAP:
-            bucket, bucket_reason = _classify_live_row(conn, row, integration_ref)
-            candidate["reaper_bucket"] = bucket
-            candidate["reaper_reason"] = bucket_reason
-            classifications.append(f"{ref}={bucket}")
-            if bucket == "closeable":
-                closeable_refs.append(ref)
+        bucket, bucket_reason = _classify_live_row(conn, row, integration_ref)
+        candidate["reaper_bucket"] = bucket
+        candidate["reaper_reason"] = bucket_reason
         candidates.append(candidate)
+    message = _ambiguity_message(prefix, candidates, total_candidates, hint=hint, plan_done_commands=plan_done_commands)
+    raise AmbiguousWorkspaceContextError(
+        message,
+        candidates=candidates,
+        total_candidates=total_candidates,
+        candidates_omitted=total_candidates - len(candidates),
+    )
+
+
+def _ambiguity_message(
+    prefix: str,
+    candidates: list[dict[str, object]],
+    total_candidates: int,
+    *,
+    hint: str | None = None,
+    plan_done_commands: dict[str, str] | None = None,
+) -> str:
+    classifications = [f"{c['task_ref']}={c['reaper_bucket']}" for c in candidates if c.get("reaper_bucket")]
+    closeable_refs = [str(c["task_ref"]) for c in candidates if c.get("reaper_bucket") == "closeable"]
     task_refs = ", ".join(sorted(str(c["task_ref"]) for c in candidates))
     parts = [f"{prefix}."]
     if hint:
@@ -857,7 +873,12 @@ def _raise_ambiguous(
             + ", ".join(f"`{plan_done_commands[ref]}`" for ref in sorted(plan_done_commands))
             + "."
         )
-    raise AmbiguousWorkspaceContextError(" ".join(parts), candidates=candidates)
+    candidates_omitted = total_candidates - len(candidates)
+    if candidates_omitted:
+        parts.append(
+            f"(+{candidates_omitted} more omitted; run list_handoff_rows or `make task-reap` to see all {total_candidates})"
+        )
+    return " ".join(parts)
 
 
 def resolve_active_task_ref_ex(

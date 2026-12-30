@@ -111,6 +111,8 @@ from workbay_handoff_mcp.verified_tests import lookup_base_result, measure_harne
 
 from . import acceptance_contract
 from .red_green_gate import (
+    # Disable WORKBAY_TEST_CPU_WAIT_S and WORKBAY_TEST_BYTECODE_CACHE for scratch runs.
+    _TEST_HOST_ENV,
     _harness_failure_type,
     _is_test_path,
     _isolated_base_command,
@@ -1142,6 +1144,7 @@ def _lane_regressions(
         )
     environment.pop("PYTHONPATH", None)
     environment.update(PYTHONNOUSERSITE="1", PYTHONDONTWRITEBYTECODE="1", PYTHONHASHSEED=str(seed))
+    environment.update(_TEST_HOST_ENV)
 
     with tempfile.TemporaryDirectory(prefix="workbay-targeted-") as directory:
         artifacts = Path(directory)
@@ -1815,6 +1818,7 @@ def _supervised_revision(
                 "PYTHONDONTWRITEBYTECODE": "1",
                 "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
                 "PYTEST_ADDOPTS": "",
+                **_TEST_HOST_ENV,
             }
         process = subprocess.Popen(
             argv,

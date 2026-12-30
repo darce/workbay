@@ -41,7 +41,7 @@ Receipt shape (stdout, one JSON object):
 | `wb slice <N>` | `slice-start` with the plan's `TEST_CMD` | no |
 | `wb close <N>` | checklist tick via `sync-task-plan-checklist` (close_slice MCP + revision retry are server/agent-side) | no* |
 | `wb gate` | prints review-parallel → auto-fix → close-check bracket | yes — review/fix content only |
-| `wb ship` | merge ff→main **then** `task-finish` (lane reap) **then** doc restore | no |
+| `wb ship` | merge into `main` (`auto` uses `--ff-only` when possible, otherwise an atomic `--no-ff` CAS merge via `merge-tree`. Override with `--merge-strategy ff-only\|no-ff`.) **then** `task-finish` (lane reap) **then** doc restore | no |
 | `wb stop` | pause/abandon status + `task-reap` teardown, **no** merge | no |
 | `wb accept <doc>` | `plan-accept` (inline-commit with `--local` / `WB_ACCEPT_LOCAL=1`) | no |
 | `wb doctor` | `doctor` (env/mcp/branch/lifecycle + skew / wedged-writer surfaces) | no |
@@ -55,7 +55,7 @@ already in handoff (implementation note / T8).
 `task-finish` is **post-merge teardown only** — it never merges. The
 wrapper encodes:
 
-1. `git merge --ff-only` into `main` (or `WB_SHIP_INTO`)
+1. Merge into `main` (or `WB_SHIP_INTO`). The default `--merge-strategy auto` fast-forwards when possible. For clean divergent histories, Git builds a merge with `merge-tree` and publishes the `--no-ff` commit with an atomic compare-and-swap (CAS). Set `--merge-strategy` or `WB_SHIP_MERGE_STRATEGY` to force `ff-only` or `no-ff`.
 2. `task-finish` (status=done → archive → lane reap → worktree/branch teardown)
 3. doc restore hook (best-effort; default noop)
 
@@ -73,7 +73,7 @@ If merge fails, finish is **not** invoked (`cause=merge_failed`,
 | `test_cmd_required` | `slice` needs `TEST_CMD` / `--test-cmd` | `slice` |
 | `doc_required` | `accept` needs a plan path or `--task` | `accept` |
 | `not_in_git_repo` | cwd is not a git worktree | `doctor` |
-| `merge_failed` | ff merge into main refused | `gate` |
+| `merge_failed` | merge into the integration branch refused due to conflict, non-fast-forward under `ff-only`, or CAS or rollback refusal | `gate` |
 | `finish_failed` | merge ok but `task-finish` failed | `ship` |
 | `step_failed` | a composed step failed | `status` |
 | `lifecycle_failed` | underlying lifecycle handler failed | `doctor` |

@@ -62,10 +62,39 @@ def _git(repo: Path, *args: str) -> str:
     ).stdout.strip()
 
 
-def _scope(repo: Path, host: dict, config: Any, lane: dict) -> dict:
+def _issuer(repo: Path, host: dict) -> dict:
     from . import review_cycle_dispatch as cycle
-    from .lane_manifest import expand_path_template
-    from .review_ratchet import _manifest_lane
+
+    if "source_issuer" not in host:
+        registered = cycle.registered_lane(repo, host.get("source_branch") or "")
+        if registered is None:
+            raise ValueError("native_review_registry_unavailable")
+        return registered[1]
+    # A child review can be charged to the task's original branch. Only
+    # a same-branch subject can independently establish the issuing lane.
+    subject = host.get("source_task_subject")
+    scope = host.get("source_review_scope") or {}
+    if subject is not None and subject.get("subject_branch") == host.get("source_branch"):
+        task = subject.get("task_ref", scope.get("task_ref"))
+        lane = subject.get("lane_id", scope.get("lane_id"))
+    else:
+        task = scope.get("task_ref")
+        lane = scope.get("lane_id")
+    issuer = host["source_issuer"]
+    if not (
+        isinstance(task, str)
+        and task.strip()
+        and isinstance(lane, str)
+        and lane.strip()
+        and (subject is None or subject.get("task_ref") == task)
+        and cycle._matches_issuer_binding(issuer, task, lane)
+    ):
+        raise ValueError("native_review_issuer_mismatch")
+    return issuer
+
+
+def _scope(repo: Path, host: dict, lane: dict) -> dict:
+    from . import review_cycle_dispatch as cycle
 
     scope = host.get("source_review_scope")
     if scope is None:
@@ -80,23 +109,12 @@ def _scope(repo: Path, host: dict, config: Any, lane: dict) -> dict:
         tip_sha=host["source_head"],
         source_tree=host["source_tree"],
     )
-    if any(scope.get(key) != value for key, value in expected.items()):
+    if any(not isinstance(value, str) or not value.strip() or scope.get(key) != value for key, value in expected.items()):
         raise ValueError("native_review_scope_binding_mismatch")
-    manifest_lane = _manifest_lane(config.workspace_root, lane["task_ref"], lane["lane_id"])
-    if manifest_lane is None:
-        raise ValueError("native_review_context_unavailable")
-    manifest, configured_lane = manifest_lane
-    source_repo = Path(lane.get("worktree_path") or "").resolve()
-    configured_worktree = expand_path_template(
-        configured_lane.get("worktree_path") or "", orchestrator_root=str(config.workspace_root)
-    )
-    if (
-        scope.get("integration_branch") != (manifest.get("integration_branch") or "main")
-        or configured_lane.get("branch") != host["source_branch"]
-        or not lane.get("worktree_path")
-        or Path(configured_worktree).resolve() != source_repo
-        or _git(source_repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
-        != _git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    integration = scope.get("integration_branch")
+    subject = host.get("source_task_subject")
+    if not isinstance(integration, str) or not integration.strip() or (
+        subject is not None and subject.get("integration_branch", integration) != integration
     ):
         raise ValueError("native_review_context_mismatch")
     for key in ("base_sha", "tip_sha", "source_tree"):
@@ -105,16 +123,8 @@ def _scope(repo: Path, host: dict, config: Any, lane: dict) -> dict:
     base, tip = scope["base_sha"], scope["tip_sha"]
     if any(_git(repo, "rev-parse", "--verify", sha + "^{commit}") != sha for sha in (base, tip)):
         raise ValueError("native_review_commit_mismatch")
-    if (
-        _git(repo, "rev-parse", tip + "^{tree}") != scope["source_tree"]
-        or _git(repo, "rev-parse", "--verify", "refs/heads/" + scope["source_branch"]) != tip
-        or _git(source_repo, "rev-parse", "--verify", "HEAD") != tip
-    ):
+    if _git(repo, "rev-parse", tip + "^{tree}") != scope["source_tree"]:
         raise ValueError("native_review_source_mismatch")
-    integration = _git(repo, "rev-parse", "--verify", "refs/heads/" + scope["integration_branch"] + "^{commit}")
-    # Integration may advance after reservation; the frozen base must remain
-    # in its history, and the candidate must contain that exact merged input.
-    _git(repo, "merge-base", "--is-ancestor", base, integration)
     _git(repo, "merge-base", "--is-ancestor", base, tip)
     if base == tip or not _git(repo, "diff", "--name-only", base + "..." + tip):
         raise ValueError("native_review_range_empty")
@@ -708,13 +718,15 @@ def harvest_native_review(repo: Path, receipt: dict, result: dict) -> dict:
         with path.with_suffix(".lock").open("a+b") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             host = json.loads(path.read_text())
-            registered = cycle.registered_lane(repo, host.get("source_branch") or "")
-            if registered is None:
-                raise ValueError("native_review_registry_unavailable")
-            config, lane = registered
+            from workbay_handoff_mcp.config import RuntimeConfig
             from workbay_handoff_mcp.core import record_artifact
             from workbay_handoff_mcp.runtime import configure_runtime
 
+            config = RuntimeConfig.for_repo(repo)
+            if not config.db_path.is_file():
+                raise ValueError("native_review_registry_unavailable")
+            repo = config.workspace_root
+            lane = _issuer(repo, host)
             configure_runtime(config)
             digest = hashlib.sha256(_json(result).encode()).hexdigest()
             native = host.get("native_completion") or {}
@@ -763,22 +775,33 @@ def harvest_native_review(repo: Path, receipt: dict, result: dict) -> dict:
                 "source_head",
                 "source_tree",
                 "source_review_scope",
+                "source_issuer",
                 "decision",
             ):
                 if receipt.get(key) != host.get(key):
                     raise ValueError("native_review_receipt_binding_mismatch")
-            scope = _scope(repo, host, config, lane)
+            scope = _scope(repo, host, lane)
             output.pop("reason", None)
             output["source_review_scope"] = scope
             review_path = config.state_dir / f"review-receipt-{job}.json"
+            worktree_path = str(repo)
+            saved = None
             if review_path.exists():
                 saved = json.loads(review_path.read_text())
                 if saved.get("identity", {}).get("native_result_sha256") != digest:
                     raise ValueError("native_review_result_conflict")
+                # Recorded receipts replay verbatim. Pending legacy receipts must
+                # read Git from the primary checkout, keeping their operation token.
+                prior_path = saved["identity"]["worktree_path"]
+                if not isinstance(prior_path, str) or not prior_path.strip():
+                    raise ValueError("native_review_worktree_path_invalid")
+                if saved.get("status") == "recorded":
+                    worktree_path = prior_path
             observed_route = host.get("executed_route") or {}
             from workbay_handoff_mcp.shared_write_context import build_write_actor
 
             actor = build_write_actor(
+                agent="native-reviewer",
                 lane_id=lane["lane_id"],
                 branch=scope["source_branch"],
                 commit_sha=scope["tip_sha"],
@@ -809,7 +832,7 @@ def harvest_native_review(repo: Path, receipt: dict, result: dict) -> dict:
                     "codex-remote" if route["model"].startswith("gpt-") else "claude-remote"),
                 model=route["model"],
                 reasoning_effort=route["effort"],
-                worktree_path=str(Path(lane["worktree_path"]).resolve()),
+                worktree_path=worktree_path,
                 agent_stream_path=None,
                 review_cycle_subject_branch=host["identity"]["subject_branch"],
                 review_cycle=host["decision"],
@@ -823,27 +846,41 @@ def harvest_native_review(repo: Path, receipt: dict, result: dict) -> dict:
                 _harvest_verdict,
                 _threat_model_identity,
             )
+            from .review_ratchet import at_review_source
 
             # internal: the gate's pre-reservation pin scopes this harvest.
             identity.update(_threat_model_identity(host))
+            if saved and saved.get("status") == "record_pending" and prior_path != worktree_path:
+                from .pass_rescue import _atomic_write
+
+                candidate = {**saved["identity"], "worktree_path": worktree_path}
+                if _json(candidate) != _json(identity) or any(
+                    saved["kwargs"].get(key) != identity[key] for key in ("task_ref", "lane_id")
+                ):
+                    raise ValueError("review_receipt_identity_mismatch")
+                saved["identity"] = candidate
+                _atomic_write(review_path, _json(saved))
             carrier = _native_review_carrier(result)
-            harvest = _harvest_review_findings(
-                carrier,
-                None,
-                task_ref=lane["task_ref"],
-                lane_id=lane["lane_id"],
-                session=session,
-                orchestrator_root=config.workspace_root,
-                receipt_path=review_path,
-                receipt_identity=identity,
-            )
+
+            with at_review_source(repo, scope["tip_sha"], actor=actor):
+                harvest = _harvest_review_findings(
+                    carrier,
+                    None,
+                    task_ref=lane["task_ref"],
+                    lane_id=lane["lane_id"],
+                    session=session,
+                    orchestrator_root=config.workspace_root,
+                    receipt_path=review_path,
+                    receipt_identity=identity,
+                )
             reservation = host["decision"]["row"]
             scope_projection = _apply_rereview_hunk_scope(
                 repo, harvest, carrier, scope, reservation, config.workspace_root,
             )
             effective_harvest = {**harvest, **scope_projection}
             output.update(effective_harvest, findings_harvest=effective_harvest)
-            if scope_projection and effective_harvest["hunk_scope_summary"]["applied"] and review_path.is_file():
+            applied = scope_projection and effective_harvest["hunk_scope_summary"]["applied"]
+            if applied and review_path.is_file():
                 from .pass_rescue import _atomic_write
 
                 saved = json.loads(review_path.read_text())

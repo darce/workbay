@@ -857,7 +857,7 @@ def _worktree_is_dirty(git: Callable[..., Any], worktree_path: str | None) -> tu
     try:
         proc = _git(
             git,
-            ["-C", worktree_path, "status", "--porcelain"],
+            ["--no-optional-locks", "-C", worktree_path, "status", "--porcelain"],
         )
     except _GitError as exc:
         return False, exc.detail, True
@@ -1441,8 +1441,13 @@ def _default_run_git(repo: Path) -> Callable[[Sequence[str]], subprocess.Complet
         # Only an explicit ``text=False`` opts in; every other caller keeps text mode.
         if kwargs.get("text") is False:
             return run_git_bytes(args)  # type: ignore[return-value]
+        arg_list = list(args)
+        if arg_list[:1] == ["--no-optional-locks"]:
+            cmd = ["git", "--no-optional-locks", "-C", str(repo), *arg_list[1:]]
+        else:
+            cmd = ["git", "-C", str(repo), *arg_list]
         return subprocess.run(
-            ["git", "-C", str(repo), *list(args)],
+            cmd,
             capture_output=True,
             text=True,
             check=False,
@@ -4754,7 +4759,7 @@ def _dirty_paths(worktree_path: str) -> list[str]:
         _run_reclaim_command,
     )
 
-    proc = _run_reclaim_command(["git", "-C", worktree_path, "status", "--porcelain"])
+    proc = _run_reclaim_command(["git", "--no-optional-locks", "-C", worktree_path, "status", "--porcelain"])
     if proc is None or proc.returncode != 0:
         return []
     paths: list[str] = []

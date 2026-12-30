@@ -29,6 +29,7 @@ are module constants; the active severity set comes from the landing contract.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -339,6 +340,10 @@ _CHECKOUT_GIT_SELECTORS = (
 )
 
 
+# The sharing script limits itself to well under a minute; this only stops one that hangs.
+_WORKTREE_SHARE_TIMEOUT_SECONDS = 120
+
+
 def checkout_git_env() -> dict[str, str]:
     """Copy the caller's environment with checkout selectors removed."""
     env = os.environ.copy()
@@ -349,6 +354,38 @@ def checkout_git_env() -> dict[str, str]:
 
 def _run_git(argv: list[str], *, env: dict[str, str] | None = None, **kwargs) -> subprocess.CompletedProcess:
     return subprocess.run(argv, env=checkout_git_env() if env is None else env, **kwargs)
+
+
+def _worktree_share_script() -> Path | None:
+    """Return the sharing script installed beside this program, never one from a checkout under review."""
+    script = Path(__file__).resolve().parent / "hooks" / "share_worktree_files.py"
+    return script if os.path.isfile(script) else None
+
+
+def _share_worktree_files(script: Path, worktree: Path, head: str) -> None:
+    """Run the sharing script once in a new worktree; a failure is one line on stderr and nothing else."""
+    try:
+        # stderr is inherited: any amount of any bytes passes through, and stdout stays free for the answer.
+        returncode = subprocess.run(
+            [sys.executable, str(script), "0" * 40, head, "1"],
+            cwd=worktree,
+            env=checkout_git_env(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            timeout=_WORKTREE_SHARE_TIMEOUT_SECONDS,
+            check=False,
+        ).returncode
+        if returncode == 0:
+            return
+        problem = f"ended with exit code {returncode}" if returncode > 0 else f"was ended by signal {-returncode}"
+    except subprocess.TimeoutExpired:
+        problem = f"was stopped after {_WORKTREE_SHARE_TIMEOUT_SECONDS} seconds"
+    except Exception as exc:  # noqa: BLE001 - sharing is optional, stage must go on
+        problem = f"could not be started ({type(exc).__name__})"
+    with contextlib.suppress(Exception):
+        # Not print(): without a stderr it would write into the answer on stdout.
+        sys.stderr.write(f"worktree-share: {script.name} {problem}; stage goes on\n")
+        sys.stderr.flush()
 
 
 def _git(root: Path, *args: str) -> str:
@@ -888,6 +925,7 @@ def cmd_stage(args: argparse.Namespace) -> int:
         worktree = root.parent / f"{root.name}-rev{rev}-{_branch_file_slug(args.subject.split('/', 1)[-1])}"
         if _path_exists_including_broken_symlink(worktree):
             return _refuse("rev_worktree_path_exists", {"worktree": str(worktree)})
+        share_script = _worktree_share_script()
         add = _run_git(
             [
                 "git",
@@ -900,6 +938,8 @@ def cmd_stage(args: argparse.Namespace) -> int:
                 str(worktree),
                 integration_tip,
             ],
+            # The post-checkout hook must not share files inside git's time limit; that happens below.
+            env={**checkout_git_env(), "WORKBAY_WORKTREE_SHARE_SECONDS": "0"} if share_script else None,
             capture_output=True,
             text=True,
             timeout=120,
@@ -915,6 +955,8 @@ def cmd_stage(args: argparse.Namespace) -> int:
                 },
             )
         created_worktree = worktree
+        if share_script is not None:
+            _share_worktree_files(share_script, worktree, integration_tip)
     try:
         base = _git(root, "merge-base", integration_tip, subject_tip)
         diff = _run_subject_diff(root, base, subject_tip)

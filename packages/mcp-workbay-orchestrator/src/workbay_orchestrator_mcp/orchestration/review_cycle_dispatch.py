@@ -3105,22 +3105,79 @@ def scope_harvest(repo: Path, identity: dict, harvest: dict) -> dict:
                                                                   if str(item["finding_id"]) not in named)}}
 
 
+_ORIGIN_FIELDS = {"origin_ok", "origin_guard"}
+_REPAIR_REASONS = {
+    "nonce_unavailable",
+    "custom_loader",
+    "unknown_layout",
+    "scrubbed_sources",
+    "path_guard_error",
+    "probe_failed_or_timed_out",
+    "invalid_attestation",
+}
+
+
+def _unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate_field")
+    return fields
+
+
+def _strip_origin_fields(phases: dict) -> bool:
+    """Remove only complete, validated producer metadata from the private decode."""
+    sync = phases.get("sync")
+    proven_sync = isinstance(sync, dict) and _ORIGIN_FIELDS <= sync.keys()
+    if proven_sync:
+        ok, guard = sync.pop("origin_ok"), sync.pop("origin_guard")
+        if not (
+            (type(ok) is int and ok == 1 and guard == "verified_roots")
+            or (ok is None and guard == "skipped_no_guarded_roots")
+        ):
+            return False
+
+    # The first refusal survives a rebuild. Only a successful sync proves repair.
+    if "origin_guard" in phases:
+        refusal = phases.pop("origin_guard")
+        if (
+            not proven_sync
+            or not isinstance(refusal, dict)
+            or set(refusal) != {"origin_guard", "reason"}
+            or refusal["origin_guard"] != "refused"
+            or not isinstance(refusal["reason"], str)
+            or refusal["reason"] not in _REPAIR_REASONS
+        ):
+            return False
+
+    uv_sync = phases.get("uv_sync")
+    if isinstance(uv_sync, dict) and _ORIGIN_FIELDS <= uv_sync.keys():
+        if (
+            uv_sync.get("status") != "skipped_no_pyproject"
+            or uv_sync.pop("origin_ok") is not None
+            or uv_sync.pop("origin_guard") != "skipped_no_pyproject"
+        ):
+            return False
+    # Half pairs and misplaced fields remain unknown to the strict phase schema.
+    return True
+
+
 def _pre_model_phases(path: Path, *, execution: bool = False) -> bool:
     """Validate the native VM phase schema; later or unknown phases charge."""
-    phases = json.loads(path.read_bytes())
+    phases = json.loads(path.read_bytes(), object_pairs_hook=_unique_fields)
     if (not isinstance(phases, dict) or type(phases.get("schema_version")) is not int
             or phases["schema_version"] != 1
             or set(phases) != {"schema_version", "partial", "warm_skip", "vm_span", "vm_setup", "phases"}
             or type(phases["partial"]) is not bool or type(phases["warm_skip"]) is not bool
             or type(phases["vm_span"]) is not int or phases["vm_span"] < 0
             or type(phases["vm_setup"]) is not int or phases["vm_setup"] != phases["vm_span"]
-            or not isinstance(phases["phases"], dict)):
+            or not isinstance(phases["phases"], dict)
+            or not _strip_origin_fields(phases["phases"])):
         return False
-    before_model = {"remote_preamble", "archive_extract", "git_init", "sync", "uv_sync", "uv_cache", "agent_launch"}
+    before_model = {"remote_preamble", "archive_extract", "git_init", "sync", "uv_sync", "uv_cache"}
     if execution:
         if "execution_preflight" not in phases["phases"] or phases["partial"] is not True:
             return False
-        before_model.add("execution_preflight")
+        before_model.update(("agent_launch", "execution_preflight"))
     for name, phase in phases["phases"].items():
         if (name not in before_model or not isinstance(phase, dict)
                 or not {"side", "start_ts", "end_ts", "duration_s"} <= set(phase)

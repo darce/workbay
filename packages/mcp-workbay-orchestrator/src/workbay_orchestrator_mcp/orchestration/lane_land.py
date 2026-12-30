@@ -3689,6 +3689,30 @@ def _land_once(
                     pin_ref=pin_ref,
                 )
 
+            from .held_patch_gate import held_patch_refusal
+
+            hold = held_patch_refusal(
+                root,
+                get_runtime_config().db_path.parent,
+                lane_id=lane_value,
+                base=integration_before,
+                tip=tip_value,
+                branch=branch,
+            )
+            if hold is not None:
+                return _land_envelope(
+                    "merge_refused",
+                    task_ref=task_value,
+                    lane_id=lane_value,
+                    expected_tip=tip_value,
+                    run_id=request_run_id,
+                    detail=hold.detail,
+                    next_action=hold.next_action,
+                    gate_id=gate_id,
+                    integration_before=integration_before,
+                    pin_ref=pin_ref,
+                )
+
             # [SECD-08]: an ungoverned tip with an untouched registry needs no host pin, lock, or audit.
             threat_model_fast_path = _threat_model_fast_path(root, integration_before, tip_value)
             host_hold = None if threat_model_fast_path else _assert_host_checkout_pinned(root, integration_before)

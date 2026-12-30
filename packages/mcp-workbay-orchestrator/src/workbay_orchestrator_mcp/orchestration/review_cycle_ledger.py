@@ -1933,13 +1933,15 @@ def import_legacy_source_history(repo: Path, ledger: ReviewCycleLedger, subject_
             {"subject_branch": subject_branch, "dispatch_ids": [row["dispatch_id"] for row in prior]},
         )
     try:
-        from workbay_orchestrator_mcp.orchestration.review_ratchet import verified_legacy_source_history
+        from workbay_orchestrator_mcp.orchestration.review_ratchet import RatchetRefused, verified_legacy_source_history
     except ImportError:
         return LedgerDecision("ledger_hold", "legacy_source_history_producer_unavailable")
     try:
         history = verified_legacy_source_history(Path(repo), subject_branch)
     except Exception as exc:  # any producer failure holds known work; it never proves new work
         detail: dict = {"subject_branch": subject_branch, "producer_reason": str(exc) or type(exc).__name__}
+        if isinstance(exc, RatchetRefused) and exc.detail:
+            detail["producer_detail"] = exc.detail
         if hasattr(exc, "lane_ids"):
             detail["lanes"] = sorted(exc.lane_ids)
         return LedgerDecision(

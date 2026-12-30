@@ -124,7 +124,10 @@ def _git(root: Path, *args: str, timeout: float | None = None) -> subprocess.Com
     """Run a bounded git probe and turn timeout/I/O failures into typed output."""
 
     timeout_s = _git_timeout() if timeout is None else timeout
-    argv = ["git", "-C", str(root), *args]
+    if args[:1] == ("--no-optional-locks",):
+        argv = ["git", "--no-optional-locks", "-C", str(root), *args[1:]]
+    else:
+        argv = ["git", "-C", str(root), *args]
     try:
         return subprocess.run(
             argv,
@@ -313,7 +316,7 @@ def _worktree_classification(
         return None, ("no linked worktree checks out this branch",), None
 
     worktree = worktree_paths[0]
-    status = _git(worktree, "status", "--porcelain")
+    status = _git(worktree, "--no-optional-locks", "status", "--porcelain")
     if status.returncode != 0:
         return _failure_classification(status, operation="worktree_status"), (_detail(status),), str(worktree)
     porcelain = _decode_output(status.stdout)

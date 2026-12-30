@@ -36,7 +36,7 @@ import sqlite3
 import subprocess
 from contextlib import ExitStack, closing
 from dataclasses import asdict, dataclass, replace
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import quote
@@ -907,7 +907,7 @@ def _model_started_anywhere(value: object) -> bool:
 def _refused_before_model(repo: Path, held: SimpleNamespace, dispatch_id: str) -> dict | None:
     """Positive proof, from the pass record alone, that the pass was refused before any model ran.
 
-    The only alternative to an on-main source head (SECD-05, ARCH-13): the
+    An alternative to an on-main source head (SECD-05, ARCH-13): the
     reservation's own terminal pass record (DATA-14: it owns what happened),
     whose result is terminal, admission_deferred, model_dispatched False,
     commit_landed False, of this job/pass/task/lane, with zero turns and zero
@@ -966,15 +966,114 @@ def _refused_before_model(repo: Path, held: SimpleNamespace, dispatch_id: str) -
     )
 
 
+def _require_no_live_peer(pass_path: Path, managed: dict) -> None:
+    """Only a custody-checked owner can exclude a pass from this lane."""
+    from .offload_pass import _terminal_pass_terminal_at
+
+    # iterdir propagates directory read failures instead of treating them as an empty glob.
+    for path in pass_path.parent.iterdir():
+        if path == pass_path or not path.match("offload-pass-*.json"):
+            continue
+        peer, _ = _read(path, pass_path.parent)
+        keys = ("task_ref", "lane_id")
+        _require(
+            all(isinstance(peer.get(k), str) and peer[k].strip() for k in keys),
+            "stranded_pass_owner_unproven",
+            f"native task and lane identity for {path.name}",
+        )
+        if all(peer[k] == managed[k] for k in keys):
+            _require(
+                _terminal_pass_terminal_at(peer) is not None,
+                "stranded_other_pass_live",
+                f"terminal same-lane pass record for {path.name}",
+            )
+
+
+def _expired_attached_intent(job: dict, now: datetime) -> bool:
+    """Allow a full local timeout, a full VM timeout and 15 minutes for shutdown."""
+    from .remote_job_ledger import is_synchronous_adapter_custody_job
+
+    spec = job["spec"]
+    extras = spec.get("extras")
+    transport = spec.get("transport", extras.get("transport") if isinstance(extras, dict) else None)
+    bound = spec.get("bound_seconds")
+    if (
+        job.get("stage") != "intent" or job.get("unit") is not None
+        or not is_synchronous_adapter_custody_job(job) or transport != "attached-ssh"
+        or type(bound) is not int or bound <= 0
+    ):
+        return False
+    try:
+        started = datetime.fromisoformat(job.get("intent_at"))
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return started.tzinfo is not None and (now - started).total_seconds() >= 2 * bound + 900
+
+
+def _remote_job_proof(job: dict, now: datetime) -> str | None:
+    from .remote_job_ledger import RemoteJobLedger
+
+    hold = job.get("custody_hold")
+    if "custody_hold" in job and not (isinstance(hold, dict) and hold.get("active") is False):
+        return None
+    if isinstance(job.get("stage"), str) and RemoteJobLedger.refused_without_unit(job):
+        return "refused_without_unit"
+    if job.get("stage") == "completed" and job.get("remote_state") in (None, "done") and job.get("loss_cause") is None:
+        return "completed"
+    if _expired_attached_intent(job, now):
+        return "expired_intent"
+    return None
+
+
+def _stranded_remote_jobs(state_dir: Path, managed: dict, pass_id: str) -> list[dict]:
+    """Bind every relevant job to the observation, including other passes of this lane."""
+    from .lane_lifecycle_contracts import JOB_ID_RE
+
+    ledger = state_dir / "remote-jobs" / "ledger"
+    try:
+        _require(ledger.resolve() == ledger, "stranded_remote_job_unreadable", str(ledger))
+        paths = sorted(path for path in ledger.iterdir() if path.match("j*.json"))
+    except FileNotFoundError:
+        paths = []
+    except (OSError, RuntimeError) as exc:
+        raise EvidenceHold("stranded_remote_job_unreadable", str(ledger)) from exc
+
+    now = datetime.now(timezone.utc)
+    proofs = []
+    recorded = False
+    for path in paths:
+        try:
+            job, digest = _read(path, state_dir)
+        except (EvidenceHold, OSError, RuntimeError, ValueError) as exc:
+            raise EvidenceHold("stranded_remote_job_unreadable", str(path)) from exc
+        spec = job.get("spec")
+        _require(
+            isinstance(spec, dict) and JOB_ID_RE.fullmatch(path.stem) and spec.get("job_id") == path.stem,
+            "stranded_remote_job_unreadable", str(path),
+        )
+        same_pass = spec.get("pass_id") == pass_id
+        if not same_pass and any(spec.get(key) != managed[key] for key in ("task_ref", "lane_id")):
+            continue
+        recorded |= same_pass
+        proof = _remote_job_proof(job, now)
+        _require(proof is not None, "stranded_remote_job_open", str(path))
+        proofs.append(dict(job_id=path.stem, proof=proof, sha256=digest))
+    _require(recorded, "stranded_remote_job_unrecorded", f"{ledger}/j*.json naming pass {pass_id}")
+    return proofs
+
+
 def _stranded(repo: Path, data: dict, dispatch_id: str) -> SimpleNamespace:
     """Death proof for an engine-owned reservation whose own pass can no longer settle it.
 
-    The protected reservation (the terminal-recovery identity checks) plus
-    native facts that its producer is gone: the pass record absent, or readable
-    under custody and terminal; the issuing registry row terminal at or after
-    the pass binding's epoch, or no row and the archived task's lane snapshot
-    terminal; the source head an ancestor of refs/heads/main. A live, off-main,
-    unreadable or unknown fact holds with a typed reason (CAL-02, SECD-05).
+    A terminal lane (including an archived snapshot) accepts an absent or
+    terminal pass, including an abandoned one, if the source is on main or
+    refusal before model execution is proven. Otherwise the pass must be
+    abandoned in both status and outcome, with no explicit job link. The
+    branch must retain the source head and same-lane peers must be terminal.
+    The remote ledger must name this pass and prove every matching pass or
+    lane job completed without loss, refused without a unit, or past both
+    attached execution bounds and the shutdown margin.
+    All paths retain the issuing row and epoch checks and the full charge.
     """
     from workbay_handoff_mcp.enums import TERMINAL_LANE_STATUSES
 
@@ -1005,11 +1104,24 @@ def _stranded(repo: Path, data: dict, dispatch_id: str) -> SimpleNamespace:
     main = ratchet._commit(repo, "refs/heads/main")
     on_main = main is not None and cycle._ancestry(repo, source["head_sha"], main) == "ancestor"
     refused = None if on_main or main is None else _refused_before_model(repo, held, dispatch_id)
+    pass_path = held.runtime.state_dir / f"offload-pass-{held.pass_id}.json"
+    state = None
+    try:
+        if pass_path.exists() or pass_path.is_symlink():
+            state, pass_sha = _read(pass_path, held.runtime.state_dir)
+    except EvidenceHold:
+        if on_main or refused is not None:
+            raise
+        # Preserve the off-main refusal when no alternative proof can be read.
+    result = state.get("result") if state is not None else None
+    abandoned = (
+        state is not None and state.get("status") == "abandoned"
+        and isinstance(result, dict) and result.get("outcome") == "abandoned"
+    )
     _require(
-        on_main or refused is not None,
+        on_main or refused is not None or abandoned,
         "stranded_source_not_on_main",
-        "reservation source head an ancestor of refs/heads/main, or a terminal pass record whose own result "
-        "proves no model ran and a source branch that still contains the head",
+        "source head on main, a refusal before model execution, or a local abandonment",
     )
     row_ids, epoch = set(), None
     if "source_issuer" in receipt:
@@ -1020,11 +1132,9 @@ def _stranded(repo: Path, data: dict, dispatch_id: str) -> SimpleNamespace:
             "protected source issuer of the managed lane",
         )
         row_ids.add(issuer["row_id"])
-    pass_path = held.runtime.state_dir / f"offload-pass-{held.pass_id}.json"
-    if not pass_path.exists() and not pass_path.is_symlink():
+    if state is None:
         pass_evidence = dict(state="absent")
     else:
-        state, pass_sha = _read(pass_path, held.runtime.state_dir)
         binding = state.get("lane_cycle_binding")
         _require(
             _pass_identity(state, held, dispatch_id),
@@ -1071,13 +1181,29 @@ def _stranded(repo: Path, data: dict, dispatch_id: str) -> SimpleNamespace:
         "stranded_lane_identity_mismatch",
         "issuing registry row of the managed lane",
     )
+    terminal_lane = lane.get("status") in TERMINAL_LANE_STATUSES
     _require(
-        lane.get("status") in TERMINAL_LANE_STATUSES
+        (terminal_lane or abandoned)
         and type(lane.get("cycle_epoch")) is int
         and (epoch is None or lane["cycle_epoch"] >= epoch),
         "stranded_lane_live",
-        "issuing lane terminal at or after the pass binding epoch",
+        "issuing lane at or after the pass binding epoch and terminal unless locally abandoned",
     )
+    if abandoned and not (terminal_lane and (on_main or refused is not None)):
+        _require(
+            all(record.get(key) in (None, "") for record in (state, result) for key in ("job_id", "remote_job_id")),
+            "stranded_remote_job",
+            "local abandoned pass without a remote job in the record or result",
+        )
+        branch = ratchet._commit(repo, "refs/heads/" + source["branch"])
+        _require(
+            branch is not None and cycle._ancestry(repo, source["head_sha"], branch) == "ancestor",
+            "stranded_source_not_on_main" if not on_main else "stranded_source_branch_mismatch",
+            "existing source branch containing the abandoned pass head",
+        )
+        _require_no_live_peer(pass_path, managed)
+        pass_evidence["remote_jobs"] = _stranded_remote_jobs(held.runtime.state_dir, managed, held.pass_id)
+        pass_evidence["abandoned_local"] = True
     # A started transport dominates infrastructure forgiveness: the native
     # charged settlement of a non-verdict outcome (never INFRA_STOP, no refund).
     completion = _expected_completion("transport_failure")

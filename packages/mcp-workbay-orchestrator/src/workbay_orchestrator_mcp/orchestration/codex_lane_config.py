@@ -497,7 +497,7 @@ EXECUTION_PREFLIGHT_IMPORTS = (
     "workbay_handoff_mcp",
     "workbay_orchestrator_mcp",
 )
-EXECUTION_PREFLIGHT_TIMEOUT_S = 20.0
+EXECUTION_PREFLIGHT_TIMEOUT_S = 60.0
 
 # Remote roots exist only after materialization. The model boundary replaces
 # this exact template with absolute roots before either native probe or exec.

@@ -761,6 +761,36 @@ def _evaluate_surface(
     check_only: bool,
     writer: Callable[..., Any] | None = None,
 ) -> SurfaceReport:
+    # This user-local projection must never become a portable ledger spec.
+    # Both the install writer and mcp-sync render through this seam.
+    remote_owned = False
+    if plan.name in ("claude", "codex"):
+        from . import remote_cbm
+
+        server = remote_cbm.NAME
+        if server not in plan.specs and server not in plan.prune_names:
+            owned = ownership.surfaces.get(plan.name, {}).get(server, {}).get("native_created", False)
+            try:
+                enabled = remote_cbm.resolve(pinned.path) is not None
+            except remote_cbm.ERRORS:
+                # A malformed private config grants no runtime access. Keep
+                # existing ownership until the operator repairs the config.
+                enabled = owned
+            if enabled or owned:
+                rel = _SURFACE_PATHS[plan.name]
+                try:
+                    fd = _open_relative_regular_file(pinned.fd, rel)
+                except FileNotFoundError:
+                    existing = {}
+                else:
+                    with os.fdopen(fd, "rb") as stream:
+                        existing = _parse_mcp_surface_servers(stream.read(), rel)
+                matches = owned and existing.get(server) in (remote_cbm.LAUNCH, remote_cbm.LEGACY_LAUNCH)
+                if enabled and (server not in existing or matches):
+                    plan = replace(plan, specs={**plan.specs, server: remote_cbm.LAUNCH})
+                    remote_owned = True
+                elif matches:
+                    plan = replace(plan, prune_names=(*plan.prune_names, server))
     name, mcp_servers, prune_names = plan.name, plan.specs, plan.prune_names
     previous = ownership.surfaces.get(name, {})
     previous_env = {
@@ -785,6 +815,8 @@ def _evaluate_surface(
         # Retain ownership when there was no graph registration to prune.
         plan = replace(plan, prune_names=tuple(server for server in prune_names if server != _CODEBASE_GRAPH_MCP))
     next_scope = _next_scope_entries(plan, previous, on_disk)
+    if remote_owned:
+        next_scope[remote_cbm.NAME] = {"env_keys": [], "native_created": True}
     ownership_changed = next_scope != previous
     drift = bytes_changed or (bool(previous) and ownership_changed)
     track_change = ownership_changed or (ownership.env_specs is not None and ownership.env_specs != env_specs)

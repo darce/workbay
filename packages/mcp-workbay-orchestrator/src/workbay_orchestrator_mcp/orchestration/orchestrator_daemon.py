@@ -1700,15 +1700,17 @@ def _resolve_task_ref(orchestrator_root: Path, task_ref: str | None) -> str:
             return state["task_ref"]
     except Exception:
         pass
-    # 2. Try sole manifest in docs/tasks/
-    from lane_manifest import list_manifest_tasks
+    # 2. Try sole manifest in config/lane-orchestration/
+    from workbay_orchestrator_mcp.orchestration.lane_manifest import list_task_refs
 
-    tasks = list_manifest_tasks(orchestrator_root=str(orchestrator_root))
+    tasks = list_task_refs(orchestrator_root=str(orchestrator_root))
     if len(tasks) == 1:
         return tasks[0]
     if not tasks:
-        raise RuntimeError("No task manifests found in docs/tasks/.")
-    raise RuntimeError(f"Task reference is ambiguous. Available manifests: {', '.join(tasks)}.")
+        raise RuntimeError("No task manifests found in config/lane-orchestration/. Specify --task-ref.")
+    raise RuntimeError(
+        f"Multiple manifests in config/lane-orchestration/. Available manifests: {', '.join(tasks)}. Specify --task-ref."
+    )
 
 
 def _lane_work_in_flight(rows: list[dict[str, Any]], *, stale_attention_lanes: set[str] | None = None) -> bool:
@@ -2665,13 +2667,15 @@ def _write_reap_heartbeat(
     """Atomically publish a receipt for one completed reaper pass.
 
     Shared producer contract (REF-26 / CARD-07 / OBS-08):
-    - Always refreshes freshness (``ts``).
+    - Only live passes refresh freshness (``ts``).
     - ``degraded=True`` records a degraded pass.
     - ``degraded=False`` is a successful producer and clears a prior marker.
     - ``degraded=None`` is a freshness-only refresh and preserves an existing
       degraded marker. The blocked/orphan arm uses this so an off-cadence
       cycle cannot erase a failed cross-session pass.
     """
+    if ctx.dry_run:
+        return
     log_dir = Path(ctx.orchestrator_root) / "logs" / "daemon"
     log_dir.mkdir(parents=True, exist_ok=True)
     heartbeat_path = log_dir / "reap_heartbeat.json"
@@ -3467,9 +3471,11 @@ def _reap_blocked_lanes_maintenance(ctx: OrchestratorContext) -> None:
         reclaim_worktrees = False
         reclaim_worktrees_policy = "configuration_probe_failed"
     try:
+        from workbay_orchestrator_mcp.lane_reaping import blocked_lane_close_only  # noqa: PLC0415
         from workbay_orchestrator_mcp.lanes import reap_blocked_lanes  # noqa: PLC0415
 
-        result = reap_blocked_lanes(apply=not ctx.dry_run, reclaim_worktrees=reclaim_worktrees)
+        with blocked_lane_close_only():
+            result = reap_blocked_lanes(apply=not ctx.dry_run, reclaim_worktrees=reclaim_worktrees)
         if isinstance(result, dict):
             closed_raw = result.get("closed") or []
             reclaimed_raw = result.get("reclaimed") or []
@@ -3481,6 +3487,32 @@ def _reap_blocked_lanes_maintenance(ctx: OrchestratorContext) -> None:
                 fields = _reap_result_telemetry_fields({**result, **stock_fields})
                 fields["worktree_reclaim_enabled"] = reclaim_worktrees
                 fields["worktree_reclaim_policy"] = reclaim_worktrees_policy
+                # The close-only failure arm leaves the checkout to terminal
+                # retirement. Emit the actual failure (and work held in place)
+                # at ERROR, with explicit preview events on a dry-run tick.
+                for section, event, level in (
+                    ("would_fail" if ctx.dry_run else "closed", "would_fail" if ctx.dry_run else "blocked_lane_failed",
+                     "INFO" if ctx.dry_run else "ERROR"),
+                    ("holds_work", "holds_work", "INFO" if ctx.dry_run else "ERROR"),
+                    ("ambiguous", "ambiguous_custody", "INFO" if ctx.dry_run else "ERROR"),
+                ):
+                    entries = result.get(section) or []
+                    if not isinstance(entries, list):
+                        continue
+                    for entry in entries[:REAP_LIST_CAP]:
+                        if not isinstance(entry, dict) or (section == "closed" and entry.get("blocked_lane_action") != "failed"):
+                            continue
+                        if section == "ambiguous" and entry.get("blocked_lane_action") != "ambiguous_custody":
+                            continue
+                        ctx.log(
+                            level, event,
+                            task_ref=_reap_cap_value(entry.get("task_ref")),
+                            lane_id=_reap_cap_value(entry.get("lane_id")),
+                            ahead_count=entry.get("ahead_count"),
+                            dirty_count=entry.get("dirty_count"),
+                            reason=_reap_cap_value(entry.get("reason")),
+                            rerun_command=_reap_cap_value(entry.get("rerun_command")),
+                        )
                 # Degraded path returns ok:True + error without raising (OBS-08, AGT-10).
                 error = result.get("error")
                 if error:
@@ -3774,10 +3806,29 @@ _PRE_LANDING_TIP_NOTE_PREFIX = "[workbay:pre_landing_tip="
 _LANDING_RECOVERY_REFUSAL_PREFIX = "landing recovery refused: "
 
 
-def _pre_landing_tip_from_notes(notes: Any) -> str | None:
+def _notes_lines(notes: Any) -> tuple[dict[str, Any] | None, list[str]]:
+    """Separate free text from any structured lane metadata."""
     if not isinstance(notes, str):
-        return None
-    for part in reversed(notes.splitlines()):
+        return None, []
+    try:
+        envelope = json.loads(notes)
+    except json.JSONDecodeError:
+        envelope = None
+    if isinstance(envelope, dict):
+        return envelope, str(envelope.get("prose") or "").strip().splitlines()
+    return None, notes.strip().splitlines()
+
+
+def _notes_text(envelope: dict[str, Any] | None, lines: list[str]) -> str:
+    prose = "\n".join(lines)
+    if envelope is None:
+        return prose
+    return json.dumps({**envelope, "prose": prose})
+
+
+def _pre_landing_tip_from_notes(notes: Any) -> str | None:
+    _, lines = _notes_lines(notes)
+    for part in reversed(lines):
         stripped = part.strip()
         if stripped.startswith(_PRE_LANDING_TIP_NOTE_PREFIX) and stripped.endswith("]"):
             sha = stripped[len(_PRE_LANDING_TIP_NOTE_PREFIX) : -1].strip()
@@ -3812,10 +3863,8 @@ def _persist_pre_landing_tip(
         )
         if not isinstance(row, dict):
             return False
-        existing_notes = str(row.get("notes") or "").strip()
-        kept_lines = [
-            line for line in existing_notes.splitlines() if not line.strip().startswith(_PRE_LANDING_TIP_NOTE_PREFIX)
-        ]
+        envelope, lines = _notes_lines(row.get("notes"))
+        kept_lines = [line for line in lines if not line.strip().startswith(_PRE_LANDING_TIP_NOTE_PREFIX)]
         kept_lines.append(f"{_PRE_LANDING_TIP_NOTE_PREFIX}{target_tip}]")
         updated = manage_worktree_lane(
             operation="upsert",
@@ -3831,7 +3880,7 @@ def _persist_pre_landing_tip(
             test_cmd=row.get("test_cmd"),
             lane_kind=row.get("lane_kind"),
             status=str(row.get("status") or "review"),
-            notes="\n".join(kept_lines),
+            notes=_notes_text(envelope, kept_lines),
             task_ref=ctx.task_ref,
         )
         if isinstance(updated, str):
@@ -3974,11 +4023,11 @@ def _recover_stranded_landing_lanes(ctx: OrchestratorContext) -> list[str]:
         row = row_by_lane.get(lane_id)
         if not isinstance(row, dict):
             return False
-        existing_notes = str(row.get("notes") or "").strip()
+        envelope, lines = _notes_lines(row.get("notes"))
         note = f"{_LANDING_RECOVERY_REFUSAL_PREFIX}{reason}; operator must confirm authorship"
-        if any(line.strip().startswith(_LANDING_RECOVERY_REFUSAL_PREFIX) for line in existing_notes.splitlines()):
+        if any(line.strip().startswith(_LANDING_RECOVERY_REFUSAL_PREFIX) for line in lines):
             return True
-        updated_notes = "\n".join(part for part in (existing_notes, note) if part)
+        updated_notes = _notes_text(envelope, [*lines, note])
         updated = manage_worktree_lane(
             operation="upsert",
             lane_id=lane_id,
@@ -4052,8 +4101,8 @@ def _recover_stranded_landing_lanes(ctx: OrchestratorContext) -> list[str]:
             status = status_by_lane.get(lane_id, "")
             if status == merged_token or status == "merged":
                 continue
-            existing_notes = str(row_by_lane.get(lane_id, {}).get("notes") or "")
-            if any(line.strip().startswith(_LANDING_RECOVERY_REFUSAL_PREFIX) for line in existing_notes.splitlines()):
+            _, lines = _notes_lines(row_by_lane.get(lane_id, {}).get("notes"))
+            if any(line.strip().startswith(_LANDING_RECOVERY_REFUSAL_PREFIX) for line in lines):
                 continue
 
             try:
@@ -4965,7 +5014,7 @@ def _worker_plan_stall_phase(ctx: OrchestratorContext) -> None:
     # Recovery and noop both advance terminal progress; reset the stall tripwire
     # so a recovery-only cycle does not count toward plan_stall_threshold_reached.
     # Cleanup/disk deferral is retried next cycle; it is not a stalled plan.
-    if ctx.noop_completed_lanes or ctx.recovered_landings or disk_deferred:
+    if ctx.dry_run or ctx.noop_completed_lanes or ctx.recovered_landings or disk_deferred:
         ctx.plan_stall_count = 0
     elif not ctx.polled_ready_lanes and not ctx.guidance_results and not ctx.plan_dispatch and not ctx.has_in_flight:
         ctx.plan_stall_count += 1
@@ -4998,10 +5047,14 @@ def _lane_intake_phase(ctx: OrchestratorContext, *, check_close: bool = True) ->
     for lane_id in ctx.ordered_ready:
         ctx.log("INFO", "intake_start", lane=lane_id)
         target_tip_before_landing, _ = _task_branch_landing(ctx.orchestrator_root)
-        if target_tip_before_landing and not _persist_pre_landing_tip(
-            ctx,
-            lane_id,
-            target_tip_before_landing,
+        if (
+            not ctx.dry_run
+            and target_tip_before_landing
+            and not _persist_pre_landing_tip(
+                ctx,
+                lane_id,
+                target_tip_before_landing,
+            )
         ):
             ctx.log(
                 "ERROR",
@@ -5857,6 +5910,9 @@ def _reconcile_remote_jobs_at_startup(ctx: OrchestratorContext) -> _StartupRecon
     is one warning and the loop still runs. A ``not_run`` sweep is one INFO: the helper does not
     emit that event, and silence would look like a finished listing.
     """
+    if ctx.dry_run:
+        ctx.log("INFO", "remote_job_startup_reconcile_skipped", cause="dry_run")
+        return _StartupReconcileOutcome("completed")
     budget = _startup_reconcile_budget()
     raw_budget = os.environ.get(_STARTUP_RECONCILE_BUDGET_ENV)
     if raw_budget is not None:

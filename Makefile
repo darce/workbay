@@ -100,6 +100,8 @@ LIFECYCLE_FORMATTER := $(MAKE) format-all
 # Canvas provisions and gates independently of WorkBay worktrees.
 LIFECYCLE_WORKTREE_BOOTSTRAP :=
 
+WORKBAY_WAVE_CLI ?= $(JUDGE_PYTHON) -m workbay_orchestrator_mcp
+
 # Pull in package-owned Make fragments. implementation note S3: the shipped overlay
 # fragments are co-located under the payload; the internal-only evals fragment
 # stays at its pre-S3 location, so include it separately. Use `-include` so a
@@ -615,14 +617,6 @@ lane-census: ## Dry-run stale remote-lane census. Pass CENSUS_ARGS="--task-ref X
 .PHONY: lane-land
 lane-land: ## Land one lane with a receipt from its canonical workspace root: LAND_ARGS="--task <ref> --lane <id> --expected-tip <40hex> --integration-ref <feature-ref> [--run-id <32hex>]" (integration-ref defaults to main)
 	.venv/bin/python -m workbay_orchestrator_mcp.orchestration.lane_land --workspace-root . $(LAND_ARGS)
-
-.PHONY: wave-launch wave-status wave-collect wave-land
-wave-launch: ## Publish a VM wave. Pass WAVE_ARGS="--manifest PATH --remote URL".
-wave-status: ## Read a collected wave. Pass WAVE_ARGS="--wave ID --store-path PATH".
-wave-collect: ## Collect a VM wave. Pass WAVE_ARGS="--wave ID --remote URL --store-path PATH [--task-ref REF]".
-wave-land: ## Preview local wave landing. Include --apply in WAVE_ARGS to land.
-wave-launch wave-status wave-collect wave-land:
-	@$(JUDGE_PYTHON) -m workbay_orchestrator_mcp.orchestration.wave_cli $(@:wave-%=%) $(WAVE_ARGS)
 
 .PHONY: lane-drain
 lane-drain: ## Preview eligible lanes (dry run unless --apply is passed); main needs --allow-mainline and --lane. Pass flags in DRAIN_ARGS.
@@ -1338,7 +1332,6 @@ dogfood: ## Install latest/TAG git overlay, package (git-mirror uv specs), or wo
 # >>> WORKBAY_BOOTSTRAP LIFECYCLE INCLUDE >>>
 # Resolve against the judge, never CURDIR. A subject-local Makefile.d/lane-gate.mk
 # must not override the rail that is supposed to be judging it.
-ifeq ($(wildcard $(JUDGE_ROOT)/packages/workbay-system/Makefile.d/*.mk),)
--include $(JUDGE_ROOT)/Makefile.d/*.mk
-endif
+# This repository already includes the canonical payload above. Keep the
+# bootstrap markers so an install cannot append a second local include.
 # <<< WORKBAY_BOOTSTRAP LIFECYCLE INCLUDE <<<

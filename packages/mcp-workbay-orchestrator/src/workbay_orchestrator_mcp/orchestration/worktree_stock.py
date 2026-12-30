@@ -809,7 +809,7 @@ def reclaim_completed_review_worktrees(root, *, load_state, run=subprocess.run, 
             continue
         try:
             clean = run(
-                ["git", "-C", candidate, "status", "--porcelain"],
+                ["git", "--no-optional-locks", "-C", candidate, "status", "--porcelain"],
                 capture_output=True,
                 text=True,
                 timeout=_LIST_TIMEOUT_SECONDS,

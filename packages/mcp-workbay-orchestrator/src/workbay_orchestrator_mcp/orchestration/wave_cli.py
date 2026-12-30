@@ -11,6 +11,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 from collections.abc import Iterator, Mapping
@@ -18,6 +19,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 from . import wave_compiler, wave_journal, wave_transport
 
@@ -63,7 +65,7 @@ def _git(
         encoding="utf-8",
         errors="replace",
         check=False,
-        timeout=15,
+        timeout=wave_transport._GIT_TIMEOUT_SECONDS,
     )
     if result.returncode not in allowed:
         raise _Refusal(reason)
@@ -136,6 +138,26 @@ def _pull_remote(repo: Path, remote: str) -> Iterator[str]:
         yield name
 
 
+def _ssh_path(repo: Path, remote: str) -> str | None:
+    """Return the SSH path, an empty string for unknown host paths, or None for local paths."""
+    if remote in _git(repo, "remote").stdout.splitlines():
+        remote = _git(repo, "remote", "get-url", "--push", "--", remote).stdout.rstrip("\n")
+    if "://" in remote:
+        url = urlsplit(remote)
+        if url.scheme == "file":
+            return None
+        if url.scheme not in ("ssh", "git+ssh", "ssh+git"):
+            return ""
+        path = unquote(url.path, errors="strict")
+        if any(char in path for char in "\x00\r\n"):
+            raise ValueError("SSH repository paths cannot contain line breaks or NUL")
+        # Git drops the leading slash for home-relative SSH URLs.
+        return path[1:] if path.startswith("/~") else path
+    # Git treats a colon before the first slash as scp syntax. Allow bracketed IPv6 hosts.
+    match = re.match(r"(?:[^/:@]+@)?(?:\[[^\]]+\]|[^/:]+):", remote)
+    return remote[match.end():] if match else None
+
+
 def _launch(repo: Path, args: argparse.Namespace) -> dict[str, Any]:
     spec = wave_compiler.load_and_compile_wave_spec(args.manifest.expanduser(), repo=repo, launcher_path=args.launcher)
     wave, base = spec["wave"], spec["base_sha"]
@@ -144,7 +166,19 @@ def _launch(repo: Path, args: argparse.Namespace) -> dict[str, Any]:
     if "max_width" in spec and args.width > spec["max_width"]:
         raise _Refusal("invalid_width", 2, wave=wave)
     try:
-        unit = wave_transport.render_unit(wave, repo=str(repo), python=sys.executable, width=args.width)
+        for option, value in (("--host-repo", args.host_repo), ("--host-python", args.host_python)):
+            if value is not None and not Path(value).is_absolute():
+                raise ValueError(f"{option} must be an absolute path")
+        ssh_path = _ssh_path(repo, args.remote)
+        if ssh_path is None:
+            repository = args.host_repo or str(repo)
+            python = args.host_python or sys.executable
+        else:
+            repository = args.host_repo or (ssh_path if Path(ssh_path).is_absolute() else None)
+            python = args.host_python
+        missing = [name for name, path in (("--host-repo", repository), ("--host-python", python)) if not path]
+        # Keep width and argument validation before publication even for an incomplete unit.
+        unit = wave_transport.render_unit(wave, repo=repository or "", python=python or "", width=args.width)
     except ValueError as exc:
         raise _Refusal("invalid_unit_arguments", 2, wave=wave, detail=str(exc)) from exc
     unit = unit.replace("[Service]\n", "[Service]\nKillMode=process\n", 1)
@@ -166,7 +200,8 @@ def _launch(repo: Path, args: argparse.Namespace) -> dict[str, Any]:
         "base_sha": base,
         "inputs_oid": inputs_oid,
         "lanes": sorted(spec["lanes"]),
-        "unit": unit,
+        "unit": None if missing else unit,
+        **({"unit_missing": missing} if missing else {}),
     }
 
 
@@ -279,6 +314,8 @@ def add_subcommands(parser: argparse.ArgumentParser) -> None:
     launch = verbs.add_parser("launch", help="Publish wave inputs and render a supervisor unit.")
     launch.add_argument("--manifest", type=Path, required=True)
     launch.add_argument("--remote", required=True)
+    launch.add_argument("--host-repo", help="Absolute repository path on the supervisor host.")
+    launch.add_argument("--host-python", help="Absolute Python interpreter path on the supervisor host.")
     launch.add_argument("--width", type=int, default=4)
     launch.add_argument("--launcher", type=Path)
     launch.set_defaults(wave_handler=_launch)
@@ -332,6 +369,8 @@ def dispatch(args: argparse.Namespace, *, default_repo: Path | None = None) -> i
         result = {"ok": False, "reason": exc.reason}
         if exc.reason == "invalid_wave_id":
             exit_code = 2
+    except subprocess.TimeoutExpired:
+        result = {"ok": False, "reason": "git_timeout"}
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         result = {"ok": False, "reason": "wave_command_failed", "detail": str(exc)}
 

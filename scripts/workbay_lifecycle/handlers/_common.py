@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import importlib.machinery
 import importlib.util
 import json
 import math
@@ -88,15 +89,11 @@ def live_active_statuses() -> tuple[str, ...]:
     ``status=done`` rows are archive-eligible only and never active-eligible.
     """
     try:
-        shared_primitives = importlib.import_module(
-            "workbay_handoff_mcp.shared_primitives"
-        )
+        shared_primitives = importlib.import_module("workbay_handoff_mcp.shared_primitives")
     except Exception:
         return FALLBACK_ACTIVE_STATUSES
     statuses = getattr(shared_primitives, "LIVE_ACTIVE_STATUSES", None)
-    if not isinstance(statuses, tuple) or not all(
-        isinstance(status, str) for status in statuses
-    ):
+    if not isinstance(statuses, tuple) or not all(isinstance(status, str) for status in statuses):
         return FALLBACK_ACTIVE_STATUSES
     return statuses
 
@@ -150,12 +147,68 @@ def _handoff_cli_search_roots(start: Path | None = None) -> list[Path]:
     return roots
 
 
-def _native_runtime_policy():
-    """Load only the sibling shipped stdlib policy, independent of sys.path."""
-    policy_path = Path(__file__).resolve().parents[2] / "hooks" / "_native_runtime.py"
-    spec = importlib.util.spec_from_file_location("workbay_native_runtime", policy_path)
+_MAX_NATIVE_RUNTIME_POLICY_CACHE = 8
+_NATIVE_RUNTIME_POLICY_CACHE: dict[Path, Any] = {}
+
+
+def _live_file_stat(path: Path) -> tuple[int, int, int, int] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    return st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size
+
+
+class _PolicyLoader(importlib.machinery.SourceFileLoader):
+    def get_code(self, fullname: str):
+        # Timestamp-based bytecode can mask same-size edits within a second.
+        return self.source_to_code(self.get_data(self.path), self.path)
+
+
+def _sweep_native_runtime_cache() -> None:
+    for path in list(_NATIVE_RUNTIME_POLICY_CACHE):
+        if _live_file_stat(path) is None:
+            _NATIVE_RUNTIME_POLICY_CACHE.pop(path, None)
+
+
+def _native_runtime_policy(fallback_root: Path | None = None, *, prefer_fallback: bool = False):
+    """Keep the shipped policy usable after task-finish removes its worktree."""
+    primary_path = Path(__file__).resolve().parents[2] / "hooks" / "_native_runtime.py"
+    fallback_path = fallback_root / "scripts/hooks/_native_runtime.py" if fallback_root is not None else None
+    candidates = [primary_path]
+    if fallback_path is not None and fallback_path != primary_path:
+        candidates.insert(0 if prefer_fallback else 1, fallback_path)
+
+    cache = _NATIVE_RUNTIME_POLICY_CACHE
+    for path in candidates:
+        stat_key = _live_file_stat(path)
+        if stat_key is not None:
+            break
+        cache.pop(path, None)
+    else:
+        _sweep_native_runtime_cache()
+        for path in reversed(list(cache)):
+            stat_key = _live_file_stat(path)
+            if stat_key is not None:
+                break
+            cache.pop(path, None)
+        else:
+            raise FileNotFoundError(primary_path)
+
+    cached = cache.get(path)
+    if cached is not None and cached[0] == stat_key:
+        return cached[1]
+    cache.pop(path, None)
+    loader = _PolicyLoader("workbay_native_runtime", str(path))
+    spec = importlib.util.spec_from_file_location(loader.name, path, loader=loader)
     policy = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(policy)
+    loader.exec_module(policy)
+    _sweep_native_runtime_cache()
+    while len(cache) >= _MAX_NATIVE_RUNTIME_POLICY_CACHE:
+        cache.pop(next(iter(cache)))
+    cache[path] = (stat_key, policy)
     return policy
 
 
@@ -167,19 +220,16 @@ def mcp_handoff_bin(start: Path | None = None) -> str:
     ``doctor``'s ``_probe_venv`` — must pass it so resolution stays hermetic to
     the probed repo instead of leaking the running worktree's environment.
     """
-    policy = _native_runtime_policy()
+    policy = _native_runtime_policy(fallback_root=start)
     try:
         scope = start if start is not None else Path.cwd()
     except OSError as exc:
         raise policy.NativeRuntimeUnavailable(DEFAULT_MCP_BIN, ["workspace_cwd_unavailable"]) from exc
     roots = policy.git_roots(scope)
-    return policy.select_console(DEFAULT_MCP_BIN, roots,
-                                 override=os.environ.get(MCP_BIN_ENV), workspace=scope)
+    return policy.select_console(DEFAULT_MCP_BIN, roots, override=os.environ.get(MCP_BIN_ENV), workspace=scope)
 
 
-_PROVISION_ENV_HINT = (
-    "run `make provision-env` to provision the workspace .venv with mcp-workbay-handoff"
-)
+_PROVISION_ENV_HINT = "run `make provision-env` to provision the workspace .venv with mcp-workbay-handoff"
 
 
 def resolve_handoff_cli_bin(start: Path | None = None) -> str:
@@ -205,7 +255,7 @@ def handoff_cli_required_preflight_error(start: Path | None = None) -> str | Non
 
 
 def handoff_command_argv(repo: Path, *argv: str) -> list[str]:
-    roots = _native_runtime_policy().git_roots(repo)
+    roots = _native_runtime_policy(fallback_root=repo).git_roots(repo)
     workspace = Path(roots[-1]) if roots else repo
     # Runtime choice does not change the canonical DB route or forwarded args.
     return [resolve_handoff_cli_bin(repo), "--workspace-root", str(workspace), *argv]
@@ -223,18 +273,14 @@ def _harness_transcript_env_var_names(repo: Path | None) -> list[str]:
     if workspace is None:
         workspace = Path.cwd()
     try:
-        compaction_contract = importlib.import_module(
-            "workbay_handoff_mcp.compaction_contract"
-        )
+        compaction_contract = importlib.import_module("workbay_handoff_mcp.compaction_contract")
         contract = compaction_contract.load_compaction_contract(workspace)
         return [rule.env_var for rule in contract.transcript_discovery.values()]
     except Exception:
         return list(_FALLBACK_HARNESS_TRANSCRIPT_ENV_VARS)
 
 
-def _harness_transcript_env_present(
-    env: dict[str, str], repo: Path | None = None
-) -> bool:
+def _harness_transcript_env_present(env: dict[str, str], repo: Path | None = None) -> bool:
     for var in _harness_transcript_env_var_names(repo):
         if env.get(var, "").strip():
             return True
@@ -275,9 +321,8 @@ def run_handoff_subprocess(
     """
     if not argv:
         raise ValueError("native_runtime_unqualified: empty handoff argv")
-    policy = _native_runtime_policy()
-    policy.select_console(DEFAULT_MCP_BIN, policy.git_roots(repo),
-                          override=argv[0], workspace=repo)
+    policy = _native_runtime_policy(fallback_root=repo)
+    policy.select_console(DEFAULT_MCP_BIN, policy.git_roots(repo), override=argv[0], workspace=repo)
     return run_subprocess(
         argv,
         timeout=timeout,
@@ -338,10 +383,7 @@ def _timeout_replay_degrade_cause(
     subsystem's own spool file — not the projection-events queue [OBS-08][AGT-10].
     """
     depth = _subsystem_spool_depth_label(repo, spool_rel)
-    return (
-        f"{base_cause}; subsystem={subsystem}; "
-        f"spool_depth={depth}; drain={drain_command}"
-    )
+    return f"{base_cause}; subsystem={subsystem}; spool_depth={depth}; drain={drain_command}"
 
 
 def maybe_replay_agent_error_spool(
@@ -423,11 +465,7 @@ def maybe_replay_agent_error_spool(
     if payload.get("ok") is not True:
         # A 0-exit subprocess whose payload says ok=false is a failed drain;
         # it must reach the warnings sink, not stderr alone [OBS-08].
-        _degrade(
-            f"ok={payload.get('ok')}"
-            f" failed={payload.get('failed', 0)}"
-            f" remaining={payload.get('remaining', 0)}"
-        )
+        _degrade(f"ok={payload.get('ok')} failed={payload.get('failed', 0)} remaining={payload.get('remaining', 0)}")
     return payload
 
 
@@ -646,9 +684,7 @@ def maybe_drain_lifecycle_reexec_degrades(
     return lines or None
 
 
-def worktree_write_context_argv(
-    repo: Path, *, task_ref: str | None = None
-) -> list[str]:
+def worktree_write_context_argv(repo: Path, *, task_ref: str | None = None) -> list[str]:
     """Thread authoritative per-call actor provenance for projecting writes."""
     argv: list[str] = []
     if task_ref:
@@ -674,8 +710,7 @@ def local_live_handoff_row_exists(repo: Path, task_ref: str) -> bool | None:
             return False
         with closing(connect_handoff_db_readonly(db_path)) as conn:
             row = conn.execute(
-                f"SELECT 1 FROM handoff_state WHERE task_ref = ? "
-                f"AND {live_handoff_state_predicate()}",
+                f"SELECT 1 FROM handoff_state WHERE task_ref = ? AND {live_handoff_state_predicate()}",
                 (task_ref,),
             ).fetchone()
         return row is not None
@@ -707,13 +742,9 @@ def run_subprocess(
             env=env,
         )
     except FileNotFoundError:
-        return subprocess.CompletedProcess(
-            args=argv, returncode=127, stdout="", stderr=f"command not found: {argv[0]}"
-        )
+        return subprocess.CompletedProcess(args=argv, returncode=127, stdout="", stderr=f"command not found: {argv[0]}")
     except (subprocess.TimeoutExpired, OverflowError, ValueError):
-        return subprocess.CompletedProcess(
-            args=argv, returncode=124, stdout="", stderr="timed out"
-        )
+        return subprocess.CompletedProcess(args=argv, returncode=124, stdout="", stderr="timed out")
 
 
 def _parse_positive_finite_timeout(raw: str | None, default: float) -> float:
@@ -852,9 +883,7 @@ def handoff_envelope_warning(
     return None
 
 
-def run_checklist_sync(
-    repo: Path, task_ref: str, *, apply: bool = True
-) -> dict[str, Any]:
+def run_checklist_sync(repo: Path, task_ref: str, *, apply: bool = True) -> dict[str, Any]:
     """Best-effort post-step: invoke ``sync-task-plan-checklist`` for ``task_ref``.
 
     Spawns ``python <lifecycle-pkg> sync-task-plan-checklist --task <ref>
@@ -899,10 +928,7 @@ def run_checklist_sync(
     if not proc.stdout.strip():
         return {
             "ok": False,
-            "warning": (
-                f"sync_no_output: rc={proc.returncode} "
-                f"stderr={proc.stderr.strip()[:200]!r}"
-            ),
+            "warning": (f"sync_no_output: rc={proc.returncode} stderr={proc.stderr.strip()[:200]!r}"),
         }
     try:
         payload = json.loads(proc.stdout)
@@ -963,9 +989,7 @@ def run_handoff_json(
     Such envelopes still carry a warning.
     """
     try:
-        proc = run_handoff_subprocess(
-            repo, handoff_command_argv(repo, *argv), timeout=timeout_seconds
-        )
+        proc = run_handoff_subprocess(repo, handoff_command_argv(repo, *argv), timeout=timeout_seconds)
     except ValueError as exc:
         if getattr(exc, "code", None) not in ("native_runtime_unqualified", "native_runtime_unverified"):
             raise
@@ -1028,9 +1052,7 @@ def run_orchestrator_json(
     ``["orchestrator-status"]``) — the helper does not pick one so a
     future cheaper surface stays trivially swappable.
     """
-    proc = run_subprocess(
-        orchestrator_command_argv(repo, *argv), timeout=timeout_seconds
-    )
+    proc = run_subprocess(orchestrator_command_argv(repo, *argv), timeout=timeout_seconds)
     if proc.returncode == 124:
         return None, ReceiptWarning(
             field=field,
@@ -1315,9 +1337,7 @@ def _live_task_refs(repo: Path) -> set[str]:
         if not db_path.is_file():
             return set()
         with closing(connect_handoff_db_readonly(db_path)) as conn:
-            rows = conn.execute(
-                f"SELECT task_ref FROM handoff_state WHERE {live_handoff_state_predicate()}"
-            )
+            rows = conn.execute(f"SELECT task_ref FROM handoff_state WHERE {live_handoff_state_predicate()}")
             return {row[0] for row in rows if isinstance(row[0], str) and row[0]}
     except (OSError, sqlite3.Error):
         return set()
@@ -1395,7 +1415,9 @@ def handoff_db_path(repo: Path) -> Path:
 
 
 def connect_handoff_db_readonly(
-    db_path: Path, *, timeout: float = HANDOFF_DB_READ_TIMEOUT_SECONDS,
+    db_path: Path,
+    *,
+    timeout: float = HANDOFF_DB_READ_TIMEOUT_SECONDS,
 ) -> sqlite3.Connection:
     """Open ``db_path`` strictly read-only; the caller owns ``close()``.
 
@@ -1522,9 +1544,7 @@ def _normalize_path_for_match(raw: str) -> str | None:
 def _integration_ref(repo: Path) -> str:
     """``origin/HEAD`` of the primary checkout with ``origin/`` stripped, else ``main``."""
     primary = resolver.canonical_workspace_root(repo) or repo
-    proc = run_subprocess(
-        ["git", "-C", str(primary), "symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD"]
-    )
+    proc = run_subprocess(["git", "-C", str(primary), "symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD"])
     if proc.returncode != 0:
         return "main"
     return (proc.stdout or "").strip().removeprefix("origin/") or "main"
@@ -1550,9 +1570,7 @@ def _tiebreak_resolution(chosen_ref: str, candidates: list[dict[str, Any]]) -> _
     )
 
 
-def _resolve_demoted_contention(
-    repo: Path, tasks: list[dict[str, Any]]
-) -> _TaskResolution | None:
+def _resolve_demoted_contention(repo: Path, tasks: list[dict[str, Any]]) -> _TaskResolution | None:
     """Demote on-main ``MAINT-*`` rows from contention without hiding them.
 
     One non-demoted row wins outright; two or more stay ambiguous (``None``).
@@ -1620,22 +1638,16 @@ def _pinned_task_ref(conn: sqlite3.Connection, live_refs: set[str]) -> str | Non
         return None
     if pinned in live_refs:
         return pinned
-    row = conn.execute(
-        "SELECT status FROM handoff_state WHERE task_ref = ?", (pinned,)
-    ).fetchone()
+    row = conn.execute("SELECT status FROM handoff_state WHERE task_ref = ?", (pinned,)).fetchone()
     if row is None:
-        raise WorkspaceSummaryRenderError(
-            f"{HANDOFF_ACTIVE_TASK_ENV}={pinned!r} does not match any handoff_state row"
-        )
+        raise WorkspaceSummaryRenderError(f"{HANDOFF_ACTIVE_TASK_ENV}={pinned!r} does not match any handoff_state row")
     raise WorkspaceSummaryRenderError(
         f"{HANDOFF_ACTIVE_TASK_ENV}={pinned!r} is not a live active task "
         f"(status={row[0]!r}; expected one of {', '.join(FALLBACK_ACTIVE_STATUSES)})"
     )
 
 
-def _resolve_by_worktree_path(
-    repo: Path, tasks: list[dict[str, Any]]
-) -> _TaskResolution | None:
+def _resolve_by_worktree_path(repo: Path, tasks: list[dict[str, Any]]) -> _TaskResolution | None:
     """Resolution Rule step 3: match ``target_worktree_path`` against cwd, then the workspace root.
 
     Each tier prefers an exact match over an ancestor match; competing matches
@@ -1659,9 +1671,7 @@ def _resolve_by_worktree_path(
             targets.append((task, normalized_target))
     for candidate in tiers:
         exact = [task for task, target in targets if candidate == target]
-        prefix = [
-            task for task, target in targets if candidate != target and candidate.startswith(target + os.sep)
-        ]
+        prefix = [task for task, target in targets if candidate != target and candidate.startswith(target + os.sep)]
         for matches in (exact, prefix):
             if len(matches) == 1:
                 return _TaskResolution(task_ref=str(matches[0]["task_ref"]))
@@ -1670,9 +1680,7 @@ def _resolve_by_worktree_path(
     return _resolve_demoted_contention(repo, tasks)
 
 
-def _resolve_active_task(
-    conn: sqlite3.Connection, repo: Path, tasks: list[dict[str, Any]]
-) -> _TaskResolution:
+def _resolve_active_task(conn: sqlite3.Connection, repo: Path, tasks: list[dict[str, Any]]) -> _TaskResolution:
     """Client-side four-step Resolution Rule over one read-only snapshot.
 
     Mirrors the handoff resolver used for implicit-task reads: lane binding,
@@ -1849,9 +1857,7 @@ def _task_is_archived(repo: Path, task_ref: str) -> bool:
     """
     if not task_ref:
         return False
-    argv = handoff_command_argv(
-        repo, "archive", "--operation", "get", "--task-ref", task_ref
-    )
+    argv = handoff_command_argv(repo, "archive", "--operation", "get", "--task-ref", task_ref)
     proc = run_handoff_subprocess(repo, argv, timeout=DEFAULT_HANDOFF_TIMEOUT)
     if proc.returncode != 0:
         return False

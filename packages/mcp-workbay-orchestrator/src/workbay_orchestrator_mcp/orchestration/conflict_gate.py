@@ -234,7 +234,7 @@ def _git_is_ancestor(repo: Path, commit: str, tip: str) -> bool:
 
 def _worktree_is_dirty(worktree_path: Path) -> bool:
     result = subprocess.run(
-        ["git", "-C", str(worktree_path), "status", "--porcelain"],
+        ["git", "--no-optional-locks", "-C", str(worktree_path), "status", "--porcelain"],
         capture_output=True,
         text=True,
         check=False,

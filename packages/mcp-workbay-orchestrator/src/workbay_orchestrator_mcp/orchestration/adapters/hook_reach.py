@@ -25,12 +25,14 @@ import tomllib
 import zipimport
 from collections import deque
 from dataclasses import dataclass, replace
-from functools import cache
+from functools import cache, lru_cache
+from itertools import chain
 from pathlib import Path
 from types import ModuleType
 from typing import Callable, Literal, NoReturn
 
 REACH_PROBE_TIMEOUT_SECONDS = 8
+REACH_PROBE_RETRY_SECONDS = 60
 _PAYLOAD_HOOK_ROOT = "packages/workbay-system/workbay_system/payload/scripts/hooks"
 _REMOTE_CLI_GUARD = "scripts/hooks/guard-bash-remote-agent-cli.py"
 _REMOTE_CLI_GUARD_SHA256 = "65cecb198470ddd38a25598b287dc5771b2bb6b868c85fd92247b8fb0a5e7378"
@@ -1165,23 +1167,56 @@ def _resolve_hook_interpreter(root: Path) -> str:
 def _install_metadata(interpreter: str) -> list[tuple[str, str, int, str]]:
     if not interpreter:
         return []
-    venv = Path(interpreter).parent.parent.resolve()
+    interp_dir = Path(interpreter).parent
+    venv = interp_dir.parent.resolve()
+    if not venv.is_dir():
+        return []
+    resolved_interp_dir = None if interp_dir.is_symlink() else interp_dir.resolve()
+    visited_dirs: set[tuple[int, int]] = set()
     metadata: list[tuple[str, str, int, str]] = []
-    for path in venv.rglob("*"):
-        if (
-            path.suffix == ".pth"
-            or path.name in {"direct_url.json", "entry_points.txt", "pyvenv.cfg"}
-            or (path.name.startswith("__editable__") and path.suffix == ".py")
-        ):
-            resolved = path.resolve()
-            metadata.append(
-                (
-                    str(path),
-                    str(resolved),
-                    resolved.stat().st_mtime_ns,
-                    hashlib.sha256(resolved.read_bytes()).hexdigest(),
-                )
-            )
+
+    def scan(directory: Path, kind: Literal["root", "lib", "version", "site", "direct"]) -> None:
+        info = directory.stat()
+        identity = (info.st_dev, info.st_ino)
+        if identity in visited_dirs:
+            return
+        visited_dirs.add(identity)
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                name = entry.name
+                if entry.is_dir(follow_symlinks=False):
+                    child = Path(entry.path)
+                    if kind in {"root", "lib", "version"} and name.lower() in {"site-packages", "dist-packages"}:
+                        scan(child, "site")
+                    elif kind == "root" and name.lower() in {"lib", "lib64"}:
+                        scan(child, "lib")
+                    elif kind == "root" and child == resolved_interp_dir:
+                        scan(child, "direct")
+                    elif kind == "lib" and name.startswith(("python", "pypy")):
+                        scan(child, "version")
+                    elif kind == "site" and name.endswith((".dist-info", ".egg-info")):
+                        scan(child, "direct")
+                elif (
+                    kind not in {"lib", "version"}
+                    and (
+                        name in {"direct_url.json", "entry_points.txt", "pyvenv.cfg"}
+                        or Path(name).suffix == ".pth"
+                        or (name.startswith("__editable__") and Path(name).suffix == ".py")
+                    )
+                    and entry.is_file()
+                ):
+                    path = Path(entry.path)
+                    resolved = path.resolve()
+                    metadata.append(
+                        (
+                            str(path),
+                            str(resolved),
+                            resolved.stat().st_mtime_ns,
+                            hashlib.sha256(resolved.read_bytes()).hexdigest(),
+                        )
+                    )
+
+    scan(venv, "root")
     return sorted(metadata)
 
 
@@ -2531,6 +2566,80 @@ def _binding_names(node: ast.AST) -> tuple[str, ...]:
     return ()
 
 
+class _AstIndex:
+    """Read-only module facts shared across launch contexts."""
+
+    def __init__(self, tree: ast.Module) -> None:
+        self.parents: dict[ast.AST, ast.AST] = {}
+        self.enter: dict[ast.AST, int] = {}
+        self.exit: dict[ast.AST, int] = {}
+        self.scope_of: dict[ast.AST, ast.AST] = {}
+        self.lexical_owner: dict[ast.AST, ast.AST] = {}
+        scopes = (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+        lexical = (*scopes, ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+        # Bucket DFS visits by depth to retain ast.walk order for callers and bindings.
+        levels: list[list[tuple[ast.AST, ast.AST | None]]] = []
+        stack: list[tuple[ast.AST, ast.AST | None, int]] = [(tree, None, 0)]
+        clock = 0
+        while stack:
+            node, parent, depth = stack.pop()
+            clock += 1
+            if depth == -1:
+                self.exit[node] = clock
+                continue
+            self.enter[node] = clock
+            if depth == len(levels):
+                levels.append([])
+            levels[depth].append((node, parent))
+            stack.append((node, parent, -1))
+            for child in reversed(list(ast.iter_child_nodes(node))):
+                stack.append((child, node, depth + 1))
+
+        self.nodes = tuple(node for level in levels for node, _ in level)
+        self.bindings_by_name: dict[str, list[ast.AST]] = {}
+        self.bindings: dict[ast.AST, dict[str, list[ast.AST]]] = {}
+        self.names_by_id: dict[str, list[ast.Name]] = {}
+        self.reads: dict[str, list[ast.Name]] = {}
+        self.imports: list[ast.Import | ast.ImportFrom] = []
+        self.calls: list[ast.Call] = []
+        self.attributes: list[ast.Attribute] = []
+        self.written_attributes: set[str] = set()
+        # Python shares operator and context nodes. As in ast.walk, the last
+        # breadth-first occurrence determines their parent and enclosing scopes.
+        for node, parent in chain.from_iterable(levels):
+            if parent is None:
+                self.scope_of[node] = self.lexical_owner[node] = tree
+            else:
+                self.parents[node] = parent
+                self.scope_of[node] = parent if isinstance(parent, scopes) else self.scope_of[parent]
+                self.lexical_owner[node] = parent if isinstance(parent, lexical) else self.lexical_owner[parent]
+            for name in _binding_names(node):
+                self.bindings_by_name.setdefault(name, []).append(node)
+                self.bindings.setdefault(self.lexical_owner[node], {}).setdefault(name, []).append(node)
+            if isinstance(node, ast.Name):
+                self.names_by_id.setdefault(node.id, []).append(node)
+                if isinstance(node.ctx, ast.Load):
+                    self.reads.setdefault(node.id, []).append(node)
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                self.imports.append(node)
+            elif isinstance(node, ast.Call):
+                self.calls.append(node)
+            elif isinstance(node, ast.Attribute):
+                self.attributes.append(node)
+                if isinstance(node.ctx, (ast.Store, ast.Del)):
+                    self.written_attributes.add(node.attr)
+        self.stores = {name: len(nodes) for name, nodes in self.bindings_by_name.items()}
+
+    def is_within(self, node: ast.AST, ancestor: ast.AST) -> bool:
+        return self.enter[ancestor] <= self.enter[node] <= self.exit[ancestor]
+
+
+@lru_cache(maxsize=512)
+def _parse_indexed(source_sha256: str | None, source: str) -> tuple[ast.Module, _AstIndex]:
+    tree = ast.parse(source)
+    return tree, _AstIndex(tree)
+
+
 def _scope_write_count(scope: ast.AST, name: str) -> int:
     """Count bindings in one scope without attributing nested scopes to it."""
     pending = list(reversed(list(getattr(scope, "body", ()))))
@@ -2671,13 +2780,19 @@ def _module_loader_argument(node: ast.Call, name: str) -> ast.AST | None:
 
 
 def _module_loader_calls(
-    tree: ast.Module, parents: dict[ast.AST, ast.AST], stores: dict[str, int], *, reject_escapes: bool = False
+    tree: ast.Module,
+    parents: dict[ast.AST, ast.AST],
+    stores: dict[str, int],
+    *,
+    reject_escapes: bool = False,
+    index: _AstIndex | None = None,
 ) -> dict[ast.Call, str | None]:
     """Identify module loader calls and name their loader only for proven bindings."""
     modules: dict[tuple[str, str], set[ast.AST]] = {}
     functions: dict[str, dict[str, set[ast.AST]]] = {}
-    written_attributes: set[str] = set()
-    for node in ast.walk(tree):
+    index = index or _AstIndex(tree)
+    written_attributes = index.written_attributes
+    for node in index.imports:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 top = alias.name.split(".")[0]
@@ -2687,14 +2802,12 @@ def _module_loader_calls(
             for alias in node.names:
                 if alias.name == _MODULE_LOADERS[node.module]:
                     functions.setdefault(alias.asname or alias.name, {}).setdefault(alias.name, set()).add(node)
-        elif isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
-            written_attributes.add(node.attr)
 
     loader_names = set(_MODULE_LOADERS.values())
     module_names = {name for name, _ in modules}
     calls = {}
-    for node in ast.walk(tree):
-        if reject_escapes:
+    if reject_escapes:
+        for node in chain(index.attributes, chain.from_iterable(index.names_by_id.values())):
             parent = parents.get(node)
             loader_value = (
                 isinstance(node, ast.Name)
@@ -2707,8 +2820,7 @@ def _module_loader_calls(
             if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in module_names:
                 if not isinstance(parent, ast.Attribute) or parent.value is not node:
                     raise ValueError("dynamic_hook_load_unparsed")
-        if not isinstance(node, ast.Call):
-            continue
+    for node in index.calls:
         parts = _attribute_parts(node.func)
         if isinstance(node.func, ast.Attribute) and node.func.attr in loader_names:
             loader = node.func.attr
@@ -2740,32 +2852,34 @@ def _module_loader_calls(
 
 
 def _local_helper_callers(
-    helper: ast.FunctionDef, tree: ast.Module, parents: dict[ast.AST, ast.AST]
+    helper: ast.FunctionDef, tree: ast.Module, parents: dict[ast.AST, ast.AST], *, index: _AstIndex | None = None
 ) -> list[ast.Call] | None:
     """Return the complete call sites of an unescaped, single-binding local helper."""
     if helper.decorator_list:
         return None
-    enclosing = _scope_for(helper, parents, tree)
+    index = index or _AstIndex(tree)
+    enclosing = index.scope_of[helper]
     if not isinstance(enclosing, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef)):
         return None
     scope = enclosing
     while scope is not tree:
         if isinstance(scope, ast.ClassDef):
             return None
-        scope = _scope_for(scope, parents, tree)
+        scope = index.scope_of[scope]
 
     callers: list[ast.Call] = []
-    for node in ast.walk(enclosing):
-        if node is not helper and node is not enclosing and helper.name in _binding_names(node):
+    for binding in index.bindings_by_name.get(helper.name, ()):
+        if binding is not helper and binding is not enclosing and index.is_within(binding, enclosing):
             return None
-        if not isinstance(node, ast.Name) or node.id != helper.name:
+    for node in index.names_by_id.get(helper.name, ()):
+        if not index.is_within(node, enclosing):
             continue
         caller = parents[node]
         if (
             not isinstance(caller, ast.Call)
             or caller.func is not node
             or not isinstance(enclosing, ast.Module)
-            and _scope_for(caller, parents, tree) is not enclosing
+            and index.scope_of[caller] is not enclosing
             or any(isinstance(arg, ast.Starred) for arg in caller.args)
             or any(keyword.arg is None for keyword in caller.keywords)
         ):
@@ -2807,7 +2921,7 @@ def _literal_call_bindings(helper: ast.FunctionDef, caller: ast.Call) -> dict[st
 
 
 def _local_helper_imports(
-    name: str, call: ast.Call, tree: ast.Module, parents: dict[ast.AST, ast.AST]
+    name: str, call: ast.Call, tree: ast.Module, parents: dict[ast.AST, ast.AST], *, index: _AstIndex | None = None
 ) -> set[str] | None:
     """Resolve a loader parameter from every direct call of its local helper."""
     helper = _scope_for(call, parents, tree)
@@ -2819,7 +2933,7 @@ def _local_helper_imports(
     statement: ast.AST = call
     while parents[statement] is not helper:
         statement = parents[statement]
-    if statement not in helper.body or not (callers := _local_helper_callers(helper, tree, parents)):
+    if statement not in helper.body or not (callers := _local_helper_callers(helper, tree, parents, index=index)):
         return None
 
     modules: set[str] = set()
@@ -3225,6 +3339,7 @@ def _dynamic_loads(
     reachable: set[Path],
     notes: set[str],
     *,
+    index: _AstIndex | None = None,
     cwd: Path | None = None,
     run_paths: dict[ast.Call, set[Path]] | None = None,
     sources: _SourceFingerprints | None = None,
@@ -3239,7 +3354,8 @@ def _dynamic_loads(
     enclosing function's bindings and call sites.
     """
     working_directory = root if cwd is None else cwd
-    stores: dict[str, int] = {}
+    index = index or _AstIndex(tree)
+    stores = index.stores
     opaque = False
     reflective = {
         "exec",
@@ -3254,10 +3370,8 @@ def _dynamic_loads(
         "f_locals",
         "currentframe",
     }
-    parents: dict[ast.AST, ast.AST] = {
-        child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)
-    }
-    for child in ast.walk(tree):
+    parents = index.parents
+    for child in index.nodes:
         if isinstance(child, ast.Name):
             if child.id in reflective:
                 opaque = True
@@ -3288,13 +3402,11 @@ def _dynamic_loads(
                 and parent.args[1] is child
             ):
                 opaque = True
-        for name in _binding_names(child):
-            stores[name] = stores.get(name, 0) + 1
 
     anchors: dict[str, str] = {}
     stable: dict[str, str] = {}
     literal_maps: dict[str, dict[str, str]] = {}
-    module_loaders = _module_loader_calls(tree, parents, stores, reject_escapes=True)
+    module_loaders = _module_loader_calls(tree, parents, stores, reject_escapes=True, index=index)
     # Preserve the conservative file-path binding proof in mixed-loader code.
     file_bindings_opaque = opaque or "__import__" in module_loaders.values()
     if not file_bindings_opaque:
@@ -3325,7 +3437,7 @@ def _dynamic_loads(
                     and isinstance(candidate.ctx, ast.Store)
                     and isinstance(candidate.value, ast.Name)
                     and candidate.value.id == getattr(target, "id", None)
-                    for candidate in ast.walk(tree)
+                    for candidate in index.nodes
                 )
                 if isinstance(target, ast.Name) and stores.get(target.id) == 1 and mapping and not is_mutated:
                     literal_maps[target.id] = mapping
@@ -3338,7 +3450,7 @@ def _dynamic_loads(
         # chain of local aliases remains finite and mutation still degrades.
         for _ in range(max(1, len(stores))):
             changed = False
-            for statement in ast.walk(tree):
+            for statement in index.nodes:
                 if not isinstance(statement, (ast.Assign, ast.AnnAssign)) or statement.value is None:
                     continue
                 value = _literal_path(statement.value, stable, anchors)
@@ -3360,13 +3472,13 @@ def _dynamic_loads(
     # or on one unique local assigned from that exact anchor. Its loaded path
     # must join the loop variable to constant string segments only.
     loop_call_targets: dict[int, set[Path]] = {}
-    for loop in ast.walk(tree):
+    for loop in index.nodes:
         if not isinstance(loop, ast.For) or not isinstance(loop.target, ast.Name):
             continue
         loop_name = loop.target.id
         if not isinstance(loop.iter, ast.Attribute) or loop.iter.attr != "parents":
             continue
-        scope = _scope_for(loop, parents, tree)
+        scope = index.scope_of[loop]
         if _scope_write_count(scope, loop_name) != 1:
             continue
         anchor_expr = loop.iter.value
@@ -3457,9 +3569,7 @@ def _dynamic_loads(
                 notes.add("ancestor_search_outside_repo_ignored")
 
     resolved_loads: dict[ast.Call, set[str]] = {}
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
+    for node in index.calls:
         name = (
             node.func.attr
             if isinstance(node.func, ast.Attribute)
@@ -3474,7 +3584,7 @@ def _dynamic_loads(
                 resolved_loads[node] = {module}
                 continue
             if isinstance(argument, ast.Name):
-                targets = _local_helper_imports(argument.id, node, tree, parents)
+                targets = _local_helper_imports(argument.id, node, tree, parents, index=index)
                 if targets is None and loader == "import_module":
                     targets = _literal_dispatch_modules(argument, node, tree, parents, stores, verb=dispatch_verb)
                 if targets:
@@ -3491,7 +3601,7 @@ def _dynamic_loads(
         argument = _dynamic_load_argument(node, name)
         literal = _literal_path(argument, stable, anchors) if argument is not None else None
         if literal is None and isinstance(argument, ast.Name) and not file_bindings_opaque:
-            scope = _scope_for(node, parents, tree)
+            scope = index.scope_of[node]
             if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 literal = _scope_literal_path(argument.id, scope, stable, anchors)
         if not literal:
@@ -3519,7 +3629,7 @@ def _dynamic_loads(
                 continue
             finite_targets: set[str] | None = None
             if argument is not None and not file_bindings_opaque:
-                scope = _scope_for(node, parents, tree)
+                scope = index.scope_of[node]
                 if isinstance(argument, ast.Name):
                     finite_targets = _scope_finite_paths(argument.id, scope, stable, anchors, literal_maps)
                 elif (
@@ -3674,6 +3784,7 @@ def _module_imports(
     called: set[_MemberCall],
     *,
     path: Path,
+    index: _AstIndex | None = None,
     whole_file: bool = False,
     file_targets: set[str] | None = None,
     resolved_loads: dict[ast.Call, set[str]] | None = None,
@@ -3683,50 +3794,28 @@ def _module_imports(
     dispatch_verb: str | None = None,
 ) -> tuple[dict[str, set[_MemberCall]], bool]:
     """Follow import bindings used as call targets across modules and re-exports."""
-    parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
-    lexical_scopes = (
-        ast.Module,
-        ast.FunctionDef,
-        ast.AsyncFunctionDef,
-        ast.ClassDef,
-        ast.Lambda,
-        ast.ListComp,
-        ast.SetComp,
-        ast.DictComp,
-        ast.GeneratorExp,
-    )
+    module_index = index or _AstIndex(tree)
+    parents = module_index.parents
+    bindings = module_index.bindings
+    stores = module_index.stores
+    reads = module_index.reads
+    written_attributes = module_index.written_attributes
 
     def owner(node: ast.AST) -> ast.AST:
-        while node in parents:
-            node = parents[node]
-            if isinstance(node, lexical_scopes):
-                return node
-        return tree
+        return module_index.lexical_owner.get(node, tree)
 
-    bindings: dict[ast.AST, dict[str, list[ast.AST]]] = {}
-    stores: dict[str, int] = {}
-    reads: dict[str, list[ast.Name]] = {}
-    written_attributes: set[str] = set()
-    for node in ast.walk(tree):
-        for name in _binding_names(node):
-            bindings.setdefault(owner(node), {}).setdefault(name, []).append(node)
-            stores[name] = stores.get(name, 0) + 1
-        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
-            reads.setdefault(node.id, []).append(node)
-        elif isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
-            written_attributes.add(node.attr)
     if module_name == _CORE_OVERRIDE_MODULE:
         definitions = bindings.get(tree, {}).get("_resolve_core_override", ())
         if len(definitions) != 1 or "getattr" in stores or not _valid_core_override(definitions[0]):
             return {}, True
-    loaders = _module_loader_calls(tree, parents, stores)
+    loaders = _module_loader_calls(tree, parents, stores, index=module_index)
     known_loads = resolved_loads if resolved_loads is not None else {}
     lazy_exports = _lazy_export_table(tree, module_name)
     dependencies: dict[str, set[_MemberCall]] = {}
     opaque = False
     Facts = tuple[tuple[tuple[str, str], ...], frozenset[ast.arg]]
     unknown: Facts = ((), frozenset())
-    pending = [(node, unknown) for node in (ast.walk(tree) if whole_file else tree.body)]
+    pending = [(node, unknown) for node in (module_index.nodes if whole_file else tree.body)]
     visited: set[tuple[ast.AST, Facts]] = set()
     scheduled: set[tuple[ast.AST, _CallArguments | None]] = set()
     helper_calls: dict[ast.FunctionDef, frozenset[ast.Call]] = {}
@@ -3786,7 +3875,7 @@ def _module_imports(
             )
         ):
             return None
-        for node in ast.walk(tree):
+        for node in module_index.nodes:
             if node is argparse_bindings[0]:
                 continue
             if (
@@ -3875,7 +3964,7 @@ def _module_imports(
                 helper = owner(invocation)
                 if not isinstance(helper, ast.FunctionDef) or helper not in builder.body:
                     return None
-                callers = _local_helper_callers(helper, tree, parents)
+                callers = _local_helper_callers(helper, tree, parents, index=module_index)
                 if not callers:
                     return None
                 names = [_literal_call_bindings(helper, caller).get(name.id) for caller in callers]
@@ -4368,7 +4457,9 @@ def _module_imports(
             declarations = bindings.get(declaration_scope, {}).get(name, ())
             if len(declarations) == 1 and isinstance(helper := declarations[0], ast.FunctionDef) and helper not in seen:
                 if helper not in helper_calls:
-                    helper_calls[helper] = frozenset(_local_helper_callers(helper, tree, parents) or ())
+                    helper_calls[helper] = frozenset(
+                        _local_helper_callers(helper, tree, parents, index=module_index) or ()
+                    )
                 if expression in helper_calls[helper]:
                     values = _literal_call_bindings(helper, expression)
                     targets = [
@@ -4592,7 +4683,7 @@ def _module_imports(
     package = path.name == "__init__.py"
     for member in called:
         if member.name == "*":
-            pending.extend((node, unknown) for node in ast.walk(tree))
+            pending.extend((node, unknown) for node in module_index.nodes)
         elif not follow(tuple(member.name.split(".")), tree, call=member.arguments):
             first, _, rest = member.name.partition(".")
             if add_export(first, tuple(rest.split(".")) if rest else (), member.arguments):
@@ -4604,7 +4695,7 @@ def _module_imports(
                 if rest and ((path.parent / first).is_dir() or (path.parent / f"{first}.py").is_file()):
                     continue
             opaque = True
-            pending.extend((node, unknown) for node in ast.walk(tree))
+            pending.extend((node, unknown) for node in module_index.nodes)
 
     while pending:
         node, facts = pending.pop()
@@ -4720,7 +4811,9 @@ def _module_imports(
     return dependencies, opaque
 
 
-_ValidatedFileLoads = dict[tuple[Path, Path], tuple[_SourceFingerprint, ast.Module, dict[ast.Call, set[str]]]]
+_ValidatedFileLoads = dict[
+    tuple[Path, Path], tuple[_SourceFingerprint, ast.Module, _AstIndex, dict[ast.Call, set[str]]]
+]
 
 
 def _imports(
@@ -4748,7 +4841,7 @@ def _imports(
             source = payload.decode("utf-8")
         else:
             source = source_text
-        tree = ast.parse(source)
+        tree, index = _parse_indexed(source_sha256, source)
     except (OSError, UnicodeError, SyntaxError) as exc:
         raise ValueError(f"hook_parse_failed:{path}") from exc
 
@@ -4769,6 +4862,7 @@ def _imports(
         sources=sources,
         source_has_file_anchor=source_text is None,
         source_sha256=source_sha256,
+        index=index,
         dispatch_verb=dispatch_verb,
     )
     for target in reachable:
@@ -4785,12 +4879,13 @@ def _imports(
         run_paths=run_paths,
         path_calls=path_calls,
         scanned_modules=modules,
+        index=index,
         dispatch_verb=dispatch_verb,
     )
     if opaque:
         raise ValueError("dynamic_hook_load_unparsed")
     if source_text is None and dispatch_verb is None:
-        validated_loads[path, cwd] = (sources[path], tree, resolved_loads)
+        validated_loads[path, cwd] = (sources[path], tree, index, resolved_loads)
     for name in dynamic_modules:
         names.setdefault(name, set())
     unresolved: dict[str, set[_MemberCall]] = {}
@@ -5161,9 +5256,12 @@ def _build_result(
         return payload
 
     @cache
-    def parse(candidate: Path) -> ast.Module | None:
+    def parse(candidate: Path) -> tuple[ast.Module, _AstIndex] | None:
         payload = observe(candidate)
-        return None if payload is None else ast.parse(payload)
+        if payload is None:
+            return None
+        tree = ast.parse(payload)
+        return tree, _AstIndex(tree)
 
     @cache
     def read_module_imports(
@@ -5171,18 +5269,25 @@ def _build_result(
     ) -> _FileImports | None:
         known_loads = None
         if validated := validated_loads.get((candidate, cwd)):
-            fingerprint, tree, known_loads = validated
+            fingerprint, tree, index, known_loads = validated
             observe(candidate)
             if sources[candidate] != fingerprint:
                 raise ValueError("hook_source_unavailable")
         else:
-            tree = parse(candidate)
-        if tree is None:
-            return None
+            parsed = parse(candidate)
+            if parsed is None:
+                return None
+            tree, index = parsed
         qualified = f"{module}.__init__" if candidate.name == "__init__.py" else module
         lifecycle_files: set[str] = set()
         dependencies, opaque = _module_imports(
-            tree, qualified, set(members), path=candidate, file_targets=lifecycle_files, resolved_loads=known_loads
+            tree,
+            qualified,
+            set(members),
+            index=index,
+            path=candidate,
+            file_targets=lifecycle_files,
+            resolved_loads=known_loads,
         )
         return dependencies, opaque, lifecycle_files, Path(sources[candidate][0])
 
@@ -5191,8 +5296,9 @@ def _build_result(
         if launch.interpreter:
             executable = Path(launch.interpreter)
             runtime_inputs[executable] = _runtime_fingerprint(executable)
-            venv_config = executable.parent.parent / "pyvenv.cfg"
-            runtime_inputs[venv_config] = _runtime_fingerprint(venv_config)
+            for directory in (executable.parent, executable.parent.parent):
+                venv_config = directory / "pyvenv.cfg"
+                runtime_inputs[venv_config] = _runtime_fingerprint(venv_config)
         if imports_to_probe and (
             cause := _probe_reach(
                 root,
@@ -5240,19 +5346,23 @@ def _probe_reach(
             else:
                 environment[name] = value
         options["env"] = environment
-    try:
-        completed = runner(
-            command,
-            cwd=str(launch.cwd),
-            capture_output=True,
-            text=True,
-            timeout=REACH_PROBE_TIMEOUT_SECONDS,
-            **options,
-        )
-    except subprocess.TimeoutExpired:
+    for timeout in (REACH_PROBE_TIMEOUT_SECONDS, REACH_PROBE_RETRY_SECONDS):
+        try:
+            completed = runner(
+                command,
+                cwd=str(launch.cwd),
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                **options,
+            )
+            break
+        except subprocess.TimeoutExpired:
+            continue
+        except OSError:
+            return "spec_probe_failed"
+    else:
         return "spec_probe_timeout"
-    except OSError:
-        return "spec_probe_failed"
     if getattr(completed, "returncode", 1) != 0:
         return "spec_probe_failed"
     stdout = getattr(completed, "stdout", "")

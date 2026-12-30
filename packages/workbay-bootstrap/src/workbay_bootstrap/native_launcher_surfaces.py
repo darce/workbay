@@ -47,7 +47,7 @@ _ENVFILE = f"{_SURFACE}/_envfile.py"
 # wheel scrubber does. Arbitrary future imports/loaders cannot enlarge scope.
 _AST = {
     _MANAGED[0]: "e677f137fe6246dec90b7e5356fa50c8703f26488e8d17033b461c029d9073e3",
-    _MANAGED[1]: "6f2fe896beef5bfea935041f702d1b639f49717fe6fd4fbdebc49dfdad252ae0",
+    _MANAGED[1]: "27eca7f635d11e373cc0d39b625e1c2b180b8f9eba94400acb801e63ea9e1628",
     _ENVFILE: "9cc456932715522ca261dfa2a3dc7b7ed375dc8379d0c61c4518346e4ae58e5c",
 }
 

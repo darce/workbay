@@ -48,6 +48,8 @@ from pathlib import Path
 
 import pytest
 
+pytest_plugins = ["wb_test_host"]
+
 _TIER_ENV = "WORKBAY_TEST_TIER"
 _SUBJECTS_ENV = "WORKBAY_TEST_TIER_SUBJECTS"
 _DISABLE_ENV = "WORKBAY_DISABLE_TEST_TIER"

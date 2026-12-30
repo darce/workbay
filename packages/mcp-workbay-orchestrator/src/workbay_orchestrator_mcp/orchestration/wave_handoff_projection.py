@@ -21,7 +21,7 @@ from typing import Any
 
 from workbay_handoff_mcp import api as handoff
 from workbay_handoff_mcp.config import RuntimeConfig
-from workbay_handoff_mcp.lanes_api import get_lane
+from workbay_handoff_mcp.lanes_api import get_lane, list_lanes
 
 from workbay_orchestrator_mcp import lanes
 
@@ -136,6 +136,8 @@ def _read_wave(conn: sqlite3.Connection, result: ProjectionResult) -> tuple[dict
             if (event.event_id, event.wave, event.kind) != (event_id, result.wave, kind):
                 raise ValueError("journal row identity differs from payload")
             fields = event.fields
+            if kind == "lane.collected" and fields.get("lost") is True:
+                continue
             lane = _text(fields.get("lane_id", fields.get("lane")))
             if lane is None:
                 raise ValueError("missing lane_id")
@@ -212,6 +214,100 @@ def _project_evidence(result: ProjectionResult, evidence: _Evidence, session: st
             result.findings_projected += data["written"]
 
 
+def _duplicate_rows(task_ref: str, ids: object) -> list[dict[str, Any]]:
+    if not isinstance(ids, list) or not ids or any(type(i) is not int for i in ids):
+        return []
+    missing = set(ids)
+    rows = []
+    after_id = None
+    for _ in range(100):
+        try:
+            page = list_lanes(task_ref=task_ref, after_id=after_id)
+        except (OSError, sqlite3.Error, ValueError):
+            return []
+        if not page.get("ok"):
+            break
+        data = page["data"]
+        for row in data["lanes"]:
+            row_id = row.get("id")
+            if type(row_id) is int and row_id in missing:
+                missing.remove(row_id)
+                rows.append(row)
+        if not missing:
+            return rows
+        cursor = data.get("next_after_id")
+        if not data.get("has_more") or type(cursor) is not int or (after_id is not None and cursor >= after_id):
+            break
+        after_id = cursor
+    return []
+
+
+def _unstarted(row: dict[str, Any], result: ProjectionResult, state: _LaneState, repo: Path) -> bool:
+    lane_id = _text(row.get("lane_id"))
+    status = row.get("status")
+    if (
+        row.get("task_ref") != result.task_ref
+        or row.get("branch") != state.branch
+        or not lane_id
+        or lane_id == state.lane_id
+        or lane_id.startswith(f"wave:{result.wave}:")
+        or status not in ("planned", "blocked")
+        or any(str(row.get(key) or "").strip() for key in ("branch_tip_sha", "landing_commit_sha"))
+    ):
+        return False
+
+    wt = row.get("worktree_path")
+    try:
+        if wt and Path(wt).exists():
+            return False
+        try:
+            notes = json.loads(row.get("notes") or "{}")
+        except ValueError:
+            notes = {}  # Local planned lanes may carry free-form notes.
+        projection = notes.get("wave_projection") if isinstance(notes, dict) else None
+        if isinstance(projection, str) and projection.startswith(f"wave-proj:{result.wave}:"):
+            return False
+        if status == "planned":
+            return True
+        if not wt or not lane_id.startswith("wave:"):
+            return False
+        if not isinstance(projection, str) or not projection.startswith("wave-proj:"):
+            return False
+        root = (repo / ".git" / "workbay-wave-projections").resolve()
+        path = Path(wt).resolve()
+        return path != root and path.is_relative_to(root)
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return False
+
+
+def _upsert_lane_with_unstarted_retry(
+    result: ProjectionResult, state: _LaneState, repo: Path, event_id: str, **fields: Any
+) -> dict[str, Any] | None:
+    def upsert(**kwargs: Any) -> dict[str, Any]:
+        receipt = lanes.upsert_worktree_lane(**kwargs)
+        data = receipt.get("data", receipt)
+        if receipt.get("ok") or data.get("error_kind") != "lane_branch_duplicate_live":
+            return receipt
+        # Validate the entire set before closing any row. Bind each close to
+        # the observation so a concurrent change invalidates the decision.
+        rows = _duplicate_rows(result.task_ref, data.get("duplicate_row_ids"))
+        if not rows or not all(_unstarted(row, result, state, repo) for row in rows):
+            return receipt
+        for row in rows:
+            closed = lanes.close_worktree_lane(
+                lane_id=row["lane_id"],
+                task_ref=result.task_ref,
+                status="closed",
+                notes=f"Superseded by {state.lane_id} in wave {result.wave}",
+                _expected_row=row,
+            )
+            if not closed.get("ok"):
+                return closed
+        return lanes.upsert_worktree_lane(**kwargs)
+
+    return _write(result, event_id, upsert, **fields)
+
+
 def _project_lane(result: ProjectionResult, state: _LaneState, repo: Path) -> None:
     # Canon v0.27.1 [DATA-13], End-to-end request ID (Designing Data-Intensive
     # Applications, ch. 12). Keep the receipt on the row for wave lanes whose
@@ -248,14 +344,18 @@ def _project_lane(result: ProjectionResult, state: _LaneState, repo: Path) -> No
     }
     # The registry's transition graph routes review <-> blocked through active.
     if {previous_status, state.status} == {"review", "blocked"}:
-        if _write(result, f"{event_id}:active", lanes.upsert_worktree_lane, status="active", **lane_fields) is None:
+        if (
+            _upsert_lane_with_unstarted_retry(result, state, repo, f"{event_id}:active", status="active", **lane_fields)
+            is None
+        ):
             return
 
     notes.update(wave_projection=event_id, wave_branch=f"wave/{result.wave}")
-    data = _write(
+    data = _upsert_lane_with_unstarted_retry(
         result,
+        state,
+        repo,
         event_id,
-        lanes.upsert_worktree_lane,
         status=state.status,
         notes=json.dumps(notes, sort_keys=True),
         **lane_fields,

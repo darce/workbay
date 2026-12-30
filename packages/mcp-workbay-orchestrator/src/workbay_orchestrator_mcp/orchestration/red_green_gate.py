@@ -20,6 +20,7 @@ from typing import Any
 __all__ = ["RedGreenResult", "verify_red_green"]
 
 _OUTPUT_TAIL_CHARS = 4_000
+_TEST_HOST_ENV = {"WORKBAY_TEST_CPU_WAIT_S": "0", "WORKBAY_TEST_BYTECODE_CACHE": "0"}
 _MAX_COMMAND_OUTPUT_BYTES = 4 * 1024 * 1024
 _PROCESS_POLL_SECONDS = 0.01
 _PROCESS_GROUP_TERMINATE_GRACE_SECONDS = 0.5
@@ -275,6 +276,12 @@ def _run_test_command(
                 "red-green base pytest command is unavailable or cannot be isolated",
             )
         command, isolated_python = isolated
+    env = _revision_test_environment(
+        cwd,
+        isolated_python=isolated_python,
+        candidate_worktree=candidate_worktree,
+    )
+    env.update(_TEST_HOST_ENV)
     popen_kwargs: dict[str, Any]
     if os.name == "nt":
         popen_kwargs = {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
@@ -291,11 +298,7 @@ def _run_test_command(
         proc = subprocess.Popen(
             command,
             cwd=str(cwd),
-            env=_revision_test_environment(
-                cwd,
-                isolated_python=isolated_python,
-                candidate_worktree=candidate_worktree,
-            ),
+            env=env,
             shell=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -310,11 +313,7 @@ def _run_test_command(
         proc = subprocess.Popen(
             command,
             cwd=str(cwd),
-            env=_revision_test_environment(
-                cwd,
-                isolated_python=isolated_python,
-                candidate_worktree=candidate_worktree,
-            ),
+            env=env,
             shell=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

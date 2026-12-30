@@ -56,8 +56,10 @@ from .structured_rejections import (
     rejection_commit_ancestry,
     rejection_commit_context_ambiguous,
     rejection_resolution_notes_max_length,
+    rejection_resolve_missing_targets,
     rejection_status_decision_requires_rationale,
     rejection_superseded_merge_managed,
+    rejection_verification_evidence_fixed_only,
     rejection_verification_evidence_max_length,
 )
 from .verified_tests import get_verified_tests
@@ -674,7 +676,7 @@ def _load_resolution_rows(
     if all_open and finding_ids:
         return [], {"ok": False, "error": "Pass either finding_ids or all_open, not both."}
     if not all_open and not finding_ids:
-        return [], {"ok": False, "error": "Pass finding_ids or set all_open=True."}
+        return [], {"ok": False, **rejection_resolve_missing_targets(task_ref=task_ref)}
 
     if all_open:
         rows = conn.execute(
@@ -986,7 +988,7 @@ def resolve_review_findings(
         return _envelope(
             ok=False,
             tool="resolve_review_findings",
-            data={"error": load_error["error"]},
+            data={key: value for key, value in load_error.items() if key != "ok"},
             task_ref=resolved_task_ref,
             entity="finding",
             warnings=warnings,
@@ -1489,9 +1491,21 @@ def _check_commit_relation_guard(
         "relation": commit_relation,
         "requires_verified_commit_sha": True,
     }
+    hint = {
+        "example": (
+            'review_findings(review={"operation":"resolve", '
+            f'"finding_ids":[{json.dumps(existing["finding_id"])}], '
+            '"resolution_notes":"<how the fix was verified>", "verification_evidence":"<test results>"})'
+        ),
+        "remedy": (
+            f"Use resolve with resolution_notes. It derives verified_commit_sha from workspace HEAD {current_commit_sha}. "
+            "Direct update_review_finding callers must pass verified_commit_sha and resolution_notes."
+        ),
+    }
     if resolution_notes is None:
         violations.append(
             {
+                **hint,
                 "error": "resolution_notes is required when fixing a finding from a newer descendant commit.",
                 "commit_guard": commit_guard,
             }
@@ -1501,6 +1515,7 @@ def _check_commit_relation_guard(
     if verified_commit_sha is None:
         violations.append(
             {
+                **hint,
                 "error": "verified_commit_sha is required when fixing a finding from a newer descendant commit.",
                 "commit_guard": commit_guard,
             }
@@ -1508,6 +1523,7 @@ def _check_commit_relation_guard(
     elif verified_commit_sha != current_commit_sha:
         violations.append(
             {
+                **hint,
                 "error": "verified_commit_sha must match the current workspace/actor commit when resolving from a newer descendant commit.",
                 "commit_guard": {**commit_guard, "verified_commit_sha": verified_commit_sha},
             }
@@ -1722,7 +1738,16 @@ def _validate_update_finding_input(
     violations: list[dict] = []
     valid_target = False
     if (finding_id is None) == (finding_db_id is None):
-        violations.append({"error": "Pass exactly one of finding_id (preferred) or finding_db_id."})
+        violations.append(
+            {
+                "error": "Pass exactly one of finding_id (preferred) or finding_db_id.",
+                "example": (
+                    'review_findings(review={"operation":"update", "task_ref":"<task_ref>", '
+                    '"finding_id":"F-01", "status":"deferred", "resolution_notes":"<reason>"})'
+                ),
+                "remedy": "Pass a singular finding_id and task_ref for each update.",
+            }
+        )
     elif normalized_finding_id == "":
         violations.append({"error": "finding_id must not be empty."})
     else:
@@ -1734,7 +1759,13 @@ def _validate_update_finding_input(
         normalized_status = None
         violations.append({"error": f"Invalid status. Valid: {', '.join(sorted(REVIEW_FINDING_STATUSES))}"})
     if normalized_status is FindingStatus.INTEGRATED:
-        violations.append({"error": "status='integrated' is integrate-managed; use operation=integrate."})
+        violations.append(
+            {
+                "error": "status='integrated' is integrate-managed; use operation=integrate.",
+                "example": 'review_findings(review={"operation":"integrate", "task_ref":"<task_ref>"})',
+                "remedy": "Use operation='integrate' to promote eligible findings.",
+            }
+        )
         normalized_status = None
     if normalized_status is FindingStatus.SUPERSEDED:
         violations.append(rejection_superseded_merge_managed())
@@ -1764,8 +1795,10 @@ def _validate_update_finding_input(
                 finding_id=normalized_finding_id,
             )
         )
-    if normalized_status not in {None, FindingStatus.FIXED} and normalized_verification_evidence is not None:
-        violations.append({"error": "verification_evidence is only supported when status='fixed'."})
+    if normalized_status is not None and normalized_status is not FindingStatus.FIXED and normalized_verification_evidence is not None:
+        violations.append(
+            rejection_verification_evidence_fixed_only(status=normalized_status.value, finding_id=normalized_finding_id)
+        )
     if normalized_status in {FindingStatus.WONTFIX, FindingStatus.DEFERRED} and normalized_resolution_notes is None:
         violations.append({"error": f"resolution_notes is required when status is '{normalized_status.value}'."})
     if normalized_status is FindingStatus.OPEN and normalized_resolution_notes is not None:

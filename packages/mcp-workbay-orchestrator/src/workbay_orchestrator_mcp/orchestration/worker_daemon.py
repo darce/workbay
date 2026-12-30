@@ -5377,7 +5377,7 @@ def _persist_off_box_vm_gate(run_ctx: WorkerRunContext) -> None:
         backend_runs_self_verify_off_box,
     )
     from workbay_orchestrator_mcp.orchestration.offload_pass import (  # noqa: PLC0415
-        _GIT_EVIDENCE_PROBE_MAX_SECONDS,
+        _PRODUCT_TREE_PROBE_MAX_SECONDS,
         _GitEvidenceProbeTimeout,
         _worktree_tree_sha_with_retry,
         persist_verified_lane_gate,
@@ -5400,7 +5400,7 @@ def _persist_off_box_vm_gate(run_ctx: WorkerRunContext) -> None:
     try:
         product_tree = _worktree_tree_sha_with_retry(
             config.worktree_path,
-            deadline=time.monotonic() + _GIT_EVIDENCE_PROBE_MAX_SECONDS,
+            deadline=time.monotonic() + _PRODUCT_TREE_PROBE_MAX_SECONDS,
         )
     except _GitEvidenceProbeTimeout:
         product_tree = None

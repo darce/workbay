@@ -142,7 +142,7 @@ def main() -> None:
                 {
                     "hookSpecificOutput": {
                         "hookEventName": "PreToolUse",
-                        "permissionDecision": "block",
+                        "permissionDecision": "deny",
                         "permissionDecisionReason": str(exc),
                     }
                 }
@@ -163,7 +163,7 @@ def main() -> None:
                 {
                     "hookSpecificOutput": {
                         "hookEventName": "PreToolUse",
-                        "permissionDecision": "block",
+                        "permissionDecision": "deny",
                         "permissionDecisionReason": _build_branch_naming_block_reason(non_conforming),
                     }
                 }
@@ -187,7 +187,7 @@ def main() -> None:
                 {
                     "hookSpecificOutput": {
                         "hookEventName": "PreToolUse",
-                        "permissionDecision": "block",
+                        "permissionDecision": "deny",
                         "permissionDecisionReason": _build_reason(resolved_branch, blocked_paths),
                     }
                 }
@@ -220,7 +220,7 @@ def main() -> None:
                 {
                     "hookSpecificOutput": {
                         "hookEventName": "PreToolUse",
-                        "permissionDecision": "block",
+                        "permissionDecision": "deny",
                         "permissionDecisionReason": dirty_result.block_message,
                     }
                 }
@@ -251,7 +251,7 @@ def main() -> None:
             {
                 "hookSpecificOutput": {
                     "hookEventName": "PreToolUse",
-                    "permissionDecision": "block",
+                    "permissionDecision": "deny",
                     "permissionDecisionReason": _build_dirty_reason(resolved_branch, dirty_paths),
                 }
             }

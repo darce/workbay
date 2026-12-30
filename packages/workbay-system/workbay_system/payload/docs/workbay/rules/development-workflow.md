@@ -335,6 +335,20 @@ operations during normal integration. The hard blocks fire only at the
 two boundaries where an integration decision is already being made
 (`pre-push`, `close-check`).
 
+After `git worktree add`, the `post-checkout` hook runs
+`share_worktree_files.py` (when the previous HEAD is all zeros) to clone
+identical tracked files of at least 16 KiB from the main checkout so the
+new linked worktree shares their disk blocks instead of holding full
+copies. Block sharing requires macOS APFS (`clonefile`/`renamex_np`) with
+a non-bare main checkout on the same volume; elsewhere the helper exits
+silently with no changes. Nothing else about the files changes — bytes,
+modes, modification times, links, and `git status` remain intact, and
+failures never reach `git worktree add`. A file with a macOS flag stays
+a full copy. The review stage starts the script itself after it has made
+its worktree, so it also works in a repository with hooks of its own. Set
+`WORKBAY_WORKTREE_SHARE_SECONDS` to tune its time budget (default `15`
+seconds; `0` turns it off).
+
 The remediation command is `make doctor LIFECYCLE_ARGS=--json`. The
 `dirty_main` facet on the doctor receipt names every dirty protected
 path, the recommended mode, and a concrete `remediation` action list

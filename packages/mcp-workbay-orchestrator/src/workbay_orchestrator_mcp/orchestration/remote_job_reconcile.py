@@ -769,11 +769,14 @@ def reconcile_remote_jobs_at_startup(
     )
     finisher = complete_pass or _default_complete
     # Durable done is terminal VM evidence, even when no new inventory is
-    # available. Observed jobs go through report validation below, preserving
+    # available. Only a complete inventory can prompt a missing intent's
+    # collector to seek proof. Its synthetic report cannot settle the pass.
+    # Observed jobs go through report validation below, preserving
     # fences, uncertain observations and the legacy attached rescue path.
     observed_ids = {report["job_id"] for report in observed}
     for record in records:
-        if record.get("stage") != "done" or result["sweep_status"] == "failed":
+        absent_candidate = result["orphans_known"] and ledger.never_sent_question_allowed(record)
+        if (record.get("stage") != "done" and not absent_candidate) or result["sweep_status"] == "failed":
             continue
         identity = _spec_identity(record)
         if identity is None:
@@ -971,6 +974,12 @@ def _hold_contradicted_refusal(
     job_id: str,
     result: dict[str, Any],
 ) -> bool:
+    if (
+        report.get("state") == "done"
+        and record.get("refusal_reason") == "remote_job_never_sent"
+        and RemoteJobLedger.refused_without_unit(record)
+    ):
+        return record.get("stage") == "completed"
     if report.get("state") in ("unknown", "unreachable"):
         return False
     hold = record.get("custody_hold")
@@ -1490,6 +1499,8 @@ def _cleanup_record(
         "local_done": False,
         "vm_done": False,
     }
+    if job.get("refusal_reason") == "remote_job_never_sent":
+        return {**cleanup, "vm_cleanup_hold_reason": "remote_job_never_sent"}
     binding = spec.get("recovery_transport")
     route = binding.get("route") if isinstance(binding, Mapping) else None
     if route is None:

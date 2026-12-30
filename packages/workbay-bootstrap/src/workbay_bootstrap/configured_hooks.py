@@ -85,8 +85,8 @@ _IMPORTS = {
 # build scrubs internal references from comments and docstrings, so docstring
 # text is elided while its slot stays. All other constants are fingerprinted.
 _PYTHON_AST = {
-    "_active_task_context.py": "5d18efc853e66186a0faeea00fa252bbfa08084550ea17c082564e3627b14c7e",
-    "_agy_hook_adapter.py": "2337f192b1ac655642f2ab9b983723cdb513637aaa975f1afa33dfffae6bb133",
+    "_active_task_context.py": "0f59234056420efac0baa6fdafcf1698544400450dc152adf8eac039e931f0b1",
+    "_agy_hook_adapter.py": "ca305fb5e7b2b97c949ba88a1e340221277b1fa50e6520ba26c99d398200ef79",
     "_bash_isolation_guard.py": "3e95e9c283e65da69502493f5d3aed5a9ca4b925539aeb75d664c1f5f886caa0",
     "_branch_isolation_guard.py": "4eae677cc52e4836453dcceacc53383df00a2e423e129da370e50c7c0f95e0c4",
     "_guard_main_branch_inline.py": "078d97a2de9c1253e2b99823508d2fb5543c54d2210dd8ed596230d36fd29015",
@@ -97,7 +97,7 @@ _PYTHON_AST = {
     "_protocol.py": "126352024362dc2d37e266f0b73637b4809450aba66a67a95b98e482efa18529",
     "_run_guard.py": "b985c8c5d9c6db91436f5641d2166197bde7cf9197b121696de4b46888a89ebb",
     "_shell_tool_payload.py": "42c67883b3c399f2e80a31316d604d5828ef20882f0a011788d2ec3ba87a4cf3",
-    "_worktree_drift.py": "fff795d837af6bfb233ee7be3699cafa6debf8a4302bedea48f811e8610dd117",
+    "_worktree_drift.py": "89d51424e6e55c43da823c5b9c97ae3350223a691fddb805570a0d0cd47abb80",
     "_worktree_identity.py": "2e536f49d0420e04bb3affdde6088ee0e52860b3b1f4d8add2ecb5316edd9213",
     "ace-detect.py": "d3b9372d53cf3bb290f1941ba7ceddd51456c68743277cc42a0b5495f3df8ad2",
     "advise-worktree-cd.py": "3b6d5aa602ed9f587f6485c04f0bfa2f8ca6319dba78df7618930026e8e8f5f7",
@@ -108,7 +108,7 @@ _PYTHON_AST = {
     "guard-bash-lifecycle-primitives.py": "dd911923323c7e7d643cbfe90d572a34aeb4d3146a306a1e14019920abcd3140",
     "guard-bash-main-branch.py": "fb381721dae97d9b2f2b10515483c56f469a516cc3139dd905b131b74726f130",
     "guard-bash-remote-agent-cli.py": "104846d93b411e81e19e6a3679bc9c2c17680600866a604502d4fd2e8a077da7",
-    "guard-bash-remote-gate-routing.py": "fc87f708569249c9cecf55d674d48be5c46b23386899af6917caaf967bc4ff67",
+    "guard-bash-remote-gate-routing.py": "15435d0c24f18a9d2bb2a94b68383df5967485a1771430fb8c3c8ca2638b1e2f",
     "guard-codemap-first.py": "9d9ed4b56eb5c7b05f60bc4baca6ff024dcacdb59e110b6f5c0d69840f3dd893",
     "guard-generated-render-write.py": "71c88cf3b5e0373472890f8f6e7e382a6f1e1aff818442313d2ebf0b2ac0d2c8",
     "guard-network-sourced-authority.py": "cdf526605afe080d6e64c1ba406bcf2742e6f6015786937d79c5662a8c709153",

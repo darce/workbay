@@ -452,6 +452,31 @@ def _glob_matches_ancestor(literal: str, pattern: str, work: _OverlapWork | None
     return False
 
 
+def owns_path(declared: str, concrete: str) -> bool:
+    """Only the declaration is a pattern. A match owns the entire subtree."""
+    if not _is_canonical_path(declared) or not _is_canonical_path(concrete):
+        return False
+    if _is_glob_pattern(declared):
+        return fnmatch.fnmatchcase(concrete, declared) or _glob_matches_ancestor(concrete, declared)
+    return concrete == declared or concrete.startswith(declared + "/")
+
+
+def diff_in_scope(raw: str, allowed: set[str]) -> bool:
+    """Parse --raw -z --no-renames pairs, checking modes in the actual delta."""
+    fields = raw.split("\0")
+    if fields.pop() or len(fields) % 2:
+        return False
+    for index in range(0, len(fields), 2):
+        header, path = fields[index : index + 2]
+        parts = header.split()
+        # Only regular files and deletions. Never follow a candidate symlink.
+        if len(parts) != 5 or parts[1] not in {"100644", "100755", "000000"}:
+            return False
+        if not any(owns_path(pattern, path) for pattern in allowed):
+            return False
+    return True
+
+
 def _path_overlap(
     left: str,
     right: str,

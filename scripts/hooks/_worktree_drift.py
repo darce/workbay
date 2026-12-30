@@ -623,7 +623,7 @@ def main(edit_deadline: float = 1.0) -> int:
             {
                 "hookSpecificOutput": {
                     "hookEventName": "PreToolUse",
-                    "permissionDecision": "block",
+                    "permissionDecision": "deny",
                     "permissionDecisionReason": decision.reason
                     or _build_block_reason(decision),
                 }

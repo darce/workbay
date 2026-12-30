@@ -429,7 +429,7 @@ PROBE_TRUST_SH
 
 # The mcp-workbay-orchestrator release this transport renders against. It must
 # equal packages/mcp-workbay-orchestrator/pyproject.toml at the same tag.
-_BOUNDARY_RUNTIME_VERSION=0.3.75
+_BOUNDARY_RUNTIME_VERSION=0.3.76
 # Wire-protocol major this transport speaks. A boundary runtime declares its own
 # as workbay_protocol.BOUNDARY_PROTOCOL_MAJOR (absent on older releases: 1).
 _BOUNDARY_PROTOCOL_MAJOR=1
@@ -2121,6 +2121,24 @@ STOP
         _state="$(sed -n 's/.*"state":"\([^"]*\)".*/\1/p' "$JOB_DIR/state.json" | head -n1 || true)"
     fi
     if [ -f "$JOB_DIR/done.json" ]; then
+        # This function is sent as declare -f text: bash rewrites an "if" whose
+        # condition carries a heredoc into a syntax error, so capture first.
+        _never_sent="$(timeout 5 python3 - "$JOB_DIR/state.json" "$JOB_ID" <<'PY_UNIT'
+import json, os, stat, sys
+try:
+    with os.fdopen(os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode) or os.fstat(f.fileno()).st_size > 65536:
+            sys.exit(1)
+        state = json.loads(f.read(65537))
+    if isinstance(state, dict) and state.get("unit") == "never-sent-" + sys.argv[2]:
+        print("yes")
+except (OSError, ValueError, RecursionError):
+    sys.exit(1)
+PY_UNIT
+        )" || _never_sent=""
+        if [ "$_never_sent" = yes ]; then
+            UNIT="never-sent-${JOB_ID}"
+        fi
         _submit_print "done"
         exit 0
     fi
@@ -4291,7 +4309,104 @@ DRAINPY
         fi
     }
 
+    _remote_job_fence_unsent() {
+        [[ "${JOB_ID:-}" =~ ^j[0-9a-f]{20}$ ]] || return 2
+        [ -d "$ROOT/.jobs" ] && [ ! -L "$ROOT/.jobs" ] || return 75
+        [ ! -L "$ROOT/.queue-publication.lock" ] || return 75
+        exec 7>>"$ROOT/.queue-publication.lock"
+        flock -w 20 7 || return 75
+        timeout 10 python3 - "$ROOT/.jobs" "$JOB_ID" <<'PY_FENCE'
+import datetime
+import hashlib
+import json
+import os
+import stat
+import sys
+
+jobs, jid = sys.argv[1:]
+directory = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+parent = os.open(jobs, directory)
+root = os.open("..", directory, dir_fd=parent)
+tmp = ".fence-unsent"
+state = {"state": "done", "unit": "never-sent-" + jid}
+receipt = dict(job_id=jid, rc=75, reason="never_sent", schema_version=1,
+               stdout_bytes=0, stdout_sha256=hashlib.sha256(b"").hexdigest())
+
+def encode(value):
+    return (json.dumps(value, separators=(",", ":")) + "\n").encode()
+
+def read(fd, name):
+    with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise ValueError("invalid record")
+        return f.read(4097)
+
+def own_record():
+    fd = os.open(jid, directory, dir_fd=parent)
+    with os.scandir(fd) as entries:
+        if any(e.name not in ("state.json", "done.json", ".lock") for e in entries):
+            return False
+    raw = read(fd, "done.json")
+    finished = json.loads(raw)["finished_at"]
+    datetime.datetime.strptime(finished, "%Y-%m-%dT%H:%M:%SZ")
+    if read(fd, "state.json") != encode(dict(state, collected_at=finished)):
+        return False
+    return raw == encode(dict(receipt, finished_at=finished))
+
+def cleanup():
+    try:
+        fd = os.open(tmp, directory, dir_fd=root)
+    except FileNotFoundError:
+        return
+    try:
+        for name in ("state.json", "done.json"):
+            try:
+                os.unlink(name, dir_fd=fd)  # unlink never follows a final symlink
+            except FileNotFoundError:
+                pass
+        os.rmdir(tmp, dir_fd=root)
+    finally:
+        os.close(fd)
+
+def publish():
+    os.mkdir(tmp, 0o700, dir_fd=root)
+    fd = os.open(tmp, directory, dir_fd=root)
+    finished = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    files = {"state.json": dict(state, collected_at=finished), "done.json": dict(receipt, finished_at=finished)}
+    try:
+        for name, value in files.items():
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+            with os.fdopen(os.open(name, flags, 0o600, dir_fd=fd), "wb") as f:
+                f.write(encode(value))
+                f.flush()
+                os.fsync(f.fileno())
+        os.fsync(fd)
+        os.rename(tmp, jid, src_dir_fd=root, dst_dir_fd=parent)
+    except OSError:
+        cleanup()
+        raise
+    finally:
+        os.close(fd)
+
+cleanup()
+try:
+    os.stat(jid, dir_fd=parent, follow_symlinks=False)
+except FileNotFoundError:
+    publish()
+    fenced = True
+else:
+    try:
+        fenced = own_record()
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        fenced = False
+if fenced:
+    os.fsync(parent)
+print(json.dumps(dict(job_id=jid, state="never_sent" if fenced else "exists", schema_version=1)))
+PY_FENCE
+    }
+
     case "${REMOTE_JOB_OP:?}" in
+        fence-unsent) _remote_job_fence_unsent ;;
         status) _remote_job_status ;;
         collect) _remote_job_collect ;;
         rescue) _remote_job_rescue ;;
@@ -4885,6 +5000,11 @@ def job_observations():
                     if not isinstance(metadata, dict):
                         raise ValueError("invalid_job_metadata")
                     unit = metadata.get("unit")
+                    if unit == "never-sent-" + job_id:
+                        receipt = os.stat("done.json", dir_fd=job_fd, follow_symlinks=False)
+                        if stat.S_ISREG(receipt.st_mode):
+                            rows.pop()
+                            continue
                     if not isinstance(unit, str):
                         raise ValueError("invalid_job_unit")
                     match = re.fullmatch(r"workbay-lane-([A-Za-z0-9][A-Za-z0-9_.-]*)-job-" + re.escape(job_id) + r"\.service", unit)
@@ -9459,6 +9579,16 @@ REAP_EOF
     } | "${SSH[@]}" bash -s -- "$AGENT_ROOT" "$REAP_IDLE" "$REAP_DRY" \
         "$REAP_AUTHORIZED_ONLY::/tmp:${_reap_script_sha256}:${WORKBAY_REMOTE_AGENT_UNBOUNDED_CEILING_S}:${_reap_outcomes_cap}" \
         "$REAP_CALLER_BUDGET"
+    ;;
+fence-unsent)
+    exec </dev/null
+    [[ "$#" == 2 && "$1" == --job-id && "$2" =~ ^j[0-9a-f]{20}$ ]] || die "expected --job-id j<20 lowercase hex>"
+    _JOB_OPS_SRC="$(declare -f _remote_job_ops)"
+    "${SSH[@]}" bash -s <<FENCE_EOF
+$(printf 'export %q\n' "AGENT_ROOT=$AGENT_ROOT" "JOB_ID=$2" "REMOTE_JOB_OP=fence-unsent")
+${_JOB_OPS_SRC}
+_remote_job_ops
+FENCE_EOF
     ;;
 status)
     exec </dev/null
@@ -16504,7 +16634,9 @@ _retain_attempt_evidence() {
     # so an active attempt cannot age into a reap candidate during execution.
     printf 'lane_key=%s\n' '${LANE_KEY}' > "\$ATTEMPT_EVIDENCE_DIR/.workbay-attempt-evidence"
 }
-trap '_emit_phases_record || true; _retain_attempt_evidence || true; _lane_clear_live_lease' EXIT
+_uv_lock_pending=''
+_uv_lock_saving=0
+trap '_emit_phases_record || true; if [ -n "\${_uv_lock_pending:-}" ]; then _uv_lock_restore_pending 2 || true; fi; _retain_attempt_evidence || true; _lane_clear_live_lease' EXIT
 # remote_preamble closes at archive_extract start; both use the VM clock.
 _archive_start=\$(date +%s)
 _phase_record remote_preamble "\$_RP_ENTRY" "\$_archive_start"
@@ -16537,6 +16669,10 @@ while IFS= read -r -d '' _source_path; do
             ;;
     esac
 done
+# Set umask 022 in the main shell so git archive extraction produces git's
+# 0644/0755 modes regardless of the VM account umask, and the agent and
+# self-verify inherit it.
+umask 022
 git -C "\$SRC" archive "\$SOURCE_COMMIT" | tar -x -C "\$SBX"
 _archive_end=\$(date +%s)
 _phase_record archive_extract "\$_archive_start" "\$_archive_end"
@@ -16867,7 +17003,7 @@ _remote_source_publish_patch() {
 # Start before worker access. AGT-10: failed prepare refuses execution.
 # Setup exits after prepare settle; the legacy path keeps the trap above.
 if [ -n "\${WORKBAY_PRODUCTION_CONTEXT_B64:-}" ]; then
-    trap '_source_exit_rc=\$?; _remote_source_journal settle "\$_source_exit_rc" || true; _emit_phases_record || true; _retain_attempt_evidence || true; _lane_clear_live_lease' EXIT
+    trap '_source_exit_rc=\$?; if [ -n "\${_uv_lock_pending:-}" ]; then _uv_lock_restore_pending 2 || true; fi; _remote_source_journal settle "\$_source_exit_rc" || true; _emit_phases_record || true; _retain_attempt_evidence || true; _lane_clear_live_lease' EXIT
 fi
 _remote_source_journal prepare || exit 3
 # END REMOTE_SOURCE_JOURNAL
@@ -16888,6 +17024,241 @@ export UV_PROJECT_ENVIRONMENT="\$LANE_VENV"
 # setup failure. uv itself also receives short HTTP retry/timeout limits.
 UV_BIN="\$HOME/.local/bin/uv"
 UV_SYNC_NETWORK_TIMEOUT_SEC=45
+_uv_lock_pending=''
+_uv_lock_saving=0
+_uv_lock_command_rc=''
+_uv_lock_py() {
+    local _puv_mode="\$1" _puv_limit=''
+    shift
+    [ "\$_puv_mode" = restore ] && [ "\$#" -ge 2 ] && _puv_limit="\$2"
+    local -a _puv_cmd=(python3 -I -c '
+import base64, contextlib, json, os, secrets, shutil, signal, stat, sys
+
+if hasattr(signal, "SIGXFSZ"):
+    signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+SKIP = {".git", "node_modules"}
+b64e = lambda s: base64.b64encode(os.fsencode(s)).decode("ascii")
+b64d = lambda s: os.fsdecode(base64.b64decode(s.encode("ascii")))
+
+def open_parent(root, rel_dir):
+    if not stat.S_ISDIR(os.lstat(root).st_mode):
+        raise OSError("sandbox root is not a real directory")
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in (p for p in rel_dir.split(os.sep) if p):
+            if part in (".", ".."):
+                raise OSError("invalid relative path")
+            nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+def walk_locks(root):
+    if not stat.S_ISDIR(os.lstat(root).st_mode):
+        raise OSError("sandbox root is not a real directory")
+    found, stack = [], [""]
+    while stack:
+        rel = stack.pop()
+        cur = os.path.join(root, rel) if rel else root
+        with os.scandir(cur) as it:
+            entries = sorted(it, key=lambda e: e.name)
+        if rel and any(e.name == "pyvenv.cfg" and not e.is_symlink() and e.is_file(follow_symlinks=False) for e in entries):
+            continue
+        dirs = []
+        for e in entries:
+            child = os.path.join(rel, e.name) if rel else e.name
+            if e.name == "uv.lock" and (e.is_symlink() or e.is_file(follow_symlinks=False)):
+                found.append(child)
+            elif e.name not in SKIP and not e.is_symlink() and e.is_dir(follow_symlinks=False):
+                dirs.append(child)
+        stack.extend(reversed(dirs))
+    return found
+
+def write_atomic(pfd, kind, mode, data, target):
+    cur_st = None
+    with contextlib.suppress(FileNotFoundError):
+        cur_st = os.lstat("uv.lock", dir_fd=pfd)
+    if cur_st and stat.S_ISDIR(cur_st.st_mode):
+        raise IsADirectoryError("uv.lock is a directory")
+    if kind == "symlink":
+        if cur_st and stat.S_ISLNK(cur_st.st_mode) and os.readlink("uv.lock", dir_fd=pfd) == target:
+            return
+    elif kind == "file":
+        if cur_st and stat.S_ISREG(cur_st.st_mode) and stat.S_IMODE(cur_st.st_mode) == mode and cur_st.st_size == len(data):
+            with os.fdopen(os.open("uv.lock", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=pfd), "rb") as cur:
+                if cur.read() == data:
+                    return
+    else:
+        raise RuntimeError("corrupt backup metadata")
+    tmp_name, wfd = ".uv.lock.tmp." + secrets.token_hex(8), -1
+    if kind == "symlink":
+        os.symlink(target, tmp_name, dir_fd=pfd)
+    else:
+        wfd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=pfd)
+    replaced = False
+    try:
+        if kind == "file":
+            view, off = memoryview(data), 0
+            while off < len(view):
+                n = os.write(wfd, view[off:])
+                if n <= 0:
+                    raise OSError("short write")
+                off += n
+            os.fchmod(wfd, mode)
+            os.close(wfd)
+            wfd = -1
+        os.replace(tmp_name, "uv.lock", src_dir_fd=pfd, dst_dir_fd=pfd)
+        replaced = True
+    finally:
+        if wfd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(wfd)
+        if not replaced:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name, dir_fd=pfd)
+
+op = sys.argv[1]
+if op == "save":
+    sbx, pending, entries = os.path.normpath(sys.argv[2]), sys.argv[3], []
+    for idx, rel in enumerate(walk_locks(sbx)):
+        pfd = open_parent(sbx, os.path.dirname(rel))
+        try:
+            st = os.lstat("uv.lock", dir_fd=pfd)
+            if stat.S_ISLNK(st.st_mode):
+                entries.append({"rel": b64e(rel), "kind": "symlink", "target": b64e(os.readlink("uv.lock", dir_fd=pfd))})
+            elif stat.S_ISREG(st.st_mode):
+                fd = os.open("uv.lock", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=pfd)
+                try:
+                    fst = os.fstat(fd)
+                    if not stat.S_ISREG(fst.st_mode):
+                        raise OSError("uv.lock changed to non-regular file")
+                    name = str(idx) + ".data"
+                    with os.fdopen(fd, "rb") as src, open(os.path.join(pending, name), "wb") as dst:
+                        fd = -1
+                        shutil.copyfileobj(src, dst, 65536)
+                    entries.append({"rel": b64e(rel), "kind": "file", "mode": stat.S_IMODE(fst.st_mode), "data": name})
+                finally:
+                    if fd >= 0:
+                        os.close(fd)
+            else:
+                raise OSError("uv.lock is neither regular file nor symlink")
+        finally:
+            os.close(pfd)
+    with open(os.path.join(pending, "manifest.json"), "w", encoding="utf-8") as mf:
+        json.dump({"sbx": b64e(sbx), "entries": entries}, mf)
+elif op == "restore":
+    pending = sys.argv[2]
+    with open(os.path.join(pending, "manifest.json"), "r", encoding="utf-8") as mf:
+        manifest = json.load(mf)
+    sbx, saved, failed = b64d(manifest["sbx"]), set(), False
+    for entry in manifest["entries"]:
+        rel, pfd = b64d(entry["rel"]), -1
+        saved.add(rel)
+        try:
+            pfd = open_parent(sbx, os.path.dirname(rel))
+            if entry["kind"] == "file":
+                with open(os.path.join(pending, entry["data"]), "rb") as df:
+                    write_atomic(pfd, "file", int(entry["mode"]), df.read(), None)
+            elif entry["kind"] == "symlink":
+                write_atomic(pfd, "symlink", 0, b"", b64d(entry["target"]))
+            else:
+                raise RuntimeError("corrupt backup metadata")
+        except (OSError, RuntimeError):
+            failed = True
+        finally:
+            if pfd >= 0:
+                os.close(pfd)
+    for rel in walk_locks(sbx):
+        if rel in saved:
+            continue
+        pfd = -1
+        try:
+            pfd = open_parent(sbx, os.path.dirname(rel))
+            st = os.lstat("uv.lock", dir_fd=pfd)
+            if stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+                os.unlink("uv.lock", dir_fd=pfd)
+        except OSError:
+            failed = True
+        finally:
+            if pfd >= 0:
+                os.close(pfd)
+    if failed:
+        sys.exit(1)
+else:
+    raise RuntimeError("unknown uv lock mode")
+' "\$_puv_mode" "\$1" "\${2:-}")
+    if [ -n "\$_puv_limit" ]; then
+        timeout -k 1 "\$_puv_limit" "\${_puv_cmd[@]}"
+    else
+        "\${_puv_cmd[@]}"
+    fi
+}
+_uv_lock_restore_pending() {
+    [ -n "\${_uv_lock_pending:-}" ] || return 0
+    local _puv_dir="\$_uv_lock_pending" _puv_limit="\${1:-}"
+    if [ "\${_uv_lock_saving:-0}" = 1 ]; then
+        if [ -n "\$_puv_limit" ]; then
+            timeout -k 1 "\$_puv_limit" rm -rf -- "\$_puv_dir" 2>/dev/null || true
+        else
+            rm -rf -- "\$_puv_dir" 2>/dev/null || true
+        fi
+        _uv_lock_pending=''
+        _uv_lock_saving=0
+        return 0
+    fi
+    if _uv_lock_py restore "\$_puv_dir" "\$_puv_limit"; then
+        if [ -n "\$_puv_limit" ]; then
+            timeout -k 1 "\$_puv_limit" rm -rf -- "\$_puv_dir" 2>/dev/null || true
+        else
+            rm -rf -- "\$_puv_dir" 2>/dev/null || true
+        fi
+        _uv_lock_pending=''
+        _uv_lock_saving=0
+        return 0
+    fi
+    printf 'remote_agent: uv_lock_restore_failed copy=%s\n' "\$_puv_dir" >&2
+    return 1
+}
+_preserve_uv_lock() {
+    _uv_lock_command_rc=''
+    if [ "\$#" -eq 0 ]; then
+        echo 'remote_agent: uv_lock_preserve_failed reason=missing_command' >&2
+        return 1
+    fi
+    if [ -n "\${_uv_lock_pending:-}" ] && ! _uv_lock_restore_pending; then
+        return 1
+    fi
+    local _puv_sbx="\${SBX:-}" _puv_cmd_rc=0 _puv_restore_rc=0
+    if [ -z "\$_puv_sbx" ]; then
+        if "\$@"; then _uv_lock_command_rc=0; else _uv_lock_command_rc=\$?; fi
+        return "\$_uv_lock_command_rc"
+    fi
+    _uv_lock_saving=1
+    if ! _uv_lock_pending=\$(mktemp -d "\${TMPDIR:-/tmp}/remote-agent-uv-lock.XXXXXX" 2>/dev/null); then
+        if [ "\${TMPDIR:-/tmp}" = /tmp ] || ! _uv_lock_pending=\$(mktemp -d "/tmp/remote-agent-uv-lock.XXXXXX" 2>/dev/null); then
+            _uv_lock_pending=''
+            _uv_lock_saving=0
+            echo 'remote_agent: uv_lock_preserve_failed reason=mktemp_failed' >&2
+            return 1
+        fi
+    fi
+    if ! _uv_lock_py save "\$_puv_sbx" "\$_uv_lock_pending"; then
+        rm -rf -- "\$_uv_lock_pending" 2>/dev/null || true
+        _uv_lock_pending=''
+        _uv_lock_saving=0
+        echo 'remote_agent: uv_lock_preserve_failed reason=backup_failed' >&2
+        return 1
+    fi
+    _uv_lock_saving=0
+    if "\$@"; then _puv_cmd_rc=0; else _puv_cmd_rc=\$?; fi
+    _uv_lock_command_rc="\$_puv_cmd_rc"
+    if _uv_lock_restore_pending; then _puv_restore_rc=0; else _puv_restore_rc=\$?; fi
+    [ "\$_puv_cmd_rc" -ne 0 ] && return "\$_puv_cmd_rc"
+    return "\$_puv_restore_rc"
+}
 _uv_sync_with_cache_fallback() {
     local -a _uv_project_args=()
     if [ -n "\${_UV_PROJECT_DIR:-}" ]; then
@@ -16916,12 +17287,12 @@ _uv_sync_with_cache_fallback() {
         rm -f "\$_uv_log" 2>/dev/null || true
         return "\$_uv_rc"
     }
-    if _uv_sync_capture "\${_uv_sync_command[@]}" --offline -q; then
+    if _preserve_uv_lock _uv_sync_capture "\${_uv_sync_command[@]}" --offline -q; then
         return 0
     fi
     echo 'remote_agent: offline uv cache incomplete — trying bounded network sync' >&2
     if command -v timeout >/dev/null 2>&1 && \
-        UV_HTTP_TIMEOUT=10 UV_HTTP_RETRIES=1 _uv_sync_capture timeout -k 5 "\${UV_SYNC_NETWORK_TIMEOUT_SEC}" \
+        UV_HTTP_TIMEOUT=10 UV_HTTP_RETRIES=1 _preserve_uv_lock _uv_sync_capture timeout -k 5 "\${UV_SYNC_NETWORK_TIMEOUT_SEC}" \
             "\${_uv_sync_command[@]}" -q; then
         return 0
     fi
@@ -17443,7 +17814,7 @@ if ! _assert_lane_venv_origin; then
     if [ -n "\${_UV_PROJECT_DIR:-}" ]; then
         _origin_uv_project_args=(--project "\$_UV_PROJECT_DIR")
     fi
-    if "\$UV_BIN" sync "\${_origin_uv_project_args[@]+"\${_origin_uv_project_args[@]}"}" -q </dev/null 9>&-; then
+    if _preserve_uv_lock "\$UV_BIN" sync "\${_origin_uv_project_args[@]+"\${_origin_uv_project_args[@]}"}" -q </dev/null 9>&-; then
         :
     else
         _UV_SYNC_FAILURE_RC=\$?
@@ -17611,7 +17982,7 @@ _guard_editable_venv_shadows() {
         return 75
     }
     for _shadow_package in \$_shadow_removed; do
-        if ! "\$HOME/.local/bin/uv" sync -q --reinstall-package "\$_shadow_package" >&2 </dev/null 9>&-; then
+        if ! _preserve_uv_lock "\$HOME/.local/bin/uv" sync -q --reinstall-package "\$_shadow_package" >&2 </dev/null 9>&-; then
             echo "remote_agent: editable venv shadow reinstall failed for \$_shadow_package" >&2
             return 75
         fi
@@ -18423,14 +18794,18 @@ os.execvp("bash", ["bash", "-c", sys.argv[2]])
         _sv_capture_not_run=0
         if [ -n "\$_sv_scope_tw" ]; then
             rm -f "\$_sv_scope_started"
-            if _sv_capture_test scoped "\$_sv_log" "\$_sv_cmd"; then
+            if _preserve_uv_lock _sv_capture_test scoped "\$_sv_log" "\$_sv_cmd"; then
                 _sv_rc=0
             else
                 _sv_rc=\$?
-                if [ ! -e "\$_sv_scope_started" ]; then
-                    if [ "\$_sv_has_timeout" = 1 ]; then
+                if [ "\${_uv_lock_command_rc:-}" = "\$_sv_rc" ] && [ ! -e "\$_sv_scope_started" ]; then
+                    if [ -n "\${_uv_lock_pending:-}" ]; then
+                        echo 'remote_agent: off-box self-verify not run (uv.lock restore failed; patch still emitted)' >&2
+                        _sv_cmd=''
+                        _sv_capture_not_run=1
+                    elif [ "\$_sv_has_timeout" = 1 ]; then
                         echo 'remote_agent: self_verify_scope_unavailable: systemd scope creation failed; retrying self-verify unscoped under timeout' >&2
-                        if _sv_capture_test timeout "\$_sv_log" "\$_sv_cmd"; then
+                        if _preserve_uv_lock _sv_capture_test timeout "\$_sv_log" "\$_sv_cmd"; then
                             _sv_rc=0
                         else
                             _sv_rc=\$?
@@ -18444,11 +18819,23 @@ os.execvp("bash", ["bash", "-c", sys.argv[2]])
             fi
             rm -f "\$_sv_scope_started"
         else
-            if _sv_capture_test timeout "\$_sv_log" "\$_sv_cmd"; then
+            if _preserve_uv_lock _sv_capture_test timeout "\$_sv_log" "\$_sv_cmd"; then
                 _sv_rc=0
             else
                 _sv_rc=\$?
             fi
+        fi
+        if [ "\$_sv_capture_not_run" = 0 ] && [ "\${_uv_lock_command_rc:-}" != "\$_sv_rc" ]; then
+            if [ -z "\${_uv_lock_command_rc:-}" ]; then
+                echo 'remote_agent: off-box self-verify not run (uv.lock copy failed; patch still emitted)' >&2
+            else
+                echo 'remote_agent: off-box self-verify not recorded (uv.lock restore failed after pass; patch still emitted)' >&2
+            fi
+            if [ -f "\$_sv_log.stderr" ] || [ -L "\$_sv_log.stderr" ]; then
+                rm -f "\$_sv_log.stderr" || :
+            fi
+            _sv_cmd=''
+            _sv_capture_not_run=1
         fi
         if [ "\$_sv_capture_not_run" = 0 ]; then
         # A capture-write failure must never abort before format-patch.
@@ -19057,6 +19444,13 @@ _remote_agent_exit_hook() {
                 fi
                 ;;
         esac
+    fi
+    if [ -n "\${_uv_lock_pending:-}" ]; then
+        if [ -n "\${_RA_SIG:-}" ]; then
+            _uv_lock_restore_pending 2 || true
+        else
+            _uv_lock_restore_pending || true
+        fi
     fi
     # A formatted patch still pending publish goes out whatever the exit code.
     # It clears the pending mark, so the salvage below cannot publish it again.

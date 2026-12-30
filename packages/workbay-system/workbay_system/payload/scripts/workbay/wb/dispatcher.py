@@ -12,12 +12,23 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
+import re
 import subprocess
 import sys
+import threading
+import time
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import ExitStack
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+try:
+    import fcntl
+except ImportError:  # Non-POSIX platforms
+    fcntl = None
 
 # ---------------------------------------------------------------------------
 # Paths / constants
@@ -96,9 +107,7 @@ def _receipt(
         "status": status,
         "cause": cause,
         "steps": list(steps or []),
-        "next_verb": next_verb
-        if next_verb is not None
-        else (CAUSE_NEXT_VERB.get(cause) if cause else None),
+        "next_verb": next_verb if next_verb is not None else (CAUSE_NEXT_VERB.get(cause) if cause else None),
     }
     if extra:
         body.update(extra)
@@ -109,6 +118,7 @@ def _fail(
     verb: str,
     cause: str,
     *,
+    code: int = _EXIT_REFUSE,
     steps: list[dict[str, Any]] | None = None,
     extra: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, Any], int]:
@@ -121,7 +131,7 @@ def _fail(
             steps=steps,
             extra=extra,
         ),
-        _EXIT_REFUSE,
+        code,
     )
 
 
@@ -268,10 +278,23 @@ def _repo_root(cwd: Path | None = None) -> Path | None:
         capture_output=True,
         text=True,
         check=False,
+        timeout=_git_timeout(),
     )
     if proc.returncode != 0:
         return None
     return Path(proc.stdout.strip())
+
+
+def _ship_timeout(name: str, default: float) -> float:
+    try:
+        value = float(os.environ.get(name, ""))
+    except ValueError:
+        return default
+    return value if math.isfinite(value) and value > 0 else default
+
+
+def _git_timeout() -> float:
+    return _ship_timeout("WB_SHIP_GIT_TIMEOUT_S", 60.0)
 
 
 def _primary_root(repo: Path) -> Path | None:
@@ -287,6 +310,7 @@ def _primary_root(repo: Path) -> Path | None:
         capture_output=True,
         text=True,
         check=False,
+        timeout=_git_timeout(),
     )
     if proc.returncode != 0:
         return None
@@ -305,6 +329,7 @@ def _current_branch(repo: Path) -> str:
         capture_output=True,
         text=True,
         check=False,
+        timeout=_git_timeout(),
     )
     return (proc.stdout or "").strip() if proc.returncode == 0 else ""
 
@@ -316,12 +341,14 @@ def _run_merge_ff(
     candidate_sha: str,
     expected_integration_sha: str,
     into: str = "main",
+    merge_strategy: str = "ff-only",
 ) -> dict[str, Any]:
-    """Fast-forward ``into`` with the reviewed candidate SHA.
+    """Merge the reviewed candidate SHA into the gated integration branch.
 
     When ``WB_MERGE_CMD`` is set it is run via the shell with env
     ``WB_MERGE_BRANCH`` / ``WB_MERGE_CANDIDATE_SHA`` /
-    ``WB_MERGE_EXPECTED_INTEGRATION_SHA`` / ``WB_MERGE_INTO`` / ``WB_REPO``.
+    ``WB_MERGE_EXPECTED_INTEGRATION_SHA`` / ``WB_MERGE_INTO`` /
+    ``WB_MERGE_STRATEGY`` / ``WB_REPO``.
     The branch remains identity metadata; merge sinks must use the pinned SHA.
     Exit non-zero means merge failed (finish must not run).
     """
@@ -340,6 +367,7 @@ def _run_merge_ff(
         env["WB_MERGE_CANDIDATE_SHA"] = candidate_sha
         env["WB_MERGE_EXPECTED_INTEGRATION_SHA"] = expected_integration_sha
         env["WB_MERGE_INTO"] = into
+        env["WB_MERGE_STRATEGY"] = merge_strategy
         env["WB_REPO"] = str(repo)
         proc = subprocess.run(
             override,
@@ -371,114 +399,222 @@ def _run_merge_ff(
     # fail (branch checked out elsewhere) or, worse, flip the feature worktree
     # itself. When the primary root cannot be resolved, refuse with a named
     # cause rather than guessing.
-    primary = _primary_root(repo)
-    if primary is None:
-        error = "primary_worktree_unresolved: git rev-parse --git-common-dir failed"
+    primary: Path | None = None
+    receipt: dict[str, Any] = {
+        "branch": branch,
+        "candidate_sha": candidate_sha,
+        "expected_integration_sha": expected_integration_sha,
+        "into": into,
+    }
+
+    def failure(error: str, code: int = 2) -> dict[str, Any]:
+        error = _redact_paths(_redact_paths(error, primary), repo)[:400]
         return {
             "name": "merge",
             "ok": False,
-            "exit_code": 2,
-            "receipt": {
-                "ok": False,
-                "branch": branch,
-                "into": into,
-                "error": error,
-            },
-            "stderr_tail": error,
-        }
-    switch_argv = ["git", "-C", str(primary), "switch", into]
-    proc = subprocess.run(
-        switch_argv,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if proc.returncode != 0:
-        error = _redact_paths(
-            f"{' '.join(switch_argv)} -> {proc.returncode}: "
-            f"{(proc.stderr or proc.stdout or '')[:300]}",
-            repo,
-        )
-        return {
-            "name": "merge",
-            "ok": False,
-            "exit_code": proc.returncode,
-            "receipt": {
-                "ok": False,
-                "branch": branch,
-                "candidate_sha": candidate_sha,
-                "into": into,
-                "error": error,
-            },
+            "exit_code": code,
+            "receipt": {**receipt, "ok": False, "error": error},
             "stderr_tail": error,
         }
 
-    # Recheck the target after switching the primary checkout. If it moved
-    # since close-check, refuse before invoking the merge sink. The sink also
-    # receives an immutable candidate SHA so a moving source ref cannot change
-    # what reaches the integration branch.
-    current_integration_sha = _git_ref_sha(primary, f"refs/heads/{into}")
-    if current_integration_sha != expected_integration_sha.lower():
-        error = (
-            "integration_moved_before_merge: expected "
-            f"{expected_integration_sha}, found {current_integration_sha or 'unavailable'}"
-        )
-        return {
-            "name": "merge",
-            "ok": False,
-            "exit_code": 2,
-            "receipt": {
-                "ok": False,
-                "branch": branch,
-                "candidate_sha": candidate_sha,
-                "expected_integration_sha": expected_integration_sha,
-                "integration_sha": current_integration_sha,
-                "into": into,
-                "error": error,
-            },
-            "stderr_tail": error,
-        }
+    detached_at_merge = False
+    merge_sha = ""
+    with ExitStack() as stack:
+        try:
+            primary = _primary_root(repo)
+            if primary is None:
+                return failure("primary_worktree_unresolved: git rev-parse --git-common-dir failed")
 
-    merge_argv = ["git", "-C", str(primary), "merge", "--ff-only", candidate_sha]
-    proc = subprocess.run(
-        merge_argv,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if proc.returncode != 0:
-        error = _redact_paths(
-            f"{' '.join(merge_argv)} -> {proc.returncode}: "
-            f"{(proc.stderr or proc.stdout or '')[:300]}",
-            repo,
-        )
-        return {
-            "name": "merge",
-            "ok": False,
-            "exit_code": proc.returncode,
-            "receipt": {
-                "ok": False,
-                "branch": branch,
-                "candidate_sha": candidate_sha,
-                "expected_integration_sha": expected_integration_sha,
-                "into": into,
-                "error": error,
-            },
-            "stderr_tail": error,
-        }
+            def git(*args: str) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    ["git", "-C", str(primary), *args],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=_git_timeout(),
+                )
+
+            common = git("rev-parse", "--git-common-dir")
+            if common.returncode or not common.stdout.strip():
+                return failure("git_common_dir_unresolved")
+
+            if fcntl is None:
+                return failure("merge_lock_failed")
+            lock_path = primary / common.stdout.strip() / "workbay-landing.lock"
+            deadline = time.monotonic() + _ship_timeout("WB_SHIP_MERGE_LOCK_TIMEOUT_S", 30.0)
+            try:
+                lock = stack.enter_context(lock_path.open("a", encoding="utf-8"))
+                while (remaining := deadline - time.monotonic()) > 0:
+                    try:
+                        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        time.sleep(min(0.05, remaining))
+                else:
+                    return failure("merge_lock_timeout: landing lock unavailable")
+                stack.callback(fcntl.flock, lock.fileno(), fcntl.LOCK_UN)
+                holder = {
+                    "lane": branch or "unknown",
+                    "operation": "wb_ship_merge",
+                    "pid": os.getpid(),
+                    "started_at": datetime.now(UTC).isoformat(),
+                    "thread_id": threading.get_ident(),
+                }
+                lock.seek(0)
+                lock.truncate()
+                lock.write(json.dumps(holder, sort_keys=True, separators=(",", ":")))
+                lock.flush()
+                os.fsync(lock.fileno())
+            except OSError:
+                return failure("merge_lock_failed")
+
+            target = f"refs/heads/{into}"
+            current_integration_sha = _git_ref_sha(primary, target)
+            if current_integration_sha != expected_integration_sha.lower():
+                receipt["integration_sha"] = current_integration_sha
+                return failure(
+                    "integration_moved_before_merge: expected "
+                    f"{expected_integration_sha}, found {current_integration_sha or 'unavailable'}"
+                )
+
+            # Decide once against the gated pair. Never retry a raced FF as a merge commit.
+            mode = merge_strategy
+            if mode == "auto":
+                mode = "ff-only" if _is_ancestor(primary, expected_integration_sha, candidate_sha) else "no-ff"
+            if mode == "no-ff":
+                pending = git("rev-parse", "-q", "--verify", "MERGE_HEAD")
+                if pending.returncode == 0:
+                    return failure("unowned_merge_in_progress: primary checkout already has MERGE_HEAD")
+                if pending.returncode != 1:
+                    return failure("merge_head_check_failed")
+                status = git("status", "--porcelain", "--untracked-files=no")
+                if status.returncode or status.stdout:
+                    return failure("primary_worktree_dirty")
+
+                tree = git("merge-tree", "--write-tree", expected_integration_sha, candidate_sha)
+                if tree.returncode:
+                    cause = "merge_tree_conflict" if tree.returncode == 1 else "merge_tree_failed"
+                    return failure(f"{cause}: {tree.stderr or tree.stdout}", tree.returncode)
+                tree_oid = tree.stdout.partition("\n")[0]
+                if not re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", tree_oid):
+                    return failure("merge_tree_failed: invalid tree OID")
+
+                commit = git(
+                    "commit-tree",
+                    tree_oid,
+                    "-p",
+                    expected_integration_sha,
+                    "-p",
+                    candidate_sha,
+                    "-m",
+                    f"Merge branch '{branch}' into {into}",
+                )
+                if commit.returncode:
+                    return failure(f"commit_tree_failed: {commit.stderr or commit.stdout}", commit.returncode)
+                merge_sha = commit.stdout.strip()
+                if not re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", merge_sha):
+                    return failure("commit_tree_failed: invalid commit OID")
+
+            elif mode != "ff-only":
+                return failure("invalid_merge_strategy")
+
+            proc = git("switch", into)
+            if proc.returncode:
+                return failure(f"git switch {into}: {proc.stderr or proc.stdout}", proc.returncode)
+
+            if mode == "ff-only":
+                proc = git("merge", "--ff-only", candidate_sha)
+                if proc.returncode:
+                    return failure(f"git merge --ff-only: {proc.stderr or proc.stdout}", proc.returncode)
+                receipt["integration_sha"] = _git_ref_sha(primary, target)
+            else:
+                if _git_ref_sha(primary, target) != expected_integration_sha.lower():
+                    return failure("integration_moved_before_merge: target changed during switch")
+
+                # Prepare the worktree while the integration ref still names the gated commit.
+                # A timed-out checkout may already have detached HEAD.
+                detached_at_merge = True
+                sync = git("checkout", "--no-overwrite-ignore", "--detach", merge_sha)
+                if sync.returncode:
+                    return failure(f"worktree_sync_failed: {sync.stderr or sync.stdout}", sync.returncode)
+                advance = git("update-ref", target, merge_sha, expected_integration_sha)
+                if advance.returncode:
+                    restore = git("checkout", "--no-overwrite-ignore", into)
+                    if restore.returncode:
+                        return failure(
+                            f"integration_moved_before_merge_restore_failed: {advance.stderr or advance.stdout}"
+                            f"; restore: {restore.stderr or restore.stdout}",
+                            advance.returncode,
+                        )
+                    return failure(
+                        f"integration_moved_before_merge: {advance.stderr or advance.stdout}", advance.returncode
+                    )
+                attach = git("symbolic-ref", "HEAD", target)
+                if attach.returncode:
+                    revert = git("update-ref", target, expected_integration_sha, merge_sha)
+                    if revert.returncode:
+                        return failure(
+                            "head_attach_failed_rollback_failed: "
+                            f"attach={attach.returncode}; revert={revert.returncode}; "
+                            f"{attach.stderr or attach.stdout}; {revert.stderr or revert.stdout}",
+                            attach.returncode,
+                        )
+                    restore = git("checkout", "--no-overwrite-ignore", into)
+                    if restore.returncode:
+                        return failure(
+                            "head_attach_failed_rollback_failed: "
+                            f"attach={attach.returncode}; revert=0; restore={restore.returncode}; "
+                            f"{attach.stderr or attach.stdout}; {restore.stderr or restore.stdout}",
+                            attach.returncode,
+                        )
+                    return failure(f"head_attach_failed: {attach.stderr or attach.stdout}", attach.returncode)
+                detached_at_merge = False
+                receipt["parent1_sha"] = _git_ref_sha(primary, f"{target}^1")
+                if receipt["parent1_sha"] != expected_integration_sha.lower():
+                    return failure("integration_parent_mismatch")
+                receipt["integration_sha"] = merge_sha
+        except subprocess.TimeoutExpired:
+            if primary is not None and detached_at_merge:
+                try:
+                    current_target = _git_ref_sha(primary, target)
+                    if merge_sha and current_target == merge_sha.lower():
+                        revert = git("update-ref", target, expected_integration_sha, merge_sha)
+                        if revert.returncode:
+                            return failure(
+                                f"git_timeout_rollback_failed: revert={revert.returncode}: {revert.stderr or revert.stdout}",
+                                124,
+                            )
+                    elif current_target != expected_integration_sha.lower():
+                        return failure(f"git_timeout_rollback_failed: unexpected target {current_target}", 124)
+                    head_ref = git("symbolic-ref", "-q", "HEAD")
+                    if head_ref.returncode == 0 and (head_ref.stdout or "").strip() == target:
+                        # Attachment may have completed before the timeout, leaving the merge index in place.
+                        restore = git("checkout", "--no-overwrite-ignore", "-f", into)
+                    else:
+                        restore = git("checkout", "--no-overwrite-ignore", into)
+                    if restore.returncode:
+                        return failure(
+                            f"git_timeout_rollback_failed: restore={restore.returncode}: {restore.stderr or restore.stdout}",
+                            124,
+                        )
+                    post_head = git("symbolic-ref", "-q", "HEAD")
+                    if post_head.returncode != 0 or (post_head.stdout or "").strip() != target:
+                        return failure("git_timeout_rollback_failed: HEAD not attached to target", 124)
+                    if _git_ref_sha(primary, "HEAD") != expected_integration_sha.lower():
+                        return failure("git_timeout_rollback_failed: unexpected HEAD commit", 124)
+                    post_status = git("status", "--porcelain", "--untracked-files=no")
+                    if post_status.returncode != 0 or post_status.stdout != "":
+                        return failure("git_timeout_rollback_failed: tracked worktree not verified clean", 124)
+                except (OSError, subprocess.SubprocessError) as exc:
+                    return failure(f"git_timeout_rollback_failed: {type(exc).__name__}: {exc}", 124)
+            return failure("git_timeout: merge operation exceeded deadline", 124)
+
+    receipt.update(ok=True, mode=mode, primary_root_resolved=True)
     return {
         "name": "merge",
         "ok": True,
         "exit_code": 0,
-        "receipt": {
-            "ok": True,
-            "branch": branch,
-            "candidate_sha": candidate_sha,
-            "expected_integration_sha": expected_integration_sha,
-            "into": into,
-            "mode": "ff-only",
-            "primary_root_resolved": True,
-        },
+        "receipt": receipt,
         "stderr_tail": "",
     }
 
@@ -750,6 +886,7 @@ def _git_ref_sha(repo: Path, ref: str) -> str | None:
         capture_output=True,
         text=True,
         check=False,
+        timeout=_git_timeout(),
     )
     sha = (proc.stdout or "").strip().lower()
     if proc.returncode != 0 or len(sha) not in {40, 64}:
@@ -767,6 +904,7 @@ def _is_ancestor(repo: Path, ancestor: str, descendant: str) -> bool:
         capture_output=True,
         text=True,
         check=False,
+        timeout=_git_timeout(),
     )
     return proc.returncode == 0
 
@@ -777,18 +915,14 @@ def _branch_has_worktree(repo: Path, branch: str) -> bool | None:
         capture_output=True,
         text=True,
         check=False,
+        timeout=_git_timeout(),
     )
     if proc.returncode != 0:
         return None
-    return any(
-        line.strip() == f"branch refs/heads/{branch}"
-        for line in (proc.stdout or "").splitlines()
-    )
+    return any(line.strip() == f"branch refs/heads/{branch}" for line in (proc.stdout or "").splitlines())
 
 
-def _task_finish_cleanup_complete(
-    receipt: object, primary: Path, branch: str
-) -> bool:
+def _task_finish_cleanup_complete(receipt: object, primary: Path, branch: str) -> bool:
     """Require task-finish's typed status or legacy teardown evidence.
 
     The current producer emits ``ok`` plus worktree/branch outcome fields;
@@ -867,11 +1001,7 @@ def _close_check_policy(
     gate_head = receipt.get("head") or nested_receipt.get("head")
     if gate_head != candidate_sha:
         return False, None
-    if (
-        proc.returncode == 0
-        and receipt.get("ok") is True
-        and receipt.get("ready") is True
-    ):
+    if proc.returncode == 0 and receipt.get("ok") is True and receipt.get("ready") is True:
         return True, "ready"
 
     # The harmonizing main gate blocks unresolved HIGH findings and any
@@ -899,6 +1029,13 @@ def _close_check_policy(
 
 def _verb_ship(argv: list[str], repo: Path) -> tuple[dict[str, Any], int]:
     """Gate a pinned candidate, integrate it, then finish task teardown."""
+    try:
+        return _ship(argv, repo)
+    except subprocess.TimeoutExpired:
+        return _fail("ship", "git_timeout: ship verification exceeded deadline", code=124, extra={"exit_code": 124})
+
+
+def _ship(argv: list[str], repo: Path) -> tuple[dict[str, Any], int]:
     parser = argparse.ArgumentParser(prog="wb ship", add_help=True)
     parser.add_argument("--task", default=os.environ.get("TASK", ""))
     parser.add_argument(
@@ -911,7 +1048,22 @@ def _verb_ship(argv: list[str], repo: Path) -> tuple[dict[str, Any], int]:
         default=os.environ.get("WB_SHIP_INTO", "main"),
         help="Integration branch (default: main)",
     )
+    parser.add_argument(
+        "--merge-strategy",
+        metavar="{auto,ff-only,no-ff}",
+        default=os.environ.get("WB_SHIP_MERGE_STRATEGY") or "auto",
+        help="Default WB_SHIP_MERGE_STRATEGY or auto (fast-forward when possible). "
+        "Use ff-only to refuse divergence or no-ff to force a merge commit.",
+    )
+    parser.add_argument(
+        "--no-ff",
+        action="store_true",
+        help="Force a merge commit, overriding --merge-strategy and WB_SHIP_MERGE_STRATEGY.",
+    )
     args, rest = parser.parse_known_args(argv)
+    if args.merge_strategy not in {"auto", "ff-only", "no-ff"}:
+        return _fail("ship", "invalid_merge_strategy", extra={"finish_invoked": False})
+    merge_strategy = "no-ff" if args.no_ff else args.merge_strategy
     requested_branch = (args.branch or "").strip()
     current_branch = (_current_branch(repo) or "").strip()
     task = (args.task or "").strip()
@@ -1024,11 +1176,7 @@ def _verb_ship(argv: list[str], repo: Path) -> tuple[dict[str, Any], int]:
         # retry cause names the race that invalidated the candidate.
         current_candidate = _git_ref_sha(primary, f"refs/heads/{branch}")
         current_head = _git_ref_sha(repo, "HEAD")
-        if (
-            current_candidate != candidate_sha
-            or current_head != candidate_sha
-            or _current_branch(repo) != branch
-        ):
+        if current_candidate != candidate_sha or current_head != candidate_sha or _current_branch(repo) != branch:
             return _fail(
                 "ship",
                 "candidate_moved_after_gate",
@@ -1042,16 +1190,8 @@ def _verb_ship(argv: list[str], repo: Path) -> tuple[dict[str, Any], int]:
             )
 
         close_receipt = gate_step.get("receipt")
-        nested_close = (
-            close_receipt.get("close_check")
-            if isinstance(close_receipt, Mapping)
-            else None
-        )
-        gate_head = (
-            close_receipt.get("head")
-            if isinstance(close_receipt, Mapping)
-            else None
-        ) or (
+        nested_close = close_receipt.get("close_check") if isinstance(close_receipt, Mapping) else None
+        gate_head = (close_receipt.get("head") if isinstance(close_receipt, Mapping) else None) or (
             nested_close.get("head") if isinstance(nested_close, Mapping) else None
         )
         if gate_head != candidate_sha:
@@ -1066,9 +1206,7 @@ def _verb_ship(argv: list[str], repo: Path) -> tuple[dict[str, Any], int]:
                     "gate_head": gate_head,
                 },
             )
-        gate_ok, gate_policy = _close_check_policy(
-            gate_proc, gate_step, candidate_sha
-        )
+        gate_ok, gate_policy = _close_check_policy(gate_proc, gate_step, candidate_sha)
         if not gate_ok:
             return _fail(
                 "ship",
@@ -1121,6 +1259,7 @@ def _verb_ship(argv: list[str], repo: Path) -> tuple[dict[str, Any], int]:
                 candidate_sha=candidate_sha,
                 expected_integration_sha=integration_before,
                 into=args.into,
+                merge_strategy=merge_strategy,
             )
             if not merge_step["ok"]:
                 steps.append(merge_step)
@@ -1137,10 +1276,7 @@ def _verb_ship(argv: list[str], repo: Path) -> tuple[dict[str, Any], int]:
                 )
             integration_sha = _git_ref_sha(primary, f"refs/heads/{args.into}") or ""
         steps.append(merge_step)
-        if (
-            not integration_sha
-            or not _is_ancestor(primary, candidate_sha, integration_sha)
-        ):
+        if not integration_sha or not _is_ancestor(primary, candidate_sha, integration_sha):
             return _fail(
                 "ship",
                 "merge_verification_failed",
@@ -1195,10 +1331,7 @@ def _verb_ship(argv: list[str], repo: Path) -> tuple[dict[str, Any], int]:
     finish_step = _step_from_proc("task-finish", proc, repo)
     steps.append(finish_step)
     finish_receipt = finish_step.get("receipt")
-    cleanup_complete = (
-        finish_step["ok"]
-        and _task_finish_cleanup_complete(finish_receipt, primary, branch)
-    )
+    cleanup_complete = finish_step["ok"] and _task_finish_cleanup_complete(finish_receipt, primary, branch)
     if not cleanup_complete:
         finish_step["ok"] = False
         finish_step["status"] = "pending"
@@ -1442,7 +1575,12 @@ def run(argv: Sequence[str] | None = None) -> int:
         _emit(receipt)
         return code
 
-    repo = _repo_root()
+    try:
+        repo = _repo_root()
+    except subprocess.TimeoutExpired:
+        receipt, _ = _fail(verb, "git_timeout: repository discovery exceeded deadline")
+        _emit(receipt)
+        return 124
     if repo is None:
         receipt, code = _fail(verb, "not_in_git_repo")
         _emit(receipt)
@@ -1451,9 +1589,7 @@ def run(argv: Sequence[str] | None = None) -> int:
     try:
         receipt, code = _HANDLERS[verb](rest, repo)
     except KeyboardInterrupt:
-        sys.stderr.write(
-            "\nwb: interrupted (exit 130); verify task/handoff state before retrying.\n"
-        )
+        sys.stderr.write("\nwb: interrupted (exit 130); verify task/handoff state before retrying.\n")
         return 130
     _emit(receipt)
     return code

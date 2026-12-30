@@ -134,7 +134,9 @@ _ensure_handoff_import_paths()
 # probe cannot answer. A Python import cannot be preempted in-process, so this
 # is observability rather than a hard interrupt: the probe still returns its
 # answer, but over-budget paths set probe_error so the cold path is not silent
-# [OBS-08]. Overridable via WORKBAY_HANDOFF_FALLBACK_BUDGET_S (seconds).
+# [OBS-08]. Overridable via WORKBAY_HANDOFF_FALLBACK_BUDGET_S (seconds). With an
+# edit deadline the probe runs in a worker and the contract's deadline is the
+# default instead; the variable can then only shorten it [RES-02].
 _HANDOFF_FALLBACK_BUDGET_S = 1.0
 _HANDOFF_FALLBACK_BUDGET_ENV = "WORKBAY_HANDOFF_FALLBACK_BUDGET_S"
 # Live task statuses for DB fast-path selection. Mirrors
@@ -177,17 +179,23 @@ _LANE_TASK_REFS_SQL = (
 )
 
 
-def _handoff_fallback_budget_s() -> float:
-    """Resolve the handoff-fallback wall-clock budget in seconds."""
+def _handoff_fallback_budget_s(default: float | None = None) -> float:
+    """Resolve the handoff-fallback wall-clock budget in seconds.
+
+    ``default`` answers for an unset or unusable variable; without one it is
+    ``_HANDOFF_FALLBACK_BUDGET_S``, read at call time.
+    """
+    if default is None:
+        default = _HANDOFF_FALLBACK_BUDGET_S
     raw = (os.environ.get(_HANDOFF_FALLBACK_BUDGET_ENV) or "").strip()
     if not raw:
-        return _HANDOFF_FALLBACK_BUDGET_S
+        return default
     try:
         value = float(raw)
     except ValueError:
-        return _HANDOFF_FALLBACK_BUDGET_S
+        return default
     if not math.isfinite(value) or value <= 0:
-        return _HANDOFF_FALLBACK_BUDGET_S
+        return default
     return value
 
 
@@ -885,7 +893,7 @@ def _load_active_task(
         return fast
 
     if edit_deadline is not None:
-        return _load_bounded_handoff(workspace_root, min(edit_deadline, _handoff_fallback_budget_s()))
+        return _load_bounded_handoff(workspace_root, min(edit_deadline, _handoff_fallback_budget_s(edit_deadline)))
 
     # DB probe could not answer: measure the whole handoff fallback (import +
     # get_handoff_state). Cannot preempt an in-process import, so over-budget

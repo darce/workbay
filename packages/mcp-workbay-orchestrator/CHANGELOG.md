@@ -3,6 +3,55 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.76] — 2026-12-30
+
+### Added
+- Added `workbay lane status --next-step`, which names the next step of each lane, or the fact that is missing when it cannot tell.
+- Added `python -m workbay_orchestrator_mcp.orchestration.state_transfer`, which takes, verifies and restores a consistent copy of the state of a repository, and `python -m workbay_orchestrator_mcp.orchestration.state_backup`, which keeps a chosen number of verified copies.
+- Added the command `python -m workbay_orchestrator_mcp.orchestration.orchestrator_service install`, which sets up the orchestrator of one repository on a Linux build host as a user service that only observes, with a timer that backs up its state, and whose counterpart `remove` takes both away and keeps the backups.
+- Added the option `--timeout-seconds` to `mcp-workbay-orchestrator remote-sandbox-reap`.
+- Removed old worker records, probe records and leftovers of finished passes from the state folder at the start of a pass, and kept everything whose owner is not proven to be finished.
+- Added optional settings (`WORKBAY_A2A_CONTROL_CONFIG`) that reserve one worker slot for each remote start over the A2A protocol, which stay off until they are set.
+
+### Changed
+- Held each lane of a wave to its reviewers and its own files, gave Git up to five minutes to fetch a wave, and named the failing step with its output but without secrets.
+- Prepared the start of a remote job outside the lock of the job ledger, with a time limit that fits the work, so several lanes can start at the same time.
+- Read only the pass records of the lanes in question instead of every record in the state folder.
+- Refused in `make lane-land` to land content that the control-path check holds for a trusted review, until its official release or a typed acceptance by the operator is recorded.
+- Reported why a landed sandbox on the build host is kept, instead of only that it is kept.
+- Refused pipes and oversized files at once when job, pass and review records are read, so one damaged record no longer hangs a command.
+- Synchronized `workbay-system>=0.4.73`, `mcp-workbay-handoff>=0.3.72` and `workbay-protocol>=0.3.46` floors and `remote_agent.sh` boundary runtime `0.3.76` for WorkBay `v0.2.11`.
+
+### Fixed
+- Kept a wave running when a worker fails before its branch exists, and let a repeated wave take over a lane that was only planned.
+- Published the branches of a wave all together or not at all, and reported why the build host refused them.
+- Deleted clean checkouts of a wave once their work is kept in the repository of the wave.
+- Accepted a reviewed branch whose commits were made by hand when the records prove that it is newer than the review ledger.
+- Recorded a finished merge review from its frozen receipt when the branch has moved on, so its result is no longer lost.
+- Allowed the reconciliation of the review ledger to give a review round back when its start was put off before the reviewer ran.
+- Settled a remote job that was claimed but never reached the build host, which held its lane until now.
+- Gave the round back when the build host put a start off or its start check ran out of time before the model ran, collected such a run instead of holding it, let the lane start again afterwards, and allowed the check 60 seconds instead of 20.
+- Kept the returned patch when a collected result is refused for a change to a protected path.
+- Kept a finished round when the checkout of the lane is busy, and collected it later.
+- Closed lanes that a stopped worker had left blocked when they hold no work, and reported them once when they do.
+- Stopped an unfinished clean-up on the build host from holding a lane without work or its checkout.
+- Stopped a dry run of the orchestrator from taking up remote jobs, removing old quarantine entries, writing landing notes to lane records or a clean-up heartbeat, and ending by itself when it finds nothing to do.
+- Kept the JSON notes of a lane readable when the orchestrator writes a landing tip or a refusal into them.
+- Let the orchestrator find the only task manifest of a repository again when it starts without `--task-ref`.
+- Kept a checkout that a hold or a live pass still needs when an interrupted clean-up is resumed.
+- Stopped a background clean-up whose checkout was deleted, so it no longer creates the deleted folder again.
+- Made the clean-up of merged lanes complete in large repositories, where its scan reached its time limit before.
+- Kept the reason for holding a sandbox when the clean-up of the build host reaches its time limit.
+- Saved the unfinished work of a failed or lost wave job in the bare repository of the build host when it is collected, and added `python -m workbay_orchestrator_mcp.orchestration.wave_salvage retire`, which deletes the checkouts of a finished wave only after their work is saved and written to disk.
+
+### Known limits
+- A branch still has three free rounds of each review kind by default, and a journal for interrupted clean-ups and stopping all lanes of one scope together are not part of this release.
+- A review start that ends before the reviewer runs because the package cache of the build host was cleaned at that moment still uses one round.
+- The check for held content runs in `make lane-land` only, and does not see an edited copy of held content on another lane.
+- Records of finished clean-ups on the build host are ticked off only when the orchestrator daemon starts without `--dry-run`.
+- While the orchestrator service is installed, every other run of the orchestrator daemon on the same state folder is refused, so use `remove` before a live run.
+- Name the task with `--task` when the repository has several task manifests, because `install` does not check that the service finds one.
+
 ## [0.3.75] — 2026-12-25
 
 ### Added

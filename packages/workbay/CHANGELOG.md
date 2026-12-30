@@ -3,6 +3,11 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.3.131] — 2026-12-30
+
+### Changed
+- Synchronized final WorkBay `v0.2.11` stack anchor pins (`workbay-protocol==0.3.47`, `mcp-workbay-handoff==0.3.72`, `mcp-workbay-orchestrator==0.3.76`, `workbay-bootstrap==0.4.68`, `workbay-system==0.4.73`).
+
 ## [0.3.129] — 2026-12-25
 
 ### Added

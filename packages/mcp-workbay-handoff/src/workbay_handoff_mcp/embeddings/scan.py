@@ -194,12 +194,13 @@ def iter_concept_vector_chunks(
     import numpy as np
 
     from . import store
+    from .model_pin import EMBEDDING_DIM
+    from .vector_codec import decode_int8_rows, deserialize_vector
 
     if chunk < 1:
         raise ValueError(f"chunk must be >= 1, got {chunk}")
-    decoder = (
-        decode if decode is not None else (lambda blob, stored_dim: store.deserialize_vector(blob, dim=stored_dim))
-    )
+    decoder = store.deserialize_vector if decode is None else decode
+    batch_int8 = decoder is deserialize_vector
     predicates = ["c.model_id = ?", reclaim_exclusion_sql(conn), *where_sql]
     sql = (
         "SELECT c.entity_kind, c.entity_id, c.task_ref, c.vector, c.model_id, c.text_hash, c.dim"
@@ -227,6 +228,8 @@ def iter_concept_vector_chunks(
                 check_cancelled(cancel)
                 owned_cache = store.prefetch_owned_vector_blobs(conn, intern_keys, expected_dim=dim)
             keys: list[tuple[str, str, str, str]] = []
+            compact_rows: list[int] = []
+            compact_payloads: list[bytes] = []
             matrix = np.empty((len(rows), dim), dtype=np.float32)
             for row in rows:
                 entity_kind = str(row[0])
@@ -243,11 +246,19 @@ def iter_concept_vector_chunks(
                 blob = store.resolve_vector_blob(conn, row[3], str(row[5]), row_model_id, owned_cache=owned_cache)
                 if not blob:
                     continue
-                vec = decoder(blob, stored_dim)
-                if vec.shape[0] != dim:
-                    continue
-                matrix[len(keys)] = vec
+                if batch_int8 and len(blob) == (EMBEDDING_DIM if stored_dim is None else stored_dim):
+                    if len(blob) != dim:
+                        continue
+                    compact_rows.append(len(keys))
+                    compact_payloads.append(blob)
+                else:
+                    vec = decoder(blob, stored_dim)
+                    if vec.shape[0] != dim:
+                        continue
+                    matrix[len(keys)] = vec
                 keys.append((entity_kind, entity_id, str(row[2]), row_model_id))
+            if compact_rows:
+                matrix[compact_rows] = decode_int8_rows(compact_payloads, dim)
             yield ConceptVectorChunk(keys=tuple(keys), matrix=matrix[: len(keys)], rows_seen=len(rows))
     finally:
         cursor.close()

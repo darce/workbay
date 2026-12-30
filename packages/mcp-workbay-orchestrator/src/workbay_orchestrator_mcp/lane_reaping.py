@@ -14,6 +14,7 @@ import os
 import random
 import re
 import selectors
+import shlex
 import shutil
 import signal
 import socket
@@ -35,6 +36,7 @@ from typing import Any, Literal, TypeVar, cast
 
 from workbay_handoff_mcp import lane_archival, lanes_custody
 from workbay_handoff_mcp.enums import LaneStatus
+from workbay_handoff_mcp.lane_notes import merge_lane_notes, notes_envelope
 from workbay_handoff_mcp.lane_status_edges import LANE_STATUS_EDGES
 from workbay_handoff_mcp.runtime import RuntimeNotConfiguredError
 from workbay_handoff_mcp.shared_primitives import LIVE_ACTIVE_STATUSES
@@ -384,7 +386,18 @@ def format_blocked_lane_aging_line(entry: Mapping[str, object]) -> str:
     blocker_text = str(blocker).replace("\n", " ").strip()
     if len(blocker_text) > 120:
         blocker_text = blocker_text[:117] + "..."
-    return f"  ⚠ {lane_id}  task={task_ref}  age={age}  blocker: {blocker_text}"
+    action = entry.get("blocked_lane_action")
+    if action == "close_failed":
+        error = str(entry.get("error", blocker_text)).replace("\n", " ")
+        return f"  {action} {lane_id}  task={task_ref}  age={age}  {error}"
+    if action in {"would_fail", "holds_work", "failed", "ambiguous_custody"}:
+        description = str(entry.get("finding_description", blocker_text)).replace("\n", " ")
+        return f"  {action} {lane_id}  task={task_ref}  age={age}  {description}"
+    line = f"  ⚠ {lane_id}  task={task_ref}  age={age}  blocker: {blocker_text}"
+    reason = entry.get("reason")
+    if isinstance(reason, str) and reason.startswith("blocked_lane_pass_"):
+        line += f"  reason: {reason}"
+    return line
 
 
 def collect_blocked_lane_aging_entries(
@@ -740,6 +753,7 @@ _REACHABLE_BLOBS_TTL_S = 120.0
 _REACHABLE_BLOBS_CACHE_MAX_ROOTS = 4
 _RECLAIM_TIMEOUT_RETURN_CODE = 124
 _RECLAIM_DETAIL_CAP = 4096
+_NO_WORK_AUTHORITY_REFUSAL_PREFIX = "no_work_authority_refused:"
 _RECLAIM_MUTATION_GRACE_ENV = "WORKBAY_RECLAIM_TERMINATION_GRACE_S"
 _RECLAIM_MUTATION_GRACE_DEFAULT_S = 5.0
 _RECLAIM_MUTATION_GRACE_MAX_S = 30.0
@@ -909,6 +923,7 @@ def _run_reclaim_command(
     stdin_text: str | None = None,
     mutating: bool | None = None,
     env: Mapping[str, str] | None = None,
+    no_work_probe: Callable[[], tuple[str, str]] | None = None,
 ) -> subprocess.CompletedProcess[str] | None:
     """Run a probe/removal command. ``None`` means the command could not run.
 
@@ -924,6 +939,15 @@ def _run_reclaim_command(
     if mutating is None:
         mutating = _is_reclaim_git_mutation(command)
     if mutating:
+        def mutate() -> subprocess.CompletedProcess[str] | None:
+            if no_work_probe is not None:
+                refusal, detail = no_work_probe()
+                if refusal:
+                    return subprocess.CompletedProcess(
+                        command, 1, stdout="", stderr=f"{_NO_WORK_AUTHORITY_REFUSAL_PREFIX}{refusal}:{detail}"
+                    )
+            return _run_reclaim_mutation(command, timeout=timeout, stdin_text=stdin_text, env=env)
+
         checkout: Path | None = None
         # Tombstone removal also reaches this boundary, after its own final
         # checks. Its candidate root may have moved since the original grant.
@@ -945,8 +969,8 @@ def _run_reclaim_command(
             with _worktree_retirement_guard(checkout, inherit=True) as refusal:
                 if refusal:
                     return subprocess.CompletedProcess(command, 1, stdout="", stderr=refusal)
-                return _run_reclaim_mutation(command, timeout=timeout, stdin_text=stdin_text, env=env)
-        return _run_reclaim_mutation(command, timeout=timeout, stdin_text=stdin_text, env=env)
+                return mutate()
+        return mutate()
     try:
         return subprocess.run(  # noqa: S603 — fixed argv, no shell
             command,
@@ -1990,9 +2014,12 @@ def _probe_worktree_merged(
     return (True, "branch_and_worktree_head_merged")
 
 
-def _probe_worktree_clean(worktree_path: str) -> tuple[bool | None, str]:
+def _probe_worktree_clean(worktree_path: str, *, read_only: bool = False) -> tuple[bool | None, str]:
     """``git status --porcelain`` empty? ``None`` when the status could not run."""
-    proc = _run_reclaim_command(["git", "-C", worktree_path, "status", "--porcelain"])
+    argv = ["git", "-C", worktree_path]
+    if read_only:
+        argv.append("--no-optional-locks")
+    proc = _run_reclaim_command([*argv, "status", "--porcelain"])
     if proc is None or proc.returncode != 0:
         return (None, "status_probe_failed")
     porcelain = (proc.stdout or "").strip()
@@ -3689,7 +3716,7 @@ _RECLAIM_BOOTSTRAP_INTEGRATION: contextvars.ContextVar[tuple[Path, str] | None] 
 )
 
 
-def _probe_worktree_ignored(worktree_path: str) -> tuple[bool | None, str]:
+def _probe_worktree_ignored(worktree_path: str, *, harvest_audit: bool = True) -> tuple[bool | None, str]:
     """Refuse only potentially-unique ignored content, with default-deny.
 
     ``git ls-files`` is used instead of collapsed ``status --ignored`` output
@@ -3719,7 +3746,8 @@ def _probe_worktree_ignored(worktree_path: str) -> tuple[bool | None, str]:
     # classification; a worktree that cannot name its primary keeps blocking.
     primary_root = identity.primary_root if identity is not None else _primary_worktree_root(worktree_path)
     harvested = (
-        _harvest_sole_copy_audit_trails(worktree_path, primary_root) if primary_root is not None else frozenset()
+        _harvest_sole_copy_audit_trails(worktree_path, primary_root)
+        if harvest_audit and primary_root is not None else frozenset()
     )
     verdict = nested_verdict or _classification_verdict(
         ignored, managed_roots, identity, worktree_path, harvested=harvested
@@ -4119,10 +4147,18 @@ def _reaping_close_window_barrier() -> None:
         return
 
 
+_UNOBSERVED_WORKER_LOCK = object()
+
+
+def _worker_lock_stamp(stamp: os.stat_result) -> tuple[int, int, int, int]:
+    return (stamp.st_dev, stamp.st_ino, stamp.st_mtime_ns, stamp.st_size)
+
+
 def _acquire_lane_worker_lock(
     lane_id: str,
     *,
     claim: str = _REAP_CLAIM_KIND,
+    expected_snapshot: object = _UNOBSERVED_WORKER_LOCK,
 ) -> tuple[Any | None, str]:
     """Exclusive non-blocking flock of the lane's existing worker lock."""
     _assert_no_reaper_write_lock(reason="fcntl.flock")
@@ -4130,28 +4166,45 @@ def _acquire_lane_worker_lock(
     if path is None:
         return (None, "worker_lock_path_unresolved")
     handle = None
+    claim_started = False
     try:
         handle = try_acquire_worker_lock(path)
         if handle is None:
             return (None, "worker_lock_held")
+        if expected_snapshot is not _UNOBSERVED_WORKER_LOCK:
+            stamp = os.fstat(handle.fileno())
+            changed = stamp.st_size != 0 if expected_snapshot is None else _worker_lock_stamp(stamp) != expected_snapshot
+            if changed:
+                return (None, "worker_lock_changed")
+        claim_started = True
         _write_lock_claim_payload(handle, claim=claim)
-        return (handle, "")
+        claimed_handle, handle = handle, None
+        return (claimed_handle, "")
     except OSError as exc:
-        if handle is not None:
-            release_worker_lock(handle)
         return (None, f"worker_lock_unavailable:{exc}"[:_RECLAIM_DETAIL_CAP])
-    except BaseException:
+    finally:
         if handle is not None:
-            release_worker_lock(handle)
-        raise
+            if claim_started:
+                release_worker_lock(handle)
+            else:
+                # A declined claim must leave the newly observed lease intact.
+                with suppress(OSError):
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                with suppress(OSError):
+                    handle.close()
 
 
-def _try_row_reaping_claim(lane_id: object) -> tuple[Any | None, str]:
+def _try_row_reaping_claim(
+    lane_id: object, expected_snapshot: object = _UNOBSERVED_WORKER_LOCK
+) -> tuple[Any | None, str]:
     """Acquire the durable reaping claim and park at the test barrier on success."""
     lane_key = _normalize_optional_text(lane_id)
     if lane_key is None:
         return (None, "lane_id_missing")
-    handle, detail = _acquire_lane_worker_lock(lane_key)
+    if expected_snapshot is _UNOBSERVED_WORKER_LOCK:
+        handle, detail = _acquire_lane_worker_lock(lane_key)
+    else:
+        handle, detail = _acquire_lane_worker_lock(lane_key, expected_snapshot=expected_snapshot)
     if handle is not None:
         _reaping_claim_barrier()
     return (handle, detail)
@@ -4171,7 +4224,7 @@ def _release_lane_worker_lock(handle: Any) -> None:
 
 def _is_peer_held_reaping_claim(claim_detail: str) -> bool:
     """True when a live peer owns the flock — retryable contention, not an OS fault."""
-    return claim_detail == "worker_lock_held"
+    return claim_detail in {"worker_lock_held", "worker_lock_changed"}
 
 
 def _persist_structural_reaping_blocker(
@@ -5527,7 +5580,7 @@ def _hold_reclaim_refs(root: Path, refs: Mapping[str, str]) -> Iterator[bool]:
 
     with ExitStack() as cleanup:
         try:
-            command = ["git", "-C", str(root), "update-ref", "--stdin"]
+            command = ["git", "-C", str(root), "-c", "core.hooksPath=/dev/null", "update-ref", "--stdin"]
             process = subprocess.Popen(  # noqa: S603 - fixed Git argv for a verify-only transaction
                 command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
             )
@@ -5984,6 +6037,7 @@ def _remove_lane_worktree_unreleased(
     review: dict[str, object] | None = None,
     incarnation: Mapping[str, object] | None = None,
     landing_intent_id: str | None = None,
+    no_work_probe: Callable[[], tuple[str, str]] | None = None,
 ) -> tuple[bool, str]:
     """Remove a linked worktree with Git's SAFE dirty-tree check.
 
@@ -6017,6 +6071,8 @@ def _remove_lane_worktree_unreleased(
                 return (False, "authority_mismatch")
             expected_tip = authority["authorized_tip"]
     if expected_tip is not None:
+        if no_work_probe is not None:
+            return (False, f"{_NO_WORK_AUTHORITY_REFUSAL_PREFIX}refused_cycle_mismatch:close authority changed")
         from .orchestration.worktree_tombstone import retire_worktree  # noqa: PLC0415
 
         if not lane_id or not task_ref:
@@ -6073,7 +6129,12 @@ def _remove_lane_worktree_unreleased(
             _remove_intent(intent_path)
         return (False, changed_detail)
     # An interruption, including the hook watchdog, leaves the intent for the next sweep.
-    proc = _run_reclaim_command(argv, env=env) if runner is None else runner(argv)
+    if runner is None:
+        proc = _run_reclaim_command(argv, env=env, **({"no_work_probe": no_work_probe} if no_work_probe is not None else {}))
+    else:
+        if no_work_probe is not None:
+            return (False, f"{_NO_WORK_AUTHORITY_REFUSAL_PREFIX}refused_pass_authority_unknown:unfenced removal runner")
+        proc = runner(argv)
     if intent_path is not None:
         settle = _settle_registry_removal_intent_locked if landing_lock_held else _settle_registry_removal_intent
         settled, settle_detail = settle(intent_path, intent)
@@ -6099,6 +6160,7 @@ def _remove_interrupted_lane_worktree(
     lane_id: str | None = None,
     task_ref: str | None = None,
     landing_lock_held: bool = False,
+    no_work_probe: Callable[[], tuple[str, str]] | None = None,
 ) -> tuple[bool, str]:
     """Restore an interrupted removal's absent tracked paths, then remove safely.
 
@@ -6124,6 +6186,10 @@ def _remove_interrupted_lane_worktree(
 
     deleted_paths = getattr(deleted, "stdout", "") or ""
     if deleted_paths:
+        if no_work_probe is not None:
+            refusal, detail = no_work_probe()
+            if refusal:
+                return (False, f"{_NO_WORK_AUTHORITY_REFUSAL_PREFIX}{refusal}:{detail}")
         restored = _run_reclaim_command(
             ["git", "-C", str(worktree_path), "checkout-index", "-q", "-z", "--stdin"],
             stdin_text=deleted_paths,
@@ -6153,9 +6219,10 @@ def _remove_interrupted_lane_worktree(
         lane_id=lane_id,
         task_ref=task_ref,
         **({"landing_lock_held": True} if landing_lock_held else {}),
+        **({"no_work_probe": no_work_probe} if no_work_probe is not None else {}),
     )
     if not removed:
-        if remove_detail.startswith("primary_copy_changed:"):
+        if remove_detail.startswith(("primary_copy_changed:", _NO_WORK_AUTHORITY_REFUSAL_PREFIX)):
             return (False, remove_detail)
         detail = f"interrupted_removal_remove_failed:{remove_detail}"[:_RECLAIM_DETAIL_CAP]
         return (False, _with_fence_release_detail(detail, remove_detail))
@@ -6577,6 +6644,7 @@ def _under_claim_worktree_reclaim_guards(
     lane_id: str | None = None,
     owner_probe: Callable[[object], tuple[str, str]] | None = None,
     require_clean: bool = False,
+    read_only: bool = False,
 ) -> tuple[str | None, str]:
     """Under-claim guards shared by every worktree reclaim actuator (REF-26).
 
@@ -6635,7 +6703,7 @@ def _under_claim_worktree_reclaim_guards(
         if heartbeat_blocks:
             return ("refused_session_live", heartbeat_detail)
 
-        clean, clean_detail = _probe_worktree_clean(path)
+        clean, clean_detail = _probe_worktree_clean(path, **({"read_only": True} if read_only else {}))
         if clean is None:
             return ("refused_status_unknown", clean_detail)
         interrupted_removal = False
@@ -6644,7 +6712,7 @@ def _under_claim_worktree_reclaim_guards(
                 return _dirty_refusal_outcome(root, path, clean_detail)
             interrupted_removal = True
 
-        ignored_ok, ignored_detail = _probe_worktree_ignored(path)
+        ignored_ok, ignored_detail = _probe_worktree_ignored(path, **({"harvest_audit": False} if read_only else {}))
         if ignored_ok is None:
             if ignored_detail == "ignored_probe_timeout":
                 return ("refused_ignored_timeout", ignored_detail)
@@ -6799,35 +6867,241 @@ def _no_work_incarnation_fence(
     return (None, "pass_started_in_worktree_incarnation")
 
 
+def _no_work_custody_records(directory: Path, *, deadline: float) -> Iterator[tuple[Path, dict[str, Any]]]:
+    """Read one atomic-record inventory without taking a publisher's locks."""
+    from .orchestration.invocation_disposition import _directory, _identity, read_record  # noqa: PLC0415
+
+    with ExitStack() as stack:
+        try:
+            fd = stack.enter_context(_directory(directory))
+        except FileNotFoundError:
+            return
+        before = _identity(os.fstat(fd))
+        for name in os.listdir(fd):
+            if time.monotonic() >= deadline:
+                raise TimeoutError("no-work custody scan deadline exceeded")
+            if name.endswith(".json"):
+                path = directory / name
+                record, _ = read_record(path)
+                yield path, record
+        if before != _identity(os.fstat(fd)) or before != _identity(directory.lstat()):
+            raise ValueError("no-work custody inventory changed")
+
+
+def _job_never_reached_send(job: Mapping[str, object], *, pass_ended: bool) -> bool:
+    """True when nothing of this job is or can come to be on the VM, so its lane is owed nothing.
+
+    The closed submit states are the ones the state machine registry lists, whoever wrote the
+    record and whether or not a replay completed it. An ``ambiguous`` submit, a job with a unit and
+    an unclaimed intent of a pass that may still claim it stay owed ([AGT-10]). A later retry of a
+    refused submit is a new start, which the publication lease of the caller excludes.
+    """
+    from .orchestration.state_machine_oversight import _UNSENT_SUBMIT_KINDS  # noqa: PLC0415
+
+    stage, submit_state = job.get("stage"), job.get("submit_state")
+    if job.get("unit") is not None or not isinstance(submit_state, str):
+        return False
+    if stage == "intent" and submit_state == "before_send":
+        return pass_ended
+    return stage in ("intent", "done", "completed") and submit_state in _UNSENT_SUBMIT_KINDS
+
+
+def _no_work_remote_custody_refusal(
+    *,
+    state_dir: Path,
+    task_ref: str,
+    lane_id: str,
+    passes: Mapping[str, dict[str, Any]],
+) -> str:
+    """Prove all jobs and adoption obligations for this lane are settled.
+
+    Only what a delivery still owes this lane holds it: a job that may run, a result
+    that is not applied, an open local cleanup or a custody hold. The cleanup of the
+    finished job's files on the VM is owed to the VM. It needs neither the lane nor its
+    worktree and its replay goes on after both are gone, so it never holds them.
+
+    The lane publication EX excludes new native pass authority. Collection
+    creation also shares the Git admin retirement guard. Read job/adoption
+    receipts here without acquiring their writer locks (collectors can need
+    lane SH), including older attempts whose pass has since been rewritten.
+    """
+    from .orchestration import remote_job_reconcile as reconcile  # noqa: PLC0415
+    from .orchestration.invocation_disposition import read_record  # noqa: PLC0415
+    from .orchestration.lane_lifecycle_contracts import JOB_ID_RE, job_id_for  # noqa: PLC0415
+    from .orchestration.remote_job_ledger import (  # noqa: PLC0415
+        RemoteJobLedger,
+        is_adapter_custody_job,
+        legacy_attached_record,
+    )
+    from .orchestration.state_reclaimer_n3 import _deferred_job_ids  # noqa: PLC0415
+
+    unknown = "refused_pass_authority_unknown"
+    held = "refused_pass_custody_held"
+    pending = "refused_adoption_pending"
+    deadline = time.monotonic() + _RECLAIM_PROBE_TIMEOUT_S
+    if (sweep_deadline := _REGISTRY_REAP_DEADLINE.get()) is not None:
+        deadline = min(deadline, sweep_deadline)
+    ledger = RemoteJobLedger(state_dir / "remote-jobs")
+    references: dict[str, str] = {}
+    detached_ids: set[str] = set()
+    for pass_id, payload in passes.items():
+        detached = [payload[key] for key in ("detached_checkpoint", "detached_collection") if payload.get(key) is not None]
+        if any(not isinstance(source, Mapping) or not source.get("job_id") for source in detached):
+            return unknown
+        for source in (payload, payload.get("result"), *detached):
+            if not isinstance(source, Mapping) or source.get("job_id") is None:
+                continue
+            job_id = source["job_id"]
+            if not isinstance(job_id, str) or not JOB_ID_RE.fullmatch(job_id):
+                return unknown
+            if references.setdefault(job_id, pass_id) != pass_id:
+                return unknown
+            if "attempt" in source and (
+                type(source["attempt"]) is not int or source["attempt"] < 0
+                or job_id_for(task_ref, lane_id, pass_id, source["attempt"]) != job_id
+            ):
+                return unknown
+
+        # The pass reserves its id before intent. Only detached receipts prove a ledger write.
+        detached_ids.update(source["job_id"] for source in detached)
+
+    jobs: dict[str, tuple[str, int, dict[str, Any]]] = {}
+    unsent: set[str] = set()
+    for path, job in _no_work_custody_records(ledger.ledger_dir, deadline=deadline):
+        spec = job.get("spec")
+        if not isinstance(spec, dict):
+            return unknown
+        pair = (spec.get("task_ref"), spec.get("lane_id"))
+        if not all(isinstance(part, str) and part for part in pair):
+            return unknown
+        pass_id = spec.get("pass_id")
+        if pair != (task_ref, lane_id) and pass_id not in passes and path.stem not in references:
+            continue
+        identity = reconcile._spec_identity(job)
+        if identity is None or pair != (task_ref, lane_id):
+            return unknown
+        job_id, pass_id, attempt = identity
+        if (
+            job_id != path.stem or job_id_for(task_ref, lane_id, pass_id, attempt) != job_id
+            or references.get(job_id, pass_id) != pass_id
+        ):
+            return unknown
+        result = job.get("result")
+        if (reconcile._custody_is_held(job, spec, result if isinstance(result, Mapping) else {})
+                or job.get("quarantined") or job.get("quarantine")):
+            return held
+        if _job_never_reached_send(job, pass_ended=pass_id in passes):
+            unsent.add(job_id)
+        elif not reconcile._ledger_ready_for_cleanup(job):
+            return "refused_remote_job_pending"
+        rescue = job.get("rescue")
+        if rescue is not None and (
+            not isinstance(rescue, Mapping)
+            # A partial capture left files behind that exist only on the VM.
+            or rescue.get("partial") is not False or job.get("rescue_confirmed") is not True
+        ):
+            return held
+        jobs[job_id] = (pass_id, attempt, job)
+
+    if detached_ids - jobs.keys():
+        return unknown
+    try:
+        deferrals, _ = read_record(ledger.deferrals_path)
+    except FileNotFoundError:
+        deferrals = {}
+    deferred, malformed = _deferred_job_ids(deferrals)
+    if malformed:
+        return unknown
+    if jobs.keys() & deferred:
+        return "refused_remote_job_pending"
+
+    adopted: set[str] = set()
+    for path, hint in _no_work_custody_records(ledger.state_dir / "adoptions", deadline=deadline):
+        job_id, pass_id, attempt = hint.get("job_id"), hint.get("pass_id"), hint.get("attempt")
+        if (
+            not isinstance(job_id, str) or not JOB_ID_RE.fullmatch(job_id) or job_id != path.stem
+            or not isinstance(pass_id, str) or not pass_id or type(attempt) is not int or attempt < 0
+        ):
+            return unknown
+        if job_id not in jobs and pass_id not in passes and job_id_for(task_ref, lane_id, pass_id, attempt) != job_id:
+            continue
+        if job_id not in jobs or jobs[job_id][:2] != (pass_id, attempt):
+            return unknown
+        adoption = reconcile._read_adoption_strict(path, job_id, pass_id, attempt)
+        if not adoption:
+            return unknown
+        if reconcile._custody_is_held(adoption):
+            return held
+        if adoption.get("claim") is not None:
+            return pending
+        if job_id not in unsent and adoption.get("applied") is not True:
+            return pending
+        if "pending_cleanup" in adoption:
+            cleanup = adoption["pending_cleanup"]
+            if (
+                not isinstance(cleanup, Mapping) or not reconcile._fence_matches(cleanup, job_id, attempt)
+                or cleanup.get("pass_id") != pass_id
+            ):
+                return unknown
+            if (
+                reconcile._custody_is_held(cleanup)
+                or cleanup.get("local_done") is not True
+            ):
+                return pending
+        elif (
+            job_id not in unsent
+            and adoption.get("collection_bound") is not None and adoption["collection_bound"] is not False
+        ):
+            return pending
+        adopted.add(job_id)
+    for job_id in jobs.keys() - adopted:
+        job = jobs[job_id][2]
+        if not (job_id in unsent or is_adapter_custody_job(job) or legacy_attached_record(job)):
+            # Native delivery registers its adoption before send. A completed
+            # job without that receipt is not evidence that collection ended.
+            return unknown
+    return ""
+
+
 def _fresh_no_work_pass_authority(*, state_dir: Path, task_ref: str, lane_id: str) -> tuple[dict[str, Any] | None, str]:
     """Read every durable pass under lane EX; a caller snapshot is never authority."""
     from .orchestration.offload_pass import (  # noqa: PLC0415
-        _TERMINAL_NON_DONE_PASS_STATUSES,
         _latest_pass_payload,
+        read_pass_state,
     )
     from .orchestration.offload_pass_index import lane_pass_records  # noqa: PLC0415
-    from .orchestration.pass_terminality import pass_outcome_is_terminal  # noqa: PLC0415
+    from .orchestration.pass_terminality import pass_has_ended  # noqa: PLC0415
+    from .orchestration.remote_job_reconcile import _custody_is_held  # noqa: PLC0415
 
     try:
         indexed = lane_pass_records(state_dir, task_ref=task_ref, lane_id=lane_id, index_lock_timeout_seconds=1.0)
-        if not indexed.sources_complete or not indexed.records:
+        if (
+            indexed.status != "ok" or not indexed.sources_complete
+            or indexed.doubtful_pass_ids or indexed.doubt_reasons or not indexed.records
+        ):
             return (None, "refused_pass_authority_unknown")
+        passes: dict[str, dict[str, Any]] = {}
         for record in indexed.records:
-            payload = record.payload
+            # The strict source reader also projects an administrative custody
+            # fence, which is absent from the raw pass/index payload.
+            payload = read_pass_state(state_dir, record.pass_id, strict=True)
             if (
                 not isinstance(payload, dict)
                 or payload.get("task_ref") != task_ref
                 or payload.get("lane_id") != lane_id
+                or payload.get("pass_id", record.pass_id) != record.pass_id
             ):
                 return (None, "refused_pass_authority_unknown")
-            status = payload.get("status")
             result = payload.get("result")
-            if status == "done":
-                outcome = result.get("outcome") if isinstance(result, Mapping) else None
-                if not isinstance(outcome, str) or not pass_outcome_is_terminal(outcome):
-                    return (None, "refused_pass_not_terminal")
-            elif not isinstance(status, str) or status not in _TERMINAL_NON_DONE_PASS_STATUSES:
+            if _custody_is_held(payload, result if isinstance(result, Mapping) else {}):
+                return (None, "refused_pass_custody_held")
+            if payload != record.payload:
+                return (None, "refused_pass_authority_unknown")
+            if not pass_has_ended(payload):
                 return (None, "refused_pass_not_terminal")
+            passes[record.pass_id] = payload
+        if refusal := _no_work_remote_custody_refusal(state_dir=state_dir, task_ref=task_ref, lane_id=lane_id, passes=passes):
+            return (None, refusal)
         latest = _latest_pass_payload(indexed.records)
         if latest is None:
             return (None, "refused_pass_authority_unknown")
@@ -6896,8 +7170,14 @@ def _no_work_release_row_cas(
             if current.get("status") not in {"active", "blocked", "planned"}:
                 return (False, "refused_lane_status")
             observed = current.get("reclaim_fence")
-            if observed is not None and not _no_work_holder_matches(current, str(observed), held):
+            if observed != row.get("reclaim_fence"):
                 return (False, "reclaim_fence_held")
+            if observed is not None:
+                if not _no_work_holder_matches(current, str(observed), held):
+                    return (False, "reclaim_fence_held")
+                # The inode claim proves sole recovery custody. Keep the
+                # original durable intent until the recovery actually settles.
+                return (True, "") if observed == holder_json else (False, "reclaim_fence_held")
             updated = conn.execute(
                 "UPDATE worktree_lanes SET reclaim_fence=? "
                 "WHERE id=? AND cycle_epoch=? AND worktree_path=? AND branch=? AND reclaim_fence IS ?",
@@ -6917,7 +7197,8 @@ def _no_work_release_row_cas(
 
 
 def _run_under_no_work_fence(
-    *, row: Mapping[str, object], binding: Mapping[str, object], actuator: Callable[[], tuple[str, str]]
+    *, row: Mapping[str, object], binding: Mapping[str, object], actuator: Callable[[], tuple[str, str]],
+    finalize_probe: Callable[[], tuple[str, str]],
 ) -> tuple[str, str]:
     """Use retireid17's inode custody and release proof for a no-work cycle."""
     _assert_no_reaper_write_lock(reason="fcntl.flock")
@@ -6930,7 +7211,8 @@ def _run_under_no_work_fence(
         return (refusal, "fence lock unavailable")
     fds_token = _ACTIVE_RECLAIM_FENCE_LOCK_FDS.set((*_ACTIVE_RECLAIM_FENCE_LOCK_FDS.get(), held.descriptor))
     thread_token = _ACTIVE_RECLAIM_FENCE_THREAD.set(threading.get_ident())
-    holder_json = json.dumps(
+    original_fence = row.get("reclaim_fence")
+    holder_json = str(original_fence) if original_fence is not None else json.dumps(
         {
             "token": uuid.uuid4().hex,
             "pid": os.getpid(),
@@ -6965,19 +7247,25 @@ def _run_under_no_work_fence(
         _ACTIVE_RECLAIM_FENCE_LOCK_FDS.reset(fds_token)
         _close_reclaim_fence_lock(held.descriptor)
         if claimed:
-            release = _release_reclaim_fence(
-                row_id=int(binding["row_id"]),
-                holder_json=holder_json,
-                lane_id=str(row["lane_id"]),
-                held=held,
-                no_work_epoch=int(binding["cycle_epoch"])
-                if error is None and result[0] in {"released_no_work", "already_released"}
-                else None,
-            )
+            complete = error is None and result[0] in {"released_no_work", "already_released"}
+            if not complete and (original_fence is not None or not os.path.lexists(str(row["worktree_path"]))):
+                release = "release_failed"
+            else:
+                release = _release_reclaim_fence(
+                    row_id=int(binding["row_id"]),
+                    holder_json=holder_json,
+                    lane_id=str(row["lane_id"]),
+                    held=held,
+                    no_work_epoch=int(binding["cycle_epoch"]) if complete else None,
+                    no_work_probe=finalize_probe if complete else None,
+                )
             if error is not None:
                 _attach_reclaim_fence_release(error, release)
     if release.startswith("illegal_transition:"):
         return ("illegal_transition", release)
+    if release.startswith(_NO_WORK_AUTHORITY_REFUSAL_PREFIX):
+        _, refusal, detail = release.split(":", 2)
+        return (refusal, f"{detail};{_REAP_FENCE_RELEASE_DETAIL}release_failed")
     return (result[0], f"{result[1]};{_REAP_FENCE_RELEASE_DETAIL}{release}")
 
 
@@ -7001,7 +7289,7 @@ def release_no_work_lane_worktree(
     root = Path(repo_root)
     if path is None or lane_id is None or task_ref is None or branch is None:
         return ("refused_lane_identity_unknown", "lane row identity is incomplete")
-    if not Path(path).exists():
+    if not os.path.lexists(path):
         # Step (0) has no destructive effect and needs no lifecycle permission.
         # Consult the durable row rather than a caller's stale planned snapshot.
         try:
@@ -7020,7 +7308,18 @@ def release_no_work_lane_worktree(
                 if absent.get("status") == "planned"
                 else ("refused_worktree_missing", "recorded worktree is absent")
             )
-    claim_handle, claim_detail = _try_row_reaping_claim(lane_id)
+    lock_path = _lane_worker_lock_path(lane_id)
+    if lock_path is None:
+        return ("refused_lock_unavailable", "worker_lock_path_unresolved")
+    lock_snapshot, lock_refusal = _blocked_lane_lock_snapshot(lock_path, now=time.time())
+    if lock_refusal:
+        return (
+            "refused_lock_held"
+            if lock_refusal in {"worker_lock_held", "worker_lease_unexpired"}
+            else "refused_lock_unavailable",
+            lock_refusal,
+        )
+    claim_handle, claim_detail = _try_row_reaping_claim(lane_id, lock_snapshot)
     if claim_handle is None:
         return (
             "refused_lock_held" if _is_peer_held_reaping_claim(claim_detail) else "refused_lock_unavailable",
@@ -7046,7 +7345,8 @@ def release_no_work_lane_worktree(
                 return ("refused_lane_row_unknown", "lane row unavailable")
             if any(fresh.get(field) != row.get(field) for field in ("id", "worktree_path", "branch")):
                 return ("refused_cycle_mismatch", "lane identity changed")
-            if not Path(path).exists():
+            missing = not os.path.lexists(path)
+            if missing:
                 if fresh.get("reclaim_fence") is None:
                     return (
                         ("already_released", "worktree is already absent")
@@ -7061,20 +7361,8 @@ def release_no_work_lane_worktree(
                         or holder["bound_cycle_epoch"] != fresh.get("cycle_epoch")
                     ):
                         return ("refused_worktree_missing", "absent checkout has no matching no-work fence")
-                    binding = {
-                        "v": 1,
-                        "row_id": fresh["id"],
-                        "cycle_epoch": holder["bound_cycle_epoch"],
-                        **{key: fresh[key] for key in ("task_ref", "lane_id", "worktree_path", "branch")},
-                    }
                 except (ValueError, TypeError, AttributeError, RecursionError):
                     return ("refused_worktree_missing", "absent checkout has malformed fence")
-                if not apply:
-                    return ("would_release_no_work", "recover fenced absent checkout")
-                outcome, detail = _run_under_no_work_fence(
-                    row=fresh, binding=binding, actuator=lambda: ("already_released", "recovered absent checkout")
-                )
-                return (outcome if outcome == "already_released" else "refused_worktree_missing", detail)
 
             authoritative, refusal = _fresh_no_work_pass_authority(
                 state_dir=state_dir, task_ref=task_ref, lane_id=lane_id
@@ -7087,52 +7375,84 @@ def release_no_work_lane_worktree(
                 return (refusal, "pass binding does not name this lane cycle")
             assert isinstance(binding, Mapping)
 
-            def probe() -> tuple[str, str]:
+            def fresh_pass_probe() -> tuple[str, str]:
                 latest, refusal = _fresh_no_work_pass_authority(state_dir=state_dir, task_ref=task_ref, lane_id=lane_id)
                 if refusal or latest is None:
                     return (refusal, "fresh pass history changed")
                 refusal = _no_work_binding_refusal(fresh, latest.get("lane_cycle_binding"))
                 if refusal:
                     return (refusal, "pass binding changed")
-                incarnation, detail = _no_work_incarnation_fence(worktree_path=path, pass_record=latest)
-                if incarnation:
-                    return (incarnation, detail)
-                count, detail = _no_work_lane_commit_count(row=fresh, pass_record=latest, repo_root=root)
+                if latest != authoritative:
+                    return ("refused_cycle_mismatch", "pass source changed")
+                return ("", "")
+
+            def probe(*, expect_absent: bool = False) -> tuple[str, str]:
+                if expect_absent:
+                    if os.path.lexists(path):
+                        return ("refused_cycle_mismatch", "checkout reappeared")
+                    linked, detail = _linked_worktree_paths(root)
+                    if linked is None:
+                        return ("refused_registry_unavailable", detail)
+                    if _resolved_path_text(path).rstrip("/") in linked:
+                        return ("refused_worktree_missing", "absent checkout still registered")
+                else:
+                    incarnation, detail = _no_work_incarnation_fence(worktree_path=path, pass_record=authoritative)
+                    if incarnation:
+                        return (incarnation, detail)
+                count, detail = _no_work_lane_commit_count(row=fresh, pass_record=authoritative, repo_root=root)
                 if count is None:
                     return (detail, "recorded source or branch tip is unknown")
                 if count != 0:
                     return ("refused_own_commits", detail)
                 guard, detail = _under_claim_worktree_reclaim_guards(
-                    worktree_path=path, branch=branch, repo_root=root, task_ref=task_ref, lane_id=lane_id
+                    worktree_path=None if expect_absent else path, branch=branch, repo_root=root, task_ref=task_ref, lane_id=lane_id
                 )
-                return (guard or "", detail)
+                if guard:
+                    return (guard, detail)
+                refusal, pass_detail = fresh_pass_probe()
+                return (refusal, pass_detail) if refusal else ("", detail)
 
-            refusal, detail = probe()
+            refusal, detail = probe(expect_absent=missing)
             if refusal:
                 return (refusal, detail)
             if not apply:
-                return ("would_release_no_work", "zero_own_commits;" + detail)
+                return ("would_release_no_work", "recover fenced absent checkout" if missing else "zero_own_commits;" + detail)
+
+            def finalize_probe() -> tuple[str, str]:
+                return probe(expect_absent=True)
+
+            if missing:
+                outcome, detail = _run_under_no_work_fence(
+                    row=fresh, binding=binding, actuator=lambda: ("already_released", "recovered absent checkout"),
+                    finalize_probe=finalize_probe,
+                )
+                if outcome in {"reclaim_fence_held", "reclaim_fence_unavailable"}:
+                    return ("refused_worktree_missing", detail)
+                return (outcome, detail)
 
             def remove() -> tuple[str, str]:
                 refusal, detail = probe()
                 if refusal:
                     return (refusal, detail)
                 if detail.startswith("interrupted_removal_resumed;"):
-                    removed, removal = _remove_interrupted_lane_worktree(root, path, lane_id=lane_id, task_ref=task_ref)
-                    if not removed:
-                        return (removal.split(":", 1)[0], removal)
+                    removed, removal = _remove_interrupted_lane_worktree(
+                        root, path, lane_id=lane_id, task_ref=task_ref, no_work_probe=fresh_pass_probe,
+                    )
                 else:
                     removed, removal = _remove_lane_worktree(
-                        root, path, expected_tip=None, lane_id=lane_id, task_ref=task_ref
+                        root, path, expected_tip=None, lane_id=lane_id, task_ref=task_ref, no_work_probe=fresh_pass_probe,
                     )
-                    if not removed:
-                        reason = (
-                            "primary_copy_changed" if removal.startswith("primary_copy_changed:") else "remove_failed"
-                        )
-                        return (reason, removal)
+                if not removed:
+                    if removal.startswith(_NO_WORK_AUTHORITY_REFUSAL_PREFIX):
+                        _, refusal, pass_detail = removal.split(":", 2)
+                        return (refusal, pass_detail)
+                    if detail.startswith("interrupted_removal_resumed;"):
+                        return (removal.split(":", 1)[0], removal)
+                    reason = "primary_copy_changed" if removal.startswith("primary_copy_changed:") else "remove_failed"
+                    return (reason, removal)
                 return ("released_no_work", _with_fence_release_detail("zero_own_commits;" + detail, removal))
 
-            return _run_under_no_work_fence(row=fresh, binding=binding, actuator=remove)
+            return _run_under_no_work_fence(row=fresh, binding=binding, actuator=remove, finalize_probe=finalize_probe)
     finally:
         _PRIMARY_COPY_GRANTS.reset(primary_grants_token)
         _release_lane_worker_lock(claim_handle)
@@ -8530,7 +8850,8 @@ def _no_work_cycle_envelope(notes: object, cycle: int, *, lane_id: str) -> str |
 
 
 def _release_reclaim_fence(
-    *, row_id: int, holder_json: str, lane_id: str, held: _ReclaimFenceLock, no_work_epoch: int | None = None
+    *, row_id: int, holder_json: str, lane_id: str, held: _ReclaimFenceLock, no_work_epoch: int | None = None,
+    no_work_probe: Callable[[], tuple[str, str]] | None = None,
 ) -> str:
     """Clear our own fence once nothing spawned under it can still mutate.
 
@@ -8539,6 +8860,8 @@ def _release_reclaim_fence(
     For a successful no-work removal, ``no_work_epoch`` also sets status to
     planned and records the cycle in that same fence-clearing UPDATE: inside a
     JSON-object notes envelope, otherwise as the appended cycle marker.
+    Its fresh authority probe runs under the reacquired inode lock, before
+    the write transaction. A refused probe retains the original fence.
     Failed actuators pass None and only clear the fence.
 
     The caller has closed its own lock descriptor first. Every attempt then takes ``LOCK_EX`` afresh,
@@ -8579,6 +8902,15 @@ def _release_reclaim_fence(
                     lane_id,
                 )
                 break
+            if no_work_epoch is not None:
+                try:
+                    refusal, detail = no_work_probe() if no_work_probe is not None else (
+                        "refused_pass_authority_unknown", "no-work finalization authority unavailable"
+                    )
+                except Exception:  # noqa: BLE001 — retain the intent on a failed proof
+                    refusal, detail = "refused_pass_authority_unknown", "no-work finalization probe failed"
+                if refusal:
+                    return f"{_NO_WORK_AUTHORITY_REFUSAL_PREFIX}{refusal}:{detail}"
             try:
                 with _get_db_connection(begin_immediate=True, deadline=deadline) as conn:
                     if no_work_epoch is None:
@@ -8934,6 +9266,7 @@ def _reclaim_lane_worktree(
     trusted_landing: Mapping[str, object] | None = None,
     landing_lock_held: bool = False,
     preserving_ref: str | None = None,
+    require_clean: bool = False,
 ) -> tuple[str, str]:
     """Remove one lane worktree if — and only if — every guard proves it safe.
 
@@ -9092,7 +9425,7 @@ def _reclaim_lane_worktree(
         return ("refused_status_unknown", clean_detail)
     interrupted_removal_resumed = False
     if clean is False:
-        if normal_landing or discard_auth is not None or not _is_interrupted_worktree_removal(root, path, branch):
+        if require_clean or normal_landing or discard_auth is not None or not _is_interrupted_worktree_removal(root, path, branch):
             return _dirty_refusal_outcome(root, path, clean_detail)
         interrupted_removal_resumed = True
 
@@ -9222,7 +9555,7 @@ def _reclaim_lane_worktree(
             task_ref=task_ref,
             lane_id=lane_id,
             owner_probe=probe,
-            **({"require_clean": True} if normal_landing or discard_auth is not None else {}),
+            **({"require_clean": True} if require_clean or normal_landing or discard_auth is not None else {}),
         )
         if guard_outcome is not None:
             return (guard_outcome, guard_detail)
@@ -9451,6 +9784,7 @@ def _close_blocked_lane_cas(
     expected_row: Mapping[str, object],
     note: str,
     drain_session: str | None = None,
+    failure: Mapping[str, str] | None = None,
 ) -> _StaleCloseResult:
     """Close the row observed by the probe and journal the drain's exact close."""
     if drain_session is not None and not conn.in_transaction:
@@ -9468,7 +9802,11 @@ def _close_blocked_lane_cas(
     if (source, _LANE_STATUS_CLOSED_STALE) not in LANE_STATUS_EDGES:
         return _StaleCloseResult(False, "illegal_transition", source)
     prior = str(current[0] or "").strip()
-    new_notes = f"{prior} [{note}]".strip() if prior else note
+    if notes_envelope(prior) is not None:
+        incoming = json.dumps({"failed": failure}) if failure is not None else note
+        new_notes = merge_lane_notes(prior, incoming)
+    else:
+        new_notes = f"{prior} [{note}]".strip() if prior else note
     cur = conn.execute(
         """
         UPDATE worktree_lanes
@@ -10594,6 +10932,764 @@ def _shape_reap_row_entry(
 _BLOCKED_LANE_SCAN_LIMIT = 16
 _BLOCKED_LANE_SCAN_SESSION = "blocked-lane-reap-scan-v1"
 
+_BLOCKED_LANE_FINDING_SESSION = "blocked-lane-fail-loud-v1"
+_BLOCKED_LANE_FINDING_CURSOR = "finding-delivery-cursor"
+_BLOCKED_LANE_FAIL_GRACE_S = 3600.0
+_BLOCKED_LANE_PASS_READ_TIMEOUT_S = 1.0
+_BLOCKED_LANE_CLOSE_ONLY: contextvars.ContextVar[bool] = contextvars.ContextVar("blocked_lane_close_only", default=False)
+
+
+@contextmanager
+def blocked_lane_close_only() -> Iterator[None]:
+    """Daemon policy: retire blocked lanes only after their failure close.
+
+    An explicit operator reclaim still has its established landed-work arm.
+    The daemon may enable that arm for other lane statuses independently.
+    """
+    token = _BLOCKED_LANE_CLOSE_ONLY.set(True)
+    try:
+        yield
+    finally:
+        _BLOCKED_LANE_CLOSE_ONLY.reset(token)
+
+
+def _blocked_lane_fail_grace_seconds() -> float:
+    raw = os.environ.get("WORKBAY_BLOCKED_LANE_FAIL_GRACE_S", str(_BLOCKED_LANE_FAIL_GRACE_S))
+    try:
+        value = float(raw)
+    except ValueError:
+        return _BLOCKED_LANE_FAIL_GRACE_S
+    return value if math.isfinite(value) and value >= 0 else _BLOCKED_LANE_FAIL_GRACE_S
+
+
+@dataclass(frozen=True)
+class _BlockedLaneWork:
+    integration_ref: str
+    integration_sha: str | None
+    tips: tuple[str, ...]
+    local_tip: str | None
+    ahead: int | None
+    dirty: int | None
+    dirty_detail: str
+    worktree_gone: bool | None
+    refs: tuple[tuple[str, str], ...] = ()
+
+    @property
+    def holds_work(self) -> bool:
+        return (self.ahead or 0) > 0 or (self.dirty or 0) > 0
+
+    @property
+    def empty(self) -> bool:
+        return self.ahead == 0 and self.dirty == 0
+
+
+def _blocked_lane_branch_tip(root: Path, branch: str, object_id: re.Pattern[str]) -> tuple[str, str | None]:
+    """Read an exact local commit ref using the repository's object format."""
+    ref = f"refs/heads/{branch}"
+    proc = _run_reclaim_command(
+        ["git", "-C", str(root), "for-each-ref", "--format=%(refname)%00%(objectname)%00%(objecttype)", ref],
+        timeout=_BRANCH_PROBE_TIMEOUT_S,
+    )
+    if proc is None or proc.returncode != 0:
+        return "unreadable", None
+    for line in _probe_command_stdout(proc).splitlines():
+        name, _, rest = line.partition("\0")
+        if name != ref:
+            continue
+        tip, _, kind = rest.partition("\0")
+        if kind != "commit" or object_id.fullmatch(tip) is None:
+            return "unreadable", None
+        return "present", tip
+    return "missing", None
+
+
+def _probe_blocked_lane_work(
+    row: Mapping[str, object], *, root: Path, integration_ref: str, worktree_gone: bool | None
+) -> _BlockedLaneWork:
+    """Observe actual work against the task integration, including a surviving HEAD.
+
+    A missing branch has zero surviving ref commits only after enumerating refs
+    successfully. Include its last recorded tip, if any, and remote-tracking
+    copies. Unknown Git results never establish that a lane is empty.
+    """
+    integration_sha = _reclaim_rev_parse(root, integration_ref)
+    object_format = _run_reclaim_command(
+        ["git", "-C", str(root), "rev-parse", "--show-object-format"], timeout=_BRANCH_PROBE_TIMEOUT_S,
+    )
+    hash_length = None
+    if object_format is not None and object_format.returncode == 0:
+        hash_length = {"sha1": 40, "sha256": 64}.get(_probe_command_stdout(object_format).strip())
+    object_id = re.compile(rf"[0-9a-f]{{{hash_length}}}") if hash_length is not None else None
+    zero_oid = ("0" * hash_length) if hash_length is not None else None
+    recorded_branch = _normalize_optional_text(row.get("branch"))
+    branch = _recorded_branch_short_name(recorded_branch)
+    path = _normalize_optional_text(row.get("worktree_path"))
+    branch_names = {branch} if branch else set()
+    configured_remotes: list[str] = []
+    refs_known = object_id is not None
+    if branch and recorded_branch:
+        remotes = _run_reclaim_command(["git", "-C", str(root), "remote"], timeout=_BRANCH_PROBE_TIMEOUT_S)
+        refs_known = refs_known and remotes is not None and remotes.returncode == 0
+        if refs_known:
+            configured_remotes = [r for r in _probe_command_stdout(remotes).splitlines() if r]
+        # Match the liveness probe's configured-remote normalization. Keep
+        # the literal spelling too in case it denotes a local branch.
+        remote_name = branch.removeprefix("refs/remotes/")
+        if recorded_branch.startswith("refs/remotes/"):
+            _, separator, short_name = remote_name.partition("/")
+            if separator and short_name:
+                branch_names = {short_name}
+        if not recorded_branch.startswith("refs/heads/"):
+            for remote in configured_remotes:
+                prefix = f"{remote}/"
+                if remote_name.startswith(prefix):
+                    branch_names.add(remote_name[len(prefix):])
+
+    # Like the landing proof, consider the live AND recorded tips, plus
+    # every remote-tracking ref and the checkout HEAD. Ordinary-close
+    # exceptions (main, review scratch, and explicit discard) do not establish
+    # zero commits ahead of this lane's selected integration.
+    recorded_tip = _normalize_optional_text(row.get("branch_tip_sha"))
+    tips: set[str] = {recorded_tip} if recorded_tip else set()
+    observed_refs: dict[str, str] = {}
+    local_tip = None
+    if object_id is not None and zero_oid is not None:
+        for name in sorted(branch_names):
+            state, tip = _blocked_lane_branch_tip(root, name, object_id)
+            if state == "unreadable":
+                refs_known = False
+            elif tip is not None:
+                local_tip = tip
+                tips.add(tip)
+                observed_refs[f"refs/heads/{name}"] = tip
+            else:
+                observed_refs[f"refs/heads/{name}"] = zero_oid
+            for remote in configured_remotes:
+                observed_refs.setdefault(f"refs/remotes/{remote}/{name}", zero_oid)
+        if recorded_branch and recorded_branch.startswith("refs/remotes/"):
+            observed_refs.setdefault(recorded_branch, zero_oid)
+    refs = _run_reclaim_command(
+        ["git", "-C", str(root), "for-each-ref", "--format=%(refname) %(objectname)", "refs/remotes"],
+        timeout=_BRANCH_PROBE_TIMEOUT_S,
+    )
+    refs_known = refs_known and refs is not None and refs.returncode == 0
+    if refs_known and object_id is not None:
+        for line in _probe_command_stdout(refs).splitlines():
+            ref, _, tip = line.partition(" ")
+            if not ref.startswith("refs/remotes/"):
+                continue
+            remote_ref = ref.removeprefix("refs/remotes/")
+            # Strip the remote namespace, then compare complete branch names.
+            # Configured remotes may themselves contain a slash.
+            names = {remote_ref[len(remote) + 1:] for remote in configured_remotes if remote_ref.startswith(f"{remote}/")}
+            if not names:
+                names = {remote_ref.partition("/")[2]}
+            if ref == recorded_branch or names.intersection(branch_names):
+                if object_id.fullmatch(tip) is None:
+                    refs_known = False
+                else:
+                    tips.add(tip)
+                    observed_refs[ref] = tip
+
+    integration_full_ref: str | None = None
+    integration_raw_oid: str | None = None
+    if refs_known and object_id is not None:
+        sym = _run_reclaim_command(
+            ["git", "-C", str(root), "rev-parse", "--symbolic-full-name", "--verify", "--end-of-options", integration_ref],
+            timeout=_BRANCH_PROBE_TIMEOUT_S,
+        )
+        if sym is not None and sym.returncode == 0:
+            candidate_ref = _probe_command_stdout(sym).strip()
+            if candidate_ref.startswith("refs/"):
+                integration_full_ref = candidate_ref
+                raw_proc = _run_reclaim_command(
+                    ["git", "-C", str(root), "rev-parse", "--verify", "--end-of-options", integration_full_ref],
+                    timeout=_BRANCH_PROBE_TIMEOUT_S,
+                )
+                if raw_proc is not None and raw_proc.returncode == 0:
+                    candidate_oid = _probe_command_stdout(raw_proc).strip().lower()
+                    if object_id.fullmatch(candidate_oid) is not None:
+                        integration_raw_oid = candidate_oid
+    if integration_full_ref is not None and integration_raw_oid is not None:
+        existing = observed_refs.get(integration_full_ref)
+        if existing is not None and existing != integration_raw_oid:
+            refs_known = False
+        else:
+            observed_refs[integration_full_ref] = integration_raw_oid
+    else:
+        observed_refs.clear()
+
+    dirty = None
+    dirty_detail = ""
+    if worktree_gone is True:
+        if not path:
+            dirty = 0
+        else:
+            linked, linked_detail = _linked_worktree_paths(root)
+            if linked is None:
+                dirty_detail = f"worktree_registration_unreadable:{linked_detail or 'unknown'}"[:_RECLAIM_DETAIL_CAP]
+            elif _resolved_path_text(path).rstrip("/") in linked:
+                dirty_detail = "worktree_registration_remaining"
+            else:
+                dirty = 0
+    elif worktree_gone is False and path:
+        linked, _ = _linked_worktree_paths(root)
+        if linked is not None and _resolved_path_text(path).rstrip("/") in linked:
+            head = _reclaim_rev_parse(Path(path), "HEAD")
+            if head is None:
+                refs_known = False
+            else:
+                tips.add(head)
+            status = _run_reclaim_command(
+                ["git", "-C", path, "--no-optional-locks", "status", "--porcelain=v1", "-uall", "--ignore-submodules=none"],
+                timeout=_RECLAIM_PROBE_TIMEOUT_S,
+            )
+            if status is not None and status.returncode == 0:
+                entries = [line for line in _probe_command_stdout(status).split("\n") if line]
+                dirty = len(entries)
+                if entries:
+                    dirty_detail = f"dirty:{entries[0].strip()}"[:_RECLAIM_DETAIL_CAP]
+
+    ahead = None
+    # Use object IDs so ref movement during the count cannot change its inputs.
+    if refs_known and object_id is not None and integration_sha and object_id.fullmatch(integration_sha) and all(
+        object_id.fullmatch(tip) for tip in tips
+    ):
+        if not tips:
+            ahead = 0
+        else:
+            count = _run_reclaim_command(
+                ["git", "-C", str(root), "--no-replace-objects", "rev-list", "--count", *sorted(tips), "--not", integration_sha],
+                timeout=_BRANCH_PROBE_TIMEOUT_S,
+            )
+            if count is not None and count.returncode == 0:
+                raw = _probe_command_stdout(count).strip()
+                if raw.isdecimal():
+                    ahead = int(raw)
+        if ahead == 0 and any(
+            _merged_by_tree_untrusted_graph_reason(root, compared_branch=tip, integration_ref=integration_sha)
+            for tip in tips
+        ):
+            ahead = None
+    held_refs = tuple(sorted(observed_refs.items())) if (refs_known and observed_refs) else ()
+    return _BlockedLaneWork(integration_ref, integration_sha, tuple(sorted(tips)), local_tip, ahead, dirty,
+                            dirty_detail, worktree_gone, held_refs)
+
+
+def _blocked_lane_lock_snapshot(path: Path, *, now: float) -> tuple[tuple[int, int, int, int] | None, str]:
+    """Observe a free worker lock and its lease without creating or writing it."""
+    if lock_is_held(path):
+        return None, "worker_lock_held"
+    try:
+        with path.open(encoding="utf-8") as handle:
+            stamp = os.fstat(handle.fileno())
+            raw = handle.read()
+        payload = json.loads(raw) if raw.strip() else {}
+        if not isinstance(payload, dict):
+            return None, "worker_lock_unreadable"
+        if payload.get("released") is not True and ("lease_ttl_seconds" in payload or "fencing_token" in payload):
+            from .orchestration.worker_daemon_ctl import _lease_expired  # noqa: PLC0415
+
+            heartbeat = payload.get("heartbeat_ts")
+            ttl = payload.get("lease_ttl_seconds", 1)
+            if type(heartbeat) not in (int, float) or not math.isfinite(heartbeat) or (
+                type(ttl) not in (int, float) or not math.isfinite(ttl) or ttl < 0
+            ):
+                return None, "worker_lease_unreadable"
+            if not _lease_expired(payload, now=now):
+                return None, "worker_lease_unexpired"
+        return _worker_lock_stamp(stamp), ""
+    except FileNotFoundError:
+        return None, ""
+    except (OSError, ValueError, UnicodeError):
+        return None, "worker_lock_unreadable"
+
+
+def _blocked_pass_owner_refusal(payload: dict[str, Any]) -> str:
+    from .orchestration.pass_terminality import pass_has_ended  # noqa: PLC0415
+    from .orchestration.remote_job_reconcile import _custody_is_held  # noqa: PLC0415
+
+    result = payload.get("result")
+    result_map = result if isinstance(result, Mapping) else {}
+    if _custody_is_held(payload, result_map):
+        return "offload_pass_pending"
+    if pass_has_ended(payload):
+        return ""
+    if result is not None and not isinstance(result, Mapping):
+        return "blocked_lane_pass_outcome_unknown"
+    if "outcome" in result_map:
+        outcome = result_map["outcome"]
+        if not isinstance(outcome, str) or not outcome:
+            return "blocked_lane_pass_outcome_unknown"
+    return "offload_pass_pending"
+
+
+def _blocked_lane_pass_history_refusal(
+    state_dir: Path,
+    *,
+    task: str,
+    lane: str,
+    deadline: float,
+    passes: dict[str, dict[str, Any]] | None = None,
+) -> str:
+    """Observe pass membership and source receipts without healing the index."""
+    from .orchestration.invocation_disposition import DispositionHold, regular_bytes  # noqa: PLC0415
+    from .orchestration.offload_pass import PassStateUnreadable, read_pass_state  # noqa: PLC0415
+    from .orchestration.offload_pass_index import (  # noqa: PLC0415
+        _PASS_PREFIX,
+        _PASS_SUFFIX,
+        SWEEP_PASS_RECORD_MAX_BYTES,
+        _ledger_path,
+        _list_pass_names,
+        _read_ledger,
+    )
+
+    def check_deadline() -> None:
+        if time.monotonic() >= deadline:
+            raise TimeoutError("blocked lane pass history deadline exceeded")
+
+    target = (task, lane)
+    check_deadline()
+    directory_before = _worker_lock_stamp(state_dir.stat())
+    ledger_path = _ledger_path(state_dir)
+
+    def ledger_stamp() -> tuple[int, int, int, int] | None:
+        try:
+            metadata = ledger_path.stat()
+        except FileNotFoundError:
+            return None
+        return (metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_mtime_ns)
+
+    ledger_before = ledger_stamp()
+    snapshot = _read_ledger(ledger_path, deadline=deadline, monotonic=time.monotonic)
+    if snapshot.rewrite_blocked:
+        return "blocked_lane_pass_history_unknown"
+    if any(tuple(doubt[1:3]) == target for doubt in snapshot.doubts):
+        return "blocked_lane_pass_identity_unknown"
+    # ledger_end is a logical complete-record offset, not the physical
+    # length of the ledger. A stable torn append is recoverable from sources.
+    torn_tail = False
+    if snapshot.ledger_end is None:
+        if ledger_before is not None:
+            return "blocked_lane_pass_history_changed"
+    elif ledger_before is None or snapshot.ledger_end[:2] != ledger_before[:2] or snapshot.ledger_end[2] > ledger_before[2]:
+        return "blocked_lane_pass_history_changed"
+    else:
+        torn_tail = snapshot.ledger_end[2] < ledger_before[2]
+    names, listing_unknown = _list_pass_names(state_dir, deadline=deadline, monotonic=time.monotonic)
+    if listing_unknown:
+        return "blocked_lane_pass_history_unknown"
+
+    # A warm ledger narrows the read to this lane and unindexed source files.
+    # A missing/corrupt ledger or torn append needs a full source scan, still
+    # read-only. With a torn append the latest membership may be unindexed.
+    expected = {pass_id for pass_id, identity in snapshot.entries.items() if torn_tail or identity == target}
+    for name in names:
+        check_deadline()
+        pass_id = name[len(_PASS_PREFIX) : -len(_PASS_SUFFIX)]
+        previous = snapshot.entries.get(pass_id)
+        if previous is not None and previous != target and not snapshot.needs_rebuild and not torn_tail:
+            continue
+        try:
+            payload = json.loads(regular_bytes(state_dir / name, limit=SWEEP_PASS_RECORD_MAX_BYTES))
+            check_deadline()
+        except (OSError, ValueError, UnicodeError) as exc:
+            if previous is not None and previous != target and not snapshot.needs_rebuild and not torn_tail:
+                continue
+            if isinstance(exc, FileNotFoundError):
+                return "blocked_lane_pass_source_missing"
+            if isinstance(exc, DispositionHold):
+                if str(exc) == "record_too_large":
+                    return "blocked_lane_pass_record_too_large"
+                if str(exc) in {"file_changed", "file_replaced"}:
+                    return "blocked_lane_pass_history_changed"
+            return "blocked_lane_pass_history_unknown"
+        if not isinstance(payload, dict):
+            return "blocked_lane_pass_history_unknown"
+        pair = (payload.get("task_ref"), payload.get("lane_id"))
+        if not all(isinstance(part, str) and part for part in pair):
+            return "blocked_lane_pass_identity_unknown"
+        if previous is not None and previous != pair and (torn_tail or target in (previous, pair)):
+            return "blocked_lane_pass_identity_unknown"
+        expected.discard(pass_id)
+        if pair != target:
+            continue
+        try:
+            strict_payload = read_pass_state(state_dir, pass_id, strict=True)
+        except (PassStateUnreadable, OSError, ValueError) as exc:
+            cause = exc.__cause__ if isinstance(exc, PassStateUnreadable) else exc
+            if isinstance(cause, DispositionHold):
+                if str(cause) == "record_too_large":
+                    return "blocked_lane_pass_record_too_large"
+                if str(cause) in {"file_changed", "file_replaced"}:
+                    return "blocked_lane_pass_history_changed"
+            return "blocked_lane_pass_history_unknown"
+        check_deadline()
+        if strict_payload is None:
+            return "blocked_lane_pass_source_missing"
+        if (
+            not isinstance(strict_payload, dict)
+            or (strict_payload.get("task_ref"), strict_payload.get("lane_id")) != target
+            or strict_payload.get("pass_id", pass_id) != pass_id
+        ):
+            return "blocked_lane_pass_identity_unknown"
+        if refusal := _blocked_pass_owner_refusal(strict_payload):
+            return refusal
+        if passes is not None:
+            passes[pass_id] = strict_payload
+
+    # A disappeared indexed source, concurrent ledger publication or change
+    # to the pass directory leaves the ownership sample incomplete.
+    if ledger_stamp() != ledger_before or _worker_lock_stamp(state_dir.stat()) != directory_before:
+        return "blocked_lane_pass_history_changed"
+    if expected:
+        return "blocked_lane_pass_source_missing"
+    check_deadline()
+    return ""
+
+
+def _blocked_lane_pending_owner(state_dir: Path, row: Mapping[str, object], *, now: float) -> str:
+    """Inspect the durable pass, remote-job, worker lease and retry carriers."""
+    from workbay_handoff_mcp.bounded_call import run_with_daemon_timeout  # noqa: PLC0415
+
+    from .orchestration.offload_pass import read_pass_state  # noqa: PLC0415
+    from .orchestration.worker_daemon_ctl import _terminal_event_needs_recovery  # noqa: PLC0415
+
+    task = _normalize_optional_text(row.get("task_ref"))
+    lane = _normalize_optional_text(row.get("lane_id"))
+    if task is None or lane is None:
+        return "blocked_lane_owner_identity_unknown"
+    try:
+        # Dispatch publishes the accepted pass before waiting for capacity or
+        # starting its worker. Absence of a flock/job is then insufficient.
+        # Bound the actual read as well as its per-record work. The timeout
+        # seam is safe to abandon because this reader has no writes or locks.
+        passes: dict[str, dict[str, Any]] = {}
+        deadline = time.monotonic() + _BLOCKED_LANE_PASS_READ_TIMEOUT_S
+        try:
+            refusal = run_with_daemon_timeout(
+                lambda: _blocked_lane_pass_history_refusal(
+                    state_dir, task=task, lane=lane, deadline=deadline, passes=passes
+                ),
+                timeout_seconds=_BLOCKED_LANE_PASS_READ_TIMEOUT_S,
+            )
+            if time.monotonic() >= deadline:
+                raise TimeoutError("blocked lane pass history deadline exceeded")
+        except TimeoutError:
+            return "blocked_lane_pass_history_deadline_exceeded"
+        if refusal:
+            return refusal
+
+        status_path = state_dir / f"worker-{lane}.status.json"
+        try:
+            status = json.loads(status_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            status = {}
+        if not isinstance(status, dict):
+            return "worker_status_unreadable"
+        if status.get("task_ref") not in (None, task):
+            return "worker_status_task_mismatch"
+        lease = status.get("remote_lease")
+        if lease is not None:
+            if not isinstance(lease, dict):
+                return "remote_lease_unreadable"
+            if lease.get("active") is not False:
+                expiry = lease.get("expiry_epoch", status.get("lease_expiry_epoch"))
+                if type(expiry) not in (int, float) or not math.isfinite(expiry) or expiry > now:
+                    return "remote_lease_unexpired_or_unknown"
+        expiry = status.get("lease_expiry_epoch")
+        if expiry is not None and (type(expiry) not in (int, float) or not math.isfinite(expiry) or expiry > now):
+            return "worker_lease_unexpired_or_unknown"
+        retry = status.get("handoff_retry")
+        if (retry is not None and (not isinstance(retry, dict) or retry.get("phase") != "completed")) or (
+            status.get("state") == "handoff_failed" and status.get("result_path")
+        ) or status.get("cleanup_pending_result_path"):
+            return "handoff_retry_pending"
+
+        if refusal := _no_work_remote_custody_refusal(
+            state_dir=state_dir, task_ref=task, lane_id=lane, passes=passes
+        ):
+            return refusal
+
+        try:
+            events = list((state_dir / "terminal-events").iterdir())
+        except FileNotFoundError:
+            events = []
+        for path in events:
+            if path.suffix != ".json":
+                continue
+            event = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(event, dict):
+                return "terminal_event_unreadable"
+            if event.get("task_ref") == task and event.get("lane_id") == lane:
+                if _terminal_event_needs_recovery(event):  # the event's own recovery rule, fail closed
+                    return "terminal_retry_pending"
+
+        # A granted environment retry may be waiting for a subsequent dispatch
+        # even with no worker or remote job yet. The budget expires after 24h;
+        # within that window only a terminal pass receipt settles the grant.
+        with _get_db_connection() as conn:
+            try:
+                retries = conn.execute(
+                    """SELECT dispatch_id FROM environment_retry_records
+                       WHERE task_ref = ? AND lane_id = ? AND datetime(window_start) >= datetime(?, '-24 hours')""",
+                    (task, lane, datetime.fromtimestamp(now, timezone.utc).isoformat()),
+                ).fetchall()
+            except sqlite3.OperationalError as exc:
+                if str(exc) != "no such table: environment_retry_records":
+                    raise
+                retries = []
+        if retries:
+            for retry_row in retries:
+                record = read_pass_state(state_dir, retry_row["dispatch_id"], strict=True)
+                if (
+                    record is None or (record.get("task_ref"), record.get("lane_id")) != (task, lane)
+                    or _blocked_pass_owner_refusal(record)
+                ):
+                    return "environment_retry_pending"
+    except Exception:  # noqa: BLE001 — uncertainty in a custody carrier is a hold
+        return "blocked_lane_owner_probe_unavailable"
+    return ""
+
+
+def _blocked_lane_owner_refusal(
+    row: Mapping[str, object], *, root: Path, work: _BlockedLaneWork, state_dir: Path,
+    owner_probe: Callable[[object], tuple[str, str]] | None, now: float,
+) -> str:
+    """The same checkout/owner guards used by reclaim, plus outstanding remote work."""
+    if refusal := _blocked_lane_pending_owner(state_dir, row, now=now):
+        return refusal
+    path = _normalize_optional_text(row.get("worktree_path"))
+    task = _normalize_optional_text(row.get("task_ref"))
+    lane = _normalize_optional_text(row.get("lane_id"))
+    if work.worktree_gone is False:
+        token = _RECLAIM_BOOTSTRAP_INTEGRATION.set((root, work.integration_ref))
+        try:
+            guard, detail = _under_claim_worktree_reclaim_guards(
+                worktree_path=path, branch=row.get("branch"), repo_root=root,
+                task_ref=task, lane_id=lane, owner_probe=owner_probe, require_clean=True, read_only=True,
+            )
+        finally:
+            _RECLAIM_BOOTSTRAP_INTEGRATION.reset(token)
+        if guard:
+            return f"{guard}: {detail}"
+    elif path is not None:
+        heartbeat, detail = _session_heartbeat_blocks_reclaim(
+            repo_root=root, worktree_path=path, task_ref=task, lane_id=lane,
+        )
+        if heartbeat:
+            return detail
+        state, detail = (owner_probe or _probe_worktree_process_owner)(path)
+        if state != "free":
+            return f"worktree_owner_{state}: {detail}"
+
+    other_checkout, detail = _branch_checkout_blocks_reclaim(repo_root=root, branch=row.get("branch"), exclude_path=path)
+    if other_checkout:
+        return detail
+    other_lane, detail = _branch_ledger_owner_blocks_reclaim(branch=row.get("branch"), task_ref=task, lane_id=lane)
+    if other_lane:
+        return detail
+    guard, detail = _live_task_target_refusal(root, row.get("branch"), path)
+    return f"{guard}: {detail}" if guard else ""
+
+
+def _blocked_lane_rerun_command(row: Mapping[str, object], *, failed: bool = False) -> str:
+    identity = ["--task-ref", str(row["task_ref"]), "--lane-id", str(row["lane_id"])]
+    start = shlex.join(["mcp-workbay-orchestrator", "worker-start", *identity])
+    path = _normalize_optional_text(row.get("worktree_path"))
+    branch = _normalize_optional_text(row.get("branch"))
+    if failed and path and branch:
+        # The stale-row update port requires an explicit active transition.
+        # The normal worker start can then use the retained manifest to
+        # materialize a checkout again if retirement has already collected it.
+        reopen = shlex.join(["mcp-workbay-orchestrator", "lane-upsert", *identity,
+                             "--status", "active", "--worktree-path", path, "--branch", branch])
+        return f"{reopen} && {start}"
+    return start
+
+
+def _queue_blocked_lane_finding(
+    conn: sqlite3.Connection, *, entry: Mapping[str, object], cause: str, description: str
+) -> None:
+    """Journal an immutable finding intent; close and intent share one commit.
+
+    A durable acknowledgement clears rationale but keeps the unique decision
+    key, so neither an open nor a later resolved finding is recorded again.
+    """
+    task, lane = str(entry["task_ref"]), str(entry["lane_id"])
+    digest = hashlib.sha256(json.dumps([task, lane, cause]).encode()).hexdigest()
+    finding_id = f"blocked-lane-{digest}"
+    conn.execute(
+        """
+        INSERT INTO decisions (task_ref, lane_id, session, decision, rationale, decision_origin)
+        VALUES (?, ?, ?, ?, ?, 'system')
+        ON CONFLICT(task_ref, decision, session) DO NOTHING
+        """,
+        (task, lane, _BLOCKED_LANE_FINDING_SESSION, finding_id, description),
+    )
+
+
+def _publish_blocked_lane_findings(*, task_ref: str | None, failed: list[dict[str, object]]) -> None:
+    """Retry pending close/hold findings even after the lane leaves the scan set."""
+    from workbay_handoff_mcp import api  # noqa: PLC0415
+
+    scope = task_ref or ""
+    try:
+        with _get_db_connection() as conn:
+            after_id = _load_blocked_lane_scan_cursor(conn, scope=scope, key=_BLOCKED_LANE_FINDING_CURSOR)
+            rows = conn.execute(
+                """
+                SELECT id, task_ref, lane_id, decision, rationale FROM decisions
+                WHERE session = ? AND rationale IS NOT NULL AND (? IS NULL OR task_ref = ?)
+                ORDER BY CASE WHEN id > ? THEN 0 ELSE 1 END, id LIMIT ?
+                """,
+                (_BLOCKED_LANE_FINDING_SESSION, task_ref, task_ref, after_id, _BLOCKED_LANE_SCAN_LIMIT),
+            ).fetchall()
+    except Exception as exc:  # noqa: BLE001 — finding recovery must not break reaping
+        failed.append({"stage": "blocked_lane_finding_scan", "error": str(exc)})
+        _logger.error("blocked-lane finding scan failed: %s", exc)
+        return
+    for row in rows:
+        try:
+            result = api.review_findings(review=api.ReviewFindingsBatchRecordOp(
+                operation="batch_record", task_ref=row["task_ref"], session=_BLOCKED_LANE_FINDING_SESSION,
+                actor={"agent": "orchestrator-daemon", "lane_id": row["lane_id"]},
+                event_id=row["decision"], detail="identity",
+                findings=[{
+                    "finding_id": row["decision"], "severity": "high", "file_path": ".task-state/handoff.db",
+                    "description": row["rationale"],
+                }],
+            ))
+            if result.get("ok") is not True:
+                raise RuntimeError(f"finding write refused: {result.get('data', {}).get('error') or result.get('error')}")
+            with _get_db_connection() as conn:
+                conn.execute("UPDATE decisions SET rationale = NULL WHERE id = ? AND rationale = ?",
+                             (row["id"], row["rationale"]))
+        except Exception as exc:  # noqa: BLE001 — the durable close/intent survives a failed delivery
+            failed.append({"task_ref": row["task_ref"], "lane_id": row["lane_id"], "stage": "blocked_lane_finding",
+                           "error": str(exc)})
+            _logger.error("blocked-lane finding write failed task=%s lane=%s: %s", row["task_ref"], row["lane_id"], exc)
+    if rows:
+        try:
+            # Advance past attempts, including refusals. The event id and
+            # pending rationale stay unchanged until their delivery succeeds.
+            persisted = _store_blocked_lane_scan_cursor(
+                scope=scope, key=_BLOCKED_LANE_FINDING_CURSOR, last_id=rows[-1]["id"],
+            )
+            if not persisted:
+                raise sqlite3.OperationalError("decisions table missing")
+        except sqlite3.Error as exc:
+            failed.append({"stage": "blocked_lane_finding_cursor", "error": str(exc)})
+            _logger.error("blocked-lane finding cursor failed: %s", exc)
+
+
+@dataclass(frozen=True)
+class _BlockedLaneFailure:
+    row: Mapping[str, object]
+    entry: dict[str, object]
+    root: Path
+    work: _BlockedLaneWork
+    lock_path: Path
+    lock_snapshot: tuple[int, int, int, int] | None
+    description: str
+
+
+def _enter_blocked_lane_publication_lease(locks: ExitStack, state_dir: Path, row: Mapping[str, object]) -> str:
+    """Acquire lane EX after the worker claim and before any final pass scan."""
+    from workbay_protocol.lifecycle_coordination import LifecycleLeaseTimeout, LifecycleOwnershipError  # noqa: PLC0415
+
+    from .orchestration.lane_publication_fence import lane_publication_lease  # noqa: PLC0415
+
+    task = _normalize_optional_text(row.get("task_ref"))
+    lane = _normalize_optional_text(row.get("lane_id"))
+    if task is None or lane is None:
+        return "blocked_lane_owner_identity_unknown"
+    try:
+        locks.enter_context(lane_publication_lease(state_dir, task, lane, exclusive=True, deadline=time.monotonic() + 1.0))
+    except (LifecycleLeaseTimeout, LifecycleOwnershipError):
+        return "blocked_lane_publication_busy"
+    except OSError:
+        return "blocked_lane_publication_unavailable"
+    return ""
+
+
+def _apply_blocked_lane_failure(
+    candidate: _BlockedLaneFailure, *,
+    path_probe: Callable[[object], bool | None],
+    owner_probe: Callable[[object], tuple[str, str]] | None,
+    clock: datetime,
+) -> _StaleCloseResult:
+    """Re-prove zero work and ownership under the existing reaping claim, then CAS."""
+    row = candidate.row
+    snapshot, refusal = _blocked_lane_lock_snapshot(candidate.lock_path, now=clock.timestamp())
+    if refusal or snapshot != candidate.lock_snapshot:
+        return _StaleCloseResult(False, refusal or "worker_lock_changed")
+    handle, refusal = _try_row_reaping_claim(row["lane_id"], expected_snapshot=snapshot)
+    if handle is None:
+        return _StaleCloseResult(False, refusal)
+    with ExitStack() as locks:
+        locks.callback(_release_lane_worker_lock, handle)
+        _reaping_close_window_barrier()
+        integration_ref, error = _reclaim_integration_ref(
+            task_ref=row.get("task_ref"), target_branch=row.get("target_branch"), repo_root=candidate.root,
+        )
+        if error:
+            return _StaleCloseResult(False, error)
+        if candidate.work.worktree_gone is False:
+            merged, detail = _probe_worktree_merged(
+                repo_root=candidate.root, branch=row["branch"], worktree_path=str(row["worktree_path"]),
+                integration_ref=integration_ref,
+            )
+            if merged is not True:
+                return _StaleCloseResult(False, f"worktree merge changed since probe: {detail}")
+        work = _probe_blocked_lane_work(
+            row, root=candidate.root, integration_ref=integration_ref, worktree_gone=path_probe(row["worktree_path"]),
+        )
+        if not work.empty or work != candidate.work:
+            return _StaleCloseResult(False, "blocked lane work or integration changed since probe")
+        if refusal := _enter_blocked_lane_publication_lease(locks, candidate.lock_path.parent, row):
+            return _StaleCloseResult(False, refusal)
+        refusal = _blocked_lane_owner_refusal(
+            row, root=candidate.root, work=work, state_dir=candidate.lock_path.parent,
+            owner_probe=owner_probe, now=clock.timestamp(),
+        )
+        if refusal:
+            return _StaleCloseResult(False, refusal)
+        final = _probe_blocked_lane_work(
+            row, root=candidate.root, integration_ref=integration_ref, worktree_gone=path_probe(row["worktree_path"]),
+        )
+        if not final.empty or not final.refs or final != work:
+            return _StaleCloseResult(False, "blocked lane work or refs changed since probe")
+        branch_locked = locks.enter_context(
+            _branch_open_lock(
+                candidate.root, operation="blocked_lane_close", lane=_normalize_optional_text(row.get("lane_id"))
+            )
+        )
+        if branch_locked is not True:
+            return _StaleCloseResult(
+                False,
+                "blocked_lane_landing_lock_busy" if branch_locked is False else "blocked_lane_landing_lock_unavailable",
+            )
+        if not locks.enter_context(_hold_reclaim_refs(candidate.root, dict(final.refs))):
+            return _StaleCloseResult(False, "blocked_lane_refs_changed_or_locked")
+        # The claim must still bind the current lock path (an unlinked inode
+        # cannot exclude a new worker). All Git and owner checks are outside
+        # the short SQLite writer transaction.
+        if _worker_lock_stamp(os.fstat(handle.fileno())) != _worker_lock_stamp(candidate.lock_path.stat()):
+            return _StaleCloseResult(False, "worker_lock_changed")
+        with _get_db_connection(begin_immediate=True) as conn:
+            target = conn.execute("SELECT target_branch FROM handoff_state WHERE task_ref = ?", (row["task_ref"],)).fetchone()
+            if (target[0] if target is not None else None) != row.get("target_branch"):
+                return _StaleCloseResult(False, "task integration changed since probe")
+            result = _close_blocked_lane_cas(
+                conn, expected_row=row, note=str(candidate.entry["note"]),
+                drain_session=STALE_DRAIN_SESSION_PREFIX + uuid.uuid4().hex,
+                failure={"reason": str(candidate.entry["reason"]), "at": clock.isoformat()},
+            )
+            if result:
+                _queue_blocked_lane_finding(conn, entry=candidate.entry, cause="failed", description=candidate.description)
+        return result
+
 
 def _blocked_lane_scan_key(*, apply: bool, reclaim_worktrees: bool) -> str:
     # Preview and close-only scans must not move an apply/reclaim scan's cursor.
@@ -10635,11 +11731,14 @@ def _load_blocked_lane_deferred_ids(conn: sqlite3.Connection, *, scope: str, key
     return []
 
 
-def _store_blocked_lane_scan_cursor(*, scope: str, key: str, last_id: int, deferred_ids: list[int]) -> bool:
+def _store_blocked_lane_scan_cursor(*, scope: str, key: str, last_id: int, deferred_ids: list[int] | None = None) -> bool:
     # A short transaction ends before any subprocess or filesystem probe.
     # Scheduling metadata uses the existing decision ledger, like the branch
     # reclaim queue cursor; no new schema or destructive authority is needed.
     try:
+        records = [(scope, _BLOCKED_LANE_SCAN_SESSION, key, str(last_id))]
+        if deferred_ids is not None:
+            records.append((scope, _BLOCKED_LANE_SCAN_SESSION, key + ":deferred", json.dumps(deferred_ids)))
         with _get_db_connection() as conn:
             conn.executemany(
                 """
@@ -10648,10 +11747,7 @@ def _store_blocked_lane_scan_cursor(*, scope: str, key: str, last_id: int, defer
                 ON CONFLICT(task_ref, decision, session)
                 DO UPDATE SET rationale = excluded.rationale
                 """,
-                [
-                    (scope, _BLOCKED_LANE_SCAN_SESSION, key, str(last_id)),
-                    (scope, _BLOCKED_LANE_SCAN_SESSION, key + ":deferred", json.dumps(deferred_ids)),
-                ],
+                records,
             )
     except sqlite3.OperationalError as exc:
         if str(exc) != "no such table: decisions":
@@ -10687,12 +11783,18 @@ def reap_blocked_lanes(
     Candidate grace: ``min_age_hours`` (default 24) requires
     ``COALESCE(updated_at, created_at)`` to be at least that many hours older
     than wall-clock now. **Blocked rows are exempt** — they remain admissible
-    with no age floor so existing blocked-lane aging behaviour is unchanged.
+    with no age floor for reporting. A blocked lane past the separate
+    ``WORKBAY_BLOCKED_LANE_FAIL_GRACE_S`` grace (default 3600 seconds) can fail
+    closed with a durable finding when its integration-relative ahead count
+    and dirty count are both zero and no owner, lease, or retry remains.
+    Lanes holding work are reported loudly and kept.
     The grace exists so a freshly upserted non-blocked row (no worktree/branch
     yet) is not treated as conclusive-dead within seconds of creation.
 
-    Conclusive-dead requires **both** worktree-gone **and** branch merged/deleted.
-    Ambiguous (only one condition, or probe unavailable) → report only, never close.
+    The legacy conclusive-dead classifier requires both worktree-gone and
+    branch merged/deleted. The blocked-lane failure path also accepts a clean
+    surviving checkout and runs after the guarded reclamation arms, leaving
+    terminal retirement to collect it on a later pass.
     Dry-run by default (``apply=False``). Never raises.
 
     Worktree reclamation (``reclaim_worktrees``, default **off**) is
@@ -10771,8 +11873,12 @@ def reap_blocked_lanes(
     reclaimed: list[dict[str, object]] = []
     would_reclaim: list[dict[str, object]] = []
     deferred: list[dict[str, object]] = []
+    would_fail: list[dict[str, object]] = []
+    holds_work: list[dict[str, object]] = []
+    pending_failures: list[_BlockedLaneFailure] = []
     budget_deferred_ids: list[int] = []
     progress_candidates = 0
+    blocked_grace_s = _blocked_lane_fail_grace_seconds()
 
     path_probe = worktree_probe or _probe_worktree_gone
     br_probe = branch_probe or _probe_branch_dead
@@ -10836,28 +11942,140 @@ def reap_blocked_lanes(
 
     scan_cursor_persisted = True
 
+    def _blocked_failure_refused(
+        row: Mapping[str, object], entry: dict[str, object], refusal: str,
+    ) -> dict[str, object]:
+        refused = {**entry, "verdict": "ambiguous", "reason": refusal}
+        refused.pop("blocked_lane_action", None)
+        if refusal.startswith("refused_ignored: "):
+            # A clean porcelain status can still hide sole-copy audit or
+            # other ignored content. Keep it in place and durably surface
+            # the custody classifier's paths.
+            command = _blocked_lane_rerun_command(row)
+            description = (
+                f"blocked lane ambiguous_custody task={entry['task_ref']} lane={entry['lane_id']}: "
+                f"{refusal}. Resume: {command}"
+            )
+            refused.update(blocked_lane_action="ambiguous_custody", rerun_command=command,
+                           finding_description=description)
+        return refused
+
+    def _preview_blocked_failure(
+        row: dict[str, object], entry: dict[str, object], work: _BlockedLaneWork, root: Path
+    ) -> None:
+        nonlocal progress_candidates
+        if progress_candidates >= batch:
+            deferred.append({**entry, "reason": "batch limit reached before blocked lane failure"})
+            budget_deferred_ids.append(int(row["id"]))
+            reported.pop()
+            return
+        lock_path = _lane_worker_lock_path(str(entry["lane_id"]))
+        if lock_path is None:
+            snapshot, refusal = None, "worker_lock_path_unresolved"
+        else:
+            snapshot, refusal = _blocked_lane_lock_snapshot(lock_path, now=clock.timestamp())
+            if not refusal:
+                refusal = _blocked_lane_owner_refusal(
+                    row, root=root, work=work, state_dir=lock_path.parent,
+                    owner_probe=worktree_owner_probe, now=clock.timestamp(),
+                )
+        if not refusal and work.worktree_gone is False:
+            merged, detail = _probe_worktree_merged(
+                repo_root=root, branch=row["branch"], worktree_path=str(row["worktree_path"]),
+                integration_ref=work.integration_ref,
+            )
+            if merged is not True:
+                refusal = f"worktree merge not proven: {detail}"
+        if not refusal and not work.refs:
+            refusal = "blocked_lane_refs_unavailable"
+        if refusal:
+            entry = _blocked_failure_refused(row, entry, refusal)
+            reported[-1] = entry
+            ambiguous.append(entry)
+            triage.append(f"blocked lane {entry['lane_id']} task={entry['task_ref']}: {refusal}")
+            return
+        assert lock_path is not None
+        blocker = str(entry['blocker']).replace("\n", " ")[:_RECLAIM_DETAIL_CAP]
+        reason = (
+            f"blocked past grace with zero commits ahead of {work.integration_ref}, no uncommitted work "
+            f"and no live owner; last blocker: {blocker}"
+        )
+        command = _blocked_lane_rerun_command(row, failed=True)
+        description = f"blocked lane failed task={entry['task_ref']} lane={entry['lane_id']}: {reason}. Re-run: {command}"
+        entry = {**entry, "blocked_lane_action": "would_fail", "reason": reason,
+                 "note": f"failed: {reason}", "rerun_command": command, "finding_description": description}
+        reported[-1] = entry
+        would_fail.append(entry)
+        would_close.append(entry)
+        triage.append(f"would_fail {description}")
+        progress_candidates += 1
+        if apply:
+            pending_failures.append(_BlockedLaneFailure(row, entry, root, work, lock_path, snapshot, description))
+
     def _finalize_blocked_lane_envelope(payload: dict[str, object]) -> dict[str, object]:
         """Attach both reclaim arms even when the close arm degraded."""
         if scan_cursor_persisted is False:
             # Scheduling metadata cannot authorize or veto reclamation.
             payload["scan_cursor"] = {"persisted": False, "reason": "decisions_table_missing"}
+        payload["failed"] = failed
+        payload["would_fail"] = would_fail
+        payload["holds_work"] = holds_work
+        payload = _with_branch_reclaim_drain(
+            _attach_registry_sweep(payload), apply=apply, task_ref=task_ref,
+            orchestrator_root=reclaim_repo_root, bundle_retention_count=bundle_retention_count,
+        )
+        # Fail after the legacy reclaim/drain arms. The rows are still blocked
+        # while those arms operate, so this pass cannot collect a newly failed
+        # lane's checkout or ref. Ordinary terminal retirement owns that step.
+        final_entries: dict[object, dict[str, object]] = {}
+        if apply:
+            for candidate in pending_failures:
+                try:
+                    close_result = _apply_blocked_lane_failure(
+                        candidate, path_probe=path_probe, owner_probe=worktree_owner_probe, clock=clock,
+                    )
+                    if close_result:
+                        entry = {**candidate.entry, "blocked_lane_action": "failed", "status": _LANE_STATUS_CLOSED_STALE,
+                                 "restore_snapshot": close_result.restore_snapshot}
+                        closed.append(entry)
+                        _logger.error("%s", candidate.description)
+                    else:
+                        entry = _blocked_failure_refused(candidate.row, candidate.entry, close_result.reason)
+                        ambiguous.append(entry)
+                        triage.append(f"blocked lane {candidate.entry['lane_id']}: {close_result.reason}; skipped")
+                    final_entries[entry["id"]] = entry
+                except Exception as exc:  # noqa: BLE001 — one failed close must not starve its peers
+                    entry = {**candidate.entry, "blocked_lane_action": "close_failed", "verdict": "ambiguous",
+                             "reason": "blocked_lane_close_failed", "stage": "blocked_lane_close", "error": str(exc)}
+                    failed.append(entry)
+                    final_entries[entry["id"]] = entry
+                    _logger.error("blocked lane failure close failed lane=%s: %s", candidate.entry["lane_id"], exc)
+            custody_holds = [entry for entry in ambiguous if entry.get("blocked_lane_action") == "ambiguous_custody"]
+            for entry in holds_work + custody_holds:
+                description = str(entry["finding_description"])
+                _logger.error("%s", description)
+                try:
+                    with _get_db_connection() as conn:
+                        _queue_blocked_lane_finding(
+                            conn, entry=entry, cause=str(entry["blocked_lane_action"]), description=description,
+                        )
+                except sqlite3.Error as exc:
+                    failed.append({**entry, "stage": "blocked_lane_finding_queue", "error": str(exc)})
+            _publish_blocked_lane_findings(task_ref=scoped, failed=failed)
+        # Report the committed close (or actual refusal) in the final view;
+        # would_fail retains the initial candidates for callers tracking races.
+        final_reported = [final_entries.get(entry["id"], entry) for entry in reported]
+        payload["reported"] = final_reported
+        payload["dashboard_lines"] = [format_blocked_lane_aging_line(entry) for entry in final_reported]
         if reclaim_worktrees:
             payload["reclaim_counts"] = {
                 shape: len(payload.get(shape) or [])
                 for shape in ("reclaimed", "failed", "ambiguous", "would_reclaim", "deferred")
             }
-        return _json_response(
-            _with_branch_reclaim_drain(
-                _attach_registry_sweep(payload),
-                apply=apply,
-                task_ref=task_ref,
-                orchestrator_root=reclaim_repo_root,
-                bundle_retention_count=bundle_retention_count,
-            )
-        )
+        return _json_response(payload)
 
     materialized: list[tuple[dict[str, object], dict[str, object]]] = []
-    pending_closes: list[tuple[dict[str, object], dict[str, object], str, Any]] = []
+    pending_closes: list[tuple[dict[str, object], dict[str, object], str, ExitStack]] = []
 
     try:
         empty_payload: dict[str, object] | None = None
@@ -11003,6 +12221,7 @@ def reap_blocked_lanes(
         # subprocesses must not run while this process holds the WAL writer.
         for row, entry in materialized:
             reported.append(entry)
+            blocked_row = row["status"] == _LANE_STATUS_BLOCKED
             terminal_row = str(row["status"] or "") in _ARCHIVED_ORPHAN_TERMINAL_STATUSES
             reclaim_only = (
                 reclaim_worktrees
@@ -11011,7 +12230,7 @@ def reap_blocked_lanes(
             )
             integration_ref = _normalize_optional_text(row.get("target_branch")) or _RECLAIM_INTEGRATION_REF
             integration_ref_error: str | None = None
-            if reclaim_worktrees:
+            if reclaim_worktrees or blocked_row:
                 integration_ref, integration_ref_error = _reclaim_integration_ref(
                     task_ref=row.get("task_ref"),
                     target_branch=row.get("target_branch"),
@@ -11024,9 +12243,9 @@ def reap_blocked_lanes(
                 worktree_gone = None
                 triage.append(f"lane {entry['lane_id']}: worktree probe raised: {exc}")
             try:
-                if reclaim_only and integration_ref_error is not None:
+                if (reclaim_only or blocked_row) and integration_ref_error is not None:
                     branch_dead = None
-                elif reclaim_only:
+                elif reclaim_only or (blocked_row and branch_probe is None):
                     branch_dead = _probe_branch_dead(
                         row["branch"],
                         repo_root=Path(reclaim_repo_root) if reclaim_repo_root is not None else None,
@@ -11071,6 +12290,104 @@ def reap_blocked_lanes(
             # Refresh reported list item with probe fields.
             reported[-1] = entry
 
+            work: _BlockedLaneWork | None = None
+            work_root: Path | None = None
+            blocked_stamp = _parse_sqlite_utc(row.get("updated_at"))
+            past_blocked_grace = blocked_stamp is not None and (clock - blocked_stamp).total_seconds() > blocked_grace_s
+            if blocked_row and integration_ref_error is None:
+                try:
+                    work_root = Path(reclaim_repo_root) if reclaim_repo_root is not None else _workspace_root()
+                    work = _probe_blocked_lane_work(row, root=work_root, integration_ref=integration_ref,
+                                                    worktree_gone=worktree_gone)
+                except Exception as exc:  # noqa: BLE001 — uncertainty cannot authorize a failure close
+                    triage.append(f"blocked lane {entry['lane_id']}: work probe failed: {exc}")
+            if work is not None:
+                entry = {**entry, "integration_ref": integration_ref, "ahead_count": work.ahead, "dirty_count": work.dirty}
+                reported[-1] = entry
+            # Even for a work-holding lane, the grace is a reporting interval
+            # before any durable failure/hold finding or reclamation.
+            legacy_reclaim = (
+                reclaim_worktrees and not _BLOCKED_LANE_CLOSE_ONLY.get()
+                and worktree_gone is False and branch_dead is True
+            )
+            at_integration_tip = work is not None and work.local_tip is not None and work.local_tip == work.integration_sha
+            if work is not None and work.empty and legacy_reclaim and at_integration_tip:
+                entry = {**entry, "worktree_reclaim": "refused_unmerged", "worktree_reclaim_detail": "never_started"}
+                reported[-1] = entry
+            if blocked_row and not past_blocked_grace:
+                entry = {**entry, "reason": "blocked lane within grace", "verdict": "alive" if verdict == "alive" else "ambiguous"}
+                reported[-1] = entry
+                (alive if verdict == "alive" else ambiguous).append(entry)
+                continue
+            if work is not None:
+                if work.holds_work:
+                    command = _blocked_lane_rerun_command(row)
+                    description = (
+                        f"blocked lane holds work task={entry['task_ref']} lane={entry['lane_id']} "
+                        f"ahead={work.ahead if work.ahead is not None else 'unknown'} "
+                        f"dirty={work.dirty if work.dirty is not None else 'unknown'} "
+                        f"integration={integration_ref}. Resume: {command}"
+                    )
+                    entry = {**entry, "blocked_lane_action": "holds_work", "reason": f"{reason}; {description}",
+                             "rerun_command": command, "finding_description": description}
+                    if reclaim_worktrees and worktree_gone is False and branch_dead is True:
+                        # Preserve the existing guarded-reclaim diagnostic for
+                        # operators requesting that arm, without actuating it.
+                        if work.ahead:
+                            outcome, detail = "refused_unmerged", "worktree_head_not_merged"
+                        else:
+                            outcome, detail = _dirty_refusal_outcome(cast(Path, work_root), str(row["worktree_path"]), work.dirty_detail)
+                        entry = {**entry, "worktree_reclaim": outcome, "worktree_reclaim_detail": detail}
+                    reported[-1] = entry
+                    holds_work.append(entry)
+                    (alive if verdict == "alive" else ambiguous).append(entry)
+                    triage.append(f"holds_work {description}")
+                    continue
+
+                if work.ahead is None and work.integration_sha is not None:
+                    # A known integration with unreadable source-tip evidence
+                    # must also refuse the legacy landed-checkout reclaim.
+                    entry = {**entry, "verdict": "ambiguous", "reason": "blocked lane commit evidence unavailable"}
+                    if legacy_reclaim:
+                        entry.update(worktree_reclaim="refused_merge_unknown", worktree_reclaim_detail=entry["reason"])
+                    reported[-1] = entry
+                    ambiguous.append(entry)
+                    continue
+                if work.dirty is None and work.dirty_detail and work.integration_sha is not None:
+                    entry = {
+                        **entry,
+                        "verdict": "ambiguous",
+                        "reason": f"blocked lane worktree evidence unavailable: {work.dirty_detail}",
+                    }
+                    reported[-1] = entry
+                    ambiguous.append(entry)
+                    triage.append(f"blocked lane {entry['lane_id']}: {entry['reason']}")
+                    continue
+                # Explicit reclaim retains its existing landed-work path. A
+                # zero-ahead lane at the integration tip is never reclaimable
+                # while blocked, and must instead reach the failure close.
+                if work.empty and (not legacy_reclaim or at_integration_tip):
+                    _preview_blocked_failure(row, entry, work, cast(Path, work_root))
+                    continue
+
+            if blocked_row and verdict == "dead":
+                # Real blocked rows require proven zero work, a valid grace
+                # and no owner even when the old gone/dead probes agree. The
+                # paired injectable probes remain the legacy liveness seam for
+                # callers supplying their own observations in a non-Git setup.
+                injected_liveness = (
+                    worktree_probe is not None and branch_probe is not None
+                    and work_root is not None and not (work_root / ".git").exists()
+                    and (work is None or work.integration_sha is None)
+                )
+                if not injected_liveness:
+                    reason = "blocked lane within grace" if not past_blocked_grace else "blocked lane work evidence unavailable"
+                    entry = {**entry, "verdict": "ambiguous", "reason": reason}
+                    reported[-1] = entry
+                    ambiguous.append(entry)
+                    triage.append(f"blocked lane {entry['lane_id']}: {reason}")
+                    continue
+
             if reclaim_only and worktree_gone is True:
                 reason = "reclaim_candidate_worktree_already_gone"
                 entry = {**entry, "verdict": "ambiguous", "reason": reason}
@@ -11083,9 +12400,12 @@ def reap_blocked_lanes(
                 continue
 
             claim_handle: Any | None = None
-            claim_transferred = False
+            claim_locks = ExitStack()
             try:
-                will_reclaim = reclaim_worktrees and worktree_gone is False and (branch_dead is True or reclaim_only)
+                will_reclaim = (
+                    reclaim_worktrees and worktree_gone is False and (branch_dead is True or reclaim_only)
+                    and not (blocked_row and _BLOCKED_LANE_CLOSE_ONLY.get())
+                )
                 if will_reclaim and progress_candidates >= batch:
                     deferred.append({**entry, "reason": "batch limit reached before guarded reclaim"})
                     budget_deferred_ids.append(int(row["id"]))
@@ -11096,8 +12416,27 @@ def reap_blocked_lanes(
                     budget_deferred_ids.append(int(row["id"]))
                     reported.pop()
                     continue
+                lock_snapshot: object = _UNOBSERVED_WORKER_LOCK
+                if blocked_row and will_reclaim:
+                    lock_path = _lane_worker_lock_path(str(entry["lane_id"]))
+                    if lock_path is None:
+                        refusal = "worker_lock_path_unresolved"
+                    else:
+                        lock_snapshot, refusal = _blocked_lane_lock_snapshot(lock_path, now=clock.timestamp())
+                        if not refusal:
+                            refusal = _blocked_lane_pending_owner(lock_path.parent, row, now=clock.timestamp())
+                    if refusal and refusal != "worker_lock_held":
+                        entry = {**entry, "verdict": "ambiguous", "reason": refusal}
+                        reported[-1] = entry
+                        ambiguous.append(entry)
+                        triage.append(f"blocked lane {entry['lane_id']}: {refusal}")
+                        continue
                 if apply and (will_reclaim or (verdict == "dead" and not terminal_row)):
-                    claim_handle, claim_detail = _try_row_reaping_claim(entry.get("lane_id"))
+                    claim_handle, claim_detail = (
+                        _try_row_reaping_claim(entry.get("lane_id"), lock_snapshot)
+                        if blocked_row and will_reclaim
+                        else _try_row_reaping_claim(entry.get("lane_id"))
+                    )
                     if claim_handle is None:
                         # Exclusive claim failed on either arm: a live worker
                         # or in-flight rematerialize owns the lock, or we
@@ -11120,6 +12459,25 @@ def reap_blocked_lanes(
                         )
                         reported[-1] = entry
                         continue
+                    claim_locks.callback(_release_lane_worker_lock, claim_handle)
+                    if blocked_row:
+                        # An accepted pass may have arrived between the preview
+                        # and flock acquisition, before its worker starts. Take
+                        # lane EX before the final scan, in worker-lock order,
+                        # and retain both claims through reclaim and close.
+                        lock_path = _lane_worker_lock_path(str(entry["lane_id"]))
+                        if lock_path is None:
+                            refusal = "worker_lock_path_unresolved"
+                        else:
+                            refusal = _enter_blocked_lane_publication_lease(claim_locks, lock_path.parent, row)
+                            if not refusal:
+                                refusal = _blocked_lane_pending_owner(lock_path.parent, row, now=clock.timestamp())
+                        if refusal:
+                            entry = _blocked_failure_refused(row, entry, refusal)
+                            reported[-1] = entry
+                            ambiguous.append(entry)
+                            triage.append(f"blocked lane {entry['lane_id']}: {refusal}")
+                            continue
 
                 # The one ambiguity that cannot resolve itself: the branch is
                 # merged but the worktree is still on disk. Attempt a guarded
@@ -11146,6 +12504,7 @@ def reap_blocked_lanes(
                                 held_lock=claim_handle,
                                 integration_ref=integration_ref,
                                 allow_terminal_unmerged_bundled=reclaim_only,
+                                **({"require_clean": True} if blocked_row else {}),
                             )
                         except Exception as exc:  # noqa: BLE001 — per-row degrade
                             reclaim_outcome = "reclaim_probe_raised"
@@ -11160,6 +12519,18 @@ def reap_blocked_lanes(
                     if rule_histogram:
                         entry["ignored_rule_histogram"] = rule_histogram
                     reported[-1] = entry
+                    if (
+                        blocked_row and work is not None and work.empty and past_blocked_grace
+                        and reclaim_outcome == "refused_unmerged" and reclaim_detail == "never_started"
+                    ):
+                        # The legacy ancestry gate can identify a never-started
+                        # branch behind the integration tip as well. Release the
+                        # old claim before taking a fresh failure observation.
+                        if claim_handle is not None:
+                            claim_locks.close()
+                            claim_handle = None
+                        _preview_blocked_failure(row, entry, work, cast(Path, work_root))
+                        continue
                     if reclaim_outcome == "reclaimed":
                         progress_candidates += 1
                         row_progress_charged = True
@@ -11264,11 +12635,9 @@ def reap_blocked_lanes(
                 if not row_progress_charged:
                     progress_candidates += 1
                 if apply:
-                    pending_closes.append((row, close_entry, note, claim_handle))
-                    claim_transferred = True
+                    pending_closes.append((row, close_entry, note, claim_locks.pop_all()))
             finally:
-                if claim_handle is not None and not claim_transferred:
-                    _release_lane_worker_lock(claim_handle)
+                claim_locks.close()
 
         # Persist continuation only after the probe phase, preserving the
         # no-write-before-reclaim ordering as well as the no-held-write-lock
@@ -11286,18 +12655,24 @@ def reap_blocked_lanes(
         # so rematerialize cannot land in that window.
         if apply:
             drain_session = STALE_DRAIN_SESSION_PREFIX + uuid.uuid4().hex
-            for index, (row, close_entry, note, claim_handle) in enumerate(pending_closes):
+            for row, close_entry, note, close_claims in pending_closes:
                 try:
                     # Recency re-probe BEFORE the write txn, while the leased
                     # reaping claim is still held. A worktree recreated (or
                     # branch revived) after the probe phase must not CAS-close.
+                    recheck_branch_probe = br_probe
+                    if row["status"] == _LANE_STATUS_BLOCKED and branch_probe is None:
+                        recheck_branch_probe = functools.partial(
+                            _probe_branch_dead, repo_root=Path(reclaim_repo_root) if reclaim_repo_root is not None else None,
+                            integration_ref=str(close_entry.get("integration_ref") or _RECLAIM_INTEGRATION_REF),
+                        )
                     raced = _cas_liveness_raced_reason(
                         worktree_path=row["worktree_path"],
                         branch=row["branch"],
                         branch_dead=close_entry.get("branch_dead"),
                         merged_by_tree=close_entry.get("merged_by_tree"),
                         path_probe=path_probe,
-                        branch_probe=br_probe,
+                        branch_probe=recheck_branch_probe,
                         repo_root=reclaim_repo_root,
                     )
                     if raced is not None:
@@ -11337,11 +12712,11 @@ def reap_blocked_lanes(
                             "CAS miss; re-probe next tick"
                         )
                 finally:
-                    if claim_handle is not None:
-                        _release_lane_worker_lock(claim_handle)
-                        pending_closes[index] = (row, close_entry, note, None)
+                    close_claims.close()
     except Exception as exc:  # noqa: BLE001 — never-raise reaper [RES-07]/[AGT-10]
-        _release_pending_reaping_claims(pending_closes)
+        for _row, _entry, _note, close_claims in pending_closes:
+            close_claims.close()
+        pending_failures.clear()
         triage.append(f"blocked-lane sweep failed: {exc}")
         return _finalize_blocked_lane_envelope(
             {
@@ -11360,7 +12735,6 @@ def reap_blocked_lanes(
                 "reclaimed": reclaimed,
                 "would_reclaim": would_reclaim,
                 "deferred": deferred,
-                "dashboard_lines": [format_blocked_lane_aging_line(e) for e in reported],
             }
         )
 
@@ -11381,7 +12755,6 @@ def reap_blocked_lanes(
         "reclaimed": reclaimed,
         "would_reclaim": would_reclaim,
         "deferred": deferred,
-        "dashboard_lines": [format_blocked_lane_aging_line(e) for e in reported],
     }
     return _finalize_blocked_lane_envelope(payload)
 

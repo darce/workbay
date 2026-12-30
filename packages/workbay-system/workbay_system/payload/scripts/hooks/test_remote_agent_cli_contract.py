@@ -42,7 +42,7 @@ def _assert_contract(path: Path) -> None:
         **sibling,
         "id": GUARD,
         "status_message": "Guarding remote agent CLI routing",
-        "timeout": 30,
+        "timeout": 45,
         **{key: sibling[key].replace(f"guard-{SIBLING}.py", HANDLER) for key in HARNESS_COMMANDS},
     }
     assert guard.get("fail_mode") == "closed", f"{GUARD} must declare fail_mode: closed (SSHGUARD-G2-09)"

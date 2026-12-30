@@ -12,13 +12,14 @@ import json
 import os
 import subprocess
 import threading
+import time
 from collections.abc import Callable, Mapping, Sequence
 from contextvars import copy_context
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from workbay_orchestrator_mcp.orchestration import lane_census, remote_sandbox_reap
+from workbay_orchestrator_mcp.orchestration import lane_census, lane_next_step, remote_sandbox_reap
 
 DEFAULT_LIMIT = 20
 MAX_LIMIT = 50
@@ -264,7 +265,85 @@ def _recording_probe(
     return _probe
 
 
-def _read_only_snapshot(task_ref: str | None, *, root: Path | str, limit: int) -> Any:
+def _lane_failure_next_step() -> dict[str, Any]:
+    return {
+        "schema": lane_next_step.SCHEMA,
+        "operation": "repair_evidence",
+        "owner": "coordinator",
+        "reason": "row_unavailable",
+        "needs": ["row"],
+        "expected_head": None,
+        "observed_at": None,
+        "evidence": {
+            name: {"state": "unavailable" if name == "row" else "omitted", "observed_at": None}
+            for name in lane_next_step.FACT_NAMES
+        },
+        "not_checked": sorted(name for name in lane_next_step.FACT_NAMES if name != "row"),
+        "retry_when": "after_evidence",
+    }
+
+
+def _target_branches(tasks: set[str]) -> dict[str, str | None] | None:
+    """Return configured targets, or None when the database could not be read."""
+    from workbay_handoff_mcp.runtime import RuntimeNotConfiguredError, get_runtime_config
+    from workbay_handoff_mcp.shared_schema import bounded_handoff_read
+
+    if not tasks:
+        return {}
+    try:
+        db_path = get_runtime_config().db_path
+        try:
+            db_path.stat()
+        except FileNotFoundError:
+            return {}
+        placeholders = ",".join("?" for _ in tasks)
+        query = f"SELECT task_ref, target_branch FROM handoff_state WHERE task_ref IN ({placeholders})"
+        return bounded_handoff_read(
+            db_path, lambda conn: dict(conn.execute(query, tuple(tasks))), deadline=time.monotonic() + 2.0
+        )
+    except RuntimeNotConfiguredError:
+        return {}
+    except Exception:  # noqa: BLE001 - unreadable targets cannot establish a base
+        return None
+
+
+def _compute_lane_next_step(
+    row: Mapping[str, Any],
+    *,
+    resolved_task: str,
+    targets: Mapping[str, str | None] | None,
+    workspace: Path,
+    probe_result: Any,
+    state_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    fact_row = dict(row)
+    if not fact_row.get("task_ref") and resolved_task:
+        fact_row["task_ref"] = resolved_task
+    observation: dict[str, Any] | None = None
+    if isinstance(probe_result, lane_census._ProbeOk):
+        observation = {"live_process": probe_result.live_process}
+    try:
+        read_kwargs: dict[str, Any] = {"root": workspace, "observation": observation}
+        if targets is None:
+            read_kwargs["target_available"] = False
+        else:
+            fact_row["target_branch"] = targets.get(lane_census._row_task_ref(row, resolved_task)) or "main"
+        if state_dir is not None:
+            read_kwargs["state_dir"] = state_dir
+        facts = lane_next_step.read_lane_facts(fact_row, **read_kwargs)
+        return lane_next_step.next_step(facts)
+    except Exception:  # noqa: BLE001 - isolate single-lane failure to repair_evidence
+        return _lane_failure_next_step()
+
+
+def _read_only_snapshot(
+    task_ref: str | None,
+    *,
+    root: Path | str,
+    limit: int,
+    include_next_step: bool = False,
+    state_dir: Path | str | None = None,
+) -> Any:
     """Build census-style verdicts from read-only row, artifact, and probe helpers."""
     resolved_task = str(task_ref or "").strip()
     rows = lane_census._default_list_rows(resolved_task or None)
@@ -297,6 +376,10 @@ def _read_only_snapshot(task_ref: str | None, *, root: Path | str, limit: int) -
         task_ref=resolved_task,
     )
     verdicts = []
+    next_steps: list[dict[str, Any]] = []
+    targets = None
+    if include_next_step:
+        targets = _target_branches({lane_census._row_task_ref(row, resolved_task) for row, _, _ in prepared})
     for row, artifacts, probe_result in prepared:
         identity = lane_census._row_identity(row, resolved_task)
         verdict = lane_census._classify(
@@ -330,11 +413,25 @@ def _read_only_snapshot(task_ref: str | None, *, root: Path | str, limit: int) -
                 applied=False,
             )
         )
-    return {
+        if include_next_step:
+            next_steps.append(
+                _compute_lane_next_step(
+                    row,
+                    resolved_task=resolved_task,
+                    targets=targets,
+                    workspace=workspace,
+                    probe_result=probe_result,
+                    state_dir=state_dir,
+                )
+            )
+    snapshot: dict[str, Any] = {
         "verdicts": verdicts,
         "truncated": len(ordered) > len(prepared),
         "attribution_unavailable": bool(resolved_task) and sibling_rows is None,
     }
+    if include_next_step:
+        snapshot["next_steps"] = next_steps
+    return snapshot
 
 
 def _error_payload(task_ref: Any, limit: int, byte_cap: int, error_code: str) -> dict[str, Any]:
@@ -349,6 +446,8 @@ def lane_status(
     root: Path | str,
     limit: int = DEFAULT_LIMIT,
     byte_cap: int = DEFAULT_BYTE_CAP,
+    include_next_step: bool = False,
+    state_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Return at most ``limit`` census-style rows under a clamped JSON byte budget.
 
@@ -358,6 +457,7 @@ def lane_status(
     """
     bounded_limit = _clamp_int(limit, default=DEFAULT_LIMIT, minimum=1, maximum=MAX_LIMIT)
     bounded_byte_cap = _clamp_int(byte_cap, default=DEFAULT_BYTE_CAP, minimum=MIN_BYTE_CAP, maximum=MAX_BYTE_CAP)
+    want_next_step = bool(include_next_step)
     if not _CENSUS_SLOT.acquire(blocking=False):
         return _error_payload(task_ref, bounded_limit, bounded_byte_cap, "lane_census_busy")
 
@@ -365,7 +465,13 @@ def lane_status(
 
     def _run_snapshot() -> None:
         try:
-            completed["report"] = _read_only_snapshot(task_ref, root=root, limit=bounded_limit)
+            completed["report"] = _read_only_snapshot(
+                task_ref,
+                root=root,
+                limit=bounded_limit,
+                include_next_step=want_next_step,
+                state_dir=state_dir,
+            )
         except Exception as exc:  # noqa: BLE001 - keep internal details out of the MCP response
             completed["error"] = type(exc).__name__
         finally:
@@ -391,7 +497,21 @@ def lane_status(
     if not isinstance(raw_verdicts, Sequence) or isinstance(raw_verdicts, (str, bytes)):
         return _error_payload(task_ref, bounded_limit, bounded_byte_cap, "lane_census_failed")
 
-    rows = [_lane_row(verdict) for verdict in raw_verdicts]
+    raw_next_steps = _get(report, "next_steps", ()) if want_next_step else ()
+    rows: list[dict[str, Any]] = []
+    for index, verdict in enumerate(raw_verdicts):
+        row = _lane_row(verdict)
+        if want_next_step:
+            if (
+                isinstance(raw_next_steps, Sequence)
+                and not isinstance(raw_next_steps, (str, bytes))
+                and index < len(raw_next_steps)
+                and isinstance(raw_next_steps[index], Mapping)
+            ):
+                row["next_step"] = dict(raw_next_steps[index])
+            else:
+                row["next_step"] = _lane_failure_next_step()
+        rows.append(row)
     upstream_truncated = bool(_get(report, "truncated", False)) or len(rows) > bounded_limit
     payload = _base_payload(task_ref, bounded_limit, bounded_byte_cap)
     if _get(report, "attribution_unavailable") is True:

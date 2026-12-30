@@ -33,7 +33,7 @@ import sys
 import time
 from typing import Any
 
-_DEFAULT_TIMEOUT_SECONDS = 30
+_DEFAULT_TIMEOUT_SECONDS = 45
 _MAX_STDIN_BYTES = 1 << 20
 _MAX_OUTPUT_BYTES = 64 << 10
 _MAX_REASON_CHARS = 2048

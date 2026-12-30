@@ -149,6 +149,7 @@ from .grok_cli import (
 
 if TYPE_CHECKING:
     from ..a2a_backend_adapter import A2ATask
+    from ..a2a_control_factory import A2ASlotSource
     from ..a2a_dispatch_router import (
         A2AAttemptPreparer,
         A2ACanaryDispatchRouter,
@@ -5634,6 +5635,7 @@ def _control_path_quarantine_text(raw: dict[str, Any]) -> str:
     return (
         text + "; release route: python -m workbay_orchestrator_mcp.orchestration.adapters.control_path_release "
         "request|evaluate|release (JSON on stdin; release only after a trusted review verdict)"
+        " or release-clean when a repeat check finds the patch outside hook reach"
     )
 
 
@@ -5657,10 +5659,16 @@ def _attach_control_path_review(
         quarantine = classify_patch_reach(patch_bytes.decode("utf-8", errors="replace"), worktree_path)
     except OSError:
         return result
-    if not quarantine.quarantined:
+    # A clean recheck cannot undo the original refusal before spool cleanup.
+    raw = dict(result.raw_payload or {})
+    refused = (
+        "control_path_quarantine" in result.blockers
+        or raw.get("failure_reason") == "control_path_quarantine"
+        or raw.get("salvage_patch_cause") == "control_path_quarantine"
+    )
+    if not quarantine.quarantined and not refused:
         return result
     request = review_request(quarantine, patch_bytes)
-    raw = dict(result.raw_payload or {})
     raw["control_path_quarantine"] = quarantine.to_dict()
     raw["control_path_review"] = request.to_dict()
     if isinstance(request, ReviewRequest):
@@ -10060,9 +10068,22 @@ def _run_vm_preflight_pair(
                     flight_ids = set()
                     if previous_nonce:
                         flight_ids.add(previous_nonce)
+
+                    def vanished(path: Path) -> bool:
+                        # A failed read alone cannot distinguish retention from damage.
+                        try:
+                            path.lstat()
+                        except FileNotFoundError:
+                            return True
+                        except OSError:
+                            return False
+                        return False
+
                     # Immutable records survive a lost observation pointer.
                     for path in flight_record_path.parent.glob("probe-flight-*.json"):
                         record = _read_flight_record(path)
+                        if record is None and vanished(path):
+                            continue
                         if (
                             record is None
                             or not isinstance(record.get("key"), str)
@@ -10076,6 +10097,8 @@ def _run_vm_preflight_pair(
                     for flight_id in flight_ids:
                         for retained_path in flight_record_path.parent.glob(f"probe-launch-{flight_id}-*.json"):
                             retained = _read_flight_record(retained_path)
+                            if retained is None and vanished(retained_path):
+                                continue
                             # No completion consumer exists yet: hand-edited complete
                             # is never evidence. Keep the unfinished replacement guard
                             # inactive for intact records until reconciliation lands.
@@ -10547,6 +10570,7 @@ class RemoteExecAdapter(BackendAdapter):
         shaping_cls = getattr(importlib.import_module(module_name), class_name)
         self.backend_id = backend_id
         self._a2a_preparer: A2AAttemptPreparer | None = kwargs.pop("a2a_preparer", None)
+        self._a2a_slot_source: A2ASlotSource | None = kwargs.pop("a2a_slot_source", None)
         self._a2a_router: A2ACanaryDispatchRouter | None = kwargs.pop("a2a_router", None)
         self._a2a_writer_collector: A2AWriterArtifactCollector | None = kwargs.pop("a2a_writer_collector", None)
         # CodexCliAdapter has no timeout= ctor; wall-clock bound lives on the
@@ -10585,6 +10609,12 @@ class RemoteExecAdapter(BackendAdapter):
         kwargs: Mapping[str, Any],
         *,
         cycle_kind: str | None,
+        prompt: str | None = None,
+        schema: dict[str, Any] | None = None,
+        worktree_path: Path | None = None,
+        orchestrator_root: Path | None = None,
+        job_identity: RemoteJobIdentity | None = None,
+        subject_branch: str | None = None,
     ) -> tuple[A2ACanaryDispatchRouter, CanaryDispatch, str] | None:
         """Resolve the request before claiming a remote job intent."""
         from ..a2a_backend_adapter import (
@@ -10594,8 +10624,10 @@ class RemoteExecAdapter(BackendAdapter):
             API_KEY_CREDENTIAL,
             OAUTH_SUBSCRIPTION_CREDENTIAL,
             OFFICIAL_BINARY_TRANSPORT,
+            A2ARouteRefusal,
+            TurnInput,
         )
-        from ..a2a_dispatch_router import A2ACanaryDispatchRouter
+        from ..a2a_dispatch_router import A2ACanaryDispatchRouter, A2ADispatchConfig, ExpectedA2AIdentity
         from ..a2a_p1_canary_deploy import CanaryDispatch
 
         def log_fallback(reason: str) -> None:
@@ -10607,12 +10639,40 @@ class RemoteExecAdapter(BackendAdapter):
             return None
         a2a_preparer = kwargs.get("a2a_preparer", self._a2a_preparer)
         injected_router = a2a_router is not None
+        control_settings = None
+        a2a_slot_source = None
+        dispatch_config = None
         if a2a_router is None:
             if a2a_preparer is None:
-                log_fallback("a2a_preparer_unavailable")
-                return None
-            a2a_router = A2ACanaryDispatchRouter.from_env(a2a_preparer, env=mode_env)
-        policy = getattr(getattr(a2a_router, "_config", None), "policy", None)
+                from ..a2a_control_factory import A2AControlSettings
+
+                try:
+                    control_settings = A2AControlSettings.from_env(mode_env)
+                except A2ARouteRefusal as exc:
+                    log_fallback(exc.reason)
+                    return None
+                if control_settings is None:
+                    log_fallback("a2a_preparer_unavailable")
+                    return None
+                a2a_slot_source = kwargs.get("a2a_slot_source", self._a2a_slot_source)
+                if a2a_slot_source is None:
+                    log_fallback("a2a_slot_lease_unavailable")
+                    return None
+                try:
+                    dispatch_config = A2ADispatchConfig.from_env(mode_env)
+                except A2ARouteRefusal as exc:
+                    log_fallback(exc.reason)
+                    return None
+                if dispatch_config is None:
+                    log_fallback("a2a_canary_not_configured")
+                    return None
+            else:
+                a2a_router = A2ACanaryDispatchRouter.from_env(a2a_preparer, env=mode_env)
+        policy = (
+            dispatch_config.policy
+            if dispatch_config is not None
+            else getattr(getattr(a2a_router, "_config", None), "policy", None)
+        )
         configured_transport = getattr(policy, "execution_transport", None)
         if env_transport and configured_transport and env_transport != configured_transport:
             log_fallback("a2a_execution_transport_mismatch")
@@ -10684,6 +10744,46 @@ class RemoteExecAdapter(BackendAdapter):
             and (dispatch.lane_kind == "gate" or dispatch.lane_kind in _GATE_ROLES)
         )
         role = "astra-reviewer" if gate_lane else "writer"
+        if control_settings is not None and a2a_slot_source is not None and dispatch_config is not None:
+            from ..a2a_control_factory import LeasedControlPreparer
+
+            expected_identity = (
+                ExpectedA2AIdentity(
+                    job_id=job_identity.job_id,
+                    task_ref=job_identity.task_ref,
+                    lane_id=job_identity.lane_id,
+                    attempt=job_identity.attempt,
+                    subject_branch=subject_branch,
+                    role=role,
+                )
+                if job_identity is not None
+                else ExpectedA2AIdentity(subject_branch=subject_branch, role=role)
+            )
+            if prompt is None or schema is None or worktree_path is None or orchestrator_root is None:
+                log_fallback("a2a_dispatch_envelope_invalid")
+                return None
+            try:
+                leased_preparer = LeasedControlPreparer.for_dispatch(
+                    control_settings,
+                    a2a_slot_source,
+                    backend=self.backend_id,
+                    model=dispatch.model,
+                    turn=TurnInput(prompt, schema),
+                    worktree=worktree_path,
+                    orchestrator_root=orchestrator_root,
+                    identity=expected_identity,
+                    dispatch_config=dispatch_config,
+                )
+            except A2ARouteRefusal as exc:
+                log_fallback(exc.reason)
+                return None
+            a2a_router = A2ACanaryDispatchRouter(
+                dispatch_config,
+                leased_preparer,
+                writer_collector=leased_preparer,
+            )
+        if a2a_router is None:
+            return None
         return a2a_router, dispatch, role
 
     def _execute_a2a(
@@ -11407,9 +11507,26 @@ class RemoteExecAdapter(BackendAdapter):
             and persisted_state_dir is not None
             and (a2a_router is not None or mode_env.get("WORKBAY_A2A_CANARY_LEDGER_DIR"))
         ):
-            a2a_settings = self._configure_a2a_dispatch(
-                row, effective_model, mode_env, a2a_router, kwargs, cycle_kind=cycle_receipt["identity"].get("kind"),
-            )
+            a2a_subject_branch = kwargs.get("subject_branch") or cycle_receipt["identity"].get("subject_branch") or branch
+            try:
+                a2a_settings = self._configure_a2a_dispatch(
+                    row,
+                    effective_model,
+                    mode_env,
+                    a2a_router,
+                    kwargs,
+                    cycle_kind=cycle_receipt["identity"].get("kind"),
+                    prompt=full_prompt,
+                    schema=schema,
+                    worktree_path=worktree_path,
+                    orchestrator_root=mode_repo_root,
+                    job_identity=job_identity,
+                    subject_branch=a2a_subject_branch,
+                )
+            except Exception:
+                if not cycle_engine_owned:
+                    settle_actual(worktree_path, cycle_receipt["identity"], outcome="dispatch_refused")
+                raise
             if a2a_settings is not None:
                 from ..a2a_backend_adapter import A2A_REMOTE_ROUTE
                 from ..a2a_dispatch_router import ExpectedA2AIdentity
@@ -11470,7 +11587,7 @@ class RemoteExecAdapter(BackendAdapter):
                     expected_identity=ExpectedA2AIdentity(
                         job_id=job_identity.job_id, task_ref=job_identity.task_ref, lane_id=job_identity.lane_id,
                         attempt=job_identity.attempt,
-                        subject_branch=kwargs.get("subject_branch") or cycle_receipt["identity"].get("subject_branch") or branch,
+                        subject_branch=a2a_subject_branch,
                         role=role,
                     ),
                     deadline=started_at + timeout,

@@ -15,6 +15,7 @@ import json
 import math
 import os
 import re
+import stat
 import sys
 import tempfile
 import time
@@ -53,6 +54,8 @@ _INVALID_WAKE_SAMPLE_BYTES = 256
 # Consumed prefixes are rewritten out only above this size (RES-07).
 WAKE_COMPACT_THRESHOLD_BYTES = 64 * 1024
 _UNDECODABLE_WAKE_ERRORS = (ContractError, TypeError, ValueError, RecursionError, UnicodeDecodeError)
+# A loaded machine needs more than 30 seconds to render, and no ledger writer waits for it (RES-02, CON-18).
+_PREPARE_TIMEOUT_SECONDS = 120
 _PREPARE_STDERR_SCAN_CHARS = 4096
 _PREPARE_DETAIL_MAX_CHARS = 300
 _PREPARE_ANSI_CSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
@@ -198,6 +201,29 @@ class RemoteJobLedgerError(Exception):
         super().__init__(f"{reason}: {detail}" if detail else reason)
 
 
+_STATE_FILE_LIMIT = 64 * 1024 * 1024
+
+
+def read_state_bytes(path: Path) -> bytes:
+    """Follow links, but never wait for a FIFO writer or trust a stale size."""
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise RemoteJobLedgerError("state_file_not_regular")
+        if info.st_size > _STATE_FILE_LIMIT:
+            raise RemoteJobLedgerError("state_file_too_large")
+        data = bytearray()
+        while len(data) <= _STATE_FILE_LIMIT:
+            chunk = os.read(fd, min(65536, _STATE_FILE_LIMIT + 1 - len(data)))
+            if not chunk:
+                return bytes(data)
+            data.extend(chunk)
+        raise RemoteJobLedgerError("state_file_too_large")
+    finally:
+        os.close(fd)
+
+
 class LedgerLockTimeout(RemoteJobLedgerError):
     """Typed refusal raised when a bounded ledger lock wait expires."""
 
@@ -324,7 +350,7 @@ class RemoteJobLedger:
 
     @contextmanager
     def intent_lock_deadline(self, deadline: float) -> Iterator[None]:
-        """Set the monotonic deadline for intent and completion lock waits in this context."""
+        """Set the monotonic deadline for lock waits and submit preparation in this context."""
         token = self._intent_lock_deadline.set(deadline)
         try:
             yield
@@ -334,45 +360,64 @@ class RemoteJobLedger:
     def record_intent(self, spec: RemoteJobSpec) -> dict:
         """Return the durable record and whether this call created the intent.
 
-        intent_created is a result of this locked operation, never a stored
-        permission for a later delivery to submit the same job.
+        intent_created is a result of the locked look that answers, never a
+        stored permission for a later delivery to submit the same job. The
+        submit digest is prepared between two locked looks, so no other ledger
+        writer waits for it and a record that appeared meanwhile is answered,
+        not overwritten (CON-11, CON-18).
         """
         if not isinstance(spec, RemoteJobSpec):
             raise RemoteJobLedgerError("invalid_spec")
         self._validate_job_id(spec.job_id)
         self._ensure_layout()
         path = self._job_path(spec.job_id)
-        with self._locked(self.ledger_dir / ".ledger.lock", deadline=self._intent_lock_deadline.get()):
+        lock_path = self.ledger_dir / ".ledger.lock"
+        deadline = self._intent_lock_deadline.get()
+        with self._locked(lock_path, deadline=deadline):
             if path.exists():
-                existing = self._read_json(path)
-                # Only an explicit pre-publication refusal permits a new
-                # delivery. A job may itself have finished with exit 75.
-                same_delivery = spec.remote_exec_mode is not None and self.same_submit_identity(existing, spec)
-                if same_delivery and self._can_reopen(existing):
-                    # Reopen and claim in one write after checking the retry's bytes.
-                    return {**existing, "retry_admission": True, "intent_created": False}
-                # A detached retry constructs a new spool and timestamp.
-                # Return its delivery state from the same locked read.
-                resumable = same_delivery and existing.get("stage") in {"intent", "submitted"}
-                if not resumable and existing.get("spec") != json.loads(spec.to_json()):
-                    raise RemoteJobLedgerError("job_id_conflict")
-                return {**existing, "intent_created": False}
-            now = _utc_now()
-            record = {
-                "spec": json.loads(spec.to_json()),
-                "stage": "intent",
-                "created_at": spec.created_at,
-                "intent_at": now,
-                "updated_at": now,
-                "attempts": 0,
-                "unit": None,
-                "rc": None,
-            }
-            if spec.remote_exec_mode is not None:
-                record["submit_digest"] = self._submit_digest(spec)
-                record["submit_state"] = "before_send"
-            self._write_json_atomic(path, record)
-            return {**record, "intent_created": True}
+                return self._existing_intent(path, spec)
+            if spec.remote_exec_mode is None:
+                return self._write_new_intent(path, spec)
+        submit_digest = self._submit_digest(spec)
+        with self._locked(lock_path, deadline=deadline):
+            if path.exists():
+                return self._existing_intent(path, spec)
+            return self._write_new_intent(path, spec, submit_digest)
+
+    def _existing_intent(self, path: Path, spec: RemoteJobSpec) -> dict:
+        """Answer an intent whose record exists. The caller holds ``.ledger.lock``."""
+        existing = self._read_json(path)
+        # Only an explicit pre-publication refusal permits a new
+        # delivery. A job may itself have finished with exit 75.
+        same_delivery = spec.remote_exec_mode is not None and self.same_submit_identity(existing, spec)
+        if same_delivery and self._can_reopen(existing):
+            # Reopen and claim in one write after checking the retry's bytes.
+            return {**existing, "retry_admission": True, "intent_created": False}
+        # A detached retry constructs a new spool and timestamp.
+        # Return its delivery state from the same locked read.
+        resumable = same_delivery and existing.get("stage") in {"intent", "submitted"}
+        if not resumable and existing.get("spec") != json.loads(spec.to_json()):
+            raise RemoteJobLedgerError("job_id_conflict")
+        return {**existing, "intent_created": False}
+
+    def _write_new_intent(self, path: Path, spec: RemoteJobSpec, submit_digest: str | None = None) -> dict:
+        """Write the first record of a job. The caller holds ``.ledger.lock`` and saw no record."""
+        now = _utc_now()
+        record = {
+            "spec": json.loads(spec.to_json()),
+            "stage": "intent",
+            "created_at": spec.created_at,
+            "intent_at": now,
+            "updated_at": now,
+            "attempts": 0,
+            "unit": None,
+            "rc": None,
+        }
+        if submit_digest is not None:
+            record["submit_digest"] = submit_digest
+            record["submit_state"] = "before_send"
+        self._write_json_atomic(path, record)
+        return {**record, "intent_created": True}
 
     @staticmethod
     def _stable_submit_spec(wire: dict) -> dict:
@@ -498,7 +543,7 @@ class RemoteJobLedger:
         (launch.directory / "transport-origin").write_text(str(source.parent))
         command = list(spec.argv)
         launch.bind(command)
-        budget = min(30, spec.bound_seconds)
+        budget = min(_PREPARE_TIMEOUT_SECONDS, spec.bound_seconds)
         deadline = self._intent_lock_deadline.get()
         if deadline is not None:
             budget = min(budget, max(0, deadline - time.monotonic()))
@@ -517,20 +562,32 @@ class RemoteJobLedger:
                 detail += f" (missing outputs: {', '.join(missing)})"
             raise RemoteJobLedgerError("submit_input_unreadable", detail=detail[:_PREPARE_DETAIL_MAX_CHARS])
 
-    def _verify_submit_digest(self, record, spec, inputs=None) -> None:
-        original = record.get("submit_digest")
-        if not original:
+    def _claimable_record(self, path: Path, spec: RemoteJobSpec) -> tuple[dict, bool]:
+        """Read a record this delivery may claim, and whether that reopens it.
+
+        The caller holds ``.ledger.lock``. The answer is stale once it is released.
+        """
+        record = self._read_json(path)
+        reopen = self._can_reopen(record)
+        if not reopen and (record["stage"] != "intent" or record.get("submit_state") != "before_send"):
+            raise RemoteJobLedgerError("submit_claim_taken")
+        if not self.same_submit_identity(record, spec):
+            raise RemoteJobLedgerError("job_id_conflict")
+        stored = record.get("submit_digest")
+        if not stored:
             raise RemoteJobLedgerError("job_id_conflict", detail="missing_submit_digest")
-        if not isinstance(original, str) or not original.startswith("v2:"):
+        if not isinstance(stored, str) or not stored.startswith("v2:"):
             raise RemoteJobLedgerError("job_id_conflict", detail="legacy_submit_digest")
+        return record, reopen
+
+    def _claim_digest(self, spec: RemoteJobSpec, inputs: _LaunchInputs | None) -> str:
+        """Prepare the delivery's inputs. The caller must not hold ``.ledger.lock``."""
         try:
-            digest = self._submit_digest(spec, inputs)
+            return self._submit_digest(spec, inputs)
         except SubmitPreparationTimeout:
             raise
         except RemoteJobLedgerError as exc:
             raise RemoteJobLedgerError("job_id_conflict", detail=exc.reason) from exc
-        if digest != original:
-            raise RemoteJobLedgerError("job_id_conflict", detail="submit_digest_mismatch")
 
     @contextmanager
     def claimed_command(self, spec, command, timing) -> Iterator[int]:
@@ -552,17 +609,23 @@ class RemoteJobLedger:
                 command[:] = original
 
     def claim_submit(self, spec: RemoteJobSpec, timing: Callable[[], tuple[int, list[str]]], *, inputs=None) -> int:
-        """Fence delivery and bind the sending caller's actual command to the intent."""
+        """Fence delivery and bind the sending caller's actual command to the intent.
+
+        The inputs are prepared between two locked looks. Only the second look
+        admits the claim: a rival claim or a close during the preparation wins,
+        and this delivery changes nothing (CON-11, CON-18).
+        """
         self._validate_job_id(spec.job_id)
         path = self._job_path(spec.job_id)
-        with self._locked(self.ledger_dir / ".ledger.lock", deadline=self._intent_lock_deadline.get()):
-            record = self._read_json(path)
-            reopen = self._can_reopen(record)
-            if not reopen and (record["stage"] != "intent" or record.get("submit_state") != "before_send"):
-                raise RemoteJobLedgerError("submit_claim_taken")
-            if not self.same_submit_identity(record, spec):
-                raise RemoteJobLedgerError("job_id_conflict")
-            self._verify_submit_digest(record, spec, inputs)
+        lock_path = self.ledger_dir / ".ledger.lock"
+        deadline = self._intent_lock_deadline.get()
+        with self._locked(lock_path, deadline=deadline):
+            self._claimable_record(path, spec)
+        digest = self._claim_digest(spec, inputs)
+        with self._locked(lock_path, deadline=deadline):
+            record, reopen = self._claimable_record(path, spec)
+            if digest != record["submit_digest"]:
+                raise RemoteJobLedgerError("job_id_conflict", detail="submit_digest_mismatch")
             before_send = self._copy_record(record)
             if reopen:
                 record.update(stage="intent", rc=None, intent_at=_utc_now())
@@ -831,6 +894,68 @@ class RemoteJobLedger:
 
         return self._update_job(job_id, update)
 
+    @staticmethod
+    def _never_sent_candidate(record: Mapping[str, object], *, seen_done: bool) -> bool:
+        spec = record.get("spec")
+        if record.get("stage") == "done":
+            if not seen_done or record.get("rc") != 75:
+                return False
+            if any(key in record for key in ("defer_reason", "supervisor_failure", "loss_cause")):
+                return False
+        elif record.get("stage") != "intent":
+            return False
+        return (
+            record.get("unit") is None
+            and record.get("submit_state", "ambiguous") == "ambiguous"
+            and isinstance(spec, Mapping)
+            and "plan_review_binding" not in spec
+        )
+
+    @classmethod
+    def never_sent_question_allowed(cls, record: Mapping[str, object], *, seen_done: bool = False) -> bool:
+        if not cls._never_sent_candidate(record, seen_done=seen_done):
+            return False
+        intent, updated = record.get("intent_at"), record.get("updated_at")
+        if not isinstance(intent, str) or not isinstance(updated, str):
+            return False
+        try:
+            now = datetime.fromisoformat(_utc_now())
+            age = (now - datetime.fromisoformat(intent)).total_seconds()
+            idle = (now - datetime.fromisoformat(updated)).total_seconds()
+        except (TypeError, ValueError, OverflowError):
+            return False
+        # Leave a day of margin before the VM's seven-day stale threshold.
+        # Once the VM itself answers done, a refreshed updated_at proves nothing
+        # more: a daemon wake or a failing late submit may just have written it.
+        elapsed = age if seen_done else min(age, idle)
+        return elapsed >= 1800 and (seen_done or age < 6 * 86400)
+
+    def _apply_never_sent(self, record: dict, *, submit_reply: bool) -> None:
+        if self.refused_without_unit(record) and record.get("refusal_reason") == "remote_job_never_sent":
+            return
+        # A submit reply identifies the unit directly, regardless of claim age.
+        eligible = self._never_sent_candidate if submit_reply else self.never_sent_question_allowed
+        if not eligible(record, seen_done=True):
+            raise RemoteJobLedgerError("remote_state_conflict")
+        record.update(
+            stage="done",
+            done_at=_utc_now(),
+            rc=75,
+            submit_state="refused",
+            refusal_reason="remote_job_never_sent",
+        )
+
+    def mark_never_sent(self, job_id: str, *, pass_id: str, attempt: int) -> dict:
+        """Apply the VM's finished fence under the same lock as submit acknowledgement."""
+
+        def update(record: dict) -> None:
+            spec = record["spec"]
+            if spec.get("pass_id") != pass_id or type(attempt) is not int or spec.get("attempt") != attempt:
+                raise RemoteJobLedgerError("remote_state_conflict")
+            self._apply_never_sent(record, submit_reply=False)
+
+        return self._update_job(job_id, update)
+
     def mark_submit_ambiguous(self, job_id: str) -> dict:
         """Keep an uncertain submit open for reconciliation, never mark it done."""
 
@@ -844,6 +969,10 @@ class RemoteJobLedger:
         """Record the remote unit once submit has returned successfully."""
         if not isinstance(unit, str) or not unit:
             raise RemoteJobLedgerError("invalid_unit")
+        if unit.startswith("never-sent-"):
+            if unit != "never-sent-" + job_id:
+                raise RemoteJobLedgerError("remote_state_conflict")
+            return self._update_job(job_id, lambda record: self._apply_never_sent(record, submit_reply=True))
 
         def update(record: dict) -> None:
             if record.get("submit_state") == "refused" and record.get("unit") is None:
@@ -1923,7 +2052,7 @@ class RemoteJobLedger:
 
     def _read_json(self, path: Path) -> dict:
         try:
-            value = json.loads(path.read_text(encoding="utf-8"))
+            value = json.loads(read_state_bytes(path).decode("utf-8"))
         except json.JSONDecodeError as exc:
             raise RemoteJobLedgerError("invalid_ledger_json") from exc
         if not isinstance(value, dict):

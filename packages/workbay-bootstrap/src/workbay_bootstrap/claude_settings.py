@@ -1143,6 +1143,17 @@ _GUARD_SCRIPT_SUFFIXES = (".py", ".sh")
 # Positional args after the guard script that do not change its identity:
 # none, or the legacy ``1`` marker carried by the shell guards.
 _GUARD_IGNORABLE_TRAILING_ARGS: frozenset[tuple[str, ...]] = frozenset({(), ("1",)})
+# Per-script extra trailing argument tuples emitted by a WorkBay release.
+# Keep this an exact table of released values rather than parsing numbers or
+# adding a general argument rule (AGT-10): a consumer's own argument (such as
+# ``60``) must stay unrecognized so upgrades preserve it.
+# - ``scripts/hooks/guard-worktree-drift.sh``: v0.2.11 raised the task-probe
+#   deadline from ``1`` to ``15`` seconds; recognizing ``15`` lets upgrades
+#   absorb the previous release's ``1`` registration and lets coherence flag an
+#   already-parked copy as ``duplicate_hook_guard``.
+_GUARD_RELEASED_TRAILING_ARGS: dict[str, frozenset[tuple[str, ...]]] = {
+    "scripts/hooks/guard-worktree-drift.sh": frozenset({("15",)}),
+}
 
 
 # Project-dir prefixes left on a shlex token when the variable alone was quoted
@@ -1217,21 +1228,23 @@ def hook_guard_script_identity(command: str) -> str | None:
     :func:`iter_hook_guard_registrations`). Recognizes exactly the managed
     launcher grammar::
 
-        [interpreter] [LAUNCHER] [RUNNER [RUNNER_FLAG ...]] <GUARD> ["1"] [|| exit N]
+        [interpreter] [LAUNCHER] [RUNNER [RUNNER_FLAG ...]] <GUARD> ["1" | RELEASED_ARG] [|| exit N]
 
     after stripping ``$CLAUDE_PROJECT_DIR`` / ``{{consumer_root}}`` and applying
     ``_HOOK_COMMAND_PATH_ALIASES``, where ``LAUNCHER`` / ``RUNNER`` are the
     exact managed ``_launch_python.sh`` / ``_run_guard.py`` paths (a launcher
     must be followed by the runner), ``RUNNER_FLAG`` is one of the options
-    ``_run_guard.py`` supports, and ``GUARD`` is a ``.py``/``.sh`` file directly
-    inside a managed hook directory. Anything else — a same-named wrapper at a
-    consumer path, an unsupported ``--flag``, extra arguments, shell chaining,
-    redirections, ``-c`` inline code, unparsable quoting, a path-qualified
-    interpreter, a quoted/escaped ``'||'`` — returns ``None`` so
-    the caller falls back to exact-command comparison and a user-authored hook
-    is never collapsed into a managed one by accident. Shell control operators
-    are rejected even when glued to adjacent words (``a.sh&&python3 …``,
-    ``a;python3 …``), and the interpreter must be a bare name.
+    ``_run_guard.py`` supports, ``GUARD`` is a ``.py``/``.sh`` file directly
+    inside a managed hook directory, and ``RELEASED_ARG`` is an exact trailing
+    argument tuple listed for that script in ``_GUARD_RELEASED_TRAILING_ARGS``.
+    Anything else — a same-named wrapper at a consumer path, an unsupported
+    ``--flag``, extra arguments, shell chaining, redirections, ``-c`` inline
+    code, unparsable quoting, a path-qualified interpreter, a quoted/escaped
+    ``'||'`` — returns ``None`` so the caller falls back to exact-command
+    comparison and a user-authored hook is never collapsed into a managed one by
+    accident. Shell control operators are rejected even when glued to adjacent
+    words (``a.sh&&python3 …``, ``a;python3 …``), and the interpreter must be a
+    bare name.
     """
     tokens = _guard_command_tokens(_CONSUMER_ROOT_TOKEN_RE.sub("", command))
     if tokens is None:
@@ -1262,7 +1275,10 @@ def hook_guard_script_identity(command: str) -> str | None:
         or posixpath.basename(script) in _GUARD_WRAPPER_SCRIPT_NAMES
     ):
         return None
-    if tuple(tokens[index + 1 :]) not in _GUARD_IGNORABLE_TRAILING_ARGS:
+    trailing = tuple(tokens[index + 1 :])
+    if trailing not in _GUARD_IGNORABLE_TRAILING_ARGS and trailing not in _GUARD_RELEASED_TRAILING_ARGS.get(
+        script, frozenset()
+    ):
         return None
     return script
 

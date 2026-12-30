@@ -137,6 +137,8 @@ ENV_EMBED_SIDECAR_DISABLED = "WORKBAY_EMBED_SIDECAR_DISABLED"
 _LOOKUP_COVERAGE_SECONDS = 0.5
 _LOOKUP_COVERAGE_BATCH_ROWS = 128
 _LOOKUP_COVERAGE_PAGES = 4
+# A write that bypasses the outbox is discovered at the next full census.
+_IDLE_CENSUS_MAX_AGE_MS = 30 * 60 * 1000
 _COVERAGE_BUSY_TIMEOUT_MS = 100
 _RECONCILIATION_SOURCE_PAGE_ROWS = 128
 _lookup_coverage = ContextVar("bounded_embedding_lookup_coverage", default=False)
@@ -1382,20 +1384,36 @@ def _invalidate_coverage_checkpoint(conn: sqlite3.Connection) -> None:
             raise
 
 
+def _census_is_recent(measured_at: object, now: int) -> bool:
+    return type(measured_at) is int and 0 <= now - measured_at <= _IDLE_CENSUS_MAX_AGE_MS
+
+
 def _recent_coverage_observation(
     conn: sqlite3.Connection, model_id: str | None, expected_dim: int | None
 ) -> dict[str, Any]:
     if model_id is None:
         return {}
     swept_at, counters = _reconcile_health_row(conn)
-    if type(swept_at) is not int or not 0 <= utc_now_ms() - swept_at <= DEFAULT_STALE_AFTER_MS:
+    now = utc_now_ms()
+    if type(swept_at) is not int or not 0 <= now - swept_at <= DEFAULT_STALE_AFTER_MS:
         return {}
+    measured = _validated_coverage_observation(counters, model_id, expected_dim, allow_legacy=True)
+    if "measured_at_ms" in measured and not _census_is_recent(measured["measured_at_ms"], now):
+        return {}
+    return measured
+
+
+def _validated_coverage_observation(
+    counters: dict[str, Any], model_id: str, expected_dim: int | None, *, allow_legacy: bool = False
+) -> dict[str, Any]:
     measured = counters.get("sweep_coverage")
+    fallback_dim = counters.get("dim") if allow_legacy else None
     if (
         not isinstance(measured, dict)
-        or measured.get("scope", "all_source_concepts") != "all_source_concepts"
+        or measured.get("scope", "all_source_concepts" if allow_legacy else None) != "all_source_concepts"
         or measured.get("model_id") != model_id
-        or (expected_dim is not None and measured.get("dim", counters.get("dim")) != expected_dim)
+        or (not allow_legacy and type(measured.get("dim")) is not int)
+        or (expected_dim is not None and measured.get("dim", fallback_dim) != expected_dim)
     ):
         return {}
     total, current, pending = (measured.get(key) for key in ("total", "current", "pending"))

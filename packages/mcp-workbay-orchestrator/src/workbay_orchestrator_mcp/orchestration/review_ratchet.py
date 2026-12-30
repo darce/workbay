@@ -23,7 +23,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from workbay_handoff_mcp.shared_write_context import assert_no_write_lock_held
+from workbay_handoff_mcp.shared_write_context import WriteActor, assert_no_write_lock_held
 from workbay_protocol.review_impact import (
     THREAT_MODEL_ESCALATION_EXECUTED_PREFIX,
     THREAT_MODEL_ESCALATION_PREFIX,
@@ -33,20 +33,26 @@ from workbay_protocol.review_impact import (
 )
 
 from . import worktree_root
+from .pass_branch_index import passes_to_read
 
 # Receipt, registry and terminal-recovery predicates may call back into this
 # module. During one dispatch they all ask ancestry of the same immutable tip.
 # Other worktrees and other requests continue to resolve their own source.
-_review_source: ContextVar[tuple[Path, str] | None] = ContextVar("review_source", default=None)
+_review_source: ContextVar[tuple[Path, str, WriteActor] | None] = ContextVar("review_source", default=None)
 
 
 @contextmanager
-def at_review_source(repo: Path, head: str):
-    token = _review_source.set((repo, head))
+def at_review_source(repo: Path, head: str, *, actor: WriteActor | None = None):
+    token = _review_source.set((repo, head, actor.copy() if actor else {}))
     try:
         yield
     finally:
         _review_source.reset(token)
+
+
+def review_source_actor() -> WriteActor:
+    source = _review_source.get()
+    return source[2].copy() if source else {}
 
 
 def review_source_ref(repo: Path) -> str:
@@ -67,7 +73,7 @@ def _native_review_state(repo: Path, receipt: dict, receipt_path: Path) -> dict:
 
     Canon v0.26.2 DATA-14 (Designing Data-Intensive Applications, ch. 11),
     SECD-05 (Security Engineering): retained authority or a typed hold.
-    Never re-run collection's live-HEAD checks when reading historical scope.
+    Historical scope is bound to immutable commits at collection and replay.
     """
     from workbay_handoff_mcp.core import get_artifact, search_artifacts
 
@@ -1668,7 +1674,7 @@ def source_task_subject_scope(repo: Path, orchestrator_root: Path, snapshot: dic
             ):
                 continue
             linked = False
-            for pass_path in state_dir.glob("offload-pass-*.json"):
+            for pass_path in passes_to_read(Path(state_dir), dispatch_id=identity["dispatch_id"]):
                 try:
                     state, _ = _read(pass_path, state_dir)
                 except EvidenceHold as exc:
@@ -2130,7 +2136,7 @@ def authenticated_legacy_predecessor_charges(
         raise RatchetRefused("review_ratchet_superseded_native_history_unavailable", "ledger")
     extra = dict.fromkeys(sorted(KINDS), 0)
     invocations: list[dict] = []
-    for path in sorted(Path(state_dir).glob("offload-pass-*.json")):
+    for path in passes_to_read(Path(state_dir), subject_branch=subject_branch):
         pass_id = path.name.removeprefix("offload-pass-").removesuffix(".json")
         try:
             raw = regular_bytes(path)
@@ -2242,8 +2248,8 @@ def _pass_nonexecution_proven(
         raise _nonexecution_proof_refusal(pass_id, exc) from exc
 
 
-# Exact-byte, per-reservation exclusions only. The import and locked
-# predecessor scans both re-open and authenticate every file. Retain neither
+# Exact-byte, per-reservation exclusions only. Both scans re-open and
+# authenticate every candidate returned by the branch index. Retain neither
 # pass payloads nor positive accounting decisions across those snapshots.
 _foreign_passes: ContextVar[tuple[str, set[bytes]] | None] = ContextVar("foreign_passes", default=None)
 _FOREIGN_PASS_LIMIT = 16384
@@ -2543,6 +2549,61 @@ def _authenticate_synchronous_busy_history(
         raise RatchetRefused(unavailable, str(path)) from exc
 
 
+def _ledger_predates_reviewed_branch(
+    repo: Path, branch: str, bound_attempts: list[tuple[object, object]]
+) -> bool:
+    """Only strict host UTC order can exclude pre-activation history."""
+    from datetime import UTC, datetime
+    from itertools import chain
+
+    from workbay_handoff_mcp.import_export import registration_history
+    from workbay_handoff_mcp.lanes_recording import _normalize_branch_lookup_name
+    from workbay_handoff_mcp.shared_schema import _get_db_connection
+
+    from .review_cycle_ledger import _Hold
+
+    subject = _normalize_branch_lookup_name(branch)
+    if subject is None:
+        return False
+    utc_time = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:Z|\+00:00)")
+    try:
+        with _get_db_connection() as conn:
+            conn.execute("BEGIN")
+            lanes = [
+                row.get("created_at") for row in registration_history(conn)
+                if _normalize_branch_lookup_name(row["branch"]) == subject
+            ]
+            reviews = [
+                (reviewed_at, created_at)
+                for name, reviewed_at, created_at in conn.execute(
+                    "SELECT branch, reviewed_at, created_at FROM review_runs"
+                )
+                if _normalize_branch_lookup_name(name) == subject
+            ]
+        if not lanes or not reviews:
+            return False
+        stamp = _read_native_history_ledger(repo)["activated_at"]
+        if not utc_time.fullmatch(stamp):
+            return False
+        activated = datetime.fromisoformat(stamp)
+        # A pre-launch refusal can leave only the binding and start time.
+        for started_at, job_id in bound_attempts:
+            if job_id is not None or not isinstance(started_at, str) or not utc_time.fullmatch(started_at):
+                return False
+            if datetime.fromisoformat(started_at) <= activated:
+                return False
+        # SQLite stores UTC to whole seconds. Reject partial dates and
+        # ties, including events in the activation second.
+        for value in chain(lanes, chain.from_iterable(reviews)):
+            if not re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d", value):
+                return False
+            if datetime.fromisoformat(value).replace(tzinfo=UTC) <= activated:
+                return False
+    except (_Hold, OSError, ValueError, KeyError, TypeError, sqlite3.Error, subprocess.SubprocessError):
+        return False
+    return True
+
+
 def verified_legacy_source_history(repo: Path, subject_branch: str) -> list[dict]:
     """Authenticate original synchronous and detached sources, never a count.
 
@@ -2559,12 +2620,17 @@ def verified_legacy_source_history(repo: Path, subject_branch: str) -> list[dict
 
     from .adapters.remote_exec import _source_provenance_from_json
     from .offload_pass import _PUBLICATION_BUSY_REASON, _detached_artifact_paths
-    from .remote_job_ledger import RemoteJobLedger, RemoteJobLedgerError
+    from .remote_job_ledger import RemoteJobLedger, RemoteJobLedgerError, read_state_bytes
     from .review_cycle_dispatch import enforce_route, registered_lane
     from .review_cycle_ledger import _Hold
 
     unavailable = "review_ratchet_legacy_source_proof_unavailable"
     mismatch = "review_ratchet_legacy_source_identity_mismatch"
+    review_detail = (
+        f"A review is recorded for branch {subject_branch}, but neither a ledger row nor a provable pass exists. "
+        "The ledger does not prove that the lane is newer than activation. "
+        "Operator reconciliation of the original pass is required."
+    )
     registered = registered_lane(repo, subject_branch)
     if registered is None:
         from workbay_handoff_mcp import RuntimeConfig, configure_runtime
@@ -2574,18 +2640,19 @@ def verified_legacy_source_history(repo: Path, subject_branch: str) -> list[dict
             configure_runtime(config)
             with _get_db_connection() as conn:
                 if conn.execute("SELECT 1 FROM review_runs WHERE branch = ? LIMIT 1", (subject_branch,)).fetchone():
-                    raise RatchetRefused(unavailable)
+                    raise RatchetRefused(unavailable, review_detail)
         return []
     config, lane = registered
     with _get_db_connection() as conn:
-        known = (
+        reviewed = (
             conn.execute("SELECT 1 FROM review_runs WHERE branch = ? LIMIT 1", (subject_branch,)).fetchone() is not None
         )
+    known = False
     if lane.get("lane_kind") != "implement":
         return []
 
     def read(path):
-        content = path.read_bytes()
+        content = read_state_bytes(path)
         value = json.loads(content)
         if not isinstance(value, dict):
             raise RatchetRefused(unavailable)
@@ -2620,7 +2687,9 @@ def verified_legacy_source_history(repo: Path, subject_branch: str) -> list[dict
         except (_Hold, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
             raise RatchetRefused(unavailable) from exc
 
-    def authenticate(state, state_path, *, pass_id, dispatch_id, agent, provenance_path, started_at, job_path=None):
+    def authenticate(
+        state, state_path, state_hash, *, pass_id, dispatch_id, agent, provenance_path, started_at, job_path=None
+    ):
         completion = state.get("completion_config") or {}
         if (state.get("task_ref"), state.get("lane_id"), state.get("branch")) != (
             lane["task_ref"],
@@ -2639,6 +2708,7 @@ def verified_legacy_source_history(repo: Path, subject_branch: str) -> list[dict
         ):
             raise RatchetRefused("review_ratchet_legacy_source_git_mismatch")
         tree = _git(repo, "rev-parse", head + "^{tree}")
+        provenance_bytes = read_state_bytes(provenance_path)
         provenance, failure = _source_provenance_from_json(
             provenance_path, branch=subject_branch, head_sha=head, head_tree=tree
         )
@@ -2646,7 +2716,7 @@ def verified_legacy_source_history(repo: Path, subject_branch: str) -> list[dict
             raise RatchetRefused(unavailable)
         executed, spec_hash = read(agent)
         argv_path = agent.with_suffix(".argv")
-        argv_bytes = argv_path.read_bytes()
+        argv_bytes = read_state_bytes(argv_path)
         argv = executed.get("argv")
         if (
             not isinstance(argv, list)
@@ -2721,9 +2791,9 @@ def verified_legacy_source_history(repo: Path, subject_branch: str) -> list[dict
             raise RatchetRefused(mismatch)
         producer = dict(
             pass_state=str(state_path),
-            pass_state_sha256=hashlib.sha256(state_path.read_bytes()).hexdigest(),
+            pass_state_sha256=state_hash,
             provenance=str(provenance_path),
-            provenance_sha256=hashlib.sha256(provenance_path.read_bytes()).hexdigest(),
+            provenance_sha256=hashlib.sha256(provenance_bytes).hexdigest(),
             dispatch_nonce=provenance["dispatch_nonce"],
             agent_spec=str(agent),
             agent_spec_sha256=spec_hash,
@@ -2732,7 +2802,7 @@ def verified_legacy_source_history(repo: Path, subject_branch: str) -> list[dict
         )
         if job_path is not None:
             producer["job"] = str(job_path)
-            producer["job_sha256"] = hashlib.sha256(job_path.read_bytes()).hexdigest()
+            producer["job_sha256"] = hashlib.sha256(read_state_bytes(job_path)).hexdigest()
         if state.get("agent_stream_path"):
             producer["original_agent_stream"] = state["agent_stream_path"]
         return dict(
@@ -2766,7 +2836,7 @@ def verified_legacy_source_history(repo: Path, subject_branch: str) -> list[dict
             if spec.get("branch") != subject_branch or job.get("stage") == "intent":
                 continue
             state_path = config.state_dir / f"offload-pass-{spec['pass_id']}.json"
-            state, _ = read(state_path)
+            state, state_hash = read(state_path)
             if (state.get("lane_spec") or {}).get("lane_kind", "implement") != "implement":
                 continue
             known = True
@@ -2790,6 +2860,7 @@ def verified_legacy_source_history(repo: Path, subject_branch: str) -> list[dict
                 authenticate(
                     state,
                     state_path,
+                    state_hash,
                     pass_id=spec["pass_id"],
                     dispatch_id=state.get("dispatch_id") or spec["job_id"],
                     agent=agent,
@@ -2801,7 +2872,8 @@ def verified_legacy_source_history(repo: Path, subject_branch: str) -> list[dict
             detached_states.add(state_path)
         scan_cache: list = []
         busy_passes = {}
-        for path in sorted(config.state_dir.glob("offload-pass-*.json")):
+        bound_attempts = []
+        for path in passes_to_read(Path(config.state_dir), subject_branch=subject_branch):
             from .invocation_disposition import regular_bytes
 
             try:
@@ -2835,6 +2907,8 @@ def verified_legacy_source_history(repo: Path, subject_branch: str) -> list[dict
                 busy_passes[recovered_pass_id] = (path, hashlib.sha256(raw).digest())
                 continue  # verify together against the same protected namespace and ledger
             if state.get("branch") != subject_branch:
+                if record_branch == subject_branch:
+                    bound_attempts.append((state.get("started_at"), state.get("job_id")))
                 continue
             if (state.get("completion_config") or {}).get("dry_run") is True:
                 raise RatchetRefused(mismatch)  # a label never erases execution or proves a preview
@@ -2864,6 +2938,7 @@ def verified_legacy_source_history(repo: Path, subject_branch: str) -> list[dict
                 authenticate(
                     state,
                     path,
+                    hashlib.sha256(raw).hexdigest(),
                     pass_id=pass_id,
                     dispatch_id=state["dispatch_id"],
                     agent=spool / "spec.json",
@@ -2877,8 +2952,10 @@ def verified_legacy_source_history(repo: Path, subject_branch: str) -> list[dict
         raise
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RemoteJobLedgerError) as exc:
         raise RatchetRefused(unavailable) from exc
-    if known and not records:
-        raise RatchetRefused(unavailable)
+    if not records and (
+        known or (reviewed and not _ledger_predates_reviewed_branch(repo, subject_branch, bound_attempts))
+    ):
+        raise RatchetRefused(unavailable, review_detail if reviewed else None)
     return _deduplicate_legacy_sources(records)
 
 
@@ -3479,7 +3556,7 @@ def execute_damage(repo: Path, context: ReviewContext, finding: dict) -> Execute
         return DamageUnavailable("remote_damage_executor_unavailable")
     try:
         if (
-            _git(repo, "rev-parse", "HEAD") != context.reviewed_tip
+            _git(repo, "rev-parse", review_source_ref(repo)) != context.reviewed_tip
             or _git(repo, "rev-parse", "main^{commit}") != context.baseline_tip
         ):
             return DamageUnavailable("damage_source_changed")
@@ -3566,7 +3643,7 @@ def execute_damage(repo: Path, context: ReviewContext, finding: dict) -> Execute
             return None
         results.append((result.returncode, output))
     if (
-        _git(repo, "rev-parse", "HEAD") != context.reviewed_tip
+        _git(repo, "rev-parse", review_source_ref(repo)) != context.reviewed_tip
         or _git(repo, "rev-parse", "main^{commit}") != context.baseline_tip
     ):
         return DamageUnavailable("damage_source_changed")
@@ -3791,6 +3868,7 @@ def reopen_new_damage(root: Path, findings: list[dict], context: ReviewContext, 
         result = review_findings(
             review={
                 "operation": "update",
+                **({"actor": actor} if (actor := review_source_actor()) else {}),
                 "status": "open",
                 "finding_id": row["finding_id"],
                 "task_ref": task_ref,

@@ -353,6 +353,22 @@ def _prepare_dirty(
     return candidates, full and current_count == limit
 
 
+def _reusable_census(
+    conn: sqlite3.Connection, counters: dict[str, Any], model_id: str, dim: int
+) -> dict[str, object] | None:
+    if "coverage_cursor" in counters:
+        return None
+    measured = store._validated_coverage_observation(counters, model_id, dim)
+    if (
+        not store._census_is_recent(measured.get("measured_at_ms"), health.utc_now_ms())
+        or measured["pending"] != 0
+        or "invalidated" in measured
+        or store._has_dirty_work(conn)
+    ):
+        return None
+    return measured
+
+
 def _read_coverage(
     conn: sqlite3.Connection, model_id: str, dim: int, stopped: Callable[[], bool], scan: store._CoverageScan
 ) -> dict[str, object] | None:
@@ -606,22 +622,29 @@ def reconcile_concept_embeddings(
             # snapshot to write the heartbeat fails if a writer interleaved.
             conn.execute("BEGIN")
             coverage_snapshot = True
+            measured = None
             checkpoint = cursor.coverage_checkpoint
             if durable_health:
                 _, counters = store._reconcile_health_row(conn)
+                if _idle and outbox:
+                    measured = _reusable_census(conn, counters, model_id, dim)
                 checkpoint = _CoverageCheckpoint.restore(counters.get("coverage_cursor"), model_id, dim)
-            if (
+            if measured is None and (
                 checkpoint is None or (checkpoint.model_id, checkpoint.dim) != (model_id, dim)
                 or (outbox and store._has_dirty_work(conn, since_ms=checkpoint.started_at_ms))
             ):
                 checkpoint = _CoverageCheckpoint(model_id, dim)
             cursor.coverage_checkpoint = checkpoint
             checkpoint_read = True
-            measured = _read_coverage(conn, model_id, dim, stopped, checkpoint.scan)
+            if checkpoint is not None:
+                measured = _read_coverage(conn, model_id, dim, stopped, checkpoint.scan)
             if measured is not None and not stopped() and (target is None or target.is_current()):
                 coverage = health.coverage_state(measured)
                 sweep_counts = {**measured, "dim": dim}
                 sweep_at = health.utc_now_ms()
+                if _idle and checkpoint is not None:
+                    # The oldest page may predate this visit. Carried counts retain their age.
+                    sweep_counts["measured_at_ms"] = checkpoint.started_at_ms
                 cursor.coverage_checkpoint = None
                 result["status"] = "pending" if coverage == "partial" else "complete"
         except (sqlite3.Error, TimeoutError):

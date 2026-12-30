@@ -291,6 +291,7 @@ class _Git:
             *args,
             input_data=data,
             env=self.env,
+            timeout=a2a_dispatch_cas._LOCAL_GIT_TIMEOUT_SECONDS,
         )
 
     def read(self, repo: Path, *args: str, data: bytes | None = None, hooks: Path | None = None) -> bytes:

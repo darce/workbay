@@ -7,6 +7,7 @@ import numpy only when a numerical codec call runs, never at module import.
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Literal, TypeGuard
 
 from workbay_handoff_mcp.embeddings.model_pin import EMBEDDING_DIM
@@ -127,3 +128,16 @@ def _l2_from_int8(data: bytes) -> np.ndarray:
     if norm > 0.0:
         vec = vec / norm
     return np.asarray(vec, dtype=np.float32)
+
+
+def decode_int8_rows(payloads: Sequence[bytes], dim: int) -> np.ndarray:
+    """Normalize a chunk of validated int8 rows using one float64 workspace."""
+    import numpy as np
+
+    quantized = np.frombuffer(b"".join(payloads), dtype="<i1").reshape(len(payloads), dim)
+    vectors = quantized.astype(np.float64)
+    vectors /= _INT8_SCALE
+    # Reduce each row independently without allocating a matrix of squares.
+    norms = np.sqrt(np.einsum("ij,ij->i", vectors, vectors))[:, None]
+    np.divide(vectors, norms, out=vectors, where=norms > 0.0)
+    return vectors.astype(np.float32)

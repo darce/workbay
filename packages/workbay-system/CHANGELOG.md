@@ -3,6 +3,27 @@
 Condensed public changelog — internal references removed, one headline
 per change. Auto-generated from the project's release notes.
 
+## [0.4.73] — 2026-12-30
+
+### Added
+- Shared the disk space of files of 16 KB or more with the main checkout when a worktree is created on macOS with APFS and the files are identical.
+- Added the targets `make wave-launch`, `wave-status`, `wave-collect` and `wave-land` to repositories that use WorkBay, where `wave-launch` needs `WAVE_ARGS` with `--manifest`, `--remote` and `--launcher`, the absolute path of a launcher on the build host.
+- Let `CODEBASE_MEMORY_MCP` name the program that the launcher of the code graph server starts.
+
+### Changed
+- Made `make wb VERB=ship` land a branch with a merge commit when the integration branch has moved on, unless `WB_ARGS="--merge-strategy ff-only"` or `WB_SHIP_MERGE_STRATEGY=ff-only` asks for the earlier refusal.
+- Made the instructions for branch reviews, parallel reviews, handoffs and lane briefs name the fields and commands that agents got wrong most often.
+- Raised the time limits of the guard hooks, so a busy computer no longer refuses a harmless command.
+- Made `make wb VERB=ship` and `make task-finish` safe to repeat after a time-out or after the worktree has already been removed.
+- Synchronized `remote_agent.sh` boundary runtime (`0.3.76`) with `mcp-workbay-orchestrator` and the `workbay-protocol>=0.3.46` floor for WorkBay `v0.2.11`.
+
+### Fixed
+- Reported the final check of a remote job as not run instead of as failed when it could not start.
+- Made `make vm-reap` work in consumer repositories, gave it a real time limit, and let it fail when it could not judge anything.
+- Kept the clean-up of the build host going when `/tmp` holds very many files, and released sandboxes that were held only by processes that had already ended.
+- Put `uv.lock` back when `remote_agent.sh` is cancelled, and created sandboxes on the build host with fixed file permissions.
+- Accepted the branches of a wave in the push guard only when they are pushed to the configured build host.
+
 ## [0.4.72] — 2026-12-25
 
 ### Added

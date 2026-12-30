@@ -139,6 +139,13 @@ def _nonnegative_float_arg(raw: str) -> float:
     return value
 
 
+def _reap_timeout_arg(raw: str) -> float:
+    value = float(raw)
+    if not 0 < value <= 3000:
+        raise argparse.ArgumentTypeError("must be positive and at most 3000 seconds")
+    return value
+
+
 def _nonnegative_int_arg(raw: str) -> int:
     value = int(raw)
     if value < 0:
@@ -238,23 +245,18 @@ def _lane_dispose_unmerged_branches(root: Path, integration_ref: str) -> tuple[l
     return branches, None
 
 
-def _lane_dispose_receipt_has_evidence(
-    state_dir: Path,
-    task_ref: str,
-    lane_id: str,
-    *,
-    recorded_only: bool = False,
-) -> bool:
-    """Read a recorded review receipt without treating an absent receipt as evidence."""
+def _lane_dispose_recorded_receipts(state_dir: Path) -> set[tuple[str, str]]:
+    """Collect recorded review identities for one backfill run."""
 
+    recorded: set[tuple[str, str]] = set()
     if not state_dir.is_dir():
-        return False
-    for path in sorted(state_dir.rglob("review-receipt-*.json")):
+        return recorded
+    for path in state_dir.rglob("review-receipt-*.json"):
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, TypeError, ValueError):
             continue
-        if not isinstance(payload, Mapping):
+        if not isinstance(payload, Mapping) or payload.get("status") != "recorded":
             continue
         identity = payload.get("identity")
         kwargs = payload.get("kwargs")
@@ -262,21 +264,9 @@ def _lane_dispose_receipt_has_evidence(
         kwargs = kwargs if isinstance(kwargs, Mapping) else {}
         saved_task = identity.get("task_ref") or kwargs.get("task_ref")
         saved_lane = identity.get("lane_id") or kwargs.get("lane_id")
-        if saved_task != task_ref or saved_lane != lane_id:
-            continue
-        if payload.get("status") == "recorded":
-            return True
-        if recorded_only:
-            continue
-        harvest = payload.get("harvest")
-        if not isinstance(harvest, Mapping):
-            continue
-        dropped = harvest.get("dropped", 0)
-        if harvest.get("status") == "recorded" and type(dropped) is int and dropped == 0:
-            return True
-        if harvest.get("reason") == "no_valid_findings" and type(dropped) is int and dropped == 0:
-            return True
-    return False
+        if isinstance(saved_task, str) and isinstance(saved_lane, str):
+            recorded.add((saved_task, saved_lane))
+    return recorded
 
 
 def _lane_dispose_review_findings_counts(conn: Any) -> dict[tuple[str, str], int]:
@@ -520,6 +510,7 @@ def _lane_dispose_backfill_rows(
     task_ref: str | None,
 ) -> tuple[list[dict[str, Any]], dict[tuple[str, str], int]]:
     rows, findings = _lane_dispose_rows(task_ref)
+    recorded: set[tuple[str, str]] | None = None
     candidates: list[dict[str, Any]] = []
     for row in rows:
         if row.get("lane_kind") != "review":
@@ -529,7 +520,9 @@ def _lane_dispose_backfill_rows(
         task = str(row.get("task_ref") or "").strip()
         lane_id = str(row.get("lane_id") or "").strip()
         finding_count = findings.get((task, lane_id), 0)
-        has_receipt = _lane_dispose_receipt_has_evidence(state_dir, task, lane_id, recorded_only=True)
+        if recorded is None:
+            recorded = _lane_dispose_recorded_receipts(state_dir)
+        has_receipt = (task, lane_id) in recorded
         candidate = dict(row)
         candidate["_has_receipt"] = has_receipt
         candidate["_finding_count"] = finding_count
@@ -1479,6 +1472,9 @@ def _build_parser() -> argparse.ArgumentParser:
     remote_reap_p.add_argument("--owner-task-ref", help="Limit sandbox selection to this owner task.")
     remote_reap_p.add_argument("--apply", action="store_true", default=False, help="Delete eligible sandboxes.")
     remote_reap_p.add_argument("--idle-seconds", type=int, default=None, help="Override the VM idle threshold.")
+    remote_reap_p.add_argument(
+        "--timeout-seconds", type=_reap_timeout_arg, help="Total sweep budget in seconds (maximum 3000)."
+    )
     remote_reap_p.add_argument("--limit", type=_positive_int_arg, help="Maximum sandboxes per page.")
     remote_reap_p.add_argument("--cursor", help="Resume with the previous page's next_cursor.")
     remote_reap_p.add_argument("--json", dest="json_output", action="store_true", default=False)
@@ -2345,6 +2341,7 @@ def main() -> None:
             owner_task_ref=args.owner_task_ref,
             apply=args.apply,
             idle_seconds=args.idle_seconds,
+            timeout_seconds=args.timeout_seconds,
             limit=args.limit if args.limit is not None else REMOTE_REAP_PAGE_LIMIT,
             cursor=args.cursor,
         )

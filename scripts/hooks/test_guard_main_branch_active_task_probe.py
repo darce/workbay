@@ -43,7 +43,9 @@ import subprocess
 import time
 from pathlib import Path
 
+import _active_task_context as atc
 import pytest
+import yaml
 
 HOOKS_DIR = Path(__file__).resolve().parent
 HOOK_SCRIPT = HOOKS_DIR / "guard-main-branch.sh"
@@ -90,16 +92,22 @@ def handoff_import(tmp_path: Path) -> tuple[dict[str, str], Path]:
     package.mkdir(parents=True)
     marker = tmp_path / "handoff-imports"
     (package / "__init__.py").write_text(
-        'import os, time\n'
+        'import json, os, time\n'
+        'from types import SimpleNamespace\n'
         'with open(os.environ["HOOK_TEST_IMPORT_MARKER"], "a") as marker:\n'
         '    marker.write("started\\n")\n'
         'time.sleep(float(os.environ["HOOK_TEST_IMPORT_DELAY"]))\n'
         'class RuntimeConfig:\n'
         '    @classmethod\n'
         '    def for_repo(cls, root):\n'
-        '        raise RuntimeError("controlled handoff failure")\n'
+        '        if not os.environ.get("HOOK_TEST_TARGET"):\n'
+        '            raise RuntimeError("controlled handoff failure")\n'
+        '        return SimpleNamespace(workspace_root=os.environ["HOOK_TEST_PRIMARY"])\n'
         'def configure_runtime(runtime): pass\n'
-        'def get_handoff_state(**kwargs): pass\n',
+        'def get_handoff_state(**kwargs):\n'
+        '    active = {"task_ref": "TEST-1", "target_branch": "feature/test-1",\n'
+        '              "target_worktree_path": os.environ["HOOK_TEST_TARGET"]}\n'
+        '    return json.dumps({"ok": True, "data": {"active": active}})\n',
         encoding="utf-8",
     )
     env = {
@@ -164,7 +172,7 @@ def test_drift_consumer_probe_failure_traces_primary(
     assert marker.read_text(encoding="utf-8").splitlines() == ["started"]
     assert result.returncode == 0, result.stderr
     decision = json.loads(result.stdout)["hookSpecificOutput"]
-    assert decision["permissionDecision"] == "block"
+    assert decision["permissionDecision"] == "deny"
     assert probe_error in decision["permissionDecisionReason"]
     trace_path = Path(".task-state/branch_isolation_guard.jsonl")
     (record,) = (consumer_hook_repo / trace_path).read_text(encoding="utf-8").splitlines()
@@ -172,6 +180,164 @@ def test_drift_consumer_probe_failure_traces_primary(
     assert trace["outcome"] == "block"
     assert probe_error in trace["reason"]
     assert not (linked / trace_path).exists()
+
+
+def _contract_command(row_id: str, script: str) -> str:
+    """The Claude command generated from the contract row, as the harness runs it."""
+    contract = yaml.safe_load((REPO_ROOT / "docs/workbay/contracts/harness-protocol.yaml").read_text(encoding="utf-8"))
+    (row,) = [row for row in contract["hooks"]["pre_tool_use"] if row["id"] == row_id]
+    settings = json.loads((REPO_ROOT / ".claude/settings.hooks.json").read_text(encoding="utf-8"))
+    (command,) = [
+        hook["command"]
+        for entry in settings["hooks"]["PreToolUse"]
+        for hook in entry["hooks"]
+        if f"/{script}" in hook["command"]
+    ]
+    assert command.endswith(f'/{script}" {row["task_probe"]["deadline_seconds"]:g} || exit 2')
+    return command
+
+
+def _run_as_harness(command: str, cwd: Path, edited: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    payload = {
+        "session_id": "guard-probe-test",
+        "cwd": str(cwd),
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Write",
+        "tool_input": {"file_path": str(edited), "content": "test\n"},
+    }
+    return subprocess.run(
+        ["bash", "-c", command],
+        cwd=cwd,
+        env=dict(env, CLAUDE_PROJECT_DIR=str(cwd)),
+        input=json.dumps(payload),
+        text=True,
+        capture_output=True,
+        timeout=45,
+    )
+
+
+@pytest.fixture
+def linked_worktree(tmp_path: Path, consumer_hook_repo: Path) -> Path:
+    linked = tmp_path / "linked"
+    _consumer_git(consumer_hook_repo, "worktree", "add", "-qb", "feature/test-1", str(linked))
+    return linked
+
+
+def _ledger_env(
+    handoff_env: dict[str, str], primary: Path, target: Path, *, delay: str, budget: str | None = None
+) -> dict[str, str]:
+    """A ledger that names ``target`` as the active task's worktree after ``delay`` seconds."""
+    env = dict(handoff_env, HOOK_TEST_PRIMARY=str(primary), HOOK_TEST_TARGET=str(target), HOOK_TEST_IMPORT_DELAY=delay)
+    if budget is not None:
+        env["WORKBAY_HANDOFF_FALLBACK_BUDGET_S"] = budget
+    return env
+
+
+def _refusal_reason(result: subprocess.CompletedProcess[str]) -> str:
+    assert result.returncode == 0, result.stderr
+    output = json.loads(result.stdout)["hookSpecificOutput"]
+    assert output["hookEventName"] == "PreToolUse"
+    assert output["permissionDecision"] == "deny"
+    return output["permissionDecisionReason"]
+
+
+def test_drift_refusal_reaches_the_harness_as_deny_with_its_reason(
+    consumer_hook_repo: Path, linked_worktree: Path, handoff_import: tuple[dict[str, str], Path]
+) -> None:
+    result = _run_as_harness(
+        _contract_command("worktree-drift", "guard-worktree-drift.sh"),
+        linked_worktree,
+        consumer_hook_repo / "scripts/hooks/new.py",
+        _ledger_env(handoff_import[0], consumer_hook_repo, linked_worktree, delay="0"),
+    )
+    assert "WorkspaceRootDriftError" in _refusal_reason(result)
+    (record,) = (
+        (consumer_hook_repo / ".task-state/branch_isolation_guard.jsonl").read_text(encoding="utf-8").splitlines()
+    )
+    assert json.loads(record)["outcome"] == "block"
+
+
+@pytest.mark.parametrize("budget", [None, "senseless"], ids=["unset", "senseless"])
+def test_drift_guard_hears_a_ledger_that_answers_after_three_seconds(
+    consumer_hook_repo: Path,
+    linked_worktree: Path,
+    handoff_import: tuple[dict[str, str], Path],
+    budget: str | None,
+) -> None:
+    command = _contract_command("worktree-drift", "guard-worktree-drift.sh")
+    env = _ledger_env(handoff_import[0], consumer_hook_repo, linked_worktree, delay="3", budget=budget)
+
+    correct = _run_as_harness(command, linked_worktree, linked_worktree / "scripts/hooks/new.py", env)
+    assert (correct.returncode, correct.stdout) == (0, ""), correct.stderr
+
+    wrong = _run_as_harness(command, linked_worktree, consumer_hook_repo / "scripts/hooks/new.py", env)
+    assert "WorkspaceRootDriftError" in _refusal_reason(wrong)
+    assert handoff_import[1].read_text(encoding="utf-8").splitlines() == ["started"] * 2
+
+
+@pytest.mark.parametrize(
+    ("deadline", "budget"),
+    [(None, "0.5"), ("1", "60")],
+    ids=["valid_value_shortens", "larger_value_does_not_stretch"],
+)
+def test_budget_variable_only_shortens_the_drift_deadline(
+    consumer_hook_repo: Path,
+    linked_worktree: Path,
+    handoff_import: tuple[dict[str, str], Path],
+    deadline: str | None,
+    budget: str,
+) -> None:
+    # The ledger would answer after 8 s, so a wait that is not cut short hears
+    # it and stays silent: the outcome tells the two apart without a clock.
+    command = _contract_command("worktree-drift", "guard-worktree-drift.sh")
+    if deadline is not None:
+        head, tail = command.split('guard-worktree-drift.sh" ')
+        command = f'{head}guard-worktree-drift.sh" {deadline} {tail.split(" ", 1)[1]}'
+    env = _ledger_env(handoff_import[0], consumer_hook_repo, linked_worktree, delay="8", budget=budget)
+    result = _run_as_harness(command, linked_worktree, linked_worktree / "scripts/hooks/new.py", env)
+    assert "handoff_probe_deadline_exceeded" in _refusal_reason(result)
+
+
+@pytest.mark.parametrize(
+    ("budget", "expected"),
+    [
+        (None, 15.0),
+        ("", 15.0),
+        ("  ", 15.0),
+        ("senseless", 15.0),
+        ("-1", 15.0),
+        ("0", 15.0),
+        ("nan", 15.0),
+        ("inf", 15.0),
+        ("60", 15.0),
+        ("0.5", 0.5),
+    ],
+)
+def test_edit_deadline_is_the_default_and_the_ceiling_of_the_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, budget: str | None, expected: float
+) -> None:
+    waits: list[float] = []
+    monkeypatch.setattr(atc, "_try_load_active_task_from_db", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(atc, "_load_bounded_handoff", lambda _root, deadline: waits.append(deadline))
+    if budget is None:
+        monkeypatch.delenv(atc._HANDOFF_FALLBACK_BUDGET_ENV, raising=False)
+    else:
+        monkeypatch.setenv(atc._HANDOFF_FALLBACK_BUDGET_ENV, budget)
+    atc._load_active_task(tmp_path, edit_deadline=15.0)
+    assert waits == [expected]
+    assert atc._handoff_fallback_budget_s() == {"60": 60.0, "0.5": 0.5}.get(budget, 1.0)
+
+
+def test_main_advice_still_gives_up_after_one_second(
+    consumer_hook_repo: Path, handoff_import: tuple[dict[str, str], Path]
+) -> None:
+    # A ledger that needs 3 s is not waited for: the advice reports the expiry.
+    command = _contract_command("main-branch", "guard-main-branch.sh")
+    assert command.endswith('guard-main-branch.sh" 1 || exit 2')
+    env = _ledger_env(handoff_import[0], consumer_hook_repo, consumer_hook_repo, delay="3")
+    result = _run_as_harness(command, consumer_hook_repo, consumer_hook_repo / ".task-state/tmp/harmless.txt", env)
+    assert (result.returncode, result.stdout) == (0, ""), result.stderr
+    assert "active-task probe failed: handoff_probe_deadline_exceeded" in result.stderr
 
 
 _GIT_SHIM = """#!/bin/sh

@@ -47,12 +47,14 @@ _PROTECTED_BRANCH_PREFIXES: tuple[str, ...] = ("release/", "hotfix/")
 
 # Dedicated non-branch transport namespace for remote_agent.sh dispatches.
 # Strictly single-segment slug under refs/workbay/remote-agent/ (alphanumeric
-# start, only [A-Za-z0-9_-]; no dots, slashes, or path traversal). Any other
-# refs/workbay/... ref is refused by the pre-push guard.
+# start, only [A-Za-z0-9_-]; no dots, slashes, or path traversal).
 _WORKBAY_REF_PREFIX = "refs/workbay/"
 _GATE_TRANSPORT_REF = "refs/workbay/gate"
 _REMOTE_AGENT_TRANSPORT_PREFIX = "refs/workbay/remote-agent/"
 _REMOTE_AGENT_TRANSPORT_REF_RE = re.compile(r"^refs/workbay/remote-agent/[A-Za-z0-9][A-Za-z0-9_-]*$")
+_WAVE_PREFIXES = ("refs/heads/wave-base/", "refs/workbay/wave-inputs/")
+# Mirror wave_journal._WAVE_ID_RE without requiring the orchestrator in consumers.
+_WAVE_ID_RE = re.compile(r"^(?!.*\.\.)(?!.*\.lock$)(?!.*\.$)[a-z0-9][a-z0-9._-]{0,63}$")
 
 # implementation note — bounded override audit. The 2 s wall-clock timeout is the
 # load-bearing invariant: the override path NEVER blocks the commit.
@@ -506,6 +508,12 @@ def run_pre_commit(
 
 
 def _format_pre_push_block(branch: str) -> str:
+    if branch.startswith(_WAVE_PREFIXES):
+        return (
+            f"BLOCKED: Cannot push '{branch}' — wave refs are only allowed to the configured gate host "
+            "and require a valid wave ID.\n"
+            "  Set WORKBAY_REMOTE_GATE_HOST or REMOTE_GATE_HOST in .workbay/remote-gate.env.\n"
+        )
     return (
         f"BLOCKED: Cannot push '{branch}' — branch name does not match the "
         "canonical feature-branch grammar.\n"
@@ -761,14 +769,6 @@ def _branch_name_from_ref(ref: str) -> str | None:
 class _GateHeadLookupError(RuntimeError):
     """The gate transport source could not be classified as attached or detached."""
 
-    def __init__(self, *, cause: Exception | None = None, returncode: int | None = None):
-        detail = "invalid symbolic ref"
-        if cause is not None:
-            detail = type(cause).__name__
-        elif returncode is not None:
-            detail = f"git exited {returncode}"
-        super().__init__(f"cannot resolve HEAD for {_GATE_TRANSPORT_REF} ({detail})")
-
 
 def _gate_head_branch() -> str | None:
     try:
@@ -780,15 +780,15 @@ def _gate_head_branch() -> str | None:
             check=False,
         )
     except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
-        raise _GateHeadLookupError(cause=exc) from exc
+        raise _GateHeadLookupError(type(exc).__name__) from exc
     if proc.returncode == 1 and not (proc.stdout or proc.stderr):
         return None
     if proc.returncode != 0:
-        raise _GateHeadLookupError(returncode=proc.returncode)
+        raise _GateHeadLookupError(f"git exited {proc.returncode}")
     ref = proc.stdout.removesuffix("\n")
     branch = _branch_name_from_ref(ref)
     if branch is None or any(char.isspace() for char in ref):
-        raise _GateHeadLookupError()
+        raise _GateHeadLookupError("invalid symbolic ref")
     return branch
 
 
@@ -797,7 +797,94 @@ def _is_valid_remote_agent_transport_ref(ref: str) -> bool:
     return _REMOTE_AGENT_TRANSPORT_REF_RE.match(ref) is not None
 
 
-def validate_push_ref(ref: str) -> bool:
+def _gate_host() -> str | None:
+    """Read remote_gate.sh's literal assignments without shell evaluation."""
+    host = os.environ.get("WORKBAY_REMOTE_GATE_HOST")
+    if host:
+        return host
+    try:
+        # Match remote_gate.sh: only the main checkout supplies the gate file.
+        proc = subprocess.run(
+            [
+                "git", "rev-parse", "--path-format=absolute",
+                "--git-common-dir", "--git-dir", "--show-toplevel",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return None
+        common_dir, git_dir, top = map(Path, proc.stdout.removesuffix("\n").split("\n"))
+        if not all(path.is_absolute() for path in (common_dir, git_dir, top)):
+            return None
+        if common_dir.name != ".git":
+            return None
+        if git_dir.samefile(common_dir) and not top.samefile(common_dir.parent):
+            return None
+        # A linked worktree itself reports non-bare even for a bare repository.
+        env = os.environ.copy()
+        env.pop("GIT_WORK_TREE", None)
+        proc = subprocess.run(
+            ["git", f"--git-dir={common_dir}", "rev-parse", "--is-bare-repository"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        if proc.returncode != 0 or proc.stdout.removesuffix("\n") != "false":
+            return None
+        # Only exit 1 with no output confirms that core.worktree is absent.
+        proc = subprocess.run(
+            ["git", f"--git-dir={common_dir}", "config", "--get", "core.worktree"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        if proc.returncode != 1 or proc.stdout or proc.stderr:
+            return None
+        config = common_dir.parent / ".workbay/remote-gate.env"
+        if not config.is_file():
+            return None
+        lines = config.read_bytes().decode("utf-8").split("\n")
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+    for line in lines:
+        line = line.removesuffix("\r").strip(" \t")
+        if not line or line.startswith("#"):
+            continue
+        match = re.fullmatch(
+            r"(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)="
+            r"""('[^']*'|"[^"$`\\]*"|[A-Za-z0-9@._:/-]*)(?:[ \t]+#.*)?""",
+            line,
+        )
+        if not match:
+            return None
+        key, value = match.groups()
+        if key == "REMOTE_GATE_HOST":
+            host = value[1:-1] if value.startswith(("'", '"')) else value
+    return host
+
+
+def _is_gate_destination(push_url: str) -> bool:
+    host = _gate_host()
+    if not host or not re.fullmatch(r"(?:[A-Za-z0-9_][A-Za-z0-9._-]*@)?[A-Za-z0-9_][A-Za-z0-9_.-]*", host):
+        return False
+    if push_url.startswith("ssh://"):
+        authority, _, path = push_url[6:].partition("/")
+    else:
+        authority, _, path = push_url.partition(":")
+        if path.startswith(("//", ":")):
+            return False
+    return authority == host and bool(path)
+
+
+def validate_push_ref(ref: str, *, push_url: str | None = None) -> bool:
     """Validate a full git push ref against the WorkBay pre-push contract.
 
     Returns ``True`` when the ref is permitted without override, ``False``
@@ -805,6 +892,7 @@ def validate_push_ref(ref: str) -> bool:
     - ``refs/workbay/gate`` -> ``True``
     - ``refs/workbay/remote-agent/<slug>`` matching the strict transport
       grammar -> ``True``
+    - Wave base and input refs require a valid ID and the configured gate URL.
     - Any other ``refs/workbay/...`` ref (empty slug, ``..``, nested path,
       wrong prefix) -> ``False``
     - ``refs/heads/<branch>`` -> ``True`` iff conforming or protected
@@ -812,6 +900,9 @@ def validate_push_ref(ref: str) -> bool:
     """
     if not ref:
         return False
+    if ref.startswith(_WAVE_PREFIXES):
+        wave = ref.split("/", 3)[-1]
+        return bool(push_url and _WAVE_ID_RE.fullmatch(wave) and _is_gate_destination(push_url))
     if ref.startswith(_WORKBAY_REF_PREFIX):
         return ref == _GATE_TRANSPORT_REF or _is_valid_remote_agent_transport_ref(ref)
     branch = _branch_name_from_ref(ref)
@@ -820,13 +911,13 @@ def validate_push_ref(ref: str) -> bool:
     return True
 
 
-def collect_pre_push_branch_updates(stdin_text: str) -> list[str]:
+def collect_pre_push_branch_updates(stdin_text: str, *, push_url: str | None = None) -> list[str]:
     """Parse git pre-push stdin ref lines into ref/branch names to validate.
 
     Each line is ``<local_ref> <local_sha> <remote_ref> <remote_sha>``.
     Deletes (local_sha all zeros) are allowed and omitted. The exact gate
-    transport ref and well-formed remote-agent transport destinations
-    are allowed with source branch validation. For the gate transport,
+    transport ref, valid remote-agent destinations and gate-bound wave refs
+    are allowed with source branch validation. For gate and wave pushes,
     a source spelled ``HEAD`` supplies its attached branch.
     Malformed or forged ``refs/workbay/...`` refs are emitted verbatim so
     ``run_pre_push_refspecs`` blocks them. Other non-branch refs (tags,
@@ -845,10 +936,14 @@ def collect_pre_push_branch_updates(stdin_text: str) -> list[str]:
         if _is_zero_sha(local_sha):
             continue
         local_branch = _branch_name_from_ref(local_ref)
-        if remote_ref == _GATE_TRANSPORT_REF and local_ref == "HEAD":
-            local_branch = _gate_head_branch()
-        if remote_ref.startswith(_WORKBAY_REF_PREFIX):
-            if validate_push_ref(remote_ref):
+        is_wave = remote_ref.startswith(_WAVE_PREFIXES)
+        if is_wave or remote_ref.startswith(_WORKBAY_REF_PREFIX):
+            if validate_push_ref(remote_ref, push_url=push_url):
+                if (is_wave or remote_ref == _GATE_TRANSPORT_REF) and local_ref == "HEAD":
+                    try:
+                        local_branch = _gate_head_branch()
+                    except _GateHeadLookupError as exc:
+                        raise _GateHeadLookupError(f"cannot resolve HEAD for {remote_ref} ({exc})") from exc
                 if local_branch is not None:
                     branches.append(local_branch)
             else:
@@ -920,6 +1015,7 @@ def main(argv: list[str] | None = None) -> int:
         choices=("post-checkout", "pre-commit", "pre-push"),
         help="Which git gate is calling this helper.",
     )
+    parser.add_argument("--push-url", help="Destination URL supplied by git pre-push.")
     args = parser.parse_args(argv)
     if args.trigger == "post-checkout":
         return run_post_checkout(_current_branch())
@@ -936,7 +1032,7 @@ def main(argv: list[str] | None = None) -> int:
     stdin_text = _read_pre_push_stdin()
     if stdin_text.strip():
         try:
-            ref_branches = collect_pre_push_branch_updates(stdin_text)
+            ref_branches = collect_pre_push_branch_updates(stdin_text, push_url=args.push_url)
         except _GateHeadLookupError as exc:
             _safe_stream_write(sys.stderr, f"BLOCKED: {exc}.\n")
             return 1

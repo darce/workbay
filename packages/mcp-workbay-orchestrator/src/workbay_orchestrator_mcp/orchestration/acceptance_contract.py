@@ -511,6 +511,8 @@ def _arm(repository: Path, revision: str, tree: str, case: dict[str, Any], data:
                 "PATH": os.environ.get("PATH", ""),
                 "PYTHONHASHSEED": str(case["seed"]),
                 "PYTHONDONTWRITEBYTECODE": "1",
+                "WORKBAY_TEST_CPU_WAIT_S": "0",
+                "WORKBAY_TEST_BYTECODE_CACHE": "0",
                 "TMPDIR": str(writable),
                 "OUTPUT": str(writable),
                 "HOME": str(writable),

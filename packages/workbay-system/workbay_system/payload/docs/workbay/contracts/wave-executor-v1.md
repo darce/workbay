@@ -149,7 +149,9 @@ The gauges and rules are those of `scripts/vm/lane_queue.py`, with the same reas
 
 `submit(wave, lane_id, attempt)` validates identifiers and arguments, pins the current `refs/heads/wave/<wave>` tip (or immutable `refs/heads/wave-base/<wave>` fallback), then fsyncs an identity reservation and job intent before starting a detached worker. Job identity is stable for `(wave, lane, attempt, plan digest)`; the reservation prevents a changed plan from creating a second effect for the same attempt. Same-key concurrent submissions serialize through `flock` and replay that one intent. An ambiguous persisted intent is never silently rerun.
 
-Each worker makes its own `git clone --no-hardlinks --no-checkout` below its durable job directory, removes the clone's origin, checks out the pinned full SHA, and creates `lane/<lane-id>`. Stage subprocesses use argv directly with no shell. Tracked implementation/fix changes are committed with a fixed author identity; untracked files and dirty candidate trees cannot pass. Review and Linux-test execution are checked against the exact HEAD/tree before and after their command.
+Each worker makes its own `git clone --shared --no-checkout --no-tags` below its durable job directory, removes the clone's origin, checks out the pinned full SHA, and creates `lane/<lane-id>`. Each checkout depends on the wave repository's object store and the refs under `refs/workbay/checkout-bases`. Do not prune either while checkouts exist.
+
+Stage subprocesses use argv directly with no shell. Tracked implementation/fix changes are committed with a fixed author identity; untracked files and dirty candidate trees cannot pass. Review and Linux-test execution are checked against the exact HEAD/tree before and after their command.
 
 The configured timeout is one total monotonic deadline beginning at admission. It covers lock wait, clone, implementation, review, the optional single fix and second review, and test. Stage subprocesses receive only the remaining budget. If the admission deadline expires before a worker starts, submission raises `ExecutorError("budget_exhausted")` with status code 429. Once the worker starts, a deadline expiry during worker processing is recorded as a terminal job result with `terminal_reason="budget_exhausted"`; `collect()` reports it as `ok: false` with `detail: "budget_exhausted"`. For the default systemd adapter, a timeout while launching the job is wrapped as `ExecutorError("systemd_job_launch_failed")`, which has the default status code 400; the launch outcome is treated as unknown and the durable identity is retained without retry. Detached child PID, Linux process start identity, boot ID, job ID, and plan digest are checked on recovery. Parent exit alone does not mark a job lost. If the worker identity cannot be recovered, the job becomes `lost`; its files are retained for inspection.
 
@@ -178,7 +180,38 @@ The command must exit zero and the verdict's types and identity must match the c
 
 `collect(job)` fetches the lane commit from that job's local clone into the authority repository by local path only. It verifies the clone's `lane/<lane>` ref, the exact full tip, and ancestry from the admission base, then records a durable collect receipt containing the tip, tree, plan digest, and pipeline result. It returns the commit SHA unchanged. `Gate(repo, lane_id, tip)` accepts only a collected receipt for that exact SHA plus successful implement, review (and optional fix), and Linux-test evidence. After all existing identity and evidence checks, it refuses a tip equal to that job’s pinned admission base with `{"ok": false, "detail": "no_change"}`, unless the frozen lane plan explicitly sets `allow_noop: true`. It rejects arbitrary text verdicts, an uncollected commit, changed review/test trees, failed committed content, missing stages, and stale tips.
 
-Job directories and bounded result files are retained; there is no destructive reaper. The implementation is a cooperative trusted-command boundary for one Unix user. It does not sandbox hostile commands running with the same UID, protect credentials from those commands, or claim authenticated model provenance.
+Job state and bounded result files stay. Only two paths may delete a checkout.
+Nothing stops a delete by hand, so never remove a wave folder with `rm`.
+
+- At wave end, `LaneExecutor.release_checkouts` removes only a clean, finished
+  checkout whose commits are pinned in the bare repository. It resumes removal
+  under `.checkout.releasing` after interruption.
+- `python -m workbay_orchestrator_mcp.orchestration.wave_salvage retire --repo <bare> --wave <wave> --apply` saves first
+  (omit `--apply` to preview). It verifies the save or unchanged base, records
+  `retired.json`, renames to `checkout.retiring` and checks the inventory before
+  deletion. Repeat the command to resume an interruption.
+
+Retirement refuses active locks, units or working directories, unknown activity,
+invalid layout, job state or receipts, incomplete release, nested repositories,
+changed contents, missing or mismatched refs or objects, and Git failures.
+It also refuses submodule stores and unknown directories at any depth in Git’s
+metadata, except that any directory name is accepted below `.git/objects`,
+`.git/refs`, and `.git/logs`.
+A save counts but omits ignored files. It omits plain files in Git’s metadata,
+including patches from a stopped `git am` in `rebase-apply`, recorded resolutions
+in `rr-cache`, and bundles placed there by hand. It also excludes staged content replaced
+before any commit, a linked worktree’s separate index, and annotated tag objects
+whose refs were deleted. The tagged commit itself is saved.
+Inspect the refusal before retrying. For saved work, use the receipt's
+`refs/workbay/salvage/<wave>/<lane>/<job>/<number>` in a recovery clone.
+Run `git fetch <bare> <ref>` then `git show FETCH_HEAD` or `git show FETCH_HEAD:<path>`.
+
+On failed collection of a done or lost job, the executor tries to save the checkout
+under both job locks without waiting or deleting anything. The outcome and
+`lane.collected` record `salvage` as saved (ref and tip), nothing_to_save,
+no_checkout or refused (reason). Parked detail includes the saved ref.
+
+The implementation is a cooperative trusted-command boundary for one Unix user. It does not sandbox hostile commands running with the same UID, protect credentials from those commands, or claim authenticated model provenance.
 
 ### Evidence transport
 

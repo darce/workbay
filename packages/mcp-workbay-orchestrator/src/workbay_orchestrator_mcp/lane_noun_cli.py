@@ -62,6 +62,7 @@ SurfaceClass = Literal["query", "action"]
 
 _RUNTIME_IMPORTS = {
     "api": (".api", None),
+    "lane_status_module": (".orchestration.lane_status", None),
     "RuntimeConfig": ("workbay_handoff_mcp.config", "RuntimeConfig"),
     "bounded_handoff_read": ("workbay_handoff_mcp.shared_schema", "bounded_handoff_read"),
     "run_lane_reclaim_scan": (".lane_reclaim_scan", "run_lane_reclaim_scan"),
@@ -305,6 +306,12 @@ def _build_parser() -> _SafeJsonArgumentParser:
         default=24_576,
         help="Maximum response bytes (default: 24576).",
     )
+    status_p.add_argument(
+        "--next-step",
+        action="store_true",
+        default=False,
+        help="Include computed next_step projection for each lane.",
+    )
 
     # --- list ---
     list_p = subparsers.add_parser(
@@ -383,8 +390,12 @@ def _build_parser() -> _SafeJsonArgumentParser:
     reap_p.add_argument("--task-ref", type=str, default=None, help="Required task scope for the reap.")
     reap_p.add_argument("--lane-id", type=str, default=None, help="Limit the reap to one lane within the task.")
     reap_p.add_argument("--apply", action="store_true", default=False, help="Reap eligible lanes (default: dry run).")
-    reap_p.add_argument("--integration-ref", type=str, default="main", help="Integration ref to verify (default: main).")
-    reap_p.add_argument("--max-lanes", type=_positive_int_arg, default=50, help="Max lane rows to examine (default: 50).")
+    reap_p.add_argument(
+        "--integration-ref", type=str, default="main", help="Integration ref to verify (default: main)."
+    )
+    reap_p.add_argument(
+        "--max-lanes", type=_positive_int_arg, default=50, help="Max lane rows to examine (default: 50)."
+    )
 
     plan_p = subparsers.add_parser(
         "plan-dag", prog=wave_scheduler._PLAN_SOURCE, allow_abbrev=False, help=LANE_VERB_SPECS["plan-dag"].description
@@ -582,7 +593,11 @@ class _InspectOutputLimit(Exception):
 def _run_inspect_ssh(argv: list[str], *, timeout: float) -> subprocess.CompletedProcess[bytes]:
     deadline = time.monotonic() + timeout
     proc = subprocess.Popen(
-        argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True,
+        argv,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
     )
     try:
         output = bytearray()
@@ -619,15 +634,38 @@ def _read_inspect_lane(args: argparse.Namespace, db_path: Path) -> list[sqlite3.
 
 
 def _inspect_argv(host: str, root: str, branch: str, views: set[str], tail: int) -> list[str]:
-    command = shlex.join([
-        "exec", "timeout", "-k", "1", "8", "python3", "-I", "-S", "-c", _INSPECT_VM_SCRIPT,
-        str(_INSPECT_VIEW_BYTES), root, lane_key_for_branch(branch),
-        str(int("status" in views)), str(int("diff" in views)), str(tail),
-    ])
+    command = shlex.join(
+        [
+            "exec",
+            "timeout",
+            "-k",
+            "1",
+            "8",
+            "python3",
+            "-I",
+            "-S",
+            "-c",
+            _INSPECT_VM_SCRIPT,
+            str(_INSPECT_VIEW_BYTES),
+            root,
+            lane_key_for_branch(branch),
+            str(int("status" in views)),
+            str(int("diff" in views)),
+            str(tail),
+        ]
+    )
     options = (
-        "BatchMode=yes", "ConnectTimeout=3", "ConnectionAttempts=1", "StrictHostKeyChecking=yes",
-        "UpdateHostKeys=no", "ControlMaster=no", "ControlPath=none", "ControlPersist=no",
-        "ClearAllForwardings=yes", "PermitLocalCommand=no", "ForkAfterAuthentication=no",
+        "BatchMode=yes",
+        "ConnectTimeout=3",
+        "ConnectionAttempts=1",
+        "StrictHostKeyChecking=yes",
+        "UpdateHostKeys=no",
+        "ControlMaster=no",
+        "ControlPath=none",
+        "ControlPersist=no",
+        "ClearAllForwardings=yes",
+        "PermitLocalCommand=no",
+        "ForkAfterAuthentication=no",
     )
     return ["ssh", "-n", "-T", *(arg for option in options for arg in ("-o", option)), "--", host, command]
 
@@ -647,12 +685,20 @@ def _parse_inspection(raw: bytes, requested: set[str]) -> tuple[str | None, dict
         raise ValueError("missing VM views")
     for facet in views.values():
         if (
-            not isinstance(facet, dict) or type(facet.get("truncated")) is not bool
-            or set(facet) - {"text", "truncated", "reason"} or "text" not in facet
+            not isinstance(facet, dict)
+            or type(facet.get("truncated")) is not bool
+            or set(facet) - {"text", "truncated", "reason"}
+            or "text" not in facet
             or (facet["text"] is not None and not isinstance(facet["text"], str))
-            or (facet.get("reason") is not None and facet["reason"] not in (
-                "git_read_failed", "git_metadata_unavailable", "log_unavailable",
-            ))
+            or (
+                facet.get("reason") is not None
+                and facet["reason"]
+                not in (
+                    "git_read_failed",
+                    "git_metadata_unavailable",
+                    "log_unavailable",
+                )
+            )
         ):
             raise ValueError("invalid VM view")
         if isinstance(facet["text"], str) and len(facet["text"].encode()) > 3 * _INSPECT_VIEW_BYTES:
@@ -666,8 +712,12 @@ def _parse_inspection(raw: bytes, requested: set[str]) -> tuple[str | None, dict
 
 def _inspect_lane(args: argparse.Namespace) -> dict:
     envelope = {
-        "ok": True, "source": "workbay lane inspect", "lane_id": args.lane_id, "task_ref": args.task_ref,
-        "remote_exec_mode": None, "views": {},
+        "ok": True,
+        "source": "workbay lane inspect",
+        "lane_id": args.lane_id,
+        "task_ref": args.task_ref,
+        "remote_exec_mode": None,
+        "views": {},
     }
 
     def finish(reason: str | None) -> dict:
@@ -780,9 +830,23 @@ def _dispatch_verb(args: argparse.Namespace) -> Mapping[str, Any]:
             offset=args.offset,
         ).payload
 
-    _configure_runtime(args)
+    config = _configure_runtime(args)
 
     if verb == "status":
+        if args.next_step:
+            status_kwargs: dict[str, Any] = {
+                "root": config.workspace_root,
+                "limit": args.limit,
+                "byte_cap": args.byte_cap,
+                "include_next_step": True,
+            }
+            if args.state_dir is not None:
+                status_kwargs["state_dir"] = config.state_dir
+            result: Mapping[str, Any] = _runtime_hook("lane_status_module").lane_status(
+                args.task_ref,
+                **status_kwargs,
+            )
+            return result
         return _runtime_hook("api").lane_status(
             task_ref=args.task_ref,
             limit=args.limit,

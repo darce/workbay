@@ -5,6 +5,7 @@ Contains set_handoff_state and get_handoff_state.
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from contextlib import ExitStack
 from contextvars import ContextVar
@@ -44,6 +45,7 @@ from .shared_primitives import (
     RATIONALE_SOFT_LIMIT_CHARS,
     SLICE_COMPLETE_HARD_LIMIT_CHARS,
     SLICE_COMPLETE_REQUIRED_SECTIONS,
+    _ambiguity_message,
     _enrich_handoff_active,
     _envelope,
     _get_handoff_row_for_task,
@@ -860,6 +862,66 @@ def _parse_sections(sections: str | None) -> frozenset[str] | None:
     return parts & _VALID_SECTIONS
 
 
+# Leave room for load_session's completion attention and timing fields.
+_MAX_AMBIGUITY_RESPONSE_BYTES = 7300
+
+
+def _bounded_ambiguity_response(error_payload: dict) -> dict:
+    """Fit both JSON encodings while retaining the refs doctor needs for ambiguity."""
+    candidates = [dict(c) for c in error_payload["candidates"]]
+    error_payload = {**error_payload, "candidates": candidates}
+    total = error_payload["total_candidates"]
+    prefix = error_payload["error"].partition(".")[0]
+
+    def measure() -> int:
+        response = _envelope(ok=False, tool="get_handoff_state", data=error_payload)
+        return max(
+            len(json.dumps(response, ensure_ascii=a).encode("utf-8", errors="backslashreplace")) for a in (True, False)
+        )
+
+    def refresh_error() -> None:
+        error_payload["candidates_omitted"] = total - len(candidates)
+        error_payload["error"] = _ambiguity_message(prefix, candidates, total)
+
+    size = measure()
+    for cap in (100, 60, 32, 16, 0):
+        if size <= _MAX_AMBIGUITY_RESPONSE_BYTES:
+            break
+        for row in candidates:
+            for key in ("objective", "reaper_reason", "target_worktree_path", "target_branch"):
+                value = row.get(key)
+                if isinstance(value, str) and len(value) > cap:
+                    row[key] = value[: cap - 3] + "..." if cap else ""
+        size = measure()
+
+    # Keep the original hint and validated plan-done commands until membership changes.
+    min_rows = min(2, len(candidates))
+    while size > _MAX_AMBIGUITY_RESPONSE_BYTES and len(candidates) > min_rows:
+        candidates.pop()
+        refresh_error()
+        size = measure()
+
+    for _ in range(32):
+        if size <= _MAX_AMBIGUITY_RESPONSE_BYTES:
+            break
+        previous = size
+        if len(error_payload.get("resolution", "")) > 500:
+            error_payload["resolution"] = "Pass task_ref or run `make task-reap`."
+        else:
+            for row in candidates:
+                for key, value in row.items():
+                    if key != "task_ref" and isinstance(value, str):
+                        row[key] = value[: len(value) // 2]
+            refs = ", ".join(sorted(row["task_ref"] for row in candidates))
+            omitted = total - len(candidates)
+            suffix = f" (+{omitted} more omitted)" if omitted else ""
+            error_payload["error"] = f"{prefix}. Known task_refs: {refs} Run `make task-reap`.{suffix}"
+        size = measure()
+        if size >= previous:
+            break
+    return _envelope(ok=False, tool="get_handoff_state", data=error_payload)
+
+
 def get_handoff_state(
     task_ref: str | None = None,
     branch: str | None = None,
@@ -1044,13 +1106,16 @@ def get_handoff_state(
                     conn.commit()
                 error_payload: dict = {"error": str(exc)}
                 if isinstance(exc, AmbiguousWorkspaceContextError):
-                    error_payload["candidates"] = exc.candidates
+                    error_payload["candidates"] = list(exc.candidates)
+                    error_payload["total_candidates"] = exc.total_candidates
+                    error_payload["candidates_omitted"] = exc.candidates_omitted
                     error_payload["resolution"] = (
                         "Pass task_ref=<one of the listed task_refs>, set WORKBAY_LANE_ID or "
                         "WORKBAY_HANDOFF_ACTIVE_TASK, or pass branch=<target_branch> to "
                         "disambiguate; or run `make task-reap` (dry-run) then "
                         "`make task-reap REAP_ARGS=--apply` to close closeable rows only."
                     )
+                    return _bounded_ambiguity_response(error_payload)
                 return _envelope(ok=False, tool="get_handoff_state", data=error_payload)
             if resolved_row is None:
                 return _envelope(

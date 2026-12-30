@@ -18,7 +18,8 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from importlib import import_module
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -542,52 +543,150 @@ def _hydrate_decision_tokens_from_turn_metrics(
     return input_delta, output_delta, total_delta
 
 
-def _record_decision_with_conn(
+SYSTEM_DECISION_CHUNK_SIZE = 50
+
+
+@contextmanager
+def system_decision_writer():
+    """Share one connection and checkout probes across a maintenance pass."""
+    with _get_db_connection() as conn:
+        contexts = {}
+
+        def write_chunk(items: Sequence[Mapping[str, Any]]) -> list[dict]:
+            return record_system_decisions(conn, items, contexts=contexts)
+
+        yield write_chunk
+
+
+def _system_decision_error(exc: Exception) -> dict:
+    data = {"error": str(exc), "error_type": type(exc).__name__}
+    if isinstance(exc, WorktreeNotFoundError):
+        data["target_branch"] = exc.target_branch
+    return _envelope(ok=False, tool="record_decision", data=data)
+
+
+def record_system_decisions(
+    conn: sqlite3.Connection, items: Sequence[Mapping[str, Any]], *, contexts: dict | None = None
+) -> list[dict]:
+    """Write one bounded system chunk. A transaction failure escapes to the caller.
+
+    Only the checkout identity is shared. Lane attribution and token hydration
+    belong to each decision. Never reuse the cache beyond one maintenance pass.
+    """
+    if conn.in_transaction or len(items) > SYSTEM_DECISION_CHUNK_SIZE:
+        raise ValueError("system decisions require an idle connection and at most 50 items")
+    if contexts is None:
+        contexts = {}
+    receipts: list[dict] = [{} for _ in items]
+    prepared = []
+    for index, item in enumerate(items):
+        try:
+            error = _validate_decision_payload(item["decision"], item.get("rationale"))
+            if item.get("decision_origin", "system") != "system":
+                error = "system decision writer requires decision_origin='system'"
+            changed, changed_error = _normalize_changed_files_payload(item.get("changed_files"))
+            parent, cause, reversal_error = _normalize_reversal_fields(
+                item.get("supersedes_decision_id"), item.get("reversal_cause")
+            )
+            error = error or changed_error or reversal_error
+            if error is not None:
+                receipts[index] = _envelope(ok=False, tool="record_decision", data={"error": error})
+                continue
+            actor: WriteActor = (item.get("actor") or {}).copy()
+            lane_id = _normalize_optional_text(actor.pop("lane_id", None))
+            key = (item.get("task_ref"), tuple(sorted(actor.items())))
+            task_key = ("task", key)
+            if task_key not in contexts:
+                contexts[task_key] = _resolve_task_ref(conn, item.get("task_ref"))
+            task = contexts[task_key]
+            # Like the single writer, replay a durable event without requiring
+            # an actor checkout that may no longer exist.
+            if item.get("event_id") is not None and not item.get("refresh_rationale_on_conflict"):
+                prior = fetch_projection_event(conn, item["event_id"])
+                if prior is not None:
+                    receipts[index] = _idempotent_decision_envelope(conn, prior, task_ref=task)
+                    continue
+            if key not in contexts:
+                try:
+                    ctx, warnings = _decision_context(conn, task, actor, "system")
+                    contexts[key] = (ctx, warnings)
+                except Exception as exc:
+                    contexts[key] = _system_decision_error(exc)
+            context = contexts[key]
+            if isinstance(context, dict):
+                receipts[index] = _envelope(ok=False, tool="record_decision", data=context["data"])
+                continue
+            ctx, warnings = context
+            kwargs = dict(
+                session=item["session"],
+                decision=item["decision"],
+                rationale=item.get("rationale"),
+                decision_origin="system",
+                prepared_task_ref=task,
+                resolved_ctx=replace(ctx, lane_id=lane_id),
+                target_context_warnings=warnings,
+                refresh_rationale_on_conflict=item.get("refresh_rationale_on_conflict", False),
+                influences=item.get("influences"),
+                event_id=item.get("event_id"),
+                changed_files=changed,
+                supersedes_decision_id=parent,
+                reversal_cause=cause,
+                input_tokens=item.get("input_tokens"),
+                output_tokens=item.get("output_tokens"),
+                total_tokens=item.get("total_tokens"),
+                slice_number=item.get("slice_number"),
+            )
+            prepared.append((index, kwargs))
+        except Exception as exc:
+            receipts[index] = _system_decision_error(exc)
+
+    if not prepared:
+        return receipts
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        for index, kwargs in prepared:
+            conn.execute("SAVEPOINT system_decision")
+            try:
+                receipt = _record_decision_with_conn(conn, **kwargs)
+                if receipt["ok"] and not receipt["data"]["idempotent"]:
+                    _attach_reversal_candidates(conn, receipt)
+            except Exception as exc:
+                receipt = _system_decision_error(exc)
+            if not receipt["ok"]:
+                conn.execute("ROLLBACK TO system_decision")
+            conn.execute("RELEASE system_decision")
+            receipts[index] = receipt
+
+    # Keep optional lint work outside the decision lock and its failures
+    # independent of durable receipts, as in record_decision.
+    runs = []
+    for receipt in receipts:
+        if receipt["ok"] and not receipt["data"]["idempotent"]:
+            run = _attach_decision_lint_advisories(receipt, committed=True)
+            if run is not None:
+                runs.append((receipt["data"]["decision"], run))
+    if runs:
+        try:
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                for stored, run in runs:
+                    _persist_decision_lint_run(conn, stored, run)
+                    if not conn.in_transaction:
+                        break
+        except sqlite3.Error:
+            _log.warning("System decision lint telemetry could not be committed", exc_info=True)
+    return receipts
+
+
+def _decision_context(
     conn: sqlite3.Connection,
-    *,
-    session: str,
-    decision: str,
-    rationale: str | None = None,
-    actor: WriteActor | None = None,
-    task_ref: str | None = None,
-    event_id: str | None = None,
-    input_tokens: int | None = None,
-    output_tokens: int | None = None,
-    total_tokens: int | None = None,
-    changed_files: list[str] | None = None,
-    slice_number: int | None = None,
-    decision_origin: str | None = None,
-    refresh_rationale_on_conflict: bool = False,
+    resolved_task_ref: str,
+    actor: WriteActor | None,
+    decision_origin: str | None,
     resolved_ctx: ResolvedWriteContext | None = None,
     target_context_warnings: list[str] | None = None,
     precomputed_target_worktree_path: str | None = None,
-    supersedes_decision_id: int | None = None,
-    reversal_cause: str | None = None,
-    influences: Sequence[Mapping[str, Any]] | None = None,
-    prepare_receipt: Callable[[dict], None] | None = None,
-) -> dict:
-    if decision_origin is not None and decision_origin not in {"agent", "system"}:
-        return _envelope(
-            ok=False,
-            tool="record_decision",
-            data={"error": (f"decision_origin must be 'agent' or 'system' (or omitted); got {decision_origin!r}")},
-        )
-    resolved_task_ref = _resolve_task_ref(conn, task_ref)
-
-    def checked_receipt(receipt: dict) -> dict:
-        if prepare_receipt is not None and receipt["ok"]:
-            prepare_receipt(receipt)
-        return receipt
-
-    # DURREV-HARM-03: pure-SQL idempotency short-circuit BEFORE actor resolve.
-    # A replayed event_id must return ok=True/idempotent without git shell-out
-    # (and without BranchMismatchError from a different branch). The hoist still
-    # keeps resolve above lock-taking DML (claim_projection_event INSERT).
-    if event_id is not None and not refresh_rationale_on_conflict:
-        prior_event = fetch_projection_event(conn, event_id)
-        if prior_event is not None:
-            return checked_receipt(_idempotent_decision_envelope(conn, prior_event, task_ref=resolved_task_ref))
-
+) -> tuple[ResolvedWriteContext, list[str]]:
     # [CON-18][internal]: claim_projection_event is INSERT OR IGNORE and
     # takes RESERVED; actor resolution shells out to git and must run first.
     # Callers that already resolved outside the lock (close_slice) pass
@@ -648,6 +747,68 @@ def _record_decision_with_conn(
     if deleted_note is not None:
         _LOG.warning(deleted_note)
         precomputed_target_warnings.append(deleted_note)
+    return ctx, precomputed_target_warnings
+
+
+def _record_decision_with_conn(
+    conn: sqlite3.Connection,
+    *,
+    session: str,
+    decision: str,
+    rationale: str | None = None,
+    actor: WriteActor | None = None,
+    task_ref: str | None = None,
+    event_id: str | None = None,
+    input_tokens: int | None = None,
+    output_tokens: int | None = None,
+    total_tokens: int | None = None,
+    changed_files: list[str] | None = None,
+    slice_number: int | None = None,
+    decision_origin: str | None = None,
+    refresh_rationale_on_conflict: bool = False,
+    prepared_task_ref: str | None = None,
+    resolved_ctx: ResolvedWriteContext | None = None,
+    target_context_warnings: list[str] | None = None,
+    precomputed_target_worktree_path: str | None = None,
+    supersedes_decision_id: int | None = None,
+    reversal_cause: str | None = None,
+    influences: Sequence[Mapping[str, Any]] | None = None,
+    prepare_receipt: Callable[[dict], None] | None = None,
+) -> dict:
+    if decision_origin is not None and decision_origin not in {"agent", "system"}:
+        return _envelope(
+            ok=False,
+            tool="record_decision",
+            data={"error": (f"decision_origin must be 'agent' or 'system' (or omitted); got {decision_origin!r}")},
+        )
+    resolved_task_ref = prepared_task_ref or _resolve_task_ref(conn, task_ref)
+
+    def checked_receipt(receipt: dict) -> dict:
+        if prepare_receipt is not None and receipt["ok"]:
+            prepare_receipt(receipt)
+        return receipt
+
+    # DURREV-HARM-03: pure-SQL idempotency short-circuit BEFORE actor resolve.
+    # A replayed event_id must return ok=True/idempotent without git shell-out
+    # (and without BranchMismatchError from a different branch). The hoist still
+    # keeps resolve above lock-taking DML (claim_projection_event INSERT).
+    if event_id is not None and not refresh_rationale_on_conflict:
+        prior_event = fetch_projection_event(conn, event_id)
+        if prior_event is not None:
+            return checked_receipt(_idempotent_decision_envelope(conn, prior_event, task_ref=resolved_task_ref))
+
+    if resolved_ctx is not None and target_context_warnings is not None:
+        ctx, precomputed_target_warnings = resolved_ctx, target_context_warnings
+    else:
+        ctx, precomputed_target_warnings = _decision_context(
+            conn,
+            resolved_task_ref,
+            actor,
+            decision_origin,
+            resolved_ctx,
+            target_context_warnings,
+            precomputed_target_worktree_path,
+        )
     # Serialize the decision key, parent validation and receipt check with
     # competing writers. Context probes finish before the writer lock.
     if not conn.in_transaction:

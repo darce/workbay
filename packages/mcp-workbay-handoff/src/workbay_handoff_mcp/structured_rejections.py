@@ -17,6 +17,7 @@ The PreToolUse hook reuses the same builders ([REF-19] single source).
 
 from __future__ import annotations
 
+import json
 from typing import Any, Mapping
 
 from .shared_primitives import (
@@ -158,8 +159,8 @@ def ensure_structured_rejection_data(
     if not summary:
         summary = f"{tool_name} write rejected"
 
-    example: Any | None = None
-    if payload is not None:
+    example = base.get("example")
+    if example is None and payload is not None:
         # Prefer a minimal echo of the caller's own keys as a starting template.
         example = {
             "tool": tool_name,
@@ -346,6 +347,44 @@ def rejection_verification_evidence_max_length(
     )
 
 
+def rejection_resolve_missing_targets(*, task_ref: str | None = None) -> dict[str, Any]:
+    return build_structured_rejection(
+        rule_id="review_findings.resolve_missing_targets",
+        violated="No findings selected for resolution",
+        expected="Non-empty finding_ids or all_open=True",
+        error="Pass finding_ids or set all_open=True.",
+        example=(
+            'review_findings(review={"operation":"resolve", "finding_ids":["F-01"], '
+            '"verification_evidence":"<targeted test or diff evidence>"})'
+        ),
+        remedy='Provide a non-empty list in finding_ids (e.g. "finding_ids": ["F-01"]) or set all_open=True.',
+        task_ref=task_ref,
+    )
+
+
+def rejection_verification_evidence_fixed_only(*, status: str, finding_id: str | None = None) -> dict[str, Any]:
+    fid = json.dumps(finding_id or "F-01")
+    if len(fid) > 300 or "verification_evidence" in fid:
+        fid = '"F-01"'
+    if status == "open":
+        fields = '"status":"open", "reopen_reason":"<reason for reopening>"'
+        remedy = (
+            "Use reopen_reason when reopening a finding (status='open'); "
+            "verification_evidence is only supported when status='fixed'."
+        )
+    else:
+        fields = f'"status":{json.dumps(status)}, "resolution_notes":"<rationale <= 500 chars>"'
+        remedy = "Use resolution_notes (<= 500 chars) for non-fixed statuses like wontfix or deferred."
+    return build_structured_rejection(
+        rule_id="review_findings.verification_evidence_fixed_only",
+        violated="Evidence supplied for a non-fixed status",
+        expected="Use verification_evidence only for fixed findings",
+        error="verification_evidence is only supported when status='fixed'.",
+        example=f'review_findings(review={{"operation":"update", "finding_id":{fid}, {fields}}})',
+        remedy=remedy,
+    )
+
+
 def rejection_commit_ancestry(
     *,
     relation: str,
@@ -362,6 +401,13 @@ def rejection_commit_ancestry(
         f'review_findings(review={{"operation":"resolve", "finding_ids":["{fid}"], '
         f'"verification_evidence":"<evidence after committing the fix on a descendant>"}})'
     )
+    finding_short = (finding_commit_sha or "")[:7]
+    head_short = (current_commit_sha or "")[:7]
+    remedy = (
+        f"Use a descendant of finding {finding_short} (current HEAD {head_short}), "
+        "operation='repair_provenance' for incorrect attribution, operation='update' status='wontfix' "
+        "for a reasoned exception, or operation='disposition' for orphan or done tasks."
+    )
     return build_structured_rejection(
         rule_id=RULE_COMMIT_ANCESTRY,
         violated=(
@@ -370,7 +416,8 @@ def rejection_commit_ancestry(
         ),
         expected="same_or_descendant commit relation (workspace HEAD is finding commit or a descendant)",
         example=example,
-        error="A finding can only be marked fixed from the same commit or a newer descendant commit.",
+        error="A finding can only be marked fixed from the same commit or a newer descendant commit. " + remedy,
+        remedy=remedy,
         commit_guard={
             "finding_commit_sha": finding_commit_sha,
             "current_commit_sha": current_commit_sha,
@@ -392,10 +439,10 @@ def rejection_commit_context_ambiguous(
 ) -> dict[str, Any]:
     """Refuse a fixed close when its task-worktree commit context is uncertain."""
 
-    fid = finding_id or "<finding_id>"
+    fid_json = json.dumps(finding_id or "<finding_id>")
     example = (
-        f'review_findings(review={{"operation":"update", "status":"fixed", "finding_id":"{fid}", '
-        '"actor":{"commit_sha":"<task worktree HEAD>"}})'
+        f'review_findings(review={{"operation":"resolve", "finding_ids":[{fid_json}], '
+        f'"actor":{{"commit_sha":{json.dumps(current_commit_sha or "<task worktree HEAD>")}}}}})'
     )
     if reason == "actor_commit_mismatch":
         violated = "actor.commit_sha does not match the task worktree HEAD"
@@ -415,6 +462,7 @@ def rejection_commit_context_ambiguous(
         ),
         example=example,
         error=error,
+        remedy=f"Omit actor.commit_sha or pin it to the exact task worktree HEAD ({current_commit_sha or 'once restored'}).",
         commit_guard={
             "finding_id": finding_id,
             "finding_commit_sha": finding_commit_sha,
@@ -496,8 +544,6 @@ def rejection_use_resolve_not_update_fixed(
 
 def format_rejection_message(envelope: Mapping[str, Any]) -> str:
     """Serialize a structured rejection for hook stderr (JSON, single source)."""
-
-    import json
 
     slim = {key: envelope[key] for key in STRUCTURED_REJECTION_KEYS if key in envelope}
     # Include error prose so legacy substring checks (sanctioned call shape) still match.

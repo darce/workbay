@@ -238,7 +238,9 @@ _INV_SM_10_STORED_TIP_RECOVERY = (
 _INV_SM_09_NATIVE_HARVEST_RECOVERY = (
     "Review-cycle dispatch {dispatch_ref} (receipt {receipt_ref}) on {branch} recorded its native completion "
     "(rc {native_rc}) but the ledger has not settled it: the shell stopped between publishing that completion "
-    "and harvesting the review result. Resume the native harvest from the retained producer artifacts first: "
+    "and harvesting the review result. Replay reads only the frozen receipt and reviewed commit, so it also "
+    "works after the branch, its worktree, the lane or the manifest changes. "
+    "Resume the native harvest from the retained producer artifacts first: "
     "rerun review_cycle_dispatch.shell_collect for a detached job (remote_agent.sh: _review_cycle_bridge "
     "collect {dispatch_ref} <retained-bundle> {native_rc}) or review_cycle_dispatch.shell_entry in settle mode "
     "with the run's retained result, provenance and patch paths; both replay the recorded completion, join "

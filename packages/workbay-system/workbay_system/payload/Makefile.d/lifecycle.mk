@@ -37,10 +37,11 @@ LIFECYCLE_RUNNER    := $(abspath $(LIFECYCLE_MK_DIR)../scripts/workbay_lifecycle
 # probe cost, and recipes that expand it more than once probe only once.
 # uv relocatable consoles are shell trampolines. Resolve a PATH symlink chain
 # portably (macOS readlink has no -f) before looking for their sibling Python.
+# Arguments are the variable to cache and the module the local venv must provide.
 define _LIFECYCLE_PROBE_PYTHON
-$(eval LIFECYCLE_PYTHON := $(shell \
+$(eval $(1) := $(shell \
   venv_py="$(CURDIR)/.venv/bin/python"; \
-  if [ -x "$$venv_py" ] && "$$venv_py" -c 'import workbay_protocol' >/dev/null 2>&1; then \
+  if [ -x "$$venv_py" ] && "$$venv_py" -c 'import $(2)' >/dev/null 2>&1; then \
     echo "$$venv_py"; \
   else \
     workbay_bin=`command -v workbay 2>/dev/null || true`; \
@@ -87,9 +88,23 @@ $(eval LIFECYCLE_PYTHON := $(shell \
     else \
       command -v python3; \
     fi; \
-  fi))$(LIFECYCLE_PYTHON)
+  fi))$($(1))
 endef
-LIFECYCLE_PYTHON    ?= $(call _LIFECYCLE_PROBE_PYTHON)
+LIFECYCLE_PYTHON    ?= $(call _LIFECYCLE_PROBE_PYTHON,LIFECYCLE_PYTHON,workbay_protocol)
+# A protocol-only consumer environment cannot locate package scripts.
+_LIFECYCLE_PACKAGE_PYTHON = $(call _LIFECYCLE_PROBE_PYTHON,_LIFECYCLE_PACKAGE_PYTHON,workbay_system)
+
+# Expand only in recipes. Keep the interpreter and its script together.
+define _LIFECYCLE_SCRIPT
+$(if $(wildcard $(LIFECYCLE_MK_DIR)../scripts/$(1)),\
+  "$(LIFECYCLE_PYTHON)" "$(abspath $(LIFECYCLE_MK_DIR)../scripts/$(1))",\
+  $(call _LIFECYCLE_INSTALLED_SCRIPT,$(1),$(_LIFECYCLE_PACKAGE_PYTHON)))
+endef
+define _LIFECYCLE_INSTALLED_SCRIPT
+"$(2)" "$(or $(shell "$(2)" -c 'from pathlib import Path; import workbay_system; \
+  script = Path(workbay_system.__file__).parent / "payload/scripts/$(1)"; \
+  print(script if script.is_file() else "")' 2>/dev/null),$(error Missing $(1). Run workbay repair))"
+endef
 LIFECYCLE           = $(LIFECYCLE_PYTHON) $(LIFECYCLE_RUNNER)
 # T24 / implementation note: mnemonic one-shot dispatcher over lifecycle handlers.
 WB_RUNNER           := $(abspath $(LIFECYCLE_MK_DIR)../scripts/workbay/wb)
@@ -143,7 +158,7 @@ task-reap: ## Classify live handoff rows; REAP_ARGS=--apply closes closeable row
 	@$(LIFECYCLE) task-reap $(if $(TASK),--task '$(TASK)') $(REAP_ARGS) $(LIFECYCLE_ARGS)
 .PHONY: vm-reap
 vm-reap: ## Free VM disk the supported way: dry-run by default, APPLY=1 to apply [TASK=<task-ref>] [VM_REAP_ARGS=--json]
-	@$(LIFECYCLE_PYTHON) "$(abspath $(LIFECYCLE_MK_DIR)../scripts/workbay_vm_reap.py)" --workspace-root "$(CURDIR)" $(if $(filter 1,$(APPLY)),--apply) $(if $(TASK),--task-ref '$(TASK)') $(VM_REAP_ARGS)
+	@$(call _LIFECYCLE_SCRIPT,workbay_vm_reap.py) --workspace-root "$(CURDIR)" $(if $(filter 1,$(APPLY)),--apply) $(if $(TASK),--task-ref '$(TASK)') $(VM_REAP_ARGS)
 orphan-reclaim: ## Reclaim merged branches with no live task or lane row: ORPHAN_RECLAIM_ARGS=--apply [--integration-ref <ref>] [--json]
 	@$(WORKBAY_ORPHAN_RECLAIM_CLI) orphan-reclaim $(ORPHAN_RECLAIM_ARGS)
 finalize-plan: ## Persist final task-plan checklist ticks onto the feature branch BEFORE merge (so they ride into main): TASK=<ref> [LIFECYCLE_ARGS=--json]
@@ -182,13 +197,13 @@ plan-review: ## Execute one bounded remote plan review: DOC=<path> [TASK=] [ROUN
 plan-analyze: ## Broadcast a plan-analyze skill intent: DOC=<plan path>
 	@$(LIFECYCLE) plan-analyze $(if $(DOC),--doc '$(DOC)') $(LIFECYCLE_ARGS)
 merge-probe: ## Probe a landing merge for dead parallel code and silently reverted main fixes: MERGE=<rev> [MERGE_PROBE_ARGS=--probe dead|revert]
-	@$(LIFECYCLE_PYTHON) $(abspath $(LIFECYCLE_MK_DIR)../scripts/merge_landing_probe.py) $(MERGE_PROBE_ARGS) $(or $(MERGE),HEAD)
+	@$(call _LIFECYCLE_SCRIPT,merge_landing_probe.py) $(MERGE_PROBE_ARGS) $(or $(MERGE),HEAD)
 supersession-probe: ## Report what a stale branch still adds that INTEGRATION does not already define: BRANCH=<ref> [INTEGRATION=main] [SUPERSESSION_ARGS=--json]
 	@test -n "$(BRANCH)" || { echo "BRANCH=<ref> is required" >&2; exit 2; }
-	@$(LIFECYCLE_PYTHON) $(abspath $(LIFECYCLE_MK_DIR)../scripts/branch_supersession_probe.py) $(BRANCH) --integration $(or $(INTEGRATION),main) $(SUPERSESSION_ARGS)
+	@$(call _LIFECYCLE_SCRIPT,branch_supersession_probe.py) $(BRANCH) --integration $(or $(INTEGRATION),main) $(SUPERSESSION_ARGS)
 rescue-presence: ## Score a rescued sandbox patch against a repo before reaping: PATCH=<path> [RESCUE_REPO=<path>] [RESCUE_REVS="main feature/x"] [RESCUE_ARGS=--json]
 	@test -n "$(PATCH)" || { echo "PATCH=<rescued patch> is required" >&2; exit 2; }
-	@$(LIFECYCLE_PYTHON) $(abspath $(LIFECYCLE_MK_DIR)../scripts/rescue_presence.py) $(PATCH) --repo $(or $(RESCUE_REPO),$(CURDIR)) $(foreach r,$(or $(RESCUE_REVS),main),--rev $(r)) $(RESCUE_ARGS)
+	@$(call _LIFECYCLE_SCRIPT,rescue_presence.py) "$(PATCH)" --repo "$(or $(RESCUE_REPO),$(CURDIR))" $(foreach r,$(or $(RESCUE_REVS),main),--rev $(r)) $(RESCUE_ARGS)
 review-run: ## Record a branch-mode review run: [TASK_REF= or TASK=] [MODE=] [SUBJECT=] [SUBJECT_KIND=] [VERDICT=] [DECISION=] [SESSION=] [RUN_ID=] [LIFECYCLE_ARGS=--json]
 	@$(LIFECYCLE) review-run $(if $(or $(TASK_REF),$(TASK)),--task-ref '$(or $(TASK_REF),$(TASK))') $(if $(MODE),--mode '$(MODE)') $(if $(SUBJECT),--subject-path '$(SUBJECT)') $(if $(SUBJECT_KIND),--subject-kind '$(SUBJECT_KIND)') $(if $(VERDICT),--verdict '$(VERDICT)') $(if $(DECISION),--verdict-decision '$(DECISION)') $(if $(SESSION),--session '$(SESSION)') $(if $(RUN_ID),--review-run-id '$(RUN_ID)') $(LIFECYCLE_ARGS)
 handoff-review-run: ## Record a planning-mode handoff review run: [TASK_REF= or TASK=] [MODE=] [SUBJECT=] [SUBJECT_KIND=] [VERDICT=] [DECISION=] [SESSION=] [RUN_ID=] [DOC=] [LIFECYCLE_ARGS=--json]

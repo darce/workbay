@@ -223,6 +223,13 @@ IFS= read -r -d '' REMOTE_VENV_SYNC <<'REMOTE_VENV_SYNC_END' || true
             [ -x .venv/bin/python ] || return 1
             .venv/bin/python -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null
         }
+        rg_venv_ready() {
+            [ -x .venv/bin/python ] || return 1
+            if [ -f uv.lock ] && grep -q '^name = "pytest"$' uv.lock 2>/dev/null; then
+                .venv/bin/python -c 'import pytest' >/dev/null 2>&1 || return 1
+            fi
+            return 0
+        }
         rg_key() {
             printf 'remote-gate-venv@1\ninputs=%s\npython=%s\n' "$1" "$2" | rg_sha256
         }
@@ -234,12 +241,15 @@ IFS= read -r -d '' REMOTE_VENV_SYNC <<'REMOTE_VENV_SYNC_END' || true
             fi
             rg_have=''
             [ -f "$rg_stamp_file" ] && rg_have=$(cat "$rg_stamp_file")
-            if [ -n "$rg_want" ] && [ "$rg_have" = "$rg_want" ]; then
+            if [ -n "$rg_want" ] && [ "$rg_have" = "$rg_want" ] && rg_venv_ready; then
                 echo "remote-gate: warm venv hit ($(printf '%s' "$rg_want" | cut -c1-12)) — skipping uv sync"
             else
                 rm -f "$rg_stamp_file"
                 "$rg_uv" sync -q || { echo 'remote-gate: uv sync failed' >&2; exit 1; }
-                if [ -n "$rg_inputs" ] && rg_py=$(rg_python_minor) && [ -n "$rg_py" ]; then
+                if ! rg_venv_ready; then
+                    echo 'remote-gate: venv not ready after uv sync — stamp not written' >&2
+                    exit 1
+                elif [ -n "$rg_inputs" ] && rg_py=$(rg_python_minor) && [ -n "$rg_py" ]; then
                     rg_want=$(rg_key "$rg_inputs" "$rg_py")
                     rg_tmp="$rg_stamp_file.tmp.$$"
                     if printf '%s\n' "$rg_want" > "$rg_tmp" && mv -f "$rg_tmp" "$rg_stamp_file"; then
@@ -557,6 +567,7 @@ ${REMOTE_VENV_SYNC}
             \$runner env \
                 ${extra_env[*]:-} \
                 TMPDIR=/tmp \
+                WORKBAY_TEST_CPU_WAIT_S=0 \
                 WORKBAY_DISABLE_INVOKING_HOOKS=1 \
                 WORKBAY_HANDOFF_DEFAULT_AGENT=\${WORKBAY_HANDOFF_DEFAULT_AGENT:-remote-gate} \
                 PYTEST_WORKERS=${WORKERS} \

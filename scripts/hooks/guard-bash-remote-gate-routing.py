@@ -257,12 +257,12 @@ _LIFECYCLE_RECIPE_SHA256 = MappingProxyType({
     "plan-done": ("f2ab81125b01d1a90f0e19d65068282f1f6118cd6126045a0dbf8dc93343b06c",),
     "task-reap": ("3b17a975dde0ddb2d497303e660aa28f8403e9bb90e65c4af6311197c786ba2a",),
 })
-_LIFECYCLE_PROBE_SHA256 = "d3377155858f89cc02d0fbdf18a3e262cab0ca173a2cb435bad53586c0980030"
+_LIFECYCLE_PROBE_SHA256 = "3d250819f1b5da5a44d1f2a4ba35493f0a3573c301fc33d36a5cf7c33497e65e"
 _MAKE_PAYLOAD = Path("packages/workbay-system/workbay_system/payload")
 _SHIPPED_MAKE_FRAGMENT_SHA256 = MappingProxyType({
     "lifecycle.mk": (
-        "75c98bff5c3c62b57918aa7c9822c5d0923228d9fcf44f5de8a8ea9ccafc9ad2",
-        "4b2335f2ba97d397fe06d51108c7944caefa12bb8bca92260034c0e8b5e5b3b7",  # Wheel payload.
+        "39476ce5346559288dfb4a46261c2ff5c8518547ce9eaba8a94d11023e23fe7e",
+        "14e3d159ce18e1a8d0deda6cd3d91ee562bcdc67cc8f5bc470dcced3b172dae1",  # Wheel payload.
     ),
     "review-pipeline.mk": ("c5851f29757c9fe17057e29aebf767957b2db07d3314ddecba49a8295aa6e6ff",),
     "update.mk": ("2c5469f66b2e6f9922a2cf400d878f51819711d791e7f602d0edb39ff6d3246f",),
@@ -2814,7 +2814,7 @@ def _make_goal_closure() -> Any:
             if goal in self.target_settings or any("%" in name for name in self.target_settings):
                 raise module.Unproven(f"target-specific variables for {goal}")
 
-            if self._variable("LIFECYCLE_PYTHON", (), False, raw=True) != ("$(call _LIFECYCLE_PROBE_PYTHON)",):
+            if self._variable("LIFECYCLE_PYTHON", (), False, raw=True) != ("$(call _LIFECYCLE_PROBE_PYTHON,LIFECYCLE_PYTHON,workbay_protocol)",):
                 raise module.Unproven("unverified lifecycle interpreter selection")
             probe = self._variable("_LIFECYCLE_PROBE_PYTHON", (), False, raw=True)
             if len(probe) != 1 or hashlib.sha256(probe[0].encode()).hexdigest() != _LIFECYCLE_PROBE_SHA256:

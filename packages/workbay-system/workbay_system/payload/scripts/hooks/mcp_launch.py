@@ -34,6 +34,7 @@ SERVERS: dict[str, dict] = {
     "codebase-graph-mcp": {
         "kind": "external-binary",
         "binary": "codebase-memory-mcp",
+        "binary_env": "CODEBASE_MEMORY_MCP",
         "args": [],
     },
 }
@@ -233,6 +234,14 @@ def resolve_launch(server_id: str, repo_root: str, extra_args: list[str] | None 
         binary = spec.get("binary")
         if not binary:
             raise ValueError(f"external-binary server {server_id!r} missing 'binary' key")
+        binary_env = spec.get("binary_env")
+        override = os.environ.get(binary_env, "").strip() if binary_env else ""
+        if override:
+            script = os.path.expanduser(override)
+            if not os.path.isfile(script) or not os.access(script, os.X_OK):
+                raise ValueError(f"{binary_env}={override!r} must name an executable regular file")
+            # Keep the validated path across the launcher's chdir and execvp.
+            return [os.path.join(os.getcwd(), script), *forwarded]
         script = _external_binary_path(binary)
         if script:
             return [script, *forwarded]

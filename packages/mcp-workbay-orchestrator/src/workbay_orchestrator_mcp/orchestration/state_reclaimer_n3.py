@@ -3,8 +3,11 @@
 Decision #53257 (N3). Production state directories accumulated tens of
 thousands of files that no existing sweep owned: per-pass lock and status
 sidecars left behind after the pass finished and detached-result receipts of
-collected jobs. This module reclaims exactly those families, plus its own
-interrupted ``.n3-reclaim-*`` tombstones, and nothing else.
+collected jobs. N3 also finishes interrupted tombstones and reclaims state-slot
+worker sidecars and probe history after at least 30 days. A live probe has
+a lease under three minutes and a VM time limit, so even a pending launch
+that old has no living producer. Remove launches before flights and leave preflight
+election records and locks entirely to the electors.
 
 Ownership boundary [ARCH-13][CON-11][SECD-05]: ``remote-exec-*`` durable
 spools are **not** an N3 family and are never touched by N3, in any slot and
@@ -72,16 +75,21 @@ from __future__ import annotations
 
 import errno
 import fcntl
+import json
 import logging
 import math
 import os
 import re
 import stat
+import subprocess
+import sys
+import threading
 import time
 import uuid
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
+from itertools import islice
 from pathlib import Path
 from typing import Any, Literal
 
@@ -92,8 +100,6 @@ from workbay_protocol.paths import (
     resolve_workspace_state_paths,
 )
 
-from .invocation_disposition import _json as _parse_strict_json
-
 __all__ = [
     "DEFAULT_MAX_ITEMS",
     "DEFAULT_MAX_SECONDS",
@@ -103,11 +109,17 @@ __all__ = [
     "ReclaimReceipt",
     "classify_name",
     "reclaim_state",
+    "run_maintenance",
+    "maintenance_tick",
     "reclaim_workspace_state",
 ]
 
 logger = logging.getLogger(__name__)
 
+HISTORY_TTL_SECONDS = 30 * 86400
+TICK_INTERVAL_SECONDS = 600
+TICK_MIN_ENTRIES = 2000
+TICK_MAX_SECONDS = 45
 DEFAULT_MAX_ITEMS = 500
 DEFAULT_TTL_SECONDS = 86400
 # Wall-clock budget per run, matching ``workbay_host_reclaim.sweep_task_state``.
@@ -118,8 +130,34 @@ _RECORD_LIMIT = 16 * 1024 * 1024
 _LEDGER_LIMIT = 4 * 1024 * 1024
 _LEDGER_MAX_RECORDS = 100_000
 
-Family = Literal["offload_pass_sidecar", "detached_result", "reclaim_tombstone"]
-FAMILIES: tuple[Family, ...] = ("offload_pass_sidecar", "detached_result", "reclaim_tombstone")
+Family = Literal["offload_pass_sidecar", "detached_result", "reclaim_tombstone", "worker_sidecar", "probe_record"]
+FAMILIES: tuple[Family, ...] = (
+    "offload_pass_sidecar",
+    "detached_result",
+    "reclaim_tombstone",
+    "worker_sidecar",
+    "probe_record",
+)
+_WORKER = re.compile(r"worker-([A-Za-z0-9][A-Za-z0-9._-]*)\.(status\.json|fence\.json(?:\.tmp)?|lock)")
+_ID = re.compile("[0-9a-f]{32}")
+# Any holder of a preflight lock looks like a live elector to remote_exec.
+_PROBE = re.compile(r"(?:probe-launch-.+\.(?:json|lock)|probe-flight-.+\.json)")
+# Mirror worker_daemon's checkpoint latches plus in-progress submissions
+# without importing the daemon in the short-lived maintenance child.
+_PRESERVE_HANDOFF_STATES = frozenset(
+    {
+        "handoff_failed",
+        "handoff_rejected",
+        "handoff_content_refused",
+        "handoff_quarantine_failed",
+        "handoff_permanently_invalid",
+        "poll_error_ceiling",
+        "dormancy_deadline_exceeded",
+        "orphaned",
+        "handoff",
+        "submitting",
+    }
+)
 
 _PASS_ID = r"[A-Za-z0-9][A-Za-z0-9._-]*?"
 _SIDECAR = re.compile(
@@ -229,6 +267,8 @@ _FAMILY_PATTERNS: tuple[tuple[Family, re.Pattern[str]], ...] = (
     (FAMILIES[0], _PASS_TEMP),
     (FAMILIES[1], _DETACHED),
     (FAMILIES[2], _TOMBSTONE),
+    (FAMILIES[3], _WORKER),
+    (FAMILIES[4], _PROBE),
 )
 
 
@@ -292,6 +332,10 @@ def _read_json(directory: int, name: str, limit: int = _RECORD_LIMIT) -> dict[st
     if len(raw) > limit:
         raise _Protected("record_too_large")
     try:
+        # The short-budget daemon child may only need to enumerate or
+        # remove orphan sidecars. Load the disposition engine on first read.
+        from .invocation_disposition import _json as _parse_strict_json
+
         return _parse_strict_json(raw)
     except (ValueError, RecursionError) as exc:  # ``DispositionHold`` is a ``ValueError``.
         reason = str(exc)
@@ -388,16 +432,9 @@ def _unlink_verified(directory: int, name: str, inspected: os.stat_result) -> No
 def _pass_is_terminal(record: Mapping[str, Any]) -> bool:
     """Reuse the engine's own pass terminality vocabulary (no second copy)."""
     # Heavy engine imports stay lazy: the reclaimer module loads without them.
-    from .offload_pass import _TERMINAL_NON_DONE_PASS_STATUSES  # noqa: PLC0415
-    from .pass_terminality import pass_outcome_is_terminal  # noqa: PLC0415
+    from .pass_terminality import pass_has_ended  # noqa: PLC0415
 
-    status = record.get("status")
-    if status in _TERMINAL_NON_DONE_PASS_STATUSES:
-        return True
-    if status != "done":
-        return False
-    result = record.get("result")
-    return isinstance(result, dict) and pass_outcome_is_terminal(result.get("outcome"))
+    return pass_has_ended(record)
 
 
 def _pass_custody_active(record: Mapping[str, Any]) -> str | None:
@@ -568,12 +605,15 @@ class _Context:
         state_fd: int,
         *,
         cutoff_ns: int,
+        history_cutoff_ns: int,
         deadline: float,
         active_locks: set[str],
         held_passes: set[str],
     ) -> None:
         self.state_fd = state_fd
         self.cutoff_ns = cutoff_ns
+        self.launches: dict[str, set[str]] = {}
+        self.history_cutoff_ns = history_cutoff_ns
         self.active_locks = active_locks
         self.held_passes = held_passes
         self.jobs = _JobIndex(state_fd, deadline)
@@ -673,10 +713,140 @@ def _tombstone(slot_fd: int, name: str, initial: os.stat_result, *, dry_run: boo
     return _reclaim_file(slot_fd, name, initial, dry_run=dry_run, tombstone=True)
 
 
+@contextmanager
+def _sibling_lock(ctx: _Context, name: str, *, create: bool = False) -> Iterator[tuple[bool, os.stat_result | None]]:
+    """Yield creation flag and locked identity, or None for an absent lock."""
+    if name in ctx.active_locks:
+        raise _Protected("held_lock")
+    created = False
+    try:
+        fd = os.open(name, _FILE_FLAGS, dir_fd=ctx.state_fd)
+    except FileNotFoundError:
+        if not create:
+            yield False, None
+            return
+        try:
+            fd = os.open(name, _FILE_FLAGS | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=ctx.state_fd)
+        except FileExistsError as exc:
+            ctx.active_locks.add(name)
+            raise _Protected("changed") from exc
+        created = True
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise _Protected("unsafe_lock")
+        _flock_probe(fd)
+        if _identity(_lstat(ctx.state_fd, name)) != _identity(info):
+            raise _Protected("changed")
+        if created and info.st_size:
+            ctx.active_locks.add(name)
+            raise _Protected("changed")
+        try:
+            yield created, info
+        finally:
+            if created and _identity(_lstat(ctx.state_fd, name)) == _identity(info):
+                os.unlink(name, dir_fd=ctx.state_fd)
+    finally:
+        os.close(fd)
+
+
+def _check_worker_age(ctx: _Context, prefix: str, created: bool = False) -> None:
+    for suffix in ("status.json", "fence.json", "fence.json.tmp", "lock"):
+        if created and suffix == "lock":
+            continue
+        try:
+            sibling = _lstat(ctx.state_fd, prefix + suffix)
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(sibling.st_mode) or sibling.st_nlink != 1:
+            raise _Protected("unsafe_sibling")
+        if sibling.st_mtime_ns >= ctx.history_cutoff_ns:
+            raise _Protected("worker_recent")
+
+
+def _worker(ctx: _Context, name: str, initial: os.stat_result, dry_run: bool) -> int:
+    match = _WORKER.fullmatch(name)
+    assert match
+    prefix = f"worker-{match[1]}."
+    lock = prefix + "lock"
+    _check_worker_age(ctx, prefix)
+    with _sibling_lock(ctx, lock, create=name != lock and not dry_run) as (created, held):
+        _check_worker_age(ctx, prefix, created)
+        status = _read_json(ctx.state_fd, prefix + "status.json")
+        if status is not None:
+            state = status.get("state")
+            if (
+                not isinstance(state, str)
+                or not state
+                or status.get("attention_required") is True
+                or state in _PRESERVE_HANDOFF_STATES
+            ):
+                raise _Protected("worker_handoff")
+        if name != lock:
+            return _reclaim_file(ctx.state_fd, name, initial, dry_run=dry_run)
+        # Already locked above. A second open would contend with our own flock.
+        if held is None or _identity(held) != _identity(initial):
+            raise _Protected("changed")
+        if not dry_run:
+            _unlink_verified(ctx.state_fd, name, initial)
+        return initial.st_size
+
+
+def _probe(ctx: _Context, name: str, initial: os.stat_result, dry_run: bool) -> int:
+    fd = ctx.state_fd
+    stem, _, ext = name.rpartition(".")
+    launch = stem.startswith("probe-launch-")
+    ids = stem.split("-", 2)[-1]
+    token, _, second = ids.partition("-")
+    if not _ID.fullmatch(token) or (launch and not _ID.fullmatch(second)) or (not launch and ids != token):
+        raise _Protected("foreign_probe")
+    if ext == "lock":
+        if _exists(fd, stem + ".json"):
+            raise _Protected("record_exists")
+        return _reclaim_file(fd, name, initial, dry_run=dry_run)
+    if not launch:
+        record = _read_json(fd, name)
+        if (
+            not record
+            or record.get("schema") != "workbay.probe-flight.v1"
+            or record.get("flight_id") != token
+            or not isinstance(record.get("key"), str)
+        ):
+            raise _Protected("flight_unreadable")
+        if ctx.launches.get(token):
+            raise _Protected("launch_exists")
+        return _reclaim_file(fd, name, initial, dry_run=dry_run)
+
+    with _sibling_lock(ctx, stem + ".lock"):
+        record = _read_json(fd, name)
+        if not record:
+            raise _Protected("record_unreadable")
+        if (
+            record.get("schema") != "workbay.probe-launch.v1"
+            or record.get("flight_id") != token
+            or record.get("launch_id") != second
+        ):
+            raise _Protected("foreign_launch")
+        size = _reclaim_file(fd, name, initial, dry_run=dry_run)
+        if not dry_run:
+            ctx.launches[token].discard(name)
+        return size
+
+
 def _evaluate(ctx: _Context, slot_fd: int, name: str, family: Family, pass_id: str | None, *, dry_run: bool) -> int:
     initial = _lstat(slot_fd, name)
     if stat.S_ISLNK(initial.st_mode):
         raise _Protected("symlink")
+    if family in ("worker_sidecar", "probe_record"):
+        if not stat.S_ISREG(initial.st_mode) or initial.st_nlink != 1:
+            raise _Protected("unsafe_entry")
+        if name in ctx.active_locks:
+            raise _Protected("held_lock")
+        if initial.st_mtime_ns >= ctx.history_cutoff_ns:
+            raise _Protected("worker_recent" if family == "worker_sidecar" else "recent")
+        if family == "worker_sidecar":
+            return _worker(ctx, name, initial, dry_run)
+        return _probe(ctx, name, initial, dry_run)
     if initial.st_mtime_ns >= ctx.cutoff_ns:
         raise _Protected("recent")
     if family == "reclaim_tombstone":
@@ -710,6 +880,23 @@ def _record_incomplete(receipt: ReclaimReceipt, family: str, label: str, exc: _I
     receipt.incomplete += 1
     if len(receipt.sample_incomplete) < _SAMPLE_LIMIT:
         receipt.sample_incomplete.append(f"{label}/{exc.tombstone}")
+
+
+def _order(item: tuple[str, str]) -> tuple[int, str, str]:
+    label, name = item
+    if name.startswith(_TOMBSTONE_PREFIX):
+        rank = 1
+    elif name.startswith("worker-"):
+        rank = 3 if name.endswith(".lock") else 2
+    elif name.startswith("probe-launch-"):
+        rank = 4
+    elif name.startswith("probe-flight-"):
+        rank = 5
+    elif name.startswith("detached-result-"):
+        rank = 6
+    else:
+        rank = 0
+    return rank, label, name
 
 
 def reclaim_workspace_state(
@@ -772,7 +959,14 @@ def reclaim_workspace_state(
         receipt.refused = "state_dir_unsafe" if exc.errno in (errno.ELOOP, errno.ENOTDIR) else "state_dir_unavailable"
         return receipt
     try:
-        ctx = _Context(state_fd, cutoff_ns=cutoff_ns, deadline=deadline, active_locks=active, held_passes=held)
+        ctx = _Context(
+            state_fd,
+            cutoff_ns=cutoff_ns,
+            history_cutoff_ns=int((clock - max(ttl_seconds, HISTORY_TTL_SECONDS)) * 1_000_000_000),
+            deadline=deadline,
+            active_locks=active,
+            held_passes=held,
+        )
         seen: set[tuple[int, int]] = set()
         candidates: list[tuple[str, str]] = []
         slot_fds: dict[str, int] = {}
@@ -796,13 +990,30 @@ def reclaim_workspace_state(
                 seen.add((info.st_dev, info.st_ino))
                 slot_fds[label] = fd
                 receipt.slots.append(str(slot))
-                for name in sorted(os.listdir(fd)):
-                    if classify_name(name) is not None:
-                        candidates.append((label, name))
+                if time.monotonic() >= deadline:
+                    receipt.truncated = receipt.deadline_exceeded = True
+                    receipt.next_cursor = after
+                    return receipt
+                for index, name in enumerate(os.listdir(fd)):
+                    if index % 256 == 0 and time.monotonic() >= deadline:
+                        receipt.truncated = receipt.deadline_exceeded = True
+                        receipt.next_cursor = after
+                        return receipt
+                    classified = classify_name(name)
+                    if classified is None:
+                        continue
+                    if classified[0] in ("probe_record", "worker_sidecar") and label != "state":
+                        continue
+                    if name.startswith("probe-launch-") and name.endswith(".json"):
+                        flight = name.removeprefix("probe-launch-").partition("-")[0]
+                        ctx.launches.setdefault(flight, set()).add(name)
+                    candidates.append((label, name))
             cursor = after if after else None
-            ordered = sorted(candidates, key=lambda item: f"{item[0]}/{item[1]}")
+            ordered = sorted(candidates, key=_order)
             if cursor is not None:
-                ordered = [item for item in ordered if f"{item[0]}/{item[1]}" > cursor]
+                label, _, name = cursor.partition("/")
+                position = _order((label, name))
+                ordered = [item for item in ordered if _order(item) > position]
             # Until a candidate finishes, resuming starts where the caller left off.
             receipt.next_cursor = cursor
             inspected = 0
@@ -876,3 +1087,192 @@ def reclaim_state(
     """Resolve the workspace slots through N1 and run :func:`reclaim_workspace_state`."""
     paths = resolve_workspace_state_paths(workspace_root, state_dir=state_dir, env=env, layout=layout)
     return reclaim_workspace_state(paths, **options)
+
+
+_RETENTION = "state-retention.json"
+
+
+def _schedule(fd: int, now: float, *, check_size: bool = True) -> tuple[str | None, dict[str, Any]]:
+    try:
+        saved = _read_json(fd, _RETENTION, limit=64 * 1024) or {}
+    except _Protected:
+        saved = {}
+    started = saved.get("started_at")
+    cursor = saved.get("cursor")
+    if (
+        type(started) not in (float, int)
+        or started < 0
+        or started > now + TICK_INTERVAL_SECONDS
+        or (saved.get("receipt") is not None and not isinstance(saved["receipt"], dict))
+        or (cursor is not None and (not isinstance(cursor, str) or not re.fullmatch(r"(state|runs|tmp)/[^/]+", cursor)))
+    ):
+        saved = {}
+    elif now - started < TICK_INTERVAL_SECONDS:
+        return "not_due", saved
+    if not check_size:
+        return None, saved
+    with os.scandir(fd) as entries:
+        if sum(1 for _ in islice(entries, TICK_MIN_ENTRIES)) < TICK_MIN_ENTRIES:
+            return "small", saved
+    return None, saved
+
+
+def _save_schedule(fd: int, saved: dict[str, Any]) -> None:
+    name = f".{_RETENTION}.{uuid.uuid4().hex}"
+    out = os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+    try:
+        with os.fdopen(out, "w") as stream:
+            json.dump(saved, stream, allow_nan=False)
+        os.replace(name, _RETENTION, src_dir_fd=fd, dst_dir_fd=fd)
+    except BaseException:
+        os.unlink(name, dir_fd=fd)
+        raise
+
+
+def _take_lock(fd: int, name: str) -> int:
+    lock = os.open(name, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=fd)
+    try:
+        info = os.fstat(lock)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise OSError("unsafe maintenance lock")
+        _flock_probe(lock)
+        return lock
+    except BaseException:
+        os.close(lock)
+        raise
+
+
+def _state_folder(workspace_root: str | Path, state_dir: str | Path) -> int:
+    paths = resolve_workspace_state_paths(workspace_root, state_dir=state_dir)
+    assert_not_installer_owned(paths)
+    return os.open(paths.state_dir, _DIR_FLAGS)
+
+
+def run_maintenance(
+    workspace_root: str | Path,
+    state_dir: str | Path,
+    *,
+    now: float | None = None,
+    max_seconds: float = TICK_MAX_SECONDS,
+    active_locks: Iterable[str | Path] = (),
+) -> dict[str, Any]:
+    """Claim a due run and checkpoint its start before touching candidates."""
+    try:
+        clock = time.time() if now is None else now
+        fd = _state_folder(workspace_root, state_dir)
+        try:
+            reason, _ = _schedule(fd, clock)
+            if reason:
+                return {"ran": False, "reason": reason}
+            lock = _take_lock(fd, "state-retention.lock")
+            try:
+                # Another run may have finished between admission and flock.
+                reason, saved = _schedule(fd, clock, check_size=False)
+                if reason:
+                    return {"ran": False, "reason": "not_due"}
+                saved["started_at"] = clock
+                saved.setdefault("cursor", None)
+                saved.setdefault("receipt", None)
+                _save_schedule(fd, saved)
+                receipt = reclaim_state(
+                    workspace_root,
+                    state_dir=state_dir,
+                    dry_run=False,
+                    now=clock,
+                    after=saved.get("cursor"),
+                    active_locks=active_locks,
+                    max_items=2000,
+                    max_scan=20000,
+                    max_seconds=max_seconds,
+                )
+                cursor = receipt.next_cursor
+                if receipt.deadline_exceeded and receipt.scanned == 0:
+                    cursor = None
+                saved.update(cursor=cursor, receipt=receipt.to_dict())
+                _save_schedule(fd, saved)
+                return {"ran": True, "receipt": saved["receipt"], "cursor": cursor}
+            finally:
+                os.close(lock)
+        finally:
+            os.close(fd)
+    except _Protected:
+        return {"ran": False, "reason": "busy"}
+    except (OSError, InstallerOwnedStateError):
+        return {"ran": False, "reason": "unavailable"}
+    except Exception:
+        logger.exception("State retention failed")
+        return {"ran": False, "reason": "failed"}
+
+
+_CHILD = """
+import signal, sys
+signal.alarm(60)
+from workbay_orchestrator_mcp.orchestration.state_reclaimer_n3 import run_maintenance
+result = run_maintenance(sys.argv[1], sys.argv[2], active_locks=sys.argv[3:])
+sys.exit(1 if result.get("reason") in ("failed", "unavailable") else 0)
+"""
+
+
+def _reap(child: subprocess.Popen, guard: int) -> None:
+    try:
+        try:
+            code = child.wait(timeout=70)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            code = child.wait(timeout=5)
+        if code:
+            logger.warning("State retention child exited with %s %d", "signal" if code < 0 else "code", abs(code))
+    finally:
+        os.close(guard)
+
+
+def maintenance_tick(
+    workspace_root: str | Path, state_dir: str | Path, *, active_locks: Iterable[str | Path] = ()
+) -> dict[str, Any]:
+    """Check eligibility cheaply. A waiter owns the spawn guard through exit."""
+    try:
+        fd = _state_folder(workspace_root, state_dir)
+        try:
+            reason, _ = _schedule(fd, time.time())
+            if reason:
+                return {"started": False, "reason": reason}
+            guard = _take_lock(fd, "state-retention-child.lock")
+            # A previous child might have finished between the size check
+            # and taking the guard. Recheck cadence without listing again.
+            try:
+                reason, _ = _schedule(fd, time.time(), check_size=False)
+            except BaseException:
+                os.close(guard)
+                raise
+            if reason:
+                os.close(guard)
+                return {"started": False, "reason": reason}
+        finally:
+            os.close(fd)
+        try:
+            src = Path(__file__).resolve().parents[2]
+            packages = src.parents[1]
+            pythonpath = os.pathsep.join(
+                map(str, (src, packages / "workbay-protocol" / "src", packages / "mcp-workbay-handoff" / "src"))
+            )
+            child = subprocess.Popen(
+                [sys.executable, "-s", "-B", "-P", "-c", _CHILD, str(workspace_root), str(state_dir), *active_locks],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+                start_new_session=True,
+                env={"PYTHONPATH": pythonpath},
+            )
+            threading.Thread(target=_reap, args=(child, guard), daemon=True).start()
+        except BaseException:
+            os.close(guard)
+            raise
+        return {"started": True}
+    except _Protected:
+        return {"started": False, "reason": "busy"}
+    except (OSError, InstallerOwnedStateError):
+        return {"started": False, "reason": "unavailable"}
+    except Exception:
+        logger.exception("State retention launch failed")
+        return {"started": False, "reason": "failed"}

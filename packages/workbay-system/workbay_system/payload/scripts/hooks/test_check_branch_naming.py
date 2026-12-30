@@ -1836,3 +1836,77 @@ def test_twin_remote_agent_transport_ref_contract(hook_path: Path) -> None:
     assert mod.validate_push_ref("refs/heads/feature-wbsa-namespace-20261010-nonce123") is False
     assert mod.validate_push_ref("refs/workbay/remote-agent/..") is False
     assert mod.validate_push_ref("refs/workbay/other/slug") is False
+
+
+@pytest.mark.parametrize("prefix", ["refs/heads/wave-base/", "refs/workbay/wave-inputs/"])
+def test_wave_id_and_destination_required(prefix, monkeypatch):
+    monkeypatch.setenv("WORKBAY_REMOTE_GATE_HOST", "gate.test")
+    for wave in ("0", "a" * 64, "a_1.2-b"):
+        ref = prefix + wave
+        assert not _mod.validate_push_ref(ref)
+        assert _mod.validate_push_ref(ref, push_url="gate.test:repo")
+        assert not _mod.validate_push_ref(ref, push_url="ssh://user@gate.test/repo")
+    for wave in ("", "A", "-bad", "a" * 65, "a..b", "a.", "a.lock", "a/b", "a\n"):
+        assert not _mod.validate_push_ref(prefix + wave, push_url="gate.test:repo")
+
+
+@pytest.mark.parametrize("ref", ["refs/heads/wave-base/w", "refs/workbay/wave-inputs/w"])
+def test_wave_attached_head_and_overrides(ref, monkeypatch):
+    monkeypatch.setenv("WORKBAY_REMOTE_GATE_HOST", "gate.test")
+    monkeypatch.setattr(_mod, "_gate_head_branch", lambda: "bad")
+    line = f"HEAD {_SHA_A} {ref} {_ZERO40}\n"
+    assert _mod.collect_pre_push_branch_updates(line, push_url="gate.test:repo") == ["bad"]
+    refused = _mod.collect_pre_push_branch_updates(line)
+    assert _mod.run_pre_push_refspecs(refused, env={"WORKBAY_ALLOW_NONCONFORMING_BRANCH": "1"}) == 1
+    assert _mod.run_pre_push_refspecs(
+        refused, env={"WORKBAY_ALLOW_NONCONFORMING_BRANCH_PUSH": "1"}, recorder=lambda *_: None
+    ) == 0
+
+
+@pytest.mark.parametrize("host", ["-runner@gate.test", ".runner@gate.test"])
+def test_wave_invalid_gate_user(monkeypatch, host):
+    monkeypatch.setenv("WORKBAY_REMOTE_GATE_HOST", host)
+    assert not _mod._is_gate_destination(f"{host}:repo")
+
+
+@pytest.mark.parametrize("linked, override", [(False, False), (True, False), (True, True)])
+def test_wave_bare_gate_config(monkeypatch, tmp_path, linked, override):
+    for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("WORKBAY_REMOTE_GATE_HOST", raising=False)
+    bare = tmp_path / (".git" if override else "bare.git")
+    _git(tmp_path, "clone", "--bare", "-q", str(_init_repo(tmp_path, "main")), str(bare))
+    if linked:
+        tree = tmp_path / "linked"
+        _git(bare, "worktree", "add", "-q", "--detach", str(tree))
+        monkeypatch.chdir(tree)
+        if override:
+            monkeypatch.setenv("GIT_WORK_TREE", str(tree))
+    else:
+        monkeypatch.chdir(bare)
+    for root in (tmp_path, bare):
+        config = root / ".workbay/remote-gate.env"
+        config.parent.mkdir()
+        config.write_text("REMOTE_GATE_HOST=gate.test\n")
+    assert not _mod._is_gate_destination("gate.test:repo")
+    monkeypatch.setenv("WORKBAY_REMOTE_GATE_HOST", "gate.test")
+    assert _mod._is_gate_destination("gate.test:repo")
+
+
+def test_wave_config_read_failure(monkeypatch, tmp_path):
+    for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("WORKBAY_REMOTE_GATE_HOST", raising=False)
+    _git(tmp_path, "init", "-q")
+    monkeypatch.chdir(tmp_path)
+    config = tmp_path / ".workbay/remote-gate.env"
+    config.parent.mkdir()
+    config.write_text("REMOTE_GATE_HOST=gate.test\n")
+    ref = "refs/workbay/wave-inputs/w"
+    assert _mod.validate_push_ref(ref, push_url="gate.test:repo")
+
+    def unreadable(path):
+        raise PermissionError(path)
+
+    monkeypatch.setattr(Path, "read_bytes", unreadable)
+    assert not _mod.validate_push_ref(ref, push_url="gate.test:repo")
